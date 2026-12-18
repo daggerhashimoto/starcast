@@ -195,6 +195,7 @@ ${c.bold("PROXY OPTIONS")}
   --host <addr>             Bind address for local proxy (default: 127.0.0.1)
   --port <n>                Listen port for local proxy (default: 8080)
   --eager-open              Open the on-chain MPP channel at startup instead of on first request
+  --resume-open-tx <hash>   Resume a previously submitted open_channel transaction hash (64 hex)
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
@@ -1061,6 +1062,11 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
   const noOnchain = getBoolFlag(flags, "no-onchain");
   const eagerOpen = getBoolFlag(flags, "eager-open");
+  const resumeOpenTxHashRaw = getStringFlag(flags, "resume-open-tx");
+  const resumeOpenTxHash = resumeOpenTxHashRaw ? resumeOpenTxHashRaw.trim().toLowerCase() : undefined;
+  if (resumeOpenTxHash !== undefined && !/^[0-9a-f]{64}$/.test(resumeOpenTxHash)) {
+    throw new Error("--resume-open-tx must be a 64-character hex transaction hash.");
+  }
   const walletSecret = getStringFlag(flags, "wallet");
   const providerWalletSecret = getStringFlag(flags, "provider-wallet");
   const providerAddressOverride = getStringFlag(flags, "provider-address");
@@ -1097,6 +1103,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     allowSensitive,
     noOnchain,
     eagerOpen,
+    resumeOpenTxHash,
     walletSecret,
     providerWalletSecret,
     providerAddressOverride,

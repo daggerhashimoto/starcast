@@ -176,10 +176,59 @@ export interface TxResult<T> {
   ledger: number | null;
 }
 
+export interface SubmittedTxInfo {
+  txHash: string;
+  txXdr: string | null;
+  maxTimeUnix: number | null;
+  submittedAtUnix: number;
+  sourceAddress: string | null;
+  sequence: string | null;
+}
+
 export type TxLookupResult<T> =
   | { status: "SUCCESS"; value: T; txHash: string; ledger: number | null }
-  | { status: "NOT_FOUND"; txHash: string }
+  | {
+      status: "NOT_FOUND";
+      txHash: string;
+      latestLedger: number | null;
+      latestLedgerCloseTime: number | null;
+      oldestLedger: number | null;
+      oldestLedgerCloseTime: number | null;
+    }
   | { status: "FAILED"; txHash: string; detail: string };
+
+/**
+ * Determine whether a `NOT_FOUND` lookup proves non-inclusion of a signed transaction
+ * after its `maxTime` validity window closed.
+ *
+ * Returns true ONLY when the RPC response provides both `latestLedgerCloseTime` and
+ * `oldestLedgerCloseTime`, the latest ledger close time is strictly past `maxTimeUnix`,
+ * and RPC history reaches back to or before `submittedAtUnix`. Incomplete evidence
+ * returns false so pending transactions remain guarded.
+ */
+export function isProvenExpiredNonInclusion(
+  lookup: {
+    status: string;
+    latestLedgerCloseTime?: number | null;
+    oldestLedgerCloseTime?: number | null;
+  },
+  meta: SubmittedTxInfo | null | undefined,
+): boolean {
+  if (lookup.status !== "NOT_FOUND" || !meta || meta.maxTimeUnix === null) {
+    return false;
+  }
+  const latestClose = lookup.latestLedgerCloseTime;
+  const oldestClose = lookup.oldestLedgerCloseTime;
+  if (
+    typeof latestClose !== "number" ||
+    !Number.isFinite(latestClose) ||
+    typeof oldestClose !== "number" ||
+    !Number.isFinite(oldestClose)
+  ) {
+    return false;
+  }
+  return latestClose > meta.maxTimeUnix && oldestClose <= meta.submittedAtUnix;
+}
 
 export type SorobanCallOutcome = "rejected" | "failed" | "unknown";
 
@@ -189,6 +238,7 @@ export class SorobanCallError extends Error {
   readonly codeName: string | null;
   readonly txHash: string | null;
   readonly outcome: SorobanCallOutcome;
+  readonly submittedTx: SubmittedTxInfo | null;
 
   constructor(params: {
     message: string;
@@ -197,6 +247,7 @@ export class SorobanCallError extends Error {
     codeName?: string | null;
     txHash?: string | null;
     outcome?: SorobanCallOutcome;
+    submittedTx?: SubmittedTxInfo | null;
   }) {
     super(params.message);
     this.name = "SorobanCallError";
@@ -205,6 +256,7 @@ export class SorobanCallError extends Error {
     this.codeName = params.codeName ?? null;
     this.txHash = params.txHash ?? null;
     this.outcome = params.outcome ?? (params.txHash ? "unknown" : "rejected");
+    this.submittedTx = params.submittedTx ?? null;
   }
 }
 
@@ -529,7 +581,7 @@ export class StellarMppClient {
     args: xdr.ScVal[];
     signer: Keypair;
     additionalSigners?: Keypair[];
-    onSubmitted?: (txHash: string) => void;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
     parser: (nativeVal: unknown) => T;
   }): Promise<TxResult<T>> {
     const contract = new Contract(params.contractId);
@@ -638,10 +690,20 @@ export class StellarMppClient {
     const preparedTx = rpc.assembleTransaction(txToAssemble, sim).build();
     preparedTx.sign(params.signer);
     const signedTxHash = Buffer.from(preparedTx.hash()).toString("hex");
+    const rawMaxTime = preparedTx.timeBounds?.maxTime;
+    const parsedMaxTime = rawMaxTime !== undefined ? Number(rawMaxTime) : NaN;
+    const submittedTx: SubmittedTxInfo = {
+      txHash: signedTxHash,
+      txXdr: preparedTx.toXDR(),
+      maxTimeUnix: Number.isFinite(parsedMaxTime) && parsedMaxTime > 0 ? parsedMaxTime : null,
+      submittedAtUnix: Math.floor(Date.now() / 1000),
+      sourceAddress: preparedTx.source,
+      sequence: String(preparedTx.sequence),
+    };
 
-    // Persist signed envelope hash BEFORE network broadcast so a dropped sendTransaction
-    // response can be recovered without authorizing a duplicate transaction.
-    params.onSubmitted?.(signedTxHash);
+    // Persist signed envelope hash, XDR, and validity bounds BEFORE network broadcast so a
+    // dropped sendTransaction response can be recovered or safely cleared only after expiry.
+    params.onSubmitted?.(signedTxHash, submittedTx);
 
     let sendRes: rpc.Api.SendTransactionResponse;
     try {
@@ -655,6 +717,7 @@ export class StellarMppClient {
         contractLabel: params.contractLabel,
         txHash: signedTxHash,
         outcome: "unknown",
+        submittedTx,
       });
     }
 
@@ -679,8 +742,10 @@ export class StellarMppClient {
     }
 
     const txHash = sendRes.hash || signedTxHash;
+    const effectiveSubmittedTx: SubmittedTxInfo =
+      txHash !== signedTxHash ? { ...submittedTx, txHash } : submittedTx;
     if (txHash !== signedTxHash) {
-      params.onSubmitted?.(txHash);
+      params.onSubmitted?.(txHash, effectiveSubmittedTx);
     }
 
     let finalRes: rpc.Api.GetTransactionResponse;
@@ -703,6 +768,7 @@ export class StellarMppClient {
         contractLabel: params.contractLabel,
         txHash,
         outcome: "unknown",
+        submittedTx: effectiveSubmittedTx,
       });
     }
 
@@ -712,6 +778,7 @@ export class StellarMppClient {
         contractLabel: params.contractLabel,
         txHash,
         outcome: "unknown",
+        submittedTx: effectiveSubmittedTx,
       });
     }
 
@@ -740,7 +807,23 @@ export class StellarMppClient {
   ): Promise<TxLookupResult<T>> {
     const res = await this.server.getTransaction(txHash);
     if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
-      return { status: "NOT_FOUND", txHash };
+      const raw = res as unknown as Record<string, unknown>;
+      const parseNum = (v: unknown): number | null => {
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "string" && v.trim() !== "") {
+          const n = Number(v);
+          if (Number.isFinite(n)) return n;
+        }
+        return null;
+      };
+      return {
+        status: "NOT_FOUND",
+        txHash,
+        latestLedger: parseNum(raw.latestLedger),
+        latestLedgerCloseTime: parseNum(raw.latestLedgerCloseTime),
+        oldestLedger: parseNum(raw.oldestLedger),
+        oldestLedgerCloseTime: parseNum(raw.oldestLedgerCloseTime),
+      };
     }
     if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
       let detail = "On-chain transaction execution failed.";
@@ -799,7 +882,7 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
-    onSubmitted?: (txHash: string) => void;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -829,7 +912,7 @@ export class StellarMppClient {
     clientSigner: Keypair;
     channelId: bigint | number;
     extraDepositStroops: bigint;
-    onSubmitted?: (txHash: string) => void;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
   }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "mpp-stream-channel",
@@ -1045,7 +1128,7 @@ export class StellarMppClient {
     traceRootHex: string;
     stakeStroops: bigint;
     signer: Keypair;
-    onSubmitted?: (txHash: string) => void;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
   }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "opml-judge",

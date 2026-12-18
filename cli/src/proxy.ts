@@ -749,18 +749,24 @@ export async function startStarcastProxy(
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, host, () => {
-      server.removeListener("error", reject);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(requestedPort, host, () => {
+        server.removeListener("error", reject);
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    session.releasePendingOpenOwnership();
+    throw err;
+  }
 
   if (opts.eagerOpen) {
     try {
       await session.ensureOpen();
     } catch (err) {
+      session.releasePendingOpenOwnership();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
@@ -801,6 +807,9 @@ export async function startStarcastProxy(
       }
     } catch (err) {
       log(`[proxy] Warning during channel close: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      session.releasePendingOpenOwnership();
+      session.releaseChannelOwnership();
     }
     server.closeIdleConnections?.();
     await serverClosed;

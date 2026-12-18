@@ -12,6 +12,7 @@
  *   - Explicit separation of local shutdown from confirmed on-chain settlement
  */
 
+import crypto from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import {
   TESTNET_DEFAULTS,
@@ -35,16 +36,28 @@ import {
   type MppTokenEvent,
   type MppVoucherAckEvent,
 } from "./mpp.js";
+import {
+  claimAdoptablePendingOpen,
+  claimExplicitPendingOpen,
+  claimLiveChannel,
+  clearOwnedPendingOpen,
+  recordOwnedPendingOpen,
+  releaseLiveChannel,
+  releaseLiveOpenClaimOnly,
+  releaseOwnedPendingOpen,
+} from "./pending_open_store.js";
 import { formatPrivacyWarning, scanPromptForSecrets, type PrivacyScanResult } from "./privacy.js";
 import {
   SorobanCallError,
   StellarMppClient,
   fundWithFriendbot,
+  isProvenExpiredNonInclusion,
   resolveOrCreateWallet,
   type OpmlFraudVerdictRecord,
   type OpmlJobRecord,
   type OpmlModelConfigRecord,
   type StreamChannelRecord,
+  type SubmittedTxInfo,
 } from "./stellar.js";
 import { ZERO_HASH_32_HEX, keypairRawPublicKeyHex, signVoucher } from "./voucher.js";
 
@@ -151,12 +164,33 @@ function extractTxHashFromError(err: unknown): string | null {
   return null;
 }
 
-/**
- * In-process registry of unconfirmed `open_channel` submissions keyed by wallet and channel
- * parameters so eager startup retries recover an already-broadcast open tx instead of opening
- * a duplicate funded channel.
- */
-const PENDING_OPEN_TX_BY_KEY = new Map<string, string>();
+function fallbackSubmittedTx(txHash: string): SubmittedTxInfo {
+  return {
+    txHash,
+    txXdr: null,
+    maxTimeUnix: null,
+    submittedAtUnix: Math.floor(Date.now() / 1000),
+    sourceAddress: null,
+    sequence: null,
+  };
+}
+
+function extractSubmittedTxFromError(err: unknown): SubmittedTxInfo | null {
+  if (err instanceof SorobanCallError) {
+    if (err.outcome === "rejected" || err.outcome === "failed") {
+      return null;
+    }
+    if (err.submittedTx) {
+      return err.submittedTx;
+    }
+    if (err.txHash) {
+      return fallbackSubmittedTx(err.txHash);
+    }
+    return null;
+  }
+  const txHash = extractTxHashFromError(err);
+  return txHash ? fallbackSubmittedTx(txHash) : null;
+}
 
 export type SessionLifecycle = "open" | "disputing" | "closing" | "closed";
 
@@ -175,6 +209,7 @@ export interface ActiveDisputeState {
   streamId: string;
   bundle: MppDisputeBundle;
   submitTxHash: string | null;
+  submitTx: SubmittedTxInfo | null;
   submitViaRpc: boolean;
   jobId: bigint | null;
   closeInitiated: boolean;
@@ -338,6 +373,7 @@ export class MppChannelSession {
   readonly defaultFraudDelta?: number;
   readonly allowSensitive: boolean;
   readonly noOnchain: boolean;
+  private readonly sessionId: string = crypto.randomUUID();
   private readonly log: (line: string) => void;
 
   channelId: bigint | null = null;
@@ -352,9 +388,11 @@ export class MppChannelSession {
   lifecycle: SessionLifecycle = "open";
   settledSummary: SettledSummary | null = null;
 
-  private pendingOpenTxHash: string | null = null;
+  private pendingOpenTx: SubmittedTxInfo | null = null;
+  private explicitResumeOpen = false;
   private pendingTopUpReconciliation: {
     txHash: string | null;
+    submittedTx: SubmittedTxInfo | null;
     expectedMinDepositStroops: bigint;
     txConfirmed: boolean;
     txSubmittedViaRpc: boolean;
@@ -496,15 +534,32 @@ export class MppChannelSession {
     });
 
     if (!opts.noOnchain) {
-      const resumedHash =
-        opts.resumeOpenTxHash?.trim() || PENDING_OPEN_TX_BY_KEY.get(session.openRegistryKey()) || null;
-      if (resumedHash) {
-        session.pendingOpenTxHash = resumedHash;
+      const explicitHash = opts.resumeOpenTxHash?.trim();
+      if (explicitHash) {
+        session.pendingOpenTx = claimExplicitPendingOpen(
+          explicitHash,
+          session.sessionId,
+          session.openRegistryKey(),
+        );
+        session.explicitResumeOpen = true;
+      } else {
+        const adopted = claimAdoptablePendingOpen(
+          session.openRegistryKey(),
+          session.sessionId,
+        );
+        if (adopted) {
+          session.pendingOpenTx = adopted;
+        }
       }
     }
 
     if (opts.eagerOpen) {
-      await session.ensureOpen();
+      try {
+        await session.ensureOpen();
+      } catch (err) {
+        session.releasePendingOpenOwnership();
+        throw err;
+      }
     }
     return session;
   }
@@ -547,13 +602,38 @@ export class MppChannelSession {
     ].join("|");
   }
 
-  private setPendingOpenTxHash(txHash: string | null): void {
-    this.pendingOpenTxHash = txHash;
-    const key = this.openRegistryKey();
-    if (txHash) {
-      PENDING_OPEN_TX_BY_KEY.set(key, txHash);
-    } else {
-      PENDING_OPEN_TX_BY_KEY.delete(key);
+  private channelOwnerKey(channelId: bigint): string {
+    return `${this.stellar.config.rpcUrl}|${this.stellar.config.mppChannelId}|${channelId.toString()}`;
+  }
+
+  private recordPendingOpenTx(tx: SubmittedTxInfo): void {
+    this.pendingOpenTx = tx;
+    recordOwnedPendingOpen(this.openRegistryKey(), this.sessionId, tx);
+  }
+
+  private clearPendingOpenTx(): void {
+    if (this.pendingOpenTx) {
+      clearOwnedPendingOpen(this.sessionId, this.pendingOpenTx.txHash);
+    }
+    this.pendingOpenTx = null;
+    this.explicitResumeOpen = false;
+  }
+
+  /**
+   * Release ownership of any unconfirmed opening transaction when startup fails or the proxy
+   * shuts down unresolved so a subsequent retry or fresh process can adopt and recover it.
+   */
+  releasePendingOpenOwnership(): void {
+    if (!this.pendingOpenTx) return;
+    releaseOwnedPendingOpen(this.openRegistryKey(), this.sessionId, this.pendingOpenTx);
+  }
+
+  /**
+   * Release exclusive in-process ownership of the active channel ID on close or shutdown.
+   */
+  releaseChannelOwnership(): void {
+    if (this.channelId !== null && !this.noOnchain) {
+      releaseLiveChannel(this.channelOwnerKey(this.channelId), this.sessionId);
     }
   }
 
@@ -579,7 +659,7 @@ export class MppChannelSession {
       closed: this.lifecycle === "closed",
       no_onchain: this.noOnchain,
       desynced_reason: this.desyncedReason,
-      pending_open_tx: this.pendingOpenTxHash,
+      pending_open_tx: this.pendingOpenTx?.txHash ?? null,
       unreconciled_voucher_seq:
         this.pendingFinalVoucherCandidate !== null
           ? Number(this.pendingFinalVoucherCandidate.voucher.voucherSeq)
@@ -656,20 +736,84 @@ export class MppChannelSession {
     };
   }
 
-  private async recoverPendingOpenTx(): Promise<bigint | null> {
-    if (!this.pendingOpenTxHash) return null;
-    const txHash = this.pendingOpenTxHash;
+  private async recoverPendingOpenTx(
+    opts: { allowNonOpen?: boolean } = {},
+  ): Promise<bigint | null> {
+    if (!this.pendingOpenTx) return null;
+    const pendingTx = this.pendingOpenTx;
+    const txHash = pendingTx.txHash;
     const lookup = await this.stellar.lookupOpenChannelTx(txHash);
     if (lookup.status === "SUCCESS") {
-      this.channelId = lookup.value;
+      const recoveredId = lookup.value;
+      const ch = await this.stellar.getChannel(recoveredId, this.clientKeypair.publicKey());
+      const rejectRecovery = (reason: string): never => {
+        if (this.explicitResumeOpen) {
+          releaseLiveOpenClaimOnly(this.sessionId, txHash);
+        }
+        throw new Error(reason);
+      };
+
+      if (ch.client && ch.client !== this.clientKeypair.publicKey()) {
+        rejectRecovery(
+          `Recovered channel #${recoveredId} belongs to client ${ch.client}, not configured wallet ${this.clientKeypair.publicKey()}.`,
+        );
+      }
+      if (ch.provider && ch.provider !== this.providerAddress) {
+        rejectRecovery(
+          `Recovered channel #${recoveredId} provider ${ch.provider} does not match ${this.providerAddress}.`,
+        );
+      }
+      if (typeof ch.modelSlot === "number" && ch.modelSlot !== this.modelSlot) {
+        rejectRecovery(
+          `Recovered channel #${recoveredId} model slot #${ch.modelSlot} does not match provider slot #${this.modelSlot}.`,
+        );
+      }
+      if (
+        typeof ch.pricePerToken === "bigint" &&
+        ch.pricePerToken > 0n &&
+        ch.pricePerToken !== this.pricePerTokenStroops
+      ) {
+        rejectRecovery(
+          `Recovered channel #${recoveredId} price ${ch.pricePerToken} stroops/tok does not match ${this.pricePerTokenStroops} stroops/tok.`,
+        );
+      }
+      if (typeof ch.deposit !== "bigint" || ch.deposit <= 0n) {
+        rejectRecovery(`Recovered channel #${recoveredId} returned an invalid deposit (${String(ch.deposit)}).`);
+      }
+      if (!opts.allowNonOpen && ch.status !== "Open") {
+        rejectRecovery(`Recovered channel #${recoveredId} is not Open (status: ${ch.status}).`);
+      }
+
+      claimLiveChannel(this.channelOwnerKey(recoveredId), this.sessionId);
+
+      const configuredDeposit = this.depositStroops;
+      if (ch.deposit !== configuredDeposit) {
+        this.depositStroops = ch.deposit;
+        this.log(
+          `Recovered channel #${recoveredId} on-chain deposit is ${formatStroopsToXlm(ch.deposit)} XLM (overrides configured budget ${formatStroopsToXlm(configuredDeposit)} XLM).`,
+        );
+      }
+      if (typeof ch.claimedTokens === "bigint" && ch.claimedTokens > this.cumulativeTokens) {
+        this.cumulativeTokens = ch.claimedTokens;
+      }
+      if (typeof ch.claimedAmount === "bigint" && ch.claimedAmount > this.cumulativeAmountStroops) {
+        this.cumulativeAmountStroops = ch.claimedAmount;
+      }
+      if (typeof ch.voucherSeq === "bigint" && ch.voucherSeq > this.voucherSeq) {
+        this.voucherSeq = ch.voucherSeq;
+      }
+
+      this.channelId = recoveredId;
       this.openedTxHash = lookup.txHash;
       this.openedLedger = lookup.ledger;
-      this.setPendingOpenTxHash(null);
-      this.log(`Recovered opened Stellar Testnet channel #${lookup.value} (tx ${lookup.txHash})`);
-      return lookup.value;
+      this.clearPendingOpenTx();
+      this.log(
+        `Recovered opened Stellar Testnet channel #${recoveredId} (deposit ${formatStroopsToXlm(this.depositStroops)} XLM, tx ${lookup.txHash})`,
+      );
+      return recoveredId;
     }
-    if (lookup.status === "FAILED") {
-      this.setPendingOpenTxHash(null);
+    if (lookup.status === "FAILED" || isProvenExpiredNonInclusion(lookup, pendingTx)) {
+      this.clearPendingOpenTx();
       return null;
     }
     throw new SorobanCallError({
@@ -677,6 +821,7 @@ export class MppChannelSession {
       contractLabel: "mpp-stream-channel",
       txHash,
       outcome: "unknown",
+      submittedTx: pendingTx,
     });
   }
 
@@ -701,8 +846,8 @@ export class MppChannelSession {
       }
 
       // Recover an earlier open_channel submission whose broadcast/poll failed BEFORE authorizing a new tx.
-      if (this.pendingOpenTxHash) {
-        const recoveredId = await this.recoverPendingOpenTx();
+      if (this.pendingOpenTx) {
+        const recoveredId = await this.recoverPendingOpenTx({ allowNonOpen: false });
         if (recoveredId !== null) {
           return recoveredId;
         }
@@ -718,11 +863,12 @@ export class MppChannelSession {
           modelSlot: this.modelSlot,
           depositStroops: this.depositStroops,
           pricePerTokenStroops: this.pricePerTokenStroops,
-          onSubmitted: (txHash) => {
-            this.setPendingOpenTxHash(txHash);
+          onSubmitted: (txHash, meta) => {
+            this.recordPendingOpenTx(meta ?? fallbackSubmittedTx(txHash));
           },
         });
-        this.setPendingOpenTxHash(null);
+        claimLiveChannel(this.channelOwnerKey(opened.channelId), this.sessionId);
+        this.clearPendingOpenTx();
         this.channelId = opened.channelId;
         this.openedTxHash = opened.txHash;
         this.openedLedger = opened.ledger;
@@ -730,11 +876,11 @@ export class MppChannelSession {
         return opened.channelId;
       } catch (err) {
         if (isDefinitiveTxFailure(err)) {
-          this.setPendingOpenTxHash(null);
-        } else if (!this.pendingOpenTxHash) {
-          const maybeHash = extractTxHashFromError(err);
-          if (maybeHash) {
-            this.setPendingOpenTxHash(maybeHash);
+          this.clearPendingOpenTx();
+        } else if (!this.pendingOpenTx) {
+          const maybeTx = extractSubmittedTxFromError(err);
+          if (maybeTx) {
+            this.recordPendingOpenTx(maybeTx);
           }
         }
         throw err;
@@ -876,7 +1022,9 @@ export class MppChannelSession {
    * Reconcile a submitted or confirmed on-chain top-up whose confirmation poll failed, readback
    * was stale, or gateway sync failed, without submitting another on-chain transaction.
    */
-  private async reconcilePendingTopUp(): Promise<SessionTopUpResult | null> {
+  private async reconcilePendingTopUp(
+    allowClearIfExpired = false,
+  ): Promise<SessionTopUpResult | null> {
     const pending = this.pendingTopUpReconciliation;
     if (!pending) return null;
     if (this.channelId === null) {
@@ -902,6 +1050,15 @@ export class MppChannelSession {
         );
       }
       if (lookup.status === "NOT_FOUND") {
+        if (isProvenExpiredNonInclusion(lookup, pending.submittedTx)) {
+          this.pendingTopUpReconciliation = null;
+          if (allowClearIfExpired) {
+            return null;
+          }
+          throw new Error(
+            `Previous top_up transaction ${pending.txHash} expired without ledger inclusion; no deposit was added.`,
+          );
+        }
         throw new TopUpSyncError(
           `Submitted top_up tx ${pending.txHash} is still pending ledger confirmation. Retry sync without submitting another top_up.`,
           pending.txHash,
@@ -975,9 +1132,38 @@ export class MppChannelSession {
     }
     if (
       this.pendingTopUpReconciliation &&
-      this.depositStroops >= this.pendingTopUpReconciliation.expectedMinDepositStroops
+      ch.deposit >= this.pendingTopUpReconciliation.expectedMinDepositStroops
     ) {
       this.pendingTopUpReconciliation = null;
+    }
+  }
+
+  private async reconcilePendingTopUpForClose(): Promise<void> {
+    const pending = this.pendingTopUpReconciliation;
+    if (!pending) return;
+
+    if (!pending.txConfirmed && pending.txHash && pending.txSubmittedViaRpc && !this.noOnchain) {
+      try {
+        const lookup = await this.stellar.lookupTopUpTx(pending.txHash);
+        if (lookup.status === "SUCCESS") {
+          pending.txConfirmed = true;
+        } else if (
+          lookup.status === "FAILED" ||
+          isProvenExpiredNonInclusion(lookup, pending.submittedTx)
+        ) {
+          this.pendingTopUpReconciliation = null;
+          return;
+        }
+      } catch {
+        // Keep pending state when lookup is unavailable.
+      }
+    }
+
+    if (
+      this.pendingTopUpReconciliation?.txConfirmed &&
+      this.pendingTopUpReconciliation.expectedMinDepositStroops > this.depositStroops
+    ) {
+      this.depositStroops = this.pendingTopUpReconciliation.expectedMinDepositStroops;
     }
   }
 
@@ -1089,7 +1275,7 @@ export class MppChannelSession {
 
     // 2. Ensure budget covers at least 1 token (after reconciling any pending confirmed top-up)
     if (this.pendingTopUpReconciliation) {
-      await this.reconcilePendingTopUp();
+      await this.reconcilePendingTopUp(true);
     }
     const currentRemaining = this.depositStroops - this.cumulativeAmountStroops;
     if (currentRemaining < this.pricePerTokenStroops) {
@@ -1547,7 +1733,7 @@ export class MppChannelSession {
       // If a previous on-chain top-up confirmed and either readback was stale or gateway sync failed,
       // reconcile readback + gateway without ever submitting a second on-chain top_up transaction.
       if (this.pendingTopUpReconciliation) {
-        const reconciled = await this.reconcilePendingTopUp();
+        const reconciled = await this.reconcilePendingTopUp(!opts.syncOnly);
         if (reconciled) {
           return reconciled;
         }
@@ -1575,11 +1761,12 @@ export class MppChannelSession {
             clientSigner: this.clientKeypair,
             channelId,
             extraDepositStroops: extraStroops,
-            onSubmitted: (submittedHash) => {
-              // Persist submitted hash BEFORE waiting for confirmation so a poll disconnect
-              // cannot cause a retry to submit a second top_up transaction.
+            onSubmitted: (submittedHash, meta) => {
+              // Persist submitted hash and envelope bounds BEFORE waiting for confirmation so a
+              // broadcast or poll disconnect cannot cause a retry to submit a second top_up tx.
               this.pendingTopUpReconciliation = {
                 txHash: submittedHash,
+                submittedTx: meta ?? fallbackSubmittedTx(submittedHash),
                 expectedMinDepositStroops: expectedMinDeposit,
                 txConfirmed: false,
                 txSubmittedViaRpc: true,
@@ -1593,12 +1780,15 @@ export class MppChannelSession {
             this.pendingTopUpReconciliation = null;
             throw err;
           }
+          const submittedTx =
+            this.pendingTopUpReconciliation?.submittedTx ?? extractSubmittedTxFromError(err);
           const submittedHash =
-            this.pendingTopUpReconciliation?.txHash ?? extractTxHashFromError(err);
+            this.pendingTopUpReconciliation?.txHash ?? submittedTx?.txHash ?? null;
           if (submittedHash) {
             const viaRpc = this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false;
             this.pendingTopUpReconciliation = {
               txHash: submittedHash,
+              submittedTx: submittedTx ?? fallbackSubmittedTx(submittedHash),
               expectedMinDepositStroops: expectedMinDeposit,
               txConfirmed: false,
               txSubmittedViaRpc: viaRpc,
@@ -1619,6 +1809,7 @@ export class MppChannelSession {
         // ledger read can never cause a retry to double-fund on-chain.
         this.pendingTopUpReconciliation = {
           txHash,
+          submittedTx: this.pendingTopUpReconciliation?.submittedTx ?? null,
           expectedMinDepositStroops: expectedMinDeposit,
           txConfirmed: true,
           txSubmittedViaRpc: this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false,
@@ -1664,6 +1855,7 @@ export class MppChannelSession {
       } catch (err) {
         this.pendingTopUpReconciliation = {
           txHash,
+          submittedTx: this.pendingTopUpReconciliation?.submittedTx ?? null,
           expectedMinDepositStroops: this.depositStroops,
           txConfirmed: true,
           txSubmittedViaRpc: false,
@@ -1818,6 +2010,7 @@ export class MppChannelSession {
           streamId: target.streamId,
           bundle,
           submitTxHash: null,
+          submitTx: null,
           submitViaRpc: false,
           jobId: null,
           closeInitiated: false,
@@ -1843,15 +2036,21 @@ export class MppChannelSession {
         if (lookup.status === "SUCCESS") {
           state.jobId = lookup.value;
           state.submitTxHash = null;
+          state.submitTx = null;
           recoveredJobFromTx = true;
-        } else if (lookup.status === "FAILED") {
+        } else if (
+          lookup.status === "FAILED" ||
+          isProvenExpiredNonInclusion(lookup, state.submitTx)
+        ) {
           state.submitTxHash = null;
+          state.submitTx = null;
         } else {
           throw new SorobanCallError({
             message: `Previous submit_inference tx ${state.submitTxHash} is still pending confirmation; retry later without staking a second job.`,
             contractLabel: "opml-judge",
             txHash: state.submitTxHash,
             outcome: "unknown",
+            submittedTx: state.submitTx,
           });
         }
       }
@@ -1867,8 +2066,9 @@ export class MppChannelSession {
             traceRootHex: bundle.worker_trace_root,
             stakeStroops: minStake,
             signer: this.providerKeypair,
-            onSubmitted: (txHash) => {
+            onSubmitted: (txHash, meta) => {
               state.submitTxHash = txHash;
+              state.submitTx = meta ?? fallbackSubmittedTx(txHash);
               state.submitViaRpc = true;
               // Guard the active dispute from job broadcast onward so close() cannot settle honest.
               this.lifecycle = "disputing";
@@ -1876,24 +2076,32 @@ export class MppChannelSession {
           });
           state.jobId = submitted.jobId;
           state.submitTxHash = null;
+          state.submitTx = null;
           this.lifecycle = "disputing";
         } catch (err) {
           if (isDefinitiveTxFailure(err)) {
             state.submitTxHash = null;
+            state.submitTx = null;
             state.submitViaRpc = false;
             if (!state.closeInitiated) {
               this.activeDispute = null;
-              this.lifecycle = "open";
+              if (this.lifecycle === "disputing") {
+                this.lifecycle = "open";
+              }
             }
             throw err;
           }
           if (!state.submitTxHash) {
-            const maybeHash = extractTxHashFromError(err);
-            if (maybeHash) {
-              state.submitTxHash = maybeHash;
+            const maybeTx = extractSubmittedTxFromError(err);
+            if (maybeTx) {
+              state.submitTxHash = maybeTx.txHash;
+              state.submitTx = maybeTx;
               this.lifecycle = "disputing";
             } else if (!state.closeInitiated && state.jobId === null) {
               this.activeDispute = null;
+              if (this.lifecycle === "disputing") {
+                this.lifecycle = "open";
+              }
             }
           }
           throw err;
@@ -2111,6 +2319,7 @@ export class MppChannelSession {
       const verdict = state.verdict;
       this.activeDispute = null;
       this.lifecycle = "closed";
+      this.releaseChannelOwnership();
 
       return {
         disputed: true,
@@ -2132,6 +2341,38 @@ export class MppChannelSession {
 
   async close(): Promise<SessionCloseResult> {
     if (this.lifecycle === "closed") {
+      if (
+        this.pendingTopUpReconciliation !== null &&
+        this.settledSummary?.state === "pending_provider_close" &&
+        !this.noOnchain &&
+        this.channelId !== null
+      ) {
+        return this.enqueue<SessionCloseResult>(async () => {
+          await this.reconcilePendingTopUpForClose();
+          if (this.channelId !== null) {
+            try {
+              const freshCh = await this.stellar.getChannel(
+                this.channelId,
+                this.clientKeypair.publicKey(),
+              );
+              this.applyFreshDepositFromChannel(freshCh);
+              if (
+                freshCh.status === "SettledHonest" ||
+                freshCh.status === "VoidedFraudRefund" ||
+                freshCh.status === "ExpiredRefunded"
+              ) {
+                this.applyTerminalOnChainChannel(freshCh, null);
+              } else if (this.settledSummary) {
+                this.settledSummary.channel = freshCh;
+                this.settledSummary.expiryLedger = freshCh.expiryLedger;
+              }
+            } catch {
+              // Keep confirmed minimum deposit and pending reconciliation flag until RPC recovers.
+            }
+          }
+          return this.buildClosedResult(true);
+        });
+      }
       return this.buildClosedResult(true);
     }
     if (this.inFlightClosePromise) {
@@ -2146,14 +2387,15 @@ export class MppChannelSession {
       try {
         if (this.settledSummary) {
           this.lifecycle = "closed";
+          this.releaseChannelOwnership();
           return this.buildClosedResult(true);
         }
 
         // If an earlier open_channel tx is unconfirmed, resolve it before reporting `not_opened`.
         // If it is still pending or unreachable, fail close so it remains retryable and never
         // caches a false `not_opened` terminal state over a live funded channel.
-        if (this.channelId === null && this.pendingOpenTxHash && !this.noOnchain) {
-          await this.recoverPendingOpenTx();
+        if (this.channelId === null && this.pendingOpenTx && !this.noOnchain) {
+          await this.recoverPendingOpenTx({ allowNonOpen: true });
         }
 
         if (this.channelId === null) {
@@ -2167,6 +2409,7 @@ export class MppChannelSession {
             expiryLedger: null,
           };
           this.lifecycle = "closed";
+          this.releaseChannelOwnership();
           return this.buildClosedResult(false);
         }
 
@@ -2206,6 +2449,7 @@ export class MppChannelSession {
         if (onChainChannel) {
           this.applyFreshDepositFromChannel(onChainChannel);
         }
+        await this.reconcilePendingTopUpForClose();
 
         // Before returning from a terminal or ClosingPending on-chain state, reconcile any lost
         // final voucher candidate against the channel's claimed totals or read-only gateway state
@@ -2222,6 +2466,7 @@ export class MppChannelSession {
           this.applyTerminalOnChainChannel(onChainChannel, null);
           this.activeDispute = null;
           this.lifecycle = "closed";
+          this.releaseChannelOwnership();
           return this.buildClosedResult(false);
         }
 
@@ -2236,7 +2481,11 @@ export class MppChannelSession {
               if (lookup.status === "SUCCESS") {
                 this.activeDispute.jobId = lookup.value;
                 this.activeDispute.submitTxHash = null;
-              } else if (lookup.status === "FAILED") {
+                this.activeDispute.submitTx = null;
+              } else if (
+                lookup.status === "FAILED" ||
+                isProvenExpiredNonInclusion(lookup, this.activeDispute.submitTx)
+              ) {
                 this.activeDispute = null;
               }
             } catch {
@@ -2288,6 +2537,7 @@ export class MppChannelSession {
             expiryLedger: onChainChannel.expiryLedger,
           };
           this.lifecycle = "closed";
+          this.releaseChannelOwnership();
           return this.buildClosedResult(false);
         }
 
@@ -2341,7 +2591,7 @@ export class MppChannelSession {
 
           this.applyFreshDepositFromChannel(closed.value);
           const finalDeposit =
-            typeof closed.value?.deposit === "bigint" && closed.value.deposit > 0n
+            typeof closed.value?.deposit === "bigint" && closed.value.deposit > this.depositStroops
               ? closed.value.deposit
               : this.depositStroops;
           const refund =
@@ -2359,6 +2609,7 @@ export class MppChannelSession {
             expiryLedger: closed.value.expiryLedger,
           };
           this.lifecycle = "closed";
+          this.releaseChannelOwnership();
           return this.buildClosedResult(false);
         }
 
@@ -2374,6 +2625,7 @@ export class MppChannelSession {
           expiryLedger: onChainChannel?.expiryLedger ?? null,
         };
         this.lifecycle = "closed";
+        this.releaseChannelOwnership();
         return this.buildClosedResult(false);
       } catch (err) {
         if (previousLifecycle === "disputing" && this.activeDispute) {
