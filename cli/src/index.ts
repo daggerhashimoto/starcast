@@ -94,6 +94,7 @@ const BOOLEAN_FLAGS = new Set([
   "strict-vouchers",
   "simulate-fraud",
   "no-onchain",
+  "eager-open",
   "allow-sensitive",
   "no-color",
   "version",
@@ -844,6 +845,15 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     log(`Dispute Bundle    : ${bundle.num_layers} layers, d=${bundle.d_model}, hash=${bundle.hash_scheme}`);
     log(`Honest Trace Root : ${c.green(shortHex(bundle.honest_trace_root, 16, 12))}`);
     log(`Worker Trace Root : ${c.red(shortHex(bundle.worker_trace_root, 16, 12))}`);
+    if (firstDivergence === null) {
+      log(c.green("Local Audit       : No trace discrepancy detected; skipping on-chain dispute."));
+      return 0;
+    }
+    if (fp.layer_idx !== firstDivergence || fp.claimed_y_q10 === fp.computed_y_q10) {
+      throw new Error(
+        `Dispute bundle mismatch: first divergence is L${firstDivergence}, fraud proof targets L${fp.layer_idx} (claimed=${fp.claimed_y_q10}, computed=${fp.computed_y_q10}).`,
+      );
+    }
     log(
       `Local Audit       : ${c.red(`BAIT-AND-SWITCH DETECTED at Layer L${firstDivergence} Row R${fp.row_idx}`)} | claimed_y_q10=${fp.claimed_y_q10} vs computed_y_q10=${fp.computed_y_q10} (delta=${fp.claimed_y_q10 - (fp.computed_y_q10 ?? 0)})`,
     );
@@ -1118,13 +1128,17 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   log(`  POST ${running.baseUrl}/v1/mpp/dispute`);
   log(`  POST ${running.baseUrl}/v1/mpp/close`);
   log("");
-  log("Press Ctrl+C to settle the channel and exit.");
+  log(
+    providerWalletSecret
+      ? "Press Ctrl+C to run cooperative_close on Stellar Testnet and exit."
+      : "Press Ctrl+C to stop the local proxy (prints channel recovery info while awaiting provider settlement; pass --provider-wallet for instant cooperative_close).",
+  );
 
   await new Promise<void>((resolve) => {
     const onSignal = () => {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
-      log("\nShutting down Starcast proxy and settling channel...");
+      log("\nShutting down Starcast proxy...");
       void running.shutdown().finally(resolve);
     };
     process.on("SIGINT", onSignal);

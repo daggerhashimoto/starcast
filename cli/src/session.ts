@@ -1,13 +1,15 @@
 /**
  * Reusable multi-turn Stellar Protocol 30 MPP payment channel session manager.
  *
- * Manages a single funded Soroban channel across multiple inference turns:
+ * Manages a single Soroban payment channel across multiple inference turns:
  *   - Lazy or eager 1-tx `open_channel` on Stellar Testnet
- *   - Serialized turn execution with monotonic channel-wide Ed25519 vouchers (0 gas/token)
+ *   - Fully serialized channel operations (`runTurn`, `topUp`, `disputeTurn`, `close`)
+ *   - Strict client-side voucher reconciliation against observed token counts and turn caps
+ *   - Graceful client cancellation (`/stop` + drain partial receipt) without desyncing turns
  *   - Client-side Secret/PII Guard before transmission to Open Tier hosts
- *   - Mid-session `top_up` synchronized on-chain and with the gateway
- *   - Retroactive 5-round Protocol 25 Poseidon2 dispute + 100% refund against any tampered turn
- *   - Clean `cooperative_close` settlement on shutdown
+ *   - On-chain `top_up` with unit-return readback and idempotent gateway sync retry
+ *   - Local trace divergence verification before opening any on-chain Poseidon2 dispute
+ *   - Explicit separation of local shutdown from confirmed on-chain settlement
  */
 
 import { Keypair } from "@stellar/stellar-sdk";
@@ -44,6 +46,8 @@ import {
 } from "./stellar.js";
 import { ZERO_HASH_32_HEX, keypairRawPublicKeyHex, signVoucher } from "./voucher.js";
 
+const CANCEL_RECEIPT_DRAIN_TIMEOUT_MS = 15_000;
+
 export class PrivacyGuardError extends Error {
   readonly scan: PrivacyScanResult;
   readonly warningText: string;
@@ -71,6 +75,68 @@ export class ChannelBudgetError extends Error {
   }
 }
 
+export class VoucherIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "VoucherIntegrityError";
+  }
+}
+
+export class TopUpSyncError extends Error {
+  readonly txHash: string | null;
+  readonly confirmedDepositStroops: bigint;
+
+  constructor(message: string, txHash: string | null, confirmedDepositStroops: bigint) {
+    super(message);
+    this.name = "TopUpSyncError";
+    this.txHash = txHash;
+    this.confirmedDepositStroops = confirmedDepositStroops;
+  }
+}
+
+export class SessionClosedError extends Error {
+  readonly lifecycle: SessionLifecycle;
+
+  constructor(lifecycle: SessionLifecycle, message?: string) {
+    super(message ?? `MPP payment channel is ${lifecycle}.`);
+    this.name = "SessionClosedError";
+    this.lifecycle = lifecycle;
+  }
+}
+
+function parseNonNegBigInt(val: unknown, label: string): bigint {
+  if (typeof val === "bigint") {
+    if (val < 0n) {
+      throw new VoucherIntegrityError(`Negative ${label} from provider: ${val}`);
+    }
+    return val;
+  }
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
+    return BigInt(val);
+  }
+  throw new VoucherIntegrityError(`Invalid ${label} from provider: ${String(val)}`);
+}
+
+export type SessionLifecycle = "open" | "closing" | "closed";
+
+export type SettlementState =
+  | "open"
+  | "not_opened"
+  | "offline_mock"
+  | "settled_honest"
+  | "settled_fraud_refund"
+  | "pending_provider_close";
+
+export interface SettledSummary {
+  state: Exclude<SettlementState, "open">;
+  settledOnChain: boolean;
+  paidStroops: bigint | null;
+  refundStroops: bigint | null;
+  txHash: string | null;
+  channel: StreamChannelRecord | null;
+  expiryLedger: number | null;
+}
+
 export interface SignedFinalVoucher {
   streamId: string;
   channelId: bigint;
@@ -93,6 +159,7 @@ export interface RecordedTurn {
   tokPerSec: number;
   elapsedMs: number;
   stopped: boolean;
+  finishReason: "stop" | "length";
   tampered: boolean;
   tamperedLayer: number | null;
   tamperedRow: number | null;
@@ -140,15 +207,28 @@ export interface SessionTurnResult {
   turn: RecordedTurn;
   receipt: MppReceiptEvent;
   fullText: string;
+  abortedByClient: boolean;
+}
+
+export interface SessionTopUpResult {
+  channelId: bigint;
+  extraStroops: bigint;
+  newDepositStroops: bigint;
+  txHash: string | null;
+  gatewaySynced: boolean;
+  retriedSyncOnly: boolean;
 }
 
 export interface SessionDisputeResult {
+  disputed: boolean;
+  discrepancyFound: boolean;
   turnIndex: number;
   streamId: string;
   dryRun: boolean;
-  convergedLayer: number;
+  convergedLayer: number | null;
   rounds: number;
   bundle: MppDisputeBundle;
+  reason?: string;
   jobId?: bigint;
   slashTxHash?: string;
   verdict?: OpmlFraudVerdictRecord;
@@ -160,12 +240,19 @@ export interface SessionCloseResult {
   alreadyClosed: boolean;
   neverOpened: boolean;
   noOnchain: boolean;
+  settledOnChain: boolean;
+  settlementState: Exclude<SettlementState, "open">;
   channelId: bigint | null;
   cumulativeTokens: bigint;
-  spentStroops: bigint;
-  refundStroops: bigint;
+  usageAmountStroops: bigint;
+  settledPaidStroops: bigint | null;
+  settledRefundStroops: bigint | null;
+  expectedSpentStroops: bigint;
+  expectedRefundStroops: bigint;
+  expiryLedger: number | null;
   cooperativeCloseTxHash?: string;
-  settledChannel?: StreamChannelRecord;
+  settlementTxHash?: string | null;
+  settledChannel?: StreamChannelRecord | null;
   finalVoucher?: SignedFinalVoucher | null;
   note: string;
 }
@@ -203,10 +290,17 @@ export class MppChannelSession {
   cumulativeAmountStroops = 0n;
   latestFinalVoucher: SignedFinalVoucher | null = null;
   turns: RecordedTurn[] = [];
-  closed = false;
+  lifecycle: SessionLifecycle = "open";
+  settledSummary: SettledSummary | null = null;
 
-  private turnQueue: Promise<unknown> = Promise.resolve();
+  private pendingGatewayTopUpSync: {
+    txHash: string | null;
+    targetDepositStroops: bigint;
+  } | null = null;
+  private desyncedReason: string | null = null;
+  private opQueue: Promise<unknown> = Promise.resolve();
   private openPromise: Promise<bigint> | null = null;
+  private closePromise: Promise<SessionCloseResult> | null = null;
 
   private constructor(params: {
     providerUrl: string;
@@ -338,7 +432,14 @@ export class MppChannelSession {
     return session;
   }
 
+  get closed(): boolean {
+    return this.lifecycle === "closed";
+  }
+
   get remainingStroops(): bigint {
+    if (this.settledSummary?.refundStroops !== undefined && this.settledSummary?.refundStroops !== null) {
+      return this.settledSummary.refundStroops;
+    }
     const rem = this.depositStroops - this.cumulativeAmountStroops;
     return rem > 0n ? rem : 0n;
   }
@@ -347,13 +448,32 @@ export class MppChannelSession {
     return this.remainingStroops / this.pricePerTokenStroops;
   }
 
+  get settlementState(): SettlementState {
+    if (this.settledSummary) {
+      return this.settledSummary.state;
+    }
+    return "open";
+  }
+
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opQueue.then(fn);
+    this.opQueue = run.catch(() => undefined);
+    return run;
+  }
+
   getStatusSnapshot() {
+    const settled = this.settledSummary;
     return {
-      ok: !this.closed,
+      ok: this.lifecycle === "open" && this.desyncedReason === null,
+      lifecycle: this.lifecycle,
+      settlement_state: this.settlementState,
+      settled_on_chain: settled?.settledOnChain ?? false,
       channel_id: this.channelId !== null ? Number(this.channelId) : null,
-      open: this.channelId !== null && !this.closed,
-      closed: this.closed,
+      open: this.channelId !== null && this.lifecycle === "open",
+      closed: this.lifecycle === "closed",
       no_onchain: this.noOnchain,
+      desynced_reason: this.desyncedReason,
+      pending_topup_sync_tx: this.pendingGatewayTopUpSync?.txHash ?? null,
       provider_url: this.providerUrl,
       provider_address: this.providerAddress,
       client_address: this.clientKeypair.publicKey(),
@@ -366,8 +486,28 @@ export class MppChannelSession {
       price_per_token_stroops: Number(this.pricePerTokenStroops),
       deposit_stroops: Number(this.depositStroops),
       deposit_xlm: formatStroopsToXlm(this.depositStroops),
-      spent_stroops: Number(this.cumulativeAmountStroops),
-      spent_xlm: formatStroopsToXlm(this.cumulativeAmountStroops),
+      usage_stroops: Number(this.cumulativeAmountStroops),
+      usage_xlm: formatStroopsToXlm(this.cumulativeAmountStroops),
+      spent_stroops:
+        settled && settled.paidStroops !== null
+          ? Number(settled.paidStroops)
+          : Number(this.cumulativeAmountStroops),
+      spent_xlm:
+        settled && settled.paidStroops !== null
+          ? formatStroopsToXlm(settled.paidStroops)
+          : formatStroopsToXlm(this.cumulativeAmountStroops),
+      settled_paid_stroops:
+        settled && settled.paidStroops !== null ? Number(settled.paidStroops) : null,
+      settled_paid_xlm:
+        settled && settled.paidStroops !== null
+          ? formatStroopsToXlm(settled.paidStroops)
+          : null,
+      settled_refund_stroops:
+        settled && settled.refundStroops !== null ? Number(settled.refundStroops) : null,
+      settled_refund_xlm:
+        settled && settled.refundStroops !== null
+          ? formatStroopsToXlm(settled.refundStroops)
+          : null,
       remaining_stroops: Number(this.remainingStroops),
       remaining_xlm: formatStroopsToXlm(this.remainingStroops),
       remaining_tokens: Number(this.remainingTokens),
@@ -375,11 +515,14 @@ export class MppChannelSession {
       voucher_seq: Number(this.voucherSeq),
       opened_tx_hash: this.openedTxHash,
       opened_ledger: this.openedLedger,
+      settlement_tx_hash: settled?.txHash ?? null,
+      expiry_ledger: settled?.expiryLedger ?? null,
       turns: this.turns.map((t) => ({
         turn_index: t.turnIndex,
         stream_id: t.streamId,
         turn_tokens: t.turnTokens,
         cumulative_tokens: t.cumulativeTokens,
+        finish_reason: t.finishReason,
         trace_root: t.traceRoot,
         response_hash: t.responseHash,
         tok_per_sec: t.tokPerSec,
@@ -391,8 +534,8 @@ export class MppChannelSession {
   }
 
   async ensureOpen(): Promise<bigint> {
-    if (this.closed) {
-      throw new Error("MPP payment channel is already closed.");
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(this.lifecycle);
     }
     if (this.channelId !== null) {
       return this.channelId;
@@ -437,17 +580,30 @@ export class MppChannelSession {
     req: SessionTurnRequest,
     callbacks: SessionTurnCallbacks = {},
   ): Promise<SessionTurnResult> {
-    const run = this.turnQueue.then(() => this.executeTurn(req, callbacks));
-    this.turnQueue = run.catch(() => undefined);
-    return run;
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(
+        this.lifecycle,
+        `MPP payment channel is ${this.lifecycle}; cannot start a new turn.`,
+      );
+    }
+    if (this.desyncedReason) {
+      throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason}`);
+    }
+    return this.enqueue(() => this.executeTurn(req, callbacks));
   }
 
   private async executeTurn(
     req: SessionTurnRequest,
     callbacks: SessionTurnCallbacks,
   ): Promise<SessionTurnResult> {
-    if (this.closed) {
-      throw new Error("MPP payment channel is already closed.");
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(
+        this.lifecycle,
+        `MPP payment channel is ${this.lifecycle}; cannot start a new turn.`,
+      );
+    }
+    if (this.desyncedReason) {
+      throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason}`);
     }
     if (!req.messages || req.messages.length === 0) {
       throw new Error("At least one chat message is required.");
@@ -464,37 +620,72 @@ export class MppChannelSession {
     }
 
     // 2. Ensure budget covers at least 1 token
-    if (this.remainingStroops < this.pricePerTokenStroops) {
-      throw new ChannelBudgetError(this.remainingStroops, this.pricePerTokenStroops);
+    const currentRemaining = this.depositStroops - this.cumulativeAmountStroops;
+    if (currentRemaining < this.pricePerTokenStroops) {
+      throw new ChannelBudgetError(currentRemaining > 0n ? currentRemaining : 0n, this.pricePerTokenStroops);
     }
 
     // 3. Ensure channel is open
     const channelId = await this.ensureOpen();
 
+    // 4. Flush any previously confirmed on-chain top-up that failed gateway sync
+    if (this.pendingGatewayTopUpSync && this.turns.length > 0) {
+      await topUpMppChannel(
+        this.providerUrl,
+        Number(channelId),
+        Number(this.pendingGatewayTopUpSync.targetDepositStroops),
+      );
+      this.pendingGatewayTopUpSync = null;
+    }
+
     const requestedMax = Math.max(
       1,
       Math.min(2048, Math.trunc(req.maxTokens ?? this.defaultMaxTokens)),
     );
-    const maxAffordable = Number(this.remainingTokens);
+    const maxAffordable = Number((this.depositStroops - this.cumulativeAmountStroops) / this.pricePerTokenStroops);
     const maxNewTokens = Math.min(requestedMax, maxAffordable);
     const simulateFraud = req.simulateFraud ?? this.defaultSimulateFraud;
-    const priorTokens = Number(this.cumulativeTokens);
+    const priorTokensBig = this.cumulativeTokens;
+    const priorTokens = Number(priorTokensBig);
 
     let activeStreamId: string | null = null;
+    let clientAborted = false;
+    let stopSent = false;
+    let observedTurnTokens = 0;
+    const integrityState: { error: VoucherIntegrityError | null } = { error: null };
     let voucherPostChain: Promise<void> = Promise.resolve();
     const voucherErrors: Error[] = [];
     const streamedChunks: string[] = [];
 
-    const onAbort = () => {
+    // Separate internal abort controller so client disconnect triggers graceful `/stop`
+    // while keeping the SSE reader open until the gateway sends its partial receipt.
+    const upstreamAbort = new AbortController();
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerGracefulStop = () => {
+      if (stopSent) return;
       if (activeStreamId) {
+        stopSent = true;
         void stopMppStream(this.providerUrl, activeStreamId).catch(() => undefined);
       }
+      if (!drainTimer) {
+        drainTimer = setTimeout(() => {
+          upstreamAbort.abort();
+        }, CANCEL_RECEIPT_DRAIN_TIMEOUT_MS);
+        drainTimer.unref?.();
+      }
     };
+
+    const onClientAbort = () => {
+      clientAborted = true;
+      triggerGracefulStop();
+    };
+
     if (req.signal) {
       if (req.signal.aborted) {
         throw new Error("Request aborted before streaming started.");
       }
-      req.signal.addEventListener("abort", onAbort, { once: true });
+      req.signal.addEventListener("abort", onClientAbort, { once: true });
     }
 
     const enqueueVoucher = (
@@ -563,36 +754,116 @@ export class MppChannelSession {
           fraudDeltaQ10: req.fraudDelta ?? this.defaultFraudDelta,
           voucherCadenceTokens: this.cadence,
           strictVouchers: this.strictVouchers,
-          signal: req.signal,
+          signal: upstreamAbort.signal,
         },
         {
           onMeta: (m) => {
             activeStreamId = m.stream_id;
-            callbacks.onStreamId?.(m.stream_id, channelId);
+            if (clientAborted) {
+              triggerGracefulStop();
+            } else {
+              callbacks.onStreamId?.(m.stream_id, channelId);
+            }
           },
           onToken: (t) => {
+            if (integrityState.error) return;
             if (!activeStreamId) activeStreamId = t.stream_id;
+            observedTurnTokens += 1;
+
+            const expectedCumTokens = priorTokensBig + BigInt(observedTurnTokens);
+            const expectedCumAmount = expectedCumTokens * this.pricePerTokenStroops;
+
+            if (observedTurnTokens > maxNewTokens) {
+              integrityState.error = new VoucherIntegrityError(
+                `Provider emitted ${observedTurnTokens} tokens, exceeding turn cap ${maxNewTokens}.`,
+              );
+              triggerGracefulStop();
+              upstreamAbort.abort();
+              return;
+            }
+            if (
+              t.turn_tokens !== undefined &&
+              (!Number.isSafeInteger(t.turn_tokens) || t.turn_tokens !== observedTurnTokens)
+            ) {
+              integrityState.error = new VoucherIntegrityError(
+                `Inconsistent turn_tokens from provider: reported ${t.turn_tokens}, observed ${observedTurnTokens}.`,
+              );
+              upstreamAbort.abort();
+              return;
+            }
+            let reportedTokCum: bigint;
+            let reportedTokAmt: bigint;
+            try {
+              reportedTokCum = parseNonNegBigInt(t.cumulative_tokens, "cumulative_tokens");
+              reportedTokAmt = parseNonNegBigInt(
+                t.cumulative_amount_stroops,
+                "cumulative_amount_stroops",
+              );
+            } catch (parseErr) {
+              integrityState.error =
+                parseErr instanceof VoucherIntegrityError
+                  ? parseErr
+                  : new VoucherIntegrityError(String(parseErr));
+              upstreamAbort.abort();
+              return;
+            }
+            if (reportedTokCum !== expectedCumTokens) {
+              integrityState.error = new VoucherIntegrityError(
+                `Inconsistent cumulative_tokens from provider: reported ${reportedTokCum}, expected ${expectedCumTokens}.`,
+              );
+              upstreamAbort.abort();
+              return;
+            }
+            if (reportedTokAmt !== expectedCumAmount) {
+              integrityState.error = new VoucherIntegrityError(
+                `Inconsistent cumulative_amount_stroops from provider: reported ${reportedTokAmt}, expected ${expectedCumAmount}.`,
+              );
+              upstreamAbort.abort();
+              return;
+            }
+            if (expectedCumAmount > this.depositStroops) {
+              integrityState.error = new VoucherIntegrityError(
+                `Provider token cost (${expectedCumAmount}) exceeds channel deposit (${this.depositStroops}).`,
+              );
+              upstreamAbort.abort();
+              return;
+            }
+
             streamedChunks.push(t.token_text);
-            callbacks.onToken?.(t);
+            if (!clientAborted) {
+              callbacks.onToken?.(t);
+            }
             if (t.needs_voucher && activeStreamId) {
               void enqueueVoucher(
                 activeStreamId,
-                BigInt(t.cumulative_tokens),
-                BigInt(t.cumulative_amount_stroops),
+                expectedCumTokens,
+                expectedCumAmount,
                 ZERO_HASH_32_HEX,
                 ZERO_HASH_32_HEX,
               ).catch(() => undefined);
             }
           },
           onVoucherAck: (ack) => {
-            callbacks.onVoucherAck?.(ack);
+            if (!clientAborted) {
+              callbacks.onVoucherAck?.(ack);
+            }
           },
         },
       );
 
       await voucherPostChain;
 
+      if (integrityState.error) {
+        if (observedTurnTokens > 0) {
+          this.desyncedReason = integrityState.error.message;
+        }
+        throw integrityState.error;
+      }
+
       if (streamRes.streamError) {
+        if (observedTurnTokens > 0) {
+          this.desyncedReason = `Upstream SSE error after ${observedTurnTokens} tokens (${streamRes.streamError.error})`;
+        }
         throw new Error(
           `Provider SSE error (${streamRes.streamError.error}): ${streamRes.streamError.detail}`,
         );
@@ -602,38 +873,94 @@ export class MppChannelSession {
       }
       const receipt = streamRes.receipt;
       if (!receipt) {
+        if (observedTurnTokens > 0) {
+          this.desyncedReason = `Stream ended without a final Poseidon2 receipt after ${observedTurnTokens} tokens.`;
+        }
         throw new Error("Stream ended without a final Poseidon2 receipt.");
       }
 
-      const cumTokens = BigInt(receipt.channel_cumulative_tokens ?? receipt.tokens_streamed);
-      const cumAmount = BigInt(
-        receipt.channel_cumulative_amount_stroops ?? receipt.cumulative_amount_stroops,
+      // Strictly reconcile receipt totals against observed tokens, turn cap, and price BEFORE signing!
+      const expectedCumTokens = priorTokensBig + BigInt(observedTurnTokens);
+      const expectedCumAmount = expectedCumTokens * this.pricePerTokenStroops;
+      const reportedCumTokens = parseNonNegBigInt(
+        receipt.channel_cumulative_tokens ?? receipt.tokens_streamed,
+        "receipt cumulative_tokens",
       );
-      const turnTokens = receipt.turn_tokens ?? Number(cumTokens - this.cumulativeTokens);
+      const reportedCumAmount = parseNonNegBigInt(
+        receipt.channel_cumulative_amount_stroops ?? receipt.cumulative_amount_stroops,
+        "receipt cumulative_amount_stroops",
+      );
+
+      if (observedTurnTokens > maxNewTokens) {
+        const err = new VoucherIntegrityError(
+          `Observed ${observedTurnTokens} tokens exceeds turn cap ${maxNewTokens}; refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+      if (receipt.turn_tokens !== undefined && receipt.turn_tokens !== observedTurnTokens) {
+        const err = new VoucherIntegrityError(
+          `Receipt turn_tokens (${receipt.turn_tokens}) does not match observed tokens (${observedTurnTokens}); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+      if (reportedCumTokens !== expectedCumTokens) {
+        const err = new VoucherIntegrityError(
+          `Receipt cumulative_tokens (${reportedCumTokens}) does not match expected (${expectedCumTokens}); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+      if (reportedCumAmount !== expectedCumAmount) {
+        const err = new VoucherIntegrityError(
+          `Receipt cumulative_amount_stroops (${reportedCumAmount}) does not match expected (${expectedCumAmount}); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+      if (expectedCumAmount > this.depositStroops) {
+        const err = new VoucherIntegrityError(
+          `Receipt amount (${expectedCumAmount}) exceeds channel deposit (${this.depositStroops}); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
 
       const finalVoucher = await enqueueVoucher(
         receipt.stream_id,
-        cumTokens,
-        cumAmount,
+        expectedCumTokens,
+        expectedCumAmount,
         receipt.trace_root,
         receipt.response_hash,
       );
 
-      this.cumulativeTokens = cumTokens;
-      this.cumulativeAmountStroops = cumAmount;
+      this.cumulativeTokens = expectedCumTokens;
+      this.cumulativeAmountStroops = expectedCumAmount;
       this.latestFinalVoucher = finalVoucher;
+      this.pendingGatewayTopUpSync = null;
+
+      const finishReason: "stop" | "length" =
+        receipt.finish_reason === "length"
+          ? "length"
+          : receipt.finish_reason === "stop"
+            ? "stop"
+            : !receipt.stopped && observedTurnTokens >= maxNewTokens
+              ? "length"
+              : "stop";
 
       const recorded: RecordedTurn = {
         turnIndex: receipt.turn_index ?? this.turns.length + 1,
         streamId: receipt.stream_id,
-        turnTokens,
-        cumulativeTokens: Number(cumTokens),
-        cumulativeAmountStroops: cumAmount,
+        turnTokens: observedTurnTokens,
+        cumulativeTokens: Number(expectedCumTokens),
+        cumulativeAmountStroops: expectedCumAmount,
         traceRoot: receipt.trace_root,
         responseHash: receipt.response_hash,
         tokPerSec: receipt.tok_per_sec,
         elapsedMs: receipt.elapsed_ms,
-        stopped: Boolean(receipt.stopped),
+        stopped: Boolean(receipt.stopped || clientAborted),
+        finishReason,
         tampered: Boolean(receipt.bait_and_switch_tampered),
         tamperedLayer: receipt.tampered_layer,
         tamperedRow: receipt.tampered_row,
@@ -642,286 +969,595 @@ export class MppChannelSession {
       this.turns.push(recorded);
 
       const fullText = receipt.answer_text || receipt.full_text || streamedChunks.join("");
-      return { turn: recorded, receipt, fullText };
+      return { turn: recorded, receipt, fullText, abortedByClient: clientAborted };
+    } catch (err) {
+      if (integrityState.error) {
+        if (observedTurnTokens > 0 && !this.desyncedReason) {
+          this.desyncedReason = integrityState.error.message;
+        }
+        throw integrityState.error;
+      }
+      if (observedTurnTokens > 0 && !this.desyncedReason) {
+        this.desyncedReason = `Stream aborted after ${observedTurnTokens} tokens before receiving a final receipt.`;
+      }
+      throw err;
     } finally {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+      }
       if (req.signal) {
-        req.signal.removeEventListener("abort", onAbort);
+        req.signal.removeEventListener("abort", onClientAbort);
       }
     }
   }
 
-  async topUp(extraXlm: number | string): Promise<{
-    channelId: bigint;
-    extraStroops: bigint;
-    newDepositStroops: bigint;
-    txHash: string | null;
-  }> {
-    if (this.closed) {
-      throw new Error("Cannot top up a closed MPP channel.");
+  async topUp(extraXlm?: number | string, opts: { syncOnly?: boolean } = {}): Promise<SessionTopUpResult> {
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(
+        this.lifecycle,
+        `Cannot top up a ${this.lifecycle} MPP channel.`,
+      );
     }
-    const extraStroops = xlmToStroops(extraXlm);
-    if (extraStroops <= 0n) {
-      throw new Error("Top-up amount must be greater than 0 XLM.");
-    }
-    const channelId = await this.ensureOpen();
-    let txHash: string | null = null;
-    if (!this.noOnchain) {
-      const res = await this.stellar.topUp({
-        clientSigner: this.clientKeypair,
+    return this.enqueue(async () => {
+      if (this.lifecycle !== "open") {
+        throw new SessionClosedError(
+          this.lifecycle,
+          `Cannot top up a ${this.lifecycle} MPP channel.`,
+        );
+      }
+
+      // If a previous on-chain top-up succeeded and only gateway sync failed, never double-fund!
+      if (this.pendingGatewayTopUpSync) {
+        const pending = this.pendingGatewayTopUpSync;
+        if (this.channelId === null) {
+          throw new Error("Pending top-up sync has no channel ID.");
+        }
+        if (this.turns.length > 0) {
+          try {
+            await topUpMppChannel(
+              this.providerUrl,
+              Number(this.channelId),
+              Number(pending.targetDepositStroops),
+            );
+          } catch (err) {
+            throw new TopUpSyncError(
+              `Retry gateway sync failed for confirmed on-chain top-up (deposit ${formatStroopsToXlm(this.depositStroops)} XLM${pending.txHash ? `, tx ${pending.txHash}` : ""}): ${err instanceof Error ? err.message : String(err)}.`,
+              pending.txHash,
+              this.depositStroops,
+            );
+          }
+        }
+        this.pendingGatewayTopUpSync = null;
+        return {
+          channelId: this.channelId,
+          extraStroops: 0n,
+          newDepositStroops: this.depositStroops,
+          txHash: pending.txHash,
+          gatewaySynced: this.turns.length > 0,
+          retriedSyncOnly: true,
+        };
+      }
+
+      if (opts.syncOnly) {
+        throw new Error("No pending top-up sync to retry.");
+      }
+
+      if (extraXlm === undefined) {
+        throw new Error("Top-up amount is required.");
+      }
+      const extraStroops = xlmToStroops(extraXlm);
+      if (extraStroops <= 0n) {
+        throw new Error("Top-up amount must be greater than 0 XLM.");
+      }
+
+      const channelId = await this.ensureOpen();
+      let txHash: string | null = null;
+      if (!this.noOnchain) {
+        const res = await this.stellar.topUp({
+          clientSigner: this.clientKeypair,
+          channelId,
+          extraDepositStroops: extraStroops,
+        });
+        txHash = res.txHash;
+        if (res.channel !== null) {
+          if (res.channel.deposit < this.depositStroops + extraStroops) {
+            throw new Error(
+              `On-chain channel deposit readback (${res.channel.deposit}) did not reflect top_up (+${extraStroops}).`,
+            );
+          }
+          this.depositStroops = res.channel.deposit;
+        } else {
+          this.depositStroops += extraStroops;
+        }
+      } else {
+        this.depositStroops += extraStroops;
+      }
+
+      // Gateway registers a channel on its first paid stream. Before Turn 1, the new absolute
+      // deposit will be sent automatically with the first stream request.
+      if (this.turns.length === 0) {
+        this.log(
+          `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM (will sync on Turn 1)`,
+        );
+        return {
+          channelId,
+          extraStroops,
+          newDepositStroops: this.depositStroops,
+          txHash,
+          gatewaySynced: false,
+          retriedSyncOnly: false,
+        };
+      }
+
+      try {
+        await topUpMppChannel(this.providerUrl, Number(channelId), Number(this.depositStroops));
+      } catch (err) {
+        this.pendingGatewayTopUpSync = {
+          txHash,
+          targetDepositStroops: this.depositStroops,
+        };
+        throw new TopUpSyncError(
+          `On-chain top_up confirmed (deposit now ${formatStroopsToXlm(this.depositStroops)} XLM${txHash ? `, tx ${txHash}` : ""}), but gateway sync failed: ${err instanceof Error ? err.message : String(err)}. Retry top-up to sync without sending another on-chain transaction.`,
+          txHash,
+          this.depositStroops,
+        );
+      }
+
+      this.log(
+        `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM`,
+      );
+      return {
         channelId,
-        extraDepositStroops: extraStroops,
-      });
-      txHash = res.txHash;
-      this.depositStroops = res.channel.deposit;
-    } else {
-      this.depositStroops += extraStroops;
-    }
-    await topUpMppChannel(this.providerUrl, Number(channelId), Number(this.depositStroops));
-    this.log(
-      `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM`,
-    );
-    return {
-      channelId,
-      extraStroops,
-      newDepositStroops: this.depositStroops,
-      txHash,
-    };
+        extraStroops,
+        newDepositStroops: this.depositStroops,
+        txHash,
+        gatewaySynced: true,
+        retriedSyncOnly: false,
+      };
+    });
   }
 
   async disputeTurn(turnIndex?: number): Promise<SessionDisputeResult> {
-    if (this.channelId === null) {
-      throw new Error("No open channel to dispute.");
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(
+        this.lifecycle,
+        `Cannot open a dispute on a ${this.lifecycle} MPP channel.`,
+      );
     }
-    const target =
-      turnIndex !== undefined
-        ? this.turns.find((t) => t.turnIndex === turnIndex)
-        : [...this.turns].reverse().find((t) => t.tampered) ?? this.turns[this.turns.length - 1];
-    if (!target) {
-      throw new Error("No completed turns found to dispute.");
-    }
+    return this.enqueue(async () => {
+      if (this.lifecycle !== "open") {
+        throw new SessionClosedError(
+          this.lifecycle,
+          `Cannot open a dispute on a ${this.lifecycle} MPP channel.`,
+        );
+      }
+      if (this.channelId === null) {
+        throw new Error("No open channel to dispute.");
+      }
+      const target =
+        turnIndex !== undefined
+          ? this.turns.find((t) => t.turnIndex === turnIndex)
+          : [...this.turns].reverse().find((t) => t.tampered) ?? this.turns[this.turns.length - 1];
+      if (!target) {
+        throw new Error("No completed turns found to dispute.");
+      }
 
-    const bundle = await fetchMppDisputeBundle(this.providerUrl, target.streamId);
-    const honestLayers = bundle.honest_layer_hashes;
-    const workerLayers = bundle.worker_layer_hashes;
+      const bundle = await fetchMppDisputeBundle(this.providerUrl, target.streamId);
+      const honestLayers = bundle.honest_layer_hashes;
+      const workerLayers = bundle.worker_layer_hashes;
 
-    if (this.noOnchain || !this.providerKeypair) {
-      let lo = 0;
-      let hi = bundle.num_layers - 1;
-      let rounds = 0;
-      while (lo < hi) {
-        const mid = Math.floor((lo + hi) / 2);
-        rounds += 1;
-        if (workerLayers[mid] === honestLayers[mid]) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
+      if (honestLayers.length !== workerLayers.length || honestLayers.length === 0) {
+        throw new Error(
+          `Dispute bundle has mismatched layer count (honest=${honestLayers.length}, worker=${workerLayers.length}).`,
+        );
+      }
+
+      // Verify actual trace divergence BEFORE initiating any on-chain dispute transactions!
+      let firstDiff = -1;
+      for (let i = 0; i < honestLayers.length; i++) {
+        if (workerLayers[i].toLowerCase() !== honestLayers[i].toLowerCase()) {
+          firstDiff = i;
+          break;
         }
       }
-      return {
-        turnIndex: target.turnIndex,
-        streamId: target.streamId,
-        dryRun: true,
-        convergedLayer: lo,
-        rounds,
-        bundle,
-      };
-    }
 
-    // Full on-chain Protocol 25 Poseidon2 bisection + slash + 100% refund
-    const minStake = this.onchainModel?.minStake ?? 100_000_000n;
-    const submitted = await this.stellar.submitInference({
-      workerAddress: this.providerKeypair.publicKey(),
-      modelSlot: this.modelSlot,
-      promptHashHex: bundle.prompt_hash,
-      responseHashHex: bundle.response_hash,
-      traceRootHex: bundle.worker_trace_root,
-      stakeStroops: minStake,
-      signer: this.providerKeypair,
-    });
+      const rootsEqual =
+        bundle.worker_trace_root.toLowerCase() === bundle.honest_trace_root.toLowerCase();
+      if (rootsEqual && firstDiff === -1) {
+        return {
+          disputed: false,
+          discrepancyFound: false,
+          turnIndex: target.turnIndex,
+          streamId: target.streamId,
+          dryRun: true,
+          convergedLayer: null,
+          rounds: 0,
+          bundle,
+          reason: "No trace discrepancy detected; worker layer commitments match the honest model.",
+        };
+      }
+      if (firstDiff === -1) {
+        throw new Error(
+          "Dispute bundle has differing trace roots but identical per-layer hashes; refusing to submit on-chain dispute.",
+        );
+      }
 
-    // Sign a cumulative voucher bound specifically to the disputed turn's trace_root & response_hash
-    this.voucherSeq += 1n;
-    const disputeVoucher = signVoucher(this.clientKeypair, {
-      channelId: this.channelId,
-      voucherSeq: this.voucherSeq,
-      cumulativeTokens: this.cumulativeTokens,
-      cumulativeAmount: this.cumulativeAmountStroops,
-      traceRootHex: target.traceRoot,
-      responseHashHex: target.responseHash,
-    });
+      // Simulate bisection locally BEFORE opening any on-chain dispute to guarantee convergence to fraud_proof.layer_idx
+      let simLo = 0;
+      let simHi = bundle.num_layers - 1;
+      let simRounds = 0;
+      while (simLo < simHi) {
+        const mid = Math.floor((simLo + simHi) / 2);
+        simRounds += 1;
+        if (workerLayers[mid].toLowerCase() === honestLayers[mid].toLowerCase()) {
+          simLo = mid + 1;
+        } else {
+          simHi = mid;
+        }
+      }
+      if (simLo !== firstDiff || simLo !== bundle.fraud_proof.layer_idx) {
+        throw new Error(
+          `Dispute bundle mismatch: bisection converges to L${simLo} (first divergence L${firstDiff}), but fraud_proof targets L${bundle.fraud_proof.layer_idx}. Refusing to submit on-chain dispute.`,
+        );
+      }
+      if (bundle.fraud_proof.claimed_y_q10 === bundle.fraud_proof.computed_y_q10) {
+        throw new Error(
+          `Dispute bundle has equal claimed and computed output (${bundle.fraud_proof.claimed_y_q10}) at L${firstDiff}; refusing to submit on-chain dispute.`,
+        );
+      }
 
-    await this.stellar.initiateClose({
-      providerSigner: this.providerKeypair,
-      channelId: this.channelId,
-      voucherSeq: this.voucherSeq,
-      cumulativeTokens: this.cumulativeTokens,
-      cumulativeAmountStroops: this.cumulativeAmountStroops,
-      traceRootHex: target.traceRoot,
-      responseHashHex: target.responseHash,
-      clientSigHex: disputeVoucher.signatureHex,
-      opmlJobId: submitted.jobId,
-    });
+      if (this.noOnchain || !this.providerKeypair) {
+        return {
+          disputed: true,
+          discrepancyFound: true,
+          turnIndex: target.turnIndex,
+          streamId: target.streamId,
+          dryRun: true,
+          convergedLayer: simLo,
+          rounds: simRounds,
+          bundle,
+        };
+      }
 
-    let dispute = (
-      await this.stellar.openDispute({
-        challengerAddress: this.clientKeypair.publicKey(),
-        jobId: submitted.jobId,
-        signer: this.clientKeypair,
-      })
-    ).value;
-
-    let rounds = 0;
-    while (dispute.lo < dispute.hi) {
-      const mid = Math.floor((dispute.lo + dispute.hi) / 2);
-      const workerMid = workerLayers[mid];
-      const agrees = workerMid === honestLayers[mid];
-      rounds += 1;
-      await this.stellar.workerCommitMid({
-        jobId: submitted.jobId,
-        midLayerHashHex: workerMid,
+      // Full on-chain Protocol 25 Poseidon2 bisection + slash + 100% refund
+      const minStake = this.onchainModel?.minStake ?? 100_000_000n;
+      const submitted = await this.stellar.submitInference({
+        workerAddress: this.providerKeypair.publicKey(),
+        modelSlot: this.modelSlot,
+        promptHashHex: bundle.prompt_hash,
+        responseHashHex: bundle.response_hash,
+        traceRootHex: bundle.worker_trace_root,
+        stakeStroops: minStake,
         signer: this.providerKeypair,
       });
-      dispute = (
-        await this.stellar.challengerSelectHalf({
+
+      this.voucherSeq += 1n;
+      const disputeVoucher = signVoucher(this.clientKeypair, {
+        channelId: this.channelId,
+        voucherSeq: this.voucherSeq,
+        cumulativeTokens: this.cumulativeTokens,
+        cumulativeAmount: this.cumulativeAmountStroops,
+        traceRootHex: target.traceRoot,
+        responseHashHex: target.responseHash,
+      });
+
+      await this.stellar.initiateClose({
+        providerSigner: this.providerKeypair,
+        channelId: this.channelId,
+        voucherSeq: this.voucherSeq,
+        cumulativeTokens: this.cumulativeTokens,
+        cumulativeAmountStroops: this.cumulativeAmountStroops,
+        traceRootHex: target.traceRoot,
+        responseHashHex: target.responseHash,
+        clientSigHex: disputeVoucher.signatureHex,
+        opmlJobId: submitted.jobId,
+      });
+
+      let dispute = (
+        await this.stellar.openDispute({
+          challengerAddress: this.clientKeypair.publicKey(),
           jobId: submitted.jobId,
-          agreesWithMid: agrees,
           signer: this.clientKeypair,
         })
       ).value;
-    }
 
-    const slashRes = await this.stellar.resolveSingleRowFraud({
-      jobId: submitted.jobId,
-      proof: bundle.fraud_proof,
-      signer: this.clientKeypair,
+      let rounds = 0;
+      while (dispute.lo < dispute.hi) {
+        const mid = Math.floor((dispute.lo + dispute.hi) / 2);
+        const workerMid = workerLayers[mid];
+        const agrees = workerMid.toLowerCase() === honestLayers[mid].toLowerCase();
+        rounds += 1;
+        await this.stellar.workerCommitMid({
+          jobId: submitted.jobId,
+          midLayerHashHex: workerMid,
+          signer: this.providerKeypair,
+        });
+        dispute = (
+          await this.stellar.challengerSelectHalf({
+            jobId: submitted.jobId,
+            agreesWithMid: agrees,
+            signer: this.clientKeypair,
+          })
+        ).value;
+      }
+
+      const slashRes = await this.stellar.resolveSingleRowFraud({
+        jobId: submitted.jobId,
+        proof: bundle.fraud_proof,
+        signer: this.clientKeypair,
+      });
+
+      const settled = await this.stellar.settleChannel(this.channelId, this.clientKeypair);
+      const isFraudVoided = settled.value.status === "VoidedFraudRefund";
+      const settledPaid = isFraudVoided ? 0n : this.cumulativeAmountStroops;
+      const settledRefund = isFraudVoided
+        ? this.depositStroops
+        : this.depositStroops - this.cumulativeAmountStroops;
+
+      this.settledSummary = {
+        state: isFraudVoided ? "settled_fraud_refund" : "settled_honest",
+        settledOnChain: true,
+        paidStroops: settledPaid,
+        refundStroops: settledRefund,
+        txHash: settled.txHash,
+        channel: settled.value,
+        expiryLedger: settled.value.expiryLedger,
+      };
+      this.lifecycle = "closed";
+
+      return {
+        disputed: true,
+        discrepancyFound: true,
+        turnIndex: target.turnIndex,
+        streamId: target.streamId,
+        dryRun: false,
+        convergedLayer: dispute.lo,
+        rounds,
+        bundle,
+        jobId: submitted.jobId,
+        slashTxHash: slashRes.txHash,
+        verdict: slashRes.value,
+        settleTxHash: settled.txHash,
+        settledChannel: settled.value,
+      };
     });
-
-    const settled = await this.stellar.settleChannel(this.channelId, this.clientKeypair);
-    this.closed = true;
-
-    return {
-      turnIndex: target.turnIndex,
-      streamId: target.streamId,
-      dryRun: false,
-      convergedLayer: dispute.lo,
-      rounds,
-      bundle,
-      jobId: submitted.jobId,
-      slashTxHash: slashRes.txHash,
-      verdict: slashRes.value,
-      settleTxHash: settled.txHash,
-      settledChannel: settled.value,
-    };
   }
 
   async close(): Promise<SessionCloseResult> {
-    if (this.closed) {
-      return {
-        alreadyClosed: true,
-        neverOpened: this.channelId === null,
-        noOnchain: this.noOnchain,
-        channelId: this.channelId,
-        cumulativeTokens: this.cumulativeTokens,
-        spentStroops: this.cumulativeAmountStroops,
-        refundStroops: this.remainingStroops,
-        finalVoucher: this.latestFinalVoucher,
-        note: "Channel already closed.",
-      };
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+    if (this.lifecycle === "closed") {
+      return this.buildClosedResult(true);
     }
 
-    if (this.channelId === null) {
-      this.closed = true;
+    // Mark closing immediately so no new turns/topups/disputes are admitted while in-flight work finishes.
+    this.lifecycle = "closing";
+
+    this.closePromise = this.enqueue(async () => {
+      if (this.settledSummary) {
+        this.lifecycle = "closed";
+        return this.buildClosedResult(true);
+      }
+
+      if (this.channelId === null) {
+        this.settledSummary = {
+          state: "not_opened",
+          settledOnChain: false,
+          paidStroops: 0n,
+          refundStroops: 0n,
+          txHash: null,
+          channel: null,
+          expiryLedger: null,
+        };
+        this.lifecycle = "closed";
+        return this.buildClosedResult(false);
+      }
+
+      if (this.noOnchain) {
+        this.settledSummary = {
+          state: "offline_mock",
+          settledOnChain: false,
+          paidStroops: this.cumulativeAmountStroops,
+          refundStroops: this.depositStroops - this.cumulativeAmountStroops,
+          txHash: null,
+          channel: null,
+          expiryLedger: null,
+        };
+        this.lifecycle = "closed";
+        return this.buildClosedResult(false);
+      }
+
+      if (this.providerKeypair) {
+        let voucher = this.latestFinalVoucher;
+        if (!voucher) {
+          this.voucherSeq += 1n;
+          const zeroSigned = signVoucher(this.clientKeypair, {
+            channelId: this.channelId,
+            voucherSeq: this.voucherSeq,
+            cumulativeTokens: 0n,
+            cumulativeAmount: 0n,
+            traceRootHex: ZERO_HASH_32_HEX,
+            responseHashHex: ZERO_HASH_32_HEX,
+          });
+          voucher = {
+            streamId: "zero-turn-close",
+            channelId: this.channelId,
+            voucherSeq: this.voucherSeq,
+            cumulativeTokens: 0n,
+            cumulativeAmountStroops: 0n,
+            traceRootHex: ZERO_HASH_32_HEX,
+            responseHashHex: ZERO_HASH_32_HEX,
+            signatureHex: zeroSigned.signatureHex,
+          };
+        }
+
+        const closed = await this.stellar.cooperativeClose({
+          clientSigner: this.clientKeypair,
+          providerSigner: this.providerKeypair,
+          channelId: this.channelId,
+          voucherSeq: voucher.voucherSeq,
+          cumulativeTokens: voucher.cumulativeTokens,
+          cumulativeAmountStroops: voucher.cumulativeAmountStroops,
+          traceRootHex: voucher.traceRootHex,
+          responseHashHex: voucher.responseHashHex,
+          clientSigHex: voucher.signatureHex,
+        });
+
+        this.settledSummary = {
+          state: "settled_honest",
+          settledOnChain: true,
+          paidStroops: voucher.cumulativeAmountStroops,
+          refundStroops: this.depositStroops - voucher.cumulativeAmountStroops,
+          txHash: closed.txHash,
+          channel: closed.value,
+          expiryLedger: closed.value.expiryLedger,
+        };
+        this.lifecycle = "closed";
+        return this.buildClosedResult(false);
+      }
+
+      // No provider signer: local shutdown only; on-chain settlement awaits provider close or buyer emergency_refund.
+      let expiryLedger: number | null = null;
+      try {
+        const ch = await this.stellar.getChannel(this.channelId, this.clientKeypair.publicKey());
+        expiryLedger = ch.expiryLedger;
+      } catch {
+        // Non-fatal if RPC lookup fails during shutdown
+      }
+
+      this.settledSummary = {
+        state: "pending_provider_close",
+        settledOnChain: false,
+        paidStroops: null,
+        refundStroops: null,
+        txHash: null,
+        channel: null,
+        expiryLedger,
+      };
+      this.lifecycle = "closed";
+      return this.buildClosedResult(false);
+    });
+
+    return this.closePromise;
+  }
+
+  private buildClosedResult(alreadyClosed: boolean): SessionCloseResult {
+    const s = this.settledSummary;
+    const expectedRefund =
+      this.depositStroops > this.cumulativeAmountStroops
+        ? this.depositStroops - this.cumulativeAmountStroops
+        : 0n;
+
+    if (!s || s.state === "not_opened") {
       return {
-        alreadyClosed: false,
+        alreadyClosed,
         neverOpened: true,
         noOnchain: this.noOnchain,
+        settledOnChain: false,
+        settlementState: "not_opened",
         channelId: null,
         cumulativeTokens: 0n,
-        spentStroops: 0n,
-        refundStroops: this.depositStroops,
+        usageAmountStroops: 0n,
+        settledPaidStroops: 0n,
+        settledRefundStroops: 0n,
+        expectedSpentStroops: 0n,
+        expectedRefundStroops: 0n,
+        expiryLedger: null,
+        settlementTxHash: null,
+        settledChannel: null,
         finalVoucher: null,
         note: "No inference requests were sent; no on-chain channel was opened.",
       };
     }
 
-    if (this.noOnchain) {
-      this.closed = true;
+    if (s.state === "offline_mock") {
       return {
-        alreadyClosed: false,
+        alreadyClosed,
         neverOpened: false,
         noOnchain: true,
+        settledOnChain: false,
+        settlementState: "offline_mock",
         channelId: this.channelId,
         cumulativeTokens: this.cumulativeTokens,
-        spentStroops: this.cumulativeAmountStroops,
-        refundStroops: this.remainingStroops,
+        usageAmountStroops: this.cumulativeAmountStroops,
+        settledPaidStroops: s.paidStroops,
+        settledRefundStroops: s.refundStroops,
+        expectedSpentStroops: this.cumulativeAmountStroops,
+        expectedRefundStroops: expectedRefund,
+        expiryLedger: null,
+        settlementTxHash: null,
+        settledChannel: null,
         finalVoucher: this.latestFinalVoucher,
         note: "Closed offline mock channel.",
       };
     }
 
-    if (this.providerKeypair) {
-      // Execute instant cooperative_close (even if 0 tokens, voucherSeq=1 settles cleanly and refunds 100%)
-      let voucher = this.latestFinalVoucher;
-      if (!voucher) {
-        this.voucherSeq += 1n;
-        const zeroSigned = signVoucher(this.clientKeypair, {
-          channelId: this.channelId,
-          voucherSeq: this.voucherSeq,
-          cumulativeTokens: 0n,
-          cumulativeAmount: 0n,
-          traceRootHex: ZERO_HASH_32_HEX,
-          responseHashHex: ZERO_HASH_32_HEX,
-        });
-        voucher = {
-          streamId: "zero-turn-close",
-          channelId: this.channelId,
-          voucherSeq: this.voucherSeq,
-          cumulativeTokens: 0n,
-          cumulativeAmountStroops: 0n,
-          traceRootHex: ZERO_HASH_32_HEX,
-          responseHashHex: ZERO_HASH_32_HEX,
-          signatureHex: zeroSigned.signatureHex,
-        };
-      }
-
-      const closed = await this.stellar.cooperativeClose({
-        clientSigner: this.clientKeypair,
-        providerSigner: this.providerKeypair,
-        channelId: this.channelId,
-        voucherSeq: voucher.voucherSeq,
-        cumulativeTokens: voucher.cumulativeTokens,
-        cumulativeAmountStroops: voucher.cumulativeAmountStroops,
-        traceRootHex: voucher.traceRootHex,
-        responseHashHex: voucher.responseHashHex,
-        clientSigHex: voucher.signatureHex,
-      });
-      this.closed = true;
+    if (s.state === "settled_fraud_refund") {
       return {
-        alreadyClosed: false,
+        alreadyClosed,
         neverOpened: false,
         noOnchain: false,
+        settledOnChain: true,
+        settlementState: "settled_fraud_refund",
         channelId: this.channelId,
-        cumulativeTokens: voucher.cumulativeTokens,
-        spentStroops: voucher.cumulativeAmountStroops,
-        refundStroops: this.depositStroops - voucher.cumulativeAmountStroops,
-        cooperativeCloseTxHash: closed.txHash,
-        settledChannel: closed.value,
-        finalVoucher: voucher,
+        cumulativeTokens: this.cumulativeTokens,
+        usageAmountStroops: this.cumulativeAmountStroops,
+        settledPaidStroops: s.paidStroops,
+        settledRefundStroops: s.refundStroops,
+        expectedSpentStroops: 0n,
+        expectedRefundStroops: this.depositStroops,
+        expiryLedger: s.expiryLedger,
+        settlementTxHash: s.txHash,
+        settledChannel: s.channel,
+        finalVoucher: this.latestFinalVoucher,
+        note: "Channel already settled via VoidedFraudRefund on Stellar Testnet (0 paid to provider, 100% deposit refunded to buyer).",
+      };
+    }
+
+    if (s.state === "settled_honest") {
+      return {
+        alreadyClosed,
+        neverOpened: false,
+        noOnchain: false,
+        settledOnChain: true,
+        settlementState: "settled_honest",
+        channelId: this.channelId,
+        cumulativeTokens: this.cumulativeTokens,
+        usageAmountStroops: this.cumulativeAmountStroops,
+        settledPaidStroops: s.paidStroops,
+        settledRefundStroops: s.refundStroops,
+        expectedSpentStroops: s.paidStroops ?? this.cumulativeAmountStroops,
+        expectedRefundStroops: s.refundStroops ?? expectedRefund,
+        expiryLedger: s.expiryLedger,
+        cooperativeCloseTxHash: s.txHash ?? undefined,
+        settlementTxHash: s.txHash,
+        settledChannel: s.channel,
+        finalVoucher: this.latestFinalVoucher,
         note: "Settled via cooperative_close on Stellar Testnet.",
       };
     }
 
-    this.closed = true;
     return {
-      alreadyClosed: false,
+      alreadyClosed,
       neverOpened: false,
       noOnchain: false,
+      settledOnChain: false,
+      settlementState: "pending_provider_close",
       channelId: this.channelId,
       cumulativeTokens: this.cumulativeTokens,
-      spentStroops: this.cumulativeAmountStroops,
-      refundStroops: this.remainingStroops,
+      usageAmountStroops: this.cumulativeAmountStroops,
+      settledPaidStroops: null,
+      settledRefundStroops: null,
+      expectedSpentStroops: this.cumulativeAmountStroops,
+      expectedRefundStroops: expectedRefund,
+      expiryLedger: s.expiryLedger,
+      settlementTxHash: null,
+      settledChannel: null,
       finalVoucher: this.latestFinalVoucher,
-      note: "Final cumulative Ed25519 voucher delivered to provider for unilateral initiate_close / settle_channel (or buyer emergency_refund after expiry).",
+      note:
+        `Local proxy stopped, but on-chain settlement is still pending provider close (no --provider-wallet supplied). ` +
+        `Inspect with \`starcast channel --id ${this.channelId}\`; if the provider never settles${s.expiryLedger ? ` by ledger ${s.expiryLedger}` : " before expiry"}, recover 100% via emergency_refund.`,
     };
   }
 }

@@ -11,14 +11,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Keypair } from "@stellar/stellar-sdk";
-import { TESTNET_DEFAULTS, formatStroopsToXlm, xlmToStroops } from "./config.js";
+import { TESTNET_DEFAULTS, createNetworkConfig, formatStroopsToXlm, xlmToStroops } from "./config.js";
 import { fetchMppDisputeBundle, fetchMppInfo, probeMpp402 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
+import { MppChannelSession, TopUpSyncError, VoucherIntegrityError } from "./session.js";
+import { StellarMppClient, type StreamChannelRecord } from "./stellar.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
@@ -493,7 +496,7 @@ async function testEndToEndMockServer(): Promise<void> {
       assert.ok(modelsJson.data.some((m) => m.id === "Qwen/Qwen3-30B-A3B-Instruct-2507"));
       assert.ok(modelsJson.data.some((m) => m.id === "starcast"));
 
-      // 4b. Turn 1: non-streaming OpenAI chat.completion JSON
+      // 4b. Turn 1: non-streaming OpenAI chat.completion JSON (truncated at max_tokens=1 -> finish_reason="length")
       const t1Resp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: {
@@ -502,7 +505,7 @@ async function testEndToEndMockServer(): Promise<void> {
         },
         body: JSON.stringify({
           model: "starcast",
-          max_tokens: 16,
+          max_tokens: 1,
           stream: false,
           messages: [{ role: "user", content: "Explain Stellar payment channels." }],
         }),
@@ -516,15 +519,40 @@ async function testEndToEndMockServer(): Promise<void> {
       };
       assert.equal(t1.object, "chat.completion");
       assert.equal(t1.choices[0].message.role, "assistant");
-      assert.ok(t1.choices[0].message.content.includes("Stellar Protocol 30 MPP"));
-      assert.equal(t1.usage.completion_tokens, 16);
+      assert.equal(t1.choices[0].finish_reason, "length");
+      assert.equal(t1.usage.completion_tokens, 1);
       assert.equal(t1.starcast.turn_index, 1);
-      assert.equal(t1.starcast.cumulative_tokens, 16);
+      assert.equal(t1.starcast.cumulative_tokens, 1);
       assert.equal(t1.starcast.trace_root.length, 64);
 
       const channelId = t1.starcast.channel_id;
 
-      // 4c. Turn 2: streaming OpenAI chat.completion.chunk SSE on the SAME channel
+      // 4b2. Non-streaming natural completion (max_tokens=64 >= 41 mock tokens -> finish_reason="stop")
+      const t1bResp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 64,
+          stream: false,
+          messages: [{ role: "user", content: "Explain Stellar payment channels in full." }],
+        }),
+      });
+      assert.equal(t1bResp.status, 200);
+      const t1b = (await t1bResp.json()) as {
+        choices: Array<{ message: { content: string }; finish_reason: string }>;
+        usage: { completion_tokens: number };
+        starcast: { channel_id: number; turn_index: number; cumulative_tokens: number };
+      };
+      assert.equal(t1b.choices[0].finish_reason, "stop");
+      assert.equal(t1b.usage.completion_tokens, 41);
+      assert.ok(t1b.choices[0].message.content.includes("Stellar Protocol 30 MPP"));
+      assert.equal(t1b.starcast.channel_id, channelId);
+      assert.equal(t1b.starcast.turn_index, 2);
+      assert.equal(t1b.starcast.cumulative_tokens, 42);
+
+      // 4c. Turn 3: streaming OpenAI chat.completion.chunk SSE on the SAME channel
+      //     Verifies BOTH finish_reason="length" on truncation AND separate final usage chunk with choices: []!
       const t2Resp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -535,7 +563,7 @@ async function testEndToEndMockServer(): Promise<void> {
           stream_options: { include_usage: true },
           messages: [
             { role: "user", content: [{ type: "text", text: "Explain Stellar payment channels." }] },
-            { role: "assistant", content: t1.choices[0].message.content },
+            { role: "assistant", content: t1b.choices[0].message.content },
             { role: "user", content: "Continue with Poseidon2 fraud proofs." },
           ],
         }),
@@ -559,12 +587,60 @@ async function testEndToEndMockServer(): Promise<void> {
         .map((chunk) => chunk.choices[0]?.delta?.content || "")
         .join("");
       assert.ok(streamedContent.includes("Stellar Protocol 30 MPP"));
-      const finalChunk = dataLines[dataLines.length - 1];
-      assert.equal(finalChunk.choices[0].finish_reason, "stop");
-      assert.equal(finalChunk.usage?.completion_tokens, 16);
-      assert.equal(finalChunk.starcast?.channel_id, channelId);
-      assert.equal(finalChunk.starcast?.turn_index, 2);
-      assert.equal(finalChunk.starcast?.cumulative_tokens, 32);
+      assert.ok(dataLines.length >= 3, "Expected role, token, finish, and separate usage chunks");
+      const finishChunk = dataLines[dataLines.length - 2];
+      const usageChunk = dataLines[dataLines.length - 1];
+      assert.equal(finishChunk.choices.length, 1);
+      assert.equal(finishChunk.choices[0].finish_reason, "length");
+      assert.equal(finishChunk.usage, undefined, "Usage must not be attached to the finish choice chunk");
+      assert.equal(usageChunk.choices.length, 0, "Final usage chunk must have choices: []");
+      assert.equal(usageChunk.usage?.completion_tokens, 16);
+      assert.equal(usageChunk.starcast?.channel_id, channelId);
+      assert.equal(usageChunk.starcast?.turn_index, 3);
+      assert.equal(usageChunk.starcast?.cumulative_tokens, 58);
+
+      // 4c2. Streaming natural completion (max_tokens=64, without include_usage) -> finish_reason="stop"
+      const t2bResp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 64,
+          stream: true,
+          messages: [{ role: "user", content: "Complete response in SSE mode." }],
+        }),
+      });
+      assert.equal(t2bResp.status, 200);
+      const rawSseStop = await t2bResp.text();
+      const stopChunks = rawSseStop
+        .split("\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) => JSON.parse(l.slice(6)) as {
+          choices: Array<{ finish_reason: string | null }>;
+          usage?: unknown;
+        });
+      const stopFinal = stopChunks[stopChunks.length - 1];
+      assert.equal(stopFinal.choices.length, 1);
+      assert.equal(stopFinal.choices[0].finish_reason, "stop");
+      assert.equal(stopFinal.usage, undefined);
+
+      // 4c3. Disputing an honest turn returns no discrepancy without selecting layer 47 (P1 #4)
+      const honestDisputeResp = await fetch(`${proxy.baseUrl}/v1/mpp/dispute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(honestDisputeResp.status, 200);
+      const honestDisputeJson = (await honestDisputeResp.json()) as {
+        disputed: boolean;
+        discrepancy_found: boolean;
+        converged_layer: number | null;
+        rounds: number;
+      };
+      assert.equal(honestDisputeJson.disputed, false);
+      assert.equal(honestDisputeJson.discrepancy_found, false);
+      assert.equal(honestDisputeJson.converged_layer, null);
+      assert.equal(honestDisputeJson.rounds, 0);
 
       // 4d. Mid-session top-up via POST /v1/mpp/topup
       const topupResp = await fetch(`${proxy.baseUrl}/v1/mpp/topup`, {
@@ -573,9 +649,14 @@ async function testEndToEndMockServer(): Promise<void> {
         body: JSON.stringify({ extra_xlm: 2 }),
       });
       assert.equal(topupResp.status, 200);
-      const topupJson = (await topupResp.json()) as { deposit_xlm: string; channel_id: number };
+      const topupJson = (await topupResp.json()) as {
+        deposit_xlm: string;
+        channel_id: number;
+        gateway_synced: boolean;
+      };
       assert.equal(topupJson.channel_id, channelId);
       assert.equal(topupJson.deposit_xlm, "4");
+      assert.equal(topupJson.gateway_synced, true);
 
       // 4e. Secret/PII Guard blocks leaked secret with HTTP 400 and never echoes raw key
       const leaked = Keypair.random().secret();
@@ -608,7 +689,7 @@ async function testEndToEndMockServer(): Promise<void> {
       });
       assert.equal(t3Resp.status, 200);
       const t3 = (await t3Resp.json()) as { starcast: { turn_index: number; tampered: boolean } };
-      assert.equal(t3.starcast.turn_index, 3);
+      assert.equal(t3.starcast.turn_index, 5);
       assert.equal(t3.starcast.tampered, true);
 
       const disputeResp = await fetch(`${proxy.baseUrl}/v1/mpp/dispute`, {
@@ -618,27 +699,154 @@ async function testEndToEndMockServer(): Promise<void> {
       });
       assert.equal(disputeResp.status, 200);
       const disputeJson = (await disputeResp.json()) as {
+        disputed: boolean;
+        discrepancy_found: boolean;
         turn_index: number;
         converged_layer: number;
         claimed_y_q10: number;
         computed_y_q10: number;
       };
-      assert.equal(disputeJson.turn_index, 3);
+      assert.equal(disputeJson.disputed, true);
+      assert.equal(disputeJson.discrepancy_found, true);
+      assert.equal(disputeJson.turn_index, 5);
       assert.equal(disputeJson.converged_layer, 29);
       assert.equal(disputeJson.claimed_y_q10 - disputeJson.computed_y_q10, 500);
 
-      // 4g. POST /v1/mpp/close cleanly settles session
+      // 4g. POST /v1/mpp/close cleanly closes mock session (1 + 41 + 16 + 41 + 16 = 115 tokens)
       const closeResp = await fetch(`${proxy.baseUrl}/v1/mpp/close`, { method: "POST" });
       assert.equal(closeResp.status, 200);
-      const closeJson = (await closeResp.json()) as { cumulative_tokens: number };
-      assert.equal(closeJson.cumulative_tokens, 48);
+      const closeJson = (await closeResp.json()) as {
+        cumulative_tokens: number;
+        settlement_state: string;
+        settled_on_chain: boolean;
+      };
+      assert.equal(closeJson.cumulative_tokens, 115);
+      assert.equal(closeJson.settlement_state, "offline_mock");
+      assert.equal(closeJson.settled_on_chain, false);
 
       console.log(
-        "  PASS: OpenAI /v1/models, JSON + SSE streaming across 3 turns on 1 channel, top-up (2->4 XLM), Secret Guard HTTP 400, L29 dispute, and close all verified!",
+        "  PASS: OpenAI /v1/models, finish_reason length/stop, separate SSE usage chunk, honest no-discrepancy dispute, top-up (2->4 XLM), Secret Guard HTTP 400, L29 dispute, and close all verified!",
       );
     } finally {
       await proxy.shutdown();
     }
+
+    // -------------------------------------------------------------------------
+    // Test 5: Pre-Turn Top-Up (P2 #7) + CLI `--eager-open` Flag (P2 #9)
+    // -------------------------------------------------------------------------
+    console.log("[Test 5] Pre-turn top-up (P2 #7) and CLI `proxy --no-onchain --eager-open` flag (P2 #9)...");
+
+    const preTopUpProxy = await startStarcastProxy({
+      providerUrl: baseUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 2,
+      maxTokensDefault: 8,
+      cadence: 4,
+      strictVouchers: true,
+      noOnchain: true,
+      logger: () => {},
+    });
+    try {
+      const preResp = await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/topup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extra_xlm: 2 }),
+      });
+      assert.equal(preResp.status, 200, "Pre-turn top-up must succeed without HTTP 404 from gateway");
+      const preJson = (await preResp.json()) as { deposit_xlm: string; gateway_synced: boolean };
+      assert.equal(preJson.deposit_xlm, "4");
+      assert.equal(preJson.gateway_synced, false);
+
+      const firstChatResp = await fetch(`${preTopUpProxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 8,
+          stream: false,
+          messages: [{ role: "user", content: "First turn after pre-turn top-up." }],
+        }),
+      });
+      assert.equal(firstChatResp.status, 200);
+      const statusAfterFirst = (await (await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/status`)).json()) as {
+        deposit_xlm: string;
+        cumulative_tokens: number;
+      };
+      assert.equal(statusAfterFirst.deposit_xlm, "4");
+      assert.equal(statusAfterFirst.cumulative_tokens, 8);
+
+      // Second top-up now syncs directly to the gateway -> 6 XLM
+      const postResp = await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/topup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extra_xlm: 2 }),
+      });
+      assert.equal(postResp.status, 200);
+      const postJson = (await postResp.json()) as { deposit_xlm: string; gateway_synced: boolean };
+      assert.equal(postJson.deposit_xlm, "6");
+      assert.equal(postJson.gateway_synced, true);
+    } finally {
+      await preTopUpProxy.shutdown();
+    }
+
+    // Spawn real CLI binary with `--eager-open` boolean flag (no `=true`)
+    const eagerPort = await getFreePort();
+    const eagerProc = spawn(
+      process.execPath,
+      [
+        CLI_ENTRY,
+        "proxy",
+        "--provider",
+        baseUrl,
+        "--no-onchain",
+        "--eager-open",
+        "--port",
+        String(eagerPort),
+      ],
+      {
+        cwd: CLI_DIR,
+        env: { ...process.env, NO_COLOR: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let eagerLogs = "";
+    eagerProc.stderr.on("data", (d) => {
+      eagerLogs += String(d);
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      let statusJson: { open?: boolean; channel_id?: number | null } | null = null;
+      while (Date.now() < deadline) {
+        if (eagerProc.exitCode !== null) {
+          throw new Error(`CLI proxy --eager-open exited early (${eagerProc.exitCode}):\n${eagerLogs}`);
+        }
+        try {
+          const r = await fetch(`http://127.0.0.1:${eagerPort}/v1/mpp/status`);
+          if (r.ok) {
+            statusJson = (await r.json()) as { open?: boolean; channel_id?: number | null };
+            break;
+          }
+        } catch {
+          // Wait for listen
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(statusJson, `CLI proxy --eager-open did not become ready:\n${eagerLogs}`);
+      assert.equal(statusJson.open, true);
+      assert.equal(typeof statusJson.channel_id, "number");
+
+      const exitCode = await new Promise<number | null>((resolve) => {
+        eagerProc.once("close", (code) => resolve(code));
+        eagerProc.kill("SIGINT");
+      });
+      assert.equal(exitCode, 0, `Expected clean exit 0 on SIGINT, got ${exitCode}:\n${eagerLogs}`);
+    } finally {
+      if (eagerProc.exitCode === null) {
+        eagerProc.kill("SIGKILL");
+      }
+    }
+    console.log("  PASS: Pre-turn top-up (2->4->6 XLM) and CLI `proxy --no-onchain --eager-open` verified!");
   } catch (err) {
     console.error("Mock server logs:\n", serverLogs);
     throw err;
@@ -647,11 +855,844 @@ async function testEndToEndMockServer(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Mid-Turn Cancellation (P1 #2) & Close-During-Turn Serialization (P1 #3)
+// ---------------------------------------------------------------------------
+
+async function testCancelAndCloseSerialization(): Promise<void> {
+  console.log("[Test 6] Mid-turn client cancellation (P1 #2) and close-during-turn serialization (P1 #3)...");
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const pythonBin = findPython();
+  const slowServer = spawn(
+    pythonBin,
+    [
+      "-m",
+      "uvicorn",
+      "colab_qwen30b_vllm_server:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--log-level",
+      "warning",
+    ],
+    {
+      cwd: ML_DIR,
+      env: {
+        ...process.env,
+        MPP_MOCK_MODE: "1",
+        MPP_MOCK_TOKEN_DELAY_MS: "25",
+        MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
+        OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  try {
+    await waitForServer(baseUrl);
+
+    // 6a. Cancel Turn 1 right after first content token -> Turn 2 succeeds cleanly (no 409/502)
+    const cancelProxy = await startStarcastProxy({
+      providerUrl: baseUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 2,
+      maxTokensDefault: 32,
+      cadence: 8,
+      strictVouchers: true,
+      noOnchain: true,
+      logger: () => {},
+    });
+    try {
+      const ac = new AbortController();
+      const t1Resp = await fetch(`${cancelProxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ac.signal,
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 32,
+          stream: true,
+          messages: [{ role: "user", content: "Stream tokens then cancel after the first token." }],
+        }),
+      });
+      assert.equal(t1Resp.status, 200);
+      assert.ok(t1Resp.body, "Expected SSE stream body");
+
+      const reader = t1Resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let sawContent = false;
+      try {
+        while (!sawContent) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          for (const line of buf.split("\n")) {
+            if (line.startsWith("data: ") && line !== "data: [DONE]") {
+              const obj = JSON.parse(line.slice(6)) as {
+                choices?: Array<{ delta?: { content?: string } }>;
+              };
+              if (obj.choices?.[0]?.delta?.content) {
+                sawContent = true;
+                ac.abort();
+                break;
+              }
+            }
+          }
+        }
+      } catch {
+        // Expected AbortError when we abort mid-stream
+      }
+      assert.equal(sawContent, true, "Should have observed at least 1 token before aborting");
+
+      // Follow-up turn queued immediately behind Turn 1's graceful /stop + partial receipt drain!
+      const t2Resp = await fetch(`${cancelProxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 8,
+          stream: false,
+          messages: [{ role: "user", content: "Follow-up turn after cancelled turn." }],
+        }),
+      });
+      assert.equal(t2Resp.status, 200, "Follow-up turn after cancellation must succeed (no 409/502)");
+      const t2 = (await t2Resp.json()) as {
+        usage: { completion_tokens: number };
+        starcast: { turn_index: number; cumulative_tokens: number };
+      };
+      assert.equal(t2.usage.completion_tokens, 8);
+      assert.equal(t2.starcast.turn_index, 2);
+      assert.ok(
+        t2.starcast.cumulative_tokens > 8 && t2.starcast.cumulative_tokens < 40,
+        `Expected partial Turn 1 + 8 Turn 2 tokens, got ${t2.starcast.cumulative_tokens}`,
+      );
+    } finally {
+      await cancelProxy.shutdown();
+    }
+
+    // 6b. Trigger overlapping POST /v1/mpp/close + rejected Turn 2 while Turn 1 is actively streaming
+    const closeProxy = await startStarcastProxy({
+      providerUrl: baseUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 2,
+      maxTokensDefault: 24,
+      cadence: 8,
+      strictVouchers: true,
+      noOnchain: true,
+      logger: () => {},
+    });
+    try {
+      const t1Resp = await fetch(`${closeProxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 16,
+          stream: true,
+          messages: [{ role: "user", content: "Active streaming turn during close." }],
+        }),
+      });
+      assert.equal(t1Resp.status, 200);
+      assert.ok(t1Resp.body);
+
+      const reader = t1Resp.body.getReader();
+      const decoder = new TextDecoder();
+      let seenAll = "";
+      let triggeredClose = false;
+      let closePromise1: Promise<Response> | null = null;
+      let closePromise2: Promise<Response> | null = null;
+      let rejectedTurnPromise: Promise<Response> | null = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunkText = decoder.decode(value, { stream: true });
+        seenAll += chunkText;
+        if (!triggeredClose && seenAll.includes('"content":"Stellar"')) {
+          triggeredClose = true;
+          closePromise1 = fetch(`${closeProxy.baseUrl}/v1/mpp/close`, { method: "POST" });
+          closePromise2 = fetch(`${closeProxy.baseUrl}/v1/mpp/close`, { method: "POST" });
+          // Small yield so close transitions lifecycle -> "closing" before next request
+          await new Promise((r) => setTimeout(r, 20));
+          rejectedTurnPromise = fetch(`${closeProxy.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: "starcast",
+              max_tokens: 4,
+              stream: false,
+              messages: [{ role: "user", content: "Should be rejected while closing." }],
+            }),
+          });
+        }
+      }
+
+      assert.equal(triggeredClose, true);
+      assert.ok(closePromise1 && closePromise2 && rejectedTurnPromise);
+
+      const [c1Resp, c2Resp, rejResp] = await Promise.all([
+        closePromise1,
+        closePromise2,
+        rejectedTurnPromise,
+      ]);
+      assert.equal(rejResp.status, 409, "New turn during close must be rejected with HTTP 409");
+      assert.equal(c1Resp.status, 200);
+      assert.equal(c2Resp.status, 200);
+      const c1 = (await c1Resp.json()) as { cumulative_tokens: number };
+      const c2 = (await c2Resp.json()) as { cumulative_tokens: number };
+      assert.equal(c1.cumulative_tokens, 16, "Close must wait for active turn and report final 16 tokens");
+      assert.equal(c2.cumulative_tokens, 16, "Overlapping close must share the exact same final result");
+    } finally {
+      await closeProxy.shutdown();
+    }
+
+    console.log("  PASS: Graceful mid-turn cancellation and serialized overlapping close verified!");
+  } finally {
+    slowServer.kill("SIGTERM");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Unit & Synthetic Fixture Regression Tests
+//         (P1 #1 top_up unit return + sync retry, P1 #4 honest on-chain dispute,
+//          P1 #5 pending_provider_close, P1 #6 synthetic overcharge voucher rejection,
+//          P2 #8 VoidedFraudRefund accounting)
+// ---------------------------------------------------------------------------
+
+async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
+  console.log(
+    "[Test 7] Unit-return top_up + sync retry (P1 #1), synthetic overcharge (P1 #6), honest dispute (P1 #4), pending close (P1 #5), and VoidedFraudRefund (P2 #8)...",
+  );
+
+  // 7a. Direct test of StellarMppClient.topUp handling Soroban unit `()` return + getChannel readback (P1 #1)
+  {
+    const client = new StellarMppClient(createNetworkConfig({}));
+    const signer = Keypair.random();
+    const expectedRecord: StreamChannelRecord = {
+      channelId: 77n,
+      client: signer.publicKey(),
+      clientEd25519PkHex: bytesToHex(signer.rawPublicKey()),
+      provider: Keypair.random().publicKey(),
+      token: TESTNET_DEFAULTS.nativeXlmSacId,
+      modelSlot: 3,
+      deposit: 40_000_000n,
+      pricePerToken: 1000n,
+      challengeWindowLedgers: 20,
+      expiryLedger: 900_000,
+      openedAtMs: 1_700_000_000_000n,
+      status: "Open",
+      claimedTokens: 0n,
+      claimedAmount: 0n,
+      voucherSeq: 0n,
+      opmlJobId: 0n,
+      closeInitiatedLedger: 0,
+      closedAtMs: 0n,
+    };
+
+    let sawUnitParser = false;
+    (client as unknown as { executeCall: (opts: { parser: (v: unknown) => unknown }) => Promise<unknown> }).executeCall =
+      async (opts) => {
+        const parsed = opts.parser(undefined);
+        sawUnitParser = parsed === undefined;
+        return { value: parsed, txHash: "tx_unit_topup_ok", ledger: 500_000 };
+      };
+    (client as unknown as { getChannel: () => Promise<StreamChannelRecord> }).getChannel = async () =>
+      expectedRecord;
+
+    const topUpRes = await client.topUp({
+      clientSigner: signer,
+      channelId: 77n,
+      extraDepositStroops: 20_000_000n,
+    });
+    assert.equal(sawUnitParser, true, "topUp must parse Soroban unit () return");
+    assert.equal(topUpRes.txHash, "tx_unit_topup_ok");
+    assert.equal(topUpRes.channel?.deposit, 40_000_000n, "topUp must read back non-zero deposit via getChannel");
+  }
+
+  // 7b. Synthetic provider tests:
+  //     - P1 #6: overcharging interim token & overcharging receipt -> 0 vouchers signed!
+  //     - P1 #1: failed gateway topup sync -> TopUpSyncError preserves txHash & retry does NOT double-fund!
+  //     - P1 #4 / P1 #5 / P2 #8: honest dispute 0 contract calls, pending_provider_close, VoidedFraudRefund!
+  type ScenarioMode =
+    | "honest_4tok"
+    | "overcharge_interim"
+    | "overcharge_receipt"
+    | "exceed_max_tokens"
+    | "lost_receipt"
+    | "tampered_4tok";
+
+  let mode: ScenarioMode = "honest_4tok";
+  let topUpFailRemaining = 0;
+  let receivedVouchers: Array<Record<string, unknown>> = [];
+  const fakeWeightsRoot = "ab".repeat(32);
+  const honestLayers = Array.from({ length: 48 }, (_, i) => i.toString(16).padStart(64, "0"));
+  const tamperedLayers = honestLayers.map((h, i) =>
+    i >= 29 ? (0xf000 + i).toString(16).padStart(64, "0") : h,
+  );
+
+  const fakeProvider = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+
+    if (req.method === "GET" && urlPath === "/api/mpp/info") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          protocol: "stellar-mpp-stream-v1",
+          protocol_version: 30,
+          privacy_tier: "OPEN_TIER",
+          privacy_note: "test",
+          provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
+          channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+          opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
+          model_slot: 3,
+          model_id: "fake/qwen3-test",
+          num_layers: 48,
+          d_model: 2048,
+          quant_scheme: 1,
+          weights_root: fakeWeightsRoot,
+          price_per_token_stroops: 1000,
+          voucher_cadence_tokens: 1,
+          max_new_tokens_cap: 2048,
+          gpu_name: "synthetic",
+          device: "cpu",
+          ready: true,
+          mock_mode: true,
+          ed25519_backend: "test",
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/mpp/stream" && body.channel_id === undefined) {
+      res.writeHead(402, {
+        "Content-Type": "application/json",
+        "WWW-Authenticate": 'MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"',
+      });
+      res.end(
+        JSON.stringify({
+          error: "payment_required",
+          mpp_challenge: {
+            protocol: "stellar-mpp-stream-v1",
+            protocol_version: 30,
+            method: "stellar-channel",
+            privacy_tier: "OPEN_TIER",
+            provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
+            channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+            opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
+            model_slot: 3,
+            model_id: "fake/qwen3-test",
+            weights_root: fakeWeightsRoot,
+            price_per_token_stroops: 1000,
+            voucher_cadence_tokens: 1,
+            suggested_deposit_stroops: 20_000_000,
+            max_new_tokens_cap: 2048,
+          },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/mpp/voucher") {
+      receivedVouchers.push(body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          stream_id: body.stream_id,
+          channel_id: body.channel_id,
+          voucher_seq: body.voucher_seq,
+          cumulative_tokens: body.cumulative_tokens,
+          cumulative_amount_stroops: body.cumulative_amount_stroops,
+          verified_ed25519: true,
+          is_final_settlement_voucher: body.trace_root_hex !== ZERO_HASH_32_HEX,
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/mpp/channel/topup") {
+      if (topUpFailRemaining > 0) {
+        topUpFailRemaining -= 1;
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ detail: "transient gateway sync outage" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          channel_id: body.channel_id,
+          deposit_stroops: body.new_deposit_stroops,
+          remaining_stroops: body.new_deposit_stroops,
+          remaining_tokens: Math.floor(Number(body.new_deposit_stroops) / 1000),
+        }),
+      );
+      return;
+    }
+
+    if (
+      (req.method === "GET" && urlPath.startsWith("/api/mpp/dispute-bundle/")) ||
+      (req.method === "POST" && urlPath === "/api/mpp/dispute-bundle")
+    ) {
+      const requestedSid =
+        req.method === "POST" ? String(body.stream_id ?? "") : urlPath.split("/").pop() ?? "";
+      const isTampered = requestedSid.includes("tampered");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          stream_id: isTampered ? "stream_tampered" : "stream_honest",
+          channel_id: 99,
+          model_slot: 3,
+          model_id: "fake/qwen3-test",
+          num_layers: 48,
+          d_model: 2048,
+          quant_scheme: 1,
+          hash_scheme: "protocol25_poseidon2_bn254",
+          weights_root: fakeWeightsRoot,
+          prompt_hash: "11".repeat(32),
+          response_hash: "22".repeat(32),
+          worker_trace_root: isTampered ? "ee".repeat(32) : "dd".repeat(32),
+          honest_trace_root: "dd".repeat(32),
+          worker_layer_hashes: isTampered ? tamperedLayers : honestLayers,
+          honest_layer_hashes: honestLayers,
+          tampered: isTampered,
+          tampered_layer: 29,
+          tampered_row: 412,
+          layer_idx: 29,
+          row_idx: 412,
+          claimed_y_q10: isTampered ? 1500 : 1000,
+          computed_y_q10: 1000,
+          weight_proof: [],
+          trace_layer_proof: [],
+          output_row_proof: [],
+          fraud_proof: {
+            layer_idx: 29,
+            row_idx: 412,
+            d_model: 2048,
+            quant_scheme: 1,
+            input_max_abs_q10: 1024,
+            eff_scale: 1024,
+            claimed_y_q10: isTampered ? 1500 : 1000,
+            computed_y_q10: 1000,
+            input_qx_hex: "01".repeat(2048),
+            weight_row_hex: "01".repeat(2048),
+            output_rows_root: "33".repeat(32),
+            weight_proof: [],
+            trace_layer_proof: [],
+            output_row_proof: [],
+          },
+        }),
+      );
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/api/mpp/stream") {
+      const prior = Number(body.expected_prior_channel_tokens ?? 0);
+      const streamId = mode === "tampered_4tok" ? "stream_tampered" : "stream_honest";
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const sendEv = (ev: string, data: unknown) => {
+        res.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      sendEv("meta", {
+        stream_id: streamId,
+        channel_id: body.channel_id,
+        protocol: "stellar-mpp-stream-v1",
+        model_slot: 3,
+        model_id: "fake/qwen3-test",
+        weights_root: fakeWeightsRoot,
+        price_per_token_stroops: 1000,
+        deposit_stroops: body.deposit_stroops,
+        voucher_cadence_tokens: 1,
+        strict_vouchers: false,
+        max_new_tokens: body.max_new_tokens,
+        privacy_tier: "OPEN_TIER",
+        simulate_fraud: mode === "tampered_4tok",
+      });
+
+      if (mode === "overcharge_interim") {
+        // 1 token event claiming cumulative_tokens = prior + 2 on max_tokens=1!
+        sendEv("token", {
+          stream_id: streamId,
+          seq: 1,
+          token_text: "One",
+          turn_tokens: 1,
+          cumulative_tokens: prior + 2,
+          cumulative_amount_stroops: (prior + 2) * 1000,
+          elapsed_ms: 5,
+          in_think: false,
+          needs_voucher: true,
+        });
+        res.end();
+        return;
+      }
+
+      if (mode === "overcharge_receipt") {
+        sendEv("token", {
+          stream_id: streamId,
+          seq: 1,
+          token_text: "One",
+          turn_tokens: 1,
+          cumulative_tokens: prior + 1,
+          cumulative_amount_stroops: (prior + 1) * 1000,
+          elapsed_ms: 5,
+          in_think: false,
+          needs_voucher: false,
+        });
+        sendEv("receipt", {
+          stream_id: streamId,
+          channel_id: body.channel_id,
+          turn_index: 1,
+          turn_tokens: 1,
+          tokens_streamed: prior + 2,
+          channel_cumulative_tokens: prior + 2,
+          cumulative_amount_stroops: (prior + 2) * 1000,
+          channel_cumulative_amount_stroops: (prior + 2) * 1000,
+          finish_reason: "length",
+          model_slot: 3,
+          weights_root: fakeWeightsRoot,
+          prompt_hash: "11".repeat(32),
+          response_hash: "22".repeat(32),
+          trace_root: "dd".repeat(32),
+          layer_hashes: honestLayers,
+          elapsed_ms: 10,
+          tok_per_sec: 100,
+          bait_and_switch_tampered: false,
+          tampered_layer: 29,
+          tampered_row: 412,
+          full_text: "One",
+        });
+        res.end();
+        return;
+      }
+
+      if (mode === "exceed_max_tokens") {
+        for (let i = 1; i <= 2; i++) {
+          sendEv("token", {
+            stream_id: streamId,
+            seq: i,
+            token_text: `T${i}`,
+            turn_tokens: i,
+            cumulative_tokens: prior + i,
+            cumulative_amount_stroops: (prior + i) * 1000,
+            elapsed_ms: 5 * i,
+            in_think: false,
+            needs_voucher: false,
+          });
+        }
+        res.end();
+        return;
+      }
+
+      if (mode === "lost_receipt") {
+        sendEv("token", {
+          stream_id: streamId,
+          seq: 1,
+          token_text: "Partial",
+          turn_tokens: 1,
+          cumulative_tokens: prior + 1,
+          cumulative_amount_stroops: (prior + 1) * 1000,
+          elapsed_ms: 5,
+          in_think: false,
+          needs_voucher: false,
+        });
+        res.end();
+        return;
+      }
+
+      // Honest or tampered 4-token stream
+      for (let i = 1; i <= 4; i++) {
+        sendEv("token", {
+          stream_id: streamId,
+          seq: i,
+          token_text: `T${i}`,
+          turn_tokens: i,
+          cumulative_tokens: prior + i,
+          cumulative_amount_stroops: (prior + i) * 1000,
+          elapsed_ms: 5 * i,
+          in_think: false,
+          needs_voucher: false,
+        });
+      }
+      sendEv("receipt", {
+        stream_id: streamId,
+        channel_id: body.channel_id,
+        turn_index: 1,
+        turn_tokens: 4,
+        tokens_streamed: prior + 4,
+        channel_cumulative_tokens: prior + 4,
+        cumulative_amount_stroops: (prior + 4) * 1000,
+        channel_cumulative_amount_stroops: (prior + 4) * 1000,
+        finish_reason: "stop",
+        model_slot: 3,
+        weights_root: fakeWeightsRoot,
+        prompt_hash: "11".repeat(32),
+        response_hash: "22".repeat(32),
+        trace_root: mode === "tampered_4tok" ? "ee".repeat(32) : "dd".repeat(32),
+        layer_hashes: mode === "tampered_4tok" ? tamperedLayers : honestLayers,
+        elapsed_ms: 20,
+        tok_per_sec: 200,
+        bait_and_switch_tampered: mode === "tampered_4tok",
+        tampered_layer: 29,
+        tampered_row: 412,
+        full_text: "T1T2T3T4",
+      });
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => fakeProvider.listen(0, "127.0.0.1", () => resolve()));
+  const fakeAddr = fakeProvider.address();
+  assert.ok(fakeAddr && typeof fakeAddr !== "string");
+  const fakeUrl = `http://127.0.0.1:${fakeAddr.port}`;
+
+  try {
+    // Test P1 #6: overcharging interim token, overcharging receipt, and exceeding max_tokens -> 0 vouchers signed!
+    for (const badMode of ["overcharge_interim", "overcharge_receipt", "exceed_max_tokens"] as const) {
+      mode = badMode;
+      receivedVouchers = [];
+      const s = await MppChannelSession.init({
+        providerUrl: fakeUrl,
+        budgetXlm: 2,
+        maxTokensDefault: 1,
+        cadence: 1,
+        noOnchain: true,
+      });
+      await assert.rejects(
+        () =>
+          s.runTurn({
+            messages: [{ role: "user", content: "One token only." }],
+            maxTokens: 1,
+          }),
+        (err: unknown) => err instanceof VoucherIntegrityError,
+        `Mode ${badMode} must throw VoucherIntegrityError`,
+      );
+      assert.equal(
+        receivedVouchers.length,
+        0,
+        `Mode ${badMode} must sign ZERO vouchers when totals disagree or exceed max_tokens`,
+      );
+    }
+
+    // Test P1 #2 lost receipt: stream ends after 1 token with no receipt -> explicit desynced state
+    {
+      mode = "lost_receipt";
+      receivedVouchers = [];
+      const s = await MppChannelSession.init({
+        providerUrl: fakeUrl,
+        budgetXlm: 2,
+        maxTokensDefault: 8,
+        cadence: 8,
+        noOnchain: true,
+      });
+      await assert.rejects(
+        () => s.runTurn({ messages: [{ role: "user", content: "Drop before receipt." }], maxTokens: 8 }),
+        /without a final Poseidon2 receipt/,
+      );
+      const snap = s.getStatusSnapshot();
+      assert.equal(snap.ok, false);
+      assert.ok(snap.desynced_reason && snap.desynced_reason.includes("without a final Poseidon2 receipt"));
+      await assert.rejects(
+        () => s.runTurn({ messages: [{ role: "user", content: "Follow-up on desynced session." }], maxTokens: 8 }),
+        /out of sync/,
+      );
+    }
+
+    // Test P1 #1 (failed gateway sync retry without double-funding), P1 #4 (honest dispute 0 contract calls),
+    // and P1 #5 (default on-chain close without provider wallet -> pending_provider_close)!
+    {
+      mode = "honest_4tok";
+      receivedVouchers = [];
+      const s = await MppChannelSession.init({
+        providerUrl: fakeUrl,
+        budgetXlm: 2,
+        maxTokensDefault: 16,
+        cadence: 8,
+        noOnchain: true,
+      });
+      // Flip to simulated on-chain mode with stubbed StellarMppClient (no providerKeypair)
+      (s as unknown as { noOnchain: boolean }).noOnchain = false;
+      let openCalls = 0;
+      let topUpCalls = 0;
+      let disputeOnChainCalls = 0;
+      let coopCloseCalls = 0;
+
+      const stubStellar = s.stellar as unknown as Record<string, unknown>;
+      stubStellar.openChannel = async () => {
+        openCalls += 1;
+        return { channelId: 99n, txHash: "tx_open_99", ledger: 100 };
+      };
+      stubStellar.topUp = async () => {
+        topUpCalls += 1;
+        return {
+          txHash: `tx_topup_${topUpCalls}`,
+          ledger: 101,
+          channel: {
+            channelId: 99n,
+            deposit: 40_000_000n,
+            expiryLedger: 987654,
+            status: "Open",
+          },
+        };
+      };
+      stubStellar.getChannel = async () => ({
+        channelId: 99n,
+        deposit: s.depositStroops,
+        expiryLedger: 987654,
+        status: "Open",
+      });
+      stubStellar.submitInference = async () => {
+        disputeOnChainCalls += 1;
+        throw new Error("Should not call submitInference on honest turn");
+      };
+      stubStellar.cooperativeClose = async () => {
+        coopCloseCalls += 1;
+        throw new Error("Should not call cooperativeClose without providerKeypair");
+      };
+
+      await s.runTurn({ messages: [{ role: "user", content: "Honest turn 1." }], maxTokens: 16 });
+      assert.equal(openCalls, 1);
+
+      // Simulate gateway 503 on top-up sync after confirmed on-chain tx
+      topUpFailRemaining = 1;
+      await assert.rejects(
+        () => s.topUp(2),
+        (err: unknown) =>
+          err instanceof TopUpSyncError &&
+          err.txHash === "tx_topup_1" &&
+          err.confirmedDepositStroops === 40_000_000n,
+      );
+      assert.equal(topUpCalls, 1);
+      assert.equal(s.depositStroops, 40_000_000n);
+
+      // Retry sync only -> succeeds without submitting a second on-chain top_up!
+      const retried = await s.topUp(undefined, { syncOnly: true });
+      assert.equal(topUpCalls, 1, "Retry must NOT double-fund on-chain");
+      assert.equal(retried.retriedSyncOnly, true);
+      assert.equal(retried.txHash, "tx_topup_1");
+      assert.equal(retried.newDepositStroops, 40_000_000n);
+      assert.equal(retried.gatewaySynced, true);
+
+      // Disputing honest turn -> 0 on-chain calls!
+      const honestDispute = await s.disputeTurn();
+      assert.equal(honestDispute.disputed, false);
+      assert.equal(honestDispute.discrepancyFound, false);
+      assert.equal(honestDispute.convergedLayer, null);
+      assert.equal(honestDispute.rounds, 0);
+      assert.equal(disputeOnChainCalls, 0);
+
+      // Default close without providerKeypair -> pending_provider_close (NOT falsely settled!)
+      const closed = await s.close();
+      assert.equal(coopCloseCalls, 0);
+      assert.equal(closed.settledOnChain, false);
+      assert.equal(closed.settlementState, "pending_provider_close");
+      assert.equal(closed.settledPaidStroops, null);
+      assert.equal(closed.settledRefundStroops, null);
+      assert.equal(closed.usageAmountStroops, 4_000n);
+      assert.equal(closed.expectedRefundStroops, 39_996_000n);
+      assert.equal(closed.expiryLedger, 987654);
+      assert.ok(closed.note.includes("pending provider close"));
+      assert.ok(closed.note.includes("emergency_refund"));
+    }
+
+    // Test P2 #8: VoidedFraudRefund sets settled paid = 0 and refund = 100% of deposit in status AND close!
+    {
+      mode = "tampered_4tok";
+      receivedVouchers = [];
+      const providerKp = Keypair.random();
+      const s = await MppChannelSession.init({
+        providerUrl: fakeUrl,
+        budgetXlm: 2,
+        maxTokensDefault: 16,
+        cadence: 8,
+        noOnchain: true,
+        providerWalletSecret: providerKp.secret(),
+      });
+      (s as unknown as { noOnchain: boolean }).noOnchain = false;
+
+      let lo = 0;
+      let hi = 47;
+      const stubStellar = s.stellar as unknown as Record<string, unknown>;
+      stubStellar.openChannel = async () => ({ channelId: 100n, txHash: "tx_open_100", ledger: 200 });
+      stubStellar.submitInference = async () => ({ jobId: 55n, txHash: "tx_submit_55", ledger: 201 });
+      stubStellar.initiateClose = async () => ({ txHash: "tx_init_close", ledger: 202, value: {} });
+      stubStellar.openDispute = async () => ({ txHash: "tx_open_disp", ledger: 203, value: { lo, hi, round: 0 } });
+      stubStellar.workerCommitMid = async () => ({ txHash: "tx_mid", ledger: 204, value: {} });
+      stubStellar.challengerSelectHalf = async (p: { agreesWithMid: boolean }) => {
+        const mid = Math.floor((lo + hi) / 2);
+        if (p.agreesWithMid) lo = mid + 1;
+        else hi = mid;
+        return { txHash: "tx_sel", ledger: 205, value: { lo, hi, round: 1 } };
+      };
+      stubStellar.resolveSingleRowFraud = async () => ({
+        txHash: "tx_slash_55",
+        ledger: 206,
+        value: { fraudProven: true, layerIdx: 29, rowIdx: 412, slashedStake: 100_000_000n },
+      });
+      stubStellar.settleChannel = async () => ({
+        txHash: "tx_void_refund",
+        ledger: 207,
+        value: {
+          channelId: 100n,
+          deposit: 20_000_000n,
+          expiryLedger: 900_000,
+          status: "VoidedFraudRefund",
+        },
+      });
+
+      await s.runTurn({ messages: [{ role: "user", content: "Tampered 4-token turn." }], maxTokens: 16 });
+      const disp = await s.disputeTurn();
+      assert.equal(disp.disputed, true);
+      assert.equal(disp.dryRun, false);
+      assert.equal(disp.convergedLayer, 29);
+      assert.equal(disp.settledChannel?.status, "VoidedFraudRefund");
+
+      const snap = s.getStatusSnapshot();
+      assert.equal(snap.settlement_state, "settled_fraud_refund");
+      assert.equal(snap.settled_on_chain, true);
+      assert.equal(snap.usage_xlm, "0.0004");
+      assert.equal(snap.spent_xlm, "0");
+      assert.equal(snap.settled_paid_xlm, "0");
+      assert.equal(snap.settled_refund_xlm, "2");
+      assert.equal(snap.remaining_xlm, "2");
+
+      const afterClose = await s.close();
+      assert.equal(afterClose.alreadyClosed, true);
+      assert.equal(afterClose.settledOnChain, true);
+      assert.equal(afterClose.settlementState, "settled_fraud_refund");
+      assert.equal(afterClose.settledPaidStroops, 0n);
+      assert.equal(afterClose.settledRefundStroops, 20_000_000n);
+      assert.equal(afterClose.usageAmountStroops, 4_000n);
+    }
+
+    console.log(
+      "  PASS: Unit top_up readback, sync-only retry, 0-voucher overcharge guard, honest dispute 0-tx guard, pending_provider_close, and VoidedFraudRefund 100% refund all verified!",
+    );
+  } finally {
+    await new Promise<void>((resolve) => fakeProvider.close(() => resolve()));
+  }
+}
+
 async function main(): Promise<void> {
   console.log("=== starcast CLI Verification Suite ===");
   testVoucherParityWithPython();
   testPrivacyGuard();
   await testEndToEndMockServer();
+  await testCancelAndCloseSerialization();
+  await testAccountingSettlementAndVoucherIntegrity();
   console.log("\nALL CLI TESTS PASSED!");
 }
 

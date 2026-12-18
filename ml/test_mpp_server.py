@@ -314,6 +314,7 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     rec1 = run_turn(m1, max_tokens=16, simulate_fraud=False, expected_prior=0)
     assert rec1["turn_index"] == 1
     assert rec1["channel_cumulative_tokens"] == 16
+    assert rec1["finish_reason"] == "length"
     assert rec1["bait_and_switch_tampered"] is False
 
     # Top-up deposit on channel
@@ -321,14 +322,16 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     topup = client.post("/api/mpp/channel/topup", json={"channel_id": channel_id, "new_deposit_stroops": deposit})
     assert topup.status_code == 200 and topup.json()["deposit_stroops"] == deposit
 
-    # Turn 2 tampered at L29 R412
+    # Turn 2 tampered at L29 R412 (max_tokens=64 exceeds 41-token mock body -> finish_reason="stop")
     m2 = m1 + [
         {"role": "assistant", "content": rec1["full_text"]},
         {"role": "user", "content": "Simulate bait-and-switch at L29."},
     ]
-    rec2 = run_turn(m2, max_tokens=16, simulate_fraud=True, expected_prior=16)
+    rec2 = run_turn(m2, max_tokens=64, simulate_fraud=True, expected_prior=16)
     assert rec2["turn_index"] == 2
-    assert rec2["channel_cumulative_tokens"] == 32
+    assert rec2["turn_tokens"] == 41
+    assert rec2["channel_cumulative_tokens"] == 57
+    assert rec2["finish_reason"] == "stop"
     assert rec2["bait_and_switch_tampered"] is True
 
     # Verify 5-round bisection converges to L29 and all 3 BN254 Poseidon2 proofs validate

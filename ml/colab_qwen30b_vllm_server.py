@@ -415,7 +415,7 @@ def _mock_weight_row(layer_idx: int, row_idx: int) -> Tuple[np.ndarray, int]:
     return w, int(scale)
 
 
-def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> List[str]:
+def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> Tuple[List[str], str]:
     base = [
         "Stellar", " Protocol", " 30", " MPP", " payment", " channels", " stream", " AI",
         " tokens", " at", " zero", " gas", " per", " token", " using", " off-chain",
@@ -424,15 +424,9 @@ def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> List[str]:
         " with", " native", " Protocol", " 25", " BN254", " Poseidon2", " fraud",
         " proofs", " for", " exact", " slashing.",
     ]
-    out: List[str] = []
-    idx = 0
-    while len(out) < max_new_tokens:
-        if idx < len(base):
-            out.append(base[idx])
-        else:
-            out.append(f" [{idx}]")
-        idx += 1
-    return out
+    if max_new_tokens < len(base):
+        return base[:max_new_tokens], "length"
+    return list(base), "stop"
 
 
 class Qwen30BMppRuntime:
@@ -1233,15 +1227,20 @@ async def mpp_stream(req: MppStreamRequest):
         )
 
         try:
+            upstream_finish_reason: Optional[str] = None
+
             async def iter_tokens():
+                nonlocal upstream_finish_reason
                 if runtime.mock_mode:
                     delay_ms = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2"))
-                    for mock_tok in _mock_stream_tokens(prompt, effective_max_tokens):
+                    mock_tokens, mock_finish = _mock_stream_tokens(prompt, effective_max_tokens)
+                    for mock_tok in mock_tokens:
                         if state.stop_requested:
                             break
                         if delay_ms > 0:
                             await asyncio.sleep(delay_ms / 1000.0)
                         yield mock_tok
+                    upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                     return
 
                 assert httpx is not None, "httpx package is required for live vLLM mode"
@@ -1274,6 +1273,9 @@ async def mpp_stream(req: MppStreamRequest):
                             choices = chunk_obj.get("choices") or []
                             if not choices:
                                 continue
+                            fr = choices[0].get("finish_reason")
+                            if fr:
+                                upstream_finish_reason = str(fr)
                             delta = choices[0].get("delta") or {}
                             tok = delta.get("content")
                             if tok:
@@ -1341,6 +1343,11 @@ async def mpp_stream(req: MppStreamRequest):
                 yield frame
 
             total = prior + seq
+            finish_reason = (
+                "stop"
+                if state.stop_requested
+                else (upstream_finish_reason or ("length" if seq >= effective_max_tokens else "stop"))
+            )
             accounting = {
                 **turn,
                 "turn_tokens": seq,
@@ -1350,6 +1357,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "channel_cumulative_amount_stroops": total * price,
                 "cumulative_amount_stroops": total * price,
                 "stopped": state.stop_requested,
+                "finish_reason": finish_reason,
                 "latest_voucher": state.latest_voucher,
             }
             receipt_payload = {

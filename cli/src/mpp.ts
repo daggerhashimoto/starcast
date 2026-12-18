@@ -123,6 +123,7 @@ export interface MppReceiptEvent {
   channel_cumulative_tokens?: number;
   channel_cumulative_amount_stroops?: number;
   stopped?: boolean;
+  finish_reason?: string;
   model_slot: number;
   weights_root: string;
   prompt_hash: string;

@@ -735,16 +735,22 @@ export class StellarMppClient {
     clientSigner: Keypair;
     channelId: bigint | number;
     extraDepositStroops: bigint;
-  }): Promise<{ channel: StreamChannelRecord; txHash: string; ledger: number | null }> {
+  }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "mpp-stream-channel",
       contractId: this.config.mppChannelId,
       method: "top_up",
       args: [u64ScVal(params.channelId), i128ScVal(params.extraDepositStroops)],
       signer: params.clientSigner,
-      parser: parseStreamChannel,
+      parser: () => undefined,
     });
-    return { channel: res.value, txHash: res.txHash, ledger: res.ledger };
+    let channel: StreamChannelRecord | null = null;
+    try {
+      channel = await this.getChannel(params.channelId, params.clientSigner.publicKey());
+    } catch {
+      // Non-fatal: on-chain top_up confirmed; caller preserves txHash and advances balance locally.
+    }
+    return { channel, txHash: res.txHash, ledger: res.ledger };
   }
 
   async getChannel(
