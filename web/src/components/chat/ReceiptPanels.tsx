@@ -86,7 +86,9 @@ export function ReplyReceipt({ chat, nav }: Props) {
           <strong>Model trace</strong>
           <span className="sc-small">{r.layer_hashes.length} layers</span>
         </div>
-        <LayerTrace layer={r.tampered_layer ?? undefined} />
+        <LayerTrace
+          layer={r.bait_and_switch_tampered ? (r.tampered_layer ?? undefined) : undefined}
+        />
         <p>
           The final voucher links the reply to these 48 layer hashes. It records what the provider
           returned.

@@ -156,8 +156,9 @@ export async function launchTestServer() {
       channel_cumulative_tokens: total,
       tokens_streamed: total,
       bait_and_switch_tampered: p.simulate_fraud,
-      tampered_layer: p.simulate_fraud ? p.fraud_layer : null,
-      tampered_row: p.simulate_fraud ? p.fraud_row : null,
+      // The live gateway reports the audited coordinates even for honest replies.
+      tampered_layer: p.fraud_layer,
+      tampered_row: p.fraud_row,
       prompt_hash: hash(p.messages.at(-1).content),
       trace_root: hash(stream_id),
       response_hash: hash(state.wrongHash ? "wrong" : full_text.trim()),

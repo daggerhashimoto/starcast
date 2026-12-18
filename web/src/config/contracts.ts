@@ -20,8 +20,7 @@ export const DEFAULT_DEEPSEEK_WEIGHTS_ROOT =
   "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87";
 export const DEFAULT_PROVIDER_ADDRESS =
   "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV";
-export const DEFAULT_OPML_WORKER_URL =
-  "https://birmingham-language-barriers-formats.trycloudflare.com";
+export const DEFAULT_OPML_WORKER_URL = "https://starcast-gateway.0ai.run";
 
 // Archived R&D Testnet contracts (preserved for interactive reproducibility)
 export const DEFAULT_ENGINE_ID =

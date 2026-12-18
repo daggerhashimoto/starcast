@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { lazy, memo, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { formatStroopsToXlm as xlm } from "../config/contracts";
 import type { ChatController } from "../lib/useChats";
 import type { ChatTurn } from "../lib/mppChat";
@@ -13,7 +13,12 @@ import { useSearchJump } from "./chat/search";
 import type { Navigation } from "./chat/navigation";
 import "./MppStreamWorkbench.css";
 
-const Answer = lazy(() => import("./chat/Answer"));
+const PlainAnswer = memo(function PlainAnswer({ text }: { text: string }) {
+  return <div className="sc-plain">{text}</div>;
+});
+
+// A failed Markdown download must not unmount an active payment channel.
+const Answer = lazy(() => import("./chat/Answer").catch(() => ({ default: PlainAnswer })));
 
 interface ChatProps {
   chat: ChatController;
@@ -192,7 +197,7 @@ function Conversation({
                 <p dir="auto">{turn.prompt}</p>
               </div>
               <Assistant />
-              <Suspense fallback={<div className="sc-plain">{turn.answer}</div>}>
+              <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
             </article>
@@ -243,7 +248,7 @@ function Conversation({
                 )}
                 <Assistant working={streaming} />
                 {turn.answer ? (
-                  <Suspense fallback={<div className="sc-plain">{turn.answer}</div>}>
+                  <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                     <Answer text={turn.answer} streaming={streaming} />
                   </Suspense>
                 ) : (

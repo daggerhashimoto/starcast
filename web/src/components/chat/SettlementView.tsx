@@ -75,8 +75,9 @@ export function SettlementView({
   const dispute = example || !!state?.bundle;
   const verdict = example ? recorded.verdict : state?.verdict;
   const refunded = example || result?.status === "VoidedFraudRefund";
-  const layer = verdict?.layerIdx ?? state?.receipt.tampered_layer ?? undefined;
-  const row = verdict?.rowIdx ?? state?.receipt.tampered_row;
+  const disputedReceipt = dispute ? state?.receipt : undefined;
+  const layer = verdict?.layerIdx ?? disputedReceipt?.tampered_layer ?? undefined;
+  const row = verdict?.rowIdx ?? disputedReceipt?.tampered_row;
   const bounds = !done ? state?.dispute : undefined;
   const rounds = example
     ? recorded.rounds

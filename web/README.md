@@ -6,7 +6,7 @@ Starcast streams Qwen3 conversations through payment channels on Stellar Testnet
 
 Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the URL Vite prints.
 
-To connect a Qwen3 gateway, select **Stellar Testnet** in the header and enter its base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. The default tunnel can expire. A `?worker=` URL overrides the saved setting on reload.
+New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the header and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
 
 If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
 

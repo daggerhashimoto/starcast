@@ -146,6 +146,7 @@ test("opens once, renders the stream, keeps context and settles the channel", as
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), answer);
   }
   await page.locator(".sc-receipt").click();
+  await dialog(page).getByRole("img", { name: "48 model layers", exact: true }).waitFor();
   await button(dialog(page), "Check signature").click();
   await dialog(page).getByText("Signature valid").waitFor();
   await button(dialog(page), "Hashes and vouchers").click();
@@ -182,10 +183,30 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
   assert.equal(await page.locator("[data-layer]").count(), 48);
+  await page.getByRole("img", { name: "48 model layers", exact: true }).waitFor();
   await button(page, "Chat").click();
   await page.getByText("This channel has settled.").waitFor();
   assert.equal(await input(page).count(), 0);
 });
+test("a missing answer renderer still lets the user read, verify and settle a reply", async (t) => {
+  const page = await visit(t);
+  const renderer = "**/src/components/chat/Answer.tsx*";
+  await page.route(renderer, (route) => route.abort());
+  server.state.reply = "One **payment**.\nKeep <em>this</em> literal.";
+  await send(page, "How does settlement work?");
+  await page.locator(".sc-receipt").waitFor();
+  await page.locator('.sc-live[aria-busy="false"]').waitFor();
+  assert.equal(await page.locator(".sc-plain").textContent(), server.state.reply);
+  await page.locator(".sc-receipt").click();
+  await button(dialog(page), "Check signature").click();
+  await dialog(page).getByText("Signature valid").waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  assert.equal(server.state.streams.length, 1);
+});
+
 test("phone layout, keyboard, drafts, chat search, rename and switching", async (t) => {
   const page = await visit(t, 390, 844);
   const gateway = server.state;
@@ -284,6 +305,11 @@ test("dispute UI uses the selected layer and row, then displays the full refund"
   await send(page, "Test the trace");
   await received(page);
   assert.equal(server.state.streams[0].max_new_tokens, 144);
+  await page.locator(".sc-receipt").click();
+  await dialog(page)
+    .getByRole("img", { name: /layer 6 highlighted/ })
+    .waitFor();
+  await button(dialog(page), "Close panel").click();
   await button(page, "Dispute").click();
   await button(dialog(page), "Prove mismatch").click();
   await page.getByText("Full deposit returned", { exact: true }).waitFor();
