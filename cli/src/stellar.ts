@@ -176,6 +176,11 @@ export interface TxResult<T> {
   ledger: number | null;
 }
 
+export type TxLookupResult<T> =
+  | { status: "SUCCESS"; value: T; txHash: string; ledger: number | null }
+  | { status: "NOT_FOUND"; txHash: string }
+  | { status: "FAILED"; txHash: string; detail: string };
+
 export class SorobanCallError extends Error {
   readonly contractLabel: string;
   readonly code: number | null;
@@ -517,6 +522,7 @@ export class StellarMppClient {
     args: xdr.ScVal[];
     signer: Keypair;
     additionalSigners?: Keypair[];
+    onSubmitted?: (txHash: string) => void;
     parser: (nativeVal: unknown) => T;
   }): Promise<TxResult<T>> {
     const contract = new Contract(params.contractId);
@@ -639,14 +645,28 @@ export class StellarMppClient {
     }
 
     const txHash = sendRes.hash;
-    let finalRes: rpc.Api.GetTransactionResponse = await this.server.getTransaction(txHash);
-    for (
-      let attempt = 0;
-      attempt < 45 && finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
-      attempt++
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+    params.onSubmitted?.(txHash);
+
+    let finalRes: rpc.Api.GetTransactionResponse;
+    try {
       finalRes = await this.server.getTransaction(txHash);
+      for (
+        let attempt = 0;
+        attempt < 45 && finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+        attempt++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        finalRes = await this.server.getTransaction(txHash);
+      }
+    } catch (pollErr) {
+      if (pollErr instanceof SorobanCallError) {
+        throw pollErr;
+      }
+      throw new SorobanCallError({
+        message: `Transaction ${txHash} submitted, but confirmation lookup failed: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
+        contractLabel: params.contractLabel,
+        txHash,
+      });
     }
 
     if (finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
@@ -674,6 +694,40 @@ export class StellarMppClient {
       txHash,
       ledger: finalRes.ledger ?? null,
     };
+  }
+
+  async lookupTransaction<T>(
+    txHash: string,
+    parser: (nativeVal: unknown) => T,
+  ): Promise<TxLookupResult<T>> {
+    const res = await this.server.getTransaction(txHash);
+    if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      return { status: "NOT_FOUND", txHash };
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      let detail = "On-chain transaction execution failed.";
+      try {
+        detail = res.resultXdr.result.type;
+      } catch {
+        // keep fallback
+      }
+      return { status: "FAILED", txHash, detail };
+    }
+    const retval = res.returnValue;
+    const value = retval ? parser(scValToNative(retval)) : parser(undefined);
+    return { status: "SUCCESS", value, txHash, ledger: res.ledger ?? null };
+  }
+
+  async lookupOpenChannelTx(txHash: string): Promise<TxLookupResult<bigint>> {
+    return this.lookupTransaction(txHash, (v) => toBigInt(v));
+  }
+
+  async lookupTopUpTx(txHash: string): Promise<TxLookupResult<undefined>> {
+    return this.lookupTransaction(txHash, () => undefined);
+  }
+
+  async lookupSubmitInferenceTx(txHash: string): Promise<TxLookupResult<bigint>> {
+    return this.lookupTransaction(txHash, (v) => toBigInt(v));
   }
 
   // -------------------------------------------------------------------------
@@ -707,6 +761,7 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
+    onSubmitted?: (txHash: string) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -726,6 +781,7 @@ export class StellarMppClient {
         u32ScVal(params.ttlLedgers ?? TESTNET_DEFAULTS.defaultTtlLedgers),
       ],
       signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
@@ -735,6 +791,7 @@ export class StellarMppClient {
     clientSigner: Keypair;
     channelId: bigint | number;
     extraDepositStroops: bigint;
+    onSubmitted?: (txHash: string) => void;
   }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "mpp-stream-channel",
@@ -742,6 +799,7 @@ export class StellarMppClient {
       method: "top_up",
       args: [u64ScVal(params.channelId), i128ScVal(params.extraDepositStroops)],
       signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
       parser: () => undefined,
     });
     let channel: StreamChannelRecord | null = null;
@@ -916,6 +974,20 @@ export class StellarMppClient {
     });
   }
 
+  async getOpmlDispute(
+    jobId: bigint | number,
+    sourceAddress?: string,
+  ): Promise<OpmlDisputeStateRecord> {
+    return this.simulateCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "get_dispute",
+      args: [u64ScVal(jobId)],
+      sourceAddress,
+      parser: parseDisputeState,
+    });
+  }
+
   async getChallengerRewards(challengerAddress: string): Promise<bigint> {
     return this.simulateCall({
       contractLabel: "opml-judge",
@@ -935,6 +1007,7 @@ export class StellarMppClient {
     traceRootHex: string;
     stakeStroops: bigint;
     signer: Keypair;
+    onSubmitted?: (txHash: string) => void;
   }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "opml-judge",
@@ -949,6 +1022,7 @@ export class StellarMppClient {
         i128ScVal(params.stakeStroops),
       ],
       signer: params.signer,
+      onSubmitted: params.onSubmitted,
       parser: (v) => toBigInt(v),
     });
     return { jobId: res.value, txHash: res.txHash, ledger: res.ledger };

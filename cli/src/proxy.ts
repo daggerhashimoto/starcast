@@ -372,12 +372,22 @@ export async function startStarcastProxy(
           note: closed.note,
         });
       } catch (err) {
+        const snap = session.getStatusSnapshot();
+        const extra =
+          snap.unreconciled_voucher_seq !== null
+            ? {
+                unreconciled_voucher_seq: snap.unreconciled_voucher_seq,
+                unreconciled_tokens: snap.unreconciled_tokens,
+                unreconciled_xlm: snap.unreconciled_xlm,
+              }
+            : undefined;
         sendOpenAiError(
           res,
           500,
           err instanceof Error ? err.message : String(err),
           "server_error",
           "close_failed",
+          extra,
         );
       }
       return;

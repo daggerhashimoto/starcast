@@ -37,10 +37,12 @@ import {
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets, type PrivacyScanResult } from "./privacy.js";
 import {
+  SorobanCallError,
   StellarMppClient,
   fundWithFriendbot,
   resolveOrCreateWallet,
   type OpmlFraudVerdictRecord,
+  type OpmlJobRecord,
   type OpmlModelConfigRecord,
   type StreamChannelRecord,
 } from "./stellar.js";
@@ -117,6 +119,19 @@ function parseNonNegBigInt(val: unknown, label: string): bigint {
   throw new VoucherIntegrityError(`Invalid ${label} from provider: ${String(val)}`);
 }
 
+function extractTxHashFromError(err: unknown): string | null {
+  if (err instanceof SorobanCallError && err.txHash) {
+    return err.txHash;
+  }
+  if (err && typeof err === "object" && "txHash" in err) {
+    const raw = (err as { txHash?: unknown }).txHash;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  return null;
+}
+
 export type SessionLifecycle = "open" | "disputing" | "closing" | "closed";
 
 export type SettlementState =
@@ -133,6 +148,8 @@ export interface ActiveDisputeState {
   turnIndex: number;
   streamId: string;
   bundle: MppDisputeBundle;
+  submitTxHash: string | null;
+  submitViaRpc: boolean;
   jobId: bigint | null;
   closeInitiated: boolean;
   disputeOpened: boolean;
@@ -308,9 +325,12 @@ export class MppChannelSession {
   lifecycle: SessionLifecycle = "open";
   settledSummary: SettledSummary | null = null;
 
+  private pendingOpenTxHash: string | null = null;
   private pendingTopUpReconciliation: {
     txHash: string | null;
     expectedMinDepositStroops: bigint;
+    txConfirmed: boolean;
+    txSubmittedViaRpc: boolean;
     ledgerConfirmedReadback: boolean;
     gatewaySynced: boolean;
   } | null = null;
@@ -499,9 +519,18 @@ export class MppChannelSession {
       closed: this.lifecycle === "closed",
       no_onchain: this.noOnchain,
       desynced_reason: this.desyncedReason,
+      pending_open_tx: this.pendingOpenTxHash,
       unreconciled_voucher_seq:
         this.pendingFinalVoucherCandidate !== null
           ? Number(this.pendingFinalVoucherCandidate.voucher.voucherSeq)
+          : null,
+      unreconciled_tokens:
+        this.pendingFinalVoucherCandidate !== null
+          ? Number(this.pendingFinalVoucherCandidate.voucher.cumulativeTokens)
+          : null,
+      unreconciled_xlm:
+        this.pendingFinalVoucherCandidate !== null
+          ? formatStroopsToXlm(this.pendingFinalVoucherCandidate.voucher.cumulativeAmountStroops)
           : null,
       active_dispute_job_id:
         this.activeDispute?.jobId !== null && this.activeDispute?.jobId !== undefined
@@ -567,6 +596,29 @@ export class MppChannelSession {
     };
   }
 
+  private async recoverPendingOpenTx(): Promise<bigint | null> {
+    if (!this.pendingOpenTxHash) return null;
+    const txHash = this.pendingOpenTxHash;
+    const lookup = await this.stellar.lookupOpenChannelTx(txHash);
+    if (lookup.status === "SUCCESS") {
+      this.channelId = lookup.value;
+      this.openedTxHash = lookup.txHash;
+      this.openedLedger = lookup.ledger;
+      this.pendingOpenTxHash = null;
+      this.log(`Recovered opened Stellar Testnet channel #${lookup.value} (tx ${lookup.txHash})`);
+      return lookup.value;
+    }
+    if (lookup.status === "FAILED") {
+      this.pendingOpenTxHash = null;
+      return null;
+    }
+    throw new SorobanCallError({
+      message: `Previous open_channel transaction ${txHash} is still pending confirmation; retry later without opening a duplicate channel.`,
+      contractLabel: "mpp-stream-channel",
+      txHash,
+    });
+  }
+
   async ensureOpen(): Promise<bigint> {
     if (this.lifecycle !== "open") {
       throw new SessionClosedError(this.lifecycle);
@@ -586,21 +638,44 @@ export class MppChannelSession {
         );
         return mockId;
       }
+
+      // Recover an earlier open_channel submission whose confirmation poll failed BEFORE authorizing a new tx.
+      if (this.pendingOpenTxHash) {
+        const recoveredId = await this.recoverPendingOpenTx();
+        if (recoveredId !== null) {
+          return recoveredId;
+        }
+      }
+
       this.log(
         `Opening Stellar MPP channel (${formatStroopsToXlm(this.depositStroops)} XLM, slot #${this.modelSlot})...`,
       );
-      const opened = await this.stellar.openChannel({
-        clientSigner: this.clientKeypair,
-        providerAddress: this.providerAddress,
-        modelSlot: this.modelSlot,
-        depositStroops: this.depositStroops,
-        pricePerTokenStroops: this.pricePerTokenStroops,
-      });
-      this.channelId = opened.channelId;
-      this.openedTxHash = opened.txHash;
-      this.openedLedger = opened.ledger;
-      this.log(`Opened Stellar Testnet channel #${opened.channelId} (tx ${opened.txHash})`);
-      return opened.channelId;
+      try {
+        const opened = await this.stellar.openChannel({
+          clientSigner: this.clientKeypair,
+          providerAddress: this.providerAddress,
+          modelSlot: this.modelSlot,
+          depositStroops: this.depositStroops,
+          pricePerTokenStroops: this.pricePerTokenStroops,
+          onSubmitted: (txHash) => {
+            this.pendingOpenTxHash = txHash;
+          },
+        });
+        this.pendingOpenTxHash = null;
+        this.channelId = opened.channelId;
+        this.openedTxHash = opened.txHash;
+        this.openedLedger = opened.ledger;
+        this.log(`Opened Stellar Testnet channel #${opened.channelId} (tx ${opened.txHash})`);
+        return opened.channelId;
+      } catch (err) {
+        if (!this.pendingOpenTxHash) {
+          const maybeHash = extractTxHashFromError(err);
+          if (maybeHash) {
+            this.pendingOpenTxHash = maybeHash;
+          }
+        }
+        throw err;
+      }
     })();
     try {
       return await this.openPromise;
@@ -669,14 +744,41 @@ export class MppChannelSession {
   }
 
   /**
-   * Reconcile a confirmed on-chain top-up whose readback was stale or whose gateway sync failed,
-   * without submitting another on-chain transaction.
+   * Reconcile a submitted or confirmed on-chain top-up whose confirmation poll failed, readback
+   * was stale, or gateway sync failed, without submitting another on-chain transaction.
    */
   private async reconcilePendingTopUp(): Promise<SessionTopUpResult | null> {
     const pending = this.pendingTopUpReconciliation;
     if (!pending) return null;
     if (this.channelId === null) {
       throw new Error("Pending top-up reconciliation has no channel ID.");
+    }
+
+    if (!pending.txConfirmed && pending.txHash && pending.txSubmittedViaRpc && !this.noOnchain) {
+      let lookup;
+      try {
+        lookup = await this.stellar.lookupTopUpTx(pending.txHash);
+      } catch (err) {
+        throw new TopUpSyncError(
+          `Unable to look up submitted top_up tx ${pending.txHash}: ${err instanceof Error ? err.message : String(err)}. Retry sync without submitting another top_up.`,
+          pending.txHash,
+          pending.expectedMinDepositStroops,
+        );
+      }
+      if (lookup.status === "FAILED") {
+        this.pendingTopUpReconciliation = null;
+        throw new Error(
+          `Previous top_up transaction ${pending.txHash} failed on-chain (${lookup.detail}); no deposit was added.`,
+        );
+      }
+      if (lookup.status === "NOT_FOUND") {
+        throw new TopUpSyncError(
+          `Submitted top_up tx ${pending.txHash} is still pending ledger confirmation. Retry sync without submitting another top_up.`,
+          pending.txHash,
+          pending.expectedMinDepositStroops,
+        );
+      }
+      pending.txConfirmed = true;
     }
 
     if (!pending.ledgerConfirmedReadback && !this.noOnchain) {
@@ -699,6 +801,7 @@ export class MppChannelSession {
       }
       this.depositStroops = ch.deposit;
       pending.expectedMinDepositStroops = ch.deposit;
+      pending.txConfirmed = true;
       pending.ledgerConfirmedReadback = true;
     }
 
@@ -730,11 +833,28 @@ export class MppChannelSession {
     };
   }
 
+  private applyFreshDepositFromChannel(ch: StreamChannelRecord | null): void {
+    if (!ch || typeof ch.deposit !== "bigint" || ch.deposit <= 0n) {
+      return;
+    }
+    if (ch.deposit > this.depositStroops) {
+      this.depositStroops = ch.deposit;
+    }
+    if (
+      this.pendingTopUpReconciliation &&
+      this.depositStroops >= this.pendingTopUpReconciliation.expectedMinDepositStroops
+    ) {
+      this.pendingTopUpReconciliation = null;
+    }
+  }
+
   private applyTerminalOnChainChannel(ch: StreamChannelRecord, txHash: string | null = null): boolean {
+    this.applyFreshDepositFromChannel(ch);
     const deposit = typeof ch.deposit === "bigint" && ch.deposit > 0n ? ch.deposit : this.depositStroops;
     if (ch.status === "SettledHonest") {
       const paid = typeof ch.claimedAmount === "bigint" ? ch.claimedAmount : this.cumulativeAmountStroops;
       const refund = deposit > paid ? deposit - paid : 0n;
+      this.pendingTopUpReconciliation = null;
       this.settledSummary = {
         state: "settled_honest",
         settledOnChain: true,
@@ -747,6 +867,7 @@ export class MppChannelSession {
       return true;
     }
     if (ch.status === "VoidedFraudRefund") {
+      this.pendingTopUpReconciliation = null;
       this.settledSummary = {
         state: "settled_fraud_refund",
         settledOnChain: true,
@@ -759,6 +880,7 @@ export class MppChannelSession {
       return true;
     }
     if (ch.status === "ExpiredRefunded") {
+      this.pendingTopUpReconciliation = null;
       this.settledSummary = {
         state: "expired_refunded",
         settledOnChain: true,
@@ -857,7 +979,8 @@ export class MppChannelSession {
     let observedTurnTokens = 0;
     const integrityState: { error: VoucherIntegrityError | null } = { error: null };
     let voucherPostChain: Promise<void> = Promise.resolve();
-    const voucherErrors: Error[] = [];
+    const ackedVoucherSeqs = new Set<number>();
+    const failedInterimVouchers: Array<{ voucher: SignedFinalVoucher; error: Error }> = [];
     const streamedChunks: string[] = [];
 
     // Separate internal abort controller so client disconnect triggers graceful `/stop`
@@ -934,7 +1057,10 @@ export class MppChannelSession {
       });
 
       voucherPostChain = task.catch((err) => {
-        voucherErrors.push(err instanceof Error ? err : new Error(String(err)));
+        failedInterimVouchers.push({
+          voucher: record,
+          error: err instanceof Error ? err : new Error(String(err)),
+        });
       });
 
       return task.then(() => record);
@@ -1047,6 +1173,9 @@ export class MppChannelSession {
             }
           },
           onVoucherAck: (ack) => {
+            if (ack.verified_ed25519) {
+              ackedVoucherSeqs.add(ack.voucher_seq);
+            }
             if (!clientAborted) {
               callbacks.onVoucherAck?.(ack);
             }
@@ -1071,15 +1200,55 @@ export class MppChannelSession {
           `Provider SSE error (${streamRes.streamError.error}): ${streamRes.streamError.detail}`,
         );
       }
-      if (voucherErrors.length > 0) {
-        throw new Error(`Off-chain voucher error: ${voucherErrors[0].message}`);
-      }
+
       const receipt = streamRes.receipt;
       if (!receipt) {
+        if (failedInterimVouchers.length > 0) {
+          if (observedTurnTokens > 0) {
+            this.desyncedReason = `Off-chain voucher error before receipt after ${observedTurnTokens} tokens: ${failedInterimVouchers[0].error.message}`;
+          }
+          throw new Error(`Off-chain voucher error: ${failedInterimVouchers[0].error.message}`);
+        }
         if (observedTurnTokens > 0) {
           this.desyncedReason = `Stream ended without a final Poseidon2 receipt after ${observedTurnTokens} tokens.`;
         }
         throw new Error("Stream ended without a final Poseidon2 receipt.");
+      }
+
+      // If any interim voucher POST dropped its HTTP response, reconcile against SSE voucher_ack
+      // or the receipt/gateway record before failing; only fail on genuine state conflicts.
+      const unackedInterim = failedInterimVouchers.filter(
+        (entry) => !ackedVoucherSeqs.has(Number(entry.voucher.voucherSeq)),
+      );
+      if (unackedInterim.length > 0) {
+        let latestVoucher = (receipt.latest_voucher ?? null) as Record<string, unknown> | null;
+        if (!latestVoucher) {
+          try {
+            const b = await fetchMppDisputeBundle(this.providerUrl, receipt.stream_id);
+            latestVoucher = (b.latest_voucher ?? null) as Record<string, unknown> | null;
+          } catch {
+            // Fall through: if gateway didn't record the interim voucher yet, final voucher supersedes it.
+          }
+        }
+        if (latestVoucher) {
+          const gwSeq = Number(latestVoucher.voucher_seq ?? 0);
+          for (const entry of unackedInterim) {
+            if (gwSeq === Number(entry.voucher.voucherSeq)) {
+              const sigMatches =
+                String(latestVoucher.client_sig_hex ?? "").toLowerCase() ===
+                entry.voucher.signatureHex.toLowerCase();
+              const tokMatches =
+                Number(latestVoucher.cumulative_tokens) === Number(entry.voucher.cumulativeTokens);
+              if (!sigMatches || !tokMatches || latestVoucher.verified_ed25519 !== true) {
+                const err = new VoucherIntegrityError(
+                  `Gateway latest_voucher conflicts with signed interim voucher seq=${entry.voucher.voucherSeq}.`,
+                );
+                this.desyncedReason = err.message;
+                throw err;
+              }
+            }
+          }
+        }
       }
 
       // Strictly reconcile receipt totals against observed tokens, turn cap, and price BEFORE signing!
@@ -1267,17 +1436,54 @@ export class MppChannelSession {
       const expectedMinDeposit = this.depositStroops + extraStroops;
       let txHash: string | null = null;
       if (!this.noOnchain) {
-        const res = await this.stellar.topUp({
-          clientSigner: this.clientKeypair,
-          channelId,
-          extraDepositStroops: extraStroops,
-        });
+        let res: { channel: StreamChannelRecord | null; txHash: string; ledger: number | null };
+        try {
+          res = await this.stellar.topUp({
+            clientSigner: this.clientKeypair,
+            channelId,
+            extraDepositStroops: extraStroops,
+            onSubmitted: (submittedHash) => {
+              // Persist submitted hash BEFORE waiting for confirmation so a poll disconnect
+              // cannot cause a retry to submit a second top_up transaction.
+              this.pendingTopUpReconciliation = {
+                txHash: submittedHash,
+                expectedMinDepositStroops: expectedMinDeposit,
+                txConfirmed: false,
+                txSubmittedViaRpc: true,
+                ledgerConfirmedReadback: false,
+                gatewaySynced: false,
+              };
+            },
+          });
+        } catch (err) {
+          const submittedHash =
+            this.pendingTopUpReconciliation?.txHash ?? extractTxHashFromError(err);
+          if (submittedHash) {
+            const viaRpc = this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false;
+            this.pendingTopUpReconciliation = {
+              txHash: submittedHash,
+              expectedMinDepositStroops: expectedMinDeposit,
+              txConfirmed: false,
+              txSubmittedViaRpc: viaRpc,
+              ledgerConfirmedReadback: false,
+              gatewaySynced: false,
+            };
+            throw new TopUpSyncError(
+              `On-chain top_up tx ${submittedHash} was submitted, but confirmation failed: ${err instanceof Error ? err.message : String(err)}. Retry sync without sending another on-chain transaction.`,
+              submittedHash,
+              expectedMinDeposit,
+            );
+          }
+          throw err;
+        }
         txHash = res.txHash;
         // Record confirmed txHash and expected deposit BEFORE checking readback so a stale
         // ledger read can never cause a retry to double-fund on-chain.
         this.pendingTopUpReconciliation = {
           txHash,
           expectedMinDepositStroops: expectedMinDeposit,
+          txConfirmed: true,
+          txSubmittedViaRpc: this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false,
           ledgerConfirmedReadback: false,
           gatewaySynced: false,
         };
@@ -1321,6 +1527,8 @@ export class MppChannelSession {
         this.pendingTopUpReconciliation = {
           txHash,
           expectedMinDepositStroops: this.depositStroops,
+          txConfirmed: true,
+          txSubmittedViaRpc: false,
           ledgerConfirmedReadback: true,
           gatewaySynced: false,
         };
@@ -1368,6 +1576,7 @@ export class MppChannelSession {
       }
 
       let state = this.activeDispute;
+      const isResuming = state !== null;
       let target: RecordedTurn | undefined;
 
       if (state) {
@@ -1470,6 +1679,8 @@ export class MppChannelSession {
           turnIndex: target.turnIndex,
           streamId: target.streamId,
           bundle,
+          submitTxHash: null,
+          submitViaRpc: false,
           jobId: null,
           closeInitiated: false,
           disputeOpened: false,
@@ -1487,59 +1698,173 @@ export class MppChannelSession {
       const honestLayers = bundle.honest_layer_hashes;
       const workerLayers = bundle.worker_layer_hashes;
 
-      // Step 1: submit_inference (persisted immediately so retries never stake a second job)
+      // Step 1: submit_inference (recover original txHash before authorizing a new staked job)
+      let recoveredJobFromTx = false;
+      if (state.jobId === null && state.submitTxHash) {
+        const lookup = await this.stellar.lookupSubmitInferenceTx(state.submitTxHash);
+        if (lookup.status === "SUCCESS") {
+          state.jobId = lookup.value;
+          state.submitTxHash = null;
+          recoveredJobFromTx = true;
+        } else if (lookup.status === "FAILED") {
+          state.submitTxHash = null;
+        } else {
+          throw new SorobanCallError({
+            message: `Previous submit_inference tx ${state.submitTxHash} is still pending confirmation; retry later without staking a second job.`,
+            contractLabel: "opml-judge",
+            txHash: state.submitTxHash,
+          });
+        }
+      }
+
       if (state.jobId === null) {
         const minStake = this.onchainModel?.minStake ?? 100_000_000n;
-        const submitted = await this.stellar.submitInference({
-          workerAddress: this.providerKeypair.publicKey(),
-          modelSlot: this.modelSlot,
-          promptHashHex: bundle.prompt_hash,
-          responseHashHex: bundle.response_hash,
-          traceRootHex: bundle.worker_trace_root,
-          stakeStroops: minStake,
-          signer: this.providerKeypair,
-        });
-        state.jobId = submitted.jobId;
+        try {
+          const submitted = await this.stellar.submitInference({
+            workerAddress: this.providerKeypair.publicKey(),
+            modelSlot: this.modelSlot,
+            promptHashHex: bundle.prompt_hash,
+            responseHashHex: bundle.response_hash,
+            traceRootHex: bundle.worker_trace_root,
+            stakeStroops: minStake,
+            signer: this.providerKeypair,
+            onSubmitted: (txHash) => {
+              state.submitTxHash = txHash;
+              state.submitViaRpc = true;
+            },
+          });
+          state.jobId = submitted.jobId;
+          state.submitTxHash = null;
+        } catch (err) {
+          if (!state.submitTxHash) {
+            const maybeHash = extractTxHashFromError(err);
+            if (maybeHash) {
+              state.submitTxHash = maybeHash;
+            }
+          }
+          throw err;
+        }
       }
 
       const jobId = state.jobId;
 
+      // On resume (or after recovering jobId from a lost submit_inference confirmation), reconcile
+      // channel, OpML job, and bisection state from the ledger before executing the next step
+      // so losing confirmation after ANY step resumes cleanly without repeating a committed transition.
+      if (isResuming || recoveredJobFromTx) {
+        let reconciledChannel: StreamChannelRecord | null = null;
+        try {
+          reconciledChannel = await this.stellar.getChannel(
+            this.channelId,
+            this.clientKeypair.publicKey(),
+          );
+        } catch {
+          // Proceed using local checkpoints if read is unavailable
+        }
+
+        if (reconciledChannel) {
+          this.applyFreshDepositFromChannel(reconciledChannel);
+          if (this.applyTerminalOnChainChannel(reconciledChannel, null)) {
+            let finalLo = state.bisectionState?.lo ?? bundle.fraud_proof.layer_idx;
+            let finalRounds = state.bisectionState?.round ?? 0;
+            if (!state.bisectionState) {
+              try {
+                const d = await this.stellar.getOpmlDispute(jobId, this.clientKeypair.publicKey());
+                finalLo = d.lo;
+                finalRounds = d.round;
+              } catch {
+                // keep fallback
+              }
+            }
+            const slashTxHash = state.slashTxHash;
+            const verdict = state.verdict;
+            this.activeDispute = null;
+            this.lifecycle = "closed";
+            return {
+              disputed: true,
+              discrepancyFound: true,
+              turnIndex: target.turnIndex,
+              streamId: target.streamId,
+              dryRun: false,
+              convergedLayer: finalLo,
+              rounds: finalRounds,
+              bundle,
+              jobId,
+              slashTxHash,
+              verdict,
+              settledChannel: reconciledChannel,
+            };
+          }
+          if (
+            reconciledChannel.status === "ClosingPending" &&
+            (reconciledChannel.opmlJobId === jobId || reconciledChannel.opmlJobId === 0n)
+          ) {
+            state.closeInitiated = true;
+            this.lifecycle = "disputing";
+          }
+        }
+
+        let reconciledJob: OpmlJobRecord | null = null;
+        try {
+          reconciledJob = await this.stellar.getOpmlJob(jobId, this.clientKeypair.publicKey());
+        } catch {
+          // Proceed using local checkpoints if get_job is unavailable
+        }
+
+        if (reconciledJob) {
+          if (reconciledJob.status === "Disputed") {
+            state.disputeOpened = true;
+          } else if (reconciledJob.status === "Slashed" || reconciledJob.status === "Finalized") {
+            state.disputeOpened = true;
+            state.slashed = true;
+          }
+        }
+
+        if (state.disputeOpened) {
+          try {
+            const onChainDispute = await this.stellar.getOpmlDispute(
+              jobId,
+              this.clientKeypair.publicKey(),
+            );
+            state.bisectionState = {
+              lo: onChainDispute.lo,
+              hi: onChainDispute.hi,
+              round: onChainDispute.round,
+              awaitChallenger: Boolean(onChainDispute.awaitingChallenger),
+            };
+            if (onChainDispute.resolved) {
+              state.slashed = true;
+            }
+          } catch {
+            // Keep existing local bisectionState if get_dispute is unavailable
+          }
+        }
+      }
+
       // Step 2: initiate_close -> transitions channel Open -> ClosingPending; block new turns/top-ups!
       if (!state.closeInitiated) {
-        let alreadyClosing = false;
-        try {
-          const ch = await this.stellar.getChannel(this.channelId, this.clientKeypair.publicKey());
-          if (ch.status === "ClosingPending" && ch.opmlJobId === jobId) {
-            alreadyClosing = true;
-          }
-        } catch {
-          // Proceed to initiateClose if readback is unavailable
-        }
+        this.lifecycle = "disputing";
+        this.voucherSeq += 1n;
+        const disputeVoucher = signVoucher(this.clientKeypair, {
+          channelId: this.channelId,
+          voucherSeq: this.voucherSeq,
+          cumulativeTokens: this.cumulativeTokens,
+          cumulativeAmount: this.cumulativeAmountStroops,
+          traceRootHex: target.traceRoot,
+          responseHashHex: target.responseHash,
+        });
 
-        if (!alreadyClosing) {
-          this.lifecycle = "disputing";
-          this.voucherSeq += 1n;
-          const disputeVoucher = signVoucher(this.clientKeypair, {
-            channelId: this.channelId,
-            voucherSeq: this.voucherSeq,
-            cumulativeTokens: this.cumulativeTokens,
-            cumulativeAmount: this.cumulativeAmountStroops,
-            traceRootHex: target.traceRoot,
-            responseHashHex: target.responseHash,
-          });
-
-          await this.stellar.initiateClose({
-            providerSigner: this.providerKeypair,
-            channelId: this.channelId,
-            voucherSeq: this.voucherSeq,
-            cumulativeTokens: this.cumulativeTokens,
-            cumulativeAmountStroops: this.cumulativeAmountStroops,
-            traceRootHex: target.traceRoot,
-            responseHashHex: target.responseHash,
-            clientSigHex: disputeVoucher.signatureHex,
-            opmlJobId: jobId,
-          });
-        }
+        await this.stellar.initiateClose({
+          providerSigner: this.providerKeypair,
+          channelId: this.channelId,
+          voucherSeq: this.voucherSeq,
+          cumulativeTokens: this.cumulativeTokens,
+          cumulativeAmountStroops: this.cumulativeAmountStroops,
+          traceRootHex: target.traceRoot,
+          responseHashHex: target.responseHash,
+          clientSigHex: disputeVoucher.signatureHex,
+          opmlJobId: jobId,
+        });
 
         state.closeInitiated = true;
         this.lifecycle = "disputing";
@@ -1559,12 +1884,12 @@ export class MppChannelSession {
           lo: dispute.lo,
           hi: dispute.hi,
           round: dispute.round,
-          awaitChallenger: false,
+          awaitChallenger: Boolean(dispute.awaitingChallenger),
         };
       }
 
-      // Step 4: interactive bisection (resumable from last confirmed step)
-      while (state.bisectionState.lo < state.bisectionState.hi) {
+      // Step 4: interactive bisection (resumable from on-chain turn, bounds, and round)
+      while (!state.slashed && state.bisectionState.lo < state.bisectionState.hi) {
         const mid = Math.floor((state.bisectionState.lo + state.bisectionState.hi) / 2);
         const workerMid = workerLayers[mid];
         const agrees = workerMid.toLowerCase() === honestLayers[mid].toLowerCase();
@@ -1586,8 +1911,11 @@ export class MppChannelSession {
         state.bisectionState = {
           lo: nextDispute.lo,
           hi: nextDispute.hi,
-          round: state.bisectionState.round + 1,
-          awaitChallenger: false,
+          round:
+            typeof nextDispute.round === "number" && nextDispute.round > state.bisectionState.round
+              ? nextDispute.round
+              : state.bisectionState.round + 1,
+          awaitChallenger: Boolean(nextDispute.awaitingChallenger),
         };
       }
 
@@ -1611,6 +1939,7 @@ export class MppChannelSession {
         const settledRefund = isFraudVoided
           ? this.depositStroops
           : this.depositStroops - this.cumulativeAmountStroops;
+        this.pendingTopUpReconciliation = null;
         this.settledSummary = {
           state: isFraudVoided ? "settled_fraud_refund" : "settled_honest",
           settledOnChain: true,
@@ -1659,11 +1988,20 @@ export class MppChannelSession {
     const previousLifecycle = this.lifecycle;
     this.lifecycle = "closing";
 
-    const promise = this.enqueue(async () => {
+    const promise = this.enqueue<SessionCloseResult>(async () => {
       try {
         if (this.settledSummary) {
           this.lifecycle = "closed";
           return this.buildClosedResult(true);
+        }
+
+        // If an earlier open_channel tx lost its confirmation poll, check whether it landed first.
+        if (this.channelId === null && this.pendingOpenTxHash && !this.noOnchain) {
+          try {
+            await this.recoverPendingOpenTx();
+          } catch {
+            // If still pending or unreadable, fall through cleanly
+          }
         }
 
         if (this.channelId === null) {
@@ -1701,8 +2039,8 @@ export class MppChannelSession {
           return this.buildClosedResult(false);
         }
 
-        // First inspect on-chain channel state: handles external settlement (Finding #6),
-        // retry after an uncertain cooperative_close submission (Finding #4), and ClosingPending.
+        // First inspect on-chain channel state: handles external settlement, retry after an
+        // uncertain cooperative_close, fresh deposit after a stale top-up read, and ClosingPending.
         let onChainChannel: StreamChannelRecord | null = null;
         try {
           onChainChannel = await this.stellar.getChannel(
@@ -1713,13 +2051,49 @@ export class MppChannelSession {
           // Non-fatal if RPC read is transiently unavailable
         }
 
+        if (onChainChannel) {
+          this.applyFreshDepositFromChannel(onChainChannel);
+        }
+
         if (onChainChannel && this.applyTerminalOnChainChannel(onChainChannel, null)) {
           this.activeDispute = null;
           this.lifecycle = "closed";
           return this.buildClosedResult(false);
         }
 
-        if (onChainChannel?.status === "ClosingPending" || this.activeDispute?.closeInitiated) {
+        // If an active on-chain dispute is still in progress, keep lifecycle="disputing" and
+        // activeDispute intact so the caller can still resume POST /v1/mpp/dispute while new
+        // chats and top-ups remain blocked (Finding #3).
+        if (this.activeDispute && (this.activeDispute.closeInitiated || onChainChannel?.status === "ClosingPending")) {
+          this.lifecycle = "disputing";
+          const expectedRefund =
+            this.depositStroops > this.cumulativeAmountStroops
+              ? this.depositStroops - this.cumulativeAmountStroops
+              : 0n;
+          return {
+            alreadyClosed: false,
+            neverOpened: false,
+            noOnchain: false,
+            settledOnChain: false,
+            settlementState: "closing_pending",
+            channelId: this.channelId,
+            cumulativeTokens: this.cumulativeTokens,
+            usageAmountStroops: this.cumulativeAmountStroops,
+            settledPaidStroops: null,
+            settledRefundStroops: null,
+            expectedSpentStroops: this.cumulativeAmountStroops,
+            expectedRefundStroops: expectedRefund,
+            expiryLedger: onChainChannel?.expiryLedger ?? null,
+            settlementTxHash: null,
+            settledChannel: onChainChannel,
+            finalVoucher: this.latestFinalVoucher,
+            note:
+              `Channel #${this.channelId} has an active OpML dispute (job #${this.activeDispute.jobId ?? "pending"}) and is ClosingPending. ` +
+              `New chats and top-ups remain blocked; resume with POST /v1/mpp/dispute until settled.`,
+          };
+        }
+
+        if (onChainChannel?.status === "ClosingPending") {
           this.settledSummary = {
             state: "closing_pending",
             settledOnChain: false,
@@ -1727,18 +2101,19 @@ export class MppChannelSession {
             refundStroops: null,
             txHash: null,
             channel: onChainChannel,
-            expiryLedger: onChainChannel?.expiryLedger ?? null,
+            expiryLedger: onChainChannel.expiryLedger,
           };
           this.lifecycle = "closed";
           return this.buildClosedResult(false);
         }
 
+        // Reconcile any pending final voucher candidate BEFORE branching on providerKeypair
+        // so both cooperative_close and default external close reflect and redeliver the paid turn.
+        if (this.pendingFinalVoucherCandidate) {
+          await this.reconcilePendingFinalVoucher();
+        }
+
         if (this.providerKeypair) {
-          // Reconcile any lost final-voucher ack BEFORE submitting cooperative_close so a paid turn
-          // can never settle at zero or an older turn's voucher (Finding #1).
-          if (this.pendingFinalVoucherCandidate) {
-            await this.reconcilePendingFinalVoucher();
-          }
           if (this.desyncedReason) {
             throw new Error(
               `Refusing to cooperatively close channel #${this.channelId} while accounting is unreconciled: ${this.desyncedReason}`,
@@ -1780,6 +2155,7 @@ export class MppChannelSession {
             clientSigHex: voucher.signatureHex,
           });
 
+          this.applyFreshDepositFromChannel(closed.value);
           const finalDeposit =
             typeof closed.value?.deposit === "bigint" && closed.value.deposit > 0n
               ? closed.value.deposit
@@ -1788,6 +2164,7 @@ export class MppChannelSession {
             finalDeposit > voucher.cumulativeAmountStroops
               ? finalDeposit - voucher.cumulativeAmountStroops
               : 0n;
+          this.pendingTopUpReconciliation = null;
           this.settledSummary = {
             state: "settled_honest",
             settledOnChain: true,
