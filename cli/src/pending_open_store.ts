@@ -80,6 +80,7 @@ export interface PersistedRecordedTurn {
   tampered: boolean;
   tamperedLayer: number | null;
   tamperedRow: number | null;
+  disputeBundle?: MppDisputeBundle;
 }
 
 export interface PersistedRecordedTurnFull extends PersistedRecordedTurn {
@@ -99,12 +100,21 @@ export interface PersistedInFlightTurn {
 }
 
 export interface PersistedPendingTopUp {
+  operationId?: string | null;
   txHash: string | null;
   submittedTx: SubmittedTxInfo | null;
+  extraStroops?: string;
   expectedMinDepositStroops: string;
   txConfirmed: boolean;
   txSubmittedViaRpc: boolean;
   ledgerConfirmedReadback: boolean;
+  gatewaySynced: boolean;
+}
+
+export interface PersistedCompletedTopUp {
+  txHash: string | null;
+  extraStroops: string;
+  newDepositStroops: string;
   gatewaySynced: boolean;
 }
 
@@ -160,6 +170,7 @@ export interface PersistedChannelCheckpoint {
   accountingVerified?: boolean;
   unreconciledReason?: string | null;
   pendingTopUpReconciliation?: PersistedPendingTopUp | null;
+  completedTopUpOperations?: Record<string, PersistedCompletedTopUp>;
   turns?: PersistedRecordedTurnFull[];
   activeDispute?: PersistedActiveDispute | null;
   lifecycle?: PersistedSessionLifecycle;

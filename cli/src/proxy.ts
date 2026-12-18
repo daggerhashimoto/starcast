@@ -253,8 +253,13 @@ export async function startStarcastProxy(
         const body = (await readJsonBody(req)) as {
           extra_xlm?: number | string;
           sync_only?: boolean;
+          operation_id?: string;
         };
         const syncOnly = Boolean(body.sync_only);
+        const operationId =
+          typeof body.operation_id === "string" && body.operation_id.trim().length > 0
+            ? body.operation_id.trim()
+            : undefined;
         if (!syncOnly && body.extra_xlm === undefined) {
           sendOpenAiError(
             res,
@@ -265,7 +270,7 @@ export async function startStarcastProxy(
           );
           return;
         }
-        const topup = await session.topUp(body.extra_xlm, { syncOnly });
+        const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
         sendJson(res, 200, {
           ok: true,
           channel_id: Number(topup.channelId),

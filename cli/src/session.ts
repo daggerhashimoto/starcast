@@ -52,6 +52,7 @@ import {
   type PendingOpenMatchKey,
   type PersistedActiveDispute,
   type PersistedChannelCheckpoint,
+  type PersistedCompletedTopUp,
   type PersistedInFlightTurn,
   type PersistedPendingTopUp,
   type PersistedRecordedTurnFull,
@@ -274,6 +275,7 @@ export interface RecordedTurn {
   tamperedLayer: number | null;
   tamperedRow: number | null;
   finalVoucher: SignedFinalVoucher;
+  disputeBundle?: MppDisputeBundle;
 }
 
 export interface SessionInitOptions {
@@ -413,14 +415,17 @@ export class MppChannelSession {
   private unreconciledPriorUsage = false;
   private pendingLocalCheckpointDirty = false;
   private pendingTopUpReconciliation: {
+    operationId: string | null;
     txHash: string | null;
     submittedTx: SubmittedTxInfo | null;
+    extraStroops: bigint;
     expectedMinDepositStroops: bigint;
     txConfirmed: boolean;
     txSubmittedViaRpc: boolean;
     ledgerConfirmedReadback: boolean;
     gatewaySynced: boolean;
   } | null = null;
+  private completedTopUpOperations: Map<string, PersistedCompletedTopUp> = new Map();
   private pendingFinalVoucherCandidate: {
     voucher: SignedFinalVoucher;
     turn: RecordedTurn;
@@ -709,6 +714,7 @@ export class MppChannelSession {
       tamperedLayer: t.tamperedLayer,
       tamperedRow: t.tamperedRow,
       finalVoucher: this.serializeVoucher(t.finalVoucher),
+      ...(t.disputeBundle !== undefined ? { disputeBundle: t.disputeBundle } : {}),
     };
   }
 
@@ -729,6 +735,7 @@ export class MppChannelSession {
       tamperedLayer: t.tamperedLayer,
       tamperedRow: t.tamperedRow,
       finalVoucher: this.deserializeVoucher(t.finalVoucher),
+      ...(t.disputeBundle !== undefined ? { disputeBundle: t.disputeBundle } : {}),
     };
   }
 
@@ -736,8 +743,10 @@ export class MppChannelSession {
     const p = this.pendingTopUpReconciliation;
     if (!p) return null;
     return {
+      operationId: p.operationId,
       txHash: p.txHash,
       submittedTx: p.submittedTx,
+      extraStroops: p.extraStroops.toString(),
       expectedMinDepositStroops: p.expectedMinDepositStroops.toString(),
       txConfirmed: p.txConfirmed,
       txSubmittedViaRpc: p.txSubmittedViaRpc,
@@ -750,14 +759,29 @@ export class MppChannelSession {
     p: PersistedPendingTopUp,
   ): NonNullable<MppChannelSession["pendingTopUpReconciliation"]> {
     return {
+      operationId: typeof p.operationId === "string" && p.operationId ? p.operationId : null,
       txHash: p.txHash,
       submittedTx: p.submittedTx,
+      extraStroops: p.extraStroops !== undefined ? BigInt(p.extraStroops) : 0n,
       expectedMinDepositStroops: BigInt(p.expectedMinDepositStroops),
       txConfirmed: Boolean(p.txConfirmed),
       txSubmittedViaRpc: Boolean(p.txSubmittedViaRpc),
       ledgerConfirmedReadback: Boolean(p.ledgerConfirmedReadback),
       gatewaySynced: Boolean(p.gatewaySynced),
     };
+  }
+
+  private recordCompletedTopUpOperation(
+    operationId: string | null,
+    entry: PersistedCompletedTopUp,
+  ): void {
+    if (!operationId) return;
+    this.completedTopUpOperations.set(operationId, entry);
+    while (this.completedTopUpOperations.size > 16) {
+      const oldest = this.completedTopUpOperations.keys().next().value;
+      if (oldest === undefined) break;
+      this.completedTopUpOperations.delete(oldest);
+    }
   }
 
   private serializeActiveDispute(d: ActiveDisputeState): PersistedActiveDispute {
@@ -880,6 +904,9 @@ export class MppChannelSession {
               tampered: cand.turn.tampered,
               tamperedLayer: cand.turn.tamperedLayer,
               tamperedRow: cand.turn.tamperedRow,
+              ...(cand.turn.disputeBundle !== undefined
+                ? { disputeBundle: cand.turn.disputeBundle }
+                : {}),
             },
           }
         : null,
@@ -888,6 +915,9 @@ export class MppChannelSession {
       accountingVerified: !this.unreconciledPriorUsage && this.inFlightTurn === null,
       unreconciledReason: this.unreconciledPriorUsage ? this.desyncedReason : null,
       pendingTopUpReconciliation: this.serializePendingTopUp(),
+      ...(this.completedTopUpOperations.size > 0
+        ? { completedTopUpOperations: Object.fromEntries(this.completedTopUpOperations) }
+        : {}),
       turns: this.turns.map((t) => this.serializeTurnFull(t)),
       activeDispute: this.activeDispute ? this.serializeActiveDispute(this.activeDispute) : null,
       lifecycle: this.lifecycle,
@@ -1119,9 +1149,20 @@ export class MppChannelSession {
             tamperedLayer: candTurn.tamperedLayer,
             tamperedRow: candTurn.tamperedRow,
             finalVoucher: candVoucher,
+            ...(candTurn.disputeBundle !== undefined
+              ? { disputeBundle: candTurn.disputeBundle }
+              : {}),
           },
         };
         this.desyncedReason = `Pending final voucher seq=${candVoucher.voucherSeq} from previous process awaits gateway reconciliation.`;
+      }
+
+      if (checkpoint.completedTopUpOperations) {
+        for (const [opId, entry] of Object.entries(checkpoint.completedTopUpOperations)) {
+          if (entry && typeof entry.newDepositStroops === "string") {
+            this.recordCompletedTopUpOperation(opId, entry);
+          }
+        }
       }
 
       if (checkpoint.inFlightTurn) {
@@ -1159,7 +1200,7 @@ export class MppChannelSession {
         this.lifecycle = "disputing";
       }
 
-      if (checkpoint.accountingVerified === true) {
+      if (checkpoint.version >= 2 && checkpoint.accountingVerified === true) {
         checkpointVerified = !checkpointHadInvalidZeroTrace && !hasUnresolvedInFlightTurn;
       } else if (checkpoint.accountingVerified === false) {
         checkpointVerified = false;
@@ -1170,9 +1211,9 @@ export class MppChannelSession {
             `Resumed channel #${channelId} with unverified prior accounting; refusing zero-token settlement until reconciled.`;
         }
       } else {
-        // Legacy v1 checkpoint (e.g. 3452962) with no accountingVerified field:
-        // treat an empty 0-token checkpoint as unverified until confirmed by a trusted source,
-        // while preserving cryptographically verified signed non-zero-trace final vouchers.
+        // Legacy v1 checkpoint (from 3452962 or 02cdcfd, prior to durable inFlightTurn tracking):
+        // never trust an empty 0-token v1 checkpoint as proof of zero usage (even if accountingVerified
+        // was true on 02cdcfd); only preserve cryptographically verified signed non-zero-trace vouchers.
         checkpointVerified =
           !checkpointHadInvalidZeroTrace &&
           !hasUnresolvedInFlightTurn &&
@@ -1295,12 +1336,35 @@ export class MppChannelSession {
               this.unreconciledPriorUsage = true;
               this.desyncedReason = `Gateway reports ${gwDelivered} delivered tokens on channel #${channelId}, exceeding latest final settlement voucher (${this.cumulativeTokens} tokens); refusing turns or incomplete settlement until reconciled.`;
             } else if (gwDelivered <= this.cumulativeTokens) {
-              gatewayVerifiedFinalVoucher = true;
-              hasUnresolvedInFlightTurn = false;
-              this.inFlightTurn = null;
-              this.unreconciledPriorUsage = false;
-              if (!this.pendingFinalVoucherCandidate) {
-                this.desyncedReason = null;
+              // A stale final receipt from before an interrupted turn (e.g. from another gateway
+              // instance that never saw the interrupted turn) must NEVER clear inFlightTurn or
+              // newer signed interim bounds. Require a newer final voucher covering all saved bounds.
+              const priorSeq = BigInt(this.inFlightTurn?.priorVoucherSeq ?? "0");
+              const priorTok = BigInt(this.inFlightTurn?.priorCumulativeTokens ?? "0");
+              const interimSeq = this.inFlightTurn?.highestInterimVoucherSeq
+                ? BigInt(this.inFlightTurn.highestInterimVoucherSeq)
+                : 0n;
+              const interimTok = this.inFlightTurn?.highestInterimTokens
+                ? BigInt(this.inFlightTurn.highestInterimTokens)
+                : 0n;
+              const interimAmt = this.inFlightTurn?.highestInterimAmountStroops
+                ? BigInt(this.inFlightTurn.highestInterimAmountStroops)
+                : 0n;
+              const gwCoversInFlight =
+                !hasUnresolvedInFlightTurn ||
+                (gwSeq > priorSeq &&
+                  gwTokens > priorTok &&
+                  gwSeq >= interimSeq &&
+                  gwTokens >= interimTok &&
+                  gwAmount >= interimAmt);
+              if (gwCoversInFlight) {
+                gatewayVerifiedFinalVoucher = true;
+                hasUnresolvedInFlightTurn = false;
+                this.inFlightTurn = null;
+                this.unreconciledPriorUsage = false;
+                if (!this.pendingFinalVoucherCandidate) {
+                  this.desyncedReason = null;
+                }
               }
             }
           } else {
@@ -1321,15 +1385,6 @@ export class MppChannelSession {
       } else if (gw.exists && gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
         this.unreconciledPriorUsage = true;
         this.desyncedReason = `Gateway reports ${gwDelivered} prior tokens on channel #${channelId} without a signed voucher; refusing zero-token settlement until reconciled.`;
-      } else if (
-        gw.exists &&
-        gwDelivered === this.cumulativeTokens &&
-        hasUnresolvedInFlightTurn &&
-        !this.inFlightTurn?.highestInterimVoucherSeq
-      ) {
-        // Gateway is online and positively confirms 0 unfinalized tokens were delivered by the interrupted request.
-        hasUnresolvedInFlightTurn = false;
-        this.inFlightTurn = null;
       } else if (
         !gw.exists &&
         this.pendingFinalVoucherCandidate &&
@@ -1794,8 +1849,10 @@ export class MppChannelSession {
   }
 
   private async reconcilePendingTopUp(
-    allowClearIfExpired = false,
+    opts: { allowClearIfExpired?: boolean; acknowledge?: boolean } = {},
   ): Promise<SessionTopUpResult | null> {
+    const allowClearIfExpired = Boolean(opts.allowClearIfExpired);
+    const acknowledge = opts.acknowledge ?? true;
     const pending = this.pendingTopUpReconciliation;
     if (!pending) return null;
     if (this.channelId === null) {
@@ -1887,7 +1944,15 @@ export class MppChannelSession {
       pending.gatewaySynced = gatewaySynced;
     }
 
-    this.pendingTopUpReconciliation = null;
+    if (acknowledge) {
+      this.recordCompletedTopUpOperation(pending.operationId, {
+        txHash: pending.txHash,
+        extraStroops: pending.extraStroops.toString(),
+        newDepositStroops: this.depositStroops.toString(),
+        gatewaySynced: hasPriorTurns && gatewaySynced,
+      });
+      this.pendingTopUpReconciliation = null;
+    }
     this.persistChannelCheckpointBestEffort();
     return {
       channelId: this.channelId,
@@ -2072,9 +2137,10 @@ export class MppChannelSession {
       }
     }
 
-    // 2. Ensure budget covers at least 1 token (after reconciling any pending confirmed top-up)
+    // 2. Ensure budget covers at least 1 token (reconciling on-chain/gateway state for an
+    // unacknowledged top-up WITHOUT consuming the caller's top-up retry acknowledgment).
     if (this.pendingTopUpReconciliation) {
-      await this.reconcilePendingTopUp(true);
+      await this.reconcilePendingTopUp({ allowClearIfExpired: true, acknowledge: false });
     }
     const currentRemaining = this.depositStroops - this.cumulativeAmountStroops;
     if (currentRemaining < this.pricePerTokenStroops) {
@@ -2096,7 +2162,7 @@ export class MppChannelSession {
       throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason}`);
     }
     if (this.pendingTopUpReconciliation) {
-      await this.reconcilePendingTopUp(true);
+      await this.reconcilePendingTopUp({ allowClearIfExpired: true, acknowledge: false });
     }
     const postOpenRemaining = this.depositStroops - this.cumulativeAmountStroops;
     if (postOpenRemaining < this.pricePerTokenStroops) {
@@ -2184,12 +2250,24 @@ export class MppChannelSession {
       };
 
       const task = voucherPostChain.then(async () => {
+        const prevInterimSeq = this.inFlightTurn?.highestInterimVoucherSeq ?? null;
+        const prevInterimTokens = this.inFlightTurn?.highestInterimTokens ?? null;
+        const prevInterimAmount = this.inFlightTurn?.highestInterimAmountStroops ?? null;
         if (this.inFlightTurn) {
           this.inFlightTurn.highestInterimVoucherSeq = seq.toString();
           this.inFlightTurn.highestInterimTokens = cumTokens.toString();
           this.inFlightTurn.highestInterimAmountStroops = cumAmount.toString();
         }
-        this.persistChannelCheckpoint();
+        try {
+          this.persistChannelCheckpoint();
+        } catch (persistErr) {
+          if (this.inFlightTurn) {
+            this.inFlightTurn.highestInterimVoucherSeq = prevInterimSeq;
+            this.inFlightTurn.highestInterimTokens = prevInterimTokens;
+            this.inFlightTurn.highestInterimAmountStroops = prevInterimAmount;
+          }
+          throw persistErr;
+        }
         await postMppVoucher(this.providerUrl, {
           stream_id: streamId,
           channel_id: Number(channelId),
@@ -2230,7 +2308,8 @@ export class MppChannelSession {
 
     // Durably mark this turn as in-flight BEFORE requesting delivery from the provider so an
     // interrupted stream or crash after an interim voucher can never settle at zero even if
-    // gateway history is offline or wiped.
+    // gateway history is offline or wiped. Roll back in-memory state if the pre-stream write fails.
+    const prevInFlightBeforeStream = this.inFlightTurn;
     this.inFlightTurn = {
       startedAtMs: Date.now(),
       priorCumulativeTokens: priorTokensBig.toString(),
@@ -2239,7 +2318,12 @@ export class MppChannelSession {
       highestInterimTokens: null,
       highestInterimAmountStroops: null,
     };
-    this.persistChannelCheckpoint();
+    try {
+      this.persistChannelCheckpoint();
+    } catch (persistErr) {
+      this.inFlightTurn = prevInFlightBeforeStream;
+      throw persistErr;
+    }
 
     try {
       const streamRes = await streamMppInference(
@@ -2507,6 +2591,15 @@ export class MppChannelSession {
         responseHashHex: finalSigned.responseHashHex,
         signatureHex: finalSigned.signatureHex,
       };
+      const tamperedFlag = Boolean(receipt.bait_and_switch_tampered);
+      let cachedDisputeBundle: MppDisputeBundle | undefined;
+      if (tamperedFlag) {
+        try {
+          cachedDisputeBundle = await fetchMppDisputeBundle(this.providerUrl, receipt.stream_id);
+        } catch {
+          // Non-fatal: disputeTurn() will retry live fetch if evidence could not be cached here.
+        }
+      }
       const maxExistingTurnIndex = this.turns.reduce((m, t) => Math.max(m, t.turnIndex), 0);
       const recorded: RecordedTurn = {
         turnIndex: Math.max(receipt.turn_index ?? 0, maxExistingTurnIndex + 1),
@@ -2520,10 +2613,11 @@ export class MppChannelSession {
         elapsedMs: receipt.elapsed_ms,
         stopped: Boolean(receipt.stopped || clientAborted),
         finishReason,
-        tampered: Boolean(receipt.bait_and_switch_tampered),
+        tampered: tamperedFlag,
         tamperedLayer: receipt.tampered_layer,
         tamperedRow: receipt.tampered_row,
         finalVoucher,
+        ...(cachedDisputeBundle !== undefined ? { disputeBundle: cachedDisputeBundle } : {}),
       };
 
       this.pendingFinalVoucherCandidate = { voucher: finalVoucher, turn: recorded };
@@ -2608,7 +2702,10 @@ export class MppChannelSession {
     }
   }
 
-  async topUp(extraXlm?: number | string, opts: { syncOnly?: boolean } = {}): Promise<SessionTopUpResult> {
+  async topUp(
+    extraXlm?: number | string,
+    opts: { syncOnly?: boolean; operationId?: string } = {},
+  ): Promise<SessionTopUpResult> {
     if (this.lifecycle !== "open") {
       throw new SessionClosedError(
         this.lifecycle,
@@ -2625,7 +2722,7 @@ export class MppChannelSession {
       }
 
       if (
-        opts.syncOnly &&
+        (opts.syncOnly || opts.operationId) &&
         this.channelId === null &&
         !this.noOnchain &&
         (this.pendingOpenTx || this.requestedResumeOpenTxHash)
@@ -2639,11 +2736,36 @@ export class MppChannelSession {
         }
       }
 
-      // If a previous on-chain top-up confirmed and either readback was stale or gateway sync failed,
-      // reconcile readback + gateway without ever submitting a second on-chain top_up transaction.
+      if (opts.operationId) {
+        const completed = this.completedTopUpOperations.get(opts.operationId);
+        if (completed && this.channelId !== null) {
+          return {
+            channelId: this.channelId,
+            extraStroops: BigInt(completed.extraStroops),
+            newDepositStroops: BigInt(completed.newDepositStroops),
+            txHash: completed.txHash,
+            gatewaySynced: completed.gatewaySynced,
+            retriedSyncOnly: true,
+          };
+        }
+      }
+
+      // If a previous on-chain top-up confirmed and either readback was stale, gateway sync
+      // failed, or the caller never received a 200 acknowledgment, reconcile and return it
+      // without ever submitting a second on-chain top_up transaction. When an explicit new
+      // `operationId` differs from the pending one, finish acknowledging the prior pending op
+      // and then proceed with the intentional new deposit.
       if (this.pendingTopUpReconciliation) {
-        const reconciled = await this.reconcilePendingTopUp(!opts.syncOnly);
-        if (reconciled) {
+        const isDistinctIntentionalOp =
+          !opts.syncOnly &&
+          Boolean(opts.operationId) &&
+          Boolean(this.pendingTopUpReconciliation.operationId) &&
+          opts.operationId !== this.pendingTopUpReconciliation.operationId;
+        const reconciled = await this.reconcilePendingTopUp({
+          allowClearIfExpired: !opts.syncOnly,
+          acknowledge: true,
+        });
+        if (reconciled && !isDistinctIntentionalOp) {
           return reconciled;
         }
       }
@@ -2667,37 +2789,73 @@ export class MppChannelSession {
           `Cannot top up a ${this.lifecycle} MPP channel.`,
         );
       }
+      if (opts.operationId) {
+        const completed = this.completedTopUpOperations.get(opts.operationId);
+        if (completed) {
+          return {
+            channelId,
+            extraStroops: BigInt(completed.extraStroops),
+            newDepositStroops: BigInt(completed.newDepositStroops),
+            txHash: completed.txHash,
+            gatewaySynced: completed.gatewaySynced,
+            retriedSyncOnly: true,
+          };
+        }
+      }
       if (this.pendingTopUpReconciliation) {
-        const reconciled = await this.reconcilePendingTopUp(true);
-        if (reconciled) {
+        const isDistinctIntentionalOp =
+          Boolean(opts.operationId) &&
+          Boolean(this.pendingTopUpReconciliation.operationId) &&
+          opts.operationId !== this.pendingTopUpReconciliation.operationId;
+        const reconciled = await this.reconcilePendingTopUp({
+          allowClearIfExpired: true,
+          acknowledge: true,
+        });
+        if (reconciled && !isDistinctIntentionalOp) {
           return reconciled;
         }
       }
       const expectedMinDeposit = this.depositStroops + extraStroops;
+      const operationId = opts.operationId ?? null;
       let txHash: string | null = null;
       if (!this.noOnchain) {
         let res: { channel: StreamChannelRecord | null; txHash: string; ledger: number | null };
+        let preBroadcastPersistErr: Error | null = null;
         try {
           res = await this.stellar.topUp({
             clientSigner: this.clientKeypair,
             channelId,
             extraDepositStroops: extraStroops,
             onSubmitted: (submittedHash, meta) => {
-              // Persist submitted hash and envelope bounds durably BEFORE waiting for confirmation
-              // so a broadcast, poll disconnect, or process crash cannot cause a retry to double-fund.
+              // Persist submitted hash and envelope bounds durably BEFORE broadcasting to RPC.
+              // If local persistence fails here, sendTransaction never executes: roll back
+              // in-memory state and report the local persistence error directly.
+              const prevPending = this.pendingTopUpReconciliation;
               this.pendingTopUpReconciliation = {
+                operationId,
                 txHash: submittedHash,
                 submittedTx: meta ?? fallbackSubmittedTx(submittedHash),
+                extraStroops,
                 expectedMinDepositStroops: expectedMinDeposit,
                 txConfirmed: false,
                 txSubmittedViaRpc: true,
                 ledgerConfirmedReadback: false,
                 gatewaySynced: false,
               };
-              this.persistChannelCheckpoint();
+              try {
+                this.persistChannelCheckpoint();
+              } catch (persistErr) {
+                this.pendingTopUpReconciliation = prevPending;
+                preBroadcastPersistErr =
+                  persistErr instanceof Error ? persistErr : new Error(String(persistErr));
+                throw preBroadcastPersistErr;
+              }
             },
           });
         } catch (err) {
+          if (preBroadcastPersistErr) {
+            throw preBroadcastPersistErr;
+          }
           if (isDefinitiveTxFailure(err)) {
             this.pendingTopUpReconciliation = null;
             this.persistChannelCheckpointBestEffort();
@@ -2710,8 +2868,10 @@ export class MppChannelSession {
           if (submittedHash) {
             const viaRpc = this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false;
             this.pendingTopUpReconciliation = {
+              operationId,
               txHash: submittedHash,
               submittedTx: submittedTx ?? fallbackSubmittedTx(submittedHash),
+              extraStroops,
               expectedMinDepositStroops: expectedMinDeposit,
               txConfirmed: false,
               txSubmittedViaRpc: viaRpc,
@@ -2732,8 +2892,10 @@ export class MppChannelSession {
         // Record confirmed txHash and expected deposit BEFORE checking readback so a stale
         // ledger read can never cause a retry to double-fund on-chain.
         this.pendingTopUpReconciliation = {
+          operationId,
           txHash,
           submittedTx: this.pendingTopUpReconciliation?.submittedTx ?? null,
+          extraStroops,
           expectedMinDepositStroops: expectedMinDeposit,
           txConfirmed: true,
           txSubmittedViaRpc: this.pendingTopUpReconciliation?.txSubmittedViaRpc ?? false,
@@ -2764,6 +2926,12 @@ export class MppChannelSession {
       const hasPriorTurns =
         this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
       if (!hasPriorTurns) {
+        this.recordCompletedTopUpOperation(operationId, {
+          txHash,
+          extraStroops: extraStroops.toString(),
+          newDepositStroops: this.depositStroops.toString(),
+          gatewaySynced: false,
+        });
         this.pendingTopUpReconciliation = null;
         this.persistChannelCheckpointBestEffort();
         this.log(
@@ -2785,8 +2953,10 @@ export class MppChannelSession {
         gatewaySynced = syncRes.synced;
       } catch (err) {
         this.pendingTopUpReconciliation = {
+          operationId,
           txHash,
           submittedTx: this.pendingTopUpReconciliation?.submittedTx ?? null,
+          extraStroops,
           expectedMinDepositStroops: this.depositStroops,
           txConfirmed: true,
           txSubmittedViaRpc: false,
@@ -2801,6 +2971,12 @@ export class MppChannelSession {
         );
       }
 
+      this.recordCompletedTopUpOperation(operationId, {
+        txHash,
+        extraStroops: extraStroops.toString(),
+        newDepositStroops: this.depositStroops.toString(),
+        gatewaySynced,
+      });
       this.pendingTopUpReconciliation = null;
       this.persistChannelCheckpointBestEffort();
       this.log(
@@ -2875,7 +3051,8 @@ export class MppChannelSession {
           throw new Error("No completed turns found to dispute.");
         }
 
-        const bundle = await fetchMppDisputeBundle(this.providerUrl, target.streamId);
+        const bundle =
+          target.disputeBundle ?? (await fetchMppDisputeBundle(this.providerUrl, target.streamId));
         const honestLayers = bundle.honest_layer_hashes;
         const workerLayers = bundle.worker_layer_hashes;
 
@@ -3006,6 +3183,7 @@ export class MppChannelSession {
 
       if (state.jobId === null) {
         const minStake = this.onchainModel?.minStake ?? 100_000_000n;
+        let preBroadcastDisputePersistErr: Error | null = null;
         try {
           const submitted = await this.stellar.submitInference({
             workerAddress: this.providerKeypair.publicKey(),
@@ -3016,12 +3194,29 @@ export class MppChannelSession {
             stakeStroops: minStake,
             signer: this.providerKeypair,
             onSubmitted: (txHash, meta) => {
-              state.submitTxHash = txHash;
-              state.submitTx = meta ?? fallbackSubmittedTx(txHash);
-              state.submitViaRpc = true;
+              const prevSubmitHash = state!.submitTxHash;
+              const prevSubmitTx = state!.submitTx;
+              const prevViaRpc = state!.submitViaRpc;
+              const prevLifecycle = this.lifecycle;
+              state!.submitTxHash = txHash;
+              state!.submitTx = meta ?? fallbackSubmittedTx(txHash);
+              state!.submitViaRpc = true;
               // Guard the active dispute durably from job broadcast onward so close() cannot settle honest.
               this.lifecycle = "disputing";
-              this.persistChannelCheckpoint();
+              try {
+                this.persistChannelCheckpoint();
+              } catch (persistErr) {
+                state!.submitTxHash = prevSubmitHash;
+                state!.submitTx = prevSubmitTx;
+                state!.submitViaRpc = prevViaRpc;
+                this.lifecycle = prevLifecycle;
+                if (!state!.closeInitiated && state!.jobId === null) {
+                  this.activeDispute = null;
+                }
+                preBroadcastDisputePersistErr =
+                  persistErr instanceof Error ? persistErr : new Error(String(persistErr));
+                throw preBroadcastDisputePersistErr;
+              }
             },
           });
           state.jobId = submitted.jobId;
@@ -3030,6 +3225,9 @@ export class MppChannelSession {
           this.lifecycle = "disputing";
           this.persistChannelCheckpoint();
         } catch (err) {
+          if (preBroadcastDisputePersistErr) {
+            throw preBroadcastDisputePersistErr;
+          }
           if (isDefinitiveTxFailure(err)) {
             state.submitTxHash = null;
             state.submitTx = null;
