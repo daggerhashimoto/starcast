@@ -5,9 +5,15 @@ import path from "node:path";
 import type { SubmittedTxInfo } from "./stellar.js";
 
 /**
- * Durable pending-open ownership store shared across restarts on the same machine,
- * paired with in-process live-owner tables so two concurrent sessions never share
- * or settle the same opening transaction or Stellar channel ID.
+ * Durable cross-process state store for Starcast MPP channel sessions:
+ *   - `pending-opens/<txHash>.json`: locally submitted unresolved `open_channel` transactions.
+ *   - `channel-leases/<sha256>.lock`: atomic O_CREAT|O_EXCL exclusive lease held for the full
+ *     active lifetime of an open channel across processes.
+ *   - `channel-state/<sha256>.json`: durable off-chain voucher & accounting checkpoint so a
+ *     resumed paid channel never settles at zero or loses monotonic voucher state.
+ *
+ * Disk is the single source of truth across processes (no stale in-memory mirror), and
+ * persistence failures surface before any transaction is broadcast.
  */
 
 export interface PersistedPendingOpenRecord {
@@ -16,12 +22,71 @@ export interface PersistedPendingOpenRecord {
   txHash: string;
   txXdr: string | null;
   maxTimeUnix: number | null;
+  preBroadcastLedger: number | null;
   submittedAtUnix: number;
   sourceAddress: string | null;
   sequence: string | null;
   ownerPid: number;
   ownerSessionId: string;
   released: boolean;
+  updatedAtMs: number;
+}
+
+export interface PersistedChannelLease {
+  version: 1;
+  channelOwnerKey: string;
+  channelId: string;
+  openTxHash: string | null;
+  ownerPid: number;
+  ownerSessionId: string;
+  acquiredAtMs: number;
+}
+
+export interface PersistedSignedVoucher {
+  streamId: string;
+  channelId: string;
+  voucherSeq: string;
+  cumulativeTokens: string;
+  cumulativeAmountStroops: string;
+  traceRootHex: string;
+  responseHashHex: string;
+  signatureHex: string;
+}
+
+export interface PersistedRecordedTurn {
+  turnIndex: number;
+  streamId: string;
+  turnTokens: number;
+  cumulativeTokens: number;
+  finishReason: "stop" | "length";
+  traceRoot: string;
+  responseHash: string;
+  tokPerSec: number;
+  tampered: boolean;
+  tamperedLayer: number | null;
+  tamperedRow: number | null;
+}
+
+export interface PersistedChannelCheckpoint {
+  version: 1;
+  channelOwnerKey: string;
+  channelId: string;
+  openTxHash: string | null;
+  clientAddress: string;
+  providerAddress: string;
+  tokenContractId: string;
+  modelSlot: number;
+  pricePerTokenStroops: string;
+  depositStroops: string;
+  voucherSeq: string;
+  cumulativeTokens: string;
+  cumulativeAmountStroops: string;
+  latestFinalVoucher: PersistedSignedVoucher | null;
+  pendingFinalVoucherCandidate: {
+    voucher: PersistedSignedVoucher;
+    turn: PersistedRecordedTurn;
+  } | null;
+  turnsCount: number;
   updatedAtMs: number;
 }
 
@@ -33,11 +98,12 @@ const LIVE_OPEN_TX_OWNERS = new Map<string, string>();
 /** Live in-process exclusive owner for each active channel (`channelOwnerKey -> sessionId`). */
 const LIVE_CHANNEL_OWNERS = new Map<string, string>();
 
-/** In-memory mirror so environments with read-only filesystems still recover released opens. */
-const MEMORY_PENDING_RECORDS = new Map<string, PersistedPendingOpenRecord>();
-
 function normalizeTxHash(txHash: string): string {
   return txHash.trim().toLowerCase();
+}
+
+function sha256Hex(input: string): string {
+  return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -56,19 +122,31 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function resolvePendingOpenDir(): string {
+export function resolveStateRootDir(): string {
   const override = process.env.STARCAST_STATE_DIR?.trim();
   if (override) {
-    return path.join(override, "pending-opens");
+    return override;
   }
   const home = os.homedir();
   if (home) {
-    return path.join(home, ".starcast", "pending-opens");
+    return path.join(home, ".starcast");
   }
-  return path.join(os.tmpdir(), "starcast-pending-opens");
+  return path.join(os.tmpdir(), "starcast-state");
 }
 
-function recordFilePath(txHash: string): string | null {
+export function resolvePendingOpenDir(): string {
+  return path.join(resolveStateRootDir(), "pending-opens");
+}
+
+export function resolveChannelLeaseDir(): string {
+  return path.join(resolveStateRootDir(), "channel-leases");
+}
+
+export function resolveChannelStateDir(): string {
+  return path.join(resolveStateRootDir(), "channel-state");
+}
+
+function pendingOpenFilePath(txHash: string): string | null {
   const clean = normalizeTxHash(txHash);
   if (!TX_HASH_RE.test(clean)) {
     return null;
@@ -76,31 +154,52 @@ function recordFilePath(txHash: string): string | null {
   return path.join(resolvePendingOpenDir(), `${clean}.json`);
 }
 
-function writeRecordAtomic(record: PersistedPendingOpenRecord): void {
-  const clean = normalizeTxHash(record.txHash);
-  MEMORY_PENDING_RECORDS.set(clean, { ...record, txHash: clean });
+function channelLeaseFilePath(channelOwnerKey: string): string {
+  return path.join(resolveChannelLeaseDir(), `${sha256Hex(channelOwnerKey)}.lock`);
+}
 
-  const filePath = recordFilePath(clean);
-  if (!filePath) return;
+function channelStateFilePath(channelOwnerKey: string): string {
+  return path.join(resolveChannelStateDir(), `${sha256Hex(channelOwnerKey)}.json`);
+}
 
+function ensureDirStrict(dir: string, label: string): void {
   try {
-    const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = path.join(
-      dir,
-      `.${clean}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-    );
-    fs.writeFileSync(tmpPath, JSON.stringify({ ...record, txHash: clean }), {
+    const stat = fs.statSync(dir);
+    if (!stat.isDirectory()) {
+      throw new Error(`ENOTDIR: ${dir} is not a directory`);
+    }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to persist ${label} in ${dir}: ${detail}`);
+  }
+}
+
+function writeJsonAtomicStrict(filePath: string, payload: unknown, label: string): void {
+  const dir = path.dirname(filePath);
+  ensureDirStrict(dir, label);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), {
       encoding: "utf8",
       mode: 0o600,
     });
     fs.renameSync(tmpPath, filePath);
-  } catch {
-    // Fall back to in-memory tracking if filesystem is unavailable or read-only.
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to persist ${label} in ${dir}: ${detail}`);
   }
 }
 
-function readRecordFromDisk(filePath: string): PersistedPendingOpenRecord | null {
+function readPendingRecordFromDisk(filePath: string): PersistedPendingOpenRecord | null {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<PersistedPendingOpenRecord>;
@@ -122,6 +221,10 @@ function readRecordFromDisk(filePath: string): PersistedPendingOpenRecord | null
         typeof parsed.maxTimeUnix === "number" && Number.isFinite(parsed.maxTimeUnix)
           ? parsed.maxTimeUnix
           : null,
+      preBroadcastLedger:
+        typeof parsed.preBroadcastLedger === "number" && Number.isFinite(parsed.preBroadcastLedger)
+          ? parsed.preBroadcastLedger
+          : null,
       submittedAtUnix:
         typeof parsed.submittedAtUnix === "number" && Number.isFinite(parsed.submittedAtUnix)
           ? parsed.submittedAtUnix
@@ -141,53 +244,49 @@ function readRecordFromDisk(filePath: string): PersistedPendingOpenRecord | null
   }
 }
 
-function readRecordByHash(txHash: string): PersistedPendingOpenRecord | null {
-  const clean = normalizeTxHash(txHash);
-  const filePath = recordFilePath(clean);
-  if (filePath) {
-    const disk = readRecordFromDisk(filePath);
-    if (disk) {
-      MEMORY_PENDING_RECORDS.set(clean, disk);
-      return disk;
-    }
-  }
-  return MEMORY_PENDING_RECORDS.get(clean) ?? null;
+function readPendingRecordByHash(txHash: string): PersistedPendingOpenRecord | null {
+  const filePath = pendingOpenFilePath(txHash);
+  if (!filePath) return null;
+  return readPendingRecordFromDisk(filePath);
 }
 
-function deleteRecordByHash(txHash: string): void {
-  const clean = normalizeTxHash(txHash);
-  MEMORY_PENDING_RECORDS.delete(clean);
-  const filePath = recordFilePath(clean);
+function deleteFileIgnoreMissing(filePath: string | null): void {
   if (!filePath) return;
   try {
     fs.unlinkSync(filePath);
   } catch {
-    // Ignore ENOENT or permission error
+    // Ignore ENOENT
   }
 }
 
-function listAllPersistedRecords(): PersistedPendingOpenRecord[] {
-  const byHash = new Map<string, PersistedPendingOpenRecord>();
-  for (const [hash, rec] of MEMORY_PENDING_RECORDS.entries()) {
-    byHash.set(hash, rec);
-  }
+function listPendingRecordsFromDiskStrict(): PersistedPendingOpenRecord[] {
   const dir = resolvePendingOpenDir();
+  let entries: string[];
   try {
-    const entries = fs.readdirSync(dir);
-    for (const entry of entries) {
-      if (!entry.endsWith(".json") || entry.startsWith(".")) continue;
-      const rec = readRecordFromDisk(path.join(dir, entry));
-      if (rec) {
-        byHash.set(rec.txHash, rec);
-      }
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      return [];
     }
-  } catch {
-    // Directory may not exist yet
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to access pending-opens state directory ${dir}: ${detail}`);
   }
-  return [...byHash.values()];
+  const records: PersistedPendingOpenRecord[] = [];
+  for (const entry of entries) {
+    if (!entry.endsWith(".json") || entry.startsWith(".")) continue;
+    const rec = readPendingRecordFromDisk(path.join(dir, entry));
+    if (rec) {
+      records.push(rec);
+    }
+  }
+  return records;
 }
 
-function isOwnedByActiveOwner(record: PersistedPendingOpenRecord, requestingSessionId: string): boolean {
+function isPendingRecordOwnedByActiveOwner(
+  record: PersistedPendingOpenRecord,
+  requestingSessionId: string,
+): boolean {
   const liveLocal = LIVE_OPEN_TX_OWNERS.get(record.txHash);
   if (liveLocal && liveLocal !== requestingSessionId) {
     return true;
@@ -206,6 +305,7 @@ function recordToSubmittedTxInfo(record: PersistedPendingOpenRecord): SubmittedT
     txHash: record.txHash,
     txXdr: record.txXdr,
     maxTimeUnix: record.maxTimeUnix,
+    preBroadcastLedger: record.preBroadcastLedger,
     submittedAtUnix: record.submittedAtUnix,
     sourceAddress: record.sourceAddress,
     sequence: record.sequence,
@@ -213,7 +313,8 @@ function recordToSubmittedTxInfo(record: PersistedPendingOpenRecord): SubmittedT
 }
 
 /**
- * Record an active opening transaction owned exclusively by `sessionId`.
+ * Strictly persist an active locally-submitted opening transaction BEFORE broadcast.
+ * Throws if durable storage is unavailable so no unpersisted open tx is ever sent.
  */
 export function recordOwnedPendingOpen(
   registryKey: string,
@@ -221,13 +322,19 @@ export function recordOwnedPendingOpen(
   tx: SubmittedTxInfo,
 ): void {
   const clean = normalizeTxHash(tx.txHash);
-  LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
-  writeRecordAtomic({
+  const filePath = pendingOpenFilePath(clean);
+  if (!filePath) {
+    // Non-64-hex synthetic mock tx hash: still track in-process live owner.
+    LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
+    return;
+  }
+  const payload: PersistedPendingOpenRecord = {
     version: 1,
     registryKey,
     txHash: clean,
     txXdr: tx.txXdr,
     maxTimeUnix: tx.maxTimeUnix,
+    preBroadcastLedger: tx.preBroadcastLedger,
     submittedAtUnix: tx.submittedAtUnix,
     sourceAddress: tx.sourceAddress,
     sequence: tx.sequence,
@@ -235,79 +342,120 @@ export function recordOwnedPendingOpen(
     ownerSessionId: sessionId,
     released: false,
     updatedAtMs: Date.now(),
-  });
+  };
+  writeJsonAtomicStrict(filePath, payload, "pending opening record");
+  LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
 }
 
 /**
- * Release ownership of an unconfirmed opening transaction when a session abandons startup
- * or shuts down unresolved so a subsequent retry or fresh CLI process can adopt it.
+ * Release ownership of a locally persisted pending opening transaction when startup fails
+ * or shuts down unresolved. Only updates an existing persisted record (or writes when
+ * `persistIfMissing` is true for a locally submitted tx), NEVER creating a record for an
+ * unverified explicit `--resume-open-tx` argument.
  */
 export function releaseOwnedPendingOpen(
   registryKey: string,
   sessionId: string,
   tx: SubmittedTxInfo,
+  opts: { persistIfMissing?: boolean } = {},
 ): void {
   const clean = normalizeTxHash(tx.txHash);
   if (LIVE_OPEN_TX_OWNERS.get(clean) === sessionId) {
     LIVE_OPEN_TX_OWNERS.delete(clean);
   }
-  const existing = readRecordByHash(clean);
-  if (existing && existing.ownerSessionId !== sessionId && existing.ownerPid === process.pid) {
+  const filePath = pendingOpenFilePath(clean);
+  if (!filePath) return;
+
+  const existing = readPendingRecordFromDisk(filePath);
+  if (!existing && !opts.persistIfMissing) {
     return;
   }
-  writeRecordAtomic({
+  if (existing && isPendingRecordOwnedByActiveOwner(existing, sessionId)) {
+    return;
+  }
+  const nextRecord: PersistedPendingOpenRecord = {
     version: 1,
     registryKey: existing?.registryKey || registryKey,
     txHash: clean,
     txXdr: tx.txXdr ?? existing?.txXdr ?? null,
     maxTimeUnix: tx.maxTimeUnix ?? existing?.maxTimeUnix ?? null,
-    submittedAtUnix: tx.submittedAtUnix ?? existing?.submittedAtUnix ?? Math.floor(Date.now() / 1000),
+    preBroadcastLedger: tx.preBroadcastLedger ?? existing?.preBroadcastLedger ?? null,
+    submittedAtUnix:
+      tx.submittedAtUnix ?? existing?.submittedAtUnix ?? Math.floor(Date.now() / 1000),
     sourceAddress: tx.sourceAddress ?? existing?.sourceAddress ?? null,
     sequence: tx.sequence ?? existing?.sequence ?? null,
     ownerPid: process.pid,
     ownerSessionId: sessionId,
     released: true,
     updatedAtMs: Date.now(),
-  });
+  };
+  try {
+    writeJsonAtomicStrict(filePath, nextRecord, "pending opening release");
+  } catch {
+    // Best effort during error unwind/shutdown
+  }
 }
 
 /**
- * Permanently clear an opening transaction after confirmation, definitive failure,
- * or proven expired non-inclusion.
+ * Permanently clear an opening transaction record after confirmation, definitive failure,
+ * terminal channel status, or proven expired non-inclusion.
  */
 export function clearOwnedPendingOpen(sessionId: string, txHash: string): void {
   const clean = normalizeTxHash(txHash);
   if (LIVE_OPEN_TX_OWNERS.get(clean) === sessionId) {
     LIVE_OPEN_TX_OWNERS.delete(clean);
   }
-  const existing = readRecordByHash(clean);
-  if (existing && isOwnedByActiveOwner(existing, sessionId)) {
+  const existing = readPendingRecordByHash(clean);
+  if (existing && isPendingRecordOwnedByActiveOwner(existing, sessionId)) {
     return;
   }
-  deleteRecordByHash(clean);
+  deleteFileIgnoreMissing(pendingOpenFilePath(clean));
 }
 
 /**
- * Release only the in-process live claim for `txHash` without deleting a persisted record
- * belonging to another configuration (for example, when explicit resume validation rejects).
+ * Release only the live claim on `txHash`, restoring `released: true` on an existing
+ * persisted record (without modifying its original `registryKey` and without creating a
+ * new file if none existed).
  */
 export function releaseLiveOpenClaimOnly(sessionId: string, txHash: string): void {
   const clean = normalizeTxHash(txHash);
   if (LIVE_OPEN_TX_OWNERS.get(clean) === sessionId) {
     LIVE_OPEN_TX_OWNERS.delete(clean);
   }
+  const filePath = pendingOpenFilePath(clean);
+  if (!filePath) return;
+  const existing = readPendingRecordFromDisk(filePath);
+  if (!existing) return;
+  if (existing.ownerPid === process.pid && existing.ownerSessionId === sessionId) {
+    try {
+      writeJsonAtomicStrict(
+        filePath,
+        {
+          ...existing,
+          released: true,
+          updatedAtMs: Date.now(),
+        },
+        "pending opening release",
+      );
+    } catch {
+      // Best effort
+    }
+  }
 }
 
 /**
- * Claim an adoptable (released or dead-owner) pending open matching `registryKey`.
- * Never steals an opening transaction owned by an active session or live process.
+ * Claim an adoptable (released or dead-owner) pending open matching `registryKey` from disk.
+ * Never reads a stale in-memory copy and never steals an active session's opening transaction.
  */
 export function claimAdoptablePendingOpen(
   registryKey: string,
   sessionId: string,
 ): SubmittedTxInfo | null {
-  const candidates = listAllPersistedRecords()
-    .filter((rec) => rec.registryKey === registryKey && !isOwnedByActiveOwner(rec, sessionId))
+  const candidates = listPendingRecordsFromDiskStrict()
+    .filter(
+      (rec) =>
+        rec.registryKey === registryKey && !isPendingRecordOwnedByActiveOwner(rec, sessionId),
+    )
     .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
   const chosen = candidates[0];
@@ -315,80 +463,237 @@ export function claimAdoptablePendingOpen(
     return null;
   }
 
-  LIVE_OPEN_TX_OWNERS.set(chosen.txHash, sessionId);
-  writeRecordAtomic({
+  const filePath = pendingOpenFilePath(chosen.txHash);
+  if (!filePath) return null;
+
+  const updated: PersistedPendingOpenRecord = {
     ...chosen,
     ownerPid: process.pid,
     ownerSessionId: sessionId,
     released: false,
     updatedAtMs: Date.now(),
-  });
-  return recordToSubmittedTxInfo(chosen);
+  };
+  writeJsonAtomicStrict(filePath, updated, "pending opening claim");
+  LIVE_OPEN_TX_OWNERS.set(chosen.txHash, sessionId);
+  return recordToSubmittedTxInfo(updated);
 }
 
 /**
  * Claim exclusive ownership of an explicitly supplied `resumeOpenTxHash`.
- * Throws a conflict error if another live session or active process already owns it.
+ * Throws if another live session or active process already owns it.
+ * Does NOT create a new persisted record in `pending-opens/` if none existed on disk.
  */
 export function claimExplicitPendingOpen(
   txHash: string,
   sessionId: string,
-  registryKey: string,
-): SubmittedTxInfo {
+): { tx: SubmittedTxInfo; backedByLocalPendingFile: boolean } {
   const clean = normalizeTxHash(txHash);
-  const existing = readRecordByHash(clean);
+  const existing = readPendingRecordByHash(clean);
   const liveOwner = LIVE_OPEN_TX_OWNERS.get(clean);
   if (liveOwner && liveOwner !== sessionId) {
     throw new Error(
       `Opening transaction ${clean} is already owned by another active Starcast session.`,
     );
   }
-  if (existing && isOwnedByActiveOwner(existing, sessionId)) {
+  if (existing && isPendingRecordOwnedByActiveOwner(existing, sessionId)) {
     throw new Error(
       `Opening transaction ${clean} is already owned by active process PID ${existing.ownerPid}.`,
     );
   }
 
-  LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
   if (existing) {
-    writeRecordAtomic({
-      ...existing,
-      ownerPid: process.pid,
-      ownerSessionId: sessionId,
-      released: false,
-      updatedAtMs: Date.now(),
-    });
-    return recordToSubmittedTxInfo(existing);
+    const filePath = pendingOpenFilePath(clean);
+    if (filePath) {
+      writeJsonAtomicStrict(
+        filePath,
+        {
+          ...existing,
+          ownerPid: process.pid,
+          ownerSessionId: sessionId,
+          released: false,
+          updatedAtMs: Date.now(),
+        },
+        "explicit pending opening claim",
+      );
+    }
+    LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
+    return {
+      tx: recordToSubmittedTxInfo(existing),
+      backedByLocalPendingFile: true,
+    };
   }
 
+  LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
   return {
-    txHash: clean,
-    txXdr: null,
-    maxTimeUnix: null,
-    submittedAtUnix: Math.floor(Date.now() / 1000),
-    sourceAddress: null,
-    sequence: null,
+    tx: {
+      txHash: clean,
+      txXdr: null,
+      maxTimeUnix: null,
+      preBroadcastLedger: null,
+      submittedAtUnix: Math.floor(Date.now() / 1000),
+      sourceAddress: null,
+      sequence: null,
+    },
+    backedByLocalPendingFile: false,
   };
 }
 
-/**
- * Claim exclusive in-process ownership of a live on-chain channel ID.
- */
-export function claimLiveChannel(channelOwnerKey: string, sessionId: string): void {
-  const existing = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
-  if (existing && existing !== sessionId) {
-    throw new Error(
-      `Channel ${channelOwnerKey} is already owned by another active Starcast session.`,
-    );
+function readLeaseFromDisk(lockPath: string): PersistedChannelLease | null {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedChannelLease>;
+    if (
+      parsed.version !== 1 ||
+      typeof parsed.channelOwnerKey !== "string" ||
+      typeof parsed.ownerPid !== "number" ||
+      typeof parsed.ownerSessionId !== "string"
+    ) {
+      return null;
+    }
+    return {
+      version: 1,
+      channelOwnerKey: parsed.channelOwnerKey,
+      channelId: typeof parsed.channelId === "string" ? parsed.channelId : "",
+      openTxHash: typeof parsed.openTxHash === "string" ? parsed.openTxHash : null,
+      ownerPid: parsed.ownerPid,
+      ownerSessionId: parsed.ownerSessionId,
+      acquiredAtMs:
+        typeof parsed.acquiredAtMs === "number" && Number.isFinite(parsed.acquiredAtMs)
+          ? parsed.acquiredAtMs
+          : Date.now(),
+    };
+  } catch {
+    return null;
   }
-  LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
 }
 
 /**
- * Release in-process ownership of a channel ID once the session closes or shuts down.
+ * Atomically acquire an exclusive cross-process lease for an active on-chain channel ID
+ * using `O_CREAT | O_EXCL` (`wx`) so two live processes or two sessions can never own or
+ * settle the same channel concurrently. Reclaims stale leases left behind by dead PIDs.
+ */
+export function claimLiveChannel(
+  channelOwnerKey: string,
+  sessionId: string,
+  channelId: bigint,
+  openTxHash: string | null = null,
+): void {
+  const existingLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
+  if (existingLocal && existingLocal !== sessionId) {
+    throw new Error(
+      `Channel #${channelId} is already owned by another active Starcast session.`,
+    );
+  }
+
+  const leaseDir = resolveChannelLeaseDir();
+  ensureDirStrict(leaseDir, "channel lease");
+  const lockPath = channelLeaseFilePath(channelOwnerKey);
+  const payload: PersistedChannelLease = {
+    version: 1,
+    channelOwnerKey,
+    channelId: channelId.toString(),
+    openTxHash,
+    ownerPid: process.pid,
+    ownerSessionId: sessionId,
+    acquiredAtMs: Date.now(),
+  };
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to persist channel lease in ${leaseDir}: ${detail}`);
+      }
+
+      const existing = readLeaseFromDisk(lockPath);
+      if (existing) {
+        if (existing.ownerPid === process.pid && existing.ownerSessionId === sessionId) {
+          LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
+          return;
+        }
+        const sameProcessAlive =
+          existing.ownerPid === process.pid &&
+          LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === existing.ownerSessionId;
+        const externalProcessAlive =
+          existing.ownerPid !== process.pid && isProcessAlive(existing.ownerPid);
+        if (sameProcessAlive || externalProcessAlive) {
+          throw new Error(
+            `Channel #${channelId} is already owned by active Starcast process PID ${existing.ownerPid}.`,
+          );
+        }
+      }
+
+      // Stale lease from a dead process or discarded session: unlink and retry atomic create.
+      deleteFileIgnoreMissing(lockPath);
+    }
+  }
+
+  throw new Error(`Channel #${channelId} lease contention; retry once competing process settles.`);
+}
+
+/**
+ * Release the exclusive channel lease when the owning session closes or shuts down.
  */
 export function releaseLiveChannel(channelOwnerKey: string, sessionId: string): void {
   if (LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === sessionId) {
     LIVE_CHANNEL_OWNERS.delete(channelOwnerKey);
   }
+  const lockPath = channelLeaseFilePath(channelOwnerKey);
+  const existing = readLeaseFromDisk(lockPath);
+  if (
+    existing &&
+    existing.ownerPid === process.pid &&
+    existing.ownerSessionId === sessionId
+  ) {
+    deleteFileIgnoreMissing(lockPath);
+  }
+}
+
+/**
+ * Atomically persist the off-chain voucher & accounting checkpoint for an active channel.
+ */
+export function saveChannelCheckpoint(checkpoint: PersistedChannelCheckpoint): void {
+  const filePath = channelStateFilePath(checkpoint.channelOwnerKey);
+  writeJsonAtomicStrict(filePath, checkpoint, "channel voucher checkpoint");
+}
+
+/**
+ * Load a previously persisted off-chain voucher & accounting checkpoint from disk.
+ */
+export function loadChannelCheckpoint(channelOwnerKey: string): PersistedChannelCheckpoint | null {
+  const filePath = channelStateFilePath(channelOwnerKey);
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedChannelCheckpoint>;
+    if (
+      parsed.version !== 1 ||
+      parsed.channelOwnerKey !== channelOwnerKey ||
+      typeof parsed.channelId !== "string" ||
+      typeof parsed.voucherSeq !== "string" ||
+      typeof parsed.cumulativeTokens !== "string" ||
+      typeof parsed.cumulativeAmountStroops !== "string"
+    ) {
+      return null;
+    }
+    return parsed as PersistedChannelCheckpoint;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remove the persisted voucher checkpoint after terminal on-chain settlement.
+ */
+export function deleteChannelCheckpoint(channelOwnerKey: string): void {
+  deleteFileIgnoreMissing(channelStateFilePath(channelOwnerKey));
 }

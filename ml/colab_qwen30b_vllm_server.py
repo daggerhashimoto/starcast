@@ -1072,6 +1072,30 @@ class MppTopUpRequest(BaseModel):
     new_deposit_stroops: int = Field(..., gt=0, lt=2**127)
 
 
+@app.get("/api/mpp/channel/{channel_id}")
+async def mpp_channel_status(channel_id: int) -> Dict[str, Any]:
+    channel = MPP_CHANNELS.get(channel_id)
+    if channel is None:
+        return {
+            "ok": True,
+            "exists": False,
+            "channel_id": channel_id,
+            "latest_voucher": None,
+        }
+    return {
+        "ok": True,
+        "exists": True,
+        "channel_id": channel.channel_id,
+        "client_ed25519_pk_hex": channel.client_ed25519_pk_hex,
+        "deposit_stroops": channel.deposit_stroops,
+        "cumulative_tokens": channel.cumulative_tokens_delivered,
+        "last_voucher_seq": channel.last_voucher_seq,
+        "last_voucher_tokens": channel.last_voucher_tokens,
+        "last_voucher_amount_stroops": channel.last_voucher_amount,
+        "latest_voucher": channel.latest_voucher,
+    }
+
+
 @app.post("/api/mpp/channel/topup")
 async def mpp_topup(req: MppTopUpRequest) -> Dict[str, Any]:
     channel = MPP_CHANNELS.get(req.channel_id)

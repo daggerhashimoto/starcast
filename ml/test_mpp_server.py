@@ -312,12 +312,23 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
         assert fr.status_code == 200 and fr.json()["is_final_settlement_voucher"] is True
         return rec
 
+    ch_missing = client.get(f"/api/mpp/channel/{channel_id}")
+    assert ch_missing.status_code == 200 and ch_missing.json()["exists"] is False
+
     m1 = [{"role": "user", "content": "Explain Starcast MPP channels."}]
     rec1 = run_turn(m1, max_tokens=16, simulate_fraud=False, expected_prior=0)
     assert rec1["turn_index"] == 1
     assert rec1["channel_cumulative_tokens"] == 16
     assert rec1["finish_reason"] == "length"
     assert rec1["bait_and_switch_tampered"] is False
+
+    ch_after_turn1 = client.get(f"/api/mpp/channel/{channel_id}")
+    assert ch_after_turn1.status_code == 200
+    ch_snap = ch_after_turn1.json()
+    assert ch_snap["exists"] is True
+    assert ch_snap["last_voucher_tokens"] == 16
+    assert ch_snap["latest_voucher"]["verified_ed25519"] is True
+    assert ch_snap["latest_voucher"]["is_final_settlement_voucher"] is True
 
     # Top-up deposit on channel
     deposit += 20_000_000

@@ -306,6 +306,38 @@ export async function postMppVoucher(
   return JSON.parse(text) as MppVoucherPostResponse;
 }
 
+export interface MppChannelStatusResponse {
+  ok: boolean;
+  exists: boolean;
+  channel_id: number;
+  client_ed25519_pk_hex?: string;
+  deposit_stroops?: number;
+  cumulative_tokens?: number;
+  last_voucher_seq?: number;
+  last_voucher_tokens?: number;
+  last_voucher_amount_stroops?: number;
+  latest_voucher: Record<string, unknown> | null;
+}
+
+/** Query the gateway's read-only accounting snapshot for a channel ID (used during crash recovery). */
+export async function fetchMppChannelStatus(
+  providerUrl: string,
+  channelId: number | bigint,
+): Promise<MppChannelStatusResponse> {
+  const base = normalizeBaseUrl(providerUrl);
+  const resp = await fetch(`${base}/api/mpp/channel/${Number(channelId)}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(
+      `GET ${base}/api/mpp/channel/${Number(channelId)} failed (HTTP ${resp.status}): ${text.slice(0, 300)}`,
+    );
+  }
+  return JSON.parse(text) as MppChannelStatusResponse;
+}
+
 /** Synchronize an updated channel deposit with the gateway after an on-chain `top_up`. */
 export async function topUpMppChannel(
   providerUrl: string,

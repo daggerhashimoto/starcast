@@ -180,6 +180,7 @@ export interface SubmittedTxInfo {
   txHash: string;
   txXdr: string | null;
   maxTimeUnix: number | null;
+  preBroadcastLedger: number | null;
   submittedAtUnix: number;
   sourceAddress: string | null;
   sequence: string | null;
@@ -201,15 +202,21 @@ export type TxLookupResult<T> =
  * Determine whether a `NOT_FOUND` lookup proves non-inclusion of a signed transaction
  * after its `maxTime` validity window closed.
  *
- * Returns true ONLY when the RPC response provides both `latestLedgerCloseTime` and
- * `oldestLedgerCloseTime`, the latest ledger close time is strictly past `maxTimeUnix`,
- * and RPC history reaches back to or before `submittedAtUnix`. Incomplete evidence
- * returns false so pending transactions remain guarded.
+ * Returns true ONLY when:
+ *   1. `latestLedgerCloseTime` is strictly past the signed envelope's `maxTimeUnix` so no
+ *      future ledger can include the transaction; AND
+ *   2. `oldestLedger <= preBroadcastLedger` (chain-sequence coverage immune to local clock
+ *      skew) AND `oldestLedgerCloseTime <= submittedAtUnix`, proving no potentially
+ *      applicable ledger since simulation was pruned from RPC history.
+ *
+ * Missing or incomplete evidence returns false so pending transactions remain guarded.
  */
 export function isProvenExpiredNonInclusion(
   lookup: {
     status: string;
+    latestLedger?: number | null;
     latestLedgerCloseTime?: number | null;
+    oldestLedger?: number | null;
     oldestLedgerCloseTime?: number | null;
   },
   meta: SubmittedTxInfo | null | undefined,
@@ -219,15 +226,25 @@ export function isProvenExpiredNonInclusion(
   }
   const latestClose = lookup.latestLedgerCloseTime;
   const oldestClose = lookup.oldestLedgerCloseTime;
+  const oldestLedger = lookup.oldestLedger;
+  const preBroadcastLedger = meta.preBroadcastLedger;
   if (
     typeof latestClose !== "number" ||
     !Number.isFinite(latestClose) ||
     typeof oldestClose !== "number" ||
-    !Number.isFinite(oldestClose)
+    !Number.isFinite(oldestClose) ||
+    typeof oldestLedger !== "number" ||
+    !Number.isFinite(oldestLedger) ||
+    typeof preBroadcastLedger !== "number" ||
+    !Number.isFinite(preBroadcastLedger)
   ) {
     return false;
   }
-  return latestClose > meta.maxTimeUnix && oldestClose <= meta.submittedAtUnix;
+  return (
+    latestClose > meta.maxTimeUnix &&
+    oldestLedger <= preBroadcastLedger &&
+    oldestClose <= meta.submittedAtUnix
+  );
 }
 
 export type SorobanCallOutcome = "rejected" | "failed" | "unknown";
@@ -692,10 +709,13 @@ export class StellarMppClient {
     const signedTxHash = Buffer.from(preparedTx.hash()).toString("hex");
     const rawMaxTime = preparedTx.timeBounds?.maxTime;
     const parsedMaxTime = rawMaxTime !== undefined ? Number(rawMaxTime) : NaN;
+    const rawPreLedger = Number((sim as unknown as { latestLedger?: unknown })?.latestLedger);
     const submittedTx: SubmittedTxInfo = {
       txHash: signedTxHash,
       txXdr: preparedTx.toXDR(),
       maxTimeUnix: Number.isFinite(parsedMaxTime) && parsedMaxTime > 0 ? parsedMaxTime : null,
+      preBroadcastLedger:
+        Number.isInteger(rawPreLedger) && rawPreLedger > 0 ? rawPreLedger : null,
       submittedAtUnix: Math.floor(Date.now() / 1000),
       sourceAddress: preparedTx.source,
       sequence: String(preparedTx.sequence),
