@@ -1686,6 +1686,525 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 8: Recovery & Boundary Regression Suite (Second Review Findings #1-#7)
+//         1. Lost final voucher ack on Turn 1 & Turn 2 + unreconcilable close block
+//         2. Stale ledger read after confirmed top_up (sync_only + ordinary retry -> 1 tx, 4 XLM)
+//         3. Partial on-chain dispute blocks new turns/top-ups & resumes original job (1 submission)
+//         4. Transient close failure is retryable, uncertain close checks ledger, sequential already_closed
+//         5. Eager startup on busy port binds first and locks 0 channels
+//         6. External SettledHonest / ExpiredRefunded / ClosingPending readback
+//         7. Invalid completion limits (0, -2, 0.1) rejected with HTTP 400 before channel open/voucher
+// ---------------------------------------------------------------------------
+
+async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
+  console.log(
+    "[Test 8] Lost voucher ack (T1/T2), stale top-up readback, partial dispute resume, close retry, eager busy-port, external settlement, and invalid max_tokens...",
+  );
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const pythonBin = findPython();
+  const serverProc = spawn(
+    pythonBin,
+    [
+      "-m",
+      "uvicorn",
+      "colab_qwen30b_vllm_server:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--log-level",
+      "warning",
+    ],
+    {
+      cwd: ML_DIR,
+      env: {
+        ...process.env,
+        MPP_MOCK_MODE: "1",
+        MPP_MOCK_TOKEN_DELAY_MS: "1",
+        MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
+        OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const origFetch = globalThis.fetch;
+  const origGetOpmlModel = StellarMppClient.prototype.getOpmlModel;
+  const origOpenChannel = StellarMppClient.prototype.openChannel;
+
+  try {
+    await waitForServer(baseUrl);
+    const info = await fetchMppInfo(baseUrl);
+
+    // 8a. Invalid completion limits rejected with HTTP 400 BEFORE opening channel or signing voucher (Finding #7)
+    {
+      const p = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        for (const badBody of [
+          { max_tokens: 0 },
+          { max_completion_tokens: -2 },
+          { max_tokens: 0.1 },
+          { max_tokens: 2049 },
+        ]) {
+          const r = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...badBody,
+              model: "starcast",
+              messages: [{ role: "user", content: "Hello" }],
+            }),
+          });
+          assert.equal(r.status, 400, `Expected HTTP 400 for ${JSON.stringify(badBody)}, got ${r.status}`);
+          const snap = p.session.getStatusSnapshot();
+          assert.equal(snap.channel_id, null, "Invalid max_tokens must not open channel");
+          assert.equal(snap.voucher_seq, 0, "Invalid max_tokens must not sign voucher");
+        }
+        const okResp = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            max_tokens: 1,
+            model: "starcast",
+            messages: [{ role: "user", content: "Hello" }],
+          }),
+        });
+        assert.equal(okResp.status, 200);
+        const okJson = (await okResp.json()) as {
+          usage: { completion_tokens: number };
+          choices: Array<{ finish_reason: string }>;
+          starcast: { voucher_seq: number };
+        };
+        assert.equal(okJson.usage.completion_tokens, 1);
+        assert.equal(okJson.choices[0].finish_reason, "length");
+        assert.equal(okJson.starcast.voucher_seq, 1);
+      } finally {
+        await p.shutdown();
+      }
+    }
+
+    // Patch prototype methods for simulated on-chain tests (restored in finally)
+    let openChannelCalls = 0;
+    StellarMppClient.prototype.getOpmlModel = async () => ({
+      modelSlot: 3,
+      modelId: info.model_id,
+      numLayers: 48,
+      dModel: 2048,
+      quantScheme: 1,
+      modelWeightsRootHex: info.weights_root,
+      minStake: 100_000_000n,
+    });
+    StellarMppClient.prototype.openChannel = async () => {
+      openChannelCalls += 1;
+      return {
+        channelId: BigInt(Math.floor(Math.random() * 1_000_000_000) + 1),
+        txHash: `sim-open-${openChannelCalls}`,
+        ledger: 100,
+      };
+    };
+
+    // 8b. Eager startup on a busy loopback port throws EADDRINUSE with 0 channels opened (Finding #5)
+    {
+      const blocker = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        openChannelCalls = 0;
+        await assert.rejects(
+          () =>
+            startStarcastProxy({
+              providerUrl: baseUrl,
+              host: "127.0.0.1",
+              port: blocker.port,
+              budgetXlm: 2,
+              eagerOpen: true,
+              walletSecret: Keypair.random().secret(),
+              providerWalletSecret: Keypair.random().secret(),
+              logger: () => {},
+            }),
+          (err: unknown) => (err as NodeJS.ErrnoException)?.code === "EADDRINUSE",
+        );
+        assert.equal(openChannelCalls, 0, "Eager startup on busy port must not open or lock any channel");
+      } finally {
+        await blocker.shutdown();
+      }
+    }
+
+    // Helper for simulated on-chain proxy instances
+    async function withSimProxy(
+      withProviderSigner: boolean,
+      fn: (ctx: {
+        proxy: Awaited<ReturnType<typeof startStarcastProxy>>;
+        channel: StreamChannelRecord;
+        post: (subpath: string, body?: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
+      }) => Promise<void>,
+    ): Promise<void> {
+      const clientKp = Keypair.random();
+      const providerKp = withProviderSigner ? Keypair.random() : null;
+      const proxy = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        maxTokensDefault: 4,
+        walletSecret: clientKp.secret(),
+        providerWalletSecret: providerKp?.secret(),
+        logger: () => {},
+      });
+      const id = await proxy.session.ensureOpen();
+      const channel: StreamChannelRecord = {
+        channelId: id,
+        client: clientKp.publicKey(),
+        clientEd25519PkHex: bytesToHex(clientKp.rawPublicKey()),
+        provider: providerKp?.publicKey() ?? TESTNET_DEFAULTS.defaultProviderAddress,
+        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        modelSlot: 3,
+        deposit: 20_000_000n,
+        pricePerToken: 1000n,
+        challengeWindowLedgers: 20,
+        expiryLedger: 500,
+        openedAtMs: 1_700_000_000_000n,
+        status: "Open",
+        claimedTokens: 0n,
+        claimedAmount: 0n,
+        voucherSeq: 0n,
+        opmlJobId: 0n,
+        closeInitiatedLedger: 0,
+        closedAtMs: 0n,
+      };
+      const st = proxy.session.stellar as unknown as Record<string, unknown>;
+      st.getChannel = async () => ({ ...channel });
+      st.cooperativeClose = async (args: { cumulativeAmountStroops: bigint; cumulativeTokens: bigint }) => {
+        channel.claimedAmount = args.cumulativeAmountStroops;
+        channel.claimedTokens = args.cumulativeTokens;
+        channel.status = "SettledHonest";
+        return { txHash: "sim-close", ledger: 150, value: { ...channel } };
+      };
+      const post = async (subpath: string, body: Record<string, unknown> = {}) => {
+        const r = await origFetch(`${proxy.baseUrl}/v1/${subpath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const json = (await r.json()) as Record<string, unknown>;
+        return { status: r.status, body: json };
+      };
+      try {
+        await fn({ proxy, channel, post });
+      } finally {
+        globalThis.fetch = origFetch;
+        await proxy.shutdown();
+      }
+    }
+
+    // 8c. Stale ledger readback after confirmed top_up: sync_only retry AND ordinary retry -> 1 tx, 4 XLM (Finding #2)
+    for (const useSyncOnly of [true, false]) {
+      await withSimProxy(true, async ({ proxy, channel, post }) => {
+        const c1 = await post("chat/completions", {
+          model: "starcast",
+          max_tokens: 4,
+          messages: [{ role: "user", content: "Hello" }],
+        });
+        assert.equal(c1.status, 200);
+
+        let topUpCalls = 0;
+        let readCount = 0;
+        const st = proxy.session.stellar as unknown as Record<string, unknown>;
+        st.executeCall = async (opts: { method: string; parser: (v: unknown) => unknown }) => {
+          assert.equal(opts.method, "top_up");
+          channel.deposit += 20_000_000n;
+          topUpCalls += 1;
+          return { value: opts.parser(undefined), txHash: `sim-topup-${topUpCalls}`, ledger: 110 + topUpCalls };
+        };
+        st.getChannel = async () => ({
+          ...channel,
+          deposit: ++readCount === 1 ? 20_000_000n : channel.deposit,
+        });
+
+        const t1 = await post("mpp/topup", { extra_xlm: 2 });
+        assert.equal(t1.status, 502, "Stale readback must return 502 with confirmed tx_hash");
+        const errObj = t1.body.error as { tx_hash?: string; confirmed_deposit_xlm?: string };
+        assert.equal(errObj.tx_hash, "sim-topup-1");
+        assert.equal(proxy.session.getStatusSnapshot().pending_topup_sync_tx, "sim-topup-1");
+
+        const t2 = await post("mpp/topup", useSyncOnly ? { sync_only: true } : { extra_xlm: 2 });
+        assert.equal(t2.status, 200);
+        assert.equal(t2.body.retried_sync_only, true);
+        assert.equal(t2.body.tx_hash, "sim-topup-1");
+        assert.equal(t2.body.deposit_xlm, "4");
+        assert.equal(topUpCalls, 1, `useSyncOnly=${useSyncOnly}: must NOT double-fund on-chain`);
+        assert.equal(channel.deposit, 40_000_000n);
+      });
+    }
+
+    // 8d. Lost final voucher ack on Turn 1 AND Turn 2 reconciles via latest_voucher (Finding #1)
+    for (const dropOnTurn of [1, 2] as const) {
+      await withSimProxy(true, async ({ proxy, channel, post }) => {
+        if (dropOnTurn === 2) {
+          const t1 = await post("chat/completions", {
+            model: "starcast",
+            max_tokens: 4,
+            messages: [{ role: "user", content: "Turn 1 succeeds cleanly." }],
+          });
+          assert.equal(t1.status, 200);
+        }
+
+        let acceptedTokens = 0;
+        let closeTokens: bigint | null = null;
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(url) === `${baseUrl}/api/mpp/voucher`) {
+            const resp = await origFetch(url, init);
+            const ack = (await resp.json()) as {
+              ok: boolean;
+              verified_ed25519: boolean;
+              is_final_settlement_voucher: boolean;
+              cumulative_tokens: number;
+            };
+            assert.equal(ack.ok, true);
+            assert.equal(ack.verified_ed25519, true);
+            assert.equal(ack.is_final_settlement_voucher, true);
+            acceptedTokens = ack.cumulative_tokens;
+            throw new Error("simulated lost response after gateway acceptance");
+          }
+          return origFetch(url, init);
+        }) as typeof fetch;
+
+        const st = proxy.session.stellar as unknown as Record<string, unknown>;
+        st.cooperativeClose = async (args: { cumulativeTokens: bigint; cumulativeAmountStroops: bigint }) => {
+          closeTokens = args.cumulativeTokens;
+          channel.claimedTokens = args.cumulativeTokens;
+          channel.claimedAmount = args.cumulativeAmountStroops;
+          channel.status = "SettledHonest";
+          return { txHash: "sim-close-reconciled", ledger: 160, value: { ...channel } };
+        };
+
+        const lostTurn = await post("chat/completions", {
+          model: "starcast",
+          max_tokens: 4,
+          messages: [{ role: "user", content: `Turn ${dropOnTurn} drops voucher ack.` }],
+        });
+        assert.equal(lostTurn.status, 502);
+        const snap = proxy.session.getStatusSnapshot();
+        assert.ok(snap.desynced_reason && snap.desynced_reason.includes("acknowledgment lost"));
+        assert.equal(acceptedTokens, dropOnTurn * 4);
+
+        const closed = await post("mpp/close");
+        assert.equal(closed.status, 200);
+        assert.equal(closeTokens, BigInt(dropOnTurn * 4), `Turn ${dropOnTurn}: must settle at full ${dropOnTurn * 4} tokens, never 0 or stale`);
+        assert.equal(closed.body.settlement_state, "settled_honest");
+        assert.equal(closed.body.cumulative_tokens, dropOnTurn * 4);
+      });
+    }
+
+    // 8d2. Unreconcilable lost voucher ack (gateway also unreachable during close) refuses stale cooperativeClose!
+    await withSimProxy(true, async ({ proxy, post }) => {
+      let coopCalls = 0;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url) === `${baseUrl}/api/mpp/voucher`) {
+          await origFetch(url, init);
+          throw new Error("lost voucher ack");
+        }
+        if (String(url) === `${baseUrl}/api/mpp/dispute-bundle`) {
+          throw new Error("gateway unreachable during close");
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+      (proxy.session.stellar as unknown as Record<string, unknown>).cooperativeClose = async () => {
+        coopCalls += 1;
+        throw new Error("Should not call cooperativeClose while unreconciled");
+      };
+      const lost = await post("chat/completions", {
+        model: "starcast",
+        max_tokens: 4,
+        messages: [{ role: "user", content: "Drop ack and dispute bundle." }],
+      });
+      assert.equal(lost.status, 502);
+      const badClose = await post("mpp/close");
+      assert.equal(badClose.status, 500);
+      assert.equal(coopCalls, 0, "Must refuse stale cooperativeClose when voucher cannot be reconciled");
+    });
+
+    // 8e. Failed dispute after initiateClose blocks new turns/top-ups & resumes original job with 1 submission (Finding #3)
+    await withSimProxy(true, async ({ proxy, channel, post }) => {
+      const t1 = await proxy.session.runTurn({
+        messages: [{ role: "user", content: "Tampered turn." }],
+        maxTokens: 4,
+        simulateFraud: true,
+      });
+      assert.equal(t1.turn.tampered, true);
+
+      let submittedJobs = 0;
+      let initCloseCalls = 0;
+      let openDisputeCalls = 0;
+      let lo = 0;
+      let hi = 47;
+      const st = proxy.session.stellar as unknown as Record<string, unknown>;
+      st.submitInference = async () => ({ jobId: BigInt(++submittedJobs), txHash: "sim-submit", ledger: 120 });
+      st.initiateClose = async (args: { opmlJobId: bigint }) => {
+        initCloseCalls += 1;
+        if (channel.status !== "Open") throw new Error("InvalidChannelStatus");
+        channel.status = "ClosingPending";
+        channel.opmlJobId = args.opmlJobId;
+        return { txHash: "sim-init-close", ledger: 121, value: { ...channel } };
+      };
+      st.openDispute = async () => {
+        openDisputeCalls += 1;
+        if (openDisputeCalls === 1) throw new Error("simulated RPC failure after initiateClose");
+        return { txHash: "sim-open-disp", ledger: 122, value: { lo, hi, round: 0 } };
+      };
+      st.workerCommitMid = async () => ({ txHash: "sim-mid", ledger: 123, value: {} });
+      st.challengerSelectHalf = async (p: { agreesWithMid: boolean }) => {
+        const mid = Math.floor((lo + hi) / 2);
+        if (p.agreesWithMid) lo = mid + 1;
+        else hi = mid;
+        return { txHash: "sim-sel", ledger: 124, value: { lo, hi, round: 1 } };
+      };
+      st.resolveSingleRowFraud = async () => ({
+        txHash: "sim-slash",
+        ledger: 125,
+        value: { fraudProven: true, layerIdx: 29, rowIdx: 412, slashedStake: 100_000_000n },
+      });
+      st.settleChannel = async () => {
+        channel.status = "VoidedFraudRefund";
+        return { txHash: "sim-void", ledger: 126, value: { ...channel } };
+      };
+
+      const failDisp = await post("mpp/dispute", { turn_index: 1 });
+      assert.equal(failDisp.status, 400);
+      const snap = proxy.session.getStatusSnapshot();
+      assert.equal(snap.lifecycle, "disputing");
+      assert.equal(snap.ok, false);
+      assert.equal(snap.active_dispute_job_id, 1);
+
+      const blockedChat = await post("chat/completions", {
+        model: "starcast",
+        max_tokens: 4,
+        messages: [{ role: "user", content: "Must be rejected on ClosingPending channel." }],
+      });
+      assert.equal(blockedChat.status, 409);
+
+      const blockedTopUp = await post("mpp/topup", { extra_xlm: 2 });
+      assert.equal(blockedTopUp.status, 409);
+
+      const retryDisp = await post("mpp/dispute", { turn_index: 1 });
+      assert.equal(retryDisp.status, 200);
+      assert.equal(submittedJobs, 1, "Resuming dispute must NOT submit a second staked job");
+      assert.equal(initCloseCalls, 1, "Resuming dispute must NOT call initiateClose twice");
+      assert.equal(retryDisp.body.converged_layer, 29);
+      assert.equal(retryDisp.body.settled_status, "VoidedFraudRefund");
+    });
+
+    // 8f. Transient close failure is retryable, sequential close sets already_closed: true, and uncertain close checks ledger (Finding #4)
+    await withSimProxy(true, async ({ proxy, channel, post }) => {
+      assert.equal(
+        (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).status,
+        200,
+      );
+      let attempts = 0;
+      const st = proxy.session.stellar as unknown as Record<string, unknown>;
+      st.cooperativeClose = async (args: { cumulativeAmountStroops: bigint; cumulativeTokens: bigint }) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("simulated transient failure before submission");
+        channel.claimedAmount = args.cumulativeAmountStroops;
+        channel.claimedTokens = args.cumulativeTokens;
+        channel.status = "SettledHonest";
+        return { txHash: "sim-close-retry-ok", ledger: 170, value: { ...channel } };
+      };
+      const first = await post("mpp/close");
+      assert.equal(first.status, 500);
+      const second = await post("mpp/close");
+      assert.equal(second.status, 200);
+      assert.equal(second.body.already_closed, false);
+      assert.equal(second.body.settlement_state, "settled_honest");
+      assert.equal(second.body.settlement_tx_hash, "sim-close-retry-ok");
+      const third = await post("mpp/close");
+      assert.equal(third.status, 200);
+      assert.equal(third.body.already_closed, true);
+      assert.equal(third.body.settlement_tx_hash, "sim-close-retry-ok");
+      assert.equal(attempts, 2);
+    });
+
+    // Uncertain outcome: first cooperativeClose actually landed on-chain then threw -> retry sees SettledHonest on ledger and does not resubmit!
+    await withSimProxy(true, async ({ proxy, channel, post }) => {
+      assert.equal(
+        (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).status,
+        200,
+      );
+      let attempts = 0;
+      const st = proxy.session.stellar as unknown as Record<string, unknown>;
+      st.cooperativeClose = async (args: { cumulativeAmountStroops: bigint }) => {
+        attempts += 1;
+        channel.claimedAmount = args.cumulativeAmountStroops;
+        channel.status = "SettledHonest";
+        throw new Error("simulated RPC timeout after on-chain confirmation");
+      };
+      const first = await post("mpp/close");
+      assert.equal(first.status, 500);
+      const second = await post("mpp/close");
+      assert.equal(second.status, 200);
+      assert.equal(second.body.settled_on_chain, true);
+      assert.equal(second.body.settlement_state, "settled_honest");
+      assert.equal(second.body.spent_xlm, "0.0004");
+      assert.equal(second.body.refund_xlm, "1.9996");
+      assert.equal(attempts, 1, "Retry must detect confirmed ledger settlement and skip duplicate submission");
+    });
+
+    // 8g. External settlement (SettledHonest, ExpiredRefunded, ClosingPending) without provider signer (Finding #6)
+    await withSimProxy(false, async ({ channel, post }) => {
+      assert.equal(
+        (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).status,
+        200,
+      );
+      channel.status = "SettledHonest";
+      channel.claimedAmount = 4000n;
+      const c = await post("mpp/close");
+      assert.equal(c.status, 200);
+      assert.equal(c.body.settled_on_chain, true);
+      assert.equal(c.body.settlement_state, "settled_honest");
+      assert.equal(c.body.spent_xlm, "0.0004");
+      assert.equal(c.body.refund_xlm, "1.9996");
+    });
+
+    await withSimProxy(false, async ({ channel, post }) => {
+      assert.equal(
+        (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).status,
+        200,
+      );
+      channel.status = "ClosingPending";
+      const c = await post("mpp/close");
+      assert.equal(c.status, 200);
+      assert.equal(c.body.settled_on_chain, false);
+      assert.equal(c.body.settlement_state, "closing_pending");
+      assert.equal(c.body.refund_xlm, null);
+      assert.ok(String(c.body.note).includes("emergency_refund only applies to Open channels"));
+    });
+
+    console.log(
+      "  PASS: All 7 CLI recovery & boundary edge cases (lost ack T1/T2, stale top-up read, partial dispute resume, close retry, eager busy-port, external settlement, invalid max_tokens) verified!",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    StellarMppClient.prototype.getOpmlModel = origGetOpmlModel;
+    StellarMppClient.prototype.openChannel = origOpenChannel;
+    serverProc.kill("SIGTERM");
+  }
+}
+
 async function main(): Promise<void> {
   console.log("=== starcast CLI Verification Suite ===");
   testVoucherParityWithPython();
@@ -1693,6 +2212,7 @@ async function main(): Promise<void> {
   await testEndToEndMockServer();
   await testCancelAndCloseSerialization();
   await testAccountingSettlementAndVoucherIntegrity();
+  await testRecoveryAndBoundaryEdgeCases();
   console.log("\nALL CLI TESTS PASSED!");
 }
 

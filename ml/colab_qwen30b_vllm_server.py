@@ -1231,14 +1231,16 @@ async def mpp_stream(req: MppStreamRequest):
 
             async def iter_tokens():
                 nonlocal upstream_finish_reason
+                emitted = 0
                 if runtime.mock_mode:
                     delay_ms = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2"))
                     mock_tokens, mock_finish = _mock_stream_tokens(prompt, effective_max_tokens)
                     for mock_tok in mock_tokens:
-                        if state.stop_requested:
+                        if state.stop_requested or emitted >= effective_max_tokens:
                             break
                         if delay_ms > 0:
                             await asyncio.sleep(delay_ms / 1000.0)
+                        emitted += 1
                         yield mock_tok
                     upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                     return
@@ -1279,6 +1281,10 @@ async def mpp_stream(req: MppStreamRequest):
                             delta = choices[0].get("delta") or {}
                             tok = delta.get("content")
                             if tok:
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    break
+                                emitted += 1
                                 yield tok
 
             async for tok in iter_tokens():
@@ -1317,7 +1323,7 @@ async def mpp_stream(req: MppStreamRequest):
                         return
                 for frame in drain_acks():
                     yield frame
-                if seq >= effective_max_tokens or state.stop_requested:
+                if state.stop_requested:
                     break
 
             stream_elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))

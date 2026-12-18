@@ -25,7 +25,9 @@ import subprocess
 import sys
 import threading
 import traceback
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 os.environ["MPP_MOCK_MODE"] = "1"
 os.environ["MPP_MOCK_TOKEN_DELAY_MS"] = "1"
@@ -420,11 +422,89 @@ def test_timeout_and_security_rejections(client: TestClient) -> None:
         os.environ.pop("MPP_VOUCHER_TIMEOUT_SEC", None)
 
 
+def test_vllm_exact_limit_separate_stop_frame(client: TestClient) -> None:
+    """Verify live vLLM SSE branch preserves a trailing finish_reason='stop' frame at exact max_new_tokens."""
+    payloads: List[Dict[str, Any]] = []
+
+    class FakeStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for item in payloads:
+                yield "data: " + json.dumps({"choices": [item]})
+            yield "data: [DONE]"
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, json: Dict[str, Any]):
+            assert method == "POST" and url.endswith("/chat/completions")
+            return FakeStream()
+
+    orig_capture = srv.runtime.capture_real_48l_activations
+
+    async def cpu_capture(messages: List[Dict[str, str]]):
+        srv.runtime.mock_mode = True
+        return await orig_capture(messages)
+
+    cases = [
+        (801, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": "stop"}], "stop", 2),
+        (802, 3, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {}, "finish_reason": "stop"}], "stop", 2),
+        (803, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {}, "finish_reason": "stop"}], "stop", 2),
+        (804, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {"content": " three"}, "finish_reason": None}], "length", 2),
+    ]
+
+    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+        srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
+    ):
+        try:
+            for ch_id, limit, frames, expected_reason, expected_tokens in cases:
+                srv.runtime.mock_mode = False
+                payloads[:] = frames
+                with client.stream(
+                    "POST",
+                    "/api/mpp/stream",
+                    json={
+                        "channel_id": ch_id,
+                        "prompt": "Hi",
+                        "max_new_tokens": limit,
+                        "client_ed25519_pk_hex": "ac" * 32,
+                        "deposit_stroops": 100_000,
+                    },
+                ) as resp:
+                    assert resp.status_code == 200
+                    events = parse_sse_events(resp)
+                receipts = [d for e, d in events if e == "receipt"]
+                assert len(receipts) == 1
+                rec = receipts[0]
+                assert rec["turn_tokens"] == expected_tokens, f"ch {ch_id}: {rec['turn_tokens']} != {expected_tokens}"
+                assert rec["finish_reason"] == expected_reason, (
+                    f"ch {ch_id} (limit={limit}): expected finish_reason={expected_reason}, got {rec['finish_reason']}"
+                )
+        finally:
+            srv.runtime.mock_mode = True
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
         ("info_402_multiturn_and_fraud_proof", test_info_402_multiturn_and_fraud_proof),
         ("timeout_and_security_rejections", test_timeout_and_security_rejections),
+        ("vllm_exact_limit_separate_stop_frame", test_vllm_exact_limit_separate_stop_frame),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

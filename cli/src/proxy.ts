@@ -151,6 +151,16 @@ function normalizeOpenAiMessages(rawMessages: OpenAiChatMessageInput[] | undefin
   return out;
 }
 
+function parseOptionalPositiveIntLimit(val: unknown, fieldName: string): number | undefined {
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 2048) {
+    throw new Error(`Field '${fieldName}' must be an integer between 1 and 2048.`);
+  }
+  return val;
+}
+
 function estimatePromptTokens(messages: MppChatMessage[]): number {
   const chars = messages.reduce((acc, m) => acc + m.content.length, 0);
   return Math.max(1, Math.ceil(chars / 4));
@@ -172,10 +182,15 @@ export async function startStarcastProxy(
   const requestedPort = opts.port ?? 8080;
   const log = opts.logger ?? ((line: string) => process.stderr.write(`${line}\n`));
 
+  // Never open an on-chain channel until the HTTP listener has successfully bound its port.
+  // Otherwise a busy port (EADDRINUSE) would leave a freshly funded deposit locked on-chain.
   const session = await MppChannelSession.init({
     ...opts,
+    eagerOpen: false,
     logger: log,
   });
+
+  let ready = false;
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method || "GET").toUpperCase();
@@ -185,6 +200,17 @@ export async function startStarcastProxy(
       setCorsHeaders(res);
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (!ready) {
+      sendOpenAiError(
+        res,
+        503,
+        "Starcast proxy is starting and opening its MPP channel.",
+        "server_error",
+        "proxy_starting",
+      );
       return;
     }
 
@@ -307,6 +333,9 @@ export async function startStarcastProxy(
           err instanceof Error ? err.message : String(err),
           "invalid_request_error",
           "dispute_failed",
+          session.activeDisputeJobId !== null
+            ? { active_dispute_job_id: Number(session.activeDisputeJobId) }
+            : undefined,
         );
       }
       return;
@@ -357,9 +386,16 @@ export async function startStarcastProxy(
     if (method === "POST" && (urlPath === "/v1/chat/completions" || urlPath === "/chat/completions")) {
       let parsed: OpenAiChatCompletionRequest;
       let messages: MppChatMessage[];
+      let maxTokens: number;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
         messages = normalizeOpenAiMessages(parsed.messages);
+        const maxCompletionTokens = parseOptionalPositiveIntLimit(
+          parsed.max_completion_tokens,
+          "max_completion_tokens",
+        );
+        const maxTokensField = parseOptionalPositiveIntLimit(parsed.max_tokens, "max_tokens");
+        maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
       } catch (err) {
         sendOpenAiError(
           res,
@@ -372,7 +408,6 @@ export async function startStarcastProxy(
       }
 
       const isStream = Boolean(parsed.stream);
-      const maxTokens = parsed.max_completion_tokens ?? parsed.max_tokens ?? session.defaultMaxTokens;
       const includeUsage = Boolean(parsed.stream_options?.include_usage);
       const headerFraud = String(req.headers["x-starcast-simulate-fraud"] || "").toLowerCase();
       const simulateFraud =
@@ -700,6 +735,18 @@ export async function startStarcastProxy(
     });
   });
 
+  if (opts.eagerOpen) {
+    try {
+      await session.ensureOpen();
+    } catch (err) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      throw err;
+    }
+  }
+  ready = true;
+
   const addr = server.address();
   const actualPort = addr && typeof addr !== "string" ? addr.port : requestedPort;
   const baseUrl = `http://${host}:${actualPort}`;
@@ -718,9 +765,12 @@ export async function startStarcastProxy(
         log(
           `[proxy] Settled channel #${closed.channelId} (${closed.settlementState}): paid ${formatStroopsToXlm(closed.settledPaidStroops)} XLM, refunded ${formatStroopsToXlm(closed.settledRefundStroops)} XLM | ${txExplorerUrl(closed.settlementTxHash)}`,
         );
-      } else if (closed.settlementState === "pending_provider_close") {
+      } else if (
+        closed.settlementState === "pending_provider_close" ||
+        closed.settlementState === "closing_pending"
+      ) {
         log(
-          `[proxy] Local shutdown complete (on-chain settlement pending provider close) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, expected refund ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM | ${closed.note}`,
+          `[proxy] Local shutdown complete (${closed.settlementState}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, expected refund ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM | ${closed.note}`,
         );
       } else {
         log(
