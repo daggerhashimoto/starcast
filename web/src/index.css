@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+:root {
+  /* Precision Hardware Instrument — Warm Anodized Alabaster Chassis */
+  --chassis: #F1EFE9;
+  --chassis-well: #E6E2D8;
+  --surface: #FAF9F5;
+  --surface-subtle: #F5F3EC;
+  --bezel: #181816;
+  --bezel-elevated: #242420;
+  --bezel-border: #33322D;
+
+  /* Ink */
+  --ink: #161613;
+  --ink-secondary: #524F47;
+  --ink-muted: #666259;
+  --ink-on-bezel: #F5F3ED;
+  --ink-on-bezel-muted: #B4B0A4;
+
+  /* Machined hairlines */
+  --border: #D5D0C5;
+  --border-strong: #B8B2A4;
+
+  /* Hardware Actuation Accent — Braun Signal Orange */
+  --accent: #C84018;
+  --accent-hover: #AD3512;
+  --accent-bright: #EB5B2E;
+  --accent-tint: #FBEDE8;
+  --accent-border: #E5A693;
+
+  /* Calibrated Semantic Telemetry */
+  --safe-ink: #0B6B46;
+  --safe-fill: #128056;
+  --safe-bg: #E7F5EE;
+  --safe-border: #9ED4BC;
+
+  --spam-ink: #9A5100;
+  --spam-fill: #C66E08;
+  --spam-bg: #FDF3E1;
+  --spam-border: #E6C285;
+
+  --phish-ink: #B31D2D;
+  --phish-fill: #C92536;
+  --phish-bg: #FDEBED;
+  --phish-border: #E8A6AE;
+
+  --font-sans: "Archivo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    background-color: var(--chassis);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--chassis);
+    color: var(--ink);
+  }
+
+  ::selection {
+    background-color: rgba(200, 64, 24, 0.18);
+    color: var(--ink);
+  }
+
+  input,
+  textarea,
+  select {
+    caret-color: var(--accent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* Precision scrollbars matching chassis */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border-strong);
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+}
+
+.font-mono-data {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature mechanical cartridge seating transition */
+@keyframes cartridgeSeat {
+  0% {
+    opacity: 0.72;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-cartridge-seat {
+  animation: cartridgeSeat 220ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
+}
+
+/* Generated token drop-in on the TinyStory tape */
+@keyframes tokenDrop {
+  0% {
+    opacity: 0.35;
+    transform: translateY(-3px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-token-drop {
+  animation: tokenDrop 260ms cubic-bezier(0.19, 1, 0.22, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-cartridge-seat,
+  .animate-token-drop {
+    animation: none;
+  }
+}

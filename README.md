@@ -27,7 +27,7 @@ Both Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0`
 ## How it works
 
 ```text
-Buyer (`starcast` CLI or autonomous agent)
+Buyer (Starcast web app, CLI or autonomous agent)
   1. Probes POST /api/mpp/stream -> receives HTTP 402 Payment Required challenge
   2. Calls mpp-stream-channel::open_channel on Stellar Testnet (locks XLM deposit)
   3. Streams Qwen3-30B-A3B tokens via SSE across 1 or more turns (up to 2,048 tok/turn)
@@ -52,6 +52,20 @@ Buyer (`starcast` CLI or autonomous agent)
 - `Qwen/Qwen3-30B-A3B-Instruct-2507` (30.5B total, 3.3B active MoE) runs on `vLLM 0.35.0` Marlin INT4 on one NVIDIA L4 (`15.6 GiB` VRAM) at 52 to 81.4 tok/s.
 - The pure-integer Soroban INT8 verifier matches live GPU Marlin `qkv_proj` outputs with `0.99973` cosine similarity.
 - Full numbers, binary sizes, and transaction links live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Protocol byte layouts and contract states live in [docs/SPEC.md](docs/SPEC.md).
+
+## Web app
+
+Start the [Starcast web app](web/README.md) from the repository root with Node 22.12 or later.
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+Open the URL printed by Vite. Select **Stellar Testnet** to connect a [Qwen3 gateway](ml/README.md) if the default provider is offline. The first message opens a Testnet payment channel after you confirm the deposit. Settle open channels before closing or reloading the tab.
+
+For local checks, install Chromium once with `npx playwright install chromium` in `web/`. Run `make check-web` from the repository root to build and test the app with simulated payments. This check also runs as part of `make check-all`.
 
 ## Quickstart
 
@@ -115,6 +129,7 @@ ml/
   test_mpp_server.py            Local CPU gateway test suite
   verify_qwen_mpp_chat.py       Live multi-turn gateway verifier
 cli/                    Standalone `starcast` CLI (@stellar/stellar-sdk 17.4.0)
+web/                    Starcast chat, payment channels, reply receipts and settlement
 scripts/
   audit_wasm_no_floats.py       WASM binary parser enforcing 0 float types and 0 float opcodes
   demo_mpp_streaming_testnet.py End-to-end Stellar Testnet honest + fraud-slashing runner
