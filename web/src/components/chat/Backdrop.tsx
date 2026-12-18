@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from "react";
-import { Icon } from "../Icon";
+import { useEffect, useRef } from "react";
 
 // Coordinates of the bright rim in the original 1672 × 941 glass plate.
 const rim = [
@@ -100,14 +99,14 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
       const y = h * height,
         shine = random(),
         tint = random();
-      const size = 0.25 + Math.pow(shine, 3.9) * (width < 900 ? 1.16 : 1.5);
+      const size = 0.25 + Math.pow(shine, 3.9) * (width < 900 ? 1.32 : 1.5);
       const gain =
         (far ? 0.63 : 1 - 0.47 * u) *
         Math.min(1, 0.09 + h * 1.85) *
         Math.max(0.17, Math.min(1, (x / width - 0.28) * 4.7));
       const opacity = gain * (0.16 + random() * 0.58) * (shine > 0.6 ? 1 : 0.74);
       const color = tint < 0.8 ? "#f3fffa" : tint < 0.96 ? "#a0ffdf" : "#76f3fb";
-      if (i % 13 === 0 || shine > 0.972) {
+      if (i % 10 === 0 || shine > 0.96) {
         motes.push({
           x,
           y,
@@ -116,7 +115,7 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
           opacity,
           phase: random() * Math.PI * 2,
           rate: random() * 0.96 + 0.28,
-          travel: 4 + random() * 22,
+          travel: 6 + random() * 25,
         });
       } else {
         ctx.globalAlpha = opacity;
@@ -127,7 +126,8 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
     draw();
   }
   function tick(now: number) {
-    if (now - last >= 45) {
+    // Sample at 30 fps, allowing for rounding on 60 Hz and 120 Hz displays.
+    if (now - last >= 1000 / 30 - 1) {
       time += Math.min(now - last, 100) / 1000;
       draw();
       last = now;
@@ -142,8 +142,15 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
       !document.hidden &&
       !reduce.matches &&
       !document.querySelector("dialog:modal")
-    )
+    ) {
+      last = performance.now();
       frame = requestAnimationFrame(tick);
+    }
+  }
+  function onDialogToggle(event: Event) {
+    // React can detach a closed dialog before its queued toggle reaches the document.
+    // Listen while it is connected, then check the final modal state after the commit.
+    if (event.target instanceof HTMLDialogElement) queueMicrotask(sync);
   }
   const resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(base);
@@ -154,7 +161,7 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
   visibility.observe(base);
   reduce.addEventListener("change", sync);
   document.addEventListener("visibilitychange", sync);
-  document.addEventListener("toggle", sync, true);
+  document.addEventListener("beforetoggle", onDialogToggle, true);
   resize();
   return {
     pause(value: boolean) {
@@ -162,11 +169,12 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
       sync();
     },
     destroy() {
+      visible = false;
       cancelAnimationFrame(frame);
       visibility.disconnect();
       resizeObserver.disconnect();
       document.removeEventListener("visibilitychange", sync);
-      document.removeEventListener("toggle", sync, true);
+      document.removeEventListener("beforetoggle", onDialogToggle, true);
       reduce.removeEventListener("change", sync);
     },
   };
@@ -176,30 +184,17 @@ export function Backdrop({ suspended = false }: { suspended?: boolean }) {
   const base = useRef<HTMLCanvasElement>(null);
   const moving = useRef<HTMLCanvasElement>(null);
   const dust = useRef<ReturnType<typeof stardust>>(undefined);
-  const [paused, setPaused] = useState(false);
   useEffect(() => {
     dust.current = stardust(base.current!, moving.current!);
     return () => dust.current?.destroy();
   }, []);
-  useEffect(() => dust.current?.pause(paused || suspended), [paused, suspended]);
+  useEffect(() => dust.current?.pause(suspended), [suspended]);
   return (
-    <>
-      <div className={`sc-rim${paused ? " is-still" : ""}`} aria-hidden="true">
-        <img src="/starcast/arc.png" alt="" fetchPriority="high" />
-        <canvas ref={base} />
-        <canvas ref={moving} />
-        <div className="sc-glint" />
-      </div>
-      <button
-        className="sc-pause"
-        title={paused ? "Resume motion" : "Pause motion"}
-        aria-label={paused ? "Resume motion" : "Pause motion"}
-        aria-pressed={paused}
-        onClick={() => setPaused((v) => !v)}
-      >
-        <Icon name={paused ? "play" : "pause"} size={14} />
-        <span>{paused ? "Resume motion" : "Pause motion"}</span>
-      </button>
-    </>
+    <div className="sc-rim" aria-hidden="true">
+      <img src="/starcast/arc.png" alt="" fetchPriority="high" />
+      <canvas ref={base} className="sc-grain" />
+      <canvas ref={moving} className="sc-stardust" />
+      <div className="sc-glint" />
+    </div>
   );
 }

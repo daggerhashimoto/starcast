@@ -12,6 +12,7 @@ import { Fact, Sheet } from "../Controls";
 import { Icon, type IconName } from "../Icon";
 import { Backdrop } from "./Backdrop";
 import { amount } from "./Composer";
+import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
 import "../../styles/orbit.css";
 
@@ -158,6 +159,25 @@ const marks = Array.from({ length: 125 }, (_, i) => {
   );
 });
 
+function OrbitArc({ d }: { d: string }) {
+  return (
+    <>
+      <path d={d} opacity=".33" />
+      <g
+        className="sc-orbit-light"
+        style={{ offsetPath: `path("${d}")` }}
+        fill="#c9ffeb"
+        stroke="none"
+      >
+        <circle r="9" opacity=".06" />
+        <circle r="5" opacity=".18" />
+        <path d="M0 -1 -34 0 0 1Z" opacity=".65" />
+        <circle r="2" />
+      </g>
+    </>
+  );
+}
+
 function OrbitTrack({
   selected,
   select,
@@ -179,7 +199,7 @@ function OrbitTrack({
           stroke="#b6ebdf"
           aria-hidden="true"
         >
-          <path d="M1338 44C1310 409 1048 654 650 857" opacity=".33" />
+          <OrbitArc d="M650 857C1048 654 1310 409 1338 44" />
           {marks}
         </svg>
       )}
@@ -188,13 +208,14 @@ function OrbitTrack({
         viewBox="0 0 390 260"
         preserveAspectRatio="none"
         fill="none"
+        stroke="#a6ddcb"
         aria-hidden="true"
       >
-        <path
-          d={mini ? "M-25 171 Q210 186 435 0" : "M-30 172 Q210 132 391 -14"}
-          stroke="#a6ddcb"
-          opacity=".33"
-        />
+        {mini ? (
+          <path d="M-25 171 Q210 186 435 0" opacity=".33" />
+        ) : (
+          <OrbitArc d="M-30 172 Q210 132 391 -14" />
+        )}
       </svg>
       {tools.map(({ id, name, icon }, i) => (
         <button
@@ -338,11 +359,11 @@ export function Orbit({
           </button>
         </div>
       )}
-      <img
-        alt=""
-        className="sc-orbit-art"
-        src={selected === "model" ? "/starcast/optic.png" : `/starcast/${selected}.svg`}
-      />
+      {selected === "model" ? (
+        <ModelOptic />
+      ) : (
+        <img alt="" className="sc-orbit-art" src={`/starcast/${selected}.svg`} />
+      )}
       <div className="sc-split">
         <strong>{detail.label}</strong>
         {live && <span className="sc-mint sc-small">Open</span>}

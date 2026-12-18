@@ -13,6 +13,7 @@ import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet, TxLink } fro
 import { Icon } from "../Icon";
 import { amount, ChatError } from "./Composer";
 import { ChatList } from "./ChatList";
+import { ModelOptic } from "./ModelOptic";
 import type { Navigation, Panel } from "./navigation";
 
 interface Props {
@@ -130,7 +131,7 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
   const command = `node cli/dist/index.js stream --provider '${providerUrl}' --budget ${amount(chat.deposit)} --prompt "Explain MPP."`;
   return (
     <>
-      <img alt="" className="sc-orbit-art" src="/starcast/optic.png" />
+      <ModelOptic />
       <div className="sc-split">
         <h3>Qwen3 30B-A3B</h3>
         <span className="sc-kicker">{status}</span>

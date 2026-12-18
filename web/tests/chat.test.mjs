@@ -480,6 +480,60 @@ test("the model panel offers the Starcast CLI with the selected provider and dep
   assert.equal(server.state.challenges.length, 0);
 });
 
+test("the model lens leaves the underlying page visible around its edges", async (t) => {
+  const page = await visit(t, 973, 923);
+  await button(page, "Model").click();
+  const art = page.locator(".sc-orbit-art");
+  await art.locator("image").evaluate((image) => image.decode());
+  const { x, y, width, height } = await art.boundingBox();
+  // Compare against the actual backdrop instead of assuming it is a solid color.
+  async function showsBackdrop(offset) {
+    const clip = { x: Math.round(x + offset), y: Math.round(y + height / 2), width: 6, height: 6 };
+    const visible = await page.screenshot({ clip });
+    const bare = await page.screenshot({ clip, style: ".sc-orbit-art { visibility: hidden }" });
+    return visible.equals(bare);
+  }
+  assert.equal(await showsBackdrop(3), true);
+  assert.equal(await showsBackdrop(width / 2), false);
+});
+
+test("short and long starter prompts share icon and text columns", async (t) => {
+  const page = await visit(t);
+  await button(page, "Starter prompts").click();
+  const list = dialog(page).locator(".sc-prompt-list");
+  await list.waitFor();
+  for (const selector of ["svg", "strong"]) {
+    const positions = await list.locator(selector).evaluateAll((items) =>
+      items.map((el) => el.getBoundingClientRect().left),
+    );
+    assert.equal(new Set(positions).size, 1);
+  }
+});
+
+test("the starfield follows system motion preferences and rests during deposit review", async (t) => {
+  const page = await visit(t, 973, 923);
+  const moving = () =>
+    page.locator(".sc-stardust").evaluate(async (canvas) => {
+      const before = canvas.toDataURL();
+      for (let frame = 0; frame < 8; frame++) await new Promise(requestAnimationFrame);
+      return before !== canvas.toDataURL();
+    });
+
+  assert.equal(await moving(), false);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  assert.equal(await page.getByRole("button", { name: /^(pause|resume) motion$/i }).count(), 0);
+  assert.ok(await moving());
+  await review(page);
+  await waitForSheetMotion(page);
+  assert.equal(await moving(), false);
+  await page.keyboard.press("Escape");
+  await page.locator("dialog[open]").waitFor({ state: "detached" });
+  assert.ok(await moving());
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForFunction(() => !document.querySelector(".sc-glint").getAnimations().length);
+  assert.equal(await moving(), false);
+});
+
 test("Orbit follows the active channel and preserves the draft and current conversation", async (t) => {
   const page = await visit(t);
   const orbit = page.getByRole("navigation", { name: "Explore Starcast" });

@@ -97,8 +97,6 @@ const drawings = {
   more: ["M4 11.25h1.5v1.5H4Zm7 0h1.5v1.5H11Zm7 0h1.5v1.5H18Z"],
   arrowDown: ["M12 3v17m-7-7 7 7 7-7"],
   sidebar: ["M3 6 5.5 3.5H21V18l-2.5 2.5H3Z", "M9 4v16M5.75 9H6m-.25 4H6", null, "line"],
-  pause: ["M8 5v14M16 5v14"],
-  play: ["M6 4v16l13-8Z"],
   loading: ["M21 12a9 9 0 1 1-9-9", "M15.5 3.75 20 7.5", null, "line"],
   info: ["M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0", "M12 11v6m0-10v.35", null, "line"],
   history: ["M3 10a9 9 0 1 1 1.5 7M2.5 4v6h6", "M12 7v5l3 2", null, "line"],

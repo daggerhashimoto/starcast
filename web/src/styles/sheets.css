@@ -343,6 +343,7 @@
 .sc-prompt-list button {
   text-align: left;
   padding: 14px;
+  justify-content: flex-start;
   align-items: flex-start;
   gap: 13px;
   font-size: 13px;
