@@ -433,6 +433,7 @@ export async function fetchMppDisputeBundle(
       Accept: "application/json",
     },
     body: JSON.stringify({ stream_id: streamId }),
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
   const text = await resp.text();
   if (!resp.ok) {

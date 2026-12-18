@@ -184,6 +184,8 @@ export interface PersistedChannelCheckpoint {
   lifecycle?: PersistedSessionLifecycle;
   /** Set when the user's chosen total differs from the gateway's: no more chats, only a close. */
   closeOnlyReason?: string | null;
+  /** Highest channel total in any voucher we signed, interim ones included. */
+  highestSignedTokens?: string;
   updatedAtMs: number;
 }
 
@@ -1403,6 +1405,7 @@ function readCheckpointFile(filePath: string): PersistedChannelCheckpoint | null
     typeof parsed.cumulativeTokens !== "string" ||
     typeof parsed.cumulativeAmountStroops !== "string" ||
     (parsed.accountingVerified !== undefined && typeof parsed.accountingVerified !== "boolean") ||
+    (parsed.highestSignedTokens !== undefined && typeof parsed.highestSignedTokens !== "string") ||
     (parsed.turns !== undefined && !Array.isArray(parsed.turns))
   ) {
     throw new Error(`Invalid channel voucher checkpoint schema in ${filePath}.`);

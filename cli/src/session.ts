@@ -240,6 +240,20 @@ function parseNonNegBigInt(val: unknown, label: string): bigint {
   throw new VoucherIntegrityError(`Invalid ${label} from provider: ${String(val)}`);
 }
 
+/** What is wrong with the parts of a receipt that a voucher commits to, or null. */
+function receiptProblem(
+  receipt: NonNullable<Awaited<ReturnType<typeof streamMppInference>>["receipt"]>,
+  streamId: string | null,
+): string | null {
+  for (const field of ["weights_root", "response_hash", "trace_root"] as const) {
+    const value: unknown = receipt[field];
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value) || value === ZERO_HASH_32_HEX) {
+      return `has no valid ${field}`;
+    }
+  }
+  return receipt.stream_id === streamId ? null : `is for stream ${receipt.stream_id}, not ${streamId}`;
+}
+
 function isDefinitiveTxFailure(err: unknown): boolean {
   return (
     err instanceof SorobanCallError &&
@@ -537,6 +551,11 @@ export class MppChannelSession {
   /** Tokens accepted as lost in transit since the last completed reply. */
   private inTransitAccepted = 0n;
   private closeOnlyReason: string | null = null;
+  /**
+   * Highest channel total in any voucher we signed, interim ones included. The provider can still
+   * claim it on-chain, so our total never goes below it.
+   */
+  private highestSignedTokens = 0n;
   /** A total the user chose while the gateway's own count could not be read. */
   private uncheckedChoice: bigint | null = null;
   private retired = false;
@@ -1095,6 +1114,7 @@ export class MppChannelSession {
       activeDispute: this.activeDispute ? this.serializeActiveDispute(this.activeDispute) : null,
       lifecycle: this.lifecycle,
       closeOnlyReason: this.closeOnlyReason,
+      highestSignedTokens: this.highestSignedTokens.toString(),
       updatedAtMs: Date.now(),
     };
     saveChannelCheckpoint(checkpoint);
@@ -1200,6 +1220,9 @@ export class MppChannelSession {
 
   getStatusSnapshot() {
     const settled = this.settledSummary;
+    const topUp = this.pendingTopUpReconciliation;
+    // The saved record stays for the next start, but a closed session has nothing left to sync.
+    const topUpDone = this.lifecycle === "closed" && topUp?.ledgerConfirmedReadback;
     return {
       ok: this.lifecycle === "open" && this.desyncedReason === null,
       lifecycle: this.lifecycle,
@@ -1230,7 +1253,7 @@ export class MppChannelSession {
         this.activeDispute?.jobId !== null && this.activeDispute?.jobId !== undefined
           ? Number(this.activeDispute.jobId)
           : null,
-      pending_topup_sync_tx: this.pendingTopUpReconciliation?.txHash ?? null,
+      pending_topup_sync_tx: topUpDone ? null : topUp?.txHash ?? null,
       provider_url: this.providerUrl,
       provider_address: this.providerAddress,
       client_address: this.clientKeypair.publicKey(),
@@ -1307,6 +1330,7 @@ export class MppChannelSession {
       const cpTokens = BigInt(checkpoint.cumulativeTokens);
       const cpAmount = BigInt(checkpoint.cumulativeAmountStroops);
       if (cpSeq > this.voucherSeq) this.voucherSeq = cpSeq;
+      this.noteSigned(BigInt(checkpoint.highestSignedTokens ?? "0"));
       if (cpTokens > this.cumulativeTokens) this.cumulativeTokens = cpTokens;
       if (cpAmount > this.cumulativeAmountStroops) this.cumulativeAmountStroops = cpAmount;
       this.persistedTurnsCount = Math.max(this.persistedTurnsCount, checkpoint.turnsCount || 0);
@@ -1314,6 +1338,7 @@ export class MppChannelSession {
       let restoredVerifiedFinalVoucher = false;
       if (checkpoint.latestFinalVoucher) {
         const restoredVoucher = this.deserializeVoucher(checkpoint.latestFinalVoucher);
+        this.noteSigned(restoredVoucher.cumulativeTokens);
         const isZeroTrace =
           restoredVoucher.traceRootHex.toLowerCase() === ZERO_HASH_32_HEX ||
           restoredVoucher.responseHashHex.toLowerCase() === ZERO_HASH_32_HEX;
@@ -1347,6 +1372,7 @@ export class MppChannelSession {
       if (checkpoint.pendingFinalVoucherCandidate) {
         const candVoucher = this.deserializeVoucher(checkpoint.pendingFinalVoucherCandidate.voucher);
         const candTurn = checkpoint.pendingFinalVoucherCandidate.turn;
+        this.noteSigned(candVoucher.cumulativeTokens);
         this.pendingFinalVoucherCandidate = {
           voucher: candVoucher,
           turn: {
@@ -1383,6 +1409,7 @@ export class MppChannelSession {
 
       if (checkpoint.inFlightTurn) {
         this.inFlightTurn = { ...checkpoint.inFlightTurn };
+        this.noteSigned(BigInt(checkpoint.inFlightTurn.highestInterimTokens ?? "0"));
         hasUnresolvedInFlightTurn = true;
         if (checkpoint.inFlightTurn.highestInterimVoucherSeq) {
           const interimSeq = BigInt(checkpoint.inFlightTurn.highestInterimVoucherSeq);
@@ -1503,6 +1530,7 @@ export class MppChannelSession {
             gwSig,
           );
         if (sigOk) {
+          this.noteSigned(gwTokens);
           if (gwSeq > this.voucherSeq) {
             this.voucherSeq = gwSeq;
           }
@@ -1765,8 +1793,14 @@ export class MppChannelSession {
     }
   }
 
-  /** Load the channel an earlier run or the user named. Never funds a new one. */
-  private async loadExistingChannel(opts: { allowNonOpen: boolean }): Promise<void> {
+  /**
+   * Load the channel an earlier run or the user named, and with `includeSaved` also one that a chat
+   * would resume. Never funds a new one.
+   */
+  private async loadExistingChannel(opts: {
+    allowNonOpen: boolean;
+    includeSaved?: boolean;
+  }): Promise<void> {
     if (this.channelId !== null || this.noOnchain) return;
     if (!this.pendingOpenTx && this.requestedResumeOpenTxHash) {
       const claimed = claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
@@ -1784,6 +1818,9 @@ export class MppChannelSession {
     }
     if (this.channelId === null && this.requestedResumeChannelId !== null) {
       await this.resumeChannelById(this.requestedResumeChannelId, opts);
+    }
+    if (this.channelId === null && opts.includeSaved && !this.forceNewChannel) {
+      await this.resumeSavedChannel();
     }
   }
 
@@ -1850,6 +1887,7 @@ export class MppChannelSession {
       desyncedReason: this.desyncedReason,
       unreconciledPriorUsage: this.unreconciledPriorUsage,
       closeOnlyReason: this.closeOnlyReason,
+      highestSignedTokens: this.highestSignedTokens,
     };
     this.channelId = id;
     this.openedTxHash = openTxHash;
@@ -1864,6 +1902,14 @@ export class MppChannelSession {
         this.unreconciledPriorUsage = false;
       }
       this.setCloseOnlyUnlessOpen(ch);
+      if (
+        this.cumulativeTokens < this.highestSignedTokens &&
+        !this.pendingFinalVoucherCandidate &&
+        !this.desyncedReason
+      ) {
+        this.unreconciledPriorUsage = true;
+        this.desyncedReason = `Channel #${id} has signed vouchers for ${this.highestSignedTokens} tokens, but a saved total of ${this.cumulativeTokens}. Choose the total to pay for with POST /v1/mpp/reconcile {"accept_tokens": <n>}.`;
+      }
       this.persistChannelCheckpoint();
     } catch (err) {
       this.releaseChannelOwnership();
@@ -2419,11 +2465,9 @@ export class MppChannelSession {
       this.pendingTopUpReconciliation &&
       ch.deposit >= this.pendingTopUpReconciliation.expectedMinDepositStroops
     ) {
-      const isClosingOrClosed =
-        this.lifecycle === "closing" ||
-        this.lifecycle === "closed" ||
-        ch.status !== "Open";
-      if (isClosingOrClosed) {
+      // While the channel is Open a close can still fail. Without this record, a retry of the same
+      // top-up after a restart would send the money again.
+      if (ch.status !== "Open") {
         this.pendingTopUpReconciliation = null;
         updated = true;
       } else {
@@ -2433,7 +2477,8 @@ export class MppChannelSession {
         updated = true;
       }
     }
-    if (updated) {
+    // A closed session has released the channel, so its saved state may belong to another proxy.
+    if (updated && this.lifecycle !== "closed") {
       this.persistChannelCheckpointBestEffort();
     }
   }
@@ -2541,9 +2586,17 @@ export class MppChannelSession {
       throw new Error("The gateway is still streaming the interrupted turn; retry shortly.");
     }
     if (!gw.exists) {
-      // A restarted gateway rebuilds the channel from our last final voucher, so that is the only
-      // total both sides can still agree on.
-      const confirmed = this.latestFinalVoucher?.cumulativeTokens ?? 0n;
+      // A restarted gateway rebuilds the channel from our last final voucher, so chats can only go
+      // on from that total, and only if no later voucher was signed.
+      const confirmed = this.lastConfirmedTokens;
+      if (this.highestSignedTokens > confirmed) {
+        const owed =
+          cut.receivedTokens > this.highestSignedTokens ? cut.receivedTokens : this.highestSignedTokens;
+        this.acceptUsage(owed);
+        this.setCloseOnly(this.lostRecordReason());
+        this.log(`[turn] Channel #${this.channelId} can only be closed: ${this.closeOnlyReason}.`);
+        return;
+      }
       this.acceptUsage(confirmed);
       this.log(`[turn] The gateway lost its record of channel #${this.channelId}; continuing from the last confirmed total (${confirmed} tokens).`);
       return;
@@ -2556,7 +2609,7 @@ export class MppChannelSession {
       : BigInt(Math.max(16, this.cadence * 2)) - this.inTransitAccepted;
     if (cut.rejected && inTransit !== 0n && cut.receivedTokens === this.uncheckedChoice) {
       this.acceptUsage(cut.receivedTokens);
-      this.setCloseOnly(cut.receivedTokens, delivered);
+      this.setCloseOnly(`you chose ${cut.receivedTokens} tokens, the gateway counts ${delivered}`);
       return;
     }
     if (inTransit < 0n || inTransit > allowance) {
@@ -2570,7 +2623,31 @@ export class MppChannelSession {
     }
   }
 
+  /** Total of the last reply both sides confirmed, which a restarted gateway can rebuild. */
+  private get lastConfirmedTokens(): bigint {
+    return this.latestFinalVoucher?.cumulativeTokens ?? 0n;
+  }
+
+  private lostRecordReason(): string {
+    return `the gateway lost its record and can only continue from ${this.lastConfirmedTokens} tokens, but vouchers for ${this.highestSignedTokens} were signed`;
+  }
+
+  private noteSigned(totalTokens: bigint): void {
+    if (totalTokens > this.highestSignedTokens) this.highestSignedTokens = totalTokens;
+  }
+
+  private sign(fields: Parameters<typeof signVoucher>[1]): ReturnType<typeof signVoucher> {
+    const signed = signVoucher(this.clientKeypair, fields);
+    this.noteSigned(signed.cumulativeTokens);
+    return signed;
+  }
+
   private acceptUsage(totalTokens: bigint): void {
+    if (totalTokens < this.highestSignedTokens) {
+      throw new VoucherIntegrityError(
+        `A total of ${totalTokens} tokens is below the ${this.highestSignedTokens} already signed for.`,
+      );
+    }
     const amount = totalTokens * this.pricePerTokenStroops;
     if (amount > this.depositStroops) {
       throw new VoucherIntegrityError(`${totalTokens} tokens cost more than the channel deposit.`);
@@ -2585,8 +2662,8 @@ export class MppChannelSession {
     this.persistChannelCheckpointBestEffort();
   }
 
-  private setCloseOnly(chosen: bigint, gatewayCount: bigint): void {
-    this.closeOnlyReason = `you chose ${chosen} tokens, the gateway counts ${gatewayCount}`;
+  private setCloseOnly(reason: string): void {
+    this.closeOnlyReason = reason;
     this.persistChannelCheckpointBestEffort();
   }
 
@@ -2608,7 +2685,7 @@ export class MppChannelSession {
         return;
       }
 
-      const signed = this.latestFinalVoucher?.cumulativeTokens ?? 0n;
+      const signed = this.highestSignedTokens;
       if (!Number.isSafeInteger(acceptTokens) || BigInt(acceptTokens) < signed) {
         throw new Error(`'accept_tokens' must be a whole number of at least ${signed}, the total already signed for.`);
       }
@@ -2629,7 +2706,9 @@ export class MppChannelSession {
       if (gw === null) {
         this.uncheckedChoice = accepted;
       } else if (gw.exists && BigInt(gw.cumulative_tokens ?? 0) !== accepted) {
-        this.setCloseOnly(accepted, BigInt(gw.cumulative_tokens ?? 0));
+        this.setCloseOnly(`you chose ${accepted} tokens, the gateway counts ${gw.cumulative_tokens}`);
+      } else if (!gw.exists && this.highestSignedTokens > this.lastConfirmedTokens) {
+        this.setCloseOnly(this.lostRecordReason());
       }
     });
   }
@@ -2820,7 +2899,7 @@ export class MppChannelSession {
     ): Promise<SignedFinalVoucher> => {
       this.voucherSeq += 1n;
       const seq = this.voucherSeq;
-      const signed = signVoucher(this.clientKeypair, {
+      const signed = this.sign({
         channelId,
         voucherSeq: seq,
         cumulativeTokens: cumTokens,
@@ -3066,6 +3145,12 @@ export class MppChannelSession {
         }
         throw new Error("Stream ended without a final Poseidon2 receipt.");
       }
+      // A broken receipt is an integrity failure, not a cut stream: never settle it automatically.
+      const problem = receiptProblem(receipt, activeStreamId);
+      if (problem) {
+        this.desyncedReason = `Receipt ${problem}; refusing to sign settlement voucher.`;
+        throw new VoucherIntegrityError(this.desyncedReason);
+      }
 
       // If any interim voucher POST dropped its HTTP response, reconcile against SSE voucher_ack
       // or the receipt/gateway record before failing; only fail on genuine state conflicts.
@@ -3184,7 +3269,7 @@ export class MppChannelSession {
       // reconciles against the gateway's latest_voucher instead of settling a stale or zero voucher.
       this.voucherSeq += 1n;
       const finalSeq = this.voucherSeq;
-      const finalSigned = signVoucher(this.clientKeypair, {
+      const finalSigned = this.sign({
         channelId,
         voucherSeq: finalSeq,
         cumulativeTokens: expectedCumTokens,
@@ -3356,13 +3441,8 @@ export class MppChannelSession {
         );
       }
 
-      if (
-        (opts.syncOnly || opts.operationId) &&
-        this.channelId === null &&
-        !this.noOnchain &&
-        (this.pendingOpenTx || this.requestedResumeOpenTxHash)
-      ) {
-        await this.ensureOpen();
+      if ((opts.syncOnly || opts.operationId) && this.channelId === null) {
+        await this.loadExistingChannel({ allowNonOpen: false, includeSaved: true });
         if (this.lifecycle !== "open") {
           throw new SessionClosedError(
             this.lifecycle,
@@ -3631,6 +3711,34 @@ export class MppChannelSession {
     });
   }
 
+  /** A job staked for a channel that is no longer Open cannot be bound to it and is stranded. */
+  private async assertOpenBeforeStake(isResuming: boolean): Promise<void> {
+    const id = this.channelId!;
+    let ch: StreamChannelRecord;
+    try {
+      ch = await this.stellar.getChannel(id, this.clientKeypair.publicKey());
+    } catch (err) {
+      if (!isResuming) this.activeDispute = null;
+      throw new Error(
+        `Could not check channel #${id}, so nothing was staked: ${errorMessage(err)}. Retry the dispute.`,
+      );
+    }
+    if (ch.status === "Open") return;
+    this.activeDispute = null;
+    if (this.applyTerminalOnChainChannel(ch, null)) {
+      this.lifecycle = "closed";
+      this.releaseChannelOwnership();
+      throw new SessionClosedError(
+        this.lifecycle,
+        `Channel #${id} is already ${ch.status} on-chain, so it cannot be disputed. Nothing was staked.`,
+      );
+    }
+    if (this.lifecycle === "disputing") this.lifecycle = "open";
+    this.setCloseOnlyUnlessOpen(ch);
+    this.persistChannelCheckpointBestEffort();
+    throw new Error(PROVIDER_CLOSE_DISPUTE_MESSAGE);
+  }
+
   async disputeTurn(turnIndex?: number): Promise<SessionDisputeResult> {
     if (this.lifecycle === "closed" && this.settledSummary?.state === "closing_pending") {
       throw new SessionClosedError(this.lifecycle, PROVIDER_CLOSE_DISPUTE_MESSAGE);
@@ -3649,12 +3757,8 @@ export class MppChannelSession {
           `Cannot open a dispute on a ${this.lifecycle} MPP channel.`,
         );
       }
-      if (
-        this.channelId === null &&
-        !this.noOnchain &&
-        (this.pendingOpenTx || this.requestedResumeOpenTxHash)
-      ) {
-        await this.ensureOpen();
+      if (this.channelId === null) {
+        await this.loadExistingChannel({ allowNonOpen: false, includeSaved: true });
         if (this.lifecycle !== "open" && !(this.lifecycle === "disputing" && this.activeDispute)) {
           throw new SessionClosedError(
             this.lifecycle,
@@ -3663,7 +3767,9 @@ export class MppChannelSession {
         }
       }
       if (this.channelId === null) {
-        throw new Error("No open channel to dispute.");
+        throw new Error(
+          "No open channel to dispute. If an earlier run left one open, restart with --resume-channel <id>.",
+        );
       }
       if (this.pendingFinalVoucherCandidate) {
         await this.reconcilePendingFinalVoucher();
@@ -3781,15 +3887,6 @@ export class MppChannelSession {
           };
         }
 
-        // Opening a job on a channel that is no longer Open would stake it for nothing.
-        const status = await this.stellar
-          .getChannel(this.channelId, this.clientKeypair.publicKey())
-          .then((ch) => ch.status)
-          .catch(() => null);
-        if (status === "ClosingPending") {
-          throw new Error(PROVIDER_CLOSE_DISPUTE_MESSAGE);
-        }
-
         state = {
           turnIndex: target.turnIndex,
           streamId: target.streamId,
@@ -3843,6 +3940,7 @@ export class MppChannelSession {
       }
 
       if (state.jobId === null) {
+        if (!state.closeInitiated) await this.assertOpenBeforeStake(isResuming);
         const minStake = this.onchainModel?.minStake ?? 100_000_000n;
         let preBroadcastDisputePersistErr: Error | null = null;
         try {
@@ -4019,7 +4117,7 @@ export class MppChannelSession {
       if (!state.closeInitiated) {
         this.lifecycle = "disputing";
         this.voucherSeq += 1n;
-        const disputeVoucher = signVoucher(this.clientKeypair, {
+        const disputeVoucher = this.sign({
           channelId: this.channelId,
           voucherSeq: this.voucherSeq,
           cumulativeTokens: this.cumulativeTokens,
@@ -4438,7 +4536,7 @@ export class MppChannelSession {
               ...fields,
               streamId: this.cumulativeTokens === 0n ? "zero-turn-close" : "interrupted-turn-close",
               cumulativeAmountStroops: this.cumulativeAmountStroops,
-              signatureHex: signVoucher(this.clientKeypair, {
+              signatureHex: this.sign({
                 ...fields,
                 cumulativeAmount: this.cumulativeAmountStroops,
               }).signatureHex,

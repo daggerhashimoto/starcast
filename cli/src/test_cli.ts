@@ -1636,6 +1636,12 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       let hi = 47;
       const stubStellar = s.stellar as unknown as Record<string, unknown>;
       stubStellar.openChannel = async () => ({ channelId: 100n, txHash: "tx_open_100", ledger: 200 });
+      stubStellar.getChannel = async () => ({
+        channelId: 100n,
+        deposit: 20_000_000n,
+        expiryLedger: 900_000,
+        status: "Open",
+      });
       stubStellar.submitInference = async () => ({ jobId: 55n, txHash: "tx_submit_55", ledger: 201 });
       stubStellar.initiateClose = async () => ({ txHash: "tx_init_close", ledger: 202, value: {} });
       stubStellar.openDispute = async () => ({ txHash: "tx_open_disp", ledger: 203, value: { lo, hi, round: 0 } });
@@ -8927,7 +8933,220 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       await q.shutdown();
     }
 
-    console.log("  PASS: All 27 PR review regressions verified!");
+    // 16ab. A receipt without valid commitments is never signed, and its usage is never settled alone
+    for (const [field, value] of [
+      ["weights_root", undefined],
+      ["response_hash", 7],
+      ["trace_root", undefined],
+      ["trace_root", "zz".repeat(32)],
+      ["trace_root", "00".repeat(32)],
+      ["stream_id", "another-stream"],
+    ] as Array<[string, unknown]>) {
+      freshState(`receipt-${field}-${String(value).slice(0, 2)}`);
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      onStream((f) => {
+        if (!f.startsWith("event: receipt")) return f;
+        const at = f.indexOf("data: ") + "data: ".length;
+        return `${f.slice(0, at)}${JSON.stringify({ ...JSON.parse(f.slice(at)), [field]: value })}\n\n`;
+      });
+      const edited = globalThis.fetch;
+      let vouchers = 0;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) vouchers++;
+        return edited(url, init);
+      }) as typeof fetch;
+      const label = `${field}=${String(value)}`;
+      const broken = await chat(p);
+      assert.notEqual(broken.status, 200, label);
+      assert.match(broken.body.error.message, /Receipt .*refusing to sign/, label);
+      globalThis.fetch = origFetch;
+      const snap = p.session.getStatusSnapshot();
+      assert.deepEqual([vouchers, snap.voucher_seq], [0, 0], label);
+      assert.match(String(snap.desynced_reason), /refusing to sign/, label);
+      assert.notEqual((await chat(p)).status, 200, label);
+      assert.notEqual((await call(p, "mpp/close")).status, 200, label);
+      assert.equal(closes.length, 0, label);
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 4 })).status, 200, "the user can still choose to pay");
+      assert.equal((await call(p, "mpp/close")).status, 200);
+      assert.equal(closes[0].cumulativeTokens, 4n);
+      await p.shutdown();
+    }
+
+    // 16ac. The provider can claim any voucher we signed, so the total never goes below one
+    for (const mode of ["gateway died", "agreed, then gateway restarted", "both restarted"]) {
+      freshState(`floor-${mode.replace(/\W+/g, "-")}`);
+      const opts = { walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret(), cadence: 8 };
+      let p = await start(opts);
+      assert.equal((await chat(p)).status, 200);
+      const sent: number[] = [];
+      onStream((f, i) => (sent.length > 0 && i >= 12 ? "cut" : f));
+      const cutFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) sent.push(JSON.parse(String(init!.body)).cumulative_tokens);
+        if (!mode.startsWith("agreed") && String(url).includes("/api/mpp/channel/")) throw new Error("gateway died");
+        return cutFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await chat(p, { max_tokens: 64 })).status, 502);
+      const signed = Math.max(...sent);
+      assert.ok(signed >= 12, "an interim voucher was sent");
+      const afterCut = p.session.getStatusSnapshot();
+      assert.equal(afterCut.desynced_reason === null, mode.startsWith("agreed"));
+      if (mode === "both restarted") {
+        const resumeChannelId = p.session.channelId!;
+        await p.shutdown();
+        assert.equal(closes.length, 0);
+        globalThis.fetch = origFetch;
+        p = await start({ ...opts, resumeChannelId, providerUrl: restartedUrl });
+        assert.notEqual((await chat(p)).status, 200);
+      }
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) sent.push(JSON.parse(String(init!.body)).cumulative_tokens);
+        return origFetch(String(url).replace(gatewayUrl, restartedUrl), init);
+      }) as typeof fetch;
+      if (mode === "both restarted") {
+        for (const tooLow of [0, 4, signed - 1]) {
+          const refused = await call(p, "mpp/reconcile", { accept_tokens: tooLow });
+          assert.equal(refused.status, 409, `accept ${tooLow}`);
+          assert.match(refused.body.error.message, new RegExp(`at least ${signed}`));
+        }
+        assert.equal((await call(p, "mpp/reconcile", { accept_tokens: signed })).status, 200);
+      } else {
+        assert.notEqual((await chat(p)).status, 200);
+      }
+      const refused = await chat(p);
+      assert.equal(refused.status, 409, mode);
+      assert.match(refused.body.error.message, /can only be closed: the gateway lost its record/);
+      const total = p.session.getStatusSnapshot().cumulative_tokens;
+      assert.ok(total >= signed, `${mode}: total ${total} is below the signed ${signed}`);
+      if (mode.startsWith("agreed")) assert.equal(total, afterCut.cumulative_tokens);
+      assert.deepEqual(sent, [...sent].sort((a, b) => a - b), "vouchers only ever go up");
+      assert.equal((await call(p, "mpp/close")).status, 200);
+      assert.equal(closes[0].cumulativeTokens, BigInt(total));
+      await p.shutdown();
+    }
+
+    // 16ad. After a restart, disputes and top-up retries load the channel a chat would resume
+    for (const [byId, external] of [[false, false], [true, false], [false, true]]) {
+      freshState(`lazy-${byId}-${external}`);
+      const opts = {
+        walletSecret: Keypair.random().secret(),
+        ...(external ? {} : { providerWalletSecret: Keypair.random().secret() }),
+      };
+      let topUps = 0;
+      proto.topUp = async (a: { channelId: bigint; extraDepositStroops: bigint; onSubmitted?: (h: string) => void }) => {
+        topUps += 1;
+        a.onSubmitted?.("e".repeat(64));
+        const ch = channels.get(BigInt(a.channelId))!;
+        ch.deposit += a.extraDepositStroops;
+        return { channel: { ...ch }, txHash: "e".repeat(64), ledger: ledgerNow };
+      };
+      proto.submitInference = async () => {
+        throw new Error("dispute admitted");
+      };
+      const p = await start(opts);
+      await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" });
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (/top-?up/.test(String(url))) throw new Error("gateway unreachable");
+        return origFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1, operation_id: "op-1" })).status, 502);
+      const id = p.session.channelId!;
+      await p.shutdown();
+      globalThis.fetch = origFetch;
+      const again = byId ? { ...opts, resumeChannelId: id } : opts;
+
+      const retry = { extra_xlm: 1, operation_id: "op-1" };
+      for (const body of byId ? [{ sync_only: true }, retry] : [retry, retry]) {
+        const q = await start(again);
+        const synced = await call(q, "mpp/topup", body);
+        assert.equal(synced.status, 200, JSON.stringify(synced.body));
+        assert.equal(synced.body.retried_sync_only, true);
+        assert.equal(synced.body.channel_id, Number(id));
+        await q.shutdown();
+      }
+      const r = await start(again);
+      const disputed = await call(r, "mpp/dispute");
+      if (external) assert.equal(disputed.body.dry_run, true, JSON.stringify(disputed.body));
+      else assert.match(disputed.body.error.message, /dispute admitted/);
+      assert.equal(r.session.channelId, id);
+      await r.shutdown();
+      assert.deepEqual([opens, topUps], [1, 1], "nothing is funded twice");
+
+      const fresh = await start({ ...opts, newChannel: true });
+      assert.match((await call(fresh, "mpp/dispute")).body.error.message, /No open channel to dispute/);
+      assert.match((await call(fresh, "mpp/topup", { sync_only: true })).body.error.message, /No pending top-up/);
+      assert.equal(opens, 1);
+      await fresh.shutdown();
+    }
+
+    // 16ae. Every request to the provider can time out, or a stalled one would block Ctrl+C
+    {
+      freshState("timeouts");
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      const seen = new Map<string, boolean>();
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const route = new URL(String(url)).pathname.replace(/\/\d+$/, "");
+        seen.set(route, (seen.get(route) ?? true) && Boolean(init?.signal));
+        return origFetch(url, init);
+      }) as typeof fetch;
+      await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" });
+      await fetchMppInfo(gatewayUrl);
+      await p.shutdown();
+      assert.ok(seen.has("/api/mpp/dispute-bundle"), [...seen.keys()].join());
+      assert.deepEqual([...seen].filter(([, hasSignal]) => !hasSignal), []);
+    }
+
+    // 16af. A dispute stakes nothing unless the channel is known to be open
+    for (const status of ["SettledHonest", "VoidedFraudRefund", "ExpiredRefunded", "ClosingPending", "unreadable"]) {
+      for (const retried of [false, true]) {
+        const label = `${status}, ${retried ? "retried" : "first"} dispute`;
+        freshState(`stake-${status}-${retried}`);
+        const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+        await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" });
+        const txHash = "d".repeat(64);
+        let stakes = 0;
+        proto.submitInference = async (a: { onSubmitted?: (h: string, m: unknown) => void }) => {
+          stakes += 1;
+          if (!retried || stakes > 1) throw new Error("dispute admitted");
+          a.onSubmitted?.(txHash, { txHash, txXdr: "", maxTimeUnix: 1, preBroadcastLedger: 100, submittedAtUnix: 1, sourceAddress: null, sequence: null });
+          throw new SorobanCallError({ message: "lost confirmation", contractLabel: "opml-judge", txHash, outcome: "unknown" });
+        };
+        if (retried) {
+          assert.equal((await call(p, "mpp/dispute")).status, 400, label);
+          proto.lookupSubmitInferenceTx = async () => ({ status: "FAILED", txHash, detail: "txFailed" });
+        }
+        const before = stakes;
+        if (status === "unreadable") {
+          proto.getChannel = async () => {
+            throw new Error("rpc read failed (HTTP 429)");
+          };
+        } else {
+          Object.assign(channels.get(p.session.channelId!)!, { status, claimedTokens: 16n, claimedAmount: 16_000n, voucherSeq: 1n });
+        }
+        const r = await call(p, "mpp/dispute");
+        assert.equal(stakes, before, `${label}: ${JSON.stringify(r.body)}`);
+        if (status === "unreadable") {
+          assert.match(r.body.error.message, /Could not check channel .*nothing was staked/, label);
+          proto.getChannel = stubs.getChannel;
+          assert.match((await call(p, "mpp/dispute")).body.error.message, /dispute admitted/, label);
+        } else if (status === "ClosingPending") {
+          assert.match(r.body.error.message, /provider already started closing/, label);
+          const after = await chat(p);
+          assert.equal(after.status, 409, label);
+          assert.match(after.body.error.message, /can only be closed: it is ClosingPending on-chain/, label);
+          assert.equal((await call(p, "mpp/close")).status, 200, label);
+        } else {
+          assert.equal(r.status, 409, label);
+          assert.match(r.body.error.message, new RegExp(`already ${status} on-chain`), label);
+          assert.equal(p.session.getStatusSnapshot().lifecycle, "closed", label);
+          assert.equal((await chat(p)).status, 409, label);
+          assert.equal((await call(p, "mpp/close")).status, 200, label);
+        }
+        await p.shutdown();
+      }
+    }
+
+    console.log("  PASS: All 32 PR review regressions verified!");
   } finally {
     globalThis.fetch = origFetch;
     for (const [name, fn] of originals) proto[name] = fn;
