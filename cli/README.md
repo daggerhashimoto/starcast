@@ -35,7 +35,29 @@ node dist/index.js stream \
 
 # Inspect an existing channel on Stellar Testnet
 node dist/index.js channel --id 10
+
+# Start a drop-in OpenAI-compatible local MPP proxy backed by 1 Stellar channel
+node dist/index.js proxy --budget 5 --port 8080
 ```
+
+## OpenAI-compatible local proxy (`proxy`)
+
+Point any OpenAI SDK, `curl`, Cursor, or agent loop at `http://127.0.0.1:8080/v1` with any dummy key (`OPENAI_API_KEY=starcast`). The proxy opens one Stellar MPP channel on the first completion, streams tokens across turns at zero gas per token, enforces the Secret and PII Guard before forwarding, and settles the channel on shutdown (`Ctrl+C`) or `POST /v1/mpp/close`.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer starcast" \
+  -d '{"model":"starcast","stream":true,"messages":[{"role":"user","content":"Explain Soroban payment channels."}]}'
+```
+
+Management endpoints on the same local port:
+
+- `GET /v1/models` returns the registered model slot and its anchored Poseidon2 weights root.
+- `GET /v1/mpp/status` returns the live channel ID, spent XLM, remaining XLM, voucher sequence, and recorded turn trace roots.
+- `POST /v1/mpp/topup` adds XLM (`{"extra_xlm": 2}`) on-chain and updates the gateway deposit.
+- `POST /v1/mpp/dispute` runs 5-round Poseidon2 bisection against the latest tampered turn (or `{"turn_index": N}`).
+- `POST /v1/mpp/close` closes the channel and settles spent tokens.
 
 ## Privacy guard
 

@@ -24,6 +24,7 @@ import {
   type MppReceiptEvent,
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
+import { startStarcastProxy } from "./proxy.js";
 import {
   StellarMppClient,
   fundWithFriendbot,
@@ -185,8 +186,14 @@ ${c.bold("USAGE")}
 ${c.bold("COMMANDS")}
   info            Query provider /api/mpp/info & verify canonical weights_root against opml-judge v2
   stream          Pay-per-token SSE stream over a Stellar MPP channel (+ optional --simulate-fraud)
+  proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
   channel         Inspect a live MPP payment channel on Stellar Testnet
   check-voucher   Run self-test verifying 120-byte BTSR_MPP_VOUCH_1 preimage & Ed25519 parity
+
+${c.bold("PROXY OPTIONS")}
+  --host <addr>             Bind address for local proxy (default: 127.0.0.1)
+  --port <n>                Listen port for local proxy (default: 8080)
+  --eager-open              Open the on-chain MPP channel at startup instead of on first request
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
@@ -224,6 +231,8 @@ ${c.bold("EXAMPLES")}
     --provider ${TESTNET_DEFAULTS.defaultProviderUrl} \\
     --budget 2 --max-tokens 96 --simulate-fraud \\
     --prompt "Audit a Soroban withdraw function missing require_auth()."
+
+  starcast proxy --budget 5 --port 8080
 
   starcast check-voucher
 `;
@@ -1028,6 +1037,103 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   return 0;
 }
 
+async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
+  const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const host = getStringFlag(flags, "host") || "127.0.0.1";
+  const port = Math.trunc(getNumberFlag(flags, "port", 8080));
+  const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const maxTokensDefault = Math.trunc(
+    getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens),
+  );
+  const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
+  const strictVouchers = getBoolFlag(flags, "strict-vouchers");
+  const simulateFraud = getBoolFlag(flags, "simulate-fraud");
+  const allowSensitive = getBoolFlag(flags, "allow-sensitive");
+  const noOnchain = getBoolFlag(flags, "no-onchain");
+  const eagerOpen = getBoolFlag(flags, "eager-open");
+  const walletSecret = getStringFlag(flags, "wallet");
+  const providerWalletSecret = getStringFlag(flags, "provider-wallet");
+  const providerAddressOverride = getStringFlag(flags, "provider-address");
+  const fraudLayer = getStringFlag(flags, "fraud-layer")
+    ? Math.trunc(getNumberFlag(flags, "fraud-layer", 29))
+    : undefined;
+  const fraudRow = getStringFlag(flags, "fraud-row")
+    ? Math.trunc(getNumberFlag(flags, "fraud-row", 412))
+    : undefined;
+  const fraudDelta = getStringFlag(flags, "fraud-delta")
+    ? Math.trunc(getNumberFlag(flags, "fraud-delta", 500))
+    : undefined;
+
+  if (port < 0 || port > 65535) {
+    throw new Error("--port must be between 0 and 65535.");
+  }
+  if (maxTokensDefault < 1 || maxTokensDefault > 2048) {
+    throw new Error("--max-tokens must be between 1 and 2048.");
+  }
+
+  section("Starcast OpenAI-Compatible MPP Proxy");
+  const running = await startStarcastProxy({
+    providerUrl,
+    host,
+    port,
+    budgetXlm,
+    maxTokensDefault,
+    cadence,
+    strictVouchers,
+    simulateFraud,
+    fraudLayer,
+    fraudRow,
+    fraudDelta,
+    allowSensitive,
+    noOnchain,
+    eagerOpen,
+    walletSecret,
+    providerWalletSecret,
+    providerAddressOverride,
+    networkOverrides: {
+      rpcUrl: getStringFlag(flags, "rpc-url"),
+      mppChannelId: getStringFlag(flags, "channel-contract"),
+      opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
+      nativeXlmSacId: getStringFlag(flags, "token-contract"),
+    },
+    logger: (line) => log(line),
+  });
+
+  const snap = running.session.getStatusSnapshot();
+  log(`${c.green(c.bold("PROXY READY"))}        : ${running.baseUrl}/v1`);
+  log(`Model Slot #${snap.model_slot}     : ${snap.model_id}`);
+  log(`Weights Root (P2) : ${shortHex(snap.weights_root, 16, 12)}`);
+  log(`Channel Budget    : ${snap.deposit_xlm} XLM (${snap.price_per_token_stroops} stroops/tok)`);
+  log(
+    `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (opens automatically on first completion)"}`,
+  );
+  log(`Privacy Tier      : ${snap.privacy_tier} (Secret/PII Guard ${allowSensitive ? "BYPASSED" : "ACTIVE"})`);
+  log("");
+  log("OpenAI SDK / curl usage:");
+  log(`  OPENAI_BASE_URL=${running.baseUrl}/v1 OPENAI_API_KEY=starcast`);
+  log(`  POST ${running.baseUrl}/v1/chat/completions  (stream: true or false)`);
+  log(`  GET  ${running.baseUrl}/v1/models`);
+  log(`  GET  ${running.baseUrl}/v1/mpp/status`);
+  log(`  POST ${running.baseUrl}/v1/mpp/topup   {"extra_xlm": 2}`);
+  log(`  POST ${running.baseUrl}/v1/mpp/dispute`);
+  log(`  POST ${running.baseUrl}/v1/mpp/close`);
+  log("");
+  log("Press Ctrl+C to settle the channel and exit.");
+
+  await new Promise<void>((resolve) => {
+    const onSignal = () => {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      log("\nShutting down Starcast proxy and settling channel...");
+      void running.shutdown().finally(resolve);
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  });
+
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Main Entrypoint
 // ---------------------------------------------------------------------------
@@ -1056,6 +1162,9 @@ async function main(): Promise<void> {
       break;
     case "stream":
       exitCode = await cmdStream(parsed.flags);
+      break;
+    case "proxy":
+      exitCode = await cmdProxy(parsed.flags);
       break;
     case "channel":
       exitCode = await cmdChannel(parsed.flags, parsed.positionals);

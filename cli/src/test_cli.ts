@@ -18,6 +18,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { TESTNET_DEFAULTS, formatStroopsToXlm, xlmToStroops } from "./config.js";
 import { fetchMppDisputeBundle, fetchMppInfo, probeMpp402 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
+import { startStarcastProxy } from "./proxy.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
@@ -460,6 +461,184 @@ async function testEndToEndMockServer(): Promise<void> {
     console.log(
       "  PASS: HTTP 402, strict SSE + Ed25519 vouchers (32 tok), bait-and-switch L29 R412 5-round bisection, and Secret Guard abort all verified!",
     );
+
+    // -------------------------------------------------------------------------
+    // Test 4: Drop-In OpenAI-Compatible Local MPP Proxy (`starcast proxy`)
+    // -------------------------------------------------------------------------
+    console.log(
+      "[Test 4] OpenAI-compatible local MPP proxy (/v1/models, /v1/chat/completions stream & JSON, multi-turn topup, Secret Guard, dispute)...",
+    );
+
+    const proxy = await startStarcastProxy({
+      providerUrl: baseUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 2,
+      maxTokensDefault: 16,
+      cadence: 8,
+      strictVouchers: true,
+      noOnchain: true,
+      logger: () => {},
+    });
+
+    try {
+      // 4a. GET /v1/models
+      const modelsResp = await fetch(`${proxy.baseUrl}/v1/models`);
+      assert.equal(modelsResp.status, 200);
+      const modelsJson = (await modelsResp.json()) as {
+        object: string;
+        data: Array<{ id: string }>;
+      };
+      assert.equal(modelsJson.object, "list");
+      assert.ok(modelsJson.data.some((m) => m.id === "Qwen/Qwen3-30B-A3B-Instruct-2507"));
+      assert.ok(modelsJson.data.some((m) => m.id === "starcast"));
+
+      // 4b. Turn 1: non-streaming OpenAI chat.completion JSON
+      const t1Resp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer starcast",
+        },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 16,
+          stream: false,
+          messages: [{ role: "user", content: "Explain Stellar payment channels." }],
+        }),
+      });
+      assert.equal(t1Resp.status, 200);
+      const t1 = (await t1Resp.json()) as {
+        object: string;
+        choices: Array<{ message: { role: string; content: string }; finish_reason: string }>;
+        usage: { completion_tokens: number };
+        starcast: { channel_id: number; turn_index: number; cumulative_tokens: number; trace_root: string };
+      };
+      assert.equal(t1.object, "chat.completion");
+      assert.equal(t1.choices[0].message.role, "assistant");
+      assert.ok(t1.choices[0].message.content.includes("Stellar Protocol 30 MPP"));
+      assert.equal(t1.usage.completion_tokens, 16);
+      assert.equal(t1.starcast.turn_index, 1);
+      assert.equal(t1.starcast.cumulative_tokens, 16);
+      assert.equal(t1.starcast.trace_root.length, 64);
+
+      const channelId = t1.starcast.channel_id;
+
+      // 4c. Turn 2: streaming OpenAI chat.completion.chunk SSE on the SAME channel
+      const t2Resp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "Qwen/Qwen3-30B-A3B-Instruct-2507",
+          max_tokens: 16,
+          stream: true,
+          stream_options: { include_usage: true },
+          messages: [
+            { role: "user", content: [{ type: "text", text: "Explain Stellar payment channels." }] },
+            { role: "assistant", content: t1.choices[0].message.content },
+            { role: "user", content: "Continue with Poseidon2 fraud proofs." },
+          ],
+        }),
+      });
+      assert.equal(t2Resp.status, 200);
+      assert.ok((t2Resp.headers.get("content-type") || "").includes("text/event-stream"));
+      assert.equal(t2Resp.headers.get("x-starcast-channel-id"), String(channelId));
+
+      const rawSse = await t2Resp.text();
+      assert.ok(rawSse.includes("data: [DONE]"));
+      const dataLines = rawSse
+        .split("\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) => JSON.parse(l.slice(6)) as {
+          object: string;
+          choices: Array<{ delta: { content?: string }; finish_reason: string | null }>;
+          usage?: { completion_tokens: number };
+          starcast?: { channel_id: number; turn_index: number; cumulative_tokens: number };
+        });
+      const streamedContent = dataLines
+        .map((chunk) => chunk.choices[0]?.delta?.content || "")
+        .join("");
+      assert.ok(streamedContent.includes("Stellar Protocol 30 MPP"));
+      const finalChunk = dataLines[dataLines.length - 1];
+      assert.equal(finalChunk.choices[0].finish_reason, "stop");
+      assert.equal(finalChunk.usage?.completion_tokens, 16);
+      assert.equal(finalChunk.starcast?.channel_id, channelId);
+      assert.equal(finalChunk.starcast?.turn_index, 2);
+      assert.equal(finalChunk.starcast?.cumulative_tokens, 32);
+
+      // 4d. Mid-session top-up via POST /v1/mpp/topup
+      const topupResp = await fetch(`${proxy.baseUrl}/v1/mpp/topup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extra_xlm: 2 }),
+      });
+      assert.equal(topupResp.status, 200);
+      const topupJson = (await topupResp.json()) as { deposit_xlm: string; channel_id: number };
+      assert.equal(topupJson.channel_id, channelId);
+      assert.equal(topupJson.deposit_xlm, "4");
+
+      // 4e. Secret/PII Guard blocks leaked secret with HTTP 400 and never echoes raw key
+      const leaked = Keypair.random().secret();
+      const blockedResp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "starcast",
+          messages: [{ role: "user", content: `Sign with ${leaked}` }],
+        }),
+      });
+      assert.equal(blockedResp.status, 400);
+      const blockedText = await blockedResp.text();
+      assert.ok(blockedText.includes("privacy_guard_blocked"));
+      assert.equal(blockedText.includes(leaked), false, "Proxy echoed raw Stellar secret!");
+
+      // 4f. Fraud header + POST /v1/mpp/dispute converges to L29 in 5 rounds
+      const t3Resp = await fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Starcast-Simulate-Fraud": "true",
+        },
+        body: JSON.stringify({
+          model: "starcast",
+          max_tokens: 16,
+          stream: false,
+          messages: [{ role: "user", content: "Trigger bait-and-switch turn." }],
+        }),
+      });
+      assert.equal(t3Resp.status, 200);
+      const t3 = (await t3Resp.json()) as { starcast: { turn_index: number; tampered: boolean } };
+      assert.equal(t3.starcast.turn_index, 3);
+      assert.equal(t3.starcast.tampered, true);
+
+      const disputeResp = await fetch(`${proxy.baseUrl}/v1/mpp/dispute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      assert.equal(disputeResp.status, 200);
+      const disputeJson = (await disputeResp.json()) as {
+        turn_index: number;
+        converged_layer: number;
+        claimed_y_q10: number;
+        computed_y_q10: number;
+      };
+      assert.equal(disputeJson.turn_index, 3);
+      assert.equal(disputeJson.converged_layer, 29);
+      assert.equal(disputeJson.claimed_y_q10 - disputeJson.computed_y_q10, 500);
+
+      // 4g. POST /v1/mpp/close cleanly settles session
+      const closeResp = await fetch(`${proxy.baseUrl}/v1/mpp/close`, { method: "POST" });
+      assert.equal(closeResp.status, 200);
+      const closeJson = (await closeResp.json()) as { cumulative_tokens: number };
+      assert.equal(closeJson.cumulative_tokens, 48);
+
+      console.log(
+        "  PASS: OpenAI /v1/models, JSON + SSE streaming across 3 turns on 1 channel, top-up (2->4 XLM), Secret Guard HTTP 400, L29 dispute, and close all verified!",
+      );
+    } finally {
+      await proxy.shutdown();
+    }
   } catch (err) {
     console.error("Mock server logs:\n", serverLogs);
     throw err;
