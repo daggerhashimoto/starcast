@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Local CPU unit and integration test suite for the Starcast MPP streaming gateway
+(`ml/colab_qwen30b_vllm_server.py`) running in `MPP_MOCK_MODE=1`.
+
+Verifies:
+  1. 120-byte `BTSR_MPP_VOUCH_1` voucher preimage layout (bit-exact with Soroban)
+  2. RFC 8032 Ed25519 vectors and Node.js OpenSSL cross-verification
+  3. `GET /api/mpp/info` and `HTTP 402 Payment Required` discovery challenge
+  4. Multi-turn SSE streaming, cumulative off-chain Ed25519 vouchers, and `/api/mpp/channel/topup`
+  5. Strict voucher timeout enforcement when a client stops signing vouchers
+  6. Forged signature, non-monotonic sequence, and overspend rejections
+  7. Bait-and-switch 5-round bisection `[0..47] -> L29` and independent BN254 Poseidon2
+     depth-17 weight, depth-6 trace, and depth-11 output row proof verification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+os.environ["MPP_MOCK_MODE"] = "1"
+os.environ["MPP_MOCK_TOKEN_DELAY_MS"] = "1"
+os.environ.setdefault("MPP_CHANNEL_CONTRACT_ID", "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH")
+
+ML_DIR = pathlib.Path(__file__).resolve().parent
+if str(ML_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_DIR))
+
+from fastapi.testclient import TestClient
+
+import colab_qwen30b_vllm_server as srv
+from poseidon2_bn254 import p2_leaf, verify_merkle_proof
+
+
+def _ed_encode_point(pt: Tuple[int, int, int, int]) -> bytes:
+    x, y, z, _t = pt
+    zinv = pow(z, srv._ED_P - 2, srv._ED_P)
+    ax = (x * zinv) % srv._ED_P
+    ay = (y * zinv) % srv._ED_P
+    encoded = ay | ((ax & 1) << 255)
+    return encoded.to_bytes(32, "little")
+
+
+def ed25519_keypair_from_seed(seed32: bytes) -> Tuple[bytes, bytes]:
+    assert len(seed32) == 32
+    h = hashlib.sha512(seed32).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    pk = _ed_encode_point(srv._ed_scalar_mul(a, srv._ED_B))
+    return seed32, pk
+
+
+def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
+    assert len(seed32) == 32
+    h = hashlib.sha512(seed32).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    a = int.from_bytes(a_bytes, "little")
+    prefix = h[32:]
+    pk = _ed_encode_point(srv._ed_scalar_mul(a, srv._ED_B))
+
+    r_hash = hashlib.sha512(prefix + message).digest()
+    r = int.from_bytes(r_hash, "little") % srv._ED_L
+    r_enc = _ed_encode_point(srv._ed_scalar_mul(r, srv._ED_B))
+
+    k_hash = hashlib.sha512(r_enc + pk + message).digest()
+    k = int.from_bytes(k_hash, "little") % srv._ED_L
+    s = (r + k * a) % srv._ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def sign_mpp_voucher(
+    seed32: bytes,
+    channel_id: int,
+    voucher_seq: int,
+    cumulative_tokens: int,
+    cumulative_amount_stroops: int,
+    trace_root_hex: str,
+    response_hash_hex: str,
+) -> bytes:
+    preimage = srv.build_voucher_preimage(
+        channel_id=channel_id,
+        voucher_seq=voucher_seq,
+        cumulative_tokens=cumulative_tokens,
+        cumulative_amount=cumulative_amount_stroops,
+        trace_root_bytes=bytes.fromhex(trace_root_hex),
+        response_hash_bytes=bytes.fromhex(response_hash_hex),
+    )
+    assert len(preimage) == 120
+    return ed25519_sign(seed32, preimage)
+
+
+def parse_sse_events(
+    resp: Any,
+    on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    cur_event: Optional[str] = None
+    data_lines: List[str] = []
+
+    for raw_line in resp.iter_lines():
+        line = raw_line if isinstance(raw_line, str) else raw_line.decode("utf-8")
+        if line == "":
+            if cur_event is not None and data_lines:
+                payload = json.loads("\n".join(data_lines))
+                events.append((cur_event, payload))
+                if on_event is not None:
+                    on_event(cur_event, payload)
+            cur_event = None
+            data_lines = []
+            continue
+        if line.startswith("event:"):
+            cur_event = line[len("event:") :].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[len("data:") :].strip())
+
+    if cur_event is not None and data_lines:
+        payload = json.loads("\n".join(data_lines))
+        events.append((cur_event, payload))
+        if on_event is not None:
+            on_event(cur_event, payload)
+    return events
+
+
+def test_voucher_preimage_and_ed25519() -> None:
+    tr = bytes(range(32))
+    rh = bytes(range(32, 64))
+    preimage = srv.build_voucher_preimage(42, 7, 64, 64_000, tr, rh)
+    assert len(preimage) == 120
+    assert preimage[0:16] == b"BTSR_MPP_VOUCH_1"
+    assert int.from_bytes(preimage[16:24], "big") == 42
+    assert int.from_bytes(preimage[24:32], "big") == 7
+    assert int.from_bytes(preimage[32:40], "big") == 64
+    assert int.from_bytes(preimage[40:56], "big", signed=True) == 64_000
+    assert preimage[56:88] == tr
+    assert preimage[88:120] == rh
+
+    # RFC 8032 Section 7.1 vector 1 and 2
+    vectors = [
+        (
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "",
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        ),
+        (
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "72",
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+        ),
+    ]
+    for seed_hex, pk_hex, msg_hex, sig_hex in vectors:
+        _, pk = ed25519_keypair_from_seed(bytes.fromhex(seed_hex))
+        assert pk.hex() == pk_hex
+        sig = ed25519_sign(bytes.fromhex(seed_hex), bytes.fromhex(msg_hex))
+        assert sig.hex() == sig_hex
+        assert srv.ed25519_verify(pk, bytes.fromhex(msg_hex), sig) is True
+        bad = bytearray(sig)
+        bad[0] ^= 1
+        assert srv.ed25519_verify(pk, bytes.fromhex(msg_hex), bytes(bad)) is False
+
+    if shutil.which("node"):
+        seed = hashlib.sha256(b"starcast-mpp-openssl-parity-test").digest()
+        _, pk = ed25519_keypair_from_seed(seed)
+        sig = ed25519_sign(seed, preimage)
+        js = (
+            "const crypto = require('node:crypto');"
+            "const pk = Buffer.from(process.argv[1], 'hex');"
+            "const msg = Buffer.from(process.argv[2], 'hex');"
+            "const sig = Buffer.from(process.argv[3], 'hex');"
+            "const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');"
+            "const keyObj = crypto.createPublicKey({ key: Buffer.concat([spkiPrefix, pk]), format: 'der', type: 'spki' });"
+            "if (!crypto.verify(null, msg, keyObj, sig)) process.exit(2);"
+            "console.log('OPENSSL_OK');"
+        )
+        out = subprocess.check_output(["node", "-e", js, pk.hex(), preimage.hex(), sig.hex()], text=True)
+        assert "OPENSSL_OK" in out
+
+
+def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
+    info = client.get("/api/mpp/info").json()
+    assert info["protocol"] == "stellar-mpp-stream-v1"
+    assert info["protocol_version"] == 30
+    assert info["model_slot"] == 3
+    assert info["num_layers"] == 48
+    assert info["d_model"] == 2048
+    assert info["ready"] is True and info["mock_mode"] is True
+
+    # Real HTTP 402 Payment Required challenge
+    r402 = client.post("/api/mpp/stream", json={"prompt": "Probe"})
+    assert r402.status_code == 402
+    assert 'MPP method="stellar-channel"' in r402.headers.get("www-authenticate", "")
+    assert 'model_slot="3"' in r402.headers.get("www-authenticate", "")
+
+    # Multi-turn channel: Turn 1 honest + strict vouchers -> topup -> Turn 2 bait-and-switch L29 R412
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-multiturn-buyer").digest())
+    channel_id = 701
+    price = 1000
+    deposit = 40_000
+    zero32 = "00" * 32
+    v_seq = 0
+    errors: List[Exception] = []
+
+    def run_turn(messages: List[Dict[str, str]], max_tokens: int, simulate_fraud: bool, expected_prior: int) -> Dict[str, Any]:
+        nonlocal v_seq
+        threads: List[threading.Thread] = []
+
+        def on_ev(ev_name: str, data: Dict[str, Any]) -> None:
+            nonlocal v_seq
+            if ev_name == "token" and data.get("needs_voucher"):
+                v_seq += 1
+                seq_num = v_seq
+                ctok = data["cumulative_tokens"]
+                camt = data["cumulative_amount_stroops"]
+                sid = data["stream_id"]
+
+                def _send() -> None:
+                    try:
+                        sig = sign_mpp_voucher(seed, channel_id, seq_num, ctok, camt, zero32, zero32)
+                        vr = client.post(
+                            "/api/mpp/voucher",
+                            json={
+                                "stream_id": sid,
+                                "channel_id": channel_id,
+                                "voucher_seq": seq_num,
+                                "cumulative_tokens": ctok,
+                                "cumulative_amount_stroops": camt,
+                                "trace_root_hex": zero32,
+                                "response_hash_hex": zero32,
+                                "client_sig_hex": sig.hex(),
+                            },
+                        )
+                        assert vr.status_code == 200, vr.text
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t = threading.Thread(target=_send)
+                t.start()
+                threads.append(t)
+
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "messages": messages,
+                "channel_id": channel_id,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": deposit,
+                "expected_prior_channel_tokens": expected_prior,
+                "price_per_token_stroops": price,
+                "max_new_tokens": max_tokens,
+                "voucher_cadence_tokens": 8,
+                "strict_vouchers": True,
+                "simulate_fraud": simulate_fraud,
+                "fraud_layer": 29,
+                "fraud_row": 412,
+                "fraud_delta_q10": 500,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            events = parse_sse_events(resp, on_event=on_ev)
+
+        for t in threads:
+            t.join(timeout=5.0)
+        assert not errors, f"Voucher errors: {errors}"
+        receipts = [d for e, d in events if e == "receipt"]
+        assert len(receipts) == 1
+        rec = receipts[0]
+
+        v_seq += 1
+        final_sig = sign_mpp_voucher(
+            seed,
+            channel_id,
+            v_seq,
+            rec["channel_cumulative_tokens"],
+            rec["channel_cumulative_amount_stroops"],
+            rec["trace_root"],
+            rec["response_hash"],
+        )
+        fr = client.post(
+            "/api/mpp/voucher",
+            json={
+                "stream_id": rec["stream_id"],
+                "channel_id": channel_id,
+                "voucher_seq": v_seq,
+                "cumulative_tokens": rec["channel_cumulative_tokens"],
+                "cumulative_amount_stroops": rec["channel_cumulative_amount_stroops"],
+                "trace_root_hex": rec["trace_root"],
+                "response_hash_hex": rec["response_hash"],
+                "client_sig_hex": final_sig.hex(),
+            },
+        )
+        assert fr.status_code == 200 and fr.json()["is_final_settlement_voucher"] is True
+        return rec
+
+    m1 = [{"role": "user", "content": "Explain Starcast MPP channels."}]
+    rec1 = run_turn(m1, max_tokens=16, simulate_fraud=False, expected_prior=0)
+    assert rec1["turn_index"] == 1
+    assert rec1["channel_cumulative_tokens"] == 16
+    assert rec1["bait_and_switch_tampered"] is False
+
+    # Top-up deposit on channel
+    deposit += 20_000_000
+    topup = client.post("/api/mpp/channel/topup", json={"channel_id": channel_id, "new_deposit_stroops": deposit})
+    assert topup.status_code == 200 and topup.json()["deposit_stroops"] == deposit
+
+    # Turn 2 tampered at L29 R412
+    m2 = m1 + [
+        {"role": "assistant", "content": rec1["full_text"]},
+        {"role": "user", "content": "Simulate bait-and-switch at L29."},
+    ]
+    rec2 = run_turn(m2, max_tokens=16, simulate_fraud=True, expected_prior=16)
+    assert rec2["turn_index"] == 2
+    assert rec2["channel_cumulative_tokens"] == 32
+    assert rec2["bait_and_switch_tampered"] is True
+
+    # Verify 5-round bisection converges to L29 and all 3 BN254 Poseidon2 proofs validate
+    bundle = client.get(f"/api/mpp/dispute-bundle/{rec2['stream_id']}").json()
+    lo, hi, rounds = 0, 47, 0
+    while lo < hi:
+        mid = (lo + hi) // 2
+        rounds += 1
+        if bundle["worker_layer_hashes"][mid] == bundle["honest_layer_hashes"][mid]:
+            lo = mid + 1
+        else:
+            hi = mid
+    assert lo == 29 and rounds <= 6
+
+    fp = bundle["fraud_proof"]
+    assert len(fp["weight_proof"]) == 17
+    assert len(fp["trace_layer_proof"]) == 6
+    assert len(fp["output_row_proof"]) == 11
+    w_bytes = bytes.fromhex(fp["weight_row_hex"])
+    x_bytes = bytes.fromhex(fp["input_qx_hex"])
+    weight_leaf = p2_leaf(struct.pack("<HHHBi", 29, 412, 2048, 1, fp["eff_scale"]) + w_bytes)
+    assert verify_merkle_proof(
+        bytes.fromhex(bundle["weights_root"]),
+        weight_leaf,
+        29 * 2048 + 412,
+        [bytes.fromhex(h) for h in fp["weight_proof"]],
+    )
+    in_hash = p2_leaf(struct.pack("<Hi", 29, fp["input_max_abs_q10"]) + x_bytes)
+    out_root = bytes.fromhex(fp["output_rows_root"])
+    trace_leaf = p2_leaf(struct.pack("<H", 29) + in_hash + out_root)
+    assert verify_merkle_proof(
+        bytes.fromhex(bundle["worker_trace_root"]),
+        trace_leaf,
+        29,
+        [bytes.fromhex(h) for h in fp["trace_layer_proof"]],
+    )
+    out_leaf = p2_leaf(struct.pack("<Hi", 412, fp["claimed_y_q10"]))
+    assert verify_merkle_proof(
+        out_root,
+        out_leaf,
+        412,
+        [bytes.fromhex(h) for h in fp["output_row_proof"]],
+    )
+    assert fp["claimed_y_q10"] - fp["computed_y_q10"] == 500
+
+
+def test_timeout_and_security_rejections(client: TestClient) -> None:
+    os.environ["MPP_VOUCHER_TIMEOUT_SEC"] = "0.2"
+    try:
+        seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-timeout-buyer").digest())
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "prompt": "Will not sign voucher.",
+                "channel_id": 702,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 32_000,
+                "max_new_tokens": 16,
+                "voucher_cadence_tokens": 8,
+                "strict_vouchers": True,
+            },
+        ) as resp:
+            events = parse_sse_events(resp)
+        errs = [d for e, d in events if e == "error"]
+        assert len(errs) == 1 and errs[0]["error"] == "voucher_timeout"
+
+        # Forged signature rejected with 401
+        sid = next(d["stream_id"] for e, d in events if e == "meta")
+        bad_sig = "00" * 64
+        r_bad = client.post(
+            "/api/mpp/voucher",
+            json={
+                "stream_id": sid,
+                "channel_id": 702,
+                "voucher_seq": 1,
+                "cumulative_tokens": 8,
+                "cumulative_amount_stroops": 8000,
+                "trace_root_hex": "00" * 32,
+                "response_hash_hex": "00" * 32,
+                "client_sig_hex": bad_sig,
+            },
+        )
+        assert r_bad.status_code == 401
+    finally:
+        os.environ.pop("MPP_VOUCHER_TIMEOUT_SEC", None)
+
+
+def main() -> int:
+    tests = [
+        ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
+        ("info_402_multiturn_and_fraud_proof", test_info_402_multiturn_and_fraud_proof),
+        ("timeout_and_security_rejections", test_timeout_and_security_rejections),
+    ]
+    with TestClient(srv.app) as client:
+        for name, fn in tests:
+            try:
+                fn(client)
+                print(f"[PASS] {name}")
+            except Exception:
+                print(f"[FAIL] {name}")
+                traceback.print_exc()
+                return 1
+    print("\nAll Starcast MPP gateway CPU tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

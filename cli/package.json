@@ -1,0 +1,28 @@
+{
+  "name": "starcast",
+  "version": "0.1.0",
+  "description": "Verifiable pay-per-token AI streaming CLI over Stellar Protocol 30 MPP payment channels and Protocol 25 Poseidon2 fraud proofs",
+  "type": "module",
+  "bin": {
+    "starcast": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "test": "npm run build && node dist/test_cli.js",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "~5.8.3"
+  }
+}

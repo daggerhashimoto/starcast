@@ -1,0 +1,2503 @@
+#![no_std]
+#![cfg_attr(target_family = "wasm", forbid(unsafe_code))]
+#![cfg_attr(not(target_family = "wasm"), deny(unsafe_code))]
+
+use soroban_sdk::{
+    contract, contractclient, contracterror, contractevent, contractimpl, contracttype, token,
+    Address, Bytes, BytesN, Env,
+};
+
+/// Extend persistent storage when remaining TTL falls below ~5.8 days (at ~5s/ledger).
+const PERSISTENT_TTL_THRESHOLD: u32 = 100_000;
+/// Target persistent TTL (~30 days at ~5s/ledger, clamped to network `max_ttl`).
+const PERSISTENT_TTL_EXTEND_TO: u32 = 518_400;
+
+/// Fixed 16-byte wire domain separator for Starcast MPP off-chain cumulative vouchers
+/// (kept as `BTSR_MPP_VOUCH_1` for binary compatibility with deployed Stellar Testnet contracts).
+pub const VOUCHER_DOMAIN_TAG: &[u8; 16] = b"BTSR_MPP_VOUCH_1";
+/// Fixed 120-byte big-endian voucher preimage length.
+pub const VOUCHER_PREIMAGE_LEN: usize = 120;
+
+/// Mirror of `opml_judge::ModelConfig` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelConfig {
+    pub model_slot: u32,
+    pub model_id: Bytes,
+    pub num_layers: u32,
+    pub d_model: u32,
+    pub quant_scheme: u32,
+    pub model_weights_root: BytesN<32>,
+    pub min_stake: i128,
+}
+
+/// Mirror of `opml_judge::JobStatus` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum JobStatus {
+    Pending = 0,
+    Disputed = 1,
+    Finalized = 2,
+    Slashed = 3,
+}
+
+/// Mirror of `opml_judge::InferenceJob` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InferenceJob {
+    pub id: u64,
+    pub model_slot: u32,
+    pub worker: Address,
+    pub prompt_hash: BytesN<32>,
+    pub response_hash: BytesN<32>,
+    pub trace_root: BytesN<32>,
+    pub stake: i128,
+    pub status: JobStatus,
+    pub created_ledger: u32,
+}
+
+#[contractclient(name = "OpmlJudgeClient")]
+pub trait OpmlJudgeInterface {
+    fn get_model(env: Env, model_slot: u32) -> ModelConfig;
+    fn get_job(env: Env, job_id: u64) -> InferenceJob;
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ChannelError {
+    AlreadyInitialized = 1,
+    NotInitialized = 2,
+    InvalidDeposit = 3,
+    InvalidPrice = 4,
+    InvalidWindow = 5,
+    InvalidModelSlot = 6,
+    ChannelNotFound = 7,
+    InvalidChannelStatus = 8,
+    InvalidVoucherSeq = 9,
+    InvalidClaimAmount = 10,
+    AmountExceedsDeposit = 11,
+    AmountExceedsTokenLimit = 12,
+    ArithmeticOverflow = 13,
+    JobNotFound = 14,
+    JobWorkerMismatch = 15,
+    JobModelMismatch = 16,
+    JobTraceMismatch = 17,
+    JobResponseMismatch = 18,
+    JobAlreadySlashed = 19,
+    ChallengeWindowActive = 20,
+    DisputeInProgress = 21,
+    ChannelNotExpired = 22,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ChannelStatus {
+    /// Active; client streaming tokens and signing off-chain cumulative vouchers.
+    Open = 0,
+    /// Provider initiated unilateral close with final voucher and bound `opml_job_id`.
+    ClosingPending = 1,
+    /// Challenge window elapsed or cooperative close succeeded; provider paid, unspent refunded.
+    SettledHonest = 2,
+    /// `opml-judge` proved bait-and-switch fraud; 0 paid to provider, 100% deposit refunded to client.
+    VoidedFraudRefund = 3,
+    /// Provider never settled before `expiry_ledger`; 100% deposit refunded to client.
+    ExpiredRefunded = 4,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelFactoryConfig {
+    pub admin: Address,
+    pub opml_judge: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamChannel {
+    pub channel_id: u64,
+    pub client: Address,
+    pub client_ed25519_pk: BytesN<32>,
+    pub provider: Address,
+    pub token: Address,
+    pub model_slot: u32,
+    pub deposit: i128,
+    pub price_per_token: i128,
+    pub challenge_window_ledgers: u32,
+    pub expiry_ledger: u32,
+    /// Ledger close timestamp in milliseconds (`env.ledger().timestamp() * 1000` under SDK 30.0.0).
+    pub opened_at_ms: u64,
+    pub status: ChannelStatus,
+    pub claimed_tokens: u64,
+    pub claimed_amount: i128,
+    pub voucher_seq: u64,
+    pub opml_job_id: u64,
+    pub close_initiated_ledger: u32,
+    /// Ledger close timestamp in milliseconds (`env.ledger().timestamp() * 1000` under SDK 30.0.0).
+    pub closed_at_ms: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelOpened {
+    pub channel_id: u64,
+    pub client: Address,
+    pub provider: Address,
+    pub token: Address,
+    pub model_slot: u32,
+    pub deposit: i128,
+    pub price_per_token: i128,
+    pub challenge_window_ledgers: u32,
+    pub expiry_ledger: u32,
+    pub opened_at_ms: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelToppedUp {
+    pub channel_id: u64,
+    pub client: Address,
+    pub extra_deposit: i128,
+    pub new_deposit: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelCloseInitiated {
+    pub channel_id: u64,
+    pub provider: Address,
+    pub opml_job_id: u64,
+    pub voucher_seq: u64,
+    pub claimed_tokens: u64,
+    pub claimed_amount: i128,
+    pub trace_root: BytesN<32>,
+    pub response_hash: BytesN<32>,
+    pub close_initiated_ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelSettledHonest {
+    pub channel_id: u64,
+    pub client: Address,
+    pub provider: Address,
+    pub opml_job_id: u64,
+    pub claimed_tokens: u64,
+    pub provider_payout: i128,
+    pub client_refund: i128,
+    pub cooperative: bool,
+    pub closed_at_ms: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelFraudRefunded {
+    pub channel_id: u64,
+    pub client: Address,
+    pub provider: Address,
+    pub opml_job_id: u64,
+    pub refunded_deposit: i128,
+    pub closed_at_ms: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelExpiredRefunded {
+    pub channel_id: u64,
+    pub client: Address,
+    pub provider: Address,
+    pub refunded_deposit: i128,
+    pub closed_at_ms: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum DataKey {
+    Config,
+    ChannelCount,
+    Channel(u64),
+}
+
+/// Build the exact 120-byte big-endian off-chain MPP voucher preimage:
+/// - `[0..16]`:   `b"BTSR_MPP_VOUCH_1"`
+/// - `[16..24]`:  `channel_id` (`u64` BE)
+/// - `[24..32]`:  `voucher_seq` (`u64` BE)
+/// - `[32..40]`:  `cumulative_tokens` (`u64` BE)
+/// - `[40..56]`:  `cumulative_amount` (`i128` BE)
+/// - `[56..88]`:  `trace_root` (`BytesN<32>`)
+/// - `[88..120]`: `response_hash` (`BytesN<32>`)
+pub fn build_voucher_preimage(
+    env: &Env,
+    channel_id: u64,
+    voucher_seq: u64,
+    cumulative_tokens: u64,
+    cumulative_amount: i128,
+    trace_root: &BytesN<32>,
+    response_hash: &BytesN<32>,
+) -> Bytes {
+    let mut buf = [0u8; VOUCHER_PREIMAGE_LEN];
+    buf[0..16].copy_from_slice(VOUCHER_DOMAIN_TAG);
+    buf[16..24].copy_from_slice(&channel_id.to_be_bytes());
+    buf[24..32].copy_from_slice(&voucher_seq.to_be_bytes());
+    buf[32..40].copy_from_slice(&cumulative_tokens.to_be_bytes());
+    buf[40..56].copy_from_slice(&cumulative_amount.to_be_bytes());
+    buf[56..88].copy_from_slice(&trace_root.to_array());
+    buf[88..120].copy_from_slice(&response_hash.to_array());
+    Bytes::from_slice(env, &buf)
+}
+
+fn ttl_bounds(env: &Env) -> (u32, u32) {
+    let max_ttl = env.storage().max_ttl();
+    let extend_to = if PERSISTENT_TTL_EXTEND_TO < max_ttl {
+        PERSISTENT_TTL_EXTEND_TO
+    } else {
+        max_ttl
+    };
+    let threshold = if PERSISTENT_TTL_THRESHOLD < extend_to {
+        PERSISTENT_TTL_THRESHOLD
+    } else {
+        extend_to / 2
+    };
+    (threshold, extend_to)
+}
+
+fn bump_instance(env: &Env) {
+    let (threshold, extend_to) = ttl_bounds(env);
+    env.storage().instance().extend_ttl(threshold, extend_to);
+}
+
+fn bump_persistent(env: &Env, key: &DataKey) {
+    let (threshold, extend_to) = ttl_bounds(env);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
+/// Convert the current Soroban ledger timestamp to milliseconds.
+///
+/// `soroban-sdk 30.0.0` exposes second-resolution `env.ledger().timestamp()`;
+/// multiplying by `1_000` with checked arithmetic stores exact millisecond units
+/// without fabricating sub-second precision.
+fn ledger_timestamp_ms(env: &Env) -> Result<u64, ChannelError> {
+    env.ledger()
+        .timestamp()
+        .checked_mul(1_000)
+        .ok_or(ChannelError::ArithmeticOverflow)
+}
+
+fn load_config(env: &Env) -> Result<ChannelFactoryConfig, ChannelError> {
+    env.storage()
+        .instance()
+        .get(&DataKey::Config)
+        .ok_or(ChannelError::NotInitialized)
+}
+
+fn load_channel(env: &Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Channel(channel_id))
+        .ok_or(ChannelError::ChannelNotFound)
+}
+
+fn validate_voucher_bounds(
+    channel: &StreamChannel,
+    voucher_seq: u64,
+    cumulative_tokens: u64,
+    cumulative_amount: i128,
+) -> Result<(), ChannelError> {
+    if voucher_seq == 0 || voucher_seq <= channel.voucher_seq {
+        return Err(ChannelError::InvalidVoucherSeq);
+    }
+    if cumulative_amount < 0 {
+        return Err(ChannelError::InvalidClaimAmount);
+    }
+    if cumulative_amount > channel.deposit {
+        return Err(ChannelError::AmountExceedsDeposit);
+    }
+    let max_for_tokens = (cumulative_tokens as i128)
+        .checked_mul(channel.price_per_token)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+    if cumulative_amount > max_for_tokens {
+        return Err(ChannelError::AmountExceedsTokenLimit);
+    }
+    Ok(())
+}
+
+#[contract]
+pub struct MppStreamChannel;
+
+#[contractimpl]
+impl MppStreamChannel {
+    /// Initialize the MPP streaming channel factory with an `admin` and `opml-judge` address.
+    pub fn init(env: Env, admin: Address, opml_judge: Address) -> Result<(), ChannelError> {
+        if env.storage().instance().has(&DataKey::Config) {
+            return Err(ChannelError::AlreadyInitialized);
+        }
+        let cfg = ChannelFactoryConfig { admin, opml_judge };
+        env.storage().instance().set(&DataKey::Config, &cfg);
+        env.storage().instance().set(&DataKey::ChannelCount, &0u64);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// Open a one-way pay-per-token MPP payment channel backed by a Stellar Asset Contract deposit
+    /// and bound to a registered `opml-judge` model slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_channel(
+        env: Env,
+        client: Address,
+        client_ed25519_pk: BytesN<32>,
+        provider: Address,
+        token: Address,
+        model_slot: u32,
+        deposit: i128,
+        price_per_token: i128,
+        challenge_window_ledgers: u32,
+        ttl_ledgers: u32,
+    ) -> Result<u64, ChannelError> {
+        let cfg = load_config(&env)?;
+        client.require_auth();
+
+        if deposit <= 0 {
+            return Err(ChannelError::InvalidDeposit);
+        }
+        if price_per_token <= 0 {
+            return Err(ChannelError::InvalidPrice);
+        }
+        if challenge_window_ledgers == 0 || ttl_ledgers == 0 {
+            return Err(ChannelError::InvalidWindow);
+        }
+
+        // Confirm the requested model slot is anchored in `opml-judge`.
+        let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
+        judge
+            .try_get_model(&model_slot)
+            .map_err(|_| ChannelError::InvalidModelSlot)?
+            .map_err(|_| ChannelError::InvalidModelSlot)?;
+
+        let expiry_ledger = env
+            .ledger()
+            .sequence()
+            .checked_add(ttl_ledgers)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+        let opened_at_ms = ledger_timestamp_ms(&env)?;
+
+        let channel_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ChannelCount)
+            .unwrap_or(0u64)
+            .checked_add(1)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        // Lock buyer deposit inside this contract via the Stellar Asset Contract.
+        let contract_addr = env.current_contract_address();
+        let token_client = token::TokenClient::new(&env, &token);
+        token_client.transfer(&client, &contract_addr, &deposit);
+
+        let channel = StreamChannel {
+            channel_id,
+            client: client.clone(),
+            client_ed25519_pk,
+            provider: provider.clone(),
+            token: token.clone(),
+            model_slot,
+            deposit,
+            price_per_token,
+            challenge_window_ledgers,
+            expiry_ledger,
+            opened_at_ms,
+            status: ChannelStatus::Open,
+            claimed_tokens: 0,
+            claimed_amount: 0,
+            voucher_seq: 0,
+            opml_job_id: 0,
+            close_initiated_ledger: 0,
+            closed_at_ms: 0,
+        };
+
+        let key = DataKey::Channel(channel_id);
+        env.storage()
+            .instance()
+            .set(&DataKey::ChannelCount, &channel_id);
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        ChannelOpened {
+            channel_id,
+            client,
+            provider,
+            token,
+            model_slot,
+            deposit,
+            price_per_token,
+            challenge_window_ledgers,
+            expiry_ledger,
+            opened_at_ms,
+        }
+        .publish(&env);
+
+        Ok(channel_id)
+    }
+
+    /// Add extra deposit to an open streaming channel without closing it.
+    pub fn top_up(env: Env, channel_id: u64, extra_deposit: i128) -> Result<(), ChannelError> {
+        let _cfg = load_config(&env)?;
+        if extra_deposit <= 0 {
+            return Err(ChannelError::InvalidDeposit);
+        }
+
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::Open {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+        channel.client.require_auth();
+
+        let new_deposit = channel
+            .deposit
+            .checked_add(extra_deposit)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        let contract_addr = env.current_contract_address();
+        let token_client = token::TokenClient::new(&env, &channel.token);
+        token_client.transfer(&channel.client, &contract_addr, &extra_deposit);
+
+        channel.deposit = new_deposit;
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        ChannelToppedUp {
+            channel_id,
+            client: channel.client,
+            extra_deposit,
+            new_deposit,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Pure read-only voucher verifier for zero-gas simulation (`@stellar/mpp` Session Intent).
+    ///
+    /// Returns `Ok(false)` if the channel is not `Open` or voucher bounds fail.
+    /// When bounds pass, invokes native Soroban `ed25519_verify` (which aborts on invalid
+    /// signatures and returns `Ok(true)` on valid signatures).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_voucher_readonly(
+        env: Env,
+        channel_id: u64,
+        voucher_seq: u64,
+        cumulative_tokens: u64,
+        cumulative_amount: i128,
+        trace_root: BytesN<32>,
+        response_hash: BytesN<32>,
+        client_sig: BytesN<64>,
+    ) -> Result<bool, ChannelError> {
+        let _cfg = load_config(&env)?;
+        let channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::Open {
+            return Ok(false);
+        }
+        if validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)
+            .is_err()
+        {
+            return Ok(false);
+        }
+
+        let preimage = build_voucher_preimage(
+            &env,
+            channel_id,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            &trace_root,
+            &response_hash,
+        );
+        env.crypto()
+            .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
+
+        Ok(true)
+    }
+
+    /// Fast-path instant settlement when both `client` and `provider` authorize the final voucher.
+    /// Pays exact `cumulative_amount` to `provider` and immediately refunds `deposit - cumulative_amount`
+    /// to `client`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cooperative_close(
+        env: Env,
+        channel_id: u64,
+        voucher_seq: u64,
+        cumulative_tokens: u64,
+        cumulative_amount: i128,
+        trace_root: BytesN<32>,
+        response_hash: BytesN<32>,
+        client_sig: BytesN<64>,
+    ) -> Result<StreamChannel, ChannelError> {
+        let _cfg = load_config(&env)?;
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::Open {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+
+        channel.client.require_auth();
+        channel.provider.require_auth();
+
+        validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)?;
+
+        let preimage = build_voucher_preimage(
+            &env,
+            channel_id,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            &trace_root,
+            &response_hash,
+        );
+        env.crypto()
+            .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
+
+        let provider_payout = cumulative_amount;
+        let client_refund = channel
+            .deposit
+            .checked_sub(provider_payout)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+        let closed_at_ms = ledger_timestamp_ms(&env)?;
+
+        // Effects before external token interactions.
+        channel.status = ChannelStatus::SettledHonest;
+        channel.claimed_tokens = cumulative_tokens;
+        channel.claimed_amount = cumulative_amount;
+        channel.voucher_seq = voucher_seq;
+        channel.opml_job_id = 0;
+        channel.closed_at_ms = closed_at_ms;
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        let contract_addr = env.current_contract_address();
+        let token_client = token::TokenClient::new(&env, &channel.token);
+        if provider_payout > 0 {
+            token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
+        }
+        if client_refund > 0 {
+            token_client.transfer(&contract_addr, &channel.client, &client_refund);
+        }
+
+        ChannelSettledHonest {
+            channel_id,
+            client: channel.client.clone(),
+            provider: channel.provider.clone(),
+            opml_job_id: 0,
+            claimed_tokens: cumulative_tokens,
+            provider_payout,
+            client_refund,
+            cooperative: true,
+            closed_at_ms,
+        }
+        .publish(&env);
+
+        Ok(channel)
+    }
+
+    /// Unilateral close initiated by `provider` with the client's final signed Ed25519 voucher
+    /// and a matching `opml-judge` inference commitment (`opml_job_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn initiate_close(
+        env: Env,
+        channel_id: u64,
+        voucher_seq: u64,
+        cumulative_tokens: u64,
+        cumulative_amount: i128,
+        trace_root: BytesN<32>,
+        response_hash: BytesN<32>,
+        client_sig: BytesN<64>,
+        opml_job_id: u64,
+    ) -> Result<StreamChannel, ChannelError> {
+        let cfg = load_config(&env)?;
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::Open {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+        channel.provider.require_auth();
+
+        validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)?;
+
+        let preimage = build_voucher_preimage(
+            &env,
+            channel_id,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            &trace_root,
+            &response_hash,
+        );
+        env.crypto()
+            .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
+
+        let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
+        let job = judge
+            .try_get_job(&opml_job_id)
+            .map_err(|_| ChannelError::JobNotFound)?
+            .map_err(|_| ChannelError::JobNotFound)?;
+
+        if job.worker != channel.provider {
+            return Err(ChannelError::JobWorkerMismatch);
+        }
+        if job.model_slot != channel.model_slot {
+            return Err(ChannelError::JobModelMismatch);
+        }
+        if job.trace_root != trace_root {
+            return Err(ChannelError::JobTraceMismatch);
+        }
+        if job.response_hash != response_hash {
+            return Err(ChannelError::JobResponseMismatch);
+        }
+        if job.status == JobStatus::Slashed {
+            return Err(ChannelError::JobAlreadySlashed);
+        }
+
+        let close_initiated_ledger = env.ledger().sequence();
+        // Ensure unlock ledger calculation cannot overflow during `settle_channel`.
+        close_initiated_ledger
+            .checked_add(channel.challenge_window_ledgers)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        channel.status = ChannelStatus::ClosingPending;
+        channel.claimed_tokens = cumulative_tokens;
+        channel.claimed_amount = cumulative_amount;
+        channel.voucher_seq = voucher_seq;
+        channel.opml_job_id = opml_job_id;
+        channel.close_initiated_ledger = close_initiated_ledger;
+
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        ChannelCloseInitiated {
+            channel_id,
+            provider: channel.provider.clone(),
+            opml_job_id,
+            voucher_seq,
+            claimed_tokens: cumulative_tokens,
+            claimed_amount: cumulative_amount,
+            trace_root,
+            response_hash,
+            close_initiated_ledger,
+        }
+        .publish(&env);
+
+        Ok(channel)
+    }
+
+    /// Permissionless settlement of a `ClosingPending` channel bound to `opml-judge`:
+    ///
+    /// - `JobStatus::Slashed` => `VoidedFraudRefund` (`0` to provider, `100%` of deposit refunded to client).
+    /// - `JobStatus::Disputed` => `Err(ChannelError::DisputeInProgress)`.
+    /// - `JobStatus::Finalized`, or `JobStatus::Pending` once `sequence >= close_initiated_ledger + challenge_window_ledgers`
+    ///   => `SettledHonest` (`claimed_amount` to provider, `deposit - claimed_amount` refunded to client).
+    pub fn settle_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
+        let cfg = load_config(&env)?;
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::ClosingPending {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+
+        let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
+        let job = judge
+            .try_get_job(&channel.opml_job_id)
+            .map_err(|_| ChannelError::JobNotFound)?
+            .map_err(|_| ChannelError::JobNotFound)?;
+
+        let contract_addr = env.current_contract_address();
+        let token_client = token::TokenClient::new(&env, &channel.token);
+
+        match job.status {
+            JobStatus::Disputed => return Err(ChannelError::DisputeInProgress),
+            JobStatus::Slashed => {
+                let closed_at_ms = ledger_timestamp_ms(&env)?;
+                let refunded_deposit = channel.deposit;
+
+                channel.status = ChannelStatus::VoidedFraudRefund;
+                channel.closed_at_ms = closed_at_ms;
+                env.storage().persistent().set(&key, &channel);
+                bump_instance(&env);
+                bump_persistent(&env, &key);
+
+                if refunded_deposit > 0 {
+                    token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
+                }
+
+                ChannelFraudRefunded {
+                    channel_id,
+                    client: channel.client.clone(),
+                    provider: channel.provider.clone(),
+                    opml_job_id: channel.opml_job_id,
+                    refunded_deposit,
+                    closed_at_ms,
+                }
+                .publish(&env);
+            }
+            JobStatus::Pending | JobStatus::Finalized => {
+                if job.status == JobStatus::Pending {
+                    let unlock_ledger = channel
+                        .close_initiated_ledger
+                        .checked_add(channel.challenge_window_ledgers)
+                        .ok_or(ChannelError::ArithmeticOverflow)?;
+                    if env.ledger().sequence() < unlock_ledger {
+                        return Err(ChannelError::ChallengeWindowActive);
+                    }
+                }
+
+                let provider_payout = channel.claimed_amount;
+                let client_refund = channel
+                    .deposit
+                    .checked_sub(provider_payout)
+                    .ok_or(ChannelError::ArithmeticOverflow)?;
+                let closed_at_ms = ledger_timestamp_ms(&env)?;
+
+                channel.status = ChannelStatus::SettledHonest;
+                channel.closed_at_ms = closed_at_ms;
+                env.storage().persistent().set(&key, &channel);
+                bump_instance(&env);
+                bump_persistent(&env, &key);
+
+                if provider_payout > 0 {
+                    token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
+                }
+                if client_refund > 0 {
+                    token_client.transfer(&contract_addr, &channel.client, &client_refund);
+                }
+
+                ChannelSettledHonest {
+                    channel_id,
+                    client: channel.client.clone(),
+                    provider: channel.provider.clone(),
+                    opml_job_id: channel.opml_job_id,
+                    claimed_tokens: channel.claimed_tokens,
+                    provider_payout,
+                    client_refund,
+                    cooperative: false,
+                    closed_at_ms,
+                }
+                .publish(&env);
+            }
+        }
+
+        Ok(channel)
+    }
+
+    /// Permissionless buyer recovery when a channel remains `Open` at or past `expiry_ledger`.
+    /// Refunds 100% of locked `deposit` to `client`.
+    pub fn emergency_refund(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
+        let _cfg = load_config(&env)?;
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.status != ChannelStatus::Open {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+        if env.ledger().sequence() < channel.expiry_ledger {
+            return Err(ChannelError::ChannelNotExpired);
+        }
+
+        let closed_at_ms = ledger_timestamp_ms(&env)?;
+        let refunded_deposit = channel.deposit;
+
+        channel.status = ChannelStatus::ExpiredRefunded;
+        channel.closed_at_ms = closed_at_ms;
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        if refunded_deposit > 0 {
+            let contract_addr = env.current_contract_address();
+            let token_client = token::TokenClient::new(&env, &channel.token);
+            token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
+        }
+
+        ChannelExpiredRefunded {
+            channel_id,
+            client: channel.client.clone(),
+            provider: channel.provider.clone(),
+            refunded_deposit,
+            closed_at_ms,
+        }
+        .publish(&env);
+
+        Ok(channel)
+    }
+
+    /// Fetch a channel record by ID.
+    pub fn get_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
+        load_channel(&env, channel_id)
+    }
+
+    /// Return the total number of channels opened through this factory.
+    pub fn get_channel_count(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ChannelCount)
+            .unwrap_or(0u64)
+    }
+
+    /// Return the factory's configured `admin` and `opml_judge` addresses.
+    pub fn get_config(env: Env) -> Result<ChannelFactoryConfig, ChannelError> {
+        load_config(&env)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    extern crate alloc;
+    extern crate std;
+
+    use super::*;
+    use alloc::vec::Vec as AllocVec;
+    use starcast_math::{int8_linear_single_row, QUANT_INT8};
+    use ed25519_dalek::{Signer, SigningKey};
+    use opml_judge::poseidon2::{p2_leaf_slice_with_ctx, p2_node_with_ctx, Poseidon2Context};
+    use opml_judge::{
+        JobStatus as RealJobStatus, OpmlJudge, OpmlJudgeClient as RealOpmlJudgeClient,
+    };
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
+    use soroban_sdk::token::{StellarAssetClient, TokenClient};
+    use soroban_sdk::Vec;
+    use std::collections::BTreeMap;
+
+    const DEEPSEEK_MODEL_SLOT: u32 = 2;
+    const DEEPSEEK_LAYERS: u32 = 64;
+    const DEEPSEEK_D_MODEL: u32 = 5120;
+    const WEIGHT_DEPTH: usize = 19; // 2^19 = 524,288 >= 64 * 5120 = 327,680
+    const TRACE_DEPTH: usize = 6; // 2^6 = 64
+    const OUT_ROW_DEPTH: usize = 13; // 2^13 = 8,192 >= 5120
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn vec_i8(&mut self, n: usize) -> AllocVec<i8> {
+            let mut out = AllocVec::with_capacity(n);
+            for _ in 0..n {
+                let v = ((self.next_u64() >> 32) % 255) as i32 - 127;
+                out.push(v as i8);
+            }
+            out
+        }
+    }
+
+    fn empty_hashes(env: &Env, ctx: &Poseidon2Context, depth: usize) -> AllocVec<BytesN<32>> {
+        let mut empties = AllocVec::with_capacity(depth + 1);
+        empties.push(p2_leaf_slice_with_ctx(env, ctx, b""));
+        for d in 0..depth {
+            let prev = empties[d].clone();
+            empties.push(p2_node_with_ctx(env, ctx, &prev, &prev));
+        }
+        empties
+    }
+
+    struct SparseP2Tree {
+        depth: usize,
+        empties: AllocVec<BytesN<32>>,
+        nodes: AllocVec<BTreeMap<u32, BytesN<32>>>,
+    }
+
+    impl SparseP2Tree {
+        fn new(
+            env: &Env,
+            ctx: &Poseidon2Context,
+            depth: usize,
+            entries: &[(u32, BytesN<32>)],
+        ) -> Self {
+            let empties = empty_hashes(env, ctx, depth);
+            let mut nodes: AllocVec<BTreeMap<u32, BytesN<32>>> =
+                (0..=depth).map(|_| BTreeMap::new()).collect();
+            for (idx, h) in entries {
+                nodes[0].insert(*idx, h.clone());
+            }
+            for d in 0..depth {
+                let mut parents = BTreeMap::new();
+                for &idx in nodes[d].keys() {
+                    let p = idx >> 1;
+                    if parents.contains_key(&p) {
+                        continue;
+                    }
+                    let left = nodes[d]
+                        .get(&(p << 1))
+                        .cloned()
+                        .unwrap_or_else(|| empties[d].clone());
+                    let right = nodes[d]
+                        .get(&((p << 1) | 1))
+                        .cloned()
+                        .unwrap_or_else(|| empties[d].clone());
+                    parents.insert(p, p2_node_with_ctx(env, ctx, &left, &right));
+                }
+                nodes[d + 1] = parents;
+            }
+            Self {
+                depth,
+                empties,
+                nodes,
+            }
+        }
+        fn root(&self) -> BytesN<32> {
+            self.nodes[self.depth]
+                .get(&0)
+                .cloned()
+                .unwrap_or_else(|| self.empties[self.depth].clone())
+        }
+        fn proof(&self, env: &Env, index: u32) -> Vec<BytesN<32>> {
+            let mut out = Vec::new(env);
+            let mut idx = index;
+            for d in 0..self.depth {
+                let sib = self.nodes[d]
+                    .get(&(idx ^ 1))
+                    .cloned()
+                    .unwrap_or_else(|| self.empties[d].clone());
+                out.push_back(sib);
+                idx >>= 1;
+            }
+            out
+        }
+    }
+
+    struct DeepSeek32BFixture {
+        model_weights_root: BytesN<32>,
+        honest_layer_hashes: AllocVec<BytesN<32>>,
+        worker_layer_hashes: AllocVec<BytesN<32>>,
+        worker_trace_root: BytesN<32>,
+        target_layer: u32,
+        target_row: u32,
+        input_max_abs_q10: i32,
+        input_qx_bytes: Bytes,
+        weight_row_bytes: Bytes,
+        eff_scale_q31: i32,
+        true_y_q10: i32,
+        claimed_y_q10: i32,
+        weight_proof: Vec<BytesN<32>>,
+        trace_layer_proof: Vec<BytesN<32>>,
+        output_row_proof: Vec<BytesN<32>>,
+        output_rows_root: BytesN<32>,
+    }
+
+    fn build_deepseek32b_fixture(
+        env: &Env,
+        target_layer: u32,
+        target_row: u32,
+        tamper_delta: i32,
+    ) -> DeepSeek32BFixture {
+        let ctx = Poseidon2Context::new(env);
+        let mut rng = Lcg(0xBEEF_57EA_32B0_2026);
+        let eff_scale_q31: i32 = 142_857;
+        let input_max_abs_q10: i32 = 7_168;
+
+        let target_w = rng.vec_i8(DEEPSEEK_D_MODEL as usize);
+        let target_qx = rng.vec_i8(DEEPSEEK_D_MODEL as usize);
+        let true_y_q10 =
+            int8_linear_single_row(&target_w, &target_qx, input_max_abs_q10, eff_scale_q31)
+                .unwrap();
+        let claimed_y_q10 = true_y_q10 + tamper_delta;
+
+        let weight_leaf_of = |l: u32, r: u32, w: &[i8]| -> BytesN<32> {
+            let mut p = AllocVec::with_capacity(11 + w.len());
+            p.extend_from_slice(&(l as u16).to_le_bytes());
+            p.extend_from_slice(&(r as u16).to_le_bytes());
+            p.extend_from_slice(&(DEEPSEEK_D_MODEL as u16).to_le_bytes());
+            p.push(QUANT_INT8 as u8);
+            p.extend_from_slice(&eff_scale_q31.to_le_bytes());
+            for &x in w {
+                p.push(x as u8);
+            }
+            p2_leaf_slice_with_ctx(env, &ctx, &p)
+        };
+
+        let target_flat = target_layer * DEEPSEEK_D_MODEL + target_row;
+        let mut w_entries = AllocVec::new();
+        w_entries.push((target_flat, weight_leaf_of(target_layer, target_row, &target_w)));
+        for bit in 0..WEIGHT_DEPTH {
+            let peer = target_flat ^ (1u32 << bit);
+            if peer < DEEPSEEK_LAYERS * DEEPSEEK_D_MODEL {
+                let pw = rng.vec_i8(DEEPSEEK_D_MODEL as usize);
+                w_entries.push((
+                    peer,
+                    weight_leaf_of(peer / DEEPSEEK_D_MODEL, peer % DEEPSEEK_D_MODEL, &pw),
+                ));
+            }
+        }
+        let w_tree = SparseP2Tree::new(env, &ctx, WEIGHT_DEPTH, &w_entries);
+
+        let out_leaf_of = |r: u32, y: i32| -> BytesN<32> {
+            let mut p = [0u8; 6];
+            p[0..2].copy_from_slice(&(r as u16).to_le_bytes());
+            p[2..6].copy_from_slice(&y.to_le_bytes());
+            p2_leaf_slice_with_ctx(env, &ctx, &p)
+        };
+
+        let mut honest_out = AllocVec::new();
+        let mut worker_out = AllocVec::new();
+        honest_out.push((target_row, out_leaf_of(target_row, true_y_q10)));
+        worker_out.push((target_row, out_leaf_of(target_row, claimed_y_q10)));
+        for bit in 0..OUT_ROW_DEPTH {
+            let peer_r = target_row ^ (1u32 << bit);
+            if peer_r < DEEPSEEK_D_MODEL {
+                let lf = out_leaf_of(peer_r, (peer_r as i32) * 3 - 5000);
+                honest_out.push((peer_r, lf.clone()));
+                worker_out.push((peer_r, lf));
+            }
+        }
+        let honest_out_tree = SparseP2Tree::new(env, &ctx, OUT_ROW_DEPTH, &honest_out);
+        let worker_out_tree = SparseP2Tree::new(env, &ctx, OUT_ROW_DEPTH, &worker_out);
+        let output_rows_root = worker_out_tree.root();
+
+        let mut in_p = AllocVec::with_capacity(6 + target_qx.len());
+        in_p.extend_from_slice(&(target_layer as u16).to_le_bytes());
+        in_p.extend_from_slice(&input_max_abs_q10.to_le_bytes());
+        for &q in &target_qx {
+            in_p.push(q as u8);
+        }
+        let input_hash = p2_leaf_slice_with_ctx(env, &ctx, &in_p);
+
+        let layer_leaf_of = |l: u32, in_h: &BytesN<32>, out_r: &BytesN<32>| -> BytesN<32> {
+            let mut p = [0u8; 66];
+            p[0..2].copy_from_slice(&(l as u16).to_le_bytes());
+            p[2..34].copy_from_slice(&in_h.to_array());
+            p[34..66].copy_from_slice(&out_r.to_array());
+            p2_leaf_slice_with_ctx(env, &ctx, &p)
+        };
+
+        let mut honest_layers = AllocVec::with_capacity(DEEPSEEK_LAYERS as usize);
+        let mut worker_layers = AllocVec::with_capacity(DEEPSEEK_LAYERS as usize);
+        let mut trace_entries = AllocVec::with_capacity(DEEPSEEK_LAYERS as usize);
+        for l in 0..DEEPSEEK_LAYERS {
+            let (hh, hw) = if l == target_layer {
+                (
+                    layer_leaf_of(l, &input_hash, &honest_out_tree.root()),
+                    layer_leaf_of(l, &input_hash, &output_rows_root),
+                )
+            } else {
+                let mut tag = [0u8; 8];
+                tag[0..4].copy_from_slice(&l.to_le_bytes());
+                tag[4..8].copy_from_slice(&0x5555_6666u32.to_le_bytes());
+                let h = p2_leaf_slice_with_ctx(env, &ctx, &tag);
+                let w = if tamper_delta != 0 && l > target_layer {
+                    tag[4..8].copy_from_slice(&0xBAD0_C0DEu32.to_le_bytes());
+                    p2_leaf_slice_with_ctx(env, &ctx, &tag)
+                } else {
+                    h.clone()
+                };
+                (h, w)
+            };
+            honest_layers.push(hh);
+            trace_entries.push((l, hw.clone()));
+            worker_layers.push(hw);
+        }
+        let trace_tree = SparseP2Tree::new(env, &ctx, TRACE_DEPTH, &trace_entries);
+
+        let qx_u8: AllocVec<u8> = target_qx.iter().map(|&x| x as u8).collect();
+        let w_u8: AllocVec<u8> = target_w.iter().map(|&x| x as u8).collect();
+
+        DeepSeek32BFixture {
+            model_weights_root: w_tree.root(),
+            honest_layer_hashes: honest_layers,
+            worker_layer_hashes: worker_layers,
+            worker_trace_root: trace_tree.root(),
+            target_layer,
+            target_row,
+            input_max_abs_q10,
+            input_qx_bytes: Bytes::from_slice(env, &qx_u8),
+            weight_row_bytes: Bytes::from_slice(env, &w_u8),
+            eff_scale_q31,
+            true_y_q10,
+            claimed_y_q10,
+            weight_proof: w_tree.proof(env, target_flat),
+            trace_layer_proof: trace_tree.proof(env, target_layer),
+            output_row_proof: worker_out_tree.proof(env, target_row),
+            output_rows_root,
+        }
+    }
+
+    fn keypair_from_seed(env: &Env, seed: [u8; 32]) -> (SigningKey, BytesN<32>) {
+        let sk = SigningKey::from_bytes(&seed);
+        let pk = BytesN::from_array(env, &sk.verifying_key().to_bytes());
+        (sk, pk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_voucher(
+        env: &Env,
+        sk: &SigningKey,
+        channel_id: u64,
+        voucher_seq: u64,
+        cumulative_tokens: u64,
+        cumulative_amount: i128,
+        trace_root: &BytesN<32>,
+        response_hash: &BytesN<32>,
+    ) -> BytesN<64> {
+        let preimage = build_voucher_preimage(
+            env,
+            channel_id,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            trace_root,
+            response_hash,
+        );
+        assert_eq!(preimage.len() as usize, VOUCHER_PREIMAGE_LEN);
+        let mut raw = [0u8; VOUCHER_PREIMAGE_LEN];
+        preimage.copy_into_slice(&mut raw);
+        let sig = sk.sign(&raw);
+        BytesN::from_array(env, &sig.to_bytes())
+    }
+
+    fn setup_sac<'a>(
+        env: &'a Env,
+        token_admin: &Address,
+    ) -> (Address, TokenClient<'a>, StellarAssetClient<'a>) {
+        let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+        let addr = sac.address();
+        let token_client = TokenClient::new(env, &addr);
+        let asset_client = StellarAssetClient::new(env, &addr);
+        (addr, token_client, asset_client)
+    }
+
+    fn setup_env_with_judge_and_channel<'a>(
+        env: &'a Env,
+        weights_root: &BytesN<32>,
+        min_stake: i128,
+    ) -> (
+        Address,
+        RealOpmlJudgeClient<'a>,
+        Address,
+        MppStreamChannelClient<'a>,
+        Address,
+        Address,
+        TokenClient<'a>,
+        StellarAssetClient<'a>,
+    ) {
+        let admin = Address::generate(env);
+        let token_admin = Address::generate(env);
+
+        let judge_id = env.register(OpmlJudge, ());
+        let judge = RealOpmlJudgeClient::new(env, &judge_id);
+        judge.init(&admin);
+        judge.register_model(
+            &DEEPSEEK_MODEL_SLOT,
+            &Bytes::from_slice(env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
+            &DEEPSEEK_LAYERS,
+            &DEEPSEEK_D_MODEL,
+            &QUANT_INT8,
+            weights_root,
+            &min_stake,
+        );
+
+        let channel_id = env.register(MppStreamChannel, ());
+        let channel = MppStreamChannelClient::new(env, &channel_id);
+        channel.init(&admin, &judge_id);
+
+        let (token_id, token_client, asset_client) = setup_sac(env, &token_admin);
+        (
+            judge_id,
+            judge,
+            channel_id,
+            channel,
+            admin,
+            token_id,
+            token_client,
+            asset_client,
+        )
+    }
+
+    #[test]
+    fn voucher_preimage_exact_120_byte_big_endian_layout() {
+        let env = Env::default();
+        let trace = BytesN::from_array(&env, &[0xAAu8; 32]);
+        let resp = BytesN::from_array(&env, &[0x55u8; 32]);
+
+        let preimage = build_voucher_preimage(&env, 7, 42, 128, 25_600_000, &trace, &resp);
+        assert_eq!(preimage.len(), 120);
+        let mut raw = [0u8; 120];
+        preimage.copy_into_slice(&mut raw);
+
+        assert_eq!(&raw[0..16], b"BTSR_MPP_VOUCH_1");
+        assert_eq!(&raw[16..24], &7u64.to_be_bytes());
+        assert_eq!(&raw[24..32], &42u64.to_be_bytes());
+        assert_eq!(&raw[32..40], &128u64.to_be_bytes());
+        assert_eq!(&raw[40..56], &25_600_000i128.to_be_bytes());
+        assert_eq!(&raw[56..88], &[0xAAu8; 32]);
+        assert_eq!(&raw[88..120], &[0x55u8; 32]);
+    }
+
+    #[test]
+    fn flow_a_open_top_up_verify_readonly_and_cooperative_close() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(100);
+        env.ledger().set_timestamp(1_766_000_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x11u8; 32]);
+        let (judge_id, _judge, ch_contract_id, ch_client, admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        let cfg = ch_client.get_config();
+        assert_eq!(cfg.admin, admin);
+        assert_eq!(cfg.opml_judge, judge_id);
+        assert_eq!(ch_client.get_channel_count(), 0);
+        assert_eq!(
+            ch_client.try_init(&admin, &judge_id),
+            Err(Ok(ChannelError::AlreadyInitialized))
+        );
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x42u8; 32]);
+
+        let initial_balance: i128 = 100_0000000; // 100 XLM
+        let initial_deposit: i128 = 30_0000000; // 30 XLM
+        let extra_deposit: i128 = 20_0000000; // +20 XLM -> 50 XLM total
+        let price_per_token: i128 = 200_000; // 0.02 XLM / token
+        asset.mint(&buyer, &initial_balance);
+
+        let channel_id = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &initial_deposit,
+            &price_per_token,
+            &20,
+            &500,
+        );
+        assert_eq!(channel_id, 1);
+        assert_eq!(
+            env.events()
+                .all()
+                .filter_by_contract(&ch_contract_id)
+                .events()
+                .len(),
+            1
+        );
+        assert_eq!(ch_client.get_channel_count(), 1);
+        assert_eq!(token.balance(&buyer), initial_balance - initial_deposit);
+        assert_eq!(token.balance(&ch_contract_id), initial_deposit);
+
+        let ch = ch_client.get_channel(&channel_id);
+        assert_eq!(ch.status, ChannelStatus::Open);
+        assert_eq!(ch.deposit, initial_deposit);
+        assert_eq!(ch.expiry_ledger, 600);
+        assert_eq!(ch.opened_at_ms, 1_766_000_000_000);
+        assert_eq!(ch.closed_at_ms, 0);
+
+        // Top up active channel without closing
+        ch_client.top_up(&channel_id, &extra_deposit);
+        assert_eq!(
+            env.events()
+                .all()
+                .filter_by_contract(&ch_contract_id)
+                .events()
+                .len(),
+            1
+        );
+        let total_deposit = initial_deposit + extra_deposit;
+        assert_eq!(ch_client.get_channel(&channel_id).deposit, total_deposit);
+        assert_eq!(token.balance(&buyer), initial_balance - total_deposit);
+        assert_eq!(token.balance(&ch_contract_id), total_deposit);
+
+        let trace_root = BytesN::from_array(&env, &[0x22u8; 32]);
+        let response_hash = BytesN::from_array(&env, &[0x33u8; 32]);
+
+        // Off-chain vouchers: seq 1 (64 tokens) and seq 2 (180 tokens)
+        let tokens_final: u64 = 180;
+        let amount_final: i128 = (tokens_final as i128) * price_per_token; // 36,000,000 stroops (3.6 XLM)
+        let sig1 = sign_voucher(
+            &env,
+            &buyer_sk,
+            channel_id,
+            1,
+            64,
+            64 * price_per_token,
+            &trace_root,
+            &response_hash,
+        );
+        let sig2 = sign_voucher(
+            &env,
+            &buyer_sk,
+            channel_id,
+            2,
+            tokens_final,
+            amount_final,
+            &trace_root,
+            &response_hash,
+        );
+
+        assert!(ch_client.verify_voucher_readonly(
+            &channel_id,
+            &1,
+            &64,
+            &(64 * price_per_token),
+            &trace_root,
+            &response_hash,
+            &sig1,
+        ));
+        assert!(ch_client.verify_voucher_readonly(
+            &channel_id,
+            &2,
+            &tokens_final,
+            &amount_final,
+            &trace_root,
+            &response_hash,
+            &sig2,
+        ));
+
+        // Out-of-bounds vouchers return false cleanly on readonly simulation
+        assert!(!ch_client.verify_voucher_readonly(
+            &channel_id,
+            &0, // invalid seq 0
+            &tokens_final,
+            &amount_final,
+            &trace_root,
+            &response_hash,
+            &sig2,
+        ));
+        assert!(!ch_client.verify_voucher_readonly(
+            &channel_id,
+            &2,
+            &tokens_final,
+            &(total_deposit + 1), // exceeds deposit
+            &trace_root,
+            &response_hash,
+            &sig2,
+        ));
+        assert!(!ch_client.verify_voucher_readonly(
+            &channel_id,
+            &2,
+            &10,
+            &(11 * price_per_token), // exceeds tokens * price_per_token
+            &trace_root,
+            &response_hash,
+            &sig2,
+        ));
+
+        // Cooperative close at later timestamp: instant settlement + exact refund!
+        env.ledger().set_timestamp(1_766_000_045);
+        let closed = ch_client.cooperative_close(
+            &channel_id,
+            &2,
+            &tokens_final,
+            &amount_final,
+            &trace_root,
+            &response_hash,
+            &sig2,
+        );
+        // Event emitted for cooperative close (check immediately before subsequent token.balance calls)
+        assert_eq!(
+            env.events()
+                .all()
+                .filter_by_contract(&ch_contract_id)
+                .events()
+                .len(),
+            1
+        );
+        assert_eq!(closed.status, ChannelStatus::SettledHonest);
+        assert_eq!(closed.claimed_tokens, tokens_final);
+        assert_eq!(closed.claimed_amount, amount_final);
+        assert_eq!(closed.voucher_seq, 2);
+        assert_eq!(closed.opml_job_id, 0);
+        assert_eq!(closed.closed_at_ms, 1_766_000_045_000);
+
+        // Exact token accounting: provider paid `amount_final`, buyer refunded `total_deposit - amount_final`, contract empty!
+        assert_eq!(token.balance(&provider), amount_final);
+        assert_eq!(token.balance(&buyer), initial_balance - amount_final);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // Subsequent readonly check returns false and re-close fails
+        assert!(!ch_client.verify_voucher_readonly(
+            &channel_id,
+            &3,
+            &tokens_final,
+            &amount_final,
+            &trace_root,
+            &response_hash,
+            &sig2,
+        ));
+        assert_eq!(
+            ch_client.try_cooperative_close(
+                &channel_id,
+                &3,
+                &tokens_final,
+                &amount_final,
+                &trace_root,
+                &response_hash,
+                &sig2,
+            ),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+    }
+
+    #[test]
+    fn flow_b_honest_unilateral_close_window_gating_and_finalized_fast_settle() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(500);
+        env.ledger().set_timestamp(1_766_100_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x77u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x19u8; 32]);
+
+        let deposit: i128 = 50_0000000;
+        let price_per_token: i128 = 100_000;
+        let challenge_window: u32 = 30;
+        asset.mint(&buyer, &(deposit * 2));
+
+        // Channel 1: Pending job -> blocked during challenge window, settles cleanly at unlock_ledger
+        let ch1 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price_per_token,
+            &challenge_window,
+            &1_000,
+        );
+
+        let prompt_hash = BytesN::from_array(&env, &[0xA1u8; 32]);
+        let response_hash = BytesN::from_array(&env, &[0xB2u8; 32]);
+        let trace_root = BytesN::from_array(&env, &[0xC3u8; 32]);
+
+        let job1_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_hash,
+            &response_hash,
+            &trace_root,
+            &200_0000000,
+        );
+
+        let tokens: u64 = 120;
+        let claimed_amount: i128 = (tokens as i128) * price_per_token; // 12,000,000 stroops
+        let sig = sign_voucher(
+            &env,
+            &buyer_sk,
+            ch1,
+            5,
+            tokens,
+            claimed_amount,
+            &trace_root,
+            &response_hash,
+        );
+
+        let pending = ch_client.initiate_close(
+            &ch1,
+            &5,
+            &tokens,
+            &claimed_amount,
+            &trace_root,
+            &response_hash,
+            &sig,
+            &job1_id,
+        );
+        assert_eq!(pending.status, ChannelStatus::ClosingPending);
+        assert_eq!(pending.close_initiated_ledger, 500);
+        assert_eq!(pending.opml_job_id, job1_id);
+        assert_eq!(pending.claimed_tokens, tokens);
+        assert_eq!(pending.claimed_amount, claimed_amount);
+
+        // Blocked immediately and at unlock_ledger - 1 (529)
+        assert_eq!(
+            ch_client.try_settle_channel(&ch1),
+            Err(Ok(ChannelError::ChallengeWindowActive))
+        );
+        env.ledger().set_sequence_number(529);
+        assert_eq!(
+            ch_client.try_settle_channel(&ch1),
+            Err(Ok(ChannelError::ChallengeWindowActive))
+        );
+
+        // Succeeds right at unlock_ledger (500 + 30 = 530)
+        env.ledger().set_sequence_number(530);
+        env.ledger().set_timestamp(1_766_100_150);
+        let settled1 = ch_client.settle_channel(&ch1);
+        assert_eq!(settled1.status, ChannelStatus::SettledHonest);
+        assert_eq!(settled1.closed_at_ms, 1_766_100_150_000);
+        assert_eq!(token.balance(&provider), claimed_amount);
+        assert_eq!(token.balance(&buyer), (deposit * 2) - claimed_amount);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // Double settle rejected
+        assert_eq!(
+            ch_client.try_settle_channel(&ch1),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+
+        // Channel 2: opml_judge::finalize_honest allows immediate settlement before challenge window expires
+        let ch2 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price_per_token,
+            &challenge_window,
+            &1_000,
+        );
+        let job2_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_hash,
+            &response_hash,
+            &trace_root,
+            &200_0000000,
+        );
+        let sig2 = sign_voucher(
+            &env,
+            &buyer_sk,
+            ch2,
+            1,
+            50,
+            50 * price_per_token,
+            &trace_root,
+            &response_hash,
+        );
+        ch_client.initiate_close(
+            &ch2,
+            &1,
+            &50,
+            &(50 * price_per_token),
+            &trace_root,
+            &response_hash,
+            &sig2,
+            &job2_id,
+        );
+        judge.finalize_honest(&job2_id);
+        let settled2 = ch_client.settle_channel(&ch2);
+        assert_eq!(settled2.status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&provider), claimed_amount + 50 * price_per_token);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+    }
+
+    #[test]
+    fn flow_c_end_to_end_deepseek32b_bait_and_switch_fraud_proof_and_full_refund() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(1_000);
+        env.ledger().set_timestamp(1_766_200_000);
+
+        // Build real tampered DeepSeek-R1-Distill-Qwen-32B Poseidon2 fixture (64L, d=5120, INT8, layer 41, row 2048)
+        let fx = build_deepseek32b_fixture(&env, 41, 2048, 88);
+        let min_stake: i128 = 100_0000000;
+        let provider_bond: i128 = 500_0000000;
+
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &fx.model_weights_root, min_stake);
+
+        let buyer = Address::generate(&env);
+        let cheating_provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x99u8; 32]);
+
+        let buyer_initial: i128 = 80_0000000; // 80 XLM
+        let deposit: i128 = 50_0000000; // 50 XLM channel budget
+        let price_per_token: i128 = 1_000_000; // 0.1 XLM / token
+        asset.mint(&buyer, &buyer_initial);
+
+        // 1. Buyer opens MPP channel for DeepSeek-R1-32B (Slot 2)
+        let channel_id = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &cheating_provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price_per_token,
+            &25,
+            &1_000,
+        );
+        assert_eq!(token.balance(&buyer), buyer_initial - deposit);
+        assert_eq!(token.balance(&ch_contract_id), deposit);
+
+        // 2. Cheating provider submits tampered DeepSeek-32B inference trace to `opml-judge` v2
+        let prompt_hash = judge.poseidon2_hash_leaf(&Bytes::from_slice(
+            &env,
+            b"Audit this Soroban payment channel for auth & arithmetic bugs",
+        ));
+        let response_hash = judge.poseidon2_hash_leaf(&Bytes::from_slice(
+            &env,
+            b"<think>Cheap 1B bait-and-switch output</think> Looks fine!",
+        ));
+        let job_id = judge.submit_inference(
+            &cheating_provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_hash,
+            &response_hash,
+            &fx.worker_trace_root,
+            &provider_bond,
+        );
+
+        // 3. Buyer had signed cumulative voucher for 250 tokens = 25 XLM during streaming;
+        //    provider unilaterally calls `initiate_close` to try to cash out 25 XLM.
+        let claimed_tokens: u64 = 250;
+        let claimed_amount: i128 = 25_0000000;
+        let sig = sign_voucher(
+            &env,
+            &buyer_sk,
+            channel_id,
+            12,
+            claimed_tokens,
+            claimed_amount,
+            &fx.worker_trace_root,
+            &response_hash,
+        );
+
+        let closing = ch_client.initiate_close(
+            &channel_id,
+            &12,
+            &claimed_tokens,
+            &claimed_amount,
+            &fx.worker_trace_root,
+            &response_hash,
+            &sig,
+            &job_id,
+        );
+        assert_eq!(closing.status, ChannelStatus::ClosingPending);
+        assert_eq!(closing.opml_job_id, job_id);
+
+        // 4. Buyer opens interactive bisection dispute on `opml-judge` v2
+        let mut d = judge.open_dispute(&buyer, &job_id);
+        assert_eq!((d.lo, d.hi), (0, 63));
+
+        // Even if the challenge window elapses while disputed, provider CANNOT withdraw!
+        env.ledger().set_sequence_number(1_500);
+        assert_eq!(
+            ch_client.try_settle_channel(&channel_id),
+            Err(Ok(ChannelError::DisputeInProgress))
+        );
+
+        // 5. Full 6-round bisection [0..63] -> Layer 41
+        while d.lo < d.hi {
+            let mid = (d.lo + d.hi) / 2;
+            let mid_h = fx.worker_layer_hashes[mid as usize].clone();
+            let d_mid = judge.worker_commit_mid(&job_id, &mid_h);
+            assert!(d_mid.awaiting_challenger);
+            let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
+            d = judge.challenger_select_half(&job_id, &agrees);
+        }
+        assert_eq!((d.lo, d.hi, d.round), (fx.target_layer, fx.target_layer, 6));
+
+        // 6. Protocol 25 native Poseidon2 BN254 single-row INT8 fraud proof slashes provider bond!
+        let verdict = judge.resolve_single_row_fraud(
+            &job_id,
+            &fx.target_layer,
+            &fx.target_row,
+            &fx.input_max_abs_q10,
+            &fx.input_qx_bytes,
+            &fx.weight_row_bytes,
+            &fx.eff_scale_q31,
+            &fx.claimed_y_q10,
+            &fx.weight_proof,
+            &fx.trace_layer_proof,
+            &fx.output_row_proof,
+            &fx.output_rows_root,
+        );
+        assert!(verdict.fraud_proven);
+        assert_eq!(verdict.computed_y_q10, fx.true_y_q10);
+        assert_eq!(verdict.claimed_y_q10, fx.true_y_q10 + 88);
+        assert_eq!(verdict.slashed_stake, provider_bond);
+        assert_eq!(judge.get_job(&job_id).status, RealJobStatus::Slashed);
+        assert_eq!(judge.get_challenger_rewards(&buyer), provider_bond);
+
+        // 7. Permissionless `settle_channel`: pays 0 to cheating provider, refunds 100% of deposit to buyer!
+        env.ledger().set_timestamp(1_766_200_300);
+        let voided = ch_client.settle_channel(&channel_id);
+        // Verify `ChannelFraudRefunded` event emitted (before subsequent balance queries)
+        assert_eq!(
+            env.events()
+                .all()
+                .filter_by_contract(&ch_contract_id)
+                .events()
+                .len(),
+            1
+        );
+        assert_eq!(voided.status, ChannelStatus::VoidedFraudRefund);
+        assert_eq!(voided.closed_at_ms, 1_766_200_300_000);
+        assert_eq!(token.balance(&cheating_provider), 0);
+        assert_eq!(token.balance(&buyer), buyer_initial);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // Re-settling is impossible
+        assert_eq!(
+            ch_client.try_settle_channel(&channel_id),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+    }
+
+    #[test]
+    fn flow_d_emergency_refund_and_comprehensive_error_guards() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(2_000);
+        env.ledger().set_timestamp(1_766_300_000);
+
+        // Check uninitialized contract rejects calls
+        let uninit_id = env.register(MppStreamChannel, ());
+        let uninit = MppStreamChannelClient::new(&env, &uninit_id);
+        assert_eq!(uninit.try_get_config(), Err(Ok(ChannelError::NotInitialized)));
+
+        let weights_root = BytesN::from_array(&env, &[0x44u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        // Register a second model slot (slot 3) to test JobModelMismatch
+        judge.register_model(
+            &3,
+            &Bytes::from_slice(&env, b"alt-model"),
+            &16,
+            &1024,
+            &QUANT_INT8,
+            &weights_root,
+            &100_0000000,
+        );
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let other_worker = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x5Au8; 32]);
+        let (wrong_sk, _wrong_pk) = keypair_from_seed(&env, [0x6Bu8; 32]);
+
+        asset.mint(&buyer, &500_0000000);
+
+        // Invalid open_channel parameters
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &0, // zero deposit
+                &100_000,
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::InvalidDeposit))
+        );
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &-5, // negative deposit
+                &100_000,
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::InvalidDeposit))
+        );
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &10_0000000,
+                &0, // invalid price
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::InvalidPrice))
+        );
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &10_0000000,
+                &100_000,
+                &0, // invalid challenge window
+                &100,
+            ),
+            Err(Ok(ChannelError::InvalidWindow))
+        );
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &10_0000000,
+                &100_000,
+                &20,
+                &0, // invalid ttl
+            ),
+            Err(Ok(ChannelError::InvalidWindow))
+        );
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &999, // unregistered model slot
+                &10_0000000,
+                &100_000,
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::InvalidModelSlot))
+        );
+
+        // Open channel #1 for emergency_refund & voucher error testing
+        let deposit: i128 = 40_0000000;
+        let price: i128 = 1_000_000;
+        let ch1 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &100, // expiry = 2100
+        );
+        assert_eq!(
+            ch_client.try_top_up(&ch1, &0),
+            Err(Ok(ChannelError::InvalidDeposit))
+        );
+
+        let prompt_h = BytesN::from_array(&env, &[0x01u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x02u8; 32]);
+        let wrong_resp_h = BytesN::from_array(&env, &[0x03u8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x04u8; 32]);
+        let wrong_trace_r = BytesN::from_array(&env, &[0x05u8; 32]);
+
+        let good_job_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        let wrong_worker_job_id = judge.submit_inference(
+            &other_worker,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        let wrong_model_job_id = judge.submit_inference(
+            &provider,
+            &3,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+
+        let valid_sig = sign_voucher(&env, &buyer_sk, ch1, 1, 10, 10 * price, &trace_r, &resp_h);
+
+        // Bad Ed25519 signature (wrong key) aborts host verification
+        let wrong_key_sig = sign_voucher(&env, &wrong_sk, ch1, 1, 10, 10 * price, &trace_r, &resp_h);
+        assert!(ch_client
+            .try_verify_voucher_readonly(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &wrong_key_sig,
+            )
+            .is_err());
+        assert!(ch_client
+            .try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &wrong_key_sig,
+                &good_job_id,
+            )
+            .is_err());
+
+        // Tampered signature byte aborts host verification
+        let mut tampered_bytes = valid_sig.to_array();
+        tampered_bytes[0] ^= 0xFF;
+        let tampered_sig = BytesN::from_array(&env, &tampered_bytes);
+        assert!(ch_client
+            .try_cooperative_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &tampered_sig,
+            )
+            .is_err());
+
+        // Overspend errors
+        let over_deposit_sig =
+            sign_voucher(&env, &buyer_sk, ch1, 1, 500, deposit + 1, &trace_r, &resp_h);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &500,
+                &(deposit + 1),
+                &trace_r,
+                &resp_h,
+                &over_deposit_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::AmountExceedsDeposit))
+        );
+
+        let over_token_limit_sig =
+            sign_voucher(&env, &buyer_sk, ch1, 1, 5, 6 * price, &trace_r, &resp_h);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &(6 * price),
+                &trace_r,
+                &resp_h,
+                &over_token_limit_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::AmountExceedsTokenLimit))
+        );
+
+        let neg_amt_sig = sign_voucher(&env, &buyer_sk, ch1, 1, 5, -1, &trace_r, &resp_h);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &-1,
+                &trace_r,
+                &resp_h,
+                &neg_amt_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::InvalidClaimAmount))
+        );
+
+        // Mismatched opml-judge job checks
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &valid_sig,
+                &9999,
+            ),
+            Err(Ok(ChannelError::JobNotFound))
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &valid_sig,
+                &wrong_worker_job_id,
+            ),
+            Err(Ok(ChannelError::JobWorkerMismatch))
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &valid_sig,
+                &wrong_model_job_id,
+            ),
+            Err(Ok(ChannelError::JobModelMismatch))
+        );
+
+        let mismatch_trace_sig = sign_voucher(
+            &env,
+            &buyer_sk,
+            ch1,
+            1,
+            10,
+            10 * price,
+            &wrong_trace_r,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &wrong_trace_r,
+                &resp_h,
+                &mismatch_trace_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::JobTraceMismatch))
+        );
+
+        let mismatch_resp_sig = sign_voucher(
+            &env,
+            &buyer_sk,
+            ch1,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &wrong_resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &wrong_resp_h,
+                &mismatch_resp_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::JobResponseMismatch))
+        );
+
+        // Emergency refund blocked before expiry_ledger (2100)
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch1),
+            Err(Ok(ChannelError::ChannelNotExpired))
+        );
+        env.ledger().set_sequence_number(2_099);
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch1),
+            Err(Ok(ChannelError::ChannelNotExpired))
+        );
+
+        // Emergency refund succeeds right at expiry_ledger = 2100
+        env.ledger().set_sequence_number(2_100);
+        env.ledger().set_timestamp(1_766_300_500);
+        let expired = ch_client.emergency_refund(&ch1);
+        assert_eq!(
+            env.events()
+                .all()
+                .filter_by_contract(&ch_contract_id)
+                .events()
+                .len(),
+            1
+        );
+        assert_eq!(expired.status, ChannelStatus::ExpiredRefunded);
+        assert_eq!(expired.closed_at_ms, 1_766_300_500_000);
+        assert_eq!(token.balance(&buyer), 500_0000000);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // Cannot refund twice or close an expired channel
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch1),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &valid_sig,
+                &good_job_id,
+            ),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+        assert_eq!(
+            ch_client.try_top_up(&ch1, &1000),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+
+        // Verify cooperative_close requires BOTH client and provider auths via recorded auths
+        let ch2 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &10_0000000,
+            &price,
+            &20,
+            &100,
+        );
+        let sig_zero = sign_voucher(&env, &buyer_sk, ch2, 1, 0, 0, &trace_r, &resp_h);
+        let closed_zero = ch_client.cooperative_close(
+            &ch2,
+            &1,
+            &0,
+            &0,
+            &trace_r,
+            &resp_h,
+            &sig_zero,
+        );
+        assert_eq!(closed_zero.status, ChannelStatus::SettledHonest);
+        assert_eq!(closed_zero.claimed_amount, 0);
+        let auth_addrs: AllocVec<Address> = env.auths().into_iter().map(|(a, _)| a).collect();
+        assert!(auth_addrs.contains(&buyer));
+        assert!(auth_addrs.contains(&provider));
+        assert_eq!(auth_addrs.len(), 2);
+        assert_eq!(token.balance(&buyer), 500_0000000);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+        let _ = admin;
+    }
+
+    #[test]
+    fn flow_d2_initiate_close_rejects_already_slashed_job() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+
+        let fx = build_deepseek32b_fixture(&env, 41, 2048, 88);
+        let (_judge_id, judge, _ch_contract_id, ch_client, _admin, token_id, _token, asset) =
+            setup_env_with_judge_and_channel(&env, &fx.model_weights_root, 100_0000000);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x7Eu8; 32]);
+        asset.mint(&buyer, &50_0000000);
+
+        let ch_id = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &50_0000000,
+            &1_000_000,
+            &20,
+            &500,
+        );
+
+        let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x22u8; 32]);
+        let job_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &fx.worker_trace_root,
+            &200_0000000,
+        );
+
+        // Slash the job BEFORE provider calls initiate_close
+        let mut d = judge.open_dispute(&buyer, &job_id);
+        while d.lo < d.hi {
+            let mid = (d.lo + d.hi) / 2;
+            let mid_h = fx.worker_layer_hashes[mid as usize].clone();
+            judge.worker_commit_mid(&job_id, &mid_h);
+            let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
+            d = judge.challenger_select_half(&job_id, &agrees);
+        }
+        judge.resolve_single_row_fraud(
+            &job_id,
+            &fx.target_layer,
+            &fx.target_row,
+            &fx.input_max_abs_q10,
+            &fx.input_qx_bytes,
+            &fx.weight_row_bytes,
+            &fx.eff_scale_q31,
+            &fx.claimed_y_q10,
+            &fx.weight_proof,
+            &fx.trace_layer_proof,
+            &fx.output_row_proof,
+            &fx.output_rows_root,
+        );
+        assert_eq!(judge.get_job(&job_id).status, RealJobStatus::Slashed);
+
+        let sig = sign_voucher(
+            &env,
+            &buyer_sk,
+            ch_id,
+            1,
+            10,
+            10_000_000,
+            &fx.worker_trace_root,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch_id,
+                &1,
+                &10,
+                &10_000_000,
+                &fx.worker_trace_root,
+                &resp_h,
+                &sig,
+                &job_id,
+            ),
+            Err(Ok(ChannelError::JobAlreadySlashed))
+        );
+    }
+
+    #[test]
+    fn flow_e_real_wasmi_wasm_cost_metering() {
+        let release_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/wasm32v1-none/release");
+        let channel_wasm_path = release_dir.join("mpp_stream_channel.wasm");
+        let judge_wasm_path = release_dir.join("opml_judge.wasm");
+
+        if !channel_wasm_path.exists() || !judge_wasm_path.exists() {
+            std::println!(
+                "Note: WASM binaries not built yet ({}, {}); run `stellar contract build` then re-run tests for real wasmi metering.",
+                channel_wasm_path.display(),
+                judge_wasm_path.display()
+            );
+            return;
+        }
+
+        let channel_wasm = std::fs::read(&channel_wasm_path).expect("read mpp_stream_channel.wasm");
+        let judge_wasm = std::fs::read(&judge_wasm_path).expect("read opml_judge.wasm");
+
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(100);
+        env.ledger().set_timestamp(1_766_400_000);
+
+        let judge_id = env.register(judge_wasm.as_slice(), ());
+        let judge = RealOpmlJudgeClient::new(&env, &judge_id);
+        let ch_contract_id = env.register(channel_wasm.as_slice(), ());
+        let ch_client = MppStreamChannelClient::new(&env, &ch_contract_id);
+
+        let admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0xABu8; 32]);
+
+        let weights_root = BytesN::from_array(&env, &[0xCCu8; 32]);
+        judge.init(&admin);
+        judge.register_model(
+            &DEEPSEEK_MODEL_SLOT,
+            &Bytes::from_slice(&env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
+            &DEEPSEEK_LAYERS,
+            &DEEPSEEK_D_MODEL,
+            &QUANT_INT8,
+            &weights_root,
+            &100_0000000,
+        );
+        ch_client.init(&admin, &judge_id);
+
+        let (token_id, token, asset) = setup_sac(&env, &token_admin);
+        asset.mint(&buyer, &200_0000000);
+
+        let deposit: i128 = 50_0000000;
+        let price: i128 = 200_000;
+
+        // 1. Measure `open_channel` (cross-contract opml_judge::get_model + SAC transfer)
+        env.cost_estimate().budget().reset_unlimited();
+        let ch_id = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &500,
+        );
+        let open_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let open_mem = env.cost_estimate().budget().memory_bytes_cost();
+
+        let prompt_h = BytesN::from_array(&env, &[0x0Au8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x0Bu8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x0Cu8; 32]);
+        let job_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &200_0000000,
+        );
+
+        let sig = sign_voucher(&env, &buyer_sk, ch_id, 1, 100, 100 * price, &trace_r, &resp_h);
+
+        // 2. Measure `verify_voucher_readonly` (120-byte BE preimage + Ed25519 verify)
+        env.cost_estimate().budget().reset_unlimited();
+        let ok = ch_client.verify_voucher_readonly(
+            &ch_id,
+            &1,
+            &100,
+            &(100 * price),
+            &trace_r,
+            &resp_h,
+            &sig,
+        );
+        let verify_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let verify_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert!(ok);
+
+        // 3. Measure `initiate_close` (Ed25519 verify + cross-contract opml_judge::get_job)
+        env.cost_estimate().budget().reset_unlimited();
+        let closing = ch_client.initiate_close(
+            &ch_id,
+            &1,
+            &100,
+            &(100 * price),
+            &trace_r,
+            &resp_h,
+            &sig,
+            &job_id,
+        );
+        let initiate_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let initiate_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(closing.status, ChannelStatus::ClosingPending);
+
+        // 4. Measure `settle_channel` (cross-contract opml_judge::get_job + 2 SAC transfers)
+        env.ledger().set_sequence_number(120);
+        env.cost_estimate().budget().reset_unlimited();
+        let settled = ch_client.settle_channel(&ch_id);
+        let settle_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let settle_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(settled.status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&provider), 100 * price);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // 5. Measure `cooperative_close` (dual auth + Ed25519 verify + 2 SAC transfers)
+        let ch2 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &500,
+        );
+        let sig2 = sign_voucher(&env, &buyer_sk, ch2, 1, 75, 75 * price, &trace_r, &resp_h);
+        env.cost_estimate().budget().reset_unlimited();
+        ch_client.top_up(&ch2, &10_0000000);
+        let top_up_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let top_up_mem = env.cost_estimate().budget().memory_bytes_cost();
+
+        env.cost_estimate().budget().reset_unlimited();
+        let coop = ch_client.cooperative_close(&ch2, &1, &75, &(75 * price), &trace_r, &resp_h, &sig2);
+        let coop_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let coop_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(coop.status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // 6. Measure `emergency_refund`
+        let ch3 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &10,
+        );
+        env.ledger().set_sequence_number(env.ledger().sequence() + 10);
+        env.cost_estimate().budget().reset_unlimited();
+        let exp = ch_client.emergency_refund(&ch3);
+        let refund_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let refund_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(exp.status, ChannelStatus::ExpiredRefunded);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        std::println!(
+            "=== REAL SOROBAN WASMI METERING: mpp_stream_channel.wasm ({} B) + opml_judge.wasm ({} B) ===",
+            channel_wasm.len(),
+            judge_wasm.len()
+        );
+        std::println!(
+            "[WASMI] open_channel            | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            open_cpu,
+            (open_cpu as f64 / 100_000_000.0) * 100.0,
+            open_mem
+        );
+        std::println!(
+            "[WASMI] top_up                  | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            top_up_cpu,
+            (top_up_cpu as f64 / 100_000_000.0) * 100.0,
+            top_up_mem
+        );
+        std::println!(
+            "[WASMI] verify_voucher_readonly | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            verify_cpu,
+            (verify_cpu as f64 / 100_000_000.0) * 100.0,
+            verify_mem
+        );
+        std::println!(
+            "[WASMI] initiate_close          | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            initiate_cpu,
+            (initiate_cpu as f64 / 100_000_000.0) * 100.0,
+            initiate_mem
+        );
+        std::println!(
+            "[WASMI] settle_channel          | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            settle_cpu,
+            (settle_cpu as f64 / 100_000_000.0) * 100.0,
+            settle_mem
+        );
+        std::println!(
+            "[WASMI] cooperative_close       | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            coop_cpu,
+            (coop_cpu as f64 / 100_000_000.0) * 100.0,
+            coop_mem
+        );
+        std::println!(
+            "[WASMI] emergency_refund        | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            refund_cpu,
+            (refund_cpu as f64 / 100_000_000.0) * 100.0,
+            refund_mem
+        );
+
+        assert!(open_cpu < 100_000_000);
+        assert!(top_up_cpu < 100_000_000);
+        assert!(verify_cpu < 100_000_000);
+        assert!(initiate_cpu < 100_000_000);
+        assert!(settle_cpu < 100_000_000);
+        assert!(coop_cpu < 100_000_000);
+        assert!(refund_cpu < 100_000_000);
+    }
+}

@@ -1,0 +1,62 @@
+# Starcast benchmarks and Testnet proofs
+
+Every measurement below was collected from compiled `wasm32v1-none` binaries (`soroban-sdk 30.0.0`, `stellar-cli 30.0.1`), local Soroban `wasmi` execution, an NVIDIA L4 running `vLLM 0.35.0`, and live Stellar Testnet transactions.
+
+## 1. Zero-float WASM binary audit
+
+Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB per-contract limit and zero-float determinism rule.
+
+| Contract binary | Optimized size | Limit | Functions | WASM ops | Float types | Float opcodes |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mpp_stream_channel.wasm` | 20,931 B (20.4 KiB) | 128 KiB | 52 | 5,437 | 0 | 0 |
+| `opml_judge.wasm` (v2) | 28,328 B (27.7 KiB) | 128 KiB | 78 | 7,465 | 0 | 0 |
+
+## 2. Soroban `wasmi` CPU and RAM metering
+
+Measured with `mpp_stream_channel.wasm`, `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. Every entrypoint stays under 2.0% of Stellar's 100M per-transaction CPU cap.
+
+| Entrypoint | Operations executed | WASM CPU | % of 100M cap | RAM |
+| :--- | :--- | ---: | ---: | ---: |
+| `open_channel` | Cross-contract `get_model` and SAC `transfer` | 1,303,279 | 1.30% | 2.37 MiB |
+| `top_up` | SAC `transfer` | 806,562 | 0.81% | 1.23 MiB |
+| `verify_voucher_readonly` | 120 B preimage and native `ed25519_verify` | 1,266,482 | 1.27% | 1.18 MiB |
+| `initiate_close` | Native `ed25519_verify` and cross-contract `get_job` | 1,972,351 | 1.97% | 2.37 MiB |
+| `settle_channel` | Cross-contract `get_job` and two SAC transfers | 1,508,608 | 1.51% | 2.37 MiB |
+| `cooperative_close` | Dual auth, `ed25519_verify`, and two SAC transfers | 1,804,665 | 1.80% | 1.26 MiB |
+| `emergency_refund` | Full SAC deposit refund after expiry | 811,171 | 0.81% | 1.22 MiB |
+
+For comparison, a single-row BN254 Poseidon2 verification on `opml_judge.wasm` for a larger 5,120-dim INT8 model (Slot #2, depth 19 + 6 + 13) metered at `36,939,279` CPU (`36.94%` of cap, `1.86 MiB` RAM). Slot #3 (`Qwen3-30B-A3B`, `d=2048`, depth 17 + 6 + 11) checks 2.5x fewer weights and 4 fewer Poseidon2 permutations per dispute.
+
+## 3. GPU serving and integer verification parity
+
+Model: `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` (30.5B total parameters, 3.3B active MoE, 48 layers, `d_model = 2048`, 2,048-token cap per turn) served on one NVIDIA L4 (`15.6 GiB` VRAM) with `vLLM 0.35.0` (`FlashAttention`, `MarlinLinearKernel`, `MarlinExperts`, `FlashInfer`, `--enable-prefix-caching`).
+
+- Live streaming speed (Channel #10, honest): `68.39 tok/s` (53 tokens in 0.77 s). Across multi-turn runs, throughput ranged from `52 tok/s` to `81.4 tok/s`.
+- Synchronous strict-voucher speed (Channel #13, waiting for HTTP Ed25519 voucher round-trips every 8 tokens): `29.49 tok/s`.
+- Activation extraction overhead (`ml/bs_vllm_ext.py` `/collective_rpc` post-stream causal pass): 35 ms to 674 ms, with zero impact on CUDA graph token streaming.
+- Pure-integer INT8 vs live GPU Marlin `qkv_proj` parity: `0.99973` cosine similarity.
+
+## 4. Live Stellar Testnet transactions
+
+### Contract deployments and Slot #3 registration
+
+- `mpp-stream-channel` contract: [`CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH`](https://lab.stellar.org/r/testnet/contract/CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH)
+  - Upload WASM: [`4f267ca6...47f795b4`](https://stellar.expert/explorer/testnet/tx/4f267ca6447317caff20b3be017f4a83e58e3b314ff7120d0dfc1f8347f795b4)
+  - Deploy: [`a7a90bc1...289cd17d1`](https://stellar.expert/explorer/testnet/tx/a7a90bc14964ee9c7a3b2ef5064a43f19368f4493b548011633afcd289cd17d1)
+  - Init (bound to `opml-judge` v2): [`b2714a8c...43b94070`](https://stellar.expert/explorer/testnet/tx/b2714a8ca74efcb455d8e8bd7dc295e638b19382a41e168880f5410343b94070)
+- `opml-judge` v2 contract: [`CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2`](https://lab.stellar.org/r/testnet/contract/CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2)
+  - Register Model Slot #3 (`Qwen/Qwen3-30B-A3B-Instruct-2507`, root `1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87`): [`ac54e4e9...9c78a0b7`](https://stellar.expert/explorer/testnet/tx/ac54e4e919ac58c24648cd4cb94bccc777fb0f332750094a1969796d9c78a0b7)
+
+### Proof A: Honest pay-per-token stream and cooperative close (Channel #10)
+
+1. `open_channel` (Channel #10, Slot #3, 2.0 XLM deposit, 10,762 stroops non-refundable): [`d7636411...3774b38e`](https://stellar.expert/explorer/testnet/tx/d7636411f9c5314ee3c633df7ce8f29fc8389de7ba976baad1e7088b3774b38e)
+2. Streamed 53 tokens at `68.39 tok/s` with 6 off-chain Ed25519 vouchers at 0 gas per token.
+3. `cooperative_close` (9,333 stroops non-refundable): [`42a62bef...1bb4328b7`](https://stellar.expert/explorer/testnet/tx/42a62bef19e89ed424a4d5721b4f6cef44cbd3d3a4b1f821da2ea9f1bb4328b7). Paid `53,000` stroops (`0.0053 XLM`) to the provider and auto-refunded `19,947,000` stroops (`1.9947 XLM`) to the buyer in one transaction.
+
+### Proof B: Two-wallet CLI bait-and-switch slashing and 100% refund (Channel #13)
+
+1. `open_channel` (Channel #13, Slot #3, 2.0 XLM deposit): [`fa5baf6c...01734d2`](https://stellar.expert/explorer/testnet/tx/fa5baf6cddd1d937cf7cf936be9e343127f7690b9fdf997d98aa4491601734d2)
+2. Rogue provider submitted tampered 48-layer trace as `Job #8` (10.0 XLM bond): [`678282f2...0f3a2dc`](https://stellar.expert/explorer/testnet/tx/678282f28ce22d926999b4fbc8b1d9ae1773d30fa1c66a791fd0f8f020f3a2dc)
+3. Rogue provider attempted cash-out via `initiate_close`: [`8e72f74f...531d43b`](https://stellar.expert/explorer/testnet/tx/8e72f74f25aa84f74daa2842fd69ce50067c3a5a1fcf8052239ff4395531d43b)
+4. Buyer ran 5-round interactive bisection `[00..47]` to `L29` and called `resolve_single_row_fraud` (`L29 R412`, `computed_y_q10 = -39 != claimed_y_q10 = 461`), slashing 10.0 XLM: [`e687dcf6...127788c`](https://stellar.expert/explorer/testnet/tx/e687dcf65ae98965ff59fc6a590964cc259fdfd087b3fb55674947dcf127788c)
+5. Permissionless `settle_channel` read `JobStatus::Slashed`, transitioned Channel #13 to `VoidedFraudRefund`, paid 0 to the provider, and refunded 100% (`2.0 XLM`) to the buyer: [`c7f4d08a...8958c2`](https://stellar.expert/explorer/testnet/tx/c7f4d08a3bd83d8df8f566a3c94f042302ed33011fe99d89d749e69a8b8958c2)

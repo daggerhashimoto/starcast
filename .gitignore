@@ -1,0 +1,30 @@
+# Rust / Soroban
+/target/
+**/test_snapshots/
+**/*.rs.bk
+*.wasm
+
+# Node / CLI
+node_modules/
+cli/dist/
+
+# Python / ML
+ml/.venv/
+ml/__pycache__/
+**/__pycache__/
+*.pyc
+ml/models/
+ml/data/
+ml/artifacts/
+
+# Private internal strategy notes (never committed)
+strategy/
+
+# Local Stellar keys / env / secrets
+.env
+.env.*
+.stellar/
+*.key
+
+# macOS
+.DS_Store

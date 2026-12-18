@@ -1,0 +1,1011 @@
+/**
+ * Stellar Protocol 30 ("Bell") Soroban RPC client using `@stellar/stellar-sdk` 17.4.0.
+ *
+ * Supports:
+ *   - Ephemeral Friendbot auto-funded Testnet wallets
+ *   - `contracts/mpp-stream-channel` (`open_channel`, `get_channel`, `verify_voucher_readonly`,
+ *     `cooperative_close`, `initiate_close`, `settle_channel`, `emergency_refund`)
+ *   - `contracts/opml-judge` v2 (`get_model`, `submit_inference`, `open_dispute`,
+ *     `worker_commit_mid`, `challenger_select_half`, `resolve_single_row_fraud`, `get_job`,
+ *     `get_challenger_rewards`)
+ *   - Native XLM SAC (`balance`)
+ */
+
+import {
+  Account,
+  Address,
+  BASE_FEE,
+  Contract,
+  Keypair,
+  Operation,
+  ScInt,
+  StrKey,
+  TransactionBuilder,
+  authorizeEntry,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+} from "@stellar/stellar-sdk";
+import {
+  TESTNET_DEFAULTS,
+  createNetworkConfig,
+  type StellarNetworkConfig,
+} from "./config.js";
+import { bytesToHex, hexToBytes } from "./voucher.js";
+
+const CHANNEL_ERROR_NAMES: Record<number, string> = {
+  1: "AlreadyInitialized",
+  2: "NotInitialized",
+  3: "InvalidDeposit",
+  4: "InvalidPrice",
+  5: "InvalidWindow",
+  6: "InvalidModelSlot",
+  7: "ChannelNotFound",
+  8: "InvalidChannelStatus",
+  9: "InvalidVoucherSeq",
+  10: "InvalidClaimAmount",
+  11: "AmountExceedsDeposit",
+  12: "AmountExceedsTokenLimit",
+  13: "ArithmeticOverflow",
+  14: "JobNotFound",
+  15: "JobWorkerMismatch",
+  16: "JobModelMismatch",
+  17: "JobTraceMismatch",
+  18: "JobResponseMismatch",
+  19: "JobAlreadySlashed",
+  20: "ChallengeWindowActive",
+  21: "DisputeInProgress",
+  22: "ChannelNotExpired",
+};
+
+const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
+  1: "AlreadyInitialized",
+  2: "NotInitialized",
+  3: "InvalidConfig",
+  4: "InsufficientStake",
+  5: "JobNotFound",
+  6: "InvalidJobStatus",
+  7: "DisputeNotFound",
+  8: "DisputeAlreadyResolved",
+  9: "InvalidTurn",
+  10: "BisectionAlreadyConverged",
+  11: "BisectionNotConverged",
+  12: "LayerMismatch",
+  13: "InvalidDimensions",
+  14: "InvalidWeightProof",
+  15: "InvalidTraceProof",
+  16: "InvalidOutputProof",
+  17: "InvalidMathInput",
+  18: "ModelNotFound",
+  19: "UnsupportedQuantScheme",
+};
+
+export type ChannelStatusName =
+  | "Open"
+  | "ClosingPending"
+  | "SettledHonest"
+  | "VoidedFraudRefund"
+  | "ExpiredRefunded";
+
+export type OpmlJobStatusName = "Pending" | "Disputed" | "Finalized" | "Slashed";
+
+export interface StreamChannelRecord {
+  channelId: bigint;
+  client: string;
+  clientEd25519PkHex: string;
+  provider: string;
+  token: string;
+  modelSlot: number;
+  deposit: bigint;
+  pricePerToken: bigint;
+  challengeWindowLedgers: number;
+  expiryLedger: number;
+  openedAtMs: bigint;
+  status: ChannelStatusName;
+  claimedTokens: bigint;
+  claimedAmount: bigint;
+  voucherSeq: bigint;
+  opmlJobId: bigint;
+  closeInitiatedLedger: number;
+  closedAtMs: bigint;
+}
+
+export interface OpmlModelConfigRecord {
+  modelSlot: number;
+  modelId: string;
+  numLayers: number;
+  dModel: number;
+  quantScheme: number;
+  modelWeightsRootHex: string;
+  minStake: bigint;
+}
+
+export interface OpmlJobRecord {
+  id: bigint;
+  modelSlot: number;
+  worker: string;
+  promptHashHex: string;
+  responseHashHex: string;
+  traceRootHex: string;
+  stake: bigint;
+  status: OpmlJobStatusName;
+  createdLedger: number;
+}
+
+export interface OpmlDisputeStateRecord {
+  jobId: bigint;
+  challenger: string;
+  lo: number;
+  hi: number;
+  round: number;
+  awaitingChallenger: boolean;
+  pendingMidIdx: number;
+  pendingMidHashHex: string;
+  resolved: boolean;
+}
+
+export interface OpmlFraudVerdictRecord {
+  jobId: bigint;
+  layerIdx: number;
+  rowIdx: number;
+  claimedYQ10: number;
+  computedYQ10: number;
+  fraudProven: boolean;
+  slashedStake: bigint;
+}
+
+export interface OpmlFraudProofPayload {
+  layer_idx: number;
+  row_idx: number;
+  input_max_abs_q10: number;
+  input_qx_hex: string;
+  weight_row_hex: string;
+  eff_scale: number;
+  claimed_y_q10: number;
+  computed_y_q10?: number;
+  output_rows_root: string;
+  weight_proof: string[];
+  trace_layer_proof: string[];
+  output_row_proof: string[];
+}
+
+export interface TxResult<T> {
+  value: T;
+  txHash: string;
+  ledger: number | null;
+}
+
+export class SorobanCallError extends Error {
+  readonly contractLabel: string;
+  readonly code: number | null;
+  readonly codeName: string | null;
+  readonly txHash: string | null;
+
+  constructor(params: {
+    message: string;
+    contractLabel: string;
+    code?: number | null;
+    codeName?: string | null;
+    txHash?: string | null;
+  }) {
+    super(params.message);
+    this.name = "SorobanCallError";
+    this.contractLabel = params.contractLabel;
+    this.code = params.code ?? null;
+    this.codeName = params.codeName ?? null;
+    this.txHash = params.txHash ?? null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ScVal encoding & decoding helpers
+// ---------------------------------------------------------------------------
+
+function addressScVal(addr: string): xdr.ScVal {
+  return new Address(addr).toScVal();
+}
+
+function u32ScVal(val: number): xdr.ScVal {
+  return nativeToScVal(val >>> 0, { type: "u32" });
+}
+
+function i32ScVal(val: number): xdr.ScVal {
+  return nativeToScVal(val | 0, { type: "i32" });
+}
+
+function boolScVal(val: boolean): xdr.ScVal {
+  return nativeToScVal(Boolean(val), { type: "bool" });
+}
+
+function u64ScVal(val: bigint | number): xdr.ScVal {
+  return new ScInt(BigInt(val)).toU64();
+}
+
+function i128ScVal(val: bigint | number): xdr.ScVal {
+  return new ScInt(BigInt(val)).toI128();
+}
+
+function bytesHexScVal(hex: string, expectedLen?: number, label = "bytes"): xdr.ScVal {
+  return nativeToScVal(Buffer.from(hexToBytes(hex, expectedLen, label)), { type: "bytes" });
+}
+
+function vecBytes32HexScVal(hexes: string[], label: string): xdr.ScVal {
+  return xdr.ScVal.scvVec(
+    hexes.map((h, i) => bytesHexScVal(h, 32, `${label}[${i}]`)),
+  );
+}
+
+function toUint8Array(val: unknown): Uint8Array {
+  if (val instanceof Uint8Array) return val;
+  if (Array.isArray(val)) return Uint8Array.from(val.map((n) => Number(n)));
+  if (typeof val === "string") return Buffer.from(val, "utf8");
+  return new Uint8Array();
+}
+
+function toNumber(val: unknown): number {
+  if (typeof val === "number") return val;
+  if (typeof val === "bigint") return Number(val);
+  if (typeof val === "string") return Number(val);
+  return 0;
+}
+
+function toBigInt(val: unknown): bigint {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number") return BigInt(Math.trunc(val));
+  if (typeof val === "string") return BigInt(val);
+  return 0n;
+}
+
+function parseChannelStatus(raw: unknown): ChannelStatusName {
+  if (typeof raw === "number" || typeof raw === "bigint") {
+    switch (Number(raw)) {
+      case 0:
+        return "Open";
+      case 1:
+        return "ClosingPending";
+      case 2:
+        return "SettledHonest";
+      case 3:
+        return "VoidedFraudRefund";
+      case 4:
+        return "ExpiredRefunded";
+      default:
+        return "Open";
+    }
+  }
+  const s = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
+  if (
+    s === "Open" ||
+    s === "ClosingPending" ||
+    s === "SettledHonest" ||
+    s === "VoidedFraudRefund" ||
+    s === "ExpiredRefunded"
+  ) {
+    return s;
+  }
+  return "Open";
+}
+
+function parseJobStatus(raw: unknown): OpmlJobStatusName {
+  if (typeof raw === "number" || typeof raw === "bigint") {
+    switch (Number(raw)) {
+      case 1:
+        return "Disputed";
+      case 2:
+        return "Finalized";
+      case 3:
+        return "Slashed";
+      default:
+        return "Pending";
+    }
+  }
+  const s = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
+  if (s === "Pending" || s === "Disputed" || s === "Finalized" || s === "Slashed") {
+    return s;
+  }
+  return "Pending";
+}
+
+function parseStreamChannel(raw: unknown): StreamChannelRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    channelId: toBigInt(o.channel_id ?? 0),
+    client: String(o.client ?? ""),
+    clientEd25519PkHex: bytesToHex(toUint8Array(o.client_ed25519_pk)),
+    provider: String(o.provider ?? ""),
+    token: String(o.token ?? ""),
+    modelSlot: toNumber(o.model_slot),
+    deposit: toBigInt(o.deposit ?? 0),
+    pricePerToken: toBigInt(o.price_per_token ?? 0),
+    challengeWindowLedgers: toNumber(o.challenge_window_ledgers),
+    expiryLedger: toNumber(o.expiry_ledger),
+    openedAtMs: toBigInt(o.opened_at_ms ?? 0),
+    status: parseChannelStatus(o.status),
+    claimedTokens: toBigInt(o.claimed_tokens ?? 0),
+    claimedAmount: toBigInt(o.claimed_amount ?? 0),
+    voucherSeq: toBigInt(o.voucher_seq ?? 0),
+    opmlJobId: toBigInt(o.opml_job_id ?? 0),
+    closeInitiatedLedger: toNumber(o.close_initiated_ledger),
+    closedAtMs: toBigInt(o.closed_at_ms ?? 0),
+  };
+}
+
+function parseModelConfig(raw: unknown): OpmlModelConfigRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    modelSlot: toNumber(o.model_slot),
+    modelId: Buffer.from(toUint8Array(o.model_id)).toString("utf8"),
+    numLayers: toNumber(o.num_layers),
+    dModel: toNumber(o.d_model),
+    quantScheme: toNumber(o.quant_scheme),
+    modelWeightsRootHex: bytesToHex(toUint8Array(o.model_weights_root)),
+    minStake: toBigInt(o.min_stake ?? 0),
+  };
+}
+
+function parseOpmlJob(raw: unknown): OpmlJobRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    id: toBigInt(o.id ?? 0),
+    modelSlot: toNumber(o.model_slot),
+    worker: String(o.worker ?? ""),
+    promptHashHex: bytesToHex(toUint8Array(o.prompt_hash)),
+    responseHashHex: bytesToHex(toUint8Array(o.response_hash)),
+    traceRootHex: bytesToHex(toUint8Array(o.trace_root)),
+    stake: toBigInt(o.stake ?? 0),
+    status: parseJobStatus(o.status),
+    createdLedger: toNumber(o.created_ledger),
+  };
+}
+
+function parseDisputeState(raw: unknown): OpmlDisputeStateRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    jobId: toBigInt(o.job_id ?? 0),
+    challenger: String(o.challenger ?? ""),
+    lo: toNumber(o.lo),
+    hi: toNumber(o.hi),
+    round: toNumber(o.round),
+    awaitingChallenger: Boolean(o.awaiting_challenger),
+    pendingMidIdx: toNumber(o.pending_mid_idx),
+    pendingMidHashHex: bytesToHex(toUint8Array(o.pending_mid_hash)),
+    resolved: Boolean(o.resolved),
+  };
+}
+
+function parseFraudVerdict(raw: unknown): OpmlFraudVerdictRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    jobId: toBigInt(o.job_id ?? 0),
+    layerIdx: toNumber(o.layer_idx),
+    rowIdx: toNumber(o.row_idx),
+    claimedYQ10: toNumber(o.claimed_y_q10),
+    computedYQ10: toNumber(o.computed_y_q10),
+    fraudProven: Boolean(o.fraud_proven),
+    slashedStake: toBigInt(o.slashed_stake ?? 0),
+  };
+}
+
+function decodeContractError(
+  rawError: string,
+  contractLabel: "mpp-stream-channel" | "opml-judge" | "token",
+  txHash?: string | null,
+): SorobanCallError {
+  const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/i);
+  const code = match ? Number.parseInt(match[1], 10) : null;
+  const table =
+    contractLabel === "mpp-stream-channel"
+      ? CHANNEL_ERROR_NAMES
+      : contractLabel === "opml-judge"
+        ? OPML_JUDGE_ERROR_NAMES
+        : {};
+  const codeName = code !== null ? (table[code] ?? `ContractError#${code}`) : null;
+  const msg = codeName
+    ? `${contractLabel} reverted with ${codeName} (Error #${code}): ${rawError}`
+    : `${contractLabel} call failed: ${rawError}`;
+  return new SorobanCallError({
+    message: msg,
+    contractLabel,
+    code,
+    codeName,
+    txHash: txHash ?? null,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Friendbot & Ephemeral Testnet Wallet Helpers
+// ---------------------------------------------------------------------------
+
+/** Fund a Stellar Testnet public key with 10,000 test XLM via Friendbot. */
+export async function fundWithFriendbot(
+  publicKey: string,
+  friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
+): Promise<{ alreadyFunded: boolean }> {
+  const url = `${friendbotUrl.replace(/\/+$/, "")}/?addr=${encodeURIComponent(publicKey)}`;
+  const resp = await fetch(url, { method: "GET" });
+  if (resp.ok) {
+    return { alreadyFunded: false };
+  }
+  const body = await resp.text();
+  if (resp.status === 400 && body.toLowerCase().includes("createaccountalreadyexist")) {
+    return { alreadyFunded: true };
+  }
+  throw new Error(`Friendbot funding failed (HTTP ${resp.status}): ${body.slice(0, 300)}`);
+}
+
+/**
+ * Load a Stellar Keypair from a `S...` secret key, or generate a brand-new ephemeral
+ * Testnet keypair and auto-fund it via Friendbot.
+ */
+export async function resolveOrCreateWallet(
+  secretKey?: string,
+  friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
+): Promise<{ keypair: Keypair; ephemeral: boolean; funded: boolean }> {
+  if (secretKey && secretKey.trim().length > 0) {
+    const trimmed = secretKey.trim();
+    if (!StrKey.isValidEd25519SecretSeed(trimmed)) {
+      throw new Error("Invalid Stellar secret key: expected a valid 56-char S... Ed25519 seed.");
+    }
+    return {
+      keypair: Keypair.fromSecret(trimmed),
+      ephemeral: false,
+      funded: false,
+    };
+  }
+  const keypair = Keypair.random();
+  await fundWithFriendbot(keypair.publicKey(), friendbotUrl);
+  return {
+    keypair,
+    ephemeral: true,
+    funded: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Soroban Protocol 30 ("Bell") Client
+// ---------------------------------------------------------------------------
+
+export class StellarMppClient {
+  readonly config: StellarNetworkConfig;
+  readonly server: rpc.Server;
+
+  constructor(overrides: Partial<StellarNetworkConfig> = {}) {
+    this.config = createNetworkConfig(overrides);
+    this.server = new rpc.Server(this.config.rpcUrl);
+  }
+
+  private async simulateCall<T>(params: {
+    contractLabel: "mpp-stream-channel" | "opml-judge" | "token";
+    contractId: string;
+    method: string;
+    args: xdr.ScVal[];
+    sourceAddress?: string;
+    parser: (nativeVal: unknown) => T;
+  }): Promise<T> {
+    const contract = new Contract(params.contractId);
+    const simSource = new Account(
+      params.sourceAddress || TESTNET_DEFAULTS.defaultProviderAddress,
+      "0",
+    );
+    const tx = new TransactionBuilder(simSource, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(contract.call(params.method, ...params.args))
+      .setTimeout(30)
+      .build();
+
+    const sim = await this.server.simulateTransaction(tx);
+    if (rpc.Api.isSimulationError(sim)) {
+      throw decodeContractError(sim.error, params.contractLabel);
+    }
+    if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
+      throw new SorobanCallError({
+        message: `${params.contractLabel}::${params.method} simulation returned no value.`,
+        contractLabel: params.contractLabel,
+      });
+    }
+    const nativeVal = scValToNative(sim.result.retval);
+    return params.parser(nativeVal);
+  }
+
+  private async executeCall<T>(params: {
+    contractLabel: "mpp-stream-channel" | "opml-judge" | "token";
+    contractId: string;
+    method: string;
+    args: xdr.ScVal[];
+    signer: Keypair;
+    additionalSigners?: Keypair[];
+    parser: (nativeVal: unknown) => T;
+  }): Promise<TxResult<T>> {
+    const contract = new Contract(params.contractId);
+    const sourceAddress = params.signer.publicKey();
+
+    let sourceAccount: Account;
+    try {
+      sourceAccount = await this.server.getAccount(sourceAddress);
+    } catch (err) {
+      throw new SorobanCallError({
+        message: `Account ${sourceAddress} not found on Stellar Testnet (${err instanceof Error ? err.message : String(err)}). Fund it via Friendbot first.`,
+        contractLabel: params.contractLabel,
+      });
+    }
+
+    const op = contract.call(params.method, ...params.args);
+    const rawTx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(60)
+      .build();
+
+    let sim = await this.server.simulateTransaction(rawTx);
+    if (rpc.Api.isSimulationError(sim)) {
+      throw decodeContractError(sim.error, params.contractLabel);
+    }
+    if (!rpc.Api.isSimulationSuccess(sim)) {
+      throw new SorobanCallError({
+        message: `${params.contractLabel}::${params.method} simulation did not succeed (may require ledger restoration).`,
+        contractLabel: params.contractLabel,
+      });
+    }
+
+    // Handle multi-party Soroban auth entries (e.g. `cooperative_close` requiring both client & provider)
+    const extraSigners = new Map<string, Keypair>();
+    for (const kp of params.additionalSigners ?? []) {
+      extraSigners.set(kp.publicKey(), kp);
+    }
+
+    const simAuth = sim.result?.auth ?? [];
+    let txToAssemble = rawTx;
+
+    if (simAuth.length > 0 && extraSigners.size > 0) {
+      const validUntilLedger = sim.latestLedger + 100;
+      let signedAnyExtra = false;
+      const signedAuth: xdr.SorobanAuthorizationEntry[] = [];
+
+      for (const entry of simAuth) {
+        const creds = entry.credentials;
+        let scAddr: xdr.ScAddress | null = null;
+        if (creds.type === "sorobanCredentialsAddress") {
+          scAddr = creds.address.address;
+        } else if (creds.type === "sorobanCredentialsAddressV2") {
+          scAddr = creds.addressV2.address;
+        }
+        if (scAddr) {
+          const addrStr = Address.fromScAddress(scAddr).toString();
+          const matchingKp = extraSigners.get(addrStr);
+          if (matchingKp) {
+            const signed = await authorizeEntry(
+              entry,
+              matchingKp,
+              validUntilLedger,
+              this.config.networkPassphrase,
+            );
+            signedAuth.push(signed);
+            signedAnyExtra = true;
+            continue;
+          }
+        }
+        signedAuth.push(entry);
+      }
+
+      if (signedAnyExtra) {
+        const invokeOp = rawTx.operations[0];
+        if (invokeOp.type !== "invokeHostFunction") {
+          throw new Error("Expected invokeHostFunction operation for multi-party auth");
+        }
+        // Rebuild with fresh Account sequence (same sequence as rawTx) and signed auth entries,
+        // then re-simulate so resource fee includes signature bytes.
+        const freshAccount = await this.server.getAccount(sourceAddress);
+        txToAssemble = new TransactionBuilder(freshAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: this.config.networkPassphrase,
+        })
+          .addOperation(
+            Operation.invokeHostFunction({
+              source: invokeOp.source,
+              func: invokeOp.func,
+              auth: signedAuth,
+            }),
+          )
+          .setTimeout(60)
+          .build();
+
+        const sim2 = await this.server.simulateTransaction(txToAssemble);
+        if (rpc.Api.isSimulationError(sim2)) {
+          throw decodeContractError(sim2.error, params.contractLabel);
+        }
+        sim = sim2;
+      }
+    }
+
+    const preparedTx = rpc.assembleTransaction(txToAssemble, sim).build();
+    preparedTx.sign(params.signer);
+
+    const sendRes = await this.server.sendTransaction(preparedTx);
+    if (sendRes.status === "ERROR") {
+      let detail = "Transaction rejected by Soroban RPC.";
+      if (sendRes.errorResult) {
+        try {
+          detail = `Transaction rejected: ${sendRes.errorResult.result.type}`;
+        } catch {
+          detail = "Transaction rejected by Soroban RPC (ERROR status).";
+        }
+      }
+      throw decodeContractError(detail, params.contractLabel, sendRes.hash);
+    }
+
+    const txHash = sendRes.hash;
+    let finalRes: rpc.Api.GetTransactionResponse = await this.server.getTransaction(txHash);
+    for (
+      let attempt = 0;
+      attempt < 45 && finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      finalRes = await this.server.getTransaction(txHash);
+    }
+
+    if (finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw new SorobanCallError({
+        message: `Transaction ${txHash} timed out waiting for ledger confirmation.`,
+        contractLabel: params.contractLabel,
+        txHash,
+      });
+    }
+
+    if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+      let failDetail = "On-chain transaction execution failed.";
+      try {
+        failDetail = finalRes.resultXdr.result.type;
+      } catch {
+        // keep fallback
+      }
+      throw decodeContractError(failDetail, params.contractLabel, txHash);
+    }
+
+    const retval = finalRes.returnValue;
+    const parsed = retval ? params.parser(scValToNative(retval)) : params.parser(undefined);
+    return {
+      value: parsed,
+      txHash,
+      ledger: finalRes.ledger ?? null,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Native XLM SAC / Token Contract
+  // -------------------------------------------------------------------------
+
+  async getTokenBalance(
+    address: string,
+    tokenContractId: string = this.config.nativeXlmSacId,
+  ): Promise<bigint> {
+    return this.simulateCall({
+      contractLabel: "token",
+      contractId: tokenContractId,
+      method: "balance",
+      args: [addressScVal(address)],
+      sourceAddress: address,
+      parser: (v) => toBigInt(v),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // `contracts/mpp-stream-channel` (Protocol 30 MPP Payment Channels)
+  // -------------------------------------------------------------------------
+
+  async openChannel(params: {
+    clientSigner: Keypair;
+    providerAddress: string;
+    tokenContractId?: string;
+    modelSlot?: number;
+    depositStroops: bigint;
+    pricePerTokenStroops: bigint;
+    challengeWindowLedgers?: number;
+    ttlLedgers?: number;
+  }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
+    const clientPub = params.clientSigner.publicKey();
+    const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
+    const res = await this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "open_channel",
+      args: [
+        addressScVal(clientPub),
+        bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
+        addressScVal(params.providerAddress),
+        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
+        i128ScVal(params.depositStroops),
+        i128ScVal(params.pricePerTokenStroops),
+        u32ScVal(params.challengeWindowLedgers ?? TESTNET_DEFAULTS.defaultChallengeWindowLedgers),
+        u32ScVal(params.ttlLedgers ?? TESTNET_DEFAULTS.defaultTtlLedgers),
+      ],
+      signer: params.clientSigner,
+      parser: (v) => toBigInt(v),
+    });
+    return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
+  }
+
+  async getChannel(
+    channelId: bigint | number,
+    sourceAddress?: string,
+  ): Promise<StreamChannelRecord> {
+    return this.simulateCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "get_channel",
+      args: [u64ScVal(channelId)],
+      sourceAddress,
+      parser: parseStreamChannel,
+    });
+  }
+
+  async verifyVoucherReadonly(params: {
+    channelId: bigint | number;
+    voucherSeq: bigint | number;
+    cumulativeTokens: bigint | number;
+    cumulativeAmountStroops: bigint | number;
+    traceRootHex: string;
+    responseHashHex: string;
+    clientSigHex: string;
+    sourceAddress?: string;
+  }): Promise<boolean> {
+    return this.simulateCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "verify_voucher_readonly",
+      args: [
+        u64ScVal(params.channelId),
+        u64ScVal(params.voucherSeq),
+        u64ScVal(params.cumulativeTokens),
+        i128ScVal(params.cumulativeAmountStroops),
+        bytesHexScVal(params.traceRootHex, 32, "trace_root"),
+        bytesHexScVal(params.responseHashHex, 32, "response_hash"),
+        bytesHexScVal(params.clientSigHex, 64, "client_sig"),
+      ],
+      sourceAddress: params.sourceAddress,
+      parser: (v) => Boolean(v),
+    });
+  }
+
+  async cooperativeClose(params: {
+    channelId: bigint | number;
+    voucherSeq: bigint | number;
+    cumulativeTokens: bigint | number;
+    cumulativeAmountStroops: bigint | number;
+    traceRootHex: string;
+    responseHashHex: string;
+    clientSigHex: string;
+    clientSigner: Keypair;
+    providerSigner: Keypair;
+  }): Promise<TxResult<StreamChannelRecord>> {
+    const extra =
+      params.providerSigner.publicKey() === params.clientSigner.publicKey()
+        ? []
+        : [params.providerSigner];
+    return this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "cooperative_close",
+      args: [
+        u64ScVal(params.channelId),
+        u64ScVal(params.voucherSeq),
+        u64ScVal(params.cumulativeTokens),
+        i128ScVal(params.cumulativeAmountStroops),
+        bytesHexScVal(params.traceRootHex, 32, "trace_root"),
+        bytesHexScVal(params.responseHashHex, 32, "response_hash"),
+        bytesHexScVal(params.clientSigHex, 64, "client_sig"),
+      ],
+      signer: params.clientSigner,
+      additionalSigners: extra,
+      parser: parseStreamChannel,
+    });
+  }
+
+  async initiateClose(params: {
+    channelId: bigint | number;
+    voucherSeq: bigint | number;
+    cumulativeTokens: bigint | number;
+    cumulativeAmountStroops: bigint | number;
+    traceRootHex: string;
+    responseHashHex: string;
+    clientSigHex: string;
+    opmlJobId: bigint | number;
+    providerSigner: Keypair;
+  }): Promise<TxResult<StreamChannelRecord>> {
+    return this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "initiate_close",
+      args: [
+        u64ScVal(params.channelId),
+        u64ScVal(params.voucherSeq),
+        u64ScVal(params.cumulativeTokens),
+        i128ScVal(params.cumulativeAmountStroops),
+        bytesHexScVal(params.traceRootHex, 32, "trace_root"),
+        bytesHexScVal(params.responseHashHex, 32, "response_hash"),
+        bytesHexScVal(params.clientSigHex, 64, "client_sig"),
+        u64ScVal(params.opmlJobId),
+      ],
+      signer: params.providerSigner,
+      parser: parseStreamChannel,
+    });
+  }
+
+  async settleChannel(
+    channelId: bigint | number,
+    signer: Keypair,
+  ): Promise<TxResult<StreamChannelRecord>> {
+    return this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "settle_channel",
+      args: [u64ScVal(channelId)],
+      signer,
+      parser: parseStreamChannel,
+    });
+  }
+
+  async emergencyRefund(
+    channelId: bigint | number,
+    signer: Keypair,
+  ): Promise<TxResult<StreamChannelRecord>> {
+    return this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "emergency_refund",
+      args: [u64ScVal(channelId)],
+      signer,
+      parser: parseStreamChannel,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // `contracts/opml-judge` v2 (Protocol 25 Native BN254 Poseidon2 Fraud Judge)
+  // -------------------------------------------------------------------------
+
+  async getOpmlModel(
+    modelSlot: number = TESTNET_DEFAULTS.defaultModelSlot,
+    sourceAddress?: string,
+  ): Promise<OpmlModelConfigRecord> {
+    return this.simulateCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "get_model",
+      args: [u32ScVal(modelSlot)],
+      sourceAddress,
+      parser: parseModelConfig,
+    });
+  }
+
+  async getOpmlJob(jobId: bigint | number, sourceAddress?: string): Promise<OpmlJobRecord> {
+    return this.simulateCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "get_job",
+      args: [u64ScVal(jobId)],
+      sourceAddress,
+      parser: parseOpmlJob,
+    });
+  }
+
+  async getChallengerRewards(challengerAddress: string): Promise<bigint> {
+    return this.simulateCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "get_challenger_rewards",
+      args: [addressScVal(challengerAddress)],
+      sourceAddress: challengerAddress,
+      parser: (v) => toBigInt(v),
+    });
+  }
+
+  async submitInference(params: {
+    workerAddress: string;
+    modelSlot: number;
+    promptHashHex: string;
+    responseHashHex: string;
+    traceRootHex: string;
+    stakeStroops: bigint;
+    signer: Keypair;
+  }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
+    const res = await this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "submit_inference",
+      args: [
+        addressScVal(params.workerAddress),
+        u32ScVal(params.modelSlot),
+        bytesHexScVal(params.promptHashHex, 32, "prompt_hash"),
+        bytesHexScVal(params.responseHashHex, 32, "response_hash"),
+        bytesHexScVal(params.traceRootHex, 32, "trace_root"),
+        i128ScVal(params.stakeStroops),
+      ],
+      signer: params.signer,
+      parser: (v) => toBigInt(v),
+    });
+    return { jobId: res.value, txHash: res.txHash, ledger: res.ledger };
+  }
+
+  async openDispute(params: {
+    challengerAddress: string;
+    jobId: bigint | number;
+    signer: Keypair;
+  }): Promise<TxResult<OpmlDisputeStateRecord>> {
+    return this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "open_dispute",
+      args: [addressScVal(params.challengerAddress), u64ScVal(params.jobId)],
+      signer: params.signer,
+      parser: parseDisputeState,
+    });
+  }
+
+  async workerCommitMid(params: {
+    jobId: bigint | number;
+    midLayerHashHex: string;
+    signer: Keypair;
+  }): Promise<TxResult<OpmlDisputeStateRecord>> {
+    return this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "worker_commit_mid",
+      args: [
+        u64ScVal(params.jobId),
+        bytesHexScVal(params.midLayerHashHex, 32, "mid_layer_hash"),
+      ],
+      signer: params.signer,
+      parser: parseDisputeState,
+    });
+  }
+
+  async challengerSelectHalf(params: {
+    jobId: bigint | number;
+    agreesWithMid: boolean;
+    signer: Keypair;
+  }): Promise<TxResult<OpmlDisputeStateRecord>> {
+    return this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "challenger_select_half",
+      args: [u64ScVal(params.jobId), boolScVal(params.agreesWithMid)],
+      signer: params.signer,
+      parser: parseDisputeState,
+    });
+  }
+
+  async resolveSingleRowFraud(params: {
+    jobId: bigint | number;
+    proof: OpmlFraudProofPayload;
+    signer: Keypair;
+  }): Promise<TxResult<OpmlFraudVerdictRecord>> {
+    const p = params.proof;
+    return this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "resolve_single_row_fraud",
+      args: [
+        u64ScVal(params.jobId),
+        u32ScVal(p.layer_idx),
+        u32ScVal(p.row_idx),
+        i32ScVal(p.input_max_abs_q10),
+        bytesHexScVal(p.input_qx_hex, undefined, "input_qx"),
+        bytesHexScVal(p.weight_row_hex, undefined, "weight_row"),
+        i32ScVal(p.eff_scale),
+        i32ScVal(p.claimed_y_q10),
+        vecBytes32HexScVal(p.weight_proof, "weight_proof"),
+        vecBytes32HexScVal(p.trace_layer_proof, "trace_layer_proof"),
+        vecBytes32HexScVal(p.output_row_proof, "output_row_proof"),
+        bytesHexScVal(p.output_rows_root, 32, "output_rows_root"),
+      ],
+      signer: params.signer,
+      parser: parseFraudVerdict,
+    });
+  }
+}
