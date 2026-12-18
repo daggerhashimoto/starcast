@@ -102,7 +102,7 @@ async function fits(page) {
   const overflow = await page.evaluate(() =>
     [
       ...document.querySelectorAll(
-        ".sc-header,.sc-live,.sc-chat-bar,.sc-thread,.sc-entry-tools,.sc-options,.sc-user,.sc-prose,.sc-chat-foot,.sc-terms,.sc-sheet-body,.sc-sheet-inner,.sc-trace,.sc-report-grid",
+        ".sc-header,.sc-live,.sc-chat-bar,.sc-thread,.sc-entry-tools,.sc-options,.sc-deposit,.sc-deposit>span,.sc-user,.sc-prose,.sc-chat-foot,.sc-terms,.sc-sheet-body,.sc-sheet-inner,.sc-cli code,.sc-trace,.sc-report-grid",
       ),
     ]
       .filter((el) => el.scrollWidth > el.clientWidth + 2)
@@ -193,7 +193,7 @@ test("phone layout, keyboard, drafts, chat search, rename and switching", async 
   await input(page).fill("How do Stellar payment channels work?");
   await input(page).press("Shift+Enter");
   assert.equal(gateway.streams.length, 0);
-  await button(page, "Review deposit").click();
+  await button(page, "Review cost").click();
   await approve(page);
   await received(page);
   await fits(page);
@@ -305,7 +305,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(server.state.challenges.length, 0);
   await dialog(page).getByText("Other options").click();
   await button(dialog(page), "Allow sensitive text for this message").click();
-  await button(page, "Review deposit").waitFor();
+  await button(page, "Review cost").waitFor();
   await input(page).fill(secret + " changed");
   await page.getByText(/Possible sensitive data/).waitFor();
   await input(page).press("Enter");
@@ -318,7 +318,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(await input(page).inputValue(), "Review this rate");
   assert.equal(server.state.streams.length, 0);
   assert.equal(server.state.vouchers.length, 0);
-  await button(dialog(page), "Review deposit").click();
+  await button(dialog(page), "Review cost").click();
   await dialog(page).getByText("0.00015 XLM").waitFor();
   assert.equal(server.state.challenges.length, 1);
   server.state.wrongHash = true;
@@ -377,7 +377,7 @@ test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay sepa
   await input(page).waitFor();
   assert.equal(server.state.streams.length, 0);
 });
-test("provider failure preserves the draft, and changing the endpoint reconnects", async (t) => {
+test("offline drafts survive a recorded run, retry and provider change without a deposit", async (t) => {
   const page = await visit(t, 320, 680);
   const unavailable = server.origin + "/offline";
   await page.route(unavailable + "/**", (route) => route.abort());
@@ -394,7 +394,17 @@ test("provider failure preserves the draft, and changing the endpoint reconnects
   await input(page).fill(prompt);
   await input(page).press("Enter");
   await page.getByRole("alert").waitFor();
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await button(page.getByRole("alert"), "View recorded run").tap();
+  await page.getByText("Recorded run", { exact: true }).waitFor();
+  await page.getByText("Payment breakdown", { exact: true }).waitFor();
+  await button(page, "Chat").tap();
   assert.equal(await input(page).inputValue(), prompt);
+  await button(page.getByRole("alert"), "Retry connection").tap();
+  await page.getByText("Provider unavailable").waitFor();
+  assert.equal(await input(page).inputValue(), prompt);
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
   assert.equal(server.state.streams.length, 0);
   await button(page.getByRole("alert"), "Change provider").click();
   await dialog(page)
@@ -410,6 +420,33 @@ test("provider failure preserves the draft, and changing the endpoint reconnects
   await received(page);
   assert.equal(server.state.streams[0].messages[0].content, prompt);
   assert.equal(server.state.challenges.length, 1);
+});
+
+test("a provider without a valid quote stays unavailable until retry restores pricing", async (t) => {
+  const page = await visit(t);
+  await input(page).fill("Keep this draft while pricing is unavailable.");
+  await page.route("**/api/mpp/info", (route) =>
+    route.fulfill({ json: { ready: true, price_per_token_stroops: 0 } }),
+  );
+  await button(page, "Stellar Testnet").click();
+  await button(dialog(page), "Save and check").click();
+  await dialog(page)
+    .getByText(/Saved. Some connections/)
+    .waitFor();
+  await button(dialog(page), "Done").click();
+  await button(page, "Rate unavailable").click();
+  await dialog(page)
+    .getByText(/didn’t quote a valid token rate/)
+    .waitFor();
+  await button(dialog(page), "Close panel").click();
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await page.unroute("**/api/mpp/info");
+  await button(page, "Retry connection").click();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await dialog(page).getByText("Keep this draft while pricing is unavailable.").waitFor();
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
 });
 
 test("desktop shortcuts search inside replies and navigate without losing the draft", async (t) => {
@@ -465,20 +502,34 @@ test("reader can scroll back during a stream, navigate away and return to a sing
   await fits(page);
 });
 
-test("the model panel offers the Starcast CLI with the selected provider and deposit", async (t) => {
+test("Use in code copies the budget and reply limit without the draft or provider URL", async (t) => {
   const page = await visit(t, 390, 844);
+  const draft = "A draft for the browser only";
+  await input(page).fill(draft);
+  await button(page, "2 XLM budget").tap();
+  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "Apply deposit").tap();
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByLabel("Reply limit").fill("73");
+  await button(dialog(page), "Apply settings").tap();
   const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
   await button(orbit, "Model").tap();
   await button(dialog(page), "Model and provider").tap();
-  await dialog(page).getByText("Command line", { exact: true }).tap();
-  const command = `node cli/dist/index.js stream --provider '${server.origin}' --budget 2 --prompt "Explain MPP."`;
+  await dialog(page).getByText("Use in code", { exact: true }).tap();
+  const command = `node cli/dist/index.js stream \\
+  --provider "\${SC_PROVIDER:?}" \\
+  --budget 5 --max-tokens 73 \\
+  --prompt "\${SC_PROMPT:?}"`;
   assert.equal(await dialog(page).locator("code").innerText(), command);
   if (engine === chromium) {
     await button(dialog(page), "Copy command").tap();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
   }
   await fits(page);
+  await button(dialog(page), "Close panel").tap();
+  assert.equal(await input(page).inputValue(), draft);
   assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
 });
 
 test("the model lens leaves the underlying page visible around its edges", async (t) => {
@@ -511,7 +562,7 @@ test("short and long starter prompts share icon and text columns", async (t) => 
   }
 });
 
-test("the starfield follows system motion preferences and rests during deposit review", async (t) => {
+test("the starfield follows system motion preferences and rests during cost review", async (t) => {
   const page = await visit(t, 973, 923);
   const moving = () =>
     page.locator(".sc-stardust").evaluate(async (canvas) => {
@@ -574,7 +625,7 @@ test("compact Orbit keeps the send button in reach and opens only one panel at a
   const page = await visit(t, 320, 568);
   await input(page).fill("How do Stellar payment channels work?");
   await page.evaluate(() => document.fonts.ready);
-  const sendBox = await button(page, "Review deposit").boundingBox();
+  const sendBox = await button(page, "Review cost").boundingBox();
   assert.ok(sendBox.y + sendBox.height <= page.viewportSize().height);
   const nav = page.getByRole("navigation", { name: "Explore Starcast" });
   for (const point of await nav.getByRole("button").all()) {
@@ -649,7 +700,7 @@ test("the first send survives a mid-transition rotation without a duplicate comp
   await waitForSheetMotion(page);
   await button(dialog(page), "5 XLM").tap();
   await button(dialog(page), "Apply deposit").tap();
-  await dialog(page).getByText("Lock 5 test XLM").waitFor();
+  await dialog(page).getByText("5 test XLM deposit").waitFor();
   await waitForSheetMotion(page);
   const animation = await dialog(page).evaluate(async (el) => {
     const begin = document.querySelector(".sc-home .sc-glass").getBoundingClientRect();
@@ -711,9 +762,51 @@ test("a phone sheet tracks the handle, springs back on short drags and closes on
 const ledger = (page) => page.evaluate(async () => (await import("/tests/ledger.mjs")).testLedger);
 const review = async (page, text = "My first question") => {
   await input(page).fill(text);
-  await button(page, "Review deposit").click();
-  await dialog(page).getByRole("heading", { name: "First message" }).waitFor();
+  await button(page, "Review cost").click();
+  await dialog(page).getByRole("heading", { name: "Review cost" }).waitFor();
 };
+
+test("the developer starter shows the reply maximum before the shared budget", async (t) => {
+  const page = await visit(t);
+  await button(page, "Write a unit test").click();
+  assert.match(await input(page).inputValue(), /CSV export job/);
+  await input(page).press("End");
+  await input(page).pressSequentially(" Use Python.");
+  await button(page, "Review cost").click();
+  await dialog(page)
+    .getByText(/Use Python/)
+    .waitFor();
+  const cap = dialog(page).getByText("0.0512 XLM", { exact: true });
+  const deposit = dialog(page).getByText("2 test XLM deposit", { exact: true });
+  assert.ok((await cap.boundingBox()).y < (await deposit.boundingBox()).y);
+  await dialog(page).getByText("512 tokens × 0.0001 XLM · Network fees extra").waitFor();
+  await button(dialog(page), "Edit message").click();
+  assert.match(await input(page).inputValue(), /Use Python/);
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("the budget stays legible on narrow desktops and small phones", async (t) => {
+  const page = await visit(t);
+  const budget = page.locator(".sc-deposit");
+  await page.evaluate(() => document.fonts.ready);
+  assert.equal(await budget.innerText(), "2 XLM budget");
+  for (const width of [1191, 901, 390, 320]) {
+    await page.setViewportSize({ width, height: width <= 390 ? 568 : 720 });
+    await fits(page);
+  }
+  assert.equal(await budget.innerText(), "2 XLM");
+  await budget.click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await button(dialog(page), "Apply deposit").click();
+  assert.equal(await budget.innerText(), "0.00025 XLM");
+  await fits(page);
+  await review(page);
+  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await button(dialog(page), "Lock 0.00025 XLM & send").click({ trial: true });
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+});
 
 test("a staged deposit and reply limit can be canceled, and the review uses whole tokens only", async (t) => {
   const page = await visit(t, 390, 844);
@@ -730,7 +823,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   await button(dialog(page), "Change deposit").tap();
   await button(dialog(page), "5 XLM").tap();
   await page.keyboard.press("Escape");
-  await dialog(page).getByText("Lock 2 test XLM").waitFor();
+  await dialog(page).getByText("2 test XLM deposit").waitFor();
   await button(dialog(page), "Back").tap();
   assert.equal((await ledger(page)).opens, 0);
   assert.equal(await input(page).inputValue(), "My first question");
@@ -738,7 +831,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   await dialog(page).getByLabel("Reply limit").fill("128");
   await button(dialog(page), "16 tokens").tap();
   await button(dialog(page), "Apply settings").tap();
-  await button(page, "Review deposit").tap();
+  await button(page, "Review cost").tap();
   await dialog(page).getByText("128 tokens").waitFor();
   await button(dialog(page), "Change deposit").tap();
   await dialog(page).getByLabel("Deposit in test XLM").fill("0.00000001");
@@ -746,6 +839,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
   await button(dialog(page), "Apply deposit").tap();
   await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await dialog(page).getByText("This deposit covers 2 of 128 tokens.").waitFor();
   assert.equal(server.state.challenges.length, 0);
   server.state.reply = "One two three four";
   await approve(page);
@@ -933,9 +1027,9 @@ test("secret removal covers repeated matches and clears ambiguous private key bl
 
 test("empty drafts, affordable limits and the zero-return settlement on a small phone", async (t) => {
   const page = await visit(t, 360, 640);
-  assert.ok(await button(page, "Review deposit").isDisabled());
+  assert.ok(await button(page, "Review cost").isDisabled());
   await input(page).fill("  ");
-  assert.ok(await button(page, "Review deposit").isDisabled());
+  assert.ok(await button(page, "Review cost").isDisabled());
   await review(page, "My long first message. ".repeat(16));
   await button(dialog(page), "Show full message").click();
   await button(dialog(page), "Show less").click();
@@ -1223,7 +1317,7 @@ test("a duplicated tab cannot reuse an open channel or a voucher sequence", asyn
     assert.equal(server.state.streams.length, 1);
     await input(duplicate).fill("Separate chat");
     await input(duplicate).press("Enter");
-    await dialog(duplicate).getByText("First message").waitFor();
+    await dialog(duplicate).getByText("Review cost").waitFor();
     assert.equal(server.state.challenges.length, 1);
     await send(page, "Continue.");
     await received(page, 2);

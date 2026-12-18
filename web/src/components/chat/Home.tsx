@@ -43,9 +43,9 @@ export function Home({
             <span className="sc-kite" />
           </h1>
           <p>
-            Lock <strong>{amount(chat.deposit)} test XLM</strong> on Stellar. Pay per token.
+            Use Qwen3 on Stellar. No card needed.
             <br />
-            Settle the chat to get the rest back.
+            Set a chat budget and pay per token.
           </p>
         </div>
         <div ref={entry} className="sc-home-entry">

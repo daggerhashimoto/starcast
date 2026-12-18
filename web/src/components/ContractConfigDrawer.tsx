@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { DEFAULT_CONTRACT_CONFIG as defaults, stellarLabContractUrl } from "../config/contracts";
+import { providerRate } from "../lib/mpp";
 import type { ContractConfig, MppProbeState, OpmlProbeState } from "../types/soroban";
 import { DismissButton, Fact, Notice, Sheet } from "./Controls";
 import { Icon } from "./Icon";
@@ -35,6 +36,8 @@ export function ContractConfigDrawer({
   const [preview, setPreview] = useState(false);
   const dirty = Object.entries(draft).some(([k, v]) => config[k as keyof ContractConfig] !== v);
   const loading = mpp.infoLoading || mpp.channelLoading || opml.judgeLoading;
+  const available = providerRate(mpp.mppInfo) > 0n;
+  const connected = available && mpp.factoryConfig && opml.judgeConfig;
   function field(key: Field, title: string, kind: "text" | "url" | "number" | "contract" = "text") {
     const id = "cfg-" + key;
     return (
@@ -110,11 +113,11 @@ export function ContractConfigDrawer({
             <Fact label="Qwen3 gateway">
               {mpp.infoLoading
                 ? "Checking…"
-                : mpp.mppInfo?.mock_mode
-                  ? "Test fixture"
-                  : mpp.mppInfo?.ready
-                    ? "Ready"
-                    : "Unavailable"}
+                : !available
+                  ? "Unavailable"
+                  : mpp.mppInfo?.mock_mode
+                    ? "Test fixture"
+                    : "Ready"}
             </Fact>
             <Fact label="Payment channel">
               {mpp.channelLoading ? "Checking…" : mpp.factoryConfig ? "Connected" : "Unavailable"}
@@ -135,15 +138,11 @@ export function ContractConfigDrawer({
           {saved && (
             <p
               role="status"
-              className={
-                loading || (mpp.mppInfo?.ready && mpp.factoryConfig && opml.judgeConfig)
-                  ? "sc-small sc-mint"
-                  : "sc-small sc-gold"
-              }
+              className={loading || connected ? "sc-small sc-mint" : "sc-small sc-gold"}
             >
               {loading
                 ? "Saved. Checking connections…"
-                : mpp.mppInfo?.ready && mpp.factoryConfig && opml.judgeConfig
+                : connected
                   ? "Saved. All three connections are ready."
                   : "Saved. Some connections are unavailable."}
             </p>

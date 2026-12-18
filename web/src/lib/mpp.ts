@@ -290,6 +290,13 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
 // MPP Wire Protocol HTTP + SSE Client
 // ---------------------------------------------------------------------------
 
+// A gateway can respond before it has a usable quote for new chats.
+export function providerRate(info: MppInfoResponse | null): bigint {
+  if (info?.ready !== true) return 0n;
+  const rate = info.price_per_token_stroops;
+  return Number.isSafeInteger(rate) && rate > 0 ? BigInt(rate) : 0n;
+}
+
 export async function fetchMppInfo(
   workerUrl: string,
   timeoutMs = 8_000,

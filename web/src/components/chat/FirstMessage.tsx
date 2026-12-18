@@ -107,7 +107,7 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
       <div className="sc-actions">
         <DismissButton className="sc-text-action">Cancel</DismissButton>
         <button className="sc-primary" onClick={onReview}>
-          Review deposit
+          Review cost
           <Icon name="send" size={16} />
         </button>
       </div>
@@ -165,9 +165,8 @@ export function FirstMessage({
     <Sheet
       retiring={retiring}
       className={lock.length > 8 ? "sc-review sc-long-deposit" : "sc-review"}
-      title="First message"
+      title="Review cost"
       backLabel="Edit message"
-      icon="channel"
       compact
       onClose={onClose}
     >
@@ -179,11 +178,23 @@ export function FirstMessage({
           .
         </p>
       )}
-      <section className="sc-cap">
+      <dl className="sc-cap" aria-live="polite">
+        <dt>Maximum for this reply</dt>
+        <dd className="sc-mint">{cap ? xlm(cap) + " XLM" : "—"}</dd>
+        <dd className="sc-caption">
+          {price ? (
+            <>
+              <span>{`${tokens} ${tokens === 1 ? "token" : "tokens"}`}</span> × {chat.rateLabel} ·
+              Network fees extra
+            </>
+          ) : (
+            "Waiting for a confirmed rate."
+          )}
+        </dd>
+      </dl>
+      <section className="sc-chat-budget">
         <div className="sc-split">
-          <h3>
-            Lock <span>{lock}</span> test XLM
-          </h3>
+          <strong>{lock} test XLM deposit</strong>
           <button
             className="sc-text-action sc-mint"
             aria-label="Change deposit"
@@ -193,37 +204,17 @@ export function FirstMessage({
             <Icon name="down" size={13} />
           </button>
         </div>
-        <p>Pay per token. Settle to get the unused balance back.</p>
-        <dl>
-          <Fact label="Available for this reply">
-            {price ? `${tokens} ${tokens === 1 ? "token" : "tokens"}` : chat.rateLabel}
-          </Fact>
-          <div className="sc-capacity" aria-hidden="true">
-            <i style={{ width: (100 * tokens) / settings.maxTokens + "%" }} />
-          </div>
-          {price > 0n && tokens < settings.maxTokens && (
-            <div className="sc-caption">
-              This deposit covers {tokens} of {settings.maxTokens} tokens.
-            </div>
-          )}
-          <Fact label="Maximum for this reply">
-            <span className="sc-mint">{price ? xlm(cap) + " XLM" : "—"}</span>
-          </Fact>
-        </dl>
+        <p>This deposit is shared across replies. Settle to get unused XLM back.</p>
+        {tokens > 0 && tokens < settings.maxTokens && (
+          <p className="sc-caption">
+            This deposit covers {tokens} of {settings.maxTokens} tokens.
+          </p>
+        )}
         {cap === 0n && price > 0n && (
           <p className="sc-gold" role="alert">
             Increase your deposit to cover at least one token.
           </p>
         )}
-        <div className="sc-caption">
-          {price ? (
-            <>
-              <span>{chat.rateLabel}</span> per token · Network fees extra
-            </>
-          ) : (
-            "Waiting for a confirmed rate."
-          )}
-        </div>
       </section>
       <div className="sc-notes">
         <div>

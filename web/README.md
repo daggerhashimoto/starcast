@@ -8,11 +8,19 @@ Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the U
 
 To connect a Qwen3 gateway, select **Stellar Testnet** in the header and enter its base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. The default tunnel can expire. A `?worker=` URL overrides the saved setting on reload.
 
-Before the first message, review the Testnet deposit, the number of whole tokens it covers and the maximum cost of that reply. Use **Change** to adjust the deposit and **Apply deposit** to update the review. Starcast waits for a provider price before enabling the review. Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
+If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
+
+Choose **Review cost** to see the most the first reply can cost at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused XLM back.
+
+Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
 
 The GPU provider sees the conversation. Keep private keys and sensitive information out of prompts. The local warning can miss secrets.
 
-The app talks directly to the [MPP gateway](../ml/README.md). The **Model** panel also offers a command for the [Starcast CLI](../cli/README.md). To use it, run `npm ci` and `npm run build` in `cli/`, then run the copied command from the repository root. The CLI opens its own Testnet channel.
+## Use in code
+
+Open **Model and provider → Use in code** to copy a [Starcast CLI](../cli/README.md) command with the current budget and reply limit. The command leaves out your provider URL and chat history. It opens a separate Testnet channel at the rate quoted by the [gateway](../ml/README.md) you choose.
+
+Run `npm ci` and `npm run build` in `cli/`. In bash or zsh, set `SC_PROVIDER` to the gateway base URL and `SC_PROMPT` to a new message in the same shell. Run the copied command from the repository root. The shell stops before starting the CLI if either value is empty.
 
 ## Chat
 

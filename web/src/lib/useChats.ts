@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Keypair } from "@stellar/stellar-sdk";
 import { formatStroopsToXlm as xlm } from "../config/contracts";
-import { scanPromptForSecrets, stopMppStream, syncMppTopUp } from "./mpp";
+import { providerRate, scanPromptForSecrets, stopMppStream, syncMppTopUp } from "./mpp";
 import {
   openChatChannel,
   parseDeposit,
@@ -164,13 +164,10 @@ export function useChats(props: ChatOptions) {
       : mppProbe.mppInfo;
 
   const deposit = channel?.deposit ?? parseDeposit(depositInput);
-  const advertised = info?.price_per_token_stroops;
+  const advertised = providerRate(info);
   const quote = chat.quote?.provider === config.opmlWorkerUrl ? chat.quote : undefined;
   const checking = !channel && mppProbe.infoLoading;
-  const quoted =
-    info?.ready && advertised && advertised > 0 && Number.isSafeInteger(advertised)
-      ? (quote?.change.current ?? BigInt(advertised))
-      : 0n;
+  const quoted = advertised ? (quote?.change.current ?? advertised) : 0n;
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !price;
   const rateLabel = price ? xlm(price) + " XLM" : checking ? "Checking…" : "Unavailable";

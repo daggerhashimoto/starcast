@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ReplyReceipt, Vouchers } from "./ReceiptPanels";
 import { DepositSheet } from "./FirstMessage";
+import { providerRate } from "../../lib/mpp";
 import { replyCap } from "../../lib/mppChat";
 import {
   formatStroopsToXlm as xlm,
@@ -119,25 +120,45 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
   const buyer = chat.current.channel?.buyer.address ?? wallet.address;
   const loading = mppProbe.infoLoading;
   const pinned = !!chat.current.channel && !info && !!mppProbe.mppInfo;
+  const available = providerRate(info) > 0n;
   const status = pinned
     ? "Original provider"
     : loading
       ? "Checking…"
-      : info?.mock_mode
-        ? "Test fixture"
-        : info?.ready
-          ? "Ready"
-          : "Unavailable";
-  const providerUrl = chat.config.opmlWorkerUrl.replaceAll("'", "'\\''");
-  const command = `node cli/dist/index.js stream --provider '${providerUrl}' --budget ${amount(chat.deposit)} --prompt "Explain MPP."`;
+      : !available
+        ? "Unavailable"
+        : info?.mock_mode
+          ? "Preview"
+          : "Ready";
+  const command = `node cli/dist/index.js stream \\
+  --provider "\${SC_PROVIDER:?}" \\
+  --budget ${amount(chat.deposit)} --max-tokens ${chat.current.settings.maxTokens} \\
+  --prompt "\${SC_PROMPT:?}"`;
   return (
     <>
       <ModelOptic />
       <div className="sc-split">
         <h3>Qwen3 30B-A3B</h3>
-        <span className="sc-kicker">{status}</span>
+        <span className="sc-kicker" title={info?.mock_mode ? "Simulated provider" : undefined}>
+          {status}
+        </span>
       </div>
       <p className="sc-mono">{info?.model_id ?? "Qwen/Qwen3-30B-A3B-Instruct-2507"}</p>
+      <details className="sc-disclosure sc-cli">
+        <summary>
+          Use in code
+          <Icon name="down" size={16} />
+        </summary>
+        <p>
+          After building the CLI, run this from the repository root. It opens a separate Testnet
+          channel.
+        </p>
+        <code>{command}</code>
+        <p className="sc-small">
+          Set SC_PROVIDER and SC_PROMPT locally. The example leaves your conversation out.
+        </p>
+        <CopyButton value={command} showLabel label="Copy command" />
+      </details>
       <dl>
         <Fact label="Price per token">{chat.rateLabel}</Fact>
         <Fact label="Model slot">{chat.config.opmlModelSlot}</Fact>
@@ -168,9 +189,12 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
         <span>Provider URL</span>
         <span className="sc-mono">{chat.config.opmlWorkerUrl}</span>
       </div>
-      {!pinned && !loading && !info?.ready && (
+      {!pinned && !loading && !available && (
         <Notice warning>
-          The model is unavailable. Check the provider URL in Settings or try again.
+          {info?.ready
+            ? "The provider didn’t quote a valid token rate."
+            : "The model is unavailable."}{" "}
+          Check the provider URL in Settings or try again.
         </Notice>
       )}
       <div className="sc-row">
@@ -188,18 +212,6 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
       <p className="sc-small">
         Each receipt commits 48 layer hashes. The GPU hook audits up to the last 256 context tokens.
       </p>
-      <details className="sc-disclosure">
-        <summary>
-          Command line
-          <Icon name="down" size={16} />
-        </summary>
-        <p>
-          Run from the Starcast repository root after building the CLI. This opens a separate
-          Testnet channel.
-        </p>
-        <code>{command}</code>
-        <CopyButton value={command} showLabel label="Copy command" />
-      </details>
     </>
   );
 }

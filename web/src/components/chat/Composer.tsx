@@ -9,11 +9,23 @@ import type { Navigation } from "./navigation";
 
 const starters: { label: string; icon: IconName; prompt: string }[] = [
   {
+    label: "Write a unit test",
+    icon: "unitTest",
+    prompt:
+      "Write a test for a CSV export job. A retry with the same job ID should create only one file.",
+  },
+  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
+  {
+    label: "Draft a release note",
+    icon: "compose",
+    prompt:
+      "Write a one-line release note for this fix. Retrying a timed-out CSV export now resumes the original job and avoids duplicate files.",
+  },
+  {
     label: "Explain payment channels",
     icon: "channel",
     prompt: "How do Stellar payment channels work?",
   },
-  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
   { label: "Poseidon2", icon: "proof", prompt: MPP_STREAM_PRESETS[2].prompt },
   { label: "INT8", icon: "math", prompt: MPP_STREAM_PRESETS[3].prompt },
 ];
@@ -29,8 +41,10 @@ export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation
         {chat.current.error}
         <div className="sc-row">
           <button onClick={() => nav.show("config")}>Settings</button>
-          {chat.current.channel && (
+          {chat.current.channel ? (
             <button onClick={() => nav.show("channel")}>Channel details</button>
+          ) : (
+            <button onClick={() => nav.go("benchmarks")}>View recorded run</button>
           )}
         </div>
       </div>
@@ -57,6 +71,8 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
   );
   const close = () => setDialog(null);
   const { draft, settings, channel } = chat.current;
+  const budget = amount(chat.deposit);
+  const wideBudget = home && budget.length > 9;
   const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
   const visibleDraft = sendingDraft ? "" : draft;
   useLayoutEffect(() => {
@@ -135,6 +151,36 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
     offline ||
     !draft.trim() ||
     (!home && !chat.canSend && !chat.guarded);
+  const unavailable = offline && (
+    <div className="sc-recovery sc-provider-offline" role="alert">
+      <strong>
+        <Icon name="attention" size={16} />
+        Provider unavailable
+      </strong>
+      <p>{draft ? "Your draft is here. " : ""}No deposit was made.</p>
+      <div className="sc-row">
+        <button className="sc-text-action" aria-label="Retry connection" onClick={chat.refresh}>
+          <Icon name="refresh" size={15} />
+          <span>
+            Retry<span className="sc-desktop-only"> connection</span>
+          </span>
+        </button>
+        <button className="sc-text-action" onClick={() => nav.show("config")}>
+          Change provider
+          <Icon name="down" className="sc-next sc-desktop-only" size={12} />
+        </button>
+        <button
+          className="sc-text-action"
+          aria-label="View recorded run"
+          onClick={() => nav.go("benchmarks")}
+        >
+          <Icon name="benchmarks" size={15} />
+          <span className="sc-desktop-only">View recorded run</span>
+          <span className="sc-phone-only">Recorded run</span>
+        </button>
+      </div>
+    </div>
+  );
   return (
     <div className={`sc-composer${home ? " is-home" : ""}`}>
       {editor.dialog}
@@ -194,23 +240,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
       <div className="sc-notices">
         {editor.undo}
         {offline ? (
-          <div className="sc-recovery" role="alert">
-            <strong>
-              <Icon name="attention" size={16} />
-              Provider unavailable
-            </strong>
-            <p>{draft ? "Your draft is here. " : ""}No deposit was made.</p>
-            <div className="sc-row">
-              <button className="sc-text-action" onClick={chat.refresh}>
-                <Icon name="refresh" size={15} />
-                Retry connection
-              </button>
-              <button className="sc-text-action" onClick={() => nav.show("config")}>
-                Change provider
-                <Icon name="down" className="sc-next" size={12} />
-              </button>
-            </div>
-          </div>
+          !home && unavailable
         ) : syncPending ? (
           <div className="sc-recovery" role="status">
             <strong>2 XLM added on Stellar</strong>
@@ -227,8 +257,8 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               Channel open. Reply interrupted.
             </strong>
             <p>
-              Your {amount(chat.deposit)} XLM is in channel #{String(channel.channelId)}. Retry here
-              to use the same deposit.
+              Your {budget} XLM is in channel #{String(channel.channelId)}. Retry here to use the
+              same deposit.
             </p>
             <button className="sc-text-action" onClick={() => nav.show("channel")}>
               Check connection
@@ -304,12 +334,14 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
             )}
           </div>
           <div className="sc-entry-tools sc-split">
-            <div className="sc-options">
+            <div
+              className={home && budget.length > 4 ? "sc-options has-precise-budget" : "sc-options"}
+            >
               <button
                 title={offline ? "Provider offline · View details" : "Model and provider"}
                 onClick={() => nav.show("model")}
               >
-                <Icon name="model" size={19} />
+                {!wideBudget && <Icon name="model" size={19} />}
                 Qwen3
                 <small className={offline ? "sc-offline" : undefined}>
                   {offline ? "Offline" : "30B"}
@@ -320,12 +352,16 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               {home && (
                 <>
                   <button
-                    title={`Set deposit · ${amount(chat.deposit)} XLM`}
+                    title={`Change chat budget · ${budget} XLM deposit`}
+                    aria-label={`${budget} XLM budget`}
                     className="sc-deposit"
                     onClick={() => nav.show("channel")}
                   >
-                    <Icon name="channel" size={17} />
-                    <span>{amount(chat.deposit)} XLM</span>
+                    {!wideBudget && <Icon name="channel" size={17} />}
+                    <span>
+                      {budget} XLM
+                      {budget.length <= 2 && <span className="sc-budget-label"> budget</span>}
+                    </span>
                     <Icon name="down" size={13} />
                   </button>
                   <i className="sc-divider" />
@@ -365,13 +401,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
                   </>
                 ) : (
                   <>
-                    {chat.guarded
-                      ? "Review"
-                      : !channel
-                        ? "Review deposit"
-                        : retry
-                          ? "Retry"
-                          : "Send"}
+                    {chat.guarded ? "Review" : !channel ? "Review cost" : retry ? "Retry" : "Send"}
                     <Icon name="send" size={16} />
                   </>
                 )}
@@ -398,6 +428,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
           <Icon name="down" size={12} className="sc-next" />
         </button>
       </div>
+      {home && unavailable}
     </div>
   );
 }
