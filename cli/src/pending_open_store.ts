@@ -1,3 +1,4 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,12 +9,12 @@ import type { SubmittedTxInfo } from "./stellar.js";
 /**
  * Durable cross-process state store for Starcast MPP channel sessions:
  *   - `pending-opens/<txHash>.json`: locally submitted unresolved `open_channel` transactions.
- *   - `channel-leases/<sha256>.lock`: serialized atomic exclusive lease held for the full
- *     active lifetime of an open channel across processes (never visible before payload write,
- *     never unlinked without holding the per-channel atomic directory mutex).
- *   - `channel-state/<sha256>.json`: durable off-chain voucher, turn, top-up, dispute, and
- *     accounting verification checkpoint so a resumed paid channel never settles at zero,
- *     never double-funds a top-up, and never forgets an active dispute.
+ *   - `channel-leases/.<sha256>.flock` + `<sha256>.lock`: OS kernel-managed `flock(2)` exclusive
+ *     lease held for the entire active lifetime of a channel (auto-released by the kernel on
+ *     exit or `SIGKILL`, immune to stale-reclamation pathname races), paired with an atomically
+ *     published `.lock` metadata file whose unreadable or corrupt contents fail closed.
+ *   - `channel-state/<sha256>.json`: versioned (`version: 2`) durable off-chain voucher,
+ *     in-flight turn, recorded turns, top-up, dispute, and accounting verification checkpoint.
  *
  * Disk is the single source of truth across processes (no stale in-memory mirror), and
  * unreadable or corrupt state fails closed before any transaction is broadcast.
@@ -88,6 +89,15 @@ export interface PersistedRecordedTurnFull extends PersistedRecordedTurn {
   finalVoucher: PersistedSignedVoucher;
 }
 
+export interface PersistedInFlightTurn {
+  startedAtMs: number;
+  priorCumulativeTokens: string;
+  priorVoucherSeq: string;
+  highestInterimVoucherSeq: string | null;
+  highestInterimTokens: string | null;
+  highestInterimAmountStroops: string | null;
+}
+
 export interface PersistedPendingTopUp {
   txHash: string | null;
   submittedTx: SubmittedTxInfo | null;
@@ -127,7 +137,7 @@ export interface PersistedActiveDispute {
 export type PersistedSessionLifecycle = "open" | "disputing" | "closing" | "closed";
 
 export interface PersistedChannelCheckpoint {
-  version: 1;
+  version: 1 | 2;
   channelOwnerKey: string;
   channelId: string;
   openTxHash: string | null;
@@ -145,6 +155,7 @@ export interface PersistedChannelCheckpoint {
     voucher: PersistedSignedVoucher;
     turn: PersistedRecordedTurn;
   } | null;
+  inFlightTurn?: PersistedInFlightTurn | null;
   turnsCount: number;
   accountingVerified?: boolean;
   unreconciledReason?: string | null;
@@ -155,14 +166,73 @@ export interface PersistedChannelCheckpoint {
   updatedAtMs: number;
 }
 
-interface DirMutexOwner {
+interface FlockOwnerMeta {
   pid: number;
   sessionId: string;
   acquiredAtMs: number;
 }
 
+interface KernelFlockHandle {
+  flockPath: string;
+  sessionId: string;
+  child: ChildProcess;
+  release: () => void;
+}
+
+type FlockBackend = { bin: string; argsPrefix: string[] };
+
 const TX_HASH_RE = /^[0-9a-f]{64}$/;
-const SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
+const PYTHON_FLOCK_SCRIPT = `import fcntl, os, sys
+p, m = sys.argv[1], sys.argv[2]
+while True:
+    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        sys.exit(42)
+    try:
+        s1, s2 = os.fstat(fd), os.stat(p)
+        if s1.st_ino == s2.st_ino and s1.st_dev == s2.st_dev:
+            break
+    except FileNotFoundError:
+        pass
+    os.close(fd)
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, (m + "\\n").encode("utf-8"))
+sys.stdout.write("OK\\n")
+sys.stdout.flush()
+try:
+    sys.stdin.read()
+except Exception:
+    pass
+`;
+
+const PERL_FLOCK_SCRIPT = `use strict;
+use Fcntl qw(:DEFAULT :flock SEEK_SET);
+my ($p, $m) = @ARGV;
+my $fh;
+while (1) {
+    sysopen($fh, $p, O_CREAT | O_RDWR, 0600) or die $!;
+    if (!flock($fh, LOCK_EX | LOCK_NB)) { close($fh); exit(42); }
+    my @s1 = stat($fh);
+    my @s2 = stat($p);
+    last if (@s1 && @s2 && $s1[0] == $s2[0] && $s1[1] == $s2[1]);
+    close($fh);
+}
+truncate($fh, 0);
+seek($fh, 0, SEEK_SET);
+syswrite($fh, "$m\\n");
+select(STDOUT); $| = 1;
+print "OK\\n";
+my $buf;
+while (sysread(STDIN, $buf, 64)) {}
+`;
+
+let cachedFlockBackend: FlockBackend | null | undefined;
+let exitHookRegistered = false;
 
 /** Live in-process exclusive owner for each opening transaction hash (`txHash -> sessionId`). */
 const LIVE_OPEN_TX_OWNERS = new Map<string, string>();
@@ -170,12 +240,210 @@ const LIVE_OPEN_TX_OWNERS = new Map<string, string>();
 /** Live in-process exclusive owner for each active channel (`channelOwnerKey -> sessionId`). */
 const LIVE_CHANNEL_OWNERS = new Map<string, string>();
 
-/** In-process mutexes currently held by this PID (`mtxDir -> sessionId`). */
-const ACTIVE_LOCAL_MUTEXES = new Map<string, string>();
+/** Held OS kernel `flock(2)` handles keyed by `channelOwnerKey`. */
+const LIVE_CHANNEL_FLOCKS = new Map<string, KernelFlockHandle>();
 
-function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  Atomics.wait(SLEEP_VIEW, 0, 0, ms);
+/** All currently active kernel `flock(2)` handles in this process (for clean exit teardown). */
+const ALL_ACTIVE_FLOCKS = new Set<KernelFlockHandle>();
+
+function registerExitCleanupOnce(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    for (const handle of [...ALL_ACTIVE_FLOCKS]) {
+      handle.release();
+    }
+  });
+}
+
+function resolveFlockBackend(): FlockBackend {
+  if (cachedFlockBackend !== undefined) {
+    if (cachedFlockBackend === null) {
+      throw new Error(
+        "Unable to locate python3 or perl for OS kernel flock(2) channel lease locking.",
+      );
+    }
+    return cachedFlockBackend;
+  }
+
+  const pyCandidates = [
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/usr/bin/python3",
+    "python3",
+  ];
+  for (const bin of pyCandidates) {
+    try {
+      const r = spawnSync(bin, ["-c", "import fcntl, os, sys"], {
+        stdio: "ignore",
+        timeout: 3000,
+      });
+      if (r.status === 0 && !r.error) {
+        cachedFlockBackend = { bin, argsPrefix: ["-u", "-c", PYTHON_FLOCK_SCRIPT] };
+        return cachedFlockBackend;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  const perlCandidates = ["/usr/bin/perl", "/usr/local/bin/perl", "perl"];
+  for (const bin of perlCandidates) {
+    try {
+      const r = spawnSync(bin, ["-MFcntl=:flock", "-e", "1"], {
+        stdio: "ignore",
+        timeout: 3000,
+      });
+      if (r.status === 0 && !r.error) {
+        cachedFlockBackend = { bin, argsPrefix: ["-e", PERL_FLOCK_SCRIPT] };
+        return cachedFlockBackend;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  cachedFlockBackend = null;
+  throw new Error("Unable to locate python3 or perl for OS kernel flock(2) channel lease locking.");
+}
+
+function readFlockOwnerPid(flockPath: string): number | null {
+  try {
+    const raw = fs.readFileSync(flockPath, "utf8").trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<FlockOwnerMeta>;
+    if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      return parsed.pid;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function spawnFlockAttempt(
+  backend: FlockBackend,
+  flockPath: string,
+  metaJson: string,
+  sessionId: string,
+): Promise<{ ok: true; handle: KernelFlockHandle } | { ok: false; busy: boolean; detail: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(backend.bin, [...backend.argsPrefix, flockPath, metaJson], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let settled = false;
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const finish = (
+      result: { ok: true; handle: KernelFlockHandle } | { ok: false; busy: boolean; detail: string },
+    ) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const makeHandle = (): KernelFlockHandle => {
+      let released = false;
+      const handle: KernelFlockHandle = {
+        flockPath,
+        sessionId,
+        child,
+        release: () => {
+          if (released) return;
+          released = true;
+          ALL_ACTIVE_FLOCKS.delete(handle);
+          try {
+            child.stdin?.end();
+          } catch {
+            // Ignore
+          }
+          try {
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGKILL");
+            }
+          } catch {
+            // Ignore
+          }
+        },
+      };
+      registerExitCleanupOnce();
+      ALL_ACTIVE_FLOCKS.add(handle);
+      child.once("exit", () => {
+        ALL_ACTIVE_FLOCKS.delete(handle);
+      });
+      child.unref();
+      (child.stdin as { unref?: () => void } | null)?.unref?.();
+      (child.stdout as { unref?: () => void } | null)?.unref?.();
+      (child.stderr as { unref?: () => void } | null)?.unref?.();
+      return handle;
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      if (stdoutBuf.includes("OK")) {
+        finish({ ok: true, handle: makeHandle() });
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    child.once("error", (err) => {
+      finish({ ok: false, busy: false, detail: err.message });
+    });
+    child.once("exit", (code, signal) => {
+      if (code === 42) {
+        finish({ ok: false, busy: true, detail: "EWOULDBLOCK" });
+      } else {
+        finish({
+          ok: false,
+          busy: false,
+          detail: stderrBuf.trim() || `flock helper exited (${code ?? signal ?? "unknown"})`,
+        });
+      }
+    });
+  });
+}
+
+/**
+ * Acquire an OS kernel-managed `flock(2)` exclusive lock on `flockPath`.
+ * The lock is held by an open kernel file description until `handle.release()` is called or
+ * the owning Node process exits or is `SIGKILL`ed (at which point the pipe EOF closes the
+ * helper immediately and the kernel releases `flock(2)` with zero stale-pathname reclamation).
+ */
+async function acquireKernelFlock(
+  flockPath: string,
+  sessionId: string,
+  opts: {
+    label: string;
+    timeoutMs: number;
+    onBusy: (ownerPid: number | null) => Error;
+  },
+): Promise<KernelFlockHandle> {
+  const parentDir = path.dirname(flockPath);
+  ensureDirStrict(parentDir, opts.label);
+  const backend = resolveFlockBackend();
+  const metaJson = JSON.stringify({
+    pid: process.pid,
+    sessionId,
+    acquiredAtMs: Date.now(),
+  } satisfies FlockOwnerMeta);
+  const deadline = Date.now() + opts.timeoutMs;
+
+  for (;;) {
+    const attempt = await spawnFlockAttempt(backend, flockPath, metaJson, sessionId);
+    if (attempt.ok) {
+      return attempt.handle;
+    }
+    if (!attempt.busy) {
+      throw new Error(`Failed to persist ${opts.label} in ${parentDir}: ${attempt.detail}`);
+    }
+    const ownerPid = readFlockOwnerPid(flockPath);
+    if (Date.now() >= deadline) {
+      throw opts.onBusy(ownerPid);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 function normalizeTxHash(txHash: string): string {
@@ -238,8 +506,8 @@ function channelLeaseFilePath(channelOwnerKey: string): string {
   return path.join(resolveChannelLeaseDir(), `${sha256Hex(channelOwnerKey)}.lock`);
 }
 
-function channelLeaseMutexDirPath(channelOwnerKey: string): string {
-  return path.join(resolveChannelLeaseDir(), `.${sha256Hex(channelOwnerKey)}.mtx`);
+function channelLeaseFlockFilePath(channelOwnerKey: string): string {
+  return path.join(resolveChannelLeaseDir(), `.${sha256Hex(channelOwnerKey)}.flock`);
 }
 
 function channelStateFilePath(channelOwnerKey: string): string {
@@ -280,178 +548,6 @@ function writeJsonAtomicStrict(filePath: string, payload: unknown, label: string
     }
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to persist ${label} in ${dir}: ${detail}`);
-  }
-}
-
-function readMutexOwner(mtxDir: string): DirMutexOwner | null {
-  try {
-    const raw = fs.readFileSync(path.join(mtxDir, "owner.json"), "utf8");
-    const parsed = JSON.parse(raw) as Partial<DirMutexOwner>;
-    if (
-      typeof parsed.pid === "number" &&
-      Number.isInteger(parsed.pid) &&
-      parsed.pid > 0 &&
-      typeof parsed.sessionId === "string"
-    ) {
-      return {
-        pid: parsed.pid,
-        sessionId: parsed.sessionId,
-        acquiredAtMs:
-          typeof parsed.acquiredAtMs === "number" && Number.isFinite(parsed.acquiredAtMs)
-            ? parsed.acquiredAtMs
-            : Date.now(),
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function isMutexOwnerLive(mtxDir: string, owner: DirMutexOwner): boolean {
-  if (owner.pid === process.pid) {
-    return ACTIVE_LOCAL_MUTEXES.get(mtxDir) === owner.sessionId;
-  }
-  return isProcessAlive(owner.pid);
-}
-
-function releaseDirMutex(mtxDir: string, sessionId: string, allowUnwrittenOwner = false): void {
-  ACTIVE_LOCAL_MUTEXES.delete(mtxDir);
-  const currentOwner = readMutexOwner(mtxDir);
-  if (currentOwner) {
-    if (currentOwner.pid !== process.pid || currentOwner.sessionId !== sessionId) {
-      return;
-    }
-  } else if (!allowUnwrittenOwner) {
-    return;
-  }
-  const relDir = `${mtxDir}.rel.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
-  try {
-    fs.renameSync(mtxDir, relDir);
-    fs.rmSync(relDir, { recursive: true, force: true });
-  } catch {
-    try {
-      fs.rmSync(mtxDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup
-    }
-  }
-}
-
-/**
- * Serialize cross-process critical sections using an atomic `mkdir(2)` directory mutex
- * with atomic `owner.json` publication and atomic `rename(2)` release/stale-reclamation.
- */
-function withDirMutex<T>(
-  mtxDir: string,
-  sessionId: string,
-  opts: {
-    label: string;
-    timeoutMs: number;
-    onLiveConflict?: (ownerPid: number) => Error;
-  },
-  fn: () => T,
-): T {
-  const parentDir = path.dirname(mtxDir);
-  ensureDirStrict(parentDir, opts.label);
-  const deadline = Date.now() + opts.timeoutMs;
-  let lastLivePid: number | null = null;
-
-  for (;;) {
-    try {
-      fs.mkdirSync(mtxDir, { mode: 0o700 });
-      const ownerPayload: DirMutexOwner = {
-        pid: process.pid,
-        sessionId,
-        acquiredAtMs: Date.now(),
-      };
-      const tmpOwner = path.join(
-        mtxDir,
-        `.owner.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
-      );
-      try {
-        fs.writeFileSync(tmpOwner, JSON.stringify(ownerPayload), {
-          encoding: "utf8",
-          mode: 0o600,
-        });
-        fs.renameSync(tmpOwner, path.join(mtxDir, "owner.json"));
-      } catch (writeErr) {
-        releaseDirMutex(mtxDir, sessionId, true);
-        const detail = writeErr instanceof Error ? writeErr.message : String(writeErr);
-        throw new Error(`Failed to persist ${opts.label} in ${parentDir}: ${detail}`);
-      }
-      ACTIVE_LOCAL_MUTEXES.set(mtxDir, sessionId);
-      break;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "EEXIST") {
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(`Failed to acquire ${opts.label} in ${parentDir}: ${detail}`);
-      }
-
-      let dirStat: fs.Stats | null = null;
-      try {
-        dirStat = fs.statSync(mtxDir);
-      } catch (statErr) {
-        const statCode = (statErr as NodeJS.ErrnoException | undefined)?.code;
-        if (statCode === "ENOENT") {
-          continue;
-        }
-        throw statErr;
-      }
-
-      const owner = readMutexOwner(mtxDir);
-      if (owner && isMutexOwnerLive(mtxDir, owner)) {
-        lastLivePid = owner.pid;
-        if (Date.now() >= deadline) {
-          throw opts.onLiveConflict
-            ? opts.onLiveConflict(owner.pid)
-            : new Error(`${opts.label} is held by active process PID ${owner.pid}.`);
-        }
-        sleepSyncMs(15);
-        continue;
-      }
-
-      if (!owner) {
-        // Owner may be in the microsecond window between mkdirSync and owner.json rename.
-        const ageMs = Date.now() - dirStat.mtimeMs;
-        if (ageMs < 5000) {
-          if (Date.now() >= deadline) {
-            throw opts.onLiveConflict && lastLivePid !== null
-              ? opts.onLiveConflict(lastLivePid)
-              : new Error(`${opts.label} contention; retry once competing process settles.`);
-          }
-          sleepSyncMs(15);
-          continue;
-        }
-      }
-
-      // Dead owner or abandoned empty mutex directory: re-verify inode stability, then atomically reclaim.
-      const observedIno = dirStat.ino;
-      sleepSyncMs(10);
-      try {
-        const recheckStat = fs.statSync(mtxDir);
-        if (recheckStat.ino !== observedIno) {
-          continue;
-        }
-        const recheckOwner = readMutexOwner(mtxDir);
-        if (recheckOwner && isMutexOwnerLive(mtxDir, recheckOwner)) {
-          lastLivePid = recheckOwner.pid;
-          continue;
-        }
-        const reclaimDir = `${mtxDir}.reclaim.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
-        fs.renameSync(mtxDir, reclaimDir);
-        fs.rmSync(reclaimDir, { recursive: true, force: true });
-      } catch {
-        // Another reclaimer won or mutex disappeared; retry mkdirSync.
-      }
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    releaseDirMutex(mtxDir, sessionId);
   }
 }
 
@@ -606,7 +702,6 @@ function recordToSubmittedTxInfo(record: PersistedPendingOpenRecord): SubmittedT
  * Match a persisted pending-open record against either the current 8-field canonical key
  * (`networkPassphrase|mppChannelId|tokenContractId|client|provider|modelSlot|deposit|price`)
  * or a legacy 7-field pre-upgrade key (`rpcUrl|mppChannelId|client|provider|modelSlot|deposit|price`).
- * Returns a match priority score (`3` exact canonical, `2` legacy same-RPC, `1` legacy other-RPC, `0` no match).
  */
 function pendingOpenMatchScore(
   record: PersistedPendingOpenRecord,
@@ -647,7 +742,6 @@ export function recordOwnedPendingOpen(
   const clean = normalizeTxHash(tx.txHash);
   const filePath = pendingOpenFilePath(clean);
   if (!filePath) {
-    // Non-64-hex synthetic mock tx hash: still track in-process live owner.
     LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
     return;
   }
@@ -770,13 +864,14 @@ export function releaseLiveOpenClaimOnly(sessionId: string, txHash: string): voi
 
 /**
  * Claim an adoptable (released or dead-owner) pending open matching `matchKey` from disk.
- * Serialized across processes with a directory mutex, migrates legacy 7-field registry keys
- * on adoption, and throws on unreadable or corrupt pending records instead of skipping them.
+ * Serialized across processes with a kernel `flock(2)` lock, adopts legacy 7-field registry
+ * keys without overwriting them prior to on-chain verification, and throws on unreadable or
+ * corrupt pending records instead of skipping them.
  */
-export function claimAdoptablePendingOpen(
+export async function claimAdoptablePendingOpen(
   matchKey: string | PendingOpenMatchKey,
   sessionId: string,
-): SubmittedTxInfo | null {
+): Promise<SubmittedTxInfo | null> {
   const dir = resolvePendingOpenDir();
   try {
     const stat = fs.statSync(dir);
@@ -792,42 +887,46 @@ export function claimAdoptablePendingOpen(
     throw new Error(`Failed to access pending-opens state directory ${dir}: ${detail}`);
   }
 
-  const claimMtxDir = path.join(dir, ".claim.mtx");
+  const claimFlockPath = path.join(dir, ".claim.flock");
+  const lockHandle = await acquireKernelFlock(claimFlockPath, sessionId, {
+    label: "pending opening claim lock",
+    timeoutMs: 2000,
+    onBusy: (pid) =>
+      new Error(
+        pid !== null
+          ? `Pending opening state is held by active Starcast process PID ${pid}.`
+          : "Pending opening state contention; retry once competing process settles.",
+      ),
+  });
 
-  return withDirMutex(
-    claimMtxDir,
-    sessionId,
-    { label: "pending opening claim mutex", timeoutMs: 2000 },
-    () => {
-      const scored = listPendingRecordsFromDiskStrict()
-        .map((rec) => ({ rec, score: pendingOpenMatchScore(rec, matchKey) }))
-        .filter(
-          ({ rec, score }) => score > 0 && !isPendingRecordOwnedByActiveOwner(rec, sessionId),
-        )
-        .sort((a, b) => b.score - a.score || b.rec.updatedAtMs - a.rec.updatedAtMs);
+  try {
+    const scored = listPendingRecordsFromDiskStrict()
+      .map((rec) => ({ rec, score: pendingOpenMatchScore(rec, matchKey) }))
+      .filter(({ rec, score }) => score > 0 && !isPendingRecordOwnedByActiveOwner(rec, sessionId))
+      .sort((a, b) => b.score - a.score || b.rec.updatedAtMs - a.rec.updatedAtMs);
 
-      const chosen = scored[0]?.rec;
-      if (!chosen) {
-        return null;
-      }
+    const chosen = scored[0]?.rec;
+    if (!chosen) {
+      return null;
+    }
 
-      const filePath = pendingOpenFilePath(chosen.txHash);
-      if (!filePath) return null;
+    const filePath = pendingOpenFilePath(chosen.txHash);
+    if (!filePath) return null;
 
-      // Preserve the record's original registryKey until on-chain token verification confirms
-      // recovery (so a mismatched-token retry never corrupts a legacy 7-field pending record).
-      const updated: PersistedPendingOpenRecord = {
-        ...chosen,
-        ownerPid: process.pid,
-        ownerSessionId: sessionId,
-        released: false,
-        updatedAtMs: Date.now(),
-      };
-      writeJsonAtomicStrict(filePath, updated, "pending opening claim");
-      LIVE_OPEN_TX_OWNERS.set(chosen.txHash, sessionId);
-      return recordToSubmittedTxInfo(updated);
-    },
-  );
+    // Preserve original registryKey until on-chain token verification confirms recovery.
+    const updated: PersistedPendingOpenRecord = {
+      ...chosen,
+      ownerPid: process.pid,
+      ownerSessionId: sessionId,
+      released: false,
+      updatedAtMs: Date.now(),
+    };
+    writeJsonAtomicStrict(filePath, updated, "pending opening claim");
+    LIVE_OPEN_TX_OWNERS.set(chosen.txHash, sessionId);
+    return recordToSubmittedTxInfo(updated);
+  } finally {
+    lockHandle.release();
+  }
 }
 
 /**
@@ -891,30 +990,61 @@ export function claimExplicitPendingOpen(
   };
 }
 
-function readLeaseFromDisk(lockPath: string): PersistedChannelLease | null {
+/**
+ * Strictly read an existing `.lock` lease metadata file: returns `null` ONLY on `ENOENT`,
+ * and THROWS on `EACCES`, truncated JSON (`SyntaxError`), or invalid schema so an unreadable
+ * or tampered lease file is never silently treated as abandoned.
+ */
+function readLeaseFromDiskStrict(lockPath: string): PersistedChannelLease | null {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<PersistedChannelLease>;
-    if (
-      parsed.version !== 1 ||
-      typeof parsed.channelOwnerKey !== "string" ||
-      typeof parsed.ownerPid !== "number" ||
-      typeof parsed.ownerSessionId !== "string"
-    ) {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
       return null;
     }
-    return {
-      version: 1,
-      channelOwnerKey: parsed.channelOwnerKey,
-      channelId: typeof parsed.channelId === "string" ? parsed.channelId : "",
-      openTxHash: typeof parsed.openTxHash === "string" ? parsed.openTxHash : null,
-      ownerPid: parsed.ownerPid,
-      ownerSessionId: parsed.ownerSessionId,
-      acquiredAtMs:
-        typeof parsed.acquiredAtMs === "number" && Number.isFinite(parsed.acquiredAtMs)
-          ? parsed.acquiredAtMs
-          : Date.now(),
-    };
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to read channel lease ${lockPath}: ${detail}`);
+  }
+
+  let parsed: Partial<PersistedChannelLease>;
+  try {
+    parsed = JSON.parse(raw) as Partial<PersistedChannelLease>;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Corrupt channel lease ${lockPath}: ${detail}`);
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    parsed.version !== 1 ||
+    typeof parsed.channelOwnerKey !== "string" ||
+    typeof parsed.ownerPid !== "number" ||
+    !Number.isInteger(parsed.ownerPid) ||
+    parsed.ownerPid <= 0 ||
+    typeof parsed.ownerSessionId !== "string"
+  ) {
+    throw new Error(`Invalid channel lease schema in ${lockPath}.`);
+  }
+  return {
+    version: 1,
+    channelOwnerKey: parsed.channelOwnerKey,
+    channelId: typeof parsed.channelId === "string" ? parsed.channelId : "",
+    openTxHash: typeof parsed.openTxHash === "string" ? parsed.openTxHash : null,
+    ownerPid: parsed.ownerPid,
+    ownerSessionId: parsed.ownerSessionId,
+    acquiredAtMs:
+      typeof parsed.acquiredAtMs === "number" && Number.isFinite(parsed.acquiredAtMs)
+        ? parsed.acquiredAtMs
+        : Date.now(),
+  };
+}
+
+function readLeaseBestEffort(lockPath: string): PersistedChannelLease | null {
+  try {
+    return readLeaseFromDiskStrict(lockPath);
   } catch {
     return null;
   }
@@ -922,139 +1052,143 @@ function readLeaseFromDisk(lockPath: string): PersistedChannelLease | null {
 
 /**
  * Atomically acquire an exclusive cross-process lease for an active on-chain channel ID.
- * Serializes creation and dead-PID stale reclamation under a per-channel atomic directory
- * mutex, and publishes the `.lock` file only via complete temp-file write + atomic `link(2)`
- * or `rename(2)` so a partial/empty lock is never visible and a live owner's lock can never
- * be unlinked by a racing process.
+ * Acquires and holds an OS kernel-managed `flock(2)` lock on `<leaseDir>/.<sha256>.flock`
+ * for the entire channel lifetime (auto-released by the kernel on exit or `SIGKILL` with no
+ * stale pathname reclamation race), then atomically publishes `<sha256>.lock` via complete
+ * temp-file `link(2)` or `rename(2)` after verifying any pre-existing `.lock` belongs to a
+ * dead process (failing closed on unreadable or truncated `.lock` files).
  */
-export function claimLiveChannel(
+export async function claimLiveChannel(
   channelOwnerKey: string,
   sessionId: string,
   channelId: bigint,
   openTxHash: string | null = null,
-): void {
+): Promise<void> {
   const existingLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
   if (existingLocal && existingLocal !== sessionId) {
     throw new Error(
       `Channel #${channelId} is already owned by another active Starcast session.`,
     );
   }
+  const existingFlock = LIVE_CHANNEL_FLOCKS.get(channelOwnerKey);
+  if (existingFlock && existingFlock.sessionId === sessionId) {
+    LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
+    return;
+  }
 
   const leaseDir = resolveChannelLeaseDir();
   ensureDirStrict(leaseDir, "channel lease");
   const lockPath = channelLeaseFilePath(channelOwnerKey);
-  const mtxDir = channelLeaseMutexDirPath(channelOwnerKey);
+  const flockPath = channelLeaseFlockFilePath(channelOwnerKey);
 
-  withDirMutex(
-    mtxDir,
-    sessionId,
-    {
-      label: `channel #${channelId} lease mutex`,
-      timeoutMs: 350,
-      onLiveConflict: (ownerPid) =>
-        new Error(
-          `Channel #${channelId} is already owned by active Starcast process PID ${ownerPid}.`,
-        ),
-    },
-    () => {
-      const recheckLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
-      if (recheckLocal && recheckLocal !== sessionId) {
-        throw new Error(
-          `Channel #${channelId} is already owned by another active Starcast session.`,
-        );
-      }
+  const flockHandle = await acquireKernelFlock(flockPath, sessionId, {
+    label: `channel #${channelId} lease`,
+    timeoutMs: 250,
+    onBusy: (ownerPid) =>
+      new Error(
+        ownerPid !== null
+          ? `Channel #${channelId} is already owned by active Starcast process PID ${ownerPid}.`
+          : `Channel #${channelId} is already owned by another active Starcast process.`,
+      ),
+  });
 
-      const payload: PersistedChannelLease = {
-        version: 1,
-        channelOwnerKey,
-        channelId: channelId.toString(),
-        openTxHash,
-        ownerPid: process.pid,
-        ownerSessionId: sessionId,
-        acquiredAtMs: Date.now(),
-      };
+  const tmpPath = path.join(
+    leaseDir,
+    `.${path.basename(lockPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
 
-      const tmpPath = path.join(
-        leaseDir,
-        `.${path.basename(lockPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  try {
+    const recheckLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
+    if (recheckLocal && recheckLocal !== sessionId) {
+      throw new Error(
+        `Channel #${channelId} is already owned by another active Starcast session.`,
       );
-      try {
-        fs.writeFileSync(tmpPath, JSON.stringify(payload), {
-          encoding: "utf8",
-          mode: 0o600,
-        });
+    }
 
-        try {
-          fs.linkSync(tmpPath, lockPath);
+    const payload: PersistedChannelLease = {
+      version: 1,
+      channelOwnerKey,
+      channelId: channelId.toString(),
+      openTxHash,
+      ownerPid: process.pid,
+      ownerSessionId: sessionId,
+      acquiredAtMs: Date.now(),
+    };
+
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    let linked = false;
+    try {
+      fs.linkSync(tmpPath, lockPath);
+      linked = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to persist channel lease in ${leaseDir}: ${detail}`);
+      }
+    }
+
+    if (!linked) {
+      const existing = readLeaseFromDiskStrict(lockPath);
+      if (existing) {
+        if (existing.ownerPid === process.pid && existing.ownerSessionId === sessionId) {
+          LIVE_CHANNEL_FLOCKS.set(channelOwnerKey, flockHandle);
           LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
           return;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException | undefined)?.code;
-          if (code !== "EEXIST") {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`Failed to persist channel lease in ${leaseDir}: ${detail}`);
-          }
         }
-
-        const existing = readLeaseFromDisk(lockPath);
-        if (existing) {
-          if (existing.ownerPid === process.pid && existing.ownerSessionId === sessionId) {
-            LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
-            return;
-          }
-          const sameProcessAlive =
-            existing.ownerPid === process.pid &&
-            LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === existing.ownerSessionId;
-          const externalProcessAlive =
-            existing.ownerPid !== process.pid && isProcessAlive(existing.ownerPid);
-          if (sameProcessAlive || externalProcessAlive) {
-            throw new Error(
-              `Channel #${channelId} is already owned by active Starcast process PID ${existing.ownerPid}.`,
-            );
-          }
+        const sameProcessAlive =
+          existing.ownerPid === process.pid &&
+          LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === existing.ownerSessionId;
+        const externalProcessAlive =
+          existing.ownerPid !== process.pid && isProcessAlive(existing.ownerPid);
+        if (sameProcessAlive || externalProcessAlive) {
+          throw new Error(
+            `Channel #${channelId} is already owned by active Starcast process PID ${existing.ownerPid}.`,
+          );
         }
-
-        // Stale lease from a dead process or discarded session: atomically replace while holding mutex.
-        fs.renameSync(tmpPath, lockPath);
-        LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
-      } finally {
-        deleteFileIgnoreMissing(tmpPath);
       }
-    },
-  );
+      // Verified dead-PID lease while holding kernel flock: atomically replace .lock.
+      fs.renameSync(tmpPath, lockPath);
+    }
+
+    LIVE_CHANNEL_FLOCKS.set(channelOwnerKey, flockHandle);
+    LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
+  } catch (err) {
+    flockHandle.release();
+    throw err;
+  } finally {
+    deleteFileIgnoreMissing(tmpPath);
+  }
 }
 
 /**
- * Release the exclusive channel lease when the owning session closes or shuts down.
+ * Release the exclusive channel lease and its held kernel `flock(2)` when closing or shutting down.
  */
 export function releaseLiveChannel(channelOwnerKey: string, sessionId: string): void {
   if (LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === sessionId) {
     LIVE_CHANNEL_OWNERS.delete(channelOwnerKey);
   }
-  const leaseDir = resolveChannelLeaseDir();
-  if (!fs.existsSync(leaseDir)) {
-    return;
+  const flockHandle = LIVE_CHANNEL_FLOCKS.get(channelOwnerKey);
+  const ownedFlock = flockHandle !== undefined && flockHandle.sessionId === sessionId;
+  if (ownedFlock) {
+    LIVE_CHANNEL_FLOCKS.delete(channelOwnerKey);
   }
+
   const lockPath = channelLeaseFilePath(channelOwnerKey);
-  const mtxDir = channelLeaseMutexDirPath(channelOwnerKey);
-  try {
-    withDirMutex(
-      mtxDir,
-      sessionId,
-      { label: "channel lease release mutex", timeoutMs: 1000 },
-      () => {
-        const existing = readLeaseFromDisk(lockPath);
-        if (
-          existing &&
-          existing.ownerPid === process.pid &&
-          existing.ownerSessionId === sessionId
-        ) {
-          deleteFileIgnoreMissing(lockPath);
-        }
-      },
-    );
-  } catch {
-    // Best-effort during shutdown if storage became unavailable
+  if (ownedFlock) {
+    const existing = readLeaseBestEffort(lockPath);
+    if (
+      existing &&
+      existing.ownerPid === process.pid &&
+      existing.ownerSessionId === sessionId
+    ) {
+      deleteFileIgnoreMissing(lockPath);
+    }
+    flockHandle.release();
   }
 }
 
@@ -1068,9 +1202,8 @@ export function saveChannelCheckpoint(checkpoint: PersistedChannelCheckpoint): v
 
 /**
  * Strictly load a previously persisted off-chain voucher & accounting checkpoint from disk.
- * Returns `null` ONLY when no checkpoint exists (`ENOENT`), and THROWS on permission errors,
- * truncated JSON, or invalid schema so corrupted accounting state is never silently treated
- * as a clean zero-token channel.
+ * Accepts both legacy `version: 1` and current `version: 2` schemas, returns `null` ONLY on
+ * `ENOENT`, and THROWS on permission errors, truncated JSON, or invalid schema.
  */
 export function loadChannelCheckpoint(channelOwnerKey: string): PersistedChannelCheckpoint | null {
   const filePath = channelStateFilePath(channelOwnerKey);
@@ -1097,7 +1230,7 @@ export function loadChannelCheckpoint(channelOwnerKey: string): PersistedChannel
   if (
     !parsed ||
     typeof parsed !== "object" ||
-    parsed.version !== 1 ||
+    (parsed.version !== 1 && parsed.version !== 2) ||
     parsed.channelOwnerKey !== channelOwnerKey ||
     typeof parsed.channelId !== "string" ||
     typeof parsed.voucherSeq !== "string" ||

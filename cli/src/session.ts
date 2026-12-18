@@ -52,6 +52,7 @@ import {
   type PendingOpenMatchKey,
   type PersistedActiveDispute,
   type PersistedChannelCheckpoint,
+  type PersistedInFlightTurn,
   type PersistedPendingTopUp,
   type PersistedRecordedTurnFull,
   type PersistedSignedVoucher,
@@ -424,6 +425,7 @@ export class MppChannelSession {
     voucher: SignedFinalVoucher;
     turn: RecordedTurn;
   } | null = null;
+  private inFlightTurn: PersistedInFlightTurn | null = null;
   private activeDispute: ActiveDisputeState | null = null;
   private desyncedReason: string | null = null;
   private opQueue: Promise<unknown> = Promise.resolve();
@@ -569,7 +571,7 @@ export class MppChannelSession {
         session.explicitResumeOpen = true;
         session.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
       } else {
-        const adopted = claimAdoptablePendingOpen(
+        const adopted = await claimAdoptablePendingOpen(
           session.openMatchKey(),
           session.sessionId,
         );
@@ -818,11 +820,36 @@ export class MppChannelSession {
     };
   }
 
+  private isVerifiedFinalSignedVoucher(v: SignedFinalVoucher): boolean {
+    return (
+      v.voucherSeq > 0n &&
+      v.cumulativeTokens > 0n &&
+      v.cumulativeAmountStroops === v.cumulativeTokens * this.pricePerTokenStroops &&
+      v.traceRootHex.length === 64 &&
+      v.responseHashHex.length === 64 &&
+      v.signatureHex.length === 128 &&
+      v.traceRootHex.toLowerCase() !== ZERO_HASH_32_HEX &&
+      v.responseHashHex.toLowerCase() !== ZERO_HASH_32_HEX &&
+      verifyVoucher(
+        this.clientKeypair,
+        {
+          channelId: v.channelId,
+          voucherSeq: v.voucherSeq,
+          cumulativeTokens: v.cumulativeTokens,
+          cumulativeAmount: v.cumulativeAmountStroops,
+          traceRootHex: v.traceRootHex,
+          responseHashHex: v.responseHashHex,
+        },
+        v.signatureHex,
+      )
+    );
+  }
+
   private persistChannelCheckpoint(): void {
     if (this.noOnchain || this.channelId === null) return;
     const cand = this.pendingFinalVoucherCandidate;
     const checkpoint: PersistedChannelCheckpoint = {
-      version: 1,
+      version: 2,
       channelOwnerKey: this.channelOwnerKey(this.channelId),
       channelId: this.channelId.toString(),
       openTxHash: this.openedTxHash,
@@ -856,8 +883,9 @@ export class MppChannelSession {
             },
           }
         : null,
+      inFlightTurn: this.inFlightTurn ? { ...this.inFlightTurn } : null,
       turnsCount: Math.max(this.turns.length, this.persistedTurnsCount),
-      accountingVerified: !this.unreconciledPriorUsage,
+      accountingVerified: !this.unreconciledPriorUsage && this.inFlightTurn === null,
       unreconciledReason: this.unreconciledPriorUsage ? this.desyncedReason : null,
       pendingTopUpReconciliation: this.serializePendingTopUp(),
       turns: this.turns.map((t) => this.serializeTurnFull(t)),
@@ -1023,7 +1051,10 @@ export class MppChannelSession {
   ): Promise<void> {
     const ownerKey = this.channelOwnerKey(channelId);
     const checkpoint = loadChannelCheckpoint(ownerKey);
-    const checkpointVerified = checkpoint !== null && checkpoint.accountingVerified !== false;
+
+    let checkpointVerified = false;
+    let hasUnresolvedInFlightTurn = false;
+    let checkpointHadInvalidZeroTrace = false;
 
     if (checkpoint) {
       const cpSeq = BigInt(checkpoint.voucherSeq);
@@ -1033,15 +1064,29 @@ export class MppChannelSession {
       if (cpTokens > this.cumulativeTokens) this.cumulativeTokens = cpTokens;
       if (cpAmount > this.cumulativeAmountStroops) this.cumulativeAmountStroops = cpAmount;
       this.persistedTurnsCount = Math.max(this.persistedTurnsCount, checkpoint.turnsCount || 0);
+
+      let restoredVerifiedFinalVoucher = false;
       if (checkpoint.latestFinalVoucher) {
         const restoredVoucher = this.deserializeVoucher(checkpoint.latestFinalVoucher);
-        if (
+        const isZeroTrace =
+          restoredVoucher.traceRootHex.toLowerCase() === ZERO_HASH_32_HEX ||
+          restoredVoucher.responseHashHex.toLowerCase() === ZERO_HASH_32_HEX;
+        if (isZeroTrace && restoredVoucher.cumulativeTokens > 0n) {
+          // Legacy checkpoint saved an interim zero-trace voucher; never treat as a final settlement voucher.
+          checkpointHadInvalidZeroTrace = true;
+          this.unreconciledPriorUsage = true;
+          this.desyncedReason = `Persisted checkpoint for channel #${channelId} contains an interim zero-trace voucher (${restoredVoucher.cumulativeTokens} tokens) without a final Poseidon2 receipt; refusing settlement until reconciled.`;
+        } else if (
           !this.latestFinalVoucher ||
           restoredVoucher.voucherSeq >= this.latestFinalVoucher.voucherSeq
         ) {
           this.latestFinalVoucher = restoredVoucher;
+          restoredVerifiedFinalVoucher =
+            this.isVerifiedFinalSignedVoucher(restoredVoucher) &&
+            restoredVoucher.cumulativeTokens === cpTokens;
         }
       }
+
       if (Array.isArray(checkpoint.turns) && checkpoint.turns.length > 0) {
         for (const rawTurn of checkpoint.turns) {
           const restoredTurn = this.deserializeTurnFull(rawTurn);
@@ -1052,6 +1097,7 @@ export class MppChannelSession {
         this.turns.sort((a, b) => a.turnIndex - b.turnIndex);
         this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
       }
+
       if (checkpoint.pendingFinalVoucherCandidate) {
         const candVoucher = this.deserializeVoucher(checkpoint.pendingFinalVoucherCandidate.voucher);
         const candTurn = checkpoint.pendingFinalVoucherCandidate.turn;
@@ -1077,6 +1123,18 @@ export class MppChannelSession {
         };
         this.desyncedReason = `Pending final voucher seq=${candVoucher.voucherSeq} from previous process awaits gateway reconciliation.`;
       }
+
+      if (checkpoint.inFlightTurn) {
+        this.inFlightTurn = { ...checkpoint.inFlightTurn };
+        hasUnresolvedInFlightTurn = true;
+        if (checkpoint.inFlightTurn.highestInterimVoucherSeq) {
+          const interimSeq = BigInt(checkpoint.inFlightTurn.highestInterimVoucherSeq);
+          if (interimSeq > this.voucherSeq) {
+            this.voucherSeq = interimSeq;
+          }
+        }
+      }
+
       if (checkpoint.pendingTopUpReconciliation) {
         this.pendingTopUpReconciliation = this.deserializePendingTopUp(
           checkpoint.pendingTopUpReconciliation,
@@ -1093,19 +1151,33 @@ export class MppChannelSession {
           this.pendingTopUpReconciliation.ledgerConfirmedReadback = true;
         }
       }
+
       if (checkpoint.activeDispute) {
         this.activeDispute = this.deserializeActiveDispute(checkpoint.activeDispute);
         this.lifecycle = "disputing";
       } else if (checkpoint.lifecycle === "disputing") {
         this.lifecycle = "disputing";
       }
-      if (checkpoint.accountingVerified === false) {
+
+      if (checkpoint.accountingVerified === true) {
+        checkpointVerified = !checkpointHadInvalidZeroTrace && !hasUnresolvedInFlightTurn;
+      } else if (checkpoint.accountingVerified === false) {
+        checkpointVerified = false;
         this.unreconciledPriorUsage = true;
         if (!this.desyncedReason) {
           this.desyncedReason =
             checkpoint.unreconciledReason ??
             `Resumed channel #${channelId} with unverified prior accounting; refusing zero-token settlement until reconciled.`;
         }
+      } else {
+        // Legacy v1 checkpoint (e.g. 3452962) with no accountingVerified field:
+        // treat an empty 0-token checkpoint as unverified until confirmed by a trusted source,
+        // while preserving cryptographically verified signed non-zero-trace final vouchers.
+        checkpointVerified =
+          !checkpointHadInvalidZeroTrace &&
+          !hasUnresolvedInFlightTurn &&
+          cpTokens > 0n &&
+          restoredVerifiedFinalVoucher;
       }
     }
 
@@ -1198,14 +1270,34 @@ export class MppChannelSession {
               this.pendingFinalVoucherCandidate &&
               this.pendingFinalVoucherCandidate.voucher.voucherSeq <= gwSeq
             ) {
-              this.pendingFinalVoucherCandidate = null;
-              this.desyncedReason = null;
+              const cand = this.pendingFinalVoucherCandidate;
+              const exactMatch =
+                cand.voucher.voucherSeq === gwSeq &&
+                cand.voucher.cumulativeTokens === gwTokens &&
+                cand.voucher.cumulativeAmountStroops === gwAmount &&
+                cand.voucher.traceRootHex.toLowerCase() === gwTrace.toLowerCase() &&
+                cand.voucher.responseHashHex.toLowerCase() === gwResp.toLowerCase() &&
+                cand.voucher.signatureHex.toLowerCase() === gwSig.toLowerCase();
+              if (exactMatch) {
+                this.commitPendingFinalVoucherCandidate();
+              } else {
+                if (!this.turns.some((t) => t.streamId === cand.turn.streamId)) {
+                  this.turns.push(cand.turn);
+                  this.turns.sort((a, b) => a.turnIndex - b.turnIndex);
+                  this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
+                }
+                this.pendingFinalVoucherCandidate = null;
+                this.inFlightTurn = null;
+                this.desyncedReason = null;
+              }
             }
             if (gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
               this.unreconciledPriorUsage = true;
               this.desyncedReason = `Gateway reports ${gwDelivered} delivered tokens on channel #${channelId}, exceeding latest final settlement voucher (${this.cumulativeTokens} tokens); refusing turns or incomplete settlement until reconciled.`;
             } else if (gwDelivered <= this.cumulativeTokens) {
               gatewayVerifiedFinalVoucher = true;
+              hasUnresolvedInFlightTurn = false;
+              this.inFlightTurn = null;
               this.unreconciledPriorUsage = false;
               if (!this.pendingFinalVoucherCandidate) {
                 this.desyncedReason = null;
@@ -1229,29 +1321,50 @@ export class MppChannelSession {
       } else if (gw.exists && gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
         this.unreconciledPriorUsage = true;
         this.desyncedReason = `Gateway reports ${gwDelivered} prior tokens on channel #${channelId} without a signed voucher; refusing zero-token settlement until reconciled.`;
+      } else if (
+        gw.exists &&
+        gwDelivered === this.cumulativeTokens &&
+        hasUnresolvedInFlightTurn &&
+        !this.inFlightTurn?.highestInterimVoucherSeq
+      ) {
+        // Gateway is online and positively confirms 0 unfinalized tokens were delivered by the interrupted request.
+        hasUnresolvedInFlightTurn = false;
+        this.inFlightTurn = null;
+      } else if (
+        !gw.exists &&
+        this.pendingFinalVoucherCandidate &&
+        this.isVerifiedFinalSignedVoucher(this.pendingFinalVoucherCandidate.voucher)
+      ) {
+        // Gateway restarted (no in-memory stream history) while disk holds a client-signed final
+        // settlement voucher and turn metadata; promote via channel-level recovery so subsequent
+        // chats rehydrate the fresh gateway via prior_voucher and close settles the full amount.
+        this.commitPendingFinalVoucherCandidate();
+        hasUnresolvedInFlightTurn = false;
+        checkpointVerified = true;
       }
 
-      if (this.pendingTopUpReconciliation) {
-        const hasPriorTurns =
-          this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
-        if (!hasPriorTurns && this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
-          this.pendingTopUpReconciliation = null;
-        } else if (
-          gw.exists &&
-          typeof gw.deposit_stroops === "number" &&
-          BigInt(gw.deposit_stroops) >= this.pendingTopUpReconciliation.expectedMinDepositStroops
-        ) {
-          this.pendingTopUpReconciliation.gatewaySynced = true;
-          if (this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
-            this.pendingTopUpReconciliation = null;
-          }
-        } else if (!gw.exists && this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
-          // Fresh gateway has no cached lower deposit; next stream will initialize it with depositStroops.
-          this.pendingTopUpReconciliation = null;
-        }
+      // Preserve any unacknowledged pending top-up across restarts (even before Turn 1 or after
+      // gateway restart) so retry/sync_only acknowledges the original transfer instead of sending a second one.
+      if (
+        this.pendingTopUpReconciliation &&
+        gw.exists &&
+        typeof gw.deposit_stroops === "number" &&
+        BigInt(gw.deposit_stroops) >= this.pendingTopUpReconciliation.expectedMinDepositStroops
+      ) {
+        this.pendingTopUpReconciliation.gatewaySynced = true;
       }
     } catch {
       // Gateway check failed (offline or older gateway)
+    }
+
+    if (hasUnresolvedInFlightTurn) {
+      this.unreconciledPriorUsage = true;
+      if (!this.desyncedReason) {
+        const interimTok = this.inFlightTurn?.highestInterimTokens;
+        this.desyncedReason = interimTok
+          ? `Previous stream on channel #${channelId} was interrupted after signing an interim voucher for ${interimTok} tokens without a final Poseidon2 receipt; refusing zero-token settlement until reconciled.`
+          : `Previous stream on channel #${channelId} was interrupted before receiving a final Poseidon2 receipt and gateway status cannot confirm zero delivery; refusing zero-token settlement until reconciled.`;
+      }
     }
 
     if (!checkpointVerified && !backedByUnconfirmedPendingOpen && !gatewayVerifiedFinalVoucher) {
@@ -1343,7 +1456,7 @@ export class MppChannelSession {
       }
 
       try {
-        claimLiveChannel(
+        await claimLiveChannel(
           this.channelOwnerKey(recoveredId),
           this.sessionId,
           recoveredId,
@@ -1449,7 +1562,7 @@ export class MppChannelSession {
             this.recordPendingOpenTx(meta ?? fallbackSubmittedTx(txHash));
           },
         });
-        claimLiveChannel(
+        await claimLiveChannel(
           this.channelOwnerKey(opened.channelId),
           this.sessionId,
           opened.channelId,
@@ -1497,8 +1610,11 @@ export class MppChannelSession {
     this.latestFinalVoucher = cand.voucher;
     if (!this.turns.some((t) => t.streamId === cand.turn.streamId)) {
       this.turns.push(cand.turn);
+      this.turns.sort((a, b) => a.turnIndex - b.turnIndex);
     }
+    this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
     this.pendingFinalVoucherCandidate = null;
+    this.inFlightTurn = null;
     this.desyncedReason = null;
     this.unreconciledPriorUsage = false;
     this.persistChannelCheckpointBestEffort();
@@ -1564,6 +1680,7 @@ export class MppChannelSession {
           onChainChannel.claimedTokens <= this.cumulativeTokens))
     ) {
       this.pendingFinalVoucherCandidate = null;
+      this.inFlightTurn = null;
       this.desyncedReason = null;
     }
   }
@@ -1577,7 +1694,38 @@ export class MppChannelSession {
     const cand = this.pendingFinalVoucherCandidate;
     if (!cand) return;
 
-    const bundle = await fetchMppDisputeBundle(this.providerUrl, cand.voucher.streamId);
+    let bundle: MppDisputeBundle;
+    try {
+      bundle = await fetchMppDisputeBundle(this.providerUrl, cand.voucher.streamId);
+    } catch (bundleErr) {
+      const msg = bundleErr instanceof Error ? bundleErr.message : String(bundleErr);
+      if (msg.includes("HTTP 404")) {
+        // Stream history vanished (gateway restarted): fall back to channel-level reconciliation.
+        const gw = await fetchMppChannelStatus(this.providerUrl, cand.voucher.channelId);
+        if (!gw.exists && this.isVerifiedFinalSignedVoucher(cand.voucher)) {
+          this.commitPendingFinalVoucherCandidate();
+          return;
+        }
+        const lv = (gw.latest_voucher ?? null) as Record<string, unknown> | null;
+        const gwMatches =
+          gw.exists &&
+          lv !== null &&
+          Number(lv.channel_id) === Number(cand.voucher.channelId) &&
+          Number(lv.voucher_seq) === Number(cand.voucher.voucherSeq) &&
+          Number(lv.cumulative_tokens) === Number(cand.voucher.cumulativeTokens) &&
+          Number(lv.cumulative_amount_stroops) === Number(cand.voucher.cumulativeAmountStroops) &&
+          String(lv.trace_root_hex ?? "").toLowerCase() === cand.voucher.traceRootHex.toLowerCase() &&
+          String(lv.response_hash_hex ?? "").toLowerCase() === cand.voucher.responseHashHex.toLowerCase() &&
+          String(lv.client_sig_hex ?? "").toLowerCase() === cand.voucher.signatureHex.toLowerCase() &&
+          lv.verified_ed25519 === true;
+        if (gwMatches) {
+          this.commitPendingFinalVoucherCandidate();
+          return;
+        }
+      }
+      throw bundleErr;
+    }
+
     const lv = (bundle.latest_voucher ?? null) as Record<string, unknown> | null;
     const matchesCandidate =
       lv !== null &&
@@ -1620,6 +1768,31 @@ export class MppChannelSession {
    * Reconcile a submitted or confirmed on-chain top-up whose confirmation poll failed, readback
    * was stale, or gateway sync failed, without submitting another on-chain transaction.
    */
+  private async syncGatewayDepositIfPresent(
+    channelId: bigint,
+    depositStroops: bigint,
+  ): Promise<{ synced: boolean }> {
+    try {
+      await topUpMppChannel(this.providerUrl, Number(channelId), Number(depositStroops));
+      return { synced: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("HTTP 404")) {
+        try {
+          const gw = await fetchMppChannelStatus(this.providerUrl, channelId);
+          if (!gw.exists) {
+            // Fresh/restarted gateway has no stale lower deposit cached; next stream will
+            // register the channel directly with depositStroops + prior_voucher.
+            return { synced: false };
+          }
+        } catch {
+          // Status check failed; surface original sync error below
+        }
+      }
+      throw err;
+    }
+  }
+
   private async reconcilePendingTopUp(
     allowClearIfExpired = false,
   ): Promise<SessionTopUpResult | null> {
@@ -1699,13 +1872,11 @@ export class MppChannelSession {
 
     const hasPriorTurns =
       this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
+    let gatewaySynced = pending.gatewaySynced;
     if (hasPriorTurns && !pending.gatewaySynced) {
       try {
-        await topUpMppChannel(
-          this.providerUrl,
-          Number(this.channelId),
-          Number(this.depositStroops),
-        );
+        const res = await this.syncGatewayDepositIfPresent(this.channelId, this.depositStroops);
+        gatewaySynced = res.synced;
       } catch (err) {
         throw new TopUpSyncError(
           `Retry gateway sync failed for confirmed on-chain top-up (deposit ${formatStroopsToXlm(this.depositStroops)} XLM${pending.txHash ? `, tx ${pending.txHash}` : ""}): ${err instanceof Error ? err.message : String(err)}.`,
@@ -1713,7 +1884,7 @@ export class MppChannelSession {
           this.depositStroops,
         );
       }
-      pending.gatewaySynced = true;
+      pending.gatewaySynced = gatewaySynced;
     }
 
     this.pendingTopUpReconciliation = null;
@@ -1723,7 +1894,7 @@ export class MppChannelSession {
       extraStroops: 0n,
       newDepositStroops: this.depositStroops,
       txHash: pending.txHash,
-      gatewaySynced: hasPriorTurns,
+      gatewaySynced: hasPriorTurns && gatewaySynced,
       retriedSyncOnly: true,
     };
   }
@@ -1741,13 +1912,11 @@ export class MppChannelSession {
       this.pendingTopUpReconciliation &&
       ch.deposit >= this.pendingTopUpReconciliation.expectedMinDepositStroops
     ) {
-      const hasPriorTurns =
-        this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
       const isClosingOrClosed =
         this.lifecycle === "closing" ||
         this.lifecycle === "closed" ||
         ch.status !== "Open";
-      if (!hasPriorTurns || this.pendingTopUpReconciliation.gatewaySynced || isClosingOrClosed) {
+      if (isClosingOrClosed) {
         this.pendingTopUpReconciliation = null;
         updated = true;
       } else {
@@ -2015,6 +2184,12 @@ export class MppChannelSession {
       };
 
       const task = voucherPostChain.then(async () => {
+        if (this.inFlightTurn) {
+          this.inFlightTurn.highestInterimVoucherSeq = seq.toString();
+          this.inFlightTurn.highestInterimTokens = cumTokens.toString();
+          this.inFlightTurn.highestInterimAmountStroops = cumAmount.toString();
+        }
+        this.persistChannelCheckpoint();
         await postMppVoucher(this.providerUrl, {
           stream_id: streamId,
           channel_id: Number(channelId),
@@ -2052,6 +2227,19 @@ export class MppChannelSession {
             client_sig_hex: this.latestFinalVoucher.signatureHex,
           }
         : undefined;
+
+    // Durably mark this turn as in-flight BEFORE requesting delivery from the provider so an
+    // interrupted stream or crash after an interim voucher can never settle at zero even if
+    // gateway history is offline or wiped.
+    this.inFlightTurn = {
+      startedAtMs: Date.now(),
+      priorCumulativeTokens: priorTokensBig.toString(),
+      priorVoucherSeq: this.voucherSeq.toString(),
+      highestInterimVoucherSeq: null,
+      highestInterimTokens: null,
+      highestInterimAmountStroops: null,
+    };
+    this.persistChannelCheckpoint();
 
     try {
       const streamRes = await streamMppInference(
@@ -2339,9 +2527,12 @@ export class MppChannelSession {
       };
 
       this.pendingFinalVoucherCandidate = { voucher: finalVoucher, turn: recorded };
+      const prevInFlightTurn = this.inFlightTurn;
+      this.inFlightTurn = null;
       try {
         this.persistChannelCheckpoint();
       } catch (persistErr) {
+        this.inFlightTurn = prevInFlightTurn;
         const detail = persistErr instanceof Error ? persistErr.message : String(persistErr);
         this.desyncedReason = `Failed to persist pending final voucher checkpoint before posting (stream ${receipt.stream_id}, seq=${finalSeq}, cumulative_tokens=${expectedCumTokens}): ${detail}`;
         throw persistErr;
@@ -2364,6 +2555,7 @@ export class MppChannelSession {
       }
 
       this.pendingFinalVoucherCandidate = null;
+      this.inFlightTurn = null;
       this.desyncedReason = null;
       this.cumulativeTokens = expectedCumTokens;
       this.cumulativeAmountStroops = expectedCumAmount;
@@ -2387,6 +2579,15 @@ export class MppChannelSession {
       const fullText = receipt.answer_text || receipt.full_text || streamedChunks.join("");
       return { turn: recorded, receipt, fullText, abortedByClient: clientAborted };
     } catch (err) {
+      if (
+        observedTurnTokens === 0 &&
+        this.pendingFinalVoucherCandidate === null &&
+        this.inFlightTurn !== null &&
+        this.inFlightTurn.highestInterimVoucherSeq === null
+      ) {
+        this.inFlightTurn = null;
+        this.persistChannelCheckpointBestEffort();
+      }
       if (integrityState.error) {
         if (observedTurnTokens > 0 && !this.desyncedReason) {
           this.desyncedReason = integrityState.error.message;
@@ -2578,8 +2779,10 @@ export class MppChannelSession {
         };
       }
 
+      let gatewaySynced = false;
       try {
-        await topUpMppChannel(this.providerUrl, Number(channelId), Number(this.depositStroops));
+        const syncRes = await this.syncGatewayDepositIfPresent(channelId, this.depositStroops);
+        gatewaySynced = syncRes.synced;
       } catch (err) {
         this.pendingTopUpReconciliation = {
           txHash,
@@ -2608,7 +2811,7 @@ export class MppChannelSession {
         extraStroops,
         newDepositStroops: this.depositStroops,
         txHash,
-        gatewaySynced: true,
+        gatewaySynced,
         retriedSyncOnly: false,
       };
     });
