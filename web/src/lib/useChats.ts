@@ -15,6 +15,8 @@ import {
 import { disputeEvidence, settleChat, type Settlement, type LogTx } from "./mppSettlement";
 import { invokeMppTopUp, invokeMppVerifyVoucherReadonly } from "./stellar";
 import { createSessionSigner, getOrCreateProviderDemoKeypair } from "./wallet";
+import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
+import { useChatRecovery } from "./useChatRecovery";
 import type {
   ContractConfig,
   MppChatMessage,
@@ -32,6 +34,8 @@ interface ChatOptions {
   mppProbe: MppProbeState;
   getSignerOrAutoFund: (onStatus?: (msg: string) => void) => Promise<WalletSigner>;
   getVoucherKeypair: () => { keypair: Keypair; label: string };
+  recoveryKeys: Omit<RecoveryWallets, "provider">;
+  onRestore: (buyer: WalletSigner | undefined, entries: TxLogEntry[]) => void;
   onBalanceRefresh: () => void;
   onLogTx: (entry: TxLogEntry) => void;
   onReprobeAll: () => void;
@@ -43,11 +47,16 @@ const initialSettings = { maxTokens: 512, cadence: 8, fraud: false, layer: 29, r
 
 export interface Conversation {
   id: number;
+  uid: string;
   name: string;
+  context: Pick<ChatTurn, "prompt" | "answer">[];
+  source?: string;
+  recovery?: "check" | "failed";
   channel: ChatChannel | null;
   turns: ChatTurn[];
   vouchers: MppSignedVoucher[];
   transactions: TxLogEntry[];
+  activityStart?: number;
   settlement: Settlement | null;
   depositInput: string;
   settings: TurnSettings;
@@ -61,7 +70,9 @@ export interface Conversation {
 function blank(id: number): Conversation {
   return {
     id,
+    uid: crypto.randomUUID(),
     name: "",
+    context: [],
     channel: null,
     turns: [],
     vouchers: [],
@@ -84,22 +95,57 @@ export function channelBalance(chat: Conversation) {
 
 export function chatTitle(chat: Conversation) {
   if (chat.name) return chat.name;
-  const subject = chat.turns[0]?.prompt ?? chat.draft;
+  const subject = chat.turns[0]?.prompt ?? (chat.draft || chat.context[0]?.prompt || "");
   if (scanPromptForSecrets(subject).length) return "Private conversation";
-  return (
-    subject.trim().replace(/\s+/g, " ").slice(0, 72) ||
-    (chat.channel ? "Channel #" + chat.channel.channelId : "New chat")
-  );
+  // Generate a title locally. Never bill a turn or send a second prompt for a title.
+  const intro = subject
+    .trim()
+    .split(/\n|[.!?]\s/)[0]
+    .replace(/^#+\s*|[*`]/g, "")
+    .replace(/^(?:(?:hey|hi)(?: starcast)?[ ,!]+)?(?:(?:could|can|would) you |please )+/i, "")
+    .replace(/^how (?:do|does) (.+?) work\??$/i, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!intro) return chat.channel ? "Channel #" + chat.channel.channelId : "New chat";
+  const title = intro[0].toLocaleUpperCase() + intro.slice(1);
+  return title.length > 54 ? title.slice(0, 54).replace(/\s+\S*$/, "") + "…" : title;
+}
+
+export const continuePrompt =
+  "Continue from where you left off without repeating the previous answer.";
+
+// Regenerated answers remain in the signed ledger. Only the latest version of
+// that prompt belongs in the context of a subsequent model request.
+export function transcript(chat: Conversation, count = chat.turns.length) {
+  const context = [...chat.context];
+  for (const turn of chat.turns.slice(0, count)) {
+    if (!turn.answer.trim()) continue;
+    if (turn.action === "regenerate" && context.at(-1)?.prompt === turn.prompt) context.pop();
+    context.push({ prompt: turn.prompt, answer: turn.answer });
+  }
+  return context;
 }
 
 export function useChats(props: ChatOptions) {
   const { wallet, mppProbe, onLogTx, onBalanceRefresh, getSignerOrAutoFund, getVoucherKeypair } =
     props;
   const [provider] = useState(() => createSessionSigner(getOrCreateProviderDemoKeypair()));
-  // The first entry is the selected chat. No prompts, signatures or signers
-  // are serialized into history. Each stream retains its own running totals.
+  // The first entry is the selected chat. Each stream retains its own running totals.
   const [chats, setChats] = useState<Conversation[]>(() => [blank(1)]);
   const nextId = useRef(2);
+  const readingPositions = useRef(new Map<string, number>());
+  const storage = useChatRecovery(chats, (store) => {
+    const restored = store.restore({ ...props.recoveryKeys, provider }, blank);
+    nextId.current = restored.length + 1;
+    setChats(restored);
+    props.onRestore(
+      restored.find((c) => c.recovery)?.channel?.buyer,
+      restored
+        .flatMap((c) => c.transactions.slice(c.activityStart ?? 0))
+        .sort((a, b) => b.timestampIso.localeCompare(a.timestampIso))
+        .slice(0, 120),
+    );
+  });
   const chat = chats[0];
   const { channel, depositInput, settings, draft, turns, vouchers, settlement } = chat;
   const [override, setOverride] = useState(false);
@@ -107,7 +153,7 @@ export function useChats(props: ChatOptions) {
   const [status, setStatus] = useState("");
   const [streamId, setStreamId] = useState("");
   const [stopping, setStopping] = useState(false);
-  const [pendingPrompt, setPendingPrompt] = useState("");
+  const [pending, setPending] = useState<Pick<ChatTurn, "prompt" | "action">>();
   const locked = useRef(false);
   const activeStream = useRef("");
   const unsettled = chats.filter((c) => c.channel && !c.settlement?.result).length;
@@ -120,12 +166,14 @@ export function useChats(props: ChatOptions) {
   const deposit = channel?.deposit ?? parseDeposit(depositInput);
   const advertised = info?.price_per_token_stroops;
   const quote = chat.quote?.provider === config.opmlWorkerUrl ? chat.quote : undefined;
-  const offline = !channel && mppProbe.infoChecked && !mppProbe.infoLoading && !info?.ready;
   const checking = !channel && mppProbe.infoLoading;
-  const price =
-    channel?.price ??
-    quote?.change.current ??
-    (advertised && advertised > 0 && Number.isSafeInteger(advertised) ? BigInt(advertised) : 1000n);
+  const quoted =
+    info?.ready && advertised && advertised > 0 && Number.isSafeInteger(advertised)
+      ? (quote?.change.current ?? BigInt(advertised))
+      : 0n;
+  const price = channel?.price ?? quoted;
+  const offline = !channel && !checking && !price;
+  const rateLabel = price ? xlm(price) + " XLM" : checking ? "Checking…" : "Unavailable";
   const latest = vouchers.at(-1);
   const lastTurn = turns.at(-1);
   const total = turns.reduce((n, t) => n + t.tokens, 0);
@@ -133,18 +181,17 @@ export function useChats(props: ChatOptions) {
   const remaining = deposit - spent;
   const tampered = turns.find((t) => t.receipt?.bait_and_switch_tampered)?.receipt;
   const closed = !!settlement?.result;
-  const open = !!channel && !settlement;
+  const open = !!channel && !settlement && !chat.recovery;
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
-    for (const turn of turns) {
-      if (!turn.answer.trim()) continue;
+    for (const turn of transcript(chat)) {
       history.push(
         { role: "user", content: turn.prompt },
         { role: "assistant", content: turn.answer },
       );
     }
     return [...history, { role: "user" as const, content: draft.trim() }];
-  }, [turns, draft]);
+  }, [turns, chat.context, draft]);
   const findings = useMemo(
     () => (busy ? [] : scanPromptForSecrets(messages.map((m) => m.content).join("\n"))),
     [messages, busy],
@@ -162,16 +209,17 @@ export function useChats(props: ChatOptions) {
   );
   const guarded = !!findings.length && !override;
   useEffect(() => setOverride(false), [config.opmlWorkerUrl]);
-  const canSend =
+  const available =
+    storage.ready &&
+    !storage.blocked &&
+    !chat.recovery &&
     !busy &&
     !wallet.busy &&
     !settlement &&
-    !guarded &&
     !chat.syncPending &&
     (!quote || quote.reviewed) &&
     !offline &&
     !checking &&
-    !!draft.trim() &&
     remaining >= price &&
     Number.isInteger(settings.maxTokens) &&
     settings.maxTokens >= 1 &&
@@ -184,6 +232,9 @@ export function useChats(props: ChatOptions) {
         settings.row >= 0 &&
         settings.row < 2048));
 
+  const canSend = available && !guarded && !!draft.trim();
+  const canRepeat =
+    available && !!lastTurn?.receipt && !!lastTurn.answer && !settings.fraud && !inHistory;
   const warnOnExit = busy || unsettled > 0;
   useEffect(() => {
     if (!warnOnExit) return;
@@ -206,6 +257,21 @@ export function useChats(props: ChatOptions) {
     setOverride(false);
     patch({ draft, error: "", retry: false });
   }
+  useEffect(() => {
+    if (chat.recovery !== "check" || !channel) return;
+    let cancelled = false;
+    void checkRecoveredChannel(channel, settlement).then(
+      () => {
+        if (!cancelled) patch({ recovery: undefined });
+      },
+      () => {
+        if (!cancelled) patch({ recovery: "failed" });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [chat.id, chat.recovery, channel, settlement]);
   function change(fields: Partial<TurnSettings>) {
     patch((c) => ({ settings: { ...c.settings, ...fields } }));
   }
@@ -230,14 +296,24 @@ export function useChats(props: ChatOptions) {
     const id = nextId.current++;
     setOverride(false);
     setChats((prev) => {
-      const empty = prev.find((c) => !c.channel && !c.draft.trim() && !c.name);
+      const empty = prev.find((c) => !c.channel && !c.context.length && !c.draft.trim() && !c.name);
       if (!empty) return [blank(id), ...prev];
       return [empty, ...prev.filter((c) => c.id !== empty.id)];
     });
   }, []);
+  function branch(through: number) {
+    if (locked.current || through < 1 || through > turns.length) return;
+    const next = blank(nextId.current++);
+    next.context = transcript(chat, through);
+    next.source = chatTitle(chat);
+    next.settings = { ...settings, fraud: false };
+    setOverride(false);
+    setChats((prev) => [next, ...prev]);
+  }
   function removeChat(id: number) {
     const removed = chats.find((c) => c.id === id);
     if (locked.current || !removed || (removed.channel && !removed.settlement?.result)) return;
+    readingPositions.current.delete(removed.uid);
     setOverride(false);
     const rest = chats.filter((c) => c.id !== id);
     setChats(rest.length ? rest : [blank(nextId.current++)]);
@@ -265,7 +341,7 @@ export function useChats(props: ChatOptions) {
   };
 
   async function run(action: () => Promise<void>) {
-    if (locked.current || wallet.busy) return false;
+    if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
     patch({ error: "" });
@@ -292,16 +368,34 @@ export function useChats(props: ChatOptions) {
       setStatus("");
       setStreamId("");
       setStopping(false);
-      setPendingPrompt("");
+      setPending(undefined);
     }
   }
 
-  function send(approvedPrice?: bigint) {
+  function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
     // A follow-up can never implicitly authorize a new deposit.
-    if (!canSend || (!channel && approvedPrice !== price)) return;
+    if (
+      action
+        ? !canRepeat || !channel || !lastTurn
+        : !canSend || (!channel && approvedPrice !== price)
+    )
+      return;
+    const prompt =
+      action === "regenerate"
+        ? lastTurn!.prompt
+        : action === "continue"
+          ? continuePrompt
+          : draft.trim();
+    const outgoing = action
+      ? [
+          ...messages.slice(0, action === "regenerate" ? -3 : -1),
+          { role: "user" as const, content: prompt },
+        ]
+      : messages;
+    if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
       patch({ retry: false });
-      setPendingPrompt(draft.trim());
+      setPending({ prompt, action });
       let active = channel;
       if (!active) {
         active = await openChatChannel({
@@ -327,15 +421,15 @@ export function useChats(props: ChatOptions) {
         await streamTurn({
           channel: active,
           settings,
-          messages,
+          messages: outgoing,
           prior: total,
           queue,
           status: setStatus,
           update(turn) {
             if (!started) {
               started = true;
-              setPendingPrompt("");
-              edit("");
+              setPending(undefined);
+              if (!action) edit("");
               activeStream.current = turn.streamId;
               setStreamId(turn.streamId);
               change({ fraud: false });
@@ -344,11 +438,11 @@ export function useChats(props: ChatOptions) {
               activeStream.current = "";
               setStreamId("");
             }
-            patch({ turns: [...turns, turn] });
+            patch({ turns: [...turns, { ...turn, action }] });
           },
         });
       } catch (error) {
-        if (!started) patch({ retry: true });
+        if (!started && !action) patch({ retry: true });
         throw error;
       } finally {
         await queue.drain();
@@ -469,16 +563,27 @@ export function useChats(props: ChatOptions) {
 
   return {
     current: chat,
+    readingPositions,
+    storage,
+    clearActivity: () =>
+      setChats((prev) =>
+        prev.map((c) =>
+          c.transactions.length ? { ...c, activityStart: c.transactions.length } : c,
+        ),
+      ),
+    recheck: () => patch({ recovery: "check" }),
     chats,
     unsettled,
     selectChat,
     newChat,
+    branch,
     removeChat,
     renameChat,
     provider,
     config,
     info,
     price,
+    rateLabel,
     deposit,
     total,
     spent,
@@ -489,6 +594,7 @@ export function useChats(props: ChatOptions) {
     closed,
     open,
     canSend,
+    canRepeat,
     guarded,
     findings,
     inHistory,
@@ -503,7 +609,8 @@ export function useChats(props: ChatOptions) {
     change,
     busy,
     status,
-    pendingPrompt,
+    pendingPrompt: pending?.prompt ?? "",
+    pendingAction: pending?.action,
     streamId,
     stopping,
     send,

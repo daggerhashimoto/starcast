@@ -143,6 +143,27 @@
 .sc-point[aria-pressed="true"] .sc-orb:before {
   border-color: #06281a4d;
 }
+.sc-orbit-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+.sc-orb.sc-flight {
+  display: none;
+  position: fixed;
+  margin: 0;
+  inset: auto;
+  padding: 0;
+  pointer-events: none;
+  color: #d3fff0;
+  border-color: #bcffddbb;
+  box-shadow:
+    inset 1px 1px 5px #c9ffef5e,
+    0 0 28px #78ffcd52;
+}
+.sc-orb.sc-flight:popover-open {
+  display: grid;
+}
 .sc-orbit-label {
   position: absolute;
   white-space: nowrap;

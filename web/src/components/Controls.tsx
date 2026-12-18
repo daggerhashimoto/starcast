@@ -11,6 +11,7 @@ import {
 } from "react";
 import { stellarExpertTxUrl, truncateId } from "../config/contracts";
 import { Icon, type IconName } from "./Icon";
+import { useBackLayer } from "./chat/useBackLayer";
 
 // In a wide conversation the inspector shares the viewport with the chat.
 // Payment confirmations always use a native modal, including on desktop.
@@ -77,6 +78,7 @@ export function Sheet({
   const id = useId();
   const ref = useRef<HTMLDialogElement>(null);
   const dragStart = useRef<number | null>(null);
+  const dragVelocity = useRef({ y: 0, time: 0, speed: 0 });
   const rebound = useRef<Animation | null>(null);
   useLayoutEffect(() => {
     const el = ref.current!;
@@ -139,12 +141,17 @@ export function Sheet({
     if (!motion.length) end();
     else void Promise.allSettled(motion.map((a) => a.finished)).then(end);
   }
+  useBackLayer(!retiring, dismiss, compact ? 4 : 3);
 
   function finishDrag(distance = 0) {
     const el = ref.current;
     if (!el || dragStart.current === null) return;
     dragStart.current = null;
-    if (distance > 48) {
+    const swipe = dragVelocity.current;
+    if (
+      distance > 48 ||
+      (distance > 28 && performance.now() - swipe.time < 90 && swipe.speed > 0.9)
+    ) {
       dismiss();
       return;
     }
@@ -152,8 +159,8 @@ export function Sheet({
     el.style.removeProperty("transform");
     if (transform && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       rebound.current = el.animate([{ transform }, { transform: "none" }], {
-        duration: 230,
-        easing: "cubic-bezier(.16,1,.3,1)",
+        duration: 315,
+        easing: "cubic-bezier(.18,1.25,.25,1)",
       });
     }
   }
@@ -203,11 +210,19 @@ export function Sheet({
             if (!e.isPrimary || e.button !== 0) return;
             rebound.current?.cancel();
             dragStart.current = e.clientY;
+            dragVelocity.current = { y: e.clientY, time: performance.now(), speed: 0 };
             e.currentTarget.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
             if (!e.isPrimary || dragStart.current === null || !ref.current) return;
             const distance = Math.max(0, e.clientY - dragStart.current);
+            const last = dragVelocity.current;
+            const time = performance.now();
+            dragVelocity.current = {
+              y: e.clientY,
+              time,
+              speed: (e.clientY - last.y) / Math.max(1, time - last.time),
+            };
             ref.current.style.transform = `translateY(${distance}px)`;
           }}
           onLostPointerCapture={(e) => {

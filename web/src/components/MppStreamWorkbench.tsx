@@ -1,13 +1,15 @@
 import { lazy, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { formatStroopsToXlm as xlm } from "../config/contracts";
 import type { ChatController } from "../lib/useChats";
-import type { MppStreamReceiptEvent } from "../types/soroban";
+import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
 import { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
+import { ReplyActions } from "./chat/ReplyActions";
+import { useSearchJump } from "./chat/search";
 import type { Navigation } from "./chat/navigation";
 import "./MppStreamWorkbench.css";
 
@@ -19,22 +21,17 @@ interface ChatProps {
   offline: boolean;
 }
 
-function Receipt({
-  receipt,
-  chat,
-  nav,
-}: {
-  receipt: MppStreamReceiptEvent;
-  chat: ChatController;
-  nav: Navigation;
-}) {
-  const mismatch = receipt.bait_and_switch_tampered;
-  const selected = nav.panel === "receipt" && nav.receiptStream === receipt.stream_id;
+function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; nav: Navigation }) {
+  const { receipt, tokens } = turn;
+  const [wasLive] = useState(!receipt);
+  const mismatch = receipt?.bait_and_switch_tampered;
+  const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
   return (
     <button
-      className="sc-receipt"
-      aria-expanded={selected}
-      onClick={() => (selected ? nav.show(null) : nav.inspect(receipt.stream_id))}
+      className={receipt ? "sc-receipt" + (wasLive ? " is-signed" : "") : "sc-token-count"}
+      disabled={!receipt}
+      aria-expanded={receipt ? selected : undefined}
+      onClick={() => (selected ? nav.show(null) : nav.inspect(turn.streamId))}
     >
       <svg
         className="sc-ribbon"
@@ -47,6 +44,7 @@ function Receipt({
         {Array.from({ length: 16 }, (_, n) => (
           <path
             key={n}
+            style={{ animationDelay: n * (receipt ? 12 : -72) + "ms" }}
             d={`M${1 + n * 4.6} 18.5l3.75-15`}
             stroke={
               mismatch && Math.floor((receipt.tampered_layer ?? 0) / 3) === n
@@ -58,17 +56,36 @@ function Receipt({
           />
         ))}
       </svg>
-      <strong>{receipt.stopped ? "Stopped" : "Receipt"}</strong>
-      <i />
+      {receipt && (
+        <>
+          <strong>{receipt.stopped ? "Stopped" : "Receipt"}</strong>
+          <i />
+        </>
+      )}
       <span>
-        {receipt.turn_tokens.toLocaleString()} {receipt.turn_tokens === 1 ? "token" : "tokens"}
+        {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>{xlm(receipt.turn_amount_stroops)} XLM</span>
-      <Icon name="down" size={12} className="sc-next" />
-      <span className="sr-only">
-        Reply {receipt.turn_index} receipt · Channel {String(chat.current.channel?.channelId)}
-      </span>
+      <span>{xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * chat.price)} XLM</span>
+      {receipt && (
+        <>
+          <Icon name="down" size={12} className="sc-next" />
+          <span className="sr-only">
+            Reply {receipt.turn_index} receipt · Channel {String(chat.current.channel?.channelId)}
+          </span>
+        </>
+      )}
     </button>
+  );
+}
+
+function Balance({ value }: { value: bigint }) {
+  const digits = xlm(value);
+  return (
+    <span className="sc-balance">
+      {Array.from(digits, (digit, index) => (
+        <span key={`${digits.length - index}-${digit}`}>{digit}</span>
+      ))}
+    </span>
   );
 }
 
@@ -81,6 +98,22 @@ function Assistant({ working = false }: { working?: boolean }) {
   );
 }
 
+function RepeatNote({
+  action,
+  previous,
+}: {
+  action: NonNullable<ChatTurn["action"]>;
+  previous: number;
+}) {
+  const regenerate = action === "regenerate";
+  return (
+    <div className="sc-action-note">
+      <Icon name={regenerate ? "again" : "onward"} size={15} />
+      {regenerate ? "New version of reply" : "Continued from reply"} {previous}
+    </div>
+  );
+}
+
 function Conversation({
   chat,
   nav,
@@ -90,33 +123,47 @@ function Conversation({
   nav: Navigation;
   editor: DraftActions;
 }) {
-  const { turns } = chat.current;
+  const { turns, context, source, uid } = chat.current;
+  const { readingPositions } = chat;
   const thread = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(!readingPositions.current.has(uid));
+  const lastAutoScroll = useRef(-1);
   const [showJump, setShowJump] = useState(false);
   const [menu, setMenu] = useState("");
   function jump() {
+    readingPositions.current.delete(uid);
     follow.current = true;
     const el = thread.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      lastAutoScroll.current = el.scrollTop;
+    }
     setShowJump(false);
   }
   useLayoutEffect(() => {
     const el = thread.current!;
     const body = content.current!;
+    const offset = readingPositions.current.get(uid);
+    if (offset !== undefined) {
+      el.scrollTop = offset;
+      setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight >= 68);
+    }
     // Follow a live answer until the reader scrolls back to a previous message.
     const observer = new ResizeObserver(() => {
-      if (follow.current) el.scrollTop = el.scrollHeight;
+      if (!follow.current) return;
+      el.scrollTop = el.scrollHeight;
+      lastAutoScroll.current = el.scrollTop;
     });
     observer.observe(body);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [readingPositions, uid]);
   useLayoutEffect(() => {
     if (chat.pendingPrompt) jump();
   }, [chat.pendingPrompt]);
   const { reuse } = editor;
+  useSearchJump(nav.match, thread, follow);
   return (
     <div className="sc-log-frame">
       <div
@@ -128,11 +175,34 @@ function Conversation({
         aria-live="off"
         onScroll={(e) => {
           const el = e.currentTarget;
+          // A scroll event from the previous token can arrive after the next
+          // paragraph has grown. It isn't a request to stop following.
+          if (follow.current && Math.abs(el.scrollTop - lastAutoScroll.current) < 1) return;
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 68;
+          lastAutoScroll.current = -1;
+          if (follow.current) readingPositions.current.delete(uid);
+          else readingPositions.current.set(uid, el.scrollTop);
           setShowJump(!follow.current);
         }}
       >
         <div className="sc-thread-content" ref={content}>
+          {context.map((turn, i) => (
+            <article className="sc-context" key={i} aria-label={`Earlier turn ${i + 1}`}>
+              <div className="sc-user">
+                <p dir="auto">{turn.prompt}</p>
+              </div>
+              <Assistant />
+              <Suspense fallback={<div className="sc-plain">{turn.answer}</div>}>
+                <Answer text={turn.answer} />
+              </Suspense>
+            </article>
+          ))}
+          {context.length > 0 && (
+            <div className="sc-origin">
+              <Icon name={source ? "branch" : "history"} size={16} />
+              <span>{source ? `Branched from ${source}` : "Saved conversation"}</span>
+            </div>
+          )}
           {turns.map((turn, i) => {
             const streaming = chat.streamId === turn.streamId;
             return (
@@ -141,36 +211,40 @@ function Conversation({
                 aria-label={`Turn ${i + 1}`}
                 className={streaming ? "is-streaming" : undefined}
               >
-                <div className="sc-user">
-                  <span className="sr-only">You</span>
-                  <button
-                    className="sc-user-bubble"
-                    dir="auto"
-                    aria-expanded={menu === turn.streamId}
-                    onClick={() => setMenu(menu === turn.streamId ? "" : turn.streamId)}
-                    onBlur={() => setMenu("")}
-                  >
-                    {turn.prompt}
-                  </button>
-                  <div className="sc-user-tools">
-                    <CopyButton value={turn.prompt} label="Copy prompt" />
-                    {chat.open && (
-                      <button
-                        className="sc-icon-button"
-                        onClick={() => reuse(turn.prompt)}
-                        title="Edit as a new message"
-                        aria-label="Edit as a new message"
-                        disabled={chat.busy}
-                      >
-                        <Icon name="edit" size={15} />
-                      </button>
-                    )}
+                {turn.action ? (
+                  <RepeatNote action={turn.action} previous={i} />
+                ) : (
+                  <div className="sc-user">
+                    <span className="sr-only">You</span>
+                    <button
+                      className="sc-user-bubble"
+                      dir="auto"
+                      aria-expanded={menu === turn.streamId}
+                      onClick={() => setMenu(menu === turn.streamId ? "" : turn.streamId)}
+                      onBlur={() => setMenu("")}
+                    >
+                      {turn.prompt}
+                    </button>
+                    <div className="sc-user-tools">
+                      <CopyButton value={turn.prompt} label="Copy prompt" />
+                      {chat.open && (
+                        <button
+                          className="sc-icon-button"
+                          onClick={() => reuse(turn.prompt)}
+                          title="Edit as a new message"
+                          aria-label="Edit as a new message"
+                          disabled={chat.busy}
+                        >
+                          <Icon name="edit" size={15} />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
+                )}
                 <Assistant working={streaming} />
                 {turn.answer ? (
                   <Suspense fallback={<div className="sc-plain">{turn.answer}</div>}>
-                    <Answer text={turn.answer} />
+                    <Answer text={turn.answer} streaming={streaming} />
                   </Suspense>
                 ) : (
                   <p className="sc-muted">
@@ -181,21 +255,18 @@ function Conversation({
                         : "Connection interrupted."}
                   </p>
                 )}
-                {turn.receipt ? (
+                {turn.receipt || streaming ? (
                   <>
                     <div className="sc-answer-tools">
-                      <Receipt receipt={turn.receipt} chat={chat} nav={nav} />
-                      <CopyButton value={turn.answer} label="Copy answer" />
-                      <button
-                        className="sc-icon-button sc-desktop-only"
-                        title="Hashes and vouchers"
-                        aria-label="Hashes and vouchers"
-                        onClick={() => nav.inspect(turn.streamId, "vouchers")}
-                      >
-                        <Icon name="more" size={17} />
-                      </button>
+                      <TurnMeter turn={turn} chat={chat} nav={nav} />
+                      {turn.receipt && (
+                        <>
+                          <CopyButton value={turn.answer} label="Copy answer" />
+                          <ReplyActions chat={chat} nav={nav} turn={turn} index={i} />
+                        </>
+                      )}
                     </div>
-                    {turn.receipt.bait_and_switch_tampered && (
+                    {turn.receipt?.bait_and_switch_tampered && (
                       <div className="sc-tamper">
                         <Icon name="disputedRow" size={18} />
                         <span>
@@ -214,11 +285,6 @@ function Conversation({
                       </div>
                     )}
                   </>
-                ) : streaming ? (
-                  <div className="sc-token-count">
-                    <Icon name="meter" size={16} />
-                    {turn.tokens} tokens · {xlm(BigInt(turn.tokens) * chat.price)} XLM
-                  </div>
                 ) : (
                   <div className="sc-recovery" role="alert">
                     <strong>
@@ -254,9 +320,13 @@ function Conversation({
           })}
           {chat.pendingPrompt && (
             <article>
-              <div className="sc-user">
-                <p dir="auto">{chat.pendingPrompt}</p>
-              </div>
+              {chat.pendingAction ? (
+                <RepeatNote action={chat.pendingAction} previous={turns.length} />
+              ) : (
+                <div className="sc-user">
+                  <p dir="auto">{chat.pendingPrompt}</p>
+                </div>
+              )}
               <Assistant working />
               <div className="sc-progress">
                 <Icon name="loading" className="sc-spin" size={16} />
@@ -273,6 +343,7 @@ function Conversation({
           title="Jump to latest"
           aria-label="Jump to latest"
         >
+          <span>Latest</span>
           <Icon name="arrowDown" size={17} />
         </button>
       )}
@@ -293,11 +364,22 @@ function Thread({
   const hasReceipt = !!chat.lastTurn?.receipt;
   const missing = chat.lastTurn && !hasReceipt && !chat.streamId;
   const settling = !!settlement && !chat.closed;
+  const depleted =
+    chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
   return (
-    <section className="sc-live">
+    <section className="sc-live" aria-busy={chat.busy}>
       <h1 className="sr-only">Chat with Qwen3</h1>
       <div className="sc-chat-bar">
-        <button className="sc-channel-key" onClick={() => nav.show("channel")} disabled={!channel}>
+        <button
+          className="sc-channel-key"
+          aria-label={
+            chat.open && !missing && !chat.current.syncPending
+              ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
+              : undefined
+          }
+          onClick={() => nav.show("channel")}
+          disabled={!channel && !!chat.pendingPrompt}
+        >
           <Icon name="channel" size={18} />
           {channel ? (
             <>
@@ -307,24 +389,38 @@ function Thread({
               <span
                 className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
               >
-                {chat.closed
-                  ? "Settled"
-                  : settling
-                    ? "Closing"
-                    : chat.current.syncPending
-                      ? "Sync pending"
-                      : missing
-                        ? `${chat.total} tokens metered`
-                        : `${xlm(chat.remaining)} XLM left`}
+                {chat.closed ? (
+                  "Settled"
+                ) : settling ? (
+                  "Closing"
+                ) : chat.current.recovery ? (
+                  chat.current.recovery === "check" ? (
+                    "Checking…"
+                  ) : (
+                    "Unverified"
+                  )
+                ) : chat.current.syncPending ? (
+                  "Sync pending"
+                ) : missing ? (
+                  `${chat.total} tokens metered`
+                ) : (
+                  <>
+                    <Balance value={chat.remaining} /> XLM left
+                  </>
+                )}
               </span>
               <Icon name="down" size={13} />
             </>
-          ) : (
+          ) : chat.pendingPrompt ? (
             "Opening channel"
+          ) : (
+            <span>
+              New deposit · {chat.current.depositInput} XLM <Icon name="down" size={12} />
+            </span>
           )}
         </button>
         <div className="sc-row">
-          {channel && !settlement && (
+          {channel && !settlement && !depleted && !chat.current.recovery && (
             <button
               className="sc-text-action sc-top-up"
               disabled={chat.busy}
@@ -335,6 +431,8 @@ function Thread({
             </button>
           )}
           {channel &&
+            !depleted &&
+            !chat.current.recovery &&
             (settlement ? (
               <button className="sc-button" onClick={() => nav.go("settlement")}>
                 <Icon name="proof" size={16} />
@@ -361,6 +459,17 @@ function Thread({
           </button>
         </div>
       </div>
+      {nav.match && nav.match.index >= 0 && (
+        <div className="sc-result-back sc-split">
+          <button className="sc-text-action sc-mint" onClick={nav.returnToResults}>
+            <Icon name="send" className="sc-back" size={15} /> Search results
+          </button>
+          <span dir="auto">{nav.match.query}</span>
+          <button aria-label="Dismiss search" className="sc-icon-button" onClick={nav.clearMatch}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+      )}
       <Conversation chat={chat} nav={nav} editor={editor} />
       <div className="sc-chat-foot" ref={footer}>
         <div
@@ -385,7 +494,20 @@ function Thread({
             )
           )}
         </div>
-        {settlement ? (
+        {chat.current.recovery ? (
+          <div className="sc-closed" role="status">
+            {chat.current.recovery === "check" ? (
+              "Checking your channel on Stellar…"
+            ) : (
+              <>
+                <p>Couldn’t verify the saved channel. Payments are paused.</p>
+                <button className="sc-button" onClick={chat.recheck}>
+                  Check again
+                </button>
+              </>
+            )}
+          </div>
+        ) : settlement ? (
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
             <p>{chat.closed ? "This channel has settled." : "Your channel is closing."}</p>
@@ -398,6 +520,34 @@ function Thread({
               <Icon name="send" />
             </button>
           </div>
+        ) : depleted ? (
+          <div className="sc-glass">
+            <div className="sc-entry sc-low">
+              <div>
+                <strong role="status">
+                  <Icon name="channel" size={17} />
+                  {chat.remaining === 0n ? "Deposit used up" : "Balance below one token"}
+                </strong>
+                <p>
+                  {chat.current.draft ? "Your draft is saved. " : ""}
+                  {hasReceipt
+                    ? "Top up to keep chatting, or settle now."
+                    : "Top up to finish a reply before settling."}
+                </p>
+                <ChatError chat={chat} nav={nav} />
+              </div>
+              <div className="sc-split">
+                {hasReceipt && (
+                  <button className="sc-button" onClick={() => nav.show("settle")}>
+                    {chat.tampered ? "Dispute" : "Settle"}
+                  </button>
+                )}
+                <button className="sc-primary" onClick={() => nav.show("topup")}>
+                  Review top-up <Icon name="send" size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
         ) : (
           <Composer chat={chat} nav={nav} editor={editor} offline={offline} />
         )}
@@ -408,7 +558,7 @@ function Thread({
 
 export function MppStreamWorkbench(props: ChatProps) {
   const { chat } = props;
-  const inChat = !!(chat.current.channel || chat.pendingPrompt);
+  const inChat = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
   const { depart, departure, footer } = useChatEntrance(inChat, chat);
   return (
     <>

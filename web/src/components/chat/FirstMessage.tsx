@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import { parseDeposit, replyCap } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
@@ -18,7 +18,7 @@ interface ReviewProps {
 export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?: boolean }) {
   const [value, setValue] = useState(chat.current.depositInput);
   const proposed = parseDeposit(value);
-  const valid = proposed >= chat.price;
+  const valid = proposed > 0n && proposed >= chat.price;
   return (
     <Sheet title="Change deposit" compact nested={nested} onClose={onClose}>
       <p>
@@ -50,10 +50,18 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
         </div>
         {!valid && (
           <p className="sc-small sc-gold" role="alert">
-            Enter at least {xlm(chat.price)} XLM, with up to 7 decimal places.
+            Enter {chat.price ? `at least ${xlm(chat.price)} XLM` : "a positive amount"}, with up to
+            7 decimal places.
           </p>
         )}
       </div>
+      <p className="sc-small" aria-live="polite">
+        {chat.price && valid
+          ? `This covers up to ${(proposed / chat.price).toLocaleString("en-US")} tokens at ${chat.rateLabel} each.`
+          : !chat.price
+            ? "The provider must confirm the rate before you can send."
+            : null}
+      </p>
       <dl>
         <Fact label="Current deposit">{amount(chat.deposit)} XLM</Fact>
         <Fact label="Proposed deposit">
@@ -90,7 +98,9 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
         <Fact label="New rate">
           <span className="sc-gold">{xlm(change.current)} XLM</span>
         </Fact>
-        <Fact label={`Maximum for ${limit} tokens`}>
+        <Fact
+          label={`Maximum for ${replyCap(limit, change.current, chat.deposit) / change.current} tokens`}
+        >
           {xlm(replyCap(limit, change.current, chat.deposit))} XLM
         </Fact>
       </dl>
@@ -105,6 +115,39 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
   );
 }
 
+function MessagePreview({ text }: { text: string }) {
+  const content = useRef<HTMLSpanElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const el = content.current!;
+    const measure = () => {
+      if (!expanded) setClipped(el.scrollHeight > el.clientHeight + 1);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, expanded]);
+  return (
+    <div className="sc-quote sc-message-preview">
+      <span ref={content} dir="auto" className={expanded ? "" : "is-clamped"}>
+        {text}
+      </span>
+      {clipped && (
+        <button
+          className="sc-text-action sc-mint"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "Show less" : "Show full message"}
+          <Icon name="down" size={13} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function FirstMessage({
   chat,
   onClose,
@@ -116,6 +159,7 @@ export function FirstMessage({
   const price = chat.price;
   const lock = amount(chat.deposit);
   const cap = replyCap(settings.maxTokens, price, chat.deposit);
+  const tokens = price ? Number(cap / price) : 0;
   if (change) return <DepositSheet nested chat={chat} onClose={() => setChange(false)} />;
   return (
     <Sheet
@@ -127,9 +171,14 @@ export function FirstMessage({
       compact
       onClose={onClose}
     >
-      <div className="sc-quote" dir="auto">
-        {chat.findings.length ? "Sensitive message hidden" : draft.trim()}
-      </div>
+      <MessagePreview text={chat.findings.length ? "Sensitive message hidden" : draft.trim()} />
+      {chat.current.context.length > 0 && (
+        <p className="sc-small sc-context-info">
+          This opens a separate channel. The provider will see {chat.current.context.length} earlier{" "}
+          {chat.current.context.length === 1 ? "reply and its prompt" : "replies and their prompts"}
+          .
+        </p>
+      )}
       <section className="sc-cap">
         <div className="sc-split">
           <h3>
@@ -144,23 +193,37 @@ export function FirstMessage({
             <Icon name="down" size={13} />
           </button>
         </div>
-        <p>
-          When you settle, the provider gets paid for the tokens you used. The rest returns to your
-          wallet.
-        </p>
+        <p>Pay per token. Settle to get the unused balance back.</p>
         <dl>
-          <Fact label="Rate per token">{xlm(price)} XLM</Fact>
-          <Fact label="Reply limit">{settings.maxTokens} tokens</Fact>
+          <Fact label="Available for this reply">
+            {price ? `${tokens} ${tokens === 1 ? "token" : "tokens"}` : chat.rateLabel}
+          </Fact>
+          <div className="sc-capacity" aria-hidden="true">
+            <i style={{ width: (100 * tokens) / settings.maxTokens + "%" }} />
+          </div>
+          {price > 0n && tokens < settings.maxTokens && (
+            <div className="sc-caption">
+              This deposit covers {tokens} of {settings.maxTokens} tokens.
+            </div>
+          )}
           <Fact label="Maximum for this reply">
-            <span className="sc-mint">{xlm(cap)} XLM</span>
+            <span className="sc-mint">{price ? xlm(cap) + " XLM" : "—"}</span>
           </Fact>
         </dl>
-        {cap === 0n && (
+        {cap === 0n && price > 0n && (
           <p className="sc-gold" role="alert">
             Increase your deposit to cover at least one token.
           </p>
         )}
-        <div className="sc-caption">Stellar network fees are separate.</div>
+        <div className="sc-caption">
+          {price ? (
+            <>
+              <span>{chat.rateLabel}</span> per token · Network fees extra
+            </>
+          ) : (
+            "Waiting for a confirmed rate."
+          )}
+        </div>
       </section>
       <div className="sc-notes">
         <div>
@@ -170,8 +233,13 @@ export function FirstMessage({
         <div>
           <Icon name="chats" size={17} />
           <span>
-            <strong>Keep this tab open until you settle.</strong> Reloading clears the vouchers
-            needed to close the channel.
+            {chat.storage.unavailable ? (
+              <strong>Don’t reload or close this tab before settling. Recovery is off.</strong>
+            ) : (
+              <>
+                <strong>Settle before closing this tab.</strong> Your vouchers stay here.
+              </>
+            )}
           </span>
         </div>
         {settings.fraud && (

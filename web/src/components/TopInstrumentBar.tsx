@@ -37,10 +37,10 @@ export function TopInstrumentBar({ nav, wallet, orbit }: TopInstrumentBarProps) 
       <nav className="sc-header-right" aria-label="Starcast navigation">
         <button
           className="sc-desktop-nav"
-          aria-label={nav.panel === "history" ? "Collapse chats" : "Open chats"}
-          aria-expanded={nav.panel === "history"}
+          aria-label={nav.panel === "history" || nav.pinned ? "Collapse chats" : "Open chats"}
+          aria-expanded={nav.panel === "history" || nav.pinned}
           title="Search chats (⌘ K or Ctrl K)"
-          onClick={() => toggle("history")}
+          onClick={() => (nav.pinned ? nav.togglePin?.() : toggle("history"))}
         >
           <Icon name="chats" size={17} />
           Chats

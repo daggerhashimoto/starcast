@@ -9,6 +9,7 @@ import {
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
+import { useBackLayer } from "./useBackLayer";
 import { Icon, type IconName } from "../Icon";
 import { Backdrop } from "./Backdrop";
 import { amount } from "./Composer";
@@ -40,7 +41,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
   const { channel, vouchers, settings, settlement } = chat.current;
   const channelName = channel ? "Channel #" + channel.channelId : "Payment channel";
   const interval = "Every " + settings.cadence + " tokens";
-  const rate = xlm(chat.price) + " XLM";
+  const rate = chat.rateLabel;
   return {
     model: {
       label: "Language model",
@@ -79,7 +80,10 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
           facts: [
             ["Price per token", rate],
-            ["Token capacity", (chat.deposit / chat.price).toLocaleString("en-US")],
+            [
+              "Token capacity",
+              chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
+            ],
             ["Gas per token", "0"],
           ],
           action: "Set deposit",
@@ -289,6 +293,72 @@ export function Orbit({
   const detail = selected !== "chat" && destinations(chat, nav)[selected];
   const tool = tools.find((t) => t.id === selected)!;
   const sheet = !!view || compact;
+  const details = useRef<HTMLDivElement>(null);
+  const flight = useRef<HTMLSpanElement>(null);
+  const flyNext = useRef(false);
+  useLayoutEffect(() => {
+    const root = details.current;
+    const orb = flight.current;
+    const fly = flyNext.current;
+    flyNext.current = false;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    if (!fly || !root || !orb?.showPopover || !orb.animate || reduced.matches) return;
+    const dialog = root.closest("dialog");
+    const track = view ? dialog : root.closest(".sc-home");
+    const point = track?.querySelector('.sc-point[aria-pressed="true"] .sc-orb');
+    const anchor = view
+      ? root.querySelector(".sc-orbit-caption .sc-icon")
+      : dialog
+        ? dialog.querySelector("header h2 .sc-icon")
+        : root.querySelector(".sc-orbit-heading > .sc-icon");
+    if (!anchor || !point) return;
+    const from = point.getBoundingClientRect();
+    const to = anchor.getBoundingClientRect();
+    // The mobile sheet starts below the viewport. Land at the final heading,
+    // even on frames where the sheet is still moving into view.
+    const shift = dialog ? getComputedStyle(dialog).transform : "none";
+    const dy = shift === "none" ? 0 : new DOMMatrixReadOnly(shift).m42;
+    const x = to.left + to.width / 2 - from.left - from.width / 2;
+    const y = to.top + to.height / 2 - dy - from.top - from.height / 2;
+    const duration = Math.min(530, 310 + Math.hypot(x, y) * 0.22);
+    Object.assign(orb.style, {
+      left: from.left + "px",
+      top: from.top + "px",
+      width: from.width + "px",
+      height: from.height + "px",
+    });
+    orb.showPopover();
+    const path = orb.animate(
+      [
+        { transform: "none", opacity: 0.97 },
+        {
+          transform: `translate(${x * 0.53}px,${y * 0.48 - Math.min(50, Math.abs(x) * 0.09)}px) scale(.77)`,
+          opacity: 0.92,
+          offset: 0.52,
+        },
+        { transform: `translate(${x}px,${y}px) scale(.44)`, opacity: 0 },
+      ],
+      { duration, easing: "cubic-bezier(.3,.66,.17,1)" },
+    );
+    const reveal = anchor.animate(
+      [{ opacity: 0 }, { opacity: 0, offset: 0.53 }, { opacity: 1 }],
+      duration,
+    );
+    const finish = () => {
+      path.cancel();
+      reveal.cancel();
+      if (orb.matches(":popover-open")) orb.hidePopover();
+    };
+    path.onfinish = finish;
+    window.addEventListener("resize", finish);
+    reduced.addEventListener("change", finish);
+    return () => {
+      window.removeEventListener("resize", finish);
+      reduced.removeEventListener("change", finish);
+      finish();
+    };
+  }, [selected, sheet, view]);
+  useBackLayer(!sheet && !!detail && !leaving, () => select("chat"), 2);
   const returnToInput = useRef(false);
   useLayoutEffect(() => {
     if (returnToInput.current && selected === "chat") {
@@ -306,6 +376,7 @@ export function Orbit({
     // If a tool is open, the composer needs to become visible first.
     if (id === "chat" && selected === "chat") focusDraft?.();
     returnToInput.current = id === "chat" && selected !== "chat";
+    flyNext.current = id !== "chat" && id !== selected;
     setSelected(id);
   }
   useEffect(() => {
@@ -345,7 +416,10 @@ export function Orbit({
   });
   const live = view && selected === "channel" && chat.open;
   const content = detail && (
-    <div className="sc-orbit-detail" key={selected}>
+    <div className="sc-orbit-detail" key={selected} ref={details}>
+      <span ref={flight} popover="manual" className="sc-orb sc-flight" aria-hidden="true">
+        <Icon name={tool.icon} size={23} />
+      </span>
       {!sheet && (
         <div className="sc-orbit-heading">
           <Icon name={tool.icon} size={23} />
@@ -365,7 +439,10 @@ export function Orbit({
         <img alt="" className="sc-orbit-art" src={`/starcast/${selected}.svg`} />
       )}
       <div className="sc-split">
-        <strong>{detail.label}</strong>
+        <strong className="sc-orbit-caption">
+          {view && <Icon name={tool.icon} size={16} />}
+          {detail.label}
+        </strong>
         {live && <span className="sc-mint sc-small">Open</span>}
       </div>
       <h2>{detail.title}</h2>

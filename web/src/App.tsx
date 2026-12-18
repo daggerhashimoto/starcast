@@ -1,9 +1,13 @@
 import "./styles/starcast.css";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useChats } from "./lib/useChats";
-import { InlinePanels } from "./components/Controls";
+import { InlinePanels, Sheet } from "./components/Controls";
+import { Star } from "./components/Icon";
 import { ChatPanels } from "./components/chat/ChatPanels";
+import { ChatList } from "./components/chat/ChatList";
+import type { Match } from "./components/chat/search";
 import { OrbitDialog } from "./components/chat/Orbit";
+import { useBackLayer } from "./components/chat/useBackLayer";
 import { SettlementView } from "./components/chat/SettlementView";
 import type { MainView, Navigation, Panel } from "./components/chat/navigation";
 import "./styles/reports.css";
@@ -91,15 +95,33 @@ export function App() {
   const [config, setConfig] = useState<ContractConfig>(() => loadContractConfig());
   const [activeView, setActiveView] = useState<MainView>("stream");
   const [panel, setPanel] = useState<Panel | null>(null);
+  const [match, setMatch] = useState<Match>();
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [pin, setPin] = useState(() => {
+    try {
+      return localStorage.getItem("starcast.sidebar") === "pinned";
+    } catch {
+      return false;
+    }
+  });
   const [receiptStream, setReceiptStream] = useState<string>();
   const [recordFrom, setRecordFrom] = useState<Navigation["recordFrom"]>("stream");
   const [desktop, setDesktop] = useState(() => window.matchMedia(desktopQuery).matches);
+  const [wide, setWide] = useState(() => window.matchMedia("(min-width:1420px)").matches);
   const [startPage, setStartPage] = useState(0);
   useEffect(() => {
     const query = window.matchMedia(desktopQuery);
-    const update = () => setDesktop(query.matches);
+    const bothSides = window.matchMedia("(min-width:1420px)");
+    const update = () => {
+      setDesktop(query.matches);
+      setWide(bothSides.matches);
+    };
     query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
+    bothSides.addEventListener("change", update);
+    return () => {
+      query.removeEventListener("change", update);
+      bothSides.removeEventListener("change", update);
+    };
   }, []);
   // Some mobile browsers pan the visual viewport instead of resizing the
   // page for a keyboard. Keep the dock and sheets inside the visible area.
@@ -517,6 +539,23 @@ export function App() {
     mppProbe,
     getSignerOrAutoFund,
     getVoucherKeypair,
+    recoveryKeys: {
+      session: sessionKeypairRef.current,
+      extension: varialVoucherKeypairRef.current,
+    },
+    onRestore(buyer, entries) {
+      if (entries.length) setTxLog(entries);
+      if (buyer?.mode === "freighter") {
+        setWallet((prev) => ({
+          ...prev,
+          mode: buyer.mode,
+          address: buyer.address,
+          balanceXlm: null,
+          balanceStroops: null,
+        }));
+        void refreshBalanceForAddress(buyer.address, config.rpcUrl);
+      }
+    },
     onBalanceRefresh: refreshBalance,
     onLogTx: appendTxLog,
     onReprobeAll: handleReprobeAll,
@@ -525,9 +564,21 @@ export function App() {
       setActiveView("settlement");
     },
   });
-  const thread = !!(chat.current.channel || chat.pendingPrompt);
+  const thread = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
   const inline = desktop && activeView === "stream" && thread;
-  const inspector = inline && panel && panel !== "settle" && panel !== "topup";
+  const inspector =
+    inline && panel && panel !== "settle" && panel !== "topup" && panel !== "commands";
+  const pinned = inline && pin && panel !== "history" && (!inspector || wide);
+  const searchChats = useCallback(() => {
+    const search = document.querySelector<HTMLInputElement>(".sc-chats input[type=search]");
+    if (search) {
+      search.focus();
+      search.select();
+    } else {
+      setHistoryQuery("");
+      setPanel("history");
+    }
+  }, []);
   const go = useCallback(
     (view: MainView) => {
       if (view === "record" && activeView !== "record") {
@@ -537,6 +588,7 @@ export function App() {
       }
       setPanel(null);
       setReceiptStream(undefined);
+      setMatch(undefined);
       setActiveView(view);
       if (view === "stream" && !thread) setStartPage((page) => page + 1);
       window.scrollTo(0, 0);
@@ -551,12 +603,35 @@ export function App() {
   const nav: Navigation = {
     go,
     panel,
+    match: match?.uid === chat.current.uid ? match : undefined,
+    historyQuery,
+    returnToResults() {
+      setHistoryQuery(match?.query ?? "");
+      setMatch(undefined);
+      if (pinned) searchChats();
+      else setPanel("history");
+    },
+    clearMatch: () => setMatch(undefined),
+    searchChats,
+    pinned,
+    togglePin: inline
+      ? () => {
+          setPin(!pinned);
+          setPanel(null);
+          try {
+            localStorage.setItem("starcast.sidebar", pinned ? "collapsed" : "pinned");
+          } catch {
+            /* The sidebar still works in this tab. */
+          }
+        }
+      : undefined,
     receiptStream,
     inspect: (id, target = "receipt") => {
       setReceiptStream(id);
       setPanel(target);
     },
     show(next) {
+      if (next === "history") setHistoryQuery("");
       if (!(next === "vouchers" && panel === "receipt")) setReceiptStream(undefined);
       setPanel(next);
     },
@@ -566,9 +641,10 @@ export function App() {
       if (recordFrom === "activity") setPanel("activity");
     },
     newChat,
-    selectChat: (id) => {
+    selectChat: (id, hit) => {
       chat.selectChat(id);
       go("stream");
+      setMatch(hit);
     },
     settle: () => {
       const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastTurn?.receipt;
@@ -578,6 +654,11 @@ export function App() {
     },
   };
   const locked = chat.unsettled > 0;
+  useBackLayer(!!nav.match && nav.match.index >= 0, nav.returnToResults, 2);
+  useBackLayer(activeView !== "stream", () => {
+    if (activeView === "record") nav.backFromRecord();
+    else go("stream");
+  });
   const busy = chat.busy || wallet.busy;
   useEffect(() => {
     if (activeView === "archive") return;
@@ -590,13 +671,10 @@ export function App() {
         document.querySelector("dialog:modal")
       )
         return;
-      if (event.key.toLowerCase() === "k" && !event.shiftKey) {
+      if (event.key.toLowerCase() === "k") {
         event.preventDefault();
-        const search = document.querySelector<HTMLInputElement>(".sc-chats input[type=search]");
-        if (search) {
-          search.focus();
-          search.select();
-        } else setPanel("history");
+        if (event.shiftKey) setPanel("commands");
+        else searchChats();
       }
       if (event.key.toLowerCase() === "o" && event.shiftKey && !busy) {
         event.preventDefault();
@@ -605,17 +683,55 @@ export function App() {
     };
     window.addEventListener("keydown", shortcuts);
     return () => window.removeEventListener("keydown", shortcuts);
-  }, [activeView, busy, panel, newChat]);
+  }, [activeView, busy, panel, newChat, searchChats]);
+  if (!chat.storage.ready)
+    return (
+      <div ref={app} className="sc-loading" role="status">
+        <Star size={38} />
+        <span className="sr-only">Opening Starcast…</span>
+      </div>
+    );
   return (
     <div
       ref={app}
-      className={`sc-app view-${activeView}${activeView === "stream" && !thread ? " is-welcome" : ""}`}
+      className={`sc-app view-${activeView}${activeView === "stream" && !thread ? " is-welcome" : ""}${pinned ? " has-sidebar" : ""}`}
     >
       <TopInstrumentBar
         nav={nav}
         wallet={wallet}
         orbit={activeView !== "archive" && (activeView !== "stream" || thread)}
       />
+      {chat.storage.blocked ? (
+        <Sheet compact title="Recovery paused" icon="guard" onClose={chat.storage.dismiss}>
+          <p>{chat.storage.notice}</p>
+          <p>
+            No payments were sent. If you start fresh, new chats will stay in memory only until you
+            reload.
+          </p>
+          <div className="sc-actions">
+            <button className="sc-text-action" onClick={chat.storage.dismiss}>
+              Start fresh
+            </button>
+            <button className="sc-primary" onClick={() => location.reload()}>
+              Try again
+            </button>
+          </div>
+        </Sheet>
+      ) : (
+        chat.storage.notice && (
+          <div className="sc-storage-warning sc-main" role="alert">
+            {chat.storage.notice}
+            <button className="sc-text-action" onClick={chat.storage.dismiss}>
+              Dismiss
+            </button>
+          </div>
+        )
+      )}
+      {pinned && (
+        <div className="sc-sidebar sc-main">
+          <ChatList chat={chat} nav={nav} />
+        </div>
+      )}
       {activeView === "stream" ? (
         <main className={`sc-main${inspector ? " with-inspector" : ""}`}>
           <MppStreamWorkbench key={startPage} chat={chat} nav={nav} offline={chat.offline} />
@@ -676,7 +792,10 @@ export function App() {
               entries={txLog}
               chats={chat.chats}
               onClose={() => setPanel(null)}
-              onClear={() => setTxLog([])}
+              onClear={() => {
+                chat.clearActivity();
+                setTxLog([]);
+              }}
               onRecord={() => go("record")}
             />
           ) : panel ? (

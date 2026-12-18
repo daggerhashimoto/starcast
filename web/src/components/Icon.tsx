@@ -1,6 +1,11 @@
 // The second path is the inset mint facet of each Starcast symbol.
 type Drawing = readonly [edge: string, facet?: string, detail?: string | null, style?: "line"];
 const drawings = {
+  branch: ["M5 3v11l6 6h8M15 16l4 4-4 2", "M5 14l7-8h8M16 2l4 4-4 4", null, "line"],
+  again: ["M21 11a9 9 0 0 0-15-5L3 9M3 13a9 9 0 0 0 15 5l3-3", "M3 3v6h6m6 6h6v6", null, "line"],
+  onward: ["M3 5l11 7-11 7Z", "M13 5l8 7-8 7", null, "line"],
+  wrap: ["M3 5h17M3 11h13a4 4 0 0 1 0 8h-5M3 17h3", "m14 15-4 4 4 3", null, "line"],
+  commands: ["M8 8V5a3 3 0 1 0-3 3h14a3 3 0 1 0-3-3v14a3 3 0 1 0 3-3H5a3 3 0 1 0 3 3V8", "M9 9h6v6H9Z"],
   acknowledged: ["M3 7V4l6-3h9v12.5l-6 3H3V7ZM6 7h8M6 10h5", "M8 19v2h7l6-3v-9h-1", null, "line"],
   validSignature: [
     "M2 8V5l6-3h6M2 18h3l3-7 1.5 5 2.5-3 1 1M22 9V4l-2-2",

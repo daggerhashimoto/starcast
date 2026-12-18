@@ -1,6 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
@@ -58,7 +57,16 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
   );
   const close = () => setDialog(null);
   const { draft, settings, channel } = chat.current;
-  const visibleDraft = chat.pendingPrompt ? "" : draft;
+  const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
+  const visibleDraft = sendingDraft ? "" : draft;
+  useLayoutEffect(() => {
+    if (nav.match?.field !== "draft" || !input.current) return;
+    const field = input.current;
+    const start = field.value.toLowerCase().indexOf(nav.match.query.toLowerCase());
+    if (start < 0) return;
+    field.focus();
+    field.setSelectionRange(start, start + nav.match.query.length);
+  }, [nav.match, input]);
   const previousBusy = useRef(false);
   useLayoutEffect(() => {
     const field = input.current;
@@ -98,10 +106,12 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
 
   function send() {
     if (!chat.canSend) return;
-    if (home) setDialog("retiring");
+    nav.clearMatch();
+    if (onFirstSend) setDialog("retiring");
+    else close();
     editor.clearUndo();
     onFirstSend?.();
-    chat.send(home ? chat.price : undefined);
+    chat.send(!channel ? chat.price : undefined);
   }
   function submit() {
     if (chat.busy || offline || chat.checking) return;
@@ -113,14 +123,18 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
       input.current?.focus();
       return;
     }
-    if (home) setDialog("review");
+    if (!channel) setDialog("review");
     else send();
   }
   const needsFunds = chat.remaining < chat.price;
   const { retry, syncPending } = chat.current;
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const disabled =
-    chat.busy || chat.checking || offline || (!home && !chat.canSend && !chat.guarded);
+    chat.busy ||
+    chat.checking ||
+    offline ||
+    !draft.trim() ||
+    (!home && !chat.canSend && !chat.guarded);
   return (
     <div className={`sc-composer${home ? " is-home" : ""}`}>
       {editor.dialog}
@@ -242,37 +256,12 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
             Test mismatch on next turn · Layer {settings.layer}, row {settings.row}
           </button>
         )}
-        {needsFunds &&
-          !syncPending &&
-          !chat.busy &&
-          (channel ? (
-            <div className="sc-low" role="status">
-              <strong>
-                <Icon name="channel" size={17} />
-                Channel balance used up
-              </strong>
-              <p>
-                {chat.lastTurn && `The last reply used ${chat.lastTurn.tokens} tokens. `}Review a
-                top-up to keep chatting{chat.lastTurn?.receipt ? " or settle this channel" : ""}.
-              </p>
-              <div className="sc-split">
-                {chat.lastTurn?.receipt && (
-                  <button className="sc-button" onClick={() => nav.show("settle")}>
-                    Settle
-                  </button>
-                )}
-                <button className="sc-primary" onClick={() => nav.show("topup")}>
-                  Review top-up
-                  <Icon name="send" size={16} />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <button className="sc-flag" onClick={() => nav.show("channel")}>
-              <Icon name="plus" size={15} />
-              Deposit enough for at least one token
-            </button>
-          ))}
+        {needsFunds && !syncPending && !chat.busy && !channel && (
+          <button className="sc-flag" onClick={() => nav.show("channel")}>
+            <Icon name="plus" size={15} />
+            Deposit enough for at least one token
+          </button>
+        )}
       </div>
       <div className="sc-glass">
         <div className="sc-entry">
@@ -283,12 +272,14 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               rows={1}
               maxLength={12000}
               value={visibleDraft}
-              readOnly={!!chat.pendingPrompt}
+              readOnly={sendingDraft}
               placeholder={
                 home
                   ? "Ask a question…"
-                  : chat.pendingPrompt
-                    ? "Opening your chat…"
+                  : sendingDraft
+                    ? channel
+                      ? "Sending…"
+                      : "Opening your chat…"
                     : "Ask a follow-up…"
               }
               onChange={(e) => editor.edit(e.target.value)}
@@ -356,7 +347,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               </button>
             ) : (
               <button
-                className="sc-primary sc-send"
+                className={"sc-primary sc-send" + (!channel && !home ? " sc-branch-send" : "")}
                 disabled={disabled}
                 onClick={submit}
                 title={
@@ -374,7 +365,13 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
                   </>
                 ) : (
                   <>
-                    {chat.guarded ? "Review" : home ? "Review deposit" : retry ? "Retry" : "Send"}
+                    {chat.guarded
+                      ? "Review"
+                      : !channel
+                        ? "Review deposit"
+                        : retry
+                          ? "Retry"
+                          : "Send"}
                     <Icon name="send" size={16} />
                   </>
                 )}
@@ -384,9 +381,13 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
         </div>
       </div>
       <div className="sc-terms sc-split">
-        <button onClick={() => nav.show("channel")}>
+        <button onClick={() => nav.show(chat.price ? "channel" : "model")}>
           <Icon name="price" size={16} />
-          {xlm(chat.price)} XLM / token
+          {chat.price
+            ? chat.rateLabel + " / token"
+            : chat.checking
+              ? "Checking rate…"
+              : "Rate unavailable"}
         </button>
         <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
           <Icon name="guard" size={16} />

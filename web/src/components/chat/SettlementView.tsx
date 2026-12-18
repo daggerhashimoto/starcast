@@ -71,6 +71,7 @@ export function SettlementView({
         : chat.spent;
   const deposit = example ? recorded.deposit : (result?.depositStroops ?? chat.deposit);
   const done = example || !!result;
+  const fullySpent = done && paid === deposit;
   const dispute = example || !!state?.bundle;
   const verdict = example ? recorded.verdict : state?.verdict;
   const refunded = example || result?.status === "VoidedFraudRefund";
@@ -95,6 +96,7 @@ export function SettlementView({
   const finalized =
     state?.verdict?.fraudProven || transactions.some((t) => t.method === "finalize_honest");
   const confirmed = finalized ? 3 : state?.closing ? 2 : state?.jobId != null ? 1 : 0;
+  const share = done && deposit > 0n ? Number(paid) / Number(deposit) : 0;
   const back = example ? nav.recordFrom : "stream";
   return (
     <main className={`sc-page sc-settlement${done ? "" : " is-pending"}`}>
@@ -114,27 +116,30 @@ export function SettlementView({
           </span>
         </div>
       </div>
-      <section className="sc-outcome">
+      <section className={done ? "sc-outcome is-confirmed" : "sc-outcome"}>
         <div>
           <div className={`sc-row sc-result-label ${paused ? "sc-gold" : "sc-mint"}`}>
             <Icon
-              name={done ? "returned" : paused ? "attention" : "loading"}
+              name={fullySpent ? "check" : done ? "returned" : paused ? "attention" : "loading"}
               className={done || paused ? "" : "sc-spin"}
             />
             {done
               ? refunded
                 ? "Full deposit returned"
-                : "Balance returned"
+                : fullySpent
+                  ? "Channel settled"
+                  : "Balance returned"
               : paused
                 ? "Settlement paused"
                 : dispute
                   ? "Disputing the result"
                   : "Closing the channel"}
           </div>
-          <h1>
+          <h1 key={done ? "confirmed" : "pending"}>
             {done ? (
               <>
-                {xlm(deposit - paid)} <small>XLM</small>
+                {xlm(fullySpent ? paid : deposit - paid)}{" "}
+                <small>{fullySpent ? "XLM paid" : "XLM"}</small>
               </>
             ) : paused ? (
               "Finish closing"
@@ -146,13 +151,32 @@ export function SettlementView({
             {done
               ? refunded
                 ? `The contract found a mismatch at layer ${layer}, row ${row}. The provider received no payment.`
-                : `The provider was paid for ${state?.voucher.cumulativeTokens} tokens. The rest of your deposit went back to your wallet.`
+                : fullySpent
+                  ? `Your ${state?.voucher.cumulativeTokens} tokens used the full deposit. There’s no remaining balance to return.`
+                  : `The provider was paid for ${state?.voucher.cumulativeTokens} tokens. The rest of your deposit went back to your wallet.`
               : paused
-                ? "The last confirmed step is saved in this tab. Keep it open while you finish."
+                ? "Keep this tab open. Resume from the last confirmed step when you’re ready."
                 : chat.status}
           </p>
         </div>
         <div className="sc-money">
+          <div className="sc-transfer" aria-hidden="true">
+            {done ? (
+              <>
+                {share > 0 && <i className="sc-payment" style={{ flexGrow: share }} />}
+                {share < 1 && <i className="sc-return" style={{ flexGrow: 1 - share }} />}
+              </>
+            ) : (
+              steps.map((step, i) => (
+                <i
+                  key={step}
+                  className={
+                    i < confirmed ? "is-complete" : !paused && i === confirmed ? "is-current" : ""
+                  }
+                />
+              ))
+            )}
+          </div>
           <dl>
             <Fact label="Deposit">{xlm(deposit)} XLM</Fact>
             <Fact label={done ? "Provider payment" : "Metered cost"}>
@@ -165,6 +189,16 @@ export function SettlementView({
             </Fact>
           </dl>
           <div className="sc-caption">Stellar network fees are separate.</div>
+          {done && !example && (
+            <div className="sc-settled-actions sc-row">
+              <button className="sc-button" onClick={() => nav.show("history")}>
+                <Icon name="chats" size={16} /> Find a chat
+              </button>
+              <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
+                New chat <Icon name="compose" size={16} />
+              </button>
+            </div>
+          )}
         </div>
       </section>
       {!example && <ChatError chat={chat} nav={nav} />}
@@ -362,14 +396,12 @@ export function SettlementView({
             <Icon name="send" size={16} />
           </button>
         ) : (
-          <button
-            className="sc-primary"
-            disabled={chat.busy}
-            onClick={done ? nav.newChat : nav.settle}
-          >
-            {done ? "New chat" : chat.busy ? "Settling…" : "Resume settlement"}
-            <Icon name="send" size={16} />
-          </button>
+          !done && (
+            <button className="sc-primary" disabled={chat.busy} onClick={nav.settle}>
+              {chat.busy ? "Settling…" : "Resume settlement"}
+              <Icon name="send" size={16} />
+            </button>
+          )
         )}
       </div>
       {expanded === "transactions" && (

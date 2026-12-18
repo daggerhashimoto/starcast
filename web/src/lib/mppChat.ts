@@ -34,6 +34,7 @@ export interface ChatChannel {
 }
 
 export interface ChatTurn {
+  action?: "regenerate" | "continue";
   prompt: string;
   streamId: string;
   answer: string;
@@ -81,6 +82,7 @@ export class PriceChange extends Error {
 
 // The channel pays for whole tokens. A fractional remainder stays in the deposit.
 export function replyCap(limit: number, price: bigint, available: bigint) {
+  if (price <= 0n || available < price) return 0n;
   return (BigInt(limit) < available / price ? BigInt(limit) : available / price) * price;
 }
 

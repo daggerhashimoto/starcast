@@ -3,14 +3,27 @@
 export * from "../src/lib/stellar.ts?original";
 export * from "../src/lib/wallet.ts?original";
 
-export const testLedger = { topUps: 0, opens: 0, closes: 0, jobs: 0, failFinalizeOnce: false };
-const channels = new Map();
-const jobs = new Map();
-let tx = 0;
+// Keep the simulated ledger alive through a page reload, like the remote ledger.
+const saved = JSON.parse(sessionStorage.getItem("test-ledger") || "{}",
+  (_, v) => typeof v?.big === "string" ? BigInt(v.big) : v);
+export const testLedger = saved.counters ?? { topUps: 0, opens: 0, closes: 0, jobs: 0, failFinalizeOnce: false };
+const channels = new Map(saved.channels);
+const jobs = new Map(saved.jobs);
+let tx = saved.tx ?? 0;
+function checkpoint() {
+  sessionStorage.setItem("test-ledger", JSON.stringify(
+    { counters: testLedger, channels: [...channels], jobs: [...jobs], tx },
+    (_, v) => typeof v === "bigint" ? { big: String(v) } : v,
+  ));
+}
 function meta(simulation = false) {
+  if (!simulation) {
+    tx++;
+    checkpoint();
+  }
   return {
     mode: simulation ? "simulate" : "submit",
-    txHash: simulation ? null : (++tx).toString(16).padStart(64, "0"),
+    txHash: simulation ? null : tx.toString(16).padStart(64, "0"),
     timestampIso: new Date().toISOString(),
     ledger: 1000 + tx,
     feeStroops: "100",
@@ -40,7 +53,11 @@ export const probeOpmlJudgeConfig = async (config) => ({
   minStakeStroops: 100000000n,
 });
 export async function invokeMppOpenChannel({
+  config,
   client,
+  modelSlot = config.opmlModelSlot,
+  token = config.nativeXlmSacId,
+  clientEd25519PkHex,
   provider,
   depositStroops,
   pricePerTokenStroops,
@@ -48,6 +65,10 @@ export async function invokeMppOpenChannel({
   testLedger.opens++;
   const channelId = BigInt(channels.size + 81);
   channels.set(channelId, {
+    channelId,
+    modelSlot,
+    token,
+    clientEd25519PkHex,
     client,
     provider,
     depositStroops,
@@ -91,6 +112,7 @@ export const invokeOpmlGetJob = async ({ jobId }) => ({ job: jobs.get(jobId) });
 export async function invokeOpmlFinalizeHonest({ jobId }) {
   if (testLedger.failFinalizeOnce) {
     testLedger.failFinalizeOnce = false;
+    checkpoint();
     throw new Error("Test network interruption");
   }
   const job = jobs.get(jobId);

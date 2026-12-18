@@ -44,6 +44,14 @@
   font-weight: 510;
   letter-spacing: -0.017em;
 }
+.sc-settled-actions {
+  margin-top: 20px;
+}
+.sc-settled-actions button {
+  flex: 1;
+  min-height: 44px;
+  padding-inline: 9px;
+}
 .sc-outcome h1 {
   font-size: clamp(54px, 5.28vw, 76px);
   font-weight: 485;
@@ -79,6 +87,57 @@
 .sc-money .sc-fact:last-child dt {
   font-weight: 530;
   color: var(--main);
+}
+.sc-transfer {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  border-radius: 2px;
+  height: 6px;
+  margin-bottom: 6px;
+  overflow: hidden;
+  transform: skewX(-16deg);
+}
+.sc-transfer i {
+  flex: 1 1 0;
+  min-width: 1px;
+  border-radius: 1px;
+  background: #ffffff1c;
+}
+.sc-transfer .is-current {
+  background: linear-gradient(90deg, #ffffff1c, #99f2cd92, #ffffff1c) 0 0 / 200% 100%;
+  animation: sc-confirming 1.5s ease-in-out infinite alternate;
+}
+.sc-transfer .is-complete,
+.sc-transfer .sc-return {
+  background: linear-gradient(0deg, #52af91, #a1ffdc 80%, #eafff4);
+  transform-origin: left;
+}
+.sc-transfer .sc-payment {
+  background: linear-gradient(0deg, #879a95, #ddede9 80%, #fff);
+  transform-origin: right;
+}
+.sc-transfer :is(.sc-return, .sc-payment, .is-complete) {
+  animation: sc-settled 0.56s var(--glide) both;
+}
+.sc-outcome.is-confirmed h1 {
+  animation: sc-value-in 0.47s var(--glide) both;
+}
+@keyframes sc-confirming {
+  to {
+    background-position: 100% 0;
+  }
+}
+@keyframes sc-settled {
+  from {
+    transform: scaleX(0);
+  }
+}
+@keyframes sc-value-in {
+  from {
+    opacity: 0;
+    translate: 0 0.15em;
+  }
 }
 .sc-settlement .sc-glass {
   background: linear-gradient(

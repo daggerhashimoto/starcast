@@ -8,7 +8,7 @@ Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the U
 
 To connect a Qwen3 gateway, select **Stellar Testnet** in the header and enter its base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. The default tunnel can expire. A `?worker=` URL overrides the saved setting on reload.
 
-Before the first message, review the Testnet deposit and the maximum cost of that reply. Use **Change** to adjust the deposit and **Apply deposit** to update the review. Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
+Before the first message, review the Testnet deposit, the number of whole tokens it covers and the maximum cost of that reply. Use **Change** to adjust the deposit and **Apply deposit** to update the review. Starcast waits for a provider price before enabling the review. Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
 
 The GPU provider sees the conversation. Keep private keys and sensitive information out of prompts. The local warning can miss secrets.
 
@@ -19,11 +19,23 @@ The app talks directly to the [MPP gateway](../ml/README.md). The **Model** pane
 - Choose a tool on the Orbit arc with **1–6**, or move between tools with the arrow keys and press **Enter**. In a conversation or report, open **Orbit** beside the Starcast logo.
 - On the home screen, press **/** to focus the message box. **Prompts** inserts an example you can edit before sending.
 - Press **Enter** to review the first message or send a follow-up, and **Shift+Enter** for a new line. Reusing a prompt offers **Insert** or **Replace** when a draft exists.
-- Use **⌘/Ctrl K** to search titles and messages. Use **⌘/Ctrl Shift O** to start a new chat.
+- Press **⌘/Ctrl K** to search titles, drafts and replies. Select an excerpt to see the passage in context. **Search results** takes you back to the query. Use **Pin sidebar** to keep history beside a desktop conversation.
+- Press **⌘/Ctrl Shift K** to filter commands, use the arrow keys to move through them and press **Enter** to choose one. **⌘/Ctrl Shift O** starts a new chat. On a phone, find **Commands** in the chat list. Use Back or swipe down from a sheet’s handle to dismiss it.
+- **Regenerate** and **Continue response** show the maximum extra cost before requesting another paid reply. Both preserve an unfinished draft. Receipts stay attached to each reply. Subsequent prompts use the latest version of a regenerated answer.
+- **Branch from here** copies the conversation through that reply. The first send in the branch reviews a separate deposit and shares the copied context with the selected provider. The original channel stays in your chats. On phones, open **Reply actions** beside the receipt.
+- **Wrap lines** toggles line wrapping in a code block. On phones it starts enabled. Expand long snippets or use **Copy code** to copy the entire block.
 - Open the receipt below a reply to see its cost, trace and cumulative voucher. **Check signature** is available for the latest eligible voucher.
 - Use **Chat settings** to adjust the reply limit and signing cadence. **Dispute test** requests a deliberately altered trace for the next reply.
 - Use **Settle** to review the provider payment and expected return. Starting a new chat leaves the previous channel open. If a confirmed top-up is still waiting for the provider, use **Sync balance** to retry that check.
-- Settle open channels before reloading or closing the tab. Chat history and vouchers live in memory. The existing session wallet and provider settings use browser storage.
+- When the remaining balance cannot buy another token, choose **Review top-up** to continue or **Settle** to close a channel with a valid receipt. The completed summary shows what went to the provider and what returned to the wallet. Network fees are separate.
+
+## Recovery and privacy
+
+**Settle before closing the tab.** Starcast checkpoints drafts, signed vouchers, receipts and settlement progress in the current tab. Wait for an active payment or reply to finish before reloading. A reload can restore only the most recent saved checkpoint. Starcast checks the original wallet, channel and ledger state before enabling payments again. It never automatically sends a prompt, opens a deposit or resumes settlement. Use **View settlement** and **Resume settlement** to continue a paused close.
+
+The encrypted tab snapshot lives in session storage. Its encryption key lives in IndexedDB. Wallet signing keys stay in the existing wallet storage. Web Locks keep duplicated tabs from reusing a live voucher sequence. If this browser blocks recovery, keep the tab open and finish the channel in the same session.
+
+**Privacy and data → Save history on this device** is off by default. Turning it on stores drafts and settled conversation text in this browser for later visits. A saved conversation needs a new deposit review to continue. Anyone using this browser profile can read saved chats. Turning the option off erases the device library. Chats already loaded in open tabs stay available there. Starcast omits detected sensitive text when saving, but the detector cannot guarantee complete redaction.
 
 ## Verify
 
@@ -31,4 +43,4 @@ Run `npm run build` for TypeScript and production bundling. For the UI tests, in
 
 For WebKit, run `npx playwright install webkit` followed by `STARCAST_BROWSER=webkit npm run test:ui`. Chromium also checks clipboard contents.
 
-The tests start a separate server on loopback. They use scripted replies and in-memory contract responses, block external browser requests and exercise the app’s stream parser, voucher signing, chat controls and settlement UI. They do not verify GPU inference or submit Stellar transactions.
+The tests start a separate server on loopback. They use scripted replies and a simulated ledger that survives a page reload in the same test. External browser requests are blocked. The tests exercise stream parsing, voucher signing, recovery, navigation, motion, chat controls and settlement. They do not verify GPU inference or submit Stellar transactions.

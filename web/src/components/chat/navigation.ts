@@ -1,9 +1,12 @@
+import type { Match } from "./search";
+
 export type MainView = "stream" | "benchmarks" | "archive" | "record" | "settlement";
 export type Panel =
   | "wallet"
   | "config"
   | "activity"
   | "history"
+  | "commands"
   | "orbit"
   | "model"
   | "channel"
@@ -23,6 +26,13 @@ export interface Navigation {
   backFromRecord: () => void;
   show: (panel: Panel | null) => void;
   newChat: () => void;
-  selectChat: (id: number) => void;
+  selectChat: (id: number, match?: Match) => void;
+  match?: Match;
+  historyQuery: string;
+  returnToResults: () => void;
+  clearMatch: () => void;
+  searchChats: () => void;
+  pinned: boolean;
+  togglePin?: () => void;
   settle: () => void;
 }

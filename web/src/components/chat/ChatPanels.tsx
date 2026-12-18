@@ -13,6 +13,7 @@ import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet, TxLink } fro
 import { Icon } from "../Icon";
 import { amount, ChatError } from "./Composer";
 import { ChatList } from "./ChatList";
+import { Commands } from "./Commands";
 import { ModelOptic } from "./ModelOptic";
 import type { Navigation, Panel } from "./navigation";
 
@@ -83,8 +84,8 @@ function Channel({ chat, nav, wallet }: Props) {
           )}
           <ChatError chat={chat} nav={nav} />
           <Notice>
-            Keep this tab open until settlement. Reloading clears the vouchers needed to close this
-            channel.
+            Keep this tab open until settlement. Closing the tab clears the vouchers needed to close
+            this channel.
           </Notice>
         </>
       )}
@@ -138,7 +139,7 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
       </div>
       <p className="sc-mono">{info?.model_id ?? "Qwen/Qwen3-30B-A3B-Instruct-2507"}</p>
       <dl>
-        <Fact label="Price per token">{xlm(chat.price)} XLM</Fact>
+        <Fact label="Price per token">{chat.rateLabel}</Fact>
         <Fact label="Model slot">{chat.config.opmlModelSlot}</Fact>
         <Fact label="Layers">{model?.numLayers ?? 48}</Fact>
         <Fact label="Hidden size">{model?.dModel ?? 2048}</Fact>
@@ -317,7 +318,9 @@ function Settings({ chat, nav, panel }: Props) {
             </label>
             <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
               {validLimit &&
-                `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM per reply at this rate. `}
+                (chat.price
+                  ? `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM per reply at this rate. `
+                  : "Cost available when the provider connects. ")}
               Choose 1 to 2,048 tokens.
             </p>
           </div>
@@ -450,10 +453,62 @@ function TopUp({ chat, nav, wallet }: Props) {
   );
 }
 
+function HistoryPreference({ chat }: { chat: ChatController }) {
+  const [confirm, setConfirm] = useState(false);
+  const { remember, saving, unavailable, setHistory } = chat.storage;
+  if (unavailable)
+    return <Notice warning>Storage unavailable. Keep this page open until you settle.</Notice>;
+  return (
+    <section className="sc-stack">
+      <div className="sc-split">
+        <strong>Save history on this device</strong>
+        <button
+          role="switch"
+          className="sc-switch"
+          aria-checked={remember}
+          aria-label="Save history on this device"
+          disabled={saving || confirm}
+          onClick={() => (remember ? setConfirm(true) : void setHistory(true))}
+        >
+          <i />
+        </button>
+      </div>
+      <p className="sc-small">
+        Keep drafts and settled conversations between visits in this browser. Anyone using this
+        browser profile can read them. Your vouchers stay in this tab.
+      </p>
+      {confirm && (
+        <div className="sc-stack">
+          <p>
+            Erase saved history from this device? Chats already open in browser tabs stay there.
+          </p>
+          <div className="sc-actions">
+            <button className="sc-text-action" onClick={() => setConfirm(false)}>
+              Cancel
+            </button>
+            <button
+              className="sc-button sc-danger"
+              disabled={saving}
+              onClick={async () => {
+                await setHistory(false);
+                setConfirm(false);
+              }}
+            >
+              Erase and turn off
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ChatPanels(props: Props) {
   const { chat, nav, panel, wallet } = props;
   const close = () => nav.show(null);
   switch (panel) {
+    case "commands":
+      return <Commands chat={chat} nav={nav} />;
     case "history":
       return (
         <Sheet title="Chats in this tab" icon="chats" onClose={close}>
@@ -486,10 +541,15 @@ export function ChatPanels(props: Props) {
             information. Only hashes of your messages and responses go on-chain.
           </p>
           <p>
-            Starcast scans for common secrets before sending. This check can miss sensitive data.
+            Starcast checks drafts for common secrets and omits detected sensitive text from saved
+            chats. This check can miss sensitive data.
           </p>
+          <HistoryPreference chat={chat} />
           <Notice>
-            Keep this tab open until you settle. Reloading clears chats, drafts and signed vouchers.
+            {chat.storage.unavailable
+              ? "Recovery is unavailable. "
+              : "A reload restores saved drafts and channels in this tab. "}
+            Finish any payment before reloading and settle before closing the tab.
           </Notice>
           <DismissButton className="sc-button">Got it</DismissButton>
         </Sheet>

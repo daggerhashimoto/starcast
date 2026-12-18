@@ -1,30 +1,34 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { channelBalance, chatTitle, type ChatController } from "../../lib/useChats";
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import { PanelLink } from "../Controls";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
+import { findMessage, matchLabel, SearchExcerpt } from "./search";
+import { commandKeys } from "./Commands";
 
 export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(nav.match?.query ?? nav.historyQuery);
   const [actions, setActions] = useState<number | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const [name, setName] = useState("");
   const [removing, setRemoving] = useState<number | null>(null);
-  const search = query.toLocaleLowerCase().trim();
-  const matches = (text: string) => text.toLocaleLowerCase().includes(search);
-  const filtered = search
-    ? chat.chats.filter(
-        (c) =>
-          matches(chatTitle(c)) ||
-          matches(c.draft) ||
-          c.turns.some((turn) => matches(turn.prompt) || matches(turn.answer)),
-      )
-    : chat.chats;
+  const search = query.trim();
+  const results = useMemo(
+    () => new Map(search ? chat.chats.map((c) => [c.id, findMessage(c, search)] as const) : []),
+    [chat.chats, search],
+  );
+  const filtered = search ? chat.chats.filter((c) => results.get(c.id)) : chat.chats;
   const openChats = filtered.filter((c) => c.channel && !c.settlement?.result);
   const others = filtered.filter((c) => !c.channel || c.settlement?.result);
+  const single = filtered.length === 1 ? results.get(filtered[0].id) : undefined;
   return (
     <aside className="sc-chats" aria-label="Conversation history">
+      {nav.togglePin && (
+        <button className="sc-text-action sc-pin" onClick={nav.togglePin}>
+          <Icon name="sidebar" size={16} /> {nav.pinned ? "Collapse sidebar" : "Pin sidebar"}
+        </button>
+      )}
       <div className="sc-split">
         <label className="sc-search">
           <Icon name="search" size={16} />
@@ -33,7 +37,23 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
             placeholder="Search chats"
             aria-label="Search chats"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setActions(null);
+              setEditing(null);
+              setRemoving(null);
+              setQuery(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                !e.nativeEvent.isComposing &&
+                filtered.length &&
+                !chat.busy
+              ) {
+                const first = openChats[0] ?? others[0];
+                nav.selectChat(first.id, results.get(first.id));
+              }
+            }}
           />
         </label>
         <button
@@ -47,19 +67,31 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
           New
         </button>
       </div>
-      {filtered.length === 0 && <p className="sc-small">No matching chats.</p>}
-      {[openChats, others].map(
+      {filtered.length === 0 && (
+        <p role="status" className="sc-small">
+          No matching chats.
+        </p>
+      )}
+      {(search ? [[...openChats, ...others]] : [openChats, others]).map(
         (items, i) =>
           items.length > 0 && (
-            <section key={i} className="sc-history">
-              <h3>{i === 0 ? "Open channels" : "Other chats"}</h3>
-              {i === 0 && (
+            <section key={i} className={search ? "sc-history is-filtered" : "sc-history"}>
+              {search ? (
+                <h3 className="sc-split" role="status">
+                  {items.length} matching {items.length === 1 ? "chat" : "chats"}
+                  {single && <span className="sc-small">{matchLabel[single.field]}</span>}
+                </h3>
+              ) : (
+                <h3>{i === 0 ? "Open channels" : "Other chats"}</h3>
+              )}
+              {!search && i === 0 && (
                 <p>
                   Settle {chat.unsettled === 1 ? "your channel" : "all open channels"} before you
-                  leave. Reloading clears your chats and payment vouchers.
+                  close this tab. Other tabs cannot use these vouchers.
                 </p>
               )}
               {items.map((c) => {
+                const match = results.get(c.id);
                 const current = c.id === chat.current.id,
                   open = c.channel && !c.settlement?.result;
                 return (
@@ -121,57 +153,73 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                           disabled={chat.busy && !current}
                           aria-current={current ? "true" : undefined}
                           onClick={() => {
-                            setQuery("");
-                            nav.selectChat(c.id);
+                            nav.selectChat(c.id, match);
                           }}
                         >
-                          <span>{chatTitle(c)}</span>
+                          <span className="sc-chat-title">{chatTitle(c)}</span>
+                          {match && <Icon name="send" size={15} className="sc-result-arrow" />}
+                          {match && <SearchExcerpt chat={c} match={match} />}
                           <small className={open ? "sc-mint" : ""}>
+                            {match && match.index >= 0 && (
+                              <span className="sc-mint">
+                                {match.index < c.context.length ? "Earlier " : ""}
+                                {match.field === "prompt" ? "Prompt " : "Reply "}
+                                {match.index +
+                                  1 -
+                                  (match.index < c.context.length ? 0 : c.context.length)}
+                              </span>
+                            )}
                             {c.channel
                               ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : "Settled"}`
                               : c.draft
                                 ? "Draft"
-                                : "Empty"}
+                                : c.context.length
+                                  ? c.source
+                                    ? "Branch"
+                                    : "Saved conversation"
+                                  : "Empty"}
                           </small>
                         </button>
-                        <div className="sc-conversation-actions">
-                          <button
-                            className="sc-icon-button"
-                            aria-label="Chat actions"
-                            aria-expanded={actions === c.id}
-                            onClick={() => setActions(actions === c.id ? null : c.id)}
-                          >
-                            <Icon name={actions === c.id ? "close" : "more"} size={17} />
-                          </button>
-                          {actions === c.id && (
-                            <>
-                              <button
-                                aria-label="Rename chat"
-                                className="sc-icon-button"
-                                onClick={() => {
-                                  setActions(null);
-                                  setName(chatTitle(c));
-                                  setEditing(c.id);
-                                }}
-                              >
-                                <Icon name="edit" size={14} />
-                              </button>
-                              {!open && (
+                        {!match && (
+                          <div className="sc-conversation-actions">
+                            <button
+                              className="sc-icon-button"
+                              aria-label="Chat actions"
+                              aria-expanded={actions === c.id}
+                              onClick={() => setActions(actions === c.id ? null : c.id)}
+                            >
+                              <Icon name={actions === c.id ? "close" : "more"} size={17} />
+                            </button>
+                            {actions === c.id && (
+                              <>
                                 <button
-                                  disabled={chat.busy}
-                                  aria-label="Delete chat"
+                                  aria-label="Rename chat"
                                   className="sc-icon-button"
                                   onClick={() => {
                                     setActions(null);
-                                    setRemoving(c.id);
+                                    setName(chatTitle(c));
+                                    setEditing(c.id);
                                   }}
                                 >
-                                  <Icon name="remove" size={14} />
+                                  <Icon name="edit" size={14} />
                                 </button>
-                              )}
-                            </>
-                          )}
-                        </div>
+                                {!open && (
+                                  <button
+                                    disabled={chat.busy}
+                                    aria-label="Delete chat"
+                                    className="sc-icon-button"
+                                    onClick={() => {
+                                      setActions(null);
+                                      setRemoving(c.id);
+                                    }}
+                                  >
+                                    <Icon name="remove" size={14} />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
@@ -180,8 +228,25 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
             </section>
           ),
       )}
-      {!chat.unsettled && <p className="sc-small">Chats and drafts in this tab clear on reload.</p>}
+      {!chat.unsettled && (
+        <button className="sc-text-action sc-storage-link" onClick={() => nav.show("privacy")}>
+          <Icon name="guard" size={15} />
+          {chat.storage.unavailable
+            ? "In memory only"
+            : chat.storage.remember
+              ? "Local history on"
+              : "Kept in this tab"}
+          <Icon name="down" className="sc-next" size={12} />
+        </button>
+      )}
       <div className="sc-settings-links">
+        <PanelLink
+          icon="commands"
+          detail={<kbd className="sc-desktop-only">{commandKeys}</kbd>}
+          onClick={() => nav.show("commands")}
+        >
+          Commands
+        </PanelLink>
         <PanelLink icon="ledger" onClick={() => nav.show("activity")}>
           Activity
         </PanelLink>
