@@ -54,6 +54,15 @@ export interface MppChatMessage {
   content: string;
 }
 
+export interface MppPriorVoucherPayload {
+  voucher_seq: number;
+  cumulative_tokens: number;
+  cumulative_amount_stroops: number;
+  trace_root_hex: string;
+  response_hash_hex: string;
+  client_sig_hex: string;
+}
+
 export interface MppStreamParams {
   prompt?: string;
   messages?: MppChatMessage[];
@@ -70,6 +79,7 @@ export interface MppStreamParams {
   voucherCadenceTokens: number;
   strictVouchers: boolean;
   systemPrompt?: string;
+  priorVoucher?: MppPriorVoucherPayload;
   signal?: AbortSignal;
 }
 
@@ -436,6 +446,7 @@ export async function streamMppInference(
   if (params.fraudRow !== undefined) body.fraud_row = params.fraudRow;
   if (params.fraudDeltaQ10 !== undefined) body.fraud_delta_q10 = params.fraudDeltaQ10;
   if (params.systemPrompt !== undefined) body.system_prompt = params.systemPrompt;
+  if (params.priorVoucher !== undefined) body.prior_voucher = params.priorVoucher;
 
   const resp = await fetch(`${base}/api/mpp/stream`, {
     method: "POST",

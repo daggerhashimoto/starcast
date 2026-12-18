@@ -960,6 +960,15 @@ app.add_middleware(
 )
 
 
+class MppPriorVoucherPayload(BaseModel):
+    voucher_seq: int = Field(..., ge=1, lt=2**64)
+    cumulative_tokens: int = Field(..., ge=1, lt=2**64)
+    cumulative_amount_stroops: int = Field(..., ge=1, lt=2**127)
+    trace_root_hex: str = Field(..., min_length=64, max_length=66)
+    response_hash_hex: str = Field(..., min_length=64, max_length=66)
+    client_sig_hex: str = Field(..., min_length=128, max_length=130)
+
+
 class MppStreamRequest(BaseModel):
     prompt: Optional[str] = Field(default=None, max_length=12000)
     messages: Optional[List[Dict[str, str]]] = None
@@ -976,6 +985,7 @@ class MppStreamRequest(BaseModel):
     voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
     strict_vouchers: bool = False
     system_prompt: Optional[str] = Field(default=None, max_length=12000)
+    prior_voucher: Optional[MppPriorVoucherPayload] = None
 
 
 class MppVoucherRequest(BaseModel):
@@ -1184,6 +1194,44 @@ async def mpp_stream(req: MppStreamRequest):
     if channel is None:
         deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
         channel = MppChannelSession(req.channel_id, pk.hex(), pk, deposit, price)
+        if req.prior_voucher is not None:
+            pv = req.prior_voucher
+            pv_trace = _parse_fixed_hex(pv.trace_root_hex, 32, "prior_voucher.trace_root_hex")
+            pv_resp = _parse_fixed_hex(pv.response_hash_hex, 32, "prior_voucher.response_hash_hex")
+            pv_sig = _parse_fixed_hex(pv.client_sig_hex, 64, "prior_voucher.client_sig_hex")
+            if pv_trace == b"\x00" * 32 or pv_resp == b"\x00" * 32:
+                raise HTTPException(400, "prior_voucher must be a final settlement voucher with non-zero trace and response hashes")
+            if pv.cumulative_amount_stroops != pv.cumulative_tokens * price:
+                raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
+            if pv.cumulative_amount_stroops > channel.deposit_stroops:
+                raise HTTPException(400, "prior_voucher cumulative_amount_stroops exceeds channel deposit")
+            preimage = build_voucher_preimage(
+                req.channel_id,
+                pv.voucher_seq,
+                pv.cumulative_tokens,
+                pv.cumulative_amount_stroops,
+                pv_trace,
+                pv_resp,
+            )
+            if not ed25519_verify(pk, preimage, pv_sig):
+                raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
+            channel.cumulative_tokens_delivered = pv.cumulative_tokens
+            channel.last_voucher_seq = pv.voucher_seq
+            channel.last_voucher_tokens = pv.cumulative_tokens
+            channel.last_voucher_amount = pv.cumulative_amount_stroops
+            channel.turn_count = 1
+            channel.latest_voucher = {
+                "stream_id": "restored-prior-voucher",
+                "channel_id": req.channel_id,
+                "voucher_seq": pv.voucher_seq,
+                "cumulative_tokens": pv.cumulative_tokens,
+                "cumulative_amount_stroops": pv.cumulative_amount_stroops,
+                "verified_ed25519": True,
+                "is_final_settlement_voucher": True,
+                "trace_root_hex": pv_trace.hex(),
+                "response_hash_hex": pv_resp.hex(),
+                "client_sig_hex": pv_sig.hex(),
+            }
     else:
         if channel.client_ed25519_pk_bytes != pk:
             raise HTTPException(400, "Client key does not match this channel")

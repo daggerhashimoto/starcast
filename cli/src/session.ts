@@ -49,7 +49,11 @@ import {
   releaseLiveOpenClaimOnly,
   releaseOwnedPendingOpen,
   saveChannelCheckpoint,
+  type PendingOpenMatchKey,
+  type PersistedActiveDispute,
   type PersistedChannelCheckpoint,
+  type PersistedPendingTopUp,
+  type PersistedRecordedTurnFull,
   type PersistedSignedVoucher,
 } from "./pending_open_store.js";
 import { formatPrivacyWarning, scanPromptForSecrets, type PrivacyScanResult } from "./privacy.js";
@@ -386,6 +390,7 @@ export class MppChannelSession {
   readonly allowSensitive: boolean;
   readonly noOnchain: boolean;
   private readonly sessionId: string = crypto.randomUUID();
+  private readonly requestedResumeOpenTxHash: string | null;
   private readonly log: (line: string) => void;
 
   channelId: bigint | null = null;
@@ -405,6 +410,7 @@ export class MppChannelSession {
   private pendingOpenBackedByLocalFile = false;
   private persistedTurnsCount = 0;
   private unreconciledPriorUsage = false;
+  private pendingLocalCheckpointDirty = false;
   private pendingTopUpReconciliation: {
     txHash: string | null;
     submittedTx: SubmittedTxInfo | null;
@@ -443,6 +449,7 @@ export class MppChannelSession {
     defaultFraudDelta?: number;
     allowSensitive: boolean;
     noOnchain: boolean;
+    requestedResumeOpenTxHash: string | null;
     logger: (line: string) => void;
   }) {
     this.providerUrl = params.providerUrl;
@@ -467,6 +474,7 @@ export class MppChannelSession {
     this.defaultFraudDelta = params.defaultFraudDelta;
     this.allowSensitive = params.allowSensitive;
     this.noOnchain = params.noOnchain;
+    this.requestedResumeOpenTxHash = params.requestedResumeOpenTxHash;
     this.log = params.logger;
   }
 
@@ -526,6 +534,11 @@ export class MppChannelSession {
       }
     }
 
+    const explicitResumeHash =
+      !opts.noOnchain && opts.resumeOpenTxHash?.trim()
+        ? opts.resumeOpenTxHash.trim().toLowerCase()
+        : null;
+
     const session = new MppChannelSession({
       providerUrl: opts.providerUrl,
       stellar,
@@ -545,19 +558,19 @@ export class MppChannelSession {
       defaultFraudDelta: opts.fraudDelta,
       allowSensitive: Boolean(opts.allowSensitive),
       noOnchain: Boolean(opts.noOnchain),
+      requestedResumeOpenTxHash: explicitResumeHash,
       logger: log,
     });
 
     if (!opts.noOnchain) {
-      const explicitHash = opts.resumeOpenTxHash?.trim();
-      if (explicitHash) {
-        const claimed = claimExplicitPendingOpen(explicitHash, session.sessionId);
+      if (explicitResumeHash) {
+        const claimed = claimExplicitPendingOpen(explicitResumeHash, session.sessionId);
         session.pendingOpenTx = claimed.tx;
         session.explicitResumeOpen = true;
         session.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
       } else {
         const adopted = claimAdoptablePendingOpen(
-          session.openRegistryKey(),
+          session.openMatchKey(),
           session.sessionId,
         );
         if (adopted) {
@@ -572,6 +585,7 @@ export class MppChannelSession {
         await session.ensureOpen();
       } catch (err) {
         session.releasePendingOpenOwnership();
+        session.releaseChannelOwnership();
         throw err;
       }
     }
@@ -615,6 +629,19 @@ export class MppChannelSession {
       this.depositStroops.toString(),
       this.pricePerTokenStroops.toString(),
     ].join("|");
+  }
+
+  private openMatchKey(): PendingOpenMatchKey {
+    return {
+      canonicalKey: this.openRegistryKey(),
+      rpcUrl: this.stellar.config.rpcUrl,
+      mppChannelId: this.stellar.config.mppChannelId,
+      clientAddress: this.clientKeypair.publicKey(),
+      providerAddress: this.providerAddress,
+      modelSlot: this.modelSlot,
+      depositStroops: this.depositStroops.toString(),
+      pricePerTokenStroops: this.pricePerTokenStroops.toString(),
+    };
   }
 
   private channelOwnerKey(channelId: bigint): string {
@@ -663,6 +690,134 @@ export class MppChannelSession {
     };
   }
 
+  private serializeTurnFull(t: RecordedTurn): PersistedRecordedTurnFull {
+    return {
+      turnIndex: t.turnIndex,
+      streamId: t.streamId,
+      turnTokens: t.turnTokens,
+      cumulativeTokens: t.cumulativeTokens,
+      cumulativeAmountStroops: t.cumulativeAmountStroops.toString(),
+      finishReason: t.finishReason,
+      traceRoot: t.traceRoot,
+      responseHash: t.responseHash,
+      tokPerSec: t.tokPerSec,
+      elapsedMs: t.elapsedMs,
+      stopped: t.stopped,
+      tampered: t.tampered,
+      tamperedLayer: t.tamperedLayer,
+      tamperedRow: t.tamperedRow,
+      finalVoucher: this.serializeVoucher(t.finalVoucher),
+    };
+  }
+
+  private deserializeTurnFull(t: PersistedRecordedTurnFull): RecordedTurn {
+    return {
+      turnIndex: t.turnIndex,
+      streamId: t.streamId,
+      turnTokens: t.turnTokens,
+      cumulativeTokens: t.cumulativeTokens,
+      cumulativeAmountStroops: BigInt(t.cumulativeAmountStroops),
+      traceRoot: t.traceRoot,
+      responseHash: t.responseHash,
+      tokPerSec: t.tokPerSec,
+      elapsedMs: t.elapsedMs,
+      stopped: t.stopped,
+      finishReason: t.finishReason,
+      tampered: t.tampered,
+      tamperedLayer: t.tamperedLayer,
+      tamperedRow: t.tamperedRow,
+      finalVoucher: this.deserializeVoucher(t.finalVoucher),
+    };
+  }
+
+  private serializePendingTopUp(): PersistedPendingTopUp | null {
+    const p = this.pendingTopUpReconciliation;
+    if (!p) return null;
+    return {
+      txHash: p.txHash,
+      submittedTx: p.submittedTx,
+      expectedMinDepositStroops: p.expectedMinDepositStroops.toString(),
+      txConfirmed: p.txConfirmed,
+      txSubmittedViaRpc: p.txSubmittedViaRpc,
+      ledgerConfirmedReadback: p.ledgerConfirmedReadback,
+      gatewaySynced: p.gatewaySynced,
+    };
+  }
+
+  private deserializePendingTopUp(
+    p: PersistedPendingTopUp,
+  ): NonNullable<MppChannelSession["pendingTopUpReconciliation"]> {
+    return {
+      txHash: p.txHash,
+      submittedTx: p.submittedTx,
+      expectedMinDepositStroops: BigInt(p.expectedMinDepositStroops),
+      txConfirmed: Boolean(p.txConfirmed),
+      txSubmittedViaRpc: Boolean(p.txSubmittedViaRpc),
+      ledgerConfirmedReadback: Boolean(p.ledgerConfirmedReadback),
+      gatewaySynced: Boolean(p.gatewaySynced),
+    };
+  }
+
+  private serializeActiveDispute(d: ActiveDisputeState): PersistedActiveDispute {
+    return {
+      turnIndex: d.turnIndex,
+      streamId: d.streamId,
+      bundle: d.bundle,
+      submitTxHash: d.submitTxHash,
+      submitTx: d.submitTx,
+      submitViaRpc: d.submitViaRpc,
+      jobId: d.jobId !== null ? d.jobId.toString() : null,
+      closeInitiated: d.closeInitiated,
+      disputeOpened: d.disputeOpened,
+      bisectionState: d.bisectionState ? { ...d.bisectionState } : null,
+      slashed: d.slashed,
+      ...(d.slashTxHash !== undefined ? { slashTxHash: d.slashTxHash } : {}),
+      ...(d.verdict !== undefined
+        ? {
+            verdict: {
+              jobId: d.verdict.jobId.toString(),
+              layerIdx: d.verdict.layerIdx,
+              rowIdx: d.verdict.rowIdx,
+              claimedYQ10: d.verdict.claimedYQ10,
+              computedYQ10: d.verdict.computedYQ10,
+              fraudProven: d.verdict.fraudProven,
+              slashedStake: d.verdict.slashedStake.toString(),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private deserializeActiveDispute(d: PersistedActiveDispute): ActiveDisputeState {
+    return {
+      turnIndex: d.turnIndex,
+      streamId: d.streamId,
+      bundle: d.bundle,
+      submitTxHash: d.submitTxHash,
+      submitTx: d.submitTx,
+      submitViaRpc: Boolean(d.submitViaRpc),
+      jobId: d.jobId !== null && d.jobId !== undefined ? BigInt(d.jobId) : null,
+      closeInitiated: Boolean(d.closeInitiated),
+      disputeOpened: Boolean(d.disputeOpened),
+      bisectionState: d.bisectionState ? { ...d.bisectionState } : null,
+      slashed: Boolean(d.slashed),
+      ...(d.slashTxHash !== undefined ? { slashTxHash: d.slashTxHash } : {}),
+      ...(d.verdict !== undefined
+        ? {
+            verdict: {
+              jobId: BigInt(d.verdict.jobId),
+              layerIdx: d.verdict.layerIdx,
+              rowIdx: d.verdict.rowIdx,
+              claimedYQ10: d.verdict.claimedYQ10,
+              computedYQ10: d.verdict.computedYQ10,
+              fraudProven: Boolean(d.verdict.fraudProven),
+              slashedStake: BigInt(d.verdict.slashedStake),
+            },
+          }
+        : {}),
+    };
+  }
+
   private persistChannelCheckpoint(): void {
     if (this.noOnchain || this.channelId === null) return;
     const cand = this.pendingFinalVoucherCandidate;
@@ -702,9 +857,32 @@ export class MppChannelSession {
           }
         : null,
       turnsCount: Math.max(this.turns.length, this.persistedTurnsCount),
+      accountingVerified: !this.unreconciledPriorUsage,
+      unreconciledReason: this.unreconciledPriorUsage ? this.desyncedReason : null,
+      pendingTopUpReconciliation: this.serializePendingTopUp(),
+      turns: this.turns.map((t) => this.serializeTurnFull(t)),
+      activeDispute: this.activeDispute ? this.serializeActiveDispute(this.activeDispute) : null,
+      lifecycle: this.lifecycle,
       updatedAtMs: Date.now(),
     };
     saveChannelCheckpoint(checkpoint);
+    this.pendingLocalCheckpointDirty = false;
+  }
+
+  private persistChannelCheckpointBestEffort(): void {
+    if (this.noOnchain || this.channelId === null) return;
+    try {
+      this.persistChannelCheckpoint();
+    } catch {
+      this.pendingLocalCheckpointDirty = true;
+    }
+  }
+
+  private flushPendingCheckpointIfDirty(): void {
+    if (!this.pendingLocalCheckpointDirty || this.noOnchain || this.channelId === null) {
+      return;
+    }
+    this.persistChannelCheckpointBestEffort();
   }
 
   private deletePersistedChannelCheckpoint(): void {
@@ -759,7 +937,9 @@ export class MppChannelSession {
       closed: this.lifecycle === "closed",
       no_onchain: this.noOnchain,
       desynced_reason: this.desyncedReason,
-      pending_open_tx: this.pendingOpenTx?.txHash ?? null,
+      pending_open_tx:
+        this.pendingOpenTx?.txHash ??
+        (this.channelId === null ? this.requestedResumeOpenTxHash : null),
       unreconciled_voucher_seq:
         this.pendingFinalVoucherCandidate !== null
           ? Number(this.pendingFinalVoucherCandidate.voucher.voucherSeq)
@@ -843,6 +1023,7 @@ export class MppChannelSession {
   ): Promise<void> {
     const ownerKey = this.channelOwnerKey(channelId);
     const checkpoint = loadChannelCheckpoint(ownerKey);
+    const checkpointVerified = checkpoint !== null && checkpoint.accountingVerified !== false;
 
     if (checkpoint) {
       const cpSeq = BigInt(checkpoint.voucherSeq);
@@ -860,6 +1041,16 @@ export class MppChannelSession {
         ) {
           this.latestFinalVoucher = restoredVoucher;
         }
+      }
+      if (Array.isArray(checkpoint.turns) && checkpoint.turns.length > 0) {
+        for (const rawTurn of checkpoint.turns) {
+          const restoredTurn = this.deserializeTurnFull(rawTurn);
+          if (!this.turns.some((t) => t.streamId === restoredTurn.streamId)) {
+            this.turns.push(restoredTurn);
+          }
+        }
+        this.turns.sort((a, b) => a.turnIndex - b.turnIndex);
+        this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
       }
       if (checkpoint.pendingFinalVoucherCandidate) {
         const candVoucher = this.deserializeVoucher(checkpoint.pendingFinalVoucherCandidate.voucher);
@@ -886,6 +1077,36 @@ export class MppChannelSession {
         };
         this.desyncedReason = `Pending final voucher seq=${candVoucher.voucherSeq} from previous process awaits gateway reconciliation.`;
       }
+      if (checkpoint.pendingTopUpReconciliation) {
+        this.pendingTopUpReconciliation = this.deserializePendingTopUp(
+          checkpoint.pendingTopUpReconciliation,
+        );
+        if (
+          typeof ch.deposit === "bigint" &&
+          ch.deposit >= this.pendingTopUpReconciliation.expectedMinDepositStroops
+        ) {
+          if (ch.deposit > this.depositStroops) {
+            this.depositStroops = ch.deposit;
+          }
+          this.pendingTopUpReconciliation.expectedMinDepositStroops = ch.deposit;
+          this.pendingTopUpReconciliation.txConfirmed = true;
+          this.pendingTopUpReconciliation.ledgerConfirmedReadback = true;
+        }
+      }
+      if (checkpoint.activeDispute) {
+        this.activeDispute = this.deserializeActiveDispute(checkpoint.activeDispute);
+        this.lifecycle = "disputing";
+      } else if (checkpoint.lifecycle === "disputing") {
+        this.lifecycle = "disputing";
+      }
+      if (checkpoint.accountingVerified === false) {
+        this.unreconciledPriorUsage = true;
+        if (!this.desyncedReason) {
+          this.desyncedReason =
+            checkpoint.unreconciledReason ??
+            `Resumed channel #${channelId} with unverified prior accounting; refusing zero-token settlement until reconciled.`;
+        }
+      }
     }
 
     if (typeof ch.claimedTokens === "bigint" && ch.claimedTokens > this.cumulativeTokens) {
@@ -899,12 +1120,26 @@ export class MppChannelSession {
     }
 
     // Cross-check read-only gateway state so recovery succeeds even if local state was wiped,
-    // cryptographically verifying our own Ed25519 signature before trusting any gateway voucher.
+    // cryptographically verifying our own Ed25519 signature and comparing gateway delivery
+    // against final settlement voucher coverage before treating usage as reconciled.
     let gatewayChecked = false;
+    let gatewayExists = false;
+    let gatewayVerifiedFinalVoucher = false;
     try {
       const gw = await fetchMppChannelStatus(this.providerUrl, channelId);
       gatewayChecked = true;
+      gatewayExists = Boolean(gw.exists);
+      const gwDelivered =
+        typeof gw.cumulative_tokens === "number" &&
+        Number.isSafeInteger(gw.cumulative_tokens) &&
+        gw.cumulative_tokens >= 0
+          ? BigInt(gw.cumulative_tokens)
+          : 0n;
       const lv = (gw.latest_voucher ?? null) as Record<string, unknown> | null;
+      const candidateCoversGateway = () =>
+        this.pendingFinalVoucherCandidate !== null &&
+        this.pendingFinalVoucherCandidate.voucher.cumulativeTokens >= gwDelivered;
+
       if (gw.exists && lv) {
         const gwSeq = BigInt(Number(lv.voucher_seq ?? 0));
         const gwTokens = BigInt(Number(lv.cumulative_tokens ?? 0));
@@ -913,6 +1148,10 @@ export class MppChannelSession {
         const gwResp = String(lv.response_hash_hex ?? "");
         const gwSig = String(lv.client_sig_hex ?? "");
         const gwStreamId = String(lv.stream_id ?? "resumed-from-gateway");
+        const isInterim =
+          lv.is_final_settlement_voucher === false ||
+          gwTrace.toLowerCase() === ZERO_HASH_32_HEX ||
+          gwResp.toLowerCase() === ZERO_HASH_32_HEX;
         const sigOk =
           gwSeq > 0n &&
           gwTrace.length === 64 &&
@@ -931,55 +1170,98 @@ export class MppChannelSession {
             gwSig,
           );
         if (sigOk) {
-          if (
-            gwSeq > this.voucherSeq ||
-            gwTokens > this.cumulativeTokens ||
-            (gwTokens === this.cumulativeTokens && gwTokens > 0n && !this.latestFinalVoucher)
-          ) {
+          if (gwSeq > this.voucherSeq) {
             this.voucherSeq = gwSeq;
-            this.cumulativeTokens = gwTokens;
-            this.cumulativeAmountStroops = gwAmount;
-            this.latestFinalVoucher = {
-              streamId: gwStreamId,
-              channelId,
-              voucherSeq: gwSeq,
-              cumulativeTokens: gwTokens,
-              cumulativeAmountStroops: gwAmount,
-              traceRootHex: gwTrace,
-              responseHashHex: gwResp,
-              signatureHex: gwSig,
-            };
-            this.persistedTurnsCount = Math.max(this.persistedTurnsCount, 1);
           }
-          if (
-            this.pendingFinalVoucherCandidate &&
-            this.pendingFinalVoucherCandidate.voucher.voucherSeq <= gwSeq
-          ) {
-            this.pendingFinalVoucherCandidate = null;
-            this.desyncedReason = null;
+          if (!isInterim) {
+            if (
+              gwTokens > this.cumulativeTokens ||
+              (gwTokens === this.cumulativeTokens && gwTokens > 0n && !this.latestFinalVoucher) ||
+              (gwTokens === this.cumulativeTokens &&
+                gwSeq > (this.latestFinalVoucher?.voucherSeq ?? 0n))
+            ) {
+              this.cumulativeTokens = gwTokens;
+              this.cumulativeAmountStroops = gwAmount;
+              this.latestFinalVoucher = {
+                streamId: gwStreamId,
+                channelId,
+                voucherSeq: gwSeq,
+                cumulativeTokens: gwTokens,
+                cumulativeAmountStroops: gwAmount,
+                traceRootHex: gwTrace,
+                responseHashHex: gwResp,
+                signatureHex: gwSig,
+              };
+              this.persistedTurnsCount = Math.max(this.persistedTurnsCount, 1);
+            }
+            if (
+              this.pendingFinalVoucherCandidate &&
+              this.pendingFinalVoucherCandidate.voucher.voucherSeq <= gwSeq
+            ) {
+              this.pendingFinalVoucherCandidate = null;
+              this.desyncedReason = null;
+            }
+            if (gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
+              this.unreconciledPriorUsage = true;
+              this.desyncedReason = `Gateway reports ${gwDelivered} delivered tokens on channel #${channelId}, exceeding latest final settlement voucher (${this.cumulativeTokens} tokens); refusing turns or incomplete settlement until reconciled.`;
+            } else if (gwDelivered <= this.cumulativeTokens) {
+              gatewayVerifiedFinalVoucher = true;
+              this.unreconciledPriorUsage = false;
+              if (!this.pendingFinalVoucherCandidate) {
+                this.desyncedReason = null;
+              }
+            }
+          } else {
+            // Never promote a zero-trace interim voucher to latestFinalVoucher; require final reconciliation.
+            const requiredCoverage = gwDelivered > gwTokens ? gwDelivered : gwTokens;
+            if (!candidateCoversGateway() && this.cumulativeTokens < requiredCoverage) {
+              this.unreconciledPriorUsage = true;
+              this.desyncedReason =
+                gwDelivered > gwTokens
+                  ? `Gateway reports ${gwDelivered} delivered tokens on channel #${channelId}, while latest voucher is an interim zero-trace voucher for ${gwTokens} tokens; refusing turns or zero-trace settlement until reconciled.`
+                  : `Gateway latest voucher on channel #${channelId} (${gwTokens} tokens) is an interim zero-trace voucher without a final Poseidon2 receipt; refusing turns or zero-trace settlement until reconciled.`;
+            }
           }
-        } else if (
-          typeof gw.cumulative_tokens === "number" &&
-          BigInt(gw.cumulative_tokens) > this.cumulativeTokens
-        ) {
+        } else if (gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
           this.unreconciledPriorUsage = true;
-          this.desyncedReason = `Gateway reports ${gw.cumulative_tokens} prior tokens on channel #${channelId} without a client-verified voucher; refusing zero-token settlement until reconciled.`;
+          this.desyncedReason = `Gateway reports ${gwDelivered} prior tokens on channel #${channelId} without a client-verified voucher; refusing zero-token settlement until reconciled.`;
         }
-      } else if (
-        gw.exists &&
-        typeof gw.cumulative_tokens === "number" &&
-        BigInt(gw.cumulative_tokens) > this.cumulativeTokens
-      ) {
+      } else if (gw.exists && gwDelivered > this.cumulativeTokens && !candidateCoversGateway()) {
         this.unreconciledPriorUsage = true;
-        this.desyncedReason = `Gateway reports ${gw.cumulative_tokens} prior tokens on channel #${channelId} without a signed voucher; refusing zero-token settlement until reconciled.`;
+        this.desyncedReason = `Gateway reports ${gwDelivered} prior tokens on channel #${channelId} without a signed voucher; refusing zero-token settlement until reconciled.`;
+      }
+
+      if (this.pendingTopUpReconciliation) {
+        const hasPriorTurns =
+          this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
+        if (!hasPriorTurns && this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
+          this.pendingTopUpReconciliation = null;
+        } else if (
+          gw.exists &&
+          typeof gw.deposit_stroops === "number" &&
+          BigInt(gw.deposit_stroops) >= this.pendingTopUpReconciliation.expectedMinDepositStroops
+        ) {
+          this.pendingTopUpReconciliation.gatewaySynced = true;
+          if (this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
+            this.pendingTopUpReconciliation = null;
+          }
+        } else if (!gw.exists && this.pendingTopUpReconciliation.ledgerConfirmedReadback) {
+          // Fresh gateway has no cached lower deposit; next stream will initialize it with depositStroops.
+          this.pendingTopUpReconciliation = null;
+        }
       }
     } catch {
       // Gateway check failed (offline or older gateway)
     }
 
-    if (!checkpoint && !backedByUnconfirmedPendingOpen && !gatewayChecked) {
+    if (!checkpointVerified && !backedByUnconfirmedPendingOpen && !gatewayVerifiedFinalVoucher) {
       this.unreconciledPriorUsage = true;
-      this.desyncedReason = `Resumed channel #${channelId} without local voucher checkpoint or gateway usage verification; refusing zero-token settlement until reconciled.`;
+      if (!this.desyncedReason) {
+        this.desyncedReason =
+          gatewayChecked && !gatewayExists
+            ? `Resumed channel #${channelId} without a verified local checkpoint and gateway has no in-memory record (possible gateway restart); refusing zero-token settlement until reconciled.`
+            : `Resumed channel #${channelId} without local voucher checkpoint or gateway usage verification; refusing zero-token settlement until reconciled.`;
+      }
     }
   }
 
@@ -1039,14 +1321,25 @@ export class MppChannelSession {
         rejectRecovery(`Recovered channel #${recoveredId} returned an invalid deposit (${String(ch.deposit)}).`);
       }
       if (!opts.allowNonOpen && ch.status !== "Open") {
-        const isTerminal =
-          ch.status === "SettledHonest" ||
-          ch.status === "VoidedFraudRefund" ||
-          ch.status === "ExpiredRefunded";
-        rejectRecovery(
-          `Recovered channel #${recoveredId} is not Open (status: ${ch.status}).`,
-          isTerminal,
-        );
+        let resumableActiveDispute = false;
+        if (ch.status === "ClosingPending") {
+          try {
+            const cp = loadChannelCheckpoint(this.channelOwnerKey(recoveredId));
+            resumableActiveDispute = Boolean(cp?.activeDispute);
+          } catch {
+            // Let restoreAccountingForRecoveredChannel surface corrupt checkpoints if needed
+          }
+        }
+        if (!resumableActiveDispute) {
+          const isTerminal =
+            ch.status === "SettledHonest" ||
+            ch.status === "VoidedFraudRefund" ||
+            ch.status === "ExpiredRefunded";
+          rejectRecovery(
+            `Recovered channel #${recoveredId} is not Open (status: ${ch.status}).`,
+            isTerminal,
+          );
+        }
       }
 
       try {
@@ -1123,10 +1416,22 @@ export class MppChannelSession {
       }
 
       // Recover an earlier open_channel submission whose broadcast/poll failed BEFORE authorizing a new tx.
+      // When an explicit `--resume-open-tx` hash was supplied, NEVER fall back to funding a new channel.
+      if (!this.pendingOpenTx && this.requestedResumeOpenTxHash) {
+        const claimed = claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
+        this.pendingOpenTx = claimed.tx;
+        this.explicitResumeOpen = true;
+        this.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
+      }
       if (this.pendingOpenTx) {
         const recoveredId = await this.recoverPendingOpenTx({ allowNonOpen: false });
         if (recoveredId !== null) {
           return recoveredId;
+        }
+        if (this.requestedResumeOpenTxHash) {
+          throw new Error(
+            `Explicitly requested opening transaction ${this.requestedResumeOpenTxHash} did not produce an open channel; refusing to fund a new channel automatically.`,
+          );
         }
       }
 
@@ -1153,7 +1458,15 @@ export class MppChannelSession {
         this.channelId = opened.channelId;
         this.openedTxHash = opened.txHash;
         this.openedLedger = opened.ledger;
-        this.persistChannelCheckpoint();
+        try {
+          this.persistChannelCheckpoint();
+        } catch (cpErr) {
+          this.releaseChannelOwnership();
+          this.channelId = null;
+          this.openedTxHash = null;
+          this.openedLedger = null;
+          throw cpErr;
+        }
         this.clearPendingOpenTx();
         this.log(`Opened Stellar Testnet channel #${opened.channelId} (tx ${opened.txHash})`);
         return opened.channelId;
@@ -1188,11 +1501,7 @@ export class MppChannelSession {
     this.pendingFinalVoucherCandidate = null;
     this.desyncedReason = null;
     this.unreconciledPriorUsage = false;
-    try {
-      this.persistChannelCheckpoint();
-    } catch {
-      // Best effort during reconciliation
-    }
+    this.persistChannelCheckpointBestEffort();
   }
 
   /**
@@ -1334,6 +1643,7 @@ export class MppChannelSession {
       }
       if (lookup.status === "FAILED") {
         this.pendingTopUpReconciliation = null;
+        this.persistChannelCheckpointBestEffort();
         throw new Error(
           `Previous top_up transaction ${pending.txHash} failed on-chain (${lookup.detail}); no deposit was added.`,
         );
@@ -1341,6 +1651,7 @@ export class MppChannelSession {
       if (lookup.status === "NOT_FOUND") {
         if (isProvenExpiredNonInclusion(lookup, pending.submittedTx)) {
           this.pendingTopUpReconciliation = null;
+          this.persistChannelCheckpointBestEffort();
           if (allowClearIfExpired) {
             return null;
           }
@@ -1356,6 +1667,7 @@ export class MppChannelSession {
         );
       }
       pending.txConfirmed = true;
+      this.persistChannelCheckpointBestEffort();
     }
 
     if (!pending.ledgerConfirmedReadback && !this.noOnchain) {
@@ -1382,11 +1694,7 @@ export class MppChannelSession {
       pending.expectedMinDepositStroops = ch.deposit;
       pending.txConfirmed = true;
       pending.ledgerConfirmedReadback = true;
-      try {
-        this.persistChannelCheckpoint();
-      } catch {
-        // Non-fatal during reconciliation readback
-      }
+      this.persistChannelCheckpointBestEffort();
     }
 
     const hasPriorTurns =
@@ -1409,6 +1717,7 @@ export class MppChannelSession {
     }
 
     this.pendingTopUpReconciliation = null;
+    this.persistChannelCheckpointBestEffort();
     return {
       channelId: this.channelId,
       extraStroops: 0n,
@@ -1432,14 +1741,24 @@ export class MppChannelSession {
       this.pendingTopUpReconciliation &&
       ch.deposit >= this.pendingTopUpReconciliation.expectedMinDepositStroops
     ) {
-      this.pendingTopUpReconciliation = null;
+      const hasPriorTurns =
+        this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
+      const isClosingOrClosed =
+        this.lifecycle === "closing" ||
+        this.lifecycle === "closed" ||
+        ch.status !== "Open";
+      if (!hasPriorTurns || this.pendingTopUpReconciliation.gatewaySynced || isClosingOrClosed) {
+        this.pendingTopUpReconciliation = null;
+        updated = true;
+      } else {
+        this.pendingTopUpReconciliation.expectedMinDepositStroops = ch.deposit;
+        this.pendingTopUpReconciliation.txConfirmed = true;
+        this.pendingTopUpReconciliation.ledgerConfirmedReadback = true;
+        updated = true;
+      }
     }
     if (updated) {
-      try {
-        this.persistChannelCheckpoint();
-      } catch {
-        // Non-fatal
-      }
+      this.persistChannelCheckpointBestEffort();
     }
   }
 
@@ -1452,11 +1771,13 @@ export class MppChannelSession {
         const lookup = await this.stellar.lookupTopUpTx(pending.txHash);
         if (lookup.status === "SUCCESS") {
           pending.txConfirmed = true;
+          this.persistChannelCheckpointBestEffort();
         } else if (
           lookup.status === "FAILED" ||
           isProvenExpiredNonInclusion(lookup, pending.submittedTx)
         ) {
           this.pendingTopUpReconciliation = null;
+          this.persistChannelCheckpointBestEffort();
           return;
         }
       } catch {
@@ -1543,6 +1864,7 @@ export class MppChannelSession {
     req: SessionTurnRequest,
     callbacks: SessionTurnCallbacks,
   ): Promise<SessionTurnResult> {
+    this.flushPendingCheckpointIfDirty();
     if (this.lifecycle !== "open") {
       throw new SessionClosedError(
         this.lifecycle,
@@ -1590,11 +1912,33 @@ export class MppChannelSession {
       throw new ChannelBudgetError(currentRemaining > 0n ? currentRemaining : 0n, this.pricePerTokenStroops);
     }
 
-    // 3. Ensure channel is open
+    // 3. Ensure channel is open, then re-check any state restored by lazy recovery before streaming.
     const channelId = await this.ensureOpen();
+    if (this.lifecycle !== "open") {
+      throw new SessionClosedError(
+        this.lifecycle,
+        `MPP payment channel is ${this.lifecycle}; cannot start a new turn.`,
+      );
+    }
+    if (this.pendingFinalVoucherCandidate) {
+      await this.reconcilePendingFinalVoucher();
+    }
+    if (this.desyncedReason) {
+      throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason}`);
+    }
+    if (this.pendingTopUpReconciliation) {
+      await this.reconcilePendingTopUp(true);
+    }
+    const postOpenRemaining = this.depositStroops - this.cumulativeAmountStroops;
+    if (postOpenRemaining < this.pricePerTokenStroops) {
+      throw new ChannelBudgetError(
+        postOpenRemaining > 0n ? postOpenRemaining : 0n,
+        this.pricePerTokenStroops,
+      );
+    }
 
     const requestedMax = req.maxTokens ?? this.defaultMaxTokens;
-    const maxAffordable = Number((this.depositStroops - this.cumulativeAmountStroops) / this.pricePerTokenStroops);
+    const maxAffordable = Number(postOpenRemaining / this.pricePerTokenStroops);
     const maxNewTokens = Math.min(requestedMax, maxAffordable);
     const simulateFraud = req.simulateFraud ?? this.defaultSimulateFraud;
     const priorTokensBig = this.cumulativeTokens;
@@ -1693,6 +2037,22 @@ export class MppChannelSession {
       return task.then(() => record);
     };
 
+    const priorVoucherPayload =
+      priorTokensBig > 0n &&
+      this.latestFinalVoucher !== null &&
+      this.latestFinalVoucher.cumulativeTokens === priorTokensBig &&
+      this.latestFinalVoucher.traceRootHex.toLowerCase() !== ZERO_HASH_32_HEX &&
+      this.latestFinalVoucher.responseHashHex.toLowerCase() !== ZERO_HASH_32_HEX
+        ? {
+            voucher_seq: Number(this.latestFinalVoucher.voucherSeq),
+            cumulative_tokens: Number(this.latestFinalVoucher.cumulativeTokens),
+            cumulative_amount_stroops: Number(this.latestFinalVoucher.cumulativeAmountStroops),
+            trace_root_hex: this.latestFinalVoucher.traceRootHex,
+            response_hash_hex: this.latestFinalVoucher.responseHashHex,
+            client_sig_hex: this.latestFinalVoucher.signatureHex,
+          }
+        : undefined;
+
     try {
       const streamRes = await streamMppInference(
         this.providerUrl,
@@ -1702,6 +2062,7 @@ export class MppChannelSession {
           clientEd25519PkHex: this.clientEd25519PkHex,
           depositStroops: Number(this.depositStroops),
           expectedPriorChannelTokens: priorTokens,
+          priorVoucher: priorVoucherPayload,
           pricePerTokenStroops: Number(this.pricePerTokenStroops),
           maxNewTokens,
           simulateFraud,
@@ -1958,8 +2319,9 @@ export class MppChannelSession {
         responseHashHex: finalSigned.responseHashHex,
         signatureHex: finalSigned.signatureHex,
       };
+      const maxExistingTurnIndex = this.turns.reduce((m, t) => Math.max(m, t.turnIndex), 0);
       const recorded: RecordedTurn = {
-        turnIndex: receipt.turn_index ?? this.turns.length + 1,
+        turnIndex: Math.max(receipt.turn_index ?? 0, maxExistingTurnIndex + 1),
         streamId: receipt.stream_id,
         turnTokens: observedTurnTokens,
         cumulativeTokens: Number(expectedCumTokens),
@@ -1977,7 +2339,13 @@ export class MppChannelSession {
       };
 
       this.pendingFinalVoucherCandidate = { voucher: finalVoucher, turn: recorded };
-      this.persistChannelCheckpoint();
+      try {
+        this.persistChannelCheckpoint();
+      } catch (persistErr) {
+        const detail = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        this.desyncedReason = `Failed to persist pending final voucher checkpoint before posting (stream ${receipt.stream_id}, seq=${finalSeq}, cumulative_tokens=${expectedCumTokens}): ${detail}`;
+        throw persistErr;
+      }
       try {
         await postMppVoucher(this.providerUrl, {
           stream_id: receipt.stream_id,
@@ -1996,13 +2364,25 @@ export class MppChannelSession {
       }
 
       this.pendingFinalVoucherCandidate = null;
+      this.desyncedReason = null;
       this.cumulativeTokens = expectedCumTokens;
       this.cumulativeAmountStroops = expectedCumAmount;
       this.latestFinalVoucher = finalVoucher;
       this.turns.push(recorded);
       this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
       this.unreconciledPriorUsage = false;
-      this.persistChannelCheckpoint();
+      try {
+        this.persistChannelCheckpoint();
+      } catch (persistErr) {
+        // The gateway already verified and acknowledged the signed voucher and in-memory state
+        // is committed (while disk still holds the pre-POST candidate for crash safety).
+        // Do not fail this completed paid turn or desync close(); retry the local commit later.
+        this.pendingLocalCheckpointDirty = true;
+        const detail = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        this.log(
+          `[checkpoint] Warning: turn #${recorded.turnIndex} paid and acknowledged, but post-ack checkpoint write failed (will retry): ${detail}`,
+        );
+      }
 
       const fullText = receipt.answer_text || receipt.full_text || streamedChunks.join("");
       return { turn: recorded, receipt, fullText, abortedByClient: clientAborted };
@@ -2035,11 +2415,27 @@ export class MppChannelSession {
       );
     }
     return this.enqueue(async () => {
+      this.flushPendingCheckpointIfDirty();
       if (this.lifecycle !== "open") {
         throw new SessionClosedError(
           this.lifecycle,
           `Cannot top up a ${this.lifecycle} MPP channel.`,
         );
+      }
+
+      if (
+        opts.syncOnly &&
+        this.channelId === null &&
+        !this.noOnchain &&
+        (this.pendingOpenTx || this.requestedResumeOpenTxHash)
+      ) {
+        await this.ensureOpen();
+        if (this.lifecycle !== "open") {
+          throw new SessionClosedError(
+            this.lifecycle,
+            `Cannot top up a ${this.lifecycle} MPP channel.`,
+          );
+        }
       }
 
       // If a previous on-chain top-up confirmed and either readback was stale or gateway sync failed,
@@ -2064,6 +2460,18 @@ export class MppChannelSession {
       }
 
       const channelId = await this.ensureOpen();
+      if (this.lifecycle !== "open") {
+        throw new SessionClosedError(
+          this.lifecycle,
+          `Cannot top up a ${this.lifecycle} MPP channel.`,
+        );
+      }
+      if (this.pendingTopUpReconciliation) {
+        const reconciled = await this.reconcilePendingTopUp(true);
+        if (reconciled) {
+          return reconciled;
+        }
+      }
       const expectedMinDeposit = this.depositStroops + extraStroops;
       let txHash: string | null = null;
       if (!this.noOnchain) {
@@ -2074,8 +2482,8 @@ export class MppChannelSession {
             channelId,
             extraDepositStroops: extraStroops,
             onSubmitted: (submittedHash, meta) => {
-              // Persist submitted hash and envelope bounds BEFORE waiting for confirmation so a
-              // broadcast or poll disconnect cannot cause a retry to submit a second top_up tx.
+              // Persist submitted hash and envelope bounds durably BEFORE waiting for confirmation
+              // so a broadcast, poll disconnect, or process crash cannot cause a retry to double-fund.
               this.pendingTopUpReconciliation = {
                 txHash: submittedHash,
                 submittedTx: meta ?? fallbackSubmittedTx(submittedHash),
@@ -2085,11 +2493,13 @@ export class MppChannelSession {
                 ledgerConfirmedReadback: false,
                 gatewaySynced: false,
               };
+              this.persistChannelCheckpoint();
             },
           });
         } catch (err) {
           if (isDefinitiveTxFailure(err)) {
             this.pendingTopUpReconciliation = null;
+            this.persistChannelCheckpointBestEffort();
             throw err;
           }
           const submittedTx =
@@ -2107,6 +2517,7 @@ export class MppChannelSession {
               ledgerConfirmedReadback: false,
               gatewaySynced: false,
             };
+            this.persistChannelCheckpointBestEffort();
             throw new TopUpSyncError(
               `On-chain top_up tx ${submittedHash} was submitted, but confirmation outcome is unknown: ${err instanceof Error ? err.message : String(err)}. Retry sync without sending another on-chain transaction.`,
               submittedHash,
@@ -2128,6 +2539,7 @@ export class MppChannelSession {
           ledgerConfirmedReadback: false,
           gatewaySynced: false,
         };
+        this.persistChannelCheckpointBestEffort();
 
         if (res.channel === null || res.channel.deposit < expectedMinDeposit) {
           const readDeposit = res.channel ? res.channel.deposit.toString() : "unavailable";
@@ -2152,6 +2564,7 @@ export class MppChannelSession {
         this.turns.length > 0 || this.persistedTurnsCount > 0 || this.cumulativeTokens > 0n;
       if (!hasPriorTurns) {
         this.pendingTopUpReconciliation = null;
+        this.persistChannelCheckpointBestEffort();
         this.log(
           `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM (will sync on Turn 1)`,
         );
@@ -2177,6 +2590,7 @@ export class MppChannelSession {
           ledgerConfirmedReadback: true,
           gatewaySynced: false,
         };
+        this.persistChannelCheckpointBestEffort();
         throw new TopUpSyncError(
           `On-chain top_up confirmed (deposit now ${formatStroopsToXlm(this.depositStroops)} XLM${txHash ? `, tx ${txHash}` : ""}), but gateway sync failed: ${err instanceof Error ? err.message : String(err)}. Retry top-up to sync without sending another on-chain transaction.`,
           txHash,
@@ -2185,6 +2599,7 @@ export class MppChannelSession {
       }
 
       this.pendingTopUpReconciliation = null;
+      this.persistChannelCheckpointBestEffort();
       this.log(
         `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM`,
       );
@@ -2207,11 +2622,25 @@ export class MppChannelSession {
       );
     }
     return this.enqueue(async () => {
+      this.flushPendingCheckpointIfDirty();
       if (this.lifecycle !== "open" && !(this.lifecycle === "disputing" && this.activeDispute)) {
         throw new SessionClosedError(
           this.lifecycle,
           `Cannot open a dispute on a ${this.lifecycle} MPP channel.`,
         );
+      }
+      if (
+        this.channelId === null &&
+        !this.noOnchain &&
+        (this.pendingOpenTx || this.requestedResumeOpenTxHash)
+      ) {
+        await this.ensureOpen();
+        if (this.lifecycle !== "open" && !(this.lifecycle === "disputing" && this.activeDispute)) {
+          throw new SessionClosedError(
+            this.lifecycle,
+            `Cannot open a dispute on a ${this.lifecycle} MPP channel.`,
+          );
+        }
       }
       if (this.channelId === null) {
         throw new Error("No open channel to dispute.");
@@ -2353,12 +2782,14 @@ export class MppChannelSession {
           state.submitTxHash = null;
           state.submitTx = null;
           recoveredJobFromTx = true;
+          this.persistChannelCheckpointBestEffort();
         } else if (
           lookup.status === "FAILED" ||
           isProvenExpiredNonInclusion(lookup, state.submitTx)
         ) {
           state.submitTxHash = null;
           state.submitTx = null;
+          this.persistChannelCheckpointBestEffort();
         } else {
           throw new SorobanCallError({
             message: `Previous submit_inference tx ${state.submitTxHash} is still pending confirmation; retry later without staking a second job.`,
@@ -2385,14 +2816,16 @@ export class MppChannelSession {
               state.submitTxHash = txHash;
               state.submitTx = meta ?? fallbackSubmittedTx(txHash);
               state.submitViaRpc = true;
-              // Guard the active dispute from job broadcast onward so close() cannot settle honest.
+              // Guard the active dispute durably from job broadcast onward so close() cannot settle honest.
               this.lifecycle = "disputing";
+              this.persistChannelCheckpoint();
             },
           });
           state.jobId = submitted.jobId;
           state.submitTxHash = null;
           state.submitTx = null;
           this.lifecycle = "disputing";
+          this.persistChannelCheckpoint();
         } catch (err) {
           if (isDefinitiveTxFailure(err)) {
             state.submitTxHash = null;
@@ -2404,6 +2837,7 @@ export class MppChannelSession {
                 this.lifecycle = "open";
               }
             }
+            this.persistChannelCheckpointBestEffort();
             throw err;
           }
           if (!state.submitTxHash) {
@@ -2419,6 +2853,7 @@ export class MppChannelSession {
               }
             }
           }
+          this.persistChannelCheckpointBestEffort();
           throw err;
         }
       }
@@ -2545,6 +2980,7 @@ export class MppChannelSession {
 
         state.closeInitiated = true;
         this.lifecycle = "disputing";
+        this.persistChannelCheckpointBestEffort();
       }
 
       // Step 3: open_dispute
@@ -2563,6 +2999,7 @@ export class MppChannelSession {
           round: dispute.round,
           awaitChallenger: Boolean(dispute.awaitingChallenger),
         };
+        this.persistChannelCheckpointBestEffort();
       }
 
       // Step 4: interactive bisection (resumable from on-chain turn, bounds, and round)
@@ -2577,6 +3014,7 @@ export class MppChannelSession {
             signer: this.providerKeypair,
           });
           state.bisectionState.awaitChallenger = true;
+          this.persistChannelCheckpointBestEffort();
         }
         const nextDispute = (
           await this.stellar.challengerSelectHalf({
@@ -2594,6 +3032,7 @@ export class MppChannelSession {
               : state.bisectionState.round + 1,
           awaitChallenger: Boolean(nextDispute.awaitingChallenger),
         };
+        this.persistChannelCheckpointBestEffort();
       }
 
       // Step 5: resolve_single_row_fraud
@@ -2606,6 +3045,7 @@ export class MppChannelSession {
         state.slashed = true;
         state.slashTxHash = slashRes.txHash;
         state.verdict = slashRes.value;
+        this.persistChannelCheckpointBestEffort();
       }
 
       // Step 6: settle_channel -> VoidedFraudRefund (0 to provider, 100% refunded to buyer)
@@ -2717,17 +3157,34 @@ export class MppChannelSession {
 
     const promise = this.enqueue<SessionCloseResult>(async () => {
       try {
+        this.flushPendingCheckpointIfDirty();
         if (this.settledSummary) {
           this.lifecycle = "closed";
           this.releaseChannelOwnership();
           return this.buildClosedResult(true);
         }
 
-        // If an earlier open_channel tx is unconfirmed, resolve it before reporting `not_opened`.
-        // If it is still pending or unreachable, fail close so it remains retryable and never
-        // caches a false `not_opened` terminal state over a live funded channel.
+        // If an earlier open_channel tx or explicit `--resume-open-tx` is unresolved, resolve it
+        // before reporting `not_opened`. If it is still pending, busy, or unreachable, fail close
+        // so it remains retryable and never caches a false `not_opened` terminal state.
+        if (
+          this.channelId === null &&
+          !this.pendingOpenTx &&
+          this.requestedResumeOpenTxHash &&
+          !this.noOnchain
+        ) {
+          const claimed = claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
+          this.pendingOpenTx = claimed.tx;
+          this.explicitResumeOpen = true;
+          this.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
+        }
         if (this.channelId === null && this.pendingOpenTx && !this.noOnchain) {
-          await this.recoverPendingOpenTx({ allowNonOpen: true });
+          const recovered = await this.recoverPendingOpenTx({ allowNonOpen: true });
+          if (recovered === null && this.requestedResumeOpenTxHash) {
+            throw new Error(
+              `Explicitly requested opening transaction ${this.requestedResumeOpenTxHash} did not produce a channel on-chain.`,
+            );
+          }
         }
 
         if (this.channelId === null) {
@@ -2816,11 +3273,13 @@ export class MppChannelSession {
                 this.activeDispute.jobId = lookup.value;
                 this.activeDispute.submitTxHash = null;
                 this.activeDispute.submitTx = null;
+                this.persistChannelCheckpointBestEffort();
               } else if (
                 lookup.status === "FAILED" ||
                 isProvenExpiredNonInclusion(lookup, this.activeDispute.submitTx)
               ) {
                 this.activeDispute = null;
+                this.persistChannelCheckpointBestEffort();
               }
             } catch {
               // Keep activeDispute guarded while lookup is unavailable

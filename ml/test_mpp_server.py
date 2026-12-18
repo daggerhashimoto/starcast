@@ -330,6 +330,83 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     assert ch_snap["latest_voucher"]["verified_ed25519"] is True
     assert ch_snap["latest_voucher"]["is_final_settlement_voucher"] is True
 
+    # Simulate gateway restart clearing in-memory MPP_CHANNELS and rehydrating via verified prior_voucher
+    saved_prior = ch_snap["latest_voucher"]
+    srv.MPP_CHANNELS.pop(channel_id, None)
+    assert client.get(f"/api/mpp/channel/{channel_id}").json()["exists"] is False
+    bad_sig_resp = client.post(
+        "/api/mpp/stream",
+        json={
+            "messages": m1,
+            "channel_id": channel_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": deposit,
+            "expected_prior_channel_tokens": 16,
+            "price_per_token_stroops": price,
+            "max_new_tokens": 4,
+            "prior_voucher": {
+                "voucher_seq": saved_prior["voucher_seq"],
+                "cumulative_tokens": saved_prior["cumulative_tokens"],
+                "cumulative_amount_stroops": saved_prior["cumulative_amount_stroops"],
+                "trace_root_hex": saved_prior["trace_root_hex"],
+                "response_hash_hex": saved_prior["response_hash_hex"],
+                "client_sig_hex": "00" * 64,
+            },
+        },
+    )
+    assert bad_sig_resp.status_code == 400
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "messages": m1,
+            "channel_id": channel_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": deposit,
+            "expected_prior_channel_tokens": 16,
+            "price_per_token_stroops": price,
+            "max_new_tokens": 4,
+            "prior_voucher": {
+                "voucher_seq": saved_prior["voucher_seq"],
+                "cumulative_tokens": saved_prior["cumulative_tokens"],
+                "cumulative_amount_stroops": saved_prior["cumulative_amount_stroops"],
+                "trace_root_hex": saved_prior["trace_root_hex"],
+                "response_hash_hex": saved_prior["response_hash_hex"],
+                "client_sig_hex": saved_prior["client_sig_hex"],
+            },
+        },
+    ) as restored_stream:
+        assert restored_stream.status_code == 200
+        restored_events = parse_sse_events(restored_stream)
+    restored_rec = [d for e, d in restored_events if e == "receipt"][0]
+    assert restored_rec["channel_cumulative_tokens"] == 20
+    v_seq += 1
+    restored_sig = sign_mpp_voucher(
+        seed,
+        channel_id,
+        v_seq,
+        20,
+        20 * price,
+        restored_rec["trace_root"],
+        restored_rec["response_hash"],
+    )
+    r_ack = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": restored_rec["stream_id"],
+            "channel_id": channel_id,
+            "voucher_seq": v_seq,
+            "cumulative_tokens": 20,
+            "cumulative_amount_stroops": 20 * price,
+            "trace_root_hex": restored_rec["trace_root"],
+            "response_hash_hex": restored_rec["response_hash"],
+            "client_sig_hex": restored_sig.hex(),
+        },
+    )
+    assert r_ack.status_code == 200 and r_ack.json()["is_final_settlement_voucher"] is True
+    # Reset expected_prior for Turn 2 below to 20 (16 + 4 from restored turn)
+    expected_turn2_prior = 20
+
     # Top-up deposit on channel
     deposit += 20_000_000
     topup = client.post("/api/mpp/channel/topup", json={"channel_id": channel_id, "new_deposit_stroops": deposit})
@@ -340,10 +417,10 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
         {"role": "assistant", "content": rec1["full_text"]},
         {"role": "user", "content": "Simulate bait-and-switch at L29."},
     ]
-    rec2 = run_turn(m2, max_tokens=64, simulate_fraud=True, expected_prior=16)
-    assert rec2["turn_index"] == 2
+    rec2 = run_turn(m2, max_tokens=64, simulate_fraud=True, expected_prior=expected_turn2_prior)
+    assert rec2["turn_index"] == 3
     assert rec2["turn_tokens"] == 41
-    assert rec2["channel_cumulative_tokens"] == 57
+    assert rec2["channel_cumulative_tokens"] == 61
     assert rec2["finish_reason"] == "stop"
     assert rec2["bait_and_switch_tampered"] is True
 

@@ -767,6 +767,7 @@ export async function startStarcastProxy(
       await session.ensureOpen();
     } catch (err) {
       session.releasePendingOpenOwnership();
+      session.releaseChannelOwnership();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });

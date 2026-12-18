@@ -5621,6 +5621,891 @@ StellarMppClient.prototype.getOpmlModel = async function () {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 13: Seventh-Review Upgrade, Leases, Restart & Write-Resilience Suite
+//   13a. P1 #1: Legacy 7-field pending-open upgrade adoption (and mismatched token isolation)
+//   13b. P1 #2: Lazy explicit `--resume-open-tx` retries (busy/released/token/settled)
+//   13c. P1 #3 & P2 #10: Unknown accounting persistence (unknown-twice, unknown-then-online,
+//        fresh-empty refusal) + fresh-local gateway restart restoration via `prior_voucher`
+//   13d. P1 #4: Serialized cross-process lease mutex under forced creation & stale-lock races
+//   13e. P1 #5: Restarted top-up reconciliation (dropSync & dropPoll x sync_only & retry)
+//   13f. P1 #6: Restart preserves recorded turns & active dispute guard (blocks honest close)
+//   13g. P1 #7: Unreadable (EACCES) & truncated (SyntaxError) pending-open records fail closed
+//   13h. P2 #8: Lazy recovery reconciles restored pendingFinalVoucherCandidate on Turn 1
+//   13i. P2 #9: Interim zero-trace voucher & unvouchered delivery gap refuse chat & close
+//   13j. P2 #11: Failed first checkpoint releases channel lease & allows immediate recovery
+//   13k. P2 #12: Pre-POST candidate write failure keeps accurate reason; post-ACK write failure
+//        returns 200 on paid turn and settles cleanly
+// ---------------------------------------------------------------------------
+async function testSeventhReviewUpgradeLeasesRestartAndWriteResilienceSuite(): Promise<void> {
+  console.log(
+    "[Test 13] Upgrade adoption, explicit retries, unknown/fresh gateway, lease races, top-up/dispute restarts, strict records, lazy/interim/write/startup resilience...",
+  );
+
+  const pythonBin = findPython();
+  const portA = 18800 + Math.floor(Math.random() * 500);
+  const portB = portA + 1;
+  const baseUrl = `http://127.0.0.1:${portA}`;
+  const backupUrl = `http://127.0.0.1:${portB}`;
+
+  const spawnGateway = (port: number) =>
+    spawn(
+      pythonBin,
+      [
+        "-m",
+        "uvicorn",
+        "colab_qwen30b_vllm_server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--log-level",
+        "warning",
+      ],
+      {
+        cwd: ML_DIR,
+        env: {
+          ...process.env,
+          MPP_MOCK_MODE: "1",
+          MPP_MOCK_TOKEN_DELAY_MS: "2",
+          MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
+          OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+
+  const serverA = spawnGateway(portA);
+  const serverB = spawnGateway(portB);
+  const origFetch = globalThis.fetch;
+  const origGetOpmlModel = StellarMppClient.prototype.getOpmlModel;
+  const origStateDir = process.env.STARCAST_STATE_DIR;
+  const fixtureWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-test13-fixture-"));
+  const fixtureModulePath = path.join(fixtureWorkDir, "fixture-r7.mjs");
+
+  fs.writeFileSync(
+    fixtureModulePath,
+    `import assert from "node:assert/strict";
+import fs, { readFileSync, writeFileSync } from "node:fs";
+import { Account, SorobanDataBuilder, nativeToScVal, scValToNative, rpc } from "${path.join(CLI_DIR, "node_modules/@stellar/stellar-sdk/lib/esm/index.js").replaceAll("\\", "/")}";
+import { StellarMppClient } from "${path.join(CLI_DIR, "dist/stellar.js").replaceAll("\\", "/")}";
+import { fetchMppInfo } from "${path.join(CLI_DIR, "dist/mpp.js").replaceAll("\\", "/")}";
+import { signVoucher } from "${path.join(CLI_DIR, "dist/voucher.js").replaceAll("\\", "/")}";
+
+const options = JSON.parse(process.env.R7_OPTIONS || "{}");
+const stateBase = process.env.STARCAST_STATE_DIR;
+const src = process.env.PROBE_PROVIDER;
+const dbPath = process.env.PROBE_LEDGER;
+const read = () => JSON.parse(readFileSync(dbPath, "utf8"));
+const save = (db) => writeFileSync(dbPath, JSON.stringify(db), { mode: 0o600 });
+
+let held = false;
+function hold() {
+  if (held) return;
+  held = true;
+  fs.writeFileSync(stateBase + "/held", "1");
+  const view = new Int32Array(new SharedArrayBuffer(4));
+  const end = Date.now() + 15000;
+  while (!fs.existsSync(stateBase + "/go") && Date.now() < end) {
+    Atomics.wait(view, 0, 0, 10);
+  }
+}
+
+if (options.pause === "stale") {
+  const origRead = fs.readFileSync;
+  fs.readFileSync = function (p, ...args) {
+    const data = origRead.call(this, p, ...args);
+    if (String(p).endsWith(".lock")) hold();
+    return data;
+  };
+}
+if (options.pause === "creation") {
+  const origWrite = fs.writeFileSync;
+  fs.writeFileSync = function (p, ...args) {
+    const out = origWrite.call(this, p, ...args);
+    if (String(p).includes("/channel-leases/") && String(p).includes(".lock.") && String(p).endsWith(".tmp")) {
+      hold();
+    }
+    return out;
+  };
+}
+if (options.pause === "candidate" || options.pause === "committed") {
+  const origWrite = fs.writeFileSync;
+  fs.writeFileSync = function (p, data, ...args) {
+    if (String(p).includes("/channel-state/")) {
+      const cp = JSON.parse(String(data));
+      if (options.pause === "candidate" && cp.pendingFinalVoucherCandidate) hold();
+      if (options.pause === "committed" && cp.latestFinalVoucher && !cp.pendingFinalVoucherCandidate) hold();
+    }
+    return origWrite.call(this, p, data, ...args);
+  };
+}
+
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, ...args) => {
+  if (options.blockChannelStatus && String(url).includes("/api/mpp/channel/")) {
+    throw new Error("simulated gateway channel status offline");
+  }
+  if (options.pause === "beforePost" && String(url) === src + "/api/mpp/voucher") {
+    const body = JSON.parse(args[0].body);
+    if (body.trace_root_hex !== "0".repeat(64)) hold();
+  }
+  if (options.dropSync && String(url) === src + "/api/mpp/channel/topup") {
+    const db = read();
+    if (!db.syncDropped) {
+      db.syncDropped = true;
+      save(db);
+      return new Response("offline", { status: 503 });
+    }
+  }
+  const r = await origFetch(url, ...args);
+  if (String(url) === src + "/api/mpp/voucher") {
+    const ack = await r.clone().json();
+    if (ack.is_final_settlement_voucher) {
+      const db = read();
+      db.verified.push({ tokens: ack.cumulative_tokens, amount: ack.cumulative_amount_stroops, seq: ack.voucher_seq });
+      save(db);
+    }
+  }
+  return r;
+};
+
+const info = await fetchMppInfo(src);
+if (process.env.PROBE_PUSH_ARGV !== "0") {
+  process.argv.push("--wallet", process.env.PROBE_WALLET, "--provider-wallet", process.env.PROBE_SIGNER);
+}
+const toRecord = (c) => ({
+  channelId: BigInt(c.id), status: c.status, client: c.source, provider: c.provider, modelSlot: c.model,
+  pricePerToken: BigInt(c.price), deposit: BigInt(Math.round(c.budget * 1e7)), expiryLedger: 800,
+  claimedAmount: BigInt(c.amount), claimedTokens: BigInt(c.tokens), voucherSeq: BigInt(c.seq), opmlJobId: 0n, token: c.token
+});
+
+StellarMppClient.prototype.getOpmlModel = async function () {
+  this.server = {
+    getAccount: async (pk) => {
+      const db = read();
+      return new Account(pk, String(781 + db.channels.length + (db.topups?.length ?? 0)));
+    },
+    simulateTransaction: async () => ({
+      _parsed: true, events: [], id: "1", latestLedger: 100, minResourceFee: "100",
+      result: { auth: [], retval: nativeToScVal(0, { type: "u32" }) }, transactionData: new SorobanDataBuilder()
+    }),
+    sendTransaction: async (tx) => {
+      const db = read();
+      const inv = tx.operations[0].func.invokeContract;
+      const hash = Buffer.from(tx.hash()).toString("hex");
+      const args = inv.args.map((a) => scValToNative(a));
+      if (String(inv.functionName) === "top_up") {
+        const c = db.channels.find((x) => x.id === Number(args[0]));
+        assert.ok(c);
+        db.topups ??= [];
+        if (!db.topups.find((t) => t.hash === hash)) {
+          c.budget += Number(args[1]) / 1e7;
+          db.topups.push({ hash, id: c.id, deposit: c.budget });
+        }
+        save(db);
+        return { status: "PENDING", hash };
+      }
+      if (!db.channels.find((c) => c.hash === hash)) {
+        db.channels.push({
+          hash, id: db.start + db.channels.length, source: tx.source,
+          provider: String(args[2]), token: String(args[3]), model: args[4], price: Number(args[6]),
+          sequence: tx.sequence, budget: 2, status: "Open", tokens: 0, amount: 0, seq: 0
+        });
+      }
+      save(db);
+      return { status: "PENDING", hash };
+    },
+    getTransaction: async (hash) => {
+      const db = read();
+      const c = db.channels.find((x) => x.hash === hash) ?? db.topups?.find((t) => t.hash === hash);
+      db.lookups.push(hash);
+      if (options.dropPoll && db.topups?.some((t) => t.hash === hash) && !db.pollDropped) {
+        db.pollDropped = true;
+        save(db);
+        throw new Error("topup confirmation offline");
+      }
+      if (db.drop) { db.drop = false; save(db); throw new Error("dropped only first confirmation poll"); }
+      save(db);
+      if (!c) {
+        return {
+          status: rpc.Api.GetTransactionStatus.NOT_FOUND, latestLedger: 103, oldestLedger: 40,
+          latestLedgerCloseTime: Math.floor(Date.now() / 1000) + 300,
+          oldestLedgerCloseTime: Math.floor(Date.now() / 1000) - 120
+        };
+      }
+      return { status: rpc.Api.GetTransactionStatus.SUCCESS, ledger: 102, returnValue: nativeToScVal(BigInt(c.id), { type: "u64" }) };
+    },
+  };
+  if (options.jobFault) {
+    this.submitInference = async (arg) => {
+      const db = read();
+      db.jobs = (db.jobs ?? 0) + 1;
+      save(db);
+      arg.onSubmitted?.("simulated-job");
+      return { jobId: BigInt(db.jobs), txHash: "simulated-job" };
+    };
+    this.initiateClose = async () => {
+      throw new Error("RPC unavailable before initiateClose");
+    };
+  }
+  this.getChannel = async (id) => {
+    const c = read().channels.find((x) => x.id === Number(id));
+    assert.ok(c);
+    return toRecord(c);
+  };
+  this.cooperativeClose = async (arg) => {
+    const db = read();
+    const c = db.channels.find((x) => x.id === Number(arg.channelId));
+    assert.ok(c);
+    assert.equal(c.status, "Open");
+    const sig = signVoucher(arg.clientSigner, {
+      channelId: arg.channelId, voucherSeq: arg.voucherSeq, cumulativeTokens: arg.cumulativeTokens,
+      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex
+    });
+    assert.equal(arg.clientSigHex, sig.signatureHex);
+    db.closedVoucher = { trace: arg.traceRootHex, response: arg.responseHashHex, sig: arg.clientSigHex };
+    Object.assign(c, { status: "SettledHonest", seq: Number(arg.voucherSeq), amount: Number(arg.cumulativeAmountStroops), tokens: Number(arg.cumulativeTokens) });
+    db.closes.push({ id: c.id, tokens: c.tokens, amount: c.amount, seq: c.seq });
+    save(db);
+    return { txHash: "sim-close", value: toRecord(c) };
+  };
+  return { modelSlot: 3, modelId: info.model_id, numLayers: 48, dModel: 2048, quantScheme: 1, modelWeightsRootHex: info.weights_root, minStake: 100000000n };
+};
+`,
+  );
+
+  interface R7Handle {
+    ready: boolean;
+    id?: number;
+    snap?: Record<string, unknown>;
+    error?: string;
+    output: string;
+    stop: (signal?: NodeJS.Signals) => Promise<void>;
+    call?: (subpath: string, body?: Record<string, unknown>) => Promise<{ http: number; [k: string]: unknown }>;
+    chat?: (maxTokens?: number) => Promise<{ http: number; [k: string]: unknown }>;
+    close?: () => Promise<{ http: number; [k: string]: unknown }>;
+    status?: () => Promise<{ http: number; [k: string]: unknown }>;
+  }
+
+  interface R7LaunchOpts {
+    lazy?: boolean;
+    token?: string;
+    fresh?: boolean;
+    blockChannelStatus?: boolean;
+    pause?: string;
+    dropSync?: boolean;
+    dropPoll?: boolean;
+    fraud?: boolean;
+    jobFault?: boolean;
+  }
+
+  function makeR7Fixture(drop = false) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-test13-case-"));
+    const dbPath = path.join(dir, "rpc.json");
+    const wallet = Keypair.random();
+    const signer = Keypair.random();
+    const children = new Set<R7Handle>();
+    fs.writeFileSync(
+      dbPath,
+      JSON.stringify({
+        drop,
+        start: Math.floor(Math.random() * 1e9) + 100,
+        channels: [],
+        lookups: [],
+        verified: [],
+        closes: [],
+        topups: [],
+      }),
+      { mode: 0o600 },
+    );
+    const ledger = () =>
+      JSON.parse(fs.readFileSync(dbPath, "utf8")) as {
+        channels: Array<{ hash: string; id: number; budget: number; status: string }>;
+        lookups: string[];
+        verified: Array<{ tokens: number; amount: number; seq: number }>;
+        closes: Array<{ id: number; tokens: number; amount: number; seq: number }>;
+        topups: Array<{ hash: string; id: number; deposit: number }>;
+        closedVoucher?: { trace: string; response: string; sig: string };
+      };
+    const pendingFiles = () => {
+      const p = path.join(dir, "pending-opens");
+      return fs.existsSync(p) && fs.statSync(p).isDirectory()
+        ? fs.readdirSync(p).filter((n) => n.endsWith(".json")).length
+        : 0;
+    };
+    const waitBarrier = async () => {
+      const end = Date.now() + 8000;
+      while (!fs.existsSync(path.join(dir, "held")) && Date.now() < end) {
+        await new Promise((r) => setTimeout(r, 12));
+      }
+      assert.ok(fs.existsSync(path.join(dir, "held")), "expected child to pause at barrier");
+    };
+    const releaseBarrier = () => fs.writeFileSync(path.join(dir, "go"), "1");
+    const launch = async (
+      hash: string | null = null,
+      opts: R7LaunchOpts = {},
+    ): Promise<R7Handle> => {
+      const provider = opts.fresh ? backupUrl : baseUrl;
+      const argv = [
+        "--import",
+        fixtureModulePath,
+        CLI_ENTRY,
+        "proxy",
+        "--provider",
+        provider,
+        "--port",
+        "0",
+        ...(opts.lazy ? [] : ["--eager-open"]),
+        ...(opts.fraud ? ["--simulate-fraud"] : []),
+        "--budget",
+        "2",
+        "--no-color",
+      ];
+      if (hash !== null) argv.push("--resume-open-tx", hash);
+      if (opts.token) argv.push("--token-contract", opts.token);
+      const child = spawn(process.execPath, argv, {
+        cwd: CLI_DIR,
+        env: {
+          ...process.env,
+          STARCAST_STATE_DIR: dir,
+          PROBE_PROVIDER: provider,
+          PROBE_LEDGER: dbPath,
+          PROBE_WALLET: wallet.secret(),
+          PROBE_SIGNER: signer.secret(),
+          R7_OPTIONS: JSON.stringify(opts),
+        },
+      });
+      let output = "";
+      let ready = false;
+      let setReady!: (val: string | null) => void;
+      let setDone!: () => void;
+      const running = new Promise<string | null>((r) => {
+        setReady = r;
+      });
+      const finished = new Promise<void>((r) => {
+        setDone = r;
+      });
+      const timeout = setTimeout(() => child.kill("SIGKILL"), 15_000);
+      const stop = async (signal: NodeJS.Signals = "SIGTERM") => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill(signal);
+        }
+        await finished;
+      };
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on("data", (chunk: Buffer) => {
+          output += chunk.toString();
+          const m = output.match(/PROXY READY\s+: (http:\/\/127\.0\.0\.1:\d+)\/v1/);
+          if (!ready && m) {
+            ready = true;
+            clearTimeout(timeout);
+            setReady(m[1]);
+          }
+        });
+      }
+      child.on("error", () => {
+        setReady(null);
+        setDone();
+      });
+      child.on("close", () => {
+        clearTimeout(timeout);
+        setDone();
+        setReady(null);
+      });
+      const base = await running;
+      if (!base) {
+        await finished;
+        const errLine = output.trim().split("\n").at(-1) || "";
+        return { ready: false, error: errLine, output, stop };
+      }
+      const call = async (
+        subpath: string,
+        body?: Record<string, unknown>,
+      ): Promise<{ http: number; [k: string]: unknown }> => {
+        const r = await origFetch(
+          `${base}/v1/${subpath}`,
+          body === undefined
+            ? {}
+            : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+        );
+        return { http: r.status, ...((await r.json()) as Record<string, unknown>) };
+      };
+      const status = () => call("mpp/status");
+      const close = () => call("mpp/close", {});
+      const chat = (maxTokens = 4) =>
+        call("chat/completions", {
+          model: "starcast",
+          messages: [{ role: "user", content: "Hello" }],
+          max_tokens: maxTokens,
+        });
+      const snap = await status();
+      const handle: R7Handle = {
+        ready: true,
+        id: snap.channel_id === null ? undefined : Number(snap.channel_id),
+        snap,
+        output,
+        stop,
+        call,
+        chat,
+        close,
+        status,
+      };
+      children.add(handle);
+      return handle;
+    };
+    const cleanup = async () => {
+      for (const h of children) {
+        await h.stop("SIGKILL");
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    };
+    return { dir, dbPath, wallet, signer, ledger, pendingFiles, waitBarrier, releaseBarrier, launch, cleanup };
+  }
+
+  try {
+    await waitForServer(baseUrl);
+    await waitForServer(backupUrl);
+
+    // 13a. P1 #1: Legacy 7-field pending-open record adopted cleanly without duplicate deposit
+    {
+      const f = makeR7Fixture(true);
+      try {
+        const first = await f.launch();
+        assert.equal(first.ready, false);
+        assert.equal(f.pendingFiles(), 1);
+        const c = f.ledger().channels[0];
+        const recPath = path.join(f.dir, "pending-opens", `${c.hash}.json`);
+        const rec = JSON.parse(fs.readFileSync(recPath, "utf8")) as Record<string, unknown>;
+        // Rewrite registryKey to legacy 7-field format (799d419)
+        rec.registryKey = [
+          TESTNET_DEFAULTS.rpcUrl,
+          TESTNET_DEFAULTS.mppChannelId,
+          f.wallet.publicKey(),
+          f.signer.publicKey(),
+          "3",
+          "20000000",
+          "1000",
+        ].join("|");
+        fs.writeFileSync(recPath, JSON.stringify(rec), { mode: 0o600 });
+
+        // Mismatched token must fail recovery WITHOUT corrupting the legacy record
+        const badTok = await f.launch(null, {
+          token: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        });
+        assert.equal(badTok.ready, false);
+        assert.equal(f.ledger().channels.length, 1);
+
+        // Matching config adopts the legacy 7-field record and recovers the single channel
+        const resumed = await f.launch();
+        assert.equal(resumed.ready, true, resumed.error);
+        assert.equal(resumed.id, c.id);
+        assert.equal(f.ledger().channels.length, 1);
+        assert.equal(f.pendingFiles(), 0);
+        await resumed.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13b. P1 #2: Lazy explicit --resume-open-tx retries never fall through to openChannel
+    for (const mode of ["busy", "released", "token", "settled"] as const) {
+      const f = makeR7Fixture();
+      try {
+        const a = await f.launch();
+        assert.equal(a.ready, true, a.error);
+        if (mode === "settled") {
+          await a.close!();
+          await a.stop();
+        }
+        if (mode === "token") {
+          await a.stop("SIGKILL");
+        }
+        const b = await f.launch(String(a.snap!.opened_tx_hash), {
+          lazy: true,
+          ...(mode === "token"
+            ? { token: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4" }
+            : {}),
+        });
+        assert.equal(b.ready, true, b.error);
+        const turn1 = await b.chat!();
+        assert.equal(turn1.http, 502, `explicit mode=${mode} first chat must fail`);
+        const s1 = await b.status!();
+        assert.equal(Boolean(s1.pending_open_tx), true, `explicit mode=${mode} must keep pending_open_tx`);
+        if (mode === "released") {
+          await a.stop("SIGKILL");
+        }
+        const turn2 = await b.chat!();
+        const s2 = await b.status!();
+        assert.equal(f.ledger().channels.length, 1, `explicit mode=${mode} must never fund a duplicate channel`);
+        if (mode === "released") {
+          assert.equal(turn2.http, 200, "released mode must recover original channel after owner exits");
+          assert.equal(s2.channel_id, a.id);
+        } else {
+          assert.equal(turn2.http, 502, `explicit mode=${mode} retry must keep failing without fallback`);
+          assert.equal(s2.channel_id, null);
+        }
+        await b.stop();
+        await a.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13c. P1 #3 & P2 #10: Unknown accounting persistence + fresh-empty refusal + fresh-local prior_voucher
+    for (const mode of ["unknown-twice", "unknown-then-online", "fresh-empty", "fresh-local"] as const) {
+      const f = makeR7Fixture();
+      try {
+        const a = await f.launch();
+        assert.equal(a.ready, true, a.error);
+        assert.equal((await a.chat!()).http, 200);
+        const h = String(a.snap!.opened_tx_hash);
+        await a.stop("SIGKILL");
+
+        if (mode !== "fresh-local") {
+          fs.renameSync(path.join(f.dir, "channel-state"), path.join(f.dir, "unmounted"));
+        }
+        const b = await f.launch(h, {
+          blockChannelStatus: mode.startsWith("unknown"),
+          fresh: mode.startsWith("fresh"),
+        });
+        assert.equal(b.ready, true, b.error);
+
+        if (mode === "fresh-local") {
+          assert.equal(b.snap!.ok, true);
+          assert.equal(b.snap!.cumulative_tokens, 4);
+          assert.equal((await b.chat!()).http, 200, "fresh-local Turn 1 must restore via prior_voucher");
+          assert.equal((await b.chat!()).http, 200, "fresh-local Turn 2 must succeed");
+          const closed = await b.close!();
+          assert.equal(closed.http, 200);
+          assert.equal(closed.settled_paid_xlm, "0.0012");
+          await b.stop();
+        } else if (mode === "fresh-empty") {
+          assert.equal(b.snap!.ok, false);
+          assert.equal((await b.close!()).http, 500, "fresh-empty must refuse zero-token close");
+          assert.equal(f.ledger().closes.length, 0);
+          await b.stop();
+        } else {
+          assert.equal(b.snap!.ok, false);
+          assert.equal((await b.close!()).http, 500);
+          await b.stop("SIGKILL");
+          const c = await f.launch(h, { blockChannelStatus: mode === "unknown-twice" });
+          assert.equal(c.ready, true, c.error);
+          const second = await c.close!();
+          if (mode === "unknown-twice") {
+            assert.equal(second.http, 500, "unknown-twice must still refuse zero-token close on second restart");
+            assert.equal(f.ledger().closes.length, 0);
+          } else {
+            assert.equal(second.http, 200, "unknown-then-online must reconcile against online gateway");
+            assert.equal(second.settled_paid_xlm, "0.0004");
+          }
+          await c.stop();
+        }
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13d. P1 #4: Serialized cross-process lease mutex under forced creation & stale races
+    for (const pauseMode of ["creation", "stale"] as const) {
+      const f = makeR7Fixture();
+      try {
+        const a = await f.launch();
+        assert.equal(a.ready, true, a.error);
+        const h = String(a.snap!.opened_tx_hash);
+        await a.stop("SIGKILL");
+
+        const pB = f.launch(h, { pause: pauseMode });
+        await f.waitBarrier();
+        const c = await f.launch(h);
+        f.releaseBarrier();
+        const b = await pB;
+
+        assert.equal(b.ready, true, `lease ${pauseMode}: owner B must acquire lease`);
+        assert.equal(c.ready, false, `lease ${pauseMode}: competing process C must be rejected`);
+        assert.equal((await b.chat!()).http, 200);
+        const closed = await b.close!();
+        assert.equal(closed.http, 200);
+        assert.equal(closed.settled_paid_xlm, "0.0004");
+        assert.equal(f.ledger().closes.length, 1);
+        await b.stop();
+        await c.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13e. P1 #5: Restarted top-up reconciliation (dropSync & dropPoll x sync_only & retry)
+    for (const failure of ["dropSync", "dropPoll"] as const) {
+      for (const syncOnly of [true, false]) {
+        const f = makeR7Fixture();
+        try {
+          const a = await f.launch(null, { [failure]: true });
+          assert.equal(a.ready, true, a.error);
+          assert.equal((await a.chat!()).http, 200);
+          const first = await a.call!("mpp/topup", { extra_xlm: 1 });
+          assert.equal(first.http, 502);
+          const prev = await a.status!();
+          assert.ok(prev.pending_topup_sync_tx);
+          await a.stop("SIGKILL");
+
+          const b = await f.launch(String(prev.opened_tx_hash));
+          assert.equal(b.ready, true, b.error);
+          assert.ok(b.snap!.pending_topup_sync_tx, `${failure} syncOnly=${syncOnly}: must restore pending_topup_sync_tx`);
+          const retry = await b.call!(
+            "mpp/topup",
+            syncOnly ? { sync_only: true } : { extra_xlm: 1 },
+          );
+          assert.equal(retry.http, 200, `${failure} syncOnly=${syncOnly}: retry must succeed`);
+          assert.equal(retry.retried_sync_only, true);
+          const db = f.ledger();
+          assert.equal(db.channels[0].budget, 3, "must stay at 3 XLM without double top-up");
+          assert.equal(new Set(db.topups.map((t) => t.hash)).size, 1);
+          const gwSnap = (await (await origFetch(`${baseUrl}/api/mpp/channel/${b.id}`)).json()) as {
+            deposit_stroops: number;
+          };
+          assert.equal(gwSnap.deposit_stroops, 30_000_000);
+          await b.stop();
+        } finally {
+          await f.cleanup();
+        }
+      }
+    }
+
+    // 13f. P1 #6: Restart preserves recorded turns & active dispute guard
+    for (const fraud of [false, true]) {
+      const f = makeR7Fixture();
+      try {
+        const a = await f.launch(null, { fraud, jobFault: true });
+        assert.equal(a.ready, true, a.error);
+        assert.equal((await a.chat!()).http, 200);
+        const d1 = await a.call!("mpp/dispute", { turn_index: 1 });
+        assert.equal(d1.http, fraud ? 400 : 200);
+        const before = await a.status!();
+        await a.stop("SIGKILL");
+
+        const b = await f.launch(String(before.opened_tx_hash), { jobFault: true });
+        assert.equal(b.ready, true, b.error);
+        assert.equal((b.snap!.turns as unknown[]).length, 1, "must restore recorded turns");
+        assert.equal(b.snap!.active_dispute_job_id, fraud ? 1 : null);
+        const retry = await b.call!("mpp/dispute", { turn_index: 1 });
+        assert.equal(retry.http, fraud ? 400 : 200);
+        const closeRes = await b.close!();
+        if (fraud) {
+          assert.equal(closeRes.settlement_state, "closing_pending");
+          assert.equal(closeRes.settled_paid_xlm, null, "must block cooperative settlement during restored dispute");
+          assert.equal(f.ledger().closes.length, 0);
+        } else {
+          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+        }
+        await b.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13g. P1 #7: Unreadable (EACCES) & truncated (SyntaxError) pending-open records fail closed
+    for (const mode of ["unreadable", "truncated"] as const) {
+      const f = makeR7Fixture(true);
+      let corruptedPath: string | null = null;
+      try {
+        const a = await f.launch();
+        assert.equal(a.ready, false);
+        assert.equal(f.pendingFiles(), 1);
+        const c = f.ledger().channels[0];
+        corruptedPath = path.join(f.dir, "pending-opens", `${c.hash}.json`);
+        if (mode === "unreadable") fs.chmodSync(corruptedPath, 0);
+        if (mode === "truncated") fs.writeFileSync(corruptedPath, "{");
+
+        const b = await f.launch();
+        assert.equal(b.ready, false, `corrupt record (${mode}) must fail closed`);
+        assert.equal(f.ledger().channels.length, 1, `corrupt record (${mode}) must never fund a duplicate deposit`);
+        await b.stop();
+      } finally {
+        if (corruptedPath && fs.existsSync(corruptedPath)) {
+          try {
+            fs.chmodSync(corruptedPath, 0o600);
+          } catch {
+            // ignore
+          }
+        }
+        await f.cleanup();
+      }
+    }
+
+    // 13h. P2 #8: Lazy recovery reconciles restored pendingFinalVoucherCandidate on Turn 1
+    {
+      const f = makeR7Fixture();
+      try {
+        const a = await f.launch(null, { pause: "beforePost" });
+        assert.equal(a.ready, true, a.error);
+        const pendingChat = a.chat!().catch(() => null);
+        await f.waitBarrier();
+        await a.stop("SIGKILL");
+        await pendingChat;
+
+        const b = await f.launch(String(a.snap!.opened_tx_hash), { lazy: true });
+        assert.equal(b.ready, true, b.error);
+        const x = await b.chat!();
+        assert.equal(x.http, 200, "lazy Turn 1 must reconcile pending voucher and succeed");
+        const mid = await b.status!();
+        assert.equal(mid.cumulative_tokens, 8);
+        assert.equal(mid.unreconciled_tokens, null);
+        assert.equal((await b.chat!()).http, 200);
+        const closed = await b.close!();
+        assert.equal(closed.settled_paid_xlm, "0.0012");
+        await b.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13i. P2 #9: Interim zero-trace voucher & unvouchered delivery gap refuse chat & close
+    for (const [prior, n] of [
+      [0, 8],
+      [0, 10],
+      [4, 4],
+    ] as const) {
+      const f = makeR7Fixture();
+      try {
+        let h: string | null = null;
+        if (prior > 0) {
+          const a = await f.launch();
+          assert.equal(a.ready, true, a.error);
+          assert.equal((await a.chat!(4)).http, 200);
+          h = String(a.snap!.opened_tx_hash);
+          await a.stop("SIGKILL");
+        }
+        const b = await f.launch(h, { pause: "candidate" });
+        assert.equal(b.ready, true, b.error);
+        const pendingChat = b.chat!(n).catch(() => null);
+        await f.waitBarrier();
+        await b.stop("SIGKILL");
+        await pendingChat;
+
+        const c = await f.launch(String(b.snap!.opened_tx_hash));
+        assert.equal(c.ready, true, c.error);
+        assert.equal(c.snap!.ok, false, `interim [${prior},${n}] must surface ok=false`);
+        assert.equal((await c.chat!(4)).http, 502, `interim [${prior},${n}] must refuse new chat`);
+        assert.equal((await c.close!()).http, 500, `interim [${prior},${n}] must refuse zero-trace/incomplete close`);
+        assert.equal(f.ledger().closes.length, 0);
+        await c.stop();
+      } finally {
+        await f.cleanup();
+      }
+    }
+
+    // 13j. P2 #11: Failed first checkpoint releases channel lease & allows immediate recovery
+    {
+      const f = makeR7Fixture();
+      let liveProxy: Awaited<ReturnType<typeof startStarcastProxy>> | null = null;
+      try {
+        Object.assign(process.env, {
+          PROBE_PROVIDER: baseUrl,
+          PROBE_LEDGER: f.dbPath,
+          PROBE_WALLET: f.wallet.secret(),
+          PROBE_SIGNER: f.signer.secret(),
+          STARCAST_STATE_DIR: f.dir,
+          PROBE_PUSH_ARGV: "0",
+          R7_OPTIONS: "{}",
+        });
+        await import(`${fixtureModulePath}?startup=${Date.now()}`);
+        const cfg = {
+          port: 0,
+          providerUrl: baseUrl,
+          walletSecret: f.wallet.secret(),
+          providerWalletSecret: f.signer.secret(),
+          eagerOpen: true,
+          budgetXlm: 2,
+          logger: () => {},
+        };
+        fs.writeFileSync(path.join(f.dir, "channel-state"), "not a directory");
+        await assert.rejects(
+          () => startStarcastProxy(cfg),
+          /Failed to persist channel voucher checkpoint/,
+        );
+        fs.unlinkSync(path.join(f.dir, "channel-state"));
+        const remainingLocks = fs
+          .readdirSync(path.join(f.dir, "channel-leases"))
+          .filter((n) => n.endsWith(".lock")).length;
+        assert.equal(remainingLocks, 0, "failed first checkpoint must release channel lease");
+        liveProxy = await startStarcastProxy(cfg);
+        assert.equal(f.ledger().channels.length, 1, "retry must recover the single funded channel");
+        assert.equal(f.pendingFiles(), 0);
+      } finally {
+        await liveProxy?.shutdown();
+        delete process.env.PROBE_PUSH_ARGV;
+        delete process.env.R7_OPTIONS;
+        StellarMppClient.prototype.getOpmlModel = origGetOpmlModel;
+        globalThis.fetch = origFetch;
+        if (origStateDir === undefined) {
+          delete process.env.STARCAST_STATE_DIR;
+        } else {
+          process.env.STARCAST_STATE_DIR = origStateDir;
+        }
+        await f.cleanup();
+      }
+    }
+
+    // 13k. P2 #12: Pre-POST candidate & post-ACK committed checkpoint write failures
+    for (const mode of ["candidate", "committed"] as const) {
+      const f = makeR7Fixture();
+      const stateDir = path.join(f.dir, "channel-state");
+      try {
+        const a = await f.launch(null, { pause: mode });
+        assert.equal(a.ready, true, a.error);
+        const chatPromise = a.chat!();
+        await f.waitBarrier();
+        fs.chmodSync(stateDir, 0o500);
+        f.releaseBarrier();
+        let chatRes: { http: number; [k: string]: unknown };
+        try {
+          chatRes = await chatPromise;
+        } finally {
+          fs.chmodSync(stateDir, 0o700);
+        }
+        const st = await a.status!();
+        const closeRes = await a.close!();
+        if (mode === "candidate") {
+          assert.equal(chatRes.http, 502);
+          assert.match(String(st.desynced_reason), /Failed to persist pending final voucher checkpoint/);
+          assert.equal(closeRes.http, 200);
+          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+        } else {
+          assert.equal(chatRes.http, 200, "post-ACK write failure must still return 200 for paid chat");
+          assert.equal(st.cumulative_tokens, 4);
+          assert.equal(st.desynced_reason, null);
+          assert.equal(closeRes.http, 200, "close must succeed cleanly after post-ACK write warning");
+          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+        }
+        await a.stop();
+      } finally {
+        try {
+          if (fs.existsSync(stateDir)) fs.chmodSync(stateDir, 0o700);
+        } catch {
+          // ignore
+        }
+        await f.cleanup();
+      }
+    }
+
+    console.log(
+      "  PASS: All 12 seventh-review upgrade, explicit-retry, unknown/fresh-gateway, lease-race, top-up/dispute-restart, strict-record, lazy/interim/write/startup scenarios verified!",
+    );
+  } finally {
+    if (origStateDir === undefined) {
+      delete process.env.STARCAST_STATE_DIR;
+    } else {
+      process.env.STARCAST_STATE_DIR = origStateDir;
+    }
+    fs.rmSync(fixtureWorkDir, { recursive: true, force: true });
+    globalThis.fetch = origFetch;
+    StellarMppClient.prototype.getOpmlModel = origGetOpmlModel;
+    serverA.kill("SIGTERM");
+    serverB.kill("SIGTERM");
+  }
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -5637,6 +6522,7 @@ async function main(): Promise<void> {
     await testTransportRejectionAndFinalEdgeCases();
     await testFifthReviewOwnershipExpiryAndAccountingSuite();
     await testSixthReviewDurabilityLeasesIdentityAndRefreshSuite();
+    await testSeventhReviewUpgradeLeasesRestartAndWriteResilienceSuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {
