@@ -101,5 +101,6 @@ Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_has
 | `/api/mpp/stream` | `POST` | Without `channel_id` and `client_ed25519_pk_hex`, returns `HTTP 402 Payment Required` with `WWW-Authenticate: MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"`. With a funded channel, streams SSE events (`meta`, `token`, `voucher_ack`, `receipt`). Accepts either single `prompt` or multi-turn `messages[]`. |
 | `/api/mpp/voucher` | `POST` | Verifies the client's 120-byte Ed25519 cumulative voucher off-chain at zero gas and enforces monotonic `voucher_seq`, `cumulative_tokens`, and deposit bounds. |
 | `/api/mpp/channel/topup` | `POST` | Synchronizes an increased channel deposit after an on-chain `top_up` transaction. |
+| `/api/mpp/channel/{channel_id}` | `GET` | Returns token accounting and the latest voucher when the request is signed with the channel's client key. Unsigned requests only learn whether the channel exists. |
 | `/api/mpp/stream/{stream_id}/stop` | `POST` | Stops upstream token generation cleanly while emitting a partial receipt for delivered tokens. |
 | `/api/mpp/dispute-bundle/{stream_id}` | `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. |

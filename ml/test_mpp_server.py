@@ -11,6 +11,7 @@ Verifies:
   6. Forged signature, non-monotonic sequence, and overspend rejections
   7. Bait-and-switch 5-round bisection `[0..47] -> L29` and independent BN254 Poseidon2
      depth-17 weight, depth-6 trace, and depth-11 output row proof verification.
+  8. Signed-only channel status, provider price floor, and per-key channel ownership.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -104,6 +106,17 @@ def sign_mpp_voucher(
     )
     assert len(preimage) == 120
     return ed25519_sign(seed32, preimage)
+
+
+def signed_status(
+    client: TestClient, seed32: bytes, pk: bytes, channel_id: int, signed_at: Optional[int] = None
+) -> Any:
+    ts = int(time.time()) if signed_at is None else signed_at
+    sig = ed25519_sign(seed32, srv.MPP_STATUS_DOMAIN_TAG + struct.pack(">QQ", channel_id, ts))
+    return client.get(
+        f"/api/mpp/channel/{channel_id}",
+        headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(ts), "x-mpp-signature": sig.hex()},
+    )
 
 
 def parse_sse_events(
@@ -312,7 +325,7 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
         assert fr.status_code == 200 and fr.json()["is_final_settlement_voucher"] is True
         return rec
 
-    ch_missing = client.get(f"/api/mpp/channel/{channel_id}")
+    ch_missing = signed_status(client, seed, pk, channel_id)
     assert ch_missing.status_code == 200 and ch_missing.json()["exists"] is False
 
     m1 = [{"role": "user", "content": "Explain Starcast MPP channels."}]
@@ -322,7 +335,7 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     assert rec1["finish_reason"] == "length"
     assert rec1["bait_and_switch_tampered"] is False
 
-    ch_after_turn1 = client.get(f"/api/mpp/channel/{channel_id}")
+    ch_after_turn1 = signed_status(client, seed, pk, channel_id)
     assert ch_after_turn1.status_code == 200
     ch_snap = ch_after_turn1.json()
     assert ch_snap["exists"] is True
@@ -332,8 +345,8 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
 
     # Simulate gateway restart clearing in-memory MPP_CHANNELS and rehydrating via verified prior_voucher
     saved_prior = ch_snap["latest_voucher"]
-    srv.MPP_CHANNELS.pop(channel_id, None)
-    assert client.get(f"/api/mpp/channel/{channel_id}").json()["exists"] is False
+    srv.MPP_CHANNELS.pop((channel_id, pk.hex()))
+    assert signed_status(client, seed, pk, channel_id).json()["exists"] is False
     bad_sig_resp = client.post(
         "/api/mpp/stream",
         json={
@@ -510,6 +523,55 @@ def test_timeout_and_security_rejections(client: TestClient) -> None:
         os.environ.pop("MPP_VOUCHER_TIMEOUT_SEC", None)
 
 
+def test_channel_status_price_and_ownership(client: TestClient) -> None:
+    owner_seed, owner_pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-owner").digest())
+    other_seed, other_pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-stranger").digest())
+    channel_id = 703
+
+    def open_stream(pk: bytes, **extra: Any) -> Any:
+        return client.post(
+            "/api/mpp/stream",
+            json={
+                "prompt": "Hi",
+                "channel_id": channel_id,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "max_new_tokens": 4,
+                **extra,
+            },
+        )
+
+    # A stranger streaming first on a sequential ID must not lock out the funding key.
+    assert open_stream(other_pk).status_code == 200
+    assert open_stream(owner_pk).status_code == 200
+
+    # Unsigned callers learn only that the channel exists.
+    public = client.get(f"/api/mpp/channel/{channel_id}").json()
+    assert public == {
+        "ok": True, "exists": True, "channel_id": channel_id, "redacted": True, "latest_voucher": None,
+    }
+
+    own = signed_status(client, owner_seed, owner_pk, channel_id)
+    assert own.status_code == 200 and own.json()["cumulative_tokens"] == 4
+    assert own.json()["active_stream"] is False
+    # Signing with one key while claiming another, or replaying an old signature, is refused.
+    assert signed_status(client, other_seed, owner_pk, channel_id).status_code == 401
+    stale = int(time.time()) - srv.MPP_STATUS_MAX_SKEW_SEC - 60
+    assert signed_status(client, owner_seed, owner_pk, channel_id, stale).status_code == 401
+
+    # Top-ups sharing an ID must name the key, and only touch that key's channel.
+    body = {"channel_id": channel_id, "new_deposit_stroops": 90_000}
+    assert client.post("/api/mpp/channel/topup", json=body).status_code == 400
+    topped = client.post("/api/mpp/channel/topup", json={**body, "client_ed25519_pk_hex": owner_pk.hex()})
+    assert topped.status_code == 200 and topped.json()["deposit_stroops"] == 90_000
+    assert signed_status(client, other_seed, other_pk, channel_id).json()["deposit_stroops"] == 50_000
+
+    # Buyers cannot set a price below the provider's.
+    channel_id = 704
+    assert open_stream(owner_pk, price_per_token_stroops=1).status_code == 400
+    assert signed_status(client, owner_seed, owner_pk, channel_id).json()["exists"] is False
+
+
 def test_vllm_exact_limit_separate_stop_frame(client: TestClient) -> None:
     """Verify live vLLM SSE branch preserves a trailing finish_reason='stop' frame at exact max_new_tokens."""
     payloads: List[Dict[str, Any]] = []
@@ -592,6 +654,7 @@ def main() -> int:
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
         ("info_402_multiturn_and_fraud_proof", test_info_402_multiturn_and_fraud_proof),
         ("timeout_and_security_rejections", test_timeout_and_security_rejections),
+        ("channel_status_price_and_ownership", test_channel_status_price_and_ownership),
         ("vllm_exact_limit_separate_stop_frame", test_vllm_exact_limit_separate_stop_frame),
     ]
     with TestClient(srv.app) as client:

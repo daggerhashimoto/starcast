@@ -25,6 +25,7 @@ import {
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
+import { PROXY_TTL_LEDGERS } from "./session.js";
 import {
   StellarMppClient,
   fundWithFriendbot,
@@ -95,6 +96,7 @@ const BOOLEAN_FLAGS = new Set([
   "simulate-fraud",
   "no-onchain",
   "eager-open",
+  "new-channel",
   "allow-sensitive",
   "no-color",
   "version",
@@ -189,6 +191,7 @@ ${c.bold("COMMANDS")}
   stream          Pay-per-token SSE stream over a Stellar MPP channel (+ optional --simulate-fraud)
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
   channel         Inspect a live MPP payment channel on Stellar Testnet
+  refund          Get an expired channel's deposit back, or finish a close already under way
   check-voucher   Run self-test verifying 120-byte BTSR_MPP_VOUCH_1 preimage & Ed25519 parity
 
 ${c.bold("PROXY OPTIONS")}
@@ -196,6 +199,12 @@ ${c.bold("PROXY OPTIONS")}
   --port <n>                Listen port for local proxy (default: 8080)
   --eager-open              Open the on-chain MPP channel at startup instead of on first request
   --resume-open-tx <hash>   Resume a previously submitted open_channel transaction hash (64 hex)
+  --resume-channel <id>     Resume this channel (by default a matching open channel is reused)
+  --new-channel             Always fund a new channel
+  --ttl-ledgers <n>         Channel lifetime in ~5s ledgers (default: ${PROXY_TTL_LEDGERS}, about 24h)
+  --stream-timeout <s>      Give up on a provider that is silent for this long (default: 90)
+  --api-key <key>           Require this key from clients; needed when --host is not loopback
+  --allow-origin <urls>     Comma-separated web origins that may call the proxy
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
@@ -209,11 +218,15 @@ ${c.bold("STREAM OPTIONS")}
   --fraud-layer <n>         Layer index for fraud injection, 0..47 (default: 29)
   --fraud-row <n>           Row index for fraud injection, 0..2047 (default: 412)
   --fraud-delta <n>         Quantized INT8 output delta for fraud injection (default: 500)
-  --wallet <S...>           Client Stellar Testnet secret key (default: auto-fund via Friendbot)
+  --wallet <S...>           Client Stellar Testnet secret key (default: auto-fund via Friendbot;
+                            the proxy saves and reuses that wallet)
   --provider-wallet <S...>  Provider secret key (enables instant cooperative_close / initiate_close)
   --provider-address <G...> Override provider Stellar address for open_channel
   --allow-sensitive         Override client-side Secret/PII Guard warning on Open Tier host
   --no-onchain              Skip Friendbot & Soroban txs (local HTTP 402 + SSE + Ed25519 test mode)
+
+${c.bold("SECRETS FROM THE ENVIRONMENT")} (flags are visible to other users in the process list)
+  STARCAST_WALLET_SECRET, STARCAST_PROVIDER_WALLET_SECRET, STARCAST_PROXY_API_KEY
 
 ${c.bold("NETWORK OVERRIDES (DEFAULTS = STELLAR TESTNET PROTOCOL 30 'BELL')")}
   --rpc-url <url>           Soroban RPC URL (default: ${TESTNET_DEFAULTS.rpcUrl})
@@ -235,6 +248,8 @@ ${c.bold("EXAMPLES")}
     --prompt "Audit a Soroban withdraw function missing require_auth()."
 
   starcast proxy --budget 5 --port 8080
+
+  starcast refund --id 42
 
   starcast check-voucher
 `;
@@ -362,6 +377,50 @@ async function cmdChannel(flags: Map<string, string | boolean>, positionals: str
 }
 
 // ---------------------------------------------------------------------------
+// Command: `refund`
+// ---------------------------------------------------------------------------
+
+async function cmdRefund(flags: Map<string, string | boolean>, positionals: string[]): Promise<number> {
+  const idStr = getStringFlag(flags, "id") ?? positionals[0];
+  if (!idStr || !/^\d+$/.test(idStr)) {
+    throw new Error("Usage: starcast refund --id <channel_id>");
+  }
+  const channelId = BigInt(idStr);
+  const stellar = buildStellarClient(flags);
+
+  section(`Refund MPP Stream Channel #${channelId} (Stellar Testnet)`);
+  const ch = await stellar.getChannel(channelId);
+  if (ch.status !== "Open" && ch.status !== "ClosingPending") {
+    log(`Nothing to do: the channel is already settled (${ch.status}).`);
+    return 0;
+  }
+  if (ch.status === "Open") {
+    const left = ch.expiryLedger - (await stellar.getLatestLedgerSequence());
+    if (left > 0) {
+      throw new Error(
+        `Channel #${channelId} is still active. Its deposit can be refunded from ledger ${ch.expiryLedger}, in about ${Math.ceil((left * 5) / 60)} minutes.`,
+      );
+    }
+  }
+
+  // Anyone may submit either call: the contract always pays the channel's own client and provider.
+  const { keypair } = await resolveOrCreateWallet(
+    getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET,
+    stellar.config.friendbotUrl,
+  );
+  const settled =
+    ch.status === "Open"
+      ? await stellar.emergencyRefund(channelId, keypair)
+      : await stellar.settleChannel(channelId, keypair);
+  const paid = settled.value.status === "SettledHonest" ? settled.value.claimedAmount : 0n;
+  log(`Status            : ${c.bold(settled.value.status)}`);
+  log(`Refunded          : ${formatStroopsToXlm(settled.value.deposit - paid)} XLM to ${settled.value.client}`);
+  log(`Paid to provider  : ${formatStroopsToXlm(paid)} XLM`);
+  log(`tx                : ${txExplorerUrl(settled.txHash)}`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Command: `check-voucher`
 // ---------------------------------------------------------------------------
 
@@ -449,8 +508,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
   const noOnchain = getBoolFlag(flags, "no-onchain");
-  const walletSecret = getStringFlag(flags, "wallet");
-  const providerWalletSecret = getStringFlag(flags, "provider-wallet");
+  const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
+  const providerWalletSecret =
+    getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
   const providerAddressOverride = getStringFlag(flags, "provider-address");
   const fraudLayer = getStringFlag(flags, "fraud-layer")
     ? Math.trunc(getNumberFlag(flags, "fraud-layer", 29))
@@ -1067,8 +1127,31 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   if (resumeOpenTxHash !== undefined && !/^[0-9a-f]{64}$/.test(resumeOpenTxHash)) {
     throw new Error("--resume-open-tx must be a 64-character hex transaction hash.");
   }
-  const walletSecret = getStringFlag(flags, "wallet");
-  const providerWalletSecret = getStringFlag(flags, "provider-wallet");
+  const resumeChannelRaw = getStringFlag(flags, "resume-channel");
+  if (resumeChannelRaw !== undefined && !/^\d+$/.test(resumeChannelRaw)) {
+    throw new Error("--resume-channel must be a channel ID.");
+  }
+  const newChannel = getBoolFlag(flags, "new-channel");
+  if ([resumeOpenTxHash, resumeChannelRaw, newChannel || undefined].filter((v) => v !== undefined).length > 1) {
+    throw new Error("Use only one of --resume-open-tx, --resume-channel, and --new-channel.");
+  }
+  const ttlLedgers = getNumberFlag(flags, "ttl-ledgers", PROXY_TTL_LEDGERS);
+  // Upper bound: the contract keeps channel storage alive for 518,400 ledgers (~30 days).
+  if (!Number.isInteger(ttlLedgers) || ttlLedgers < 120 || ttlLedgers > 500_000) {
+    throw new Error("--ttl-ledgers must be between 120 and 500000.");
+  }
+  const streamTimeoutSec = getNumberFlag(flags, "stream-timeout", 90);
+  if (streamTimeoutSec < 1 || streamTimeoutSec > 3600) {
+    throw new Error("--stream-timeout must be between 1 and 3600 seconds.");
+  }
+  const apiKey = getStringFlag(flags, "api-key") || process.env.STARCAST_PROXY_API_KEY || undefined;
+  const allowedOrigins = getStringFlag(flags, "allow-origin")
+    ?.split(",")
+    .map((o) => o.trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
+  const providerWalletSecret =
+    getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
   const providerAddressOverride = getStringFlag(flags, "provider-address");
   const fraudLayer = getStringFlag(flags, "fraud-layer")
     ? Math.trunc(getNumberFlag(flags, "fraud-layer", 29))
@@ -1104,6 +1187,12 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     noOnchain,
     eagerOpen,
     resumeOpenTxHash,
+    resumeChannelId: resumeChannelRaw !== undefined ? BigInt(resumeChannelRaw) : undefined,
+    newChannel,
+    ttlLedgers,
+    streamIdleTimeoutMs: streamTimeoutSec * 1000,
+    apiKey,
+    allowedOrigins,
     walletSecret,
     providerWalletSecret,
     providerAddressOverride,
@@ -1122,17 +1211,18 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   log(`Weights Root (P2) : ${shortHex(snap.weights_root, 16, 12)}`);
   log(`Channel Budget    : ${snap.deposit_xlm} XLM (${snap.price_per_token_stroops} stroops/tok)`);
   log(
-    `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (opens automatically on first completion)"}`,
+    `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (resumes or opens a channel on the first completion)"}`,
   );
   log(`Privacy Tier      : ${snap.privacy_tier} (Secret/PII Guard ${allowSensitive ? "BYPASSED" : "ACTIVE"})`);
   log("");
   log("OpenAI SDK / curl usage:");
-  log(`  OPENAI_BASE_URL=${running.baseUrl}/v1 OPENAI_API_KEY=starcast`);
+  log(`  OPENAI_BASE_URL=${running.baseUrl}/v1 OPENAI_API_KEY=${apiKey ? "<your --api-key>" : "starcast"}`);
   log(`  POST ${running.baseUrl}/v1/chat/completions  (stream: true or false)`);
   log(`  GET  ${running.baseUrl}/v1/models`);
   log(`  GET  ${running.baseUrl}/v1/mpp/status`);
   log(`  POST ${running.baseUrl}/v1/mpp/topup   {"extra_xlm": 2}`);
   log(`  POST ${running.baseUrl}/v1/mpp/dispute`);
+  log(`  POST ${running.baseUrl}/v1/mpp/reconcile`);
   log(`  POST ${running.baseUrl}/v1/mpp/close`);
   log("");
   log(
@@ -1145,7 +1235,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     const onSignal = () => {
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
-      log("\nShutting down Starcast proxy...");
+      log("\nShutting down Starcast proxy... (Ctrl+C again to quit without settling)");
       void running.shutdown().finally(resolve);
     };
     process.on("SIGINT", onSignal);
@@ -1189,6 +1279,9 @@ async function main(): Promise<void> {
       break;
     case "channel":
       exitCode = await cmdChannel(parsed.flags, parsed.positionals);
+      break;
+    case "refund":
+      exitCode = await cmdRefund(parsed.flags, parsed.positionals);
       break;
     case "check-voucher":
       exitCode = cmdCheckVoucher();

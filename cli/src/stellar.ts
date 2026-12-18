@@ -859,6 +859,41 @@ export class StellarMppClient {
     return { status: "SUCCESS", value, txHash, ledger: res.ledger ?? null };
   }
 
+  /** Latest closed ledger sequence known to the RPC node. */
+  async getLatestLedgerSequence(): Promise<number> {
+    return (await this.server.getLatestLedger()).sequence;
+  }
+
+  /**
+   * Whether a `NOT_FOUND` transaction can never take effect.
+   *
+   * RPC nodes prune history, so `isProvenExpiredNonInclusion` alone can stay false forever.
+   * Once `maxTime` has passed, the source account settles it: applying the transaction would
+   * have advanced the account to `meta.sequence`, so a lower sequence proves it never ran.
+   */
+  async isExpiredWithoutInclusion(
+    lookup: Parameters<typeof isProvenExpiredNonInclusion>[0],
+    meta: SubmittedTxInfo | null | undefined,
+  ): Promise<boolean> {
+    if (isProvenExpiredNonInclusion(lookup, meta)) return true;
+    if (
+      lookup.status !== "NOT_FOUND" ||
+      !meta?.sourceAddress ||
+      !meta.sequence ||
+      meta.maxTimeUnix === null ||
+      typeof lookup.latestLedgerCloseTime !== "number" ||
+      lookup.latestLedgerCloseTime <= meta.maxTimeUnix
+    ) {
+      return false;
+    }
+    try {
+      const account = await this.server.getAccount(meta.sourceAddress);
+      return BigInt(account.sequenceNumber()) < BigInt(meta.sequence);
+    } catch {
+      return false;
+    }
+  }
+
   async lookupOpenChannelTx(txHash: string): Promise<TxLookupResult<bigint>> {
     return this.lookupTransaction(txHash, (v) => toBigInt(v));
   }

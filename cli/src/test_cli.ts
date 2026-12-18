@@ -18,11 +18,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Account, Keypair, SorobanDataBuilder, nativeToScVal, rpc, scValToNative } from "@stellar/stellar-sdk";
 import { TESTNET_DEFAULTS, createNetworkConfig, formatStroopsToXlm, xlmToStroops } from "./config.js";
-import { fetchMppDisputeBundle, fetchMppInfo, probeMpp402 } from "./mpp.js";
+import { fetchMppChannelStatus, fetchMppDisputeBundle, fetchMppInfo, probeMpp402 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
-import { MppChannelSession, TopUpSyncError, VoucherIntegrityError } from "./session.js";
-import { StellarMppClient, type StreamChannelRecord } from "./stellar.js";
+import {
+  claimLiveChannel,
+  claimSavedWallet,
+  isChannelLeaseLost,
+  recordOwnedPendingOpen,
+  resolveChannelLeaseDir,
+  resolvePendingOpenDir,
+} from "./pending_open_store.js";
+import { MppChannelSession, PROXY_TTL_LEDGERS, TopUpSyncError, VoucherIntegrityError } from "./session.js";
+import { SorobanCallError, StellarMppClient, type StreamChannelRecord } from "./stellar.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
@@ -707,7 +715,7 @@ async function testEndToEndMockServer(): Promise<void> {
         claimed_y_q10: number;
         computed_y_q10: number;
       };
-      assert.equal(disputeJson.disputed, true);
+      assert.equal(disputeJson.disputed, false, "a dry run opens no on-chain dispute");
       assert.equal(disputeJson.discrepancy_found, true);
       assert.equal(disputeJson.turn_index, 5);
       assert.equal(disputeJson.converged_layer, 29);
@@ -1261,7 +1269,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
           hash_scheme: "protocol25_poseidon2_bn254",
           weights_root: fakeWeightsRoot,
           prompt_hash: "11".repeat(32),
-          response_hash: "22".repeat(32),
+          response_hash: sha256Hex("T1T2T3T4"),
           worker_trace_root: isTampered ? "ee".repeat(32) : "dd".repeat(32),
           honest_trace_root: "dd".repeat(32),
           worker_layer_hashes: isTampered ? tamperedLayers : honestLayers,
@@ -1362,7 +1370,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
           model_slot: 3,
           weights_root: fakeWeightsRoot,
           prompt_hash: "11".repeat(32),
-          response_hash: "22".repeat(32),
+          response_hash: sha256Hex("One"),
           trace_root: "dd".repeat(32),
           layer_hashes: honestLayers,
           elapsed_ms: 10,
@@ -1437,7 +1445,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
         model_slot: 3,
         weights_root: fakeWeightsRoot,
         prompt_hash: "11".repeat(32),
-        response_hash: "22".repeat(32),
+        response_hash: sha256Hex("T1T2T3T4"),
         trace_root: mode === "tampered_4tok" ? "ee".repeat(32) : "dd".repeat(32),
         layer_hashes: mode === "tampered_4tok" ? tamperedLayers : honestLayers,
         elapsed_ms: 20,
@@ -1505,10 +1513,10 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       );
       const snap = s.getStatusSnapshot();
       assert.equal(snap.ok, false);
-      assert.ok(snap.desynced_reason && snap.desynced_reason.includes("without a final Poseidon2 receipt"));
+      assert.ok(snap.desynced_reason && snap.desynced_reason.includes("waiting to agree on usage"));
       await assert.rejects(
         () => s.runTurn({ messages: [{ role: "user", content: "Follow-up on desynced session." }], maxTokens: 8 }),
-        /out of sync/,
+        /api\/mpp\/channel\/.* failed \(HTTP 404\)/,
       );
     }
 
@@ -1606,7 +1614,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       assert.equal(closed.expectedRefundStroops, 39_996_000n);
       assert.equal(closed.expiryLedger, 987654);
       assert.ok(closed.note.includes("pending provider close"));
-      assert.ok(closed.note.includes("emergency_refund"));
+      assert.match(closed.note, /starcast refund --id/);
     }
 
     // Test P2 #8: VoidedFraudRefund sets settled paid = 0 and refund = 100% of deposit in status AND close!
@@ -1755,7 +1763,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
           { max_tokens: 0 },
           { max_completion_tokens: -2 },
           { max_tokens: 0.1 },
-          { max_tokens: 2049 },
+          { max_tokens: 4.5 },
         ]) {
           const r = await fetch(`${p.baseUrl}/v1/chat/completions`, {
             method: "POST",
@@ -2005,9 +2013,8 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
           max_tokens: 4,
           messages: [{ role: "user", content: `Turn ${dropOnTurn} drops voucher ack.` }],
         });
-        assert.equal(lostTurn.status, 502);
-        const snap = proxy.session.getStatusSnapshot();
-        assert.ok(snap.desynced_reason && snap.desynced_reason.includes("acknowledgment lost"));
+        assert.equal(lostTurn.status, 200, "a complete, paid reply must be delivered");
+        assert.equal(proxy.session.getStatusSnapshot().desynced_reason, null, "gateway state settles the lost ack");
         assert.equal(acceptedTokens, dropOnTurn * 4);
 
         const closed = await post("mpp/close");
@@ -2040,7 +2047,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
         max_tokens: 4,
         messages: [{ role: "user", content: "Drop ack and dispute bundle." }],
       });
-      assert.equal(lost.status, 502);
+      assert.equal(lost.status, 200, "a complete, paid reply must be delivered");
       const badClose = await post("mpp/close");
       assert.equal(badClose.status, 500);
       assert.equal(coopCalls, 0, "Must refuse stale cooperativeClose when voucher cannot be reconciled");
@@ -2796,6 +2803,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
           if (!beforePost) {
             await origFetch(url, init);
           }
+          blockGateway = true;
           throw new Error(beforePost ? "disconnect before POST" : "disconnect after POST");
         }
         return origFetch(url, init);
@@ -2816,10 +2824,9 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
           max_tokens: 4,
           messages: [{ role: "user", content: "Hello" }],
         });
-        assert.equal(lost.status, 502);
+        assert.equal(lost.status, 200, "a complete, paid reply must be delivered");
 
         // First close while gateway is unreachable: must expose unresolved amount & remain retryable
-        blockGateway = true;
         const failedClose = await post("mpp/close");
         assert.equal(failedClose.status, 500);
         const closeErr = failedClose.body.error as { unreconciled_tokens?: number; unreconciled_xlm?: string };
@@ -3607,6 +3614,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         }
         const r = await origFetch(url, init);
         if (String(url) === `${baseUrl}/api/mpp/voucher`) {
+          gatewayOffline = true;
           ackState.value = (await r.json()) as {
             cumulative_tokens: number;
             cumulative_amount_stroops: number;
@@ -3632,9 +3640,10 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
           max_tokens: 4,
           messages: [{ role: "user", content: "Hello" }],
         });
-        assert.equal(lost.status, 502);
+        assert.equal(lost.status, 200, "a complete, paid reply must be delivered");
         const ack = ackState.value;
         assert.ok(ack);
+        voucherPostsAfterAdvance = 0;
 
         // Provider advances channel on-chain AND gateway goes offline before local close!
         channel.status = stage;
@@ -3906,7 +3915,14 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
     StellarMppClient.prototype.getOpmlModel = async () => mockModelRecord;
 
     let nextCh11b = BigInt(Math.floor(Math.random() * 1_000_000_000) + 1);
-    for (const method of ["open_channel", "top_up", "submit_inference"] as const) {
+    for (const [method, proof] of [
+      ["open_channel", "history"],
+      ["top_up", "history"],
+      ["submit_inference", "history"],
+      ["open_channel", "sequence"],
+      ["top_up", "sequence"],
+      ["submit_inference", "sequence"],
+    ] as const) {
       const proxy = await startStarcastProxy({
         port: 0,
         providerUrl: baseUrl,
@@ -4150,12 +4166,17 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
         assert.equal(attempts.length, 1, `${method}: must not resubmit without ledger close times`);
 
         // Pruned history (oldestLedgerCloseTime > submittedAt): incomplete evidence -> stays blocked
+        // while the account's sequence number was used, since this transaction may have used it.
         clockPhase = "pruned_history";
+        const { source, sequence } = currentTx!;
+        seqMap.set(source, Number(sequence));
         assert.ok((await op()).http >= 400);
         assert.equal(attempts.length, 1, `${method}: must not resubmit when history does not cover submission`);
 
-        // Proven expired non-inclusion: clears expired tx and submits replacement
-        clockPhase = "proven_expired";
+        // Proven non-inclusion, by full history or (history still pruned) by an unused sequence
+        // number: clears expired tx and submits replacement
+        seqMap.set(source, Number(sequence) - 1);
+        if (proof === "history") clockPhase = "proven_expired";
         const recovered = await op();
         assert.equal(recovered.http, 200, `${method}: must recover after proven expired non-inclusion`);
         assert.equal(attempts.length, 2);
@@ -5468,7 +5489,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
         now = atLedger(latest) + ahead;
         await assert.rejects(
           () => startStarcastProxy(cfg),
-          /still pending confirmation/i,
+          /may or may not have funded a channel/i,
           "fast client clock must not bypass oldestLedger <= preBroadcastLedger coverage check",
         );
         assert.equal(submittedLedgers.length, 1, "must not submit a duplicate open_channel");
@@ -6261,7 +6282,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           const db = f.ledger();
           assert.equal(db.channels[0].budget, 3, "must stay at 3 XLM without double top-up");
           assert.equal(new Set(db.topups.map((t) => t.hash)).size, 1);
-          const gwSnap = (await (await origFetch(`${baseUrl}/api/mpp/channel/${b.id}`)).json()) as {
+          const gwSnap = (await fetchMppChannelStatus(baseUrl, Number(b.id), f.wallet)) as {
             deposit_stroops: number;
           };
           assert.equal(gwSnap.deposit_stroops, 30_000_000);
@@ -6419,12 +6440,17 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           budgetXlm: 2,
           logger: () => {},
         };
-        fs.writeFileSync(path.join(f.dir, "channel-state"), "not a directory");
+        const channelStateDir = path.join(f.dir, "channel-state");
+        fs.writeFileSync(channelStateDir, "not a directory");
+        await assert.rejects(() => startStarcastProxy(cfg), /Failed to access channel-state directory/);
+        assert.equal(f.ledger().channels.length, 0, "unreadable saved channels must stop a new deposit");
+        fs.unlinkSync(channelStateDir);
+        fs.mkdirSync(channelStateDir, { mode: 0o500 });
         await assert.rejects(
           () => startStarcastProxy(cfg),
           /Failed to persist channel voucher checkpoint/,
         );
-        fs.unlinkSync(path.join(f.dir, "channel-state"));
+        fs.chmodSync(channelStateDir, 0o700);
         const remainingLocks = fs
           .readdirSync(path.join(f.dir, "channel-leases"))
           .filter((n) => n.endsWith(".lock")).length;
@@ -7144,7 +7170,9 @@ StellarMppClient.prototype.getOpmlModel = async function () {
         } else {
           assert.equal((await b.chat!()).http, 200, "paid-crash fresh Turn 2 must succeed");
           assert.equal((await b.chat!()).http, 200, "paid-crash fresh Turn 3 must succeed");
-          const c = await b.close!();
+          assert.equal((await b.close!()).http, 409, "close must not pay for a tampered turn");
+          assert.equal(f.ledger().closes.length, 0);
+          const c = await b.call!("mpp/close", { accept_tampered: true });
           assert.equal(c.http, 200);
           assert.equal(c.settled_paid_xlm, "0.0012");
           await b.stop();
@@ -7784,12 +7812,1141 @@ StellarMppClient.prototype.getOpmlModel = async function () {
   }
 }
 
+/** Regression tests for the review of PR #1: each block reproduces one reported problem. */
+async function testPullRequestReviewRegressions(): Promise<void> {
+  console.log("[Test 16] Proxy access, client compatibility, channel resume, interrupted streams, expiry, refusals to pay...");
+  const port = await getFreePort();
+  const gatewayUrl = `http://127.0.0.1:${port}`;
+  const spawnGateway = (gatewayPort: number) =>
+    spawn(
+      findPython(),
+      ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(gatewayPort), "--log-level", "warning"],
+      {
+        cwd: ML_DIR,
+        env: {
+          ...process.env,
+          MPP_MOCK_MODE: "1",
+          MPP_MOCK_TOKEN_DELAY_MS: "2",
+          MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
+          OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
+        },
+        stdio: "ignore",
+      },
+    );
+  const gateway = spawnGateway(port);
+  // Same provider after a restart: it has none of the first gateway's memory
+  const restartedPort = await getFreePort();
+  const restartedUrl = `http://127.0.0.1:${restartedPort}`;
+  const restartedGateway = spawnGateway(restartedPort);
+
+  const proto = StellarMppClient.prototype as unknown as Record<string, unknown>;
+  const stubbed = [
+    "getOpmlModel",
+    "openChannel",
+    "getChannel",
+    "cooperativeClose",
+    "topUp",
+    "lookupOpenChannelTx",
+    "lookupTopUpTx",
+    "submitInference",
+    "lookupSubmitInferenceTx",
+    "isExpiredWithoutInclusion",
+    "getLatestLedgerSequence",
+  ];
+  const originals = new Map(stubbed.map((name) => [name, proto[name]]));
+  const origFetch = globalThis.fetch;
+  const origStateDir = process.env.STARCAST_STATE_DIR;
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-test16-"));
+
+  // Simulated ledger
+  const channels = new Map<bigint, StreamChannelRecord>();
+  let nextId = BigInt(Date.now());
+  let opens = 0;
+  let openFailure: (() => void) | null = null;
+  let closes: Array<{ cumulativeTokens: bigint; traceRootHex: string }> = [];
+  let closeError: Error | null = null;
+  let ledgerNow = 100;
+
+  type Chat = { status: number; body: Record<string, any> }; // eslint-disable-line @typescript-eslint/no-explicit-any
+  type Proxy = Awaited<ReturnType<typeof startStarcastProxy>>;
+  const call = async (p: Proxy, route: string, body: unknown = {}, headers: Record<string, string> = {}): Promise<Chat> => {
+    const r = await origFetch(`${p.baseUrl}/v1/${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, body: (await r.json()) as Chat["body"] };
+  };
+  const chat = (p: Proxy, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
+    call(p, "chat/completions", { max_tokens: 4, messages: [{ role: "user", content: "Hello" }], ...extra }, headers);
+  let resetStubs: () => void = () => {};
+  const freshState = (name: string) => {
+    resetStubs();
+    const dir = path.join(base, name);
+    process.env.STARCAST_STATE_DIR = dir;
+    channels.clear();
+    opens = 0;
+    openFailure = null;
+    closes = [];
+    closeError = null;
+    ledgerNow = 100;
+    globalThis.fetch = origFetch;
+    return dir;
+  };
+  const start = (opts: Partial<Parameters<typeof startStarcastProxy>[0]> = {}) =>
+    startStarcastProxy({ providerUrl: gatewayUrl, port: 0, budgetXlm: 2, logger: () => {}, ...opts });
+
+  /** Pass requests through, letting `frames` rewrite or cut the provider's SSE frames. */
+  const onStream = (frames: (frame: string, index: number) => string | "cut") => {
+    globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const r = await origFetch(url, init);
+      if (!String(url).endsWith("/api/mpp/stream") || !r.ok) return r;
+      const reader = r.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let index = 0;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(ctrl) {
+          while (!buffer.includes("\n\n")) {
+            const { value, done } = await reader.read();
+            if (done) return ctrl.close();
+            buffer += decoder.decode(value, { stream: true });
+          }
+          const end = buffer.indexOf("\n\n") + 2;
+          const out = frames(buffer.slice(0, end), index++);
+          buffer = buffer.slice(end);
+          if (out === "cut") {
+            void reader.cancel().catch(() => undefined);
+            ctrl.error(new Error("socket hang up"));
+          } else {
+            ctrl.enqueue(new TextEncoder().encode(out));
+          }
+        },
+      });
+      return new Response(body, { status: r.status, headers: r.headers });
+    }) as typeof fetch;
+  };
+
+  try {
+    await Promise.all([waitForServer(gatewayUrl), waitForServer(restartedUrl)]);
+    const info = await fetchMppInfo(gatewayUrl);
+    const stubs: Record<string, unknown> = {
+      getOpmlModel: async () => ({
+        modelSlot: 3,
+        modelId: info.model_id,
+        numLayers: 48,
+        dModel: 2048,
+        quantScheme: 1,
+        modelWeightsRootHex: info.weights_root,
+        minStake: 100_000_000n,
+      }),
+      async openChannel(this: StellarMppClient, a: Parameters<StellarMppClient["openChannel"]>[0]) {
+        opens += 1;
+        const now = Math.floor(Date.now() / 1000);
+        const id = nextId++;
+        const txHash = id.toString(16).padStart(64, "a");
+        channels.set(id, {
+          channelId: id,
+          client: a.clientSigner.publicKey(),
+          clientEd25519PkHex: "",
+          provider: a.providerAddress,
+          token: this.config.nativeXlmSacId,
+          modelSlot: a.modelSlot,
+          deposit: a.depositStroops,
+          pricePerToken: BigInt(a.pricePerTokenStroops),
+          challengeWindowLedgers: 60,
+          expiryLedger: ledgerNow + (a.ttlLedgers ?? 0),
+          openedAtMs: 0n,
+          status: "Open",
+          claimedTokens: 0n,
+          claimedAmount: 0n,
+          voucherSeq: 0n,
+          opmlJobId: 0n,
+          closeInitiatedLedger: 0,
+          closedAtMs: 0n,
+        } as unknown as StreamChannelRecord);
+        a.onSubmitted?.(txHash, {
+          txHash,
+          txXdr: "",
+          maxTimeUnix: now + 60,
+          preBroadcastLedger: ledgerNow,
+          submittedAtUnix: now,
+          sourceAddress: a.clientSigner.publicKey(),
+          sequence: "1",
+        });
+        openFailure?.();
+        return { channelId: id, txHash, ledger: ledgerNow };
+      },
+      lookupOpenChannelTx: async (txHash: string) => ({
+        status: "SUCCESS",
+        value: BigInt(`0x${txHash.replace(/^a+/, "")}`),
+        txHash,
+        ledger: ledgerNow,
+      }),
+      getChannel: async (id: bigint | number) => ({ ...channels.get(BigInt(id))! }),
+      cooperativeClose: async (a: { channelId: bigint; cumulativeTokens: bigint; traceRootHex: string }) => {
+        if (closeError) throw closeError;
+        closes.push(a);
+        const ch = channels.get(BigInt(a.channelId))!;
+        ch.status = "SettledHonest";
+        return { value: { ...ch }, txHash: "closetx", ledger: ledgerNow };
+      },
+      getLatestLedgerSequence: async () => ledgerNow,
+    };
+    resetStubs = () => {
+      for (const [name, fn] of originals) proto[name] = fn;
+      Object.assign(proto, stubs);
+    };
+    resetStubs();
+
+    // 16a. Only this machine may spend: foreign Origin or Host is refused before any route runs
+    {
+      freshState("access");
+      const p = await start({ noOnchain: true });
+      const raw = (method: string, route: string, headers: Record<string, string>) =>
+        new Promise<{ status: number; acao: string | undefined }>((resolve, reject) => {
+          const r = http.request({ host: "127.0.0.1", port: p.port, method, path: route, headers }, (m) => {
+            m.resume();
+            m.on("end", () => resolve({ status: m.statusCode!, acao: m.headers["access-control-allow-origin"] as string | undefined }));
+          });
+          r.on("error", reject);
+          r.end();
+        });
+      for (const headers of [
+        { Origin: "https://evil.example", "Content-Type": "text/plain" },
+        { Origin: "null" },
+        { Origin: "http://localhost.evil.example" },
+        { Host: "evil.example:8080" },
+      ] as Array<Record<string, string>>) {
+        for (const [method, route] of [["POST", "/v1/mpp/close"], ["GET", "/v1/mpp/status"], ["OPTIONS", "/v1/mpp/close"]]) {
+          const r = await raw(method, route, headers);
+          assert.equal(r.status, 403, `${method} ${route} ${JSON.stringify(headers)}`);
+          assert.equal(r.acao, undefined);
+        }
+      }
+      assert.equal(p.session.getStatusSnapshot().lifecycle, "open", "a refused close must not close the session");
+      const local = await raw("GET", "/v1/mpp/status", { Origin: "http://localhost:3000" });
+      assert.deepEqual(local, { status: 200, acao: "http://localhost:3000" });
+      assert.equal((await chat(p, {}, { Authorization: "Bearer anything" })).status, 200);
+      await p.shutdown();
+
+      await assert.rejects(() => start({ noOnchain: true, host: "0.0.0.0" }), /--api-key/);
+      const keyed = await start({ noOnchain: true, apiKey: "s3cret", allowedOrigins: ["https://app.example"] });
+      assert.equal((await chat(keyed)).status, 401);
+      assert.equal((await chat(keyed, {}, { Authorization: "Bearer wrong" })).status, 401);
+      const ok = { Authorization: "Bearer s3cret", Origin: "https://app.example" };
+      assert.equal((await chat(keyed, {}, ok)).status, 200);
+      await keyed.shutdown();
+    }
+
+    // 16b. Histories from tool-using clients work; options that would change the reply are refused
+    {
+      freshState("compat");
+      const p = await start({ noOnchain: true });
+      const user = { role: "user", content: "Hello" };
+      const toolCall = { id: "c1", type: "function", function: { name: "ls", arguments: "{}" } };
+      for (const body of [
+        { messages: [user, { role: "assistant", content: null, tool_calls: [toolCall] }, { role: "tool", tool_call_id: "c1", content: "a.txt" }, user] },
+        { messages: [user, { role: "assistant", content: "" }, user] },
+        { max_tokens: 4096, messages: [user] },
+        { tools: [], n: 1, response_format: { type: "text" }, messages: [user] },
+      ]) {
+        const r = await chat(p, body);
+        assert.equal(r.status, 200, JSON.stringify(r.body));
+      }
+      const before = p.session.getStatusSnapshot().cumulative_tokens;
+      for (const body of [
+        { tools: [toolCall] },
+        { n: 2 },
+        { response_format: { type: "json_object" } },
+        { messages: [{ role: "user", content: [{ type: "text", text: "What is this?" }, { type: "image_url", image_url: { url: "data:," } }] }] },
+      ]) {
+        assert.equal((await chat(p, body)).status, 400, JSON.stringify(body));
+      }
+      assert.equal(p.session.getStatusSnapshot().cumulative_tokens, before, "refused requests cost nothing");
+      await p.shutdown();
+    }
+
+    // 16c. Leases that cannot be taken stop the deposit; a lock failure after it never repeats it
+    {
+      const dir = freshState("preflight");
+      const wallet = Keypair.random().secret();
+      const leases = path.join(dir, "channel-leases");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(leases, "not a directory");
+      const p = await start({ walletSecret: wallet });
+      assert.equal((await chat(p)).status, 502);
+      assert.equal(opens, 0, "no deposit without a working lease directory");
+      fs.unlinkSync(leases);
+      openFailure = () => {
+        fs.rmSync(leases, { recursive: true, force: true });
+        fs.writeFileSync(leases, "not a directory");
+      };
+      assert.equal((await chat(p)).status, 502);
+      assert.equal((await chat(p)).status, 502);
+      assert.equal(opens, 1, "a failing lease must not fund a second channel");
+      fs.unlinkSync(leases);
+      assert.equal((await chat(p)).status, 200);
+      assert.equal(opens, 1);
+      await p.shutdown();
+    }
+
+    // 16d. Records left by a dead process do not block, even if its PID is in use again (PID 1)
+    {
+      freshState("stale");
+      const leaseDir = resolveChannelLeaseDir();
+      fs.mkdirSync(leaseDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(leaseDir, `${sha256Hex("stale|key")}.lock`),
+        JSON.stringify({ version: 1, channelOwnerKey: "stale|key", channelId: "9", openTxHash: null, ownerPid: 1, ownerSessionId: "dead", acquiredAtMs: 0 }),
+      );
+      await claimLiveChannel("stale|key", "new-session", 9n);
+
+      // Ctrl+C reaches the lock helper too; the lease must survive it while this process lives
+      const helpers = spawnSync("pgrep", ["-P", String(process.pid), "-f", "channel-leases|flock"], { encoding: "utf8" });
+      const pids = helpers.stdout.trim().split("\n").filter(Boolean).map(Number);
+      assert.ok(pids.length > 0, "lock helper must be running");
+      for (const pid of pids) {
+        process.kill(pid, "SIGINT");
+        process.kill(pid, "SIGTERM");
+      }
+      const rival = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const s = await import(${JSON.stringify(new URL("./pending_open_store.js", import.meta.url).href)});
+           try { await s.claimLiveChannel("stale|key", "rival", 9n); console.log("CLAIMED"); } catch (e) { console.log(e.name); }
+           process.exit(0);`,
+        ],
+        { encoding: "utf8", env: process.env },
+      );
+      assert.equal(rival.stdout.trim(), "ChannelLeaseBusyError", "signals must not free a live lease");
+
+      const now = Math.floor(Date.now() / 1000);
+      for (const [maxTimeUnix, adoptable] of [[now + 60, false], [now - 1, true]] as const) {
+        const txHash = (adoptable ? "b" : "c").repeat(64);
+        recordOwnedPendingOpen("stale-open", "dead", {
+          txHash,
+          txXdr: null,
+          maxTimeUnix,
+          preBroadcastLedger: 1,
+          submittedAtUnix: now - 60,
+          sourceAddress: null,
+          sequence: null,
+        } as unknown as Parameters<typeof recordOwnedPendingOpen>[2]);
+        const file = path.join(resolvePendingOpenDir(), `${txHash}.json`);
+        fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), ownerPid: 1 }));
+      }
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const s = await import(${JSON.stringify(new URL("./pending_open_store.js", import.meta.url).href)});
+           const r = await s.claimAdoptablePendingOpen("stale-open", "fresh"); console.log(r?.txHash ?? r?.tx?.txHash ?? "none"); process.exit(0);`,
+        ],
+        { encoding: "utf8", env: process.env },
+      );
+      assert.equal(child.stdout.trim(), "b".repeat(64), `only the expired record is adoptable ${child.stderr}`);
+    }
+
+    // 16e. Closing never pays for a tampered turn unless asked, and leaves the dispute possible
+    {
+      freshState("tampered");
+      const lines: string[] = [];
+      const opts = { walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret(), logger: (l: string) => lines.push(l) };
+      const p = await start(opts);
+      assert.equal((await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" })).body.starcast.tampered, true);
+      const refused = await call(p, "mpp/close");
+      assert.equal(refused.status, 409);
+      assert.equal(refused.body.error.code, "tampered_turn");
+      assert.deepEqual(refused.body.error.turn_indexes, [1]);
+      proto.submitInference = async () => {
+        throw new Error("dispute admitted");
+      };
+      const dispute = await call(p, "mpp/dispute");
+      assert.match(dispute.body.error.message, /dispute admitted/);
+      const id = p.session.channelId!;
+      await p.shutdown();
+      assert.equal(closes.length, 0, "shutdown must not pay for a tampered turn");
+      assert.match(lines.join("\n"), new RegExp(`turn #1 was flagged as tampered[^]*--resume-channel ${id}`));
+
+      const again = await start({ ...opts, resumeChannelId: id, eagerOpen: true });
+      assert.equal((await call(again, "mpp/close", { accept_tampered: true })).status, 200);
+      assert.equal(closes.length, 1);
+      assert.equal(closes[0].cumulativeTokens, 16n);
+      await again.shutdown();
+    }
+
+    // 16f. Evidence stays until a provider-started close is settled; a dry run is not a dispute
+    {
+      const dir = freshState("closing");
+      const p = await start({ walletSecret: Keypair.random().secret() });
+      await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" });
+      const dry = await call(p, "mpp/dispute");
+      assert.deepEqual(
+        [dry.status, dry.body.disputed, dry.body.discrepancy_found, dry.body.dry_run],
+        [200, false, true, true],
+      );
+      const ch = channels.get(p.session.channelId!)!;
+      ch.status = "ClosingPending";
+      const files = () => fs.readdirSync(path.join(dir, "channel-state")).filter((f) => f.endsWith(".json")).length;
+      assert.equal((await call(p, "mpp/close")).body.settlement_state, "closing_pending");
+      assert.equal(files(), 1, "evidence must survive the challenge window");
+      const late = await call(p, "mpp/dispute");
+      assert.equal(late.status, 409);
+      assert.match(late.body.error.message, /not supported yet/);
+      ch.status = "SettledHonest";
+      assert.equal((await call(p, "mpp/close")).body.settlement_state, "settled_honest");
+      assert.equal(files(), 0);
+      await p.shutdown();
+    }
+
+    // 16g. The automatic wallet is saved privately, reused, and never shared by two live sessions
+    {
+      freshState("wallet");
+      const create = () => Keypair.random().secret();
+      const first = await claimSavedWallet("s1", create);
+      assert.equal(first.created, true);
+      assert.equal(fs.statSync(first.filePath).mode & 0o777, 0o600);
+      await assert.rejects(() => claimSavedWallet("s2", create), /in use by another Starcast proxy.*--wallet/);
+      first.release();
+      let second: Awaited<ReturnType<typeof claimSavedWallet>> | null = null;
+      for (let i = 0; i < 20 && !second; i++) second = await claimSavedWallet("s2", create).catch(() => null);
+      assert.equal(second?.secret, first.secret);
+      assert.equal(second?.created, false);
+      second!.release();
+
+      freshState("wallet-helper");
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        String(url).startsWith(gatewayUrl) ? origFetch(url, init) : new Response("{}")) as typeof fetch; // Friendbot
+      const p = await start();
+      const killWalletHelper = () => {
+        const pid = spawnSync("pgrep", ["-P", String(process.pid), "-f", "testnet-wallet.json.flock"], { encoding: "utf8" }).stdout.trim();
+        assert.match(pid, /^\d+$/);
+        process.kill(Number(pid), "SIGKILL");
+      };
+      const claimSoon = async (id: string) => {
+        let w: Awaited<ReturnType<typeof claimSavedWallet>> | null = null;
+        for (let i = 0; i < 20 && !w; i++) w = await claimSavedWallet(id, create).catch(() => null);
+        return w;
+      };
+      assert.equal((await chat(p)).status, 200);
+      killWalletHelper();
+      const rival = await claimSoon("rival");
+      assert.ok(rival);
+      const refused = await chat(p);
+      assert.notEqual(refused.status, 200);
+      assert.match(refused.body.error.message, /in use by another Starcast proxy/);
+      assert.notEqual((await call(p, "mpp/close")).status, 200);
+      assert.equal(p.session.getStatusSnapshot().lifecycle, "open", "a refused close must not block the session");
+      rival.release();
+      let again = await chat(p);
+      for (let i = 0; i < 20 && again.status !== 200; i++) again = await chat(p);
+      assert.equal(again.body.starcast.cumulative_tokens, 8);
+      await assert.rejects(() => claimSavedWallet("rival-2", create), /in use by another Starcast proxy/);
+
+      // A refused close keeps the result of an operation that was queued ahead of it
+      const s = p.session as unknown as { lifecycle: string; enqueue: (fn: () => Promise<void>) => Promise<void> };
+      for (const result of ["closed", "disputing"]) {
+        let holder: Awaited<ReturnType<typeof claimSoon>> = null;
+        const ahead = s.enqueue(async () => {
+          killWalletHelper();
+          holder = await claimSoon("rival-3");
+          s.lifecycle = result;
+        });
+        const refusedClose = p.session.close();
+        assert.equal(s.lifecycle, "closing");
+        await ahead;
+        await assert.rejects(refusedClose, /in use by another Starcast proxy/);
+        assert.equal(s.lifecycle, result);
+        holder!.release();
+        s.lifecycle = "open";
+        let back = await chat(p);
+        for (let i = 0; i < 20 && back.status !== 200; i++) back = await chat(p);
+        assert.equal(back.status, 200);
+      }
+      await p.shutdown();
+    }
+
+    // 16h. A restart reuses the open channel at its own price and deposit instead of funding another
+    {
+      freshState("resume");
+      const walletSecret = Keypair.random().secret();
+      const run = async (opts: Parameters<typeof start>[0] = {}) => {
+        const p = await start({ walletSecret, ...opts });
+        const r = await chat(p);
+        const snap = p.session.getStatusSnapshot();
+        await p.shutdown();
+        return { r, snap };
+      };
+      const one = await run();
+      assert.equal(one.snap.cumulative_tokens, 4);
+      const two = await run({ budgetXlm: 3 });
+      assert.equal(two.r.status, 200, JSON.stringify(two.r.body));
+      assert.deepEqual([opens, two.snap.channel_id, two.snap.cumulative_tokens, two.snap.deposit_xlm], [1, one.snap.channel_id, 8, "2"]);
+
+      const atPrice = (stroops: number) => {
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const r = await origFetch(url, init);
+          if (!/\/api\/mpp\/(info|stream)$/.test(String(url)) || r.headers.get("content-type")?.includes("event-stream")) return r;
+          const text = (await r.text()).replace(/"price_per_token_stroops":\s*1000\b/g, `"price_per_token_stroops":${stroops}`);
+          return new Response(text, { status: r.status, headers: r.headers });
+        }) as typeof fetch;
+      };
+      // A lower price does not change what the open channel was agreed at
+      atPrice(800);
+      const cheaper = await run();
+      assert.equal(cheaper.r.status, 200, JSON.stringify(cheaper.r.body));
+      assert.deepEqual([opens, cheaper.snap.price_per_token_stroops, cheaper.snap.cumulative_tokens], [1, 1000, 12]);
+      globalThis.fetch = origFetch;
+
+      const fresh = await run({ newChannel: true });
+      assert.equal(opens, 2);
+      assert.notEqual(fresh.snap.channel_id, one.snap.channel_id);
+      const back = await run({ resumeChannelId: BigInt(one.snap.channel_id!) });
+      assert.deepEqual([opens, back.snap.channel_id, back.snap.cumulative_tokens], [2, one.snap.channel_id, 16]);
+
+      // The provider refuses channels below its price, so do not resume one it would reject
+      {
+        const lines: string[] = [];
+        atPrice(1200);
+        await run({ logger: (l) => lines.push(l) });
+        globalThis.fetch = origFetch;
+        assert.equal(opens, 3);
+        assert.match(lines.join("\n"), /was opened at 1000 stroops\/token and the provider now asks 1200/);
+      }
+
+      // Expired channels are not resumed, and the log says how to get the deposit back
+      ledgerNow = 100 + PROXY_TTL_LEDGERS;
+      const lines: string[] = [];
+      await run({ logger: (l) => lines.push(l) });
+      assert.equal(opens, 4);
+      assert.ok(lines.some((l) => l.includes(`starcast refund --id ${one.snap.channel_id}`)));
+    }
+
+    // 16i. A changed --budget still recovers the deposit of a crashed open
+    {
+      freshState("budget");
+      const walletSecret = Keypair.random().secret();
+      openFailure = () => {
+        throw new SorobanCallError({ message: "lost confirmation", contractLabel: "mpp-stream-channel", txHash: "a".repeat(64), outcome: "unknown" });
+      };
+      const p = await start({ walletSecret });
+      assert.equal((await chat(p)).status, 502);
+      p.session.releasePendingOpenOwnership();
+      openFailure = null;
+      const q = await start({ walletSecret, budgetXlm: 5 });
+      assert.equal((await chat(q)).status, 200);
+      assert.deepEqual([opens, q.session.getStatusSnapshot().deposit_xlm], [1, "2"]);
+      await q.shutdown();
+      await p.shutdown();
+    }
+
+    // 16j. The provider must describe one model and settle through the contract this proxy trusts
+    {
+      freshState("identity");
+      const rewriteJson = (route: RegExp, from: RegExp, to: string) => {
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const r = await origFetch(url, init);
+          if (!route.test(String(url)) || r.headers.get("content-type")?.includes("event-stream")) return r;
+          return new Response((await r.text()).replace(from, to), { status: r.status, headers: r.headers });
+        }) as typeof fetch;
+      };
+      const walletSecret = Keypair.random().secret();
+      rewriteJson(/\/info$/, /"model_slot":\s*3/, '"model_slot":4');
+      await assert.rejects(() => start({ walletSecret }), /two different models/);
+      rewriteJson(/\/stream$/, new RegExp(TESTNET_DEFAULTS.mppChannelId, "g"), TESTNET_DEFAULTS.nativeXlmSacId);
+      await assert.rejects(() => start({ walletSecret }), /Nothing was deposited.*--channel-contract/);
+      assert.equal(opens, 0);
+
+      // ... and a dispute bundle must belong to the disputed turn
+      rewriteJson(/\/dispute-bundle$/, /"worker_trace_root":\s*"[0-9a-f]{64}"/, `"worker_trace_root":"${"0".repeat(64)}"`);
+      const p = await start({ walletSecret });
+      assert.equal((await chat(p)).status, 200);
+      const d = await call(p, "mpp/dispute");
+      assert.equal(d.status, 400);
+      assert.match(d.body.error.message, /does not belong to turn #1/);
+      await p.shutdown();
+    }
+
+    // 16k. A receipt that hashes other text is never paid
+    {
+      freshState("text");
+      const p = await start({ walletSecret: Keypair.random().secret() });
+      onStream((f) => f.replace(/"response_hash":\s*"[0-9a-f]{64}"/, `"response_hash":"${"1".repeat(64)}"`));
+      const r = await chat(p);
+      assert.equal(r.status, 502);
+      assert.match(r.body.error.message, /does not match the text/);
+      assert.equal(p.session.getStatusSnapshot().voucher_seq, 0);
+      globalThis.fetch = origFetch;
+      assert.equal((await chat(p)).status, 502, "an integrity fault must not be reconciled away");
+      await p.shutdown();
+    }
+
+    // 16l. A cut stream settles at the gateway's count and the channel keeps working
+    for (const cutAt of [1, 4]) {
+      freshState(`cut-${cutAt}`);
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      onStream((f, i) => (i === cutAt ? "cut" : f));
+      assert.equal((await chat(p, { max_tokens: 8 })).status, 502);
+      globalThis.fetch = origFetch;
+      if (cutAt === 4) assert.equal((await chat(p)).status, 200, "the next chat must work");
+      const agreed = p.session.getStatusSnapshot();
+      const gw = await fetchMppChannelStatus(gatewayUrl, Number(agreed.channel_id), p.session.clientKeypair);
+      const closed = await call(p, "mpp/close");
+      assert.equal(closed.status, 200, JSON.stringify(closed.body));
+      assert.equal(Number(closes[0].cumulativeTokens), Number(gw.cumulative_tokens), "must pay the total both sides agree on");
+      await p.shutdown();
+    }
+
+    // 16m. A count we cannot explain is not paid silently: the user decides
+    {
+      freshState("gap");
+      const opts = { walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() };
+      const p = await start(opts);
+      assert.equal((await chat(p)).status, 200);
+      onStream((f, i) => (i === 3 ? "cut" : f));
+      const cutFetch = globalThis.fetch;
+      const inflated = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (!String(url).includes("/api/mpp/channel/")) return cutFetch(url, init);
+        const status = (await (await origFetch(url, init)).json()) as Record<string, unknown>;
+        return Response.json({ ...status, cumulative_tokens: 900 });
+      }) as typeof fetch;
+      globalThis.fetch = inflated;
+      assert.equal((await chat(p, { max_tokens: 8 })).status, 502);
+      assert.equal((await call(p, "mpp/close")).status, 500);
+      const report = await call(p, "mpp/reconcile");
+      assert.equal(report.status, 409);
+      assert.match(report.body.error.message, /gateway counts 900.*accept_tokens/);
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 3 })).status, 409, "cannot go below what is signed");
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 6 })).status, 200);
+      for (let i = 0; i < 2; i++) {
+        const refused = await chat(p);
+        assert.equal(refused.status, 409);
+        assert.match(refused.body.error.message, /can only be closed.*you chose 6 tokens, the gateway counts 900/);
+      }
+      // ... also after a restart, where only the named channel is loaded to be closed
+      closeError = new SorobanCallError({ message: "close failed", contractLabel: "mpp-stream-channel", outcome: "rejected" });
+      const id = p.session.channelId!;
+      await p.shutdown();
+      closeError = null;
+      const lines: string[] = [];
+      const other = await start({ ...opts, logger: (l) => lines.push(l) });
+      globalThis.fetch = origFetch;
+      assert.equal((await chat(other)).status, 200);
+      assert.equal(opens, 2);
+      assert.match(lines.join("\n"), new RegExp(`#${id} can only be closed`));
+      await other.shutdown();
+      closes = [];
+      globalThis.fetch = inflated;
+      const closer = await start({ ...opts, resumeChannelId: id });
+      const closed = await call(closer, "mpp/close");
+      assert.equal(closed.status, 200, JSON.stringify(closed.body));
+      assert.equal(closes[0].cumulativeTokens, 6n);
+      await closer.shutdown();
+    }
+
+    {
+      freshState("gap-offline");
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      onStream((f, i) => (i === 3 ? "cut" : f));
+      const cutFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).includes("/api/mpp/channel/")) throw new Error("unreachable");
+        return cutFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await chat(p, { max_tokens: 8 })).status, 502);
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 5 })).status, 200);
+      globalThis.fetch = origFetch;
+      assert.notEqual((await chat(p)).status, 200);
+      assert.match((await chat(p)).body.error.message, /can only be closed: you chose 5 tokens, the gateway counts/);
+      assert.equal((await call(p, "mpp/close")).status, 200);
+      assert.equal(closes[0].cumulativeTokens, 5n);
+      await p.shutdown();
+    }
+
+    // 16n. A silent provider is given up on, and the next request works
+    {
+      freshState("silent");
+      const p = await start({ walletSecret: Keypair.random().secret(), streamIdleTimeoutMs: 300 });
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (!String(url).endsWith("/api/mpp/stream")) return origFetch(url, init);
+        return new Promise<Response>((_, reject) => {
+          init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
+        });
+      }) as typeof fetch;
+      const r = await chat(p);
+      assert.equal(r.status, 502);
+      assert.match(r.body.error.message, /sent no data/);
+      globalThis.fetch = origFetch;
+      assert.equal((await chat(p)).status, 200);
+      await p.shutdown();
+    }
+
+    // 16o. Nothing more is spent on a channel about to expire
+    {
+      freshState("expiry");
+      const p = await start({ walletSecret: Keypair.random().secret(), ttlLedgers: 200 });
+      assert.equal((await chat(p)).status, 200);
+      assert.equal(p.session.getStatusSnapshot().expiry_ledger, 300);
+      ledgerNow = 260;
+      (p.session as unknown as { ledgerSample: unknown }).ledgerSample = null;
+      const r = await chat(p);
+      assert.equal(r.status, 402);
+      assert.equal(r.body.error.code, "channel_expired");
+      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1 })).status, 400);
+      await p.shutdown();
+    }
+
+    // 16p. A close that settled nothing leaves the channel usable; an unknown outcome does not
+    for (const outcome of ["rejected", "unknown"] as const) {
+      freshState(`close-${outcome}`);
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      closeError = new SorobanCallError({ message: "close failed", contractLabel: "mpp-stream-channel", txHash: "f".repeat(64), outcome });
+      assert.equal((await call(p, "mpp/close")).status, 500);
+      assert.equal((await chat(p)).status, outcome === "rejected" ? 200 : 409);
+      closeError = null;
+      assert.equal((await call(p, "mpp/close")).status, 200);
+      await p.shutdown();
+    }
+
+    // 16q. An unconfirmed top-up does not stop chats, and a different amount is a new top-up
+    {
+      freshState("topup");
+      let sent: bigint[] = [];
+      let confirmed = false;
+      proto.topUp = async (a: { channelId: bigint; extraDepositStroops: bigint; onSubmitted?: (h: string, m: unknown) => void }) => {
+        sent.push(a.extraDepositStroops);
+        const txHash = String(sent.length).repeat(64);
+        const meta = { txHash, txXdr: "", maxTimeUnix: Math.floor(Date.now() / 1000) + 60, preBroadcastLedger: 100, submittedAtUnix: 1, sourceAddress: null, sequence: null };
+        a.onSubmitted?.(txHash, meta);
+        channels.get(BigInt(a.channelId))!.deposit += a.extraDepositStroops;
+        if (sent.length === 1) {
+          throw new SorobanCallError({ message: "lost confirmation", contractLabel: "mpp-stream-channel", txHash, outcome: "unknown" });
+        }
+        return { channel: { ...channels.get(BigInt(a.channelId))! }, txHash, ledger: ledgerNow };
+      };
+      proto.lookupTopUpTx = async (txHash: string) =>
+        confirmed
+          ? { status: "SUCCESS", value: undefined, txHash, ledger: ledgerNow }
+          : { status: "NOT_FOUND", txHash, latestLedger: 101, latestLedgerCloseTime: 1, oldestLedger: 1, oldestLedgerCloseTime: 1 };
+      const p = await start({ walletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1 })).status, 502);
+      assert.equal((await chat(p)).status, 200, "the confirmed balance must stay usable");
+      confirmed = true;
+      const other = await call(p, "mpp/topup", { extra_xlm: 3 });
+      assert.equal(other.status, 200, JSON.stringify(other.body));
+      assert.deepEqual([sent, other.body.deposit_xlm], [[10_000_000n, 30_000_000n], "6"]);
+      await p.shutdown();
+    }
+
+    // 16r. Shutdown cuts a long reply short instead of waiting for it
+    {
+      freshState("shutdown");
+      const p = await start({ walletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      let reachedStream: () => void = () => {};
+      const streaming = new Promise<void>((resolve) => (reachedStream = resolve));
+      const sentStops: string[] = [];
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/stop")) sentStops.push(String(url));
+        return origFetch(url, init);
+      }) as typeof fetch;
+      const inner = globalThis.fetch;
+      let release: () => void = () => {};
+      const stopped = new Promise<void>((resolve) => (release = resolve));
+      onStream((f) => f);
+      const passThrough = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/stop")) {
+          release();
+          return inner(url, init);
+        }
+        const r = await passThrough(url, init);
+        if (!String(url).endsWith("/api/mpp/stream") || !r.ok) return r;
+        // Hand over the first frame, then stall until the proxy asks the gateway to stop
+        const reader = r.body!.getReader();
+        let frames = 0;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(ctrl) {
+              if (frames++ === 1) {
+                reachedStream();
+                await stopped;
+              }
+              const { value, done } = await reader.read();
+              if (done) ctrl.close();
+              else ctrl.enqueue(value);
+            },
+          }),
+          { status: r.status, headers: r.headers },
+        );
+      }) as typeof fetch;
+      const reply = chat(p, { max_tokens: 64 }).catch(() => null);
+      await streaming;
+      const startedAt = Date.now();
+      await p.shutdown();
+      await reply;
+      assert.equal(sentStops.length, 1);
+      assert.ok(Date.now() - startedAt < 15_000, "shutdown must not wait for the whole reply");
+    }
+
+    // 16s. A provider that was never reached leaves nothing to settle: a restart reuses the channel
+    {
+      freshState("unreachable");
+      const walletSecret = Keypair.random().secret();
+      const p = await start({ walletSecret });
+      assert.equal((await call(p, "mpp/reconcile")).status, 200);
+      assert.equal(opens, 0, "reconcile must never fund a channel");
+      assert.equal((await chat(p)).status, 200);
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).startsWith(gatewayUrl)) {
+          throw new TypeError("fetch failed", { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) });
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await chat(p)).status, 502);
+      await p.shutdown();
+      globalThis.fetch = origFetch;
+      const q = await start({ walletSecret });
+      assert.equal((await chat(q)).status, 200);
+      assert.deepEqual([opens, q.session.getStatusSnapshot().cumulative_tokens], [1, 8]);
+      await q.shutdown();
+    }
+
+    // 16t. Usage left unclear by a crash is never guessed on restart; the user settles it
+    {
+      freshState("crash");
+      const opts = { walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() };
+      const p = await start(opts);
+      assert.equal((await chat(p)).status, 200);
+      onStream((f, i) => (i === 3 ? "cut" : f));
+      const cutFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).includes("/api/mpp/channel/")) throw new Error("gateway unreachable");
+        return cutFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await chat(p, { max_tokens: 8 })).status, 502);
+      const id = p.session.channelId!;
+      await p.shutdown();
+      assert.equal(closes.length, 0, "unclear usage must not be settled");
+      globalThis.fetch = origFetch;
+
+      const lines: string[] = [];
+      const q = await start({ ...opts, logger: (l) => lines.push(l) });
+      assert.equal((await chat(q)).status, 200);
+      assert.equal(opens, 2);
+      assert.match(lines.join("\n"), new RegExp(`#${id} has unsettled usage; restart with --resume-channel ${id}`));
+      await q.shutdown();
+
+      const r = await start({ ...opts, resumeChannelId: id });
+      const blocked = await chat(r);
+      assert.equal(blocked.status, 502);
+      assert.match(blocked.body.error.message, /out of sync.*\/v1\/mpp\/reconcile/);
+      assert.equal((await call(r, "mpp/reconcile")).status, 409);
+      const gw = await fetchMppChannelStatus(gatewayUrl, Number(id), r.session.clientKeypair);
+      assert.equal((await call(r, "mpp/reconcile", { accept_tokens: gw.cumulative_tokens })).status, 200);
+      const resumed = await chat(r);
+      assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+      assert.equal(resumed.body.starcast.cumulative_tokens, Number(gw.cumulative_tokens) + 4);
+      assert.equal((await call(r, "mpp/close")).status, 200);
+      await r.shutdown();
+    }
+
+    // 16u. Rejected requests never add to the bill, however often they are retried
+    {
+      freshState("rejected");
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      let counted = 4;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/stream")) {
+          counted += 16;
+          return Response.json({ detail: "busy" }, { status: 409 });
+        }
+        const r = await origFetch(url, init);
+        if (!String(url).includes("/api/mpp/channel/")) return r;
+        return Response.json({ ...((await r.json()) as object), cumulative_tokens: counted });
+      }) as typeof fetch;
+      for (let i = 0; i < 3; i++) assert.equal((await chat(p)).status, 502);
+      const snap = p.session.getStatusSnapshot();
+      assert.equal(snap.cumulative_tokens, 4);
+      assert.match(String(snap.desynced_reason), /4 tokens received in total, but the gateway counts/);
+      await p.shutdown();
+      assert.equal(closes.length, 0);
+    }
+
+    // 16v. Cut streams share one allowance until a reply completes
+    {
+      freshState("allowance");
+      const p = await start({ walletSecret: Keypair.random().secret(), cadence: 8 });
+      assert.equal((await chat(p)).status, 200);
+      let counted = 4;
+      onStream(() => "cut");
+      const cutFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/stream")) {
+          counted += 10;
+          return cutFetch(url, { ...init, body: JSON.stringify({ ...JSON.parse(String(init!.body)), expected_prior_channel_tokens: undefined }) });
+        }
+        const r = await origFetch(url, init);
+        if (!String(url).includes("/api/mpp/channel/")) return r;
+        return Response.json({ ...((await r.json()) as object), cumulative_tokens: counted, active_stream: false });
+      }) as typeof fetch;
+      for (let i = 0; i < 4; i++) await chat(p);
+      assert.equal(p.session.getStatusSnapshot().cumulative_tokens, 14, "10 tokens fit the allowance of 16, 20 do not");
+      await p.shutdown();
+    }
+
+    // 16w. A gateway that restarts and forgets the channel does not strand it
+    for (const settledFirst of [true, false]) {
+      freshState(`forgot-${settledFirst}`);
+      const p = await start({ walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() });
+      assert.equal((await chat(p)).status, 200);
+      onStream((f, i) => (i === 3 ? "cut" : f));
+      const cutFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (!settledFirst && String(url).includes("/api/mpp/channel/")) throw new Error("gateway died");
+        return cutFetch(url, init);
+      }) as typeof fetch;
+      assert.equal((await chat(p, { max_tokens: 8 })).status, 502);
+      const afterCut = p.session.getStatusSnapshot();
+      assert.equal(afterCut.desynced_reason === null, settledFirst);
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        origFetch(String(url).replace(gatewayUrl, restartedUrl), init)) as typeof fetch;
+      if (settledFirst) assert.equal((await chat(p)).status, 502, "the first request finds out");
+      const next = await chat(p);
+      assert.equal(next.status, 200, JSON.stringify(next.body));
+      assert.equal(next.body.starcast.cumulative_tokens, 8, "continues from the last total both sides can prove");
+      assert.equal((await call(p, "mpp/close")).status, 200);
+      assert.equal(closes[0].cumulativeTokens, 8n);
+      await p.shutdown();
+    }
+
+    // 16x. Losing the lock helper stops the session instead of letting two proxies sign
+    {
+      const killLockHelpers = async (session: unknown) => {
+        const s = session as { channelOwnerKey: (id: bigint) => string; channelId: bigint; sessionId: string };
+        const pids = spawnSync("pgrep", ["-P", String(process.pid), "-f", "flock"], { encoding: "utf8" })
+          .stdout.trim().split("\n").filter(Boolean).map(Number);
+        assert.ok(pids.length > 0);
+        for (const pid of pids) process.kill(pid, "SIGKILL");
+        for (let i = 0; i < 200 && !isChannelLeaseLost(s.channelOwnerKey(s.channelId), s.sessionId); i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+
+      // In the middle of a reply: no voucher is sent, and the saved state is left to the next owner
+      const dir = path.join(freshState("helper-midreply"), "channel-state");
+      const mid = await start({ walletSecret: Keypair.random().secret() });
+      assert.equal((await chat(mid)).status, 200);
+      let vouchers = 0;
+      let saved = "";
+      const file = path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith(".json"))!);
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) vouchers++;
+        if (String(url).endsWith("/api/mpp/stream")) {
+          await killLockHelpers(mid.session);
+          saved = fs.readFileSync(file, "utf8");
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+      const cut = await chat(mid);
+      assert.notEqual(cut.status, 200);
+      assert.match(cut.body.error.message, /helper process was stopped/);
+      assert.equal(vouchers, 0);
+      await mid.shutdown();
+      assert.ok(saved.length > 0);
+      assert.equal(fs.readFileSync(file, "utf8"), saved);
+
+      freshState("helper");
+      const walletSecret = Keypair.random().secret();
+      const p = await start({ walletSecret });
+      assert.equal((await chat(p)).status, 200);
+      await killLockHelpers(p.session);
+      const refused = await chat(p);
+      assert.equal(refused.status, 409);
+      assert.match(refused.body.error.message, /helper process was stopped.*Restart this proxy/);
+      await p.shutdown();
+      const q = await start({ walletSecret });
+      assert.equal((await chat(q)).body.starcast.cumulative_tokens, 8);
+      assert.equal(opens, 1);
+      await q.shutdown();
+    }
+
+    // 16y. An open whose result the RPC lost asks once, then stops blocking later starts
+    {
+      const dir = freshState("unknowable");
+      const walletSecret = Keypair.random().secret();
+      openFailure = () => {
+        throw new SorobanCallError({ message: "lost confirmation", contractLabel: "mpp-stream-channel", txHash: "a".repeat(64), outcome: "unknown" });
+      };
+      const p = await start({ walletSecret });
+      assert.equal((await chat(p)).status, 502);
+      openFailure = null;
+      proto.lookupOpenChannelTx = async (txHash: string) => ({
+        status: "NOT_FOUND",
+        txHash,
+        latestLedger: 900,
+        latestLedgerCloseTime: Math.floor(Date.now() / 1000) + 3600,
+        oldestLedger: 800,
+        oldestLedgerCloseTime: Math.floor(Date.now() / 1000) + 1800,
+      });
+      proto.isExpiredWithoutInclusion = async () => false;
+      const asked = await chat(p);
+      assert.equal(asked.status, 502);
+      assert.match(asked.body.error.message, /--resume-channel <id>.*--new-channel/);
+      await p.shutdown();
+      // A record that cannot be moved must not keep the others in place
+      const pendingDir = path.join(dir, "pending-opens");
+      const [real] = fs.readdirSync(pendingDir).filter((f) => f.endsWith(".json") && !f.startsWith("."));
+      const stuck = path.join(pendingDir, `${"0".repeat(64)}.json`);
+      const copy = fs.readFileSync(path.join(pendingDir, real), "utf8").split(real.slice(0, 64)).join("0".repeat(64));
+      fs.writeFileSync(stuck, copy, { mode: 0o600 });
+      fs.mkdirSync(`${stuck}.unresolved`);
+      const lines: string[] = [];
+      const q = await start({ walletSecret, newChannel: true, logger: (l) => lines.push(l) });
+      assert.equal((await chat(q)).status, 200);
+      assert.equal(opens, 2);
+      assert.match(lines.join("\n"), /Could not set aside unconfirmed open 0{64}/);
+      fs.rmSync(stuck);
+      fs.rmdirSync(`${stuck}.unresolved`);
+      assert.match(lines.join("\n"), /Set aside unconfirmed open_channel transaction/);
+      const records = fs.readdirSync(path.join(dir, "pending-opens")).filter((f) => !f.startsWith("."));
+      assert.equal(records.length, 1, "the only local trace of a possible deposit must survive");
+      assert.match(records[0], /^[0-9a-f]{64}\.json\.unresolved$/);
+      await q.shutdown();
+      const r = await start({ walletSecret });
+      assert.equal((await chat(r)).status, 200);
+      assert.equal(opens, 2, "a default start must work again and reuse the channel");
+      await r.shutdown();
+    }
+
+    // 16z. A dispute that never started does not block the session, and reconcile never opens
+    {
+      freshState("leftovers");
+      const opts = { walletSecret: Keypair.random().secret(), providerWalletSecret: Keypair.random().secret() };
+      const p = await start(opts);
+      await chat(p, { max_tokens: 16 }, { "X-Starcast-Simulate-Fraud": "1" });
+      const txHash = "d".repeat(64);
+      proto.submitInference = async (a: { onSubmitted?: (h: string, m: unknown) => void }) => {
+        a.onSubmitted?.(txHash, { txHash, txXdr: "", maxTimeUnix: 1, preBroadcastLedger: 100, submittedAtUnix: 1, sourceAddress: null, sequence: null });
+        throw new SorobanCallError({ message: "lost confirmation", contractLabel: "opml-judge", txHash, outcome: "unknown" });
+      };
+      assert.equal((await call(p, "mpp/dispute")).status, 400);
+      proto.lookupSubmitInferenceTx = async () => ({ status: "FAILED", txHash, detail: "txFailed" });
+      assert.equal((await call(p, "mpp/close")).body.error.code, "tampered_turn");
+      proto.submitInference = async () => {
+        throw new Error("dispute admitted");
+      };
+      assert.match((await call(p, "mpp/dispute")).body.error.message, /dispute admitted/);
+      await p.shutdown();
+      await assert.rejects(
+        () => p.session.runTurn({ messages: [{ role: "user", content: "Hello" }] }),
+        /shutting down/,
+        "a request that outlives shutdown must not spend",
+      );
+
+      freshState("failed-open");
+      openFailure = () => {
+        throw new SorobanCallError({ message: "lost confirmation", contractLabel: "mpp-stream-channel", txHash: "a".repeat(64), outcome: "unknown" });
+      };
+      const q = await start(opts);
+      assert.equal((await chat(q)).status, 502);
+      openFailure = null;
+      proto.lookupOpenChannelTx = async (hash: string) => ({ status: "FAILED", txHash: hash, detail: "txFailed" });
+      assert.equal((await call(q, "mpp/reconcile")).status, 200);
+      assert.equal(opens, 1, "reconcile must never fund a channel");
+      await q.shutdown();
+
+      for (const status of ["SettledHonest", "ExpiredRefunded", "ClosingPending"]) {
+        freshState(`finished-${status}`);
+        const first = await start(opts);
+        assert.equal((await chat(first)).status, 200);
+        const id = first.session.channelId!;
+        closeError = new SorobanCallError({ message: "close failed", contractLabel: "mpp-stream-channel", outcome: "rejected" });
+        await first.shutdown();
+        closeError = null;
+        Object.assign(channels.get(id)!, { status, claimedTokens: 4n, claimedAmount: 4000n, voucherSeq: 1n });
+        const r = await start({ ...opts, resumeChannelId: id });
+        assert.equal((await call(r, "mpp/reconcile")).status, 409);
+        const after = await chat(r);
+        assert.notEqual(after.status, 200, "a finished channel cannot pay for a reply");
+        assert.match(after.body.error.message, /is not Open/);
+
+        // Closing may load it. If that close then fails, chats must still be refused
+        const readChannel = proto.getChannel as (...a: unknown[]) => Promise<unknown>;
+        let reads = 0;
+        proto.getChannel = async (...a: unknown[]) => {
+          if (++reads === 2) throw new Error("rpc read failed (HTTP 429)");
+          return readChannel(...a);
+        };
+        let spent = 0;
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (/\/api\/mpp\/(stream|voucher)$/.test(String(url))) spent++;
+          return origFetch(url, init);
+        }) as typeof fetch;
+        closeError = new SorobanCallError({ message: "close failed", contractLabel: "mpp-stream-channel", outcome: "rejected" });
+        assert.equal((await call(r, "mpp/close")).status, 500);
+        assert.equal(reads, 2);
+        closeError = null;
+        const reopened = await chat(r);
+        assert.equal(reopened.status, 409);
+        assert.match(reopened.body.error.message, new RegExp(`can only be closed: it is ${status} on-chain`));
+        assert.equal(spent, 0);
+        assert.equal((await call(r, "mpp/close")).status, 200, "closing still works once the chain can be read");
+        globalThis.fetch = origFetch;
+        await r.shutdown();
+      }
+    }
+
+    // 16aa. A resume that fails halfway leaves no totals behind
+    {
+      const dir = freshState("rollback");
+      const walletSecret = Keypair.random().secret();
+      const p = await start({ walletSecret });
+      assert.equal((await chat(p)).status, 200);
+      await p.shutdown();
+      const q = await start({ walletSecret });
+      fs.chmodSync(path.join(dir, "channel-state"), 0o500);
+      try {
+        assert.equal((await chat(q)).status, 502);
+      } finally {
+        fs.chmodSync(path.join(dir, "channel-state"), 0o700);
+      }
+      const snap = q.session.getStatusSnapshot();
+      assert.deepEqual([snap.channel_id, snap.cumulative_tokens, snap.voucher_seq], [null, 0, 0]);
+      assert.equal((await chat(q)).body.starcast.cumulative_tokens, 8);
+      assert.equal(opens, 1);
+      await q.shutdown();
+    }
+
+    console.log("  PASS: All 27 PR review regressions verified!");
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [name, fn] of originals) proto[name] = fn;
+    if (origStateDir === undefined) delete process.env.STARCAST_STATE_DIR;
+    else process.env.STARCAST_STATE_DIR = origStateDir;
+    gateway.kill("SIGTERM");
+    restartedGateway.kill("SIGTERM");
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
   process.env.STARCAST_STATE_DIR = suiteStateDir;
   try {
     console.log("=== starcast CLI Verification Suite ===");
+    // Never ask the live Testnet how old a simulated channel is.
+    StellarMppClient.prototype.getLatestLedgerSequence = async () => 100;
     testVoucherParityWithPython();
     testPrivacyGuard();
     await testEndToEndMockServer();
@@ -7803,6 +8960,7 @@ async function main(): Promise<void> {
     await testSeventhReviewUpgradeLeasesRestartAndWriteResilienceSuite();
     await testEighthReviewFlockTopUpInterimUpgradeAndCandidateSuite();
     await testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite();
+    await testPullRequestReviewRegressions();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {

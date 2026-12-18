@@ -57,6 +57,14 @@ export interface PersistedChannelLease {
   acquiredAtMs: number;
 }
 
+/** The channel is in use by another live Starcast session, as opposed to a broken lock setup. */
+export class ChannelLeaseBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChannelLeaseBusyError";
+  }
+}
+
 export interface PersistedSignedVoucher {
   streamId: string;
   channelId: string;
@@ -174,6 +182,8 @@ export interface PersistedChannelCheckpoint {
   turns?: PersistedRecordedTurnFull[];
   activeDispute?: PersistedActiveDispute | null;
   lifecycle?: PersistedSessionLifecycle;
+  /** Set when the user's chosen total differs from the gateway's: no more chats, only a close. */
+  closeOnlyReason?: string | null;
   updatedAtMs: number;
 }
 
@@ -194,7 +204,11 @@ type FlockBackend = { bin: string; argsPrefix: string[] };
 
 const TX_HASH_RE = /^[0-9a-f]{64}$/;
 
-const PYTHON_FLOCK_SCRIPT = `import fcntl, os, sys
+// Both helpers ignore terminal signals: Ctrl+C reaches the whole process group, and the lease
+// must outlive it until Node has finished settling and closes the pipe.
+const PYTHON_FLOCK_SCRIPT = `import fcntl, os, signal, sys
+for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, signal.SIG_IGN)
 p, m = sys.argv[1], sys.argv[2]
 while True:
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
@@ -223,6 +237,7 @@ except Exception:
 
 const PERL_FLOCK_SCRIPT = `use strict;
 use Fcntl qw(:DEFAULT :flock SEEK_SET);
+$SIG{$_} = 'IGNORE' for qw(INT TERM HUP);
 my ($p, $m) = @ARGV;
 my $fh;
 while (1) {
@@ -457,6 +472,10 @@ async function acquireKernelFlock(
   }
 }
 
+function hasHelperExited(flock: KernelFlockHandle): boolean {
+  return flock.child.exitCode !== null || flock.child.signalCode !== null;
+}
+
 function normalizeTxHash(txHash: string): string {
   return txHash.trim().toLowerCase();
 }
@@ -491,6 +510,76 @@ export function resolveStateRootDir(): string {
     return path.join(home, ".starcast");
   }
   return path.join(os.tmpdir(), "starcast-state");
+}
+
+export interface SavedWallet {
+  secret: string;
+  filePath: string;
+  created: boolean;
+  release: () => void;
+  /** The lock helper was killed, so another proxy can take the wallet. */
+  isLost: () => boolean;
+}
+
+/**
+ * Load the saved Testnet wallet, creating it on first use, and lock it for this session.
+ * One wallet has one transaction sequence, so two live proxies must not share it.
+ */
+export async function claimSavedWallet(
+  sessionId: string,
+  generateSecret: () => string,
+): Promise<SavedWallet> {
+  if (!process.env.STARCAST_STATE_DIR?.trim() && !os.homedir()) {
+    throw new Error("No home directory to save a wallet in. Set STARCAST_STATE_DIR or pass --wallet.");
+  }
+  const filePath = savedWalletPath();
+  const lock = await acquireKernelFlock(`${filePath}.flock`, sessionId, {
+    label: "saved Testnet wallet",
+    timeoutMs: 250,
+    onBusy: (pid) =>
+      new Error(
+        `The saved Testnet wallet (${filePath}) is in use by another Starcast proxy${pid !== null ? ` (PID ${pid})` : ""}. Pass --wallet to run a second proxy.`,
+      ),
+  });
+  const held = { filePath, release: lock.release, isLost: () => hasHelperExited(lock) };
+  try {
+    const existing = readSavedWalletSecret();
+    if (existing !== null) {
+      return { ...held, secret: existing, created: false };
+    }
+    const secret = generateSecret();
+    writeJsonAtomicStrict(filePath, { version: 1, network: "testnet", secret }, "Testnet wallet");
+    return { ...held, secret, created: true };
+  } catch (err) {
+    lock.release();
+    throw err;
+  }
+}
+
+export function savedWalletPath(): string {
+  return path.join(resolveStateRootDir(), "testnet-wallet.json");
+}
+
+/** Secret of the saved Testnet wallet, or null if none was created yet. */
+export function readSavedWalletSecret(): string | null {
+  const filePath = savedWalletPath();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return null;
+    throw new Error(`Failed to read saved wallet ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  let secret: unknown;
+  try {
+    secret = (JSON.parse(raw) as { secret?: unknown }).secret;
+  } catch {
+    secret = undefined;
+  }
+  if (typeof secret !== "string" || !secret) {
+    throw new Error(`Saved wallet ${filePath} is unreadable; move it aside or pass --wallet.`);
+  }
+  return secret;
 }
 
 export function resolvePendingOpenDir(): string {
@@ -697,6 +786,20 @@ function isPendingRecordOwnedByActiveOwner(
   return isProcessAlive(record.ownerPid);
 }
 
+/**
+ * Whether another session still has first claim on a pending open. A live PID only counts until
+ * the transaction's `maxTime`: after that the number may belong to an unrelated process, the
+ * transaction can no longer land, and the channel's kernel lease decides who owns the result.
+ */
+function isPendingRecordClaimedElsewhere(
+  record: PersistedPendingOpenRecord,
+  requestingSessionId: string,
+): boolean {
+  if (!isPendingRecordOwnedByActiveOwner(record, requestingSessionId)) return false;
+  if (record.ownerPid === process.pid || record.maxTimeUnix === null) return true;
+  return Date.now() / 1000 <= record.maxTimeUnix;
+}
+
 function recordToSubmittedTxInfo(record: PersistedPendingOpenRecord): SubmittedTxInfo {
   return {
     txHash: record.txHash,
@@ -725,6 +828,11 @@ function pendingOpenMatchScore(
     return 3;
   }
   const parts = record.registryKey.split("|");
+  // Same wallet, contract, token, provider, and model with a different budget or price: still
+  // our unfinished open. Recovery adopts the on-chain deposit and price.
+  if (parts.length === 8 && parts.slice(0, 6).join("|") === matchKey.canonicalKey.split("|").slice(0, 6).join("|")) {
+    return 0.5;
+  }
   if (parts.length === 7) {
     const [recRpcUrl, recContract, recClient, recProvider, recSlot, recDeposit, recPrice] = parts;
     if (
@@ -913,7 +1021,7 @@ export async function claimAdoptablePendingOpen(
   try {
     const scored = listPendingRecordsFromDiskStrict()
       .map((rec) => ({ rec, score: pendingOpenMatchScore(rec, matchKey) }))
-      .filter(({ rec, score }) => score > 0 && !isPendingRecordOwnedByActiveOwner(rec, sessionId))
+      .filter(({ rec, score }) => score > 0 && !isPendingRecordClaimedElsewhere(rec, sessionId))
       .sort((a, b) => b.score - a.score || b.rec.updatedAtMs - a.rec.updatedAtMs);
 
     const chosen = scored[0]?.rec;
@@ -946,6 +1054,28 @@ export async function claimAdoptablePendingOpen(
  * pending-open file for `txHash` is unreadable or corrupt.
  * Does NOT create a new persisted record in `pending-opens/` if none existed on disk.
  */
+/** Unfinished opens of this wallet and provider that no live session is working on. */
+export function listAdoptablePendingOpens(
+  matchKey: Parameters<typeof pendingOpenMatchScore>[1],
+  sessionId: string,
+): SubmittedTxInfo[] {
+  return listPendingRecordsFromDiskStrict()
+    .filter((rec) => pendingOpenMatchScore(rec, matchKey) > 0 && !isPendingRecordClaimedElsewhere(rec, sessionId))
+    .map(recordToSubmittedTxInfo);
+}
+
+/**
+ * Stop offering an open for recovery, but keep its record: it may be the only local trace of a
+ * deposit. Returns where the record is now.
+ */
+export function setAsidePendingOpen(txHash: string): string {
+  const filePath = pendingOpenFilePath(txHash);
+  if (!filePath) throw new Error(`Invalid transaction hash ${txHash}`);
+  const kept = `${filePath}.unresolved`;
+  fs.renameSync(filePath, kept);
+  return kept;
+}
+
 export function claimExplicitPendingOpen(
   txHash: string,
   sessionId: string,
@@ -958,7 +1088,7 @@ export function claimExplicitPendingOpen(
       `Opening transaction ${clean} is already owned by another active Starcast session.`,
     );
   }
-  if (existing && isPendingRecordOwnedByActiveOwner(existing, sessionId)) {
+  if (existing && isPendingRecordClaimedElsewhere(existing, sessionId)) {
     throw new Error(
       `Opening transaction ${clean} is already owned by active process PID ${existing.ownerPid}.`,
     );
@@ -1061,13 +1191,27 @@ function readLeaseBestEffort(lockPath: string): PersistedChannelLease | null {
   }
 }
 
+/** Fail before any deposit is broadcast if a channel lease could not be taken afterwards. */
+export function assertChannelLeasesAvailable(): void {
+  ensureDirStrict(resolveChannelLeaseDir(), "channel lease");
+  resolveFlockBackend();
+}
+
+/**
+ * Whether this session's lock helper was killed, which frees the kernel lock while we still run.
+ * Another process may have used the channel since, so our view of it can no longer be trusted.
+ */
+export function isChannelLeaseLost(channelOwnerKey: string, sessionId: string): boolean {
+  const flock = LIVE_CHANNEL_FLOCKS.get(channelOwnerKey);
+  return flock?.sessionId === sessionId && hasHelperExited(flock);
+}
+
 /**
  * Atomically acquire an exclusive cross-process lease for an active on-chain channel ID.
  * Acquires and holds an OS kernel-managed `flock(2)` lock on `<leaseDir>/.<sha256>.flock`
  * for the entire channel lifetime (auto-released by the kernel on exit or `SIGKILL` with no
  * stale pathname reclamation race), then atomically publishes `<sha256>.lock` via complete
- * temp-file `link(2)` or `rename(2)` after verifying any pre-existing `.lock` belongs to a
- * dead process (failing closed on unreadable or truncated `.lock` files).
+ * temp-file `link(2)` or `rename(2)`, failing closed on unreadable or truncated `.lock` files.
  */
 export async function claimLiveChannel(
   channelOwnerKey: string,
@@ -1077,12 +1221,12 @@ export async function claimLiveChannel(
 ): Promise<void> {
   const existingLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
   if (existingLocal && existingLocal !== sessionId) {
-    throw new Error(
+    throw new ChannelLeaseBusyError(
       `Channel #${channelId} is already owned by another active Starcast session.`,
     );
   }
   const existingFlock = LIVE_CHANNEL_FLOCKS.get(channelOwnerKey);
-  if (existingFlock && existingFlock.sessionId === sessionId) {
+  if (existingFlock?.sessionId === sessionId && !isChannelLeaseLost(channelOwnerKey, sessionId)) {
     LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
     return;
   }
@@ -1096,7 +1240,7 @@ export async function claimLiveChannel(
     label: `channel #${channelId} lease`,
     timeoutMs: 250,
     onBusy: (ownerPid) =>
-      new Error(
+      new ChannelLeaseBusyError(
         ownerPid !== null
           ? `Channel #${channelId} is already owned by active Starcast process PID ${ownerPid}.`
           : `Channel #${channelId} is already owned by another active Starcast process.`,
@@ -1111,7 +1255,7 @@ export async function claimLiveChannel(
   try {
     const recheckLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
     if (recheckLocal && recheckLocal !== sessionId) {
-      throw new Error(
+      throw new ChannelLeaseBusyError(
         `Channel #${channelId} is already owned by another active Starcast session.`,
       );
     }
@@ -1144,25 +1288,9 @@ export async function claimLiveChannel(
     }
 
     if (!linked) {
-      const existing = readLeaseFromDiskStrict(lockPath);
-      if (existing) {
-        if (existing.ownerPid === process.pid && existing.ownerSessionId === sessionId) {
-          LIVE_CHANNEL_FLOCKS.set(channelOwnerKey, flockHandle);
-          LIVE_CHANNEL_OWNERS.set(channelOwnerKey, sessionId);
-          return;
-        }
-        const sameProcessAlive =
-          existing.ownerPid === process.pid &&
-          LIVE_CHANNEL_OWNERS.get(channelOwnerKey) === existing.ownerSessionId;
-        const externalProcessAlive =
-          existing.ownerPid !== process.pid && isProcessAlive(existing.ownerPid);
-        if (sameProcessAlive || externalProcessAlive) {
-          throw new Error(
-            `Channel #${channelId} is already owned by active Starcast process PID ${existing.ownerPid}.`,
-          );
-        }
-      }
-      // Verified dead-PID lease while holding kernel flock: atomically replace .lock.
+      // We hold the kernel flock, so whoever wrote this file is gone, even if its PID is in use
+      // again. Still fail closed on a file we cannot parse.
+      readLeaseFromDiskStrict(lockPath);
       fs.renameSync(tmpPath, lockPath);
     }
 
@@ -1217,7 +1345,34 @@ export function saveChannelCheckpoint(checkpoint: PersistedChannelCheckpoint): v
  * `ENOENT`, and THROWS on permission errors, truncated JSON, or invalid schema.
  */
 export function loadChannelCheckpoint(channelOwnerKey: string): PersistedChannelCheckpoint | null {
-  const filePath = channelStateFilePath(channelOwnerKey);
+  const checkpoint = readCheckpointFile(channelStateFilePath(channelOwnerKey));
+  if (checkpoint && checkpoint.channelOwnerKey !== channelOwnerKey) {
+    throw new Error(
+      `Invalid channel voucher checkpoint schema in ${channelStateFilePath(channelOwnerKey)}.`,
+    );
+  }
+  return checkpoint;
+}
+
+/** Every saved channel checkpoint, newest first. Throws on an unreadable file. */
+export function listChannelCheckpoints(): PersistedChannelCheckpoint[] {
+  const dir = resolveChannelStateDir();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to access channel-state directory ${dir}: ${detail}`);
+  }
+  return entries
+    .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+    .map((name) => readCheckpointFile(path.join(dir, name)))
+    .filter((cp): cp is PersistedChannelCheckpoint => cp !== null)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+}
+
+function readCheckpointFile(filePath: string): PersistedChannelCheckpoint | null {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, "utf8");
@@ -1242,7 +1397,7 @@ export function loadChannelCheckpoint(channelOwnerKey: string): PersistedChannel
     !parsed ||
     typeof parsed !== "object" ||
     (parsed.version !== 1 && parsed.version !== 2) ||
-    parsed.channelOwnerKey !== channelOwnerKey ||
+    typeof parsed.channelOwnerKey !== "string" ||
     typeof parsed.channelId !== "string" ||
     typeof parsed.voucherSeq !== "string" ||
     typeof parsed.cumulativeTokens !== "string" ||

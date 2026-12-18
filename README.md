@@ -92,7 +92,8 @@ node dist/index.js stream \
 # Start a drop-in OpenAI-compatible local proxy backed by 1 Stellar MPP channel
 node dist/index.js proxy --budget 5 --port 8080
 
-# Point Python openai SDK, curl, or any agent at http://127.0.0.1:8080/v1
+# Point the Python openai SDK, curl, or any text-chat client at http://127.0.0.1:8080/v1
+# (limits, access rules, wallets, and refunds: cli/README.md)
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer starcast" \

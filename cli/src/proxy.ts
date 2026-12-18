@@ -8,7 +8,11 @@
  *   - GET  /health, GET /v1/mpp/status
  *   - POST /v1/mpp/topup
  *   - POST /v1/mpp/dispute
+ *   - POST /v1/mpp/reconcile
  *   - POST /v1/mpp/close
+ *
+ * Every route can spend the channel deposit, so requests from other websites are refused, and a
+ * non-loopback `host` needs an API key.
  */
 
 import crypto from "node:crypto";
@@ -17,9 +21,11 @@ import { formatStroopsToXlm, txExplorerUrl } from "./config.js";
 import type { MppChatMessage } from "./mpp.js";
 import {
   ChannelBudgetError,
+  ChannelExpiredError,
   MppChannelSession,
   PrivacyGuardError,
   SessionClosedError,
+  TamperedTurnError,
   TopUpSyncError,
   VoucherIntegrityError,
   type SessionInitOptions,
@@ -28,16 +34,34 @@ import {
 export interface ProxyServerOptions extends SessionInitOptions {
   host?: string;
   port?: number;
+  /** Require `Authorization: Bearer <apiKey>` on every request. */
+  apiKey?: string;
+  /** Web origins allowed to call the proxy besides loopback ones. */
+  allowedOrigins?: string[];
 }
+
+/** Largest completion the gateway generates; bigger requests are capped, not refused. */
+const MAX_COMPLETION_TOKENS = 2048;
+/** How long shutdown lets a running reply finish before cutting it short. */
+const SHUTDOWN_TURN_GRACE_MS = 5_000;
 
 interface OpenAiMessageContentPart {
   type?: string;
   text?: string;
+  refusal?: string;
+}
+
+interface OpenAiToolCall {
+  id?: string;
+  function?: { name?: string; arguments?: string };
 }
 
 interface OpenAiChatMessageInput {
   role?: string;
+  name?: string;
   content?: string | OpenAiMessageContentPart[] | null;
+  tool_calls?: OpenAiToolCall[] | null;
+  tool_call_id?: string;
 }
 
 interface OpenAiChatCompletionRequest {
@@ -47,10 +71,35 @@ interface OpenAiChatCompletionRequest {
   max_completion_tokens?: number;
   stream?: boolean;
   stream_options?: { include_usage?: boolean };
+  n?: number | null;
+  tools?: unknown[] | null;
+  tool_choice?: unknown;
+  functions?: unknown[] | null;
+  function_call?: unknown;
+  response_format?: { type?: string } | null;
 }
 
-function setCorsHeaders(res: ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function bearerMatches(header: string | undefined, apiKey: string): boolean {
+  const digest = (v: string) => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(digest(header ?? ""), digest(`Bearer ${apiKey}`));
+}
+
+function setCorsHeaders(res: ServerResponse, origin: string): void {
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader(
     "Access-Control-Allow-Headers",
@@ -59,7 +108,6 @@ function setCorsHeaders(res: ServerResponse): void {
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  setCorsHeaders(res);
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -116,49 +164,107 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
   });
 }
 
+function messageText(content: OpenAiChatMessageInput["content"]): string {
+  if (content === undefined || content === null) return "";
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) {
+    throw new Error("Message content must be a string or an array of text parts.");
+  }
+  return content
+    .map((part) => {
+      const text = part?.text ?? part?.refusal;
+      if (typeof text !== "string") {
+        throw new Error(`Message content of type "${part?.type ?? "unknown"}" is not supported: this model reads text only.`);
+      }
+      return text;
+    })
+    .join("\n");
+}
+
+/**
+ * Map OpenAI messages onto the gateway's system/user/assistant text messages. Tool calls and
+ * results already in the history become text, so a conversation started elsewhere can continue.
+ */
 function normalizeOpenAiMessages(rawMessages: OpenAiChatMessageInput[] | undefined): MppChatMessage[] {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
     throw new Error("Field 'messages' must be a non-empty array.");
   }
+  const toolNames = new Map<string, string>();
   const out: MppChatMessage[] = [];
   for (const msg of rawMessages) {
-    const roleRaw = (msg?.role ?? "").trim().toLowerCase();
-    const role: MppChatMessage["role"] =
-      roleRaw === "system" || roleRaw === "developer"
-        ? "system"
-        : roleRaw === "assistant"
-          ? "assistant"
-          : roleRaw === "user"
-            ? "user"
-            : (() => {
-                throw new Error(`Unsupported message role: "${roleRaw}"`);
-              })();
-
-    let content = "";
-    if (typeof msg.content === "string") {
-      content = msg.content;
-    } else if (Array.isArray(msg.content)) {
-      content = msg.content
-        .filter((part) => part && typeof part.text === "string")
-        .map((part) => part.text as string)
-        .join("\n");
+    const role = (msg?.role ?? "").trim().toLowerCase();
+    const content = messageText(msg?.content);
+    if (role === "assistant") {
+      const calls = (msg.tool_calls ?? []).map((call) => {
+        const name = call.function?.name ?? "unknown";
+        if (call.id) toolNames.set(call.id, name);
+        return `[Called tool ${name} with ${call.function?.arguments ?? "{}"}]`;
+      });
+      const text = [content, ...calls].filter((t) => t.trim()).join("\n");
+      // Clients keep empty assistant messages, such as a cancelled reply. They say nothing.
+      if (text) out.push({ role, content: text });
+    } else if (role === "tool" || role === "function") {
+      const name = msg.name ?? toolNames.get(msg.tool_call_id ?? "") ?? "unknown";
+      out.push({ role: "user", content: `[Result of tool ${name}]\n${content.trim() ? content : "(empty)"}` });
+    } else if (role === "system" || role === "developer" || role === "user") {
+      if (!content.trim()) {
+        throw new Error(`Message with role "${role}" has empty content.`);
+      }
+      out.push({ role: role === "user" ? "user" : "system", content });
+    } else {
+      throw new Error(`Unsupported message role: "${role}"`);
     }
-    if (!content.trim()) {
-      throw new Error(`Message with role "${role}" has empty content.`);
-    }
-    out.push({ role, content });
+  }
+  if (out.length === 0) {
+    throw new Error("Field 'messages' contains no text.");
   }
   return out;
 }
 
-function parseOptionalPositiveIntLimit(val: unknown, fieldName: string): number | undefined {
+/** Refuse options that change what the reply must be, rather than bill for a wrong one. */
+function rejectUnsupportedOptions(body: OpenAiChatCompletionRequest): void {
+  if (
+    (body.tools?.length && body.tool_choice !== "none") ||
+    (body.functions?.length && body.function_call !== "none")
+  ) {
+    throw new Error("Tool calling is not supported: this model only returns text. Remove 'tools' or set 'tool_choice' to \"none\".");
+  }
+  if (body.n !== undefined && body.n !== null && body.n !== 1) {
+    throw new Error("Only 'n': 1 is supported.");
+  }
+  const format = body.response_format?.type;
+  if (format && format !== "text") {
+    throw new Error(`Response format "${format}" is not supported, only "text".`);
+  }
+}
+
+function parseMaxTokens(val: unknown, fieldName: string): number | undefined {
   if (val === undefined || val === null) {
     return undefined;
   }
-  if (typeof val !== "number" || !Number.isInteger(val) || val < 1 || val > 2048) {
-    throw new Error(`Field '${fieldName}' must be an integer between 1 and 2048.`);
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
+    throw new Error(`Field '${fieldName}' must be a positive integer.`);
   }
-  return val;
+  return Math.min(val, MAX_COMPLETION_TOKENS);
+}
+
+function sendTurnError(res: ServerResponse, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  if (err instanceof SessionClosedError) {
+    sendOpenAiError(res, 409, message, "conflict_error", "channel_closed");
+  } else if (err instanceof ChannelExpiredError) {
+    sendOpenAiError(res, 402, message, "insufficient_channel_budget", "channel_expired");
+  } else if (err instanceof PrivacyGuardError) {
+    sendOpenAiError(res, 400, err.warningText, "privacy_guard_blocked", "secret_detected", {
+      findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })),
+    });
+  } else if (err instanceof ChannelBudgetError) {
+    sendOpenAiError(res, 402, message, "insufficient_channel_budget", "budget_exhausted");
+  } else if (err instanceof VoucherIntegrityError) {
+    sendOpenAiError(res, 502, message, "voucher_integrity_error", "voucher_mismatch");
+  } else {
+    sendOpenAiError(res, 502, message, "upstream_error", "mpp_stream_failed");
+  }
 }
 
 function estimatePromptTokens(messages: MppChatMessage[]): number {
@@ -181,6 +287,14 @@ export async function startStarcastProxy(
   const host = opts.host || "127.0.0.1";
   const requestedPort = opts.port ?? 8080;
   const log = opts.logger ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const { apiKey } = opts;
+  if (!apiKey && !isLoopbackHostname(host)) {
+    throw new Error(
+      `Listening on ${host} lets other machines spend your channel deposit. Set --api-key (or STARCAST_PROXY_API_KEY), or use --host 127.0.0.1.`,
+    );
+  }
+  const originAllowed = (origin: string) =>
+    isLoopbackUrl(origin) || Boolean(opts.allowedOrigins?.includes(origin));
 
   // Never open an on-chain channel until the HTTP listener has successfully bound its port.
   // Otherwise a busy port (EADDRINUSE) would leave a freshly funded deposit locked on-chain.
@@ -196,8 +310,38 @@ export async function startStarcastProxy(
     const method = (req.method || "GET").toUpperCase();
     const urlPath = (req.url || "/").split("?")[0];
 
+    // Browsers let any website POST here, so the Origin check is what stops one from spending. The
+    // Host check stops a site that points its own DNS name at this machine.
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      if (!originAllowed(origin)) {
+        sendOpenAiError(
+          res,
+          403,
+          `Requests from ${origin} are not allowed. Start the proxy with --allow-origin ${origin} to allow them.`,
+          "permission_error",
+          "origin_not_allowed",
+        );
+        return;
+      }
+      setCorsHeaders(res, origin);
+    }
+    if (!apiKey && !isLoopbackUrl(`http://${req.headers.host}`)) {
+      sendOpenAiError(
+        res,
+        403,
+        `Host "${req.headers.host}" is not this machine. Use http://127.0.0.1, or set --api-key to serve other names.`,
+        "permission_error",
+        "host_not_allowed",
+      );
+      return;
+    }
+    if (apiKey && method !== "OPTIONS" && !bearerMatches(req.headers.authorization, apiKey)) {
+      sendOpenAiError(res, 401, "Missing or wrong API key.", "authentication_error", "invalid_api_key");
+      return;
+    }
+
     if (method === "OPTIONS") {
-      setCorsHeaders(res);
       res.writeHead(204);
       res.end();
       return;
@@ -354,9 +498,27 @@ export async function startStarcastProxy(
       return;
     }
 
+    if (method === "POST" && urlPath === "/v1/mpp/reconcile") {
+      try {
+        const body = (await readJsonBody(req)) as { accept_tokens?: number };
+        await session.reconcileUsage(body.accept_tokens);
+        sendJson(res, 200, session.getStatusSnapshot());
+      } catch (err) {
+        sendOpenAiError(
+          res,
+          409,
+          err instanceof Error ? err.message : String(err),
+          "conflict_error",
+          "reconcile_failed",
+        );
+      }
+      return;
+    }
+
     if (method === "POST" && urlPath === "/v1/mpp/close") {
       try {
-        const closed = await session.close();
+        const body = (await readJsonBody(req)) as { accept_tampered?: boolean };
+        const closed = await session.close({ acceptTampered: body.accept_tampered === true });
         sendJson(res, 200, {
           ok: true,
           already_closed: closed.alreadyClosed,
@@ -385,6 +547,12 @@ export async function startStarcastProxy(
           note: closed.note,
         });
       } catch (err) {
+        if (err instanceof TamperedTurnError) {
+          sendOpenAiError(res, 409, err.message, "conflict_error", "tampered_turn", {
+            turn_indexes: err.turnIndexes,
+          });
+          return;
+        }
         const snap = session.getStatusSnapshot();
         const extra: Record<string, unknown> = {};
         if (snap.pending_open_tx !== null) {
@@ -416,12 +584,13 @@ export async function startStarcastProxy(
       let maxTokens: number;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
+        rejectUnsupportedOptions(parsed);
         messages = normalizeOpenAiMessages(parsed.messages);
-        const maxCompletionTokens = parseOptionalPositiveIntLimit(
+        const maxCompletionTokens = parseMaxTokens(
           parsed.max_completion_tokens,
           "max_completion_tokens",
         );
-        const maxTokensField = parseOptionalPositiveIntLimit(parsed.max_tokens, "max_tokens");
+        const maxTokensField = parseMaxTokens(parsed.max_tokens, "max_tokens");
         maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
       } catch (err) {
         sendOpenAiError(
@@ -512,36 +681,7 @@ export async function startStarcastProxy(
           if (res.writableEnded || res.destroyed) {
             return;
           }
-          if (err instanceof SessionClosedError) {
-            sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
-            return;
-          }
-          if (err instanceof PrivacyGuardError) {
-            sendOpenAiError(
-              res,
-              400,
-              err.warningText,
-              "privacy_guard_blocked",
-              "secret_detected",
-              { findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })) },
-            );
-            return;
-          }
-          if (err instanceof ChannelBudgetError) {
-            sendOpenAiError(res, 402, err.message, "insufficient_channel_budget", "budget_exhausted");
-            return;
-          }
-          if (err instanceof VoucherIntegrityError) {
-            sendOpenAiError(res, 502, err.message, "voucher_integrity_error", "voucher_mismatch");
-            return;
-          }
-          sendOpenAiError(
-            res,
-            502,
-            err instanceof Error ? err.message : String(err),
-            "upstream_error",
-            "mpp_stream_failed",
-          );
+          sendTurnError(res, err);
         }
         return;
       }
@@ -557,7 +697,6 @@ export async function startStarcastProxy(
       const startSseIfNeeded = (channelId: bigint, streamId?: string) => {
         if (headersSent || res.writableEnded || res.destroyed) return;
         headersSent = true;
-        setCorsHeaders(res);
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
@@ -690,35 +829,7 @@ export async function startStarcastProxy(
           return;
         }
         if (!headersSent) {
-          if (err instanceof SessionClosedError) {
-            sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
-            return;
-          }
-          if (err instanceof PrivacyGuardError) {
-            sendOpenAiError(
-              res,
-              400,
-              err.warningText,
-              "privacy_guard_blocked",
-              "secret_detected",
-            );
-            return;
-          }
-          if (err instanceof ChannelBudgetError) {
-            sendOpenAiError(res, 402, err.message, "insufficient_channel_budget", "budget_exhausted");
-            return;
-          }
-          if (err instanceof VoucherIntegrityError) {
-            sendOpenAiError(res, 502, err.message, "voucher_integrity_error", "voucher_mismatch");
-            return;
-          }
-          sendOpenAiError(
-            res,
-            502,
-            err instanceof Error ? err.message : String(err),
-            "upstream_error",
-            "mpp_stream_failed",
-          );
+          sendTurnError(res, err);
           return;
         }
         writeChunk({
@@ -763,7 +874,7 @@ export async function startStarcastProxy(
       });
     });
   } catch (err) {
-    session.releasePendingOpenOwnership();
+    session.retire();
     throw err;
   }
 
@@ -771,8 +882,7 @@ export async function startStarcastProxy(
     try {
       await session.ensureOpen();
     } catch (err) {
-      session.releasePendingOpenOwnership();
-      session.releaseChannelOwnership();
+      session.retire();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
@@ -793,6 +903,8 @@ export async function startStarcastProxy(
       server.close(() => resolve());
     });
     server.closeIdleConnections?.();
+    // close() waits for the running reply, so cut a long one short. Its tokens are still settled.
+    const cancelTimer = setTimeout(() => session.cancelActiveTurn(), SHUTDOWN_TURN_GRACE_MS);
     try {
       const closed = await session.close();
       if (closed.settlementTxHash && closed.settledPaidStroops !== null && closed.settledRefundStroops !== null) {
@@ -813,12 +925,19 @@ export async function startStarcastProxy(
       }
     } catch (err) {
       log(`[proxy] Warning during channel close: ${err instanceof Error ? err.message : String(err)}`);
+      if (session.channelId !== null) {
+        log(
+          `[proxy] Channel #${session.channelId} is still open and its records are saved. To act on it, restart with the same options plus --resume-channel ${session.channelId} --eager-open.`,
+        );
+      }
     } finally {
-      session.releasePendingOpenOwnership();
-      session.releaseChannelOwnership();
+      clearTimeout(cancelTimer);
+      session.retire();
     }
     server.closeIdleConnections?.();
+    const forceClose = setTimeout(() => server.closeAllConnections(), 2_000);
     await serverClosed;
+    clearTimeout(forceClose);
   };
 
   return { server, session, host, port: actualPort, baseUrl, shutdown };
