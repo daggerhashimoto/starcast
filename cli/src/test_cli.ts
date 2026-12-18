@@ -2939,6 +2939,742 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 10: Fourth-Review Transport, Rejection & Edge-Case Recovery Suite
+//   1. Lost HTTP sendTransaction response (socket destroyed pre-reply) on open_channel,
+//      top_up, and submit_inference -> 1 distinct tx hash, zero duplicate charges/jobs!
+//   2. Definitive send rejection (`status: ERROR`) & `FAILED` tx clear pending work,
+//      allow retries, and never advertise false `confirmed_deposit_xlm`!
+//   3. Close while `open_channel` is `NOT_FOUND` stays retryable (never caches `not_opened`),
+//      then recovers the funded channel on retry!
+//   4. Close after `submitInference` (before `initiateClose` reaches `ClosingPending`) refuses
+//      `cooperativeClose`, reports `settlement_state: "closing_pending"` in status too, and
+//      keeps the dispute resumable to `VoidedFraudRefund`!
+//   5. Eager startup poll failure followed by a second `startStarcastProxy` recovers the
+//      original opening tx without opening a second 2 XLM channel!
+//   6. External `ClosingPending` / `SettledHonest` after lost final voucher ack reconciles
+//      usage against channel claim even with gateway offline and never posts to settled channel!
+// ---------------------------------------------------------------------------
+
+async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
+  console.log(
+    "[Test 10] Pre-reply send socket drops, definitive rejections/FAILED, late-open close, early-dispute close guard, eager restart recovery, and external claim voucher reconciliation...",
+  );
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const pythonBin = findPython();
+  const serverProc = spawn(
+    pythonBin,
+    [
+      "-m",
+      "uvicorn",
+      "colab_qwen30b_vllm_server:app",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--log-level",
+      "warning",
+    ],
+    {
+      cwd: ML_DIR,
+      env: {
+        ...process.env,
+        MPP_MOCK_MODE: "1",
+        MPP_MOCK_TOKEN_DELAY_MS: "1",
+        MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
+        OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const origFetch = globalThis.fetch;
+  const origGetOpmlModel = StellarMppClient.prototype.getOpmlModel;
+  const origOpenChannel = StellarMppClient.prototype.openChannel;
+
+  try {
+    await waitForServer(baseUrl);
+    const info = await fetchMppInfo(baseUrl);
+
+    StellarMppClient.prototype.getOpmlModel = async () => ({
+      modelSlot: 3,
+      modelId: info.model_id,
+      numLayers: 48,
+      dModel: 2048,
+      quantScheme: 1,
+      modelWeightsRootHex: info.weights_root,
+      minStake: 100_000_000n,
+    });
+
+    // 10a. Real HTTP sendTransaction socket drop (`send`), definitive rejection (`rejected`),
+    //      `FAILED` top-up (`failed`), late-open close (`late-open`), and submit_inference poll+close!
+    async function runTransportProbe(
+      method: "open_channel" | "top_up" | "submit_inference",
+      fault: "send" | "rejected" | "failed" | "late-open" | "poll",
+      action: "retry" | "close" = "retry",
+    ): Promise<void> {
+      const proxy = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        maxTokensDefault: 4,
+        walletSecret: Keypair.random().secret(),
+        providerWalletSecret: method === "submit_inference" ? Keypair.random().secret() : undefined,
+        logger: () => {},
+      });
+      const s = proxy.session;
+      const st = s.stellar as unknown as Record<string, unknown>;
+      const ledger = new Map<string, { fn: string; returnValue?: unknown; failed?: boolean }>();
+      const channels = new Map<bigint, StreamChannelRecord>();
+      const seqMap = new Map<string, number>();
+      const attempts: Array<{ hash: string; sequence: string }> = [];
+      let jobCount = 0;
+      let injected = false;
+      let returnedNotFoundOnce = false;
+      let nextChannelId = BigInt(Math.floor(Math.random() * 1_000_000_000) + 1);
+      let currentTx: {
+        signatures: unknown[];
+        operations: Array<{ func: { invokeContract: { functionName: string; args: unknown[] } } }>;
+        hash: () => Buffer;
+        sequence: string;
+        source: string;
+        toXDR: () => string;
+      } | null = null;
+
+      const modelSend = async (
+        tx: NonNullable<typeof currentTx>,
+      ): Promise<{ status: string; hash: string } | null> => {
+        assert.equal(tx.signatures.length, 1);
+        const inv = tx.operations[0].func.invokeContract;
+        const fn = String(inv.functionName);
+        const args = inv.args.map((a) => scValToNative(a as Parameters<typeof scValToNative>[0]));
+        const hash = Buffer.from(tx.hash()).toString("hex");
+        assert.equal(tx.sequence, String((seqMap.get(tx.source) ?? 342) + 1));
+        if (fn === method) attempts.push({ hash, sequence: tx.sequence });
+        if (fn === method && !injected && fault === "rejected") {
+          injected = true;
+          return { status: "ERROR", hash };
+        }
+        seqMap.set(tx.source, Number(tx.sequence));
+        let returnValue: unknown;
+        const failed = fn === method && !injected && fault === "failed";
+        if (failed) {
+          injected = true;
+        } else if (fn === "open_channel") {
+          const id = nextChannelId++;
+          channels.set(id, {
+            channelId: id,
+            client: s.clientKeypair.publicKey(),
+            clientEd25519PkHex: s.clientEd25519PkHex,
+            provider: s.providerAddress,
+            token: TESTNET_DEFAULTS.nativeXlmSacId,
+            modelSlot: 3,
+            deposit: args[5] as bigint,
+            pricePerToken: 1000n,
+            challengeWindowLedgers: 20,
+            expiryLedger: 800,
+            openedAtMs: 1_700_000_000_000n,
+            status: "Open",
+            claimedTokens: 0n,
+            claimedAmount: 0n,
+            voucherSeq: 0n,
+            opmlJobId: 0n,
+            closeInitiatedLedger: 0,
+            closedAtMs: 0n,
+          });
+          returnValue = nativeToScVal(id, { type: "u64" });
+        } else if (fn === "top_up") {
+          channels.get(args[0] as bigint)!.deposit += args[1] as bigint;
+        } else if (fn === "submit_inference") {
+          jobCount += 1;
+          returnValue = nativeToScVal(BigInt(jobCount), { type: "u64" });
+        } else {
+          throw new Error(`Unhandled contract method ${fn}`);
+        }
+        ledger.set(hash, { fn, returnValue, failed });
+        if (fn === method && !injected && fault === "send") {
+          injected = true;
+          return null;
+        }
+        return { status: "PENDING", hash };
+      };
+
+      const wire = http.createServer(async (req, res) => {
+        let raw = "";
+        for await (const chunk of req) raw += String(chunk);
+        const body = JSON.parse(raw) as { id: number; method: string; params: { transaction: string } };
+        assert.equal(body.method, "sendTransaction");
+        assert.equal(body.params.transaction, currentTx!.toXDR());
+        const result = await modelSend(currentTx!);
+        if (!result) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: body.id,
+            jsonrpc: "2.0",
+            result: { latestLedger: 101, latestLedgerCloseTime: 1700000000, ...result },
+          }),
+        );
+      });
+      await new Promise<void>((resolve) => wire.listen(0, "127.0.0.1", () => resolve()));
+      const wireAddr = wire.address();
+      assert.ok(wireAddr && typeof wireAddr !== "string");
+      const netRpc = new rpc.Server(`http://127.0.0.1:${wireAddr.port}`, { allowHttp: true });
+
+      st.getChannel = async (chId: bigint) => ({ ...channels.get(chId)! });
+      st.server = {
+        getAccount: async (pk: string) => new Account(pk, String(seqMap.get(pk) ?? 342)),
+        simulateTransaction: async () => ({
+          _parsed: true,
+          events: [],
+          id: "1",
+          latestLedger: 100,
+          minResourceFee: "100",
+          result: { auth: [], retval: nativeToScVal(0, { type: "u32" }) },
+          transactionData: new SorobanDataBuilder(),
+        }),
+        sendTransaction: async (tx: NonNullable<typeof currentTx>) => {
+          currentTx = tx;
+          return netRpc.sendTransaction(tx as unknown as Parameters<typeof netRpc.sendTransaction>[0]);
+        },
+        getTransaction: async (hash: string) => {
+          const row = ledger.get(hash);
+          if (!row) return { status: rpc.Api.GetTransactionStatus.NOT_FOUND, latestLedger: 102 };
+          if (row.fn === method && !injected && (fault === "poll" || fault === "late-open")) {
+            injected = true;
+            throw new Error("simulated confirmation lookup disconnect");
+          }
+          if (fault === "late-open" && !returnedNotFoundOnce && row.fn === method) {
+            returnedNotFoundOnce = true;
+            return { status: rpc.Api.GetTransactionStatus.NOT_FOUND, latestLedger: 102 };
+          }
+          if (row.failed) {
+            return { status: rpc.Api.GetTransactionStatus.FAILED, resultXdr: { result: { type: "txFailed" } } };
+          }
+          return { status: rpc.Api.GetTransactionStatus.SUCCESS, ledger: 103, returnValue: row.returnValue };
+        },
+      };
+
+      let phase: "Pending" | "Disputed" | "Slashed" = "Pending";
+      let coopCalls = 0;
+      const b = { lo: 0, hi: 47, round: 0, awaitingChallenger: false, resolved: false };
+      st.getOpmlJob = async (jobId: bigint) => ({ id: jobId, status: phase });
+      st.getOpmlDispute = async () => ({ ...b });
+      st.initiateClose = async (arg: { opmlJobId: bigint }) => {
+        const ch = channels.get(s.channelId!)!;
+        if (ch.status !== "Open") throw new Error("InvalidChannelStatus");
+        ch.status = "ClosingPending";
+        ch.opmlJobId = arg.opmlJobId;
+        return { txHash: "sim-init", ledger: 110, value: { ...ch } };
+      };
+      st.openDispute = async () => {
+        phase = "Disputed";
+        return { txHash: "sim-od", ledger: 111, value: { ...b } };
+      };
+      st.workerCommitMid = async () => {
+        b.awaitingChallenger = true;
+        return { txHash: "sim-mid", ledger: 112, value: { ...b } };
+      };
+      st.challengerSelectHalf = async (arg: { agreesWithMid: boolean }) => {
+        const mid = (b.lo + b.hi) >> 1;
+        if (arg.agreesWithMid) b.lo = mid + 1;
+        else b.hi = mid;
+        b.awaitingChallenger = false;
+        b.round += 1;
+        return { txHash: "sim-sel", ledger: 113, value: { ...b } };
+      };
+      st.resolveSingleRowFraud = async () => {
+        assert.equal(b.lo, 29);
+        phase = "Slashed";
+        b.resolved = true;
+        return { txHash: "sim-slash", ledger: 114, value: { fraudProven: true, layerIdx: 29, rowIdx: 412, slashedStake: 100_000_000n } };
+      };
+      st.settleChannel = async () => {
+        assert.equal(phase, "Slashed");
+        const ch = channels.get(s.channelId!)!;
+        ch.status = "VoidedFraudRefund";
+        return { txHash: "sim-void", ledger: 115, value: { ...ch } };
+      };
+      st.cooperativeClose = async (arg: { cumulativeAmountStroops: bigint }) => {
+        coopCalls += 1;
+        const ch = channels.get(s.channelId!)!;
+        ch.status = "SettledHonest";
+        ch.claimedAmount = arg.cumulativeAmountStroops;
+        return { txHash: "sim-coop", ledger: 116, value: { ...ch } };
+      };
+
+      const post = async (subpath: string, body: Record<string, unknown> = {}) => {
+        const r = await origFetch(`${proxy.baseUrl}/v1/${subpath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+      };
+      const chat = () =>
+        post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] });
+      const topup = () => post("mpp/topup", { extra_xlm: 2 });
+      const dispute = () => post("mpp/dispute", { turn_index: 1 });
+      const close = () => post("mpp/close");
+      const op = method === "open_channel" ? chat : method === "top_up" ? topup : dispute;
+
+      try {
+        if (method === "top_up") assert.equal((await chat()).status, 200);
+        if (method === "submit_inference") {
+          const turn = await s.runTurn({
+            messages: [{ role: "user", content: "Tampered" }],
+            maxTokens: 4,
+            simulateFraud: true,
+          });
+          assert.equal(turn.turn.tampered, true);
+        }
+
+        const first = await op();
+        assert.equal(injected, true);
+        assert.ok(first.status >= 400);
+
+        if (fault === "rejected" || fault === "failed") {
+          // Definitive failure: pending state MUST be cleared and NO false confirmed_deposit_xlm!
+          const snapAfter = s.getStatusSnapshot();
+          assert.equal(snapAfter.pending_open_tx, null);
+          assert.equal(snapAfter.pending_topup_sync_tx, null);
+          const errObj = first.body.error as { confirmed_deposit_xlm?: string } | undefined;
+          assert.equal(errObj?.confirmed_deposit_xlm, undefined, "Rejected/failed tx must never advertise confirmed_deposit_xlm");
+
+          const retry = await op();
+          assert.equal(retry.status, 200, `${method}/${fault}: retry after definitive failure must succeed`);
+          if (method === "top_up") {
+            assert.equal(channels.get(s.channelId!)!.deposit, 40_000_000n);
+            assert.equal((await chat()).status, 200);
+          }
+          if (method === "open_channel") {
+            assert.equal(channels.size, 1);
+          }
+          if (method === "submit_inference") {
+            assert.equal(retry.body.settled_status, "VoidedFraudRefund");
+            assert.equal(jobCount, 1);
+          }
+          return;
+        }
+
+        if (fault === "send") {
+          // Dropped sendTransaction response: retry MUST recover the single original tx!
+          if (method === "top_up") {
+            const errObj = first.body.error as { tx_confirmed?: boolean; confirmed_deposit_xlm?: string; expected_deposit_xlm?: string };
+            assert.equal(first.status, 502);
+            assert.equal(errObj.tx_confirmed, false);
+            assert.equal(errObj.confirmed_deposit_xlm, undefined);
+            assert.equal(errObj.expected_deposit_xlm, "4");
+          }
+          const retry = await op();
+          assert.equal(retry.status, 200, `${method}/send retry must recover original tx: ${JSON.stringify(retry.body)}`);
+          assert.equal(attempts.length, 1, `${method}/send must have exactly 1 signed submission`);
+          if (method === "open_channel") assert.equal(channels.size, 1);
+          if (method === "top_up") assert.equal(channels.get(s.channelId!)!.deposit, 40_000_000n);
+          if (method === "submit_inference") {
+            assert.equal(jobCount, 1);
+            assert.equal(retry.body.settled_status, "VoidedFraudRefund");
+          }
+          return;
+        }
+
+        if (fault === "late-open" && action === "close") {
+          const c1 = await close();
+          assert.equal(c1.status, 500, "Close while open_channel is NOT_FOUND must fail cleanly instead of caching not_opened");
+          const c1Err = c1.body.error as { pending_open_tx?: string };
+          assert.equal(c1Err.pending_open_tx, attempts[0].hash);
+
+          const c2 = await close();
+          assert.equal(c2.status, 200);
+          assert.equal(c2.body.settlement_state, "pending_provider_close");
+          assert.equal(typeof c2.body.channel_id, "number");
+          assert.equal(attempts.length, 1);
+          return;
+        }
+
+        if (method === "submit_inference" && fault === "poll" && action === "close") {
+          const mid = await close();
+          assert.equal(mid.status, 200);
+          assert.equal(mid.body.settlement_state, "closing_pending");
+          assert.equal(mid.body.spent_xlm, null);
+          assert.equal(coopCalls, 0, "Close after submit_inference must NOT run cooperativeClose");
+
+          const statusResp = await origFetch(`${proxy.baseUrl}/v1/mpp/status`);
+          const statusJson = (await statusResp.json()) as { settlement_state: string; lifecycle: string };
+          assert.equal(statusJson.settlement_state, "closing_pending");
+          assert.equal(statusJson.lifecycle, "disputing");
+
+          const retry = await dispute();
+          assert.equal(retry.status, 200);
+          assert.equal(jobCount, 1);
+          assert.equal(retry.body.settled_status, "VoidedFraudRefund");
+          assert.equal(coopCalls, 0);
+        }
+      } finally {
+        await proxy.shutdown();
+        wire.closeAllConnections();
+        await new Promise<void>((resolve) => wire.close(() => resolve()));
+      }
+    }
+
+    for (const method of ["open_channel", "top_up", "submit_inference"] as const) {
+      await runTransportProbe(method, "send");
+      await runTransportProbe(method, "rejected");
+    }
+    await runTransportProbe("top_up", "failed");
+    await runTransportProbe("open_channel", "late-open", "close");
+    await runTransportProbe("submit_inference", "poll", "close");
+
+    // 10b. Early dispute failure (initiateClose fails BEFORE changing channel) + intervening close (Finding #4)
+    {
+      StellarMppClient.prototype.openChannel = async () => ({
+        channelId: BigInt(Math.floor(Math.random() * 1_000_000_000) + 1),
+        txHash: "sim-open-10b",
+        ledger: 100,
+      });
+      const proxy = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        maxTokensDefault: 4,
+        walletSecret: Keypair.random().secret(),
+        providerWalletSecret: Keypair.random().secret(),
+        logger: () => {},
+      });
+      const id = await proxy.session.ensureOpen();
+      const channel: StreamChannelRecord = {
+        channelId: id,
+        client: proxy.session.clientKeypair.publicKey(),
+        clientEd25519PkHex: proxy.session.clientEd25519PkHex,
+        provider: proxy.session.providerAddress,
+        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        modelSlot: 3,
+        deposit: 20_000_000n,
+        pricePerToken: 1000n,
+        challengeWindowLedgers: 20,
+        expiryLedger: 500,
+        openedAtMs: 1_700_000_000_000n,
+        status: "Open",
+        claimedTokens: 0n,
+        claimedAmount: 0n,
+        voucherSeq: 0n,
+        opmlJobId: 0n,
+        closeInitiatedLedger: 0,
+        closedAtMs: 0n,
+      };
+      let jobs = 0;
+      let initAttempts = 0;
+      let coopCalls = 0;
+      let phase: "Pending" | "Disputed" | "Slashed" = "Pending";
+      const b = { lo: 0, hi: 47, round: 0, awaitingChallenger: false, resolved: false };
+      const st = proxy.session.stellar as unknown as Record<string, unknown>;
+      st.getChannel = async () => ({ ...channel });
+      st.getOpmlJob = async (jobId: bigint) => ({ id: jobId, status: phase });
+      st.getOpmlDispute = async () => ({ ...b });
+      st.submitInference = async () => ({ jobId: BigInt(++jobs), txHash: "sim-sub", ledger: 101 });
+      st.initiateClose = async (arg: { opmlJobId: bigint }) => {
+        initAttempts += 1;
+        if (initAttempts === 1) throw new Error("simulated failure before initiateClose");
+        channel.status = "ClosingPending";
+        channel.opmlJobId = arg.opmlJobId;
+        return { txHash: "sim-ic", ledger: 102, value: { ...channel } };
+      };
+      st.openDispute = async () => {
+        phase = "Disputed";
+        return { txHash: "sim-od", ledger: 103, value: { ...b } };
+      };
+      st.workerCommitMid = async () => {
+        b.awaitingChallenger = true;
+        return { txHash: "sim-mid", ledger: 104, value: { ...b } };
+      };
+      st.challengerSelectHalf = async (arg: { agreesWithMid: boolean }) => {
+        const mid = (b.lo + b.hi) >> 1;
+        if (arg.agreesWithMid) b.lo = mid + 1;
+        else b.hi = mid;
+        b.awaitingChallenger = false;
+        b.round += 1;
+        return { txHash: "sim-sel", ledger: 105, value: { ...b } };
+      };
+      st.resolveSingleRowFraud = async () => {
+        phase = "Slashed";
+        b.resolved = true;
+        return { txHash: "sim-slash", ledger: 106, value: { fraudProven: true, layerIdx: 29, rowIdx: 412, slashedStake: 100_000_000n } };
+      };
+      st.settleChannel = async () => {
+        channel.status = "VoidedFraudRefund";
+        return { txHash: "sim-void", ledger: 107, value: { ...channel } };
+      };
+      st.cooperativeClose = async () => {
+        coopCalls += 1;
+        throw new Error("Should not call cooperativeClose after job submission");
+      };
+
+      const post = async (subpath: string, body: Record<string, unknown> = {}) => {
+        const r = await origFetch(`${proxy.baseUrl}/v1/${subpath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+      };
+
+      try {
+        await proxy.session.runTurn({
+          messages: [{ role: "user", content: "Tampered" }],
+          maxTokens: 4,
+          simulateFraud: true,
+        });
+        assert.equal((await post("mpp/dispute", { turn_index: 1 })).status, 400);
+        const midClose = await post("mpp/close");
+        assert.equal(midClose.status, 200);
+        assert.equal(midClose.body.settlement_state, "closing_pending");
+        assert.equal(midClose.body.spent_xlm, null);
+        assert.equal(coopCalls, 0);
+
+        const stSnap = proxy.session.getStatusSnapshot();
+        assert.equal(stSnap.settlement_state, "closing_pending");
+        assert.equal(stSnap.lifecycle, "disputing");
+
+        const retry = await post("mpp/dispute", { turn_index: 1 });
+        assert.equal(retry.status, 200);
+        assert.equal(jobs, 1);
+        assert.equal(retry.body.settled_status, "VoidedFraudRefund");
+      } finally {
+        await proxy.shutdown();
+      }
+    }
+
+    // 10c. Eager startup drops first confirmation poll -> second startStarcastProxy recovers original channel (Finding #5)
+    {
+      StellarMppClient.prototype.openChannel = origOpenChannel;
+      const clientKp = Keypair.random();
+      const ledger = new Map<string, bigint>();
+      const lookups: string[] = [];
+      let dropOnce = true;
+
+      StellarMppClient.prototype.getOpmlModel = async function () {
+        const self = this as unknown as {
+          server: Record<string, unknown>;
+          getChannel: (id: bigint) => Promise<StreamChannelRecord>;
+        };
+        self.server = {
+          getAccount: async (pk: string) => new Account(pk, String(781 + ledger.size)),
+          simulateTransaction: async () => ({
+            _parsed: true,
+            events: [],
+            id: "1",
+            latestLedger: 100,
+            minResourceFee: "100",
+            result: { auth: [], retval: nativeToScVal(0, { type: "u32" }) },
+            transactionData: new SorobanDataBuilder(),
+          }),
+          sendTransaction: async (tx: { hash: () => Buffer }) => {
+            const hash = Buffer.from(tx.hash()).toString("hex");
+            ledger.set(hash, BigInt(ledger.size + 1));
+            return { status: "PENDING", hash };
+          },
+          getTransaction: async (hash: string) => {
+            lookups.push(hash);
+            if (dropOnce) {
+              dropOnce = false;
+              throw new Error("dropped only first confirmation poll");
+            }
+            return {
+              status: rpc.Api.GetTransactionStatus.SUCCESS,
+              ledger: 102,
+              returnValue: nativeToScVal(ledger.get(hash)!, { type: "u64" }),
+            };
+          },
+        };
+        self.getChannel = async (id: bigint) => ({
+          channelId: id,
+          client: clientKp.publicKey(),
+          clientEd25519PkHex: bytesToHex(clientKp.rawPublicKey()),
+          provider: TESTNET_DEFAULTS.defaultProviderAddress,
+          token: TESTNET_DEFAULTS.nativeXlmSacId,
+          modelSlot: 3,
+          deposit: 20_000_000n,
+          pricePerToken: 1000n,
+          challengeWindowLedgers: 20,
+          expiryLedger: 800,
+          openedAtMs: 1_700_000_000_000n,
+          status: "Open",
+          claimedTokens: 0n,
+          claimedAmount: 0n,
+          voucherSeq: 0n,
+          opmlJobId: 0n,
+          closeInitiatedLedger: 0,
+          closedAtMs: 0n,
+        });
+        return {
+          modelSlot: 3,
+          modelId: info.model_id,
+          numLayers: 48,
+          dModel: 2048,
+          quantScheme: 1,
+          modelWeightsRootHex: info.weights_root,
+          minStake: 100_000_000n,
+        };
+      };
+
+      const cfg = {
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        eagerOpen: true,
+        walletSecret: clientKp.secret(),
+        logger: () => {},
+      };
+      await assert.rejects(() => startStarcastProxy(cfg), /dropped only first confirmation poll/);
+      const proxy2 = await startStarcastProxy(cfg);
+      try {
+        assert.equal(ledger.size, 1, "Eager restart must recover original open tx instead of opening a second channel");
+        assert.equal(proxy2.session.getStatusSnapshot().channel_id, 1);
+        assert.equal(lookups.length, 2);
+      } finally {
+        await proxy2.shutdown();
+      }
+    }
+
+    // 10d. External ClosingPending / SettledHonest after lost final voucher ack reconciles usage even with gateway offline (Finding #6)
+    StellarMppClient.prototype.getOpmlModel = async () => ({
+      modelSlot: 3,
+      modelId: info.model_id,
+      numLayers: 48,
+      dModel: 2048,
+      quantScheme: 1,
+      modelWeightsRootHex: info.weights_root,
+      minStake: 100_000_000n,
+    });
+    StellarMppClient.prototype.openChannel = async () => ({
+      channelId: BigInt(Math.floor(Math.random() * 1_000_000_000) + 1),
+      txHash: "sim-open-10d",
+      ledger: 100,
+    });
+
+    for (const stage of ["ClosingPending", "SettledHonest"] as const) {
+      const proxy = await startStarcastProxy({
+        providerUrl: baseUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 2,
+        maxTokensDefault: 4,
+        walletSecret: Keypair.random().secret(),
+        logger: () => {},
+      });
+      const id = await proxy.session.ensureOpen();
+      const channel: StreamChannelRecord = {
+        channelId: id,
+        client: proxy.session.clientKeypair.publicKey(),
+        clientEd25519PkHex: proxy.session.clientEd25519PkHex,
+        provider: proxy.session.providerAddress,
+        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        modelSlot: 3,
+        deposit: 20_000_000n,
+        pricePerToken: 1000n,
+        challengeWindowLedgers: 20,
+        expiryLedger: 500,
+        openedAtMs: 1_700_000_000_000n,
+        status: "Open",
+        claimedTokens: 0n,
+        claimedAmount: 0n,
+        voucherSeq: 0n,
+        opmlJobId: 0n,
+        closeInitiatedLedger: 0,
+        closedAtMs: 0n,
+      };
+      (proxy.session.stellar as unknown as Record<string, unknown>).getChannel = async () => ({ ...channel });
+
+      const ackState: {
+        value: { cumulative_tokens: number; cumulative_amount_stroops: number; voucher_seq: number } | null;
+      } = { value: null };
+      let voucherPostsAfterAdvance = 0;
+      let gatewayOffline = false;
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (gatewayOffline && String(url).startsWith(baseUrl)) {
+          if (String(url) === `${baseUrl}/api/mpp/voucher`) voucherPostsAfterAdvance += 1;
+          throw new Error("gateway offline during external close");
+        }
+        const r = await origFetch(url, init);
+        if (String(url) === `${baseUrl}/api/mpp/voucher`) {
+          ackState.value = (await r.json()) as {
+            cumulative_tokens: number;
+            cumulative_amount_stroops: number;
+            voucher_seq: number;
+          };
+          throw new Error("proxy misses accepted voucher response");
+        }
+        return r;
+      }) as typeof fetch;
+
+      const post = async (subpath: string, body: Record<string, unknown> = {}) => {
+        const r = await origFetch(`${proxy.baseUrl}/v1/${subpath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+      };
+
+      try {
+        const lost = await post("chat/completions", {
+          model: "starcast",
+          max_tokens: 4,
+          messages: [{ role: "user", content: "Hello" }],
+        });
+        assert.equal(lost.status, 502);
+        const ack = ackState.value;
+        assert.ok(ack);
+
+        // Provider advances channel on-chain AND gateway goes offline before local close!
+        channel.status = stage;
+        channel.opmlJobId = 13n;
+        channel.claimedTokens = BigInt(ack.cumulative_tokens);
+        channel.claimedAmount = BigInt(ack.cumulative_amount_stroops);
+        channel.voucherSeq = BigInt(ack.voucher_seq);
+        gatewayOffline = true;
+
+        const c = await post("mpp/close");
+        assert.equal(c.status, 200);
+        assert.equal(c.body.cumulative_tokens, 4, `${stage}: must reconcile 4 tokens against on-chain claim`);
+        assert.equal(c.body.usage_xlm, "0.0004");
+        assert.equal(c.body.expected_spent_xlm, "0.0004");
+        if (stage === "SettledHonest") {
+          assert.equal(c.body.settlement_state, "settled_honest");
+          assert.equal(c.body.settled_paid_xlm, "0.0004");
+          assert.equal(c.body.settled_refund_xlm, "1.9996");
+        } else {
+          assert.equal(c.body.settlement_state, "closing_pending");
+        }
+        const snap = proxy.session.getStatusSnapshot();
+        assert.equal(snap.unreconciled_voucher_seq, null);
+        assert.equal(snap.desynced_reason, null);
+        assert.equal(voucherPostsAfterAdvance, 0, `${stage}: must never POST a new voucher to an advanced channel`);
+      } finally {
+        globalThis.fetch = origFetch;
+        await proxy.shutdown();
+      }
+    }
+
+    console.log(
+      "  PASS: All 6 fourth-review transport, rejection, and edge-case recovery scenarios verified!",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    StellarMppClient.prototype.getOpmlModel = origGetOpmlModel;
+    StellarMppClient.prototype.openChannel = origOpenChannel;
+    serverProc.kill("SIGTERM");
+  }
+}
+
 async function main(): Promise<void> {
   console.log("=== starcast CLI Verification Suite ===");
   testVoucherParityWithPython();
@@ -2948,6 +3684,7 @@ async function main(): Promise<void> {
   await testAccountingSettlementAndVoucherIntegrity();
   await testRecoveryAndBoundaryEdgeCases();
   await testTxPollAndFullRecoverySuite();
+  await testTransportRejectionAndFinalEdgeCases();
   console.log("\nALL CLI TESTS PASSED!");
 }
 

@@ -181,11 +181,14 @@ export type TxLookupResult<T> =
   | { status: "NOT_FOUND"; txHash: string }
   | { status: "FAILED"; txHash: string; detail: string };
 
+export type SorobanCallOutcome = "rejected" | "failed" | "unknown";
+
 export class SorobanCallError extends Error {
   readonly contractLabel: string;
   readonly code: number | null;
   readonly codeName: string | null;
   readonly txHash: string | null;
+  readonly outcome: SorobanCallOutcome;
 
   constructor(params: {
     message: string;
@@ -193,6 +196,7 @@ export class SorobanCallError extends Error {
     code?: number | null;
     codeName?: string | null;
     txHash?: string | null;
+    outcome?: SorobanCallOutcome;
   }) {
     super(params.message);
     this.name = "SorobanCallError";
@@ -200,6 +204,7 @@ export class SorobanCallError extends Error {
     this.code = params.code ?? null;
     this.codeName = params.codeName ?? null;
     this.txHash = params.txHash ?? null;
+    this.outcome = params.outcome ?? (params.txHash ? "unknown" : "rejected");
   }
 }
 
@@ -396,6 +401,7 @@ function decodeContractError(
   rawError: string,
   contractLabel: "mpp-stream-channel" | "opml-judge" | "token",
   txHash?: string | null,
+  outcome: SorobanCallOutcome = "rejected",
 ): SorobanCallError {
   const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/i);
   const code = match ? Number.parseInt(match[1], 10) : null;
@@ -415,6 +421,7 @@ function decodeContractError(
     code,
     codeName,
     txHash: txHash ?? null,
+    outcome,
   });
 }
 
@@ -630,22 +637,51 @@ export class StellarMppClient {
 
     const preparedTx = rpc.assembleTransaction(txToAssemble, sim).build();
     preparedTx.sign(params.signer);
+    const signedTxHash = Buffer.from(preparedTx.hash()).toString("hex");
 
-    const sendRes = await this.server.sendTransaction(preparedTx);
-    if (sendRes.status === "ERROR") {
-      let detail = "Transaction rejected by Soroban RPC.";
-      if (sendRes.errorResult) {
+    // Persist signed envelope hash BEFORE network broadcast so a dropped sendTransaction
+    // response can be recovered without authorizing a duplicate transaction.
+    params.onSubmitted?.(signedTxHash);
+
+    let sendRes: rpc.Api.SendTransactionResponse;
+    try {
+      sendRes = await this.server.sendTransaction(preparedTx);
+    } catch (sendErr) {
+      if (sendErr instanceof SorobanCallError) {
+        throw sendErr;
+      }
+      throw new SorobanCallError({
+        message: `Transaction ${signedTxHash} broadcast outcome is unknown: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+        contractLabel: params.contractLabel,
+        txHash: signedTxHash,
+        outcome: "unknown",
+      });
+    }
+
+    if (sendRes.status === "ERROR" || sendRes.status === "TRY_AGAIN_LATER") {
+      let detail =
+        sendRes.status === "TRY_AGAIN_LATER"
+          ? "Transaction was not accepted by Soroban RPC (TRY_AGAIN_LATER)."
+          : "Transaction rejected by Soroban RPC.";
+      if (sendRes.status === "ERROR" && sendRes.errorResult) {
         try {
           detail = `Transaction rejected: ${sendRes.errorResult.result.type}`;
         } catch {
           detail = "Transaction rejected by Soroban RPC (ERROR status).";
         }
       }
-      throw decodeContractError(detail, params.contractLabel, sendRes.hash);
+      throw decodeContractError(
+        detail,
+        params.contractLabel,
+        sendRes.hash || signedTxHash,
+        "rejected",
+      );
     }
 
-    const txHash = sendRes.hash;
-    params.onSubmitted?.(txHash);
+    const txHash = sendRes.hash || signedTxHash;
+    if (txHash !== signedTxHash) {
+      params.onSubmitted?.(txHash);
+    }
 
     let finalRes: rpc.Api.GetTransactionResponse;
     try {
@@ -666,6 +702,7 @@ export class StellarMppClient {
         message: `Transaction ${txHash} submitted, but confirmation lookup failed: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
         contractLabel: params.contractLabel,
         txHash,
+        outcome: "unknown",
       });
     }
 
@@ -674,6 +711,7 @@ export class StellarMppClient {
         message: `Transaction ${txHash} timed out waiting for ledger confirmation.`,
         contractLabel: params.contractLabel,
         txHash,
+        outcome: "unknown",
       });
     }
 
@@ -684,7 +722,7 @@ export class StellarMppClient {
       } catch {
         // keep fallback
       }
-      throw decodeContractError(failDetail, params.contractLabel, txHash);
+      throw decodeContractError(failDetail, params.contractLabel, txHash, "failed");
     }
 
     const retval = finalRes.returnValue;

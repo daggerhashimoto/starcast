@@ -285,8 +285,16 @@ export async function startStarcastProxy(
         if (err instanceof TopUpSyncError) {
           sendOpenAiError(res, 502, err.message, "upstream_sync_error", "topup_sync_failed", {
             tx_hash: err.txHash,
-            confirmed_deposit_stroops: Number(err.confirmedDepositStroops),
-            confirmed_deposit_xlm: formatStroopsToXlm(err.confirmedDepositStroops),
+            tx_confirmed: err.txConfirmed,
+            ...(err.confirmedDepositStroops !== null
+              ? {
+                  confirmed_deposit_stroops: Number(err.confirmedDepositStroops),
+                  confirmed_deposit_xlm: formatStroopsToXlm(err.confirmedDepositStroops),
+                }
+              : {
+                  expected_deposit_stroops: Number(err.expectedDepositStroops),
+                  expected_deposit_xlm: formatStroopsToXlm(err.expectedDepositStroops),
+                }),
           });
           return;
         }
@@ -373,21 +381,25 @@ export async function startStarcastProxy(
         });
       } catch (err) {
         const snap = session.getStatusSnapshot();
-        const extra =
-          snap.unreconciled_voucher_seq !== null
-            ? {
-                unreconciled_voucher_seq: snap.unreconciled_voucher_seq,
-                unreconciled_tokens: snap.unreconciled_tokens,
-                unreconciled_xlm: snap.unreconciled_xlm,
-              }
-            : undefined;
+        const extra: Record<string, unknown> = {};
+        if (snap.pending_open_tx !== null) {
+          extra.pending_open_tx = snap.pending_open_tx;
+        }
+        if (snap.unreconciled_voucher_seq !== null) {
+          extra.unreconciled_voucher_seq = snap.unreconciled_voucher_seq;
+          extra.unreconciled_tokens = snap.unreconciled_tokens;
+          extra.unreconciled_xlm = snap.unreconciled_xlm;
+        }
+        if (snap.active_dispute_job_id !== null) {
+          extra.active_dispute_job_id = snap.active_dispute_job_id;
+        }
         sendOpenAiError(
           res,
           500,
           err instanceof Error ? err.message : String(err),
           "server_error",
           "close_failed",
-          extra,
+          Object.keys(extra).length > 0 ? extra : undefined,
         );
       }
       return;
