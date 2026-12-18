@@ -9128,6 +9128,10 @@ async function testPullRequestReviewRegressions(): Promise<void> {
         if (status === "unreadable") {
           assert.match(r.body.error.message, /Could not check channel .*nothing was staked/, label);
           proto.getChannel = stubs.getChannel;
+          // With nothing staked there is no dispute to wait for, also after a restart.
+          assert.equal(p.session.getStatusSnapshot().lifecycle, "open", label);
+          assert.equal((await chat(p)).status, 200, label);
+          assert.equal((await call(p, "mpp/close")).body.error.code, "tampered_turn", label);
           assert.match((await call(p, "mpp/dispute")).body.error.message, /dispute admitted/, label);
         } else if (status === "ClosingPending") {
           assert.match(r.body.error.message, /provider already started closing/, label);
@@ -9146,7 +9150,42 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       }
     }
 
-    console.log("  PASS: All 32 PR review regressions verified!");
+    // 16ag. A closed session never writes over the saved state of the proxy that took over
+    {
+      freshState("closed-writer");
+      const saved = () => {
+        const d = path.join(process.env.STARCAST_STATE_DIR!, "channel-state");
+        return fs.readdirSync(d).filter((f) => f.endsWith(".json")).map((f) => fs.readFileSync(path.join(d, f), "utf8"));
+      };
+      const opts = { walletSecret: Keypair.random().secret() };
+      const txHash = "e".repeat(64);
+      let lookup = "NOT_FOUND";
+      proto.topUp = async (a: { onSubmitted?: (h: string, m: unknown) => void }) => {
+        a.onSubmitted?.(txHash, { txHash, txXdr: "", maxTimeUnix: Math.floor(Date.now() / 1000) + 600, preBroadcastLedger: 100, submittedAtUnix: 1, sourceAddress: null, sequence: null });
+        throw new SorobanCallError({ message: "lost confirmation", contractLabel: "mpp-stream-channel", txHash, outcome: "unknown" });
+      };
+      proto.lookupTopUpTx = async () => ({ status: lookup, txHash, ledger: ledgerNow, detail: "" });
+      const first = await start(opts);
+      assert.equal((await chat(first)).status, 200);
+      assert.equal((await call(first, "mpp/topup", { extra_xlm: 1 })).status, 502);
+      assert.equal((await call(first, "mpp/close")).body.settlement_state, "pending_provider_close");
+      const second = await start(opts);
+      assert.equal((await chat(second)).status, 200);
+      assert.equal(second.session.channelId, first.session.channelId);
+      const before = saved();
+      assert.equal(before.length, 1);
+      assert.equal(JSON.parse(before[0]).cumulativeTokens, "8");
+      for (const result of ["SUCCESS", "FAILED"]) {
+        lookup = result;
+        assert.equal((await call(first, "mpp/close")).status, 200);
+        assert.deepEqual(saved(), before, `${result}: saved state changed`);
+      }
+      await first.shutdown();
+      assert.deepEqual(saved(), before, "shutdown changed the saved state");
+      await second.shutdown();
+    }
+
+    console.log("  PASS: All 33 PR review regressions verified!");
   } finally {
     globalThis.fetch = origFetch;
     for (const [name, fn] of originals) proto[name] = fn;

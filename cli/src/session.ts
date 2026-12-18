@@ -1122,7 +1122,8 @@ export class MppChannelSession {
   }
 
   private persistChannelCheckpointBestEffort(): void {
-    if (this.noOnchain || this.channelId === null) return;
+    // A closed session has released the channel, so the saved state may belong to another proxy.
+    if (this.noOnchain || this.channelId === null || this.lifecycle === "closed") return;
     try {
       this.persistChannelCheckpoint();
     } catch {
@@ -2477,8 +2478,7 @@ export class MppChannelSession {
         updated = true;
       }
     }
-    // A closed session has released the channel, so its saved state may belong to another proxy.
-    if (updated && this.lifecycle !== "closed") {
+    if (updated) {
       this.persistChannelCheckpointBestEffort();
     }
   }
@@ -3712,20 +3712,19 @@ export class MppChannelSession {
   }
 
   /** A job staked for a channel that is no longer Open cannot be bound to it and is stranded. */
-  private async assertOpenBeforeStake(isResuming: boolean): Promise<void> {
+  private async assertOpenBeforeStake(): Promise<void> {
     const id = this.channelId!;
-    let ch: StreamChannelRecord;
+    let ch: StreamChannelRecord | null = null;
+    let readError = "";
     try {
       ch = await this.stellar.getChannel(id, this.clientKeypair.publicKey());
     } catch (err) {
-      if (!isResuming) this.activeDispute = null;
-      throw new Error(
-        `Could not check channel #${id}, so nothing was staked: ${errorMessage(err)}. Retry the dispute.`,
-      );
+      readError = errorMessage(err);
     }
-    if (ch.status === "Open") return;
+    if (ch?.status === "Open") return;
+    // No job or staking transaction exists at this point, so there is no dispute left to resume.
     this.activeDispute = null;
-    if (this.applyTerminalOnChainChannel(ch, null)) {
+    if (ch && this.applyTerminalOnChainChannel(ch, null)) {
       this.lifecycle = "closed";
       this.releaseChannelOwnership();
       throw new SessionClosedError(
@@ -3734,9 +3733,13 @@ export class MppChannelSession {
       );
     }
     if (this.lifecycle === "disputing") this.lifecycle = "open";
-    this.setCloseOnlyUnlessOpen(ch);
+    if (ch) this.setCloseOnlyUnlessOpen(ch);
     this.persistChannelCheckpointBestEffort();
-    throw new Error(PROVIDER_CLOSE_DISPUTE_MESSAGE);
+    throw new Error(
+      ch
+        ? PROVIDER_CLOSE_DISPUTE_MESSAGE
+        : `Could not check channel #${id}, so nothing was staked: ${readError}. Retry the dispute.`,
+    );
   }
 
   async disputeTurn(turnIndex?: number): Promise<SessionDisputeResult> {
@@ -3940,7 +3943,7 @@ export class MppChannelSession {
       }
 
       if (state.jobId === null) {
-        if (!state.closeInitiated) await this.assertOpenBeforeStake(isResuming);
+        if (!state.closeInitiated) await this.assertOpenBeforeStake();
         const minStake = this.onchainModel?.minStake ?? 100_000_000n;
         let preBroadcastDisputePersistErr: Error | null = null;
         try {
@@ -4484,9 +4487,9 @@ export class MppChannelSession {
             channel: onChainChannel,
             expiryLedger: onChainChannel.expiryLedger,
           };
-          this.lifecycle = "closed";
           // Keep the checkpoint: its turns and evidence matter until the channel is settled.
           this.persistChannelCheckpointBestEffort();
+          this.lifecycle = "closed";
           this.releaseChannelOwnership();
           return this.buildClosedResult(false);
         }
