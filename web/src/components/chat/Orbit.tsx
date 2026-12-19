@@ -1,5 +1,5 @@
 import {
-  useEffect,
+  useId,
   useLayoutEffect,
   type CSSProperties,
   useRef,
@@ -13,10 +13,18 @@ import { useBackLayer } from "./useBackLayer";
 import { Icon, type IconName } from "../Icon";
 import { Backdrop } from "./Backdrop";
 import { amount } from "./Composer";
+import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSections";
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
 import "../../styles/orbit.css";
 
+interface Point<Id extends string> {
+  id: Id;
+  name: string;
+  icon: IconName;
+}
+
+// Channel tools stay available from the Orbit menu during a conversation.
 const tools = [
   { id: "chat", name: "Chat", icon: "stream" },
   { id: "model", name: "Model", icon: "model" },
@@ -24,7 +32,7 @@ const tools = [
   { id: "vouchers", name: "Vouchers", icon: "voucher" },
   { id: "benchmarks", name: "Benchmarks", icon: "benchmarks" },
   { id: "proof", name: "Proof", icon: "proof" },
-] as const satisfies readonly { id: string; name: string; icon: IconName }[];
+] as const satisfies readonly Point<string>[];
 
 type Tool = (typeof tools)[number]["id"];
 type Destination = Exclude<Tool, "chat">;
@@ -183,16 +191,52 @@ function OrbitArc({ d }: { d: string }) {
   );
 }
 
-function OrbitTrack({
+function OrbitTrack<Id extends string>({
+  items,
   selected,
   select,
+  controls,
   mini = false,
+  leaving,
 }: {
-  selected: Tool;
-  select: (id: Tool) => void;
+  items: readonly Point<Id>[];
+  selected: Id;
+  select: (id: Id, focusContent?: boolean) => void;
+  controls?: string;
   mini?: boolean;
+  leaving?: boolean;
 }) {
   const track = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (leaving) return;
+    function keyboard(e: KeyboardEvent) {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        (!mini && document.querySelector("dialog[open], .sc-model-dropdown")) ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLInputElement &&
+          !(e.target.type === "range" && e.key === "Escape")) ||
+        (e.target instanceof HTMLElement && e.target.isContentEditable)
+      )
+        return;
+
+      if (/^[1-6]$/.test(e.key)) {
+        e.preventDefault();
+        const index = Number(e.key) - 1;
+        track.current?.querySelectorAll("button")[index].focus({ preventScroll: true });
+        select(items[index].id, false);
+      } else if (!mini && (e.key === "/" || (e.key === "Escape" && selected !== "chat"))) {
+        e.preventDefault();
+        select(items[0].id);
+      }
+    }
+    window.addEventListener("keydown", keyboard);
+    return () => window.removeEventListener("keydown", keyboard);
+  });
   return (
     <nav ref={track} className={mini ? "sc-mini-orbit" : "sc-orbit"} aria-label="Explore Starcast">
       {!mini && (
@@ -222,12 +266,13 @@ function OrbitTrack({
           <OrbitArc d="M-30 172 Q210 132 391 -14" />
         )}
       </svg>
-      {tools.map(({ id, name, icon }, i) => (
+      {items.map(({ id, name, icon }, i) => (
         <button
           key={id}
           className="sc-point"
           aria-pressed={selected === id}
           aria-label={name}
+          aria-controls={controls && `${controls}-${id}`}
           style={
             {
               "--wide-x": wide[i][0] / 14.4 + "%",
@@ -240,18 +285,26 @@ function OrbitTrack({
             } as CSSProperties
           }
           aria-keyshortcuts={String(i + 1)}
-          onClick={() => select(id)}
+          onClick={() => select(id, false)}
           onKeyDown={(e) => {
-            if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft"].includes(e.key)) return;
+            if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"].includes(e.key))
+              return;
             e.preventDefault();
-            const next = (i + (/Right|Down/.test(e.key) ? 1 : -1) + tools.length) % tools.length;
+            const step = /Right|Down/.test(e.key) ? 1 : -1;
+            const next =
+              e.key === "Home"
+                ? 0
+                : e.key === "End"
+                  ? items.length - 1
+                  : (i + step + items.length) % items.length;
             track.current?.querySelectorAll("button")[next].focus();
+            if (!mini) select(items[next].id, false);
           }}
         >
           <span className="sc-orb">
             <Icon name={icon} size={23} />
           </span>
-          <span className="sc-orbit-label">
+          <span className={`sc-orbit-label${id === "how" ? " sc-how-label" : ""}`}>
             {id === "benchmarks" ? (
               <>
                 <span>Benchmarks</span>
@@ -269,49 +322,21 @@ function OrbitTrack({
   );
 }
 
-interface OrbitProps {
-  chat: ChatController;
-  nav: Navigation;
-  view?: MainView;
-}
-
-export function Orbit({
-  chat,
-  nav,
-  view,
-  children,
-  focusDraft,
-  leaving,
-}: OrbitProps & {
-  children?: ReactNode;
-  focusDraft?: () => void;
-  leaving?: boolean;
-}) {
-  const [selected, setSelected] = useState<Tool>(
-    view === "benchmarks" ? "benchmarks" : view === "record" ? "proof" : view ? "channel" : "chat",
-  );
-  const [compact, setCompact] = useState(() => matchMedia("(max-width:900px)").matches);
-  const detail = selected !== "chat" && destinations(chat, nav)[selected];
-  const tool = tools.find((t) => t.id === selected)!;
-  const sheet = !!view || compact;
-  const details = useRef<HTMLDivElement>(null);
+// Follow the active point to its corresponding heading without remounting the arc.
+function useOrbitFlight(selected: string) {
   const flight = useRef<HTMLSpanElement>(null);
-  const flyNext = useRef(false);
+  const previous = useRef(selected);
   useLayoutEffect(() => {
-    const root = details.current;
     const orb = flight.current;
-    const fly = flyNext.current;
-    flyNext.current = false;
+    const root = orb?.parentElement;
+    const fly = previous.current !== selected;
+    previous.current = selected;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     if (!fly || !root || !orb?.showPopover || !orb.animate || reduced.matches) return;
     const dialog = root.closest("dialog");
-    const track = view ? dialog : root.closest(".sc-home");
+    const track = dialog ?? root.closest(".sc-home");
     const point = track?.querySelector('.sc-point[aria-pressed="true"] .sc-orb');
-    const anchor = view
-      ? root.querySelector(".sc-orbit-caption .sc-icon")
-      : dialog
-        ? dialog.querySelector("header h2 .sc-icon")
-        : root.querySelector(".sc-orbit-heading > .sc-icon");
+    const anchor = root.querySelector(".sc-orbit-heading > .sc-icon, .sc-orbit-caption .sc-icon");
     if (!anchor || !point) return;
     const from = point.getBoundingClientRect();
     const to = anchor.getBoundingClientRect();
@@ -358,82 +383,121 @@ export function Orbit({
       reduced.removeEventListener("change", finish);
       finish();
     };
-  }, [selected, sheet, view]);
-  useBackLayer(!sheet && !!detail && !leaving, () => select("chat"), 2);
-  const returnToInput = useRef(false);
+  }, [selected]);
+  return flight;
+}
+
+interface OrbitProps {
+  chat: ChatController;
+  nav: Navigation;
+}
+
+export function Orbit({
+  chat,
+  nav,
+  children,
+  focusDraft,
+  leaving,
+}: OrbitProps & {
+  children: (select: (id: HomeSection) => void) => ReactNode;
+  focusDraft: () => void;
+  leaving: boolean;
+}) {
+  const [selected, setSelected] = useState<HomeSection>("chat");
+  const controls = useId();
+  const flight = useOrbitFlight(selected);
+  const focusAfterSwap = useRef(false);
+  useBackLayer(selected !== "chat" && !leaving, () => select("chat"), 2);
   useLayoutEffect(() => {
-    if (returnToInput.current && selected === "chat") {
-      returnToInput.current = false;
-      focusDraft?.();
-    }
-  }, [selected, focusDraft]);
-  function select(id: Tool) {
-    if (id === "chat" && view) {
-      if (view === "stream") nav.show(null);
-      else nav.go("stream");
-      return;
-    }
-    // Slash should focus synchronously so the next key lands in the draft.
-    // If a tool is open, the composer needs to become visible first.
-    if (id === "chat" && selected === "chat") focusDraft?.();
-    returnToInput.current = id === "chat" && selected !== "chat";
-    flyNext.current = id !== "chat" && id !== selected;
+    if (!focusAfterSwap.current) return;
+    focusAfterSwap.current = false;
+    if (selected === "chat") focusDraft();
+    else document.getElementById(`${controls}-${selected}`)?.focus({ preventScroll: true });
+  }, [selected, focusDraft, controls]);
+
+  function select(id: HomeSection, focus = true) {
+    // Orbit keeps focus for arrow navigation. Links inside a disappearing
+    // pane hand it to the new section or to the draft.
+    if (focus && id === "chat" && selected === "chat") focusDraft();
+    focusAfterSwap.current = focus && id !== selected;
     setSelected(id);
   }
-  useEffect(() => {
-    const q = matchMedia("(max-width:900px)");
-    const update = () => setCompact(q.matches);
-    q.addEventListener("change", update);
-    return () => q.removeEventListener("change", update);
-  }, []);
-  useLayoutEffect(() => {
-    if (leaving) return;
-    function keyboard(e: KeyboardEvent) {
-      if (
-        e.defaultPrevented ||
-        e.isComposing ||
-        e.ctrlKey ||
-        e.metaKey ||
-        e.altKey ||
-        (!view && (!detail || !sheet) && document.querySelector("dialog[open]")) ||
-        e.target instanceof HTMLTextAreaElement ||
-        e.target instanceof HTMLInputElement ||
-        (e.target instanceof HTMLElement && e.target.isContentEditable)
-      )
-        return;
-      if (/^[1-6]$/.test(e.key)) {
-        e.preventDefault();
-        select(tools[Number(e.key) - 1].id);
-      } else if (
-        (!view && !sheet && e.key === "Escape" && detail) ||
-        (!view && e.key === "/" && !detail)
-      ) {
-        e.preventDefault();
-        select("chat");
-      }
-    }
-    window.addEventListener("keydown", keyboard);
-    return () => window.removeEventListener("keydown", keyboard);
-  });
-  const live = view && selected === "channel" && chat.open;
-  const content = detail && (
-    <div className="sc-orbit-detail" key={selected} ref={details}>
+
+  return (
+    <>
+      <div className="sc-orbit-home">
+        {homeSections.map(({ id, name, icon }) => (
+          <section
+            key={id}
+            id={`${controls}-${id}`}
+            tabIndex={-1}
+            aria-label={name}
+            aria-hidden={selected !== id}
+            inert={selected !== id}
+            className="sc-home-pane"
+          >
+            {id === "chat" ? (
+              children(select)
+            ) : (
+              <>
+                {selected === id && (
+                  <span
+                    ref={flight}
+                    popover="manual"
+                    className="sc-orb sc-flight"
+                    aria-hidden="true"
+                  >
+                    <Icon name={icon} size={23} />
+                  </span>
+                )}
+                <div className="sc-orbit-heading">
+                  <Icon name={icon} size={20} />
+                  {name}
+                  {id === "models" && (
+                    <button className="sc-text-action" onClick={() => nav.show("model")}>
+                      <Icon name="tune" size={15} />
+                      Provider settings
+                    </button>
+                  )}
+                </div>
+                <HomeSectionContent section={id} chat={chat} nav={nav} select={select} />
+              </>
+            )}
+          </section>
+        ))}
+      </div>
+      <div className="sc-art-slot">
+        <Backdrop suspended={leaving || !!nav.panel} />
+        <OrbitTrack
+          items={homeSections}
+          controls={controls}
+          select={select}
+          selected={selected}
+          leaving={leaving}
+        />
+      </div>
+    </>
+  );
+}
+
+export function OrbitDialog({ chat, nav, view }: OrbitProps & { view: MainView }) {
+  const [selected, setSelected] = useState<Destination>(
+    view === "benchmarks" ? "benchmarks" : view === "record" ? "proof" : "channel",
+  );
+  const flight = useOrbitFlight(selected);
+  const detail = destinations(chat, nav)[selected];
+  const tool = tools.find((t) => t.id === selected)!;
+  const live = selected === "channel" && chat.open;
+  function select(id: Tool) {
+    if (id !== "chat") setSelected(id);
+    else if (view === "stream") nav.show(null);
+    else nav.go("stream");
+  }
+  const content = (
+    <div className="sc-orbit-detail" key={selected}>
       <span ref={flight} popover="manual" className="sc-orb sc-flight" aria-hidden="true">
         <Icon name={tool.icon} size={23} />
       </span>
-      {!sheet && (
-        <div className="sc-orbit-heading">
-          <Icon name={tool.icon} size={23} />
-          {tool.name}
-          <button
-            className="sc-icon-button"
-            onClick={() => select("chat")}
-            aria-label="Close details"
-          >
-            <Icon name="close" />
-          </button>
-        </div>
-      )}
       {selected === "model" ? (
         <ModelOptic />
       ) : (
@@ -441,7 +505,7 @@ export function Orbit({
       )}
       <div className="sc-split">
         <strong className="sc-orbit-caption">
-          {view && <Icon name={tool.icon} size={16} />}
+          <Icon name={tool.icon} size={16} />
           {detail.label}
         </strong>
         {live && <span className="sc-mint sc-small">Open</span>}
@@ -481,13 +545,7 @@ export function Orbit({
               <Icon name="send" className="sc-back" size={16} />
               Back to chat
             </button>
-            <button
-              className="sc-primary"
-              onClick={() => {
-                if (!view && sheet) setSelected("chat");
-                detail.go();
-              }}
-            >
+            <button className="sc-primary" onClick={detail.go}>
               {detail.action}
               <Icon name="send" size={16} />
             </button>
@@ -497,35 +555,9 @@ export function Orbit({
     </div>
   );
   return (
-    <>
-      {children && (
-        <>
-          <div className="sc-orbit-home" hidden={!!detail && !sheet}>
-            {children}
-          </div>
-          <div className="sc-art-slot">
-            <Backdrop suspended={leaving || !!nav.panel || !!(sheet && detail)} />
-            <OrbitTrack select={select} selected={selected} />
-          </div>
-        </>
-      )}
-      {sheet
-        ? detail && (
-            <Sheet
-              className="sc-orbit-sheet"
-              title={view ? "Orbit" : tool.name}
-              icon={view ? "orbit" : tool.icon}
-              onClose={() => (view ? nav.show(null) : setSelected("chat"))}
-            >
-              {view && <OrbitTrack mini select={select} selected={selected} />}
-              {content}
-            </Sheet>
-          )
-        : content}
-    </>
+    <Sheet className="sc-orbit-sheet" title="Orbit" icon="orbit" onClose={() => nav.show(null)}>
+      <OrbitTrack mini items={tools} select={select} selected={selected} />
+      {content}
+    </Sheet>
   );
-}
-
-export function OrbitDialog(props: Required<OrbitProps>) {
-  return <Orbit {...props} />;
 }

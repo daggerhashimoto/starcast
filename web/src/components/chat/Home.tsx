@@ -38,64 +38,75 @@ export function Home({
         leaving={!!departure}
         focusDraft={() => editor.input.current?.focus()}
       >
-        <div className="sc-copy">
-          <h1>
-            Ask Starcast
-            <span className="sc-kite" />
-          </h1>
-          <p>
-            Use Qwen3 on Stellar. No card needed.
-            <br />
-            Set a chat budget and pay per token.
-          </p>
-        </div>
-        <div ref={entry} className="sc-home-entry">
-          <Composer
-            editor={editor}
-            chat={chat}
-            nav={nav}
-            home
-            offline={offline}
-            onFirstSend={() => onDepart(entry.current!)}
-          />
-        </div>
-        {open.length ? (
-          <div className="sc-resume sc-split">
-            <div>
-              <strong>
-                {open.length > 1
-                  ? `${open.length} open channels`
-                  : `Open channel #${open[0].channel?.channelId}`}
-              </strong>
+        {(select) => (
+          <>
+            <div className="sc-copy">
+              <h1>
+                AI without a<br />
+                subscription
+                <span className="sc-kite" />
+              </h1>
               <p>
-                {open.length === 1 && open[0].channel
-                  ? `${describeOnChainModel(open[0].channel.model).shortName} · `
-                  : ""}
-                {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} XLM left in this tab
+                Set a budget and pay as you go. Get your unused credits back when you finish the
+                chat.
               </p>
             </div>
-            <button
-              className="sc-text-action sc-mint"
-              onClick={() => (open.length > 1 ? nav.show("history") : nav.selectChat(open[0].id))}
-            >
-              {open.length > 1 ? "Open chats" : "Resume chat"}
-              <Icon name="send" size={16} />
-            </button>
-          </div>
-        ) : (
-          !offline &&
-          !chat.slotMismatch &&
-          !chat.current.error &&
-          !chat.current.draft && (
-            <div className="sc-starters">
-              {quickPrompts.map(({ label, prompt }) => (
-                <button className="sc-text-action" key={label} onClick={() => editor.reuse(prompt)}>
-                  <Icon name="send" size={14} />
-                  {label}
-                </button>
-              ))}
+            <div ref={entry} className="sc-home-entry">
+              <Composer
+                editor={editor}
+                chat={chat}
+                nav={nav}
+                onExplore={select}
+                offline={offline}
+                onFirstSend={() => onDepart(entry.current!)}
+              />
             </div>
-          )
+            {open.length ? (
+              <div className="sc-resume sc-split">
+                <div>
+                  <strong>
+                    {open.length > 1
+                      ? `${open.length} open channels`
+                      : `Open channel #${open[0].channel?.channelId}`}
+                  </strong>
+                  <p>
+                    {open.length === 1 && open[0].channel
+                      ? `${describeOnChainModel(open[0].channel.model).shortName} · `
+                      : ""}
+                    {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} XLM left in this
+                    tab
+                  </p>
+                </div>
+                <button
+                  className="sc-text-action sc-mint"
+                  onClick={() =>
+                    open.length > 1 ? nav.show("history") : nav.selectChat(open[0].id)
+                  }
+                >
+                  {open.length > 1 ? "Open chats" : "Resume chat"}
+                  <Icon name="send" size={16} />
+                </button>
+              </div>
+            ) : (
+              !offline &&
+              !chat.slotMismatch &&
+              !chat.current.error &&
+              !chat.current.draft && (
+                <div className="sc-starters">
+                  {quickPrompts.map(({ label, prompt }) => (
+                    <button
+                      className="sc-text-action"
+                      key={label}
+                      onClick={() => editor.reuse(prompt)}
+                    >
+                      <Icon name="send" size={14} />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+          </>
         )}
       </Orbit>
     </section>

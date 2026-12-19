@@ -10,6 +10,16 @@ import type { Navigation } from "./navigation";
 
 const starters: { label: string; icon: IconName; prompt: string }[] = [
   {
+    label: "Draft an email",
+    icon: "compose",
+    prompt: "Help me write a friendly email to reschedule tomorrow’s meeting.",
+  },
+  {
+    label: "Explain an eclipse",
+    icon: "orbit",
+    prompt: "Explain how a solar eclipse works in three short sentences.",
+  },
+  {
     label: "Write a unit test",
     icon: "unitTest",
     prompt:
@@ -59,13 +69,14 @@ export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation
 interface ComposerProps {
   chat: ChatController;
   nav: Navigation;
-  home?: boolean;
   editor: DraftActions;
   offline?: boolean;
+  onExplore?: (section: "pricing" | "privacy") => void;
   onFirstSend?: () => void;
 }
 
-export function Composer({ chat, nav, home = false, editor, offline, onFirstSend }: ComposerProps) {
+export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }: ComposerProps) {
+  const home = !!onExplore;
   const { input } = editor;
   const [dialog, setDialog] = useState<"review" | "retiring" | "prompts" | "sensitive" | null>(
     null,
@@ -251,12 +262,12 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               <Icon name="attention" size={16} />
               {channel
                 ? `Channel #${String(channel.channelId)} is bound to ${chat.activeModel.shortName} (Slot #${chat.activeModel.slot})`
-                : `Gateway is serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot})`}
+                : `This provider offers ${chat.slotMismatch.shortName}`}
             </strong>
             <p>
               {channel
                 ? `This gateway is now serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot}). Start or branch a chat to use it, or settle this channel.`
-                : `Selected ${chat.activeModel.name} (Slot #${chat.activeModel.slot}). ${draft ? "Your draft is here. " : ""}Switch to the live model or set a dedicated provider URL.`}
+                : `${draft ? "Your draft is here. " : ""}Change providers to use ${chat.activeModel.shortName}.`}
             </p>
             <div className="sc-row">
               {!channel ? (
@@ -294,7 +305,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
                 </>
               )}
               <button className="sc-text-action" onClick={() => nav.show("model")}>
-                Models &amp; endpoints
+                {channel ? "Models & endpoints" : "Change provider"}
                 <Icon name="down" className="sc-next" size={12} />
               </button>
             </div>
@@ -365,7 +376,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
               readOnly={sendingDraft}
               placeholder={
                 home
-                  ? "Ask a question…"
+                  ? "Ask Starcast anything…"
                   : sendingDraft
                     ? channel
                       ? "Sending…"
@@ -413,7 +424,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
                     className="sc-deposit"
                     onClick={() => nav.show("channel")}
                   >
-                    {!wideBudget && <Icon name="channel" size={17} />}
+                    {!wideBudget && <Icon name="credits" size={17} />}
                     <span>
                       {budget} XLM
                       {budget.length <= 2 && <span className="sc-budget-label"> budget</span>}
@@ -467,24 +478,42 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
         </div>
       </div>
       <div className="sc-terms sc-split">
-        <button onClick={() => nav.show(chat.price ? "channel" : "model")}>
-          <Icon name="price" size={16} />
-          {chat.price
-            ? chat.rateLabel + " / token"
-            : chat.checking
-              ? "Checking rate…"
-              : chat.slotMismatch
-                ? `Slot #${chat.slotMismatch.slot} live · Switch model`
-                : "Rate unavailable"}
-        </button>
-        <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
-          <Icon name="guard" size={16} />
-          <span className="sc-desktop-only">
-            {home ? "The GPU host can read this chat" : "Privacy and data"}
-          </span>
-          <span className="sc-phone-only">{home ? "Host can read chat" : "Privacy"}</span>
-          <Icon name="down" size={12} className="sc-next" />
-        </button>
+        {onExplore && !offline ? (
+          <button
+            title={chat.price ? `${chat.rateLabel} / token · See pricing` : "See pricing"}
+            onClick={() => onExplore("pricing")}
+          >
+            <Icon name="spark" size={16} />
+            Free test XLM. No card needed.
+          </button>
+        ) : (
+          <button onClick={() => nav.show(chat.price ? "channel" : "model")}>
+            <Icon name="price" size={16} />
+            {chat.price
+              ? chat.rateLabel + " / token"
+              : chat.checking
+                ? "Checking rate…"
+                : chat.slotMismatch
+                  ? `Slot #${chat.slotMismatch.slot} live · Switch model`
+                  : "Rate unavailable"}
+          </button>
+        )}
+        {onExplore ? (
+          <button
+            title="The AI provider can read your messages"
+            onClick={() => onExplore("privacy")}
+          >
+            <Icon name="guard" size={16} />
+            Who can read this?
+          </button>
+        ) : (
+          <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
+            <Icon name="guard" size={16} />
+            <span className="sc-desktop-only">Privacy and data</span>
+            <span className="sc-phone-only">Privacy</span>
+            <Icon name="down" size={12} className="sc-next" />
+          </button>
+        )}
       </div>
       {home && unavailable}
     </div>

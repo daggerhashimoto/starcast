@@ -64,7 +64,7 @@ async function visit(t, width = 1440, height = 900) {
   });
   await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
   await input(page).waitFor();
-  await page.getByRole("button", { name: /XLM \/ token/ }).waitFor();
+  await page.getByTitle(/XLM \/ token/).waitFor();
   return page;
 }
 // When testing movement, avoid aiming at a control while the preceding
@@ -380,14 +380,143 @@ test("answer markdown is inert and a long answer stays inside the transcript", a
   );
 });
 
+test("the home Orbit replaces one section at a time without resetting the scene or draft", async (t) => {
+  const page = await visit(t, 390, 844);
+  const url = page.url();
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  const sections = ["Chat", "Pricing", "Models", "How it works", "Privacy", "FAQ"];
+  assert.deepEqual(await orbit.getByRole("button").allTextContents(), sections);
+  await page.getByRole("heading", { name: "AI without a subscription" }).waitFor();
+  await button(page, "Draft an email").tap();
+  const draft = await input(page).inputValue();
+  assert.match(draft, /reschedule tomorrow/);
+  const editor = await input(page).elementHandle();
+  const stars = await page.locator(".sc-stardust").elementHandle();
+  const arc = await orbit.boundingBox();
+  for (const name of sections.slice(1)) {
+    const point = button(orbit, name);
+    await point.tap();
+    const pane = page.getByRole("region", { name, exact: true });
+    await pane.getByRole("heading").waitFor();
+    assert.equal(await point.getAttribute("aria-pressed"), "true");
+    assert.equal(await point.getAttribute("aria-controls"), await pane.getAttribute("id"));
+    assert.equal(await page.locator(".sc-home-pane:not([inert])").count(), 1);
+    assert.equal(await input(page).count(), 0);
+    assert.equal(await dialog(page).count(), 0);
+    assert.equal(page.url(), url);
+    assert.deepEqual(await orbit.boundingBox(), arc);
+    assert.ok(await stars.evaluate((el) => el === document.querySelector(".sc-stardust")));
+    await fits(page);
+  }
+  const first = button(page, "Do I need a card or a wallet?");
+  const dispute = button(page, "Can I dispute a charge?");
+  assert.equal(await first.getAttribute("aria-expanded"), "true");
+  await dispute.tap();
+  assert.equal(await first.getAttribute("aria-expanded"), "false");
+  await page.getByText(/A proven mismatch/).waitFor();
+  await button(orbit, "Chat").tap();
+  assert.ok(await editor.evaluate((el) => el === document.querySelector(".sc-home textarea")));
+  assert.equal(await input(page).inputValue(), draft);
+  await button(page, "Who can read this?").tap();
+  await page.getByRole("heading", { name: "Who can read my chat?" }).waitFor();
+  await page.goBack();
+  await input(page).waitFor();
+  assert.equal(await input(page).inputValue(), draft);
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
+test("a provider warning leaves the phone Orbit and privacy link independently tappable", async (t) => {
+  const page = await visit(t, 388, 744);
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  await button(orbit, "Models").tap();
+  await page.getByRole("button", { name: /^Qwen3 14B/ }).tap();
+  await button(page, "Use Qwen3 14B").tap();
+  await page
+    .getByRole("alert")
+    .getByText(/Change providers to use Qwen3 14B/)
+    .waitFor();
+  await button(orbit, "FAQ").tap();
+  await button(page, "Can I dispute a charge?").waitFor();
+  await button(orbit, "Chat").tap();
+  await button(page, "Who can read this?").tap();
+  await page.getByRole("heading", { name: "Who can read my chat?" }).waitFor();
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("Pricing uses the selected model’s quote, caps whole tokens and preserves the budget", async (t) => {
+  const page = await visit(t);
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  const models = page.getByRole("group", { name: "Model for your next chat" });
+  const cost = page.getByLabel("Example reply cost");
+  const unused = page.getByLabel("Example unused budget");
+  const slider = page.getByRole("slider", { name: "Example reply length in tokens" });
+  await input(page).fill("A draft for either model");
+  await button(page, "Free test XLM. No card needed.").click();
+  assert.ok(
+    await page
+      .getByRole("region", { name: "Pricing" })
+      .evaluate((el) => el === document.activeElement),
+  );
+  assert.equal(await cost.innerText(), "0.0053");
+  assert.equal(await unused.innerText(), "1.9947 XLM");
+  await slider.press("End");
+  assert.equal(await cost.innerText(), "0.0512");
+  await slider.press("Home");
+  assert.equal(await cost.innerText(), "0.0001");
+  await slider.press("ArrowRight");
+  await button(orbit, "Models").click();
+  const smaller = models.getByRole("button", { name: /^Qwen3 14B/ });
+  await smaller.click();
+  assert.equal(await smaller.getAttribute("aria-pressed"), "true");
+  await button(page, "See pricing").click();
+  await page.getByText(/No quote for Qwen3 14B.*recorded Qwen3 30B rate/).waitFor();
+  assert.equal(await cost.innerText(), "0.0002");
+  await button(orbit, "Models").click();
+  await button(page, "Provider settings").click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Custom URL").waitFor();
+  await button(dialog(page), "Done").click();
+  await button(page, "See pricing").click();
+  await page.getByText("0.00015 test XLM per token").waitFor();
+  assert.equal(await cost.innerText(), "0.0003");
+  assert.equal(await unused.innerText(), "1.9997 XLM");
+  await button(page, "Returned from 2 XLM").click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await button(dialog(page), "Apply deposit").click();
+  assert.equal(await cost.innerText(), "0.00015");
+  assert.equal(await unused.innerText(), "0.0001 XLM");
+  assert.ok(await slider.isDisabled());
+  await button(orbit, "Models").click();
+  await button(page, "Use Qwen3 14B").click();
+  assert.equal(await input(page).inputValue(), "A draft for either model");
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("0.00025 test XLM deposit").waitFor();
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
 test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay separate from activity", async (t) => {
   const page = await visit(t);
   await page.keyboard.press("2");
-  await page.getByRole("heading", { name: /Qwen3/ }).waitFor();
+  await page.getByRole("heading", { name: "What will I pay?" }).waitFor();
+  await page.keyboard.press("End");
+  await page.getByRole("heading", { name: "Common questions" }).waitFor();
+  await page.keyboard.press("Home");
+  await input(page).waitFor();
+  await page.keyboard.press("ArrowRight");
+  await page.getByRole("slider", { name: "Example reply length in tokens" }).focus();
   await page.keyboard.press("Escape");
   await input(page).waitFor();
-  await button(page, "Benchmarks").click();
-  await button(page, "See benchmarks").click();
+  assert.ok(await input(page).evaluate((el) => el === document.activeElement));
+  await button(page, "Open chats").click();
+  await button(dialog(page), "Benchmarks").click();
   for (const tab of ["Contracts", "Historical", "Streaming"]) {
     await button(page, tab).click();
     assert.equal(await button(page, tab).getAttribute("aria-pressed"), "true");
@@ -414,7 +543,7 @@ test("offline drafts survive a recorded run, retry and provider change without a
     .getByText(/Saved. Some connections/)
     .waitFor();
   await button(dialog(page), "Done").click();
-  await page.getByText("Offline", { exact: true }).waitFor();
+  await page.locator(".sc-model-trigger").getByText("Offline", { exact: true }).waitFor();
   await fits(page);
   const prompt = "Keep this message.";
   await input(page).fill(prompt);
@@ -478,7 +607,7 @@ test("a provider without a valid quote stays unavailable until retry restores pr
 test("desktop shortcuts search inside replies and navigate without losing the draft", async (t) => {
   const page = await visit(t);
   await page.keyboard.press("4");
-  await page.getByRole("heading", { name: /Every 8 tokens/ }).waitFor();
+  await page.getByRole("heading", { name: "One budget per chat" }).waitFor();
   await button(page, "Starcast chat").click();
   await page.keyboard.press("/");
   assert.equal(await input(page).evaluate((el) => el === document.activeElement), true);
@@ -539,8 +668,8 @@ test("Use in code copies the budget and reply limit without the draft or provide
   await dialog(page).getByLabel("Reply limit").fill("73");
   await button(dialog(page), "Apply settings").tap();
   const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
-  await button(orbit, "Model").tap();
-  await button(dialog(page), "Model and provider").tap();
+  await button(orbit, "Models").tap();
+  await button(page, "Provider settings").tap();
   await dialog(page).getByText("Use in code", { exact: true }).tap();
   const command = `node cli/dist/index.js stream \\
   --provider "\${SC_PROVIDER:?}" \\
@@ -553,6 +682,7 @@ test("Use in code copies the budget and reply limit without the draft or provide
   }
   await fits(page);
   await button(dialog(page), "Close panel").tap();
+  await button(orbit, "Chat").tap();
   assert.equal(await input(page).inputValue(), draft);
   assert.equal(server.state.challenges.length, 0);
   assert.equal((await ledger(page)).opens, 0);
@@ -560,7 +690,9 @@ test("Use in code copies the budget and reply limit without the draft or provide
 
 test("the model lens leaves the underlying page visible around its edges", async (t) => {
   const page = await visit(t, 973, 923);
-  await button(page, "Model").click();
+  await page.keyboard.press("Control+Shift+k");
+  await page.getByRole("option", { name: "Orbit menu", exact: true }).click();
+  await button(dialog(page), "Model").click();
   const art = page.locator(".sc-orbit-art");
   await art.locator("image").evaluate((image) => image.decode());
   const { x, y, width, height } = await art.boundingBox();
@@ -618,13 +750,13 @@ test("Orbit follows the active channel and preserves the draft and current conve
   assert.equal(await orbit.getByRole("button").count(), 6);
   const question = "How do I change the deposit?";
   await input(page).fill(question);
-  await button(orbit, "Model").press("ArrowRight");
-  assert.ok(await button(orbit, "Channel").evaluate((el) => el === document.activeElement));
-  await page.keyboard.press("Enter");
-  await button(page, "Set deposit").click();
+  await button(orbit, "Chat").press("ArrowRight");
+  assert.ok(await button(orbit, "Pricing").evaluate((el) => el === document.activeElement));
+  await button(page, "Returned from 2 XLM").click();
   await button(dialog(page), "5 XLM").click();
   await button(dialog(page), "Apply deposit").click();
-  await page.getByRole("heading", { name: "5 test XLM" }).waitFor();
+  await button(page, "Returned from 5 XLM").waitFor();
+  await page.getByText("4.9947 XLM", { exact: true }).waitFor();
   await button(page, "Back to chat").click();
   assert.equal(await input(page).inputValue(), question);
   assert.equal(server.state.challenges.length, 0);
@@ -657,18 +789,18 @@ test("compact Orbit keeps the send button in reach and opens only one panel at a
   for (const point of await nav.getByRole("button").all()) {
     await point.tap({ trial: true });
   }
-  await button(nav, "Channel").tap();
-  await dialog(page)
-    .locator(".sc-orbit-art")
-    .evaluate((image) => image.decode());
-  await button(dialog(page), "Set deposit").tap();
+  await button(nav, "Pricing").tap();
+  assert.equal(await dialog(page).count(), 0);
+  await button(page, "Returned from 2 XLM").tap();
   await dialog(page).getByLabel("Deposit in test XLM").waitFor();
   assert.equal(await page.locator("dialog[open]").count(), 1);
   await button(dialog(page), "Apply deposit").tap();
   assert.equal(await dialog(page).count(), 0);
+  await button(page, "Back to chat").tap();
   assert.equal(await input(page).inputValue(), "How do Stellar payment channels work?");
-  await button(nav, "Proof").tap();
-  await button(dialog(page), "View dispute receipt").tap();
+  await button(page, "Open chats and navigation").tap();
+  await button(dialog(page), "Commands").tap();
+  await page.getByRole("option", { name: "Example settlement" }).tap();
   await page.getByText("Recorded example").waitFor();
   await button(page, "Orbit menu").tap();
   assert.equal(await button(dialog(page), "Proof").getAttribute("aria-pressed"), "true");
@@ -794,7 +926,8 @@ const review = async (page, text = "My first question") => {
 
 test("the developer starter shows the reply maximum before the shared budget", async (t) => {
   const page = await visit(t);
-  await button(page, "Write a unit test").click();
+  await button(page, "Starter prompts").click();
+  await button(dialog(page), "Write a unit test").click();
   assert.match(await input(page).inputValue(), /CSV export job/);
   await input(page).press("End");
   await input(page).pressSequentially(" Use Python.");
@@ -1105,14 +1238,20 @@ test("reload recovers the draft and exact signing sequence without opening anoth
   await page.getByText("Balance returned", { exact: true }).waitFor();
 });
 
+async function openDataSettings(page) {
+  await button(page, "Who can read this?").click();
+  await button(page, "Data settings").click();
+}
+
 test("local history is optional, excludes detected secrets and can be erased", async (t) => {
   const page = await visit(t);
   const preference = page.getByRole("switch", { name: "Save history on this device" });
-  await button(page, "The GPU host can read this chat").click();
+  await openDataSettings(page);
   assert.equal(await preference.getAttribute("aria-checked"), "false");
   await preference.click();
   await page.locator('[role="switch"][aria-checked="true"]').waitFor();
   await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
   await input(page).fill("Persist my notes");
   await page.keyboard.press("Control+Shift+o");
   await input(page).fill("S" + "A".repeat(55));
@@ -1125,13 +1264,14 @@ test("local history is optional, excludes detected secrets and can be erased", a
     await dialog(next).getByText("Persist my notes").waitFor();
     assert.equal(await dialog(next).getByText("Private conversation").count(), 0);
     await button(dialog(next), "Close panel").click();
-    await button(next, "The GPU host can read this chat").click();
+    await openDataSettings(next);
     await next.getByRole("switch").click();
     await button(next, "Erase and turn off").click();
     await next.locator('[role="switch"][aria-checked="false"]').waitFor();
-    await button(page, "The GPU host can read this chat").click();
+    await openDataSettings(page);
     await page.locator('[role="switch"][aria-checked="false"]').waitFor();
     await button(dialog(page), "Got it").click();
+    await button(page, "Back to chat").click();
     await next.reload();
     await button(next, "Open chats").click();
     await dialog(next).getByText("Kept in this tab").waitFor();
@@ -1398,12 +1538,13 @@ test("unavailable storage keeps a usable in-memory composer and explains the lim
   await page.getByText(/Tab recovery unavailable/).waitFor();
   await button(page, "Dismiss").click();
   await input(page).fill("In memory only");
-  await button(page, "Host can read chat").click();
+  await openDataSettings(page);
   await dialog(page)
     .getByText(/Storage unavailable/)
     .waitFor();
   assert.equal(await dialog(page).getByRole("switch").count(), 0);
   await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
   assert.equal(await input(page).inputValue(), "In memory only");
   await fits(page);
 });
@@ -1412,11 +1553,11 @@ test("Orbit carries the active icon and the live ribbon resolves into the same r
   const page = await visit(t, 390, 844);
   await page.emulateMedia({ reducedMotion: "no-preference" });
   const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
-  await button(orbit, "Model").tap();
+  await button(orbit, "Models").tap();
   await page.locator(".sc-flight:popover-open").waitFor();
   await page.locator(".sc-flight:popover-open").waitFor({ state: "hidden" });
-  await button(dialog(page), "Close panel").tap();
-  await dialog(page).waitFor({ state: "hidden" });
+  assert.equal(await dialog(page).count(), 0);
+  await button(orbit, "Chat").tap();
   server.state.reply = "Tokens arrive in order as the response builds. ".repeat(7);
   server.state.delay = 27;
   await input(page).fill("Stream a paragraph.");
@@ -1440,18 +1581,19 @@ test("Orbit carries the active icon and the live ribbon resolves into the same r
   assert.equal(await page.locator(".sc-word").count(), 0);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await button(page, "Start new chat").tap();
-  await button(orbit, "Model").tap();
-  await dialog(page).waitFor();
+  await button(orbit, "Models").tap();
+  await page.getByRole("heading", { name: "Pick a model" }).waitFor();
   assert.equal(await page.locator(".sc-flight:popover-open").count(), 0);
   await fits(page);
 });
 
 test("saved conversations carry text into a fresh tab only after settlement", async (t) => {
   const page = await visit(t);
-  await button(page, "The GPU host can read this chat").click();
+  await openDataSettings(page);
   await dialog(page).getByRole("switch").click();
   await page.locator('[role="switch"][aria-checked="true"]').waitFor();
   await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
   await send(page, "Explain Stellar settlement.");
   await received(page);
   const before = await page.context().newPage();
@@ -1533,11 +1675,11 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   await slot4Item.click();
   await menu.waitFor({ state: "hidden" });
   await input(page).fill("Keep draft across slot recovery.");
-  await page.getByRole("alert").getByText(/Gateway is serving Qwen3 30B-A3B/).waitFor();
+  await page.getByRole("alert").getByText("This provider offers Qwen3 30B").waitFor();
   assert.equal(await button(page, "Review cost").isDisabled(), true);
 
   await button(page.getByRole("alert"), "Use Qwen3 30B").click();
-  await page.getByRole("button", { name: /0\.0001 XLM \/ token/ }).waitFor();
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
   assert.equal(await input(page).inputValue(), "Keep draft across slot recovery.");
   assert.equal(await button(page, "Review cost").isDisabled(), false);
 
@@ -1554,7 +1696,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   await button(dialog(page), "Done").click();
 
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
-  await page.getByRole("button", { name: /0\.00015 XLM \/ token/ }).waitFor();
+  await page.getByTitle(/0\.00015 XLM \/ token/).waitFor();
   await button(page, "Review cost").click();
   await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
   await approve(page);
@@ -1598,7 +1740,7 @@ test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute clean
   await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
   await input(page).waitFor();
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
-  await page.getByRole("button", { name: /0\.0001 XLM \/ token/ }).waitFor();
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
   await page.locator(".sc-model-trigger").tap();
   const menu = page.getByRole("menu", { name: "Choose model" });
   await menu.waitFor();

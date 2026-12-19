@@ -1,6 +1,7 @@
 @import "../styles/thread.css";
 @import "../styles/sheets.css";
 @import "../styles/entrance.css";
+@import "../styles/homeSections.css";
 
 .sc-home {
   --start: clamp(52px, calc(17.5vw - 113px), 198px);
@@ -10,23 +11,46 @@
   isolation: isolate;
   position: relative;
   display: flex;
-  align-items: flex-start;
-  padding: clamp(57px, calc(27.1svh - var(--header)), 345px) 0 112px var(--start);
+  align-items: center;
+  padding: clamp(28px, 5svh, 64px) 0 clamp(56px, 10svh, 130px) var(--start);
 }
 .sc-orbit-home {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
   position: relative;
   width: var(--measure);
   z-index: 1;
   min-width: 0;
 }
+/* Share the tallest pane's footprint. The arc and draft stay in the same place. */
+.sc-home-pane {
+  grid-area: 1 / 1;
+  min-width: 0;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 120ms,
+    visibility 150ms;
+}
+.sc-home-pane[aria-hidden="false"] {
+  visibility: visible;
+  pointer-events: auto;
+  opacity: 1;
+  transition: opacity 270ms ease 70ms;
+}
+.sc-home-pane:not(:first-child)[aria-hidden="false"] {
+  animation: sc-appear 320ms var(--ease) both;
+}
 .sc-copy {
-  margin-bottom: 36px;
+  margin-bottom: 30px;
 }
 .sc-copy h1 {
-  font-size: clamp(51px, 4.514vw, 72px);
-  line-height: 1.06;
+  font-size: clamp(51px, 4.95vw, 76px);
+  line-height: 1.035;
   letter-spacing: -0.06em;
-  font-weight: 530;
+  font-weight: 555;
 }
 .sc-kite {
   display: inline-block;
@@ -36,13 +60,15 @@
   background: var(--mint);
   margin-left: 0.13em;
 }
-.sc-copy p {
+.sc-copy p,
+.sc-intro {
   margin-top: 18px;
   color: #b9c7c4;
   font-size: 17px;
   letter-spacing: -0.023em;
   line-height: 1.54;
-  max-width: 477px;
+  max-width: 30em;
+  text-wrap: pretty;
   overflow-wrap: anywhere;
 }
 .sc-glass {
@@ -327,11 +353,13 @@
   .sc-starters {
     gap: 18px;
   }
-  .sc-copy p {
+  .sc-copy p,
+  .sc-intro {
     font-size: 16px;
   }
 }
 @media (min-width: 901px) and (max-width: 1359px) {
+  .is-home .sc-entry-tools,
   .is-home .sc-options {
     gap: 9px;
   }
@@ -339,9 +367,12 @@
     gap: 6px;
   }
   .is-home .sc-send {
-    width: 151px;
+    width: 136px;
     padding-inline: 10px;
     gap: 10px;
+  }
+  .is-home .sc-model-trigger:has(.sc-offline) > .sc-icon:first-child {
+    display: none;
   }
 }
 @media (max-width: 1120px) {
@@ -357,8 +388,7 @@
 }
 @media (max-height: 740px) and (min-width: 901px) {
   .sc-home {
-    padding-top: clamp(30px, calc(23svh - var(--header)), 95px);
-    padding-bottom: 95px;
+    padding-block: 25px 46px;
   }
   .sc-copy h1 {
     font-size: 54px;
@@ -374,7 +404,10 @@
     min-height: calc(100svh - var(--header));
     flex-direction: column;
     align-items: center;
-    padding: clamp(23px, calc(15svh - var(--header)), 100px) var(--pad) 0;
+    padding: clamp(23px, calc(13svh - var(--header)), 88px) var(--pad) 0;
+  }
+  .sc-orbit-home {
+    align-items: start;
   }
   .sc-copy {
     margin-bottom: 25px;
@@ -382,7 +415,8 @@
   .sc-copy h1 {
     font-size: clamp(39px, 10.77vw, 55px);
   }
-  .sc-copy p {
+  .sc-copy p,
+  .sc-intro {
     font-size: 15px;
     margin-top: 14px;
   }
@@ -424,8 +458,7 @@
     gap: 5px;
   }
   .sc-starters {
-    gap: 21px;
-    flex-direction: column;
+    gap: 18px;
     margin-top: 24px;
     width: fit-content;
   }
@@ -464,7 +497,8 @@
   .sc-copy h1 {
     font-size: clamp(33px, 10vw, 40px);
   }
-  .sc-copy p {
+  .sc-copy p,
+  .sc-intro {
     font-size: 14px;
     margin-top: 10px;
   }
@@ -525,18 +559,34 @@
     display: none;
   }
 }
-@media (max-width: 900px) and (max-height: 628px) {
-  .sc-home:has(.sc-recovery) {
+@media (max-width: 387px) {
+  .is-home .sc-terms {
+    font-size: 11.5px;
+    gap: 4px;
+  }
+  .is-home .sc-terms .sc-icon {
+    display: none;
+  }
+  .sc-starters .sc-text-action {
+    font-size: 12px;
+    gap: 5px;
+  }
+  .sc-prompts span {
+    display: none;
+  }
+}
+@media (max-width: 900px) and (max-height: 650px) {
+  .sc-home {
     padding-top: 10px;
   }
   .sc-home:has(.sc-recovery) .sc-copy p {
-    margin-top: 6px;
+    display: none;
   }
   .sc-home:has(.sc-recovery) .sc-writing {
     min-height: 32px;
   }
-  .sc-home:has(.sc-recovery) .sc-art-slot {
-    min-height: 142px;
+  .sc-home .sc-art-slot {
+    min-height: 133px;
   }
   .sc-home:has(.sc-recovery) .sc-copy,
   .sc-home:has(.sc-recovery) .sc-notices {
@@ -562,7 +612,15 @@
 }
 @media (max-width: 900px) and (min-height: 740px) and (max-height: 815px) {
   .sc-home {
-    padding-top: clamp(32px, calc(35svh - 224px), 53px);
+    padding-top: clamp(20px, calc(35svh - 240px), 44px);
+  }
+  .sc-home:has(.sc-recovery) .sc-copy {
+    margin-bottom: 15px;
+  }
+}
+@media (min-width: 540px) and (max-width: 900px) and (max-height: 815px) {
+  .sc-copy h1 {
+    font-size: 44px;
   }
 }
 @media (hover: hover) {
