@@ -49,17 +49,26 @@ import poseidon2_bn254 as p2
 # ---------------------------------------------------------------------------
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-VLLM_MODEL_ID = "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
-DISPLAY_MODEL_ID = "Qwen/Qwen3-30B-A3B-Instruct-2507"
-MODEL_SLOT = 3
-NUM_LAYERS = 48
-D_MODEL = 2048
+VLLM_MODEL_ID = (
+    os.environ.get("STARCAST_VLLM_MODEL_ID", "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ").strip()
+    or "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
+)
+DISPLAY_MODEL_ID = (
+    os.environ.get("STARCAST_DISPLAY_MODEL_ID", "Qwen/Qwen3-30B-A3B-Instruct-2507").strip()
+    or "Qwen/Qwen3-30B-A3B-Instruct-2507"
+)
+MODEL_SLOT = int(os.environ.get("STARCAST_MODEL_SLOT", "3") or "3")
+NUM_LAYERS = int(os.environ.get("STARCAST_NUM_LAYERS", "48") or "48")
+D_MODEL = int(os.environ.get("STARCAST_D_MODEL", "2048") or "2048")
+CACHE_PREFIX = os.environ.get("STARCAST_CACHE_PREFIX", "qwen30b").strip() or "qwen30b"
+GPU_ENGINE_LABEL = os.environ.get("STARCAST_GPU_ENGINE_LABEL", "vLLM Marlin MoE").strip() or "vLLM Marlin MoE"
+DISABLE_THINKING = os.environ.get("STARCAST_DISABLE_THINKING", "").strip().lower() in ("1", "true", "yes")
 QUANT_INT8 = 1
 SCALE_SHIFT_Q31 = 31
 
-WEIGHT_TREE_DEPTH = 17  # 2^17 = 131,072 >= 48 * 2048 = 98,304
-TRACE_TREE_DEPTH = 6    # 2^6 = 64 >= 48
-OUTPUT_TREE_DEPTH = 11  # 2^11 = 2,048 == 2,048
+WEIGHT_TREE_DEPTH = max(1, (NUM_LAYERS * D_MODEL - 1).bit_length())  # 17 for 48*2048, 18 for 40*5120
+TRACE_TREE_DEPTH = max(1, (NUM_LAYERS - 1).bit_length())             # 6 for 48 or 40 layers
+OUTPUT_TREE_DEPTH = max(1, (D_MODEL - 1).bit_length())               # 11 for 2048, 13 for 5120
 
 MAX_NEW_TOKENS_CAP = 2048
 
@@ -354,6 +363,9 @@ def get_proof_from_levels(levels: List[List[bytes]], depth: int, empties: List[b
     return proof
 
 
+_OUTPUT_EMPTIES: List[bytes] = _compute_empty_hashes(OUTPUT_TREE_DEPTH)
+
+
 def _hash_trace_layer_worker(args: Tuple[int, int, bytes, np.ndarray]) -> Tuple[int, bytes, bytes, bytes]:
     layer_idx, max_abs, qx_bytes, y_q10_vec = args
     pack = struct.pack
@@ -362,8 +374,9 @@ def _hash_trace_layer_worker(args: Tuple[int, int, bytes, np.ndarray]) -> Tuple[
 
     input_hash = leaf_fn(pack("<Hi", layer_idx, max_abs) + qx_bytes)
     cur = [leaf_fn(pack("<Hi", r, int(y_q10_vec[r]))) for r in range(len(y_q10_vec))]
-    # D_MODEL = 2048 = 2^11 exact power of two!
-    while len(cur) > 1:
+    for lvl in range(OUTPUT_TREE_DEPTH):
+        if len(cur) % 2 == 1:
+            cur.append(_OUTPUT_EMPTIES[lvl])
         cur = [node_fn(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
     output_rows_root = cur[0]
     layer_leaf = leaf_fn(pack("<H", layer_idx) + input_hash + output_rows_root)
@@ -471,9 +484,12 @@ class Qwen30BMppRuntime:
         t0 = time.monotonic()
         self.mock_mode = _is_mock_mode()
         if self.mock_mode:
-            self.gpu_name = "CPU Mock (Qwen3-30B-A3B Slot #3)"
-            for l in (0, 29, 37, 47):
+            self.gpu_name = f"CPU Mock ({DISPLAY_MODEL_ID} Slot #{MODEL_SLOT})"
+            mock_layers = sorted({0, min(29, NUM_LAYERS - 1), min(37, NUM_LAYERS - 1), NUM_LAYERS - 1})
+            for l in mock_layers:
                 for r in MOCK_DEFAULT_WEIGHT_ROWS:
+                    if r >= D_MODEL:
+                        continue
                     w, scale = _mock_weight_row(l, r)
                     self._mock_weight_cache[(l, r)] = (w, scale)
                     leaf = p2.p2_leaf(struct.pack("<HHHBi", l, r, D_MODEL, QUANT_INT8, scale) + w.tobytes())
@@ -489,12 +505,12 @@ class Qwen30BMppRuntime:
 
         self.pool = ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4))
 
-        # Load cached 48x2048x2048 INT8 q_proj[:2048] weights & BN254 Poseidon2 leaves
-        w_path = CACHE_DIR / "qwen30b_qproj_i8.npy"
-        s_path = CACHE_DIR / "qwen30b_qproj_scales.npy"
-        l_path = CACHE_DIR / "qwen30b_p2_leaves.bin"
+        # Load cached NUM_LAYERS x D_MODEL x D_MODEL INT8 q_proj[:D_MODEL] weights & BN254 Poseidon2 leaves
+        w_path = CACHE_DIR / f"{CACHE_PREFIX}_qproj_i8.npy"
+        s_path = CACHE_DIR / f"{CACHE_PREFIX}_qproj_scales.npy"
+        l_path = CACHE_DIR / f"{CACHE_PREFIX}_p2_leaves.bin"
         if not (w_path.exists() and s_path.exists() and l_path.exists()):
-            raise RuntimeError(f"Missing cached Qwen3-30B-A3B Poseidon2 weights in {CACHE_DIR}")
+            raise RuntimeError(f"Missing cached {CACHE_PREFIX} Poseidon2 weights in {CACHE_DIR}")
 
         self.qproj_i8 = np.load(w_path)
         self.qproj_scales = np.load(s_path)
@@ -508,7 +524,8 @@ class Qwen30BMppRuntime:
         # Load HuggingFace tokenizer from local cache (zero network!)
         from transformers import AutoTokenizer
 
-        snaps = glob.glob("/root/.cache/huggingface/hub/models--stelterlab--Qwen3-30B-A3B-Instruct-2507-AWQ/snapshots/*")
+        hf_cache_key = VLLM_MODEL_ID.replace("/", "--")
+        snaps = glob.glob(f"/root/.cache/huggingface/hub/models--{hf_cache_key}/snapshots/*")
         tok_src = snaps[0] if snaps else VLLM_MODEL_ID
         self.tokenizer = AutoTokenizer.from_pretrained(tok_src, local_files_only=bool(snaps))
 
@@ -524,8 +541,8 @@ class Qwen30BMppRuntime:
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
-            f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={MODEL_SLOT} | "
-            f"48L d=2048 | root={self.model_weights_root} | cap={MAX_NEW_TOKENS_CAP} tok | "
+            f"[starcast-{CACHE_PREFIX}] READY in {self.startup_sec:.2f}s | slot={MODEL_SLOT} | "
+            f"{NUM_LAYERS}L d={D_MODEL} | root={self.model_weights_root} | cap={MAX_NEW_TOKENS_CAP} tok | "
             f"vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
             flush=True,
         )
@@ -535,8 +552,25 @@ class Qwen30BMppRuntime:
             self.pool.shutdown(wait=False, cancel_futures=True)
             self.pool = None
 
+    def _apply_chat_template(self, messages: List[Dict[str, str]], add_generation_prompt: bool) -> str:
+        if DISABLE_THINKING:
+            try:
+                return self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                    enable_thinking=False,
+                )
+            except TypeError:
+                pass
+        return self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+        )
+
     async def capture_real_48l_activations(self, messages: List[Dict[str, str]]) -> Tuple[np.ndarray, float]:
-        """Send the complete generation context and answer to the live 48-layer worker hook."""
+        """Send the complete generation context and answer to the live layer worker hook."""
         if self.mock_mode:
             seed = int.from_bytes(
                 hashlib.sha256(json.dumps(messages, sort_keys=True).encode("utf-8")).digest()[:4],
@@ -547,7 +581,7 @@ class Qwen30BMppRuntime:
             self.last_cosine_sim = 1.0
             return x_layers, 1.0
 
-        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        text = self._apply_chat_template(messages, add_generation_prompt=False)
         token_ids = self.tokenizer.encode(text, add_special_tokens=False)
         tmp_path = f"/tmp/bs_acts_{uuid.uuid4().hex[:12]}.npz"
         assert httpx is not None, "httpx package is required for live vLLM mode"
@@ -775,14 +809,16 @@ class Qwen30BMppRuntime:
         weight_proof = get_proof_from_levels(self.weight_levels, WEIGHT_TREE_DEPTH, self.weight_empties, flat_weight_idx)
         trace_layer_proof = get_proof_from_levels(worker_levels, TRACE_TREE_DEPTH, self.trace_empties, target_layer)
 
-        # Output row Merkle proof inside target_layer (depth 11)
+        # Output row Merkle proof inside target_layer (depth = OUTPUT_TREE_DEPTH)
         out_leaves = [
             p2.p2_leaf(struct.pack("<Hi", r, int(worker_y_target[r])))
             for r in range(D_MODEL)
         ]
-        out_levels = [out_leaves]
-        cur = out_leaves
-        for _ in range(OUTPUT_TREE_DEPTH):
+        out_levels = [list(out_leaves)]
+        cur = list(out_leaves)
+        for lvl in range(OUTPUT_TREE_DEPTH):
+            if len(cur) % 2 == 1:
+                cur.append(self.output_empties[lvl])
             cur = [p2.p2_node(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
             out_levels.append(cur)
         output_row_proof = get_proof_from_levels(out_levels, OUTPUT_TREE_DEPTH, self.output_empties, target_row)
@@ -1044,7 +1080,7 @@ def opml_health() -> Dict[str, Any]:
         "model_slot": MODEL_SLOT,
         "quant_scheme": QUANT_INT8,
         "hash_scheme": "protocol25_poseidon2_bn254",
-        "device": f"cuda ({runtime.gpu_name} · vLLM Marlin INT4 MoE)",
+        "device": f"cuda ({runtime.gpu_name} · {GPU_ENGINE_LABEL})",
         "num_layers": NUM_LAYERS,
         "d_model": D_MODEL,
         "model_weights_root": runtime.model_weights_root,
@@ -1072,7 +1108,7 @@ def mpp_info() -> Dict[str, Any]:
         "price_per_token_stroops": _price_per_token_stroops(),
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
         "max_new_tokens_cap": MAX_NEW_TOKENS_CAP,
-        "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · vLLM Marlin MoE",
+        "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · {GPU_ENGINE_LABEL}",
         "device": "cpu" if runtime.mock_mode else "cuda",
         "ready": runtime.ready,
         "mock_mode": runtime.mock_mode,
@@ -1202,7 +1238,7 @@ def _fit_context(messages: List[Dict[str, str]], max_tokens: int) -> List[Dict[s
     def fits(context: List[Dict[str, str]]) -> bool:
         if sum(len(m["content"]) for m in context) > 24000:
             return False
-        text = runtime.tokenizer.apply_chat_template(context, tokenize=False, add_generation_prompt=True)
+        text = runtime._apply_chat_template(context, add_generation_prompt=True)
         return len(runtime.tokenizer.encode(text, add_special_tokens=False)) + max_tokens <= 8192
 
     if fits(messages):
@@ -1363,18 +1399,21 @@ async def mpp_stream(req: MppStreamRequest):
                     return
 
                 assert httpx is not None, "httpx package is required for live vLLM mode"
+                vllm_payload: Dict[str, Any] = {
+                    "model": VLLM_MODEL_ID,
+                    "messages": messages,
+                    "max_tokens": effective_max_tokens,
+                    "temperature": 0.7,
+                    "top_p": 0.85,
+                    "stream": True,
+                }
+                if DISABLE_THINKING:
+                    vllm_payload["chat_template_kwargs"] = {"enable_thinking": False}
                 async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
                     async with client.stream(
                         "POST",
                         f"{VLLM_BASE_URL}/v1/chat/completions",
-                        json={
-                            "model": VLLM_MODEL_ID,
-                            "messages": messages,
-                            "max_tokens": effective_max_tokens,
-                            "temperature": 0.7,
-                            "top_p": 0.85,
-                            "stream": True,
-                        },
+                        json=vllm_payload,
                     ) as vresp:
                         vresp.raise_for_status()
                         async for raw_line in vresp.aiter_lines():
