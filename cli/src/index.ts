@@ -25,7 +25,7 @@ import {
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
-import { PROXY_TTL_LEDGERS } from "./session.js";
+import { PROXY_TTL_LEDGERS, isUnverifiedRelayProvider } from "./session.js";
 import {
   StellarMppClient,
   fundWithFriendbot,
@@ -208,6 +208,7 @@ ${c.bold("PROXY OPTIONS")}
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
+  --model <id>              Target model alias or Bedrock model ID (for multi-model relays)
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
   --budget <xlm>            Max XLM locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetXlm})
   --max-tokens <n>          Maximum tokens to generate, 1..4096 (default: ${TESTNET_DEFAULTS.defaultMaxTokens})
@@ -289,21 +290,43 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
   const channelContract = info.channel_contract_id || stellar.config.mppChannelId;
   const judgeContract = info.opml_judge_id || stellar.config.opmlJudgeV2Id;
 
+  const unverifiedRelay = isUnverifiedRelayProvider(info);
   log(`Provider URL      : ${c.bold(providerUrl)}`);
   log(`Protocol          : ${info.protocol} (Stellar Protocol ${info.protocol_version})`);
-  log(`Ready / Mode      : ${info.ready ? c.green("READY") : c.yellow("LOADING")} | ${info.mock_mode ? c.yellow("MOCK_MODE") : c.green("LIVE_GPU")} (${info.gpu_name})`);
+  log(`Ready / Mode      : ${info.ready ? c.green("READY") : c.yellow("LOADING")} | ${info.mock_mode ? c.yellow("MOCK_MODE") : c.green("LIVE")} (${info.gpu_name})`);
+  log(`Verification Mode : ${unverifiedRelay ? c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)") : c.green("OPML_POSEIDON2 (Tier A)")}`);
+  if (info.bedrock_region) {
+    log(`Bedrock Region    : ${info.bedrock_region}`);
+  }
   log(`Provider Address  : ${info.provider_address}`);
   log(`Model Slot #${info.model_slot}     : ${c.bold(info.model_id)} (${info.num_layers} layers, d=${info.d_model}, ${quantSchemeName(info.quant_scheme)})`);
-  log(`Weights Root (P2) : ${c.cyan(info.weights_root)}`);
+  log(`Weights Root      : ${c.cyan(info.weights_root)}`);
   log(`Price / Token     : ${info.price_per_token_stroops} stroops (${formatStroopsToXlm(info.price_per_token_stroops)} XLM) | Cadence: every ${info.voucher_cadence_tokens} tokens`);
   log(`Ed25519 Backend   : ${info.ed25519_backend}`);
   log(`Privacy Tier      : ${c.yellow(info.privacy_tier)} — ${info.privacy_note}`);
+  if (info.models && info.models.length > 0) {
+    log(`Advertised Models : ${info.models.length} allowlisted models`);
+    for (const m of info.models) {
+      const ctx = m.max_context_tokens ? `${Math.round(m.max_context_tokens / 1000)}k ctx` : "";
+      const access = m.access_type ?? "";
+      log(`  - ${c.bold(m.id)} -> ${m.bedrock_model_id ?? m.id} [${[access, ctx].filter(Boolean).join(", ")}]`);
+    }
+  }
   log(`MPP Channel ID    : ${channelContract}`);
   log(`  Explorer        : ${contractExplorerUrl(channelContract)}`);
   log(`OpML Judge v2 ID  : ${judgeContract}`);
   log(`  Explorer        : ${contractExplorerUrl(judgeContract)}`);
 
   if (!noOnchain) {
+    if (unverifiedRelay) {
+      section("Tier B Relay Notice");
+      log(
+        c.yellow(
+          "Provider advertises UNVERIFIED_RELAY (Tier B): opml-judge v2 weight verification and fraud-proof slashing are skipped.",
+        ),
+      );
+      return 0;
+    }
     section("On-Chain opml-judge v2 Registration Check (Stellar Testnet)");
     const verifyClient = new StellarMppClient({
       rpcUrl: stellar.config.rpcUrl,
@@ -493,6 +516,7 @@ function cmdCheckVoucher(): number {
 
 async function cmdStream(flags: Map<string, string | boolean>): Promise<number> {
   const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const requestedModel = getStringFlag(flags, "model");
   let prompt = getStringFlag(flags, "prompt");
   if (prompt === "-") {
     prompt = await readStdin();
@@ -560,11 +584,18 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   let effectiveMaxTokens = maxTokens;
   try {
     const info = await fetchMppInfo(providerUrl);
+    const matchedModel = requestedModel
+      ? info.models?.find(
+          (m) =>
+            m.id === requestedModel ||
+            m.alias === requestedModel ||
+            m.bedrock_model_id === requestedModel,
+        )
+      : undefined;
+    const rawCap = matchedModel?.max_output_tokens ?? info.max_new_tokens_cap;
     const advertisedCap =
-      typeof info.max_new_tokens_cap === "number" &&
-      Number.isInteger(info.max_new_tokens_cap) &&
-      info.max_new_tokens_cap >= 1
-        ? Math.min(info.max_new_tokens_cap, 16384)
+      typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1
+        ? Math.min(rawCap, 16384)
         : 2048;
     if (effectiveMaxTokens > advertisedCap) {
       log(
@@ -577,13 +608,25 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   } catch {
     // Best-effort discovery; proceed with requested maxTokens if /api/mpp/info is unavailable.
   }
-  const probe = await probeMpp402(providerUrl, prompt, effectiveMaxTokens, cadence);
+  const probe = await probeMpp402(providerUrl, prompt, effectiveMaxTokens, cadence, requestedModel);
   const ch = probe.challenge;
+  const isUnverifiedRelay =
+    ch.privacy_tier === "UNVERIFIED_RELAY" ||
+    ch.verification_mode === "unverified_relay" ||
+    ch.supports_opml_dispute === false;
+  if (simulateFraud && isUnverifiedRelay) {
+    throw new Error(
+      "Cannot use --simulate-fraud against a Tier B UNVERIFIED_RELAY provider (no opml-judge fraud proofs).",
+    );
+  }
 
   log(`${c.yellow(`HTTP ${probe.status} Payment Required`)} (${probe.error})`);
   log(`WWW-Authenticate  : ${c.cyan(probe.wwwAuthenticate)}`);
-  log(`Model Slot #${ch.model_slot}     : ${ch.model_id}`);
-  log(`Weights Root (P2) : ${shortHex(ch.weights_root, 16, 12)}`);
+  log(`Model Slot #${ch.model_slot}     : ${ch.model_id}${ch.bedrock_model_id ? ` (${ch.bedrock_model_id})` : ""}`);
+  if (isUnverifiedRelay) {
+    log(`Verification Mode : ${c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)")}`);
+  }
+  log(`Weights Root      : ${shortHex(ch.weights_root, 16, 12)}`);
   log(
     `Price / Token     : ${ch.price_per_token_stroops} stroops (${formatStroopsToXlm(ch.price_per_token_stroops)} XLM) | Suggested deposit: ${formatStroopsToXlm(ch.suggested_deposit_stroops)} XLM`,
   );
@@ -733,6 +776,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const streamOutcome = await streamMppInference(
     providerUrl,
     {
+      model: requestedModel,
       prompt,
       channelId: Number(channelId),
       clientEd25519PkHex: keypairRawPublicKeyHex(clientKeypair),
@@ -848,6 +892,17 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const unspentStroops = depositStroops - BigInt(receipt.cumulative_amount_stroops);
   log(`Stream ID         : ${receipt.stream_id}`);
   log(`Channel ID        : #${channelId}`);
+  if (receipt.model_id) {
+    log(`Model             : ${receipt.model_id}${receipt.bedrock_model_id ? ` (${receipt.bedrock_model_id})` : ""}`);
+  }
+  if (receipt.bedrock_usage) {
+    const bu = receipt.bedrock_usage;
+    const cacheInfo =
+      (bu.cache_read_input_tokens ?? 0) > 0 || (bu.cache_write_input_tokens ?? 0) > 0
+        ? ` | cache_read=${bu.cache_read_input_tokens ?? 0}, cache_write=${bu.cache_write_input_tokens ?? 0}`
+        : "";
+    log(`Bedrock Usage     : in=${bu.input_tokens}, out=${bu.output_tokens}, total=${bu.total_tokens}${cacheInfo}`);
+  }
   log(`Tokens Streamed   : ${c.bold(String(receipt.tokens_streamed))} tokens`);
   log(
     `Total Cost        : ${c.bold(String(receipt.cumulative_amount_stroops))} stroops (${formatStroopsToXlm(receipt.cumulative_amount_stroops)} XLM) | Refundable unspent: ${formatStroopsToXlm(unspentStroops)} XLM`,
@@ -1228,7 +1283,16 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const snap = running.session.getStatusSnapshot();
   log(`${c.green(c.bold("PROXY READY"))}        : ${running.baseUrl}/v1`);
   log(`Model Slot #${snap.model_slot}     : ${snap.model_id}`);
-  log(`Weights Root (P2) : ${shortHex(snap.weights_root, 16, 12)}`);
+  log(`Verification Mode : ${snap.supports_opml_dispute ? c.green(snap.verification_mode) : c.yellow(`${snap.verification_mode} (Tier B — no opml-judge fraud proofs)`)}`);
+  if (snap.bedrock_region) {
+    log(`Bedrock Region    : ${snap.bedrock_region}`);
+  }
+  if (snap.advertised_models && snap.advertised_models.length > 0) {
+    const preview = snap.advertised_models.slice(0, 6).join(", ");
+    const extra = snap.advertised_models.length > 6 ? `, +${snap.advertised_models.length - 6} more` : "";
+    log(`Advertised Models : ${snap.advertised_models.length} (${preview}${extra})`);
+  }
+  log(`Weights Root      : ${shortHex(snap.weights_root, 16, 12)}`);
   log(`Channel Budget    : ${snap.deposit_xlm} XLM (${snap.price_per_token_stroops} stroops/tok)`);
   log(
     `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (resumes or opens a channel on the first completion)"}`,

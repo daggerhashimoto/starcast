@@ -10280,6 +10280,273 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
   }
 }
 
+// ---------------------------------------------------------------------------
+// Test 18: Amazon Bedrock Tier B (`UNVERIFIED_RELAY`) Multi-Model Relay Suite
+// ---------------------------------------------------------------------------
+
+async function testBedrockMultiModelRelaySuite(): Promise<void> {
+  console.log("[Test 18] Amazon Bedrock Tier B multi-model relay, proxy routing, caching usage & dispute refusal...");
+
+  const port = await getFreePort();
+  const gatewayUrl = `http://127.0.0.1:${port}`;
+  const gateway = spawn(
+    findPython(),
+    ["-m", "uvicorn", "bedrock_relay_server:app", "--host", "127.0.0.1", "--port", String(port)],
+    {
+      cwd: ML_DIR,
+      env: {
+        ...process.env,
+        MPP_MOCK_MODE: "1",
+        MPP_MOCK_TOKEN_DELAY_MS: "1",
+        STARCAST_BEDROCK_REGION: "eu-north-1",
+        STARCAST_BEDROCK_PROMPT_CACHING: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const origFetch = globalThis.fetch;
+
+  const sseFromFrames = (frames: string[]) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          for (const f of frames) controller.enqueue(enc.encode(f));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+
+  try {
+    await waitForServer(gatewayUrl);
+    const info = await fetchMppInfo(gatewayUrl);
+    assert.equal(info.privacy_tier, "UNVERIFIED_RELAY");
+    assert.equal(info.verification_mode, "unverified_relay");
+    assert.equal(info.supports_opml_dispute, false);
+    assert.equal(info.bedrock_region, "eu-north-1");
+    assert.ok(Array.isArray(info.models) && info.models.length >= 16);
+
+    const p = await startStarcastProxy({
+      providerUrl: gatewayUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 5,
+      strictVouchers: true,
+      noOnchain: true,
+      logger: () => {},
+    });
+
+    try {
+      // 18a. Status & GET /v1/models advertise full multi-model Tier B catalog
+      const snap = p.session.getStatusSnapshot();
+      assert.equal(snap.verification_mode, "unverified_relay");
+      assert.equal(snap.supports_opml_dispute, false);
+      assert.equal(snap.bedrock_region, "eu-north-1");
+      assert.ok(Array.isArray(snap.advertised_models) && snap.advertised_models.includes("deepseek-v3.2"));
+
+      const modelsResp = await fetch(`${p.baseUrl}/v1/models`);
+      assert.equal(modelsResp.status, 200);
+      const modelsBody = (await modelsResp.json()) as any;
+      const modelIds = modelsBody.data.map((m: any) => m.id);
+      assert.ok(modelIds.includes("gpt-oss-120b"));
+      assert.ok(modelIds.includes("deepseek-v3.2"));
+      assert.ok(modelIds.includes("claude-sonnet-5-5"));
+      assert.ok(modelIds.includes("starcast"));
+      const dsEntry = modelsBody.data.find((m: any) => m.id === "deepseek-v3.2");
+      assert.equal(dsEntry.starcast.bedrock_model_id, "deepseek.v3.2");
+      assert.equal(dsEntry.starcast.verification_mode, "unverified_relay");
+      assert.equal(dsEntry.starcast.supports_opml_dispute, false);
+
+      // 18b. Turn 1: non-streaming request routed to `nova-lite` (returns prompt_tokens_details.cached_tokens)
+      const r1 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "nova-lite",
+          stream: false,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "Summarize Starcast Tier B relay." }],
+        }),
+      });
+      assert.equal(r1.status, 200);
+      const b1 = (await r1.json()) as any;
+      assert.equal(b1.model, "nova-lite");
+      assert.ok(b1.choices[0].message.content.includes("[nova-lite]"));
+      assert.equal(b1.starcast.verification_mode, "unverified_relay");
+      assert.equal(b1.starcast.bedrock_model_id, "amazon.nova-lite-v1:0");
+      assert.ok(b1.usage.prompt_tokens_details?.cached_tokens > 0);
+
+      // 18c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `deepseek.v3.2`
+      const r2 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "deepseek.v3.2",
+          stream: true,
+          stream_options: { include_usage: true },
+          max_tokens: 32,
+          messages: [{ role: "user", content: "Stream via DeepSeek V3.2." }],
+        }),
+      });
+      assert.equal(r2.status, 200);
+      const sse2 = await r2.text();
+      assert.ok(sse2.includes("data: [DONE]"));
+      const chunks2 = sse2
+        .split("\n\n")
+        .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+        .map((l) => JSON.parse(l.slice(6)));
+      assert.ok(chunks2.every((c) => c.model === "deepseek-v3.2"), `expected normalized alias in all chunks, got ${chunks2.map((c) => c.model)}`);
+      const usageChunk2 = chunks2.find((c) => c.usage);
+      assert.ok(usageChunk2 && usageChunk2.starcast.verification_mode === "unverified_relay");
+      assert.equal(usageChunk2.starcast.bedrock_model_id, "deepseek.v3.2");
+      assert.ok(usageChunk2.starcast.cumulative_tokens > b1.starcast.cumulative_tokens);
+
+      // 18d. Turn 3 on SAME channel: tool calling on `claude-sonnet-5-5`
+      const r3 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-5-5",
+          stream: false,
+          max_tokens: 48,
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "read",
+                description: "Read a file",
+                parameters: { type: "object", required: ["filePath"], properties: { filePath: { type: "string" } } },
+              },
+            },
+          ],
+          messages: [{ role: "user", content: "Read README.md" }],
+        }),
+      });
+      assert.equal(r3.status, 200);
+      const b3 = (await r3.json()) as any;
+      assert.equal(b3.model, "claude-sonnet-5-5");
+      assert.equal(b3.choices[0].finish_reason, "tool_calls");
+      assert.equal(b3.choices[0].message.tool_calls[0].function.name, "read");
+
+      // 18e. Unknown model -> HTTP 400 model_not_found, ZERO channel desync
+      const rBadModel = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "not-in-allowlist-model",
+          stream: false,
+          messages: [{ role: "user", content: "Fail cleanly" }],
+        }),
+      });
+      assert.equal(rBadModel.status, 400);
+      const bBadModel = (await rBadModel.json()) as any;
+      assert.equal(bBadModel.error.code, "model_not_found");
+      assert.equal(p.session.getStatusSnapshot().desynced_reason, null);
+
+      // 18f. Tier B safety: simulate_fraud header -> HTTP 400 unverified_relay, POST /v1/mpp/dispute -> HTTP 400
+      const rFraud = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Starcast-Simulate-Fraud": "true" },
+        body: JSON.stringify({
+          model: "gpt-oss-120b",
+          stream: false,
+          messages: [{ role: "user", content: "Try fraud" }],
+        }),
+      });
+      assert.equal(rFraud.status, 400);
+      const bFraud = (await rFraud.json()) as any;
+      assert.equal(bFraud.error.code, "unverified_relay");
+
+      const rDispute = await fetch(`${p.baseUrl}/v1/mpp/dispute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ turn_index: 1 }),
+      });
+      assert.equal(rDispute.status, 400);
+      const bDispute = (await rDispute.json()) as any;
+      assert.ok(String(bDispute.error.message).includes("UNVERIFIED_RELAY"));
+
+      // 18g. Pre-token Bedrock rate_limit_exceeded SSE error -> HTTP 429 before SSE headers, ZERO channel desync!
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/stream")) {
+          return sseFromFrames([
+            `event: meta\ndata: ${JSON.stringify({ stream_id: "rl_s1", channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: "gpt-oss-120b", weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 16, privacy_tier: "UNVERIFIED_RELAY", simulate_fraud: false })}\n\n`,
+            `event: error\ndata: ${JSON.stringify({ stream_id: "rl_s1", error: "rate_limit_exceeded", detail: "Bedrock throttled request in eu-north-1." })}\n\n`,
+          ]);
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+
+      const r429 = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-oss-120b", stream: true, messages: [{ role: "user", content: "Throttled" }] }),
+      });
+      assert.equal(r429.status, 429);
+      const b429 = (await r429.json()) as any;
+      assert.equal(b429.error.code, "rate_limit_exceeded");
+      assert.equal(p.session.getStatusSnapshot().desynced_reason, null);
+      globalThis.fetch = origFetch;
+
+      // Next normal turn still works cleanly on the same channel!
+      const rAfter = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "starcast", stream: false, max_tokens: 8, messages: [{ role: "user", content: "Still healthy" }] }),
+      });
+      assert.equal(rAfter.status, 200);
+      const bAfter = (await rAfter.json()) as any;
+      assert.equal(bAfter.model, "gpt-oss-120b");
+    } finally {
+      globalThis.fetch = origFetch;
+      await p.shutdown();
+    }
+
+    // 18h. CLI commands (`starcast info` & `starcast stream --model deepseek-v3.2 --no-onchain`)
+    const infoCli = await runCli(["info", "--provider", gatewayUrl, "--no-onchain"]);
+    assert.equal(infoCli.code, 0, infoCli.stderr);
+    assert.ok(infoCli.stderr.includes("UNVERIFIED_RELAY"));
+    assert.ok(infoCli.stderr.includes("eu-north-1"));
+    assert.ok(infoCli.stderr.includes("deepseek-v3.2"));
+
+    const streamCli = await runCli([
+      "stream",
+      "--provider",
+      gatewayUrl,
+      "--model",
+      "deepseek-v3.2",
+      "--no-onchain",
+      "--max-tokens",
+      "12",
+      "--prompt",
+      "Hello Bedrock CLI",
+    ]);
+    assert.equal(streamCli.code, 0, streamCli.stderr);
+    assert.ok(streamCli.stdout.includes("[deepseek-v3.2]"));
+    assert.ok(streamCli.stderr.includes("deepseek.v3.2"));
+
+    const fraudCli = await runCli([
+      "stream",
+      "--provider",
+      gatewayUrl,
+      "--model",
+      "gpt-oss-120b",
+      "--no-onchain",
+      "--simulate-fraud",
+      "--prompt",
+      "Should refuse",
+    ]);
+    assert.notEqual(fraudCli.code, 0);
+    assert.ok(fraudCli.stderr.includes("UNVERIFIED_RELAY"));
+
+    console.log("  PASS: Amazon Bedrock Tier B multi-model relay, proxy routing, caching usage, error mapping & CLI verified!");
+  } finally {
+    globalThis.fetch = origFetch;
+    gateway.kill("SIGTERM");
+  }
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -10303,6 +10570,7 @@ async function main(): Promise<void> {
     await testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite();
     await testPullRequestReviewRegressions();
     await testOpenCodeToolCallingAndAntiCheatingSuite();
+    await testBedrockMultiModelRelaySuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {

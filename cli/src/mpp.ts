@@ -32,11 +32,42 @@ export class MppStreamRejectedError extends Error {
   }
 }
 
+export interface MppAdvertisedModel {
+  id: string;
+  alias?: string;
+  bedrock_model_id?: string;
+  provider?: string;
+  access_type?: string;
+  region?: string;
+  max_context_tokens?: number;
+  max_output_tokens?: number;
+  supports_tools?: boolean;
+  supports_prompt_caching?: boolean;
+  cache_min_tokens?: number | null;
+  price_per_token_stroops?: number;
+  verification_mode?: string;
+  requires_anthropic_use_case?: boolean;
+}
+
+export interface MppBedrockUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_input_tokens?: number;
+  cache_write_input_tokens?: number;
+}
+
 export interface MppProviderInfo {
   protocol: string;
   protocol_version: number;
   privacy_tier: string;
   privacy_note: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  bedrock_region?: string;
+  bedrock_model_id?: string;
+  prompt_caching_enabled?: boolean;
+  models?: MppAdvertisedModel[];
   provider_address: string;
   channel_contract_id: string;
   opml_judge_id: string;
@@ -65,7 +96,11 @@ export interface MppChallengePayload {
   provider_address: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
   weights_root: string;
+  privacy_tier?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
@@ -143,6 +178,7 @@ export interface MppPriorVoucherPayload {
 }
 
 export interface MppStreamParams {
+  model?: string;
   prompt?: string;
   messages?: MppChatMessage[];
   tools?: MppToolDefinition[];
@@ -178,6 +214,10 @@ export interface MppMetaEvent {
   protocol: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
   weights_root: string;
   price_per_token_stroops: number;
   deposit_stroops: number;
@@ -225,6 +265,14 @@ export interface MppReceiptEvent {
   finish_reason?: string;
   tool_calls?: MppToolCall[];
   model_slot: number;
+  model_id?: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  privacy_tier?: string;
+  bedrock_stop_reason?: string | null;
+  bedrock_usage?: MppBedrockUsage;
   weights_root: string;
   prompt_hash: string;
   response_hash: string;
@@ -352,19 +400,24 @@ export async function probeMpp402(
   prompt: string,
   maxNewTokens: number,
   voucherCadenceTokens: number,
+  model?: string,
 ): Promise<Mpp402ProbeResult> {
   const base = normalizeBaseUrl(providerUrl);
+  const probeBody: Record<string, unknown> = {
+    prompt,
+    max_new_tokens: maxNewTokens,
+    voucher_cadence_tokens: voucherCadenceTokens,
+  };
+  if (model !== undefined && model.trim().length > 0) {
+    probeBody.model = model.trim();
+  }
   const resp = await fetch(`${base}/api/mpp/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
-    body: JSON.stringify({
-      prompt,
-      max_new_tokens: maxNewTokens,
-      voucher_cadence_tokens: voucherCadenceTokens,
-    }),
+    body: JSON.stringify(probeBody),
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
 
@@ -540,6 +593,9 @@ export async function streamMppInference(
     voucher_cadence_tokens: params.voucherCadenceTokens,
     strict_vouchers: params.strictVouchers,
   };
+  if (params.model !== undefined && params.model.trim().length > 0) {
+    body.model = params.model.trim();
+  }
   if (params.messages && params.messages.length > 0) {
     body.messages = params.messages;
   } else if (params.prompt !== undefined) {

@@ -32,8 +32,10 @@ import {
   stopMppStream,
   streamMppInference,
   topUpMppChannel,
+  type MppBedrockUsage,
   type MppChatMessage,
   type MppDisputeBundle,
+  type MppMetaEvent,
   type MppProviderInfo,
   type MppReceiptEvent,
   type MppTokenEvent,
@@ -377,9 +379,18 @@ export interface SignedFinalVoucher {
   signatureHex: string;
 }
 
+export function isUnverifiedRelayProvider(info: MppProviderInfo): boolean {
+  return (
+    info.privacy_tier === "UNVERIFIED_RELAY" ||
+    info.verification_mode === "unverified_relay" ||
+    info.supports_opml_dispute === false
+  );
+}
+
 export interface RecordedTurn {
   turnIndex: number;
   streamId: string;
+  modelId?: string;
   turnTokens: number;
   cumulativeTokens: number;
   cumulativeAmountStroops: bigint;
@@ -424,6 +435,7 @@ export interface SessionInitOptions {
 }
 
 export interface SessionTurnRequest {
+  model?: string;
   messages: MppChatMessage[];
   tools?: MppToolDefinition[];
   toolChoice?: MppToolChoice;
@@ -441,6 +453,7 @@ export interface SessionTurnRequest {
 }
 
 export interface SessionTurnCallbacks {
+  onMeta?: (evt: MppMetaEvent) => void;
   onStreamId?: (streamId: string, channelId: bigint) => void;
   onToken?: (evt: MppTokenEvent) => void;
   onVoucherAck?: (evt: MppVoucherAckEvent) => void;
@@ -449,6 +462,8 @@ export interface SessionTurnCallbacks {
 export interface SessionTurnResult {
   turn: RecordedTurn;
   receipt: MppReceiptEvent;
+  modelId: string;
+  bedrockUsage?: MppBedrockUsage;
   fullText: string;
   toolCalls: MppToolCall[];
   promptTokens?: number;
@@ -718,6 +733,12 @@ export class MppChannelSession {
         `Provider describes two different models: /api/mpp/info says slot #${providerInfo.model_slot} (${providerInfo.weights_root}), its payment challenge says slot #${ch.model_slot} (${ch.weights_root}).`,
       );
     }
+    if (ch.privacy_tier && ch.privacy_tier !== providerInfo.privacy_tier) {
+      throw new Error(
+        `Provider describes two different privacy tiers: /api/mpp/info says ${providerInfo.privacy_tier}, its payment challenge says ${ch.privacy_tier}.`,
+      );
+    }
+    const unverifiedRelay = isUnverifiedRelayProvider(providerInfo);
     if (!opts.noOnchain) {
       for (const [flag, configured, advertised] of [
         ["--channel-contract", networkCfg.mppChannelId, ch.channel_contract_id],
@@ -734,7 +755,11 @@ export class MppChannelSession {
     let onchainModel: OpmlModelConfigRecord | null = null;
     if (!opts.noOnchain) {
       onchainModel = await stellar.getOpmlModel(ch.model_slot);
-      if (
+      if (unverifiedRelay) {
+        log(
+          `[relay] Tier B UNVERIFIED_RELAY (${providerInfo.bedrock_region ?? "hosted API"}): opml-judge Poseidon2 fraud proofs and slashing are NOT available on this channel.`,
+        );
+      } else if (
         onchainModel.modelWeightsRootHex.toLowerCase() !== ch.weights_root.toLowerCase()
       ) {
         throw new Error(
@@ -847,6 +872,17 @@ export class MppChannelSession {
 
   get closed(): boolean {
     return this.lifecycle === "closed";
+  }
+
+  get isUnverifiedRelay(): boolean {
+    return isUnverifiedRelayProvider(this.providerInfo);
+  }
+
+  get verificationMode(): string {
+    return (
+      this.providerInfo.verification_mode ??
+      (this.isUnverifiedRelay ? "unverified_relay" : "opml_poseidon2")
+    );
   }
 
   get remainingStroops(): bigint {
@@ -1320,6 +1356,14 @@ export class MppChannelSession {
       model_id: this.modelId,
       weights_root: this.weightsRoot,
       privacy_tier: this.providerInfo.privacy_tier,
+      verification_mode: this.verificationMode,
+      supports_opml_dispute: !this.isUnverifiedRelay,
+      ...(this.providerInfo.bedrock_region
+        ? { bedrock_region: this.providerInfo.bedrock_region }
+        : {}),
+      ...(this.providerInfo.models && this.providerInfo.models.length > 0
+        ? { advertised_models: this.providerInfo.models.map((m) => m.id) }
+        : {}),
       price_per_token_stroops: Number(this.pricePerTokenStroops),
       deposit_stroops: Number(this.depositStroops),
       deposit_xlm: formatStroopsToXlm(this.depositStroops),
@@ -2968,10 +3012,19 @@ export class MppChannelSession {
     const maxAffordable = Number(postOpenRemaining / this.pricePerTokenStroops);
     const maxNewTokens = Math.min(requestedMax, maxAffordable);
     const simulateFraud = req.simulateFraud ?? this.defaultSimulateFraud;
+    if (simulateFraud && this.isUnverifiedRelay) {
+      throw new MppStreamRejectedError(
+        400,
+        "simulate_fraud is not supported on Tier B UNVERIFIED_RELAY providers (no opml-judge fraud proofs).",
+        { errorCode: "unverified_relay" },
+      );
+    }
     const priorTokensBig = this.cumulativeTokens;
     const priorTokens = Number(priorTokensBig);
 
     let activeStreamId: string | null = null;
+    let resolvedModelId: string = req.model?.trim() || this.modelId;
+    let preTokenStreamError = false;
     let metaPromptTokens: number | undefined;
     let clientAborted = false;
     let stopSent = false;
@@ -3142,6 +3195,7 @@ export class MppChannelSession {
       const streamRes = await streamMppInference(
         this.providerUrl,
         {
+          model: req.model,
           messages: req.messages,
           tools: req.tools,
           toolChoice: req.toolChoice,
@@ -3168,12 +3222,16 @@ export class MppChannelSession {
         {
           onMeta: (m) => {
             activeStreamId = m.stream_id;
+            if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
+              resolvedModelId = m.model_id.trim();
+            }
             if (typeof m.prompt_tokens === "number" && Number.isInteger(m.prompt_tokens) && m.prompt_tokens > 0) {
               metaPromptTokens = m.prompt_tokens;
             }
             if (clientAborted) {
               triggerGracefulStop();
             } else {
+              callbacks.onMeta?.(m);
               callbacks.onStreamId?.(m.stream_id, channelId);
             }
           },
@@ -3469,14 +3527,38 @@ export class MppChannelSession {
       }
 
       if (streamRes.streamError) {
-        if (
-          streamRes.streamError.error === "context_length_exceeded" &&
-          observedTurnTokens === 0
-        ) {
-          throw new ContextLengthExceededError(streamRes.streamError.detail, {
-            promptTokens: metaPromptTokens,
-            maxModelLen: this.maxModelLen ?? undefined,
-          });
+        if (observedTurnTokens === 0) {
+          preTokenStreamError = true;
+          if (streamRes.streamError.error === "context_length_exceeded") {
+            throw new ContextLengthExceededError(streamRes.streamError.detail, {
+              promptTokens: metaPromptTokens,
+              maxModelLen: this.maxModelLen ?? undefined,
+            });
+          }
+          if (streamRes.streamError.error === "rate_limit_exceeded") {
+            throw new MppStreamRejectedError(429, streamRes.streamError.detail, {
+              errorCode: "rate_limit_exceeded",
+            });
+          }
+          if (streamRes.streamError.error === "model_access_denied") {
+            throw new MppStreamRejectedError(403, streamRes.streamError.detail, {
+              errorCode: "model_access_denied",
+            });
+          }
+          if (
+            streamRes.streamError.error === "unknown_model" ||
+            streamRes.streamError.error === "unverified_relay" ||
+            streamRes.streamError.error === "invalid_request"
+          ) {
+            throw new MppStreamRejectedError(400, streamRes.streamError.detail, {
+              errorCode: streamRes.streamError.error,
+            });
+          }
+          if (streamRes.streamError.error === "upstream_unavailable") {
+            throw new MppStreamRejectedError(503, streamRes.streamError.detail, {
+              errorCode: "upstream_unavailable",
+            });
+          }
         }
         if (observedTurnTokens > 0) {
           this.desyncedReason = `Upstream SSE error after ${observedTurnTokens} tokens (${streamRes.streamError.error})`;
@@ -3716,10 +3798,14 @@ export class MppChannelSession {
           // Non-fatal: disputeTurn() will retry live fetch if evidence could not be cached here.
         }
       }
+      if (typeof receipt.model_id === "string" && receipt.model_id.trim().length > 0) {
+        resolvedModelId = receipt.model_id.trim();
+      }
       const maxExistingTurnIndex = this.turns.reduce((m, t) => Math.max(m, t.turnIndex), 0);
       const recorded: RecordedTurn = {
         turnIndex: Math.max(receipt.turn_index ?? 0, maxExistingTurnIndex + 1),
         streamId: receipt.stream_id,
+        modelId: resolvedModelId,
         turnTokens: observedTurnTokens,
         cumulativeTokens: Number(expectedCumTokens),
         cumulativeAmountStroops: expectedCumAmount,
@@ -3773,6 +3859,8 @@ export class MppChannelSession {
         return {
           turn: recorded,
           receipt,
+          modelId: resolvedModelId,
+          ...(receipt.bedrock_usage ? { bedrockUsage: receipt.bedrock_usage } : {}),
           fullText,
           toolCalls: reconstructedToolCalls,
           promptTokens,
@@ -3806,6 +3894,8 @@ export class MppChannelSession {
       return {
         turn: recorded,
         receipt,
+        modelId: resolvedModelId,
+        ...(receipt.bedrock_usage ? { bedrockUsage: receipt.bedrock_usage } : {}),
         fullText,
         toolCalls: reconstructedToolCalls,
         promptTokens,
@@ -3846,6 +3936,7 @@ export class MppChannelSession {
       }
       const neverStarted =
         neverConnected(err) ||
+        preTokenStreamError ||
         err instanceof ContextLengthExceededError ||
         (err instanceof MppStreamRejectedError && err.status < 500 && err.status !== 409);
       if (neverStarted && observedTurnTokens === 0) {
@@ -4201,6 +4292,11 @@ export class MppChannelSession {
   }
 
   async disputeTurn(turnIndex?: number): Promise<SessionDisputeResult> {
+    if (this.isUnverifiedRelay) {
+      throw new Error(
+        "Disputes are not supported on Tier B UNVERIFIED_RELAY providers (Amazon Bedrock). Only Tier A opml-judge gateways support Poseidon2 fraud proofs.",
+      );
+    }
     if (this.lifecycle === "closed" && this.settledSummary?.state === "closing_pending") {
       throw new SessionClosedError(this.lifecycle, PROVIDER_CLOSE_DISPUTE_MESSAGE);
     }

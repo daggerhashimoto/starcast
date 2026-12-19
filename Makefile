@@ -17,6 +17,6 @@ check-cli:
 	cd cli && npm test
 
 check-ml:
-	cd ml && uv run python test_mpp_server.py
+	cd ml && uv run python test_mpp_server.py && uv run python test_bedrock_relay_server.py
 
 check-all: test audit-wasm check-cli check-ml

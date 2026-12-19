@@ -18,11 +18,13 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { formatStroopsToXlm, txExplorerUrl } from "./config.js";
-import type {
-  MppChatMessage,
-  MppToolCall,
-  MppToolChoice,
-  MppToolDefinition,
+import {
+  MppStreamRejectedError,
+  type MppBedrockUsage,
+  type MppChatMessage,
+  type MppToolCall,
+  type MppToolChoice,
+  type MppToolDefinition,
 } from "./mpp.js";
 import {
   ChannelBudgetError,
@@ -530,6 +532,19 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
       ...(err.promptTokens !== undefined ? { prompt_tokens: err.promptTokens } : {}),
       ...(err.maxModelLen !== undefined ? { max_model_len: err.maxModelLen } : {}),
     });
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "rate_limit_exceeded") {
+    sendOpenAiError(res, 429, message, "rate_limit_error", "rate_limit_exceeded");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "unknown_model") {
+    sendOpenAiError(res, 400, message, "invalid_request_error", "model_not_found");
+  } else if (
+    err instanceof MppStreamRejectedError &&
+    (err.errorCode === "unverified_relay" || err.errorCode === "invalid_request")
+  ) {
+    sendOpenAiError(res, 400, message, "invalid_request_error", err.errorCode);
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "model_access_denied") {
+    sendOpenAiError(res, 403, message, "permission_error", "model_access_denied");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "upstream_unavailable") {
+    sendOpenAiError(res, 503, message, "server_error", "upstream_unavailable");
   } else if (err instanceof PrivacyGuardError) {
     sendOpenAiError(res, 400, err.warningText, "privacy_guard_blocked", "secret_detected", {
       findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })),
@@ -557,6 +572,28 @@ function estimatePromptTokens(messages: MppChatMessage[], tools?: MppToolDefinit
     chars += JSON.stringify(tools).length;
   }
   return Math.max(1, Math.ceil(chars / 4));
+}
+
+function buildOpenAiUsage(
+  promptTokens: number,
+  completionTokens: number,
+  bedrockUsage?: MppBedrockUsage,
+): Record<string, unknown> {
+  const usage: Record<string, unknown> = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  };
+  if (
+    bedrockUsage &&
+    typeof bedrockUsage.cache_read_input_tokens === "number" &&
+    bedrockUsage.cache_read_input_tokens > 0
+  ) {
+    usage.prompt_tokens_details = {
+      cached_tokens: bedrockUsage.cache_read_input_tokens,
+    };
+  }
+  return usage;
 }
 
 export interface RunningStarcastProxy {
@@ -652,6 +689,49 @@ export async function startStarcastProxy(
 
     if (method === "GET" && (urlPath === "/v1/models" || urlPath === "/models")) {
       const now = Math.floor(Date.now() / 1000);
+      const advertised = session.providerInfo.models;
+      if (advertised && advertised.length > 0) {
+        sendJson(res, 200, {
+          object: "list",
+          data: [
+            ...advertised.map((m) => ({
+              id: m.id,
+              object: "model",
+              created: now,
+              owned_by: m.provider
+                ? `starcast-bedrock-${m.provider.toLowerCase().replace(/\s+/g, "-")}`
+                : "starcast-stellar-mpp",
+              starcast: {
+                model_slot: session.modelSlot,
+                weights_root: session.weightsRoot,
+                verification_mode: m.verification_mode ?? session.verificationMode,
+                privacy_tier: session.providerInfo.privacy_tier,
+                supports_opml_dispute: !session.isUnverifiedRelay,
+                ...(m.bedrock_model_id ? { bedrock_model_id: m.bedrock_model_id } : {}),
+                ...(m.region || session.providerInfo.bedrock_region
+                  ? { bedrock_region: m.region ?? session.providerInfo.bedrock_region }
+                  : {}),
+                ...(m.access_type ? { access_type: m.access_type } : {}),
+                ...(m.max_context_tokens ? { max_context_tokens: m.max_context_tokens } : {}),
+                ...(m.max_output_tokens ? { max_output_tokens: m.max_output_tokens } : {}),
+                ...(m.supports_prompt_caching !== undefined
+                  ? { supports_prompt_caching: m.supports_prompt_caching }
+                  : {}),
+                price_per_token_stroops: m.price_per_token_stroops ?? Number(session.pricePerTokenStroops),
+                channel_contract_id: session.stellar.config.mppChannelId,
+                opml_judge_id: session.stellar.config.opmlJudgeV2Id,
+              },
+            })),
+            {
+              id: "starcast",
+              object: "model",
+              created: now,
+              owned_by: "starcast-stellar-mpp",
+            },
+          ],
+        });
+        return;
+      }
       sendJson(res, 200, {
         object: "list",
         data: [
@@ -927,7 +1007,17 @@ export async function startStarcastProxy(
 
       const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
       const created = Math.floor(Date.now() / 1000);
-      const responseModel = session.modelId;
+      const isMultiModelProvider = Boolean(
+        session.providerInfo.models && session.providerInfo.models.length > 0,
+      );
+      const requestedModel =
+        isMultiModelProvider &&
+        typeof parsed.model === "string" &&
+        parsed.model.trim().length > 0 &&
+        parsed.model.trim().toLowerCase() !== "starcast"
+          ? parsed.model.trim()
+          : undefined;
+      let responseModel = requestedModel ?? session.modelId;
       const estimatedPromptTokens = estimatePromptTokens(messages, options.tools);
 
       const abortController = new AbortController();
@@ -940,6 +1030,7 @@ export async function startStarcastProxy(
       if (!isStream) {
         try {
           const turnRes = await session.runTurn({
+            model: requestedModel,
             messages,
             tools: options.tools,
             toolChoice: options.toolChoice,
@@ -952,6 +1043,7 @@ export async function startStarcastProxy(
             allowSensitive,
             signal: abortController.signal,
           });
+          responseModel = turnRes.modelId || responseModel;
           const completionTokens = turnRes.turn.turnTokens;
           const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
           if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -961,7 +1053,7 @@ export async function startStarcastProxy(
             return;
           }
           log(
-            `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+            `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
@@ -981,15 +1073,17 @@ export async function startStarcastProxy(
                 finish_reason: turnRes.turn.finishReason,
               },
             ],
-            usage: {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            },
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
             starcast: {
               channel_id: Number(session.channelId),
               stream_id: turnRes.turn.streamId,
               turn_index: turnRes.turn.turnIndex,
+              model_id: responseModel,
+              verification_mode: session.verificationMode,
+              ...(turnRes.receipt.bedrock_model_id
+                ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
+                : {}),
+              ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
               voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
               cumulative_tokens: turnRes.turn.cumulativeTokens,
               spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
@@ -1048,6 +1142,7 @@ export async function startStarcastProxy(
       try {
         const turnRes = await session.runTurn(
           {
+            model: requestedModel,
             messages,
             tools: options.tools,
             toolChoice: options.toolChoice,
@@ -1061,6 +1156,11 @@ export async function startStarcastProxy(
             signal: abortController.signal,
           },
           {
+            onMeta: (m) => {
+              if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
+                responseModel = m.model_id.trim();
+              }
+            },
             onToken: (tok) => {
               if (session.channelId !== null) {
                 startSseIfNeeded(session.channelId, tok.stream_id);
@@ -1101,6 +1201,7 @@ export async function startStarcastProxy(
           },
         );
 
+        responseModel = turnRes.modelId || responseModel;
         const completionTokens = turnRes.turn.turnTokens;
         const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
         if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -1117,13 +1218,19 @@ export async function startStarcastProxy(
           startSseIfNeeded(session.channelId, turnRes.turn.streamId);
         }
         log(
-          `[proxy] stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+          `[proxy] stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
         );
 
         const starcastMeta = {
           channel_id: Number(session.channelId),
           stream_id: turnRes.turn.streamId,
           turn_index: turnRes.turn.turnIndex,
+          model_id: responseModel,
+          verification_mode: session.verificationMode,
+          ...(turnRes.receipt.bedrock_model_id
+            ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
+            : {}),
+          ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
           voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
           cumulative_tokens: turnRes.turn.cumulativeTokens,
           spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
@@ -1157,11 +1264,7 @@ export async function startStarcastProxy(
             created,
             model: responseModel,
             choices: [],
-            usage: {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            },
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
             starcast: starcastMeta,
           });
         }
