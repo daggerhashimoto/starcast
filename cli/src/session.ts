@@ -2637,6 +2637,12 @@ export class MppChannelSession {
   }
 
   private sign(fields: Parameters<typeof signVoucher>[1]): ReturnType<typeof signVoucher> {
+    const totalTokens = BigInt(fields.cumulativeTokens);
+    if (totalTokens < this.highestSignedTokens) {
+      throw new VoucherIntegrityError(
+        `Refusing to sign a voucher for ${totalTokens} tokens below the ${this.highestSignedTokens} already signed.`,
+      );
+    }
     const signed = signVoucher(this.clientKeypair, fields);
     this.noteSigned(signed.cumulativeTokens);
     return signed;
@@ -2897,8 +2903,7 @@ export class MppChannelSession {
       traceRootHex: string,
       responseHashHex: string,
     ): Promise<SignedFinalVoucher> => {
-      this.voucherSeq += 1n;
-      const seq = this.voucherSeq;
+      const seq = this.voucherSeq + 1n;
       const signed = this.sign({
         channelId,
         voucherSeq: seq,
@@ -2907,6 +2912,7 @@ export class MppChannelSession {
         traceRootHex,
         responseHashHex,
       });
+      this.voucherSeq = seq;
 
       const record: SignedFinalVoucher = {
         streamId,
@@ -3267,8 +3273,7 @@ export class MppChannelSession {
       // Sign and preserve the final settlement voucher candidate BEFORE posting to the gateway.
       // If the HTTP response drops after gateway acceptance, close() or a subsequent operation
       // reconciles against the gateway's latest_voucher instead of settling a stale or zero voucher.
-      this.voucherSeq += 1n;
-      const finalSeq = this.voucherSeq;
+      const finalSeq = this.voucherSeq + 1n;
       const finalSigned = this.sign({
         channelId,
         voucherSeq: finalSeq,
@@ -3277,6 +3282,7 @@ export class MppChannelSession {
         traceRootHex: receipt.trace_root,
         responseHashHex: receipt.response_hash,
       });
+      this.voucherSeq = finalSeq;
       const finalVoucher: SignedFinalVoucher = {
         streamId: receipt.stream_id,
         channelId,
@@ -3384,7 +3390,14 @@ export class MppChannelSession {
         }
         throw integrityState.error;
       }
-      if (err instanceof VoucherIntegrityError || this.pendingFinalVoucherCandidate !== null) {
+      if (err instanceof VoucherIntegrityError) {
+        if (!this.desyncedReason) {
+          this.desyncedReason = err.message;
+        }
+        this.persistChannelCheckpointBestEffort();
+        throw err;
+      }
+      if (this.pendingFinalVoucherCandidate !== null) {
         throw err;
       }
       const neverStarted =
@@ -4119,22 +4132,28 @@ export class MppChannelSession {
       // Step 2: initiate_close -> transitions channel Open -> ClosingPending; block new turns/top-ups!
       if (!state.closeInitiated) {
         this.lifecycle = "disputing";
-        this.voucherSeq += 1n;
+        const disputeTokens =
+          this.cumulativeTokens >= this.highestSignedTokens
+            ? this.cumulativeTokens
+            : this.highestSignedTokens;
+        const disputeAmount = disputeTokens * this.pricePerTokenStroops;
+        const disputeSeq = this.voucherSeq + 1n;
         const disputeVoucher = this.sign({
           channelId: this.channelId,
-          voucherSeq: this.voucherSeq,
-          cumulativeTokens: this.cumulativeTokens,
-          cumulativeAmount: this.cumulativeAmountStroops,
+          voucherSeq: disputeSeq,
+          cumulativeTokens: disputeTokens,
+          cumulativeAmount: disputeAmount,
           traceRootHex: target.traceRoot,
           responseHashHex: target.responseHash,
         });
+        this.voucherSeq = disputeSeq;
 
         await this.stellar.initiateClose({
           providerSigner: this.providerKeypair,
           channelId: this.channelId,
-          voucherSeq: this.voucherSeq,
-          cumulativeTokens: this.cumulativeTokens,
-          cumulativeAmountStroops: this.cumulativeAmountStroops,
+          voucherSeq: disputeSeq,
+          cumulativeTokens: disputeTokens,
+          cumulativeAmountStroops: disputeAmount,
           traceRootHex: target.traceRoot,
           responseHashHex: target.responseHash,
           clientSigHex: disputeVoucher.signatureHex,
@@ -4513,6 +4532,11 @@ export class MppChannelSession {
               `Refusing to cooperatively close channel #${this.channelId} while accounting is unreconciled: ${this.desyncedReason}`,
             );
           }
+          if (this.cumulativeTokens < this.highestSignedTokens) {
+            throw new Error(
+              `Refusing to cooperatively close channel #${this.channelId} at ${this.cumulativeTokens} tokens below the ${this.highestSignedTokens} already signed.`,
+            );
+          }
           const tampered = this.turns.filter((t) => t.tampered).map((t) => t.turnIndex);
           if (tampered.length > 0 && !opts.acceptTampered) {
             throw new TamperedTurnError(this.channelId, tampered, this.expiryLedger);
@@ -4527,22 +4551,24 @@ export class MppChannelSession {
                 `Refusing to sign a zero-token cooperative_close on channel #${this.channelId} while prior usage is unresolved (${this.cumulativeTokens} tokens).`,
               );
             }
-            this.voucherSeq += 1n;
+            const closeSeq = this.voucherSeq + 1n;
             const fields = {
               channelId: this.channelId,
-              voucherSeq: this.voucherSeq,
+              voucherSeq: closeSeq,
               cumulativeTokens: this.cumulativeTokens,
               traceRootHex: ZERO_HASH_32_HEX,
               responseHashHex: ZERO_HASH_32_HEX,
             };
+            const signedClose = this.sign({
+              ...fields,
+              cumulativeAmount: this.cumulativeAmountStroops,
+            });
+            this.voucherSeq = closeSeq;
             voucher = {
               ...fields,
               streamId: this.cumulativeTokens === 0n ? "zero-turn-close" : "interrupted-turn-close",
               cumulativeAmountStroops: this.cumulativeAmountStroops,
-              signatureHex: this.sign({
-                ...fields,
-                cumulativeAmount: this.cumulativeAmountStroops,
-              }).signatureHex,
+              signatureHex: signedClose.signatureHex,
             };
           }
 

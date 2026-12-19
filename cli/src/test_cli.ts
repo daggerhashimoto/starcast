@@ -9185,7 +9185,67 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       await second.shutdown();
     }
 
-    console.log("  PASS: All 33 PR review regressions verified!");
+    // 16ah. Invalid numeric receipt totals desync the channel and never allow a close or follow-up voucher below signed interim usage
+    for (const [field, value] of [
+      ["channel_cumulative_tokens", -1],
+      ["channel_cumulative_amount_stroops", "bad"],
+    ] as Array<[string, unknown]>) {
+      freshState(`bad-receipt-num-${field}`);
+      const opts = {
+        walletSecret: Keypair.random().secret(),
+        providerWalletSecret: Keypair.random().secret(),
+        cadence: 8,
+      };
+      const p = await start(opts);
+      onStream((f) => {
+        if (!f.startsWith("event: receipt")) return f;
+        const at = f.indexOf("data: ") + "data: ".length;
+        return `${f.slice(0, at)}${JSON.stringify({ ...JSON.parse(f.slice(at)), [field]: value })}\n\n`;
+      });
+      const edited = globalThis.fetch;
+      const posted: Array<{ seq: number; cum: number }> = [];
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) {
+          const b = JSON.parse(String(init!.body));
+          posted.push({ seq: b.voucher_seq, cum: b.cumulative_tokens });
+        }
+        return edited(url, init);
+      }) as typeof fetch;
+
+      const label = `${field}=${String(value)}`;
+      const turn1 = await chat(p, { max_tokens: 12 });
+      assert.equal(turn1.status, 502, label);
+      assert.ok(posted.length >= 1 && posted[0].cum === 8, `${label}: expected interim voucher at 8 tokens`);
+
+      const snap = p.session.getStatusSnapshot();
+      assert.ok(snap.desynced_reason && snap.desynced_reason.length > 0, `${label}: expected desynced_reason`);
+      assert.equal(snap.cumulative_tokens, 0, label);
+
+      // Must refuse cooperative_close below the signed 8-token interim voucher
+      assert.notEqual((await call(p, "mpp/close")).status, 200, `${label}: close below signed interim must fail`);
+      assert.equal(closes.length, 0, label);
+
+      // Must refuse follow-up chats (even against a restarted gateway) instead of signing a lower cumulative_tokens voucher
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/voucher")) {
+          const b = JSON.parse(String(init!.body));
+          posted.push({ seq: b.voucher_seq, cum: b.cumulative_tokens });
+        }
+        return origFetch(String(url).replace(gatewayUrl, restartedUrl), init);
+      }) as typeof fetch;
+      assert.notEqual((await chat(p, { max_tokens: 4 })).status, 200, `${label}: follow-up chat must fail`);
+      assert.equal(posted.length, 1, `${label}: no lower voucher may be posted`);
+
+      // Reconciling below 8 fails; reconciling at 8 unblocks cooperative_close at 8 tokens
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 0 })).status, 409, `${label}: reconcile 0 must fail`);
+      assert.equal((await call(p, "mpp/reconcile", { accept_tokens: 8 })).status, 200, `${label}: reconcile 8 must pass`);
+      assert.equal((await call(p, "mpp/close")).status, 200, `${label}: close at 8 must pass`);
+      assert.equal(closes[0].cumulativeTokens, 8n, label);
+      globalThis.fetch = origFetch;
+      await p.shutdown();
+    }
+
+    console.log("  PASS: All 34 PR review regressions verified!");
   } finally {
     globalThis.fetch = origFetch;
     for (const [name, fn] of originals) proto[name] = fn;
