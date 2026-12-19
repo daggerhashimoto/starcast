@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Keypair } from "@stellar/stellar-sdk";
 import { formatStroopsToXlm as xlm } from "../config/contracts";
+import {
+  MODEL_CATALOG,
+  describeGatewayInfo,
+  describeModel,
+  describeOnChainModel,
+  normalizeWorkerUrl,
+  resolveModelWorkerUrl,
+  type ModelDescriptor,
+} from "../config/models";
 import { providerRate, scanPromptForSecrets, stopMppStream, syncMppTopUp } from "./mpp";
 import {
   openChatChannel,
@@ -20,18 +29,40 @@ import { useChatRecovery } from "./useChatRecovery";
 import type {
   ContractConfig,
   MppChatMessage,
+  MppInfoResponse,
   MppProbeState,
   MppSignedVoucher,
   MppStreamReceiptEvent,
+  OpmlModelConfig,
+  OpmlProbeState,
   TxLogEntry,
   WalletSigner,
   WalletState,
 } from "../types/soroban";
 
+export interface ModelOption {
+  slot: number;
+  descriptor: ModelDescriptor;
+  workerUrl: string;
+  hasCustomEndpoint: boolean;
+  onChain: OpmlModelConfig | null;
+  liveInfo: MppInfoResponse | null;
+  endpointInfo: MppInfoResponse | null;
+  endpointError: string | null;
+  loading: boolean;
+  status: "ready" | "mismatch" | "offline" | "checking";
+  priceStroops: bigint | null;
+  selected: boolean;
+  boundToChannel: boolean;
+}
+
 interface ChatOptions {
   config: ContractConfig;
   wallet: WalletState;
   mppProbe: MppProbeState;
+  opmlProbe: OpmlProbeState;
+  onSelectModel: (slot: number) => void;
+  onSetModelEndpoint: (slot: number, url: string) => void;
   getSignerOrAutoFund: (onStatus?: (msg: string) => void) => Promise<WalletSigner>;
   getVoucherKeypair: () => { keypair: Keypair; label: string };
   recoveryKeys: Omit<RecoveryWallets, "provider">;
@@ -49,7 +80,7 @@ export interface Conversation {
   id: number;
   uid: string;
   name: string;
-  context: Pick<ChatTurn, "prompt" | "answer">[];
+  context: Pick<ChatTurn, "prompt" | "answer" | "modelSlot" | "modelLabel">[];
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
@@ -121,14 +152,28 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
   for (const turn of chat.turns.slice(0, count)) {
     if (!turn.answer.trim()) continue;
     if (turn.action === "regenerate" && context.at(-1)?.prompt === turn.prompt) context.pop();
-    context.push({ prompt: turn.prompt, answer: turn.answer });
+    context.push({
+      prompt: turn.prompt,
+      answer: turn.answer,
+      ...(turn.modelSlot !== undefined ? { modelSlot: turn.modelSlot } : {}),
+      ...(turn.modelLabel ? { modelLabel: turn.modelLabel } : {}),
+    });
   }
   return context;
 }
 
 export function useChats(props: ChatOptions) {
-  const { wallet, mppProbe, onLogTx, onBalanceRefresh, getSignerOrAutoFund, getVoucherKeypair } =
-    props;
+  const {
+    wallet,
+    mppProbe,
+    opmlProbe,
+    onSelectModel,
+    onSetModelEndpoint,
+    onLogTx,
+    onBalanceRefresh,
+    getSignerOrAutoFund,
+    getVoucherKeypair,
+  } = props;
   const [provider] = useState(() => createSessionSigner(getOrCreateProviderDemoKeypair()));
   // The first entry is the selected chat. Each stream retains its own running totals.
   const [chats, setChats] = useState<Conversation[]>(() => [blank(1)]);
@@ -157,27 +202,144 @@ export function useChats(props: ChatOptions) {
   const locked = useRef(false);
   const activeStream = useRef("");
   const unsettled = chats.filter((c) => c.channel && !c.settlement?.result).length;
-  const config = channel?.config ?? props.config;
-  const info =
-    channel && channel.config.opmlWorkerUrl !== props.config.opmlWorkerUrl
-      ? null
-      : mppProbe.mppInfo;
+  const closed = !!settlement?.result;
+  const selectedSlot = channel ? channel.model.modelSlot : props.config.opmlModelSlot;
+  const activeWorkerUrl = channel
+    ? normalizeWorkerUrl(channel.config.opmlWorkerUrl)
+    : resolveModelWorkerUrl(props.config, selectedSlot);
+  const config = useMemo<ContractConfig>(
+    () =>
+      channel?.config ?? {
+        ...props.config,
+        opmlWorkerUrl: activeWorkerUrl,
+      },
+    [channel, props.config, activeWorkerUrl],
+  );
+  const activeEndpointProbe =
+    mppProbe.endpoints?.[activeWorkerUrl] ??
+    (normalizeWorkerUrl(props.config.opmlWorkerUrl) === activeWorkerUrl
+      ? {
+          loading: mppProbe.infoLoading,
+          checked: mppProbe.infoChecked,
+          info: mppProbe.mppInfo,
+          error: mppProbe.infoError,
+        }
+      : undefined);
+  const endpointInfo = activeEndpointProbe?.info ?? null;
+  const endpointSlot =
+    Number.isInteger(endpointInfo?.model_slot) && (endpointInfo?.model_slot ?? 0) > 0
+      ? endpointInfo!.model_slot
+      : null;
+  const endpointMatchesSlot =
+    !!endpointInfo?.ready && (endpointSlot === null || endpointSlot === selectedSlot);
+  const info = endpointMatchesSlot ? endpointInfo : null;
+  const slotMismatch =
+    !closed && endpointInfo?.ready && endpointSlot !== null && endpointSlot !== selectedSlot
+      ? describeGatewayInfo(endpointInfo)
+      : null;
+
+  const activeModel = useMemo<ModelDescriptor>(() => {
+    if (channel) return describeOnChainModel(channel.model);
+    if (info && endpointSlot !== null) return describeGatewayInfo(info);
+    const onChain = opmlProbe.slotModels?.[selectedSlot];
+    if (onChain) return describeOnChainModel(onChain);
+    return describeModel({ slot: selectedSlot });
+  }, [channel, info, endpointSlot, opmlProbe.slotModels, selectedSlot]);
+
+  const modelOptions = useMemo<ModelOption[]>(() => {
+    const slotOrder: number[] = [];
+    const addSlot = (slot: number | undefined) => {
+      if (!slot || !Number.isInteger(slot) || slot < 1 || slotOrder.includes(slot)) return;
+      slotOrder.push(slot);
+    };
+    for (const preset of MODEL_CATALOG) addSlot(preset.slot);
+    addSlot(props.config.opmlModelSlot);
+    addSlot(channel?.model.modelSlot);
+    for (const ep of Object.values(mppProbe.endpoints ?? {})) {
+      if (ep.info?.ready) addSlot(ep.info.model_slot);
+    }
+    return slotOrder.map((slot) => {
+      const boundToChannel = channel?.model.modelSlot === slot;
+      const workerUrl = boundToChannel
+        ? normalizeWorkerUrl(channel!.config.opmlWorkerUrl)
+        : resolveModelWorkerUrl(props.config, slot);
+      const hasCustomEndpoint = Boolean(props.config.modelEndpoints?.[String(slot)]);
+      const ep =
+        mppProbe.endpoints?.[workerUrl] ??
+        (normalizeWorkerUrl(props.config.opmlWorkerUrl) === workerUrl
+          ? {
+              loading: mppProbe.infoLoading,
+              checked: mppProbe.infoChecked,
+              info: mppProbe.mppInfo,
+              error: mppProbe.infoError,
+            }
+          : undefined);
+      const onChain =
+        (boundToChannel ? channel!.model : undefined) ?? opmlProbe.slotModels?.[slot] ?? null;
+      const epInfo = ep?.info ?? null;
+      const epSlot =
+        Number.isInteger(epInfo?.model_slot) && (epInfo?.model_slot ?? 0) > 0
+          ? epInfo!.model_slot
+          : null;
+      const liveInfo = epInfo?.ready && (epSlot === null || epSlot === slot) ? epInfo : null;
+      const liveRate = providerRate(liveInfo);
+      const loading = ep ? ep.loading : mppProbe.infoLoading;
+      const status: ModelOption["status"] =
+        liveRate > 0n
+          ? "ready"
+          : loading
+            ? "checking"
+            : epInfo?.ready && epSlot !== null && epSlot !== slot
+              ? "mismatch"
+              : "offline";
+      const descriptor = boundToChannel
+        ? describeOnChainModel(channel!.model)
+        : liveInfo && epSlot !== null
+          ? describeGatewayInfo(liveInfo)
+          : onChain
+            ? describeOnChainModel(onChain)
+            : describeModel({ slot });
+      const priceStroops = boundToChannel ? channel!.price : liveRate > 0n ? liveRate : null;
+      return {
+        slot,
+        descriptor,
+        workerUrl,
+        hasCustomEndpoint,
+        onChain,
+        liveInfo,
+        endpointInfo: epInfo,
+        endpointError: ep?.error ?? null,
+        loading,
+        status,
+        priceStroops,
+        selected: slot === selectedSlot,
+        boundToChannel,
+      };
+    });
+  }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot]);
 
   const deposit = channel?.deposit ?? parseDeposit(depositInput);
   const advertised = providerRate(info);
-  const quote = chat.quote?.provider === config.opmlWorkerUrl ? chat.quote : undefined;
-  const checking = !channel && mppProbe.infoLoading;
+  const quoteKey = `${config.opmlWorkerUrl}#${selectedSlot}`;
+  const quote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
+  const checking =
+    !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
   const quoted = advertised ? (quote?.change.current ?? advertised) : 0n;
   const price = channel?.price ?? quoted;
-  const offline = !channel && !checking && !price;
-  const rateLabel = price ? xlm(price) + " XLM" : checking ? "Checking…" : "Unavailable";
+  const offline = !channel && !checking && !slotMismatch && !price;
+  const rateLabel = price
+    ? xlm(price) + " XLM"
+    : checking
+      ? "Checking…"
+      : slotMismatch
+        ? `Slot #${slotMismatch.slot} live`
+        : "Unavailable";
   const latest = vouchers.at(-1);
   const lastTurn = turns.at(-1);
   const total = turns.reduce((n, t) => n + t.tokens, 0);
   const spent = BigInt(total) * price;
   const remaining = deposit - spent;
   const tampered = turns.find((t) => t.receipt?.bait_and_switch_tampered)?.receipt;
-  const closed = !!settlement?.result;
   const open = !!channel && !settlement && !chat.recovery;
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
@@ -205,7 +367,19 @@ export function useChats(props: ChatOptions) {
     [findings, messages],
   );
   const guarded = !!findings.length && !override;
-  useEffect(() => setOverride(false), [config.opmlWorkerUrl]);
+  useEffect(() => setOverride(false), [quoteKey]);
+  const maxLayers = Math.max(1, activeModel.numLayers);
+  const maxDim = Math.max(1, activeModel.dModel);
+  useEffect(() => {
+    if (channel) return;
+    const clampedLayer = Math.min(settings.layer, maxLayers - 1);
+    const clampedRow = Math.min(settings.row, maxDim - 1);
+    if (clampedLayer !== settings.layer || clampedRow !== settings.row) {
+      patch((c) => ({
+        settings: { ...c.settings, layer: clampedLayer, row: clampedRow },
+      }));
+    }
+  }, [channel, maxLayers, maxDim, settings.layer, settings.row]);
   const available =
     storage.ready &&
     !storage.blocked &&
@@ -216,6 +390,7 @@ export function useChats(props: ChatOptions) {
     !chat.syncPending &&
     (!quote || quote.reviewed) &&
     !offline &&
+    !slotMismatch &&
     !checking &&
     remaining >= price &&
     Number.isInteger(settings.maxTokens) &&
@@ -224,10 +399,10 @@ export function useChats(props: ChatOptions) {
     (!settings.fraud ||
       (Number.isInteger(settings.layer) &&
         settings.layer >= 0 &&
-        settings.layer < 48 &&
+        settings.layer < maxLayers &&
         Number.isInteger(settings.row) &&
         settings.row >= 0 &&
-        settings.row < 2048));
+        settings.row < maxDim));
 
   const canSend = available && !guarded && !!draft.trim();
   const canRepeat =
@@ -307,6 +482,24 @@ export function useChats(props: ChatOptions) {
     setOverride(false);
     setChats((prev) => [next, ...prev]);
   }
+  function selectModel(slot: number) {
+    if (locked.current) return;
+    onSelectModel(slot);
+  }
+  function setModelEndpoint(slot: number, url: string) {
+    if (locked.current) return;
+    onSetModelEndpoint(slot, url);
+  }
+  function newChatWithModel(slot: number) {
+    if (locked.current) return;
+    onSelectModel(slot);
+    newChat();
+  }
+  function branchWithModel(slot: number) {
+    if (locked.current) return;
+    onSelectModel(slot);
+    if (turns.length > 0) branch(turns.length);
+  }
   function removeChat(id: number) {
     const removed = chats.find((c) => c.id === id);
     if (locked.current || !removed || (removed.channel && !removed.settlement?.result)) return;
@@ -347,7 +540,7 @@ export function useChats(props: ChatOptions) {
       return true;
     } catch (e) {
       if (e instanceof PriceChange) {
-        patch({ quote: { provider: config.opmlWorkerUrl, change: e, reviewed: false } });
+        patch({ quote: { provider: quoteKey, change: e, reviewed: false } });
         return false;
       }
       const message = e instanceof Error ? e.message : String(e);
@@ -578,6 +771,15 @@ export function useChats(props: ChatOptions) {
     renameChat,
     provider,
     config,
+    selectedSlot,
+    activeWorkerUrl,
+    activeModel,
+    slotMismatch,
+    modelOptions,
+    selectModel,
+    setModelEndpoint,
+    newChatWithModel,
+    branchWithModel,
     info,
     price,
     rateLabel,

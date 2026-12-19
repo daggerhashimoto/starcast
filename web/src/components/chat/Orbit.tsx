@@ -42,13 +42,14 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
   const channelName = channel ? "Channel #" + channel.channelId : "Payment channel";
   const interval = "Every " + settings.cadence + " tokens";
   const rate = chat.rateLabel;
+  const model = chat.activeModel;
   return {
     model: {
-      label: "Language model",
-      title: "Qwen3 30B-A3B",
-      text: "Each receipt commits to the model’s 48 layers. You can challenge a mismatch on Stellar.",
+      label: `Language model · Slot #${model.slot}`,
+      title: model.name,
+      text: `Each receipt commits to the model’s ${model.numLayers} layers. You can challenge a mismatch on Stellar.`,
       facts: [
-        ["Model layers", "48"],
+        ["Model layers", String(model.numLayers)],
         ["Reply limit", settings.maxTokens + " tokens"],
         ["Price per token", rate],
       ],

@@ -1,4 +1,5 @@
 import type { ContractConfig } from "../types/soroban";
+import { findCatalogModel, normalizeWorkerUrl } from "./models";
 
 export const DEFAULT_RPC_URL = "https://soroban-testnet.stellar.org";
 export const DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
@@ -60,8 +61,22 @@ function isNonEmptyString(val: unknown): val is string {
   return typeof val === "string" && val.trim().length > 0;
 }
 
-function normalizeWorkerUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+function sanitizeModelEndpoints(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^\d+$/.test(key) || !isNonEmptyString(val)) continue;
+    const cleaned = normalizeWorkerUrl(val);
+    if (/^https?:\/\//i.test(cleaned)) out[key] = cleaned;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export function hasExplicitModelSlotParam(): boolean {
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get("modelSlot");
+  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isInteger(parsed) && parsed > 0;
 }
 
 export function loadContractConfig(): ContractConfig {
@@ -93,6 +108,16 @@ export function loadContractConfig(): ContractConfig {
   const parsedBitguard = urlBitguard ? Number.parseInt(urlBitguard, 10) : NaN;
   const parsedTinystory = urlTinystory ? Number.parseInt(urlTinystory, 10) : NaN;
 
+  const resolvedSlot =
+    Number.isInteger(parsedModelSlot) && parsedModelSlot > 0
+      ? parsedModelSlot
+      : typeof stored.opmlModelSlot === "number" && stored.opmlModelSlot > 0
+        ? stored.opmlModelSlot
+        : DEFAULT_CONTRACT_CONFIG.opmlModelSlot;
+  const modelEndpoints = sanitizeModelEndpoints(stored.modelEndpoints);
+  const presetForSlot = findCatalogModel(resolvedSlot);
+  const fallbackRoot = presetForSlot?.weightsRoot ?? DEFAULT_CONTRACT_CONFIG.deepseekWeightsRoot;
+
   return {
     rpcUrl: isNonEmptyString(urlRpc)
       ? urlRpc.trim()
@@ -120,9 +145,12 @@ export function loadContractConfig(): ContractConfig {
       : isNonEmptyString(stored.providerAddress)
         ? stored.providerAddress.trim()
         : DEFAULT_CONTRACT_CONFIG.providerAddress,
-    deepseekWeightsRoot: isNonEmptyString(stored.deepseekWeightsRoot)
-      ? stored.deepseekWeightsRoot.trim()
-      : DEFAULT_CONTRACT_CONFIG.deepseekWeightsRoot,
+    deepseekWeightsRoot:
+      Number.isInteger(parsedModelSlot) && parsedModelSlot > 0
+        ? fallbackRoot
+        : isNonEmptyString(stored.deepseekWeightsRoot)
+          ? stored.deepseekWeightsRoot.trim()
+          : fallbackRoot,
     engineId: isNonEmptyString(urlEngine)
       ? urlEngine.trim()
       : isNonEmptyString(stored.engineId)
@@ -148,12 +176,8 @@ export function loadContractConfig(): ContractConfig {
       : isNonEmptyString(stored.opmlWorkerUrl)
         ? normalizeWorkerUrl(stored.opmlWorkerUrl)
         : DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl,
-    opmlModelSlot:
-      Number.isInteger(parsedModelSlot) && parsedModelSlot > 0
-        ? parsedModelSlot
-        : typeof stored.opmlModelSlot === "number" && stored.opmlModelSlot > 0
-          ? stored.opmlModelSlot
-          : DEFAULT_CONTRACT_CONFIG.opmlModelSlot,
+    opmlModelSlot: resolvedSlot,
+    ...(modelEndpoints ? { modelEndpoints } : {}),
     bitguardCartridgeId:
       Number.isInteger(parsedBitguard) && parsedBitguard > 0
         ? parsedBitguard

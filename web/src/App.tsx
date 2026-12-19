@@ -1,5 +1,5 @@
 import "./styles/starcast.css";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChats } from "./lib/useChats";
 import { InlinePanels, Sheet } from "./components/Controls";
 import { Star } from "./components/Icon";
@@ -17,7 +17,17 @@ import { ContractConfigDrawer } from "./components/ContractConfigDrawer";
 import { MppStreamWorkbench } from "./components/MppStreamWorkbench";
 import { TopInstrumentBar, WalletSheet } from "./components/TopInstrumentBar";
 import { TxLogDrawer } from "./components/TxLogDrawer";
-import { loadContractConfig, saveContractConfig } from "./config/contracts";
+import {
+  hasExplicitModelSlotParam,
+  loadContractConfig,
+  saveContractConfig,
+} from "./config/contracts";
+import {
+  MODEL_CATALOG,
+  findCatalogModel,
+  normalizeWorkerUrl,
+  resolveModelWorkerUrl,
+} from "./config/models";
 import { fetchMppInfo } from "./lib/mpp";
 import { fetchOpmlWorkerHealth } from "./lib/opmlWorker";
 import {
@@ -40,7 +50,9 @@ import {
 import type {
   CartridgeProbeState,
   ContractConfig,
+  EndpointProbeResult,
   MppProbeState,
+  OpmlModelConfig,
   OpmlProbeState,
   TxLogEntry,
   WalletMode,
@@ -55,6 +67,19 @@ const desktopQuery = "(min-width:1081px)";
 
 function errorText(reason: unknown) {
   return reason instanceof Error ? reason.message : String(reason);
+}
+
+function collectWorkerUrls(cfg: ContractConfig): string[] {
+  const seen = new Set<string>();
+  const add = (url?: string) => {
+    if (!url) return;
+    const norm = normalizeWorkerUrl(url);
+    if (norm) seen.add(norm);
+  };
+  add(resolveModelWorkerUrl(cfg, cfg.opmlModelSlot));
+  add(cfg.opmlWorkerUrl);
+  for (const url of Object.values(cfg.modelEndpoints ?? {})) add(url);
+  return [...seen];
 }
 const INITIAL_PROBE: CartridgeProbeState = {
   loading: true,
@@ -150,6 +175,9 @@ export function App() {
   }, []);
   const mppRequest = useRef(0);
   const judgeRequest = useRef(0);
+  const slotPinnedRef = useRef(hasExplicitModelSlotParam());
+  const configRef = useRef(config);
+  configRef.current = config;
   const [txLog, setTxLog] = useState<TxLogEntry[]>([]);
 
   const sessionKeypairRef = useRef<Keypair | null>(null);
@@ -219,21 +247,106 @@ export function App() {
   }, [config.rpcUrl, refreshBalanceForAddress]);
 
   // A slow RPC must not delay the provider availability or price display.
+  // Probe every configured provider endpoint in parallel so the model switcher shows live status per model.
   const runMppProbe = useCallback((cfg: ContractConfig) => {
     const request = ++mppRequest.current;
-    const apply = (update: Partial<MppProbeState>) => {
-      if (request === mppRequest.current) setMppProbe((prev) => ({ ...prev, ...update }));
+    const urls = collectWorkerUrls(cfg);
+    const activeUrl = resolveModelWorkerUrl(cfg, cfg.opmlModelSlot);
+    const initialEndpoints: Record<string, EndpointProbeResult> = {};
+    for (const url of urls) {
+      initialEndpoints[url] = { loading: true, checked: false, info: null, error: null };
+    }
+    setMppProbe({ ...INITIAL_MPP_PROBE, endpoints: initialEndpoints });
+    const apply = (updater: (prev: MppProbeState) => MppProbeState) => {
+      if (request === mppRequest.current) setMppProbe(updater);
     };
-    setMppProbe(INITIAL_MPP_PROBE);
-    void fetchMppInfo(cfg.opmlWorkerUrl).then(
-      (mppInfo) => apply({ infoLoading: false, infoChecked: true, mppInfo }),
-      (error) => apply({ infoLoading: false, infoChecked: true, infoError: errorText(error) }),
-    );
+    for (const url of urls) {
+      void fetchMppInfo(url).then(
+        (mppInfo) => {
+          apply((prev) => {
+            const endpoints = {
+              ...(prev.endpoints ?? {}),
+              [url]: { loading: false, checked: true, info: mppInfo, error: null },
+            };
+            const isActive = url === resolveModelWorkerUrl(configRef.current, configRef.current.opmlModelSlot);
+            return {
+              ...prev,
+              endpoints,
+              ...(isActive
+                ? { infoLoading: false, infoChecked: true, mppInfo, infoError: null }
+                : {}),
+            };
+          });
+          if (mppInfo.ready && Number.isInteger(mppInfo.model_slot) && mppInfo.model_slot > 0) {
+            void probeOpmlJudgeConfig(cfg, undefined, mppInfo.model_slot).then(
+              (modelCfg) => {
+                setOpmlProbe((prev) => ({
+                  ...prev,
+                  slotModels: { ...(prev.slotModels ?? {}), [mppInfo.model_slot]: modelCfg },
+                }));
+              },
+              () => {
+                // Non-fatal if a live gateway serves an unregistered slot.
+              },
+            );
+          }
+          if (
+            url === activeUrl &&
+            !slotPinnedRef.current &&
+            mppInfo.ready &&
+            Number.isInteger(mppInfo.model_slot) &&
+            mppInfo.model_slot > 0 &&
+            mppInfo.model_slot !== cfg.opmlModelSlot
+          ) {
+            setConfig((prev) => {
+              if (slotPinnedRef.current) return prev;
+              if (resolveModelWorkerUrl(prev, prev.opmlModelSlot) !== url) return prev;
+              if (prev.opmlModelSlot === mppInfo.model_slot) return prev;
+              if (resolveModelWorkerUrl(prev, mppInfo.model_slot) !== url) return prev;
+              return {
+                ...prev,
+                opmlModelSlot: mppInfo.model_slot,
+                deepseekWeightsRoot: mppInfo.weights_root || prev.deepseekWeightsRoot,
+              };
+            });
+          }
+        },
+        (error) => {
+          const msg = errorText(error);
+          apply((prev) => {
+            const endpoints = {
+              ...(prev.endpoints ?? {}),
+              [url]: { loading: false, checked: true, info: null, error: msg },
+            };
+            const isActive = url === resolveModelWorkerUrl(configRef.current, configRef.current.opmlModelSlot);
+            return {
+              ...prev,
+              endpoints,
+              ...(isActive
+                ? { infoLoading: false, infoChecked: true, mppInfo: null, infoError: msg }
+                : {}),
+            };
+          });
+        },
+      );
+    }
     void probeMppChannelFactory(cfg).then(
       ({ factoryConfig, channelCount }) =>
-        apply({ channelLoading: false, channelChecked: true, factoryConfig, channelCount }),
+        apply((prev) => ({
+          ...prev,
+          channelLoading: false,
+          channelChecked: true,
+          factoryConfig,
+          channelCount,
+          channelError: null,
+        })),
       (error) =>
-        apply({ channelLoading: false, channelChecked: true, channelError: errorText(error) }),
+        apply((prev) => ({
+          ...prev,
+          channelLoading: false,
+          channelChecked: true,
+          channelError: errorText(error),
+        })),
     );
   }, []);
 
@@ -283,17 +396,43 @@ export function App() {
   const runOpmlProbe = useCallback(async (cfg: ContractConfig, archive = false) => {
     const request = ++judgeRequest.current;
     setOpmlProbe(INITIAL_OPML_PROBE);
-    const [judge, arbiter, worker] = await Promise.allSettled([
-      probeOpmlJudgeConfig(cfg),
-      archive ? probeAiArbiter(cfg) : null,
-      archive ? fetchOpmlWorkerHealth(cfg.opmlWorkerUrl) : null,
+    const slots = [...new Set([cfg.opmlModelSlot, ...MODEL_CATALOG.map((m) => m.slot)])].filter(
+      (s) => Number.isInteger(s) && s > 0,
+    );
+    const [slotResults, arbiter, worker] = await Promise.all([
+      Promise.allSettled(slots.map((slot) => probeOpmlJudgeConfig(cfg, undefined, slot))),
+      archive
+        ? probeAiArbiter(cfg).then(
+            (value) => ({ status: "fulfilled" as const, value }),
+            (reason) => ({ status: "rejected" as const, reason }),
+          )
+        : Promise.resolve({ status: "fulfilled" as const, value: null }),
+      archive
+        ? fetchOpmlWorkerHealth(cfg.opmlWorkerUrl).then(
+            (value) => ({ status: "fulfilled" as const, value }),
+            (reason) => ({ status: "rejected" as const, reason }),
+          )
+        : Promise.resolve({ status: "fulfilled" as const, value: null }),
     ]);
     if (request !== judgeRequest.current) return;
-    setOpmlProbe({
+    const slotModels: Record<number, OpmlModelConfig> = {};
+    let activeJudgeConfig: OpmlModelConfig | null = null;
+    let activeJudgeError: string | null = null;
+    slots.forEach((slot, idx) => {
+      const res = slotResults[idx];
+      if (res.status === "fulfilled") {
+        slotModels[slot] = res.value;
+        if (slot === cfg.opmlModelSlot) activeJudgeConfig = res.value;
+      } else if (slot === cfg.opmlModelSlot) {
+        activeJudgeError = errorText(res.reason);
+      }
+    });
+    setOpmlProbe((prev) => ({
       judgeLoading: false,
       judgeChecked: true,
-      judgeConfig: judge.status === "fulfilled" ? judge.value : null,
-      judgeError: judge.status === "rejected" ? errorText(judge.reason) : null,
+      judgeConfig: activeJudgeConfig,
+      judgeError: activeJudgeError,
+      slotModels: { ...(prev.slotModels ?? {}), ...slotModels },
       arbiterLoading: false,
       arbiterChecked: archive,
       arbiterJudgeId: arbiter.status === "fulfilled" ? (arbiter.value?.judgeId ?? null) : null,
@@ -304,17 +443,85 @@ export function App() {
       workerChecked: archive,
       workerHealth: worker.status === "fulfilled" ? worker.value : null,
       workerError: worker.status === "rejected" ? errorText(worker.reason) : null,
-    });
+    }));
   }, []);
 
+  const mppProbeKey = useMemo(
+    () =>
+      JSON.stringify([
+        config.rpcUrl,
+        config.networkPassphrase,
+        config.mppChannelId,
+        ...collectWorkerUrls(config).sort(),
+      ]),
+    [config.rpcUrl, config.networkPassphrase, config.mppChannelId, config.opmlWorkerUrl, config.modelEndpoints],
+  );
   useEffect(() => {
-    runMppProbe(config);
-  }, [config, runMppProbe]);
+    runMppProbe(configRef.current);
+  }, [mppProbeKey, runMppProbe]);
+
   const archive = activeView === "archive";
+  const opmlProbeKey = useMemo(
+    () =>
+      JSON.stringify([
+        config.rpcUrl,
+        config.networkPassphrase,
+        config.opmlJudgeId,
+        config.aiArbiterId,
+        config.opmlWorkerUrl,
+        archive,
+      ]),
+    [config.rpcUrl, config.networkPassphrase, config.opmlJudgeId, config.aiArbiterId, config.opmlWorkerUrl, archive],
+  );
   useEffect(() => {
-    runOpmlProbe(config, archive);
-    if (archive) runCartridgeProbes(config);
-  }, [config, archive, runOpmlProbe, runCartridgeProbes]);
+    runOpmlProbe(configRef.current, archive);
+    if (archive) runCartridgeProbes(configRef.current);
+  }, [opmlProbeKey, archive, runOpmlProbe, runCartridgeProbes]);
+
+  // If the user switches to a custom on-chain slot not yet in slotModels, probe just that slot without flicker.
+  useEffect(() => {
+    const slot = config.opmlModelSlot;
+    if (!Number.isInteger(slot) || slot < 1) return;
+    if (!opmlProbe.judgeChecked || opmlProbe.slotModels?.[slot]) return;
+    let cancelled = false;
+    void probeOpmlJudgeConfig(configRef.current, undefined, slot).then(
+      (modelCfg) => {
+        if (cancelled) return;
+        setOpmlProbe((prev) => ({
+          ...prev,
+          slotModels: { ...(prev.slotModels ?? {}), [slot]: modelCfg },
+        }));
+      },
+      () => {
+        // Non-fatal; slot may not be registered on this judge contract.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [config.opmlModelSlot, opmlProbe.judgeChecked, opmlProbe.slotModels]);
+
+  const activeWorkerUrl = resolveModelWorkerUrl(config, config.opmlModelSlot);
+  const effectiveMppProbe = useMemo<MppProbeState>(() => {
+    const ep = mppProbe.endpoints?.[activeWorkerUrl];
+    if (!ep) return mppProbe;
+    return {
+      ...mppProbe,
+      infoLoading: ep.loading,
+      infoChecked: ep.checked,
+      mppInfo: ep.info,
+      infoError: ep.error,
+    };
+  }, [mppProbe, activeWorkerUrl]);
+
+  const effectiveOpmlProbe = useMemo<OpmlProbeState>(() => {
+    const slotCfg = opmlProbe.slotModels?.[config.opmlModelSlot];
+    if (slotCfg) return { ...opmlProbe, judgeConfig: slotCfg, judgeError: null };
+    if (opmlProbe.judgeConfig && opmlProbe.judgeConfig.modelSlot !== config.opmlModelSlot) {
+      return { ...opmlProbe, judgeConfig: null };
+    }
+    return opmlProbe;
+  }, [opmlProbe, config.opmlModelSlot]);
 
   const handleFundSessionWallet = useCallback(async () => {
     const kp = sessionKeypairRef.current ?? getOrCreateSessionKeypair();
@@ -523,20 +730,89 @@ export function App() {
   );
 
   const handleSaveConfig = (next: ContractConfig) => {
-    saveContractConfig(next);
-    setConfig(next);
+    if (next.opmlModelSlot !== config.opmlModelSlot) {
+      slotPinnedRef.current = true;
+    }
+    const preset = findCatalogModel(next.opmlModelSlot);
+    const slotModel = opmlProbe.slotModels?.[next.opmlModelSlot];
+    const normalized: ContractConfig = {
+      ...next,
+      opmlWorkerUrl: normalizeWorkerUrl(next.opmlWorkerUrl),
+      deepseekWeightsRoot:
+        next.opmlModelSlot !== config.opmlModelSlot
+          ? (slotModel?.modelWeightsRootHex ?? preset?.weightsRoot ?? next.deepseekWeightsRoot)
+          : next.deepseekWeightsRoot,
+    };
+    saveContractConfig(normalized);
+    configRef.current = normalized;
+    setConfig(normalized);
+    runMppProbe(normalized);
+    runOpmlProbe(normalized, archive);
   };
 
+  const handleSelectModel = useCallback(
+    (slot: number) => {
+      if (!Number.isInteger(slot) || slot < 1) return;
+      slotPinnedRef.current = true;
+      setConfig((prev) => {
+        const slotModel = opmlProbe.slotModels?.[slot];
+        const preset = findCatalogModel(slot);
+        const liveMatch = Object.values(mppProbe.endpoints ?? {}).find(
+          (ep) => ep.info?.ready && ep.info.model_slot === slot,
+        )?.info;
+        const nextRoot =
+          slotModel?.modelWeightsRootHex ??
+          liveMatch?.weights_root ??
+          preset?.weightsRoot ??
+          prev.deepseekWeightsRoot;
+        const next: ContractConfig = {
+          ...prev,
+          opmlModelSlot: slot,
+          deepseekWeightsRoot: nextRoot,
+        };
+        saveContractConfig(next);
+        return next;
+      });
+    },
+    [opmlProbe.slotModels, mppProbe.endpoints],
+  );
+
+  const handleSetModelEndpoint = useCallback((slot: number, rawUrl: string) => {
+    if (!Number.isInteger(slot) || slot < 1) return;
+    slotPinnedRef.current = true;
+    setConfig((prev) => {
+      const cleaned = normalizeWorkerUrl(rawUrl);
+      const shared = normalizeWorkerUrl(prev.opmlWorkerUrl);
+      const nextEndpoints = { ...(prev.modelEndpoints ?? {}) };
+      if (!cleaned || cleaned === shared) {
+        delete nextEndpoints[String(slot)];
+      } else {
+        nextEndpoints[String(slot)] = cleaned;
+      }
+      const hasAny = Object.keys(nextEndpoints).length > 0;
+      const next: ContractConfig = {
+        ...prev,
+        ...(hasAny ? { modelEndpoints: nextEndpoints } : { modelEndpoints: undefined }),
+      };
+      if (!hasAny) delete next.modelEndpoints;
+      saveContractConfig(next);
+      return next;
+    });
+  }, []);
+
   const handleReprobeAll = useCallback(() => {
-    runMppProbe(config);
-    runOpmlProbe(config, archive);
-  }, [config, archive, runMppProbe, runOpmlProbe]);
+    runMppProbe(configRef.current);
+    runOpmlProbe(configRef.current, archive);
+  }, [archive, runMppProbe, runOpmlProbe]);
 
   const refreshBalance = () => refreshBalanceForAddress(wallet.address, config.rpcUrl);
   const chat = useChats({
     config,
     wallet,
-    mppProbe,
+    mppProbe: effectiveMppProbe,
+    opmlProbe: effectiveOpmlProbe,
+    onSelectModel: handleSelectModel,
+    onSetModelEndpoint: handleSetModelEndpoint,
     getSignerOrAutoFund,
     getVoucherKeypair,
     recoveryKeys: {
@@ -567,7 +843,12 @@ export function App() {
   const thread = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
   const inline = desktop && activeView === "stream" && thread;
   const inspector =
-    inline && panel && panel !== "settle" && panel !== "topup" && panel !== "commands";
+    inline &&
+    panel &&
+    panel !== "settle" &&
+    panel !== "topup" &&
+    panel !== "commands" &&
+    panel !== "model";
   const pinned = inline && pin && panel !== "history" && (!inspector || wide);
   const searchChats = useCallback(() => {
     const search = document.querySelector<HTMLInputElement>(".sc-chats input[type=search]");
@@ -747,7 +1028,7 @@ export function App() {
                 wallet={wallet}
                 bitguardProbe={bitguardProbe}
                 tinystoryProbe={tinystoryProbe}
-                opmlProbe={opmlProbe}
+                opmlProbe={effectiveOpmlProbe}
                 getSignerOrAutoFund={getSignerOrAutoFund}
                 onBalanceRefresh={refreshBalance}
                 onLogTx={appendTxLog}
@@ -769,8 +1050,8 @@ export function App() {
               config={config}
               onClose={() => setPanel(null)}
               onSave={handleSaveConfig}
-              mpp={mppProbe}
-              opml={opmlProbe}
+              mpp={effectiveMppProbe}
+              opml={effectiveOpmlProbe}
               onReprobe={handleReprobeAll}
               locked={locked}
               busy={busy}
@@ -805,8 +1086,8 @@ export function App() {
               nav={nav}
               chat={chat}
               wallet={wallet}
-              mppProbe={mppProbe}
-              opmlProbe={opmlProbe}
+              mppProbe={effectiveMppProbe}
+              opmlProbe={effectiveOpmlProbe}
               reprobe={handleReprobeAll}
             />
           ) : null}

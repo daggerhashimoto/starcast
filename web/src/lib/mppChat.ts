@@ -8,7 +8,11 @@ import type {
   OpmlModelConfig,
   WalletSigner,
 } from "../types/soroban";
-import { DEFAULT_NETWORK_PASSPHRASE, formatStroopsToXlm } from "../config/contracts";
+import {
+  DEFAULT_NETWORK_PASSPHRASE,
+  formatStroopsToXlm,
+} from "../config/contracts";
+import { describeOnChainModel, resolveModelWorkerUrl } from "../config/models";
 import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
 import { invokeMppOpenChannel, probeOpmlJudgeConfig, sha256Hex } from "./stellar";
 import {
@@ -40,6 +44,8 @@ export interface ChatTurn {
   answer: string;
   tokens: number;
   rate: number;
+  modelSlot?: number;
+  modelLabel?: string;
   receipt?: MppStreamReceiptEvent;
 }
 
@@ -109,54 +115,85 @@ export async function openChatChannel({
 }: OpenParams): Promise<ChatChannel> {
   if (config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE)
     throw new Error("Select Stellar Testnet before opening a demo channel.");
+  const workerUrl = resolveModelWorkerUrl(config, config.opmlModelSlot);
   status("Checking the provider’s price…");
   const { challenge } = await probeMpp402Challenge(
-    config.opmlWorkerUrl,
+    workerUrl,
     "MPP channel discovery",
     maxTokens,
   );
   if (
     challenge.channel_contract_id !== config.mppChannelId ||
     challenge.opml_judge_id !== config.opmlJudgeId ||
+    !Number.isSafeInteger(challenge.model_slot) ||
+    challenge.model_slot < 1 ||
     challenge.model_slot !== config.opmlModelSlot ||
-    challenge.model_slot !== 3 ||
-    challenge.weights_root !== config.deepseekWeightsRoot ||
+    !/^[a-f0-9]{64}$/i.test(challenge.weights_root) ||
     !Number.isSafeInteger(challenge.price_per_token_stroops) ||
     challenge.price_per_token_stroops < 1
-  )
-    throw new Error("Gateway challenge differs from the configured Slot 3 contracts or price.");
+  ) {
+    if (
+      Number.isSafeInteger(challenge.model_slot) &&
+      challenge.model_slot > 0 &&
+      challenge.model_slot !== config.opmlModelSlot
+    ) {
+      throw new Error(
+        `Gateway is serving Model Slot #${challenge.model_slot}, not selected Slot #${config.opmlModelSlot}. Switch models or check the provider URL.`,
+      );
+    }
+    throw new Error("Gateway challenge differs from the configured Stellar contracts or price.");
+  }
   const price = BigInt(challenge.price_per_token_stroops);
   if (price !== expectedPrice) throw new PriceChange(expectedPrice, price);
   if (deposit < price) throw new Error("Deposit must cover at least one token.");
   status("Checking Testnet wallets and model weights…");
   const buyer = await getSignerOrAutoFund(status);
-  const model = await probeOpmlJudgeConfig(config, buyer.address);
+  const model = await probeOpmlJudgeConfig(config, buyer.address, challenge.model_slot);
   if (
-    model.modelWeightsRootHex !== challenge.weights_root ||
-    model.numLayers !== 48 ||
-    model.dModel !== 2048 ||
+    model.modelSlot !== challenge.model_slot ||
+    model.modelWeightsRootHex.toLowerCase() !== challenge.weights_root.toLowerCase() ||
+    model.numLayers < 1 ||
+    model.dModel < 1 ||
     model.quantScheme !== 1
   )
     throw new Error("Provider weights or dimensions differ from the on-chain model.");
-  const before = await balances(config, buyer, provider);
+  const channelConfig: ContractConfig = {
+    ...config,
+    opmlWorkerUrl: workerUrl,
+    opmlModelSlot: model.modelSlot,
+    deepseekWeightsRoot: model.modelWeightsRootHex,
+  };
+  const before = await balances(channelConfig, buyer, provider);
   for (const role of ["buyer", "provider"] as const) {
     if (before[role] !== null) continue;
     status(`Funding Testnet ${role} via Friendbot…`);
     const signer = role === "buyer" ? buyer : provider;
-    before[role] = (await fundWithFriendbot(signer.address, config)).balanceStroops;
+    before[role] = (await fundWithFriendbot(signer.address, channelConfig)).balanceStroops;
     if (before[role] === null) throw new Error(`Could not confirm ${role} funding. Try again.`);
   }
   status(`Opening a channel with ${formatStroopsToXlm(deposit)} test XLM…`);
   const { channelId, meta } = await invokeMppOpenChannel({
-    config,
+    config: channelConfig,
     client: buyer.address,
     clientEd25519PkHex: getKeypairEd25519PkHex(key),
     provider: provider.address,
+    modelSlot: model.modelSlot,
     depositStroops: deposit,
     pricePerTokenStroops: price,
     signer: buyer,
   });
-  return { channelId, config, model, buyer, provider, key, deposit, price, opening: meta, before };
+  return {
+    channelId,
+    config: channelConfig,
+    model,
+    buyer,
+    provider,
+    key,
+    deposit,
+    price,
+    opening: meta,
+    before,
+  };
 }
 
 // Allocate sequence numbers synchronously, serialize delivery independently of
@@ -242,13 +279,16 @@ export async function streamTurn({
   update,
   status,
 }: StreamParams) {
-  const { channelId, config, deposit, price, key } = channel;
+  const { channelId, config, deposit, price, key, model } = channel;
+  const turnModel = describeOnChainModel(model);
   const turn: ChatTurn = {
     prompt: messages[messages.length - 1].content,
     streamId: "",
     answer: "",
     tokens: 0,
     rate: 0,
+    modelSlot: model.modelSlot,
+    modelLabel: turnModel.name,
   };
   const { meta, receipt } = await streamMppInference({
     workerUrl: config.opmlWorkerUrl,
@@ -320,7 +360,7 @@ export async function streamTurn({
     receipt.channel_cumulative_amount_stroops !== receipt.cumulative_amount_stroops ||
     receipt.weights_root !== meta.weights_root ||
     receipt.model_slot !== meta.model_slot ||
-    receipt.layer_hashes.length !== 48 ||
+    receipt.layer_hashes.length !== channel.model.numLayers ||
     !/^[a-f0-9]{64}$/.test(receipt.trace_root) ||
     receipt.full_text !== turn.answer.trim() ||
     receipt.response_hash !== (await sha256Hex(receipt.full_text))

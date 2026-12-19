@@ -52,7 +52,13 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
             style={{ animationDelay: n * (receipt ? 12 : -72) + "ms" }}
             d={`M${1 + n * 4.6} 18.5l3.75-15`}
             stroke={
-              mismatch && Math.floor((receipt.tampered_layer ?? 0) / 3) === n
+              mismatch &&
+              Math.min(
+                15,
+                Math.floor(
+                  ((receipt.tampered_layer ?? 0) * 16) / Math.max(1, receipt.layer_hashes.length),
+                ),
+              ) === n
                 ? "#ffb885"
                 : "currentColor"
             }
@@ -94,11 +100,17 @@ function Balance({ value }: { value: bigint }) {
   );
 }
 
-function Assistant({ working = false }: { working?: boolean }) {
+function Assistant({
+  working = false,
+  modelLabel,
+}: {
+  working?: boolean;
+  modelLabel: string;
+}) {
   return (
     <h3 className={`sc-assistant${working ? " is-working" : ""}`}>
       <Star size={24} />
-      Starcast <span>Qwen3 30B</span>
+      Starcast <span>{modelLabel}</span>
     </h3>
   );
 }
@@ -196,7 +208,7 @@ function Conversation({
               <div className="sc-user">
                 <p dir="auto">{turn.prompt}</p>
               </div>
-              <Assistant />
+              <Assistant modelLabel={turn.modelLabel ?? chat.activeModel.shortName} />
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
@@ -246,7 +258,10 @@ function Conversation({
                     </div>
                   </div>
                 )}
-                <Assistant working={streaming} />
+                <Assistant
+                  working={streaming}
+                  modelLabel={turn.modelLabel ?? chat.activeModel.shortName}
+                />
                 {turn.answer ? (
                   <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                     <Answer text={turn.answer} streaming={streaming} />
@@ -332,7 +347,7 @@ function Conversation({
                   <p dir="auto">{chat.pendingPrompt}</p>
                 </div>
               )}
-              <Assistant working />
+              <Assistant working modelLabel={chat.activeModel.shortName} />
               <div className="sc-progress">
                 <Icon name="loading" className="sc-spin" size={16} />
                 {chat.status || "Connecting…"}
@@ -373,7 +388,7 @@ function Thread({
     chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
   return (
     <section className="sc-live" aria-busy={chat.busy}>
-      <h1 className="sr-only">Chat with Qwen3</h1>
+      <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
       <div className="sc-chat-bar">
         <button
           className="sc-channel-key"

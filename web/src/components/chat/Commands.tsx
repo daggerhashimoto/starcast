@@ -34,7 +34,12 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
       terms: "tokens budget",
       run: () => nav.show("settings"),
     },
-    { label: "Model and provider", icon: "model", terms: "pricing", run: () => nav.show("model") },
+    {
+      label: "Model and provider",
+      icon: "model",
+      terms: "pricing switch slot qwen abliterated",
+      run: () => nav.show("model"),
+    },
     { label: "Wallet", icon: "wallet", terms: "freighter balance", run: () => nav.show("wallet") },
     { label: "Activity", icon: "ledger", terms: "transactions", run: () => nav.show("activity") },
     { label: "Orbit menu", icon: "orbit", run: () => nav.show("orbit") },
@@ -53,13 +58,36 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
       run: () => nav.show("privacy"),
     },
   ];
-  if (!chat.busy)
+  if (!chat.busy) {
     commands.splice(1, 0, {
       label: "New chat",
       icon: "compose",
       keys: modifier + " Shift O",
       run: nav.newChat,
     });
+    const modelSwitches: Command[] = chat.modelOptions
+      .filter((option) => !option.selected)
+      .map((option) => ({
+        label: chat.current.channel
+          ? `New chat with ${option.descriptor.name} (Slot #${option.slot})`
+          : `Switch to ${option.descriptor.name} (Slot #${option.slot})`,
+        icon: "model",
+        terms: `model switch slot ${option.slot} ${option.descriptor.modelId} ${option.descriptor.badge}`,
+        run: () => {
+          if (chat.current.channel) {
+            chat.newChatWithModel(option.slot);
+            nav.go("stream");
+          } else {
+            chat.selectModel(option.slot);
+            nav.show(null);
+          }
+        },
+      }));
+    const modelIndex = commands.findIndex((c) => c.label === "Model and provider");
+    if (modelIndex >= 0 && modelSwitches.length) {
+      commands.splice(modelIndex + 1, 0, ...modelSwitches);
+    }
+  }
   if (nav.togglePin)
     commands.splice(2, 0, {
       label: nav.pinned ? "Collapse sidebar" : "Pin sidebar",

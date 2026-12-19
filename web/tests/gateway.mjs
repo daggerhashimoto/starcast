@@ -4,6 +4,26 @@ import { createServer } from "vite";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 
+export const SLOT_3_MODEL = {
+  model_slot: 3,
+  model_id: "Qwen/Qwen3-30B-A3B-Instruct-2507",
+  num_layers: 48,
+  d_model: 2048,
+  quant_scheme: 1,
+  weights_root: "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
+  gpu_name: "NVIDIA L4 (fixture)",
+};
+
+export const SLOT_4_MODEL = {
+  model_slot: 4,
+  model_id: "huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+  num_layers: 40,
+  d_model: 5120,
+  quant_scheme: 1,
+  weights_root: "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
+  gpu_name: "NVIDIA L4 (Slot 4 fixture)",
+};
+
 export async function launchTestServer() {
   const state = {};
   const reset = () =>
@@ -18,6 +38,8 @@ export async function launchTestServer() {
       delay: 0,
       wrongHash: false,
       price: 1000,
+      model: { ...SLOT_3_MODEL },
+      slot4Price: 1500,
     });
   reset();
   const vite = await createServer({
@@ -36,19 +58,26 @@ export async function launchTestServer() {
               res.setHeader("Content-Type", "text/javascript");
               return res.end('export * from "/tests/ledger.mjs"');
             }
+            if (pathname.startsWith("/slot4/api/")) {
+              respond(pathname.slice(6), req, res, SLOT_4_MODEL, state.slot4Price, state.slot4Price).catch(
+                (e) => res.destroy(e),
+              );
+              return;
+            }
             if (!pathname.startsWith("/api/")) return next();
-            respond(pathname, req, res).catch((e) => res.destroy(e));
+            respond(pathname, req, res, state.model, 1000, state.price).catch((e) =>
+              res.destroy(e),
+            );
           });
         },
       },
     ],
   });
   const { DEFAULT_CONTRACT_CONFIG: config } = await vite.ssrLoadModule("/src/config/contracts.ts");
-  const model = { model_slot: 3, weights_root: config.deepseekWeightsRoot };
   await vite.listen();
   const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
 
-  async function respond(path, req, res) {
+  async function respond(path, req, res, activeModel, infoPrice, challengePrice) {
     let body = "";
     for await (const chunk of req) body += chunk;
     const p = JSON.parse(body || "{}");
@@ -58,7 +87,12 @@ export async function launchTestServer() {
     };
     if (path === "/api/opml/health") return json({ ready: true });
     if (path === "/api/mpp/info")
-      return json({ ready: true, mock_mode: true, price_per_token_stroops: 1000, ...model });
+      return json({
+        ready: true,
+        mock_mode: true,
+        price_per_token_stroops: infoPrice,
+        ...activeModel,
+      });
     if (path.startsWith("/api/mpp/dispute-bundle/"))
       return json(state.bundles.get(path.split("/").at(-1)));
     if (path.endsWith("/stop")) {
@@ -93,8 +127,8 @@ export async function launchTestServer() {
           mpp_challenge: {
             channel_contract_id: config.mppChannelId,
             opml_judge_id: config.opmlJudgeId,
-            price_per_token_stroops: state.price,
-            ...model,
+            price_per_token_stroops: challengePrice,
+            ...activeModel,
           },
         },
         402,
@@ -106,7 +140,7 @@ export async function launchTestServer() {
     const stream_id = "fixture-" + state.streams.length;
     const prior = p.expected_prior_channel_tokens;
     const meta = {
-      ...model,
+      ...activeModel,
       stream_id,
       channel_id: p.channel_id,
       turn_index: state.streams.filter((s) => s.channel_id === p.channel_id).length,
@@ -142,7 +176,9 @@ export async function launchTestServer() {
       if (state.delay) await delay(state.delay);
     }
     const total = prior + turn_tokens;
-    const layer_hashes = Array.from({ length: 48 }, (_, i) => hash(String(i)));
+    const layer_hashes = Array.from({ length: activeModel.num_layers ?? 48 }, (_, i) =>
+      hash(String(i)),
+    );
     const receipt = {
       ...meta,
       full_text: full_text.trim(),

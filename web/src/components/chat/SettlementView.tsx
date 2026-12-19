@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { describeOnChainModel } from "../../config/models";
 import type { ChatController } from "../../lib/useChats";
 import { CopyButton, Fact, TxLink } from "../Controls";
 import { Icon } from "../Icon";
@@ -250,7 +251,7 @@ export function SettlementView({
           </ol>
           {dispute && state?.dispute && (
             <div className="sc-stack">
-              <LayerTrace bounds={bounds} layer={layer} />
+              <LayerTrace bounds={bounds} layer={layer} count={channel?.model.numLayers ?? 48} />
               <p className="sc-small">
                 Round {rounds} · Active range L{bounds?.lo}–L{bounds?.hi}
               </p>
@@ -266,10 +267,16 @@ export function SettlementView({
                 <Icon name={dispute ? "disputedRow" : "proof"} size={20} />
                 {dispute ? "Dispute result" : "Model trace"}
               </h2>
-              <span className="sc-small">Qwen3 30B</span>
+              <span className="sc-small">
+                {example
+                  ? "Qwen3 30B-A3B"
+                  : channel
+                    ? `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
+                    : "Qwen3"}
+              </span>
             </div>
             <div className="sc-trace-data">
-              <LayerTrace layer={layer} />
+              <LayerTrace layer={layer} count={channel?.model.numLayers ?? 48} />
               <dl>
                 {dispute ? (
                   <>

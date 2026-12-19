@@ -44,14 +44,40 @@ export const probeMppChannelFactory = async () => ({
   factoryConfig: {},
   channelCount: channels.size,
 });
-export const probeOpmlJudgeConfig = async (config) => ({
-  modelWeightsRootHex: config.deepseekWeightsRoot,
-  modelSlot: 3,
-  numLayers: 48,
-  dModel: 2048,
-  quantScheme: 1,
-  minStakeStroops: 100000000n,
-});
+const SLOT_MODELS = {
+  3: {
+    modelSlot: 3,
+    modelId: "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    modelWeightsRootHex: "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
+    numLayers: 48,
+    dModel: 2048,
+    quantScheme: 1,
+    minStakeStroops: 100000000n,
+  },
+  4: {
+    modelSlot: 4,
+    modelId: "huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+    modelWeightsRootHex: "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
+    numLayers: 40,
+    dModel: 5120,
+    quantScheme: 1,
+    minStakeStroops: 100000000n,
+  },
+};
+export const probeOpmlJudgeConfig = async (config, _source, modelSlotOverride) => {
+  const slot = modelSlotOverride ?? config.opmlModelSlot ?? 3;
+  const preset = SLOT_MODELS[slot];
+  if (preset) return { ...preset };
+  return {
+    modelWeightsRootHex: config.deepseekWeightsRoot,
+    modelSlot: slot,
+    modelId: `opml-slot-${slot}`,
+    numLayers: 48,
+    dModel: 2048,
+    quantScheme: 1,
+    minStakeStroops: 100000000n,
+  };
+};
 export async function invokeMppOpenChannel({
   config,
   client,
@@ -84,10 +110,16 @@ export async function invokeMppTopUp({ channelId, extraDepositStroops }) {
 }
 export const invokeMppVerifyVoucherReadonly = async () => ({ valid: true, meta: meta(true) });
 export const invokeMppGetChannel = async ({ channelId }) => ({ channel: channels.get(channelId) });
-export async function invokeOpmlSubmitInference({ traceRootHex, responseHashHex }) {
+export async function invokeOpmlSubmitInference({
+  config,
+  modelSlot,
+  traceRootHex,
+  responseHashHex,
+}) {
   testLedger.jobs++;
   const jobId = BigInt(jobs.size + 1);
-  jobs.set(jobId, { traceRootHex, responseHashHex, status: "Pending" });
+  const slot = modelSlot ?? config?.opmlModelSlot ?? 3;
+  jobs.set(jobId, { modelSlot: slot, traceRootHex, responseHashHex, status: "Pending" });
   return { jobId, meta: meta() };
 }
 export async function invokeMppInitiateClose({
@@ -128,7 +160,8 @@ export async function invokeMppSettleChannel({ channelId }) {
 export async function invokeOpmlOpenDispute({ jobId }) {
   const job = jobs.get(jobId);
   job.status = "Disputed";
-  job.dispute = { lo: 0, hi: 47, round: 0 };
+  const numLayers = SLOT_MODELS[job.modelSlot]?.numLayers ?? 48;
+  job.dispute = { lo: 0, hi: numLayers - 1, round: 0 };
   return { dispute: job.dispute, meta: meta() };
 }
 export async function invokeOpmlWorkerCommitMid({ jobId, midLayerHashHex }) {

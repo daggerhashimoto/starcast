@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { formatStroopsToXlm as xlm, truncateId } from "../../config/contracts";
+import { describeOnChainModel } from "../../config/models";
 import type { ChatController } from "../../lib/useChats";
 import type { MppSignedVoucher } from "../../types/soroban";
 import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
@@ -64,6 +65,7 @@ export function ReplyReceipt({ chat, nav }: Props) {
         v.isFinal &&
         v.cumulativeTokens === r.channel_cumulative_tokens,
     );
+  const modelDesc = describeOnChainModel(channel.model);
   return (
     <Sheet title="Reply receipt" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
       <div className="sc-split sc-caption">
@@ -71,7 +73,7 @@ export function ReplyReceipt({ chat, nav }: Props) {
           Channel #{String(channel.channelId)} <span className="sc-sep">/</span> Reply{" "}
           {r.turn_index}
         </span>
-        Qwen3 30B
+        {modelDesc.shortName} · Slot #{r.model_slot}
       </div>
       <div className="sc-ticket">
         <h3>
@@ -88,10 +90,11 @@ export function ReplyReceipt({ chat, nav }: Props) {
         </div>
         <LayerTrace
           layer={r.bait_and_switch_tampered ? (r.tampered_layer ?? undefined) : undefined}
+          count={r.layer_hashes.length}
         />
         <p>
-          The final voucher links the reply to these 48 layer hashes. It records what the provider
-          returned.
+          The final voucher links the reply to these {r.layer_hashes.length} layer hashes. It
+          records what the provider returned.
         </p>
         {r.bait_and_switch_tampered && (
           <p className="sc-gold sc-row">
@@ -206,6 +209,7 @@ function Voucher({
               <Hash label="Response hash" value={v.responseHashHex} />
               {r && (
                 <>
+                  <Fact label="Model slot">#{r.model_slot}</Fact>
                   <Hash label="Prompt hash" value={r.prompt_hash} />
                   <Hash label="Weights root" value={r.weights_root} />
                 </>
@@ -213,7 +217,7 @@ function Voucher({
             </dl>
             {r && (
               <CopyButton
-                label="Copy 48 layer hashes"
+                label={`Copy ${r.layer_hashes.length} layer hashes`}
                 value={r.layer_hashes.join("\n")}
                 showLabel
               />

@@ -4,6 +4,7 @@ import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
 import { PriceReview, SensitiveReview, FirstMessage, amount } from "./FirstMessage";
+import { ModelDropdown } from "./ModelDropdown";
 import type { DraftActions } from "./useDraftActions";
 import type { Navigation } from "./navigation";
 
@@ -130,7 +131,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
     chat.send(!channel ? chat.price : undefined);
   }
   function submit() {
-    if (chat.busy || offline || chat.checking) return;
+    if (chat.busy || offline || !!chat.slotMismatch || chat.checking) return;
     if (chat.guarded) {
       setDialog("sensitive");
       return;
@@ -149,6 +150,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
     chat.busy ||
     chat.checking ||
     offline ||
+    !!chat.slotMismatch ||
     !draft.trim() ||
     (!home && !chat.canSend && !chat.guarded);
   const unavailable = offline && (
@@ -223,6 +225,10 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
             chat={chat}
             onClose={close}
             confirm={send}
+            onSwitchModel={() => {
+              close();
+              nav.show("model");
+            }}
           />
         )
       )}
@@ -239,7 +245,61 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
       )}
       <div className="sc-notices">
         {editor.undo}
-        {offline ? (
+        {chat.slotMismatch ? (
+          <div className="sc-recovery" role="alert">
+            <strong>
+              <Icon name="attention" size={16} />
+              {channel
+                ? `Channel #${String(channel.channelId)} is bound to ${chat.activeModel.shortName} (Slot #${chat.activeModel.slot})`
+                : `Gateway is serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot})`}
+            </strong>
+            <p>
+              {channel
+                ? `This gateway is now serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot}). Start or branch a chat to use it, or settle this channel.`
+                : `Selected ${chat.activeModel.name} (Slot #${chat.activeModel.slot}). ${draft ? "Your draft is here. " : ""}Switch to the live model or set a dedicated provider URL.`}
+            </p>
+            <div className="sc-row">
+              {!channel ? (
+                <button
+                  className="sc-text-action"
+                  onClick={() => chat.selectModel(chat.slotMismatch!.slot)}
+                >
+                  <Icon name="model" size={15} />
+                  Use {chat.slotMismatch.shortName}
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="sc-text-action"
+                    onClick={() => {
+                      chat.newChatWithModel(chat.slotMismatch!.slot);
+                      nav.go("stream");
+                    }}
+                  >
+                    <Icon name="compose" size={15} />
+                    New chat with {chat.slotMismatch.shortName}
+                  </button>
+                  {chat.current.turns.length > 0 && (
+                    <button
+                      className="sc-text-action"
+                      onClick={() => {
+                        chat.branchWithModel(chat.slotMismatch!.slot);
+                        nav.go("stream");
+                      }}
+                    >
+                      <Icon name="branch" size={15} />
+                      Branch to {chat.slotMismatch.shortName}
+                    </button>
+                  )}
+                </>
+              )}
+              <button className="sc-text-action" onClick={() => nav.show("model")}>
+                Models &amp; endpoints
+                <Icon name="down" className="sc-next" size={12} />
+              </button>
+            </div>
+          </div>
+        ) : offline ? (
           !home && unavailable
         ) : syncPending ? (
           <div className="sc-recovery" role="status">
@@ -297,7 +357,7 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
         <div className="sc-entry">
           <div className="sc-writing">
             <textarea
-              aria-label="Message Qwen3"
+              aria-label={`Message ${chat.activeModel.name}`}
               ref={input}
               rows={1}
               maxLength={12000}
@@ -337,17 +397,13 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
             <div
               className={home && budget.length > 4 ? "sc-options has-precise-budget" : "sc-options"}
             >
-              <button
-                title={offline ? "Provider offline · View details" : "Model and provider"}
-                onClick={() => nav.show("model")}
-              >
-                {!wideBudget && <Icon name="model" size={19} />}
-                Qwen3
-                <small className={offline ? "sc-offline" : undefined}>
-                  {offline ? "Offline" : "30B"}
-                </small>
-                <Icon name="down" size={13} />
-              </button>
+              <ModelDropdown
+                chat={chat}
+                nav={nav}
+                home={home}
+                offline={offline}
+                compactIcon={wideBudget}
+              />
               <i className="sc-divider" />
               {home && (
                 <>
@@ -417,7 +473,9 @@ export function Composer({ chat, nav, home = false, editor, offline, onFirstSend
             ? chat.rateLabel + " / token"
             : chat.checking
               ? "Checking rate…"
-              : "Rate unavailable"}
+              : chat.slotMismatch
+                ? `Slot #${chat.slotMismatch.slot} live · Switch model`
+                : "Rate unavailable"}
         </button>
         <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
           <Icon name="guard" size={16} />

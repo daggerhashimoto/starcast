@@ -18,7 +18,7 @@ interface Props {
 
 type Field = Exclude<
   keyof ContractConfig,
-  "networkPassphrase" | "friendbotUrl" | "deepseekWeightsRoot"
+  "networkPassphrase" | "friendbotUrl" | "deepseekWeightsRoot" | "modelEndpoints"
 >;
 export function ContractConfigDrawer({
   config,
@@ -34,7 +34,14 @@ export function ContractConfigDrawer({
   const [problem, setProblem] = useState("");
   const [saved, setSaved] = useState(false);
   const [preview, setPreview] = useState(false);
-  const dirty = Object.entries(draft).some(([k, v]) => config[k as keyof ContractConfig] !== v);
+  const dirty = (Object.keys(draft) as (keyof ContractConfig)[]).some((k) => {
+    if (k === "modelEndpoints") {
+      return (
+        JSON.stringify(draft.modelEndpoints ?? {}) !== JSON.stringify(config.modelEndpoints ?? {})
+      );
+    }
+    return config[k] !== draft[k];
+  });
   const loading = mpp.infoLoading || mpp.channelLoading || opml.judgeLoading;
   const available = providerRate(mpp.mppInfo) > 0n;
   const connected = available && mpp.factoryConfig && opml.judgeConfig;
@@ -78,7 +85,8 @@ export function ContractConfigDrawer({
     if (busy) return;
     const next = { ...draft };
     for (const key of Object.keys(next) as (keyof ContractConfig)[]) {
-      const value = String(next[key]).trim();
+      if (key === "modelEndpoints") continue;
+      const value = String(next[key] ?? "").trim();
       if (
         key === "opmlModelSlot" ||
         key === "bitguardCartridgeId" ||
@@ -110,14 +118,13 @@ export function ContractConfigDrawer({
         <section className="sc-probes">
           <h3>Saved connections</h3>
           <dl>
-            <Fact label="Qwen3 gateway">
+            <Fact label="Model gateway">
               {mpp.infoLoading
                 ? "Checking…"
                 : !available
                   ? "Unavailable"
-                  : mpp.mppInfo?.mock_mode
-                    ? "Test fixture"
-                    : "Ready"}
+                  : (mpp.mppInfo?.mock_mode ? "Test fixture" : "Ready") +
+                    (mpp.mppInfo?.model_slot ? ` · Slot #${mpp.mppInfo.model_slot}` : "")}
             </Fact>
             <Fact label="Payment channel">
               {mpp.channelLoading ? "Checking…" : mpp.factoryConfig ? "Connected" : "Unavailable"}
@@ -166,7 +173,8 @@ export function ContractConfigDrawer({
           {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
           {field("opmlModelSlot", "Model slot", "number")}
           <p className="sc-small">
-            Qwen3 chat requires slot 3. Other slots are available for archived workbenches.
+            Use the model picker to switch registered slots (such as Slot #3 for Qwen3 30B-A3B or
+            Slot #4 for Qwen3 14B Abliterated) or set per-model provider URLs.
           </p>
           <div className="sc-field">
             <span>Network passphrase</span>

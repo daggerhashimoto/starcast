@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { channelBalance, chatTitle, type ChatController } from "../../lib/useChats";
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { describeOnChainModel } from "../../config/models";
 import { PanelLink } from "../Controls";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
@@ -169,15 +170,22 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                                   (match.index < c.context.length ? 0 : c.context.length)}
                               </span>
                             )}
-                            {c.channel
-                              ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : "Settled"}`
-                              : c.draft
-                                ? "Draft"
-                                : c.context.length
-                                  ? c.source
-                                    ? "Branch"
-                                    : "Saved conversation"
-                                  : "Empty"}
+                            <span>
+                              {c.channel
+                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : "Settled"}`
+                                : c.draft
+                                  ? "Draft"
+                                  : c.context.length
+                                    ? c.source
+                                      ? "Branch"
+                                      : "Saved conversation"
+                                    : "Empty"}
+                            </span>
+                            {c.channel && (
+                              <span className="sc-chat-model">
+                                {describeOnChainModel(c.channel.model).shortName}
+                              </span>
+                            )}
                           </small>
                         </button>
                         {!match && (

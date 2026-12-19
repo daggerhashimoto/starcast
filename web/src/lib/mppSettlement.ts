@@ -58,8 +58,8 @@ export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamRe
     b.worker_trace_root !== receipt.trace_root ||
     b.prompt_hash !== receipt.prompt_hash ||
     b.response_hash !== receipt.response_hash ||
-    b.worker_layer_hashes.length !== 48 ||
-    b.honest_layer_hashes.length !== 48 ||
+    b.worker_layer_hashes.length !== channel.model.numLayers ||
+    b.honest_layer_hashes.length !== channel.model.numLayers ||
     b.fraud_proof.layer_idx !== receipt.tampered_layer ||
     b.fraud_proof.row_idx !== receipt.tampered_row ||
     b.worker_layer_hashes.some(
@@ -181,7 +181,7 @@ export async function settleChat(
       });
     };
     if (job.status === "Pending") {
-      status("Opening the 48-layer dispute…");
+      status(`Opening the ${model.numLayers}-layer dispute…`);
       const opened = await invokeOpmlOpenDispute({
         config,
         jobId,

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ReplyReceipt, Vouchers } from "./ReceiptPanels";
 import { DepositSheet } from "./FirstMessage";
 import { providerRate } from "../../lib/mpp";
@@ -8,14 +8,14 @@ import {
   stellarExpertAccountUrl,
   truncateId,
 } from "../../config/contracts";
-import type { ChatController } from "../../lib/useChats";
+import { describeGatewayInfo, normalizeWorkerUrl } from "../../config/models";
+import type { ChatController, ModelOption } from "../../lib/useChats";
 import type { MppProbeState, OpmlProbeState, WalletState } from "../../types/soroban";
 import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet, TxLink } from "../Controls";
 import { Icon } from "../Icon";
 import { amount, ChatError } from "./Composer";
 import { ChatList } from "./ChatList";
 import { Commands } from "./Commands";
-import { ModelOptic } from "./ModelOptic";
 import type { Navigation, Panel } from "./navigation";
 
 interface Props {
@@ -48,6 +48,9 @@ function Channel({ chat, nav, wallet }: Props) {
         />
       </div>
       <dl>
+        <Fact label="Model">
+          {chat.activeModel.name} · Slot #{channel.model.modelSlot}
+        </Fact>
         <Fact label="Total deposit">{xlm(chat.deposit)} XLM</Fact>
         <Fact label="Metered cost">{xlm(chat.spent)} XLM</Fact>
         <Fact label="Conversation">
@@ -113,45 +116,447 @@ function Channel({ chat, nav, wallet }: Props) {
   );
 }
 
-function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
-  const model = chat.current.channel?.model ?? opmlProbe.judgeConfig;
-  const info = chat.info;
-  const root = model?.modelWeightsRootHex ?? chat.config.deepseekWeightsRoot;
-  const buyer = chat.current.channel?.buyer.address ?? wallet.address;
-  const loading = mppProbe.infoLoading;
-  const pinned = !!chat.current.channel && !info && !!mppProbe.mppInfo;
-  const available = providerRate(info) > 0n;
-  const status = pinned
-    ? "Original provider"
-    : loading
+function optionStatusLabel(option: ModelOption, pinned: boolean) {
+  if (pinned) return "Original provider";
+  if (option.status === "checking") return "Checking…";
+  if (option.status === "mismatch" && option.endpointInfo)
+    return `Slot #${option.endpointInfo.model_slot} live`;
+  if (option.status !== "ready") return "Unavailable";
+  if (option.liveInfo?.mock_mode) return "Preview";
+  return "Ready";
+}
+
+function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
+  const channel = chat.current.channel;
+  const [pendingSlot, setPendingSlot] = useState<number | null>(null);
+  const [editingUrl, setEditingUrl] = useState(false);
+  const [urlDraft, setUrlDraft] = useState("");
+  const [urlError, setUrlError] = useState("");
+  const endpointRef = useRef<HTMLDivElement>(null);
+
+  const activeOption = chat.modelOptions.find((m) => m.selected) ?? chat.modelOptions[0];
+  const pendingOption =
+    pendingSlot !== null ? (chat.modelOptions.find((m) => m.slot === pendingSlot) ?? null) : null;
+  const inspected = pendingOption ?? activeOption;
+
+  useEffect(() => {
+    if (!channel && pendingSlot !== null) setPendingSlot(null);
+  }, [channel, pendingSlot]);
+
+  useEffect(() => {
+    setEditingUrl(false);
+    setUrlError("");
+  }, [inspected?.slot]);
+
+  if (!inspected) return null;
+
+  const { descriptor, onChain, liveInfo, endpointInfo } = inspected;
+  const slot = inspected.slot;
+  const layers = descriptor.numLayers;
+  const dModel = descriptor.dModel;
+  const root =
+    liveInfo?.weights_root ??
+    onChain?.modelWeightsRootHex ??
+    descriptor.weightsRoot ??
+    chat.config.deepseekWeightsRoot;
+  const onChainVerified =
+    !!onChain &&
+    !!liveInfo &&
+    onChain.modelSlot === liveInfo.model_slot &&
+    onChain.modelWeightsRootHex.toLowerCase() === liveInfo.weights_root.toLowerCase() &&
+    onChain.numLayers === liveInfo.num_layers &&
+    onChain.dModel === liveInfo.d_model;
+  const buyer = channel?.buyer.address ?? wallet.address;
+  const loading = inspected.loading;
+  const pinned =
+    inspected.boundToChannel &&
+    !liveInfo &&
+    !!mppProbe.mppInfo &&
+    normalizeWorkerUrl(channel!.config.opmlWorkerUrl) !==
+      normalizeWorkerUrl(chat.config.opmlWorkerUrl);
+  const available = providerRate(liveInfo) > 0n;
+  const status = optionStatusLabel(inspected, pinned);
+  const mismatchModel =
+    inspected.status === "mismatch" && endpointInfo ? describeGatewayInfo(endpointInfo) : null;
+  const rateText = inspected.priceStroops
+    ? `${xlm(inspected.priceStroops)} XLM`
+    : inspected.status === "checking"
       ? "Checking…"
-      : !available
-        ? "Unavailable"
-        : info?.mock_mode
-          ? "Preview"
-          : "Ready";
+      : mismatchModel
+        ? `Slot #${mismatchModel.slot} live`
+        : "Unavailable";
   const command = `node cli/dist/index.js stream \\
   --provider "\${SC_PROVIDER:?}" \\
   --budget ${amount(chat.deposit)} --max-tokens ${chat.current.settings.maxTokens} \\
   --prompt "\${SC_PROMPT:?}"`;
+
+  function handleOptionClick(option: ModelOption) {
+    if (chat.busy) return;
+    if (!channel) {
+      setPendingSlot(null);
+      chat.selectModel(option.slot);
+      return;
+    }
+    if (option.boundToChannel) {
+      setPendingSlot(null);
+    } else {
+      setPendingSlot(option.slot);
+    }
+  }
+
+  function startEditingUrl(scroll = false) {
+    setUrlDraft(inspected.workerUrl);
+    setUrlError("");
+    setEditingUrl(true);
+    if (scroll) {
+      requestAnimationFrame(() => {
+        endpointRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+  }
+
+  function saveUrl() {
+    const trimmed = urlDraft.trim();
+    if (trimmed && !/^https?:\/\/\S+$/i.test(trimmed)) {
+      setUrlError(
+        "Enter a full http:// or https:// provider URL, or leave blank for the shared default.",
+      );
+      return;
+    }
+    chat.setModelEndpoint(slot, trimmed);
+    setEditingUrl(false);
+    setUrlError("");
+  }
+
   return (
     <>
-      <ModelOptic />
-      <div className="sc-split">
-        <h3>Qwen3 30B-A3B</h3>
-        <span className="sc-kicker" title={info?.mock_mode ? "Simulated provider" : undefined}>
-          {status}
-        </span>
+      <div className="sc-model-picker">
+        <div className="sc-model-list" role="radiogroup" aria-label="Choose model">
+          {chat.modelOptions.map((option) => {
+            const isPending = pendingOption?.slot === option.slot;
+            return (
+              <button
+                key={option.slot}
+                type="button"
+                role="radio"
+                className="sc-model-option"
+                aria-checked={option.selected}
+                data-pending={isPending ? "true" : undefined}
+                disabled={chat.busy}
+                onClick={() => handleOptionClick(option)}
+              >
+                <span className="sc-model-main">
+                  <span className="sc-model-title">
+                    <strong>{option.descriptor.name}</strong>
+                    <span
+                      className={option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"}
+                    >
+                      {option.boundToChannel
+                        ? `Channel · Slot #${option.slot}`
+                        : `Slot #${option.slot}`}
+                    </span>
+                  </span>
+                  <span className="sc-model-meta">
+                    {option.descriptor.summary} · {option.descriptor.numLayers}L
+                  </span>
+                </span>
+                <span className="sc-model-state">
+                  <span
+                    className={
+                      option.status === "ready"
+                        ? "sc-model-status is-ready"
+                        : option.status === "mismatch"
+                          ? "sc-model-status is-warn"
+                          : option.status === "offline"
+                            ? "sc-model-status is-off"
+                            : "sc-model-status"
+                    }
+                  >
+                    <i
+                      className={
+                        option.status === "ready"
+                          ? "sc-led"
+                          : option.status === "mismatch"
+                            ? "sc-led is-warn"
+                            : "sc-led is-off"
+                      }
+                    />
+                    {option.status === "ready"
+                      ? option.priceStroops
+                        ? `${xlm(option.priceStroops)} XLM`
+                        : "Ready"
+                      : option.status === "checking"
+                        ? "Checking…"
+                        : option.status === "mismatch" && option.endpointInfo
+                          ? `Slot #${option.endpointInfo.model_slot} live`
+                          : "Offline"}
+                  </span>
+                  {option.hasCustomEndpoint && (
+                    <small className="sc-model-endpoint-tag">Custom URL</small>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {channel && pendingOption && (
+          <div className="sc-model-handoff" role="region" aria-label="Switch model for new chat">
+            <strong>Switch to {pendingOption.descriptor.name}?</strong>
+            <p>
+              Channel #{String(channel.channelId)} is locked on Stellar to{" "}
+              {chat.activeModel.shortName} (Slot #{channel.model.modelSlot}). Start a fresh chat or
+              branch this conversation onto a new channel.
+            </p>
+            <div className="sc-row">
+              <button
+                type="button"
+                className="sc-primary"
+                disabled={chat.busy}
+                onClick={() => {
+                  chat.newChatWithModel(pendingOption.slot);
+                  setPendingSlot(null);
+                  nav.go("stream");
+                }}
+              >
+                New chat
+                <Icon name="compose" size={15} />
+              </button>
+              {chat.current.turns.length > 0 && (
+                <button
+                  type="button"
+                  className="sc-button"
+                  disabled={chat.busy}
+                  onClick={() => {
+                    chat.branchWithModel(pendingOption.slot);
+                    setPendingSlot(null);
+                    nav.go("stream");
+                  }}
+                >
+                  Branch thread
+                  <Icon name="branch" size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="sc-text-action"
+                onClick={() => setPendingSlot(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {channel && !pendingOption && (
+          <p className="sc-small">
+            Channel #{String(channel.channelId)} stays on {chat.activeModel.shortName}. Select
+            another model above to start or branch a new chat.
+          </p>
+        )}
       </div>
-      <p className="sc-mono">{info?.model_id ?? "Qwen/Qwen3-30B-A3B-Instruct-2507"}</p>
+
+      {mismatchModel && (
+        <div className="sc-model-mismatch-box">
+          <Notice warning>
+            This endpoint is serving {mismatchModel.name} (Slot #{mismatchModel.slot}), not Slot #
+            {slot}.
+          </Notice>
+          <div className="sc-row">
+            {!channel ? (
+              <button
+                type="button"
+                className="sc-button"
+                disabled={chat.busy}
+                onClick={() => {
+                  setPendingSlot(null);
+                  chat.selectModel(mismatchModel.slot);
+                }}
+              >
+                <Icon name="model" size={15} />
+                Use live {mismatchModel.shortName}
+              </button>
+            ) : mismatchModel.slot !== channel.model.modelSlot ? (
+              <button
+                type="button"
+                className="sc-button"
+                disabled={chat.busy}
+                onClick={() => {
+                  chat.newChatWithModel(mismatchModel.slot);
+                  setPendingSlot(null);
+                  nav.go("stream");
+                }}
+              >
+                <Icon name="compose" size={15} />
+                New chat with {mismatchModel.shortName}
+              </button>
+            ) : null}
+            {!inspected.boundToChannel && (
+              <button
+                type="button"
+                className={
+                  channel && mismatchModel.slot === channel.model.modelSlot
+                    ? "sc-button"
+                    : "sc-text-action"
+                }
+                onClick={() => startEditingUrl(true)}
+              >
+                <Icon name="network" size={15} />
+                Set Slot #{slot} URL
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      <section className="sc-model-details" aria-label="Selected model details">
+        <div className="sc-split">
+          <div className="sc-model-heading-row">
+            <h3>{descriptor.name}</h3>
+            {onChainVerified ? (
+              <span className="sc-model-badge is-verified">Verified on-chain</span>
+            ) : onChain ? (
+              <span className="sc-model-badge">Registered on-chain</span>
+            ) : null}
+          </div>
+          <span
+            className="sc-kicker"
+            title={liveInfo?.mock_mode ? "Simulated provider" : undefined}
+          >
+            {status}
+          </span>
+        </div>
+        <p className="sc-mono sc-model-id">{descriptor.modelId}</p>
+        <dl className="sc-model-specs">
+          <div className="sc-model-spec">
+            <dt>Price / token</dt>
+            <dd>{rateText}</dd>
+          </div>
+          <div className="sc-model-spec">
+            <dt>Architecture</dt>
+            <dd>
+              Slot #{slot} · {layers}L · d={dModel}
+            </dd>
+          </div>
+          <div className="sc-model-spec">
+            <dt>GPU</dt>
+            <dd>{liveInfo?.gpu_name || "Unavailable"}</dd>
+          </div>
+          <div className="sc-model-spec">
+            <dt>{onChain ? "On-chain root" : "Expected root"}</dt>
+            <dd>
+              <span title={root}>{root ? truncateId(root) : "Unavailable"}</span>
+              {root && <CopyButton value={root} label="Copy weights root" />}
+            </dd>
+          </div>
+          <div className="sc-model-spec">
+            <dt>Demo provider</dt>
+            <dd>
+              <a
+                href={stellarExpertAccountUrl(chat.provider.address)}
+                className="sc-link"
+                target="_blank"
+                rel="noreferrer"
+              >
+                {truncateId(chat.provider.address)}
+                <Icon name="launch" size={13} />
+              </a>
+            </dd>
+          </div>
+          <div className="sc-model-spec">
+            <dt>Buyer · HTTP 402</dt>
+            <dd>
+              {buyer ? truncateId(buyer) : "Connect wallet"} ·{" "}
+              {inspected.boundToChannel ? "Accepted" : "On first send"}
+            </dd>
+          </div>
+        </dl>
+      </section>
+      <div className="sc-field sc-model-url-field" ref={endpointRef}>
+        <div className="sc-split">
+          <span>
+            Provider URL
+            {inspected.hasCustomEndpoint ? ` · Slot #${slot}` : " · Shared default"}
+          </span>
+          {!inspected.boundToChannel && !editingUrl && (
+            <button
+              type="button"
+              className="sc-text-action sc-mint"
+              onClick={() => startEditingUrl(false)}
+            >
+              Edit URL
+            </button>
+          )}
+        </div>
+        {editingUrl ? (
+          <div className="sc-model-endpoint">
+            <input
+              type="url"
+              aria-label={`Provider URL for Slot #${slot}`}
+              placeholder={chat.config.opmlWorkerUrl}
+              value={urlDraft}
+              onChange={(e) => {
+                setUrlDraft(e.target.value);
+                setUrlError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  saveUrl();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setEditingUrl(false);
+                }
+              }}
+            />
+            {urlError && (
+              <p role="alert" className="sc-small sc-gold">
+                {urlError}
+              </p>
+            )}
+            <div className="sc-row">
+              <button type="button" className="sc-button" onClick={saveUrl}>
+                Save URL
+              </button>
+              {inspected.hasCustomEndpoint && (
+                <button
+                  type="button"
+                  className="sc-text-action"
+                  onClick={() => {
+                    chat.setModelEndpoint(slot, "");
+                    setEditingUrl(false);
+                  }}
+                >
+                  Use shared default
+                </button>
+              )}
+              <button
+                type="button"
+                className="sc-text-action"
+                onClick={() => setEditingUrl(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <span className="sc-mono sc-model-url-value">{inspected.workerUrl}</span>
+        )}
+      </div>
+      {!pinned && !loading && !available && !mismatchModel && (
+        <Notice warning>
+          {liveInfo?.ready
+            ? "The provider didn’t quote a valid token rate."
+            : "The model is unavailable."}{" "}
+          Check the provider URL in Settings or try again.
+        </Notice>
+      )}
       <details className="sc-disclosure sc-cli">
         <summary>
           Use in code
           <Icon name="down" size={16} />
         </summary>
         <p>
-          After building the CLI, run this from the repository root. It opens a separate Testnet
-          channel.
+          Each receipt commits {layers} layer hashes (up to 256 context tokens). After building the
+          CLI, run this from the repository root to open a separate Testnet channel.
         </p>
         <code>{command}</code>
         <p className="sc-small">
@@ -159,75 +564,43 @@ function Model({ chat, nav, opmlProbe, mppProbe, reprobe, wallet }: Props) {
         </p>
         <CopyButton value={command} showLabel label="Copy command" />
       </details>
-      <dl>
-        <Fact label="Price per token">{chat.rateLabel}</Fact>
-        <Fact label="Model slot">{chat.config.opmlModelSlot}</Fact>
-        <Fact label="Layers">{model?.numLayers ?? 48}</Fact>
-        <Fact label="Hidden size">{model?.dModel ?? 2048}</Fact>
-        <Fact label="GPU">{info?.gpu_name || "Unavailable"}</Fact>
-        <Fact label={model ? "On-chain root" : "Expected root"}>
-          <span title={root}>{truncateId(root)}</span>
-          <CopyButton value={root} label="Copy weights root" />
-        </Fact>
-        <Fact label="HTTP 402 challenge">
-          {chat.current.channel ? "Accepted" : "On first send"}
-        </Fact>
-        <Fact label="Demo provider">
-          <a
-            href={stellarExpertAccountUrl(chat.provider.address)}
-            className="sc-link"
-            target="_blank"
-            rel="noreferrer"
-          >
-            {truncateId(chat.provider.address)}
-            <Icon name="launch" size={14} />
-          </a>
-        </Fact>
-        <Fact label="Buyer">{buyer ? truncateId(buyer) : "Connect wallet"}</Fact>
-      </dl>
-      <div className="sc-field">
-        <span>Provider URL</span>
-        <span className="sc-mono">{chat.config.opmlWorkerUrl}</span>
-      </div>
-      {!pinned && !loading && !available && (
-        <Notice warning>
-          {info?.ready
-            ? "The provider didn’t quote a valid token rate."
-            : "The model is unavailable."}{" "}
-          Check the provider URL in Settings or try again.
-        </Notice>
-      )}
-      <div className="sc-row">
-        {!pinned && (
-          <button className="sc-button" disabled={loading} onClick={reprobe}>
-            <Icon name="refresh" size={16} className={loading ? "sc-spin" : ""} />
-            Check again
+      <div className="sc-actions sc-model-footer">
+        <div className="sc-row">
+          {!pinned && (
+            <button type="button" className="sc-text-action" disabled={loading} onClick={reprobe}>
+              <Icon name="refresh" size={15} className={loading ? "sc-spin" : ""} />
+              Check again
+            </button>
+          )}
+          <button type="button" className="sc-text-action" onClick={() => nav.show("config")}>
+            <Icon name="tune" size={15} />
+            Settings
           </button>
-        )}
-        <button className="sc-button" onClick={() => nav.show("config")}>
-          <Icon name="tune" size={16} />
-          Settings
-        </button>
+        </div>
+        {!pendingOption && <DismissButton className="sc-button">Done</DismissButton>}
       </div>
-      <p className="sc-small">
-        Each receipt commits 48 layer hashes. The GPU hook audits up to the last 256 context tokens.
-      </p>
     </>
   );
 }
 
 function Settings({ chat, nav, panel }: Props) {
   const { settings } = chat.current;
+  const maxLayer = Math.max(0, chat.activeModel.numLayers - 1);
+  const maxRow = Math.max(0, chat.activeModel.dModel - 1);
   const [limit, setLimit] = useState(String(settings.maxTokens));
   const [cadence, setCadence] = useState(settings.cadence);
   const [fraud, setFraud] = useState(settings.fraud);
-  const [layer, setLayer] = useState(String(settings.layer));
-  const [row, setRow] = useState(String(settings.row));
+  const [layer, setLayer] = useState(String(Math.min(settings.layer, maxLayer)));
+  const [row, setRow] = useState(String(Math.min(settings.row, maxRow)));
+  useEffect(() => {
+    setLayer((prev) => (/^\d+$/.test(prev) && Number(prev) > maxLayer ? String(maxLayer) : prev));
+    setRow((prev) => (/^\d+$/.test(prev) && Number(prev) > maxRow ? String(maxRow) : prev));
+  }, [maxLayer, maxRow]);
   const valid = (v: string, low: number, max: number) =>
     /^\d+$/.test(v) && Number(v) >= low && Number(v) <= max;
   const validLimit = valid(limit, 1, 2048);
   const test = panel === "dispute";
-  const invalidTest = fraud && (!valid(layer, 0, 47) || !valid(row, 0, 2047));
+  const invalidTest = fraud && (!valid(layer, 0, maxLayer) || !valid(row, 0, maxRow));
   const invalid = invalidTest || !validLimit;
   const close = () => nav.show(null);
   const editable = !chat.busy && !chat.current.settlement;
@@ -274,22 +647,22 @@ function Settings({ chat, nav, panel }: Props) {
             <>
               <div className="sc-row sc-flex">
                 <label className="sc-field">
-                  Layer (0–47)
+                  Layer (0–{maxLayer})
                   <input
                     type="number"
                     min={0}
-                    max={47}
+                    max={maxLayer}
                     disabled={!editable}
                     value={layer}
                     onChange={(e) => setLayer(e.target.value)}
                   />
                 </label>
                 <label className="sc-field">
-                  Row (0–2047)
+                  Row (0–{maxRow})
                   <input
                     type="number"
                     min={0}
-                    max={2047}
+                    max={maxRow}
                     disabled={!editable}
                     value={row}
                     onChange={(e) => setRow(e.target.value)}
@@ -356,7 +729,11 @@ function Settings({ chat, nav, panel }: Props) {
             </p>
           </div>
           <div className="sc-settings-links">
-            <PanelLink icon="model" detail="Qwen3" onClick={() => nav.show("model")}>
+            <PanelLink
+              icon="model"
+              detail={chat.activeModel.shortName}
+              onClick={() => nav.show("model")}
+            >
               Model and provider
             </PanelLink>
             <PanelLink icon="guard" onClick={() => nav.show("privacy")}>
@@ -529,7 +906,13 @@ export function ChatPanels(props: Props) {
       );
     case "model":
       return (
-        <Sheet title="Model and provider" icon="model" onClose={close}>
+        <Sheet
+          compact
+          className="sc-model-modal"
+          title="Model and provider"
+          icon="model"
+          onClose={close}
+        >
           <Model {...props} />
         </Sheet>
       );

@@ -33,6 +33,7 @@ export interface ContractConfig {
   aiArbiterId: string;
   opmlWorkerUrl: string;
   opmlModelSlot: number;
+  modelEndpoints?: Record<string, string>;
   bitguardCartridgeId: number;
   tinystoryCartridgeId: number;
 }
@@ -335,6 +336,13 @@ export interface MppDisputeBundle {
   fraud_proof: OpmlFraudProof;
 }
 
+export interface EndpointProbeResult {
+  loading: boolean;
+  checked: boolean;
+  info: MppInfoResponse | null;
+  error: string | null;
+}
+
 export interface MppProbeState {
   channelLoading: boolean;
   channelChecked: boolean;
@@ -345,6 +353,7 @@ export interface MppProbeState {
   infoChecked: boolean;
   mppInfo: MppInfoResponse | null;
   infoError: string | null;
+  endpoints?: Record<string, EndpointProbeResult>;
 }
 
 export interface OpmlFraudProof {
@@ -516,6 +525,7 @@ export interface OpmlProbeState {
   judgeChecked: boolean;
   judgeConfig: OpmlModelConfig | null;
   judgeError: string | null;
+  slotModels?: Record<number, OpmlModelConfig>;
   arbiterLoading: boolean;
   arbiterChecked: boolean;
   arbiterJudgeId: string | null;

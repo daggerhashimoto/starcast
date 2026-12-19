@@ -1,7 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, webkit } from "playwright";
-import { launchTestServer } from "./gateway.mjs";
+import { launchTestServer, SLOT_4_MODEL } from "./gateway.mjs";
 
 const engine = process.env.STARCAST_BROWSER === "webkit" ? webkit : chromium;
 let server, browser;
@@ -1515,4 +1515,154 @@ test("connection previews do not apply to the current chat or save without confi
   assert.equal(server.state.challenges.length, 1);
   await button(page, "Start new chat").click();
   await page.getByText("Provider unavailable").waitFor();
+});
+
+test("model picker dropdown detects slot mismatch, recovers in one click, and supports per-model endpoints", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await page.locator(".sc-model-trigger").getByText("Qwen3 30B").waitFor();
+
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  assert.equal(await dialog(page).count(), 0);
+  const slot3Item = menu.getByRole("menuitemradio", { name: /Qwen3 30B-A3B/ });
+  const slot4Item = menu.getByRole("menuitemradio", { name: /Qwen3 14B Abliterated/ });
+  assert.equal(await slot3Item.getAttribute("aria-checked"), "true");
+  assert.equal(await slot4Item.getAttribute("aria-checked"), "false");
+
+  await slot4Item.click();
+  await menu.waitFor({ state: "hidden" });
+  await input(page).fill("Keep draft across slot recovery.");
+  await page.getByRole("alert").getByText(/Gateway is serving Qwen3 30B-A3B/).waitFor();
+  assert.equal(await button(page, "Review cost").isDisabled(), true);
+
+  await button(page.getByRole("alert"), "Use Qwen3 30B").click();
+  await page.getByRole("button", { name: /0\.0001 XLM \/ token/ }).waitFor();
+  assert.equal(await input(page).inputValue(), "Keep draft across slot recovery.");
+  assert.equal(await button(page, "Review cost").isDisabled(), false);
+
+  await page.locator(".sc-model-trigger").click();
+  await menu.getByRole("menuitem", { name: /Model details & endpoints/ }).click();
+  await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Verified on-chain").waitFor();
+  await dialog(page).getByText("Custom URL").waitFor();
+  await button(dialog(page), "Done").click();
+
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await page.getByRole("button", { name: /0\.00015 XLM \/ token/ }).waitFor();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await approve(page);
+  await received(page);
+
+  await page.locator(".sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
+  await page.locator(".sc-receipt").click();
+  await dialog(page).getByText("Qwen3 14B · Slot #4").waitFor();
+  assert.equal(await dialog(page).locator("[data-layer]").count(), 40);
+  await button(dialog(page), "Close panel").click();
+
+  await button(page, "Chat settings").click();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
+  await dialog(page).getByRole("button", { name: "Mismatch next turn" }).click();
+  await dialog(page).getByLabel("Layer (0–39)").waitFor();
+  await dialog(page).getByLabel("Row (0–5119)").waitFor();
+  await fits(page);
+});
+
+test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute cleanly", async (t) => {
+  server.reset();
+  server.state.model = { ...SLOT_4_MODEL };
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    return url.origin === server.origin ? route.continue() : route.abort();
+  });
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
+  await input(page).waitFor();
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await page.getByRole("button", { name: /0\.0001 XLM \/ token/ }).waitFor();
+  await page.locator(".sc-model-trigger").tap();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await fits(page);
+  await page.locator(".sc-model-trigger").tap();
+  await menu.waitFor({ state: "hidden" });
+
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).tap();
+  await button(dialog(page), "Mismatch next turn").tap();
+  await dialog(page).getByLabel("Layer (0–39)").fill("35");
+  await dialog(page).getByLabel("Row (0–5119)").fill("4200");
+  await button(dialog(page), "Apply settings").tap();
+  await send(page, "Verify Slot 4 dispute");
+  await received(page);
+  await page.getByText(/Test mismatch at layer 35, row 4200/).waitFor();
+  await button(page, "Dispute").tap();
+  await button(dialog(page), "Prove mismatch").tap();
+  await page.getByText("Full deposit returned", { exact: true }).waitFor();
+  await page.getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  assert.equal(await page.locator("[data-layer]").count(), 40);
+  await fits(page);
+});
+
+test("switching models mid-channel offers New chat and Branch thread without mutating the open channel", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await send(page, "First turn on Slot 3");
+  await received(page);
+
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await menu.getByRole("menuitem", { name: /Model details & endpoints/ }).click();
+  await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Verified on-chain").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  await page.locator(".sc-model-trigger").click();
+  await menu.waitFor();
+  await menu.getByRole("menuitemradio", { name: /Qwen3 14B Abliterated/ }).click();
+  await menu.getByRole("region", { name: "Switch model for new chat" }).waitFor();
+  assert.equal(
+    await menu.getByRole("menuitemradio", { name: /Qwen3 30B-A3B/ }).getAttribute("aria-checked"),
+    "true",
+  );
+
+  await button(menu, "Branch thread").click();
+  await page.getByText(/Branched from/).waitFor();
+  await page.locator(".sc-context .sc-assistant").getByText("Qwen3 30B-A3B").waitFor();
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+
+  await review(page, "Second turn on Slot 4");
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await approve(page);
+  await received(page);
+  await page.locator("article[aria-label='Turn 1'] .sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
+
+  await button(page.locator(".sc-header"), "Open chats").click();
+  await dialog(page).getByText("Qwen3 30B", { exact: true }).waitFor();
+  await dialog(page).getByText("Qwen3 14B", { exact: true }).waitFor();
+  await fits(page);
 });

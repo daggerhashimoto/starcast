@@ -94,6 +94,9 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
         sending.
       </p>
       <dl>
+        <Fact label="Model">
+          {chat.activeModel.name} · Slot #{chat.activeModel.slot}
+        </Fact>
         <Fact label="Previous rate">{xlm(change.previous)} XLM</Fact>
         <Fact label="New rate">
           <span className="sc-gold">{xlm(change.current)} XLM</span>
@@ -153,7 +156,8 @@ export function FirstMessage({
   onClose,
   confirm,
   retiring,
-}: ReviewProps & { confirm: () => void; retiring: boolean }) {
+  onSwitchModel,
+}: ReviewProps & { confirm: () => void; retiring: boolean; onSwitchModel?: () => void }) {
   const [change, setChange] = useState(false);
   const { settings, draft } = chat.current;
   const price = chat.price;
@@ -193,6 +197,20 @@ export function FirstMessage({
         </dd>
       </dl>
       <section className="sc-chat-budget">
+        <div className="sc-split sc-review-model">
+          <span className="sc-small">
+            {chat.activeModel.name} · Slot #{chat.activeModel.slot}
+          </span>
+          {onSwitchModel && (
+            <button
+              type="button"
+              className="sc-text-action sc-mint sc-inline-switch"
+              onClick={onSwitchModel}
+            >
+              Switch
+            </button>
+          )}
+        </div>
         <div className="sc-split">
           <strong>{lock} test XLM deposit</strong>
           <button

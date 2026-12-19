@@ -153,7 +153,12 @@ function snapshot(chat: Conversation): Snapshot {
     name: clean(name),
     draft: protectedText(draft) ? "" : draft,
     source: source && clean(source),
-    context: context.map((t) => ({ prompt: clean(t.prompt), answer: clean(t.answer) })),
+    context: context.map((t) => ({
+      prompt: clean(t.prompt),
+      answer: clean(t.answer),
+      ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
+      ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
+    })),
     turns: turns.map((t) => ({
       ...t,
       prompt: clean(t.prompt),
@@ -176,9 +181,14 @@ function libraryItem(chat: Snapshot): LibraryItem | undefined {
   if (chat.channel && !chat.settlement?.result) return;
   const { uid, name, draft, source } = chat;
   const context = [...chat.context];
-  for (const { prompt, answer, action } of chat.turns) {
+  for (const { prompt, answer, action, modelSlot, modelLabel } of chat.turns) {
     if (action === "regenerate" && context.at(-1)?.prompt === prompt) context.pop();
-    context.push({ prompt, answer });
+    context.push({
+      prompt,
+      answer,
+      ...(modelSlot !== undefined ? { modelSlot } : {}),
+      ...(modelLabel ? { modelLabel } : {}),
+    });
   }
   if (!context.length && !draft.trim()) return;
   return { uid, name, draft, context, source };

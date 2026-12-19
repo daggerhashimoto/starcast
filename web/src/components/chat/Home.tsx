@@ -3,6 +3,7 @@ import type { ChatController } from "../../lib/useChats";
 import { amount, Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
 import { channelBalance } from "../../lib/useChats";
+import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
 import { Orbit } from "./Orbit";
 import type { Navigation } from "./navigation";
@@ -67,6 +68,9 @@ export function Home({
                   : `Open channel #${open[0].channel?.channelId}`}
               </strong>
               <p>
+                {open.length === 1 && open[0].channel
+                  ? `${describeOnChainModel(open[0].channel.model).shortName} · `
+                  : ""}
                 {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} XLM left in this tab
               </p>
             </div>
@@ -80,6 +84,7 @@ export function Home({
           </div>
         ) : (
           !offline &&
+          !chat.slotMismatch &&
           !chat.current.error &&
           !chat.current.draft && (
             <div className="sc-starters">
