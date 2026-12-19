@@ -11,6 +11,7 @@ Verifies:
   6. Forged signature, non-monotonic sequence, and overspend rejections
   7. Bait-and-switch 5-round bisection `[0..47] -> L29` and independent BN254 Poseidon2
      depth-17 weight, depth-6 trace, and depth-11 output row proof verification.
+  8. Signed-only channel status, provider price floor, and per-key channel ownership.
 """
 
 from __future__ import annotations
@@ -24,8 +25,11 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import traceback
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 os.environ["MPP_MOCK_MODE"] = "1"
 os.environ["MPP_MOCK_TOKEN_DELAY_MS"] = "1"
@@ -102,6 +106,17 @@ def sign_mpp_voucher(
     )
     assert len(preimage) == 120
     return ed25519_sign(seed32, preimage)
+
+
+def signed_status(
+    client: TestClient, seed32: bytes, pk: bytes, channel_id: int, signed_at: Optional[int] = None
+) -> Any:
+    ts = int(time.time()) if signed_at is None else signed_at
+    sig = ed25519_sign(seed32, srv.MPP_STATUS_DOMAIN_TAG + struct.pack(">QQ", channel_id, ts))
+    return client.get(
+        f"/api/mpp/channel/{channel_id}",
+        headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(ts), "x-mpp-signature": sig.hex()},
+    )
 
 
 def parse_sse_events(
@@ -310,25 +325,116 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
         assert fr.status_code == 200 and fr.json()["is_final_settlement_voucher"] is True
         return rec
 
+    ch_missing = signed_status(client, seed, pk, channel_id)
+    assert ch_missing.status_code == 200 and ch_missing.json()["exists"] is False
+
     m1 = [{"role": "user", "content": "Explain Starcast MPP channels."}]
     rec1 = run_turn(m1, max_tokens=16, simulate_fraud=False, expected_prior=0)
     assert rec1["turn_index"] == 1
     assert rec1["channel_cumulative_tokens"] == 16
+    assert rec1["finish_reason"] == "length"
     assert rec1["bait_and_switch_tampered"] is False
+
+    ch_after_turn1 = signed_status(client, seed, pk, channel_id)
+    assert ch_after_turn1.status_code == 200
+    ch_snap = ch_after_turn1.json()
+    assert ch_snap["exists"] is True
+    assert ch_snap["last_voucher_tokens"] == 16
+    assert ch_snap["latest_voucher"]["verified_ed25519"] is True
+    assert ch_snap["latest_voucher"]["is_final_settlement_voucher"] is True
+
+    # Simulate gateway restart clearing in-memory MPP_CHANNELS and rehydrating via verified prior_voucher
+    saved_prior = ch_snap["latest_voucher"]
+    srv.MPP_CHANNELS.pop((channel_id, pk.hex()))
+    assert signed_status(client, seed, pk, channel_id).json()["exists"] is False
+    bad_sig_resp = client.post(
+        "/api/mpp/stream",
+        json={
+            "messages": m1,
+            "channel_id": channel_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": deposit,
+            "expected_prior_channel_tokens": 16,
+            "price_per_token_stroops": price,
+            "max_new_tokens": 4,
+            "prior_voucher": {
+                "voucher_seq": saved_prior["voucher_seq"],
+                "cumulative_tokens": saved_prior["cumulative_tokens"],
+                "cumulative_amount_stroops": saved_prior["cumulative_amount_stroops"],
+                "trace_root_hex": saved_prior["trace_root_hex"],
+                "response_hash_hex": saved_prior["response_hash_hex"],
+                "client_sig_hex": "00" * 64,
+            },
+        },
+    )
+    assert bad_sig_resp.status_code == 400
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "messages": m1,
+            "channel_id": channel_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": deposit,
+            "expected_prior_channel_tokens": 16,
+            "price_per_token_stroops": price,
+            "max_new_tokens": 4,
+            "prior_voucher": {
+                "voucher_seq": saved_prior["voucher_seq"],
+                "cumulative_tokens": saved_prior["cumulative_tokens"],
+                "cumulative_amount_stroops": saved_prior["cumulative_amount_stroops"],
+                "trace_root_hex": saved_prior["trace_root_hex"],
+                "response_hash_hex": saved_prior["response_hash_hex"],
+                "client_sig_hex": saved_prior["client_sig_hex"],
+            },
+        },
+    ) as restored_stream:
+        assert restored_stream.status_code == 200
+        restored_events = parse_sse_events(restored_stream)
+    restored_rec = [d for e, d in restored_events if e == "receipt"][0]
+    assert restored_rec["channel_cumulative_tokens"] == 20
+    v_seq += 1
+    restored_sig = sign_mpp_voucher(
+        seed,
+        channel_id,
+        v_seq,
+        20,
+        20 * price,
+        restored_rec["trace_root"],
+        restored_rec["response_hash"],
+    )
+    r_ack = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": restored_rec["stream_id"],
+            "channel_id": channel_id,
+            "voucher_seq": v_seq,
+            "cumulative_tokens": 20,
+            "cumulative_amount_stroops": 20 * price,
+            "trace_root_hex": restored_rec["trace_root"],
+            "response_hash_hex": restored_rec["response_hash"],
+            "client_sig_hex": restored_sig.hex(),
+        },
+    )
+    assert r_ack.status_code == 200 and r_ack.json()["is_final_settlement_voucher"] is True
+    # Reset expected_prior for Turn 2 below to 20 (16 + 4 from restored turn)
+    expected_turn2_prior = 20
 
     # Top-up deposit on channel
     deposit += 20_000_000
     topup = client.post("/api/mpp/channel/topup", json={"channel_id": channel_id, "new_deposit_stroops": deposit})
     assert topup.status_code == 200 and topup.json()["deposit_stroops"] == deposit
 
-    # Turn 2 tampered at L29 R412
+    # Turn 2 tampered at L29 R412 (max_tokens=64 exceeds 41-token mock body -> finish_reason="stop")
     m2 = m1 + [
         {"role": "assistant", "content": rec1["full_text"]},
         {"role": "user", "content": "Simulate bait-and-switch at L29."},
     ]
-    rec2 = run_turn(m2, max_tokens=16, simulate_fraud=True, expected_prior=16)
-    assert rec2["turn_index"] == 2
-    assert rec2["channel_cumulative_tokens"] == 32
+    rec2 = run_turn(m2, max_tokens=64, simulate_fraud=True, expected_prior=expected_turn2_prior)
+    assert rec2["turn_index"] == 3
+    assert rec2["turn_tokens"] == 41
+    assert rec2["channel_cumulative_tokens"] == 61
+    assert rec2["finish_reason"] == "stop"
     assert rec2["bait_and_switch_tampered"] is True
 
     # Verify 5-round bisection converges to L29 and all 3 BN254 Poseidon2 proofs validate
@@ -417,11 +523,139 @@ def test_timeout_and_security_rejections(client: TestClient) -> None:
         os.environ.pop("MPP_VOUCHER_TIMEOUT_SEC", None)
 
 
+def test_channel_status_price_and_ownership(client: TestClient) -> None:
+    owner_seed, owner_pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-owner").digest())
+    other_seed, other_pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-stranger").digest())
+    channel_id = 703
+
+    def open_stream(pk: bytes, **extra: Any) -> Any:
+        return client.post(
+            "/api/mpp/stream",
+            json={
+                "prompt": "Hi",
+                "channel_id": channel_id,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "max_new_tokens": 4,
+                **extra,
+            },
+        )
+
+    # A stranger streaming first on a sequential ID must not lock out the funding key.
+    assert open_stream(other_pk).status_code == 200
+    assert open_stream(owner_pk).status_code == 200
+
+    # Unsigned callers learn only that the channel exists.
+    public = client.get(f"/api/mpp/channel/{channel_id}").json()
+    assert public == {
+        "ok": True, "exists": True, "channel_id": channel_id, "redacted": True, "latest_voucher": None,
+    }
+
+    own = signed_status(client, owner_seed, owner_pk, channel_id)
+    assert own.status_code == 200 and own.json()["cumulative_tokens"] == 4
+    assert own.json()["active_stream"] is False
+    # Signing with one key while claiming another, or replaying an old signature, is refused.
+    assert signed_status(client, other_seed, owner_pk, channel_id).status_code == 401
+    stale = int(time.time()) - srv.MPP_STATUS_MAX_SKEW_SEC - 60
+    assert signed_status(client, owner_seed, owner_pk, channel_id, stale).status_code == 401
+
+    # Top-ups sharing an ID must name the key, and only touch that key's channel.
+    body = {"channel_id": channel_id, "new_deposit_stroops": 90_000}
+    assert client.post("/api/mpp/channel/topup", json=body).status_code == 400
+    topped = client.post("/api/mpp/channel/topup", json={**body, "client_ed25519_pk_hex": owner_pk.hex()})
+    assert topped.status_code == 200 and topped.json()["deposit_stroops"] == 90_000
+    assert signed_status(client, other_seed, other_pk, channel_id).json()["deposit_stroops"] == 50_000
+
+    # Buyers cannot set a price below the provider's.
+    channel_id = 704
+    assert open_stream(owner_pk, price_per_token_stroops=1).status_code == 400
+    assert signed_status(client, owner_seed, owner_pk, channel_id).json()["exists"] is False
+
+
+def test_vllm_exact_limit_separate_stop_frame(client: TestClient) -> None:
+    """Verify live vLLM SSE branch preserves a trailing finish_reason='stop' frame at exact max_new_tokens."""
+    payloads: List[Dict[str, Any]] = []
+
+    class FakeStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for item in payloads:
+                yield "data: " + json.dumps({"choices": [item]})
+            yield "data: [DONE]"
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, json: Dict[str, Any]):
+            assert method == "POST" and url.endswith("/chat/completions")
+            return FakeStream()
+
+    orig_capture = srv.runtime.capture_real_48l_activations
+
+    async def cpu_capture(messages: List[Dict[str, str]]):
+        srv.runtime.mock_mode = True
+        return await orig_capture(messages)
+
+    cases = [
+        (801, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": "stop"}], "stop", 2),
+        (802, 3, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {}, "finish_reason": "stop"}], "stop", 2),
+        (803, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {}, "finish_reason": "stop"}], "stop", 2),
+        (804, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {"content": " three"}, "finish_reason": None}], "length", 2),
+    ]
+
+    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+        srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
+    ):
+        try:
+            for ch_id, limit, frames, expected_reason, expected_tokens in cases:
+                srv.runtime.mock_mode = False
+                payloads[:] = frames
+                with client.stream(
+                    "POST",
+                    "/api/mpp/stream",
+                    json={
+                        "channel_id": ch_id,
+                        "prompt": "Hi",
+                        "max_new_tokens": limit,
+                        "client_ed25519_pk_hex": "ac" * 32,
+                        "deposit_stroops": 100_000,
+                    },
+                ) as resp:
+                    assert resp.status_code == 200
+                    events = parse_sse_events(resp)
+                receipts = [d for e, d in events if e == "receipt"]
+                assert len(receipts) == 1
+                rec = receipts[0]
+                assert rec["turn_tokens"] == expected_tokens, f"ch {ch_id}: {rec['turn_tokens']} != {expected_tokens}"
+                assert rec["finish_reason"] == expected_reason, (
+                    f"ch {ch_id} (limit={limit}): expected finish_reason={expected_reason}, got {rec['finish_reason']}"
+                )
+        finally:
+            srv.runtime.mock_mode = True
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
         ("info_402_multiturn_and_fraud_proof", test_info_402_multiturn_and_fraud_proof),
         ("timeout_and_security_rejections", test_timeout_and_security_rejections),
+        ("channel_status_price_and_ownership", test_channel_status_price_and_ownership),
+        ("vllm_exact_limit_separate_stop_frame", test_vllm_exact_limit_separate_stop_frame),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

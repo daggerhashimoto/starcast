@@ -3,8 +3,26 @@
  * (`ml/colab_qwen30b_vllm_server.py`, aligned with `docs/SPEC.md`).
  */
 
+import type { Keypair } from "@stellar/stellar-sdk";
 import { normalizeBaseUrl } from "./config.js";
 import type { OpmlFraudProofPayload } from "./stellar.js";
+import { signChannelStatusHeaders } from "./voucher.js";
+
+/** Limit for short provider calls: they share one queue, so a silent provider must not hold it. */
+const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
+/** Longest silence allowed inside a stream (covers strict voucher waits and trace generation). */
+const STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+/** The provider answered the stream request with an HTTP error instead of starting a stream. */
+export class MppStreamRejectedError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "MppStreamRejectedError";
+  }
+}
 
 export interface MppProviderInfo {
   protocol: string;
@@ -49,11 +67,27 @@ export interface Mpp402ProbeResult {
   challenge: MppChallengePayload;
 }
 
+export interface MppChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface MppPriorVoucherPayload {
+  voucher_seq: number;
+  cumulative_tokens: number;
+  cumulative_amount_stroops: number;
+  trace_root_hex: string;
+  response_hash_hex: string;
+  client_sig_hex: string;
+}
+
 export interface MppStreamParams {
-  prompt: string;
+  prompt?: string;
+  messages?: MppChatMessage[];
   channelId: number;
   clientEd25519PkHex: string;
   depositStroops: number;
+  expectedPriorChannelTokens?: number;
   pricePerTokenStroops: number;
   maxNewTokens: number;
   simulateFraud: boolean;
@@ -63,11 +97,16 @@ export interface MppStreamParams {
   voucherCadenceTokens: number;
   strictVouchers: boolean;
   systemPrompt?: string;
+  priorVoucher?: MppPriorVoucherPayload;
+  signal?: AbortSignal;
+  idleTimeoutMs?: number;
 }
 
 export interface MppMetaEvent {
   stream_id: string;
   channel_id: number;
+  turn_index?: number;
+  prior_channel_tokens?: number;
   protocol: string;
   model_slot: number;
   model_id: string;
@@ -85,6 +124,7 @@ export interface MppTokenEvent {
   stream_id: string;
   seq: number;
   token_text: string;
+  turn_tokens?: number;
   cumulative_tokens: number;
   cumulative_amount_stroops: number;
   elapsed_ms: number;
@@ -105,6 +145,14 @@ export interface MppVoucherAckEvent {
 export interface MppReceiptEvent {
   stream_id: string;
   channel_id: number;
+  turn_index?: number;
+  prior_channel_tokens?: number;
+  turn_tokens?: number;
+  turn_amount_stroops?: number;
+  channel_cumulative_tokens?: number;
+  channel_cumulative_amount_stroops?: number;
+  stopped?: boolean;
+  finish_reason?: string;
   model_slot: number;
   weights_root: string;
   prompt_hash: string;
@@ -123,6 +171,14 @@ export interface MppReceiptEvent {
   think_text: string;
   answer_text: string;
   latest_voucher: Record<string, unknown> | null;
+}
+
+export interface MppTopUpResponse {
+  ok: boolean;
+  channel_id: number;
+  deposit_stroops: number;
+  remaining_stroops: number;
+  remaining_tokens: number;
 }
 
 export interface MppErrorEvent {
@@ -207,6 +263,7 @@ export async function fetchMppInfo(providerUrl: string): Promise<MppProviderInfo
   const resp = await fetch(`${base}/api/mpp/info`, {
     method: "GET",
     headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
   if (!resp.ok) {
     const text = await resp.text();
@@ -237,6 +294,7 @@ export async function probeMpp402(
       max_new_tokens: maxNewTokens,
       voucher_cadence_tokens: voucherCadenceTokens,
     }),
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
 
   const wwwAuthenticate = resp.headers.get("www-authenticate") || "";
@@ -271,6 +329,7 @@ export async function postMppVoucher(
       Accept: "application/json",
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
   const text = await resp.text();
   if (!resp.ok) {
@@ -279,7 +338,89 @@ export async function postMppVoucher(
   return JSON.parse(text) as MppVoucherPostResponse;
 }
 
-/** Fetch the exact 64-layer BN254 Poseidon2 + INT8 single-row dispute bundle for a completed stream. */
+export interface MppChannelStatusResponse {
+  ok: boolean;
+  exists: boolean;
+  channel_id: number;
+  client_ed25519_pk_hex?: string;
+  deposit_stroops?: number;
+  cumulative_tokens?: number;
+  last_voucher_seq?: number;
+  last_voucher_tokens?: number;
+  last_voucher_amount_stroops?: number;
+  latest_voucher: Record<string, unknown> | null;
+  active_stream?: boolean;
+  redacted?: boolean;
+}
+
+/** Query the gateway's read-only accounting for a channel, signed by the channel's own key. */
+export async function fetchMppChannelStatus(
+  providerUrl: string,
+  channelId: number | bigint,
+  signer: Keypair,
+): Promise<MppChannelStatusResponse> {
+  const base = normalizeBaseUrl(providerUrl);
+  const resp = await fetch(`${base}/api/mpp/channel/${Number(channelId)}`, {
+    method: "GET",
+    headers: { Accept: "application/json", ...signChannelStatusHeaders(signer, channelId) },
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(
+      `GET ${base}/api/mpp/channel/${Number(channelId)} failed (HTTP ${resp.status}): ${text.slice(0, 300)}`,
+    );
+  }
+  const status = JSON.parse(text) as MppChannelStatusResponse;
+  if (status.redacted) {
+    throw new Error(`Gateway withheld accounting for channel #${channelId}.`);
+  }
+  return status;
+}
+
+/** Synchronize an updated channel deposit with the gateway after an on-chain `top_up`. */
+export async function topUpMppChannel(
+  providerUrl: string,
+  channelId: number,
+  newDepositStroops: number,
+  clientEd25519PkHex: string,
+): Promise<MppTopUpResponse> {
+  const base = normalizeBaseUrl(providerUrl);
+  const resp = await fetch(`${base}/api/mpp/channel/topup`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      channel_id: channelId,
+      new_deposit_stroops: newDepositStroops,
+      client_ed25519_pk_hex: clientEd25519PkHex,
+    }),
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`POST /api/mpp/channel/topup failed (HTTP ${resp.status}): ${text.slice(0, 400)}`);
+  }
+  return JSON.parse(text) as MppTopUpResponse;
+}
+
+/** Request graceful upstream stop for an active stream while preserving its partial receipt. */
+export async function stopMppStream(providerUrl: string, streamId: string): Promise<void> {
+  const base = normalizeBaseUrl(providerUrl);
+  const resp = await fetch(`${base}/api/mpp/stream/${encodeURIComponent(streamId)}/stop`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+  });
+  if (!resp.ok && resp.status !== 404) {
+    const text = await resp.text();
+    throw new Error(`POST /api/mpp/stream/${streamId}/stop failed (HTTP ${resp.status}): ${text.slice(0, 300)}`);
+  }
+}
+
+/** Fetch the 48-layer BN254 Poseidon2 + INT8 single-row dispute bundle for a completed stream. */
 export async function fetchMppDisputeBundle(
   providerUrl: string,
   streamId: string,
@@ -292,6 +433,7 @@ export async function fetchMppDisputeBundle(
       Accept: "application/json",
     },
     body: JSON.stringify({ stream_id: streamId }),
+    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
   const text = await resp.text();
   if (!resp.ok) {
@@ -318,7 +460,6 @@ export async function streamMppInference(
 }> {
   const base = normalizeBaseUrl(providerUrl);
   const body: Record<string, unknown> = {
-    prompt: params.prompt,
     channel_id: params.channelId,
     client_ed25519_pk_hex: params.clientEd25519PkHex,
     deposit_stroops: params.depositStroops,
@@ -328,23 +469,51 @@ export async function streamMppInference(
     voucher_cadence_tokens: params.voucherCadenceTokens,
     strict_vouchers: params.strictVouchers,
   };
+  if (params.messages && params.messages.length > 0) {
+    body.messages = params.messages;
+  } else if (params.prompt !== undefined) {
+    body.prompt = params.prompt;
+  }
+  if (params.expectedPriorChannelTokens !== undefined) {
+    body.expected_prior_channel_tokens = params.expectedPriorChannelTokens;
+  }
   if (params.fraudLayer !== undefined) body.fraud_layer = params.fraudLayer;
   if (params.fraudRow !== undefined) body.fraud_row = params.fraudRow;
   if (params.fraudDeltaQ10 !== undefined) body.fraud_delta_q10 = params.fraudDeltaQ10;
   if (params.systemPrompt !== undefined) body.system_prompt = params.systemPrompt;
+  if (params.priorVoucher !== undefined) body.prior_voucher = params.priorVoucher;
 
-  const resp = await fetch(`${base}/api/mpp/stream`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-    },
-    body: JSON.stringify(body),
-  });
+  const idleTimeoutMs = params.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+  const idle = new AbortController();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      idle.abort(new Error(`Provider sent no data for ${Math.round(idleTimeoutMs / 1000)}s.`));
+    }, idleTimeoutMs);
+  };
+  resetIdleTimer();
+
+  let resp: Response;
+  try {
+    resp = await fetch(`${base}/api/mpp/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(body),
+      signal: params.signal ? AbortSignal.any([params.signal, idle.signal]) : idle.signal,
+    });
+  } catch (err) {
+    clearTimeout(idleTimer);
+    throw err;
+  }
 
   if (!resp.ok || !resp.body) {
-    const errText = await resp.text();
-    throw new Error(
+    const errText = await resp.text().finally(() => clearTimeout(idleTimer));
+    throw new MppStreamRejectedError(
+      resp.status,
       `POST ${base}/api/mpp/stream failed (HTTP ${resp.status}): ${errText.slice(0, 400)}`,
     );
   }
@@ -417,6 +586,7 @@ export async function streamMppInference(
   try {
     while (true) {
       const { value, done } = await reader.read();
+      resetIdleTimer();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let newlineIdx: number;
@@ -434,6 +604,7 @@ export async function streamMppInference(
     }
     await dispatchFrame();
   } finally {
+    clearTimeout(idleTimer);
     reader.releaseLock();
   }
 

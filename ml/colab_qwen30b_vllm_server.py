@@ -37,7 +37,7 @@ try:
 except ImportError:
     httpx = None  # type: ignore[assignment]
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -415,7 +415,7 @@ def _mock_weight_row(layer_idx: int, row_idx: int) -> Tuple[np.ndarray, int]:
     return w, int(scale)
 
 
-def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> List[str]:
+def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> Tuple[List[str], str]:
     base = [
         "Stellar", " Protocol", " 30", " MPP", " payment", " channels", " stream", " AI",
         " tokens", " at", " zero", " gas", " per", " token", " using", " off-chain",
@@ -424,15 +424,9 @@ def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> List[str]:
         " with", " native", " Protocol", " 25", " BN254", " Poseidon2", " fraud",
         " proofs", " for", " exact", " slashing.",
     ]
-    out: List[str] = []
-    idx = 0
-    while len(out) < max_new_tokens:
-        if idx < len(base):
-            out.append(base[idx])
-        else:
-            out.append(f" [{idx}]")
-        idx += 1
-    return out
+    if max_new_tokens < len(base):
+        return base[:max_new_tokens], "length"
+    return list(base), "stop"
 
 
 class Qwen30BMppRuntime:
@@ -893,6 +887,7 @@ class MppChannelSession:
 
 @dataclass
 class MppStreamState:
+    channel: MppChannelSession
     channel_id: int
     turn_index: int
     prior_channel_tokens: int
@@ -907,7 +902,9 @@ class MppStreamState:
 
 # Single uvicorn worker. All mutations run on its event loop without an intervening
 # await. Keep earlier turns addressable even after other channels have streamed.
-MPP_CHANNELS: Dict[int, MppChannelSession] = {}
+# Keyed by (channel_id, client key) so a stranger reusing a sequential channel ID
+# with their own key can never lock out the key that funded it.
+MPP_CHANNELS: Dict[Tuple[int, str], MppChannelSession] = {}
 MPP_STREAMS: Dict[str, MppStreamState] = {}
 
 
@@ -966,6 +963,15 @@ app.add_middleware(
 )
 
 
+class MppPriorVoucherPayload(BaseModel):
+    voucher_seq: int = Field(..., ge=1, lt=2**64)
+    cumulative_tokens: int = Field(..., ge=1, lt=2**64)
+    cumulative_amount_stroops: int = Field(..., ge=1, lt=2**127)
+    trace_root_hex: str = Field(..., min_length=64, max_length=66)
+    response_hash_hex: str = Field(..., min_length=64, max_length=66)
+    client_sig_hex: str = Field(..., min_length=128, max_length=130)
+
+
 class MppStreamRequest(BaseModel):
     prompt: Optional[str] = Field(default=None, max_length=12000)
     messages: Optional[List[Dict[str, str]]] = None
@@ -982,6 +988,7 @@ class MppStreamRequest(BaseModel):
     voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
     strict_vouchers: bool = False
     system_prompt: Optional[str] = Field(default=None, max_length=12000)
+    prior_voucher: Optional[MppPriorVoucherPayload] = None
 
 
 class MppVoucherRequest(BaseModel):
@@ -1076,11 +1083,77 @@ def mpp_info() -> Dict[str, Any]:
 class MppTopUpRequest(BaseModel):
     channel_id: int = Field(..., ge=0, lt=2**64)
     new_deposit_stroops: int = Field(..., gt=0, lt=2**127)
+    client_ed25519_pk_hex: Optional[str] = None
+
+
+MPP_STATUS_DOMAIN_TAG = b"BTSR_MPP_STATUS1"
+MPP_STATUS_MAX_SKEW_SEC = 3600
+
+
+def _channels_with_id(channel_id: int) -> List[MppChannelSession]:
+    return [c for (cid, _pk), c in MPP_CHANNELS.items() if cid == channel_id]
+
+
+@app.get("/api/mpp/channel/{channel_id}")
+async def mpp_channel_status(channel_id: int, request: Request) -> Dict[str, Any]:
+    """Channel accounting, readable only by the key that signs its vouchers.
+
+    Channel IDs are sequential and a live `stream_id` is enough to stop a stream, so
+    unsigned callers only learn whether the channel is known.
+    """
+    pk_hex = request.headers.get("x-mpp-client-pk")
+    if not pk_hex:
+        return {
+            "ok": True,
+            "exists": bool(_channels_with_id(channel_id)),
+            "channel_id": channel_id,
+            "redacted": True,
+            "latest_voucher": None,
+        }
+    pk = _parse_fixed_hex(pk_hex, 32, "x-mpp-client-pk")
+    sig = _parse_fixed_hex(request.headers.get("x-mpp-signature") or "", 64, "x-mpp-signature")
+    try:
+        signed_at = int(request.headers.get("x-mpp-timestamp") or "")
+        preimage = MPP_STATUS_DOMAIN_TAG + struct.pack(">QQ", channel_id, signed_at)
+    except (ValueError, struct.error) as exc:
+        raise HTTPException(400, "Invalid channel_id or x-mpp-timestamp") from exc
+    if abs(time.time() - signed_at) > MPP_STATUS_MAX_SKEW_SEC:
+        raise HTTPException(401, "x-mpp-timestamp is outside the accepted window")
+    if not ed25519_verify(pk, preimage, sig):
+        raise HTTPException(401, "Invalid channel status signature")
+    channel = MPP_CHANNELS.get((channel_id, pk.hex()))
+    if channel is None:
+        return {
+            "ok": True,
+            "exists": False,
+            "channel_id": channel_id,
+            "latest_voucher": None,
+        }
+    return {
+        "ok": True,
+        "exists": True,
+        "channel_id": channel.channel_id,
+        "client_ed25519_pk_hex": channel.client_ed25519_pk_hex,
+        "deposit_stroops": channel.deposit_stroops,
+        "cumulative_tokens": channel.cumulative_tokens_delivered,
+        "last_voucher_seq": channel.last_voucher_seq,
+        "last_voucher_tokens": channel.last_voucher_tokens,
+        "last_voucher_amount_stroops": channel.last_voucher_amount,
+        "latest_voucher": channel.latest_voucher,
+        "active_stream": channel.active_stream_id is not None,
+    }
 
 
 @app.post("/api/mpp/channel/topup")
 async def mpp_topup(req: MppTopUpRequest) -> Dict[str, Any]:
-    channel = MPP_CHANNELS.get(req.channel_id)
+    if req.client_ed25519_pk_hex:
+        pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
+        channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
+    else:
+        matches = _channels_with_id(req.channel_id)
+        if len(matches) > 1:
+            raise HTTPException(400, "client_ed25519_pk_hex is required for this channel_id")
+        channel = matches[0] if matches else None
     if channel is None:
         raise HTTPException(status_code=404, detail="Unknown channel_id")
     # Testnet demo: synchronize an absolute deposit after the buyer's top_up tx.
@@ -1099,7 +1172,7 @@ async def mpp_topup(req: MppTopUpRequest) -> Dict[str, Any]:
 async def mpp_stop(stream_id: str) -> Dict[str, Any]:
     # Cancel upstream generation but keep SSE alive through the partial receipt.
     state = _get_stream(stream_id)
-    if MPP_CHANNELS[state.channel_id].active_stream_id == stream_id:
+    if state.channel.active_stream_id == stream_id:
         state.stop_requested = True
         state.voucher_event.set()
     return {"ok": True, "stream_id": stream_id}
@@ -1162,13 +1235,51 @@ async def mpp_stream(req: MppStreamRequest):
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
 
-    channel = MPP_CHANNELS.get(req.channel_id)
+    channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
     if channel is None:
+        if price < _price_per_token_stroops():
+            raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({_price_per_token_stroops()})")
         deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
         channel = MppChannelSession(req.channel_id, pk.hex(), pk, deposit, price)
+        if req.prior_voucher is not None:
+            pv = req.prior_voucher
+            pv_trace = _parse_fixed_hex(pv.trace_root_hex, 32, "prior_voucher.trace_root_hex")
+            pv_resp = _parse_fixed_hex(pv.response_hash_hex, 32, "prior_voucher.response_hash_hex")
+            pv_sig = _parse_fixed_hex(pv.client_sig_hex, 64, "prior_voucher.client_sig_hex")
+            if pv_trace == b"\x00" * 32 or pv_resp == b"\x00" * 32:
+                raise HTTPException(400, "prior_voucher must be a final settlement voucher with non-zero trace and response hashes")
+            if pv.cumulative_amount_stroops != pv.cumulative_tokens * price:
+                raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
+            if pv.cumulative_amount_stroops > channel.deposit_stroops:
+                raise HTTPException(400, "prior_voucher cumulative_amount_stroops exceeds channel deposit")
+            preimage = build_voucher_preimage(
+                req.channel_id,
+                pv.voucher_seq,
+                pv.cumulative_tokens,
+                pv.cumulative_amount_stroops,
+                pv_trace,
+                pv_resp,
+            )
+            if not ed25519_verify(pk, preimage, pv_sig):
+                raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
+            channel.cumulative_tokens_delivered = pv.cumulative_tokens
+            channel.last_voucher_seq = pv.voucher_seq
+            channel.last_voucher_tokens = pv.cumulative_tokens
+            channel.last_voucher_amount = pv.cumulative_amount_stroops
+            channel.turn_count = 1
+            channel.latest_voucher = {
+                "stream_id": "restored-prior-voucher",
+                "channel_id": req.channel_id,
+                "voucher_seq": pv.voucher_seq,
+                "cumulative_tokens": pv.cumulative_tokens,
+                "cumulative_amount_stroops": pv.cumulative_amount_stroops,
+                "verified_ed25519": True,
+                "is_final_settlement_voucher": True,
+                "trace_root_hex": pv_trace.hex(),
+                "response_hash_hex": pv_resp.hex(),
+                "client_sig_hex": pv_sig.hex(),
+            }
     else:
-        if channel.client_ed25519_pk_bytes != pk:
-            raise HTTPException(400, "Client key does not match this channel")
         if req.price_per_token_stroops and price != channel.price_per_token_stroops:
             raise HTTPException(400, "Channel token price is fixed")
         if channel.active_stream_id:
@@ -1190,8 +1301,8 @@ async def mpp_stream(req: MppStreamRequest):
     channel.turn_count += 1
     channel.stream_ids.append(stream_id)
     channel.active_stream_id = stream_id
-    MPP_CHANNELS[req.channel_id] = channel
-    state = MppStreamState(req.channel_id, channel.turn_count, prior)
+    MPP_CHANNELS[(req.channel_id, pk.hex())] = channel
+    state = MppStreamState(channel, req.channel_id, channel.turn_count, prior)
     MPP_STREAMS[stream_id] = state
     turn = {
         "stream_id": stream_id,
@@ -1233,15 +1344,22 @@ async def mpp_stream(req: MppStreamRequest):
         )
 
         try:
+            upstream_finish_reason: Optional[str] = None
+
             async def iter_tokens():
+                nonlocal upstream_finish_reason
+                emitted = 0
                 if runtime.mock_mode:
                     delay_ms = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2"))
-                    for mock_tok in _mock_stream_tokens(prompt, effective_max_tokens):
-                        if state.stop_requested:
+                    mock_tokens, mock_finish = _mock_stream_tokens(prompt, effective_max_tokens)
+                    for mock_tok in mock_tokens:
+                        if state.stop_requested or emitted >= effective_max_tokens:
                             break
                         if delay_ms > 0:
                             await asyncio.sleep(delay_ms / 1000.0)
+                        emitted += 1
                         yield mock_tok
+                    upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                     return
 
                 assert httpx is not None, "httpx package is required for live vLLM mode"
@@ -1274,9 +1392,16 @@ async def mpp_stream(req: MppStreamRequest):
                             choices = chunk_obj.get("choices") or []
                             if not choices:
                                 continue
+                            fr = choices[0].get("finish_reason")
+                            if fr:
+                                upstream_finish_reason = str(fr)
                             delta = choices[0].get("delta") or {}
                             tok = delta.get("content")
                             if tok:
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    break
+                                emitted += 1
                                 yield tok
 
             async for tok in iter_tokens():
@@ -1315,7 +1440,7 @@ async def mpp_stream(req: MppStreamRequest):
                         return
                 for frame in drain_acks():
                     yield frame
-                if seq >= effective_max_tokens or state.stop_requested:
+                if state.stop_requested:
                     break
 
             stream_elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
@@ -1341,6 +1466,11 @@ async def mpp_stream(req: MppStreamRequest):
                 yield frame
 
             total = prior + seq
+            finish_reason = (
+                "stop"
+                if state.stop_requested
+                else (upstream_finish_reason or ("length" if seq >= effective_max_tokens else "stop"))
+            )
             accounting = {
                 **turn,
                 "turn_tokens": seq,
@@ -1350,6 +1480,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "channel_cumulative_amount_stroops": total * price,
                 "cumulative_amount_stroops": total * price,
                 "stopped": state.stop_requested,
+                "finish_reason": finish_reason,
                 "latest_voucher": state.latest_voucher,
             }
             receipt_payload = {
@@ -1395,7 +1526,7 @@ async def mpp_stream(req: MppStreamRequest):
 @app.post("/api/mpp/voucher")
 async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     state = _get_stream(req.stream_id)
-    channel = MPP_CHANNELS[state.channel_id]
+    channel = state.channel
     if req.channel_id != state.channel_id:
         raise HTTPException(status_code=400, detail=f"channel_id mismatch: expected {state.channel_id}, got {req.channel_id}")
 

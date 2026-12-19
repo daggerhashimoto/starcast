@@ -222,3 +222,23 @@ export function verifyVoucher(
     return false;
   }
 }
+
+/** Domain tag for signed `GET /api/mpp/channel/{id}` requests (never valid as a voucher). */
+const STATUS_DOMAIN_TAG = "BTSR_MPP_STATUS1";
+
+/** Prove control of the channel key so the gateway returns that channel's private accounting. */
+export function signChannelStatusHeaders(
+  keypair: Keypair,
+  channelId: bigint | number,
+): Record<string, string> {
+  const signedAt = Math.floor(Date.now() / 1000);
+  const preimage = Buffer.alloc(32);
+  preimage.write(STATUS_DOMAIN_TAG, 0, "ascii");
+  preimage.writeBigUInt64BE(BigInt(channelId), 16);
+  preimage.writeBigUInt64BE(BigInt(signedAt), 24);
+  return {
+    "X-Mpp-Client-Pk": keypairRawPublicKeyHex(keypair),
+    "X-Mpp-Timestamp": String(signedAt),
+    "X-Mpp-Signature": Buffer.from(keypair.sign(preimage)).toString("hex"),
+  };
+}

@@ -176,11 +176,86 @@ export interface TxResult<T> {
   ledger: number | null;
 }
 
+export interface SubmittedTxInfo {
+  txHash: string;
+  txXdr: string | null;
+  maxTimeUnix: number | null;
+  preBroadcastLedger: number | null;
+  submittedAtUnix: number;
+  sourceAddress: string | null;
+  sequence: string | null;
+}
+
+export type TxLookupResult<T> =
+  | { status: "SUCCESS"; value: T; txHash: string; ledger: number | null }
+  | {
+      status: "NOT_FOUND";
+      txHash: string;
+      latestLedger: number | null;
+      latestLedgerCloseTime: number | null;
+      oldestLedger: number | null;
+      oldestLedgerCloseTime: number | null;
+    }
+  | { status: "FAILED"; txHash: string; detail: string };
+
+/**
+ * Determine whether a `NOT_FOUND` lookup proves non-inclusion of a signed transaction
+ * after its `maxTime` validity window closed.
+ *
+ * Returns true ONLY when:
+ *   1. `latestLedgerCloseTime` is strictly past the signed envelope's `maxTimeUnix` so no
+ *      future ledger can include the transaction; AND
+ *   2. `oldestLedger <= preBroadcastLedger` (chain-sequence coverage immune to local clock
+ *      skew) AND `oldestLedgerCloseTime <= submittedAtUnix`, proving no potentially
+ *      applicable ledger since simulation was pruned from RPC history.
+ *
+ * Missing or incomplete evidence returns false so pending transactions remain guarded.
+ */
+export function isProvenExpiredNonInclusion(
+  lookup: {
+    status: string;
+    latestLedger?: number | null;
+    latestLedgerCloseTime?: number | null;
+    oldestLedger?: number | null;
+    oldestLedgerCloseTime?: number | null;
+  },
+  meta: SubmittedTxInfo | null | undefined,
+): boolean {
+  if (lookup.status !== "NOT_FOUND" || !meta || meta.maxTimeUnix === null) {
+    return false;
+  }
+  const latestClose = lookup.latestLedgerCloseTime;
+  const oldestClose = lookup.oldestLedgerCloseTime;
+  const oldestLedger = lookup.oldestLedger;
+  const preBroadcastLedger = meta.preBroadcastLedger;
+  if (
+    typeof latestClose !== "number" ||
+    !Number.isFinite(latestClose) ||
+    typeof oldestClose !== "number" ||
+    !Number.isFinite(oldestClose) ||
+    typeof oldestLedger !== "number" ||
+    !Number.isFinite(oldestLedger) ||
+    typeof preBroadcastLedger !== "number" ||
+    !Number.isFinite(preBroadcastLedger)
+  ) {
+    return false;
+  }
+  return (
+    latestClose > meta.maxTimeUnix &&
+    oldestLedger <= preBroadcastLedger &&
+    oldestClose <= meta.submittedAtUnix
+  );
+}
+
+export type SorobanCallOutcome = "rejected" | "failed" | "unknown";
+
 export class SorobanCallError extends Error {
   readonly contractLabel: string;
   readonly code: number | null;
   readonly codeName: string | null;
   readonly txHash: string | null;
+  readonly outcome: SorobanCallOutcome;
+  readonly submittedTx: SubmittedTxInfo | null;
 
   constructor(params: {
     message: string;
@@ -188,6 +263,8 @@ export class SorobanCallError extends Error {
     code?: number | null;
     codeName?: string | null;
     txHash?: string | null;
+    outcome?: SorobanCallOutcome;
+    submittedTx?: SubmittedTxInfo | null;
   }) {
     super(params.message);
     this.name = "SorobanCallError";
@@ -195,6 +272,8 @@ export class SorobanCallError extends Error {
     this.code = params.code ?? null;
     this.codeName = params.codeName ?? null;
     this.txHash = params.txHash ?? null;
+    this.outcome = params.outcome ?? (params.txHash ? "unknown" : "rejected");
+    this.submittedTx = params.submittedTx ?? null;
   }
 }
 
@@ -391,6 +470,7 @@ function decodeContractError(
   rawError: string,
   contractLabel: "mpp-stream-channel" | "opml-judge" | "token",
   txHash?: string | null,
+  outcome: SorobanCallOutcome = "rejected",
 ): SorobanCallError {
   const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/i);
   const code = match ? Number.parseInt(match[1], 10) : null;
@@ -410,6 +490,7 @@ function decodeContractError(
     code,
     codeName,
     txHash: txHash ?? null,
+    outcome,
   });
 }
 
@@ -517,6 +598,7 @@ export class StellarMppClient {
     args: xdr.ScVal[];
     signer: Keypair;
     additionalSigners?: Keypair[];
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
     parser: (nativeVal: unknown) => T;
   }): Promise<TxResult<T>> {
     const contract = new Contract(params.contractId);
@@ -624,29 +706,90 @@ export class StellarMppClient {
 
     const preparedTx = rpc.assembleTransaction(txToAssemble, sim).build();
     preparedTx.sign(params.signer);
+    const signedTxHash = Buffer.from(preparedTx.hash()).toString("hex");
+    const rawMaxTime = preparedTx.timeBounds?.maxTime;
+    const parsedMaxTime = rawMaxTime !== undefined ? Number(rawMaxTime) : NaN;
+    const rawPreLedger = Number((sim as unknown as { latestLedger?: unknown })?.latestLedger);
+    const submittedTx: SubmittedTxInfo = {
+      txHash: signedTxHash,
+      txXdr: preparedTx.toXDR(),
+      maxTimeUnix: Number.isFinite(parsedMaxTime) && parsedMaxTime > 0 ? parsedMaxTime : null,
+      preBroadcastLedger:
+        Number.isInteger(rawPreLedger) && rawPreLedger > 0 ? rawPreLedger : null,
+      submittedAtUnix: Math.floor(Date.now() / 1000),
+      sourceAddress: preparedTx.source,
+      sequence: String(preparedTx.sequence),
+    };
 
-    const sendRes = await this.server.sendTransaction(preparedTx);
-    if (sendRes.status === "ERROR") {
-      let detail = "Transaction rejected by Soroban RPC.";
-      if (sendRes.errorResult) {
+    // Persist signed envelope hash, XDR, and validity bounds BEFORE network broadcast so a
+    // dropped sendTransaction response can be recovered or safely cleared only after expiry.
+    params.onSubmitted?.(signedTxHash, submittedTx);
+
+    let sendRes: rpc.Api.SendTransactionResponse;
+    try {
+      sendRes = await this.server.sendTransaction(preparedTx);
+    } catch (sendErr) {
+      if (sendErr instanceof SorobanCallError) {
+        throw sendErr;
+      }
+      throw new SorobanCallError({
+        message: `Transaction ${signedTxHash} broadcast outcome is unknown: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+        contractLabel: params.contractLabel,
+        txHash: signedTxHash,
+        outcome: "unknown",
+        submittedTx,
+      });
+    }
+
+    if (sendRes.status === "ERROR" || sendRes.status === "TRY_AGAIN_LATER") {
+      let detail =
+        sendRes.status === "TRY_AGAIN_LATER"
+          ? "Transaction was not accepted by Soroban RPC (TRY_AGAIN_LATER)."
+          : "Transaction rejected by Soroban RPC.";
+      if (sendRes.status === "ERROR" && sendRes.errorResult) {
         try {
           detail = `Transaction rejected: ${sendRes.errorResult.result.type}`;
         } catch {
           detail = "Transaction rejected by Soroban RPC (ERROR status).";
         }
       }
-      throw decodeContractError(detail, params.contractLabel, sendRes.hash);
+      throw decodeContractError(
+        detail,
+        params.contractLabel,
+        sendRes.hash || signedTxHash,
+        "rejected",
+      );
     }
 
-    const txHash = sendRes.hash;
-    let finalRes: rpc.Api.GetTransactionResponse = await this.server.getTransaction(txHash);
-    for (
-      let attempt = 0;
-      attempt < 45 && finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
-      attempt++
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+    const txHash = sendRes.hash || signedTxHash;
+    const effectiveSubmittedTx: SubmittedTxInfo =
+      txHash !== signedTxHash ? { ...submittedTx, txHash } : submittedTx;
+    if (txHash !== signedTxHash) {
+      params.onSubmitted?.(txHash, effectiveSubmittedTx);
+    }
+
+    let finalRes: rpc.Api.GetTransactionResponse;
+    try {
       finalRes = await this.server.getTransaction(txHash);
+      for (
+        let attempt = 0;
+        attempt < 45 && finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+        attempt++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        finalRes = await this.server.getTransaction(txHash);
+      }
+    } catch (pollErr) {
+      if (pollErr instanceof SorobanCallError) {
+        throw pollErr;
+      }
+      throw new SorobanCallError({
+        message: `Transaction ${txHash} submitted, but confirmation lookup failed: ${pollErr instanceof Error ? pollErr.message : String(pollErr)}`,
+        contractLabel: params.contractLabel,
+        txHash,
+        outcome: "unknown",
+        submittedTx: effectiveSubmittedTx,
+      });
     }
 
     if (finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
@@ -654,6 +797,8 @@ export class StellarMppClient {
         message: `Transaction ${txHash} timed out waiting for ledger confirmation.`,
         contractLabel: params.contractLabel,
         txHash,
+        outcome: "unknown",
+        submittedTx: effectiveSubmittedTx,
       });
     }
 
@@ -664,7 +809,7 @@ export class StellarMppClient {
       } catch {
         // keep fallback
       }
-      throw decodeContractError(failDetail, params.contractLabel, txHash);
+      throw decodeContractError(failDetail, params.contractLabel, txHash, "failed");
     }
 
     const retval = finalRes.returnValue;
@@ -674,6 +819,91 @@ export class StellarMppClient {
       txHash,
       ledger: finalRes.ledger ?? null,
     };
+  }
+
+  async lookupTransaction<T>(
+    txHash: string,
+    parser: (nativeVal: unknown) => T,
+  ): Promise<TxLookupResult<T>> {
+    const res = await this.server.getTransaction(txHash);
+    if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      const raw = res as unknown as Record<string, unknown>;
+      const parseNum = (v: unknown): number | null => {
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (typeof v === "string" && v.trim() !== "") {
+          const n = Number(v);
+          if (Number.isFinite(n)) return n;
+        }
+        return null;
+      };
+      return {
+        status: "NOT_FOUND",
+        txHash,
+        latestLedger: parseNum(raw.latestLedger),
+        latestLedgerCloseTime: parseNum(raw.latestLedgerCloseTime),
+        oldestLedger: parseNum(raw.oldestLedger),
+        oldestLedgerCloseTime: parseNum(raw.oldestLedgerCloseTime),
+      };
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      let detail = "On-chain transaction execution failed.";
+      try {
+        detail = res.resultXdr.result.type;
+      } catch {
+        // keep fallback
+      }
+      return { status: "FAILED", txHash, detail };
+    }
+    const retval = res.returnValue;
+    const value = retval ? parser(scValToNative(retval)) : parser(undefined);
+    return { status: "SUCCESS", value, txHash, ledger: res.ledger ?? null };
+  }
+
+  /** Latest closed ledger sequence known to the RPC node. */
+  async getLatestLedgerSequence(): Promise<number> {
+    return (await this.server.getLatestLedger()).sequence;
+  }
+
+  /**
+   * Whether a `NOT_FOUND` transaction can never take effect.
+   *
+   * RPC nodes prune history, so `isProvenExpiredNonInclusion` alone can stay false forever.
+   * Once `maxTime` has passed, the source account settles it: applying the transaction would
+   * have advanced the account to `meta.sequence`, so a lower sequence proves it never ran.
+   */
+  async isExpiredWithoutInclusion(
+    lookup: Parameters<typeof isProvenExpiredNonInclusion>[0],
+    meta: SubmittedTxInfo | null | undefined,
+  ): Promise<boolean> {
+    if (isProvenExpiredNonInclusion(lookup, meta)) return true;
+    if (
+      lookup.status !== "NOT_FOUND" ||
+      !meta?.sourceAddress ||
+      !meta.sequence ||
+      meta.maxTimeUnix === null ||
+      typeof lookup.latestLedgerCloseTime !== "number" ||
+      lookup.latestLedgerCloseTime <= meta.maxTimeUnix
+    ) {
+      return false;
+    }
+    try {
+      const account = await this.server.getAccount(meta.sourceAddress);
+      return BigInt(account.sequenceNumber()) < BigInt(meta.sequence);
+    } catch {
+      return false;
+    }
+  }
+
+  async lookupOpenChannelTx(txHash: string): Promise<TxLookupResult<bigint>> {
+    return this.lookupTransaction(txHash, (v) => toBigInt(v));
+  }
+
+  async lookupTopUpTx(txHash: string): Promise<TxLookupResult<undefined>> {
+    return this.lookupTransaction(txHash, () => undefined);
+  }
+
+  async lookupSubmitInferenceTx(txHash: string): Promise<TxLookupResult<bigint>> {
+    return this.lookupTransaction(txHash, (v) => toBigInt(v));
   }
 
   // -------------------------------------------------------------------------
@@ -707,6 +937,7 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -726,9 +957,34 @@ export class StellarMppClient {
         u32ScVal(params.ttlLedgers ?? TESTNET_DEFAULTS.defaultTtlLedgers),
       ],
       signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
+  }
+
+  async topUp(params: {
+    clientSigner: Keypair;
+    channelId: bigint | number;
+    extraDepositStroops: bigint;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+  }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
+    const res = await this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "top_up",
+      args: [u64ScVal(params.channelId), i128ScVal(params.extraDepositStroops)],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: () => undefined,
+    });
+    let channel: StreamChannelRecord | null = null;
+    try {
+      channel = await this.getChannel(params.channelId, params.clientSigner.publicKey());
+    } catch {
+      // Non-fatal: on-chain top_up confirmed; caller preserves txHash and advances balance locally.
+    }
+    return { channel, txHash: res.txHash, ledger: res.ledger };
   }
 
   async getChannel(
@@ -894,6 +1150,20 @@ export class StellarMppClient {
     });
   }
 
+  async getOpmlDispute(
+    jobId: bigint | number,
+    sourceAddress?: string,
+  ): Promise<OpmlDisputeStateRecord> {
+    return this.simulateCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "get_dispute",
+      args: [u64ScVal(jobId)],
+      sourceAddress,
+      parser: parseDisputeState,
+    });
+  }
+
   async getChallengerRewards(challengerAddress: string): Promise<bigint> {
     return this.simulateCall({
       contractLabel: "opml-judge",
@@ -913,6 +1183,7 @@ export class StellarMppClient {
     traceRootHex: string;
     stakeStroops: bigint;
     signer: Keypair;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
   }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "opml-judge",
@@ -927,6 +1198,7 @@ export class StellarMppClient {
         i128ScVal(params.stakeStroops),
       ],
       signer: params.signer,
+      onSubmitted: params.onSubmitted,
       parser: (v) => toBigInt(v),
     });
     return { jobId: res.value, txHash: res.txHash, ledger: res.ledger };
