@@ -557,7 +557,27 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // Step 2 — Real HTTP 402 Payment Required MPP Challenge Discovery
   // -------------------------------------------------------------------------
   section("Step 2 — HTTP 402 MPP Payment Required Discovery");
-  const probe = await probeMpp402(providerUrl, prompt, maxTokens, cadence);
+  let effectiveMaxTokens = maxTokens;
+  try {
+    const info = await fetchMppInfo(providerUrl);
+    const advertisedCap =
+      typeof info.max_new_tokens_cap === "number" &&
+      Number.isInteger(info.max_new_tokens_cap) &&
+      info.max_new_tokens_cap >= 1
+        ? Math.min(info.max_new_tokens_cap, 16384)
+        : 2048;
+    if (effectiveMaxTokens > advertisedCap) {
+      log(
+        c.yellow(
+          `Clamping --max-tokens from ${effectiveMaxTokens} to provider cap ${advertisedCap}.`,
+        ),
+      );
+      effectiveMaxTokens = advertisedCap;
+    }
+  } catch {
+    // Best-effort discovery; proceed with requested maxTokens if /api/mpp/info is unavailable.
+  }
+  const probe = await probeMpp402(providerUrl, prompt, effectiveMaxTokens, cadence);
   const ch = probe.challenge;
 
   log(`${c.yellow(`HTTP ${probe.status} Payment Required`)} (${probe.error})`);
@@ -718,7 +738,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       clientEd25519PkHex: keypairRawPublicKeyHex(clientKeypair),
       depositStroops: Number(depositStroops),
       pricePerTokenStroops: Number(pricePerTokenStroops),
-      maxNewTokens: maxTokens,
+      maxNewTokens: effectiveMaxTokens,
       simulateFraud,
       fraudLayer,
       fraudRow,

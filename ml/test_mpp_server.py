@@ -976,8 +976,107 @@ def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> N
                 ev3 = parse_sse_events(resp)
             errs3 = [d for e, d in ev3 if e == "error"]
             assert len(errs3) == 1 and errs3[0]["error"] == "context_length_exceeded"
+
+            # Case 4: Orphan metadata-only raw index 0 followed by promoted raw index 1 remaps contiguously to index 0
+            srv.runtime.mock_mode = False
+            fake_status.update(code=200, err_body="")
+            frames_to_send[:] = [
+                {"delta": {"tool_calls": [{"index": 0, "id": "call_empty_0", "type": "function", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 1, "function": {"name": "read", "arguments": '{"path":"z.ts"}'}}]}, "finish_reason": None},
+                {"delta": {}, "finish_reason": "tool_calls"},
+            ]
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 914,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 16,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Read z.ts"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev4 = parse_sse_events(resp)
+            toks4 = [d for e, d in ev4 if e == "token"]
+            assert len(toks4) == 1
+            assert toks4[0]["tool_call_delta"]["index"] == 0
+            rec4 = [d for e, d in ev4 if e == "receipt"][0]
+            assert len(rec4["tool_calls"]) == 1
+            assert rec4["tool_calls"][0]["id"] == f"call_{rec4['stream_id']}_0"
+            assert rec4["tool_calls"][0]["function"]["name"] == "read"
+            assert rec4["response_hash"] == srv.compute_canonical_response_hash("", rec4["tool_calls"])
         finally:
             srv.runtime.mock_mode = True
+
+
+def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -> None:
+    """Verify atomic channel admission (no TOCTOU across count_prompt_tokens) and strict tool/sampling validation."""
+    import asyncio
+    import httpx
+
+    # Strict validation: tool_choice against empty/missing tools, unknown function name, non-object parameters, bool temp/top_p
+    valid_tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+    base_req = {
+        "channel_id": 920,
+        "client_ed25519_pk_hex": "cc" * 32,
+        "deposit_stroops": 100_000,
+        "max_new_tokens": 8,
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
+    for bad_fields in [
+        {"tool_choice": "required"},
+        {"tools": [], "tool_choice": "required"},
+        {"tools": [], "tool_choice": {"type": "function", "function": {"name": "read"}}},
+        {"tools": valid_tools, "tool_choice": {"type": "function", "function": {"name": "nonexistent"}}},
+        {"tools": [{"type": "function", "function": {"name": "read", "parameters": []}}]},
+        {"tools": [{"type": "function", "function": {"name": "read", "parameters": "bad"}}]},
+        {"temperature": True},
+        {"top_p": False},
+    ]:
+        r = client.post("/api/mpp/stream", json={**base_req, **bad_fields})
+        assert r.status_code == 422, f"Expected 422 for {bad_fields}, got {r.status_code}: {r.text}"
+
+    # Concurrent channel admission: 4 simultaneous requests for the SAME new channel and existing channel
+    # while count_prompt_tokens_sync yields to the thread pool -> strictly 1 admitted, 3 rejected with 409!
+    orig_count = srv.runtime.count_prompt_tokens_sync
+
+    def slow_count(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> int:
+        time.sleep(0.05)
+        return orig_count(messages, tools)
+
+    async def race_streams(ch_id: int) -> List[int]:
+        payload = {
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": "cd" * 32,
+            "deposit_stroops": 8_000,
+            "max_new_tokens": 4,
+            "messages": [{"role": "user", "content": "Race test"}],
+        }
+        transport = httpx.ASGITransport(app=srv.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            async def invoke() -> int:
+                async with ac.stream("POST", "/api/mpp/stream", json=payload) as resp:
+                    await resp.aread()
+                    return resp.status_code
+
+            return list(await asyncio.gather(*(invoke() for _ in range(4))))
+
+    with patch.object(srv.runtime, "count_prompt_tokens_sync", slow_count):
+        # Round 1: brand-new channel
+        codes1 = asyncio.run(race_streams(921))
+        assert codes1.count(200) == 1, f"New-channel race admitted != 1 stream: {codes1}"
+        assert codes1.count(409) == 3, f"New-channel race did not reject 3 contenders with 409: {codes1}"
+        ch = srv.MPP_CHANNELS[(921, "cd" * 32)]
+        assert ch.cumulative_tokens_delivered == 4
+
+        # Round 2: existing channel with 4 tokens remaining in deposit (8,000 stroops / 1,000 stroops/tok)
+        codes2 = asyncio.run(race_streams(921))
+        assert codes2.count(200) == 1, f"Existing-channel race admitted != 1 stream: {codes2}"
+        assert codes2.count(409) == 3, f"Existing-channel race did not reject 3 contenders with 409: {codes2}"
+        assert ch.cumulative_tokens_delivered == 8
+        assert ch.remaining_stroops == 0
 
 
 def main() -> int:
@@ -989,6 +1088,7 @@ def main() -> int:
         ("vllm_exact_limit_separate_stop_frame", test_vllm_exact_limit_separate_stop_frame),
         ("tool_calling_context_and_canonical_hash", test_tool_calling_context_and_canonical_hash),
         ("vllm_tool_call_streaming_metadata_and_overflow", test_vllm_tool_call_streaming_metadata_and_overflow),
+        ("concurrent_channel_admission_and_validation_fixes", test_concurrent_channel_admission_and_validation_fixes),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

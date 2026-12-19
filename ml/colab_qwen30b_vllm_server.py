@@ -41,7 +41,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import poseidon2_bn254 as p2
 
@@ -1258,6 +1258,13 @@ class MppStreamRequest(BaseModel):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     stop: Optional[Union[str, List[str]]] = None
+
+    @field_validator("temperature", "top_p", mode="before")
+    @classmethod
+    def _reject_bool_sampling_param(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("must be a number, not a boolean")
+        return value
     channel_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
     client_ed25519_pk_hex: Optional[str] = None
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
@@ -1550,6 +1557,7 @@ def _validate_tools_and_sampling(
     req: MppStreamRequest,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Any, Optional[bool], float, float, Optional[Union[str, List[str]]]]:
     tools: Optional[List[Dict[str, Any]]] = None
+    tool_names: set[str] = set()
     if req.tools is not None:
         if not isinstance(req.tools, list):
             raise HTTPException(422, "tools must be a list")
@@ -1560,6 +1568,9 @@ def _validate_tools_and_sampling(
             fn = t.get("function")
             if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
                 raise HTTPException(422, f"tools[{idx}].function.name must be a non-empty string")
+            if "parameters" in fn and fn["parameters"] is not None and not isinstance(fn["parameters"], dict):
+                raise HTTPException(422, f"tools[{idx}].function.parameters must be a JSON object")
+            tool_names.add(fn["name"].strip())
             cleaned_tools.append(t)
         tools = cleaned_tools or None
 
@@ -1568,10 +1579,15 @@ def _validate_tools_and_sampling(
         if isinstance(tool_choice, str):
             if tool_choice not in ("auto", "none", "required"):
                 raise HTTPException(422, "tool_choice string must be 'auto', 'none', or 'required'")
+            if tool_choice == "required" and not tools:
+                raise HTTPException(422, "tool_choice='required' requires a non-empty tools list")
         elif isinstance(tool_choice, dict):
             fn = tool_choice.get("function")
             if tool_choice.get("type") != "function" or not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
                 raise HTTPException(422, "tool_choice object must be {'type': 'function', 'function': {'name': '...'}}")
+            chosen_name = fn["name"].strip()
+            if not tools or chosen_name not in tool_names:
+                raise HTTPException(422, f"tool_choice function '{chosen_name}' is not declared in tools")
         else:
             raise HTTPException(422, "Invalid tool_choice value")
 
@@ -1580,10 +1596,14 @@ def _validate_tools_and_sampling(
         tool_choice = None
         parallel_tool_calls = None
 
+    if isinstance(req.temperature, bool):
+        raise HTTPException(422, "temperature must be a number between 0.0 and 2.0")
     temperature = 0.7 if req.temperature is None else float(req.temperature)
     if not math.isfinite(temperature) or temperature < 0.0 or temperature > 2.0:
         raise HTTPException(422, "temperature must be between 0.0 and 2.0")
 
+    if isinstance(req.top_p, bool):
+        raise HTTPException(422, "top_p must be a number in (0.0, 1.0]")
     top_p = 0.85 if req.top_p is None else float(req.top_p)
     if not math.isfinite(top_p) or top_p <= 0.0 or top_p > 1.0:
         raise HTTPException(422, "top_p must be in (0.0, 1.0]")
@@ -1654,6 +1674,11 @@ async def mpp_stream(req: MppStreamRequest):
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
 
+    # Compute prompt token count BEFORE reading or mutating MPP_CHANNELS so the channel
+    # admission critical section (active_stream_id, expected_prior_channel_tokens, remaining_stroops,
+    # and channel registration) executes synchronously with zero intervening await.
+    prompt_tokens = await asyncio.to_thread(runtime.count_prompt_tokens_sync, messages, tools)
+
     channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
     is_new_channel = channel is None
     if channel is None:
@@ -1714,7 +1739,6 @@ async def mpp_stream(req: MppStreamRequest):
         return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
 
     effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap)
-    prompt_tokens = await asyncio.to_thread(runtime.count_prompt_tokens_sync, messages, tools)
     headroom = max_model_len - prompt_tokens
     min_headroom = min(effective_max_tokens, MIN_COMPLETION_HEADROOM)
     if headroom < min_headroom or headroom < 1:
@@ -1879,6 +1903,7 @@ async def mpp_stream(req: MppStreamRequest):
                                 return
                             raise RuntimeError(f"vLLM HTTP {status_code}: {err_body[:400]}")
                         vresp.raise_for_status()
+                        raw_to_out_idx: Dict[int, int] = {}
                         hit_limit = False
                         async for raw_line in vresp.aiter_lines():
                             if state.stop_requested or hit_limit:
@@ -1911,16 +1936,20 @@ async def mpp_stream(req: MppStreamRequest):
                             for tc in tc_deltas:
                                 if not isinstance(tc, dict):
                                     continue
-                                raw_idx = tc.get("index", 0)
-                                idx = int(raw_idx) if isinstance(raw_idx, int) and raw_idx >= 0 else 0
+                                raw_idx_val = tc.get("index", 0)
+                                raw_idx = (
+                                    int(raw_idx_val)
+                                    if isinstance(raw_idx_val, int) and not isinstance(raw_idx_val, bool) and raw_idx_val >= 0
+                                    else 0
+                                )
                                 tc_id = str(tc["id"]) if isinstance(tc.get("id"), str) and tc["id"] else ""
                                 tc_type = str(tc["type"]) if isinstance(tc.get("type"), str) and tc["type"] else ""
                                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                                 fn_name = str(fn["name"]) if isinstance(fn.get("name"), str) else ""
                                 fn_args = str(fn["arguments"]) if isinstance(fn.get("arguments"), str) else ""
 
-                                if idx not in emitted_tools:
-                                    pending = pending_tool_meta.setdefault(idx, {})
+                                if raw_idx not in raw_to_out_idx:
+                                    pending = pending_tool_meta.setdefault(raw_idx, {})
                                     if tc_id and "id" not in pending:
                                         pending["id"] = tc_id
                                     if tc_type and "type" not in pending:
@@ -1932,10 +1961,12 @@ async def mpp_stream(req: MppStreamRequest):
                                         upstream_finish_reason = "length"
                                         hit_limit = True
                                         break
-                                    resolved_id = pending.get("id") or tc_id or f"call_{stream_id}_{idx}"
+                                    out_idx = len(emitted_tools)
+                                    raw_to_out_idx[raw_idx] = out_idx
+                                    resolved_id = pending.get("id") or tc_id or f"call_{stream_id}_{out_idx}"
                                     resolved_type = pending.get("type") or tc_type or "function"
-                                    pending_tool_meta.pop(idx, None)
-                                    emitted_tools[idx] = {
+                                    pending_tool_meta.pop(raw_idx, None)
+                                    emitted_tools[out_idx] = {
                                         "id": resolved_id,
                                         "type": resolved_type,
                                         "function": {"name": fn_name, "arguments": fn_args},
@@ -1946,7 +1977,7 @@ async def mpp_stream(req: MppStreamRequest):
                                     if fn_args:
                                         out_fn["arguments"] = fn_args
                                     out_delta: Dict[str, Any] = {
-                                        "index": idx,
+                                        "index": out_idx,
                                         "id": resolved_id,
                                         "type": resolved_type,
                                         "function": out_fn,
@@ -1960,15 +1991,16 @@ async def mpp_stream(req: MppStreamRequest):
                                         upstream_finish_reason = "length"
                                         hit_limit = True
                                         break
-                                    emitted_tools[idx]["function"]["name"] += fn_name
-                                    emitted_tools[idx]["function"]["arguments"] += fn_args
+                                    out_idx = raw_to_out_idx[raw_idx]
+                                    emitted_tools[out_idx]["function"]["name"] += fn_name
+                                    emitted_tools[out_idx]["function"]["arguments"] += fn_args
                                     out_fn = {}
                                     if fn_name:
                                         out_fn["name"] = fn_name
                                     if fn_args:
                                         out_fn["arguments"] = fn_args
                                     emitted += 1
-                                    yield "", {"index": idx, "function": out_fn}
+                                    yield "", {"index": out_idx, "function": out_fn}
 
             async for tok, tc_delta in iter_deltas():
                 seq += 1

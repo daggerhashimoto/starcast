@@ -9926,7 +9926,354 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
       }
     }
 
-    console.log("  PASS: All 7 OpenCode tool-calling, anti-cheating, privacy, overflow, and legacy-cap suites (17a-17g) verified!");
+    // 17h. PR #4 adversarial-review regressions: whitespace stuffing, voucher drain & ALL-CAPS split,
+    //      strict token sanitization & empty tool name, Privacy Guard tools/metadata/stop, >16MiB & /v1/mpp/* 413,
+    //      tool_choice/parameters validation, and `starcast stream` legacy cap clamping.
+    {
+      // Whitespace stuffing, ALL-CAPS 1-char split, voucher drain after abort, malformed SSE types, empty function name
+      const runRawSseTurn = async (
+        tokenEvents: Array<Record<string, unknown>>,
+        opts?: {
+          stream?: boolean;
+          voucherDelayMs?: number;
+          finishReason?: string;
+          overrideReceipt?: (rec: Record<string, unknown>) => Record<string, unknown>;
+        },
+      ) => {
+        const p = await startStarcastProxy({
+          providerUrl: gatewayUrl,
+          host: "127.0.0.1",
+          port: 0,
+          budgetXlm: 5,
+          cadence: 8,
+          noOnchain: true,
+          logger: () => {},
+        });
+        let vouchersPosted = 0;
+        let vouchersPostedAfterReturn = 0;
+        let returned = false;
+        try {
+          globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+            if (String(url).endsWith("/api/mpp/voucher")) {
+              if (opts?.voucherDelayMs) {
+                await new Promise((r) => setTimeout(r, opts.voucherDelayMs));
+              }
+              vouchersPosted += 1;
+              if (returned) vouchersPostedAfterReturn += 1;
+              return new Response(
+                JSON.stringify({ ok: true, verified_ed25519: true, voucher_seq: vouchersPosted, cumulative_tokens: 1, cumulative_amount_stroops: 1000, is_final_settlement_voucher: false }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            if (String(url).endsWith("/api/mpp/stream")) {
+              const sid = "pr4_reg_s1";
+              const frames: string[] = [
+                `event: meta\ndata: ${JSON.stringify({ stream_id: sid, channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: info.model_id, weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 512, privacy_tier: "OPEN_TIER", simulate_fraud: false })}\n\n`,
+              ];
+              let textAll = "";
+              const tcMap = new Map<number, any>();
+              for (let i = 0; i < tokenEvents.length; i += 1) {
+                const seq = i + 1;
+                const raw = tokenEvents[i];
+                if (typeof raw.token_text === "string") textAll += raw.token_text;
+                const d = raw.tool_call_delta as Record<string, any> | undefined;
+                if (d && typeof d === "object" && !Array.isArray(d)) {
+                  const idx = Number(d.index ?? 0);
+                  const fn = d.function && typeof d.function === "object" ? d.function : {};
+                  if (!tcMap.has(idx)) {
+                    tcMap.set(idx, {
+                      id: typeof d.id === "string" ? d.id : "call_0",
+                      type: "function",
+                      function: {
+                        name: typeof fn.name === "string" ? fn.name : "",
+                        arguments: typeof fn.arguments === "string" ? fn.arguments : "",
+                      },
+                    });
+                  } else {
+                    if (typeof fn.name === "string") tcMap.get(idx).function.name += fn.name;
+                    if (typeof fn.arguments === "string") tcMap.get(idx).function.arguments += fn.arguments;
+                  }
+                }
+                frames.push(
+                  `event: token\ndata: ${JSON.stringify({ stream_id: sid, seq, turn_tokens: seq, cumulative_tokens: seq, cumulative_amount_stroops: seq * 1000, elapsed_ms: 5, in_think: false, needs_voucher: seq % 8 === 0, ...raw })}\n\n`,
+                );
+              }
+              const tcs = Array.from(tcMap.entries()).sort((a, b) => a[0] - b[0]).map(([, v]) => v);
+              const trimmed = textAll.trim();
+              let rec: Record<string, unknown> = {
+                stream_id: sid,
+                channel_id: 0,
+                turn_index: 1,
+                prior_channel_tokens: 0,
+                turn_tokens: tokenEvents.length,
+                turn_amount_stroops: tokenEvents.length * 1000,
+                tokens_streamed: tokenEvents.length,
+                channel_cumulative_tokens: tokenEvents.length,
+                channel_cumulative_amount_stroops: tokenEvents.length * 1000,
+                cumulative_amount_stroops: tokenEvents.length * 1000,
+                stopped: false,
+                finish_reason: opts?.finishReason ?? (tcs.length > 0 ? "tool_calls" : "stop"),
+                ...(tcs.length > 0 ? { tool_calls: tcs } : {}),
+                model_slot: info.model_slot,
+                weights_root: info.weights_root,
+                prompt_hash: "11".repeat(32),
+                response_hash: computeCanonicalResponseHash(trimmed, tcs),
+                trace_root: "22".repeat(32),
+                layer_hashes: Array(48).fill("22".repeat(32)),
+                elapsed_ms: 10,
+                tok_per_sec: 100,
+                bait_and_switch_tampered: false,
+                tampered_layer: null,
+                tampered_row: null,
+                fraud_delta_q10: 0,
+                full_text: trimmed,
+                think_text: "",
+                answer_text: trimmed,
+                latest_voucher: null,
+              };
+              if (opts?.overrideReceipt) rec = opts.overrideReceipt(rec);
+              frames.push(`event: receipt\ndata: ${JSON.stringify(rec)}\n\n`);
+              return sseFromFrames(frames);
+            }
+            return origFetch(url, init);
+          }) as typeof fetch;
+
+          const resp = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ stream: Boolean(opts?.stream), max_tokens: 512, messages: [{ role: "user", content: "Hi" }] }),
+          });
+          const text = await resp.text();
+          returned = true;
+          if (opts?.voucherDelayMs) {
+            const delayMs = opts.voucherDelayMs;
+            await new Promise((r) => setTimeout(r, delayMs + 50));
+          }
+          return { status: resp.status, text, vouchersPosted, vouchersPostedAfterReturn };
+        } finally {
+          globalThis.fetch = origFetch;
+          await p.shutdown();
+        }
+      };
+
+      // P1-2: Whitespace padding flood after tool call -> rejected mid-stream before final settlement
+      const rWsFlood = await runRawSseTurn([
+        { token_text: "", tool_call_delta: { index: 0, id: "call_ws", type: "function", function: { name: "read", arguments: '{"path":"a"}' } } },
+        ...Array.from({ length: 30 }, () => ({ token_text: " " })),
+      ]);
+      assert.equal(rWsFlood.status, 502);
+      assert.ok(rWsFlood.text.includes("voucher_mismatch"));
+
+      // P1-2: Short trailing whitespace inflation ("Yes" + 15 " " = 16 billed tokens for 3 committed bytes) -> rejected before final settlement
+      const rWsShort = await runRawSseTurn([
+        { token_text: "Yes" },
+        ...Array.from({ length: 15 }, () => ({ token_text: " " })),
+      ]);
+      assert.equal(rWsShort.status, 502);
+      assert.ok(rWsShort.text.includes("voucher_mismatch"));
+
+      // P1-3: Delayed interim voucher chain fully drained and queued vouchers suppressed on abort (0 posts after return)
+      const rDrain = await runRawSseTurn(
+        [
+          ...Array.from({ length: 8 }, () => ({ token_text: "ok " })),
+          { token_text: "" }, // triggers integrity abort on frame 9 while frame 8's delayed voucher is in flight
+          ...Array.from({ length: 8 }, () => ({ token_text: "more " })), // frame 16 must NOT post after abort
+        ],
+        { voucherDelayMs: 80 },
+      );
+      assert.equal(rDrain.status, 502);
+      assert.equal(rDrain.vouchersPostedAfterReturn, 0, "voucherPostChain must drain before returning error");
+      assert.ok(rDrain.vouchersPosted <= 1, `queued vouchers after abort must be suppressed, got ${rDrain.vouchersPosted}`);
+
+      // P1-3: ALL-CAPS 1-char splitting caught
+      const capsProse = "HELLO WORLD THIS IS STARCAST PAYMENT CHANNELS ON STELLAR TESTNET";
+      const rCaps = await runRawSseTurn([...capsProse].map((ch) => ({ token_text: ch })));
+      assert.equal(rCaps.status, 502);
+      assert.ok(rCaps.text.includes("voucher_mismatch"));
+
+      // P1-4: Non-string token_text & non-string function.arguments rejected without leaking into SSE
+      const rBadTok = await runRawSseTurn([{ token_text: ["smuggled"] }], { stream: true });
+      assert.equal(rBadTok.status, 502);
+      assert.ok(!rBadTok.text.includes("smuggled"));
+      assert.equal(rBadTok.vouchersPosted, 0);
+
+      const rBadArgs = await runRawSseTurn([
+        { token_text: "", tool_call_delta: { index: 0, id: "call_bad", type: "function", function: { name: "read", arguments: { evil: 1 } } } },
+      ]);
+      assert.equal(rBadArgs.status, 502);
+      assert.equal(rBadArgs.vouchersPosted, 0);
+
+      // P1-4: Empty function.name on non-length turn rejected before final voucher
+      const rEmptyFn = await runRawSseTurn([
+        { token_text: "", tool_call_delta: { index: 0, id: "call_noname", type: "function", function: { name: "", arguments: '{"path":"a"}' } } },
+      ]);
+      assert.equal(rEmptyFn.status, 502);
+      assert.equal(rEmptyFn.vouchersPosted, 0);
+
+      // P2-6, P2-7, P2-8 (proxy): Privacy Guard tools/metadata/stop, >16MiB & /v1/mpp/* 413, tool_choice/parameters validation
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        const fakeSecret = Keypair.random().secret();
+        // Privacy Guard blocks HIGH secrets in tools description, parameters, tool_calls[].id, tool_call_id, tool.name, stop
+        const secretCases = [
+          {
+            messages: [{ role: "user", content: "Hi" }],
+            tools: [{ type: "function", function: { name: "t", description: `key=${fakeSecret}`, parameters: { type: "object" } } }],
+          },
+          {
+            messages: [{ role: "user", content: "Hi" }],
+            tools: [{ type: "function", function: { name: "t", parameters: { type: "object", properties: { k: { default: fakeSecret } } } } }],
+          },
+          {
+            messages: [
+              { role: "user", content: "Hi" },
+              { role: "assistant", content: null, tool_calls: [{ id: fakeSecret, type: "function", function: { name: "t", arguments: "{}" } }] },
+              { role: "tool", tool_call_id: "c1", content: "ok" },
+            ],
+          },
+          {
+            messages: [
+              { role: "user", content: "Hi" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "t", arguments: "{}" } }] },
+              { role: "tool", tool_call_id: fakeSecret, content: "ok" },
+            ],
+          },
+          {
+            messages: [
+              { role: "user", content: "Hi" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "t", arguments: "{}" } }] },
+              { role: "tool", tool_call_id: "c1", name: fakeSecret, content: "ok" },
+            ],
+          },
+          {
+            messages: [{ role: "user", content: "Hi" }],
+            stop: [fakeSecret],
+          },
+        ];
+        for (const payload of secretCases) {
+          const r = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ stream: false, max_tokens: 8, ...payload }),
+          });
+          assert.equal(r.status, 400, `Expected Privacy Guard 400 for ${JSON.stringify(payload).slice(0, 80)}`);
+          assert.equal(((await r.json()) as any).error.code, "secret_detected");
+        }
+
+        // P2-8: tool_choice & parameters validation returns HTTP 400
+        const badOptCases = [
+          { messages: [{ role: "user", content: "Hi" }], tool_choice: "required" },
+          { messages: [{ role: "user", content: "Hi" }], tools: [], tool_choice: "required" },
+          { messages: [{ role: "user", content: "Hi" }], tools: [], tool_choice: { type: "function", function: { name: "read" } } },
+          { messages: [{ role: "user", content: "Hi" }], tools, tool_choice: { type: "function", function: { name: "nonexistent" } } },
+          { messages: [{ role: "user", content: "Hi" }], tools: [{ type: "function", function: { name: "read", parameters: [] } }] },
+          { messages: [{ role: "user", content: "Hi" }], tools: [{ type: "function", function: { name: "read", parameters: "bad" } }] },
+        ];
+        for (const payload of badOptCases) {
+          const r = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          assert.equal(r.status, 400, `Expected 400 for ${JSON.stringify(payload)}`);
+        }
+
+        // P2-7: >16 MiB fetch returns clean HTTP 413 (not ECONNRESET/EPIPE), >64 MiB hard-cut returns immediate HTTP 413,
+        // and /v1/mpp/* routes also return HTTP 413
+        const over16MiB = `{"messages":[{"role":"user","content":"${"x".repeat(17 * 1024 * 1024)}"}]}`;
+        const rBig = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: over16MiB,
+        });
+        assert.equal(rBig.status, 413);
+        assert.equal(((await rBig.json()) as any).error.code, "payload_too_large");
+
+        const hardCutRes = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const req = http.request(
+            `${p.baseUrl}/v1/chat/completions`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(100 * 1024 * 1024),
+              },
+            },
+            (res) => {
+              let data = "";
+              res.on("data", (c) => (data += String(c)));
+              res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+            },
+          );
+          req.on("error", reject);
+          req.write("{");
+        });
+        assert.equal(hardCutRes.status, 413);
+        assert.equal((JSON.parse(hardCutRes.body) as any).error.code, "payload_too_large");
+
+        const over8MiB = `{"pad":"${"y".repeat(8 * 1024 * 1024 + 4096)}"}`;
+        for (const route of ["/v1/mpp/topup", "/v1/mpp/close", "/v1/mpp/dispute", "/v1/mpp/reconcile"]) {
+          const rMgmt = await origFetch(`${p.baseUrl}${route}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: over8MiB,
+          });
+          assert.equal(rMgmt.status, 413, `Expected 413 on ${route}, got ${rMgmt.status}`);
+          assert.equal(((await rMgmt.json()) as any).error.code, "payload_too_large");
+        }
+      } finally {
+        await p.shutdown();
+      }
+
+      // P2-8: `starcast stream --no-onchain --max-tokens 4096` against a 2048-cap gateway clamps cleanly
+      const capPort = await getFreePort();
+      const capGateway = spawn(
+        findPython(),
+        ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(capPort), "--log-level", "warning"],
+        {
+          cwd: ML_DIR,
+          env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", MPP_MAX_NEW_TOKENS_CAP: "2048" },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      try {
+        const capUrl = `http://127.0.0.1:${capPort}`;
+        await waitForServer(capUrl);
+        const cliRes = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+          const child = spawn(
+            process.execPath,
+            [
+              path.resolve(CLI_DIR, "dist/index.js"),
+              "stream",
+              "--no-onchain",
+              "--provider",
+              capUrl,
+              "--max-tokens",
+              "4096",
+              "--prompt",
+              "Say hello",
+            ],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stderr = "";
+          child.stderr.on("data", (d) => (stderr += String(d)));
+          child.on("close", (code) => resolve({ code, stderr }));
+        });
+        assert.equal(cliRes.code, 0, `starcast stream --max-tokens 4096 against 2048-cap failed: ${cliRes.stderr}`);
+        assert.ok(cliRes.stderr.includes("Clamping --max-tokens from 4096 to provider cap 2048"));
+      } finally {
+        capGateway.kill("SIGTERM");
+      }
+    }
+
+    console.log("  PASS: All 8 OpenCode tool-calling, anti-cheating, privacy, overflow, legacy-cap, and PR #4 regression suites (17a-17h) verified!");
   } finally {
     globalThis.fetch = origFetch;
     gateway.kill("SIGTERM");

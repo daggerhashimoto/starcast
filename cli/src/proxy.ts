@@ -48,13 +48,17 @@ export interface ProxyServerOptions extends SessionInitOptions {
 
 /** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */
 const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
+/** Drain up to 64 MiB with zero buffering so HTTP/1.1 clients like undici/fetch read HTTP 413 cleanly. */
+const HARD_CUT_BODY_BYTES = 64 * 1024 * 1024;
 /** How long shutdown lets a running reply finish before cutting it short. */
 const SHUTDOWN_TURN_GRACE_MS = 5_000;
 
 class PayloadTooLargeError extends Error {
-  constructor(maxBytes: number) {
+  readonly hardCut: boolean;
+  constructor(maxBytes: number, hardCut = false) {
     super(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
     this.name = "PayloadTooLargeError";
+    this.hardCut = hardCut;
   }
 }
 
@@ -153,16 +157,50 @@ function sendOpenAiError(
   });
 }
 
+function sendPayloadTooLarge(
+  req: IncomingMessage,
+  res: ServerResponse,
+  err: PayloadTooLargeError,
+): void {
+  const payload = JSON.stringify({
+    error: {
+      message: err.message,
+      type: "invalid_request_error",
+      param: null,
+      code: "payload_too_large",
+    },
+  });
+  const headers: Record<string, string | number> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+  };
+  if (err.hardCut) {
+    headers.Connection = "close";
+  }
+  res.writeHead(413, headers);
+  res.end(payload, () => {
+    if (err.hardCut) {
+      const sock = req.socket;
+      if (sock && !sock.destroyed) {
+        const timer = setTimeout(() => {
+          if (!sock.destroyed) sock.destroy();
+        }, 500);
+        timer.unref();
+      }
+    }
+  });
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes = MAX_REQUEST_BODY_BYTES,
 ): Promise<unknown> {
-  const hardCutBytes = maxBytes * 2;
+  const hardCutBytes = Math.max(maxBytes * 2, HARD_CUT_BODY_BYTES);
   const contentLength = Number(req.headers["content-length"]);
   const declaredTooLarge = Number.isFinite(contentLength) && contentLength > maxBytes;
   if (Number.isFinite(contentLength) && contentLength > hardCutBytes) {
-    req.destroy();
-    throw new PayloadTooLargeError(maxBytes);
+    req.resume();
+    throw new PayloadTooLargeError(maxBytes, true);
   }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -175,8 +213,8 @@ async function readJsonBody(
       if (total > hardCutBytes) {
         settled = true;
         chunks.length = 0;
-        req.destroy();
-        reject(new PayloadTooLargeError(maxBytes));
+        req.resume();
+        reject(new PayloadTooLargeError(maxBytes, true));
         return;
       }
       if (total > maxBytes) {
@@ -192,7 +230,7 @@ async function readJsonBody(
       if (settled) return;
       settled = true;
       if (tooLarge) {
-        reject(new PayloadTooLargeError(maxBytes));
+        reject(new PayloadTooLargeError(maxBytes, false));
         return;
       }
       const raw = Buffer.concat(chunks).toString("utf8").trim();
@@ -348,6 +386,7 @@ function parseAndValidateOptions(body: OpenAiChatCompletionRequest): ParsedChatO
   }
 
   let tools: MppToolDefinition[] | undefined;
+  const toolNames = new Set<string>();
   if (body.tools !== undefined && body.tools !== null) {
     if (!Array.isArray(body.tools)) {
       throw new Error("Field 'tools' must be an array.");
@@ -362,14 +401,21 @@ function parseAndValidateOptions(body: OpenAiChatCompletionRequest): ParsedChatO
       if (!fn || typeof fn !== "object" || typeof fn.name !== "string" || !fn.name.trim()) {
         throw new Error(`Invalid tools[${i}].function.name: must be a non-empty string.`);
       }
+      let parameters: Record<string, unknown> | undefined;
+      if (fn.parameters !== undefined && fn.parameters !== null) {
+        if (typeof fn.parameters !== "object" || Array.isArray(fn.parameters)) {
+          throw new Error(`Invalid tools[${i}].function.parameters: must be a JSON object.`);
+        }
+        parameters = fn.parameters as Record<string, unknown>;
+      }
+      const trimmedName = fn.name.trim();
+      toolNames.add(trimmedName);
       parsedTools.push({
         type: "function",
         function: {
-          name: fn.name.trim(),
+          name: trimmedName,
           ...(typeof fn.description === "string" ? { description: fn.description } : {}),
-          ...(fn.parameters && typeof fn.parameters === "object"
-            ? { parameters: fn.parameters as Record<string, unknown> }
-            : {}),
+          ...(parameters ? { parameters } : {}),
           ...(typeof fn.strict === "boolean" || fn.strict === null ? { strict: fn.strict } : {}),
         },
       });
@@ -383,18 +429,26 @@ function parseAndValidateOptions(body: OpenAiChatCompletionRequest): ParsedChatO
   if (body.tool_choice !== undefined && body.tool_choice !== null) {
     const tc = body.tool_choice;
     if (tc === "auto" || tc === "none" || tc === "required") {
+      if (tc === "required" && !tools) {
+        throw new Error("Field 'tool_choice' cannot be \"required\" when 'tools' is empty or omitted.");
+      }
       toolChoice = tc;
     } else if (
       typeof tc === "object" &&
+      !Array.isArray(tc) &&
       (tc as Record<string, unknown>).type === "function" &&
       typeof ((tc as Record<string, unknown>).function as Record<string, unknown> | undefined)?.name ===
         "string" &&
       String(((tc as Record<string, unknown>).function as Record<string, unknown>).name).trim().length > 0
     ) {
+      const chosenName = String(((tc as Record<string, unknown>).function as Record<string, unknown>).name).trim();
+      if (!tools || !toolNames.has(chosenName)) {
+        throw new Error(`Field 'tool_choice' references undeclared tool "${chosenName}".`);
+      }
       toolChoice = {
         type: "function",
         function: {
-          name: String(((tc as Record<string, unknown>).function as Record<string, unknown>).name).trim(),
+          name: chosenName,
         },
       };
     } else {
@@ -660,6 +714,10 @@ export async function startStarcastProxy(
           retried_sync_only: topup.retriedSyncOnly,
         });
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return;
+        }
         if (err instanceof SessionClosedError) {
           sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
           return;
@@ -713,6 +771,10 @@ export async function startStarcastProxy(
           computed_y_q10: result.bundle.computed_y_q10,
         });
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return;
+        }
         if (err instanceof SessionClosedError) {
           sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
           return;
@@ -737,6 +799,10 @@ export async function startStarcastProxy(
         await session.reconcileUsage(body.accept_tokens);
         sendJson(res, 200, session.getStatusSnapshot());
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return;
+        }
         sendOpenAiError(
           res,
           409,
@@ -780,6 +846,10 @@ export async function startStarcastProxy(
           note: closed.note,
         });
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return;
+        }
         if (err instanceof TamperedTurnError) {
           sendOpenAiError(res, 409, err.message, "conflict_error", "tampered_turn", {
             turn_indexes: err.turnIndexes,
@@ -833,7 +903,7 @@ export async function startStarcastProxy(
         maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
-          sendOpenAiError(res, 413, err.message, "invalid_request_error", "payload_too_large");
+          sendPayloadTooLarge(req, res, err);
           return;
         }
         sendOpenAiError(

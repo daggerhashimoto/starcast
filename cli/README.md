@@ -81,7 +81,7 @@ Drop this `opencode.json` into your project directory (or `~/.config/opencode/op
 
 - **Supported:** `system`/`developer`, `user`, `assistant` (including `content: null` + `tool_calls`), `tool` (`tool_call_id`, string or multipart text), `tools` (`type: "function"`), `tool_choice` (`"auto"`, `"none"`, `"required"`, or named function), `parallel_tool_calls`, `temperature`, `top_p`, `stop` (1 to 4 sequences), `stream` (JSON and SSE with `delta.tool_calls` and `stream_options.include_usage`), and `max_tokens` / `max_completion_tokens` clamped dynamically to the provider's advertised cap (default `4096`, `2048` on older gateways).
 - **Refused without billing:** legacy `functions`/`function_call`, `n` above 1, non-`"text"` `response_format`, and image/audio content parts return HTTP `400`. Request bodies above `8 MiB` return HTTP `413` (`payload_too_large`). Prompts exceeding the model context window return HTTP `400` (`context_length_exceeded`) before SSE headers are sent so OpenCode auto-compaction triggers cleanly.
-- **Anti-cheating guarantees:** Before signing any Ed25519 voucher, the proxy rejects empty billed frames, token counts above streamed UTF-8 bytes, 1-character alphabetic word splitting, and `receipt.response_hash` mismatches against streamed text and canonical `tool_calls` (`\xffSTARCAST_RESP_V2\x00`).
+- **Anti-cheating guarantees:** The proxy rejects empty billed frames, whitespace-only padding floods, token counts above streamed UTF-8 bytes, malformed tool deltas, and `receipt.response_hash` mismatches against streamed text and canonical `tool_calls` (`\xffSTARCAST_RESP_V2\x00`), and halts mid-stream before final settlement if 1-character alphabetic word splitting is detected.
 
 ### Who can use the proxy
 

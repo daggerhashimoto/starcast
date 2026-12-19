@@ -2870,22 +2870,12 @@ export class MppChannelSession {
       const seenBlock = new Set<string>();
       const seenWarn = new Set<string>();
 
-      for (const m of req.messages) {
-        const parts: string[] = [];
-        if (typeof m.content === "string" && m.content.length > 0) {
-          parts.push(m.content);
-        }
-        if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
-          for (const call of m.tool_calls) {
-            if (call.function?.name) parts.push(call.function.name);
-            if (call.function?.arguments) parts.push(call.function.arguments);
-          }
-        }
-        if (parts.length === 0) continue;
-        const scan = scanPromptForSecrets(parts.join("\n"));
+      const recordFindings = (text: string, blockMedium: boolean) => {
+        if (!text) return;
+        const scan = scanPromptForSecrets(text);
         for (const f of scan.findings) {
           const key = `${f.kind}:${f.preview}`;
-          const shouldBlock = f.severity === "HIGH" || m.role === "user";
+          const shouldBlock = f.severity === "HIGH" || blockMedium;
           if (shouldBlock) {
             if (!seenBlock.has(key) && blockingFindings.length < 20) {
               seenBlock.add(key);
@@ -2896,6 +2886,33 @@ export class MppChannelSession {
             warningFindings.push(f);
           }
         }
+      };
+
+      for (const m of req.messages) {
+        const parts: string[] = [];
+        if (typeof m.content === "string" && m.content.length > 0) {
+          parts.push(m.content);
+        }
+        if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+          for (const call of m.tool_calls) {
+            if (call.id) parts.push(call.id);
+            if (call.function?.name) parts.push(call.function.name);
+            if (call.function?.arguments) parts.push(call.function.arguments);
+          }
+        }
+        if (m.role === "tool") {
+          if (m.tool_call_id) parts.push(m.tool_call_id);
+          if (m.name) parts.push(m.name);
+        }
+        if (parts.length > 0) {
+          recordFindings(parts.join("\n"), m.role === "user");
+        }
+      }
+      if (req.tools && req.tools.length > 0) {
+        recordFindings(JSON.stringify(req.tools), false);
+      }
+      if (req.stop !== undefined) {
+        recordFindings(Array.isArray(req.stop) ? req.stop.join("\n") : req.stop, false);
       }
 
       if (blockingFindings.length > 0) {
@@ -2960,6 +2977,8 @@ export class MppChannelSession {
     let stopSent = false;
     let observedTurnTokens = 0;
     let observedPayloadBytes = 0;
+    let toolPayloadBytes = 0;
+    let consecutiveWhitespaceFrames = 0;
     let letterFrames = 0;
     let singleLetterFrames = 0;
     let splitWordTransitions = 0;
@@ -3009,30 +3028,35 @@ export class MppChannelSession {
       cumAmount: bigint,
       traceRootHex: string,
       responseHashHex: string,
-    ): Promise<SignedFinalVoucher> => {
-      const seq = this.voucherSeq + 1n;
-      const signed = this.sign({
-        channelId,
-        voucherSeq: seq,
-        cumulativeTokens: cumTokens,
-        cumulativeAmount: cumAmount,
-        traceRootHex,
-        responseHashHex,
-      });
-      this.voucherSeq = seq;
-
-      const record: SignedFinalVoucher = {
-        streamId,
-        channelId,
-        voucherSeq: seq,
-        cumulativeTokens: cumTokens,
-        cumulativeAmountStroops: cumAmount,
-        traceRootHex: signed.traceRootHex,
-        responseHashHex: signed.responseHashHex,
-        signatureHex: signed.signatureHex,
-      };
-
+    ): Promise<SignedFinalVoucher | null> => {
+      let record: SignedFinalVoucher | null = null;
       const task = voucherPostChain.then(async () => {
+        // If an integrity error aborted the stream while earlier vouchers were in flight,
+        // stop immediately without signing, persisting, or posting queued vouchers.
+        if (integrityState.error) {
+          return null;
+        }
+        const seq = this.voucherSeq + 1n;
+        const signed = this.sign({
+          channelId,
+          voucherSeq: seq,
+          cumulativeTokens: cumTokens,
+          cumulativeAmount: cumAmount,
+          traceRootHex,
+          responseHashHex,
+        });
+        this.voucherSeq = seq;
+        record = {
+          streamId,
+          channelId,
+          voucherSeq: seq,
+          cumulativeTokens: cumTokens,
+          cumulativeAmountStroops: cumAmount,
+          traceRootHex: signed.traceRootHex,
+          responseHashHex: signed.responseHashHex,
+          signatureHex: signed.signatureHex,
+        };
+
         const prevInterimSeq = this.inFlightTurn?.highestInterimVoucherSeq ?? null;
         const prevInterimTokens = this.inFlightTurn?.highestInterimTokens ?? null;
         const prevInterimAmount = this.inFlightTurn?.highestInterimAmountStroops ?? null;
@@ -3061,16 +3085,22 @@ export class MppChannelSession {
           response_hash_hex: signed.responseHashHex,
           client_sig_hex: signed.signatureHex,
         });
+        return record;
       });
 
-      voucherPostChain = task.catch((err) => {
-        failedInterimVouchers.push({
-          voucher: record,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
-      });
+      voucherPostChain = task.then(
+        () => undefined,
+        (err) => {
+          if (record) {
+            failedInterimVouchers.push({
+              voucher: record,
+              error: err instanceof Error ? err : new Error(String(err)),
+            });
+          }
+        },
+      );
 
-      return task.then(() => record);
+      return task;
     };
 
     const priorVoucherPayload =
@@ -3211,14 +3241,23 @@ export class MppChannelSession {
               return;
             }
 
-            const textPiece = typeof t.token_text === "string" ? t.token_text : "";
+            if (t.token_text !== undefined && typeof t.token_text !== "string") {
+              integrityState.error = new VoucherIntegrityError(
+                "Provider emitted non-string token_text; refusing to sign vouchers.",
+              );
+              upstreamAbort.abort();
+              return;
+            }
+            const textPiece = t.token_text ?? "";
             let tcFnName = "";
             let tcFnArgs = "";
+            let sanitizedToolDelta: MppTokenEvent["tool_call_delta"];
             if (t.tool_call_delta !== undefined) {
-              const d = t.tool_call_delta;
+              const d = t.tool_call_delta as unknown as Record<string, unknown>;
               if (
                 !d ||
                 typeof d !== "object" ||
+                Array.isArray(d) ||
                 typeof d.index !== "number" ||
                 !Number.isInteger(d.index) ||
                 d.index < 0 ||
@@ -3237,9 +3276,41 @@ export class MppChannelSession {
                 upstreamAbort.abort();
                 return;
               }
-              tcFnName = typeof d.function?.name === "string" ? d.function.name : "";
-              tcFnArgs = typeof d.function?.arguments === "string" ? d.function.arguments : "";
-              const deltaId = typeof d.id === "string" ? d.id : "";
+              if (d.id !== undefined && typeof d.id !== "string") {
+                integrityState.error = new VoucherIntegrityError(
+                  "Provider emitted non-string tool_call_delta.id.",
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              if (
+                d.function !== undefined &&
+                (!d.function || typeof d.function !== "object" || Array.isArray(d.function))
+              ) {
+                integrityState.error = new VoucherIntegrityError(
+                  "Provider emitted invalid tool_call_delta.function.",
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              const fnObj = d.function as Record<string, unknown> | undefined;
+              if (fnObj?.name !== undefined && typeof fnObj.name !== "string") {
+                integrityState.error = new VoucherIntegrityError(
+                  "Provider emitted non-string tool_call_delta.function.name.",
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              if (fnObj?.arguments !== undefined && typeof fnObj.arguments !== "string") {
+                integrityState.error = new VoucherIntegrityError(
+                  "Provider emitted non-string tool_call_delta.function.arguments.",
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              tcFnName = (fnObj?.name as string | undefined) ?? "";
+              tcFnArgs = (fnObj?.arguments as string | undefined) ?? "";
+              const deltaId = (d.id as string | undefined) ?? "";
               const existing = toolCallsByIndex.get(d.index);
               if (!existing) {
                 if (d.index !== toolCallsByIndex.size) {
@@ -3272,6 +3343,15 @@ export class MppChannelSession {
                 existing.function.name += tcFnName;
                 existing.function.arguments += tcFnArgs;
               }
+              const outFn: { name?: string; arguments?: string } = {};
+              if (tcFnName) outFn.name = tcFnName;
+              if (tcFnArgs) outFn.arguments = tcFnArgs;
+              sanitizedToolDelta = {
+                index: d.index,
+                ...(deltaId ? { id: deltaId } : {}),
+                ...(d.type === "function" ? { type: "function" } : {}),
+                function: outFn,
+              };
             }
 
             // Anti-inflation checks run BEFORE delivering tokens or signing vouchers.
@@ -3286,7 +3366,21 @@ export class MppChannelSession {
               upstreamAbort.abort();
               return;
             }
+            if (framePayload.trim().length === 0) {
+              consecutiveWhitespaceFrames += 1;
+              if (consecutiveWhitespaceFrames > 16) {
+                integrityState.error = new VoucherIntegrityError(
+                  `Provider emitted ${consecutiveWhitespaceFrames} consecutive whitespace-only frames; refusing to sign vouchers.`,
+                );
+                triggerGracefulStop();
+                upstreamAbort.abort();
+                return;
+              }
+            } else {
+              consecutiveWhitespaceFrames = 0;
+            }
             observedPayloadBytes += frameBytes;
+            toolPayloadBytes += Buffer.byteLength(tcFnName + tcFnArgs, "utf8");
             if (observedTurnTokens > observedPayloadBytes) {
               integrityState.error = new VoucherIntegrityError(
                 `Provider billed ${observedTurnTokens} tokens for only ${observedPayloadBytes} streamed UTF-8 bytes; refusing to sign vouchers.`,
@@ -3306,7 +3400,10 @@ export class MppChannelSession {
               letterFrames += 1;
               if (/^[A-Za-z]$/.test(framePayload)) {
                 singleLetterFrames += 1;
-                if (/[a-z]$/.test(recentPayload) && /^[a-z]$/.test(framePayload)) {
+                if (
+                  (/[a-z]$/.test(recentPayload) && /^[a-z]$/.test(framePayload)) ||
+                  (/[A-Z]$/.test(recentPayload) && /^[A-Z]$/.test(framePayload))
+                ) {
                   splitWordTransitions += 1;
                 }
               }
@@ -3330,7 +3427,16 @@ export class MppChannelSession {
               streamedChunks.push(textPiece);
             }
             if (!clientAborted) {
-              callbacks.onToken?.(t);
+              const sanitizedEvent: MppTokenEvent = {
+                ...t,
+                token_text: textPiece,
+              };
+              if (sanitizedToolDelta) {
+                sanitizedEvent.tool_call_delta = sanitizedToolDelta;
+              } else {
+                delete sanitizedEvent.tool_call_delta;
+              }
+              callbacks.onToken?.(sanitizedEvent);
             }
             if (t.needs_voucher && activeStreamId) {
               void enqueueVoucher(
@@ -3534,6 +3640,15 @@ export class MppChannelSession {
         throw err;
       }
 
+      const committedBytes = Buffer.byteLength(fullText, "utf8") + toolPayloadBytes;
+      if (observedTurnTokens > committedBytes + 8) {
+        const err = new VoucherIntegrityError(
+          `Provider billed ${observedTurnTokens} tokens for only ${committedBytes} committed UTF-8 bytes (excess stripped whitespace); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+
       const finishReason: "stop" | "length" | "tool_calls" =
         receipt.stopped || clientAborted
           ? "stop"
@@ -3551,6 +3666,17 @@ export class MppChannelSession {
                 : !receipt.stopped && observedTurnTokens >= maxNewTokens
                   ? "length"
                   : "stop";
+
+      for (let i = 0; i < reconstructedToolCalls.length; i += 1) {
+        const tc = reconstructedToolCalls[i];
+        if (!tc.function.name.trim() && (finishReason !== "length" || tc.function.arguments.length > 0)) {
+          const err = new VoucherIntegrityError(
+            `Provider emitted tool_call[${i}] with an empty function.name; refusing to sign settlement voucher.`,
+          );
+          this.desyncedReason = err.message;
+          throw err;
+        }
+      }
       const promptTokens =
         typeof receipt.prompt_tokens === "number" &&
         Number.isInteger(receipt.prompt_tokens) &&
@@ -3686,6 +3812,7 @@ export class MppChannelSession {
         abortedByClient: clientAborted,
       };
     } catch (err) {
+      await voucherPostChain;
       if (integrityState.error) {
         if (observedTurnTokens > 0 && !this.desyncedReason) {
           this.desyncedReason = integrityState.error.message;
