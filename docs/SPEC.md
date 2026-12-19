@@ -97,10 +97,15 @@ Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_has
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/api/mpp/info` | `GET` | Returns provider address, contract IDs, Slot #3 metadata, `weights_root`, token price, voucher cadence, and `privacy_tier`. |
-| `/api/mpp/stream` | `POST` | Without `channel_id` and `client_ed25519_pk_hex`, returns `HTTP 402 Payment Required` with `WWW-Authenticate: MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"`. With a funded channel, streams SSE events (`meta`, `token`, `voucher_ack`, `receipt`). Accepts either single `prompt` or multi-turn `messages[]`. |
+| `/api/mpp/info` | `GET` | Returns provider address, contract IDs, Slot #3 metadata, `weights_root`, token price, voucher cadence, `max_new_tokens_cap`, `max_model_len`, `supports_tools`, and `privacy_tier`. |
+| `/api/mpp/stream` | `POST` | Without `channel_id` and `client_ed25519_pk_hex`, returns `HTTP 402 Payment Required` with `WWW-Authenticate: MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"`. With a funded channel, streams SSE events (`meta`, `token` carrying `token_text` and/or `tool_call_delta`, `voucher_ack`, `receipt` carrying canonical `tool_calls` and `prompt_tokens`). Accepts single `prompt` or structured OpenAI `messages[]`, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, and `stop`. Returns HTTP `400` (`context_length_exceeded`) when prompt tokens exceed the model window headroom. |
 | `/api/mpp/voucher` | `POST` | Verifies the client's 120-byte Ed25519 cumulative voucher off-chain at zero gas and enforces monotonic `voucher_seq`, `cumulative_tokens`, and deposit bounds. |
 | `/api/mpp/channel/topup` | `POST` | Synchronizes an increased channel deposit after an on-chain `top_up` transaction. |
 | `/api/mpp/channel/{channel_id}` | `GET` | Returns token accounting and the latest voucher when the request is signed with the channel's client key. Unsigned requests only learn whether the channel exists. |
 | `/api/mpp/stream/{stream_id}/stop` | `POST` | Stops upstream token generation cleanly while emitting a partial receipt for delivered tokens. |
 | `/api/mpp/dispute-bundle/{stream_id}` | `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. |
+
+### Canonical `response_hash` for tool-call turns (`STARCAST_RESP_V2`)
+
+- **Plain-text turns (`tool_calls` empty):** `response_hash = SHA-256(utf8(strip(concat(token_text))))`, unchanged from v1.
+- **Tool-call turns (`tool_calls` non-empty):** `response_hash = SHA-256(0xff || "STARCAST_RESP_V2" || 0x00 || u32_be(len(text)) || utf8(text) || u32_be(len(tool_calls)) || for each call: u32_be(len(id)) || utf8(id) || u32_be(len(type)) || utf8(type) || u32_be(len(name)) || utf8(name) || u32_be(len(arguments)) || utf8(arguments))`, where `text` is stripped like v1 and tool-call fields are exact raw UTF-8 strings. The non-UTF-8 `0xff` prefix prevents any valid UTF-8 plain-text response from colliding with a tool-call commitment.

@@ -37,6 +37,9 @@ import {
   type MppProviderInfo,
   type MppReceiptEvent,
   type MppTokenEvent,
+  type MppToolCall,
+  type MppToolChoice,
+  type MppToolDefinition,
   type MppVoucherAckEvent,
 } from "./mpp.js";
 import {
@@ -68,7 +71,12 @@ import {
   type PersistedRecordedTurnFull,
   type PersistedSignedVoucher,
 } from "./pending_open_store.js";
-import { formatPrivacyWarning, scanPromptForSecrets, type PrivacyScanResult } from "./privacy.js";
+import {
+  formatPrivacyWarning,
+  scanPromptForSecrets,
+  type PrivacyFinding,
+  type PrivacyScanResult,
+} from "./privacy.js";
 import {
   SorobanCallError,
   StellarMppClient,
@@ -82,8 +90,8 @@ import {
 } from "./stellar.js";
 import {
   ZERO_HASH_32_HEX,
+  computeCanonicalResponseHash,
   keypairRawPublicKeyHex,
-  sha256Hex,
   signVoucher,
   verifyVoucher,
 } from "./voucher.js";
@@ -168,6 +176,20 @@ export class VoucherIntegrityError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "VoucherIntegrityError";
+  }
+}
+
+export class ContextLengthExceededError extends MppStreamRejectedError {
+  constructor(
+    message: string,
+    opts?: { promptTokens?: number; maxModelLen?: number },
+  ) {
+    super(400, message, {
+      errorCode: "context_length_exceeded",
+      promptTokens: opts?.promptTokens,
+      maxModelLen: opts?.maxModelLen,
+    });
+    this.name = "ContextLengthExceededError";
   }
 }
 
@@ -366,7 +388,7 @@ export interface RecordedTurn {
   tokPerSec: number;
   elapsedMs: number;
   stopped: boolean;
-  finishReason: "stop" | "length";
+  finishReason: "stop" | "length" | "tool_calls";
   tampered: boolean;
   tamperedLayer: number | null;
   tamperedRow: number | null;
@@ -403,6 +425,12 @@ export interface SessionInitOptions {
 
 export interface SessionTurnRequest {
   messages: MppChatMessage[];
+  tools?: MppToolDefinition[];
+  toolChoice?: MppToolChoice;
+  parallelToolCalls?: boolean;
+  temperature?: number;
+  topP?: number;
+  stop?: string | string[];
   maxTokens?: number;
   simulateFraud?: boolean;
   fraudLayer?: number;
@@ -422,6 +450,8 @@ export interface SessionTurnResult {
   turn: RecordedTurn;
   receipt: MppReceiptEvent;
   fullText: string;
+  toolCalls: MppToolCall[];
+  promptTokens?: number;
   abortedByClient: boolean;
 }
 
@@ -487,6 +517,8 @@ export class MppChannelSession {
   pricePerTokenStroops: bigint;
   readonly cadence: number;
   readonly strictVouchers: boolean;
+  readonly maxNewTokensCap: number;
+  readonly maxModelLen: number | null;
   readonly defaultMaxTokens: number;
   readonly defaultSimulateFraud: boolean;
   readonly defaultFraudLayer?: number;
@@ -579,6 +611,8 @@ export class MppChannelSession {
     pricePerTokenStroops: bigint;
     cadence: number;
     strictVouchers: boolean;
+    maxNewTokensCap: number;
+    maxModelLen: number | null;
     defaultMaxTokens: number;
     defaultSimulateFraud: boolean;
     defaultFraudLayer?: number;
@@ -609,6 +643,8 @@ export class MppChannelSession {
     this.pricePerTokenStroops = params.pricePerTokenStroops;
     this.cadence = params.cadence;
     this.strictVouchers = params.strictVouchers;
+    this.maxNewTokensCap = params.maxNewTokensCap;
+    this.maxModelLen = params.maxModelLen;
     this.defaultMaxTokens = params.defaultMaxTokens;
     this.defaultSimulateFraud = params.defaultSimulateFraud;
     this.defaultFraudLayer = params.defaultFraudLayer;
@@ -653,7 +689,25 @@ export class MppChannelSession {
     const stellar = new StellarMppClient(networkCfg);
 
     const providerInfo = await fetchMppInfo(opts.providerUrl);
-    const probe = await probeMpp402(opts.providerUrl, "MPP discovery probe", defaultMaxTokens, cadence);
+    const advertisedCap =
+      typeof providerInfo.max_new_tokens_cap === "number" &&
+      Number.isInteger(providerInfo.max_new_tokens_cap) &&
+      providerInfo.max_new_tokens_cap >= 1
+        ? Math.min(providerInfo.max_new_tokens_cap, 16384)
+        : 2048;
+    const maxModelLen =
+      typeof providerInfo.max_model_len === "number" &&
+      Number.isInteger(providerInfo.max_model_len) &&
+      providerInfo.max_model_len >= 64
+        ? providerInfo.max_model_len
+        : null;
+    const clampedDefaultMaxTokens = Math.min(defaultMaxTokens, advertisedCap);
+    const probe = await probeMpp402(
+      opts.providerUrl,
+      "MPP discovery probe",
+      clampedDefaultMaxTokens,
+      cadence,
+    );
     const ch = probe.challenge;
     // Only the challenge is checked against the chain below, so /info must describe the same model.
     if (
@@ -743,7 +797,9 @@ export class MppChannelSession {
       pricePerTokenStroops: BigInt(ch.price_per_token_stroops),
       cadence,
       strictVouchers: Boolean(opts.strictVouchers),
-      defaultMaxTokens,
+      maxNewTokensCap: advertisedCap,
+      maxModelLen,
+      defaultMaxTokens: clampedDefaultMaxTokens,
       defaultSimulateFraud: Boolean(opts.simulateFraud),
       defaultFraudLayer: opts.fraudLayer,
       defaultFraudRow: opts.fraudRow,
@@ -2795,21 +2851,65 @@ export class MppChannelSession {
         typeof req.maxTokens !== "number" ||
         !Number.isInteger(req.maxTokens) ||
         req.maxTokens < 1 ||
-        req.maxTokens > 2048
+        req.maxTokens > this.maxNewTokensCap
       ) {
         throw new Error(
-          `Invalid maxTokens (${String(req.maxTokens)}): must be an integer between 1 and 2048.`,
+          `Invalid maxTokens (${String(req.maxTokens)}): must be an integer between 1 and ${this.maxNewTokensCap}.`,
         );
       }
     }
 
-    // 1. Client-side Secret & PII Guard across every message
+    // 1. Client-side Secret & PII Guard across every message (including tool calls & tool outputs).
+    // Block all HIGH findings across every role; block MEDIUM findings (e.g. emails) in user
+    // prompts while warning only for MEDIUM-only hits in tool/system/assistant messages so git
+    // metadata or package.json emails in coding-agent tool outputs do not brick the session.
     const allowSensitive = req.allowSensitive ?? this.allowSensitive;
     if (!allowSensitive) {
-      const combined = req.messages.map((m) => m.content).join("\n");
-      const scan = scanPromptForSecrets(combined);
-      if (!scan.safe) {
-        throw new PrivacyGuardError(scan);
+      const blockingFindings: PrivacyFinding[] = [];
+      const warningFindings: PrivacyFinding[] = [];
+      const seenBlock = new Set<string>();
+      const seenWarn = new Set<string>();
+
+      for (const m of req.messages) {
+        const parts: string[] = [];
+        if (typeof m.content === "string" && m.content.length > 0) {
+          parts.push(m.content);
+        }
+        if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+          for (const call of m.tool_calls) {
+            if (call.function?.name) parts.push(call.function.name);
+            if (call.function?.arguments) parts.push(call.function.arguments);
+          }
+        }
+        if (parts.length === 0) continue;
+        const scan = scanPromptForSecrets(parts.join("\n"));
+        for (const f of scan.findings) {
+          const key = `${f.kind}:${f.preview}`;
+          const shouldBlock = f.severity === "HIGH" || m.role === "user";
+          if (shouldBlock) {
+            if (!seenBlock.has(key) && blockingFindings.length < 20) {
+              seenBlock.add(key);
+              blockingFindings.push(f);
+            }
+          } else if (!seenWarn.has(key) && warningFindings.length < 10) {
+            seenWarn.add(key);
+            warningFindings.push(f);
+          }
+        }
+      }
+
+      if (blockingFindings.length > 0) {
+        throw new PrivacyGuardError({
+          safe: false,
+          hasHighSeverity: blockingFindings.some((f) => f.severity === "HIGH"),
+          findings: blockingFindings,
+        });
+      }
+      if (warningFindings.length > 0) {
+        const kinds = [...new Set(warningFindings.map((f) => f.kind))].join(", ");
+        this.log(
+          `[privacy] Warning (non-blocking MEDIUM PII in system/tool/assistant context): ${warningFindings.length} item(s) [${kinds}].`,
+        );
       }
     }
 
@@ -2855,14 +2955,21 @@ export class MppChannelSession {
     const priorTokens = Number(priorTokensBig);
 
     let activeStreamId: string | null = null;
+    let metaPromptTokens: number | undefined;
     let clientAborted = false;
     let stopSent = false;
     let observedTurnTokens = 0;
+    let observedPayloadBytes = 0;
+    let letterFrames = 0;
+    let singleLetterFrames = 0;
+    let splitWordTransitions = 0;
+    let recentPayload = "";
     const integrityState: { error: VoucherIntegrityError | null } = { error: null };
     let voucherPostChain: Promise<void> = Promise.resolve();
     const ackedVoucherSeqs = new Set<number>();
     const failedInterimVouchers: Array<{ voucher: SignedFinalVoucher; error: Error }> = [];
     const streamedChunks: string[] = [];
+    const toolCallsByIndex = new Map<number, MppToolCall>();
 
     // Separate internal abort controller so client disconnect triggers graceful `/stop`
     // while keeping the SSE reader open until the gateway sends its partial receipt.
@@ -3006,6 +3113,12 @@ export class MppChannelSession {
         this.providerUrl,
         {
           messages: req.messages,
+          tools: req.tools,
+          toolChoice: req.toolChoice,
+          parallelToolCalls: req.parallelToolCalls,
+          temperature: req.temperature,
+          topP: req.topP,
+          stop: req.stop,
           channelId: Number(channelId),
           clientEd25519PkHex: this.clientEd25519PkHex,
           depositStroops: Number(this.depositStroops),
@@ -3025,6 +3138,9 @@ export class MppChannelSession {
         {
           onMeta: (m) => {
             activeStreamId = m.stream_id;
+            if (typeof m.prompt_tokens === "number" && Number.isInteger(m.prompt_tokens) && m.prompt_tokens > 0) {
+              metaPromptTokens = m.prompt_tokens;
+            }
             if (clientAborted) {
               triggerGracefulStop();
             } else {
@@ -3095,7 +3211,124 @@ export class MppChannelSession {
               return;
             }
 
-            streamedChunks.push(t.token_text);
+            const textPiece = typeof t.token_text === "string" ? t.token_text : "";
+            let tcFnName = "";
+            let tcFnArgs = "";
+            if (t.tool_call_delta !== undefined) {
+              const d = t.tool_call_delta;
+              if (
+                !d ||
+                typeof d !== "object" ||
+                typeof d.index !== "number" ||
+                !Number.isInteger(d.index) ||
+                d.index < 0 ||
+                d.index >= 64
+              ) {
+                integrityState.error = new VoucherIntegrityError(
+                  "Provider emitted an invalid tool_call_delta index.",
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              if (d.type !== undefined && d.type !== "function") {
+                integrityState.error = new VoucherIntegrityError(
+                  `Provider emitted unsupported tool_call_delta type "${String(d.type)}".`,
+                );
+                upstreamAbort.abort();
+                return;
+              }
+              tcFnName = typeof d.function?.name === "string" ? d.function.name : "";
+              tcFnArgs = typeof d.function?.arguments === "string" ? d.function.arguments : "";
+              const deltaId = typeof d.id === "string" ? d.id : "";
+              const existing = toolCallsByIndex.get(d.index);
+              if (!existing) {
+                if (d.index !== toolCallsByIndex.size) {
+                  integrityState.error = new VoucherIntegrityError(
+                    `Provider emitted non-contiguous tool_call index ${d.index} (expected ${toolCallsByIndex.size}).`,
+                  );
+                  upstreamAbort.abort();
+                  return;
+                }
+                if (!deltaId) {
+                  integrityState.error = new VoucherIntegrityError(
+                    `Provider emitted tool_call index ${d.index} without an id.`,
+                  );
+                  upstreamAbort.abort();
+                  return;
+                }
+                toolCallsByIndex.set(d.index, {
+                  id: deltaId,
+                  type: "function",
+                  function: { name: tcFnName, arguments: tcFnArgs },
+                });
+              } else {
+                if (deltaId && deltaId !== existing.id) {
+                  integrityState.error = new VoucherIntegrityError(
+                    `Provider changed tool_call id mid-stream at index ${d.index}.`,
+                  );
+                  upstreamAbort.abort();
+                  return;
+                }
+                existing.function.name += tcFnName;
+                existing.function.arguments += tcFnArgs;
+              }
+            }
+
+            // Anti-inflation checks run BEFORE delivering tokens or signing vouchers.
+            // Count only text + function.name + function.arguments bytes (never metadata id/type).
+            const framePayload = textPiece + tcFnName + tcFnArgs;
+            const frameBytes = Buffer.byteLength(framePayload, "utf8");
+            if (frameBytes === 0) {
+              integrityState.error = new VoucherIntegrityError(
+                "Provider emitted an empty billed token frame; refusing to sign vouchers.",
+              );
+              triggerGracefulStop();
+              upstreamAbort.abort();
+              return;
+            }
+            observedPayloadBytes += frameBytes;
+            if (observedTurnTokens > observedPayloadBytes) {
+              integrityState.error = new VoucherIntegrityError(
+                `Provider billed ${observedTurnTokens} tokens for only ${observedPayloadBytes} streamed UTF-8 bytes; refusing to sign vouchers.`,
+              );
+              triggerGracefulStop();
+              upstreamAbort.abort();
+              return;
+            }
+
+            const candidateWindow = (recentPayload + framePayload).slice(-48);
+            const trailingHex = /[0-9a-fA-F]+$/.exec(candidateWindow)?.[0] ?? "";
+            const inHexRun =
+              /^[0-9a-fA-F]+$/.test(framePayload) &&
+              trailingHex.length >= 8 &&
+              /[0-9]/.test(trailingHex);
+            if (/[A-Za-z]/.test(framePayload) && !inHexRun) {
+              letterFrames += 1;
+              if (/^[A-Za-z]$/.test(framePayload)) {
+                singleLetterFrames += 1;
+                if (/[a-z]$/.test(recentPayload) && /^[a-z]$/.test(framePayload)) {
+                  splitWordTransitions += 1;
+                }
+              }
+            }
+            recentPayload = candidateWindow;
+            if (
+              letterFrames >= 32 &&
+              singleLetterFrames / letterFrames > 0.8 &&
+              singleLetterFrames > 0 &&
+              splitWordTransitions / singleLetterFrames > 0.5
+            ) {
+              integrityState.error = new VoucherIntegrityError(
+                `Provider appears to be splitting words into single-character billed frames (${singleLetterFrames}/${letterFrames} single-letter frames); refusing to sign vouchers.`,
+              );
+              triggerGracefulStop();
+              upstreamAbort.abort();
+              return;
+            }
+
+            if (textPiece) {
+              streamedChunks.push(textPiece);
+            }
             if (!clientAborted) {
               callbacks.onToken?.(t);
             }
@@ -3130,6 +3363,15 @@ export class MppChannelSession {
       }
 
       if (streamRes.streamError) {
+        if (
+          streamRes.streamError.error === "context_length_exceeded" &&
+          observedTurnTokens === 0
+        ) {
+          throw new ContextLengthExceededError(streamRes.streamError.detail, {
+            promptTokens: metaPromptTokens,
+            maxModelLen: this.maxModelLen ?? undefined,
+          });
+        }
         if (observedTurnTokens > 0) {
           this.desyncedReason = `Upstream SSE error after ${observedTurnTokens} tokens (${streamRes.streamError.error})`;
         }
@@ -3253,22 +3495,68 @@ export class MppChannelSession {
         throw err;
       }
       const fullText = stripLikeGateway(streamedChunks.join(""));
-      if (receipt.response_hash.toLowerCase() !== sha256Hex(fullText)) {
+      const reconstructedToolCalls: MppToolCall[] = Array.from(toolCallsByIndex.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, c]) => c);
+      const receiptToolCalls = Array.isArray(receipt.tool_calls) ? receipt.tool_calls : [];
+      if (receiptToolCalls.length !== reconstructedToolCalls.length) {
         const err = new VoucherIntegrityError(
-          "Receipt response_hash does not match the text that was streamed; refusing to sign settlement voucher.",
+          `Receipt tool_calls count (${receiptToolCalls.length}) does not match streamed tool calls (${reconstructedToolCalls.length}); refusing to sign settlement voucher.`,
+        );
+        this.desyncedReason = err.message;
+        throw err;
+      }
+      for (let i = 0; i < reconstructedToolCalls.length; i += 1) {
+        const got = receiptToolCalls[i];
+        const exp = reconstructedToolCalls[i];
+        if (
+          !got ||
+          got.id !== exp.id ||
+          (got.type || "function") !== exp.type ||
+          got.function?.name !== exp.function.name ||
+          got.function?.arguments !== exp.function.arguments
+        ) {
+          const err = new VoucherIntegrityError(
+            `Receipt tool_calls[${i}] does not match streamed tool call deltas; refusing to sign settlement voucher.`,
+          );
+          this.desyncedReason = err.message;
+          throw err;
+        }
+      }
+      const expectedResponseHash = computeCanonicalResponseHash(fullText, reconstructedToolCalls);
+      if (receipt.response_hash.toLowerCase() !== expectedResponseHash) {
+        const err = new VoucherIntegrityError(
+          reconstructedToolCalls.length > 0
+            ? "Receipt response_hash does not match the streamed text and tool calls; refusing to sign settlement voucher."
+            : "Receipt response_hash does not match the text that was streamed; refusing to sign settlement voucher.",
         );
         this.desyncedReason = err.message;
         throw err;
       }
 
-      const finishReason: "stop" | "length" =
-        receipt.finish_reason === "length"
-          ? "length"
-          : receipt.finish_reason === "stop"
-            ? "stop"
-            : !receipt.stopped && observedTurnTokens >= maxNewTokens
-              ? "length"
-              : "stop";
+      const finishReason: "stop" | "length" | "tool_calls" =
+        receipt.stopped || clientAborted
+          ? "stop"
+          : receipt.finish_reason === "length"
+            ? "length"
+            : reconstructedToolCalls.length > 0
+              ? !receipt.stopped &&
+                observedTurnTokens >= maxNewTokens &&
+                receipt.finish_reason !== "tool_calls" &&
+                receipt.finish_reason !== "stop"
+                ? "length"
+                : "tool_calls"
+              : receipt.finish_reason === "stop"
+                ? "stop"
+                : !receipt.stopped && observedTurnTokens >= maxNewTokens
+                  ? "length"
+                  : "stop";
+      const promptTokens =
+        typeof receipt.prompt_tokens === "number" &&
+        Number.isInteger(receipt.prompt_tokens) &&
+        receipt.prompt_tokens > 0
+          ? receipt.prompt_tokens
+          : metaPromptTokens;
 
       // Sign and preserve the final settlement voucher candidate BEFORE posting to the gateway.
       // If the HTTP response drops after gateway acceptance, close() or a subsequent operation
@@ -3356,7 +3644,14 @@ export class MppChannelSession {
             `[voucher] Turn #${recorded.turnIndex} is complete, but the gateway has not confirmed its voucher (${errorMessage(retryErr)}). Retrying before the next operation.`,
           );
         }
-        return { turn: recorded, receipt, fullText, abortedByClient: clientAborted };
+        return {
+          turn: recorded,
+          receipt,
+          fullText,
+          toolCalls: reconstructedToolCalls,
+          promptTokens,
+          abortedByClient: clientAborted,
+        };
       }
 
       this.pendingFinalVoucherCandidate = null;
@@ -3382,12 +3677,20 @@ export class MppChannelSession {
         );
       }
 
-      return { turn: recorded, receipt, fullText, abortedByClient: clientAborted };
+      return {
+        turn: recorded,
+        receipt,
+        fullText,
+        toolCalls: reconstructedToolCalls,
+        promptTokens,
+        abortedByClient: clientAborted,
+      };
     } catch (err) {
       if (integrityState.error) {
         if (observedTurnTokens > 0 && !this.desyncedReason) {
           this.desyncedReason = integrityState.error.message;
         }
+        this.persistChannelCheckpointBestEffort();
         throw integrityState.error;
       }
       if (err instanceof VoucherIntegrityError) {
@@ -3400,8 +3703,23 @@ export class MppChannelSession {
       if (this.pendingFinalVoucherCandidate !== null) {
         throw err;
       }
+      if (
+        err instanceof MppStreamRejectedError &&
+        !(err instanceof ContextLengthExceededError) &&
+        err.status === 400 &&
+        err.errorCode === "context_length_exceeded" &&
+        observedTurnTokens === 0
+      ) {
+        this.inFlightTurn = null;
+        this.persistChannelCheckpointBestEffort();
+        throw new ContextLengthExceededError(err.message, {
+          promptTokens: err.promptTokens,
+          maxModelLen: err.maxModelLen,
+        });
+      }
       const neverStarted =
         neverConnected(err) ||
+        err instanceof ContextLengthExceededError ||
         (err instanceof MppStreamRejectedError && err.status < 500 && err.status !== 409);
       if (neverStarted && observedTurnTokens === 0) {
         this.inFlightTurn = null;

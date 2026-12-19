@@ -37,6 +37,7 @@ import {
   ZERO_HASH_32_HEX,
   buildVoucherPreimage,
   bytesToHex,
+  computeCanonicalResponseHash,
   sha256Hex,
   signVoucher,
   verifyVoucher,
@@ -8062,7 +8063,8 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       }
       const before = p.session.getStatusSnapshot().cumulative_tokens;
       for (const body of [
-        { tools: [toolCall] },
+        { tools: [{ type: "unsupported" }] },
+        { functions: [{ name: "ls" }] },
         { n: 2 },
         { response_format: { type: "json_object" } },
         { messages: [{ role: "user", content: [{ type: "text", text: "What is this?" }, { type: "image_url", image_url: { url: "data:," } }] }] },
@@ -9257,6 +9259,680 @@ async function testPullRequestReviewRegressions(): Promise<void> {
   }
 }
 
+async function testOpenCodeToolCallingAndAntiCheatingSuite(): Promise<void> {
+  console.log(
+    "[Test 17] OpenCode tool calling, canonical STARCAST_RESP_V2 parity, anti-inflation, privacy, context_length_exceeded, and legacy 2048 cap...",
+  );
+
+  // 17a. Cross-language JS <-> Python STARCAST_RESP_V2 response_hash parity + non-UTF-8 domain separation
+  {
+    const cases = [
+      { fullText: "plain response", toolCalls: [] as Array<{ id: string; type: string; function: { name: string; arguments: string } }> },
+      {
+        fullText: "Checking files.",
+        toolCalls: [
+          { id: "call_1", type: "function", function: { name: "read", arguments: ' {"filePath":"README.md","note":"café 🚀"} ' } },
+        ],
+      },
+      {
+        fullText: "",
+        toolCalls: [
+          { id: "call_a", type: "function", function: { name: "glob", arguments: '{"pattern":"*.ts"}' } },
+          { id: "call_b", type: "function", function: { name: "read", arguments: '{"filePath":"src/index.ts"}' } },
+        ],
+      },
+    ];
+    const pyScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(ML_DIR)})
+import colab_qwen30b_vllm_server as srv
+cases = json.loads(sys.argv[1])
+print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCalls"]) for c in cases]))
+`;
+    const pyOut = spawnSync(findPython(), ["-c", pyScript, JSON.stringify(cases)], { encoding: "utf8" });
+    assert.equal(pyOut.status, 0, `Python parity check failed: ${pyOut.stderr}`);
+    const pyHashes = JSON.parse(pyOut.stdout.trim()) as string[];
+    for (let i = 0; i < cases.length; i += 1) {
+      const jsHash = computeCanonicalResponseHash(cases[i].fullText, cases[i].toolCalls);
+      assert.equal(jsHash, pyHashes[i], `STARCAST_RESP_V2 mismatch on case ${i}`);
+    }
+    assert.equal(computeCanonicalResponseHash("plain response", []), sha256Hex("plain response"));
+    assert.notEqual(
+      computeCanonicalResponseHash("STARCAST_RESP_V2", []),
+      computeCanonicalResponseHash("", [{ id: "c", type: "function", function: { name: "f", arguments: "{}" } }]),
+    );
+  }
+
+  const port = await getFreePort();
+  const gatewayUrl = `http://127.0.0.1:${port}`;
+  const gateway = spawn(
+    findPython(),
+    ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port)],
+    {
+      cwd: ML_DIR,
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const origFetch = globalThis.fetch;
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "read",
+        description: "Read a file",
+        parameters: { type: "object", required: ["filePath"], properties: { filePath: { type: "string" } } },
+        strict: false,
+      },
+    },
+  ];
+
+  const sseFromFrames = (frames: string[]) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          for (const f of frames) controller.enqueue(enc.encode(f));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream" } },
+    );
+
+  try {
+    await waitForServer(gatewayUrl);
+    const info = await fetchMppInfo(gatewayUrl);
+    assert.equal(info.supports_tools, true);
+    assert.equal(info.max_new_tokens_cap, 4096);
+    assert.equal(info.max_model_len, 65536);
+
+    // 17b. End-to-end proxy stream:false and stream:true multi-turn tool loop, multipart text on all 4 roles,
+    // null optionals, exact prompt_tokens, and HTTP 413 > 8 MiB.
+    {
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        // Non-streaming tool call turn + null optional fields
+        const r1 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "starcast",
+            stream: false,
+            temperature: null,
+            top_p: null,
+            stop: null,
+            tool_choice: null,
+            parallel_tool_calls: null,
+            max_completion_tokens: 64,
+            tools,
+            messages: [
+              { role: "developer", content: [{ type: "text", text: "You are OpenCode." }] },
+              { role: "user", content: [{ type: "text", text: "Read README.md" }] },
+            ],
+          }),
+        });
+        assert.equal(r1.status, 200);
+        const b1 = (await r1.json()) as any;
+        assert.equal(b1.choices[0].finish_reason, "tool_calls");
+        assert.equal(b1.choices[0].message.content, null);
+        assert.equal(b1.choices[0].message.tool_calls.length, 1);
+        assert.equal(b1.choices[0].message.tool_calls[0].function.name, "read");
+        assert.ok(b1.usage.prompt_tokens > 0);
+
+        // Streaming follow-up with assistant multipart/tool_calls + tool multipart/empty content + stream_options.include_usage
+        const r2 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "starcast",
+            stream: true,
+            stream_options: { include_usage: true },
+            tools,
+            max_tokens: 24,
+            messages: [
+              { role: "system", content: [{ type: "text", text: "You are OpenCode." }] },
+              { role: "user", content: "Read README.md" },
+              { role: "assistant", content: null, tool_calls: b1.choices[0].message.tool_calls },
+              { role: "tool", tool_call_id: b1.choices[0].message.tool_calls[0].id, content: [{ type: "text", text: "" }] },
+            ],
+          }),
+        });
+        assert.equal(r2.status, 200);
+        const sse2 = await r2.text();
+        assert.ok(sse2.includes("data: [DONE]"));
+        const chunks2 = sse2
+          .split("\n\n")
+          .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+          .map((l) => JSON.parse(l.slice(6)));
+        const usageChunk2 = chunks2.find((c) => c.usage);
+        assert.ok(usageChunk2 && usageChunk2.usage.prompt_tokens > 0);
+        assert.equal(usageChunk2.choices.length, 0);
+
+        // Streaming tool-call turn (new user turn after previous tool output)
+        const r3 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "starcast",
+            stream: true,
+            tools,
+            tool_choice: "auto",
+            max_tokens: 64,
+            messages: [
+              { role: "user", content: "Read README.md" },
+              { role: "assistant", content: null, tool_calls: b1.choices[0].message.tool_calls },
+              { role: "tool", tool_call_id: b1.choices[0].message.tool_calls[0].id, content: "# Starcast" },
+              { role: "assistant", content: "Done" },
+              { role: "user", content: "Read it again" },
+            ],
+          }),
+        });
+        assert.equal(r3.status, 200);
+        const sse3 = await r3.text();
+        const chunks3 = sse3
+          .split("\n\n")
+          .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
+          .map((l) => JSON.parse(l.slice(6)));
+        const tcChunks3 = chunks3.filter((c) => c.choices?.[0]?.delta?.tool_calls);
+        assert.ok(tcChunks3.length >= 2, "expected streamed delta.tool_calls chunks");
+        for (const c of tcChunks3) {
+          assert.equal("content" in c.choices[0].delta, false, "tool_calls chunk must not include content:''");
+        }
+        const finish3 = chunks3.find((c) => c.choices?.[0]?.finish_reason !== null && c.choices?.length > 0);
+        assert.equal(finish3.choices[0].finish_reason, "tool_calls");
+
+        // HTTP 413 payload_too_large above 8 MiB
+        const huge = "a".repeat(8 * 1024 * 1024 + 1024);
+        const r413 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ messages: [{ role: "user", content: huge }] }),
+        });
+        assert.equal(r413.status, 413);
+        const b413 = (await r413.json()) as any;
+        assert.equal(b413.error.code, "payload_too_large");
+      } finally {
+        await p.shutdown();
+      }
+    }
+
+    // 17c. Concurrent OpenCode Turn-1 (background title-gen + main tool turn) + tampered tool-call dispute + 0-token truncated tool turn
+    {
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        const [titleResp, mainResp] = await Promise.all([
+          fetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              stream: false,
+              max_tokens: 12,
+              messages: [{ role: "user", content: "Generate a short title for this session" }],
+            }),
+          }),
+          fetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Starcast-Simulate-Fraud": "true" },
+            body: JSON.stringify({
+              stream: false,
+              max_tokens: 64,
+              tools,
+              messages: [{ role: "user", content: "Inspect README.md" }],
+            }),
+          }),
+        ]);
+        assert.equal(titleResp.status, 200);
+        assert.equal(mainResp.status, 200);
+        const mainBody = (await mainResp.json()) as any;
+        assert.equal(mainBody.choices[0].finish_reason, "tool_calls");
+        assert.equal(mainBody.starcast.tampered, true);
+
+        const dispResp = await fetch(`${p.baseUrl}/v1/mpp/dispute`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ turn_index: mainBody.starcast.turn_index }),
+        });
+        assert.equal(dispResp.status, 200);
+        const dispBody = (await dispResp.json()) as any;
+        assert.equal(dispBody.discrepancy_found, true);
+        assert.equal(dispBody.converged_layer, 29);
+
+        // 0-emitted-token length-truncated tool turn (no SSE tokens, receipt with turn_tokens=0 and finish_reason=length)
+        const baseTokens = p.session.getStatusSnapshot().cumulative_tokens;
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(url).endsWith("/api/mpp/stream")) {
+            const sid = "zero_tok_stream";
+            const receipt = {
+              stream_id: sid,
+              channel_id: 0,
+              turn_index: 3,
+              prior_channel_tokens: baseTokens,
+              turn_tokens: 0,
+              turn_amount_stroops: 0,
+              tokens_streamed: baseTokens,
+              channel_cumulative_tokens: baseTokens,
+              channel_cumulative_amount_stroops: baseTokens * 1000,
+              cumulative_amount_stroops: baseTokens * 1000,
+              stopped: false,
+              finish_reason: "length",
+              model_slot: info.model_slot,
+              weights_root: info.weights_root,
+              prompt_hash: "11".repeat(32),
+              response_hash: sha256Hex(""),
+              trace_root: "22".repeat(32),
+              layer_hashes: Array(48).fill("22".repeat(32)),
+              elapsed_ms: 5,
+              tok_per_sec: 0,
+              bait_and_switch_tampered: false,
+              tampered_layer: null,
+              tampered_row: null,
+              fraud_delta_q10: 0,
+              full_text: "",
+              think_text: "",
+              answer_text: "",
+              latest_voucher: null,
+            };
+            return sseFromFrames([
+              `event: meta\ndata: ${JSON.stringify({ stream_id: sid, channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: info.model_id, weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 1, privacy_tier: "OPEN_TIER", simulate_fraud: false })}\n\n`,
+              `event: receipt\ndata: ${JSON.stringify(receipt)}\n\n`,
+            ]);
+          }
+          if (String(url).endsWith("/api/mpp/voucher")) {
+            return new Response(JSON.stringify({ ok: true, verified_ed25519: true, voucher_seq: 99, cumulative_tokens: baseTokens, cumulative_amount_stroops: baseTokens * 1000, is_final_settlement_voucher: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+          }
+          return origFetch(url, init);
+        }) as typeof fetch;
+        const rZero = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream: true, tools, max_tokens: 1, messages: [{ role: "user", content: "Hi" }] }),
+        });
+        assert.equal(rZero.status, 200);
+        const sseZero = await rZero.text();
+        assert.ok(sseZero.includes('"finish_reason":"length"'));
+        globalThis.fetch = origFetch;
+      } finally {
+        globalThis.fetch = origFetch;
+        await p.shutdown();
+      }
+    }
+
+    // 17d. Privacy Guard: HIGH blocked in role:tool & tool_calls.arguments; MEDIUM email warned (200) in tool/system but blocked in user
+    {
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        const fakeSecret = Keypair.random().secret();
+        // HIGH secret inside role: "tool" -> blocked HTTP 400
+        const rToolSecret = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stream: false,
+            max_tokens: 8,
+            messages: [
+              { role: "user", content: "Check env" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"filePath":".env"}' } }] },
+              { role: "tool", tool_call_id: "c1", content: `STELLAR_KEY=${fakeSecret}` },
+            ],
+          }),
+        });
+        assert.equal(rToolSecret.status, 400);
+        assert.equal(((await rToolSecret.json()) as any).error.code, "secret_detected");
+
+        // HIGH secret inside assistant.tool_calls.function.arguments -> blocked HTTP 400
+        const rArgSecret = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stream: false,
+            max_tokens: 8,
+            messages: [
+              { role: "user", content: "Check" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "shell", arguments: JSON.stringify({ cmd: `export KEY=${fakeSecret}` }) } }] },
+              { role: "tool", tool_call_id: "c1", content: "ok" },
+            ],
+          }),
+        });
+        assert.equal(rArgSecret.status, 400);
+
+        // MEDIUM email inside role: "tool" and "system" (like git remote / package.json) -> allowed (200, warning only)
+        const rToolEmail = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stream: false,
+            max_tokens: 8,
+            messages: [
+              { role: "system", content: "Author: dev@example.com" },
+              { role: "user", content: "Run git remote" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "shell", arguments: '{"cmd":"git remote -v"}' } }] },
+              { role: "tool", tool_call_id: "c1", content: "origin git@github.com:kimbotai1337/starcast.git (fetch)\nAuthor: alice@example.com" },
+            ],
+          }),
+        });
+        assert.equal(rToolEmail.status, 200);
+
+        // MEDIUM email inside user message -> still blocked HTTP 400
+        const rUserEmail = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            stream: false,
+            max_tokens: 8,
+            messages: [{ role: "user", content: "Send invoice to alice@example.com" }],
+          }),
+        });
+        assert.equal(rUserEmail.status, 400);
+
+        // Override HIGH with header
+        const rOverride = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Starcast-Allow-Sensitive": "true" },
+          body: JSON.stringify({
+            stream: false,
+            max_tokens: 8,
+            messages: [
+              { role: "user", content: "Check" },
+              { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"filePath":"test.ts"}' } }] },
+              { role: "tool", tool_call_id: "c1", content: `const testKey = "${fakeSecret}";` },
+            ],
+          }),
+        });
+        assert.equal(rOverride.status, 200);
+      } finally {
+        await p.shutdown();
+      }
+    }
+
+    // 17e. Anti-cheating checks + zero false positives on digits/hex
+    {
+      const runFakeStream = async (
+        tokenPayloads: Array<{ text: string; tcDelta?: Record<string, unknown> }>,
+        overrideReceipt?: (rec: Record<string, unknown>) => Record<string, unknown>,
+      ) => {
+        const p = await startStarcastProxy({
+          providerUrl: gatewayUrl,
+          host: "127.0.0.1",
+          port: 0,
+          budgetXlm: 5,
+          cadence: 8,
+          noOnchain: true,
+          logger: () => {},
+        });
+        let vouchersPosted = 0;
+        try {
+          globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+            if (String(url).endsWith("/api/mpp/voucher")) {
+              vouchersPosted += 1;
+              return new Response(
+                JSON.stringify({ ok: true, verified_ed25519: true, voucher_seq: vouchersPosted, cumulative_tokens: 1, cumulative_amount_stroops: 1000, is_final_settlement_voucher: true }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            if (String(url).endsWith("/api/mpp/stream")) {
+              const sid = "anti_cheat_s1";
+              const frames: string[] = [
+                `event: meta\ndata: ${JSON.stringify({ stream_id: sid, channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: info.model_id, weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 256, privacy_tier: "OPEN_TIER", simulate_fraud: false })}\n\n`,
+              ];
+              let textAll = "";
+              const tcMap = new Map<number, any>();
+              for (let i = 0; i < tokenPayloads.length; i += 1) {
+                const seq = i + 1;
+                const item = tokenPayloads[i];
+                textAll += item.text;
+                if (item.tcDelta) {
+                  const idx = Number(item.tcDelta.index ?? 0);
+                  const fn = (item.tcDelta.function ?? {}) as any;
+                  if (!tcMap.has(idx)) {
+                    tcMap.set(idx, {
+                      id: String(item.tcDelta.id ?? "call_0"),
+                      type: "function",
+                      function: { name: String(fn.name ?? ""), arguments: String(fn.arguments ?? "") },
+                    });
+                  } else {
+                    tcMap.get(idx).function.name += String(fn.name ?? "");
+                    tcMap.get(idx).function.arguments += String(fn.arguments ?? "");
+                  }
+                }
+                frames.push(
+                  `event: token\ndata: ${JSON.stringify({ stream_id: sid, seq, token_text: item.text, ...(item.tcDelta ? { tool_call_delta: item.tcDelta } : {}), turn_tokens: seq, cumulative_tokens: seq, cumulative_amount_stroops: seq * 1000, elapsed_ms: 5, in_think: false, needs_voucher: seq % 8 === 0 })}\n\n`,
+                );
+              }
+              const tcs = Array.from(tcMap.entries()).sort((a, b) => a[0] - b[0]).map(([, v]) => v);
+              const trimmed = textAll.trim();
+              let rec: Record<string, unknown> = {
+                stream_id: sid,
+                channel_id: 0,
+                turn_index: 1,
+                prior_channel_tokens: 0,
+                turn_tokens: tokenPayloads.length,
+                turn_amount_stroops: tokenPayloads.length * 1000,
+                tokens_streamed: tokenPayloads.length,
+                channel_cumulative_tokens: tokenPayloads.length,
+                channel_cumulative_amount_stroops: tokenPayloads.length * 1000,
+                cumulative_amount_stroops: tokenPayloads.length * 1000,
+                stopped: false,
+                finish_reason: tcs.length > 0 ? "tool_calls" : "stop",
+                ...(tcs.length > 0 ? { tool_calls: tcs } : {}),
+                model_slot: info.model_slot,
+                weights_root: info.weights_root,
+                prompt_hash: "11".repeat(32),
+                response_hash: computeCanonicalResponseHash(trimmed, tcs),
+                trace_root: "22".repeat(32),
+                layer_hashes: Array(48).fill("22".repeat(32)),
+                elapsed_ms: 10,
+                tok_per_sec: 100,
+                bait_and_switch_tampered: false,
+                tampered_layer: null,
+                tampered_row: null,
+                fraud_delta_q10: 0,
+                full_text: trimmed,
+                think_text: "",
+                answer_text: trimmed,
+                latest_voucher: null,
+              };
+              if (overrideReceipt) rec = overrideReceipt(rec);
+              frames.push(`event: receipt\ndata: ${JSON.stringify(rec)}\n\n`);
+              return sseFromFrames(frames);
+            }
+            return origFetch(url, init);
+          }) as typeof fetch;
+
+          const resp = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ stream: false, max_tokens: 256, messages: [{ role: "user", content: "Hi" }] }),
+          });
+          const body = (await resp.json()) as any;
+          return { status: resp.status, body, vouchersPosted };
+        } finally {
+          globalThis.fetch = origFetch;
+          await p.shutdown();
+        }
+      };
+
+      // Empty billed frame & metadata id-stuffing rejected before signing
+      const rEmpty = await runFakeStream([{ text: "" }]);
+      assert.equal(rEmpty.status, 502);
+      assert.equal(rEmpty.body.error.code, "voucher_mismatch");
+      assert.equal(rEmpty.vouchersPosted, 0);
+
+      const rStuff = await runFakeStream([
+        { text: "", tcDelta: { index: 0, id: "x".repeat(200), type: "function", function: { name: "", arguments: "" } } },
+      ]);
+      assert.equal(rStuff.status, 502);
+      assert.equal(rStuff.vouchersPosted, 0);
+
+      // 1-char splitting of English prose -> caught!
+      const prose = "Hello world, this is a test of Starcast payment channels on Stellar Testnet.";
+      const rProseSplit = await runFakeStream([...prose].map((ch) => ({ text: ch })));
+      assert.equal(rProseSplit.status, 502);
+      assert.equal(rProseSplit.body.error.code, "voucher_mismatch");
+
+      // 1-char splitting of JSON tool arguments -> caught!
+      const jsonArgs = '{"filePath":"/src/index.ts","oldString":"function helloWorld()","newString":"function starcastRun()"}';
+      const rJsonSplit = await runFakeStream([
+        { text: "", tcDelta: { index: 0, id: "call_split", type: "function", function: { name: "edit" } } },
+        ...[...jsonArgs].map((ch) => ({ text: "", tcDelta: { index: 0, function: { arguments: ch } } })),
+      ]);
+      assert.equal(rJsonSplit.status, 502);
+      assert.equal(rJsonSplit.body.error.code, "voucher_mismatch");
+
+      // Honest Qwen3 100 single-char digits + 64-char hex hash split per char -> 0 false positives (HTTP 200!)
+      const honestDigitsAndHex =
+        "0123456789".repeat(10) + " 1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87";
+      const rHonest = await runFakeStream([...honestDigitsAndHex].map((ch) => ({ text: ch })));
+      assert.equal(rHonest.status, 200, JSON.stringify(rHonest.body));
+
+      // Tampered receipt.response_hash / tool_calls rejected before final voucher
+      const rTamperedHash = await runFakeStream(
+        [
+          { text: "", tcDelta: { index: 0, id: "call_t", type: "function", function: { name: "read", arguments: '{"filePath":"a.ts"}' } } },
+        ],
+        (rec) => ({ ...rec, response_hash: sha256Hex("") }),
+      );
+      assert.equal(rTamperedHash.status, 502);
+      assert.equal(rTamperedHash.vouchersPosted, 0);
+    }
+
+    // 17f. context_length_exceeded (both HTTP 400 and pre-token SSE error) -> HTTP 400 BEFORE SSE headers, zero desync!
+    {
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        // Case A: gateway returns HTTP 400 context_length_exceeded
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(url).endsWith("/api/mpp/stream")) {
+            return new Response(
+              JSON.stringify({ error: "context_length_exceeded", detail: "Prompt exceeds 65536 tokens.", prompt_tokens: 70000, max_model_len: 65536 }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return origFetch(url, init);
+        }) as typeof fetch;
+        const rA = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "Huge prompt" }] }),
+        });
+        assert.equal(rA.status, 400);
+        const bA = (await rA.json()) as any;
+        assert.equal(bA.error.code, "context_length_exceeded");
+        assert.equal(p.session.getStatusSnapshot().desynced_reason, null);
+
+        // Case B: gateway sends SSE meta then pre-token SSE error="context_length_exceeded"
+        globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          if (String(url).endsWith("/api/mpp/stream")) {
+            return sseFromFrames([
+              `event: meta\ndata: ${JSON.stringify({ stream_id: "ovf_s1", channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: info.model_id, weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 16, privacy_tier: "OPEN_TIER", simulate_fraud: false })}\n\n`,
+              `event: error\ndata: ${JSON.stringify({ stream_id: "ovf_s1", error: "context_length_exceeded", detail: "vLLM maximum context length exceeded" })}\n\n`,
+            ]);
+          }
+          return origFetch(url, init);
+        }) as typeof fetch;
+        const rB = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "Huge prompt 2" }] }),
+        });
+        assert.equal(rB.status, 400, "delayed SSE headers must allow HTTP 400 on pre-token context overflow");
+        const bB = (await rB.json()) as any;
+        assert.equal(bB.error.code, "context_length_exceeded");
+        assert.equal(p.session.getStatusSnapshot().desynced_reason, null);
+
+        // Next normal turn succeeds cleanly on the same channel!
+        globalThis.fetch = origFetch;
+        const rOk = await fetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream: false, max_tokens: 8, messages: [{ role: "user", content: "Short prompt" }] }),
+        });
+        assert.equal(rOk.status, 200);
+      } finally {
+        globalThis.fetch = origFetch;
+        await p.shutdown();
+      }
+    }
+
+    // 17g. Legacy 2048-cap gateway compatibility: proxy + probeMpp402 dynamically clamp 4096 -> 2048
+    {
+      const seenMax: number[] = [];
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        if (String(url).endsWith("/api/mpp/info")) {
+          const r = await origFetch(url, init);
+          const body = (await r.json()) as any;
+          delete body.max_new_tokens_cap;
+          return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (String(url).endsWith("/api/mpp/stream") && init?.body) {
+          const parsed = JSON.parse(String(init.body));
+          seenMax.push(parsed.max_new_tokens);
+          if (parsed.max_new_tokens > 2048) {
+            return new Response(JSON.stringify({ detail: "max_new_tokens > 2048" }), { status: 422 });
+          }
+        }
+        return origFetch(url, init);
+      }) as typeof fetch;
+
+      const p = await startStarcastProxy({
+        providerUrl: gatewayUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetXlm: 5,
+        maxTokensDefault: 4096,
+        noOnchain: true,
+        logger: () => {},
+      });
+      try {
+        assert.equal(p.session.maxNewTokensCap, 2048);
+        assert.equal(p.session.defaultMaxTokens, 2048);
+        const r = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream: false, max_tokens: 4096, messages: [{ role: "user", content: "Hi legacy" }] }),
+        });
+        assert.equal(r.status, 200);
+        assert.ok(seenMax.length >= 2 && seenMax.every((n) => n <= 2048), `expected <= 2048, got ${seenMax}`);
+      } finally {
+        globalThis.fetch = origFetch;
+        await p.shutdown();
+      }
+    }
+
+    console.log("  PASS: All 7 OpenCode tool-calling, anti-cheating, privacy, overflow, and legacy-cap suites (17a-17g) verified!");
+  } finally {
+    globalThis.fetch = origFetch;
+    gateway.kill("SIGTERM");
+  }
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -9279,6 +9955,7 @@ async function main(): Promise<void> {
     await testEighthReviewFlockTopUpInterimUpgradeAndCandidateSuite();
     await testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite();
     await testPullRequestReviewRegressions();
+    await testOpenCodeToolCallingAndAntiCheatingSuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {

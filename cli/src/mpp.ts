@@ -15,12 +15,20 @@ const STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 /** The provider answered the stream request with an HTTP error instead of starting a stream. */
 export class MppStreamRejectedError extends Error {
+  readonly errorCode?: string;
+  readonly promptTokens?: number;
+  readonly maxModelLen?: number;
+
   constructor(
     readonly status: number,
     message: string,
+    opts?: { errorCode?: string; promptTokens?: number; maxModelLen?: number },
   ) {
     super(message);
     this.name = "MppStreamRejectedError";
+    this.errorCode = opts?.errorCode;
+    this.promptTokens = opts?.promptTokens;
+    this.maxModelLen = opts?.maxModelLen;
   }
 }
 
@@ -40,6 +48,9 @@ export interface MppProviderInfo {
   weights_root: string;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
+  max_new_tokens_cap?: number;
+  max_model_len?: number;
+  supports_tools?: boolean;
   gpu_name: string;
   device: string;
   ready: boolean;
@@ -67,10 +78,60 @@ export interface Mpp402ProbeResult {
   challenge: MppChallengePayload;
 }
 
-export interface MppChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
+export interface MppToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+    strict?: boolean | null;
+  };
 }
+
+export type MppToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | {
+      type: "function";
+      function: { name: string };
+    };
+
+export interface MppToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+export interface MppToolCallDelta {
+  index: number;
+  id?: string;
+  type?: "function";
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+export type MppChatMessage =
+  | {
+      role: "system" | "user";
+      content: string;
+    }
+  | {
+      role: "assistant";
+      content: string | null;
+      tool_calls?: MppToolCall[];
+    }
+  | {
+      role: "tool";
+      tool_call_id: string;
+      content: string;
+      name?: string;
+    };
 
 export interface MppPriorVoucherPayload {
   voucher_seq: number;
@@ -84,6 +145,12 @@ export interface MppPriorVoucherPayload {
 export interface MppStreamParams {
   prompt?: string;
   messages?: MppChatMessage[];
+  tools?: MppToolDefinition[];
+  toolChoice?: MppToolChoice;
+  parallelToolCalls?: boolean;
+  temperature?: number;
+  topP?: number;
+  stop?: string | string[];
   channelId: number;
   clientEd25519PkHex: string;
   depositStroops: number;
@@ -107,6 +174,7 @@ export interface MppMetaEvent {
   channel_id: number;
   turn_index?: number;
   prior_channel_tokens?: number;
+  prompt_tokens?: number;
   protocol: string;
   model_slot: number;
   model_id: string;
@@ -124,6 +192,7 @@ export interface MppTokenEvent {
   stream_id: string;
   seq: number;
   token_text: string;
+  tool_call_delta?: MppToolCallDelta;
   turn_tokens?: number;
   cumulative_tokens: number;
   cumulative_amount_stroops: number;
@@ -147,12 +216,14 @@ export interface MppReceiptEvent {
   channel_id: number;
   turn_index?: number;
   prior_channel_tokens?: number;
+  prompt_tokens?: number;
   turn_tokens?: number;
   turn_amount_stroops?: number;
   channel_cumulative_tokens?: number;
   channel_cumulative_amount_stroops?: number;
   stopped?: boolean;
   finish_reason?: string;
+  tool_calls?: MppToolCall[];
   model_slot: number;
   weights_root: string;
   prompt_hash: string;
@@ -474,6 +545,14 @@ export async function streamMppInference(
   } else if (params.prompt !== undefined) {
     body.prompt = params.prompt;
   }
+  if (params.tools && params.tools.length > 0) {
+    body.tools = params.tools;
+    if (params.toolChoice !== undefined) body.tool_choice = params.toolChoice;
+    if (params.parallelToolCalls !== undefined) body.parallel_tool_calls = params.parallelToolCalls;
+  }
+  if (params.temperature !== undefined) body.temperature = params.temperature;
+  if (params.topP !== undefined) body.top_p = params.topP;
+  if (params.stop !== undefined) body.stop = params.stop;
   if (params.expectedPriorChannelTokens !== undefined) {
     body.expected_prior_channel_tokens = params.expectedPriorChannelTokens;
   }
@@ -512,9 +591,24 @@ export async function streamMppInference(
 
   if (!resp.ok || !resp.body) {
     const errText = await resp.text().finally(() => clearTimeout(idleTimer));
+    let errorCode: string | undefined;
+    let promptTokens: number | undefined;
+    let maxModelLen: number | undefined;
+    let detailMsg: string | undefined;
+    try {
+      const parsed = JSON.parse(errText) as Record<string, unknown>;
+      if (typeof parsed.error_code === "string") errorCode = parsed.error_code;
+      else if (typeof parsed.error === "string") errorCode = parsed.error;
+      if (typeof parsed.prompt_tokens === "number") promptTokens = parsed.prompt_tokens;
+      if (typeof parsed.max_model_len === "number") maxModelLen = parsed.max_model_len;
+      if (typeof parsed.detail === "string") detailMsg = parsed.detail;
+    } catch {
+      // Plain text error body
+    }
     throw new MppStreamRejectedError(
       resp.status,
-      `POST ${base}/api/mpp/stream failed (HTTP ${resp.status}): ${errText.slice(0, 400)}`,
+      detailMsg || `POST ${base}/api/mpp/stream failed (HTTP ${resp.status}): ${errText.slice(0, 400)}`,
+      { errorCode, promptTokens, maxModelLen },
     );
   }
 

@@ -18,10 +18,16 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { formatStroopsToXlm, txExplorerUrl } from "./config.js";
-import type { MppChatMessage } from "./mpp.js";
+import type {
+  MppChatMessage,
+  MppToolCall,
+  MppToolChoice,
+  MppToolDefinition,
+} from "./mpp.js";
 import {
   ChannelBudgetError,
   ChannelExpiredError,
+  ContextLengthExceededError,
   MppChannelSession,
   PrivacyGuardError,
   SessionClosedError,
@@ -40,10 +46,17 @@ export interface ProxyServerOptions extends SessionInitOptions {
   allowedOrigins?: string[];
 }
 
-/** Largest completion the gateway generates; bigger requests are capped, not refused. */
-const MAX_COMPLETION_TOKENS = 2048;
+/** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */
+const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 /** How long shutdown lets a running reply finish before cutting it short. */
 const SHUTDOWN_TURN_GRACE_MS = 5_000;
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+    this.name = "PayloadTooLargeError";
+  }
+}
 
 interface OpenAiMessageContentPart {
   type?: string;
@@ -53,7 +66,8 @@ interface OpenAiMessageContentPart {
 
 interface OpenAiToolCall {
   id?: string;
-  function?: { name?: string; arguments?: string };
+  type?: string;
+  function?: { name?: string; arguments?: unknown };
 }
 
 interface OpenAiChatMessageInput {
@@ -67,13 +81,17 @@ interface OpenAiChatMessageInput {
 interface OpenAiChatCompletionRequest {
   model?: string;
   messages?: OpenAiChatMessageInput[];
-  max_tokens?: number;
-  max_completion_tokens?: number;
+  max_tokens?: number | null;
+  max_completion_tokens?: number | null;
+  temperature?: number | null;
+  top_p?: number | null;
+  stop?: string | string[] | null;
   stream?: boolean;
-  stream_options?: { include_usage?: boolean };
+  stream_options?: { include_usage?: boolean } | null;
   n?: number | null;
   tools?: unknown[] | null;
   tool_choice?: unknown;
+  parallel_tool_calls?: boolean | null;
   functions?: unknown[] | null;
   function_call?: unknown;
   response_format?: { type?: string } | null;
@@ -135,20 +153,48 @@ function sendOpenAiError(
   });
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<unknown> {
+  const hardCutBytes = maxBytes * 2;
+  const contentLength = Number(req.headers["content-length"]);
+  const declaredTooLarge = Number.isFinite(contentLength) && contentLength > maxBytes;
+  if (Number.isFinite(contentLength) && contentLength > hardCutBytes) {
+    req.destroy();
+    throw new PayloadTooLargeError(maxBytes);
+  }
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let tooLarge = declaredTooLarge;
+    let settled = false;
     req.on("data", (chunk: Buffer) => {
+      if (settled) return;
       total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error("Request body exceeds 2 MiB limit."));
+      if (total > hardCutBytes) {
+        settled = true;
+        chunks.length = 0;
         req.destroy();
+        reject(new PayloadTooLargeError(maxBytes));
         return;
       }
-      chunks.push(chunk);
+      if (total > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) {
+        chunks.push(chunk);
+      }
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (tooLarge) {
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         resolve({});
@@ -160,7 +206,11 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): P
         reject(new Error(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`));
       }
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -182,30 +232,82 @@ function messageText(content: OpenAiChatMessageInput["content"]): string {
 }
 
 /**
- * Map OpenAI messages onto the gateway's system/user/assistant text messages. Tool calls and
- * results already in the history become text, so a conversation started elsewhere can continue.
+ * Preserve structured OpenAI messages (`system`/`developer`, `user`, `assistant` with optional
+ * `tool_calls`, and `tool` results) across multipart text content arrays.
  */
 function normalizeOpenAiMessages(rawMessages: OpenAiChatMessageInput[] | undefined): MppChatMessage[] {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
     throw new Error("Field 'messages' must be a non-empty array.");
   }
-  const toolNames = new Map<string, string>();
   const out: MppChatMessage[] = [];
-  for (const msg of rawMessages) {
+  for (let mIdx = 0; mIdx < rawMessages.length; mIdx += 1) {
+    const msg = rawMessages[mIdx];
     const role = (msg?.role ?? "").trim().toLowerCase();
     const content = messageText(msg?.content);
     if (role === "assistant") {
-      const calls = (msg.tool_calls ?? []).map((call) => {
-        const name = call.function?.name ?? "unknown";
-        if (call.id) toolNames.set(call.id, name);
-        return `[Called tool ${name} with ${call.function?.arguments ?? "{}"}]`;
+      const normalizedCalls: MppToolCall[] = [];
+      if (msg.tool_calls !== undefined && msg.tool_calls !== null) {
+        if (!Array.isArray(msg.tool_calls)) {
+          throw new Error("Field 'tool_calls' on assistant message must be an array.");
+        }
+        for (let cIdx = 0; cIdx < msg.tool_calls.length; cIdx += 1) {
+          const call = msg.tool_calls[cIdx];
+          if (!call || typeof call !== "object") {
+            throw new Error(`Invalid assistant tool_calls[${cIdx}].`);
+          }
+          if (call.type !== undefined && call.type !== "function") {
+            throw new Error(`Unsupported tool call type "${String(call.type)}": only "function" is supported.`);
+          }
+          const fnName = typeof call.function?.name === "string" ? call.function.name.trim() : "";
+          if (!fnName) {
+            throw new Error(`assistant tool_calls[${cIdx}].function.name must be a non-empty string.`);
+          }
+          const rawArgs = call.function?.arguments;
+          const argsStr =
+            rawArgs === undefined || rawArgs === null
+              ? "{}"
+              : typeof rawArgs === "string"
+                ? rawArgs
+                : JSON.stringify(rawArgs);
+          const id =
+            typeof call.id === "string" && call.id.trim().length > 0
+              ? call.id.trim()
+              : `call_hist_${mIdx}_${cIdx}`;
+          normalizedCalls.push({
+            id,
+            type: "function",
+            function: { name: fnName, arguments: argsStr },
+          });
+        }
+      }
+      // Clients keep empty assistant messages (e.g. a cancelled reply). Skip them if no tool_calls.
+      if (!content.trim() && normalizedCalls.length === 0) {
+        continue;
+      }
+      out.push({
+        role: "assistant",
+        content: content.length > 0 ? content : null,
+        ...(normalizedCalls.length > 0 ? { tool_calls: normalizedCalls } : {}),
       });
-      const text = [content, ...calls].filter((t) => t.trim()).join("\n");
-      // Clients keep empty assistant messages, such as a cancelled reply. They say nothing.
-      if (text) out.push({ role, content: text });
-    } else if (role === "tool" || role === "function") {
-      const name = msg.name ?? toolNames.get(msg.tool_call_id ?? "") ?? "unknown";
-      out.push({ role: "user", content: `[Result of tool ${name}]\n${content.trim() ? content : "(empty)"}` });
+    } else if (role === "tool") {
+      const toolCallId = typeof msg.tool_call_id === "string" ? msg.tool_call_id.trim() : "";
+      if (!toolCallId) {
+        throw new Error("Message with role \"tool\" requires a non-empty 'tool_call_id'.");
+      }
+      const toolName =
+        typeof msg.name === "string" && msg.name.trim().length > 0 ? msg.name.trim() : undefined;
+      out.push({
+        role: "tool",
+        tool_call_id: toolCallId,
+        content,
+        ...(toolName ? { name: toolName } : {}),
+      });
+    } else if (role === "function") {
+      const name = msg.name ?? "unknown";
+      out.push({
+        role: "user",
+        content: `[Result of tool ${name}]\n${content.trim() ? content : "(empty)"}`,
+      });
     } else if (role === "system" || role === "developer" || role === "user") {
       if (!content.trim()) {
         throw new Error(`Message with role "${role}" has empty content.`);
@@ -216,18 +318,26 @@ function normalizeOpenAiMessages(rawMessages: OpenAiChatMessageInput[] | undefin
     }
   }
   if (out.length === 0) {
-    throw new Error("Field 'messages' contains no text.");
+    throw new Error("Field 'messages' contains no usable messages.");
   }
   return out;
 }
 
-/** Refuse options that change what the reply must be, rather than bill for a wrong one. */
-function rejectUnsupportedOptions(body: OpenAiChatCompletionRequest): void {
-  if (
-    (body.tools?.length && body.tool_choice !== "none") ||
-    (body.functions?.length && body.function_call !== "none")
-  ) {
-    throw new Error("Tool calling is not supported: this model only returns text. Remove 'tools' or set 'tool_choice' to \"none\".");
+interface ParsedChatOptions {
+  tools?: MppToolDefinition[];
+  toolChoice?: MppToolChoice;
+  parallelToolCalls?: boolean;
+  temperature?: number;
+  topP?: number;
+  stop?: string | string[];
+}
+
+/** Validate OpenAI options and reject unsupported modes rather than billing for a wrong reply. */
+function parseAndValidateOptions(body: OpenAiChatCompletionRequest): ParsedChatOptions {
+  if (body.functions?.length && body.function_call !== "none") {
+    throw new Error(
+      "Legacy 'functions' / 'function_call' are not supported; use OpenAI 'tools' and 'tool_choice'.",
+    );
   }
   if (body.n !== undefined && body.n !== null && body.n !== 1) {
     throw new Error("Only 'n': 1 is supported.");
@@ -236,16 +346,123 @@ function rejectUnsupportedOptions(body: OpenAiChatCompletionRequest): void {
   if (format && format !== "text") {
     throw new Error(`Response format "${format}" is not supported, only "text".`);
   }
+
+  let tools: MppToolDefinition[] | undefined;
+  if (body.tools !== undefined && body.tools !== null) {
+    if (!Array.isArray(body.tools)) {
+      throw new Error("Field 'tools' must be an array.");
+    }
+    const parsedTools: MppToolDefinition[] = [];
+    for (let i = 0; i < body.tools.length; i += 1) {
+      const item = body.tools[i] as Record<string, unknown> | null;
+      if (!item || typeof item !== "object" || item.type !== "function") {
+        throw new Error(`Invalid tools[${i}]: only type "function" is supported.`);
+      }
+      const fn = item.function as Record<string, unknown> | null | undefined;
+      if (!fn || typeof fn !== "object" || typeof fn.name !== "string" || !fn.name.trim()) {
+        throw new Error(`Invalid tools[${i}].function.name: must be a non-empty string.`);
+      }
+      parsedTools.push({
+        type: "function",
+        function: {
+          name: fn.name.trim(),
+          ...(typeof fn.description === "string" ? { description: fn.description } : {}),
+          ...(fn.parameters && typeof fn.parameters === "object"
+            ? { parameters: fn.parameters as Record<string, unknown> }
+            : {}),
+          ...(typeof fn.strict === "boolean" || fn.strict === null ? { strict: fn.strict } : {}),
+        },
+      });
+    }
+    if (parsedTools.length > 0) {
+      tools = parsedTools;
+    }
+  }
+
+  let toolChoice: MppToolChoice | undefined;
+  if (body.tool_choice !== undefined && body.tool_choice !== null) {
+    const tc = body.tool_choice;
+    if (tc === "auto" || tc === "none" || tc === "required") {
+      toolChoice = tc;
+    } else if (
+      typeof tc === "object" &&
+      (tc as Record<string, unknown>).type === "function" &&
+      typeof ((tc as Record<string, unknown>).function as Record<string, unknown> | undefined)?.name ===
+        "string" &&
+      String(((tc as Record<string, unknown>).function as Record<string, unknown>).name).trim().length > 0
+    ) {
+      toolChoice = {
+        type: "function",
+        function: {
+          name: String(((tc as Record<string, unknown>).function as Record<string, unknown>).name).trim(),
+        },
+      };
+    } else {
+      throw new Error(
+        "Field 'tool_choice' must be \"auto\", \"none\", \"required\", or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}.",
+      );
+    }
+  }
+
+  let parallelToolCalls: boolean | undefined;
+  if (body.parallel_tool_calls !== undefined && body.parallel_tool_calls !== null) {
+    if (typeof body.parallel_tool_calls !== "boolean") {
+      throw new Error("Field 'parallel_tool_calls' must be a boolean.");
+    }
+    parallelToolCalls = body.parallel_tool_calls;
+  }
+
+  if (!tools) {
+    toolChoice = undefined;
+    parallelToolCalls = undefined;
+  }
+
+  let temperature: number | undefined;
+  if (body.temperature !== undefined && body.temperature !== null) {
+    if (typeof body.temperature !== "number" || !Number.isFinite(body.temperature) || body.temperature < 0 || body.temperature > 2) {
+      throw new Error("Field 'temperature' must be a number between 0 and 2.");
+    }
+    temperature = body.temperature;
+  }
+
+  let topP: number | undefined;
+  if (body.top_p !== undefined && body.top_p !== null) {
+    if (typeof body.top_p !== "number" || !Number.isFinite(body.top_p) || body.top_p <= 0 || body.top_p > 1) {
+      throw new Error("Field 'top_p' must be a number in (0, 1].");
+    }
+    topP = body.top_p;
+  }
+
+  let stop: string | string[] | undefined;
+  if (body.stop !== undefined && body.stop !== null) {
+    if (typeof body.stop === "string") {
+      if (!body.stop) throw new Error("Field 'stop' string must be non-empty.");
+      stop = body.stop;
+    } else if (Array.isArray(body.stop)) {
+      if (
+        body.stop.length === 0 ||
+        body.stop.length > 4 ||
+        body.stop.some((s) => typeof s !== "string" || s.length === 0)
+      ) {
+        throw new Error("Field 'stop' array must contain 1 to 4 non-empty strings.");
+      }
+      stop = body.stop;
+    } else {
+      throw new Error("Field 'stop' must be a string or an array of strings.");
+    }
+  }
+
+  return { tools, toolChoice, parallelToolCalls, temperature, topP, stop };
 }
 
-function parseMaxTokens(val: unknown, fieldName: string): number | undefined {
+function parseMaxTokens(val: unknown, fieldName: string, cap: number): number | undefined {
   if (val === undefined || val === null) {
     return undefined;
   }
   if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
     throw new Error(`Field '${fieldName}' must be a positive integer.`);
   }
-  return Math.min(val, MAX_COMPLETION_TOKENS);
+  return Math.min(val, cap);
 }
 
 function sendTurnError(res: ServerResponse, err: unknown): void {
@@ -254,6 +471,11 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
     sendOpenAiError(res, 409, message, "conflict_error", "channel_closed");
   } else if (err instanceof ChannelExpiredError) {
     sendOpenAiError(res, 402, message, "insufficient_channel_budget", "channel_expired");
+  } else if (err instanceof ContextLengthExceededError) {
+    sendOpenAiError(res, 400, message, "invalid_request_error", "context_length_exceeded", {
+      ...(err.promptTokens !== undefined ? { prompt_tokens: err.promptTokens } : {}),
+      ...(err.maxModelLen !== undefined ? { max_model_len: err.maxModelLen } : {}),
+    });
   } else if (err instanceof PrivacyGuardError) {
     sendOpenAiError(res, 400, err.warningText, "privacy_guard_blocked", "secret_detected", {
       findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })),
@@ -267,8 +489,19 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
   }
 }
 
-function estimatePromptTokens(messages: MppChatMessage[]): number {
-  const chars = messages.reduce((acc, m) => acc + m.content.length, 0);
+function estimatePromptTokens(messages: MppChatMessage[], tools?: MppToolDefinition[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    if (typeof m.content === "string") chars += m.content.length;
+    if (m.role === "assistant" && m.tool_calls) {
+      for (const call of m.tool_calls) {
+        chars += call.function.name.length + call.function.arguments.length;
+      }
+    }
+  }
+  if (tools && tools.length > 0) {
+    chars += JSON.stringify(tools).length;
+  }
   return Math.max(1, Math.ceil(chars / 4));
 }
 
@@ -581,18 +814,28 @@ export async function startStarcastProxy(
     if (method === "POST" && (urlPath === "/v1/chat/completions" || urlPath === "/chat/completions")) {
       let parsed: OpenAiChatCompletionRequest;
       let messages: MppChatMessage[];
+      let options: ParsedChatOptions;
       let maxTokens: number;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
-        rejectUnsupportedOptions(parsed);
+        options = parseAndValidateOptions(parsed);
         messages = normalizeOpenAiMessages(parsed.messages);
         const maxCompletionTokens = parseMaxTokens(
           parsed.max_completion_tokens,
           "max_completion_tokens",
+          session.maxNewTokensCap,
         );
-        const maxTokensField = parseMaxTokens(parsed.max_tokens, "max_tokens");
+        const maxTokensField = parseMaxTokens(
+          parsed.max_tokens,
+          "max_tokens",
+          session.maxNewTokensCap,
+        );
         maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendOpenAiError(res, 413, err.message, "invalid_request_error", "payload_too_large");
+          return;
+        }
         sendOpenAiError(
           res,
           400,
@@ -615,7 +858,7 @@ export async function startStarcastProxy(
       const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
       const created = Math.floor(Date.now() / 1000);
       const responseModel = session.modelId;
-      const promptTokens = estimatePromptTokens(messages);
+      const estimatedPromptTokens = estimatePromptTokens(messages, options.tools);
 
       const abortController = new AbortController();
       res.on("close", () => {
@@ -628,12 +871,19 @@ export async function startStarcastProxy(
         try {
           const turnRes = await session.runTurn({
             messages,
+            tools: options.tools,
+            toolChoice: options.toolChoice,
+            parallelToolCalls: options.parallelToolCalls,
+            temperature: options.temperature,
+            topP: options.topP,
+            stop: options.stop,
             maxTokens,
             simulateFraud,
             allowSensitive,
             signal: abortController.signal,
           });
           const completionTokens = turnRes.turn.turnTokens;
+          const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
           if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
             log(
               `[proxy] aborted turn #${turnRes.turn.turnIndex} ch=#${session.channelId} accounted +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok)`,
@@ -643,6 +893,11 @@ export async function startStarcastProxy(
           log(
             `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
+          const assistantMessage: Record<string, unknown> = {
+            role: "assistant",
+            content: turnRes.toolCalls.length > 0 && !turnRes.fullText ? null : turnRes.fullText,
+            ...(turnRes.toolCalls.length > 0 ? { tool_calls: turnRes.toolCalls } : {}),
+          };
           sendJson(res, 200, {
             id: completionId,
             object: "chat.completion",
@@ -651,10 +906,7 @@ export async function startStarcastProxy(
             choices: [
               {
                 index: 0,
-                message: {
-                  role: "assistant",
-                  content: turnRes.fullText,
-                },
+                message: assistantMessage,
                 logprobs: null,
                 finish_reason: turnRes.turn.finishReason,
               },
@@ -686,7 +938,9 @@ export async function startStarcastProxy(
         return;
       }
 
-      // OpenAI SSE streaming path (`stream: true`)
+      // OpenAI SSE streaming path (`stream: true`). Delay HTTP 200 headers until the first token
+      // (or clean empty completion) so pre-token upstream 400 context_length_exceeded errors return
+      // a proper HTTP 400 JSON error that triggers OpenCode auto-compaction.
       let headersSent = false;
       const writeChunk = (payload: unknown) => {
         if (!res.writableEnded && !res.destroyed) {
@@ -725,38 +979,60 @@ export async function startStarcastProxy(
         const turnRes = await session.runTurn(
           {
             messages,
+            tools: options.tools,
+            toolChoice: options.toolChoice,
+            parallelToolCalls: options.parallelToolCalls,
+            temperature: options.temperature,
+            topP: options.topP,
+            stop: options.stop,
             maxTokens,
             simulateFraud,
             allowSensitive,
             signal: abortController.signal,
           },
           {
-            onStreamId: (streamId, channelId) => {
-              startSseIfNeeded(channelId, streamId);
-            },
             onToken: (tok) => {
               if (session.channelId !== null) {
                 startSseIfNeeded(session.channelId, tok.stream_id);
               }
-              writeChunk({
-                id: completionId,
-                object: "chat.completion.chunk",
-                created,
-                model: responseModel,
-                choices: [
-                  {
-                    index: 0,
-                    delta: { content: tok.token_text },
-                    logprobs: null,
-                    finish_reason: null,
-                  },
-                ],
-              });
+              if (tok.tool_call_delta) {
+                writeChunk({
+                  id: completionId,
+                  object: "chat.completion.chunk",
+                  created,
+                  model: responseModel,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { tool_calls: [tok.tool_call_delta] },
+                      logprobs: null,
+                      finish_reason: null,
+                    },
+                  ],
+                });
+              }
+              if (tok.token_text) {
+                writeChunk({
+                  id: completionId,
+                  object: "chat.completion.chunk",
+                  created,
+                  model: responseModel,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { content: tok.token_text },
+                      logprobs: null,
+                      finish_reason: null,
+                    },
+                  ],
+                });
+              }
             },
           },
         );
 
         const completionTokens = turnRes.turn.turnTokens;
+        const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
         if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
           log(
             `[proxy] aborted stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} accounted +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok)`,

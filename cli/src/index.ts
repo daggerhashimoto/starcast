@@ -210,7 +210,7 @@ ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
   --budget <xlm>            Max XLM locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetXlm})
-  --max-tokens <n>          Maximum tokens to generate, 1..2048 (default: ${TESTNET_DEFAULTS.defaultMaxTokens})
+  --max-tokens <n>          Maximum tokens to generate, 1..4096 (default: ${TESTNET_DEFAULTS.defaultMaxTokens})
   --cadence <n>             Tokens per off-chain Ed25519 voucher (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
   --strict-vouchers         Require server-side pause until each cumulative voucher verifies
   --simulate-fraud          Inject bait-and-switch fault, run 5-round P25 Poseidon2 bisection,
@@ -522,8 +522,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     ? Math.trunc(getNumberFlag(flags, "fraud-delta", 500))
     : undefined;
 
-  if (maxTokens < 1 || maxTokens > 2048) {
-    throw new Error("--max-tokens must be between 1 and 2048.");
+  if (maxTokens < 1 || maxTokens > 4096) {
+    throw new Error("--max-tokens must be between 1 and 4096.");
   }
   if (cadence < 1 || cadence > 128) {
     throw new Error("--cadence must be between 1 and 128.");
@@ -1166,8 +1166,8 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   if (port < 0 || port > 65535) {
     throw new Error("--port must be between 0 and 65535.");
   }
-  if (maxTokensDefault < 1 || maxTokensDefault > 2048) {
-    throw new Error("--max-tokens must be between 1 and 2048.");
+  if (maxTokensDefault < 1 || maxTokensDefault > 4096) {
+    throw new Error("--max-tokens must be between 1 and 4096.");
   }
 
   section("Starcast OpenAI-Compatible MPP Proxy");

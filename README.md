@@ -30,7 +30,7 @@ Both Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0`
 Buyer (`starcast` CLI or autonomous agent)
   1. Probes POST /api/mpp/stream -> receives HTTP 402 Payment Required challenge
   2. Calls mpp-stream-channel::open_channel on Stellar Testnet (locks XLM deposit)
-  3. Streams Qwen3-30B-A3B tokens via SSE across 1 or more turns (up to 2,048 tok/turn)
+  3. Streams Qwen3-30B-A3B tokens and OpenAI tool calls via SSE across 1 or more turns (up to 4,096 tok/turn, 64K L4 FP8 KV context)
   4. Signs 120-byte Ed25519 cumulative vouchers every 8 tokens off-chain (0 gas per token)
   5. Can call top_up on-chain to extend the deposit without closing the channel
          |
@@ -92,12 +92,35 @@ node dist/index.js stream \
 # Start a drop-in OpenAI-compatible local proxy backed by 1 Stellar MPP channel
 node dist/index.js proxy --budget 5 --port 8080
 
-# Point the Python openai SDK, curl, or any text-chat client at http://127.0.0.1:8080/v1
-# (limits, access rules, wallets, and refunds: cli/README.md)
+# Point OpenCode, the Python openai SDK, or curl at http://127.0.0.1:8080/v1
+# (OpenCode opencode.json setup, access rules, wallets, and refunds: cli/README.md)
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer starcast" \
   -d '{"model":"starcast","stream":true,"messages":[{"role":"user","content":"Explain Stellar MPP channels."}]}'
+```
+
+### Use with stock OpenCode (`v2.6.4`)
+
+Run `starcast proxy --budget 5 --port 8080` in one pane, add `opencode.json` in your project root, and run unmodified `opencode` in a second pane:
+
+```json
+{
+  "providers": {
+    "starcast": {
+      "name": "Starcast Stellar MPP",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": {
+        "Qwen/Qwen3-30B-A3B-Instruct-2507": {
+          "name": "Qwen3-30B-A3B (Stellar MPP)",
+          "capabilities": { "tools": true },
+          "limit": { "context": 65536, "output": 4096 }
+        }
+      }
+    }
+  }
+}
 ```
 
 ### 3. Run the gateway test suite on CPU (`ml/`)

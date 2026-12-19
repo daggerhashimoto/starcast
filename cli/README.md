@@ -45,7 +45,7 @@ node dist/index.js refund --id 10
 
 ## OpenAI-compatible local proxy (`proxy`)
 
-Point any OpenAI SDK, `curl`, or text-chat client at `http://127.0.0.1:8080/v1` with any dummy key (`OPENAI_API_KEY=starcast`). The proxy opens one Stellar MPP channel on the first completion (or at startup with `--eager-open`), streams tokens across turns at zero gas per token, enforces the Secret and PII Guard before forwarding, and stops accepting turns on shutdown (`Ctrl+C`) or `POST /v1/mpp/close`. When `--provider-wallet` is supplied, shutdown submits `cooperative_close` on-chain; against an external provider, shutdown stops the local proxy and reports `pending_provider_close` with the channel ID and `expiry_ledger`. If the provider never settles, `starcast refund --id <n>` returns the full deposit after that ledger.
+Point stock OpenCode (`v2.6.4`), any OpenAI SDK, or `curl` at `http://127.0.0.1:8080/v1` (no API key required on loopback, or pass `OPENAI_API_KEY=starcast`). The proxy opens one Stellar MPP channel on the first completion (or at startup with `--eager-open`), streams text and OpenAI `tool_calls` across turns at zero gas per token, enforces the Secret and PII Guard before forwarding, and stops accepting turns on shutdown (`Ctrl+C`) or `POST /v1/mpp/close`. When `--provider-wallet` is supplied, shutdown submits `cooperative_close` on-chain; against an external provider, shutdown stops the local proxy and reports `pending_provider_close` with the channel ID and `expiry_ledger`. If the provider never settles, `starcast refund --id <n>` returns the full deposit after that ledger.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -54,9 +54,34 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"starcast","stream":true,"messages":[{"role":"user","content":"Explain Soroban payment channels."}]}'
 ```
 
+### Stock OpenCode (`v2.6.4`) setup
+
+Drop this `opencode.json` into your project directory (or `~/.config/opencode/opencode.json`), start `starcast proxy --budget 5 --port 8080` in one pane, and run `opencode` in another (legacy v1 `provider` / `npm: "@ai-sdk/openai-compatible"` / `options` configs also work):
+
+```json
+{
+  "providers": {
+    "starcast": {
+      "name": "Starcast Stellar MPP",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": {
+        "Qwen/Qwen3-30B-A3B-Instruct-2507": {
+          "name": "Qwen3-30B-A3B (Stellar MPP)",
+          "capabilities": { "tools": true },
+          "limit": { "context": 65536, "output": 4096 }
+        }
+      }
+    }
+  }
+}
+```
+
 ### What clients can send
 
-The model returns text only. Requests with `tools`, `n` above 1, a JSON `response_format`, or image and audio parts get HTTP 400 instead of a billed reply that ignores them, so agent modes that need tool calls do not work. Tool calls and results already in the message history are passed on as text. `max_tokens` above 2048 is capped at 2048. Sampling options such as `temperature`, `top_p`, and `stop` are ignored.
+- **Supported:** `system`/`developer`, `user`, `assistant` (including `content: null` + `tool_calls`), `tool` (`tool_call_id`, string or multipart text), `tools` (`type: "function"`), `tool_choice` (`"auto"`, `"none"`, `"required"`, or named function), `parallel_tool_calls`, `temperature`, `top_p`, `stop` (1 to 4 sequences), `stream` (JSON and SSE with `delta.tool_calls` and `stream_options.include_usage`), and `max_tokens` / `max_completion_tokens` clamped dynamically to the provider's advertised cap (default `4096`, `2048` on older gateways).
+- **Refused without billing:** legacy `functions`/`function_call`, `n` above 1, non-`"text"` `response_format`, and image/audio content parts return HTTP `400`. Request bodies above `8 MiB` return HTTP `413` (`payload_too_large`). Prompts exceeding the model context window return HTTP `400` (`context_length_exceeded`) before SSE headers are sent so OpenCode auto-compaction triggers cleanly.
+- **Anti-cheating guarantees:** Before signing any Ed25519 voucher, the proxy rejects empty billed frames, token counts above streamed UTF-8 bytes, 1-character alphabetic word splitting, and `receipt.response_hash` mismatches against streamed text and canonical `tool_calls` (`\xffSTARCAST_RESP_V2\x00`).
 
 ### Who can use the proxy
 
@@ -90,4 +115,4 @@ Management endpoints on the same local port:
 
 ## Privacy guard
 
-Before transmitting any prompt to an Open Tier host, `starcast` scans locally for Stellar `S...` secret seeds, API keys (`sk-...`, `ghp_...`, `AKIA...`), PEM private keys, SSNs, and email addresses. If a secret is detected, the CLI exits with code 2 without echoing the raw secret. Pass `--allow-sensitive` only if you intentionally override the block.
+Before transmitting any prompt to an Open Tier host, `starcast` scans locally for Stellar `S...` secret seeds, API keys (`sk-...`, `ghp_...`, `AKIA...`), PEM private keys, SSNs, and email addresses across messages, `tool_calls` arguments, and `role: "tool"` outputs. All `HIGH` severity secrets are blocked across every role; `MEDIUM` findings (email addresses) are blocked in `user` prompts and logged as a non-blocking warning in `system`, `assistant`, and `tool` outputs so git logs or `package.json` metadata do not stall coding agents. Pass `--allow-sensitive` only on non-sensitive public repos containing test fixtures.
