@@ -30,7 +30,7 @@ export const TESTNET_DEFAULTS = {
     "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
   defaultProviderUrl:
     process.env.MPP_PROVIDER_URL?.trim() ||
-    "https://birmingham-language-barriers-formats.trycloudflare.com",
+    "https://starcast-gateway.0ai.run",
   defaultModelSlot: 3,
   defaultWeightsRoot:
     "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
