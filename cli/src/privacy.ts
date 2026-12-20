@@ -128,33 +128,58 @@ const RULES: PatternRule[] = [
   {
     kind: "Email Address (PII)",
     severity: "MEDIUM",
-    regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    // 64 is the longest valid local part. Unbounded, this is quadratic on long base64url blobs.
+    regex: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
     reason: "Personal email address detected.",
   },
 ];
+
+const JSON_ESCAPES: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+
+/**
+ * The text as written, then with each layer of JSON string escaping removed. Tool arguments, tool
+ * schemas and many tool results are JSON, where the `n` of an escaped newline touches the next
+ * word and hides a secret from the `\b` in the rules. Unescaping instead of `JSON.parse` also covers
+ * truncated arguments and JSON inside other text.
+ */
+function unescapedLayers(text: string): string[] {
+  const layers = [text];
+  for (let depth = 0; depth < 4; depth += 1) {
+    const next = layers[depth].replace(
+      /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g,
+      (_match, hex: string | undefined, ch: string) =>
+        hex ? String.fromCharCode(parseInt(hex, 16)) : (JSON_ESCAPES[ch] ?? ch),
+    );
+    if (next === layers[depth]) break;
+    layers.push(next);
+  }
+  return layers;
+}
 
 /** Scan a prompt locally for leaked secrets or sensitive PII prior to Open Tier transmission. */
 export function scanPromptForSecrets(prompt: string): PrivacyScanResult {
   const findings: PrivacyFinding[] = [];
   const seen = new Set<string>();
 
-  for (const rule of RULES) {
-    rule.regex.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = rule.regex.exec(prompt)) !== null) {
-      const raw = m[0];
-      if (rule.validate && !rule.validate(raw)) {
-        continue;
+  for (const text of unescapedLayers(prompt)) {
+    for (const rule of RULES) {
+      rule.regex.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = rule.regex.exec(text)) !== null) {
+        const raw = m[0];
+        if (rule.validate && !rule.validate(raw)) {
+          continue;
+        }
+        const dedupeKey = `${rule.kind}:${raw}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        findings.push({
+          kind: rule.kind,
+          severity: rule.severity,
+          preview: redactSecret(raw),
+          reason: rule.reason,
+        });
       }
-      const dedupeKey = `${rule.kind}:${raw}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      findings.push({
-        kind: rule.kind,
-        severity: rule.severity,
-        preview: redactSecret(raw),
-        reason: rule.reason,
-      });
     }
   }
 

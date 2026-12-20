@@ -883,6 +883,8 @@ def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> N
     tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
 
     with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+        srv.runtime, "tools_confirmed", True
+    ), patch.object(
         srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
     ):
         try:
@@ -919,6 +921,7 @@ def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> N
                 ev1 = parse_sse_events(resp)
             toks1 = [d for e, d in ev1 if e == "token"]
             assert len(toks1) == 4  # 1 text + 2 chunks for idx 0 + 1 chunk for idx 1 (metadata-only chunks NOT billed)
+            assert toks1[1]["tool_call_delta"]["function"] == {"name": "read", "arguments": ""}  # clients append it
             rec1 = [d for e, d in ev1 if e == "receipt"][0]
             assert rec1["finish_reason"] == "tool_calls"
             assert rec1["full_text"] == "Checking files."
@@ -1007,6 +1010,30 @@ def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> N
             assert rec4["tool_calls"][0]["id"] == f"call_{rec4['stream_id']}_0"
             assert rec4["tool_calls"][0]["function"]["name"] == "read"
             assert rec4["response_hash"] == srv.compute_canonical_response_hash("", rec4["tool_calls"])
+
+            # Case 5: vLLM restarted without the tool flags: not billed, and no longer advertised as supported
+            srv.runtime.mock_mode = False
+            fake_status.update(
+                code=400,
+                err_body='{"message":"\\"auto\\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set"}',
+            )
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 915,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 16,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Read z.ts"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev5 = parse_sse_events(resp)
+            assert [d["error"] for e, d in ev5 if e == "error"] == ["stream_failed"]
+            assert not [d for e, d in ev5 if e == "token"]
+            assert srv.runtime.tools_confirmed is False
         finally:
             srv.runtime.mock_mode = True
 
@@ -1079,6 +1106,75 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         assert ch.remaining_stroops == 0
 
 
+def test_tool_support_probe(client: TestClient) -> None:
+    """supports_tools follows what vLLM accepts, and tool requests are refused unpaid until it does."""
+    vllm = {"status": 400, "probes": 0}
+
+    class FakeResponse:
+        def __init__(self) -> None:
+            self.status_code = vllm["status"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    def fake_stream(method: str, url: str, json: Dict[str, Any], timeout: float):
+        assert method == "POST" and url.endswith("/v1/chat/completions")
+        assert json["tools"] and json["tool_choice"] == "auto" and json["stream"] is True
+        vllm["probes"] += 1
+        if vllm["status"] == 0:
+            raise ConnectionError("vLLM is still loading")
+        return FakeResponse()
+
+    body = {
+        "tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "Read a"}],
+        "max_new_tokens": 8,
+    }
+
+    def retry_now() -> None:
+        srv.runtime._tools_probed_at = float("-inf")
+
+    rt = srv.runtime
+    with patch.object(srv, "httpx", SimpleNamespace(stream=fake_stream)), patch.object(
+        rt, "mock_mode", False
+    ), patch.object(rt, "tools_confirmed", False), patch.object(rt, "_tools_probed_at", float("-inf")):
+        # vLLM still loading, then running without the tool flags: not advertised, refused before payment
+        for status in (0, 400):
+            vllm["status"] = status
+            retry_now()
+            assert client.get("/api/mpp/info").json()["supports_tools"] is False
+            refused = client.post("/api/mpp/stream", json=body)
+            assert refused.status_code == 400 and refused.json()["error_code"] == "tools_unsupported"
+            assert "--tool-call-parser" in refused.json()["detail"]
+        assert vllm["probes"] == 2, "a failed probe must not be repeated on every request"
+        assert client.post("/api/mpp/stream", json={**body, "tool_choice": "none"}).status_code == 402
+
+        # vLLM restarted with the flags: picked up without restarting the gateway, then not probed again
+        vllm["status"] = 200
+        retry_now()
+        assert client.get("/api/mpp/info").json()["supports_tools"] is True
+        assert client.post("/api/mpp/stream", json=body).status_code == 402
+        retry_now()
+        assert client.get("/api/mpp/info").json()["supports_tools"] is True
+        assert vllm["probes"] == 3
+    assert client.get("/api/mpp/info").json()["supports_tools"] is True  # mock mode
+
+
+def test_context_check_before_payment(client: TestClient) -> None:
+    """An unpaid probe learns that a prompt is too long, and non-Latin text is not counted as escapes."""
+    unpaid = client.post("/api/mpp/stream", json={"prompt": "word " * 60_000, "max_new_tokens": 64})
+    assert unpaid.status_code == 400, unpaid.text[:200]
+    assert unpaid.json()["error_code"] == "context_length_exceeded"
+    assert unpaid.json()["prompt_tokens"] > 65_536
+
+    russian = ("Платёжный канал позволяет оплачивать каждый токен вне блокчейна. " * 2_100)[:130_000]
+    for payload in ({"prompt": russian}, {"messages": [{"role": "user", "content": russian}]}):
+        assert client.post("/api/mpp/stream", json={**payload, "max_new_tokens": 64}).status_code == 402
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -1089,6 +1185,8 @@ def main() -> int:
         ("tool_calling_context_and_canonical_hash", test_tool_calling_context_and_canonical_hash),
         ("vllm_tool_call_streaming_metadata_and_overflow", test_vllm_tool_call_streaming_metadata_and_overflow),
         ("concurrent_channel_admission_and_validation_fixes", test_concurrent_channel_admission_and_validation_fixes),
+        ("tool_support_probe", test_tool_support_probe),
+        ("context_check_before_payment", test_context_check_before_payment),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

@@ -545,6 +545,8 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
     sendOpenAiError(res, 403, message, "permission_error", "model_access_denied");
   } else if (err instanceof MppStreamRejectedError && err.errorCode === "upstream_unavailable") {
     sendOpenAiError(res, 503, message, "server_error", "upstream_unavailable");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "tools_unsupported") {
+    sendOpenAiError(res, 400, message, "invalid_request_error", "tools_unsupported");
   } else if (err instanceof PrivacyGuardError) {
     sendOpenAiError(res, 400, err.warningText, "privacy_guard_blocked", "secret_detected", {
       findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })),

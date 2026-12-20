@@ -26,6 +26,7 @@ import math
 import os
 import pathlib
 import struct
+import threading
 import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor
@@ -65,6 +66,7 @@ OUTPUT_TREE_DEPTH = 11  # 2^11 = 2,048 == 2,048
 MAX_NEW_TOKENS_CAP = 4096
 DEFAULT_MAX_MODEL_LEN = 65536
 MIN_COMPLETION_HEADROOM = 64
+TOOLS_PROBE_RETRY_SEC = 10.0
 RESPONSE_V2_DOMAIN_TAG = b"\xffSTARCAST_RESP_V2\x00"
 
 MPP_PROTOCOL_NAME = "stellar-mpp-stream-v1"
@@ -572,6 +574,29 @@ def _should_mock_tool_call(
     return tools[0]
 
 
+def _vllm_accepts_tools() -> bool:
+    """Ask vLLM itself: `/v1/models` does not say whether it was started with a tool parser.
+
+    vLLM validates the request before it sends stream headers, so the status alone answers this
+    and closing the stream cancels the generation.
+    """
+    if httpx is None:
+        return False
+    probe = {
+        "model": VLLM_MODEL_ID,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}}],
+        "tool_choice": "auto",
+        "max_tokens": 1,
+        "stream": True,
+    }
+    try:
+        with httpx.stream("POST", f"{VLLM_BASE_URL}/v1/chat/completions", json=probe, timeout=5.0) as resp:
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def _mock_stream_tool_deltas(
     tool_def: Dict[str, Any],
     stream_id: str,
@@ -582,7 +607,7 @@ def _mock_stream_tool_deltas(
     args_json = _synthesize_mock_tool_args(tool_def)
     call_id = f"call_mock_{stream_id}_0"
     deltas: List[Dict[str, Any]] = [
-        {"index": 0, "id": call_id, "type": "function", "function": {"name": name}},
+        {"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}},
     ]
     step = 8
     for pos in range(0, len(args_json), step):
@@ -655,6 +680,19 @@ class Qwen30BMppRuntime:
         self.tokenizer: Any = None
         self.last_cosine_sim: float = 0.0
         self.detected_vllm_max_model_len: Optional[int] = None
+        self.tools_confirmed = False
+        self._tools_probe_lock = threading.Lock()
+        self._tools_probed_at = float("-inf")
+
+    def supports_tools(self) -> bool:
+        """Whether tool calls work right now. Blocks on a vLLM request until one has succeeded."""
+        if self.mock_mode or self.tools_confirmed:
+            return True
+        with self._tools_probe_lock:
+            if not self.tools_confirmed and time.monotonic() - self._tools_probed_at >= TOOLS_PROBE_RETRY_SEC:
+                self.tools_confirmed = _vllm_accepts_tools()
+                self._tools_probed_at = time.monotonic()
+            return self.tools_confirmed
 
     def effective_max_model_len(self) -> int:
         configured = _configured_max_model_len()
@@ -699,7 +737,9 @@ class Qwen30BMppRuntime:
         if not self.mock_mode and self.tokenizer is not None:
             text = self._apply_chat_template(messages, tools=tools, add_generation_prompt=True)
             return len(self.tokenizer.encode(text, add_special_tokens=False))
-        payload = json.dumps({"messages": messages, "tools": tools or []}, sort_keys=True, separators=(",", ":"))
+        payload = json.dumps(
+            {"messages": messages, "tools": tools or []}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
         return max(1, math.ceil(len(payload) / 4))
 
     def _ensure_mock_weight_row(self, layer_idx: int, row_idx: int) -> Tuple[np.ndarray, int]:
@@ -787,12 +827,13 @@ class Qwen30BMppRuntime:
             except Exception:
                 pass
 
+        tools_ok = self.supports_tools()
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
             f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={MODEL_SLOT} | "
             f"48L d=2048 | root={self.model_weights_root} | cap={_max_new_tokens_cap()} tok | "
-            f"max_model_len={self.effective_max_model_len()} | vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
+            f"max_model_len={self.effective_max_model_len()} | tools={'yes' if tools_ok else 'no'} | vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
             flush=True,
         )
 
@@ -1363,7 +1404,7 @@ def mpp_info() -> Dict[str, Any]:
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
         "max_new_tokens_cap": _max_new_tokens_cap(),
         "max_model_len": runtime.effective_max_model_len(),
-        "supports_tools": True,
+        "supports_tools": runtime.supports_tools(),
         "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · vLLM Marlin MoE",
         "device": "cpu" if runtime.mock_mode else "cuda",
         "ready": runtime.ready,
@@ -1650,10 +1691,25 @@ async def mpp_stream(req: MppStreamRequest):
 
     messages = _messages(req)
     tools, tool_choice, parallel_tool_calls, temperature, top_p, stop = _validate_tools_and_sampling(req)
+    if tools and tool_choice != "none" and not await asyncio.to_thread(runtime.supports_tools):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "tools_unsupported",
+                "error_code": "tools_unsupported",
+                "detail": (
+                    "This provider cannot serve tool calls right now. Its vLLM server must run with "
+                    "--enable-auto-tool-choice --tool-call-parser hermes."
+                ),
+            },
+        )
 
     max_model_len = runtime.effective_max_model_len()
     transport_char_cap = max(512_000, max_model_len * 10)
-    approx_chars = len(json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":")))
+    # Count characters, not \uXXXX escapes, or Cyrillic and CJK prompts look six times longer.
+    approx_chars = len(
+        json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
+    )
     if approx_chars > transport_char_cap:
         return JSONResponse(
             status_code=400,
@@ -1661,6 +1717,28 @@ async def mpp_stream(req: MppStreamRequest):
                 "error": "context_length_exceeded",
                 "error_code": "context_length_exceeded",
                 "detail": f"Request payload ({approx_chars} chars) exceeds gateway transport limit ({transport_char_cap} chars).",
+                "max_model_len": max_model_len,
+            },
+        )
+
+    # Count prompt tokens BEFORE answering an unpaid probe, so a client never locks a deposit for a
+    # prompt that cannot be served, and BEFORE reading or mutating MPP_CHANNELS so the channel
+    # admission critical section (active_stream_id, expected_prior_channel_tokens, remaining_stroops,
+    # and channel registration) executes synchronously with zero intervening await.
+    prompt_tokens = await asyncio.to_thread(runtime.count_prompt_tokens_sync, messages, tools)
+    headroom = max_model_len - prompt_tokens
+    if headroom < min(req.max_new_tokens, MIN_COMPLETION_HEADROOM):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "context_length_exceeded",
+                "error_code": "context_length_exceeded",
+                "detail": (
+                    f"This model's maximum context length is {max_model_len} tokens, "
+                    f"but your messages and tools use {prompt_tokens} tokens "
+                    f"(leaving {max(0, headroom)} tokens of headroom)."
+                ),
+                "prompt_tokens": prompt_tokens,
                 "max_model_len": max_model_len,
             },
         )
@@ -1673,11 +1751,6 @@ async def mpp_stream(req: MppStreamRequest):
     pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
-
-    # Compute prompt token count BEFORE reading or mutating MPP_CHANNELS so the channel
-    # admission critical section (active_stream_id, expected_prior_channel_tokens, remaining_stroops,
-    # and channel registration) executes synchronously with zero intervening await.
-    prompt_tokens = await asyncio.to_thread(runtime.count_prompt_tokens_sync, messages, tools)
 
     channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
     is_new_channel = channel is None
@@ -1738,25 +1811,7 @@ async def mpp_stream(req: MppStreamRequest):
     if channel.remaining_stroops < price:
         return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
 
-    effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap)
-    headroom = max_model_len - prompt_tokens
-    min_headroom = min(effective_max_tokens, MIN_COMPLETION_HEADROOM)
-    if headroom < min_headroom or headroom < 1:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": "context_length_exceeded",
-                "error_code": "context_length_exceeded",
-                "detail": (
-                    f"This model's maximum context length is {max_model_len} tokens, "
-                    f"but your messages and tools use {prompt_tokens} tokens "
-                    f"(leaving {max(0, headroom)} tokens of headroom)."
-                ),
-                "prompt_tokens": prompt_tokens,
-                "max_model_len": max_model_len,
-            },
-        )
-    effective_max_tokens = min(effective_max_tokens, headroom)
+    effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap, headroom)
 
     # Preserve the legacy prompt digest for single-prompt calls; include tools when present.
     if req.messages:
@@ -1901,6 +1956,8 @@ async def mpp_stream(req: MppStreamRequest):
                             if _is_vllm_context_overflow(status_code, err_body):
                                 upstream_context_error = err_body[:400] or "vLLM rejected prompt for exceeding context length"
                                 return
+                            if "--tool-call-parser" in err_body:
+                                runtime.tools_confirmed = False  # vLLM was restarted without the flags
                             raise RuntimeError(f"vLLM HTTP {status_code}: {err_body[:400]}")
                         vresp.raise_for_status()
                         raw_to_out_idx: Dict[int, int] = {}
@@ -1971,11 +2028,10 @@ async def mpp_stream(req: MppStreamRequest):
                                         "type": resolved_type,
                                         "function": {"name": fn_name, "arguments": fn_args},
                                     }
-                                    out_fn: Dict[str, str] = {}
+                                    # OpenAI clients append `arguments` from every chunk, so never omit it.
+                                    out_fn: Dict[str, str] = {"arguments": fn_args}
                                     if fn_name:
                                         out_fn["name"] = fn_name
-                                    if fn_args:
-                                        out_fn["arguments"] = fn_args
                                     out_delta: Dict[str, Any] = {
                                         "index": out_idx,
                                         "id": resolved_id,
@@ -1994,11 +2050,9 @@ async def mpp_stream(req: MppStreamRequest):
                                     out_idx = raw_to_out_idx[raw_idx]
                                     emitted_tools[out_idx]["function"]["name"] += fn_name
                                     emitted_tools[out_idx]["function"]["arguments"] += fn_args
-                                    out_fn = {}
+                                    out_fn = {"arguments": fn_args}
                                     if fn_name:
                                         out_fn["name"] = fn_name
-                                    if fn_args:
-                                        out_fn["arguments"] = fn_args
                                     emitted += 1
                                     yield "", {"index": out_idx, "function": out_fn}
 

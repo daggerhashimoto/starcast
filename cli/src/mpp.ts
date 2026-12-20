@@ -424,6 +424,17 @@ export async function probeMpp402(
   const wwwAuthenticate = resp.headers.get("www-authenticate") || "";
   const rawBody = await resp.text();
   if (resp.status !== 402) {
+    let rejection: { error_code?: unknown; detail?: unknown } = {};
+    try {
+      rejection = JSON.parse(rawBody) as typeof rejection;
+    } catch {
+      // Plain text error body
+    }
+    if (rejection?.error_code === "context_length_exceeded" && typeof rejection.detail === "string") {
+      throw new MppStreamRejectedError(resp.status, rejection.detail, {
+        errorCode: "context_length_exceeded",
+      });
+    }
     throw new Error(
       `Expected HTTP 402 Payment Required from ${base}/api/mpp/stream probe, got HTTP ${resp.status}: ${rawBody.slice(0, 300)}`,
     );
@@ -444,6 +455,7 @@ export async function probeMpp402(
 export async function postMppVoucher(
   providerUrl: string,
   payload: MppVoucherPostPayload,
+  signal?: AbortSignal,
 ): Promise<MppVoucherPostResponse> {
   const base = normalizeBaseUrl(providerUrl);
   const resp = await fetch(`${base}/api/mpp/voucher`, {
@@ -453,7 +465,10 @@ export async function postMppVoucher(
       Accept: "application/json",
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.any([
+      AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+      ...(signal ? [signal] : []),
+    ]),
   });
   const text = await resp.text();
   if (!resp.ok) {

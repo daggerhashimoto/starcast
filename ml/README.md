@@ -47,6 +47,24 @@ Optional environment variables:
 - `STARCAST_BEDROCK_MODELS_FILE`: JSON file overriding the curated model catalog
 - `STARCAST_BEDROCK_PROMPT_CACHING=1`: opt-in Bedrock `cachePoint` insertion on supported models above minimum prefix token thresholds
 
+## Start vLLM for a live gateway
+
+Tool calling needs two vLLM flags. Without them vLLM answers HTTP 400 to requests that carry `tools`, unless `tool_choice` is `"none"`.
+
+```bash
+PYTHONPATH=. VLLM_SERVER_DEV_MODE=1 vllm serve stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ \
+  --max-model-len 65536 \
+  --enable-prefix-caching \
+  --worker-extension-cls bs_vllm_ext.BitSorobanHookExtension \
+  --enable-auto-tool-choice \
+  --tool-call-parser hermes
+```
+
+- `--enable-auto-tool-choice --tool-call-parser hermes` turns on tool calling.
+- `VLLM_SERVER_DEV_MODE=1` exposes `/collective_rpc`, which the gateway uses to capture activations.
+
+The gateway sends vLLM a small tool request at startup and reports the result as `supports_tools` in `/api/mpp/info`. While that fails, it refuses tool requests with HTTP 400 (`tools_unsupported`) before any payment and tries again at most every 10 seconds.
+
 ## Verify a live GPU gateway
 
 ```bash

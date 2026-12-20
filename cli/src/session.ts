@@ -99,6 +99,7 @@ import {
 } from "./voucher.js";
 
 const CANCEL_RECEIPT_DRAIN_TIMEOUT_MS = 15_000;
+const FAILED_STREAM_VOUCHER_DRAIN_MS = 2_000;
 
 /** ~24h at 5s per ledger: long enough for a working day behind one proxy. */
 export const PROXY_TTL_LEDGERS = 17_280;
@@ -534,6 +535,7 @@ export class MppChannelSession {
   readonly strictVouchers: boolean;
   readonly maxNewTokensCap: number;
   readonly maxModelLen: number | null;
+  private toolsSupported: boolean;
   readonly defaultMaxTokens: number;
   readonly defaultSimulateFraud: boolean;
   readonly defaultFraudLayer?: number;
@@ -660,6 +662,7 @@ export class MppChannelSession {
     this.strictVouchers = params.strictVouchers;
     this.maxNewTokensCap = params.maxNewTokensCap;
     this.maxModelLen = params.maxModelLen;
+    this.toolsSupported = params.providerInfo.supports_tools === true;
     this.defaultMaxTokens = params.defaultMaxTokens;
     this.defaultSimulateFraud = params.defaultSimulateFraud;
     this.defaultFraudLayer = params.defaultFraudLayer;
@@ -2664,6 +2667,20 @@ export class MppChannelSession {
     return false;
   }
 
+  /** An older gateway ignores `tools` and bills for a plain answer, so refuse before paying. */
+  private async requireToolSupport(): Promise<void> {
+    if (this.toolsSupported) return;
+    // The provider may have been upgraded or restarted since this session started.
+    this.toolsSupported = (await fetchMppInfo(this.providerUrl)).supports_tools === true;
+    if (!this.toolsSupported) {
+      throw new MppStreamRejectedError(
+        400,
+        "This provider does not support tool calling. Remove 'tools' or set 'tool_choice' to \"none\".",
+        { errorCode: "tools_unsupported" },
+      );
+    }
+  }
+
   /**
    * Settle a stream that broke off before its receipt by agreeing on the delivered count with the
    * gateway. Tokens still in transit when the connection dropped are accepted up to two voucher
@@ -2720,6 +2737,40 @@ export class MppChannelSession {
     this.inTransitAccepted += inTransit;
     if (inTransit > 0n) {
       this.log(`[turn] Interrupted stream settled at ${delivered} tokens (${inTransit} were lost in transit).`);
+    }
+    await this.coverDroppedVouchers(cut.streamId, BigInt(gw.last_voucher_tokens ?? 0));
+  }
+
+  /**
+   * Vouchers dropped with a broken stream leave the provider holding one for too few tokens, and
+   * closing posts none. Vouchers are cumulative, so a single one for the agreed total covers them.
+   */
+  private async coverDroppedVouchers(streamId: string | null, heldTokens: bigint): Promise<void> {
+    if (!streamId || this.channelId === null) return;
+    if (this.cumulativeTokens - heldTokens < BigInt(this.cadence)) return;
+    try {
+      const signed = this.sign({
+        channelId: this.channelId,
+        voucherSeq: this.voucherSeq + 1n,
+        cumulativeTokens: this.cumulativeTokens,
+        cumulativeAmount: this.cumulativeAmountStroops,
+        traceRootHex: ZERO_HASH_32_HEX,
+        responseHashHex: ZERO_HASH_32_HEX,
+      });
+      this.voucherSeq += 1n;
+      this.persistChannelCheckpoint();
+      await postMppVoucher(this.providerUrl, {
+        stream_id: streamId,
+        channel_id: Number(signed.channelId),
+        voucher_seq: Number(signed.voucherSeq),
+        cumulative_tokens: Number(signed.cumulativeTokens),
+        cumulative_amount_stroops: Number(signed.cumulativeAmount),
+        trace_root_hex: signed.traceRootHex,
+        response_hash_hex: signed.responseHashHex,
+        client_sig_hex: signed.signatureHex,
+      });
+    } catch (err) {
+      this.log(`[voucher] Could not cover the interrupted stream (${errorMessage(err)}); the next reply's voucher will.`);
     }
   }
 
@@ -2974,6 +3025,10 @@ export class MppChannelSession {
       }
     }
 
+    if (req.tools?.length && req.toolChoice !== "none") {
+      await this.requireToolSupport();
+    }
+
     // 2. Ensure budget covers at least 1 token (reconciling on-chain/gateway state for an
     // unacknowledged top-up WITHOUT consuming the caller's top-up retry acknowledgment).
     await this.settlePendingTopUpForTurn();
@@ -3046,6 +3101,7 @@ export class MppChannelSession {
     // Separate internal abort controller so client disconnect triggers graceful `/stop`
     // while keeping the SSE reader open until the gateway sends its partial receipt.
     const upstreamAbort = new AbortController();
+    const voucherAbort = new AbortController();
     let drainTimer: ReturnType<typeof setTimeout> | null = null;
 
     const triggerGracefulStop = () => {
@@ -3086,7 +3142,7 @@ export class MppChannelSession {
       const task = voucherPostChain.then(async () => {
         // If an integrity error aborted the stream while earlier vouchers were in flight,
         // stop immediately without signing, persisting, or posting queued vouchers.
-        if (integrityState.error) {
+        if (integrityState.error || voucherAbort.signal.aborted) {
           return null;
         }
         const seq = this.voucherSeq + 1n;
@@ -3128,16 +3184,20 @@ export class MppChannelSession {
           }
           throw persistErr;
         }
-        await postMppVoucher(this.providerUrl, {
-          stream_id: streamId,
-          channel_id: Number(channelId),
-          voucher_seq: Number(seq),
-          cumulative_tokens: Number(cumTokens),
-          cumulative_amount_stroops: Number(cumAmount),
-          trace_root_hex: signed.traceRootHex,
-          response_hash_hex: signed.responseHashHex,
-          client_sig_hex: signed.signatureHex,
-        });
+        await postMppVoucher(
+          this.providerUrl,
+          {
+            stream_id: streamId,
+            channel_id: Number(channelId),
+            voucher_seq: Number(seq),
+            cumulative_tokens: Number(cumTokens),
+            cumulative_amount_stroops: Number(cumAmount),
+            trace_root_hex: signed.traceRootHex,
+            response_hash_hex: signed.responseHashHex,
+            client_sig_hex: signed.signatureHex,
+          },
+          voucherAbort.signal,
+        );
         return record;
       });
 
@@ -3401,9 +3461,9 @@ export class MppChannelSession {
                 existing.function.name += tcFnName;
                 existing.function.arguments += tcFnArgs;
               }
-              const outFn: { name?: string; arguments?: string } = {};
+              // OpenAI clients append `arguments` from every chunk, so never omit it.
+              const outFn: { name?: string; arguments: string } = { arguments: tcFnArgs };
               if (tcFnName) outFn.name = tcFnName;
-              if (tcFnArgs) outFn.arguments = tcFnArgs;
               sanitizedToolDelta = {
                 index: d.index,
                 ...(deltaId ? { id: deltaId } : {}),
@@ -3902,7 +3962,11 @@ export class MppChannelSession {
         abortedByClient: clientAborted,
       };
     } catch (err) {
+      // A frozen host would hold every queued voucher for the full request timeout. Give a healthy
+      // one a moment to take them, then drop the rest: reconciling covers the same tokens.
+      const voucherDrain = setTimeout(() => voucherAbort.abort(), FAILED_STREAM_VOUCHER_DRAIN_MS);
       await voucherPostChain;
+      clearTimeout(voucherDrain);
       if (integrityState.error) {
         if (observedTurnTokens > 0 && !this.desyncedReason) {
           this.desyncedReason = integrityState.error.message;

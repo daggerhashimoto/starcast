@@ -310,11 +310,31 @@ function testPrivacyGuard(): void {
   assert.ok(piiScan.findings.some((f) => f.kind.includes("Email")));
   assert.ok(piiScan.findings.some((f) => f.kind.includes("SSN")));
 
+  // Tool arguments, schemas and results are JSON, where a line break right before a secret is the
+  // two characters "\\n". Nested and truncated JSON must not hide it either.
+  for (const secret of [randomStellarSecret, openaiToken, ghToken, awsKey]) {
+    for (const sep of ["\n", "\t", "\r\n"]) {
+      const args = JSON.stringify({ filePath: "notes.txt", content: `# key${sep}${secret}${sep}` });
+      for (const text of [args, JSON.stringify({ result: args }), args.slice(0, -4)]) {
+        const scan = scanPromptForSecrets(text);
+        assert.equal(scan.hasHighSeverity, true, `Missed a secret in ${JSON.stringify(text.slice(0, 40))}`);
+        assert.equal(formatPrivacyWarning(scan).includes(secret), false);
+      }
+    }
+  }
+
+  // Every request rescans the whole history, so a large blob must not stall the proxy.
+  const blob = "aZ9-_x7Q".repeat(12_500);
+  const scanStartedAt = Date.now();
+  assert.equal(scanPromptForSecrets(JSON.stringify({ r: JSON.stringify({ content: `data:\n${blob}\n` }) })).safe, true);
+  assert.ok(Date.now() - scanStartedAt < 2_000, `Scanning a 100 KB blob took ${Date.now() - scanStartedAt} ms`);
+
   // Clean prompts (including public Stellar G... addresses, Soroban C... IDs, and 64-char hashes) MUST pass!
   const cleanPrompts = [
     "Explain Stellar Protocol 30 MPP payment channels in 3 bullet points.",
     `Audit contract ${TESTNET_DEFAULTS.mppChannelId} owned by ${TESTNET_DEFAULTS.defaultProviderAddress} with Poseidon2 root ${TESTNET_DEFAULTS.defaultWeightsRoot}.`,
     "pub fn transfer(env: Env, from: Address, to: Address, amount: i128) { from.require_auth(); }",
+    JSON.stringify({ path: "C:\\new\\tools\\build.ts", regex: "/\\bS[A-Z2-7]{55}\\b/g", text: "a\n\tb\u00e9" }),
   ];
   for (const p of cleanPrompts) {
     const res = scanPromptForSecrets(p);
@@ -10280,12 +10300,251 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
   }
 }
 
+async function testPullRequest4ReviewFixes(): Promise<void> {
+  console.log("[Test 18] PR #4 review fixes: tool support, tool deltas, frozen hosts, unpaid context check, JSON secrets...");
+  const port = await getFreePort();
+  const gatewayUrl = `http://127.0.0.1:${port}`;
+  const gateway = spawn(
+    findPython(),
+    ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"],
+    {
+      cwd: ML_DIR,
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
+      stdio: ["ignore", "ignore", "ignore"],
+    },
+  );
+  const origFetch = globalThis.fetch;
+  type FetchArgs = Parameters<typeof fetch>;
+  const tools = [
+    { type: "function", function: { name: "read", parameters: { type: "object", properties: { filePath: { type: "string" } } } } },
+  ];
+  const user = { role: "user", content: "Read README.md" };
+  const withProxy = async (
+    intercept: (path: string, init: FetchArgs[1]) => Promise<Response | null>,
+    run: (chat: (body: object) => Promise<Response>) => Promise<void>,
+  ) => {
+    globalThis.fetch = (async (url: FetchArgs[0], init?: FetchArgs[1]) =>
+      (await intercept(new URL(String(url)).pathname, init)) ?? origFetch(url, init)) as typeof fetch;
+    const p = await startStarcastProxy({
+      providerUrl: gatewayUrl,
+      host: "127.0.0.1",
+      port: 0,
+      budgetXlm: 5,
+      cadence: 8,
+      noOnchain: true,
+      logger: () => {},
+    });
+    try {
+      await run((body) =>
+        origFetch(`${p.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ max_tokens: 64, ...body }),
+        }),
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      await p.shutdown();
+    }
+  };
+  const isPaid = (init: FetchArgs[1]) => JSON.parse(String(init?.body)).channel_id !== undefined;
+
+  // A provider whose stream breaks after 40 tokens (5 vouchers). A frozen one answers nothing afterwards.
+  const brokenStream = async (voucherDelayMs: number) => {
+    const frozen = voucherDelayMs === Infinity;
+    let posts = 0;
+    let lastSeq = 0;
+    let seqReused = false;
+    let heldTokens = 0;
+    let elapsedMs = 0;
+    await withProxy(
+      async (path, init) => {
+        if (path === "/api/mpp/voucher") {
+          posts += 1;
+          const voucher = JSON.parse(String(init!.body));
+          if (voucher.voucher_seq <= lastSeq) seqReused = true;
+          lastSeq = voucher.voucher_seq;
+          await new Promise<void>((resolve, reject) => {
+            if (!frozen) setTimeout(resolve, voucherDelayMs);
+            init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+          });
+          heldTokens = voucher.cumulative_tokens;
+          return Response.json({ ok: true, verified_ed25519: true });
+        }
+        if (path.startsWith("/api/mpp/channel/")) {
+          if (frozen) throw new Error("no answer");
+          return Response.json({ ok: true, exists: true, cumulative_tokens: 40, last_voucher_tokens: heldTokens });
+        }
+        if (path !== "/api/mpp/stream" || !isPaid(init)) return null;
+        const frames = [`event: meta\ndata: ${JSON.stringify({ stream_id: "broken", channel_id: 0 })}\n\n`];
+        for (let seq = 1; seq <= 40; seq += 1) {
+          frames.push(
+            `event: token\ndata: ${JSON.stringify({ stream_id: "broken", seq, token_text: "word ", turn_tokens: seq, cumulative_tokens: seq, cumulative_amount_stroops: seq * 1000, needs_voucher: seq % 8 === 0 })}\n\n`,
+          );
+        }
+        let sent = false;
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (sent) return controller.error(new Error("connection lost"));
+              sent = true;
+              controller.enqueue(new TextEncoder().encode(frames.join("")));
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      },
+      async (chat) => {
+        const startedAt = Date.now();
+        const r = await chat({ messages: [user] });
+        elapsedMs = Date.now() - startedAt;
+        assert.equal(r.status, 502);
+      },
+    );
+    assert.equal(seqReused, false, "a voucher sequence number was used twice");
+    return { posts, heldTokens, elapsedMs };
+  };
+
+  const cases: Array<[string, () => Promise<void>]> = [
+    [
+      "a gateway without tool support is never paid for a tool request",
+      async () => {
+        let upgraded = false;
+        let paidStreams = 0;
+        await withProxy(
+          async (path, init) => {
+            if (path === "/api/mpp/stream" && isPaid(init)) paidStreams += 1;
+            if (path !== "/api/mpp/info" || upgraded) return null;
+            const info = (await (await origFetch(`${gatewayUrl}${path}`)).json()) as Record<string, unknown>;
+            delete info.supports_tools;
+            return Response.json(info);
+          },
+          async (chat) => {
+            for (const stream of [false, true]) {
+              const r = await chat({ stream, tools, tool_choice: "required", messages: [user] });
+              assert.equal(r.status, 400);
+              assert.equal(((await r.json()) as any).error.code, "tools_unsupported");
+            }
+            assert.equal(paidStreams, 0);
+            assert.equal((await chat({ tools, tool_choice: "none", messages: [user] })).status, 200);
+            assert.equal((await chat({ messages: [user] })).status, 200);
+            upgraded = true; // noticed without restarting the proxy
+            const r = await chat({ tools, messages: [user] });
+            assert.equal(((await r.json()) as any).choices[0].finish_reason, "tool_calls");
+          },
+        );
+      },
+    ],
+    [
+      "every streamed tool-call chunk carries an arguments string",
+      async () => {
+        await withProxy(
+          async (path, init) => {
+            if (path !== "/api/mpp/stream" || !isPaid(init)) return null;
+            const sse = await (await origFetch(`${gatewayUrl}${path}`, init)).text();
+            const stripped = sse.replace(/,\s*"arguments":\s*""/g, ""); // what a raw vLLM delta looks like
+            assert.notEqual(stripped, sse);
+            return new Response(stripped, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+          },
+          async (chat) => {
+            const sse = await (await chat({ stream: true, tools, messages: [user] })).text();
+            const deltas = sse
+              .split("\n\n")
+              .filter((l) => l.startsWith("data: {"))
+              .flatMap((l) => JSON.parse(l.slice(6)).choices[0]?.delta?.tool_calls ?? []);
+            assert.ok(deltas.length >= 2);
+            for (const d of deltas) assert.equal(typeof d.function.arguments, "string");
+            JSON.parse(deltas.map((d: any) => d.function.arguments).join(""));
+          },
+        );
+      },
+    ],
+    [
+      "a frozen host does not hold the error back for every queued voucher",
+      async () => {
+        const { posts, elapsedMs } = await brokenStream(Infinity);
+        assert.equal(posts, 1);
+        assert.ok(elapsedMs < 10_000, `client waited ${elapsedMs} ms`);
+      },
+    ],
+    [
+      "a healthy host still receives the vouchers queued before the stream broke",
+      async () => {
+        const { posts, heldTokens } = await brokenStream(20);
+        assert.equal(posts, 5);
+        assert.equal(heldTokens, 40);
+      },
+    ],
+    [
+      "a slow host that lost queued vouchers still ends up with one for every delivered token",
+      async () => {
+        const { posts, heldTokens } = await brokenStream(1_500);
+        assert.equal(posts, 3, "one accepted, one aborted, one for the agreed total");
+        assert.equal(heldTokens, 40);
+      },
+    ],
+    [
+      "starcast stream refuses an oversized prompt before the channel step",
+      async () => {
+        const child = spawn(
+          process.execPath,
+          [path.resolve(CLI_DIR, "dist/index.js"), "stream", "--no-onchain", "--provider", gatewayUrl, "--prompt", "-"],
+          { stdio: ["pipe", "ignore", "pipe"] },
+        );
+        let stderr = "";
+        child.stderr.on("data", (d) => (stderr += String(d)));
+        child.stdin.end("word ".repeat(60_000));
+        const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+        assert.equal(code, 1);
+        assert.match(stderr, /Error: This model's maximum context length is 65536 tokens/);
+        assert.equal(stderr.includes("Step 3"), false, "the deposit step ran for a prompt that cannot be served");
+      },
+    ],
+    [
+      "secrets after a line break in tool arguments, JSON tool results and tool descriptions are blocked",
+      async () => {
+        const secret = `# key\n${Keypair.random().secret()}\n`;
+        const call = (args: string) => ({
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: args } }],
+        });
+        await withProxy(
+          async () => null,
+          async (chat) => {
+            for (const body of [
+              { messages: [user, call(JSON.stringify({ content: secret })), { role: "tool", tool_call_id: "c1", content: "ok" }] },
+              { messages: [user, call("{}"), { role: "tool", tool_call_id: "c1", content: JSON.stringify({ content: secret }) }] },
+              { messages: [user], tools: [{ type: "function", function: { name: "read", description: secret } }] },
+            ]) {
+              const r = await chat(body);
+              assert.equal(r.status, 400);
+              assert.equal(((await r.json()) as any).error.code, "secret_detected");
+            }
+          },
+        );
+      },
+    ],
+  ];
+
+  try {
+    await waitForServer(gatewayUrl);
+    for (const [name, run] of cases) {
+      await run();
+      console.log(`  PASS: ${name}`);
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+    gateway.kill("SIGTERM");
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Test 18: Amazon Bedrock Tier B (`UNVERIFIED_RELAY`) Multi-Model Relay Suite
+// Test 19: Amazon Bedrock Tier B (`UNVERIFIED_RELAY`) Multi-Model Relay Suite
 // ---------------------------------------------------------------------------
 
 async function testBedrockMultiModelRelaySuite(): Promise<void> {
-  console.log("[Test 18] Amazon Bedrock Tier B multi-model relay, proxy routing, caching usage & dispute refusal...");
+  console.log("[Test 19] Amazon Bedrock Tier B multi-model relay, proxy routing, caching usage & dispute refusal...");
 
   const port = await getFreePort();
   const gatewayUrl = `http://127.0.0.1:${port}`;
@@ -10338,7 +10597,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
     });
 
     try {
-      // 18a. Status & GET /v1/models advertise full multi-model Tier B catalog
+      // 19a. Status & GET /v1/models advertise full multi-model Tier B catalog
       const snap = p.session.getStatusSnapshot();
       assert.equal(snap.verification_mode, "unverified_relay");
       assert.equal(snap.supports_opml_dispute, false);
@@ -10358,7 +10617,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(dsEntry.starcast.verification_mode, "unverified_relay");
       assert.equal(dsEntry.starcast.supports_opml_dispute, false);
 
-      // 18b. Turn 1: non-streaming request routed to `nova-lite` (returns prompt_tokens_details.cached_tokens)
+      // 19b. Turn 1: non-streaming request routed to `nova-lite` (returns prompt_tokens_details.cached_tokens)
       const r1 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -10377,7 +10636,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(b1.starcast.bedrock_model_id, "amazon.nova-lite-v1:0");
       assert.ok(b1.usage.prompt_tokens_details?.cached_tokens > 0);
 
-      // 18c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `deepseek.v3.2`
+      // 19c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `deepseek.v3.2`
       const r2 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -10402,7 +10661,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(usageChunk2.starcast.bedrock_model_id, "deepseek.v3.2");
       assert.ok(usageChunk2.starcast.cumulative_tokens > b1.starcast.cumulative_tokens);
 
-      // 18d. Turn 3 on SAME channel: tool calling on `claude-sonnet-5-5`
+      // 19d. Turn 3 on SAME channel: tool calling on `claude-sonnet-5-5`
       const r3 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -10429,7 +10688,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(b3.choices[0].finish_reason, "tool_calls");
       assert.equal(b3.choices[0].message.tool_calls[0].function.name, "read");
 
-      // 18e. Unknown model -> HTTP 400 model_not_found, ZERO channel desync
+      // 19e. Unknown model -> HTTP 400 model_not_found, ZERO channel desync
       const rBadModel = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -10444,7 +10703,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(bBadModel.error.code, "model_not_found");
       assert.equal(p.session.getStatusSnapshot().desynced_reason, null);
 
-      // 18f. Tier B safety: simulate_fraud header -> HTTP 400 unverified_relay, POST /v1/mpp/dispute -> HTTP 400
+      // 19f. Tier B safety: simulate_fraud header -> HTTP 400 unverified_relay, POST /v1/mpp/dispute -> HTTP 400
       const rFraud = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Starcast-Simulate-Fraud": "true" },
@@ -10467,7 +10726,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       const bDispute = (await rDispute.json()) as any;
       assert.ok(String(bDispute.error.message).includes("UNVERIFIED_RELAY"));
 
-      // 18g. Pre-token Bedrock rate_limit_exceeded SSE error -> HTTP 429 before SSE headers, ZERO channel desync!
+      // 19g. Pre-token Bedrock rate_limit_exceeded SSE error -> HTTP 429 before SSE headers, ZERO channel desync!
       globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
         if (String(url).endsWith("/api/mpp/stream")) {
           return sseFromFrames([
@@ -10503,7 +10762,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       await p.shutdown();
     }
 
-    // 18h. CLI commands (`starcast info` & `starcast stream --model deepseek-v3.2 --no-onchain`)
+    // 19h. CLI commands (`starcast info` & `starcast stream --model deepseek-v3.2 --no-onchain`)
     const infoCli = await runCli(["info", "--provider", gatewayUrl, "--no-onchain"]);
     assert.equal(infoCli.code, 0, infoCli.stderr);
     assert.ok(infoCli.stderr.includes("UNVERIFIED_RELAY"));
@@ -10570,6 +10829,7 @@ async function main(): Promise<void> {
     await testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite();
     await testPullRequestReviewRegressions();
     await testOpenCodeToolCallingAndAntiCheatingSuite();
+    await testPullRequest4ReviewFixes();
     await testBedrockMultiModelRelaySuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
