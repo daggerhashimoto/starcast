@@ -1,6 +1,6 @@
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: test build-wasm audit-wasm check-cli check-ml check-all
+.PHONY: test build-wasm audit-wasm check-cli check-web check-ml check-all
 
 test:
 	cargo test -- --nocapture
@@ -16,7 +16,10 @@ audit-wasm: build-wasm
 check-cli:
 	cd cli && npm test
 
+check-web:
+	cd web && npm run build && npm run test:ui
+
 check-ml:
 	cd ml && uv run python test_mpp_server.py && uv run python test_bedrock_relay_server.py
 
-check-all: test audit-wasm check-cli check-ml
+check-all: test audit-wasm check-cli check-ml check-web

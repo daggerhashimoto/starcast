@@ -1,0 +1,291 @@
+import { useState } from "react";
+import { Icon, Star } from "./Icon";
+import { CopyButton, Notice, PanelLink, Sheet } from "./Controls";
+import { stellarExpertAccountUrl, truncateId } from "../config/contracts";
+import type { WalletMode, WalletState } from "../types/soroban";
+import type { Navigation } from "./chat/navigation";
+
+interface TopInstrumentBarProps {
+  nav: Navigation;
+  wallet: WalletState;
+  orbit: boolean;
+}
+
+export function TopInstrumentBar({ nav, wallet, orbit }: TopInstrumentBarProps) {
+  const toggle = (next: "history" | "activity" | "wallet" | "config" | "orbit") =>
+    nav.show(nav.panel === next ? null : next);
+  return (
+    <header className="sc-header">
+      <div className="sc-header-left">
+        <button className="sc-brand" onClick={() => nav.go("stream")} aria-label="Starcast chat">
+          <Star size={32} />
+          Starcast
+        </button>
+        {orbit && (
+          <button
+            className="sc-orbit-trigger"
+            aria-label="Orbit menu"
+            aria-haspopup="dialog"
+            aria-expanded={nav.panel === "orbit"}
+            onClick={() => toggle("orbit")}
+          >
+            <Icon name="orbit" />
+            <span>Orbit</span>
+          </button>
+        )}
+      </div>
+      <nav className="sc-header-right" aria-label="Starcast navigation">
+        <button
+          className="sc-desktop-nav"
+          aria-label={nav.panel === "history" || nav.pinned ? "Collapse chats" : "Open chats"}
+          aria-expanded={nav.panel === "history" || nav.pinned}
+          title="Search chats (⌘ K or Ctrl K)"
+          onClick={() => (nav.pinned ? nav.togglePin?.() : toggle("history"))}
+        >
+          <Icon name="chats" size={17} />
+          Chats
+        </button>
+        <button
+          className="sc-desktop-nav"
+          aria-expanded={nav.panel === "activity"}
+          onClick={() => toggle("activity")}
+        >
+          <Icon name="ledger" size={17} />
+          Activity
+        </button>
+        <i className="sc-divider sc-desktop-nav" />
+        <button
+          className="sc-network"
+          aria-label={wallet.networkMatch ? "Stellar Testnet" : "Wrong network"}
+          title="Provider and contract settings"
+          onClick={() => toggle("config")}
+        >
+          <i className={wallet.networkMatch ? "sc-led" : "sc-led is-warning"} />
+          {wallet.networkMatch ? (
+            <span>
+              <span className="sc-desktop-only">Stellar </span>Testnet
+            </span>
+          ) : (
+            "Wrong network"
+          )}
+        </button>
+        <button
+          className="sc-wallet"
+          onClick={() => toggle("wallet")}
+          aria-label="Wallet menu"
+          aria-expanded={nav.panel === "wallet"}
+        >
+          <Icon
+            name={wallet.busy ? "loading" : "wallet"}
+            className={wallet.busy ? "sc-spin" : ""}
+            size={18}
+          />
+          <span>
+            {wallet.mode === "session"
+              ? "Session wallet"
+              : wallet.address
+                ? truncateId(wallet.address, 4, 4)
+                : "Connect wallet"}
+          </span>
+          <Icon name="down" size={14} />
+        </button>
+        <button
+          className="sc-compact-nav sc-icon-button"
+          onClick={() => nav.show("history")}
+          aria-label="Open chats and navigation"
+          aria-haspopup="dialog"
+        >
+          <Icon name="sidebar" size={19} />
+        </button>
+      </nav>
+    </header>
+  );
+}
+
+interface WalletSheetProps {
+  wallet: WalletState;
+  nav: Navigation;
+  locked: boolean;
+  busy: boolean;
+  onSwitchWalletMode: (mode: WalletMode) => void;
+  onFundSessionWallet: () => Promise<boolean>;
+  onConnectFreighter: () => Promise<void>;
+  onRefreshBalance: () => Promise<void>;
+  onRotate: () => void;
+}
+
+export function WalletSheet({
+  wallet,
+  nav,
+  locked,
+  busy,
+  onSwitchWalletMode,
+  onFundSessionWallet,
+  onConnectFreighter,
+  onRefreshBalance,
+  onRotate,
+}: WalletSheetProps) {
+  const [refreshing, setRefreshing] = useState(false);
+  const [rotate, setRotate] = useState(false);
+  const waiting = wallet.busy || busy || refreshing;
+  const session = wallet.mode === "session";
+  return (
+    <Sheet title="Wallet" icon="wallet" onClose={() => nav.show(null)}>
+      <div className="sc-choices" aria-label="Wallet type">
+        <button
+          disabled={waiting || locked}
+          aria-pressed={session}
+          onClick={() => onSwitchWalletMode("session")}
+        >
+          Session wallet
+        </button>
+        <button
+          disabled={waiting || locked}
+          aria-pressed={!session}
+          onClick={() => {
+            setRotate(false);
+            onSwitchWalletMode("freighter");
+          }}
+        >
+          Freighter
+        </button>
+      </div>
+      <section className="sc-wallet-balance">
+        <div className="sc-split">
+          <span className="sc-row sc-small">
+            <i className={wallet.networkMatch ? "sc-led" : "sc-led is-warning"} />
+            {wallet.networkMatch ? "Stellar Testnet" : "Wrong network"}
+          </span>
+          <button
+            className="sc-icon-button"
+            aria-label="Refresh wallet balance"
+            disabled={waiting || !wallet.address}
+            onClick={async () => {
+              setRefreshing(true);
+              try {
+                await onRefreshBalance();
+              } finally {
+                setRefreshing(false);
+              }
+            }}
+          >
+            <Icon name="refresh" size={16} className={refreshing ? "sc-spin" : ""} />
+          </button>
+        </div>
+        <strong>
+          {wallet.balanceXlm?.replace(/(\.\d{2}\d*?)0+$/, "$1") ?? "—"} <small>XLM</small>
+        </strong>
+        {wallet.address ? (
+          <div className="sc-row">
+            <a
+              className="sc-link"
+              href={stellarExpertAccountUrl(wallet.address)}
+              target="_blank"
+              rel="noreferrer"
+              title={wallet.address}
+            >
+              {truncateId(wallet.address, 4, 4)} <Icon name="launch" size={13} />
+            </a>
+            <CopyButton value={wallet.address} label="Copy wallet address" />
+          </div>
+        ) : (
+          <p>Wallet disconnected</p>
+        )}
+      </section>
+      {wallet.error && (
+        <div className="sc-error" role="alert">
+          {wallet.error}
+        </div>
+      )}
+      <div className="sc-stack">
+        <h3>{session ? "This browser holds your key" : "Freighter holds your key"}</h3>
+        <p>
+          {session
+            ? "This wallet is for Testnet. Starcast can request free test XLM before your first message."
+            : "Connect Freighter on Stellar Testnet and approve the deposit in your wallet. This tab signs vouchers with a separate session key."}
+        </p>
+      </div>
+      {session ? (
+        <>
+          {!wallet.funded && (
+            <button
+              className="sc-primary"
+              disabled={waiting || wallet.funded}
+              onClick={onFundSessionWallet}
+            >
+              <Icon name={wallet.funded ? "check" : "plus"} size={16} />
+              {wallet.busy ? "Funding…" : wallet.funded ? "Wallet funded" : "Fund with Friendbot"}
+            </button>
+          )}
+          {!locked &&
+            (rotate ? (
+              <div className="sc-stack">
+                <Notice warning>
+                  Replacing this key removes access to this wallet from Starcast. Its test balance
+                  will stay at the old address.
+                </Notice>
+                <div className="sc-row">
+                  <button className="sc-button" onClick={() => setRotate(false)}>
+                    Cancel
+                  </button>
+                  <button
+                    className="sc-button sc-danger"
+                    disabled={waiting || locked}
+                    onClick={() => {
+                      onRotate();
+                      setRotate(false);
+                    }}
+                  >
+                    Replace key
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                className="sc-text-action"
+                disabled={waiting || locked}
+                onClick={() => setRotate(true)}
+              >
+                <Icon name="refresh" size={15} />
+                New session key
+              </button>
+            ))}
+        </>
+      ) : (
+        <>
+          <button className="sc-primary" disabled={waiting || locked} onClick={onConnectFreighter}>
+            {wallet.busy
+              ? "Connecting…"
+              : wallet.address
+                ? "Reconnect Freighter"
+                : "Connect Freighter"}{" "}
+            <Icon name="wallet" />
+          </button>
+          {!wallet.freighterAvailable && (
+            <p className="sc-small">No extension detected. You can also use a session wallet.</p>
+          )}
+        </>
+      )}
+      <div className="sc-settings-links">
+        <PanelLink icon="ledger" onClick={() => nav.show("activity")}>
+          Activity
+        </PanelLink>
+        <PanelLink icon="network" onClick={() => nav.show("config")}>
+          Provider and contracts
+        </PanelLink>
+        <PanelLink icon="archive" onClick={() => nav.go("archive")}>
+          Archived R&amp;D
+        </PanelLink>
+      </div>
+      {locked && (
+        <div className="sc-stack">
+          <div className="sc-row">
+            <Icon name="guard" size={17} />
+            Wallet changes locked
+          </div>
+          <p>Settle open channels before changing wallets or replacing a session key.</p>
+        </div>
+      )}
+    </Sheet>
+  );
+}
