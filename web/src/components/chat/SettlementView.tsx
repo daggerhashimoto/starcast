@@ -265,18 +265,26 @@ export function SettlementView({
             <div className="sc-split">
               <h2 className="sc-row">
                 <Icon name={dispute ? "disputedRow" : "proof"} size={20} />
-                {dispute ? "Dispute result" : "Model trace"}
+                {dispute
+                  ? "Dispute result"
+                  : channel?.unverifiedRelay
+                    ? "Relay commitment"
+                    : "Model trace"}
               </h2>
               <span className="sc-small">
                 {example
                   ? "Qwen3 30B-A3B"
                   : channel
-                    ? `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
+                    ? channel.unverifiedRelay
+                      ? `${describeOnChainModel(channel.model, { unverifiedRelay: true, bedrockModelId: channel.bedrockModelId, region: channel.bedrockRegion }).name} · UNVERIFIED_RELAY`
+                      : `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
                     : "Qwen3"}
               </span>
             </div>
             <div className="sc-trace-data">
-              <LayerTrace layer={layer} count={channel?.model.numLayers ?? 48} />
+              {!channel?.unverifiedRelay && (
+                <LayerTrace layer={layer} count={channel?.model.numLayers || 48} />
+              )}
               <dl>
                 {dispute ? (
                   <>
@@ -298,7 +306,11 @@ export function SettlementView({
                   <>
                     <Fact label="Reply">{state?.receipt.turn_index}</Fact>
                     <Fact label="Final voucher">#{state?.voucher.voucherSeq}</Fact>
-                    <Fact label="Layer hashes">{state?.receipt.layer_hashes.length}</Fact>
+                    <Fact label={channel?.unverifiedRelay ? "Verification" : "Layer hashes"}>
+                      {channel?.unverifiedRelay
+                        ? "Tier B SHA-256 (UNVERIFIED_RELAY)"
+                        : state?.receipt.layer_hashes.length}
+                    </Fact>
                   </>
                 )}
               </dl>

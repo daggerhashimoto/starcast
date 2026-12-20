@@ -205,6 +205,7 @@ interface KernelFlockHandle {
 type FlockBackend = { bin: string; argsPrefix: string[] };
 
 const TX_HASH_RE = /^[0-9a-f]{64}$/;
+const NON_NEG_INT_RE = /^\d+$/;
 
 // Both helpers ignore terminal signals: Ctrl+C reaches the whole process group, and the lease
 // must outlive it until Node has finished settling and closes the pipe.
@@ -511,7 +512,8 @@ export function resolveStateRootDir(): string {
   if (home) {
     return path.join(home, ".starcast");
   }
-  return path.join(os.tmpdir(), "starcast-state");
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : String(process.pid);
+  return path.join(os.tmpdir(), `starcast-state-${uid}`);
 }
 
 export interface SavedWallet {
@@ -618,10 +620,34 @@ function channelStateFilePath(channelOwnerKey: string): string {
 
 function ensureDirStrict(dir: string, label: string): void {
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const stat = fs.statSync(dir);
+    let existing: fs.Stats | null = null;
+    try {
+      existing = fs.lstatSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+    if (existing?.isSymbolicLink()) {
+      throw new Error(`ELOOP: refusing to use symlinked state directory ${dir}`);
+    }
+    if (!existing) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`ELOOP: refusing to use symlinked state directory ${dir}`);
+    }
     if (!stat.isDirectory()) {
       throw new Error(`ENOTDIR: ${dir} is not a directory`);
+    }
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      throw new Error(
+        `EACCES: state directory ${dir} is owned by UID ${stat.uid}, expected current UID ${process.getuid()}`,
+      );
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      fs.chmodSync(dir, 0o700);
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -640,8 +666,25 @@ function writeJsonAtomicStrict(filePath: string, payload: unknown, label: string
     fs.writeFileSync(tmpPath, JSON.stringify(payload), {
       encoding: "utf8",
       mode: 0o600,
+      flag: "wx",
     });
+    const fd = fs.openSync(tmpPath, "r+");
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmpPath, filePath);
+    try {
+      const dirFd = fs.openSync(dir, "r");
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch {
+      // Directory fsync is best-effort on filesystems that disallow it.
+    }
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
@@ -1078,59 +1121,91 @@ export function setAsidePendingOpen(txHash: string): string {
   return kept;
 }
 
-export function claimExplicitPendingOpen(
+export async function claimExplicitPendingOpen(
   txHash: string,
   sessionId: string,
-): { tx: SubmittedTxInfo; backedByLocalPendingFile: boolean } {
+): Promise<{ tx: SubmittedTxInfo; backedByLocalPendingFile: boolean }> {
   const clean = normalizeTxHash(txHash);
-  const existing = readPendingRecordByHashStrict(clean);
-  const liveOwner = LIVE_OPEN_TX_OWNERS.get(clean);
-  if (liveOwner && liveOwner !== sessionId) {
-    throw new Error(
-      `Opening transaction ${clean} is already owned by another active Starcast session.`,
-    );
-  }
-  if (existing && isPendingRecordClaimedElsewhere(existing, sessionId)) {
-    throw new Error(
-      `Opening transaction ${clean} is already owned by active process PID ${existing.ownerPid}.`,
-    );
+  const dir = resolvePendingOpenDir();
+  let lockHandle: KernelFlockHandle | null = null;
+  let dirExists = false;
+  try {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`Failed to access pending-opens state directory ${dir}: not a valid directory`);
+    }
+    dirExists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+      throw err;
+    }
   }
 
-  if (existing) {
-    const filePath = pendingOpenFilePath(clean);
-    if (filePath) {
-      writeJsonAtomicStrict(
-        filePath,
-        {
-          ...existing,
-          ownerPid: process.pid,
-          ownerSessionId: sessionId,
-          released: false,
-          updatedAtMs: Date.now(),
-        },
-        "explicit pending opening claim",
+  if (dirExists) {
+    lockHandle = await acquireKernelFlock(path.join(dir, ".claim.flock"), sessionId, {
+      label: "explicit pending opening claim lock",
+      timeoutMs: 2000,
+      onBusy: (pid) =>
+        new Error(
+          pid !== null
+            ? `Pending opening state is held by active Starcast process PID ${pid}.`
+            : "Pending opening state contention; retry once competing process settles.",
+        ),
+    });
+  }
+
+  try {
+    const existing = readPendingRecordByHashStrict(clean);
+    const liveOwner = LIVE_OPEN_TX_OWNERS.get(clean);
+    if (liveOwner && liveOwner !== sessionId) {
+      throw new Error(
+        `Opening transaction ${clean} is already owned by another active Starcast session.`,
       );
     }
+    if (existing && isPendingRecordClaimedElsewhere(existing, sessionId)) {
+      throw new Error(
+        `Opening transaction ${clean} is already owned by active process PID ${existing.ownerPid}.`,
+      );
+    }
+
+    if (existing) {
+      const filePath = pendingOpenFilePath(clean);
+      if (filePath) {
+        writeJsonAtomicStrict(
+          filePath,
+          {
+            ...existing,
+            ownerPid: process.pid,
+            ownerSessionId: sessionId,
+            released: false,
+            updatedAtMs: Date.now(),
+          },
+          "explicit pending opening claim",
+        );
+      }
+      LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
+      return {
+        tx: recordToSubmittedTxInfo(existing),
+        backedByLocalPendingFile: true,
+      };
+    }
+
     LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
     return {
-      tx: recordToSubmittedTxInfo(existing),
-      backedByLocalPendingFile: true,
+      tx: {
+        txHash: clean,
+        txXdr: null,
+        maxTimeUnix: null,
+        preBroadcastLedger: null,
+        submittedAtUnix: Math.floor(Date.now() / 1000),
+        sourceAddress: null,
+        sequence: null,
+      },
+      backedByLocalPendingFile: false,
     };
+  } finally {
+    lockHandle?.release();
   }
-
-  LIVE_OPEN_TX_OWNERS.set(clean, sessionId);
-  return {
-    tx: {
-      txHash: clean,
-      txXdr: null,
-      maxTimeUnix: null,
-      preBroadcastLedger: null,
-      submittedAtUnix: Math.floor(Date.now() / 1000),
-      sourceAddress: null,
-      sequence: null,
-    },
-    backedByLocalPendingFile: false,
-  };
 }
 
 /**
@@ -1401,11 +1476,22 @@ function readCheckpointFile(filePath: string): PersistedChannelCheckpoint | null
     (parsed.version !== 1 && parsed.version !== 2) ||
     typeof parsed.channelOwnerKey !== "string" ||
     typeof parsed.channelId !== "string" ||
+    !NON_NEG_INT_RE.test(parsed.channelId) ||
     typeof parsed.voucherSeq !== "string" ||
+    !NON_NEG_INT_RE.test(parsed.voucherSeq) ||
     typeof parsed.cumulativeTokens !== "string" ||
+    !NON_NEG_INT_RE.test(parsed.cumulativeTokens) ||
     typeof parsed.cumulativeAmountStroops !== "string" ||
+    !NON_NEG_INT_RE.test(parsed.cumulativeAmountStroops) ||
+    (parsed.depositStroops !== undefined &&
+      (typeof parsed.depositStroops !== "string" || !NON_NEG_INT_RE.test(parsed.depositStroops))) ||
+    (parsed.pricePerTokenStroops !== undefined &&
+      (typeof parsed.pricePerTokenStroops !== "string" ||
+        !NON_NEG_INT_RE.test(parsed.pricePerTokenStroops))) ||
     (parsed.accountingVerified !== undefined && typeof parsed.accountingVerified !== "boolean") ||
-    (parsed.highestSignedTokens !== undefined && typeof parsed.highestSignedTokens !== "string") ||
+    (parsed.highestSignedTokens !== undefined &&
+      (typeof parsed.highestSignedTokens !== "string" ||
+        !NON_NEG_INT_RE.test(parsed.highestSignedTokens))) ||
     (parsed.turns !== undefined && !Array.isArray(parsed.turns))
   ) {
     throw new Error(`Invalid channel voucher checkpoint schema in ${filePath}.`);

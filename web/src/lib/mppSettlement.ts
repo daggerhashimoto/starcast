@@ -48,6 +48,9 @@ export type LogTx = (
 ) => void;
 
 export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamReceiptEvent) {
+  if (channel.unverifiedRelay) {
+    throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
+  }
   const b = await fetchMppDisputeBundle(channel.config.opmlWorkerUrl, receipt.stream_id);
   if (
     !b.tampered ||
@@ -144,10 +147,14 @@ export async function settleChat(
   const { job } = await invokeOpmlGetJob({ ...source, jobId });
   if (job.traceRootHex !== receipt.trace_root || job.responseHashHex !== receipt.response_hash)
     throw new Error("Job does not match selected receipt.");
+  if (bundle && channel.unverifiedRelay) {
+    throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
+  }
   if (bundle && job.status !== "Slashed") {
-    // The judge credits the buyer. In extension mode relay permissionless
-    // steps through the demo signer to avoid a popup on every round.
-    const challenger = buyer.mode === "session" ? buyer : provider;
+    // opml-judge enforces challenger.require_auth() on open_dispute,
+    // challenger_select_half, and resolve_single_row_fraud, so the buyer
+    // must sign each challenger step directly.
+    const challenger = buyer;
     let d: OpmlDisputeState;
     const step = (
       stepType: BisectRoundLog["stepType"],

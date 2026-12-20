@@ -3,6 +3,7 @@ import type {
   ContractConfig,
   ExecutionMeta,
   MppChatMessage,
+  MppPriorVoucherPayload,
   MppSignedVoucher,
   MppStreamReceiptEvent,
   OpmlModelConfig,
@@ -12,7 +13,11 @@ import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatStroopsToXlm,
 } from "../config/contracts";
-import { describeOnChainModel, resolveModelWorkerUrl } from "../config/models";
+import {
+  describeOnChainModel,
+  isUnverifiedRelay,
+  resolveModelWorkerUrl,
+} from "../config/models";
 import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
 import { invokeMppOpenChannel, probeOpmlJudgeConfig, sha256Hex } from "./stellar";
 import {
@@ -35,6 +40,10 @@ export interface ChatChannel {
   price: bigint;
   opening: ExecutionMeta;
   before: Balances;
+  unverifiedRelay?: boolean;
+  relayModelId?: string;
+  bedrockModelId?: string;
+  bedrockRegion?: string;
 }
 
 export interface ChatTurn {
@@ -71,8 +80,10 @@ export async function balances(
 }
 
 export function parseDeposit(value: string): bigint {
-  if (!/^\d+(\.\d{0,7})?$/.test(value)) return 0n;
-  const [whole, frac = ""] = value.split(".");
+  const trimmed = value.trim();
+  const normalized = trimmed.startsWith(".") ? `0${trimmed}` : trimmed;
+  if (!/^\d+(\.\d{0,7})?$/.test(normalized)) return 0n;
+  const [whole, frac = ""] = normalized.split(".");
   const amount = BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, "0"));
   return amount <= BigInt(Number.MAX_SAFE_INTEGER) - 20_000_000n ? amount : 0n;
 }
@@ -97,6 +108,8 @@ interface OpenParams {
   deposit: bigint;
   expectedPrice: bigint;
   maxTokens: number;
+  selectedModel?: string;
+  bedrockRegion?: string;
   getSignerOrAutoFund: (status: (msg: string) => void) => Promise<WalletSigner>;
   provider: WalletSigner;
   key: Keypair;
@@ -108,6 +121,8 @@ export async function openChatChannel({
   deposit,
   expectedPrice,
   maxTokens,
+  selectedModel,
+  bedrockRegion,
   provider,
   key,
   getSignerOrAutoFund,
@@ -121,18 +136,22 @@ export async function openChatChannel({
     workerUrl,
     "MPP channel discovery",
     maxTokens,
+    10_000,
+    selectedModel,
   );
+  const unverifiedRelay = isUnverifiedRelay(challenge);
   if (
     challenge.channel_contract_id !== config.mppChannelId ||
     challenge.opml_judge_id !== config.opmlJudgeId ||
     !Number.isSafeInteger(challenge.model_slot) ||
     challenge.model_slot < 1 ||
-    challenge.model_slot !== config.opmlModelSlot ||
+    (!unverifiedRelay && challenge.model_slot !== config.opmlModelSlot) ||
     !/^[a-f0-9]{64}$/i.test(challenge.weights_root) ||
     !Number.isSafeInteger(challenge.price_per_token_stroops) ||
     challenge.price_per_token_stroops < 1
   ) {
     if (
+      !unverifiedRelay &&
       Number.isSafeInteger(challenge.model_slot) &&
       challenge.model_slot > 0 &&
       challenge.model_slot !== config.opmlModelSlot
@@ -146,22 +165,43 @@ export async function openChatChannel({
   const price = BigInt(challenge.price_per_token_stroops);
   if (price !== expectedPrice) throw new PriceChange(expectedPrice, price);
   if (deposit < price) throw new Error("Deposit must cover at least one token.");
-  status("Checking Testnet wallets and model weights…");
+  status(
+    unverifiedRelay
+      ? "Checking Testnet wallets for relay channel…"
+      : "Checking Testnet wallets and model weights…",
+  );
   const buyer = await getSignerOrAutoFund(status);
-  const model = await probeOpmlJudgeConfig(config, buyer.address, challenge.model_slot);
-  if (
-    model.modelSlot !== challenge.model_slot ||
-    model.modelWeightsRootHex.toLowerCase() !== challenge.weights_root.toLowerCase() ||
-    model.numLayers < 1 ||
-    model.dModel < 1 ||
-    model.quantScheme !== 1
-  )
-    throw new Error("Provider weights or dimensions differ from the on-chain model.");
+  let model: OpmlModelConfig;
+  let relayModelId: string | undefined;
+  if (unverifiedRelay) {
+    relayModelId = selectedModel || challenge.model_id || `relay-slot-${challenge.model_slot}`;
+    model = {
+      modelSlot: challenge.model_slot,
+      modelId: relayModelId,
+      modelWeightsRootHex: challenge.weights_root,
+      numLayers: 0,
+      dModel: 0,
+      quantScheme: 0,
+      minStakeStroops: 100_000_000n,
+      minStakeXlm: "10.0000",
+    };
+  } else {
+    model = await probeOpmlJudgeConfig(config, buyer.address, challenge.model_slot);
+    if (
+      model.modelSlot !== challenge.model_slot ||
+      model.modelWeightsRootHex.toLowerCase() !== challenge.weights_root.toLowerCase() ||
+      model.numLayers < 1 ||
+      model.dModel < 1 ||
+      model.quantScheme !== 1
+    )
+      throw new Error("Provider weights or dimensions differ from the on-chain model.");
+  }
   const channelConfig: ContractConfig = {
     ...config,
     opmlWorkerUrl: workerUrl,
     opmlModelSlot: model.modelSlot,
     deepseekWeightsRoot: model.modelWeightsRootHex,
+    ...(relayModelId ? { selectedRelayModel: relayModelId } : {}),
   };
   const before = await balances(channelConfig, buyer, provider);
   for (const role of ["buyer", "provider"] as const) {
@@ -193,6 +233,14 @@ export async function openChatChannel({
     price,
     opening: meta,
     before,
+    ...(unverifiedRelay
+      ? {
+          unverifiedRelay: true,
+          relayModelId,
+          bedrockModelId: challenge.bedrock_model_id,
+          bedrockRegion: bedrockRegion ?? challenge.bedrock_region,
+        }
+      : {}),
   };
 }
 
@@ -264,6 +312,8 @@ interface StreamParams {
   channel: ChatChannel;
   settings: TurnSettings;
   prior: number;
+  priorVoucher?: MppPriorVoucherPayload;
+  signal?: AbortSignal;
   messages: MppChatMessage[];
   queue: ReturnType<typeof voucherQueue>;
   update: (turn: ChatTurn) => void;
@@ -275,12 +325,19 @@ export async function streamTurn({
   settings,
   messages,
   prior,
+  priorVoucher,
+  signal,
   queue,
   update,
   status,
 }: StreamParams) {
   const { channelId, config, deposit, price, key, model } = channel;
-  const turnModel = describeOnChainModel(model);
+  const effectiveFraud = channel.unverifiedRelay ? false : settings.fraud;
+  const turnModel = describeOnChainModel(model, {
+    unverifiedRelay: channel.unverifiedRelay,
+    bedrockModelId: channel.bedrockModelId,
+    region: channel.bedrockRegion,
+  });
   const turn: ChatTurn = {
     prompt: messages[messages.length - 1].content,
     streamId: "",
@@ -295,15 +352,18 @@ export async function streamTurn({
     messages,
     channelId,
     priorChannelTokens: prior,
+    priorVoucher,
+    model: channel.unverifiedRelay ? channel.relayModelId : undefined,
     clientEd25519PkHex: getKeypairEd25519PkHex(key),
     depositStroops: deposit,
     pricePerTokenStroops: price,
     maxNewTokens: settings.maxTokens,
     voucherCadenceTokens: settings.cadence,
-    simulateFraud: settings.fraud,
+    simulateFraud: effectiveFraud,
     fraudLayer: settings.layer,
     fraudRow: settings.row,
     fraudDeltaQ10: 500,
+    signal,
     onMeta(m) {
       if (
         m.channel_id !== Number(channelId) ||
@@ -311,9 +371,9 @@ export async function streamTurn({
         m.price_per_token_stroops !== Number(price) ||
         m.deposit_stroops !== Number(deposit) ||
         m.model_slot !== channel.model.modelSlot ||
-        m.weights_root !== channel.model.modelWeightsRootHex ||
+        m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase() ||
         m.voucher_cadence_tokens !== settings.cadence ||
-        m.simulate_fraud !== settings.fraud ||
+        Boolean(m.simulate_fraud) !== effectiveFraud ||
         !m.stream_id ||
         m.max_new_tokens > settings.maxTokens
       )
@@ -342,6 +402,7 @@ export async function streamTurn({
     },
   });
   const total = prior + turn.tokens;
+  const expectedLayers = channel.unverifiedRelay ? 0 : channel.model.numLayers;
   if (
     !meta ||
     !receipt ||
@@ -352,16 +413,17 @@ export async function streamTurn({
     receipt.channel_cumulative_tokens !== total ||
     receipt.prior_channel_tokens !== prior ||
     receipt.tokens_streamed !== total ||
-    receipt.bait_and_switch_tampered !== settings.fraud ||
-    (settings.fraud &&
+    Boolean(receipt.bait_and_switch_tampered) !== effectiveFraud ||
+    (effectiveFraud &&
       (receipt.tampered_layer !== settings.layer || receipt.tampered_row !== settings.row)) ||
     BigInt(receipt.turn_amount_stroops) !== BigInt(turn.tokens) * price ||
     BigInt(receipt.cumulative_amount_stroops) !== BigInt(total) * price ||
     receipt.channel_cumulative_amount_stroops !== receipt.cumulative_amount_stroops ||
-    receipt.weights_root !== meta.weights_root ||
+    receipt.weights_root.toLowerCase() !== meta.weights_root.toLowerCase() ||
     receipt.model_slot !== meta.model_slot ||
-    receipt.layer_hashes.length !== channel.model.numLayers ||
-    !/^[a-f0-9]{64}$/.test(receipt.trace_root) ||
+    !Array.isArray(receipt.layer_hashes) ||
+    receipt.layer_hashes.length !== expectedLayers ||
+    !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
     receipt.full_text !== turn.answer.trim() ||
     receipt.response_hash !== (await sha256Hex(receipt.full_text))
   )

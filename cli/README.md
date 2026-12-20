@@ -33,6 +33,14 @@ node dist/index.js stream \
   --simulate-fraud \
   --prompt "Audit a Soroban transfer function missing require_auth()."
 
+# Stream via a Tier B Amazon Bedrock multi-model relay (`UNVERIFIED_RELAY`)
+node dist/index.js stream \
+  --provider http://127.0.0.1:8090 \
+  --model deepseek-v3.2 \
+  --budget 2 \
+  --max-tokens 128 \
+  --prompt "Summarize Stellar Protocol 30 MPP channels."
+
 # Inspect an existing channel on Stellar Testnet
 node dist/index.js channel --id 10
 
@@ -85,10 +93,17 @@ Drop this `opencode.json` into your project directory (or `~/.config/opencode/op
 
 ### Who can use the proxy
 
-Every request can spend the channel deposit. The proxy listens on `127.0.0.1` and refuses requests from other websites.
+Every request can spend the channel deposit, and `POST /v1/mpp/topup` can spend XLM directly from the wallet. The proxy listens on `127.0.0.1` and refuses cross-origin requests from other websites (including arbitrary `localhost:*` ports and `*.localhost` subdomains) by default.
 
-- `--allow-origin https://app.example` lets a web page on that origin call it. Pages on `localhost` are always allowed.
-- `--api-key <key>` makes clients send `Authorization: Bearer <key>`. It is required when `--host` is not a loopback address.
+- `--cors-origin https://app.example` (alias: `--allow-origin`) explicitly allows a web origin to call the proxy. Exact same-origin requests are always allowed; with `--api-key`, strict loopback origins (`localhost`, `127.0.0.1`, `::1`, no `*.localhost`) are also allowed once authenticated.
+- `--api-key <key>` makes clients send `Authorization: Bearer <key>`. It is required when `--host` is not a loopback address, and enables `POST /v1/mpp/topup`.
+- `--allow-unauthenticated-topup` explicitly enables `POST /v1/mpp/topup` without `--api-key` on loopback; `--max-topup-xlm <xlm>` caps each top-up request (default `10` XLM).
+- `--max-price <stroops>` refuses providers advertising a higher per-token price before locking any deposit.
+- `--allow-client-privacy-override` explicitly permits clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive: true` (blocked by default).
+
+### Tier B Amazon Bedrock multi-model relays (`UNVERIFIED_RELAY`)
+
+When pointed at `ml/bedrock_relay_server.py`, `starcast info`, `starcast stream --model <alias>`, and `starcast proxy` automatically discover the allowlisted Bedrock catalog (`GET /v1/models`), route per-request `model` fields over a single MPP channel, enforce per-model `max_output_tokens` and `supports_tools`, surface `usage.prompt_tokens_details.cached_tokens`, skip `opml-judge` weight checks, and refuse `--simulate-fraud` and `POST /v1/mpp/dispute` cleanly.
 
 ### Wallets and secrets
 

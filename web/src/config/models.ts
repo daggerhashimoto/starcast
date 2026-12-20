@@ -1,4 +1,24 @@
-import type { ContractConfig, MppInfoResponse, OpmlModelConfig } from "../types/soroban";
+import type {
+  ContractConfig,
+  Mpp402Challenge,
+  MppInfoResponse,
+  MppRelayModelInfo,
+  OpmlModelConfig,
+} from "../types/soroban";
+
+export function isUnverifiedRelay(
+  info:
+    | Pick<MppInfoResponse, "verification_mode" | "supports_opml_dispute" | "privacy_tier">
+    | Pick<Mpp402Challenge, "verification_mode" | "supports_opml_dispute" | "privacy_tier">
+    | null
+    | undefined,
+): boolean {
+  if (!info) return false;
+  if (info.supports_opml_dispute === false) return true;
+  if (info.verification_mode?.toLowerCase() === "unverified_relay") return true;
+  if (info.privacy_tier?.toUpperCase() === "UNVERIFIED_RELAY") return true;
+  return false;
+}
 
 export interface ModelPreset {
   slot: number;
@@ -86,6 +106,13 @@ export interface ModelDescriptor {
   dModel: number;
   quantScheme: number;
   weightsRoot: string;
+  verificationMode: "opml" | "unverified_relay";
+  supportsOpmlDispute: boolean;
+  provider?: string;
+  bedrockModelId?: string;
+  region?: string;
+  maxContextTokens?: number;
+  maxOutputTokens?: number;
 }
 
 export function describeModel(params: {
@@ -95,9 +122,47 @@ export function describeModel(params: {
   dModel?: number | null;
   quantScheme?: number | null;
   weightsRoot?: string | null;
+  unverifiedRelay?: boolean;
+  provider?: string | null;
+  bedrockModelId?: string | null;
+  region?: string | null;
+  maxContextTokens?: number | null;
+  maxOutputTokens?: number | null;
 }): ModelDescriptor {
-  const preset = findCatalogModel(params.slot);
+  const unverifiedRelay = Boolean(params.unverifiedRelay);
   const rawId = params.modelId?.trim() || "";
+  if (unverifiedRelay) {
+    const modelId = rawId || `relay-slot-${params.slot}`;
+    const name = rawId ? cleanRepoName(rawId) : `Relay Model #${params.slot}`;
+    const family = params.provider?.trim() || name.split(" ")[0] || "Relay";
+    const shortName = name.length <= 20 ? name : `${name.slice(0, 19).trim()}…`;
+    const providerLabel = params.provider?.trim();
+    const regionLabel = params.region?.trim();
+    return {
+      slot: params.slot,
+      modelId,
+      name,
+      shortName,
+      family,
+      badge: "UNVERIFIED_RELAY",
+      compactBadge: "Relay",
+      summary: [providerLabel, regionLabel, "Tier B · Unverified relay"]
+        .filter(Boolean)
+        .join(" · "),
+      numLayers: Math.max(0, params.numLayers ?? 0),
+      dModel: Math.max(0, params.dModel ?? 0),
+      quantScheme: params.quantScheme ?? 0,
+      weightsRoot: params.weightsRoot?.trim() || "",
+      verificationMode: "unverified_relay",
+      supportsOpmlDispute: false,
+      ...(providerLabel ? { provider: providerLabel } : {}),
+      ...(params.bedrockModelId ? { bedrockModelId: params.bedrockModelId } : {}),
+      ...(regionLabel ? { region: regionLabel } : {}),
+      ...(params.maxContextTokens ? { maxContextTokens: params.maxContextTokens } : {}),
+      ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+    };
+  }
+  const preset = findCatalogModel(params.slot);
   const matchesPreset =
     !!preset && (!rawId || rawId.toLowerCase() === preset.modelId.toLowerCase());
   if (preset && matchesPreset) {
@@ -110,6 +175,8 @@ export function describeModel(params: {
           ? params.quantScheme
           : preset.quantScheme,
       weightsRoot: params.weightsRoot?.trim() || preset.weightsRoot,
+      verificationMode: "opml",
+      supportsOpmlDispute: true,
     };
   }
   const modelId = rawId || `opml-slot-${params.slot}`;
@@ -137,10 +204,15 @@ export function describeModel(params: {
     dModel,
     quantScheme: params.quantScheme ?? 1,
     weightsRoot: params.weightsRoot?.trim() || "",
+    verificationMode: "opml",
+    supportsOpmlDispute: true,
   };
 }
 
-export function describeOnChainModel(model: OpmlModelConfig): ModelDescriptor {
+export function describeOnChainModel(
+  model: OpmlModelConfig,
+  options?: { unverifiedRelay?: boolean; bedrockModelId?: string; region?: string },
+): ModelDescriptor {
   return describeModel({
     slot: model.modelSlot,
     modelId: model.modelId,
@@ -148,10 +220,17 @@ export function describeOnChainModel(model: OpmlModelConfig): ModelDescriptor {
     dModel: model.dModel,
     quantScheme: model.quantScheme,
     weightsRoot: model.modelWeightsRootHex,
+    unverifiedRelay: options?.unverifiedRelay,
+    bedrockModelId: options?.bedrockModelId,
+    region: options?.region,
   });
 }
 
 export function describeGatewayInfo(info: MppInfoResponse): ModelDescriptor {
+  const unverifiedRelay = isUnverifiedRelay(info);
+  const matchingRelay = unverifiedRelay
+    ? info.models?.find((m) => m.id === info.model_id || m.alias === info.model_id)
+    : undefined;
   return describeModel({
     slot: info.model_slot,
     modelId: info.model_id,
@@ -159,6 +238,32 @@ export function describeGatewayInfo(info: MppInfoResponse): ModelDescriptor {
     dModel: info.d_model,
     quantScheme: info.quant_scheme,
     weightsRoot: info.weights_root,
+    unverifiedRelay,
+    provider: matchingRelay?.provider,
+    bedrockModelId: matchingRelay?.bedrock_model_id ?? info.bedrock_model_id,
+    region: matchingRelay?.region ?? info.bedrock_region,
+    maxContextTokens: matchingRelay?.max_context_tokens ?? info.max_model_len,
+    maxOutputTokens: matchingRelay?.max_output_tokens ?? info.max_new_tokens_cap,
+  });
+}
+
+export function describeRelayModel(
+  spec: MppRelayModelInfo,
+  info: MppInfoResponse,
+): ModelDescriptor {
+  return describeModel({
+    slot: info.model_slot,
+    modelId: spec.alias || spec.id,
+    numLayers: 0,
+    dModel: 0,
+    quantScheme: 0,
+    weightsRoot: info.weights_root,
+    unverifiedRelay: true,
+    provider: spec.provider,
+    bedrockModelId: spec.bedrock_model_id,
+    region: spec.region ?? info.bedrock_region,
+    maxContextTokens: spec.max_context_tokens ?? info.max_model_len,
+    maxOutputTokens: spec.max_output_tokens ?? info.max_new_tokens_cap,
   });
 }
 

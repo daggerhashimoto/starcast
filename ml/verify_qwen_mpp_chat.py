@@ -7,6 +7,7 @@ import json
 import secrets
 import struct
 import sys
+import time
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -141,14 +142,34 @@ def run(client):
         messages.append({"role": "assistant", "content": text.strip()})
         if i == 2:
             deposit += 20_000_000
-            sync = client.post("channel/topup", json={"channel_id": channel, "new_deposit_stroops": deposit})
+            topup_ts = int(time.time())
+            topup_preimage = (
+                b"BTSR_MPP_TOPUP01"
+                + struct.pack(">QQ", channel, topup_ts)
+                + deposit.to_bytes(16, "big", signed=True)
+            )
+            sync = client.post(
+                "channel/topup",
+                json={
+                    "channel_id": channel,
+                    "new_deposit_stroops": deposit,
+                    "client_ed25519_pk_hex": params["client_ed25519_pk_hex"],
+                },
+                headers={
+                    "x-mpp-client-pk": params["client_ed25519_pk_hex"],
+                    "x-mpp-timestamp": str(topup_ts),
+                    "x-mpp-signature": key.sign(topup_preimage).hex(),
+                },
+            )
             result = sync.raise_for_status().json()
             assert result["ok"] and result["deposit_stroops"] == deposit and result["channel_id"] == channel
             assert result["remaining_stroops"] == deposit-total*price and result["remaining_tokens"] == deposit//price-total
             print("Top-up", result)
             assert client.post("voucher", json={**final, "stream_id": receipts[0]["stream_id"]}).status_code == 400
-            assert client.post("stream", json={**payload, "client_ed25519_pk_hex": "00"*32}).status_code == 400
-            print("Cross-turn replay and key mismatch rejected")
+            # Channels are keyed by (channel_id, pk); another key cannot hijack the owner's channel
+            # and fails expected_prior_channel_tokens (!= 0) with HTTP 409.
+            assert client.post("stream", json={**payload, "client_ed25519_pk_hex": "00"*32}).status_code == 409
+            print("Cross-turn replay and per-key isolation verified")
     for receipt in receipts:
         bundle = client.get("dispute-bundle/" + receipt["stream_id"]).raise_for_status().json()
         verify_bundle(bundle, receipt)

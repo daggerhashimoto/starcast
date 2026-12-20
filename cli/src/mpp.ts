@@ -4,7 +4,7 @@
  */
 
 import type { Keypair } from "@stellar/stellar-sdk";
-import { normalizeBaseUrl } from "./config.js";
+import { validateProviderBaseUrl } from "./config.js";
 import type { OpmlFraudProofPayload } from "./stellar.js";
 import { signChannelStatusHeaders } from "./voucher.js";
 
@@ -12,6 +12,48 @@ import { signChannelStatusHeaders } from "./voucher.js";
 const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 /** Longest silence allowed inside a stream (covers strict voucher waits and trace generation). */
 const STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+const warnedInsecureOrigins = new Set<string>();
+
+function resolveProviderBaseUrl(providerUrl: string): string {
+  const { baseUrl, insecureRemoteHttp } = validateProviderBaseUrl(providerUrl);
+  if (insecureRemoteHttp) {
+    const origin = new URL(baseUrl).origin;
+    if (!warnedInsecureOrigins.has(origin)) {
+      warnedInsecureOrigins.add(origin);
+      process.stderr.write(
+        `[warning] Provider ${origin} uses plaintext HTTP over a non-loopback host; prompts, tool outputs, and signed headers are exposed in transit. Prefer https://.\n`,
+      );
+    }
+  }
+  return baseUrl;
+}
+
+async function fetchProviderNoRedirect(url: string, init: RequestInit): Promise<Response> {
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, redirect: "error" });
+  } catch (err) {
+    const causeMsg =
+      err instanceof Error && err.cause instanceof Error
+        ? err.cause.message
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    if (/redirect/i.test(causeMsg)) {
+      throw new Error(
+        `Provider attempted an HTTP redirect for ${url}; redirects are refused to prevent credential/prompt forwarding.`,
+      );
+    }
+    throw err;
+  }
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new Error(
+      `Provider responded with HTTP ${resp.status} redirect for ${url}; redirects are refused to prevent credential/prompt forwarding.`,
+    );
+  }
+  return resp;
+}
 
 /** The provider answered the stream request with an HTTP error instead of starting a stream. */
 export class MppStreamRejectedError extends Error {
@@ -378,8 +420,8 @@ export interface MppStreamHandlers {
 }
 
 export async function fetchMppInfo(providerUrl: string): Promise<MppProviderInfo> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/info`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/info`, {
     method: "GET",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -402,7 +444,7 @@ export async function probeMpp402(
   voucherCadenceTokens: number,
   model?: string,
 ): Promise<Mpp402ProbeResult> {
-  const base = normalizeBaseUrl(providerUrl);
+  const base = resolveProviderBaseUrl(providerUrl);
   const probeBody: Record<string, unknown> = {
     prompt,
     max_new_tokens: maxNewTokens,
@@ -411,7 +453,7 @@ export async function probeMpp402(
   if (model !== undefined && model.trim().length > 0) {
     probeBody.model = model.trim();
   }
-  const resp = await fetch(`${base}/api/mpp/stream`, {
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -457,8 +499,8 @@ export async function postMppVoucher(
   payload: MppVoucherPostPayload,
   signal?: AbortSignal,
 ): Promise<MppVoucherPostResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/voucher`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/voucher`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -498,8 +540,8 @@ export async function fetchMppChannelStatus(
   channelId: number | bigint,
   signer: Keypair,
 ): Promise<MppChannelStatusResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/channel/${Number(channelId)}`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/channel/${Number(channelId)}`, {
     method: "GET",
     headers: { Accept: "application/json", ...signChannelStatusHeaders(signer, channelId) },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -524,8 +566,8 @@ export async function topUpMppChannel(
   newDepositStroops: number,
   clientEd25519PkHex: string,
 ): Promise<MppTopUpResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/channel/topup`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/channel/topup`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -547,8 +589,8 @@ export async function topUpMppChannel(
 
 /** Request graceful upstream stop for an active stream while preserving its partial receipt. */
 export async function stopMppStream(providerUrl: string, streamId: string): Promise<void> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/stream/${encodeURIComponent(streamId)}/stop`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream/${encodeURIComponent(streamId)}/stop`, {
     method: "POST",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -564,8 +606,8 @@ export async function fetchMppDisputeBundle(
   providerUrl: string,
   streamId: string,
 ): Promise<MppDisputeBundle> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/dispute-bundle`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/dispute-bundle`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -597,7 +639,7 @@ export async function streamMppInference(
   streamError: MppErrorEvent | null;
   headerStreamId: string | null;
 }> {
-  const base = normalizeBaseUrl(providerUrl);
+  const base = resolveProviderBaseUrl(providerUrl);
   const body: Record<string, unknown> = {
     channel_id: params.channelId,
     client_ed25519_pk_hex: params.clientEd25519PkHex,
@@ -646,7 +688,7 @@ export async function streamMppInference(
 
   let resp: Response;
   try {
-    resp = await fetch(`${base}/api/mpp/stream`, {
+    resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

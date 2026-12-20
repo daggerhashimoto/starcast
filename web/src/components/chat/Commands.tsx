@@ -106,7 +106,7 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
         icon: "plus",
         run: () => nav.show("topup"),
       });
-      if (chat.lastTurn?.receipt)
+      if (chat.canSettle)
         commands.splice(4, 0, {
           label: chat.tampered ? "Review dispute" : "Review settlement",
           icon: "proof",

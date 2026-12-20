@@ -1,6 +1,6 @@
 export PATH := $(HOME)/.cargo/bin:$(PATH)
 
-.PHONY: test build-wasm audit-wasm check-cli check-web check-ml check-all
+.PHONY: test build-wasm audit-wasm check-typecheck check-cli check-web check-ml check-all
 
 test:
 	cargo test -- --nocapture
@@ -12,6 +12,10 @@ audit-wasm: build-wasm
 	python3 scripts/audit_wasm_no_floats.py \
 		target/wasm32v1-none/release/mpp_stream_channel.wasm \
 		target/wasm32v1-none/release/opml_judge.wasm
+
+check-typecheck:
+	cd cli && npm run typecheck
+	cd web && npx tsc --noEmit -p tsconfig.app.json && npx tsc --noEmit -p tsconfig.node.json
 
 check-cli:
 	cd cli && npm test

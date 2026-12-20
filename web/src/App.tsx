@@ -20,15 +20,18 @@ import { TxLogDrawer } from "./components/TxLogDrawer";
 import {
   hasExplicitModelSlotParam,
   loadContractConfig,
+  parseUrlConfigOverrides,
   saveContractConfig,
+  saveContractConfigPatch,
 } from "./config/contracts";
 import {
   MODEL_CATALOG,
   findCatalogModel,
+  isUnverifiedRelay,
   normalizeWorkerUrl,
   resolveModelWorkerUrl,
 } from "./config/models";
-import { fetchMppInfo } from "./lib/mpp";
+import { fetchMppInfo, fetchRelayModels } from "./lib/mpp";
 import { fetchOpmlWorkerHealth } from "./lib/opmlWorker";
 import {
   probeAiArbiter,
@@ -43,9 +46,12 @@ import {
   detectFreighter,
   fetchAccountBalance,
   fundWithFriendbot,
+  getOrCreateProviderDemoKeypair,
   getOrCreateSessionKeypair,
   getOrCreateVarialVoucherKeypair,
-  regenerateSessionKeypair,
+  initBrowserKeypairs,
+  rotateSessionKeypair,
+  verifyFreighterStatus,
 } from "./lib/wallet";
 import type {
   CartridgeProbeState,
@@ -117,7 +123,9 @@ const INITIAL_MPP_PROBE: MppProbeState = {
 };
 
 export function App() {
+  const urlOverrides = useMemo(() => parseUrlConfigOverrides(), []);
   const [config, setConfig] = useState<ContractConfig>(() => loadContractConfig());
+  const [probeNonce, setProbeNonce] = useState(0);
   const [activeView, setActiveView] = useState<MainView>("stream");
   const [panel, setPanel] = useState<Panel | null>(null);
   const [match, setMatch] = useState<Match>();
@@ -185,14 +193,26 @@ export function App() {
     sessionKeypairRef.current = getOrCreateSessionKeypair();
   }
 
+  const providerKeypairRef = useRef<Keypair | null>(null);
+  if (providerKeypairRef.current === null) {
+    providerKeypairRef.current = getOrCreateProviderDemoKeypair();
+  }
+
   const varialVoucherKeypairRef = useRef<Keypair | null>(null);
   if (varialVoucherKeypairRef.current === null) {
     varialVoucherKeypairRef.current = getOrCreateVarialVoucherKeypair();
   }
 
+  const [walletsReady, setWalletsReady] = useState(false);
+  const [providerKeypair, setProviderKeypair] = useState<Keypair>(() => providerKeypairRef.current!);
+  const [recoveryKeys, setRecoveryKeys] = useState(() => ({
+    session: sessionKeypairRef.current!,
+    extension: varialVoucherKeypairRef.current!,
+  }));
+
   const [wallet, setWallet] = useState<WalletState>(() => ({
     mode: "session",
-    address: sessionKeypairRef.current?.publicKey() ?? null,
+    address: null,
     funded: false,
     balanceXlm: null,
     balanceStroops: null,
@@ -202,6 +222,34 @@ export function App() {
     busy: false,
     error: null,
   }));
+
+  // Initialize WebCrypto-encrypted browser keypairs before opening chat recovery.
+  useEffect(() => {
+    let active = true;
+    void initBrowserKeypairs().then(
+      ({ session, provider, voucher }) => {
+        if (!active) return;
+        sessionKeypairRef.current = session;
+        providerKeypairRef.current = provider;
+        varialVoucherKeypairRef.current = voucher;
+        setProviderKeypair(provider);
+        setRecoveryKeys({ session, extension: voucher });
+        setWallet((prev) =>
+          prev.mode === "session" ? { ...prev, address: session.publicKey() } : prev,
+        );
+        setWalletsReady(true);
+      },
+      () => {
+        if (!active) return;
+        const addr = sessionKeypairRef.current?.publicKey() ?? null;
+        setWallet((prev) => (prev.mode === "session" ? { ...prev, address: addr } : prev));
+        setWalletsReady(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [bitguardProbe, setBitguardProbe] = useState<CartridgeProbeState>(INITIAL_PROBE);
   const [tinystoryProbe, setTinystoryProbe] = useState<CartridgeProbeState>(INITIAL_PROBE);
@@ -232,6 +280,7 @@ export function App() {
 
   // Initial wallet balance check + Varial (Freighter) detection
   useEffect(() => {
+    if (!walletsReady) return;
     let active = true;
     const addr = sessionKeypairRef.current?.publicKey() ?? null;
     if (addr) {
@@ -244,7 +293,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [config.rpcUrl, refreshBalanceForAddress]);
+  }, [walletsReady, config.rpcUrl, refreshBalanceForAddress]);
 
   // A slow RPC must not delay the provider availability or price display.
   // Probe every configured provider endpoint in parallel so the model switcher shows live status per model.
@@ -263,12 +312,20 @@ export function App() {
     for (const url of urls) {
       void fetchMppInfo(url).then(
         (mppInfo) => {
+          const relay = isUnverifiedRelay(mppInfo);
           apply((prev) => {
             const endpoints = {
               ...(prev.endpoints ?? {}),
-              [url]: { loading: false, checked: true, info: mppInfo, error: null },
+              [url]: {
+                loading: false,
+                checked: true,
+                info: mppInfo,
+                error: null,
+                ...(relay && mppInfo.models?.length ? { v1Models: mppInfo.models } : {}),
+              },
             };
-            const isActive = url === resolveModelWorkerUrl(configRef.current, configRef.current.opmlModelSlot);
+            const isActive =
+              url === resolveModelWorkerUrl(configRef.current, configRef.current.opmlModelSlot);
             return {
               ...prev,
               endpoints,
@@ -277,7 +334,31 @@ export function App() {
                 : {}),
             };
           });
-          if (mppInfo.ready && Number.isInteger(mppInfo.model_slot) && mppInfo.model_slot > 0) {
+          if (relay) {
+            void fetchRelayModels(url).then(
+              (v1Models) => {
+                if (!v1Models.length) return;
+                apply((prev) => {
+                  const existing = prev.endpoints?.[url];
+                  if (!existing) return prev;
+                  return {
+                    ...prev,
+                    endpoints: {
+                      ...(prev.endpoints ?? {}),
+                      [url]: { ...existing, v1Models },
+                    },
+                  };
+                });
+              },
+              () => {
+                // Non-fatal: info.models fallback remains available.
+              },
+            );
+          } else if (
+            mppInfo.ready &&
+            Number.isInteger(mppInfo.model_slot) &&
+            mppInfo.model_slot > 0
+          ) {
             void probeOpmlJudgeConfig(cfg, undefined, mppInfo.model_slot).then(
               (modelCfg) => {
                 setOpmlProbe((prev) => ({
@@ -291,6 +372,7 @@ export function App() {
             );
           }
           if (
+            !relay &&
             url === activeUrl &&
             !slotPinnedRef.current &&
             mppInfo.ready &&
@@ -449,12 +531,20 @@ export function App() {
   const mppProbeKey = useMemo(
     () =>
       JSON.stringify([
+        probeNonce,
         config.rpcUrl,
         config.networkPassphrase,
         config.mppChannelId,
         ...collectWorkerUrls(config).sort(),
       ]),
-    [config.rpcUrl, config.networkPassphrase, config.mppChannelId, config.opmlWorkerUrl, config.modelEndpoints],
+    [
+      probeNonce,
+      config.rpcUrl,
+      config.networkPassphrase,
+      config.mppChannelId,
+      config.opmlWorkerUrl,
+      config.modelEndpoints,
+    ],
   );
   useEffect(() => {
     runMppProbe(configRef.current);
@@ -464,6 +554,7 @@ export function App() {
   const opmlProbeKey = useMemo(
     () =>
       JSON.stringify([
+        probeNonce,
         config.rpcUrl,
         config.networkPassphrase,
         config.opmlJudgeId,
@@ -471,7 +562,15 @@ export function App() {
         config.opmlWorkerUrl,
         archive,
       ]),
-    [config.rpcUrl, config.networkPassphrase, config.opmlJudgeId, config.aiArbiterId, config.opmlWorkerUrl, archive],
+    [
+      probeNonce,
+      config.rpcUrl,
+      config.networkPassphrase,
+      config.opmlJudgeId,
+      config.aiArbiterId,
+      config.opmlWorkerUrl,
+      archive,
+    ],
   );
   useEffect(() => {
     runOpmlProbe(configRef.current, archive);
@@ -638,9 +737,10 @@ export function App() {
     [config.rpcUrl, refreshBalanceForAddress],
   );
 
-  const handleRotateSessionWallet = useCallback(() => {
-    const kp = regenerateSessionKeypair();
+  const handleRotateSessionWallet = useCallback(async () => {
+    const kp = await rotateSessionKeypair();
     sessionKeypairRef.current = kp;
+    setRecoveryKeys((prev) => ({ ...prev, session: kp }));
     const addr = kp.publicKey();
     setWallet((prev) => ({
       ...prev,
@@ -746,8 +846,7 @@ export function App() {
     saveContractConfig(normalized);
     configRef.current = normalized;
     setConfig(normalized);
-    runMppProbe(normalized);
-    runOpmlProbe(normalized, archive);
+    setProbeNonce((n) => n + 1);
   };
 
   const handleSelectModel = useCallback(
@@ -770,12 +869,25 @@ export function App() {
           opmlModelSlot: slot,
           deepseekWeightsRoot: nextRoot,
         };
-        saveContractConfig(next);
+        saveContractConfigPatch({
+          opmlModelSlot: slot,
+          deepseekWeightsRoot: nextRoot,
+        });
         return next;
       });
     },
     [opmlProbe.slotModels, mppProbe.endpoints],
   );
+
+  const handleSelectRelayModel = useCallback((modelId: string) => {
+    const cleaned = modelId.trim();
+    if (!cleaned) return;
+    setConfig((prev) => {
+      if (prev.selectedRelayModel === cleaned) return prev;
+      saveContractConfigPatch({ selectedRelayModel: cleaned });
+      return { ...prev, selectedRelayModel: cleaned };
+    });
+  }, []);
 
   const handleSetModelEndpoint = useCallback((slot: number, rawUrl: string) => {
     if (!Number.isInteger(slot) || slot < 1) return;
@@ -795,7 +907,9 @@ export function App() {
         ...(hasAny ? { modelEndpoints: nextEndpoints } : { modelEndpoints: undefined }),
       };
       if (!hasAny) delete next.modelEndpoints;
-      saveContractConfig(next);
+      saveContractConfigPatch({
+        modelEndpoints: hasAny ? nextEndpoints : undefined,
+      });
       return next;
     });
   }, []);
@@ -808,17 +922,18 @@ export function App() {
   const refreshBalance = () => refreshBalanceForAddress(wallet.address, config.rpcUrl);
   const chat = useChats({
     config,
+    urlOverrides,
+    walletsReady,
+    providerKeypair,
     wallet,
     mppProbe: effectiveMppProbe,
     opmlProbe: effectiveOpmlProbe,
     onSelectModel: handleSelectModel,
+    onSelectRelayModel: handleSelectRelayModel,
     onSetModelEndpoint: handleSetModelEndpoint,
     getSignerOrAutoFund,
     getVoucherKeypair,
-    recoveryKeys: {
-      session: sessionKeypairRef.current,
-      extension: varialVoucherKeypairRef.current,
-    },
+    recoveryKeys,
     onRestore(buyer, entries) {
       if (entries.length) setTxLog(entries);
       if (buyer?.mode === "freighter") {
@@ -828,8 +943,30 @@ export function App() {
           address: buyer.address,
           balanceXlm: null,
           balanceStroops: null,
+          networkMatch: false,
         }));
-        void refreshBalanceForAddress(buyer.address, config.rpcUrl);
+        void refreshBalanceForAddress(buyer.address, configRef.current.rpcUrl);
+        void verifyFreighterStatus(buyer.address, configRef.current.networkPassphrase).then(
+          (status) => {
+            setWallet((prev) => {
+              if (prev.mode !== "freighter" || prev.address !== buyer.address) return prev;
+              const error = !status.connected
+                ? "Varial (Freighter) extension not detected. Reconnect before settling."
+                : !status.networkMatch
+                  ? `Varial (Freighter) is currently connected to ${status.network ?? "another network"}. Switch Varial to Stellar TESTNET to submit transactions.`
+                  : !status.addressMatch
+                    ? "Varial (Freighter) is unlocked to a different address than the recovered channel."
+                    : null;
+              return {
+                ...prev,
+                freighterAvailable: status.connected,
+                freighterNetwork: status.network,
+                networkMatch: status.connected && status.networkMatch && status.addressMatch,
+                error,
+              };
+            });
+          },
+        );
       }
     },
     onBalanceRefresh: refreshBalance,
@@ -928,7 +1065,7 @@ export function App() {
       setMatch(hit);
     },
     settle: () => {
-      const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastTurn?.receipt;
+      const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastReceipt;
       if (!receipt || chat.busy || wallet.busy) return;
       setPanel(null);
       chat.settle(receipt);
@@ -965,7 +1102,7 @@ export function App() {
     window.addEventListener("keydown", shortcuts);
     return () => window.removeEventListener("keydown", shortcuts);
   }, [activeView, busy, panel, newChat, searchChats]);
-  if (!chat.storage.ready)
+  if (!walletsReady || !chat.storage.ready)
     return (
       <div ref={app} className="sc-loading" role="status">
         <Star size={38} />
@@ -1048,6 +1185,7 @@ export function App() {
           ) : panel === "config" ? (
             <ContractConfigDrawer
               config={config}
+              urlOverrides={urlOverrides}
               onClose={() => setPanel(null)}
               onSave={handleSaveConfig}
               mpp={effectiveMppProbe}
@@ -1081,7 +1219,7 @@ export function App() {
             />
           ) : panel ? (
             <ChatPanels
-              key={panel === "dispute" ? "settings" : panel}
+              key={panel === "dispute" || panel === "settings" ? `settings-${chat.current.id}` : panel}
               panel={panel}
               nav={nav}
               chat={chat}

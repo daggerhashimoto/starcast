@@ -201,8 +201,8 @@ export function WalletSheet({
         <h3>{session ? "This browser holds your key" : "Freighter holds your key"}</h3>
         <p>
           {session
-            ? "This wallet is for Testnet. Starcast can request free test XLM before your first message."
-            : "Connect Freighter on Stellar Testnet and approve the deposit in your wallet. This tab signs vouchers with a separate session key."}
+            ? "This wallet is for Testnet. Starcast encrypts the key in this browser and can request free test XLM before your first message."
+            : "Connect Freighter on Stellar Testnet and approve the deposit in your wallet. This tab signs vouchers with an in-memory session key—settle before reloading or closing."}
         </p>
       </div>
       {session ? (

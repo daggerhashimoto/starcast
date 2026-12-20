@@ -5,12 +5,18 @@ import { providerRate } from "../../lib/mpp";
 import { replyCap } from "../../lib/mppChat";
 import {
   formatStroopsToXlm as xlm,
+  isValidEndpointUrl,
   stellarExpertAccountUrl,
   truncateId,
 } from "../../config/contracts";
-import { describeGatewayInfo, normalizeWorkerUrl } from "../../config/models";
+import { describeGatewayInfo, describeRelayModel, normalizeWorkerUrl } from "../../config/models";
 import type { ChatController, ModelOption } from "../../lib/useChats";
-import type { MppProbeState, OpmlProbeState, WalletState } from "../../types/soroban";
+import type {
+  MppProbeState,
+  MppRelayModelInfo,
+  OpmlProbeState,
+  WalletState,
+} from "../../types/soroban";
 import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet, TxLink } from "../Controls";
 import { Icon } from "../Icon";
 import { amount, ChatError } from "./Composer";
@@ -29,7 +35,7 @@ interface Props {
 }
 
 function Channel({ chat, nav, wallet }: Props) {
-  const { channel, settlement, vouchers, turns } = chat.current;
+  const { channel, settlement, expiredRefund, vouchers, turns } = chat.current;
   if (!channel) return null;
   return (
     <>
@@ -39,17 +45,22 @@ function Channel({ chat, nav, wallet }: Props) {
       </div>
       <div className="sc-ticket">
         <h3>
-          {xlm(chat.remaining)} <small>XLM {chat.closed ? "unspent" : "left"}</small>
+          {xlm(expiredRefund ? channel.deposit : chat.remaining)}{" "}
+          <small>
+            XLM {expiredRefund ? "refunded" : chat.closed ? "unspent" : "left"}
+          </small>
         </h3>
         <progress
           max={Number(chat.deposit)}
-          value={Number(chat.spent)}
+          value={Number(expiredRefund ? 0n : chat.spent)}
           aria-label="Deposit spent"
         />
       </div>
       <dl>
         <Fact label="Model">
-          {chat.activeModel.name} · Slot #{channel.model.modelSlot}
+          {chat.isRelay
+            ? `${chat.activeModel.name} · UNVERIFIED_RELAY`
+            : `${chat.activeModel.name} · Slot #${channel.model.modelSlot}`}
         </Fact>
         <Fact label="Total deposit">{xlm(chat.deposit)} XLM</Fact>
         <Fact label="Metered cost">{xlm(chat.spent)} XLM</Fact>
@@ -77,21 +88,54 @@ function Channel({ chat, nav, wallet }: Props) {
             </button>
             <button
               className="sc-primary"
-              disabled={chat.busy || wallet.busy || !chat.lastTurn?.receipt}
+              disabled={chat.busy || wallet.busy || !chat.canSettle}
               onClick={() => nav.show("settle")}
             >
               {chat.tampered ? "Dispute" : "Review settlement"} <Icon name="send" size={16} />
             </button>
           </div>
-          {!chat.lastTurn?.receipt && (
-            <p className="sc-small">Finish a reply to get a valid receipt before settling.</p>
+          {!chat.canSettle && (
+            <p className="sc-small">
+              Finish a reply to get a valid receipt before settling, or use emergency refund once
+              the channel TTL expires.
+            </p>
           )}
           <ChatError chat={chat} nav={nav} />
+          <details className="sc-disclosure" open={!chat.canSettle}>
+            <summary>
+              Emergency refund (expired channel)
+              <Icon name="down" size={15} />
+            </summary>
+            <p className="sc-small">
+              If a provider becomes unreachable before issuing a receipt, the buyer can reclaim the
+              full deposit on Stellar Testnet once the channel’s TTL expires.
+            </p>
+            <button
+              type="button"
+              className="sc-button"
+              disabled={chat.busy || wallet.busy}
+              onClick={() => void chat.emergencyRefund()}
+            >
+              <Icon name="returned" size={15} />
+              {chat.busy ? "Refunding…" : "Claim emergency refund"}
+            </button>
+          </details>
           <Notice>
             Keep this tab open until settlement. Closing the tab clears the vouchers needed to close
             this channel.
           </Notice>
         </>
+      )}
+      {expiredRefund && (
+        <div className="sc-stack">
+          <Notice>
+            <strong>Expired · Full deposit refunded.</strong>{" "}
+            {xlm(expiredRefund.result.depositStroops)} XLM returned to the buyer wallet.
+          </Notice>
+          <button className="sc-primary" onClick={nav.newChat}>
+            New chat <Icon name="compose" size={16} />
+          </button>
+        </div>
       )}
       {settlement && (
         <button className="sc-primary" onClick={() => nav.go("settlement")}>
@@ -129,28 +173,48 @@ function optionStatusLabel(option: ModelOption, pinned: boolean) {
 function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
   const channel = chat.current.channel;
   const [pendingSlot, setPendingSlot] = useState<number | null>(null);
+  const [pendingRelayId, setPendingRelayId] = useState<string | null>(null);
   const [editingUrl, setEditingUrl] = useState(false);
   const [urlDraft, setUrlDraft] = useState("");
   const [urlError, setUrlError] = useState("");
   const endpointRef = useRef<HTMLDivElement>(null);
+  const radioGroupRef = useRef<HTMLDivElement>(null);
 
+  const showRelayCatalog = chat.isRelay && chat.relayModels.length > 0 && !!chat.info;
   const activeOption = chat.modelOptions.find((m) => m.selected) ?? chat.modelOptions[0];
   const pendingOption =
-    pendingSlot !== null ? (chat.modelOptions.find((m) => m.slot === pendingSlot) ?? null) : null;
+    !showRelayCatalog && pendingSlot !== null
+      ? (chat.modelOptions.find((m) => m.slot === pendingSlot) ?? null)
+      : null;
+  const pendingRelay =
+    showRelayCatalog && pendingRelayId !== null
+      ? (chat.relayModels.find((m) => m.id === pendingRelayId) ?? null)
+      : null;
   const inspected = pendingOption ?? activeOption;
 
   useEffect(() => {
     if (!channel && pendingSlot !== null) setPendingSlot(null);
-  }, [channel, pendingSlot]);
+    if (!channel && pendingRelayId !== null) setPendingRelayId(null);
+  }, [channel, pendingSlot, pendingRelayId]);
 
   useEffect(() => {
     setEditingUrl(false);
     setUrlError("");
-  }, [inspected?.slot]);
+  }, [inspected?.slot, pendingRelayId]);
 
   if (!inspected) return null;
 
-  const { descriptor, onChain, liveInfo, endpointInfo } = inspected;
+  const inspectedRelaySpec: MppRelayModelInfo | undefined = showRelayCatalog
+    ? (pendingRelay ??
+      chat.relayModels.find((m) => m.id === chat.selectedRelayModel) ??
+      chat.relayModels[0])
+    : undefined;
+  const descriptor =
+    showRelayCatalog && inspectedRelaySpec && chat.info
+      ? describeRelayModel(inspectedRelaySpec, chat.info)
+      : inspected.descriptor;
+  const isUnverified = descriptor.verificationMode === "unverified_relay" || chat.isRelay;
+  const { onChain, liveInfo, endpointInfo } = inspected;
   const slot = inspected.slot;
   const layers = descriptor.numLayers;
   const dModel = descriptor.dModel;
@@ -160,6 +224,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
     descriptor.weightsRoot ??
     chat.config.deepseekWeightsRoot;
   const onChainVerified =
+    !isUnverified &&
     !!onChain &&
     !!liveInfo &&
     onChain.modelSlot === liveInfo.model_slot &&
@@ -174,17 +239,31 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
     !!mppProbe.mppInfo &&
     normalizeWorkerUrl(channel!.config.opmlWorkerUrl) !==
       normalizeWorkerUrl(chat.config.opmlWorkerUrl);
-  const available = providerRate(liveInfo) > 0n;
-  const status = optionStatusLabel(inspected, pinned);
+  const available = isUnverified ? chat.price > 0n : providerRate(liveInfo) > 0n;
+  const status = isUnverified ? "Relay ready" : optionStatusLabel(inspected, pinned);
   const mismatchModel =
-    inspected.status === "mismatch" && endpointInfo ? describeGatewayInfo(endpointInfo) : null;
-  const rateText = inspected.priceStroops
-    ? `${xlm(inspected.priceStroops)} XLM`
-    : inspected.status === "checking"
-      ? "Checking…"
-      : mismatchModel
-        ? `Slot #${mismatchModel.slot} live`
-        : "Unavailable";
+    !isUnverified && inspected.status === "mismatch" && endpointInfo
+      ? describeGatewayInfo(endpointInfo)
+      : null;
+  const relayPriceStroops =
+    inspectedRelaySpec?.price_per_token_stroops &&
+    Number.isSafeInteger(inspectedRelaySpec.price_per_token_stroops) &&
+    inspectedRelaySpec.price_per_token_stroops > 0
+      ? BigInt(inspectedRelaySpec.price_per_token_stroops)
+      : chat.price > 0n
+        ? chat.price
+        : null;
+  const rateText = isUnverified
+    ? relayPriceStroops
+      ? `${xlm(relayPriceStroops)} XLM`
+      : "Unavailable"
+    : inspected.priceStroops
+      ? `${xlm(inspected.priceStroops)} XLM`
+      : inspected.status === "checking"
+        ? "Checking…"
+        : mismatchModel
+          ? `Slot #${mismatchModel.slot} live`
+          : "Unavailable";
   const command = `node cli/dist/index.js stream \\
   --provider "\${SC_PROVIDER:?}" \\
   --budget ${amount(chat.deposit)} --max-tokens ${chat.current.settings.maxTokens} \\
@@ -204,6 +283,40 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
     }
   }
 
+  function handleRelayClick(spec: MppRelayModelInfo) {
+    if (chat.busy) return;
+    if (!channel) {
+      setPendingRelayId(null);
+      chat.selectRelayModel(spec.id);
+      return;
+    }
+    if (spec.id === chat.selectedRelayModel) {
+      setPendingRelayId(null);
+    } else {
+      setPendingRelayId(spec.id);
+    }
+  }
+
+  function handleRadioGroupKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!["ArrowDown", "ArrowUp", "ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const radios = Array.from(
+      radioGroupRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]:not(:disabled)') ??
+        [],
+    );
+    if (!radios.length) return;
+    e.preventDefault();
+    const index = radios.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      e.key === "Home"
+        ? 0
+        : e.key === "End"
+          ? radios.length - 1
+          : ((index < 0 ? 0 : index) + (/Down|Right/.test(e.key) ? 1 : -1) + radios.length) %
+            radios.length;
+    radios[next].focus();
+    radios[next].click();
+  }
+
   function startEditingUrl(scroll = false) {
     setUrlDraft(inspected.workerUrl);
     setUrlError("");
@@ -217,9 +330,9 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
 
   function saveUrl() {
     const trimmed = urlDraft.trim();
-    if (trimmed && !/^https?:\/\/\S+$/i.test(trimmed)) {
+    if (trimmed && !isValidEndpointUrl(trimmed)) {
       setUrlError(
-        "Enter a full http:// or https:// provider URL, or leave blank for the shared default.",
+        "Enter an https:// URL (or http://localhost for local testing), or leave blank for the shared default.",
       );
       return;
     }
@@ -231,73 +344,132 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
   return (
     <>
       <div className="sc-model-picker">
-        <div className="sc-model-list" role="radiogroup" aria-label="Choose model">
-          {chat.modelOptions.map((option) => {
-            const isPending = pendingOption?.slot === option.slot;
-            return (
-              <button
-                key={option.slot}
-                type="button"
-                role="radio"
-                className="sc-model-option"
-                aria-checked={option.selected}
-                data-pending={isPending ? "true" : undefined}
-                disabled={chat.busy}
-                onClick={() => handleOptionClick(option)}
-              >
-                <span className="sc-model-main">
-                  <span className="sc-model-title">
-                    <strong>{option.descriptor.name}</strong>
-                    <span
-                      className={option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"}
-                    >
-                      {option.boundToChannel
-                        ? `Channel · Slot #${option.slot}`
-                        : `Slot #${option.slot}`}
-                    </span>
-                  </span>
-                  <span className="sc-model-meta">
-                    {option.descriptor.summary} · {option.descriptor.numLayers}L
-                  </span>
-                </span>
-                <span className="sc-model-state">
-                  <span
-                    className={
-                      option.status === "ready"
-                        ? "sc-model-status is-ready"
-                        : option.status === "mismatch"
-                          ? "sc-model-status is-warn"
-                          : option.status === "offline"
-                            ? "sc-model-status is-off"
-                            : "sc-model-status"
-                    }
+        <div
+          ref={radioGroupRef}
+          className="sc-model-list"
+          role="radiogroup"
+          aria-label="Choose model"
+          onKeyDown={handleRadioGroupKeyDown}
+        >
+          {showRelayCatalog
+            ? chat.relayModels.map((spec) => {
+                const desc = describeRelayModel(spec, chat.info!);
+                const isSelected = spec.id === chat.selectedRelayModel;
+                const isBound = Boolean(channel && isSelected);
+                const isPending = pendingRelay?.id === spec.id;
+                const specPrice =
+                  spec.price_per_token_stroops &&
+                  Number.isSafeInteger(spec.price_per_token_stroops) &&
+                  spec.price_per_token_stroops > 0
+                    ? BigInt(spec.price_per_token_stroops)
+                    : chat.price > 0n
+                      ? chat.price
+                      : null;
+                return (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    role="radio"
+                    className="sc-model-option"
+                    aria-checked={isSelected}
+                    data-pending={isPending ? "true" : undefined}
+                    disabled={chat.busy}
+                    onClick={() => handleRelayClick(spec)}
                   >
-                    <i
-                      className={
-                        option.status === "ready"
-                          ? "sc-led"
-                          : option.status === "mismatch"
-                            ? "sc-led is-warn"
-                            : "sc-led is-off"
-                      }
-                    />
-                    {option.status === "ready"
-                      ? option.priceStroops
-                        ? `${xlm(option.priceStroops)} XLM`
-                        : "Ready"
-                      : option.status === "checking"
-                        ? "Checking…"
-                        : option.status === "mismatch" && option.endpointInfo
-                          ? `Slot #${option.endpointInfo.model_slot} live`
-                          : "Offline"}
-                  </span>
-                  {option.hasCustomEndpoint && (
-                    <small className="sc-model-endpoint-tag">Custom URL</small>
-                  )}
-                </span>
-              </button>
-            );
-          })}
+                    <span className="sc-model-main">
+                      <span className="sc-model-title">
+                        <strong>{desc.name}</strong>
+                        <span className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}>
+                          {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
+                        </span>
+                      </span>
+                      <span className="sc-model-meta">
+                        {desc.summary}
+                        {desc.maxContextTokens
+                          ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
+                          : ""}
+                      </span>
+                    </span>
+                    <span className="sc-model-state">
+                      <span className="sc-model-status is-ready">
+                        <i className="sc-led" />
+                        {specPrice ? `${xlm(specPrice)} XLM` : "Ready"}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })
+            : chat.modelOptions.map((option) => {
+                const isPending = pendingOption?.slot === option.slot;
+                return (
+                  <button
+                    key={option.slot}
+                    type="button"
+                    role="radio"
+                    className="sc-model-option"
+                    aria-checked={option.selected}
+                    data-pending={isPending ? "true" : undefined}
+                    disabled={chat.busy}
+                    onClick={() => handleOptionClick(option)}
+                  >
+                    <span className="sc-model-main">
+                      <span className="sc-model-title">
+                        <strong>{option.descriptor.name}</strong>
+                        <span
+                          className={
+                            option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
+                          }
+                        >
+                          {option.boundToChannel
+                            ? `Channel · Slot #${option.slot}`
+                            : `Slot #${option.slot}`}
+                        </span>
+                      </span>
+                      <span className="sc-model-meta">
+                        {option.descriptor.summary}
+                        {option.descriptor.numLayers > 0
+                          ? ` · ${option.descriptor.numLayers}L`
+                          : ""}
+                      </span>
+                    </span>
+                    <span className="sc-model-state">
+                      <span
+                        className={
+                          option.status === "ready"
+                            ? "sc-model-status is-ready"
+                            : option.status === "mismatch"
+                              ? "sc-model-status is-warn"
+                              : option.status === "offline"
+                                ? "sc-model-status is-off"
+                                : "sc-model-status"
+                        }
+                      >
+                        <i
+                          className={
+                            option.status === "ready"
+                              ? "sc-led"
+                              : option.status === "mismatch"
+                                ? "sc-led is-warn"
+                                : "sc-led is-off"
+                          }
+                        />
+                        {option.status === "ready"
+                          ? option.priceStroops
+                            ? `${xlm(option.priceStroops)} XLM`
+                            : "Ready"
+                          : option.status === "checking"
+                            ? "Checking…"
+                            : option.status === "mismatch" && option.endpointInfo
+                              ? `Slot #${option.endpointInfo.model_slot} live`
+                              : "Offline"}
+                      </span>
+                      {option.hasCustomEndpoint && (
+                        <small className="sc-model-endpoint-tag">Custom URL</small>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
         </div>
         {channel && pendingOption && (
           <div className="sc-model-handoff" role="region" aria-label="Switch model for new chat">
@@ -346,7 +518,53 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
             </div>
           </div>
         )}
-        {channel && !pendingOption && (
+        {channel && pendingRelay && chat.info && (
+          <div className="sc-model-handoff" role="region" aria-label="Switch model for new chat">
+            <strong>Switch to {describeRelayModel(pendingRelay, chat.info).name}?</strong>
+            <p>
+              Channel #{String(channel.channelId)} is locked to {chat.activeModel.shortName}. Start
+              a fresh chat or branch this conversation onto a new channel.
+            </p>
+            <div className="sc-row">
+              <button
+                type="button"
+                className="sc-primary"
+                disabled={chat.busy}
+                onClick={() => {
+                  chat.newChatWithRelayModel(pendingRelay.id);
+                  setPendingRelayId(null);
+                  nav.go("stream");
+                }}
+              >
+                New chat
+                <Icon name="compose" size={15} />
+              </button>
+              {chat.current.turns.length > 0 && (
+                <button
+                  type="button"
+                  className="sc-button"
+                  disabled={chat.busy}
+                  onClick={() => {
+                    chat.branchWithRelayModel(pendingRelay.id);
+                    setPendingRelayId(null);
+                    nav.go("stream");
+                  }}
+                >
+                  Branch thread
+                  <Icon name="branch" size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="sc-text-action"
+                onClick={() => setPendingRelayId(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {channel && !pendingOption && !pendingRelay && (
           <p className="sc-small">
             Channel #{String(channel.channelId)} stays on {chat.activeModel.shortName}. Select
             another model above to start or branch a new chat.
@@ -411,7 +629,9 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
         <div className="sc-split">
           <div className="sc-model-heading-row">
             <h3>{descriptor.name}</h3>
-            {onChainVerified ? (
+            {isUnverified ? (
+              <span className="sc-model-badge">UNVERIFIED_RELAY</span>
+            ) : onChainVerified ? (
               <span className="sc-model-badge is-verified">Verified on-chain</span>
             ) : onChain ? (
               <span className="sc-model-badge">Registered on-chain</span>
@@ -424,24 +644,38 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
             {status}
           </span>
         </div>
-        <p className="sc-mono sc-model-id">{descriptor.modelId}</p>
+        <p className="sc-mono sc-model-id">{descriptor.bedrockModelId ?? descriptor.modelId}</p>
         <dl className="sc-model-specs">
           <div className="sc-model-spec">
             <dt>Price / token</dt>
             <dd>{rateText}</dd>
           </div>
           <div className="sc-model-spec">
-            <dt>Architecture</dt>
+            <dt>{isUnverified ? "Verification" : "Architecture"}</dt>
             <dd>
-              Slot #{slot} · {layers}L · d={dModel}
+              {isUnverified
+                ? [
+                    "Tier B · Unverified relay",
+                    descriptor.region,
+                    descriptor.maxContextTokens
+                      ? `${Math.round(descriptor.maxContextTokens / 1000)}k ctx`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : `Slot #${slot} · ${layers}L · d=${dModel}`}
             </dd>
           </div>
           <div className="sc-model-spec">
-            <dt>GPU</dt>
-            <dd>{liveInfo?.gpu_name || "Unavailable"}</dd>
+            <dt>{isUnverified ? "Backend" : "GPU"}</dt>
+            <dd>
+              {isUnverified
+                ? liveInfo?.gpu_name || descriptor.provider || "Amazon Bedrock"
+                : liveInfo?.gpu_name || "Unavailable"}
+            </dd>
           </div>
           <div className="sc-model-spec">
-            <dt>{onChain ? "On-chain root" : "Expected root"}</dt>
+            <dt>{isUnverified ? "Relay root" : onChain ? "On-chain root" : "Expected root"}</dt>
             <dd>
               <span title={root}>{root ? truncateId(root) : "Unavailable"}</span>
               {root && <CopyButton value={root} label="Copy weights root" />}
@@ -555,8 +789,9 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
           <Icon name="down" size={16} />
         </summary>
         <p>
-          Each receipt commits {layers} layer hashes (up to 256 context tokens). After building the
-          CLI, run this from the repository root to open a separate Testnet channel.
+          {isUnverified
+            ? "Each Tier B relay receipt commits SHA-256 prompt and response hashes (no OPML layer trace). After building the CLI, run this from the repository root to open a separate Testnet channel."
+            : `Each receipt commits ${layers} layer hashes (up to 256 context tokens). After building the CLI, run this from the repository root to open a separate Testnet channel.`}
         </p>
         <code>{command}</code>
         <p className="sc-small">
@@ -577,7 +812,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
             Settings
           </button>
         </div>
-        {!pendingOption && <DismissButton className="sc-button">Done</DismissButton>}
+        {!pendingOption && !pendingRelay && <DismissButton className="sc-button">Done</DismissButton>}
       </div>
     </>
   );
@@ -587,30 +822,35 @@ function Settings({ chat, nav, panel }: Props) {
   const { settings } = chat.current;
   const maxLayer = Math.max(0, chat.activeModel.numLayers - 1);
   const maxRow = Math.max(0, chat.activeModel.dModel - 1);
+  const maxTokensCap = chat.maxTokensCap;
   const [limit, setLimit] = useState(String(settings.maxTokens));
   const [cadence, setCadence] = useState(settings.cadence);
-  const [fraud, setFraud] = useState(settings.fraud);
+  const [fraud, setFraud] = useState(chat.isRelay ? false : settings.fraud);
   const [layer, setLayer] = useState(String(Math.min(settings.layer, maxLayer)));
   const [row, setRow] = useState(String(Math.min(settings.row, maxRow)));
   useEffect(() => {
     setLayer((prev) => (/^\d+$/.test(prev) && Number(prev) > maxLayer ? String(maxLayer) : prev));
     setRow((prev) => (/^\d+$/.test(prev) && Number(prev) > maxRow ? String(maxRow) : prev));
   }, [maxLayer, maxRow]);
+  useEffect(() => {
+    if (chat.isRelay && fraud) setFraud(false);
+  }, [chat.isRelay, fraud]);
   const valid = (v: string, low: number, max: number) =>
     /^\d+$/.test(v) && Number(v) >= low && Number(v) <= max;
-  const validLimit = valid(limit, 1, 2048);
+  const validLimit = valid(limit, 1, maxTokensCap);
   const test = panel === "dispute";
-  const invalidTest = fraud && (!valid(layer, 0, maxLayer) || !valid(row, 0, maxRow));
+  const effectiveFraud = chat.isRelay ? false : fraud;
+  const invalidTest = effectiveFraud && (!valid(layer, 0, maxLayer) || !valid(row, 0, maxRow));
   const invalid = invalidTest || !validLimit;
   const close = () => nav.show(null);
-  const editable = !chat.busy && !chat.current.settlement;
+  const editable = !chat.busy && !chat.current.settlement && !chat.current.expiredRefund;
   function apply() {
     if (invalid || !editable) return;
     chat.change({
       maxTokens: Number(limit),
       cadence,
-      fraud,
-      ...(fraud ? { layer: Number(layer), row: Number(row) } : {}),
+      fraud: effectiveFraud,
+      ...(effectiveFraud ? { layer: Number(layer), row: Number(row) } : {}),
     });
   }
   return (
@@ -631,19 +871,34 @@ function Settings({ chat, nav, panel }: Props) {
               Set a valid reply limit in Chat settings before applying.
             </p>
           )}
-          <p>
-            Ask the provider for a deliberately altered trace on the next reply. Use that receipt to
-            challenge the result on Stellar Testnet.
-          </p>
+          {chat.isRelay ? (
+            <Notice warning>
+              OPML fraud disputes are unavailable on Tier B unverified relays. Switch to a Tier A
+              vLLM OPML gateway to run dispute tests.
+            </Notice>
+          ) : (
+            <p>
+              Ask the provider for a deliberately altered trace on the next reply. Use that receipt
+              to challenge the result on Stellar Testnet.
+            </p>
+          )}
           <div className="sc-choices">
-            <button aria-pressed={!fraud} disabled={!editable} onClick={() => setFraud(false)}>
+            <button
+              aria-pressed={!effectiveFraud}
+              disabled={!editable}
+              onClick={() => setFraud(false)}
+            >
               Normal
             </button>
-            <button aria-pressed={fraud} disabled={!editable} onClick={() => setFraud(true)}>
+            <button
+              aria-pressed={effectiveFraud}
+              disabled={!editable || chat.isRelay}
+              onClick={() => setFraud(true)}
+            >
               Mismatch next turn
             </button>
           </div>
-          {fraud && (
+          {effectiveFraud && (
             <>
               <div className="sc-row sc-flex">
                 <label className="sc-field">
@@ -692,7 +947,7 @@ function Settings({ chat, nav, panel }: Props) {
                   aria-label="Reply limit"
                   type="number"
                   min={1}
-                  max={2048}
+                  max={maxTokensCap}
                   value={limit}
                   aria-invalid={!validLimit}
                   onChange={(e) => setLimit(e.target.value)}
@@ -706,7 +961,7 @@ function Settings({ chat, nav, panel }: Props) {
                 (chat.price
                   ? `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM per reply at this rate. `
                   : "Cost available when the provider connects. ")}
-              Choose 1 to 2,048 tokens.
+              Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
             </p>
           </div>
           <div className="sc-stack">
@@ -744,7 +999,15 @@ function Settings({ chat, nav, panel }: Props) {
             </PanelLink>
             <PanelLink
               icon="dispute"
-              detail={invalidTest ? "Check values" : fraud ? "On" : "Off"}
+              detail={
+                chat.isRelay
+                  ? "Unavailable (Relay)"
+                  : invalidTest
+                    ? "Check values"
+                    : effectiveFraud
+                      ? "On"
+                      : "Off"
+              }
               onClick={() => nav.show("dispute")}
             >
               Dispute test
@@ -951,7 +1214,17 @@ export function ChatPanels(props: Props) {
       );
     case "topup":
       return <TopUp {...props} />;
-    case "settle":
+    case "settle": {
+      const targetReceipt = chat.tampered ?? chat.lastReceipt;
+      const maxVerifiedTokens = chat.current.vouchers.reduce(
+        (m, v) => (v.verifiedByServer ? Math.max(m, v.cumulativeTokens) : m),
+        0,
+      );
+      const settleTokens = targetReceipt
+        ? Math.max(targetReceipt.channel_cumulative_tokens, maxVerifiedTokens)
+        : chat.total;
+      const settleSpent = BigInt(settleTokens) * chat.price;
+      const settleRemaining = chat.deposit - settleSpent;
       return (
         <Sheet
           compact
@@ -961,17 +1234,17 @@ export function ChatPanels(props: Props) {
           <p>
             {chat.tampered
               ? `Challenge the mismatch on reply ${chat.tampered.turn_index}. If the judge proves it on Stellar, you recover the full deposit.`
-              : `This ends the chat and pays the provider for ${chat.total} tokens.`}{" "}
+              : `This ends the chat and pays the provider for ${settleTokens} tokens.`}{" "}
             Keep this tab open until settlement finishes.
           </p>
           <dl>
             <Fact label="Deposit">{xlm(chat.deposit)} XLM</Fact>
             <Fact label={chat.tampered ? "Metered cost" : "Pay provider"}>
-              {xlm(chat.spent)} XLM
+              {xlm(settleSpent)} XLM
             </Fact>
             <Fact label={chat.tampered ? "Return if proven" : "Expected return"}>
               <span className="sc-mint">
-                {xlm(chat.tampered ? chat.deposit : chat.remaining)} XLM
+                {xlm(chat.tampered ? chat.deposit : settleRemaining)} XLM
               </span>
             </Fact>
           </dl>
@@ -980,7 +1253,7 @@ export function ChatPanels(props: Props) {
             <DismissButton className="sc-text-action">Cancel</DismissButton>
             <button
               className="sc-primary"
-              disabled={!chat.open || chat.busy || wallet.busy || !chat.lastTurn?.receipt}
+              disabled={!chat.open || chat.busy || wallet.busy || !chat.canSettle}
               onClick={nav.settle}
             >
               {chat.tampered ? "Prove mismatch" : "Settle channel"}
@@ -989,6 +1262,7 @@ export function ChatPanels(props: Props) {
           </div>
         </Sheet>
       );
+    }
     case "dispute":
     case "settings":
       return <Settings {...props} />;

@@ -7,11 +7,24 @@ import type {
   Mpp402ProbeResult,
   MppDisputeBundle,
   MppInfoResponse,
+  MppPriorVoucherPayload,
+  MppRelayModelInfo,
   MppStreamMetaEvent,
   MppStreamReceiptEvent,
   MppStreamTokenEvent,
   MppVoucherAckEvent,
 } from "../types/soroban";
+
+export class ContextLengthError extends Error {
+  constructor(
+    message: string,
+    readonly promptTokens?: number,
+    readonly maxModelLen?: number,
+  ) {
+    super(message);
+    this.name = "ContextLengthError";
+  }
+}
 
 export const VOUCHER_DOMAIN_TAG = "BTSR_MPP_VOUCH_1";
 export const VOUCHER_PREIMAGE_LEN = 120;
@@ -146,8 +159,12 @@ function passesLuhn(digits: string): boolean {
 export function removeSensitiveText(prompt: string) {
   const spans: [number, number][] = [];
   const findings = scanPromptForSecrets(prompt, spans);
-  // These detectors recognize a header, not the boundary of a secret.
-  if (findings.some((f) => f.id === "pem-key" || f.id === "seed-phrase-hint")) return "";
+  // These detectors recognize a header or escaped content without exact raw boundaries.
+  if (
+    findings.some((f) => f.id === "pem-key" || f.id === "seed-phrase-hint") ||
+    (findings.length > 0 && spans.length === 0)
+  )
+    return "";
   let result = "";
   let cursor = 0;
   for (const [start, end] of spans.sort(([a], [b]) => a - b)) {
@@ -157,10 +174,16 @@ export function removeSensitiveText(prompt: string) {
   return result + prompt.slice(cursor);
 }
 
-export function scanPromptForSecrets(prompt: string, spans?: [number, number][]): SecretFinding[] {
-  const findings: SecretFinding[] = [];
-  const seen = new Set<string>();
+function unescapeJsonDelimiters(text: string): string {
+  return text.replace(/\\(?:[nrt"\\])/g, " ");
+}
 
+function scanSingleLayer(
+  text: string,
+  findings: SecretFinding[],
+  seen: Set<string>,
+  spans?: [number, number][],
+): void {
   const pushFinding = (match: RegExpExecArray, finding: SecretFinding) => {
     spans?.push([match.index, match.index + match[0].length]);
     const key = `${finding.id}:${finding.preview}`;
@@ -171,7 +194,7 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
 
   // 1. Stellar Ed25519 Secret Seed (S..., 56 base32 chars)
   const stellarSeedRegex = /\bS[A-Z2-7]{55}\b/g;
-  for (const m of prompt.matchAll(stellarSeedRegex)) {
+  for (const m of text.matchAll(stellarSeedRegex)) {
     pushFinding(m, {
       id: "stellar-secret",
       severity: "critical",
@@ -181,10 +204,10 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 2. OpenAI / Anthropic / Stripe-style API keys
+  // 2. OpenAI / Anthropic / Stripe / Google / Slack-style API keys
   const apiKeyRegex =
-    /\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,})\b/g;
-  for (const m of prompt.matchAll(apiKeyRegex)) {
+    /\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+  for (const m of text.matchAll(apiKeyRegex)) {
     pushFinding(m, {
       id: "api-key",
       severity: "critical",
@@ -197,7 +220,7 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
   // 3. GitHub Personal Access Tokens
   const githubRegex =
     /\b(?:ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b/g;
-  for (const m of prompt.matchAll(githubRegex)) {
+  for (const m of text.matchAll(githubRegex)) {
     pushFinding(m, {
       id: "github-token",
       severity: "critical",
@@ -209,7 +232,7 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
 
   // 4. AWS Access Key IDs
   const awsRegex = /\bAKIA[0-9A-Z]{16}\b/g;
-  for (const m of prompt.matchAll(awsRegex)) {
+  for (const m of text.matchAll(awsRegex)) {
     pushFinding(m, {
       id: "aws-key",
       severity: "critical",
@@ -219,9 +242,21 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 5. PEM Private Key Block
+  // 5. Bearer JWT tokens
+  const jwtRegex = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+  for (const m of text.matchAll(jwtRegex)) {
+    pushFinding(m, {
+      id: "jwt-token",
+      severity: "critical",
+      label: "Auth Token (JWT)",
+      preview: redactMatch(m[0]),
+      advice: "Remove authentication tokens before sending to an external provider.",
+    });
+  }
+
+  // 6. PEM Private Key Block
   const pemRegex = /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g;
-  for (const m of prompt.matchAll(pemRegex)) {
+  for (const m of text.matchAll(pemRegex)) {
     pushFinding(m, {
       id: "pem-key",
       severity: "critical",
@@ -231,10 +266,10 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 6. Seed / recovery phrase mention + long word list
+  // 7. Seed / recovery phrase mention
   const seedHintRegex =
     /\b(?:seed\s+phrase|recovery\s+phrase|mnemonic\s+phrase|24-word\s+seed|12-word\s+seed)\b/gi;
-  for (const m of prompt.matchAll(seedHintRegex)) {
+  for (const m of text.matchAll(seedHintRegex)) {
     pushFinding(m, {
       id: "seed-phrase-hint",
       severity: "warning",
@@ -244,9 +279,9 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 7. Email addresses (PII)
+  // 8. Email addresses (PII)
   const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-  for (const m of prompt.matchAll(emailRegex)) {
+  for (const m of text.matchAll(emailRegex)) {
     pushFinding(m, {
       id: "email-pii",
       severity: "warning",
@@ -256,9 +291,9 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 8. US SSN pattern
+  // 9. US SSN pattern
   const ssnRegex = /\b\d{3}-\d{2}-\d{4}\b/g;
-  for (const m of prompt.matchAll(ssnRegex)) {
+  for (const m of text.matchAll(ssnRegex)) {
     pushFinding(m, {
       id: "ssn-pii",
       severity: "critical",
@@ -268,11 +303,14 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
     });
   }
 
-  // 9. Luhn-valid 16-digit card number
-  const cardRegex = /\b(?:\d[ -]?){15}\d\b/g;
-  for (const m of prompt.matchAll(cardRegex)) {
+  // 10. Luhn-valid 15-digit (Amex) or 16-digit card numbers
+  const cardRegex = /\b(?:\d[ -]?){14,15}\d\b/g;
+  for (const m of text.matchAll(cardRegex)) {
     const digits = m[0].replace(/\D/g, "");
-    if (digits.length === 16 && passesLuhn(digits)) {
+    const validCard =
+      (digits.length === 16 || (digits.length === 15 && /^3[47]/.test(digits))) &&
+      passesLuhn(digits);
+    if (validCard) {
       pushFinding(m, {
         id: "payment-card",
         severity: "critical",
@@ -282,7 +320,17 @@ export function scanPromptForSecrets(prompt: string, spans?: [number, number][])
       });
     }
   }
+}
 
+export function scanPromptForSecrets(prompt: string, spans?: [number, number][]): SecretFinding[] {
+  const findings: SecretFinding[] = [];
+  const seen = new Set<string>();
+  scanSingleLayer(prompt, findings, seen, spans);
+  // Also scan with JSON escape delimiters unwrapped so `\nS...` or `\nsk-...` cannot bypass `\b`.
+  const unwrapped = unescapeJsonDelimiters(prompt);
+  if (unwrapped !== prompt) {
+    scanSingleLayer(unwrapped, findings, seen);
+  }
   return findings;
 }
 
@@ -326,6 +374,64 @@ export async function fetchMppInfo(
   }
 }
 
+export async function fetchRelayModels(
+  workerUrl: string,
+  timeoutMs = 8_000,
+): Promise<MppRelayModelInfo[]> {
+  const base = cleanBaseUrl(workerUrl);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/v1/models`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!res.ok) return [];
+    const body = (await res.json().catch(() => ({}))) as {
+      data?: Array<{
+        id?: string;
+        owned_by?: string;
+        starcast?: {
+          bedrock_model_id?: string;
+          bedrock_region?: string;
+          access_type?: string;
+          max_context_tokens?: number;
+          max_output_tokens?: number;
+          supports_tools?: boolean;
+          supports_prompt_caching?: boolean;
+          price_per_token_stroops?: number;
+          verification_mode?: string;
+        };
+      }>;
+    };
+    if (!Array.isArray(body.data)) return [];
+    const out: MppRelayModelInfo[] = [];
+    for (const item of body.data) {
+      if (!item?.id) continue;
+      const sc = item.starcast;
+      out.push({
+        id: item.id,
+        alias: item.id,
+        bedrock_model_id: sc?.bedrock_model_id,
+        provider: item.owned_by?.replace(/^starcast-bedrock-/i, ""),
+        access_type: sc?.access_type,
+        region: sc?.bedrock_region,
+        max_context_tokens: sc?.max_context_tokens,
+        max_output_tokens: sc?.max_output_tokens,
+        supports_tools: sc?.supports_tools,
+        supports_prompt_caching: sc?.supports_prompt_caching,
+        price_per_token_stroops: sc?.price_per_token_stroops,
+        verification_mode: sc?.verification_mode,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 /**
  * Probes `POST /api/mpp/stream` unpaid to retrieve the real `HTTP 402 Payment Required`
  * challenge and `WWW-Authenticate: MPP ...` header.
@@ -335,6 +441,7 @@ export async function probeMpp402Challenge(
   prompt: string,
   maxNewTokens = 96,
   timeoutMs = 10_000,
+  model?: string,
 ): Promise<Mpp402ProbeResult> {
   const base = cleanBaseUrl(workerUrl);
   const controller = new AbortController();
@@ -344,6 +451,7 @@ export async function probeMpp402Challenge(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        ...(model ? { model } : {}),
         prompt: prompt.trim() || "Explain Stellar Protocol 30 MPP channels.",
         max_new_tokens: maxNewTokens,
       }),
@@ -441,20 +549,28 @@ export async function syncMppTopUp(
   workerUrl: string,
   channelId: bigint,
   depositStroops: bigint,
-): Promise<MppTopUpResult> {
+  clientEd25519PkHex: string,
+): Promise<MppTopUpResult | null> {
   const response = await fetch(`${cleanBaseUrl(workerUrl)}/api/mpp/channel/topup`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       channel_id: Number(channelId),
       new_deposit_stroops: Number(depositStroops),
+      client_ed25519_pk_hex: clientEd25519PkHex,
     }),
     signal: AbortSignal.timeout(15_000),
   });
+  // If the gateway has no in-memory session for this channel yet (e.g., before turn 1
+  // or after a gateway restart), return null so the next `/api/mpp/stream` carries `deposit_stroops`.
+  if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Top-up sync failed (HTTP ${response.status})`);
   const result: MppTopUpResult = await response.json();
-  if (!result.ok || result.channel_id !== Number(channelId) ||
-      result.deposit_stroops !== Number(depositStroops)) {
+  if (
+    !result.ok ||
+    result.channel_id !== Number(channelId) ||
+    result.deposit_stroops !== Number(depositStroops)
+  ) {
     throw new Error("Provider deposit does not match the channel.");
   }
   return result;
@@ -478,7 +594,11 @@ export async function fetchMppDisputeBundle(
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(`${base}/api/mpp/dispute-bundle/${encodeURIComponent(streamId)}`, {
+    // Use POST JSON body (matching PR #4 CLI conventions) so stream_id stays out of URL logs.
+    const res = await fetch(`${base}/api/mpp/dispute-bundle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stream_id: streamId }),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -500,9 +620,11 @@ export async function fetchMppDisputeBundle(
 
 export interface StreamMppInferenceParams {
   workerUrl: string;
+  model?: string;
   prompt?: string;
   messages?: MppChatMessage[];
   priorChannelTokens?: number;
+  priorVoucher?: MppPriorVoucherPayload;
   channelId: bigint;
   clientEd25519PkHex: string;
   depositStroops: bigint;
@@ -514,6 +636,7 @@ export interface StreamMppInferenceParams {
   fraudLayer: number;
   fraudRow: number;
   fraudDeltaQ10: number;
+  idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
   onToken?: (token: MppStreamTokenEvent) => void;
@@ -559,44 +682,98 @@ export async function streamMppInference(
   receipt: MppStreamReceiptEvent | null;
 }> {
   const base = cleanBaseUrl(params.workerUrl);
-  const res = await fetch(`${base}/api/mpp/stream`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-    },
-    body: JSON.stringify({
-      prompt: params.prompt,
-      messages: params.messages,
-      expected_prior_channel_tokens: params.priorChannelTokens,
-      channel_id: Number(params.channelId),
-      client_ed25519_pk_hex: params.clientEd25519PkHex,
-      deposit_stroops: Number(params.depositStroops),
-      price_per_token_stroops: Number(params.pricePerTokenStroops),
-      max_new_tokens: params.maxNewTokens,
-      voucher_cadence_tokens: params.voucherCadenceTokens,
-      strict_vouchers: params.strictVouchers ?? false,
-      simulate_fraud: params.simulateFraud,
-      fraud_layer: params.fraudLayer,
-      fraud_row: params.fraudRow,
-      fraud_delta_q10: params.fraudDeltaQ10,
-    }),
-    signal: params.signal,
-  });
+  const idleMs = params.idleTimeoutMs ?? 90_000;
+  const controller = new AbortController();
+  let timedOut = false;
+  let idleTimer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, idleMs);
+  const resetIdle = () => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const onExternalAbort = () => controller.abort();
+  if (params.signal) {
+    if (params.signal.aborted) controller.abort();
+    else params.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${base}/api/mpp/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({
+        ...(params.model ? { model: params.model } : {}),
+        prompt: params.prompt,
+        messages: params.messages,
+        expected_prior_channel_tokens: params.priorChannelTokens,
+        ...(params.priorVoucher ? { prior_voucher: params.priorVoucher } : {}),
+        channel_id: Number(params.channelId),
+        client_ed25519_pk_hex: params.clientEd25519PkHex,
+        deposit_stroops: Number(params.depositStroops),
+        price_per_token_stroops: Number(params.pricePerTokenStroops),
+        max_new_tokens: params.maxNewTokens,
+        voucher_cadence_tokens: params.voucherCadenceTokens,
+        strict_vouchers: params.strictVouchers ?? false,
+        simulate_fraud: params.simulateFraud,
+        fraud_layer: params.fraudLayer,
+        fraud_row: params.fraudRow,
+        fraud_delta_q10: params.fraudDeltaQ10,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
+    if (timedOut) {
+      throw new Error("The provider took too long to respond. Retry or check Settings.");
+    }
+    if (controller.signal.aborted) {
+      throw new Error("Stream cancelled before the provider finished.");
+    }
+    throw err;
+  }
 
   if (!res.ok) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
     let detail = `HTTP ${res.status}`;
+    let errorCode: string | undefined;
+    let promptTokens: number | undefined;
+    let maxModelLen: number | undefined;
     try {
-      const json = (await res.json()) as { detail?: string; error?: string };
+      const json = (await res.json()) as {
+        detail?: string;
+        error?: string;
+        error_code?: string;
+        prompt_tokens?: number;
+        max_model_len?: number;
+      };
       detail = json.detail ?? json.error ?? detail;
+      errorCode = json.error_code ?? json.error;
+      promptTokens = json.prompt_tokens;
+      maxModelLen = json.max_model_len;
     } catch {
       const text = await res.text().catch(() => "");
       if (text) detail = text;
+    }
+    if (errorCode === "context_length_exceeded") {
+      throw new ContextLengthError(detail, promptTokens, maxModelLen);
     }
     throw new Error(`MPP stream rejected (${res.status}): ${detail}`);
   }
 
   if (!res.body) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
     throw new Error("Browser response stream unavailable for SSE streaming.");
   }
 
@@ -635,12 +812,16 @@ export async function streamMppInference(
         error: errObj.error || "stream_error",
         detail,
       });
+      if (errObj.error === "context_length_exceeded") {
+        throw new ContextLengthError(detail);
+      }
       throw new Error(detail);
     }
   };
 
   try {
     while (true) {
+      resetIdle();
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -664,8 +845,16 @@ export async function streamMppInference(
     }
   } catch (error) {
     await reader.cancel().catch(() => undefined);
+    if (timedOut) {
+      throw new Error("The stream stalled waiting for tokens. Retry or settle the channel.");
+    }
+    if (controller.signal.aborted && !(error instanceof ContextLengthError)) {
+      throw new Error("Stream cancelled before the provider finished.");
+    }
     throw error;
   } finally {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
     reader.releaseLock();
   }
 

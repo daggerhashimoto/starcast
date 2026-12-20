@@ -24,6 +24,50 @@ export const SLOT_4_MODEL = {
   gpu_name: "NVIDIA L4 (Slot 4 fixture)",
 };
 
+export const BEDROCK_RELAY_MODELS = [
+  {
+    id: "claude-sonnet-4-6",
+    alias: "claude-sonnet-4-6",
+    bedrock_model_id: "eu.anthropic.claude-sonnet-4-6-v1:0",
+    provider: "anthropic",
+    region: "eu-north-1",
+    max_context_tokens: 200000,
+    max_output_tokens: 8192,
+    supports_tools: true,
+    supports_prompt_caching: true,
+    price_per_token_stroops: 2500,
+    verification_mode: "unverified_relay",
+  },
+  {
+    id: "deepseek-r1",
+    alias: "deepseek-r1",
+    bedrock_model_id: "eu.deepseek.r1-v1:0",
+    provider: "deepseek",
+    region: "eu-north-1",
+    max_context_tokens: 128000,
+    max_output_tokens: 4096,
+    supports_tools: false,
+    supports_prompt_caching: false,
+    price_per_token_stroops: 1200,
+    verification_mode: "unverified_relay",
+  },
+];
+
+export const BEDROCK_RELAY_MODEL = {
+  model_slot: 3,
+  model_id: "claude-sonnet-4-6",
+  bedrock_model_id: "eu.anthropic.claude-sonnet-4-6-v1:0",
+  bedrock_region: "eu-north-1",
+  verification_mode: "unverified_relay",
+  supports_opml_dispute: false,
+  privacy_tier: "UNVERIFIED_RELAY",
+  num_layers: 0,
+  d_model: 0,
+  quant_scheme: 0,
+  weights_root: "0".repeat(64),
+  gpu_name: "Amazon Bedrock (eu-north-1)",
+};
+
 export async function launchTestServer() {
   const state = {};
   const reset = () =>
@@ -32,14 +76,19 @@ export async function launchTestServer() {
       vouchers: [],
       challenges: [],
       toppedUp: [],
+      disputeBundleRequests: [],
       bundles: new Map(),
       stopped: new Set(),
       reply: "Test answer",
       delay: 0,
       wrongHash: false,
+      topUpNotFound: false,
+      contextExceeded: false,
+      maxNewTokensCap: undefined,
       price: 1000,
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
+      bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
     });
   reset();
   const vite = await createServer({
@@ -64,8 +113,20 @@ export async function launchTestServer() {
               );
               return;
             }
+            if (pathname.startsWith("/bedrock/api/") || pathname === "/bedrock/v1/models") {
+              respond(
+                pathname.slice(8),
+                req,
+                res,
+                BEDROCK_RELAY_MODEL,
+                state.bedrockModels[0].price_per_token_stroops,
+                state.bedrockModels[0].price_per_token_stroops,
+                true,
+              ).catch((e) => res.destroy(e));
+              return;
+            }
             if (!pathname.startsWith("/api/")) return next();
-            respond(pathname, req, res, state.model, 1000, state.price).catch((e) =>
+            respond(pathname, req, res, state.model, 1000, state.price, false).catch((e) =>
               res.destroy(e),
             );
           });
@@ -77,7 +138,7 @@ export async function launchTestServer() {
   await vite.listen();
   const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
 
-  async function respond(path, req, res, activeModel, infoPrice, challengePrice) {
+  async function respond(path, req, res, activeModel, infoPrice, challengePrice, isRelay = false) {
     let body = "";
     for await (const chunk of req) body += chunk;
     const p = JSON.parse(body || "{}");
@@ -85,22 +146,57 @@ export async function launchTestServer() {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(value));
     };
+    if (path === "/v1/models" && isRelay) {
+      return json({
+        object: "list",
+        data: state.bedrockModels.map((m) => ({
+          id: m.id,
+          object: "model",
+          owned_by: `starcast-bedrock-${m.provider}`,
+          starcast: {
+            bedrock_model_id: m.bedrock_model_id,
+            bedrock_region: m.region,
+            max_context_tokens: m.max_context_tokens,
+            max_output_tokens: m.max_output_tokens,
+            supports_tools: m.supports_tools,
+            supports_prompt_caching: m.supports_prompt_caching,
+            price_per_token_stroops: m.price_per_token_stroops,
+            verification_mode: m.verification_mode,
+          },
+        })),
+      });
+    }
     if (path === "/api/opml/health") return json({ ready: true });
     if (path === "/api/mpp/info")
       return json({
         ready: true,
         mock_mode: true,
         price_per_token_stroops: infoPrice,
+        ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
+        ...(isRelay ? { models: state.bedrockModels } : {}),
         ...activeModel,
       });
-    if (path.startsWith("/api/mpp/dispute-bundle/"))
-      return json(state.bundles.get(path.split("/").at(-1)));
+    if (path === "/api/mpp/dispute-bundle" && req.method === "POST") {
+      const streamId = String(p.stream_id ?? "");
+      state.disputeBundleRequests.push({ method: req.method, path, stream_id: streamId });
+      const bundle = state.bundles.get(streamId);
+      if (!bundle) return json({ detail: "Dispute bundle not found" }, 404);
+      return json(bundle);
+    }
+    if (path.startsWith("/api/mpp/dispute-bundle/")) {
+      const streamId = path.split("/").at(-1);
+      state.disputeBundleRequests.push({ method: req.method, path, stream_id: streamId });
+      return json(state.bundles.get(streamId));
+    }
     if (path.endsWith("/stop")) {
       state.stopped.add(path.split("/").at(-2));
       return json({ ok: true });
     }
     if (path === "/api/mpp/channel/topup") {
       state.toppedUp.push(p);
+      if (state.topUpNotFound) {
+        return json({ detail: "Channel not found in memory" }, 404);
+      }
       const current = state.vouchers.filter((v) => v.channel_id === p.channel_id).at(-1);
       return json({
         ok: true,
@@ -119,6 +215,19 @@ export async function launchTestServer() {
       });
     }
     if (path !== "/api/mpp/stream") return json({}, 404);
+    const relaySpec = isRelay
+      ? (state.bedrockModels.find((m) => m.id === p.model || m.alias === p.model) ??
+        state.bedrockModels[0])
+      : null;
+    const effectiveModel = relaySpec
+      ? {
+          ...activeModel,
+          model_id: relaySpec.id,
+          bedrock_model_id: relaySpec.bedrock_model_id,
+          bedrock_region: relaySpec.region,
+        }
+      : activeModel;
+    const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
     if (p.channel_id === undefined) {
       state.challenges.push(p);
       res.setHeader("WWW-Authenticate", "MPP fixture");
@@ -127,11 +236,23 @@ export async function launchTestServer() {
           mpp_challenge: {
             channel_contract_id: config.mppChannelId,
             opml_judge_id: config.opmlJudgeId,
-            price_per_token_stroops: challengePrice,
-            ...activeModel,
+            price_per_token_stroops: effectiveChallengePrice,
+            ...effectiveModel,
           },
         },
         402,
+      );
+    }
+
+    if (state.contextExceeded) {
+      return json(
+        {
+          error: "context_length_exceeded",
+          detail: "Prompt length (9000 tokens) exceeds max_model_len (8192).",
+          prompt_tokens: 9000,
+          max_model_len: 8192,
+        },
+        400,
       );
     }
 
@@ -140,14 +261,14 @@ export async function launchTestServer() {
     const stream_id = "fixture-" + state.streams.length;
     const prior = p.expected_prior_channel_tokens;
     const meta = {
-      ...activeModel,
+      ...effectiveModel,
       stream_id,
       channel_id: p.channel_id,
       turn_index: state.streams.filter((s) => s.channel_id === p.channel_id).length,
       price_per_token_stroops: p.price_per_token_stroops,
       deposit_stroops: p.deposit_stroops,
       prior_channel_tokens: prior,
-      simulate_fraud: p.simulate_fraud,
+      simulate_fraud: isRelay ? false : p.simulate_fraud,
       voucher_cadence_tokens: p.voucher_cadence_tokens,
       max_new_tokens: p.max_new_tokens,
     };
@@ -176,9 +297,8 @@ export async function launchTestServer() {
       if (state.delay) await delay(state.delay);
     }
     const total = prior + turn_tokens;
-    const layer_hashes = Array.from({ length: activeModel.num_layers ?? 48 }, (_, i) =>
-      hash(String(i)),
-    );
+    const layerCount = isRelay ? 0 : (activeModel.num_layers ?? 48);
+    const layer_hashes = Array.from({ length: layerCount }, (_, i) => hash(String(i)));
     const receipt = {
       ...meta,
       full_text: full_text.trim(),
@@ -191,7 +311,7 @@ export async function launchTestServer() {
       channel_cumulative_amount_stroops: total * price,
       channel_cumulative_tokens: total,
       tokens_streamed: total,
-      bait_and_switch_tampered: p.simulate_fraud,
+      bait_and_switch_tampered: isRelay ? false : p.simulate_fraud,
       // The live gateway reports the audited coordinates even for honest replies.
       tampered_layer: p.fraud_layer,
       tampered_row: p.fraud_row,
@@ -199,7 +319,7 @@ export async function launchTestServer() {
       trace_root: hash(stream_id),
       response_hash: hash(state.wrongHash ? "wrong" : full_text.trim()),
     };
-    if (p.simulate_fraud) {
+    if (!isRelay && p.simulate_fraud) {
       state.bundles.set(stream_id, {
         ...receipt,
         tampered: true,

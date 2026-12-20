@@ -4,28 +4,28 @@ Every measurement below was collected from compiled `wasm32v1-none` binaries (`s
 
 ## 1. Zero-float WASM binary audit
 
-Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB per-contract limit and zero-float determinism rule.
+Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB per-contract limit and zero-float determinism rule (including fail-closed checks on Import globals, `0xFD` SIMD, `0x1C` typed select, and unhandled opcodes).
 
 | Contract binary | Optimized size | Limit | Functions | WASM ops | Float types | Float opcodes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mpp_stream_channel.wasm` | 20,931 B (20.4 KiB) | 128 KiB | 52 | 5,437 | 0 | 0 |
-| `opml_judge.wasm` (v2) | 28,328 B (27.7 KiB) | 128 KiB | 78 | 7,465 | 0 | 0 |
+| `mpp_stream_channel.wasm` | 24,150 B (23.6 KiB) | 128 KiB | 63 | 6,431 | 0 | 0 |
+| `opml_judge.wasm` (hardened) | 37,096 B (36.2 KiB) | 128 KiB | 91 | 9,893 | 0 | 0 |
 
 ## 2. Soroban `wasmi` CPU and RAM metering
 
-Measured with `mpp_stream_channel.wasm`, `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. Every entrypoint stays under 2.0% of Stellar's 100M per-transaction CPU cap.
+Measured with `mpp_stream_channel.wasm`, `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. Every payment-channel entrypoint stays under 2.7% of Stellar's 100M per-transaction CPU cap.
 
 | Entrypoint | Operations executed | WASM CPU | % of 100M cap | RAM |
 | :--- | :--- | ---: | ---: | ---: |
-| `open_channel` | Cross-contract `get_model` and SAC `transfer` | 1,303,279 | 1.30% | 2.37 MiB |
-| `top_up` | SAC `transfer` | 806,562 | 0.81% | 1.23 MiB |
-| `verify_voucher_readonly` | 120 B preimage and native `ed25519_verify` | 1,266,482 | 1.27% | 1.18 MiB |
-| `initiate_close` | Native `ed25519_verify` and cross-contract `get_job` | 1,972,351 | 1.97% | 2.37 MiB |
-| `settle_channel` | Cross-contract `get_job` and two SAC transfers | 1,508,608 | 1.51% | 2.37 MiB |
-| `cooperative_close` | Dual auth, `ed25519_verify`, and two SAC transfers | 1,804,665 | 1.80% | 1.26 MiB |
-| `emergency_refund` | Full SAC deposit refund after expiry | 811,171 | 0.81% | 1.22 MiB |
+| `open_channel` | Cross-contract `get_model`, SAC `transfer`, and balance-delta check | 1,467,284 | 1.47% | 2.38 MiB |
+| `top_up` | SAC `transfer` and balance-delta check | 952,704 | 0.95% | 1.25 MiB |
+| `verify_voucher_readonly` | 120 B preimage and native `ed25519_verify` | 1,270,118 | 1.27% | 1.18 MiB |
+| `initiate_close` | Native `ed25519_verify`, `UsedJob` 1:1 guard, `get_job`, and `is_trace_slashed` | 2,611,404 | 2.61% | 2.53 MiB |
+| `settle_channel` | Cross-contract `get_job`, `is_trace_slashed`, window check, and two SAC transfers | 2,115,249 | 2.12% | 2.52 MiB |
+| `cooperative_close` | Dual auth, `ed25519_verify`, and two SAC transfers | 1,822,781 | 1.82% | 1.27 MiB |
+| `emergency_refund` | Full SAC deposit refund after expiry | 828,357 | 0.83% | 1.23 MiB |
 
-For comparison, a single-row BN254 Poseidon2 verification on `opml_judge.wasm` for a larger 5,120-dim INT8 model (Slot #2, depth 19 + 6 + 13) metered at `36,939,279` CPU (`36.94%` of cap, `1.86 MiB` RAM). Slot #3 (`Qwen3-30B-A3B`, `d=2048`, depth 17 + 6 + 11) checks 2.5x fewer weights and 4 fewer Poseidon2 permutations per dispute.
+For comparison, a single-row BN254 Poseidon2 verification on `opml_judge.wasm` for a larger 5,120-dim INT8 model (Slot #2, exact depth 19 + 6 + 13 proofs + real SAC bond slashing) metered at `37,456,769` CPU (`37.46%` of cap, `1.93 MiB` RAM). Slot #3 (`Qwen3-30B-A3B`, `d=2048`, depth 17 + 6 + 11) checks 2.5x fewer weights and 4 fewer Poseidon2 permutations per dispute.
 
 ## 3. GPU serving and integer verification parity
 

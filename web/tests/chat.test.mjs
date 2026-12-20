@@ -1808,3 +1808,250 @@ test("switching models mid-channel offers New chat and Branch thread without mut
   await dialog(page).getByText("Qwen3 14B", { exact: true }).waitFor();
   await fits(page);
 });
+
+async function visitUrl(t, pathAndQuery, width = 1440, height = 900) {
+  server.reset();
+  const context = await browser.newContext({
+    viewport: { width, height },
+    isMobile: width < 760,
+    hasTouch: width < 760,
+    reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  const errors = [],
+    external = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (e) => {
+    if (e.type() === "error" && !e.text().includes("Failed to load resource"))
+      errors.push(e.text().slice(0, 200));
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === server.origin) return route.continue();
+    external.push(url.origin);
+    return route.abort();
+  });
+  t.after(async () => {
+    if (!t.passed)
+      console.log("Last screen:", (await page.locator("body").innerText()).slice(-880), errors);
+    await context.close();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(external, []);
+  });
+  await page.goto(server.origin + pathAndQuery);
+  await page.getByRole("textbox", { name: /^Message / }).waitFor();
+  return page;
+}
+
+test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML dispute, and settles 0-layer receipts", async (t) => {
+  const page = await visitUrl(
+    t,
+    "/?worker=" + encodeURIComponent(server.origin + "/bedrock"),
+  );
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
+
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await menu.getByRole("menuitemradio", { name: /claude sonnet 4 6/i }).waitFor();
+  const deepseekItem = menu.getByRole("menuitemradio", { name: /deepseek r1/i });
+  await deepseekItem.click();
+  await menu.waitFor({ state: "hidden" });
+  await page.getByTitle(/0\.00012 XLM \/ token/).waitFor();
+
+  await button(page, "Chat settings").click();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
+  await dialog(page).getByText(/OPML fraud disputes are unavailable on Tier B/).waitFor();
+  assert.equal(await button(dialog(page), "Mismatch next turn").isDisabled(), true);
+  await button(dialog(page), "Cancel").click();
+
+  await msgBox.fill("Explain Bedrock Tier B relay");
+  await button(page, "Review cost").click();
+  await dialog(page).getByText(/UNVERIFIED_RELAY \(Tier B\)/).waitFor();
+  await approve(page);
+  await received(page);
+
+  assert.equal(server.state.challenges[0].model, "deepseek-r1");
+  assert.equal(server.state.streams[0].model, "deepseek-r1");
+
+  await page.locator(".sc-receipt").click();
+  await dialog(page).getByText(/Tier B closed-weight relay/).waitFor();
+  assert.equal(await dialog(page).locator("[data-layer]").count(), 0);
+  await button(dialog(page), "Close panel").click();
+
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  await page.getByText("Tier B SHA-256 (UNVERIFIED_RELAY)").waitFor();
+  await fits(page);
+});
+
+test("URL query-param overrides are validated, never persisted on model switch, and require explicit deposit confirmation", async (t) => {
+  const customContract = "CBBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEE5XW";
+  const page = await visitUrl(
+    t,
+    "/?worker=" +
+      encodeURIComponent(server.origin) +
+      "&channel=" +
+      customContract +
+      "&judge=INVALID_CONTRACT",
+  );
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+
+  // Switching models persists only the slot patch, never the URL query-param overrides.
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.getByRole("menuitemradio", { name: /Qwen3 14B Abliterated/ }).click();
+  await page.locator(".sc-model-trigger").click();
+  await menu.getByRole("menuitemradio", { name: /Qwen3 30B-A3B/ }).click();
+
+  const storedConfig = await page.evaluate(() =>
+    localStorage.getItem("bitsoroban_contract_config_v1") || "",
+  );
+  assert.ok(!storedConfig.includes(customContract), "URL channel override must not persist");
+  assert.ok(!storedConfig.includes(server.origin), "URL worker override must not persist");
+
+  await input(page).fill("Verify custom override gate");
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("Custom endpoint or contract override active.").waitFor();
+  const lockBtn = dialog(page).getByRole("button", { name: /^Lock .* XLM & send$/ });
+  assert.equal(await lockBtn.isDisabled(), true);
+
+  await dialog(page)
+    .getByLabel("I trust this custom provider and contract configuration")
+    .check();
+  assert.equal(await lockBtn.isDisabled(), false);
+  await button(dialog(page), "Edit message").click();
+});
+
+test("browser keypairs are encrypted at rest with zero plaintext S... secrets in Web Storage", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await send(page, "Check encrypted browser key storage");
+  await received(page);
+
+  const storageDump = await page.evaluate(() => ({
+    sessionKey: localStorage.getItem("bitsoroban_testnet_session_secret_v1"),
+    providerKey: localStorage.getItem("bitsoroban_testnet_provider_demo_secret_v1"),
+    allLocal: Object.values(localStorage),
+    allSession: Object.values(sessionStorage),
+  }));
+  assert.ok(
+    storageDump.sessionKey?.startsWith("enc.v1."),
+    `Expected encrypted session key, got ${storageDump.sessionKey}`,
+  );
+  assert.ok(
+    storageDump.providerKey?.startsWith("enc.v1."),
+    `Expected encrypted provider key, got ${storageDump.providerKey}`,
+  );
+  const rawSecretRe = /S[A-Z2-7]{55}/;
+  for (const val of [...storageDump.allLocal, ...storageDump.allSession]) {
+    assert.ok(!rawSecretRe.test(val), "Found plaintext Stellar S... secret in Web Storage");
+  }
+});
+
+test("Turn-2 failure preserves Turn-1 settlement, emits prior_voucher on Turn 2, and disputes use POST /api/mpp/dispute-bundle", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await send(page, "First honest reply");
+  await received(page);
+  const firstFinalVoucher = server.state.vouchers.at(-1);
+
+  // Turn 2 triggers wrongHash -> Final voucher withheld, but prior_voucher was sent and Turn 1 stays settleable!
+  server.state.wrongHash = true;
+  await send(page, "Second failing reply");
+  await page.getByText(/Final voucher withheld/).waitFor();
+  assert.ok(server.state.streams[1].prior_voucher, "Turn 2 must include prior_voucher");
+  assert.equal(
+    server.state.streams[1].prior_voucher.voucher_seq,
+    firstFinalVoucher.voucher_seq,
+  );
+  assert.equal(
+    server.state.streams[1].prior_voucher.cumulative_tokens,
+    firstFinalVoucher.cumulative_tokens,
+  );
+  assert.equal(await button(page, "Settle").isDisabled(), false);
+
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+
+  // Start a new chat and verify OPML dispute fetches bundle via POST /api/mpp/dispute-bundle.
+  server.state.wrongHash = false;
+  await button(page, "New chat").click();
+  await button(page, "Chat settings").click();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
+  await button(dialog(page), "Mismatch next turn").click();
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Verify POST dispute bundle");
+  await received(page);
+  await button(page, "Dispute").click();
+  await button(dialog(page), "Prove mismatch").click();
+  await page.getByText("Full deposit returned", { exact: true }).waitFor();
+  assert.equal(server.state.disputeBundleRequests.length, 1);
+  assert.equal(server.state.disputeBundleRequests[0].method, "POST");
+  assert.equal(server.state.disputeBundleRequests[0].path, "/api/mpp/dispute-bundle");
+});
+
+test("zero-receipt channel can recover funds via emergency refund", async (t) => {
+  const page = await visit(t, 1440, 900);
+  server.state.wrongHash = true;
+  await send(page, "Corrupted first turn");
+  await page.getByText(/Final voucher withheld/).waitFor();
+  assert.equal(await button(page, "Settle").isDisabled(), true);
+
+  await button(page, "Channel & refund").click();
+  await button(dialog(page), "Claim emergency refund").click();
+  await page.getByText(/This channel expired and was refunded/).waitFor();
+  await page.getByText("Refunded", { exact: true }).waitFor();
+});
+
+test("top_up sends client_ed25519_pk_hex and clears syncPending cleanly on HTTP 404", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await send(page, "Initial turn before top-up");
+  await received(page);
+
+  server.state.topUpNotFound = true;
+  await button(page, "Top up").click();
+  await button(dialog(page), "Confirm top-up").click();
+  await dialog(page).waitFor({ state: "hidden" });
+
+  assert.equal(server.state.toppedUp.length, 1);
+  assert.match(server.state.toppedUp[0].client_ed25519_pk_hex, /^[a-f0-9]{64}$/i);
+  assert.equal(await page.getByText("Sync pending").count(), 0);
+
+  await send(page, "Follow-up after 404 top-up sync");
+  await received(page, 2);
+});
+
+test("model dropdown opens while desktop inline inspector is open, leading-dot deposits parse, and context_length_exceeded shows recovery", async (t) => {
+  const page = await visit(t, 1440, 900);
+
+  // Leading-dot deposit (.5) parses cleanly to 0.5 XLM.
+  await button(page, "2 XLM budget").click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill(".5");
+  await dialog(page).getByText("0.5 XLM", { exact: true }).waitFor();
+  await button(dialog(page), "Apply deposit").click();
+  await button(page, "0.5 XLM budget").waitFor();
+
+  await send(page, "Open receipt inspector then model dropdown");
+  await received(page);
+
+  // Open desktop inline Receipt panel, then click ModelDropdown trigger.
+  await page.locator(".sc-receipt").click();
+  await dialog(page).getByText("Reply receipt").waitFor();
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await button(dialog(page), "Close panel").click();
+
+  // Context length exceeded shows actionable recovery banner.
+  server.state.contextExceeded = true;
+  await send(page, "Prompt exceeding context window");
+  await page.getByText("Context limit exceeded").waitFor();
+  await button(page.getByRole("alert"), "Branch thread").waitFor();
+  await button(page.getByRole("alert"), "New chat").click();
+  await input(page).waitFor();
+});

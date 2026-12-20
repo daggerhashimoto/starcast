@@ -296,7 +296,7 @@ function Conversation({
                         {chat.open && (
                           <button
                             className="sc-text-action"
-                            disabled={chat.busy || !chat.lastTurn?.receipt}
+                            disabled={chat.busy || !chat.canSettle}
                             onClick={() => nav.show("settle")}
                           >
                             Dispute and refund <Icon name="send" size={15} />
@@ -314,12 +314,13 @@ function Conversation({
                     <p>
                       We couldn’t match the receipt to this answer. {turn.tokens} tokens metered.{" "}
                       {chat.open &&
-                        !chat.lastTurn?.receipt &&
-                        "This channel needs a valid receipt to settle."}
+                        (!chat.canSettle
+                          ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
+                          : "You can still settle earlier verified replies.")}
                     </p>
                     <div className="sc-row">
                       <button className="sc-text-action" onClick={() => nav.show("channel")}>
-                        Channel details
+                        {chat.open && !chat.canSettle ? "Channel & refund" : "Channel details"}
                         <Icon name="down" className="sc-next" size={12} />
                       </button>
                       {chat.open && (
@@ -380,9 +381,9 @@ function Thread({
   footer: RefObject<HTMLDivElement | null>;
 }) {
   const editor = useDraftActions(chat);
-  const { channel, settlement } = chat.current;
-  const hasReceipt = !!chat.lastTurn?.receipt;
-  const missing = chat.lastTurn && !hasReceipt && !chat.streamId;
+  const { channel, settlement, expiredRefund } = chat.current;
+  const hasReceipt = chat.canSettle;
+  const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const settling = !!settlement && !chat.closed;
   const depleted =
     chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
@@ -409,7 +410,9 @@ function Thread({
               <span
                 className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
               >
-                {chat.closed ? (
+                {expiredRefund ? (
+                  "Refunded"
+                ) : chat.closed ? (
                   "Settled"
                 ) : settling ? (
                   "Closing"
@@ -440,7 +443,7 @@ function Thread({
           )}
         </button>
         <div className="sc-row">
-          {channel && !settlement && !depleted && !chat.current.recovery && (
+          {channel && !settlement && !expiredRefund && !depleted && !chat.current.recovery && (
             <button
               className="sc-text-action sc-top-up"
               disabled={chat.busy}
@@ -451,6 +454,7 @@ function Thread({
             </button>
           )}
           {channel &&
+            !expiredRefund &&
             !depleted &&
             !chat.current.recovery &&
             (settlement ? (
@@ -526,6 +530,18 @@ function Thread({
                 </button>
               </>
             )}
+          </div>
+        ) : expiredRefund ? (
+          <div className="sc-closed">
+            <ChatError chat={chat} nav={nav} />
+            <p>
+              This channel expired and was refunded ({xlm(expiredRefund.result.depositStroops)}{" "}
+              XLM).
+            </p>
+            <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
+              New chat
+              <Icon name="send" />
+            </button>
           </div>
         ) : settlement ? (
           <div className="sc-closed">

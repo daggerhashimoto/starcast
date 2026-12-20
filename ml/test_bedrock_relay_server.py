@@ -29,6 +29,7 @@ import threading
 import time
 import traceback
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from unittest.mock import patch
 
 os.environ["MPP_MOCK_MODE"] = "1"
 os.environ["MPP_MOCK_TOKEN_DELAY_MS"] = "1"
@@ -796,7 +797,10 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
     brs.runtime.bedrock_client = fake_client
 
     seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-live-mock-buyer").digest())
-    try:
+    with patch.dict(
+        os.environ, {"MPP_VERIFY_ONCHAIN": "0", "MPP_ALLOW_UNSTRICT_VOUCHERS": "1"}
+    ):
+      try:
         # 6a. Mixed text (contentBlockIndex=0) + multi-chunk toolUse (contentBlockIndex=1)
         #     + zero-arg toolUse (contentBlockIndex=2) + metadata prompt cache metrics!
         fake_client.next_events = [
@@ -863,6 +867,9 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
         # Verify contiguous tool_call_delta indices (0 and 1, NOT raw Bedrock 1 and 2!)
         tc_indices = [t["tool_call_delta"]["index"] for t in tok_events if "tool_call_delta" in t]
         assert tc_indices == [0, 0, 0, 1, 1]
+        # Verify initial toolUse start delta always includes empty "arguments" string (OpenAI/CLI parity)
+        assert tok_events[1]["tool_call_delta"]["function"] == {"name": "read_file", "arguments": ""}
+        assert tok_events[4]["tool_call_delta"]["function"] == {"name": "get_pwd", "arguments": ""}
 
         rec = [d for e, d in events if e == "receipt"][0]
         assert rec["finish_reason"] == "tool_calls"
@@ -954,9 +961,530 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
         assert 3 <= rec_stop["turn_tokens"] < 40
         assert fake_client.last_stream is not None and fake_client.last_stream.closed is True
 
-    finally:
+      finally:
         brs.runtime.mock_mode = orig_mock
         brs.runtime.bedrock_client = orig_client
+
+
+# ---------------------------------------------------------------------------
+# Test 7: Soroban XDR Channel Key & StreamChannel Entry Roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_soroban_xdr_channel_encoding_and_decoding() -> None:
+    import base64
+
+    # Exact bit-for-bit parity with `@stellar/stellar-sdk` xdr.LedgerKey.contractData(...)
+    contract_id = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
+    key_b64 = wire.encode_channel_ledger_key_xdr(contract_id, 42)
+    assert key_b64 == (
+        "AAAABgAAAAGngJEBvHjPF0zJkF/if/6wvWH8PxmgoNNKlyBVCxtbdwAAABAAAAABAAAAAgAAAA8AAAAHQ2hhbm5lbAAAAAAFAAAAAAAAACoAAAAB"
+    )
+
+    # Construct a valid Soroban LedgerEntryData::ContractData XDR for StreamChannel
+    def _xdr_str(s: str) -> bytes:
+        b = s.encode("ascii")
+        pad = (4 - (len(b) % 4)) % 4
+        return struct.pack(">I", len(b)) + b + (b"\x00" * pad)
+
+    def _scv_sym(s: str) -> bytes:
+        return struct.pack(">I", 15) + _xdr_str(s)
+
+    def _scv_u32(v: int) -> bytes:
+        return struct.pack(">II", 3, v)
+
+    def _scv_u64(v: int) -> bytes:
+        return struct.pack(">IQ", 5, v)
+
+    def _scv_i128(v: int) -> bytes:
+        hi = v >> 64
+        lo = v & ((1 << 64) - 1)
+        return struct.pack(">IqQ", 10, hi, lo)
+
+    def _scv_bytes(b: bytes) -> bytes:
+        pad = (4 - (len(b) % 4)) % 4
+        return struct.pack(">II", 13, len(b)) + b + (b"\x00" * pad)
+
+    def _scv_account_addr(raw32: bytes) -> bytes:
+        return struct.pack(">III", 18, 0, 0) + raw32
+
+    def _scv_contract_addr(raw32: bytes) -> bytes:
+        return struct.pack(">II", 18, 1) + raw32
+
+    def _scv_vec(items: List[bytes]) -> bytes:
+        return struct.pack(">III", 16, 1, len(items)) + b"".join(items)
+
+    client_pk = bytes(range(32))
+    provider_raw = bytes([0x22] * 32)
+    client_raw = bytes([0x11] * 32)
+    token_raw = bytes([0x33] * 32)
+    provider_str = wire.encode_strkey(wire._STRKEY_VERSION_ED25519, provider_raw)
+    client_str = wire.encode_strkey(wire._STRKEY_VERSION_ED25519, client_raw)
+    token_str = wire.encode_strkey(wire._STRKEY_VERSION_CONTRACT, token_raw)
+
+    entries = [
+        (_scv_sym("channel_id"), _scv_u64(42)),
+        (_scv_sym("client"), _scv_account_addr(client_raw)),
+        (_scv_sym("client_ed25519_pk"), _scv_bytes(client_pk)),
+        (_scv_sym("deposit"), _scv_i128(50_000_000)),
+        (_scv_sym("expiry_ledger"), _scv_u32(888_888)),
+        (_scv_sym("model_slot"), _scv_u32(3)),
+        (_scv_sym("price_per_token"), _scv_i128(1_500)),
+        (_scv_sym("provider"), _scv_account_addr(provider_raw)),
+        (_scv_sym("status"), _scv_vec([_scv_sym("Open")])),
+        (_scv_sym("token"), _scv_contract_addr(token_raw)),
+    ]
+    sc_map = struct.pack(">III", 17, 1, len(entries)) + b"".join(k + v for k, v in entries)
+    key_xdr = base64.b64decode(key_b64)
+    # Strip LedgerKeyType::CONTRACT_DATA (4 bytes) to build ContractDataEntry: ext(0) + contract + key + durability + val
+    contract_data_entry = struct.pack(">I", 6) + struct.pack(">I", 0) + key_xdr[4:] + sc_map
+    decoded = wire.decode_stream_channel_xdr(base64.b64encode(contract_data_entry).decode("ascii"), latest_ledger=100)
+    assert decoded.channel_id == 42
+    assert decoded.client == client_str
+    assert decoded.provider == provider_str
+    assert decoded.client_ed25519_pk_hex == client_pk.hex()
+    assert decoded.deposit_stroops == 50_000_000
+    assert decoded.price_per_token_stroops == 1_500
+    assert decoded.model_slot == 3
+    assert decoded.expiry_ledger == 888_888
+    assert decoded.status == "Open"
+
+
+# ---------------------------------------------------------------------------
+# Test 8: Nova Caching, Claude 4.6/5.5 Prefill, Region Hygiene & PR4 Parity
+# ---------------------------------------------------------------------------
+
+
+def test_bedrock_hardening_nova_cache_prefill_region_and_validation(client: TestClient) -> None:
+    catalog = cat.BedrockModelCatalog(cat.DEFAULT_EU_NORTH_1_MODELS, region="eu-north-1")
+    nova_lite = catalog.resolve("nova-lite")
+    nova_micro = catalog.resolve("nova-micro")
+    claude_46 = catalog.resolve("claude-opus-4-6")
+
+    # Nova caching minimums = 1536 and NO tool cachePoint; Claude HAS tool cachePoint
+    assert nova_lite.cache_min_tokens == 1_536
+    assert nova_micro.cache_min_tokens == 1_536
+    assert nova_lite.supports_tool_cache_point is False
+    assert claude_46.supports_tool_cache_point is True
+    assert claude_46.supports_assistant_prefill is False
+
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+    # 5,000 chars (~1,250 tokens): below Nova's 1,536 threshold -> NO cachePoint
+    mid_sys = "A" * 5_000
+    nova_mid = brs.translate_openai_to_bedrock_converse(
+        spec=nova_lite,
+        messages=[{"role": "system", "content": mid_sys}, {"role": "user", "content": "Hi"}],
+        max_tokens=64,
+        tools=tools,
+        enable_prompt_caching=True,
+    )
+    assert all("cachePoint" not in b for b in nova_mid["system"])
+    assert all("cachePoint" not in t for t in nova_mid["toolConfig"]["tools"])
+
+    # 8,000 chars (~2,000 tokens): >= 1,536 -> cachePoint on system ONLY, NEVER in toolConfig.tools for Nova
+    big_sys = "A" * 8_000
+    nova_big = brs.translate_openai_to_bedrock_converse(
+        spec=nova_lite,
+        messages=[{"role": "system", "content": big_sys}, {"role": "user", "content": "Hi"}],
+        max_tokens=64,
+        tools=tools,
+        enable_prompt_caching=True,
+    )
+    assert nova_big["system"][-1] == {"cachePoint": {"type": "default"}}
+    assert all("cachePoint" not in t for t in nova_big["toolConfig"]["tools"])
+
+    # Claude 4.6/5.5 rejects trailing assistant prefill BEFORE HTTP 402
+    r_prefill = client.post(
+        "/api/mpp/stream",
+        json={
+            "model": "claude-opus-4-6",
+            "messages": [
+                {"role": "user", "content": "Start JSON"},
+                {"role": "assistant", "content": "{"},
+            ],
+        },
+    )
+    assert r_prefill.status_code == 400
+    assert r_prefill.json()["error_code"] == "invalid_request"
+
+    # Invalid Bedrock tool name and invalid tool_call_id rejected with 422
+    assert (
+        client.post(
+            "/api/mpp/stream",
+            json={
+                "prompt": "Hi",
+                "tools": [{"type": "function", "function": {"name": "bad.tool", "parameters": {"type": "object"}}}],
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/mpp/stream",
+            json={
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "tool", "tool_call_id": "bad id!", "content": "x"},
+                ]
+            },
+        ).status_code
+        == 422
+    )
+
+    # Single-Region hygiene: loading catalog for us-east-1 drops all eu.* profiles; IN_REGION_ONLY drops profiles
+    us_cat = cat.load_catalog_from_env(region="us-east-1")
+    assert len(us_cat.models) > 0
+    assert all(not s.bedrock_model_id.startswith("eu.") for s in us_cat.models)
+    with patch.dict(os.environ, {"STARCAST_BEDROCK_IN_REGION_ONLY": "1"}):
+        in_reg_cat = cat.load_catalog_from_env(region="eu-north-1")
+        assert all(s.access_type == "on_demand" for s in in_reg_cat.models)
+
+    # PR #4 parity on Tier B: pre-402 context overflow, ensure_ascii=False Cyrillic, mock tool delta arguments=""
+    r_ovf = client.post(
+        "/api/mpp/stream",
+        json={"model": "gpt-oss-120b", "prompt": "word " * 140_000, "max_new_tokens": 64},
+    )
+    assert r_ovf.status_code == 400 and r_ovf.json()["error_code"] == "context_length_exceeded"
+
+    cyrillic = "Платёжный канал работает. " * 4_000  # ~104k chars, ~30k tokens (< 128k)
+    assert client.post("/api/mpp/stream", json={"model": "gpt-oss-120b", "prompt": cyrillic}).status_code == 402
+
+    # OpenAI content array accepted
+    assert (
+        client.post(
+            "/api/mpp/stream",
+            json={"messages": [{"role": "user", "content": [{"type": "text", "text": "Part 1"}]}]},
+        ).status_code
+        == 402
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 9: reasoningContent Streaming & Per-Model FX/Margin Pricing
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestClient) -> None:
+    fake_client = _FakeBedrockClient()
+    orig_mock = brs.runtime.mock_mode
+    orig_client = brs.runtime.bedrock_client
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-reasoning-pricing").digest())
+
+    # 9a. reasoningContent + redactedContent + dynamic pricing receipt metadata
+    fake_client.next_events = [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "Step 1. "}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"reasoningContent": {"redactedContent": b"opaque"}}}},
+        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"text": "Final answer."}}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {
+            "metadata": {
+                "usage": {
+                    "inputTokens": 1000,
+                    "outputTokens": 25,
+                    "totalTokens": 1025,
+                    "cacheReadInputTokens": 500,
+                    "cacheWriteInputTokens": 0,
+                },
+                "metrics": {"latencyMs": 95},
+            }
+        },
+    ]
+
+    with patch.dict(
+        os.environ,
+        {
+            "MPP_VERIFY_ONCHAIN": "0",
+            "MPP_ALLOW_UNSTRICT_VOUCHERS": "1",
+            "MPP_DYNAMIC_PRICING": "1",
+            "MPP_XLM_USD_RATE": "0.25",
+            "MPP_MARGIN_MULTIPLIER": "1.10",
+        },
+    ):
+        # Verify per-model pricing exposed in /api/mpp/info and /v1/models
+        info = client.get("/api/mpp/info").json()
+        models_by_alias = {m["alias"]: m for m in info["models"]}
+        opus_price = models_by_alias["claude-opus-4-6"]["output_price_per_token_stroops"]
+        micro_price = models_by_alias["nova-micro"]["output_price_per_token_stroops"]
+        assert opus_price == 1100 and micro_price == 7 and opus_price > micro_price
+
+        # Multi-model underpricing prevention: open channel at nova-micro price (10), then try claude-opus-4-6 -> 400!
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "model": "nova-micro",
+                "channel_id": 1401,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "price_per_token_stroops": 10,
+                "max_new_tokens": 4,
+                "prompt": "Cheap turn",
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            parse_sse_events(resp)
+
+        r_arb = client.post(
+            "/api/mpp/stream",
+            json={
+                "model": "claude-opus-4-6",
+                "channel_id": 1401,
+                "client_ed25519_pk_hex": pk.hex(),
+                "max_new_tokens": 4,
+                "prompt": "Try expensive model on cheap channel",
+            },
+        )
+        assert r_arb.status_code == 400
+
+        # Live mocked reasoningContent turn
+        try:
+            brs.runtime.mock_mode = False
+            brs.runtime.bedrock_client = fake_client
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "model": "claude-opus-4-6",
+                    "channel_id": 1402,
+                    "client_ed25519_pk_hex": pk.hex(),
+                    "deposit_stroops": 200_000,
+                    "price_per_token_stroops": 1100,
+                    "max_new_tokens": 32,
+                    "prompt": "Think step by step",
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev = parse_sse_events(resp)
+            toks = [d for e, d in ev if e == "token"]
+            assert len(toks) == 2
+            assert toks[0].get("in_think") is True and toks[0]["token_text"] == "Step 1. "
+            assert toks[1].get("in_think") is not True and toks[1]["token_text"] == "Final answer."
+            rec = [d for e, d in ev if e == "receipt"][0]
+            assert rec["think_text"] == "Step 1."
+            assert rec["answer_text"] == "Final answer."
+            assert rec["bedrock_usage"]["reasoning_chunks"] == 1
+            assert rec["bedrock_usage"]["redacted_reasoning_blocks"] == 1
+            assert rec["bedrock_usage"]["output_tokens"] == 25
+            assert rec["pricing"]["estimated_cost_stroops"] > 0
+            assert rec["response_hash"] == wire.compute_canonical_response_hash(rec["full_text"])
+        finally:
+            brs.runtime.mock_mode = orig_mock
+            brs.runtime.bedrock_client = orig_client
+
+
+# ---------------------------------------------------------------------------
+# Test 10: Voucher Integrity, 413 Cap, On-Chain Fail-Closed & Error Sanitization
+# ---------------------------------------------------------------------------
+
+
+def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient) -> None:
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-sec-hardening").digest())
+    zero32 = "00" * 32
+
+    # 1. HTTP 413 body limit before Pydantic runs
+    with patch.dict(os.environ, {"MPP_MAX_BODY_BYTES": "512"}):
+        r413 = client.post("/api/mpp/stream", json={"prompt": "Z" * 1024})
+        assert r413.status_code == 413 and r413.json()["error_code"] == "payload_too_large"
+
+    # 2. Zero-stroop voucher & forged final hash & superseded stream rejected with 400
+    ch_id = 1450
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "prompt": "Turn 1",
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": 100_000,
+            "price_per_token_stroops": 1000,
+            "max_new_tokens": 6,
+        },
+    ) as resp:
+        ev1 = parse_sse_events(resp)
+    rec1 = [d for e, d in ev1 if e == "receipt"][0]
+    sid1 = rec1["stream_id"]
+    ctok1 = rec1["channel_cumulative_tokens"]
+    camt1 = rec1["channel_cumulative_amount_stroops"]
+
+    # Zero-stroop voucher -> 400
+    assert (
+        client.post(
+            "/api/mpp/voucher",
+            json={
+                "stream_id": sid1,
+                "channel_id": ch_id,
+                "voucher_seq": 1,
+                "cumulative_tokens": ctok1,
+                "cumulative_amount_stroops": 0,
+                "trace_root_hex": zero32,
+                "response_hash_hex": zero32,
+                "client_sig_hex": sign_mpp_voucher(seed, ch_id, 1, ctok1, 0, zero32, zero32).hex(),
+            },
+        ).status_code
+        == 400
+    )
+
+    # Forged trace_root on final voucher -> 400
+    bad_tr = "99" * 32
+    assert (
+        client.post(
+            "/api/mpp/voucher",
+            json={
+                "stream_id": sid1,
+                "channel_id": ch_id,
+                "voucher_seq": 1,
+                "cumulative_tokens": ctok1,
+                "cumulative_amount_stroops": camt1,
+                "trace_root_hex": bad_tr,
+                "response_hash_hex": rec1["response_hash"],
+                "client_sig_hex": sign_mpp_voucher(seed, ch_id, 1, ctok1, camt1, bad_tr, rec1["response_hash"]).hex(),
+            },
+        ).status_code
+        == 400
+    )
+
+    # Overflow channel_id >= 2**64 -> 422
+    assert (
+        client.post(
+            "/api/mpp/voucher",
+            json={
+                "stream_id": sid1,
+                "channel_id": 2**64,
+                "voucher_seq": 1,
+                "cumulative_tokens": ctok1,
+                "cumulative_amount_stroops": camt1,
+                "trace_root_hex": zero32,
+                "response_hash_hex": zero32,
+                "client_sig_hex": "00" * 64,
+            },
+        ).status_code
+        == 422
+    )
+
+    # 3. Live mode fail-closed on-chain verification + AWS error ARN redaction
+    class FakeVerifier:
+        def __init__(self) -> None:
+            self.record: Optional[wire.OnChainChannelRecord] = None
+            self.error: Optional[wire.OnChainVerificationError] = None
+
+        def get_verified_channel(self, **kwargs: Any) -> wire.OnChainChannelRecord:
+            if self.error is not None:
+                raise self.error
+            assert self.record is not None
+            return self.record
+
+    fake_verifier = FakeVerifier()
+    fake_client = _FakeBedrockClient()
+    orig_mock = brs.runtime.mock_mode
+    orig_client = brs.runtime.bedrock_client
+
+    with patch.object(brs.runtime, "channel_verifier", fake_verifier):
+        try:
+            brs.runtime.mock_mode = False
+            brs.runtime.bedrock_client = fake_client
+
+            # Missing channel on-chain -> 402
+            fake_verifier.error = wire.OnChainVerificationError(402, "Channel not found")
+            assert (
+                client.post(
+                    "/api/mpp/stream",
+                    json={"prompt": "Hi", "channel_id": 1460, "client_ed25519_pk_hex": pk.hex()},
+                ).status_code
+                == 402
+            )
+
+            # Verified channel + AWS AccessDeniedException with ARN -> ARN & 12-digit project ID redacted!
+            fake_verifier.error = None
+            fake_verifier.record = wire.OnChainChannelRecord(
+                channel_id=1461,
+                client="GCLIENT",
+                client_ed25519_pk_hex=pk.hex(),
+                provider=brs._provider_address(),
+                model_slot=3,
+                deposit_stroops=100_000,
+                price_per_token_stroops=1000,
+                status="Open",
+                expiry_ledger=9_999_999,
+                latest_ledger=1_000,
+            )
+            fake_client.next_exception = ClientError(
+                {
+                    "Error": {
+                        "Code": "AccessDeniedException",
+                        "Message": (
+                            "User: arn:aws:sts::123456789012:assumed-role/StarcastRelay/s1 "
+                            "is not authorized to perform bedrock:InvokeModelWithResponseStream"
+                        ),
+                    }
+                },
+                "ConverseStream",
+            )
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "model": "gpt-oss-120b",
+                    "channel_id": 1461,
+                    "client_ed25519_pk_hex": pk.hex(),
+                    "max_new_tokens": 16,
+                    "prompt": "Trigger access denied",
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev_ad = parse_sse_events(resp)
+            errs = [d for e, d in ev_ad if e == "error"]
+            assert len(errs) == 1 and errs[0]["error"] == "model_access_denied"
+            assert "123456789012" not in errs[0]["detail"]
+            assert "arn:aws:" not in errs[0]["detail"]
+
+            # Inflated topup claim (> on-chain 100_000) rejected with 400; valid topup synced to on-chain 150_000
+            assert (
+                client.post(
+                    "/api/mpp/channel/topup",
+                    json={"channel_id": 1461, "new_deposit_stroops": 500_000, "client_ed25519_pk_hex": pk.hex()},
+                ).status_code
+                == 400
+            )
+            fake_verifier.record = wire.OnChainChannelRecord(
+                channel_id=1461,
+                client="GCLIENT",
+                client_ed25519_pk_hex=pk.hex(),
+                provider=brs._provider_address(),
+                model_slot=3,
+                deposit_stroops=150_000,
+                price_per_token_stroops=1000,
+                status="Open",
+                expiry_ledger=9_999_999,
+                latest_ledger=1_000,
+            )
+            now_ts = int(time.time())
+            sig = ed25519_sign(seed, wire.build_topup_preimage(1461, now_ts, 150_000))
+            r_top = client.post(
+                "/api/mpp/channel/topup",
+                json={"channel_id": 1461, "new_deposit_stroops": 150_000, "client_ed25519_pk_hex": pk.hex()},
+                headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(now_ts), "x-mpp-signature": sig.hex()},
+            )
+            assert r_top.status_code == 200 and r_top.json()["deposit_stroops"] == 150_000
+
+            # With MPP_VERIFY_ONCHAIN=0 in live mode, unsigned top-up is rejected with 401
+            with patch.dict(os.environ, {"MPP_VERIFY_ONCHAIN": "0"}):
+                assert (
+                    client.post(
+                        "/api/mpp/channel/topup",
+                        json={"channel_id": 1461, "new_deposit_stroops": 200_000, "client_ed25519_pk_hex": pk.hex()},
+                    ).status_code
+                    == 401
+                )
+                sig200 = ed25519_sign(seed, wire.build_topup_preimage(1461, now_ts, 200_000))
+                r_top2 = client.post(
+                    "/api/mpp/channel/topup",
+                    json={"channel_id": 1461, "new_deposit_stroops": 200_000, "client_ed25519_pk_hex": pk.hex()},
+                    headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(now_ts), "x-mpp-signature": sig200.hex()},
+                )
+                assert r_top2.status_code == 200 and r_top2.json()["deposit_stroops"] == 200_000
+        finally:
+            brs.runtime.mock_mode = orig_mock
+            brs.runtime.bedrock_client = orig_client
 
 
 # ---------------------------------------------------------------------------
@@ -969,10 +1497,14 @@ def main() -> int:
         ("Wire parity with Tier A gateway", test_wire_parity_with_tier_a),
         ("Catalog allowlist, resolution & overrides", test_catalog_resolution_and_overrides),
         ("OpenAI -> Bedrock Converse translation", test_openai_to_bedrock_translation),
+        ("Soroban XDR channel key & StreamChannel roundtrip", test_soroban_xdr_channel_encoding_and_decoding),
     ]
     client_tests = [
         ("Tier B endpoints, multi-model channel & strict vouchers", test_tier_b_endpoints_and_multimodel_channel),
         ("Mocked boto3 converse_stream events, cache metrics, stop & errors", test_mocked_boto3_converse_stream_events_and_errors),
+        ("Nova caching, Claude prefill, Region hygiene & PR4 parity", test_bedrock_hardening_nova_cache_prefill_region_and_validation),
+        ("reasoningContent streaming, FX/margin pricing & multi-model floor", test_reasoning_content_dynamic_pricing_and_multi_model_floor),
+        ("Voucher integrity, 413 cap, on-chain admission & error sanitization", test_voucher_integrity_413_onchain_and_error_sanitization),
     ]
 
     passed = 0

@@ -12,8 +12,12 @@ const PERSISTENT_TTL_THRESHOLD: u32 = 100_000;
 /// Target persistent TTL (~30 days at ~5s/ledger, clamped to network `max_ttl`).
 const PERSISTENT_TTL_EXTEND_TO: u32 = 518_400;
 
-/// Fixed 16-byte wire domain separator for Starcast MPP off-chain cumulative vouchers
-/// (kept as `BTSR_MPP_VOUCH_1` for binary compatibility with deployed Stellar Testnet contracts).
+/// Fixed 16-byte wire domain separator for Starcast MPP off-chain cumulative vouchers.
+///
+/// Kept as `BTSR_MPP_VOUCH_1` (120-byte preimage) for wire compatibility with deployed Testnet
+/// gateways, CLI, and web clients. Planned v2 mainnet domain separation binds
+/// `SHA-256("STARCAST_MPP_VOUCH_2" || network_id || contract_address || provider || token)`
+/// (see `docs/SPEC.md`).
 pub const VOUCHER_DOMAIN_TAG: &[u8; 16] = b"BTSR_MPP_VOUCH_1";
 /// Fixed 120-byte big-endian voucher preimage length.
 pub const VOUCHER_PREIMAGE_LEN: usize = 120;
@@ -57,10 +61,29 @@ pub struct InferenceJob {
     pub created_ledger: u32,
 }
 
+/// Mirror of `opml_judge::DisputeState` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeState {
+    pub job_id: u64,
+    pub challenger: Address,
+    pub lo: u32,
+    pub hi: u32,
+    pub round: u32,
+    pub awaiting_challenger: bool,
+    pub pending_mid_idx: u32,
+    pub pending_mid_hash: BytesN<32>,
+    pub resolved: bool,
+    pub turn_deadline_ledger: u32,
+    pub challenger_bond: i128,
+}
+
 #[contractclient(name = "OpmlJudgeClient")]
 pub trait OpmlJudgeInterface {
     fn get_model(env: Env, model_slot: u32) -> ModelConfig;
     fn get_job(env: Env, job_id: u64) -> InferenceJob;
+    fn get_dispute(env: Env, job_id: u64) -> DisputeState;
+    fn is_trace_slashed(env: Env, model_slot: u32, trace_root: BytesN<32>) -> bool;
 }
 
 #[contracterror]
@@ -89,6 +112,12 @@ pub enum ChannelError {
     ChallengeWindowActive = 20,
     DisputeInProgress = 21,
     ChannelNotExpired = 22,
+    SelfChannelNotAllowed = 23,
+    ZeroCommitmentNotAllowed = 24,
+    JobAlreadyFinalized = 25,
+    JobAlreadyUsed = 26,
+    ChannelExpired = 27,
+    TraceAlreadySlashed = 28,
 }
 
 #[contracttype]
@@ -218,6 +247,7 @@ enum DataKey {
     Config,
     ChannelCount,
     Channel(u64),
+    UsedJob(u64),
 }
 
 /// Build the exact 120-byte big-endian off-chain MPP voucher preimage:
@@ -248,19 +278,24 @@ pub fn build_voucher_preimage(
     Bytes::from_slice(env, &buf)
 }
 
-fn ttl_bounds(env: &Env) -> (u32, u32) {
+fn ttl_bounds_with_min(env: &Env, min_ttl: u32) -> (u32, u32) {
     let max_ttl = env.storage().max_ttl();
-    let extend_to = if PERSISTENT_TTL_EXTEND_TO < max_ttl {
-        PERSISTENT_TTL_EXTEND_TO
+    let desired = if min_ttl > PERSISTENT_TTL_EXTEND_TO {
+        min_ttl
     } else {
-        max_ttl
+        PERSISTENT_TTL_EXTEND_TO
     };
+    let extend_to = if desired < max_ttl { desired } else { max_ttl };
     let threshold = if PERSISTENT_TTL_THRESHOLD < extend_to {
         PERSISTENT_TTL_THRESHOLD
     } else {
         extend_to / 2
     };
     (threshold, extend_to)
+}
+
+fn ttl_bounds(env: &Env) -> (u32, u32) {
+    ttl_bounds_with_min(env, PERSISTENT_TTL_EXTEND_TO)
 }
 
 fn bump_instance(env: &Env) {
@@ -273,6 +308,33 @@ fn bump_persistent(env: &Env, key: &DataKey) {
     env.storage()
         .persistent()
         .extend_ttl(key, threshold, extend_to);
+}
+
+fn bump_persistent_min(env: &Env, key: &DataKey, min_ttl: u32) {
+    let (threshold, extend_to) = ttl_bounds_with_min(env, min_ttl);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
+fn receive_exact_tokens(
+    env: &Env,
+    token_addr: &Address,
+    from: &Address,
+    amount: i128,
+) -> Result<(), ChannelError> {
+    let contract_addr = env.current_contract_address();
+    let token_client = token::TokenClient::new(env, token_addr);
+    let bal_before = token_client.balance(&contract_addr);
+    token_client.transfer(from, &contract_addr, &amount);
+    let bal_after = token_client.balance(&contract_addr);
+    let received = bal_after
+        .checked_sub(bal_before)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+    if received != amount {
+        return Err(ChannelError::InvalidDeposit);
+    }
+    Ok(())
 }
 
 /// Convert the current Soroban ledger timestamp to milliseconds.
@@ -330,16 +392,13 @@ pub struct MppStreamChannel;
 
 #[contractimpl]
 impl MppStreamChannel {
-    /// Initialize the MPP streaming channel factory with an `admin` and `opml-judge` address.
-    pub fn init(env: Env, admin: Address, opml_judge: Address) -> Result<(), ChannelError> {
-        if env.storage().instance().has(&DataKey::Config) {
-            return Err(ChannelError::AlreadyInitialized);
-        }
+    /// Atomically initialize the MPP streaming channel factory at deployment time
+    /// (eliminates post-deploy `init()` front-running) with an `admin` and `opml-judge` address.
+    pub fn __constructor(env: Env, admin: Address, opml_judge: Address) {
         let cfg = ChannelFactoryConfig { admin, opml_judge };
         env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage().instance().set(&DataKey::ChannelCount, &0u64);
         bump_instance(&env);
-        Ok(())
     }
 
     /// Open a one-way pay-per-token MPP payment channel backed by a Stellar Asset Contract deposit
@@ -360,6 +419,9 @@ impl MppStreamChannel {
         let cfg = load_config(&env)?;
         client.require_auth();
 
+        if client == provider {
+            return Err(ChannelError::SelfChannelNotAllowed);
+        }
         if deposit <= 0 {
             return Err(ChannelError::InvalidDeposit);
         }
@@ -392,10 +454,8 @@ impl MppStreamChannel {
             .checked_add(1)
             .ok_or(ChannelError::ArithmeticOverflow)?;
 
-        // Lock buyer deposit inside this contract via the Stellar Asset Contract.
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &token);
-        token_client.transfer(&client, &contract_addr, &deposit);
+        // Lock buyer deposit inside this contract via SAC and verify exact received balance delta.
+        receive_exact_tokens(&env, &token, &client, deposit)?;
 
         let channel = StreamChannel {
             channel_id,
@@ -424,7 +484,7 @@ impl MppStreamChannel {
             .set(&DataKey::ChannelCount, &channel_id);
         env.storage().persistent().set(&key, &channel);
         bump_instance(&env);
-        bump_persistent(&env, &key);
+        bump_persistent_min(&env, &key, ttl_ledgers);
 
         ChannelOpened {
             channel_id,
@@ -443,7 +503,7 @@ impl MppStreamChannel {
         Ok(channel_id)
     }
 
-    /// Add extra deposit to an open streaming channel without closing it.
+    /// Add extra deposit to an open, non-expired streaming channel without closing it.
     pub fn top_up(env: Env, channel_id: u64, extra_deposit: i128) -> Result<(), ChannelError> {
         let _cfg = load_config(&env)?;
         if extra_deposit <= 0 {
@@ -455,6 +515,9 @@ impl MppStreamChannel {
         if channel.status != ChannelStatus::Open {
             return Err(ChannelError::InvalidChannelStatus);
         }
+        if env.ledger().sequence() >= channel.expiry_ledger {
+            return Err(ChannelError::ChannelExpired);
+        }
         channel.client.require_auth();
 
         let new_deposit = channel
@@ -462,9 +525,7 @@ impl MppStreamChannel {
             .checked_add(extra_deposit)
             .ok_or(ChannelError::ArithmeticOverflow)?;
 
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &channel.token);
-        token_client.transfer(&channel.client, &contract_addr, &extra_deposit);
+        receive_exact_tokens(&env, &channel.token, &channel.client, extra_deposit)?;
 
         channel.deposit = new_deposit;
         env.storage().persistent().set(&key, &channel);
@@ -606,7 +667,7 @@ impl MppStreamChannel {
     }
 
     /// Unilateral close initiated by `provider` with the client's final signed Ed25519 voucher
-    /// and a matching `opml-judge` inference commitment (`opml_job_id`).
+    /// and a matching, unused, non-slashed, non-finalized `opml-judge` inference commitment (`opml_job_id`).
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_close(
         env: Env,
@@ -625,7 +686,16 @@ impl MppStreamChannel {
         if channel.status != ChannelStatus::Open {
             return Err(ChannelError::InvalidChannelStatus);
         }
+        if env.ledger().sequence() >= channel.expiry_ledger {
+            return Err(ChannelError::ChannelExpired);
+        }
         channel.provider.require_auth();
+
+        // Interim mid-stream vouchers use all-zero commitments and cannot unilaterally settle.
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+        if trace_root == zero32 || response_hash == zero32 {
+            return Err(ChannelError::ZeroCommitmentNotAllowed);
+        }
 
         validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)?;
 
@@ -640,6 +710,12 @@ impl MppStreamChannel {
         );
         env.crypto()
             .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
+
+        // Enforce strict 1:1 `opml_job_id -> channel_id` binding (no multi-channel job reuse).
+        let used_job_key = DataKey::UsedJob(opml_job_id);
+        if env.storage().persistent().has(&used_job_key) {
+            return Err(ChannelError::JobAlreadyUsed);
+        }
 
         let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
         let job = judge
@@ -662,6 +738,12 @@ impl MppStreamChannel {
         if job.status == JobStatus::Slashed {
             return Err(ChannelError::JobAlreadySlashed);
         }
+        if job.status == JobStatus::Finalized {
+            return Err(ChannelError::JobAlreadyFinalized);
+        }
+        if let Ok(Ok(true)) = judge.try_is_trace_slashed(&channel.model_slot, &trace_root) {
+            return Err(ChannelError::TraceAlreadySlashed);
+        }
 
         let close_initiated_ledger = env.ledger().sequence();
         // Ensure unlock ledger calculation cannot overflow during `settle_channel`.
@@ -676,8 +758,10 @@ impl MppStreamChannel {
         channel.opml_job_id = opml_job_id;
         channel.close_initiated_ledger = close_initiated_ledger;
 
+        env.storage().persistent().set(&used_job_key, &channel_id);
         env.storage().persistent().set(&key, &channel);
         bump_instance(&env);
+        bump_persistent(&env, &used_job_key);
         bump_persistent(&env, &key);
 
         ChannelCloseInitiated {
@@ -698,10 +782,12 @@ impl MppStreamChannel {
 
     /// Permissionless settlement of a `ClosingPending` channel bound to `opml-judge`:
     ///
-    /// - `JobStatus::Slashed` => `VoidedFraudRefund` (`0` to provider, `100%` of deposit refunded to client).
+    /// - `JobStatus::Slashed` (or `is_trace_slashed == true`) => `VoidedFraudRefund` (`0` to provider,
+    ///   `100%` of deposit refunded to client).
     /// - `JobStatus::Disputed` => `Err(ChannelError::DisputeInProgress)`.
-    /// - `JobStatus::Finalized`, or `JobStatus::Pending` once `sequence >= close_initiated_ledger + challenge_window_ledgers`
-    ///   => `SettledHonest` (`claimed_amount` to provider, `deposit - claimed_amount` refunded to client).
+    /// - `JobStatus::Pending` or `JobStatus::Finalized` => ALWAYS enforces
+    ///   `sequence >= close_initiated_ledger + challenge_window_ledgers` (never skips the channel's
+    ///   challenge window on `Finalized`) before transitioning to `SettledHonest`.
     pub fn settle_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
         let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
@@ -716,44 +802,52 @@ impl MppStreamChannel {
             .map_err(|_| ChannelError::JobNotFound)?
             .map_err(|_| ChannelError::JobNotFound)?;
 
+        let trace_slashed = matches!(
+            judge.try_is_trace_slashed(&channel.model_slot, &job.trace_root),
+            Ok(Ok(true))
+        );
+
         let contract_addr = env.current_contract_address();
         let token_client = token::TokenClient::new(&env, &channel.token);
 
+        if job.status == JobStatus::Slashed || trace_slashed {
+            let closed_at_ms = ledger_timestamp_ms(&env)?;
+            let refunded_deposit = channel.deposit;
+
+            channel.status = ChannelStatus::VoidedFraudRefund;
+            channel.closed_at_ms = closed_at_ms;
+            env.storage().persistent().set(&key, &channel);
+            bump_instance(&env);
+            bump_persistent(&env, &key);
+
+            if refunded_deposit > 0 {
+                token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
+            }
+
+            ChannelFraudRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                opml_job_id: channel.opml_job_id,
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
+
+            return Ok(channel);
+        }
+
         match job.status {
             JobStatus::Disputed => return Err(ChannelError::DisputeInProgress),
-            JobStatus::Slashed => {
-                let closed_at_ms = ledger_timestamp_ms(&env)?;
-                let refunded_deposit = channel.deposit;
-
-                channel.status = ChannelStatus::VoidedFraudRefund;
-                channel.closed_at_ms = closed_at_ms;
-                env.storage().persistent().set(&key, &channel);
-                bump_instance(&env);
-                bump_persistent(&env, &key);
-
-                if refunded_deposit > 0 {
-                    token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
-                }
-
-                ChannelFraudRefunded {
-                    channel_id,
-                    client: channel.client.clone(),
-                    provider: channel.provider.clone(),
-                    opml_job_id: channel.opml_job_id,
-                    refunded_deposit,
-                    closed_at_ms,
-                }
-                .publish(&env);
-            }
+            JobStatus::Slashed => unreachable!(),
             JobStatus::Pending | JobStatus::Finalized => {
-                if job.status == JobStatus::Pending {
-                    let unlock_ledger = channel
-                        .close_initiated_ledger
-                        .checked_add(channel.challenge_window_ledgers)
-                        .ok_or(ChannelError::ArithmeticOverflow)?;
-                    if env.ledger().sequence() < unlock_ledger {
-                        return Err(ChannelError::ChallengeWindowActive);
-                    }
+                // ALWAYS enforce the channel's own challenge window (never skip on JobStatus::Finalized).
+                let unlock_ledger = channel
+                    .close_initiated_ledger
+                    .checked_add(channel.challenge_window_ledgers)
+                    .ok_or(ChannelError::ArithmeticOverflow)?;
+                if env.ledger().sequence() < unlock_ledger {
+                    return Err(ChannelError::ChallengeWindowActive);
                 }
 
                 let provider_payout = channel.claimed_amount;
@@ -794,23 +888,74 @@ impl MppStreamChannel {
         Ok(channel)
     }
 
-    /// Permissionless buyer recovery when a channel remains `Open` at or past `expiry_ledger`.
-    /// Refunds 100% of locked `deposit` to `client`.
+    /// Permissionless buyer recovery when:
+    /// - a channel remains `Open` at or past `expiry_ledger` (`ExpiredRefunded`), OR
+    /// - a `ClosingPending` channel is stuck past both `expiry_ledger` and
+    ///   `close_initiated_ledger + challenge_window_ledgers` because its `opml-judge` job/dispute
+    ///   is missing, slashed, or the worker missed its bisection turn deadline (`VoidedFraudRefund`
+    ///   or `ExpiredRefunded`).
+    ///
+    /// Honest settleable `ClosingPending` channels must use permissionless `settle_channel` so
+    /// earned provider payouts cannot be hijacked via `emergency_refund`.
     pub fn emergency_refund(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
-        let _cfg = load_config(&env)?;
+        let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
         let mut channel = load_channel(&env, channel_id)?;
-        if channel.status != ChannelStatus::Open {
-            return Err(ChannelError::InvalidChannelStatus);
-        }
-        if env.ledger().sequence() < channel.expiry_ledger {
-            return Err(ChannelError::ChannelNotExpired);
-        }
+        let now = env.ledger().sequence();
+
+        let (target_status, emit_fraud) = match channel.status {
+            ChannelStatus::Open => {
+                if now < channel.expiry_ledger {
+                    return Err(ChannelError::ChannelNotExpired);
+                }
+                (ChannelStatus::ExpiredRefunded, false)
+            }
+            ChannelStatus::ClosingPending => {
+                let unlock_ledger = channel
+                    .close_initiated_ledger
+                    .checked_add(channel.challenge_window_ledgers)
+                    .ok_or(ChannelError::ArithmeticOverflow)?;
+                if now < channel.expiry_ledger || now < unlock_ledger {
+                    return Err(ChannelError::ChannelNotExpired);
+                }
+                let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
+                match judge.try_get_job(&channel.opml_job_id) {
+                    Err(_) | Ok(Err(_)) => (ChannelStatus::ExpiredRefunded, false),
+                    Ok(Ok(job)) => match job.status {
+                        JobStatus::Slashed => (ChannelStatus::VoidedFraudRefund, true),
+                        JobStatus::Disputed => match judge.try_get_dispute(&channel.opml_job_id) {
+                            Err(_) | Ok(Err(_)) => (ChannelStatus::ExpiredRefunded, false),
+                            Ok(Ok(dispute)) => {
+                                let worker_stalled = dispute.lo < dispute.hi
+                                    && !dispute.awaiting_challenger
+                                    && now > dispute.turn_deadline_ledger;
+                                if worker_stalled {
+                                    (ChannelStatus::VoidedFraudRefund, true)
+                                } else {
+                                    return Err(ChannelError::DisputeInProgress);
+                                }
+                            }
+                        },
+                        JobStatus::Pending | JobStatus::Finalized => {
+                            if matches!(
+                                judge.try_is_trace_slashed(&channel.model_slot, &job.trace_root),
+                                Ok(Ok(true))
+                            ) {
+                                (ChannelStatus::VoidedFraudRefund, true)
+                            } else {
+                                return Err(ChannelError::InvalidChannelStatus);
+                            }
+                        }
+                    },
+                }
+            }
+            _ => return Err(ChannelError::InvalidChannelStatus),
+        };
 
         let closed_at_ms = ledger_timestamp_ms(&env)?;
         let refunded_deposit = channel.deposit;
 
-        channel.status = ChannelStatus::ExpiredRefunded;
+        channel.status = target_status;
         channel.closed_at_ms = closed_at_ms;
         env.storage().persistent().set(&key, &channel);
         bump_instance(&env);
@@ -822,14 +967,26 @@ impl MppStreamChannel {
             token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
         }
 
-        ChannelExpiredRefunded {
-            channel_id,
-            client: channel.client.clone(),
-            provider: channel.provider.clone(),
-            refunded_deposit,
-            closed_at_ms,
+        if emit_fraud {
+            ChannelFraudRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                opml_job_id: channel.opml_job_id,
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
+        } else {
+            ChannelExpiredRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
         }
-        .publish(&env);
 
         Ok(channel)
     }
@@ -976,6 +1133,7 @@ mod test {
         model_weights_root: BytesN<32>,
         honest_layer_hashes: AllocVec<BytesN<32>>,
         worker_layer_hashes: AllocVec<BytesN<32>>,
+        worker_trace_proofs: AllocVec<Vec<BytesN<32>>>,
         worker_trace_root: BytesN<32>,
         target_layer: u32,
         target_row: u32,
@@ -1103,6 +1261,10 @@ mod test {
             worker_layers.push(hw);
         }
         let trace_tree = SparseP2Tree::new(env, &ctx, TRACE_DEPTH, &trace_entries);
+        let mut worker_trace_proofs = AllocVec::with_capacity(DEEPSEEK_LAYERS as usize);
+        for l in 0..DEEPSEEK_LAYERS {
+            worker_trace_proofs.push(trace_tree.proof(env, l));
+        }
 
         let qx_u8: AllocVec<u8> = target_qx.iter().map(|&x| x as u8).collect();
         let w_u8: AllocVec<u8> = target_w.iter().map(|&x| x as u8).collect();
@@ -1111,6 +1273,7 @@ mod test {
             model_weights_root: w_tree.root(),
             honest_layer_hashes: honest_layers,
             worker_layer_hashes: worker_layers,
+            worker_trace_proofs,
             worker_trace_root: trace_tree.root(),
             target_layer,
             target_row,
@@ -1171,6 +1334,10 @@ mod test {
         (addr, token_client, asset_client)
     }
 
+    const JUDGE_CHALLENGE_WINDOW: u32 = 20;
+    const JUDGE_ROUND_TIMEOUT: u32 = 50;
+    const JUDGE_CHALLENGER_BOND: i128 = 10_0000000; // 10 XLM
+
     fn setup_env_with_judge_and_channel<'a>(
         env: &'a Env,
         weights_root: &BytesN<32>,
@@ -1187,10 +1354,19 @@ mod test {
     ) {
         let admin = Address::generate(env);
         let token_admin = Address::generate(env);
+        let (token_id, token_client, asset_client) = setup_sac(env, &token_admin);
 
-        let judge_id = env.register(OpmlJudge, ());
+        let judge_id = env.register(
+            OpmlJudge,
+            (
+                admin.clone(),
+                token_id.clone(),
+                JUDGE_CHALLENGE_WINDOW,
+                JUDGE_ROUND_TIMEOUT,
+                JUDGE_CHALLENGER_BOND,
+            ),
+        );
         let judge = RealOpmlJudgeClient::new(env, &judge_id);
-        judge.init(&admin);
         judge.register_model(
             &DEEPSEEK_MODEL_SLOT,
             &Bytes::from_slice(env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
@@ -1201,11 +1377,9 @@ mod test {
             &min_stake,
         );
 
-        let channel_id = env.register(MppStreamChannel, ());
+        let channel_id = env.register(MppStreamChannel, (admin.clone(), judge_id.clone()));
         let channel = MppStreamChannelClient::new(env, &channel_id);
-        channel.init(&admin, &judge_id);
 
-        let (token_id, token_client, asset_client) = setup_sac(env, &token_admin);
         (
             judge_id,
             judge,
@@ -1253,10 +1427,6 @@ mod test {
         assert_eq!(cfg.admin, admin);
         assert_eq!(cfg.opml_judge, judge_id);
         assert_eq!(ch_client.get_channel_count(), 0);
-        assert_eq!(
-            ch_client.try_init(&admin, &judge_id),
-            Err(Ok(ChannelError::AlreadyInitialized))
-        );
 
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
@@ -1463,7 +1633,9 @@ mod test {
         let deposit: i128 = 50_0000000;
         let price_per_token: i128 = 100_000;
         let challenge_window: u32 = 30;
+        let worker_stake: i128 = 200_0000000;
         asset.mint(&buyer, &(deposit * 2));
+        asset.mint(&provider, &(worker_stake * 2));
 
         // Channel 1: Pending job -> blocked during challenge window, settles cleanly at unlock_ledger
         let ch1 = ch_client.open_channel(
@@ -1488,7 +1660,7 @@ mod test {
             &prompt_hash,
             &response_hash,
             &trace_root,
-            &200_0000000,
+            &worker_stake,
         );
 
         let tokens: u64 = 120;
@@ -1537,7 +1709,8 @@ mod test {
         let settled1 = ch_client.settle_channel(&ch1);
         assert_eq!(settled1.status, ChannelStatus::SettledHonest);
         assert_eq!(settled1.closed_at_ms, 1_766_100_150_000);
-        assert_eq!(token.balance(&provider), claimed_amount);
+        // Provider still has worker_stake locked in judge + earned claimed_amount
+        assert_eq!(token.balance(&provider), worker_stake + claimed_amount);
         assert_eq!(token.balance(&buyer), (deposit * 2) - claimed_amount);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
@@ -1547,7 +1720,9 @@ mod test {
             Err(Ok(ChannelError::InvalidChannelStatus))
         );
 
-        // Channel 2: opml_judge::finalize_honest allows immediate settlement before challenge window expires
+        // Channel 2: Even when `opml_judge::finalize_honest` finalizes the job earlier than
+        // `channel.challenge_window_ledgers`, `settle_channel` MUST STILL enforce the channel's
+        // own challenge window (NEVER skip on `JobStatus::Finalized`).
         let ch2 = ch_client.open_channel(
             &buyer,
             &buyer_pk,
@@ -1556,7 +1731,7 @@ mod test {
             &DEEPSEEK_MODEL_SLOT,
             &deposit,
             &price_per_token,
-            &challenge_window,
+            &challenge_window, // 30 ledgers > JUDGE_CHALLENGE_WINDOW (20)
             &1_000,
         );
         let job2_id = judge.submit_inference(
@@ -1565,7 +1740,7 @@ mod test {
             &prompt_hash,
             &response_hash,
             &trace_root,
-            &200_0000000,
+            &worker_stake,
         );
         let sig2 = sign_voucher(
             &env,
@@ -1577,6 +1752,20 @@ mod test {
             &trace_root,
             &response_hash,
         );
+        // Reusing job1_id on ch2 must be rejected (1:1 job -> channel binding!)
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch2,
+                &1,
+                &50,
+                &(50 * price_per_token),
+                &trace_root,
+                &response_hash,
+                &sig2,
+                &job1_id,
+            ),
+            Err(Ok(ChannelError::JobAlreadyUsed))
+        );
         ch_client.initiate_close(
             &ch2,
             &1,
@@ -1587,10 +1776,22 @@ mod test {
             &sig2,
             &job2_id,
         );
+        // At ledger 530 + 20 = 550, opml_judge::finalize_honest succeeds (returns worker_stake)...
+        env.ledger().set_sequence_number(550);
         judge.finalize_honest(&job2_id);
+        // ...but ch2's own challenge_window (30 ledgers -> unlock at 560) STILL blocks early settle!
+        assert_eq!(
+            ch_client.try_settle_channel(&ch2),
+            Err(Ok(ChannelError::ChallengeWindowActive))
+        );
+        // At ledger 560, ch2 settles cleanly!
+        env.ledger().set_sequence_number(560);
         let settled2 = ch_client.settle_channel(&ch2);
         assert_eq!(settled2.status, ChannelStatus::SettledHonest);
-        assert_eq!(token.balance(&provider), claimed_amount + 50 * price_per_token);
+        assert_eq!(
+            token.balance(&provider),
+            worker_stake + claimed_amount + 50 * price_per_token
+        );
         assert_eq!(token.balance(&ch_contract_id), 0);
     }
 
@@ -1618,6 +1819,7 @@ mod test {
         let deposit: i128 = 50_0000000; // 50 XLM channel budget
         let price_per_token: i128 = 1_000_000; // 0.1 XLM / token
         asset.mint(&buyer, &buyer_initial);
+        asset.mint(&cheating_provider, &provider_bond);
 
         // 1. Buyer opens MPP channel for DeepSeek-R1-32B (Slot 2)
         let channel_id = ch_client.open_channel(
@@ -1684,25 +1886,26 @@ mod test {
         let mut d = judge.open_dispute(&buyer, &job_id);
         assert_eq!((d.lo, d.hi), (0, 63));
 
-        // Even if the challenge window elapses while disputed, provider CANNOT withdraw!
-        env.ledger().set_sequence_number(1_500);
+        // Even if the channel challenge window (25 ledgers) elapses while disputed, provider CANNOT withdraw!
+        env.ledger().set_sequence_number(1_030);
         assert_eq!(
             ch_client.try_settle_channel(&channel_id),
             Err(Ok(ChannelError::DisputeInProgress))
         );
 
-        // 5. Full 6-round bisection [0..63] -> Layer 41
+        // 5. Full 6-round bisection [0..63] -> Layer 41 (with exact Merkle mid proofs)
         while d.lo < d.hi {
             let mid = (d.lo + d.hi) / 2;
             let mid_h = fx.worker_layer_hashes[mid as usize].clone();
-            let d_mid = judge.worker_commit_mid(&job_id, &mid_h);
+            let mid_pf = fx.worker_trace_proofs[mid as usize].clone();
+            let d_mid = judge.worker_commit_mid(&job_id, &mid_h, &mid_pf);
             assert!(d_mid.awaiting_challenger);
             let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
             d = judge.challenger_select_half(&job_id, &agrees);
         }
         assert_eq!((d.lo, d.hi, d.round), (fx.target_layer, fx.target_layer, 6));
 
-        // 6. Protocol 25 native Poseidon2 BN254 single-row INT8 fraud proof slashes provider bond!
+        // 6. Protocol 25 native Poseidon2 BN254 single-row INT8 fraud proof slashes real SAC provider bond!
         let verdict = judge.resolve_single_row_fraud(
             &job_id,
             &fx.target_layer,
@@ -1739,7 +1942,8 @@ mod test {
         assert_eq!(voided.status, ChannelStatus::VoidedFraudRefund);
         assert_eq!(voided.closed_at_ms, 1_766_200_300_000);
         assert_eq!(token.balance(&cheating_provider), 0);
-        assert_eq!(token.balance(&buyer), buyer_initial);
+        // Buyer recovered 100% of channel deposit + challenger bond + entire slashed provider bond!
+        assert_eq!(token.balance(&buyer), buyer_initial + provider_bond);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
         // Re-settling is impossible
@@ -1755,11 +1959,6 @@ mod test {
         env.mock_all_auths();
         env.ledger().set_sequence_number(2_000);
         env.ledger().set_timestamp(1_766_300_000);
-
-        // Check uninitialized contract rejects calls
-        let uninit_id = env.register(MppStreamChannel, ());
-        let uninit = MppStreamChannelClient::new(&env, &uninit_id);
-        assert_eq!(uninit.try_get_config(), Err(Ok(ChannelError::NotInitialized)));
 
         let weights_root = BytesN::from_array(&env, &[0x44u8; 32]);
         let (_judge_id, judge, ch_contract_id, ch_client, admin, token_id, token, asset) =
@@ -1783,6 +1982,24 @@ mod test {
         let (wrong_sk, _wrong_pk) = keypair_from_seed(&env, [0x6Bu8; 32]);
 
         asset.mint(&buyer, &500_0000000);
+        asset.mint(&provider, &500_0000000);
+        asset.mint(&other_worker, &500_0000000);
+
+        // Self-channel (client == provider) rejected!
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &buyer,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &10_0000000,
+                &100_000,
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::SelfChannelNotAllowed))
+        );
 
         // Invalid open_channel parameters
         assert_eq!(
@@ -2198,7 +2415,8 @@ mod test {
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
         let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x7Eu8; 32]);
-        asset.mint(&buyer, &50_0000000);
+        asset.mint(&buyer, &60_0000000);
+        asset.mint(&provider, &200_0000000);
 
         let ch_id = ch_client.open_channel(
             &buyer,
@@ -2228,7 +2446,8 @@ mod test {
         while d.lo < d.hi {
             let mid = (d.lo + d.hi) / 2;
             let mid_h = fx.worker_layer_hashes[mid as usize].clone();
-            judge.worker_commit_mid(&job_id, &mid_h);
+            let mid_pf = fx.worker_trace_proofs[mid as usize].clone();
+            judge.worker_commit_mid(&job_id, &mid_h, &mid_pf);
             let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
             d = judge.challenger_select_half(&job_id, &agrees);
         }
@@ -2274,6 +2493,196 @@ mod test {
     }
 
     #[test]
+    fn flow_d3_security_hardening_guards_and_stalled_dispute_recovery() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(3_000);
+        env.ledger().set_timestamp(1_766_500_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x22u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x33u8; 32]);
+        let deposit: i128 = 30_0000000;
+        let price: i128 = 1_000_000;
+        asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &500_0000000);
+
+        let ch1 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &40, // expires at 3040
+        );
+
+        let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x22u8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x23u8; 32]);
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+
+        // 1. Interim zero-hash vouchers MUST be rejected by `initiate_close`
+        let zero_sig = sign_voucher(&env, &buyer_sk, ch1, 1, 5, 5 * price, &zero32, &zero32);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &(5 * price),
+                &zero32,
+                &zero32,
+                &zero_sig,
+                &1,
+            ),
+            Err(Ok(ChannelError::ZeroCommitmentNotAllowed))
+        );
+
+        // 2. Already-Finalized job MUST be rejected by `initiate_close`
+        let job_pre_fin = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        env.ledger().set_sequence_number(3_020);
+        judge.finalize_honest(&job_pre_fin);
+        let sig_fin = sign_voucher(&env, &buyer_sk, ch1, 1, 5, 5 * price, &trace_r, &resp_h);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &(5 * price),
+                &trace_r,
+                &resp_h,
+                &sig_fin,
+                &job_pre_fin,
+            ),
+            Err(Ok(ChannelError::JobAlreadyFinalized))
+        );
+
+        // 3. Stalled worker dispute on ClosingPending channel -> recoverable via `emergency_refund`
+        //    once past expiry, unlock, and worker turn deadline!
+        let job_stall = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        ch_client.initiate_close(
+            &ch1,
+            &1,
+            &5,
+            &(5 * price),
+            &trace_r,
+            &resp_h,
+            &sig_fin,
+            &job_stall,
+        ); // close_initiated = 3020, unlock = 3040, expiry = 3040
+        judge.open_dispute(&buyer, &job_stall); // turn_deadline = 3020 + 50 = 3070
+
+        // Still within worker turn deadline (3070) -> emergency_refund blocked with DisputeInProgress
+        env.ledger().set_sequence_number(3_070);
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch1),
+            Err(Ok(ChannelError::DisputeInProgress))
+        );
+        // Past worker turn deadline (3071) -> emergency_refund refunds 100% of deposit!
+        env.ledger().set_sequence_number(3_071);
+        let buyer_bal_before = token.balance(&buyer);
+        let recovered = ch_client.emergency_refund(&ch1);
+        assert_eq!(recovered.status, ChannelStatus::VoidedFraudRefund);
+        assert_eq!(token.balance(&buyer), buyer_bal_before + deposit);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // 4. Honest Pending ClosingPending channel past expiry CANNOT be stolen via emergency_refund;
+        //    also expired Open channel rejects top_up & initiate_close (`ChannelExpired`).
+        let ch2 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &25, // expires at 3096
+        );
+        let job_honest = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        let sig2 = sign_voucher(&env, &buyer_sk, ch2, 1, 8, 8 * price, &trace_r, &resp_h);
+        ch_client.initiate_close(
+            &ch2,
+            &1,
+            &8,
+            &(8 * price),
+            &trace_r,
+            &resp_h,
+            &sig2,
+            &job_honest,
+        );
+        // Past expiry + unlock (3097): emergency_refund refuses to steal honest provider's payout!
+        env.ledger().set_sequence_number(3_097);
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch2),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+        // Honest settle_channel works normally
+        let settled2 = ch_client.settle_channel(&ch2);
+        assert_eq!(settled2.status, ChannelStatus::SettledHonest);
+
+        // Open channel past expiry rejects top_up and initiate_close
+        let ch3 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &10, // expires at 3107
+        );
+        env.ledger().set_sequence_number(3_107);
+        assert_eq!(
+            ch_client.try_top_up(&ch3, &5_0000000),
+            Err(Ok(ChannelError::ChannelExpired))
+        );
+        let sig3 = sign_voucher(&env, &buyer_sk, ch3, 1, 1, price, &trace_r, &resp_h);
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch3,
+                &1,
+                &1,
+                &price,
+                &trace_r,
+                &resp_h,
+                &sig3,
+                &job_honest,
+            ),
+            Err(Ok(ChannelError::ChannelExpired))
+        );
+    }
+
+    #[test]
     fn flow_e_real_wasmi_wasm_cost_metering() {
         let release_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/wasm32v1-none/release");
@@ -2298,19 +2707,29 @@ mod test {
         env.ledger().set_sequence_number(100);
         env.ledger().set_timestamp(1_766_400_000);
 
-        let judge_id = env.register(judge_wasm.as_slice(), ());
-        let judge = RealOpmlJudgeClient::new(&env, &judge_id);
-        let ch_contract_id = env.register(channel_wasm.as_slice(), ());
-        let ch_client = MppStreamChannelClient::new(&env, &ch_contract_id);
-
         let admin = Address::generate(&env);
         let token_admin = Address::generate(&env);
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
         let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0xABu8; 32]);
+        let (token_id, token, asset) = setup_sac(&env, &token_admin);
+
+        let judge_id = env.register(
+            judge_wasm.as_slice(),
+            (
+                admin.clone(),
+                token_id.clone(),
+                JUDGE_CHALLENGE_WINDOW,
+                JUDGE_ROUND_TIMEOUT,
+                JUDGE_CHALLENGER_BOND,
+            ),
+        );
+        let judge = RealOpmlJudgeClient::new(&env, &judge_id);
+        let ch_contract_id =
+            env.register(channel_wasm.as_slice(), (admin.clone(), judge_id.clone()));
+        let ch_client = MppStreamChannelClient::new(&env, &ch_contract_id);
 
         let weights_root = BytesN::from_array(&env, &[0xCCu8; 32]);
-        judge.init(&admin);
         judge.register_model(
             &DEEPSEEK_MODEL_SLOT,
             &Bytes::from_slice(&env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
@@ -2320,10 +2739,9 @@ mod test {
             &weights_root,
             &100_0000000,
         );
-        ch_client.init(&admin, &judge_id);
 
-        let (token_id, token, asset) = setup_sac(&env, &token_admin);
         asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &200_0000000);
 
         let deposit: i128 = 50_0000000;
         let price: i128 = 200_000;

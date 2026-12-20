@@ -3,19 +3,23 @@
 
 Automates the end-to-end Colab GPU workflow via `colab` CLI (`google-colab-cli`):
   1. Provisions (or reuses) a Colab GPU runtime (default: NVIDIA L4, session `qwen30b`).
-  2. Uploads `ml/poseidon2_bn254.py`, `ml/bs_vllm_ext.py`, and `ml/colab_qwen30b_vllm_server.py`.
-  3. Installs `vllm` + gateway deps via `uv` (falling back to `pip`) and `cloudflared`.
-  4. Downloads `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` and caches the verified
-     Slot #3 48x2048x2048 INT8 `q_proj` depth-17 BN254 Poseidon2 Merkle leaves.
-  5. Boots `vLLM`, `uvicorn colab_qwen30b_vllm_server:app`, and a Cloudflare Named Tunnel
-     (or ephemeral quick tunnel with `--quick-tunnel`), then verifies the 48-layer GPU hook.
-  6. Runs a 45-minute-cycle in-kernel supervisor loop so Colab's activity-based kernel
-     liveness keeps the runtime alive across Colab's 60-minute proxy WebSocket rotation
-     and auto-restarts `uvicorn` or `cloudflared` if either drops.
+  2. Uploads `ml/mpp_wire.py`, `ml/poseidon2_bn254.py`, `ml/bs_vllm_ext.py`, and
+     `ml/colab_qwen30b_vllm_server.py`.
+  3. Installs pinned gateway deps + `vllm` via `uv` (falling back to `pip`) and a
+     pinned, SHA-256-verified `cloudflared` binary.
+  4. Downloads `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` and atomically caches the
+     verified Slot #3 48x2048x2048 INT8 `q_proj` depth-17 BN254 Poseidon2 Merkle leaves.
+  5. Boots `vLLM` (with `--enable-auto-tool-choice --tool-call-parser hermes` and
+     configurable `--max-model-len`), `uvicorn colab_qwen30b_vllm_server:app`, and a
+     Cloudflare Named Tunnel (or ephemeral quick tunnel with `--quick-tunnel`), then
+     verifies `supports_tools=True` and the 48-layer GPU hook.
+  6. Runs a 45-minute-cycle in-kernel supervisor loop across Colab's 60-minute proxy
+     JWT rotation with bounded `vLLM`, `uvicorn`, and `cloudflared` recovery.
 
 Secrets are never hardcoded or printed: Named Tunnel tokens are resolved at runtime from
 `CLOUDFLARE_TUNNEL_TOKEN`, `CLOUDFLARE_API_TOKEN`, or the local Wrangler OAuth config,
-transferred via a mode-0600 temp file, and passed to `cloudflared` via `TUNNEL_TOKEN`.
+staged only right before boot inside a mode-0700 directory as a mode-0600 file, and
+cleaned up automatically on boot failures.
 """
 
 from __future__ import annotations
@@ -45,19 +49,37 @@ DEFAULT_TUNNEL_NAME = "starcast-gateway"
 DEFAULT_PUBLIC_URL = "https://starcast-gateway.0ai.run"
 DEFAULT_MODEL_ID = "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
 DEFAULT_EXPECTED_ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
+DEFAULT_MAX_MODEL_LEN = 65536
+DEFAULT_TOOL_CALL_PARSER = "hermes"
+
+DEFAULT_CLOUDFLARED_VERSION = "2026.11.2"
+DEFAULT_CLOUDFLARED_SHA256 = "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
 
 DEFAULT_CHANNEL_CONTRACT_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 DEFAULT_OPML_JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
 DEFAULT_PROVIDER_ADDRESS = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
 DEFAULT_PRICE_STROOPS = "1000"
 
-REMOTE_TOKEN_STAGING = "/content/.cf_tunnel.token"
-REMOTE_TOKEN_PATH = "/tmp/cf_tunnel.token"
+REMOTE_TOKEN_DIR = "/tmp/starcast_cf"
+REMOTE_TOKEN_STAGING = "/tmp/starcast_cf/tunnel.token.staging"
+REMOTE_TOKEN_PATH = "/tmp/starcast_cf/tunnel.token"
+REMOTE_PID_DIR = "/tmp/starcast_pids"
+REMOTE_ACTS_DIR = "/tmp/starcast_vllm_acts"
 
 UPLOAD_FILES = (
+    "mpp_wire.py",
     "poseidon2_bn254.py",
     "bs_vllm_ext.py",
     "colab_qwen30b_vllm_server.py",
+)
+
+_SESSION_MISSING_NEEDLES = (
+    "not found",
+    "no active",
+    "does not exist",
+    "stopped",
+    "terminated",
+    "unknown session",
 )
 
 
@@ -84,13 +106,37 @@ def _run(cmd: List[str], *, capture: bool = False, check: bool = True) -> subpro
     )
 
 
-def _colab_session_exists(colab_bin: str, session: str) -> bool:
-    proc = subprocess.run(
-        [colab_bin, "status", "-s", session],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return proc.returncode == 0
+def _colab_session_state(colab_bin: str, session: str) -> str:
+    """Return 'active', 'missing', or 'transient_error' for a Colab session."""
+    try:
+        proc = subprocess.run(
+            [colab_bin, "status", "-s", session],
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "transient_error"
+    if proc.returncode == 0:
+        return "active"
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if any(needle in combined for needle in _SESSION_MISSING_NEEDLES):
+        return "missing"
+    return "transient_error"
+
+
+def _colab_session_exists(colab_bin: str, session: str, *, retries: int = 3) -> bool:
+    """Check whether a Colab session is active, retrying transient network/auth blips."""
+    for attempt in range(max(1, retries)):
+        state = _colab_session_state(colab_bin, session)
+        if state == "active":
+            return True
+        if state == "missing":
+            return False
+        if attempt + 1 < retries:
+            time.sleep(2 * (attempt + 1))
+    return False
 
 
 def _colab_exec(
@@ -110,14 +156,50 @@ def _colab_exec(
     )
 
 
+def _prepare_remote_token_dir(colab_bin: str, session: str) -> None:
+    prep_code = (
+        f"import os\n"
+        f"os.makedirs({REMOTE_TOKEN_DIR!r}, mode=0o700, exist_ok=True)\n"
+        f"os.chmod({REMOTE_TOKEN_DIR!r}, 0o700)\n"
+    )
+    proc = _colab_exec(colab_bin, session, prep_code, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Failed to prepare mode-0700 token directory {REMOTE_TOKEN_DIR} on Colab.")
+
+
+def _cleanup_remote_token_files(colab_bin: str, session: str) -> None:
+    cleanup_code = (
+        "import os\n"
+        f"for p in ({REMOTE_TOKEN_STAGING!r}, {REMOTE_TOKEN_PATH!r}):\n"
+        "    if os.path.exists(p):\n"
+        "        try:\n"
+        "            os.remove(p)\n"
+        "        except OSError:\n"
+        "            pass\n"
+    )
+    _colab_exec(colab_bin, session, cleanup_code, timeout=30)
+
+
 def _upload_tunnel_token(colab_bin: str, session: str, token: str) -> None:
-    """Upload tunnel token via a 0600 tempfile so it never appears in argv or history."""
+    """Upload tunnel token into a mode-0700 remote dir via a 0600 local tempfile."""
+    _prepare_remote_token_dir(colab_bin, session)
     fd, tmp_path = tempfile.mkstemp(prefix="starcast_cf_tok_", suffix=".tmp")
     try:
         os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(token.strip())
         _run([colab_bin, "upload", "-s", session, tmp_path, REMOTE_TOKEN_STAGING])
+        chmod_proc = _colab_exec(
+            colab_bin,
+            session,
+            f"import os; os.chmod({REMOTE_TOKEN_STAGING!r}, 0o600)\n",
+            timeout=30,
+        )
+        if chmod_proc.returncode != 0:
+            raise RuntimeError("Failed to chmod staged Cloudflare tunnel token to 0600.")
+    except Exception:
+        _cleanup_remote_token_files(colab_bin, session)
+        raise
     finally:
         try:
             os.remove(tmp_path)
@@ -192,6 +274,13 @@ def _resolve_cloudflare_tunnel_token(
     account_id: Optional[str],
 ) -> Tuple[str, str]:
     """Return `(token, label)` for a Cloudflare Named Tunnel without printing secrets."""
+    if tunnel_token:
+        print(
+            "[cf] Warning: passing --tunnel-token on argv can expose the secret in process lists. "
+            "Prefer setting CLOUDFLARE_TUNNEL_TOKEN in the environment.",
+            file=sys.stderr,
+            flush=True,
+        )
     direct = (tunnel_token or os.environ.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
     if direct:
         return direct, tunnel_name or tunnel_id or "direct-token"
@@ -214,6 +303,14 @@ def _resolve_cloudflare_tunnel_token(
             rows = accts.get("result") or []
             if not rows:
                 raise RuntimeError("No Cloudflare accounts accessible with current credentials.")
+            if len(rows) > 1:
+                choices = ", ".join(
+                    f"{row.get('name', 'unnamed')} ({row.get('id', '?')})" for row in rows[:10]
+                )
+                raise RuntimeError(
+                    f"Multiple Cloudflare accounts found ({choices}). "
+                    "Pass `--account-id <id>` or set `CLOUDFLARE_ACCOUNT_ID` explicitly."
+                )
             acct = str(rows[0]["id"])
 
         tid = (tunnel_id or os.environ.get("CLOUDFLARE_TUNNEL_ID") or "").strip()
@@ -251,15 +348,30 @@ def _resolve_cloudflare_tunnel_token(
 # ---------------------------------------------------------------------------
 
 
-def _build_setup_and_cache_script(model_id: str, expected_root: str) -> str:
+def _build_setup_and_cache_script(
+    model_id: str,
+    expected_root: str,
+    *,
+    cloudflared_version: str = DEFAULT_CLOUDFLARED_VERSION,
+    cloudflared_sha256: str = DEFAULT_CLOUDFLARED_SHA256,
+) -> str:
     return f"""
-import importlib.util, json, os, pathlib, shutil, struct, subprocess, sys, time
+import hashlib, importlib.util, json, os, pathlib, shutil, struct, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
 
 subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"], check=False)
 
-pkgs = ["vllm", "fastapi", "uvicorn", "gmpy2", "cryptography", "httpx", "safetensors", "huggingface_hub"]
-missing = [p for p in pkgs if importlib.util.find_spec(p) is None]
+pkg_specs = [
+    ("vllm", "vllm>=0.8.0"),
+    ("fastapi", "fastapi>=0.115.0"),
+    ("uvicorn", "uvicorn>=0.32.0"),
+    ("gmpy2", "gmpy2>=2.2.0"),
+    ("cryptography", "cryptography>=44.0.0"),
+    ("httpx", "httpx>=0.28.0"),
+    ("safetensors", "safetensors>=0.4.5"),
+    ("huggingface_hub", "huggingface_hub>=0.28.0"),
+]
+missing = [spec for mod, spec in pkg_specs if importlib.util.find_spec(mod) is None]
 t_inst = time.monotonic()
 if missing:
     if shutil.which("uv"):
@@ -271,14 +383,36 @@ if missing:
 else:
     print("[install] Python packages already installed.", flush=True)
 
-if not os.path.exists("/usr/local/bin/cloudflared"):
-    print("[install] Downloading cloudflared...", flush=True)
-    subprocess.check_call([
-        "curl", "-sL",
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-        "-o", "/usr/local/bin/cloudflared",
-    ])
-    os.chmod("/usr/local/bin/cloudflared", 0o755)
+CF_VERSION = {cloudflared_version!r}
+CF_SHA256 = {cloudflared_sha256!r}.lower()
+CF_BIN = "/usr/local/bin/cloudflared"
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+need_cf = True
+if os.path.exists(CF_BIN):
+    if CF_SHA256 and _file_sha256(CF_BIN) == CF_SHA256:
+        need_cf = False
+    elif not CF_SHA256:
+        need_cf = False
+
+if need_cf:
+    url = f"https://github.com/cloudflare/cloudflared/releases/download/{{CF_VERSION}}/cloudflared-linux-amd64"
+    tmp_cf = CF_BIN + ".tmp"
+    print(f"[install] Downloading pinned cloudflared {{CF_VERSION}}...", flush=True)
+    subprocess.check_call(["curl", "-fsSL", url, "-o", tmp_cf])
+    actual_sha = _file_sha256(tmp_cf)
+    if CF_SHA256 and actual_sha != CF_SHA256:
+        os.remove(tmp_cf)
+        raise RuntimeError(f"cloudflared SHA-256 mismatch: expected {{CF_SHA256}}, got {{actual_sha}}")
+    os.chmod(tmp_cf, 0o755)
+    os.replace(tmp_cf, CF_BIN)
+    print(f"[install] cloudflared {{CF_VERSION}} verified (sha256={{actual_sha[:16]}}...).", flush=True)
 
 import vllm, numpy as np, torch
 from huggingface_hub import snapshot_download
@@ -295,58 +429,77 @@ print(f"[weights] Ensuring {{MODEL_ID}} is cached...", flush=True)
 SNAP = snapshot_download(MODEL_ID)
 print(f"[weights] Snapshot ready in {{time.monotonic()-t_dl:.1f}}s at {{SNAP}}", flush=True)
 
+sys.path.insert(0, "/content")
+import poseidon2_bn254 as p2
+
+NUM_LAYERS = 48
+D_MODEL = 2048
+QUANT_INT8 = 1
+SCALE_SHIFT_Q31 = 31
+WEIGHT_TREE_DEPTH = 17
+EXPECTED_LEAVES = NUM_LAYERS * D_MODEL
+
+def _hash_layer_worker(args):
+    layer_idx, w_i8_layer, scales_layer, d_model = args
+    pack = struct.pack
+    leaf_fn = p2.p2_leaf
+    return layer_idx, [
+        leaf_fn(pack("<HHHBi", layer_idx, r, d_model, QUANT_INT8, int(scales_layer[r])) + w_i8_layer[r].tobytes())
+        for r in range(d_model)
+    ]
+
+def _hash_pairs_worker(pairs):
+    node_fn = p2.p2_node
+    return [node_fn(a, b) for a, b in pairs]
+
+def build_parallel_merkle_root_and_levels(leaves, depth, pool):
+    empties = [b"\\x00" * 32]
+    for _ in range(depth):
+        empties.append(p2.p2_node(empties[-1], empties[-1]))
+    levels = [list(leaves)]
+    cur = list(leaves)
+    for lvl in range(depth):
+        if len(cur) % 2 == 1:
+            cur.append(empties[lvl])
+        pairs = [(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
+        if len(pairs) >= 1024:
+            chunk = max(256, len(pairs) // 12)
+            chunks = [pairs[i : i + chunk] for i in range(0, len(pairs), chunk)]
+            nxt = []
+            for res in pool.map(_hash_pairs_worker, chunks):
+                nxt.extend(res)
+        else:
+            nxt = [p2.p2_node(a, b) for a, b in pairs]
+        levels.append(nxt)
+        cur = nxt
+    return levels, empties
+
 w_path = CACHE_DIR / "qwen30b_qproj_i8.npy"
 s_path = CACHE_DIR / "qwen30b_qproj_scales.npy"
 l_path = CACHE_DIR / "qwen30b_p2_leaves.bin"
+
+cache_valid = False
 if w_path.exists() and s_path.exists() and l_path.exists():
-    print("[weights] Poseidon2 cache already present in /content/bitsoroban_cache.", flush=True)
-else:
-    sys.path.insert(0, "/content")
-    import poseidon2_bn254 as p2
-
-    NUM_LAYERS = 48
-    D_MODEL = 2048
-    QUANT_INT8 = 1
-    SCALE_SHIFT_Q31 = 31
-    WEIGHT_TREE_DEPTH = 17
-
-    def _hash_layer_worker(args):
-        layer_idx, w_i8_layer, scales_layer, d_model = args
-        pack = struct.pack
-        leaf_fn = p2.p2_leaf
-        return layer_idx, [
-            leaf_fn(pack("<HHHBi", layer_idx, r, d_model, QUANT_INT8, int(scales_layer[r])) + w_i8_layer[r].tobytes())
-            for r in range(d_model)
-        ]
-
-    def _hash_pairs_worker(pairs):
-        node_fn = p2.p2_node
-        return [node_fn(a, b) for a, b in pairs]
-
-    def build_parallel_merkle_root_and_levels(leaves, depth, pool):
-        empties = [b"\\x00" * 32]
-        for _ in range(depth):
-            empties.append(p2.p2_node(empties[-1], empties[-1]))
-        levels = [list(leaves)]
-        cur = list(leaves)
-        for lvl in range(depth):
-            if len(cur) % 2 == 1:
-                cur.append(empties[lvl])
-            pairs = [(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
-            if len(pairs) >= 1024:
-                chunk = max(256, len(pairs) // 12)
-                chunks = [pairs[i : i + chunk] for i in range(0, len(pairs), chunk)]
-                nxt = []
-                for res in pool.map(_hash_pairs_worker, chunks):
-                    nxt.extend(res)
+    try:
+        raw_leaves = l_path.read_bytes()
+        if len(raw_leaves) == EXPECTED_LEAVES * 32:
+            cached_leaves = [raw_leaves[i * 32 : (i + 1) * 32] for i in range(EXPECTED_LEAVES)]
+            with ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pool:
+                levels, _ = build_parallel_merkle_root_and_levels(cached_leaves, WEIGHT_TREE_DEPTH, pool)
+            if levels[WEIGHT_TREE_DEPTH][0].hex() == EXPECTED_ROOT:
+                cache_valid = True
+                print("[weights] Verified Poseidon2 cache in /content/bitsoroban_cache.", flush=True)
             else:
-                nxt = [p2.p2_node(a, b) for a, b in pairs]
-            levels.append(nxt)
-            cur = nxt
-        return levels, empties
+                print("[weights] Cached Poseidon2 root mismatch; rebuilding atomically...", flush=True)
+        else:
+            print("[weights] Partial/corrupt cached leaves detected; rebuilding atomically...", flush=True)
+    except Exception as exc:
+        print(f"[weights] Cache validation error ({{exc}}); rebuilding atomically...", flush=True)
 
+if not cache_valid:
     t0 = time.monotonic()
-    idx = json.load(open(os.path.join(SNAP, "model.safetensors.index.json")))
+    with open(os.path.join(SNAP, "model.safetensors.index.json"), encoding="utf-8") as f:
+        idx = json.load(f)
     shifts = torch.arange(0, 32, 4, dtype=torch.int32)
     w_i8_all = np.empty((NUM_LAYERS, D_MODEL, D_MODEL), dtype=np.int8)
     scales_all = np.empty((NUM_LAYERS, D_MODEL), dtype=np.int32)
@@ -389,9 +542,19 @@ else:
 
     root_hex = levels[WEIGHT_TREE_DEPTH][0].hex()
     assert root_hex == EXPECTED_ROOT, f"Root mismatch: {{root_hex}} != {{EXPECTED_ROOT}}"
-    np.save(w_path, w_i8_all)
-    np.save(s_path, scales_all)
-    l_path.write_bytes(b"".join(all_leaves))
+
+    # Atomic writes via temporary files + os.replace so partial writes never poison reuse checks.
+    w_tmp = CACHE_DIR / "qwen30b_qproj_i8.tmp.npy"
+    s_tmp = CACHE_DIR / "qwen30b_qproj_scales.tmp.npy"
+    l_tmp = CACHE_DIR / "qwen30b_p2_leaves.tmp.bin"
+    with open(w_tmp, "wb") as wf:
+        np.save(wf, w_i8_all)
+    with open(s_tmp, "wb") as sf:
+        np.save(sf, scales_all)
+    l_tmp.write_bytes(b"".join(all_leaves))
+    os.replace(w_tmp, w_path)
+    os.replace(s_tmp, s_path)
+    os.replace(l_tmp, l_path)
     print(f"[weights] READY! Extracted in {{t1-t0:.2f}}s, Merkle in {{time.monotonic()-t1:.2f}}s, root={{root_hex}}", flush=True)
 """
 
@@ -399,6 +562,8 @@ else:
 def _build_boot_script(
     *,
     model_id: str,
+    max_model_len: int,
+    tool_call_parser: str,
     use_named_tunnel: bool,
     channel_contract_id: str,
     opml_judge_v2_id: str,
@@ -406,19 +571,67 @@ def _build_boot_script(
     price_stroops: str,
 ) -> str:
     return f"""
-import json, os, re, shutil, subprocess, time, urllib.request
+import json, os, re, shutil, signal, subprocess, time, urllib.request
 
-for pat in ["vllm", "EngineCore", "uvicorn", "cloudflared"]:
-    subprocess.run(["pkill", "-9", "-i", "-f", pat], check=False)
-time.sleep(2)
-
-USE_NAMED_TUNNEL = {use_named_tunnel!r}
+PID_DIR = {REMOTE_PID_DIR!r}
+TOKEN_DIR = {REMOTE_TOKEN_DIR!r}
 STAGING = {REMOTE_TOKEN_STAGING!r}
 TOKEN_PATH = {REMOTE_TOKEN_PATH!r}
+ACTS_DIR = {REMOTE_ACTS_DIR!r}
+USE_NAMED_TUNNEL = {use_named_tunnel!r}
+
+os.makedirs(PID_DIR, mode=0o700, exist_ok=True)
+os.chmod(PID_DIR, 0o700)
+os.makedirs(ACTS_DIR, mode=0o700, exist_ok=True)
+os.chmod(ACTS_DIR, 0o700)
+
+def _stop_pidfile(name, grace_sec=5.0):
+    pfile = os.path.join(PID_DIR, f"{{name}}.pid")
+    if not os.path.exists(pfile):
+        return
+    try:
+        pid = int(open(pfile, encoding="utf-8").read().strip())
+    except Exception:
+        pid = 0
+    try:
+        os.remove(pfile)
+    except OSError:
+        pass
+    if pid <= 1 or pid == os.getpid():
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.25)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+for svc in ("uvicorn", "cloudflared", "vllm"):
+    _stop_pidfile(svc, grace_sec=5.0)
+time.sleep(1)
 
 if USE_NAMED_TUNNEL:
+    os.makedirs(TOKEN_DIR, mode=0o700, exist_ok=True)
+    os.chmod(TOKEN_DIR, 0o700)
     assert os.path.exists(STAGING), f"Missing staged tunnel token at {{STAGING}}"
-    shutil.move(STAGING, TOKEN_PATH)
+    os.replace(STAGING, TOKEN_PATH)
     os.chmod(TOKEN_PATH, 0o600)
 else:
     for p in (STAGING, TOKEN_PATH):
@@ -429,10 +642,12 @@ env = os.environ.copy()
 env["PYTHONPATH"] = "/content"
 env["PYTHONUNBUFFERED"] = "1"
 env["VLLM_SERVER_DEV_MODE"] = "1"
+env["STARCAST_ACTS_DIR"] = ACTS_DIR
 env["MPP_CHANNEL_CONTRACT_ID"] = {channel_contract_id!r}
 env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
+env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
 
 vllm_cmd = [
     "python3", "-m", "vllm.entrypoints.openai.api_server",
@@ -440,13 +655,16 @@ vllm_cmd = [
     "--host", "127.0.0.1",
     "--port", "8000",
     "--gpu-memory-utilization", "0.88",
-    "--max-model-len", "8192",
+    "--max-model-len", str({int(max_model_len)}),
     "--max-num-seqs", "4",
     "--enable-prefix-caching",
+    "--enable-auto-tool-choice",
+    "--tool-call-parser", {tool_call_parser!r},
     "--worker-extension-cls", "bs_vllm_ext.BitSorobanHookExtension",
 ]
 with open("/tmp/vllm.log", "wb") as lf:
-    subprocess.Popen(vllm_cmd, cwd="/content", env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    vllm_proc = subprocess.Popen(vllm_cmd, cwd="/content", env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+open(os.path.join(PID_DIR, "vllm.pid"), "w", encoding="utf-8").write(str(vllm_proc.pid))
 
 ready = False
 for i in range(210):
@@ -468,7 +686,7 @@ for i in range(210):
 assert ready, "vLLM failed to start:\\n" + open("/tmp/vllm.log", errors="ignore").read()[-2000:]
 
 with open("/tmp/uvicorn.log", "wb") as uf:
-    subprocess.Popen(
+    uv_proc = subprocess.Popen(
         ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
         cwd="/content",
         env=env,
@@ -476,12 +694,13 @@ with open("/tmp/uvicorn.log", "wb") as uf:
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
+open(os.path.join(PID_DIR, "uvicorn.pid"), "w", encoding="utf-8").write(str(uv_proc.pid))
 
 if USE_NAMED_TUNNEL:
     cf_env = env.copy()
     cf_env["TUNNEL_TOKEN"] = open(TOKEN_PATH, encoding="utf-8").read().strip()
     with open("/tmp/cf_named.log", "wb") as cf:
-        subprocess.Popen(
+        cf_proc = subprocess.Popen(
             ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run"],
             env=cf_env,
             stdout=cf,
@@ -490,27 +709,32 @@ if USE_NAMED_TUNNEL:
         )
 else:
     with open("/tmp/cf.log", "wb") as cf:
-        subprocess.Popen(
+        cf_proc = subprocess.Popen(
             ["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],
             stdout=cf,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+open(os.path.join(PID_DIR, "cloudflared.pid"), "w", encoding="utf-8").write(str(cf_proc.pid))
 
-gw_ready = False
+gw_info = None
 for _ in range(60):
     time.sleep(1)
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8787/api/mpp/info", timeout=2) as r:
+        with urllib.request.urlopen("http://127.0.0.1:8787/api/mpp/info", timeout=5) as r:
             if r.status == 200:
                 info = json.loads(r.read().decode())
                 if info.get("ready"):
-                    gw_ready = True
+                    gw_info = info
                     print("[boot] Gateway READY:", json.dumps(info), flush=True)
                     break
     except Exception:
         pass
-assert gw_ready, "Gateway failed to start:\\n" + open("/tmp/uvicorn.log", errors="ignore").read()[-2000:]
+assert gw_info is not None, "Gateway failed to start:\\n" + open("/tmp/uvicorn.log", errors="ignore").read()[-2000:]
+assert gw_info.get("supports_tools") is True, (
+    "Gateway reported supports_tools=False. Verify vLLM started with "
+    "--enable-auto-tool-choice --tool-call-parser " + {tool_call_parser!r}
+)
 
 if USE_NAMED_TUNNEL:
     cf_ok = False
@@ -535,14 +759,22 @@ else:
     assert tunnel_url, "Quick tunnel failed:\\n" + open("/tmp/cf.log", errors="ignore").read()[-1500:]
     print("TUNNEL_URL=" + tunnel_url, flush=True)
 
-req = urllib.request.Request(
-    "http://127.0.0.1:8000/collective_rpc",
-    data=json.dumps({{"method": "bitsoroban_trace_48l", "args": [[1, 2, 3, 4, 5], "/tmp/smoke_acts.npz"]}}).encode(),
-    headers={{"Content-Type": "application/json"}},
-    method="POST",
-)
-with urllib.request.urlopen(req, timeout=30) as r:
-    print("[boot] 48-layer GPU smoke test:", r.read().decode(), flush=True)
+smoke_path = os.path.join(ACTS_DIR, "smoke_acts.npz")
+try:
+    req = urllib.request.Request(
+        "http://127.0.0.1:8000/collective_rpc",
+        data=json.dumps({{"method": "bitsoroban_trace_48l", "args": [[1, 2, 3, 4, 5], smoke_path]}}).encode(),
+        headers={{"Content-Type": "application/json"}},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        print("[boot] 48-layer GPU smoke test:", r.read().decode(), flush=True)
+finally:
+    if os.path.exists(smoke_path):
+        try:
+            os.remove(smoke_path)
+        except OSError:
+            pass
 """
 
 
@@ -550,26 +782,54 @@ def _build_supervisor_cycle_script(
     *,
     cycle_ticks: int,
     interval_sec: int,
+    model_id: str,
+    max_model_len: int,
+    tool_call_parser: str,
+    use_named_tunnel: bool,
     channel_contract_id: str,
     opml_judge_v2_id: str,
     provider_address: str,
     price_stroops: str,
+    max_vllm_restarts: int = 3,
 ) -> str:
     return f"""
-import os, subprocess, time, urllib.request
+import os, re, signal, subprocess, time, urllib.request
+
+PID_DIR = {REMOTE_PID_DIR!r}
+TOKEN_PATH = {REMOTE_TOKEN_PATH!r}
+ACTS_DIR = {REMOTE_ACTS_DIR!r}
+USE_NAMED_TUNNEL = {use_named_tunnel!r}
+TICKS = {int(cycle_ticks)}
+INTERVAL = {int(interval_sec)}
+MAX_VLLM_RESTARTS = {int(max_vllm_restarts)}
+
+os.makedirs(PID_DIR, mode=0o700, exist_ok=True)
+os.makedirs(ACTS_DIR, mode=0o700, exist_ok=True)
 
 env = os.environ.copy()
 env["PYTHONPATH"] = "/content"
 env["PYTHONUNBUFFERED"] = "1"
 env["VLLM_SERVER_DEV_MODE"] = "1"
+env["STARCAST_ACTS_DIR"] = ACTS_DIR
 env["MPP_CHANNEL_CONTRACT_ID"] = {channel_contract_id!r}
 env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
+env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
 
-TOKEN_PATH = {REMOTE_TOKEN_PATH!r}
-TICKS = {int(cycle_ticks)}
-INTERVAL = {int(interval_sec)}
+vllm_cmd = [
+    "python3", "-m", "vllm.entrypoints.openai.api_server",
+    "--model", {model_id!r},
+    "--host", "127.0.0.1",
+    "--port", "8000",
+    "--gpu-memory-utilization", "0.88",
+    "--max-model-len", str({int(max_model_len)}),
+    "--max-num-seqs", "4",
+    "--enable-prefix-caching",
+    "--enable-auto-tool-choice",
+    "--tool-call-parser", {tool_call_parser!r},
+    "--worker-extension-cls", "bs_vllm_ext.BitSorobanHookExtension",
+]
 
 def check_http(url, timeout=5):
     try:
@@ -578,35 +838,105 @@ def check_http(url, timeout=5):
     except Exception:
         return 0
 
-def cf_alive():
-    return subprocess.run(["pgrep", "-f", "cloudflared tunnel"], stdout=subprocess.DEVNULL).returncode == 0
+def _pid_alive(name):
+    pfile = os.path.join(PID_DIR, f"{{name}}.pid")
+    if not os.path.exists(pfile):
+        return False
+    try:
+        pid = int(open(pfile, encoding="utf-8").read().strip())
+        if pid <= 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+def _stop_pidfile(name, grace_sec=5.0):
+    pfile = os.path.join(PID_DIR, f"{{name}}.pid")
+    if not os.path.exists(pfile):
+        return
+    try:
+        pid = int(open(pfile, encoding="utf-8").read().strip())
+    except Exception:
+        pid = 0
+    try:
+        os.remove(pfile)
+    except OSError:
+        pass
+    if pid <= 1 or pid == os.getpid():
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + grace_sec
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.25)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+vllm_restarts = 0
 
 for tick in range(1, TICKS + 1):
     v_status = check_http("http://127.0.0.1:8000/health")
     gw_status = check_http("http://127.0.0.1:8787/api/mpp/info")
-    cf_up = cf_alive()
+    cf_up = _pid_alive("cloudflared")
+
+    if v_status != 200 and not _pid_alive("vllm"):
+        if vllm_restarts < MAX_VLLM_RESTARTS:
+            vllm_restarts += 1
+            print(f"[supervisor] vLLM down; restarting ({{vllm_restarts}}/{{MAX_VLLM_RESTARTS}})...", flush=True)
+            _stop_pidfile("vllm", grace_sec=5.0)
+            with open("/tmp/vllm.log", "ab") as lf:
+                vp = subprocess.Popen(vllm_cmd, cwd="/content", env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+            open(os.path.join(PID_DIR, "vllm.pid"), "w", encoding="utf-8").write(str(vp.pid))
+        else:
+            print(f"[supervisor] vLLM exceeded max restarts ({{MAX_VLLM_RESTARTS}}); manual intervention required.", flush=True)
 
     if gw_status != 200 and v_status == 200:
-        print("[supervisor] Gateway down while vLLM healthy; restarting uvicorn...", flush=True)
-        subprocess.run(["pkill", "-9", "-f", "uvicorn colab_qwen30b_vllm_server"], check=False)
+        print("[supervisor] Gateway down while vLLM healthy; gracefully restarting uvicorn...", flush=True)
+        _stop_pidfile("uvicorn", grace_sec=5.0)
         with open("/tmp/uvicorn.log", "ab") as uf:
-            subprocess.Popen(
+            up = subprocess.Popen(
                 ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
                 cwd="/content", env=env, stdout=uf, stderr=subprocess.STDOUT, start_new_session=True,
             )
+        open(os.path.join(PID_DIR, "uvicorn.pid"), "w", encoding="utf-8").write(str(up.pid))
 
-    if not cf_up and os.path.exists(TOKEN_PATH):
-        print("[supervisor] cloudflared down; restarting named tunnel...", flush=True)
-        cf_env = env.copy()
-        cf_env["TUNNEL_TOKEN"] = open(TOKEN_PATH, encoding="utf-8").read().strip()
-        with open("/tmp/cf_named.log", "ab") as cf:
-            subprocess.Popen(
-                ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run"],
-                env=cf_env, stdout=cf, stderr=subprocess.STDOUT, start_new_session=True,
-            )
+    if not cf_up:
+        if USE_NAMED_TUNNEL and os.path.exists(TOKEN_PATH):
+            print("[supervisor] cloudflared down; restarting named tunnel...", flush=True)
+            cf_env = env.copy()
+            cf_env["TUNNEL_TOKEN"] = open(TOKEN_PATH, encoding="utf-8").read().strip()
+            with open("/tmp/cf_named.log", "ab") as cf:
+                cp = subprocess.Popen(
+                    ["/usr/local/bin/cloudflared", "tunnel", "--no-autoupdate", "run"],
+                    env=cf_env, stdout=cf, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            open(os.path.join(PID_DIR, "cloudflared.pid"), "w", encoding="utf-8").write(str(cp.pid))
+        elif not USE_NAMED_TUNNEL:
+            print("[supervisor] cloudflared down; restarting quick tunnel...", flush=True)
+            with open("/tmp/cf.log", "wb") as cf:
+                cp = subprocess.Popen(
+                    ["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8787", "--no-autoupdate"],
+                    stdout=cf, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            open(os.path.join(PID_DIR, "cloudflared.pid"), "w", encoding="utf-8").write(str(cp.pid))
 
     ts = time.strftime("%H:%M:%S UTC", time.gmtime())
-    print(f"[supervisor] {{ts}} tick={{tick}}/{{TICKS}} vllm={{v_status}} gw={{gw_status}} cf={{cf_up}}", flush=True)
+    print(f"[supervisor] {{ts}} tick={{tick}}/{{TICKS}} vllm={{v_status}} gw={{gw_status}} cf={{cf_up}} vllm_restarts={{vllm_restarts}}", flush=True)
     if tick < TICKS:
         time.sleep(INTERVAL)
 """
@@ -625,9 +955,16 @@ def _probe_public_gateway(public_url: str) -> None:
             info = json.loads(r.read().decode("utf-8"))
         print(
             f"[verify] {url} -> ready={info.get('ready')} model={info.get('model_id')} "
-            f"slot={info.get('model_slot')} mock={info.get('mock_mode')}",
+            f"slot={info.get('model_slot')} max_model_len={info.get('max_model_len')} "
+            f"supports_tools={info.get('supports_tools')} mock={info.get('mock_mode')}",
             flush=True,
         )
+        if info.get("supports_tools") is not True:
+            print(
+                f"[verify] Warning: {url} reported supports_tools={info.get('supports_tools')}",
+                file=sys.stderr,
+                flush=True,
+            )
     except Exception as exc:
         print(f"[verify] Warning: {url} probe failed ({exc})", flush=True)
 
@@ -640,6 +977,10 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
     cycle_code = _build_supervisor_cycle_script(
         cycle_ticks=args.cycle_minutes,
         interval_sec=args.interval_sec,
+        model_id=getattr(args, "model_id", DEFAULT_MODEL_ID),
+        max_model_len=getattr(args, "max_model_len", DEFAULT_MAX_MODEL_LEN),
+        tool_call_parser=getattr(args, "tool_call_parser", DEFAULT_TOOL_CALL_PARSER),
+        use_named_tunnel=not getattr(args, "quick_tunnel", False),
         channel_contract_id=args.channel_contract_id,
         opml_judge_v2_id=args.opml_judge_id,
         provider_address=args.provider_address,
@@ -652,7 +993,7 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         flush=True,
     )
     try:
-        while _colab_session_exists(colab_bin, args.session):
+        while _colab_session_exists(colab_bin, args.session, retries=3):
             proc = _colab_exec(colab_bin, args.session, cycle_code, timeout=0)
             if proc.returncode != 0:
                 print(
@@ -667,7 +1008,7 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         return 0
     except KeyboardInterrupt:
         print(
-            f"\n[supervisor] Detached locally. Note: Colab VM `{args.session}` is still running — "
+            f"\n[supervisor] Detached locally. Note: Colab VM `{args.session}` is still running -- "
             f"run `colab stop -s {args.session}` when done to stop CU billing.",
             flush=True,
         )
@@ -692,7 +1033,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
         print(f"[cf] Resolved Named Tunnel token for {tunnel_label}", flush=True)
 
-    if _colab_session_exists(colab_bin, args.session):
+    if _colab_session_exists(colab_bin, args.session, retries=1):
         print(f"[colab] Reusing active session `{args.session}` (restarting kernel for clean state)...", flush=True)
         _run([colab_bin, "restart-kernel", "-s", args.session])
     else:
@@ -703,18 +1044,24 @@ def cmd_up(args: argparse.Namespace) -> int:
         local_path = str(ML_DIR / name)
         _run([colab_bin, "upload", "-s", args.session, local_path, f"/content/{name}"])
 
-    if tunnel_token is not None:
-        _upload_tunnel_token(colab_bin, args.session, tunnel_token)
-
     print("[setup] Installing deps and preparing Qwen3-30B-A3B Slot #3 Poseidon2 cache...", flush=True)
     setup_proc = _colab_exec(
         colab_bin,
         args.session,
-        _build_setup_and_cache_script(args.model_id, args.expected_root),
+        _build_setup_and_cache_script(
+            args.model_id,
+            args.expected_root,
+            cloudflared_version=args.cloudflared_version,
+            cloudflared_sha256=args.cloudflared_sha256,
+        ),
         timeout=0,
     )
     if setup_proc.returncode != 0:
         return setup_proc.returncode
+
+    # Stage tunnel token ONLY immediately before boot (after setup succeeds) inside mode-0700 dir.
+    if tunnel_token is not None:
+        _upload_tunnel_token(colab_bin, args.session, tunnel_token)
 
     print("[boot] Starting vLLM, Starcast MPP gateway, and Cloudflare tunnel...", flush=True)
     boot_proc = _colab_exec(
@@ -722,6 +1069,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         args.session,
         _build_boot_script(
             model_id=args.model_id,
+            max_model_len=args.max_model_len,
+            tool_call_parser=args.tool_call_parser,
             use_named_tunnel=not args.quick_tunnel,
             channel_contract_id=args.channel_contract_id,
             opml_judge_v2_id=args.opml_judge_id,
@@ -731,6 +1080,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         timeout=0,
     )
     if boot_proc.returncode != 0:
+        if tunnel_token is not None:
+            _cleanup_remote_token_files(colab_bin, args.session)
         return boot_proc.returncode
 
     if not args.quick_tunnel and args.public_url:
@@ -749,7 +1100,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_supervise(args: argparse.Namespace) -> int:
     colab_bin = _require_colab_cli()
-    if not _colab_session_exists(colab_bin, args.session):
+    if not _colab_session_exists(colab_bin, args.session, retries=2):
         print(f"[supervisor] Session `{args.session}` is not active.", file=sys.stderr)
         return 1
     return _run_supervisor_loop(colab_bin, args)
@@ -806,6 +1157,17 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
         default=os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", DEFAULT_PRICE_STROOPS),
         help="Price per token in stroops (default: 1000)",
     )
+    p.add_argument(
+        "--max-model-len",
+        type=int,
+        default=int(os.environ.get("MPP_MAX_MODEL_LEN", str(DEFAULT_MAX_MODEL_LEN))),
+        help=f"vLLM --max-model-len context length (default: {DEFAULT_MAX_MODEL_LEN})",
+    )
+    p.add_argument(
+        "--tool-call-parser",
+        default=os.environ.get("VLLM_TOOL_CALL_PARSER", DEFAULT_TOOL_CALL_PARSER),
+        help=f"vLLM --tool-call-parser value (default: {DEFAULT_TOOL_CALL_PARSER})",
+    )
 
 
 def _add_supervisor_args(p: argparse.ArgumentParser) -> None:
@@ -836,6 +1198,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--gpu", default=DEFAULT_GPU, help=f"Colab GPU tier (default: {DEFAULT_GPU})")
     p_up.add_argument("--model-id", default=DEFAULT_MODEL_ID, help=f"HuggingFace model ID (default: {DEFAULT_MODEL_ID})")
     p_up.add_argument("--expected-root", default=DEFAULT_EXPECTED_ROOT, help="Expected Slot #3 BN254 Poseidon2 root hex")
+    p_up.add_argument(
+        "--cloudflared-version",
+        default=os.environ.get("CLOUDFLARED_VERSION", DEFAULT_CLOUDFLARED_VERSION),
+        help=f"Pinned cloudflared release tag (default: {DEFAULT_CLOUDFLARED_VERSION})",
+    )
+    p_up.add_argument(
+        "--cloudflared-sha256",
+        default=os.environ.get("CLOUDFLARED_SHA256", DEFAULT_CLOUDFLARED_SHA256),
+        help="Expected SHA-256 hex digest for cloudflared-linux-amd64",
+    )
     p_up.add_argument("--tunnel-name", default=DEFAULT_TUNNEL_NAME, help=f"Cloudflare Named Tunnel name (default: {DEFAULT_TUNNEL_NAME})")
     p_up.add_argument("--tunnel-id", default=None, help="Explicit Cloudflare Named Tunnel UUID (optional)")
     p_up.add_argument("--account-id", default=None, help="Explicit Cloudflare Account ID (optional)")
@@ -848,6 +1220,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(p_sup)
     _add_gateway_env_args(p_sup)
     _add_supervisor_args(p_sup)
+    p_sup.add_argument("--model-id", default=DEFAULT_MODEL_ID, help=f"HuggingFace model ID for vLLM restarts (default: {DEFAULT_MODEL_ID})")
+    p_sup.add_argument("--quick-tunnel", action="store_true", help="Restart as quick tunnel instead of named tunnel if cloudflared drops")
     p_sup.add_argument(
         "--restart-kernel",
         action="store_true",

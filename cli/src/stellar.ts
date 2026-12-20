@@ -504,7 +504,11 @@ export async function fundWithFriendbot(
   friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
 ): Promise<{ alreadyFunded: boolean }> {
   const url = `${friendbotUrl.replace(/\/+$/, "")}/?addr=${encodeURIComponent(publicKey)}`;
-  const resp = await fetch(url, { method: "GET" });
+  const resp = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
   if (resp.ok) {
     return { alreadyFunded: false };
   }
@@ -699,6 +703,12 @@ export class StellarMppClient {
         const sim2 = await this.server.simulateTransaction(txToAssemble);
         if (rpc.Api.isSimulationError(sim2)) {
           throw decodeContractError(sim2.error, params.contractLabel);
+        }
+        if (!rpc.Api.isSimulationSuccess(sim2)) {
+          throw new SorobanCallError({
+            message: `${params.contractLabel}::${params.method} re-simulation did not succeed (may require ledger restoration).`,
+            contractLabel: params.contractLabel,
+          });
         }
         sim = sim2;
       }

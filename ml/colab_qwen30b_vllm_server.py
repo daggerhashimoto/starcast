@@ -26,6 +26,7 @@ import math
 import os
 import pathlib
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -45,6 +46,42 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 import poseidon2_bn254 as p2
+from mpp_wire import (
+    BoundedRegistry,
+    DEFAULT_MAX_CHANNELS,
+    DEFAULT_MAX_STREAMS,
+    DEFAULT_MPP_CHANNEL_ID,
+    DEFAULT_OPML_JUDGE_V2_ID,
+    DEFAULT_PROVIDER_ADDRESS,
+    ED25519_BACKEND as _ED25519_BACKEND,
+    MPP_PROTOCOL_NAME,
+    MPP_PROTOCOL_VERSION,
+    MPP_STATUS_DOMAIN_TAG,
+    MPP_STATUS_MAX_SKEW_SEC,
+    MaxBodySizeMiddleware,
+    OnChainChannelRecord,
+    OnChainVerificationError,
+    RESPONSE_V2_DOMAIN_TAG,
+    SorobanChannelVerifier,
+    VOUCHER_DOMAIN_TAG,
+    _ED_B,
+    _ED_L,
+    _ED_P,
+    _ed25519_verify_pure,
+    _ed_scalar_mul,
+    build_topup_preimage,
+    build_voucher_preimage,
+    compute_canonical_response_hash,
+    cors_middleware_kwargs,
+    ed25519_verify,
+    ed25519_verify_voucher,
+    format_sse as _format_sse,
+    mock_stream_tool_deltas as _mock_stream_tool_deltas,
+    parse_fixed_hex,
+    sanitize_public_error,
+    should_mock_tool_call as _should_mock_tool_call,
+    synthesize_mock_tool_args as _synthesize_mock_tool_args,
+)
 
 # ---------------------------------------------------------------------------
 # Constants (matching Stellar Testnet `opml-judge` v2 Model Slot 3 & `mpp-stream-channel`)
@@ -67,25 +104,29 @@ MAX_NEW_TOKENS_CAP = 4096
 DEFAULT_MAX_MODEL_LEN = 65536
 MIN_COMPLETION_HEADROOM = 64
 TOOLS_PROBE_RETRY_SEC = 10.0
-RESPONSE_V2_DOMAIN_TAG = b"\xffSTARCAST_RESP_V2\x00"
 
-MPP_PROTOCOL_NAME = "stellar-mpp-stream-v1"
-MPP_PROTOCOL_VERSION = 30
 MPP_PRIVACY_TIER = "OPEN_TIER"
 MPP_PRIVACY_NOTE = (
     "On-chain: hashes only (zero prompts on Stellar). "
     "Host VRAM: plaintext on commodity GPU — use for non-sensitive workloads only."
 )
-VOUCHER_DOMAIN_TAG = b"BTSR_MPP_VOUCH_1"
-DEFAULT_PROVIDER_ADDRESS = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
-DEFAULT_OPML_JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
-DEFAULT_MPP_CHANNEL_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
+_ZERO_HASH_32 = b"\x00" * 32
 CACHE_DIR = pathlib.Path(
     os.environ.get("STARCAST_CACHE_DIR")
     or os.environ.get("BITSOROBAN_CACHE_DIR")
     or "/content/bitsoroban_cache"
 )
 MOCK_DEFAULT_WEIGHT_ROWS = (0, 1, 42, 412, 1024, 2047)
+
+
+def _acts_dir() -> pathlib.Path:
+    base = pathlib.Path(os.environ.get("STARCAST_ACTS_DIR", "/tmp/starcast_vllm_acts"))
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base.resolve()
 
 
 def _is_mock_mode() -> bool:
@@ -134,225 +175,11 @@ def _configured_max_model_len() -> int:
     return DEFAULT_MAX_MODEL_LEN
 
 
-def compute_canonical_response_hash(
-    full_text: str,
-    tool_calls: Optional[List[Dict[str, Any]]] = None,
-) -> str:
-    """Compute canonical SHA-256 response_hash.
-
-    Plain-text turns (`not tool_calls`) keep legacy `sha256(utf8(full_text))` unchanged.
-    Tool-call turns hash a non-UTF-8 domain-prefixed length-prefixed binary preimage so
-    they can never collide with any UTF-8 plain-text response and stay bit-exact across
-    Python and TypeScript without JSON escaping/key-ordering drift.
-    """
-    if not tool_calls:
-        return hashlib.sha256(full_text.encode("utf-8")).hexdigest()
-    h = hashlib.sha256()
-    h.update(RESPONSE_V2_DOMAIN_TAG)
-    text_bytes = full_text.encode("utf-8")
-    h.update(struct.pack(">I", len(text_bytes)))
-    h.update(text_bytes)
-    h.update(struct.pack(">I", len(tool_calls)))
-    for call in tool_calls:
-        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-        for part in (
-            str(call.get("id") or ""),
-            str(call.get("type") or "function"),
-            str(fn.get("name") or ""),
-            str(fn.get("arguments") or ""),
-        ):
-            raw = part.encode("utf-8")
-            h.update(struct.pack(">I", len(raw)))
-            h.update(raw)
-    return h.hexdigest()
-
-
-# ---------------------------------------------------------------------------
-# Exact Ed25519 Verification (`cryptography` -> pure-Python RFC 8032 fallback)
-# ---------------------------------------------------------------------------
-
-try:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey as _CryptoEd25519Pub
-
-    _ED25519_BACKEND = "cryptography"
-except Exception:
-    _CryptoEd25519Pub = None
-    _ED25519_BACKEND = "pure_python_rfc8032"
-
-_ED_P = (1 << 255) - 19
-_ED_L = (1 << 252) + 27742317777372353535851937790883648493
-_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
-_ED_2D = (2 * _ED_D) % _ED_P
-_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
-
-
-def _ed_recover_x(y: int, sign: int) -> int:
-    if y >= _ED_P:
-        raise ValueError("y coordinate >= p")
-    y2 = (y * y) % _ED_P
-    u = (y2 - 1) % _ED_P
-    v = (_ED_D * y2 + 1) % _ED_P
-    v3 = (v * v * v) % _ED_P
-    v7 = (v3 * v3 * v) % _ED_P
-    x = (u * v3 * pow((u * v7) % _ED_P, (_ED_P - 5) // 8, _ED_P)) % _ED_P
-    vx2 = (v * x * x) % _ED_P
-    if vx2 == u:
-        pass
-    elif vx2 == (-u) % _ED_P:
-        x = (x * _ED_I) % _ED_P
-    else:
-        raise ValueError("point not on Ed25519 curve")
-    if x == 0 and sign == 1:
-        raise ValueError("non-canonical zero x with sign=1")
-    if (x & 1) != sign:
-        x = _ED_P - x
-    return x
-
-
-_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
-_ED_BX = _ed_recover_x(_ED_BY, 0)
-_ED_B: Tuple[int, int, int, int] = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
-_ED_ID: Tuple[int, int, int, int] = (0, 1, 1, 0)
-
-
-def _ed_point_add(
-    p1: Tuple[int, int, int, int],
-    p2: Tuple[int, int, int, int],
-) -> Tuple[int, int, int, int]:
-    x1, y1, z1, t1 = p1
-    x2, y2, z2, t2 = p2
-    a = ((y1 - x1) * (y2 - x2)) % _ED_P
-    b = ((y1 + x1) * (y2 + x2)) % _ED_P
-    c = (t1 * _ED_2D * t2) % _ED_P
-    d = (z1 * 2 * z2) % _ED_P
-    e = (b - a) % _ED_P
-    f = (d - c) % _ED_P
-    g = (d + c) % _ED_P
-    h = (b + a) % _ED_P
-    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
-
-
-def _ed_scalar_mul(scalar: int, point: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
-    res = _ED_ID
-    cur = point
-    k = scalar
-    while k > 0:
-        if k & 1:
-            res = _ed_point_add(res, cur)
-        cur = _ed_point_add(cur, cur)
-        k >>= 1
-    return res
-
-
-def _ed_decode_point(enc: bytes) -> Tuple[int, int, int, int]:
-    if len(enc) != 32:
-        raise ValueError("encoded point must be 32 bytes")
-    raw = int.from_bytes(enc, "little")
-    sign = (raw >> 255) & 1
-    y = raw & ((1 << 255) - 1)
-    x = _ed_recover_x(y, sign)
-    return (x, y, 1, (x * y) % _ED_P)
-
-
-def _ed_point_equal(
-    p1: Tuple[int, int, int, int],
-    p2: Tuple[int, int, int, int],
-) -> bool:
-    return (
-        ((p1[0] * p2[2] - p2[0] * p1[2]) % _ED_P) == 0
-        and ((p1[1] * p2[2] - p2[1] * p1[2]) % _ED_P) == 0
-    )
-
-
-def _ed25519_verify_pure(public_key_bytes: bytes, message: bytes, signature_bytes: bytes) -> bool:
-    if len(public_key_bytes) != 32 or len(signature_bytes) != 64:
-        return False
-    try:
-        a_pt = _ed_decode_point(public_key_bytes)
-        r_bytes = signature_bytes[:32]
-        r_pt = _ed_decode_point(r_bytes)
-    except ValueError:
-        return False
-    s_int = int.from_bytes(signature_bytes[32:], "little")
-    if s_int >= _ED_L:
-        return False
-    h_digest = hashlib.sha512(r_bytes + public_key_bytes + message).digest()
-    k = int.from_bytes(h_digest, "little") % _ED_L
-    lhs = _ed_scalar_mul(s_int, _ED_B)
-    rhs = _ed_point_add(r_pt, _ed_scalar_mul(k, a_pt))
-    return _ed_point_equal(lhs, rhs)
-
-
-def ed25519_verify(public_key_bytes: bytes, message: bytes, signature_bytes: bytes) -> bool:
-    if len(public_key_bytes) != 32 or len(signature_bytes) != 64:
-        return False
-    if _CryptoEd25519Pub is not None:
-        try:
-            _CryptoEd25519Pub.from_public_bytes(public_key_bytes).verify(signature_bytes, message)
-            return True
-        except Exception:
-            return False
-    return _ed25519_verify_pure(public_key_bytes, message, signature_bytes)
-
-
-def build_voucher_preimage(
-    channel_id: int,
-    voucher_seq: int,
-    cumulative_tokens: int,
-    cumulative_amount: int,
-    trace_root_bytes: bytes,
-    response_hash_bytes: bytes,
-) -> bytes:
-    if len(trace_root_bytes) != 32 or len(response_hash_bytes) != 32:
-        raise ValueError("trace_root_bytes and response_hash_bytes must be 32 bytes each")
-    return (
-        VOUCHER_DOMAIN_TAG
-        + int(channel_id).to_bytes(8, "big", signed=False)
-        + int(voucher_seq).to_bytes(8, "big", signed=False)
-        + int(cumulative_tokens).to_bytes(8, "big", signed=False)
-        + int(cumulative_amount).to_bytes(16, "big", signed=True)
-        + trace_root_bytes
-        + response_hash_bytes
-    )
-
-
-def ed25519_verify_voucher(
-    client_pk_bytes: bytes,
-    channel_id: int,
-    voucher_seq: int,
-    cumulative_tokens: int,
-    cumulative_amount: int,
-    trace_root_bytes: bytes,
-    response_hash_bytes: bytes,
-    sig_bytes: bytes,
-) -> bool:
-    if len(client_pk_bytes) != 32 or len(sig_bytes) != 64:
-        return False
-    preimage = build_voucher_preimage(
-        channel_id,
-        voucher_seq,
-        cumulative_tokens,
-        cumulative_amount,
-        trace_root_bytes,
-        response_hash_bytes,
-    )
-    return ed25519_verify(client_pk_bytes, preimage, sig_bytes)
-
-
 def _parse_fixed_hex(val: str, expected_len: int, field_name: str) -> bytes:
-    cleaned = val.strip()
-    if cleaned.startswith(("0x", "0X")):
-        cleaned = cleaned[2:]
     try:
-        raw = bytes.fromhex(cleaned)
+        return parse_fixed_hex(val, expected_len, field_name)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid hex for {field_name}: {exc}") from exc
-    if len(raw) != expected_len:
-        raise HTTPException(
-            status_code=400,
-            detail=f"{field_name} must be {expected_len} bytes ({expected_len * 2} hex chars), got {len(raw)}",
-        )
-    return raw
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +195,34 @@ def int8_linear_single_row_py(
 ) -> int:
     acc = int(np.dot(weight_row_i8.astype(np.int64), input_qx_i8.astype(np.int64)))
     prod = acc * int(input_max_abs_q10) * int(eff_scale_q31)
-    return int((prod + (1 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31)
+    y = int((prod + (1 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31)
+    if y < -(1 << 31) or y >= (1 << 31):
+        raise OverflowError(f"INT8 linear row output {y} overflows i32")
+    return y
+
+
+def _scale_q31_exact_vec(
+    acc_vec: np.ndarray,
+    input_max_abs_q10: int,
+    scales_vec: np.ndarray,
+) -> np.ndarray:
+    """Exact arbitrary-precision Q31 scaling matching Rust `i128` in `starcast-math`.
+
+    Avoids signed 64-bit `np.int64` wraparound when outlier activations combine with large
+    row scales (`acc * max_abs * eff_scale_q31 > 2^63 - 1`).
+    """
+    max_abs = int(input_max_abs_q10)
+    half = 1 << (SCALE_SHIFT_Q31 - 1)
+    shift = SCALE_SHIFT_Q31
+    min_i32 = -(1 << 31)
+    max_i32 = (1 << 31) - 1
+    out = np.empty(len(acc_vec), dtype=np.int32)
+    for idx, (a, s) in enumerate(zip(acc_vec.tolist(), scales_vec.tolist())):
+        y = (int(a) * max_abs * int(s) + half) >> shift
+        if y < min_i32 or y > max_i32:
+            raise OverflowError(f"INT8 layer output at row {idx} ({y}) overflows i32")
+        out[idx] = y
+    return out
 
 
 def quantize_activation_int8(x_fp: np.ndarray) -> Tuple[int, np.ndarray]:
@@ -501,79 +355,6 @@ def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> Tuple[List[str], st
     return list(base), "stop"
 
 
-def _synthesize_mock_tool_args(tool_def: Dict[str, Any]) -> str:
-    fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else {}
-    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
-    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
-    required = params.get("required") if isinstance(params.get("required"), list) else []
-    args: Dict[str, Any] = {}
-    keys = [str(k) for k in required if isinstance(k, str)]
-    if not keys and props:
-        keys = [next(iter(props.keys()))]
-    for key in keys:
-        spec = props.get(key) if isinstance(props.get(key), dict) else {}
-        t = str(spec.get("type") or "string").lower()
-        kl = key.lower()
-        if "enum" in spec and isinstance(spec["enum"], list) and spec["enum"]:
-            args[key] = spec["enum"][0]
-        elif t == "integer":
-            args[key] = 1
-        elif t == "number":
-            args[key] = 1
-        elif t == "boolean":
-            args[key] = True
-        elif t == "array":
-            args[key] = []
-        elif t == "object":
-            args[key] = {}
-        elif "pattern" in kl or "glob" in kl or "query" in kl:
-            args[key] = "*.md"
-        elif "path" in kl or "file" in kl:
-            args[key] = "README.md"
-        elif "cmd" in kl or "command" in kl:
-            args[key] = "ls"
-        else:
-            args[key] = "demo"
-    return json.dumps(args, separators=(",", ":"))
-
-
-def _should_mock_tool_call(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]],
-    tool_choice: Any,
-) -> Optional[Dict[str, Any]]:
-    if not tools or tool_choice == "none":
-        return None
-    forced_name: Optional[str] = None
-    if isinstance(tool_choice, dict):
-        fn_obj = tool_choice.get("function")
-        if isinstance(fn_obj, dict) and isinstance(fn_obj.get("name"), str):
-            forced_name = fn_obj["name"]
-    last_user_idx = -1
-    for i, m in enumerate(messages):
-        if m.get("role") == "user":
-            last_user_idx = i
-    has_tool_after_user = any(m.get("role") == "tool" for m in messages[last_user_idx + 1 :])
-    if has_tool_after_user and forced_name is None and tool_choice != "required":
-        return None
-    if forced_name is not None:
-        for t in tools:
-            fn = t.get("function") if isinstance(t.get("function"), dict) else {}
-            if fn.get("name") == forced_name:
-                return t
-        return tools[0]
-    preferred = ("glob", "read", "list", "grep")
-    by_name = {
-        str((t.get("function") or {}).get("name") or "").lower(): t
-        for t in tools
-        if isinstance(t, dict)
-    }
-    for pname in preferred:
-        if pname in by_name:
-            return by_name[pname]
-    return tools[0]
-
-
 def _vllm_accepts_tools() -> bool:
     """Ask vLLM itself: `/v1/models` does not say whether it was started with a tool parser.
 
@@ -595,26 +376,6 @@ def _vllm_accepts_tools() -> bool:
             return resp.status_code == 200
     except Exception:
         return False
-
-
-def _mock_stream_tool_deltas(
-    tool_def: Dict[str, Any],
-    stream_id: str,
-    max_new_tokens: int,
-) -> Tuple[List[Dict[str, Any]], str]:
-    fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else {}
-    name = str(fn.get("name") or "tool")
-    args_json = _synthesize_mock_tool_args(tool_def)
-    call_id = f"call_mock_{stream_id}_0"
-    deltas: List[Dict[str, Any]] = [
-        {"index": 0, "id": call_id, "type": "function", "function": {"name": name, "arguments": ""}},
-    ]
-    step = 8
-    for pos in range(0, len(args_json), step):
-        deltas.append({"index": 0, "function": {"arguments": args_json[pos : pos + step]}})
-    if max_new_tokens < len(deltas):
-        return deltas[:max_new_tokens], "length"
-    return deltas, "tool_calls"
 
 
 def _prepare_messages_for_template(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -683,6 +444,7 @@ class Qwen30BMppRuntime:
         self.tools_confirmed = False
         self._tools_probe_lock = threading.Lock()
         self._tools_probed_at = float("-inf")
+        self.channel_verifier = SorobanChannelVerifier()
 
     def supports_tools(self) -> bool:
         """Whether tool calls work right now. Blocks on a vLLM request until one has succeeded."""
@@ -866,29 +628,31 @@ class Qwen30BMppRuntime:
             return ids[-256:] if len(ids) > 256 else list(ids)
 
         token_ids = await asyncio.to_thread(_encode_tail_256)
-        tmp_path = f"/tmp/bs_acts_{uuid.uuid4().hex[:12]}.npz"
+        tmp_path = str(_acts_dir() / f"bs_acts_{uuid.uuid4().hex[:12]}.npz")
         assert httpx is not None, "httpx package is required for live vLLM mode"
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{VLLM_BASE_URL}/collective_rpc",
-                json={"method": "bitsoroban_trace_48l", "args": [token_ids, tmp_path]},
-            )
-            resp.raise_for_status()
-
-        data = np.load(tmp_path)
-        x_layers = data["x_layers"].astype(np.float32)
-        gpu_q0 = data["gpu_q0_sample"].astype(np.float32)
         try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(
+                    f"{VLLM_BASE_URL}/collective_rpc",
+                    json={"method": "bitsoroban_trace_48l", "args": [token_ids, tmp_path]},
+                )
+                resp.raise_for_status()
+
+            with np.load(tmp_path) as data:
+                x_layers = data["x_layers"].astype(np.float32)
+                gpu_q0 = data["gpu_q0_sample"].astype(np.float32)
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
         # Compute real cosine similarity between our pure-integer INT8 q_proj and live GPU Marlin qkv_proj!
         max_abs0, qx0 = quantize_activation_int8(x_layers[0])
         assert self.qproj_i8 is not None and self.qproj_scales is not None
         acc0 = self.qproj_i8[0].astype(np.int64) @ qx0.astype(np.int64)
-        prod0 = acc0 * np.int64(max_abs0) * self.qproj_scales[0].astype(np.int64)
-        y0_fp = ((prod0 + (1 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31).astype(np.float64) / 1024.0
+        y0_q10 = _scale_q31_exact_vec(acc0, max_abs0, self.qproj_scales[0])
+        y0_fp = y0_q10.astype(np.float64) / 1024.0
         denom = float(np.linalg.norm(y0_fp) * np.linalg.norm(gpu_q0))
         cos_sim = float(np.dot(y0_fp, gpu_q0) / denom) if denom > 1e-9 else 0.0
         self.last_cosine_sim = cos_sim
@@ -1047,8 +811,7 @@ class Qwen30BMppRuntime:
             max_abs_list.append(max_abs)
             qx_list.append(qx)
             acc = self.qproj_i8[l].astype(np.int64) @ qx.astype(np.int64)
-            prod = acc * np.int64(max_abs) * self.qproj_scales[l].astype(np.int64)
-            y_q10 = ((prod + (1 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31).astype(np.int32)
+            y_q10 = _scale_q31_exact_vec(acc, max_abs, self.qproj_scales[l])
             y_honest_all.append(y_q10)
 
         # Hash all 48 honest layers in parallel via 12-core gmpy2 Poseidon2
@@ -1219,11 +982,17 @@ class MppStreamState:
 
 
 # Single uvicorn worker. All mutations run on its event loop without an intervening
-# await. Keep earlier turns addressable even after other channels have streamed.
+# await. Bounded LRU/TTL registries keep active streams pinned while preventing OOM.
 # Keyed by (channel_id, client key) so a stranger reusing a sequential channel ID
 # with their own key can never lock out the key that funded it.
-MPP_CHANNELS: Dict[Tuple[int, str], MppChannelSession] = {}
-MPP_STREAMS: Dict[str, MppStreamState] = {}
+MPP_CHANNELS: BoundedRegistry[Tuple[int, str], MppChannelSession] = BoundedRegistry(
+    max_entries=int(os.environ.get("MPP_MAX_CHANNELS", str(DEFAULT_MAX_CHANNELS)) or DEFAULT_MAX_CHANNELS),
+    can_evict=lambda _k, ch: ch.active_stream_id is None,
+)
+MPP_STREAMS: BoundedRegistry[str, MppStreamState] = BoundedRegistry(
+    max_entries=int(os.environ.get("MPP_MAX_STREAMS", str(DEFAULT_MAX_STREAMS)) or DEFAULT_MAX_STREAMS),
+    can_evict=lambda sid, st: st.channel.active_stream_id != sid,
+)
 
 
 def _get_stream(stream_id: str) -> MppStreamState:
@@ -1231,10 +1000,6 @@ def _get_stream(stream_id: str) -> MppStreamState:
     if state is None:
         raise HTTPException(status_code=404, detail="Unknown stream_id")
     return state
-
-
-def _format_sse(event: str, data: Dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
 def _provider_address() -> str:
@@ -1257,6 +1022,37 @@ def _voucher_cadence_tokens() -> int:
     return max(1, int(os.environ.get("MPP_VOUCHER_CADENCE_TOKENS", "8") or "8"))
 
 
+def _effective_strict_vouchers(client_requested: bool) -> bool:
+    if os.environ.get("MPP_FORCE_STRICT_VOUCHERS", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if not runtime.mock_mode:
+        allow_unstrict = os.environ.get("MPP_ALLOW_UNSTRICT_VOUCHERS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        return client_requested if allow_unstrict else True
+    return bool(client_requested)
+
+
+def _should_verify_onchain() -> bool:
+    raw = os.environ.get("MPP_VERIFY_ONCHAIN", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return not runtime.mock_mode
+
+
+def _require_signed_topup() -> bool:
+    raw = os.environ.get("MPP_REQUIRE_SIGNED_TOPUP", "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return not runtime.mock_mode
+
+
 # ---------------------------------------------------------------------------
 # FastAPI App
 # ---------------------------------------------------------------------------
@@ -1272,13 +1068,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Starcast Qwen3-30B-A3B vLLM MPP Streaming Provider", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["WWW-Authenticate"],
-)
+app.add_middleware(MaxBodySizeMiddleware)
+app.add_middleware(CORSMiddleware, **cors_middleware_kwargs())
 
 
 class MppPriorVoucherPayload(BaseModel):
@@ -1310,7 +1101,7 @@ class MppStreamRequest(BaseModel):
     client_ed25519_pk_hex: Optional[str] = None
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
     expected_prior_channel_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
-    price_per_token_stroops: Optional[int] = Field(default=None, ge=1)
+    price_per_token_stroops: Optional[int] = Field(default=None, ge=1, lt=2**127)
     max_new_tokens: int = Field(default=512, ge=1)
     simulate_fraud: bool = False
     fraud_layer: int = Field(default=29, ge=0, le=NUM_LAYERS - 1)
@@ -1324,7 +1115,7 @@ class MppStreamRequest(BaseModel):
 
 class MppVoucherRequest(BaseModel):
     stream_id: str = Field(..., min_length=1, max_length=128)
-    channel_id: int = Field(..., ge=0)
+    channel_id: int = Field(..., ge=0, lt=2**64)
     voucher_seq: int = Field(..., ge=1, lt=2**64)
     cumulative_tokens: int = Field(..., ge=0, lt=2**64)
     cumulative_amount_stroops: int = Field(..., ge=0, lt=2**127)
@@ -1419,10 +1210,6 @@ class MppTopUpRequest(BaseModel):
     client_ed25519_pk_hex: Optional[str] = None
 
 
-MPP_STATUS_DOMAIN_TAG = b"BTSR_MPP_STATUS1"
-MPP_STATUS_MAX_SKEW_SEC = 3600
-
-
 def _channels_with_id(channel_id: int) -> List[MppChannelSession]:
     return [c for (cid, _pk), c in MPP_CHANNELS.items() if cid == channel_id]
 
@@ -1478,20 +1265,72 @@ async def mpp_channel_status(channel_id: int, request: Request) -> Dict[str, Any
 
 
 @app.post("/api/mpp/channel/topup")
-async def mpp_topup(req: MppTopUpRequest) -> Dict[str, Any]:
-    if req.client_ed25519_pk_hex:
-        pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
+async def mpp_topup(req: MppTopUpRequest, request: Request) -> Dict[str, Any]:
+    hdr_pk = request.headers.get("x-mpp-client-pk")
+    hdr_sig = request.headers.get("x-mpp-signature")
+    hdr_ts = request.headers.get("x-mpp-timestamp")
+    has_sig_headers = bool(hdr_pk or hdr_sig or hdr_ts)
+
+    if has_sig_headers:
+        pk = _parse_fixed_hex(hdr_pk or "", 32, "x-mpp-client-pk")
+        sig = _parse_fixed_hex(hdr_sig or "", 64, "x-mpp-signature")
+        try:
+            signed_at = int(hdr_ts or "")
+            preimage = build_topup_preimage(req.channel_id, signed_at, req.new_deposit_stroops)
+        except (ValueError, struct.error, OverflowError) as exc:
+            raise HTTPException(400, "Invalid channel_id, new_deposit_stroops, or x-mpp-timestamp") from exc
+        if abs(time.time() - signed_at) > MPP_STATUS_MAX_SKEW_SEC:
+            raise HTTPException(401, "x-mpp-timestamp is outside the accepted window")
+        if not ed25519_verify(pk, preimage, sig):
+            raise HTTPException(401, "Invalid top-up authorization signature")
+        if req.client_ed25519_pk_hex:
+            body_pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
+            if body_pk.hex() != pk.hex():
+                raise HTTPException(401, "Signed key does not match client_ed25519_pk_hex")
         channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
     else:
-        matches = _channels_with_id(req.channel_id)
-        if len(matches) > 1:
-            raise HTTPException(400, "client_ed25519_pk_hex is required for this channel_id")
-        channel = matches[0] if matches else None
+        if _require_signed_topup() and not _should_verify_onchain():
+            raise HTTPException(
+                401,
+                "Signed top-up authorization headers (x-mpp-client-pk, x-mpp-timestamp, x-mpp-signature) are required.",
+            )
+        if req.client_ed25519_pk_hex:
+            pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
+            channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
+        else:
+            matches = _channels_with_id(req.channel_id)
+            if len(matches) > 1:
+                raise HTTPException(400, "client_ed25519_pk_hex is required for this channel_id")
+            channel = matches[0] if matches else None
+
     if channel is None:
         raise HTTPException(status_code=404, detail="Unknown channel_id")
-    # Testnet demo: synchronize an absolute deposit after the buyer's top_up tx.
-    # As with /stream this is client-reported, not independent proof of funding.
-    channel.deposit_stroops = max(channel.deposit_stroops, req.new_deposit_stroops)
+
+    if _should_verify_onchain():
+        try:
+            onchain = await asyncio.to_thread(
+                runtime.channel_verifier.get_verified_channel,
+                channel_id=channel.channel_id,
+                contract_id=_channel_contract_id(),
+                expected_provider=_provider_address(),
+                expected_client_pk_hex=channel.client_ed25519_pk_hex,
+                min_price_per_token=channel.price_per_token_stroops,
+                expected_model_slot=MODEL_SLOT,
+                force_refresh=True,
+            )
+        except OnChainVerificationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if req.new_deposit_stroops > onchain.deposit_stroops:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Requested deposit ({req.new_deposit_stroops}) exceeds confirmed on-chain "
+                    f"deposit ({onchain.deposit_stroops})."
+                ),
+            )
+        channel.deposit_stroops = max(channel.deposit_stroops, onchain.deposit_stroops)
+    else:
+        channel.deposit_stroops = max(channel.deposit_stroops, req.new_deposit_stroops)
     return {
         "ok": True,
         "channel_id": channel.channel_id,
@@ -1545,6 +1384,25 @@ def _normalize_tool_calls_input(raw_calls: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def _extract_text_content(content: Any, *, allow_empty: bool = False) -> Optional[str]:
+    if content is None:
+        return None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for idx, item in enumerate(content):
+            if not isinstance(item, dict):
+                raise HTTPException(422, f"content[{idx}] must be an object")
+            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                raise HTTPException(422, f"Unsupported content[{idx}] part type '{item.get('type')}'")
+        joined = "".join(parts)
+        return joined if (joined or allow_empty) else ""
+    raise HTTPException(422, "message content must be a string or list of text content parts")
+
+
 def _messages(req: MppStreamRequest) -> List[Dict[str, Any]]:
     raw_messages = list(req.messages or [])
     if not raw_messages:
@@ -1561,14 +1419,12 @@ def _messages(req: MppStreamRequest) -> List[Dict[str, Any]]:
         role_raw = str(raw.get("role") or "").strip().lower()
         role = "system" if role_raw == "developer" else role_raw
         if role in ("system", "user"):
-            content = raw.get("content")
+            content = _extract_text_content(raw.get("content"))
             if not isinstance(content, str) or not content.strip():
                 raise HTTPException(422, f"Message with role '{role}' requires nonblank string content")
             messages.append({"role": role, "content": content})
         elif role == "assistant":
-            content = raw.get("content")
-            if content is not None and not isinstance(content, str):
-                raise HTTPException(422, "assistant message content must be a string or null")
+            content = _extract_text_content(raw.get("content"), allow_empty=True)
             tool_calls = _normalize_tool_calls_input(raw["tool_calls"]) if raw.get("tool_calls") else None
             if (content is None or not content.strip()) and not tool_calls:
                 raise HTTPException(422, "assistant message must include nonblank content or tool_calls")
@@ -1580,11 +1436,9 @@ def _messages(req: MppStreamRequest) -> List[Dict[str, Any]]:
             tool_call_id = raw.get("tool_call_id")
             if not isinstance(tool_call_id, str) or not tool_call_id.strip():
                 raise HTTPException(422, "tool message requires a non-empty tool_call_id")
-            content = raw.get("content")
+            content = _extract_text_content(raw.get("content"), allow_empty=True)
             if content is None:
                 content = ""
-            if not isinstance(content, str):
-                raise HTTPException(422, "tool message content must be a string")
             entry = {"role": "tool", "tool_call_id": tool_call_id, "content": content}
             if isinstance(raw.get("name"), str) and raw["name"].strip():
                 entry["name"] = raw["name"]
@@ -1743,8 +1597,10 @@ async def mpp_stream(req: MppStreamRequest):
             },
         )
 
-    price = req.price_per_token_stroops or _price_per_token_stroops()
-    cadence = req.voucher_cadence_tokens
+    server_price_floor = _price_per_token_stroops()
+    price = req.price_per_token_stroops or server_price_floor
+    cadence = min(req.voucher_cadence_tokens, _voucher_cadence_tokens())
+    strict_vouchers = _effective_strict_vouchers(req.strict_vouchers)
     if req.channel_id is None or not (req.client_ed25519_pk_hex or "").strip():
         return _build_402_response(price, cadence, req.max_new_tokens)
 
@@ -1752,19 +1608,45 @@ async def mpp_stream(req: MppStreamRequest):
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
 
+    # Verify on-chain Soroban channel state BEFORE reading/mutating MPP_CHANNELS so the
+    # admission critical section below executes synchronously with zero intervening await.
+    onchain_record: Optional[OnChainChannelRecord] = None
+    if _should_verify_onchain():
+        try:
+            onchain_record = await asyncio.to_thread(
+                runtime.channel_verifier.get_verified_channel,
+                channel_id=req.channel_id,
+                contract_id=_channel_contract_id(),
+                expected_provider=_provider_address(),
+                expected_client_pk_hex=pk.hex(),
+                min_price_per_token=server_price_floor,
+                expected_model_slot=MODEL_SLOT,
+            )
+        except OnChainVerificationError as exc:
+            if exc.status_code == 402:
+                return _build_402_response(server_price_floor, cadence, req.max_new_tokens, "payment_required")
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
     channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
     is_new_channel = channel is None
     if channel is None:
-        if price < _price_per_token_stroops():
-            raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({_price_per_token_stroops()})")
-        deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
+        if onchain_record is not None:
+            admitted_price = onchain_record.price_per_token_stroops
+            if req.price_per_token_stroops and req.price_per_token_stroops != admitted_price:
+                raise HTTPException(400, "price_per_token_stroops does not match on-chain channel")
+            price = admitted_price
+            deposit = onchain_record.deposit_stroops
+        else:
+            if price < server_price_floor:
+                raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({server_price_floor})")
+            deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
         channel = MppChannelSession(req.channel_id, pk.hex(), pk, deposit, price)
         if req.prior_voucher is not None:
             pv = req.prior_voucher
             pv_trace = _parse_fixed_hex(pv.trace_root_hex, 32, "prior_voucher.trace_root_hex")
             pv_resp = _parse_fixed_hex(pv.response_hash_hex, 32, "prior_voucher.response_hash_hex")
             pv_sig = _parse_fixed_hex(pv.client_sig_hex, 64, "prior_voucher.client_sig_hex")
-            if pv_trace == b"\x00" * 32 or pv_resp == b"\x00" * 32:
+            if pv_trace == _ZERO_HASH_32 or pv_resp == _ZERO_HASH_32:
                 raise HTTPException(400, "prior_voucher must be a final settlement voucher with non-zero trace and response hashes")
             if pv.cumulative_amount_stroops != pv.cumulative_tokens * price:
                 raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
@@ -1797,20 +1679,27 @@ async def mpp_stream(req: MppStreamRequest):
                 "response_hash_hex": pv_resp.hex(),
                 "client_sig_hex": pv_sig.hex(),
             }
+        candidate_deposit = channel.deposit_stroops
     else:
         if req.price_per_token_stroops and price != channel.price_per_token_stroops:
             raise HTTPException(400, "Channel token price is fixed")
         if channel.active_stream_id:
             raise HTTPException(409, "A turn is still streaming on this channel")
         price = channel.price_per_token_stroops
-        channel.deposit_stroops = max(channel.deposit_stroops, req.deposit_stroops or 0)
+        if onchain_record is not None:
+            candidate_deposit = max(channel.deposit_stroops, onchain_record.deposit_stroops)
+        else:
+            candidate_deposit = max(channel.deposit_stroops, req.deposit_stroops or 0)
 
     if (req.expected_prior_channel_tokens is not None
             and req.expected_prior_channel_tokens != channel.cumulative_tokens_delivered):
         raise HTTPException(409, "Channel total changed. Check the last receipt before continuing.")
-    if channel.remaining_stroops < price:
+    remaining_after_candidate = candidate_deposit - channel.cumulative_tokens_delivered * channel.price_per_token_stroops
+    if remaining_after_candidate < price:
         return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
 
+    # Commit deposit update only after all validation checks succeed.
+    channel.deposit_stroops = candidate_deposit
     effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap, headroom)
 
     # Preserve the legacy prompt digest for single-prompt calls; include tools when present.
@@ -1852,7 +1741,11 @@ async def mpp_stream(req: MppStreamRequest):
         return frames
 
     async def wait_for_voucher(required_tokens: int) -> None:
-        while channel.last_voucher_tokens < required_tokens and not state.stop_requested:
+        required_amount = required_tokens * price
+        while (
+            channel.last_voucher_tokens < required_tokens
+            or channel.last_voucher_amount < required_amount
+        ) and not state.stop_requested:
             state.voucher_event.clear()
             await state.voucher_event.wait()
 
@@ -1870,7 +1763,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "price_per_token_stroops": price,
                 "deposit_stroops": channel.deposit_stroops,
                 "voucher_cadence_tokens": cadence,
-                "strict_vouchers": req.strict_vouchers,
+                "strict_vouchers": strict_vouchers,
                 "max_new_tokens": effective_max_tokens,
                 "privacy_tier": MPP_PRIVACY_TIER,
                 "simulate_fraud": req.simulate_fraud,
@@ -1954,11 +1847,19 @@ async def mpp_stream(req: MppStreamRequest):
                             if hasattr(vresp, "aread"):
                                 err_body = (await vresp.aread()).decode("utf-8", errors="replace")
                             if _is_vllm_context_overflow(status_code, err_body):
-                                upstream_context_error = err_body[:400] or "vLLM rejected prompt for exceeding context length"
+                                upstream_context_error = sanitize_public_error(
+                                    err_body[:400],
+                                    fallback="Upstream model rejected prompt for exceeding context length",
+                                )
                                 return
                             if "--tool-call-parser" in err_body:
                                 runtime.tools_confirmed = False  # vLLM was restarted without the flags
-                            raise RuntimeError(f"vLLM HTTP {status_code}: {err_body[:400]}")
+                            print(
+                                f"[starcast-qwen30b] vLLM upstream error status={status_code}: {err_body[:400]}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            raise RuntimeError(f"Upstream inference engine returned HTTP {status_code}")
                         vresp.raise_for_status()
                         raw_to_out_idx: Dict[int, int] = {}
                         hit_limit = False
@@ -2082,7 +1983,7 @@ async def mpp_stream(req: MppStreamRequest):
 
                 yield _format_sse("token", token_event)
 
-                if req.strict_vouchers and needs_voucher:
+                if strict_vouchers and needs_voucher:
                     try:
                         await asyncio.wait_for(wait_for_voucher(total), timeout=_voucher_wait_timeout_sec())
                     except asyncio.TimeoutError:
@@ -2195,7 +2096,15 @@ async def mpp_stream(req: MppStreamRequest):
             yield _format_sse("receipt", receipt_payload)
 
         except Exception as exc:
-            yield _format_sse("error", {"stream_id": stream_id, "error": "stream_failed", "detail": str(exc)})
+            print(f"[starcast-qwen30b] Unhandled stream error sid={stream_id}: {exc}", file=sys.stderr, flush=True)
+            yield _format_sse(
+                "error",
+                {
+                    "stream_id": stream_id,
+                    "error": "stream_failed",
+                    "detail": sanitize_public_error(str(exc), fallback="Gateway stream failed."),
+                },
+            )
 
     class TurnResponse(StreamingResponse):
         async def __call__(self, scope, receive, send):
@@ -2218,6 +2127,8 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     channel = state.channel
     if req.channel_id != state.channel_id:
         raise HTTPException(status_code=400, detail=f"channel_id mismatch: expected {state.channel_id}, got {req.channel_id}")
+    if channel.stream_ids and req.stream_id != channel.stream_ids[-1]:
+        raise HTTPException(status_code=400, detail="Cannot submit voucher for a superseded stream_id")
 
     trace_root_bytes = _parse_fixed_hex(req.trace_root_hex, 32, "trace_root_hex")
     response_hash_bytes = _parse_fixed_hex(req.response_hash_hex, 32, "response_hash_hex")
@@ -2227,9 +2138,40 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
         raise HTTPException(400, "Voucher exceeds delivered tokens")
     if req.cumulative_amount_stroops > channel.deposit_stroops:
         raise HTTPException(status_code=400, detail="cumulative_amount_stroops exceeds channel deposit")
-    max_by_tokens = req.cumulative_tokens * channel.price_per_token_stroops
-    if req.cumulative_amount_stroops > max_by_tokens:
-        raise HTTPException(status_code=400, detail="cumulative_amount_stroops exceeds cumulative_tokens * price")
+    expected_amount = req.cumulative_tokens * channel.price_per_token_stroops
+    if req.cumulative_amount_stroops != expected_amount:
+        raise HTTPException(
+            status_code=400,
+            detail="cumulative_amount_stroops must equal cumulative_tokens * price_per_token_stroops",
+        )
+
+    is_final = (trace_root_bytes != _ZERO_HASH_32) or (response_hash_bytes != _ZERO_HASH_32)
+    if is_final:
+        if state.receipt is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Final settlement voucher submitted before turn receipt is ready",
+            )
+        if trace_root_bytes == _ZERO_HASH_32 or response_hash_bytes == _ZERO_HASH_32:
+            raise HTTPException(
+                status_code=400,
+                detail="Final settlement voucher must bind both non-zero trace_root and response_hash",
+            )
+        if trace_root_bytes.hex() != str(state.receipt.get("trace_root") or "").lower():
+            raise HTTPException(
+                status_code=400,
+                detail="Final voucher trace_root_hex does not match turn receipt",
+            )
+        if response_hash_bytes.hex() != str(state.receipt.get("response_hash") or "").lower():
+            raise HTTPException(
+                status_code=400,
+                detail="Final voucher response_hash_hex does not match turn receipt",
+            )
+        if req.cumulative_tokens != int(state.receipt.get("channel_cumulative_tokens", -1)):
+            raise HTTPException(
+                status_code=400,
+                detail="Final voucher cumulative_tokens does not match turn receipt",
+            )
 
     valid = ed25519_verify_voucher(
         client_pk_bytes=channel.client_ed25519_pk_bytes,
@@ -2244,7 +2186,6 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid Ed25519 voucher signature")
 
-    is_final = trace_root_bytes != (b"\x00" * 32)
     ack_payload = {
         "stream_id": req.stream_id,
         "channel_id": req.channel_id,

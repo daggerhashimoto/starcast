@@ -321,6 +321,36 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               <Icon name="send" size={15} />
             </button>
           </div>
+        ) : chat.current.contextExceeded ? (
+          <div className="sc-recovery" role="alert">
+            <strong>
+              <Icon name="attention" size={16} />
+              Context limit exceeded
+            </strong>
+            <p>{chat.current.error || "This conversation exceeded the model’s context window."}</p>
+            <div className="sc-row">
+              <button className="sc-text-action" disabled={chat.busy} onClick={nav.newChat}>
+                <Icon name="compose" size={15} />
+                New chat
+              </button>
+              {chat.current.turns.length > 0 && (
+                <button
+                  className="sc-text-action"
+                  disabled={chat.busy}
+                  onClick={() => {
+                    chat.branch(chat.current.turns.length);
+                    nav.go("stream");
+                  }}
+                >
+                  <Icon name="branch" size={15} />
+                  Branch thread
+                </button>
+              )}
+              <button className="sc-text-action" onClick={chat.clearError}>
+                Dismiss
+              </button>
+            </div>
+          </div>
         ) : retry && channel ? (
           <div className="sc-recovery" role="alert">
             <strong>
@@ -351,7 +381,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             <Icon name="down" className="sc-next" size={13} />
           </button>
         )}
-        {settings.fraud && (
+        {settings.fraud && !chat.isRelay && (
           <button className="sc-flag" onClick={() => nav.show("dispute")}>
             <Icon name="dispute" size={16} />
             Test mismatch on next turn · Layer {settings.layer}, row {settings.row}
@@ -444,9 +474,9 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             </div>
             {chat.streamId ? (
-              <button className="sc-button sc-stop" onClick={chat.stop} disabled={chat.stopping}>
+              <button className="sc-button sc-stop" onClick={chat.stop}>
                 <Icon name="stop" size={16} />
-                {chat.stopping ? "Stopping…" : "Stop"}
+                {chat.stopping ? "Force stop" : "Stop"}
               </button>
             ) : (
               <button

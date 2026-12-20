@@ -6,7 +6,15 @@ export * from "../src/lib/wallet.ts?original";
 // Keep the simulated ledger alive through a page reload, like the remote ledger.
 const saved = JSON.parse(sessionStorage.getItem("test-ledger") || "{}",
   (_, v) => typeof v?.big === "string" ? BigInt(v.big) : v);
-export const testLedger = saved.counters ?? { topUps: 0, opens: 0, closes: 0, jobs: 0, failFinalizeOnce: false };
+export const testLedger = saved.counters ?? {
+  topUps: 0,
+  opens: 0,
+  closes: 0,
+  jobs: 0,
+  refunds: 0,
+  failFinalizeOnce: false,
+  channelNotExpired: false,
+};
 const channels = new Map(saved.channels);
 const jobs = new Map(saved.jobs);
 let tx = saved.tx ?? 0;
@@ -107,6 +115,17 @@ export async function invokeMppTopUp({ channelId, extraDepositStroops }) {
   testLedger.topUps++;
   channels.get(channelId).depositStroops += extraDepositStroops;
   return { meta: meta() };
+}
+export async function invokeMppEmergencyRefund({ channelId }) {
+  if (testLedger.channelNotExpired) {
+    throw new Error(
+      "Emergency refund is only available after the channel expires (contract Error #22).",
+    );
+  }
+  const channel = channels.get(channelId);
+  testLedger.refunds = (testLedger.refunds ?? 0) + 1;
+  channel.status = "ExpiredRefunded";
+  return { channel, meta: meta() };
 }
 export const invokeMppVerifyVoucherReadonly = async () => ({ valid: true, meta: meta(true) });
 export const invokeMppGetChannel = async ({ channelId }) => ({ channel: channels.get(channelId) });

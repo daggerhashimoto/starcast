@@ -65,7 +65,12 @@ export function ReplyReceipt({ chat, nav }: Props) {
         v.isFinal &&
         v.cumulativeTokens === r.channel_cumulative_tokens,
     );
-  const modelDesc = describeOnChainModel(channel.model);
+  const modelDesc = describeOnChainModel(channel.model, {
+    unverifiedRelay: channel.unverifiedRelay,
+    bedrockModelId: channel.bedrockModelId,
+    region: channel.bedrockRegion,
+  });
+  const isRelay = Boolean(channel.unverifiedRelay || r.layer_hashes.length === 0);
   return (
     <Sheet title="Reply receipt" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
       <div className="sc-split sc-caption">
@@ -73,7 +78,7 @@ export function ReplyReceipt({ chat, nav }: Props) {
           Channel #{String(channel.channelId)} <span className="sc-sep">/</span> Reply{" "}
           {r.turn_index}
         </span>
-        {modelDesc.shortName} · Slot #{r.model_slot}
+        {isRelay ? `${modelDesc.shortName} · UNVERIFIED_RELAY` : `${modelDesc.shortName} · Slot #${r.model_slot}`}
       </div>
       <div className="sc-ticket">
         <h3>
@@ -84,23 +89,38 @@ export function ReplyReceipt({ chat, nav }: Props) {
         </p>
       </div>
       <section className="sc-track">
-        <div className="sc-split">
-          <strong>Model trace</strong>
-          <span className="sc-small">{r.layer_hashes.length} layers</span>
-        </div>
-        <LayerTrace
-          layer={r.bait_and_switch_tampered ? (r.tampered_layer ?? undefined) : undefined}
-          count={r.layer_hashes.length}
-        />
-        <p>
-          The final voucher links the reply to these {r.layer_hashes.length} layer hashes. It
-          records what the provider returned.
-        </p>
-        {r.bait_and_switch_tampered && (
-          <p className="sc-gold sc-row">
-            <Icon name="disputedRow" />
-            Test mismatch at layer {r.tampered_layer}, row {r.tampered_row}.
-          </p>
+        {isRelay ? (
+          <>
+            <div className="sc-split">
+              <strong>Relay commitment</strong>
+              <span className="sc-small">UNVERIFIED_RELAY</span>
+            </div>
+            <p>
+              Tier B closed-weight relay. The final voucher commits SHA-256 prompt and response
+              hashes only (no OPML layer trace).
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="sc-split">
+              <strong>Model trace</strong>
+              <span className="sc-small">{r.layer_hashes.length} layers</span>
+            </div>
+            <LayerTrace
+              layer={r.bait_and_switch_tampered ? (r.tampered_layer ?? undefined) : undefined}
+              count={r.layer_hashes.length}
+            />
+            <p>
+              The final voucher links the reply to these {r.layer_hashes.length} layer hashes. It
+              records what the provider returned.
+            </p>
+            {r.bait_and_switch_tampered && (
+              <p className="sc-gold sc-row">
+                <Icon name="disputedRow" />
+                Test mismatch at layer {r.tampered_layer}, row {r.tampered_row}.
+              </p>
+            )}
+          </>
         )}
       </section>
       <section className="sc-verify">
@@ -215,7 +235,7 @@ function Voucher({
                 </>
               )}
             </dl>
-            {r && (
+            {r && r.layer_hashes.length > 0 && (
               <CopyButton
                 label={`Copy ${r.layer_hashes.length} layer hashes`}
                 value={r.layer_hashes.join("\n")}

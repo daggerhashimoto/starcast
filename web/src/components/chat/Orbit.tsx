@@ -53,11 +53,15 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
   const model = chat.activeModel;
   return {
     model: {
-      label: `Language model · Slot #${model.slot}`,
+      label: chat.isRelay ? "Relay model · UNVERIFIED_RELAY" : `Language model · Slot #${model.slot}`,
       title: model.name,
-      text: `Each receipt commits to the model’s ${model.numLayers} layers. You can challenge a mismatch on Stellar.`,
+      text: chat.isRelay
+        ? "Tier B unverified relay with SHA-256 commitments only. OPML fraud disputes are unavailable on this provider."
+        : `Each receipt commits to the model’s ${model.numLayers} layers. You can challenge a mismatch on Stellar.`,
       facts: [
-        ["Model layers", String(model.numLayers)],
+        chat.isRelay
+          ? ["Verification", "UNVERIFIED_RELAY"]
+          : ["Model layers", String(model.numLayers)],
         ["Reply limit", settings.maxTokens + " tokens"],
         ["Price per token", rate],
       ],
@@ -207,6 +211,8 @@ function OrbitTrack<Id extends string>({
   leaving?: boolean;
 }) {
   const track = useRef<HTMLElement>(null);
+  const latestRef = useRef({ items, selected, select });
+  latestRef.current = { items, selected, select };
   useLayoutEffect(() => {
     if (leaving) return;
     function keyboard(e: KeyboardEvent) {
@@ -224,19 +230,20 @@ function OrbitTrack<Id extends string>({
       )
         return;
 
+      const { items: curItems, selected: curSelected, select: curSelect } = latestRef.current;
       if (/^[1-6]$/.test(e.key)) {
         e.preventDefault();
         const index = Number(e.key) - 1;
-        track.current?.querySelectorAll("button")[index].focus({ preventScroll: true });
-        select(items[index].id, false);
-      } else if (!mini && (e.key === "/" || (e.key === "Escape" && selected !== "chat"))) {
+        track.current?.querySelectorAll("button")[index]?.focus({ preventScroll: true });
+        if (curItems[index]) curSelect(curItems[index].id, false);
+      } else if (!mini && (e.key === "/" || (e.key === "Escape" && curSelected !== "chat"))) {
         e.preventDefault();
-        select(items[0].id);
+        curSelect(curItems[0].id);
       }
     }
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  });
+  }, [leaving, mini]);
   return (
     <nav ref={track} className={mini ? "sc-mini-orbit" : "sc-orbit"} aria-label="Explore Starcast">
       {!mini && (
@@ -529,9 +536,9 @@ export function OrbitDialog({ chat, nav, view }: OrbitProps & { view: MainView }
             <button
               className="sc-primary"
               disabled={chat.busy}
-              onClick={() => nav.show(chat.lastTurn?.receipt ? "settle" : "channel")}
+              onClick={() => nav.show(chat.canSettle ? "settle" : "channel")}
             >
-              {chat.lastTurn?.receipt
+              {chat.canSettle
                 ? chat.tampered
                   ? "Review dispute"
                   : "Review settlement"

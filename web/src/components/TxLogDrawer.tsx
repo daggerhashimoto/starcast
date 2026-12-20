@@ -17,6 +17,7 @@ const events: Record<string, [string, IconName]> = {
   challenger_select_half: ["Narrowed the range", "bisection"],
   resolve_single_row_fraud: ["Checked disputed row", "disputedRow"],
   settle_channel: ["Settled the channel", "returned"],
+  emergency_refund: ["Claimed emergency refund", "returned"],
 };
 
 function Transaction({ tx }: { tx: TxLogEntry }) {
@@ -74,11 +75,14 @@ function ActivityGroup({
   chat?: Conversation;
 }) {
   const result = chat?.settlement?.result;
+  const expiredRefund = chat?.expiredRefund?.result;
   const paid = result?.status === "SettledHonest" ? result.claimedAmountStroops : 0n;
   return (
     <section className="sc-activity-group">
       <h3>{channelId != null ? "Channel #" + channelId : "Other activity"}</h3>
-      {result ? (
+      {expiredRefund ? (
+        <p>Refunded · {xlm(expiredRefund.depositStroops)} XLM returned</p>
+      ) : result ? (
         <p>Settled · {xlm(result.depositStroops - paid)} XLM returned</p>
       ) : (
         chat && (

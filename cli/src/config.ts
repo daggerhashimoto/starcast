@@ -37,6 +37,7 @@ export const TESTNET_DEFAULTS = {
   defaultChallengeWindowLedgers: 60,
   defaultTtlLedgers: 720,
   defaultBudgetXlm: 2,
+  defaultMaxTopUpXlm: 10,
   defaultMaxTokens: 512,
   defaultVoucherCadence: 8,
   defaultPricePerTokenStroops: 1000n,
@@ -106,6 +107,28 @@ export function contractExplorerUrl(contractId: string): string {
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+export function isStrictLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+export function validateProviderBaseUrl(url: string): { baseUrl: string; insecureRemoteHttp: boolean } {
+  const baseUrl = normalizeBaseUrl(url);
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid provider URL "${url}": expected an http:// or https:// URL.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(
+      `Unsupported provider URL scheme "${parsed.protocol}": only https:// (or loopback http://) is allowed.`,
+    );
+  }
+  const insecureRemoteHttp = parsed.protocol === "http:" && !isStrictLoopbackHost(parsed.hostname);
+  return { baseUrl, insecureRemoteHttp };
 }
 
 export function shortHex(hex: string, head = 12, tail = 8): string {

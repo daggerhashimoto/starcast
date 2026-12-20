@@ -14,20 +14,7 @@
   </head>
   <body>
     <div id="root"></div>
-    <script>
-      window.global = window.global || window;
-      window.process = window.process || {
-        env: {},
-        browser: true,
-        versions: {},
-        nextTick: function (fn) {
-          var args = Array.prototype.slice.call(arguments, 1);
-          queueMicrotask(function () {
-            fn.apply(null, args);
-          });
-        },
-      };
-    </script>
+    <script src="/starcast/polyfills.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

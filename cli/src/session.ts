@@ -32,6 +32,7 @@ import {
   stopMppStream,
   streamMppInference,
   topUpMppChannel,
+  type MppAdvertisedModel,
   type MppBedrockUsage,
   type MppChatMessage,
   type MppDisputeBundle,
@@ -152,9 +153,13 @@ export class PrivacyGuardError extends Error {
   readonly scan: PrivacyScanResult;
   readonly warningText: string;
 
-  constructor(scan: PrivacyScanResult) {
-    const warningText = formatPrivacyWarning(scan);
-    super("Prompt blocked by Starcast client-side Secret/PII Guard (Open Tier host).");
+  constructor(scan: PrivacyScanResult, privacyTier: string = "OPEN_TIER") {
+    const warningText = formatPrivacyWarning(scan, privacyTier);
+    super(
+      privacyTier === "UNVERIFIED_RELAY"
+        ? "Prompt blocked by Starcast client-side Secret/PII Guard (UNVERIFIED_RELAY host)."
+        : "Prompt blocked by Starcast client-side Secret/PII Guard (Open Tier host).",
+    );
     this.name = "PrivacyGuardError";
     this.scan = scan;
     this.warningText = warningText;
@@ -411,6 +416,7 @@ export interface RecordedTurn {
 export interface SessionInitOptions {
   providerUrl: string;
   budgetXlm: number;
+  maxPricePerTokenStroops?: bigint;
   maxTokensDefault?: number;
   cadence?: number;
   strictVouchers?: boolean;
@@ -742,6 +748,15 @@ export class MppChannelSession {
       );
     }
     const unverifiedRelay = isUnverifiedRelayProvider(providerInfo);
+    const quotedPrice = BigInt(ch.price_per_token_stroops);
+    if (quotedPrice <= 0n) {
+      throw new Error(`Provider advertised invalid price_per_token_stroops (${ch.price_per_token_stroops}).`);
+    }
+    if (opts.maxPricePerTokenStroops !== undefined && quotedPrice > opts.maxPricePerTokenStroops) {
+      throw new Error(
+        `Provider price ${quotedPrice} stroops/token exceeds configured --max-price limit (${opts.maxPricePerTokenStroops} stroops/token). Nothing was deposited.`,
+      );
+    }
     if (!opts.noOnchain) {
       for (const [flag, configured, advertised] of [
         ["--channel-contract", networkCfg.mppChannelId, ch.channel_contract_id],
@@ -757,17 +772,17 @@ export class MppChannelSession {
 
     let onchainModel: OpmlModelConfigRecord | null = null;
     if (!opts.noOnchain) {
-      onchainModel = await stellar.getOpmlModel(ch.model_slot);
       if (unverifiedRelay) {
         log(
-          `[relay] Tier B UNVERIFIED_RELAY (${providerInfo.bedrock_region ?? "hosted API"}): opml-judge Poseidon2 fraud proofs and slashing are NOT available on this channel.`,
+          `[relay] Tier B UNVERIFIED_RELAY (${providerInfo.bedrock_region ?? "hosted API"}): skipping opml-judge weight check; Poseidon2 fraud proofs and slashing are NOT available on this channel.`,
         );
-      } else if (
-        onchainModel.modelWeightsRootHex.toLowerCase() !== ch.weights_root.toLowerCase()
-      ) {
-        throw new Error(
-          `Provider weights_root mismatch for Model Slot #${ch.model_slot}: provider=${ch.weights_root} vs on-chain=${onchainModel.modelWeightsRootHex}`,
-        );
+      } else {
+        onchainModel = await stellar.getOpmlModel(ch.model_slot);
+        if (onchainModel.modelWeightsRootHex.toLowerCase() !== ch.weights_root.toLowerCase()) {
+          throw new Error(
+            `Provider weights_root mismatch for Model Slot #${ch.model_slot}: provider=${ch.weights_root} vs on-chain=${onchainModel.modelWeightsRootHex}`,
+          );
+        }
       }
     }
 
@@ -788,13 +803,20 @@ export class MppChannelSession {
         clientKeypair = (await resolveOrCreateWallet(opts.walletSecret)).keypair;
         log(`Client wallet ready: ${clientKeypair.publicKey()} (provided)`);
       } else {
+        if (networkCfg.networkPassphrase !== TESTNET_DEFAULTS.networkPassphrase) {
+          throw new Error(
+            "Auto-created Testnet wallet and Friendbot funding are only available on Stellar Testnet. Pass --wallet (or STARCAST_WALLET_SECRET) for custom/Mainnet networks.",
+          );
+        }
         const saved = await claimSavedWallet(crypto.randomUUID(), () => Keypair.random().secret());
         savedWallet = saved;
         onWalletLocked(saved.release);
         clientKeypair = Keypair.fromSecret(saved.secret);
-        await fundWithFriendbot(clientKeypair.publicKey(), stellar.config.friendbotUrl);
+        if (saved.created) {
+          await fundWithFriendbot(clientKeypair.publicKey(), stellar.config.friendbotUrl);
+        }
         log(
-          `Client wallet ready: ${clientKeypair.publicKey()} (${saved.created ? "new Testnet wallet, funded by Friendbot and saved to" : "saved in"} ${saved.filePath})`,
+          `Client wallet ready: ${clientKeypair.publicKey()} (${saved.created ? "new Testnet wallet, funded by Friendbot and saved to" : "reused saved wallet in"} ${saved.filePath})`,
         );
       }
       if (opts.providerWalletSecret) {
@@ -845,7 +867,7 @@ export class MppChannelSession {
 
     if (!opts.noOnchain) {
       if (explicitResumeHash) {
-        const claimed = claimExplicitPendingOpen(explicitResumeHash, session.sessionId);
+        const claimed = await claimExplicitPendingOpen(explicitResumeHash, session.sessionId);
         session.pendingOpenTx = claimed.tx;
         session.explicitResumeOpen = true;
         session.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
@@ -1907,7 +1929,7 @@ export class MppChannelSession {
   }): Promise<void> {
     if (this.channelId !== null || this.noOnchain) return;
     if (!this.pendingOpenTx && this.requestedResumeOpenTxHash) {
-      const claimed = claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
+      const claimed = await claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
       this.pendingOpenTx = claimed.tx;
       this.explicitResumeOpen = true;
       this.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
@@ -2153,7 +2175,7 @@ export class MppChannelSession {
       // Recover an earlier open_channel submission whose broadcast/poll failed BEFORE authorizing a new tx.
       // When an explicit `--resume-open-tx` hash was supplied, NEVER fall back to funding a new channel.
       if (!this.pendingOpenTx && this.requestedResumeOpenTxHash) {
-        const claimed = claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
+        const claimed = await claimExplicitPendingOpen(this.requestedResumeOpenTxHash, this.sessionId);
         this.pendingOpenTx = claimed.tx;
         this.explicitResumeOpen = true;
         this.pendingOpenBackedByLocalFile = claimed.backedByLocalPendingFile;
@@ -2667,8 +2689,41 @@ export class MppChannelSession {
     return false;
   }
 
-  /** An older gateway ignores `tools` and bills for a plain answer, so refuse before paying. */
-  private async requireToolSupport(): Promise<void> {
+  resolveAdvertisedModel(requestedModel?: string): MppAdvertisedModel | undefined {
+    const models = this.providerInfo.models;
+    if (!models || models.length === 0) return undefined;
+    const target = (requestedModel?.trim() || this.modelId).trim();
+    return models.find(
+      (m) => m.id === target || m.alias === target || m.bedrock_model_id === target,
+    );
+  }
+
+  getModelMaxOutputTokens(requestedModel?: string): number {
+    const matched = this.resolveAdvertisedModel(requestedModel);
+    const rawCap = matched?.max_output_tokens;
+    if (typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1) {
+      return Math.min(rawCap, 16384);
+    }
+    return this.maxNewTokensCap;
+  }
+
+  /** An older gateway or non-tool model ignores `tools` and bills for a plain answer, so refuse before paying. */
+  private async requireToolSupport(requestedModel?: string): Promise<void> {
+    if (this.providerInfo.models && this.providerInfo.models.length > 0) {
+      const matched = this.resolveAdvertisedModel(requestedModel);
+      if (matched) {
+        if (matched.supports_tools === false) {
+          throw new MppStreamRejectedError(
+            400,
+            `Model "${matched.id}" does not support tool calling. Remove 'tools' or set 'tool_choice' to "none".`,
+            { errorCode: "tools_unsupported" },
+          );
+        }
+        if (matched.supports_tools === true) {
+          return;
+        }
+      }
+    }
     if (this.toolsSupported) return;
     // The provider may have been upgraded or restarted since this session started.
     this.toolsSupported = (await fetchMppInfo(this.providerUrl)).supports_tools === true;
@@ -2941,15 +2996,16 @@ export class MppChannelSession {
     if (!req.messages || req.messages.length === 0) {
       throw new Error("At least one chat message is required.");
     }
+    const effectiveMaxCap = this.getModelMaxOutputTokens(req.model);
     if (req.maxTokens !== undefined) {
       if (
         typeof req.maxTokens !== "number" ||
         !Number.isInteger(req.maxTokens) ||
         req.maxTokens < 1 ||
-        req.maxTokens > this.maxNewTokensCap
+        req.maxTokens > effectiveMaxCap
       ) {
         throw new Error(
-          `Invalid maxTokens (${String(req.maxTokens)}): must be an integer between 1 and ${this.maxNewTokensCap}.`,
+          `Invalid maxTokens (${String(req.maxTokens)}): must be an integer between 1 and ${effectiveMaxCap}.`,
         );
       }
     }
@@ -3011,11 +3067,14 @@ export class MppChannelSession {
       }
 
       if (blockingFindings.length > 0) {
-        throw new PrivacyGuardError({
-          safe: false,
-          hasHighSeverity: blockingFindings.some((f) => f.severity === "HIGH"),
-          findings: blockingFindings,
-        });
+        throw new PrivacyGuardError(
+          {
+            safe: false,
+            hasHighSeverity: blockingFindings.some((f) => f.severity === "HIGH"),
+            findings: blockingFindings,
+          },
+          this.providerInfo.privacy_tier,
+        );
       }
       if (warningFindings.length > 0) {
         const kinds = [...new Set(warningFindings.map((f) => f.kind))].join(", ");
@@ -3026,7 +3085,7 @@ export class MppChannelSession {
     }
 
     if (req.tools?.length && req.toolChoice !== "none") {
-      await this.requireToolSupport();
+      await this.requireToolSupport(req.model);
     }
 
     // 2. Ensure budget covers at least 1 token (reconciling on-chain/gateway state for an

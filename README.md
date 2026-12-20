@@ -137,14 +137,39 @@ Run `starcast proxy --budget 5 --port 8080` in one pane, add `opencode.json` in 
 }
 ```
 
-### 3. Run the gateway test suite on CPU (`ml/`)
+### 3. Run the gateway test suites on CPU (`ml/`)
 
-No GPU is required to run the gateway tests.
+No GPU or live AWS credentials are required to run the Tier A (vLLM Qwen3) and Tier B (Amazon Bedrock) gateway tests.
 
 ```bash
 cd ml
 uv sync
 uv run python test_mpp_server.py
+uv run python test_bedrock_relay_server.py
+```
+
+#### Amazon Bedrock Tier B multi-model relay (`UNVERIFIED_RELAY`)
+
+Starcast also includes an opt-in Tier B multi-model relay (`ml/bedrock_relay_server.py`) backed by Amazon Bedrock ConverseStream (`eu-north-1`) over the same Stellar Protocol 30 MPP payment channel wire protocol. Unlike Tier A self-hosted GPUs, Tier B providers explicitly advertise `UNVERIFIED_RELAY` (`supports_opml_dispute: false`) and refuse `--simulate-fraud` and `/v1/mpp/dispute` because closed API weights cannot be proven via `opml-judge`.
+
+```bash
+# Run Tier B Bedrock relay locally in offline mock mode (26 allowlisted models)
+cd ml && MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 --port 8090
+
+# Point starcast CLI or proxy at the Tier B relay and switch models on 1 channel
+cd cli
+node dist/index.js info --provider http://127.0.0.1:8090
+node dist/index.js stream --provider http://127.0.0.1:8090 --model deepseek-v3.2 --no-onchain --prompt "Hello"
+node dist/index.js proxy --provider http://127.0.0.1:8090 --budget 5 --port 8080
+```
+
+#### Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
+
+For standing Tier A Colab L4 sessions behind a Cloudflare Named Tunnel (`https://starcast-gateway.0ai.run`):
+
+```bash
+python3 scripts/colab_qwen3_gateway.py up
+python3 scripts/colab_qwen3_gateway.py stop
 ```
 
 ## Repository layout
@@ -156,15 +181,20 @@ contracts/
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers
 ml/
-  colab_qwen30b_vllm_server.py  vLLM Marlin MoE MPP streaming gateway (+ CPU mock mode)
+  colab_qwen30b_vllm_server.py  Tier A vLLM Marlin MoE MPP streaming gateway (+ CPU mock mode)
+  bedrock_relay_server.py       Tier B (UNVERIFIED_RELAY) Amazon Bedrock ConverseStream multi-model relay
+  bedrock_catalog.py            Curated eu-north-1 Bedrock model catalog & alias resolver
+  mpp_wire.py                   Shared 120-byte voucher, Ed25519, and STARCAST_RESP_V2 wire helpers
   bs_vllm_ext.py                vLLM worker extension capturing 48-layer GPU activations
   poseidon2_bn254.py            Reference BN254 Poseidon2 implementation matching Soroban
-  test_mpp_server.py            Local CPU gateway test suite
+  test_mpp_server.py            Local CPU Tier A gateway test suite
+  test_bedrock_relay_server.py  Offline Tier B Bedrock relay test suite
   verify_qwen_mpp_chat.py       Live multi-turn gateway verifier
 cli/                    Standalone `starcast` CLI (@stellar/stellar-sdk 17.4.0)
 web/                    Starcast chat, payment channels, reply receipts and settlement
 scripts/
   audit_wasm_no_floats.py       WASM binary parser enforcing 0 float types and 0 float opcodes
+  colab_qwen3_gateway.py        Colab L4 Qwen3 gateway provisioning and Named Tunnel supervisor
   demo_mpp_streaming_testnet.py End-to-end Stellar Testnet honest + fraud-slashing runner
 docs/
   SPEC.md               Protocol, contract, and 120-byte voucher specification

@@ -618,7 +618,9 @@ def test_vllm_exact_limit_separate_stop_frame(client: TestClient) -> None:
         (804, 2, [{"delta": {"content": "one"}, "finish_reason": None}, {"delta": {"content": " two"}, "finish_reason": None}, {"delta": {"content": " three"}, "finish_reason": None}], "length", 2),
     ]
 
-    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+    with patch.dict(
+        os.environ, {"MPP_VERIFY_ONCHAIN": "0", "MPP_ALLOW_UNSTRICT_VOUCHERS": "1"}
+    ), patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
         srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
     ):
         try:
@@ -882,7 +884,9 @@ def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> N
 
     tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
 
-    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+    with patch.dict(
+        os.environ, {"MPP_VERIFY_ONCHAIN": "0", "MPP_ALLOW_UNSTRICT_VOUCHERS": "1"}
+    ), patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
         srv.runtime, "tools_confirmed", True
     ), patch.object(
         srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
@@ -1175,6 +1179,483 @@ def test_context_check_before_payment(client: TestClient) -> None:
         assert client.post("/api/mpp/stream", json={**payload, "max_new_tokens": 64}).status_code == 402
 
 
+def test_zero_stroop_and_final_voucher_integrity(client: TestClient) -> None:
+    """Verify underpaid/zero-stroop vouchers, forged final hashes, and superseded stream_ids are rejected."""
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-zero-stroop-test").digest())
+    ch_id = 950
+    price = 1000
+    zero32 = "00" * 32
+
+    # 1. Underpaid voucher (0 stroops for 8 tokens) must be rejected with HTTP 400 and never unblock wait_for_voucher
+    os.environ["MPP_VOUCHER_TIMEOUT_SEC"] = "0.25"
+    underpaid_statuses: List[int] = []
+    threads: List[threading.Thread] = []
+
+    def send_underpaid_on_cadence(ev_name: str, data: Dict[str, Any]) -> None:
+        if ev_name == "token" and data.get("needs_voucher"):
+            sid = data["stream_id"]
+            ctok = data["cumulative_tokens"]
+
+            def _post() -> None:
+                sig = sign_mpp_voucher(seed, ch_id, 1, ctok, 0, zero32, zero32)
+                r = client.post(
+                    "/api/mpp/voucher",
+                    json={
+                        "stream_id": sid,
+                        "channel_id": ch_id,
+                        "voucher_seq": 1,
+                        "cumulative_tokens": ctok,
+                        "cumulative_amount_stroops": 0,
+                        "trace_root_hex": zero32,
+                        "response_hash_hex": zero32,
+                        "client_sig_hex": sig.hex(),
+                    },
+                )
+                underpaid_statuses.append(r.status_code)
+
+            t = threading.Thread(target=_post)
+            t.start()
+            threads.append(t)
+
+    try:
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "prompt": "Try zero stroop voucher",
+                "channel_id": ch_id,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "price_per_token_stroops": price,
+                "max_new_tokens": 16,
+                "voucher_cadence_tokens": 8,
+                "strict_vouchers": True,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            ev = parse_sse_events(resp, on_event=send_underpaid_on_cadence)
+        for t in threads:
+            t.join(timeout=5.0)
+        assert underpaid_statuses == [400], f"Expected 400 for 0-stroop voucher, got {underpaid_statuses}"
+        assert [d["error"] for e, d in ev if e == "error"] == ["voucher_timeout"]
+    finally:
+        os.environ.pop("MPP_VOUCHER_TIMEOUT_SEC", None)
+
+    # 2. Final voucher commitment checks: wrong trace_root, wrong response_hash, wrong cumulative_tokens, superseded stream
+    ch_id2 = 951
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "prompt": "Turn 1",
+            "channel_id": ch_id2,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": 100_000,
+            "price_per_token_stroops": price,
+            "max_new_tokens": 6,
+        },
+    ) as resp:
+        ev1 = parse_sse_events(resp)
+    rec1 = [d for e, d in ev1 if e == "receipt"][0]
+    sid1 = rec1["stream_id"]
+    tr1 = rec1["trace_root"]
+    rh1 = rec1["response_hash"]
+    ctok1 = rec1["channel_cumulative_tokens"]
+    camt1 = rec1["channel_cumulative_amount_stroops"]
+
+    # Forged trace_root rejected with 400
+    fake_tr = "11" * 32
+    r_bad_tr = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": sid1,
+            "channel_id": ch_id2,
+            "voucher_seq": 1,
+            "cumulative_tokens": ctok1,
+            "cumulative_amount_stroops": camt1,
+            "trace_root_hex": fake_tr,
+            "response_hash_hex": rh1,
+            "client_sig_hex": sign_mpp_voucher(seed, ch_id2, 1, ctok1, camt1, fake_tr, rh1).hex(),
+        },
+    )
+    assert r_bad_tr.status_code == 400
+
+    # Forged response_hash rejected with 400
+    fake_rh = "22" * 32
+    r_bad_rh = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": sid1,
+            "channel_id": ch_id2,
+            "voucher_seq": 1,
+            "cumulative_tokens": ctok1,
+            "cumulative_amount_stroops": camt1,
+            "trace_root_hex": tr1,
+            "response_hash_hex": fake_rh,
+            "client_sig_hex": sign_mpp_voucher(seed, ch_id2, 1, ctok1, camt1, tr1, fake_rh).hex(),
+        },
+    )
+    assert r_bad_rh.status_code == 400
+
+    # Mismatched cumulative_tokens on final voucher rejected with 400
+    r_bad_tok = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": sid1,
+            "channel_id": ch_id2,
+            "voucher_seq": 1,
+            "cumulative_tokens": ctok1 - 1,
+            "cumulative_amount_stroops": (ctok1 - 1) * price,
+            "trace_root_hex": tr1,
+            "response_hash_hex": rh1,
+            "client_sig_hex": sign_mpp_voucher(seed, ch_id2, 1, ctok1 - 1, (ctok1 - 1) * price, tr1, rh1).hex(),
+        },
+    )
+    assert r_bad_tok.status_code == 400
+
+    # Valid final voucher accepted
+    r_ok = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": sid1,
+            "channel_id": ch_id2,
+            "voucher_seq": 1,
+            "cumulative_tokens": ctok1,
+            "cumulative_amount_stroops": camt1,
+            "trace_root_hex": tr1,
+            "response_hash_hex": rh1,
+            "client_sig_hex": sign_mpp_voucher(seed, ch_id2, 1, ctok1, camt1, tr1, rh1).hex(),
+        },
+    )
+    assert r_ok.status_code == 200 and r_ok.json()["is_final_settlement_voucher"] is True
+
+    # Start Turn 2 -> Turn 1's stream_id is superseded and must reject further vouchers with 400
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "prompt": "Turn 2",
+            "channel_id": ch_id2,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": 100_000,
+            "max_new_tokens": 4,
+        },
+    ) as resp:
+        ev2 = parse_sse_events(resp)
+    rec2 = [d for e, d in ev2 if e == "receipt"][0]
+    r_old_sid = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": sid1,
+            "channel_id": ch_id2,
+            "voucher_seq": 2,
+            "cumulative_tokens": rec2["channel_cumulative_tokens"],
+            "cumulative_amount_stroops": rec2["channel_cumulative_amount_stroops"],
+            "trace_root_hex": tr1,
+            "response_hash_hex": rh1,
+            "client_sig_hex": sign_mpp_voucher(
+                seed, ch_id2, 2, rec2["channel_cumulative_tokens"], rec2["channel_cumulative_amount_stroops"], tr1, rh1
+            ).hex(),
+        },
+    )
+    assert r_old_sid.status_code == 400
+
+    # Overflow channel_id >= 2**64 rejected by Pydantic with 422
+    r_u64 = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": rec2["stream_id"],
+            "channel_id": 2**64,
+            "voucher_seq": 2,
+            "cumulative_tokens": rec2["channel_cumulative_tokens"],
+            "cumulative_amount_stroops": rec2["channel_cumulative_amount_stroops"],
+            "trace_root_hex": zero32,
+            "response_hash_hex": zero32,
+            "client_sig_hex": "00" * 64,
+        },
+    )
+    assert r_u64.status_code == 422
+
+
+def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: TestClient) -> None:
+    """Verify fail-closed live defaults: on-chain admission, forced strict vouchers, cadence clamp, and signed topup."""
+    import mpp_wire as wire
+
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-live-failclosed").digest())
+    other_seed, _ = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-other-key").digest())
+
+    class FakeVerifier:
+        def __init__(self) -> None:
+            self.record: Optional[wire.OnChainChannelRecord] = None
+            self.error: Optional[wire.OnChainVerificationError] = None
+
+        def get_verified_channel(self, **kwargs: Any) -> wire.OnChainChannelRecord:
+            if self.error is not None:
+                raise self.error
+            assert self.record is not None
+            return self.record
+
+    fake_verifier = FakeVerifier()
+
+    class FakeStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for i in range(12):
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": f" t{i}"}, "finish_reason": None}]})
+            yield "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            yield "data: [DONE]"
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, json: Dict[str, Any]):
+            return FakeStream()
+
+    orig_capture = srv.runtime.capture_real_48l_activations
+
+    async def cpu_capture(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None):
+        was_mock = srv.runtime.mock_mode
+        srv.runtime.mock_mode = True
+        try:
+            return await orig_capture(messages, tools=tools)
+        finally:
+            srv.runtime.mock_mode = was_mock
+
+    with patch.object(srv.runtime, "channel_verifier", fake_verifier), patch.object(
+        srv.runtime, "capture_real_48l_activations", cpu_capture
+    ), patch.object(
+        srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
+    ), patch.dict(os.environ, {"MPP_VOUCHER_TIMEOUT_SEC": "0.2"}):
+        try:
+            srv.runtime.mock_mode = False
+
+            # Missing on-chain channel -> HTTP 402
+            fake_verifier.error = wire.OnChainVerificationError(402, "Channel not found on-chain")
+            r402 = client.post(
+                "/api/mpp/stream",
+                json={
+                    "prompt": "Hi",
+                    "channel_id": 960,
+                    "client_ed25519_pk_hex": pk.hex(),
+                    "deposit_stroops": 99_999_999,
+                    "max_new_tokens": 12,
+                },
+            )
+            assert r402.status_code == 402
+
+            # Closed / wrong-key / RPC-unavailable errors propagate cleanly
+            for code in (400, 401, 503):
+                fake_verifier.error = wire.OnChainVerificationError(code, f"err-{code}")
+                r_err = client.post(
+                    "/api/mpp/stream",
+                    json={
+                        "prompt": "Hi",
+                        "channel_id": 960,
+                        "client_ed25519_pk_hex": pk.hex(),
+                        "max_new_tokens": 12,
+                    },
+                )
+                assert r_err.status_code == code
+
+            # Verified Open on-chain channel: client requests strict_vouchers=False & cadence=1000,
+            # but live gateway MUST force strict_vouchers=True, clamp cadence to 8, and use on-chain deposit!
+            fake_verifier.error = None
+            fake_verifier.record = wire.OnChainChannelRecord(
+                channel_id=961,
+                client="GCLIENT",
+                client_ed25519_pk_hex=pk.hex(),
+                provider=srv._provider_address(),
+                model_slot=3,
+                deposit_stroops=20_000,
+                price_per_token_stroops=1000,
+                status="Open",
+                expiry_ledger=9_999_999,
+                latest_ledger=1_000,
+            )
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "prompt": "Live strict test",
+                    "channel_id": 961,
+                    "client_ed25519_pk_hex": pk.hex(),
+                    "deposit_stroops": 99_999_999,  # ignored; on-chain 20_000 used
+                    "max_new_tokens": 12,
+                    "voucher_cadence_tokens": 64,  # clamped to server default 8
+                    "strict_vouchers": False,  # forced True in live mode
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev = parse_sse_events(resp)
+            meta = [d for e, d in ev if e == "meta"][0]
+            assert meta["voucher_cadence_tokens"] == 8
+            assert meta["strict_vouchers"] is True
+            assert [d["error"] for e, d in ev if e == "error"] == ["voucher_timeout"]
+            assert srv.MPP_CHANNELS[(961, pk.hex())].deposit_stroops == 20_000
+
+            # Inflated topup claim exceeding on-chain deposit is rejected with 400
+            r_inflated = client.post(
+                "/api/mpp/channel/topup",
+                json={"channel_id": 961, "new_deposit_stroops": 50_000, "client_ed25519_pk_hex": pk.hex()},
+            )
+            assert r_inflated.status_code == 400
+
+            # On-chain deposit increases to 35_000 -> bad signature rejected (401), valid claim accepted (200)
+            fake_verifier.record = wire.OnChainChannelRecord(
+                channel_id=961,
+                client="GCLIENT",
+                client_ed25519_pk_hex=pk.hex(),
+                provider=srv._provider_address(),
+                model_slot=3,
+                deposit_stroops=35_000,
+                price_per_token_stroops=1000,
+                status="Open",
+                expiry_ledger=9_999_999,
+                latest_ledger=1_000,
+            )
+            now_ts = int(time.time())
+            bad_sig = ed25519_sign(other_seed, wire.build_topup_preimage(961, now_ts, 35_000))
+            r_bad_sig = client.post(
+                "/api/mpp/channel/topup",
+                json={"channel_id": 961, "new_deposit_stroops": 35_000, "client_ed25519_pk_hex": pk.hex()},
+                headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(now_ts), "x-mpp-signature": bad_sig.hex()},
+            )
+            assert r_bad_sig.status_code == 401
+
+            good_sig = ed25519_sign(seed, wire.build_topup_preimage(961, now_ts, 35_000))
+            r_topup = client.post(
+                "/api/mpp/channel/topup",
+                json={"channel_id": 961, "new_deposit_stroops": 35_000, "client_ed25519_pk_hex": pk.hex()},
+                headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(now_ts), "x-mpp-signature": good_sig.hex()},
+            )
+            assert r_topup.status_code == 200
+            assert r_topup.json()["deposit_stroops"] == 35_000
+
+            # With MPP_VERIFY_ONCHAIN=0 in live mode, signed top-up headers are strictly mandatory (401 if unsigned)
+            with patch.dict(os.environ, {"MPP_VERIFY_ONCHAIN": "0"}):
+                r_unauth = client.post(
+                    "/api/mpp/channel/topup",
+                    json={"channel_id": 961, "new_deposit_stroops": 60_000, "client_ed25519_pk_hex": pk.hex()},
+                )
+                assert r_unauth.status_code == 401
+                sig60 = ed25519_sign(seed, wire.build_topup_preimage(961, now_ts, 60_000))
+                r_signed60 = client.post(
+                    "/api/mpp/channel/topup",
+                    json={"channel_id": 961, "new_deposit_stroops": 60_000, "client_ed25519_pk_hex": pk.hex()},
+                    headers={"x-mpp-client-pk": pk.hex(), "x-mpp-timestamp": str(now_ts), "x-mpp-signature": sig60.hex()},
+                )
+                assert r_signed60.status_code == 200 and r_signed60.json()["deposit_stroops"] == 60_000
+        finally:
+            srv.runtime.mock_mode = True
+
+
+def test_body_size_limit_bounded_registry_cors_and_sanitization(client: TestClient) -> None:
+    """Verify HTTP 413 ASGI body cap, BoundedRegistry eviction/pinning, CORS, sanitization, and content arrays."""
+    import mpp_wire as wire
+
+    # 1. HTTP 413 payload limit enforced before Pydantic parses JSON
+    with patch.dict(os.environ, {"MPP_MAX_BODY_BYTES": "512"}):
+        big = client.post("/api/mpp/stream", json={"prompt": "A" * 1024})
+        assert big.status_code == 413
+        assert big.json()["error_code"] == "payload_too_large"
+
+    # 2. BoundedRegistry LRU eviction + active-item pinning
+    reg: wire.BoundedRegistry[str, Dict[str, Any]] = wire.BoundedRegistry(
+        max_entries=2,
+        ttl_sec=60.0,
+        can_evict=lambda _k, v: not v["active"],
+    )
+    reg["pinned"] = {"active": True}
+    reg["idle1"] = {"active": False}
+    reg["idle2"] = {"active": False}  # evicts idle1, NOT pinned
+    assert "pinned" in reg and "idle2" in reg and "idle1" not in reg
+
+    # 3. CORS allows localhost and rejects arbitrary remote origins
+    r_ok_cors = client.options(
+        "/api/mpp/info",
+        headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET"},
+    )
+    assert r_ok_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    r_bad_cors = client.options(
+        "/api/mpp/info",
+        headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET"},
+    )
+    assert "access-control-allow-origin" not in r_bad_cors.headers
+
+    # 4. Error sanitization strips ARNs, project IDs, paths, and loopback URLs
+    dirty = (
+        "ClientError on arn:aws:iam::123456789012:role/MySecretRole "
+        "calling http://127.0.0.1:8000/v1/chat from /Users/alice/secret/app.py"
+    )
+    clean = wire.sanitize_public_error(dirty)
+    assert "123456789012" not in clean
+    assert "arn:aws:" not in clean
+    assert "127.0.0.1" not in clean
+    assert "/Users/alice" not in clean
+
+    # 5. OpenAI text-part content array accepted
+    r_parts = client.post(
+        "/api/mpp/stream",
+        json={"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello parts"}]}]},
+    )
+    assert r_parts.status_code == 402
+
+
+def test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement(_client: TestClient) -> None:
+    """Verify Q31 fixed-point scaling avoids int64 overflow and bs_vllm_ext confines output paths."""
+    import numpy as np
+    import bs_vllm_ext
+
+    # 1. Exact Q31 arithmetic shift near i32 boundary (|prod| = 4.0e18), matching Rust i128
+    acc_vec = np.array([20_000_000, -20_000_000, 0, 12_345_678, -9_876_543], dtype=np.int64)
+    max_abs_q10 = 100_000
+    eff_scale = 2_000_000
+    scales_vec = np.full(acc_vec.shape, eff_scale, dtype=np.int64)
+    exact_out = srv._scale_q31_exact_vec(acc_vec, max_abs_q10, scales_vec)
+    half = 1 << (srv.SCALE_SHIFT_Q31 - 1)
+    for idx, acc in enumerate(acc_vec.tolist()):
+        num = acc * max_abs_q10 * eff_scale
+        expected = (num + half) >> srv.SCALE_SHIFT_Q31
+        assert int(exact_out[idx]) == expected, f"Mismatch at {idx}: {exact_out[idx]} != {expected}"
+
+    # 2. Intermediate product > 2**63 - 1 (1.2e19) must raise OverflowError instead of silently wrapping int64
+    try:
+        srv._scale_q31_exact_vec(
+            np.array([30_000_000], dtype=np.int64),
+            200_000,
+            np.array([2_000_000], dtype=np.int64),
+        )
+        raise AssertionError("Expected OverflowError for i32/int64-overflowing Q31 product")
+    except OverflowError:
+        pass
+
+    # Verify bs_vllm_ext rejects path traversal & absolute escape paths
+    for bad in ("../escape.npz", "/tmp/outside.npz", "/etc/passwd", "sub/dir.npz", "bad.txt", ""):
+        try:
+            bs_vllm_ext._resolve_safe_out_path(bad)
+            raise AssertionError(f"Expected ValueError for unsafe path: {bad!r}")
+        except ValueError:
+            pass
+    safe = bs_vllm_ext._resolve_safe_out_path("smoke_test_acts.npz")
+    assert safe.name == "smoke_test_acts.npz"
+    assert safe.parent == bs_vllm_ext._acts_dir()
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -1187,6 +1668,10 @@ def main() -> int:
         ("concurrent_channel_admission_and_validation_fixes", test_concurrent_channel_admission_and_validation_fixes),
         ("tool_support_probe", test_tool_support_probe),
         ("context_check_before_payment", test_context_check_before_payment),
+        ("zero_stroop_and_final_voucher_integrity", test_zero_stroop_and_final_voucher_integrity),
+        ("live_mode_onchain_admission_strict_cadence_and_signed_topup", test_live_mode_onchain_admission_strict_cadence_and_signed_topup),
+        ("body_size_limit_bounded_registry_cors_and_sanitization", test_body_size_limit_bounded_registry_cors_and_sanitization),
+        ("q31_no_int64_overflow_and_bs_vllm_ext_path_confinement", test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

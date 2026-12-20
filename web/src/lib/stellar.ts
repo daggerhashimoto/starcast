@@ -11,6 +11,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import {
+  DEFAULT_NETWORK_PASSPHRASE,
   TESTNET_DEPLOYER_ADDRESS,
   formatStroopsToXlm,
 } from "../config/contracts";
@@ -386,7 +387,10 @@ function parseContractError(
       "ChallengeWindowActive (Error #20): Challenge window is still open while opml-judge job is Pending. Finalize or slash the job before settling.";
   } else if (contract === "mpp-stream-channel" && code === 21) {
     friendly =
-      "DisputeInProgress (Error #21): Channel funds are frozen while 6-round Poseidon2 bisection is active on opml-judge.";
+      "DisputeInProgress (Error #21): Channel funds are frozen while Poseidon2 bisection is active on opml-judge.";
+  } else if (contract === "mpp-stream-channel" && code === 22) {
+    friendly =
+      "ChannelNotExpired (Error #22): This channel has not reached its expiry ledger yet. Wait until expiry or settle normally with a receipt.";
   } else if (codeName) {
     friendly = `${codeName} (Error #${code}): ${rawError}`;
   } else if (isMethodMissing) {
@@ -427,6 +431,12 @@ async function simulateCall<T>(params: {
   parser: (nativeVal: unknown) => T;
 }): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: params.contract,
+    });
+  }
   const server = createServer(params.config);
   const contract = new Contract(params.contractId);
   const simAccount = new Account(
@@ -487,6 +497,12 @@ async function executeCall<T>(params: {
   parser: (nativeVal: unknown) => T;
 }): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: params.contract,
+    });
+  }
   const server = createServer(params.config);
   const contract = new Contract(params.contractId);
 
@@ -544,7 +560,7 @@ async function executeCall<T>(params: {
 
   for (
     let attempt = 0;
-    attempt < 38 &&
+    attempt < 60 &&
     finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
     attempt++
   ) {

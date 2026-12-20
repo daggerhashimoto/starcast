@@ -17,7 +17,13 @@
 
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { formatStroopsToXlm, txExplorerUrl } from "./config.js";
+import {
+  TESTNET_DEFAULTS,
+  formatStroopsToXlm,
+  isStrictLoopbackHost,
+  txExplorerUrl,
+  xlmToStroops,
+} from "./config.js";
 import {
   MppStreamRejectedError,
   type MppBedrockUsage,
@@ -44,8 +50,14 @@ export interface ProxyServerOptions extends SessionInitOptions {
   port?: number;
   /** Require `Authorization: Bearer <apiKey>` on every request. */
   apiKey?: string;
-  /** Web origins allowed to call the proxy besides loopback ones. */
+  /** Web origins explicitly allowed to call the proxy. */
   allowedOrigins?: string[];
+  /** Allow clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive`. */
+  allowClientPrivacyOverride?: boolean;
+  /** Allow `POST /v1/mpp/topup` without `--api-key` on loopback (disabled by default to protect wallet funds). */
+  allowUnauthenticatedTopUp?: boolean;
+  /** Maximum XLM permitted in a single `POST /v1/mpp/topup` request (default: 10 XLM). */
+  maxTopUpXlm?: number;
 }
 
 /** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */
@@ -104,13 +116,16 @@ interface OpenAiChatCompletionRequest {
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+  return isStrictLoopbackHost(hostname);
 }
 
 function isLoopbackUrl(url: string): boolean {
   try {
-    return isLoopbackHostname(new URL(url).hostname);
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      isLoopbackHostname(parsed.hostname)
+    );
   } catch {
     return false;
   }
@@ -121,14 +136,21 @@ function bearerMatches(header: string | undefined, apiKey: string): boolean {
   return crypto.timingSafeEqual(digest(header ?? ""), digest(`Bearer ${apiKey}`));
 }
 
-function setCorsHeaders(res: ServerResponse, origin: string): void {
+function setCorsHeaders(
+  res: ServerResponse,
+  origin: string,
+  allowClientPrivacyOverride: boolean,
+): void {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Starcast-Simulate-Fraud, X-Starcast-Allow-Sensitive",
-  );
+  const allowHeaders = [
+    "Content-Type",
+    "Authorization",
+    "X-Starcast-Simulate-Fraud",
+    ...(allowClientPrivacyOverride ? ["X-Starcast-Allow-Sensitive"] : []),
+  ].join(", ");
+  res.setHeader("Access-Control-Allow-Headers", allowHeaders);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -201,7 +223,7 @@ async function readJsonBody(
   const contentLength = Number(req.headers["content-length"]);
   const declaredTooLarge = Number.isFinite(contentLength) && contentLength > maxBytes;
   if (Number.isFinite(contentLength) && contentLength > hardCutBytes) {
-    req.resume();
+    req.pause();
     throw new PayloadTooLargeError(maxBytes, true);
   }
   return new Promise((resolve, reject) => {
@@ -215,7 +237,7 @@ async function readJsonBody(
       if (total > hardCutBytes) {
         settled = true;
         chunks.length = 0;
-        req.resume();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes, true));
         return;
       }
@@ -227,6 +249,11 @@ async function readJsonBody(
       if (!tooLarge) {
         chunks.push(chunk);
       }
+    });
+    req.on("aborted", () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Request aborted before body completed."));
     });
     req.on("end", () => {
       if (settled) return;
@@ -614,13 +641,34 @@ export async function startStarcastProxy(
   const requestedPort = opts.port ?? 8080;
   const log = opts.logger ?? ((line: string) => process.stderr.write(`${line}\n`));
   const { apiKey } = opts;
+  const allowClientPrivacyOverride = opts.allowClientPrivacyOverride === true;
+  const allowUnauthenticatedTopUp = opts.allowUnauthenticatedTopUp === true;
+  const maxTopUpXlm = opts.maxTopUpXlm ?? TESTNET_DEFAULTS.defaultMaxTopUpXlm;
+  const maxTopUpStroops = xlmToStroops(maxTopUpXlm);
+  if (maxTopUpStroops <= 0n) {
+    throw new Error("--max-topup-xlm must be greater than 0 XLM.");
+  }
   if (!apiKey && !isLoopbackHostname(host)) {
     throw new Error(
       `Listening on ${host} lets other machines spend your channel deposit. Set --api-key (or STARCAST_PROXY_API_KEY), or use --host 127.0.0.1.`,
     );
   }
+  let boundPort = requestedPort;
+  const isOwnOrigin = (origin: string): boolean => {
+    if (boundPort <= 0) return false;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "http:") return false;
+      const originPort = parsed.port ? Number(parsed.port) : 80;
+      return originPort === boundPort && isLoopbackHostname(parsed.hostname);
+    } catch {
+      return false;
+    }
+  };
   const originAllowed = (origin: string) =>
-    isLoopbackUrl(origin) || Boolean(opts.allowedOrigins?.includes(origin));
+    Boolean(opts.allowedOrigins?.includes(origin)) ||
+    isOwnOrigin(origin) ||
+    (Boolean(apiKey) && isLoopbackUrl(origin));
 
   // Never open an on-chain channel until the HTTP listener has successfully bound its port.
   // Otherwise a busy port (EADDRINUSE) would leave a freshly funded deposit locked on-chain.
@@ -644,13 +692,13 @@ export async function startStarcastProxy(
         sendOpenAiError(
           res,
           403,
-          `Requests from ${origin} are not allowed. Start the proxy with --allow-origin ${origin} to allow them.`,
+          `Requests from ${origin} are not allowed. Start the proxy with --cors-origin ${origin} (or --api-key) to allow them.`,
           "permission_error",
           "origin_not_allowed",
         );
         return;
       }
-      setCorsHeaders(res, origin);
+      setCorsHeaders(res, origin, allowClientPrivacyOverride);
     }
     if (!apiKey && !isLoopbackUrl(`http://${req.headers.host}`)) {
       sendOpenAiError(
@@ -762,6 +810,16 @@ export async function startStarcastProxy(
     }
 
     if (method === "POST" && urlPath === "/v1/mpp/topup") {
+      if (!apiKey && !allowUnauthenticatedTopUp) {
+        sendOpenAiError(
+          res,
+          403,
+          "POST /v1/mpp/topup can spend XLM directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.",
+          "permission_error",
+          "topup_requires_auth",
+        );
+        return;
+      }
       try {
         const body = (await readJsonBody(req)) as {
           extra_xlm?: number | string;
@@ -782,6 +840,19 @@ export async function startStarcastProxy(
             "missing_extra_xlm",
           );
           return;
+        }
+        if (!syncOnly && body.extra_xlm !== undefined) {
+          const requestedStroops = xlmToStroops(body.extra_xlm);
+          if (requestedStroops > maxTopUpStroops) {
+            sendOpenAiError(
+              res,
+              400,
+              `Requested top-up (${formatStroopsToXlm(requestedStroops)} XLM) exceeds configured --max-topup-xlm cap (${formatStroopsToXlm(maxTopUpStroops)} XLM).`,
+              "invalid_request_error",
+              "topup_limit_exceeded",
+            );
+            return;
+          }
         }
         const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
         sendJson(res, 200, {
@@ -968,21 +1039,33 @@ export async function startStarcastProxy(
       let messages: MppChatMessage[];
       let options: ParsedChatOptions;
       let maxTokens: number;
+      let requestedModel: string | undefined;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
         options = parseAndValidateOptions(parsed);
         messages = normalizeOpenAiMessages(parsed.messages);
+        const isMultiModelProvider = Boolean(
+          session.providerInfo.models && session.providerInfo.models.length > 0,
+        );
+        requestedModel =
+          isMultiModelProvider &&
+          typeof parsed.model === "string" &&
+          parsed.model.trim().length > 0 &&
+          parsed.model.trim().toLowerCase() !== "starcast"
+            ? parsed.model.trim()
+            : undefined;
+        const modelMaxCap = session.getModelMaxOutputTokens(requestedModel);
         const maxCompletionTokens = parseMaxTokens(
           parsed.max_completion_tokens,
           "max_completion_tokens",
-          session.maxNewTokensCap,
+          modelMaxCap,
         );
         const maxTokensField = parseMaxTokens(
           parsed.max_tokens,
           "max_tokens",
-          session.maxNewTokensCap,
+          modelMaxCap,
         );
-        maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
+        maxTokens = maxCompletionTokens ?? maxTokensField ?? Math.min(session.defaultMaxTokens, modelMaxCap);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
           sendPayloadTooLarge(req, res, err);
@@ -1005,20 +1088,13 @@ export async function startStarcastProxy(
         headerFraud === "1" || headerFraud === "true" ? true : undefined;
       const headerAllowSensitive = String(req.headers["x-starcast-allow-sensitive"] || "").toLowerCase();
       const allowSensitive =
-        headerAllowSensitive === "1" || headerAllowSensitive === "true" ? true : undefined;
+        allowClientPrivacyOverride &&
+        (headerAllowSensitive === "1" || headerAllowSensitive === "true")
+          ? true
+          : undefined;
 
       const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
       const created = Math.floor(Date.now() / 1000);
-      const isMultiModelProvider = Boolean(
-        session.providerInfo.models && session.providerInfo.models.length > 0,
-      );
-      const requestedModel =
-        isMultiModelProvider &&
-        typeof parsed.model === "string" &&
-        parsed.model.trim().length > 0 &&
-        parsed.model.trim().toLowerCase() !== "starcast"
-          ? parsed.model.trim()
-          : undefined;
       let responseModel = requestedModel ?? session.modelId;
       const estimatedPromptTokens = estimatePromptTokens(messages, options.tools);
 
@@ -1315,6 +1391,9 @@ export async function startStarcastProxy(
       }
     });
   });
+  server.headersTimeout = 30_000;
+  server.requestTimeout = 300_000;
+  server.keepAliveTimeout = 60_000;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1329,6 +1408,10 @@ export async function startStarcastProxy(
     throw err;
   }
 
+  const addr = server.address();
+  const actualPort = addr && typeof addr !== "string" ? addr.port : requestedPort;
+  boundPort = actualPort;
+
   if (opts.eagerOpen) {
     try {
       await session.ensureOpen();
@@ -1342,8 +1425,6 @@ export async function startStarcastProxy(
   }
   ready = true;
 
-  const addr = server.address();
-  const actualPort = addr && typeof addr !== "string" ? addr.port : requestedPort;
   const baseUrl = `http://${host}:${actualPort}`;
 
   let shuttingDown = false;

@@ -60,7 +60,10 @@ type SavedChannel = Omit<ChatChannel, "key" | "buyer" | "provider"> & {
   provider: string;
   voucherKey: string;
 };
-type Snapshot = Omit<Conversation, "channel" | "quote" | "error" | "recovery"> & {
+type Snapshot = Omit<
+  Conversation,
+  "channel" | "quote" | "error" | "recovery" | "contextExceeded"
+> & {
   channel: SavedChannel | null;
 };
 type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source">;
@@ -169,6 +172,7 @@ function snapshot(chat: Conversation): Snapshot {
     activityStart: chat.activityStart,
     vouchers: chat.vouchers,
     settlement: settlement && { ...settlement, receipt: receipt(settlement.receipt) },
+    expiredRefund: chat.expiredRefund,
     retry: chat.retry,
     syncPending: chat.syncPending,
     settings: { ...settings, fraud: false },
@@ -178,7 +182,7 @@ function snapshot(chat: Conversation): Snapshot {
 function libraryItem(chat: Snapshot): LibraryItem | undefined {
   // Cross-session history holds prose only. Never expose another tab's
   // channel, settlement or signed authorizations to a second conversation.
-  if (chat.channel && !chat.settlement?.result) return;
+  if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return;
   const { uid, name, draft, source } = chat;
   const context = [...chat.context];
   for (const { prompt, answer, action, modelSlot, modelLabel } of chat.turns) {
@@ -284,7 +288,12 @@ async function load(db: IDBDatabase, onErase: () => void) {
   const stored = sessionStorage.getItem(sessionKey);
   let tab: Snapshot[] = [];
   if (stored) {
-    const [nonce, text] = stored.split(".");
+    const dot = stored.indexOf(".");
+    if (dot <= 0 || dot >= stored.length - 1 || stored.indexOf(".", dot + 1) !== -1) {
+      throw new Error("Malformed encrypted tab snapshot.");
+    }
+    const nonce = stored.slice(0, dot);
+    const text = stored.slice(dot + 1);
     tab = await decrypt<Snapshot[]>({ iv: bytes(nonce), data: bytes(text).buffer }, sessionKey);
   }
   const known = new Set(tab.map((c) => c.uid));
@@ -292,17 +301,24 @@ async function load(db: IDBDatabase, onErase: () => void) {
   const [ids, rows] = remember
     ? await Promise.all([request(history.getAllKeys()), request<Sealed[]>(history.getAll())])
     : [[], []];
-  const saved = await Promise.all(rows.map((row, i) => decrypt<LibraryItem>(row, String(ids[i]))));
+  const historyResults = await Promise.allSettled(
+    rows.map((row, i) => decrypt<LibraryItem>(row, String(ids[i]))),
+  );
+  const saved: LibraryItem[] = [];
+  for (const res of historyResults) {
+    if (res.status === "fulfilled" && res.value) saved.push(res.value);
+  }
 
   function restore(wallets: RecoveryWallets, blank: (id: number) => Conversation) {
     const chats: Conversation[] = tab.map((c, i) => {
-      const channel = c.channel && bindChannel(c.channel, wallets, !!c.settlement?.result);
+      const isClosed = Boolean(c.settlement?.result || c.expiredRefund);
+      const channel = c.channel && bindChannel(c.channel, wallets, isClosed);
       return {
         ...c,
         id: i + 1,
         channel,
         error: "",
-        recovery: channel && !c.settlement?.result ? "check" : undefined,
+        recovery: channel && !isClosed ? "check" : undefined,
       };
     });
     if (!chats.length) chats.push(blank(1));

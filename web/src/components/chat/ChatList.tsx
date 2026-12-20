@@ -20,8 +20,8 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
     [chat.chats, search],
   );
   const filtered = search ? chat.chats.filter((c) => results.get(c.id)) : chat.chats;
-  const openChats = filtered.filter((c) => c.channel && !c.settlement?.result);
-  const others = filtered.filter((c) => !c.channel || c.settlement?.result);
+  const openChats = filtered.filter((c) => c.channel && !c.settlement?.result && !c.expiredRefund);
+  const others = filtered.filter((c) => !c.channel || c.settlement?.result || c.expiredRefund);
   const single = filtered.length === 1 ? results.get(filtered[0].id) : undefined;
   return (
     <aside className="sc-chats" aria-label="Conversation history">
@@ -94,7 +94,7 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
               {items.map((c) => {
                 const match = results.get(c.id);
                 const current = c.id === chat.current.id,
-                  open = c.channel && !c.settlement?.result;
+                  open = c.channel && !c.settlement?.result && !c.expiredRefund;
                 return (
                   <div key={c.id} className={`sc-conversation${current ? " is-selected" : ""}`}>
                     {editing === c.id ? (
@@ -172,7 +172,7 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                             )}
                             <span>
                               {c.channel
-                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : "Settled"}`
+                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : c.expiredRefund ? "Refunded" : "Settled"}`
                                 : c.draft
                                   ? "Draft"
                                   : c.context.length
@@ -183,7 +183,13 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                             </span>
                             {c.channel && (
                               <span className="sc-chat-model">
-                                {describeOnChainModel(c.channel.model).shortName}
+                                {
+                                  describeOnChainModel(c.channel.model, {
+                                    unverifiedRelay: c.channel.unverifiedRelay,
+                                    bedrockModelId: c.channel.bedrockModelId,
+                                    region: c.channel.bedrockRegion,
+                                  }).shortName
+                                }
                               </span>
                             )}
                           </small>

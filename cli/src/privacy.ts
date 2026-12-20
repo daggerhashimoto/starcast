@@ -1,5 +1,5 @@
 /**
- * Client-Side Secret & PII Guard for Open Tier GPU Hosts (`SPEC_V5_MPP_STREAMING.md` §6).
+ * Client-Side Secret & PII Guard for Open Tier GPU Hosts & Tier B Relays (`docs/SPEC.md`).
  *
  * On-chain prompts never touch Stellar (only 32-byte hashes do), but on Open Tier
  * commodity GPUs (Colab L4, RTX 4090, etc.) the GPU host observes plaintext prompts in VRAM.
@@ -191,11 +191,21 @@ export function scanPromptForSecrets(prompt: string): PrivacyScanResult {
 }
 
 /** Format a clear terminal privacy warning with redacted previews. */
-export function formatPrivacyWarning(scan: PrivacyScanResult): string {
+export function formatPrivacyWarning(
+  scan: PrivacyScanResult,
+  privacyTier: string = "OPEN_TIER",
+): string {
+  const isRelay = privacyTier === "UNVERIFIED_RELAY";
   const lines: string[] = [];
-  lines.push("PRIVACY GUARD WARNING [OPEN_TIER GPU HOST]");
   lines.push(
-    "  On-chain: hashes only (zero prompts touch Stellar). Host VRAM: plaintext on commodity GPU.",
+    isRelay
+      ? "PRIVACY GUARD WARNING [UNVERIFIED_RELAY HOST]"
+      : "PRIVACY GUARD WARNING [OPEN_TIER GPU HOST]",
+  );
+  lines.push(
+    isRelay
+      ? "  On-chain: hashes only (zero prompts touch Stellar). Relay: plaintext prompts are forwarded to an external API provider."
+      : "  On-chain: hashes only (zero prompts touch Stellar). Host VRAM: plaintext on commodity GPU.",
   );
   lines.push(`  Detected ${scan.findings.length} potentially sensitive item(s) in your prompt:`);
   for (const finding of scan.findings) {
@@ -203,7 +213,9 @@ export function formatPrivacyWarning(scan: PrivacyScanResult): string {
     lines.push(`      ${finding.reason}`);
   }
   lines.push(
-    "  Remove secrets before sending to an untrusted Open Tier host, or pass --allow-sensitive to override.",
+    isRelay
+      ? "  Remove secrets before sending to an external relay host, or pass --allow-sensitive to override."
+      : "  Remove secrets before sending to an untrusted Open Tier host, or pass --allow-sensitive to override.",
   );
   return lines.join("\n");
 }
