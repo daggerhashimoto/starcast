@@ -335,6 +335,9 @@
   color: var(--secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 .sc-control,
 .sc-choices,

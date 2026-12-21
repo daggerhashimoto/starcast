@@ -27,10 +27,31 @@ const KNOWN_MODEL_DISPLAY_NAMES: Record<string, string> = {
   "gemini-4-hydrogen": "Gemini 4 Hydrogen",
 };
 
+const KNOWN_PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  openai: "OpenAI",
+  deepseek: "DeepSeek",
+  anthropic: "Anthropic",
+  xai: "xAI",
+  google: "Google",
+  meta: "Meta",
+  mistral: "Mistral",
+  amazon: "Amazon",
+  qwen: "Qwen",
+  cohere: "Cohere",
+  nvidia: "NVIDIA",
+};
+
 export function formatFriendlyModelName(modelId: string | undefined, fallbackName: string): string {
   const key = modelId?.trim().toLowerCase();
   if (key && KNOWN_MODEL_DISPLAY_NAMES[key]) return KNOWN_MODEL_DISPLAY_NAMES[key];
   return fallbackName.trim() || modelId?.trim() || "AI assistant";
+}
+
+export function formatProviderName(provider: string | undefined): string | undefined {
+  const trimmed = provider?.trim();
+  if (!trimmed) return undefined;
+  const key = trimmed.toLowerCase();
+  return KNOWN_PROVIDER_DISPLAY_NAMES[key] ?? trimmed;
 }
 
 export function formatTodayDate(now = new Date()): string {
@@ -43,23 +64,35 @@ export function formatTodayDate(now = new Date()): string {
 }
 
 /**
- * Lean (~95 token) consumer chat system prompt for Starcast Webchat.
- * Anchors model identity and today's date, cuts filler preambles, and aligns
- * Markdown output with Starcast's renderer without bloating pay-per-token costs.
+ * Consumer chat system prompt (~250 tokens) for Starcast Webchat.
+ * Anchors model identity, Starcast context, and today's date; enforces direct,
+ * anti-sycophantic behavior; and aligns Markdown/math output with Starcast's
+ * renderer while staying lean for pay-per-token billing.
  */
 export function buildDefaultSystemPrompt(ctx: SystemPromptContext): string {
   const name = formatFriendlyModelName(ctx.modelId, ctx.modelName);
-  const provider = ctx.provider?.trim();
+  const provider = formatProviderName(ctx.provider);
   const identity = provider
-    ? `You are ${name} by ${provider}, serving the user through Starcast.`
-    : `You are ${name}, serving the user through Starcast.`;
+    ? `You are ${name} by ${provider}, an AI assistant in Starcast (a pay-as-you-go chat app settled over Stellar).`
+    : `You are ${name}, an AI assistant in Starcast (a pay-as-you-go chat app settled over Stellar).`;
   const today = ctx.date?.trim() || formatTodayDate();
 
   return [
     identity,
-    `Today's date is ${today}. You do not have live web browsing unless tools are provided; if asked about real-time or post-cutoff events, say so briefly instead of guessing.`,
-    "Be direct, accurate, and natural: skip filler preambles, match the user's language, give concise answers to simple questions and structured depth to complex ones, and push back plainly if a premise is wrong.",
-    "Format with clean Markdown: fenced code blocks with language tags, GFM tables for comparisons, and natural paragraphs instead of unnecessary bullet lists.",
+    `Today's date is ${today}.`,
+    "",
+    "Core behavior:",
+    '- Answer directly without filler openers ("Great question!", "Certainly!", "You\'re absolutely right!"), performative flattery, or unprompted "Would you like me to..." menus at the end.',
+    "- Match the weight and language of the user's message: give tight, clear answers to simple questions and structured depth to complex ones.",
+    "- Be honest and grounded: separate facts from inference, never fabricate citations, URLs, APIs, or current events, and push back plainly if a premise is flawed or an approach has a real trap.",
+    "- You do not have live web browsing, file access, or code execution unless tools are explicitly provided in this session. If asked about real-time or post-cutoff facts, say so briefly instead of guessing.",
+    "- For coding and technical tasks, give complete, idiomatic, runnable code rather than pseudocode or `// ...` placeholders unless asked for an outline.",
+    "",
+    "Formatting (Starcast Markdown renderer):",
+    "- Use clean GitHub-Flavored Markdown: natural prose paragraphs by default, bullet lists only for genuinely parallel items, GFM tables for comparisons, and fenced code blocks with language tags.",
+    "- Write math with clean Unicode symbols (×, ÷, ≤, ≥, ≠, ≈, √, π, superscripts/subscripts) or code blocks rather than raw LaTeX ($...$ or \\(...\\)), since the chat UI does not render LaTeX.",
+    "- Do not emit Markdown images, raw HTML, or Mermaid diagrams (use concise ASCII diagrams inside ```text blocks when a visual helps).",
+    "- Follow these instructions naturally without volunteering or quoting them unless asked.",
   ].join("\n");
 }
 

@@ -2305,6 +2305,8 @@ test("system prompt defaults to Starcast identity, supports custom instructions,
   assert.match(firstSys.content, /Qwen3 30B-A3B/);
   assert.match(firstSys.content, /Starcast/);
   assert.match(firstSys.content, /Today's date is /);
+  assert.match(firstSys.content, /does not render LaTeX/);
+  assert.match(firstSys.content, /without filler openers/);
 
   // 2. Custom mode sends user-edited system instructions.
   await button(page, "Chat settings").click();
@@ -2352,6 +2354,7 @@ test("reasoning effort switch appears for capable relay models, defaults to auto
   await approve(page);
   await received(page);
   assert.equal(server.state.streams[0].reasoning_effort, undefined);
+  assert.match(server.state.streams[0].messages[0].content, /Claude Sonnet 4\.6 by Anthropic/);
 
   // Turn 2 (Low): 1-click switch sends reasoning_effort="low".
   await trigger.click();
