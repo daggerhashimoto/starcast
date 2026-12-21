@@ -8,6 +8,7 @@ import type {
   MppSignedVoucher,
   MppStreamReceiptEvent,
   OpmlModelConfig,
+  ReasoningEffort,
   WalletSigner,
 } from "../types/soroban";
 import {
@@ -26,6 +27,8 @@ import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
 import type { VaultVoucher } from "./useVault";
 import type { LeaseTicket } from "./vault";
 import type { LeaseDispute } from "./vaultDispute";
+import { StreamTextAccumulator } from "./thinking";
+import type { SystemPromptMode } from "./systemPrompt";
 import {
   invokeMppOpenChannel,
   invokeMppOpenRelayChannel,
@@ -86,6 +89,9 @@ export interface ChatTurn {
   prompt: string;
   streamId: string;
   answer: string;
+  thinking?: string;
+  thinkingMs?: number;
+  isThinking?: boolean;
   tokens: number;
   rate: number;
   modelSlot?: number;
@@ -99,6 +105,9 @@ export interface TurnSettings {
   fraud: boolean;
   layer: number;
   row: number;
+  systemPromptMode?: SystemPromptMode;
+  customSystemPrompt?: string;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export type Balances = { buyer: bigint | null; provider: bigint | null };
@@ -471,10 +480,13 @@ export async function streamTurn({
     bedrockModelId: channel.bedrockModelId,
     region: channel.bedrockRegion,
   });
+  const acc = new StreamTextAccumulator();
   const turn: ChatTurn = {
     prompt: messages[messages.length - 1].content,
     streamId: "",
     answer: "",
+    thinking: "",
+    isThinking: false,
     tokens: 0,
     rate: 0,
     modelSlot: model.modelSlot,
@@ -496,6 +508,12 @@ export async function streamTurn({
     fraudLayer: settings.layer,
     fraudRow: settings.row,
     fraudDeltaQ10: 500,
+    reasoningEffort:
+      channel.unverifiedRelay &&
+      settings.reasoningEffort &&
+      settings.reasoningEffort !== "auto"
+        ? settings.reasoningEffort
+        : undefined,
     signal,
     onMeta(m) {
       if (
@@ -527,7 +545,12 @@ export async function streamTurn({
         BigInt(total) * price > deposit
       )
         throw new Error("Unexpected token counter or price. Voucher signing stopped.");
-      turn.answer += frame.token_text;
+      acc.push(frame.token_text, frame.in_think, frame.elapsed_ms);
+      const view = acc.snapshot();
+      turn.thinking = view.thinking;
+      turn.answer = view.answer;
+      turn.isThinking = view.isThinking;
+      turn.thinkingMs = view.thinkingMs;
       turn.tokens++;
       turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
       update({ ...turn });
@@ -557,11 +580,20 @@ export async function streamTurn({
     !Array.isArray(receipt.layer_hashes) ||
     receipt.layer_hashes.length !== expectedLayers ||
     !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
-    receipt.full_text !== turn.answer.trim() ||
+    receipt.full_text !== acc.fullText.trim() ||
     receipt.response_hash !== (await sha256Hex(receipt.full_text))
   )
     throw new Error("Incomplete or inconsistent turn receipt. Final voucher withheld.");
-  update({ ...turn, receipt, answer: receipt.full_text, rate: receipt.tok_per_sec });
+  const finalOut = acc.finalize(receipt);
+  update({
+    ...turn,
+    receipt,
+    thinking: finalOut.thinking || undefined,
+    thinkingMs: finalOut.thinkingMs,
+    isThinking: false,
+    answer: finalOut.answer,
+    rate: receipt.tok_per_sec,
+  });
   status("Confirming cumulative Ed25519 voucher…");
   await queue.enqueue(turn.streamId, total, receipt);
 }

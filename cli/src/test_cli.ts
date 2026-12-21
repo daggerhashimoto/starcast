@@ -10761,20 +10761,20 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(snap.verification_mode, "unverified_relay");
       assert.equal(snap.supports_opml_dispute, false);
       assert.equal(snap.bedrock_region, "eu-north-1");
-      assert.ok(Array.isArray(snap.advertised_models) && snap.advertised_models.includes("deepseek-v3.2"));
+      assert.ok(Array.isArray(snap.advertised_models) && snap.advertised_models.includes("glm-5"));
 
       const modelsResp = await fetch(`${p.baseUrl}/v1/models`);
       assert.equal(modelsResp.status, 200);
       const modelsBody = (await modelsResp.json()) as any;
       const modelIds = modelsBody.data.map((m: any) => m.id);
       assert.ok(modelIds.includes("gpt-oss-120b"));
-      assert.ok(modelIds.includes("deepseek-v3.2"));
-      assert.ok(modelIds.includes("claude-sonnet-5-5"));
+      assert.ok(modelIds.includes("glm-5"));
+      assert.ok(modelIds.includes("claude-sonnet-4-6"));
       assert.ok(modelIds.includes("starcast"));
-      const dsEntry = modelsBody.data.find((m: any) => m.id === "deepseek-v3.2");
-      assert.equal(dsEntry.starcast.bedrock_model_id, "deepseek.v3.2");
-      assert.equal(dsEntry.starcast.verification_mode, "unverified_relay");
-      assert.equal(dsEntry.starcast.supports_opml_dispute, false);
+      const glmEntry = modelsBody.data.find((m: any) => m.id === "glm-5");
+      assert.equal(glmEntry.starcast.bedrock_model_id, "zai.glm-5");
+      assert.equal(glmEntry.starcast.verification_mode, "unverified_relay");
+      assert.equal(glmEntry.starcast.supports_opml_dispute, false);
 
       // 19b. Turn 1: non-streaming request routed to `nova-lite` (returns prompt_tokens_details.cached_tokens)
       const r1 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
@@ -10795,16 +10795,16 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(b1.starcast.bedrock_model_id, "amazon.nova-lite-v1:0");
       assert.ok(b1.usage.prompt_tokens_details?.cached_tokens > 0);
 
-      // 19c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `deepseek.v3.2`
+      // 19c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `zai.glm-5`
       const r2 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "deepseek.v3.2",
+          model: "zai.glm-5",
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: 32,
-          messages: [{ role: "user", content: "Stream via DeepSeek V3.2." }],
+          messages: [{ role: "user", content: "Stream via GLM-5." }],
         }),
       });
       assert.equal(r2.status, 200);
@@ -10814,18 +10814,18 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
         .split("\n\n")
         .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
         .map((l) => JSON.parse(l.slice(6)));
-      assert.ok(chunks2.every((c) => c.model === "deepseek-v3.2"), `expected normalized alias in all chunks, got ${chunks2.map((c) => c.model)}`);
+      assert.ok(chunks2.every((c) => c.model === "glm-5"), `expected normalized alias in all chunks, got ${chunks2.map((c) => c.model)}`);
       const usageChunk2 = chunks2.find((c) => c.usage);
       assert.ok(usageChunk2 && usageChunk2.starcast.verification_mode === "unverified_relay");
-      assert.equal(usageChunk2.starcast.bedrock_model_id, "deepseek.v3.2");
+      assert.equal(usageChunk2.starcast.bedrock_model_id, "zai.glm-5");
       assert.ok(usageChunk2.starcast.cumulative_tokens > b1.starcast.cumulative_tokens);
 
-      // 19d. Turn 3 on SAME channel: tool calling on `claude-sonnet-5-5`
+      // 19d. Turn 3 on SAME channel: tool calling on `claude-sonnet-4-6`
       const r3 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-4-6",
           stream: false,
           max_tokens: 48,
           tools: [
@@ -10843,7 +10843,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       });
       assert.equal(r3.status, 200);
       const b3 = (await r3.json()) as any;
-      assert.equal(b3.model, "claude-sonnet-5-5");
+      assert.equal(b3.model, "claude-sonnet-4-6");
       assert.equal(b3.choices[0].finish_reason, "tool_calls");
       assert.equal(b3.choices[0].message.tool_calls[0].function.name, "read");
 
@@ -10921,19 +10921,19 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       await p.shutdown();
     }
 
-    // 19h. CLI commands (`starcast info` & `starcast stream --model deepseek-v3.2 --no-onchain`)
+    // 19h. CLI commands (`starcast info` & `starcast stream --model glm-5 --no-onchain`)
     const infoCli = await runCli(["info", "--provider", gatewayUrl, "--no-onchain"]);
     assert.equal(infoCli.code, 0, infoCli.stderr);
     assert.ok(infoCli.stderr.includes("UNVERIFIED_RELAY"));
     assert.ok(infoCli.stderr.includes("eu-north-1"));
-    assert.ok(infoCli.stderr.includes("deepseek-v3.2"));
+    assert.ok(infoCli.stderr.includes("glm-5"));
 
     const streamCli = await runCli([
       "stream",
       "--provider",
       gatewayUrl,
       "--model",
-      "deepseek-v3.2",
+      "glm-5",
       "--no-onchain",
       "--max-tokens",
       "12",
@@ -10941,8 +10941,8 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       "Hello Bedrock CLI",
     ]);
     assert.equal(streamCli.code, 0, streamCli.stderr);
-    assert.ok(streamCli.stdout.includes("[deepseek-v3.2]"));
-    assert.ok(streamCli.stderr.includes("deepseek.v3.2"));
+    assert.ok(streamCli.stdout.includes("[glm-5]"));
+    assert.ok(streamCli.stderr.includes("zai.glm-5"));
 
     const fraudCli = await runCli([
       "stream",
@@ -11312,7 +11312,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       assert.equal(((await rNoTools.json()) as any).error.code, "tools_unsupported");
       assert.equal(seenMaxNewTokens.length, 0, "must not pay for unsupported tool model");
 
-      // nova-lite capped at 5120 even when client asks 8000; deepseek-v3.2 allows 8192
+      // nova-lite capped at 5120 even when client asks 8000; glm-5 allows 8192
       await origFetch(`${multiProxy.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -11321,10 +11321,10 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       await origFetch(`${multiProxy.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "deepseek-v3.2", max_tokens: 8000, messages: [{ role: "user", content: "Hi" }] }),
+        body: JSON.stringify({ model: "glm-5", max_tokens: 8000, messages: [{ role: "user", content: "Hi" }] }),
       });
       assert.equal(seenMaxNewTokens[0], 5120, "nova-lite must clamp max_tokens to per-model 5120");
-      assert.equal(seenMaxNewTokens[1], 8000, "deepseek-v3.2 must allow per-model 8000 (<= 8192)");
+      assert.equal(seenMaxNewTokens[1], 8000, "glm-5 must allow per-model 8000 (<= 8192)");
     } finally {
       await multiProxy.shutdown();
     }
@@ -11937,7 +11937,7 @@ print("PY_V2_OK")
           const info = (await resp.json()) as any;
           info.price_per_token_stroops = 1000;
           info.models = info.models.map((m: any) =>
-            m.id === "deepseek-v3.2"
+            m.id === "glm-5"
               ? { ...m, price_per_token_stroops: 5000 }
               : { ...m, price_per_token_stroops: 1000 },
           );
@@ -11957,7 +11957,7 @@ print("PY_V2_OK")
       await assert.rejects(
         () =>
           sCap.runTurn({
-            model: "deepseek-v3.2",
+            model: "glm-5",
             messages: [{ role: "user", content: "Hi" }],
             maxTokens: 8,
           }),
@@ -11976,11 +11976,11 @@ print("PY_V2_OK")
       await assert.rejects(
         () =>
           sOpenLow.runTurn({
-            model: "deepseek-v3.2",
+            model: "glm-5",
             messages: [{ role: "user", content: "Hi" }],
             maxTokens: 8,
           }),
-        /below model "deepseek-v3.2" price \(5000 stroops\/token\)/,
+        /below model "glm-5" price \(5000 stroops\/token\)/,
       );
       await sOpenLow.close();
 

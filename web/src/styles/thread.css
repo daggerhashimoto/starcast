@@ -226,6 +226,102 @@
 .sc-status {
   margin-bottom: 10px;
 }
+.sc-think {
+  max-width: 680px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  overflow: hidden;
+  transition: border-color 180ms ease;
+}
+.sc-think:hover {
+  border-color: var(--outline);
+}
+.sc-think.is-active {
+  border-color: #98f7d538;
+}
+.sc-think-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 13px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--secondary);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+.sc-think-toggle:hover {
+  background: #ffffff07;
+  color: var(--main);
+}
+.sc-think-toggle:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: -2px;
+  border-radius: 11px;
+}
+.sc-think-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.sc-think-icon {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.sc-think.is-active .sc-think-icon {
+  color: var(--mint);
+}
+.sc-think-label {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -0.012em;
+  line-height: 1.3;
+}
+.sc-think.is-active .sc-think-label {
+  color: var(--main);
+}
+.sc-think-time {
+  font: 400 11.5px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.sc-think-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 180ms var(--ease);
+}
+.sc-think-toggle[aria-expanded="true"] .sc-think-chevron {
+  transform: rotate(180deg);
+}
+.sc-think-body {
+  border-top: 1px solid var(--line);
+  padding: 11px 14px 13px;
+  max-height: 220px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #ffffff26 transparent;
+  background: #070b0b;
+}
+.sc-think-body p {
+  font-size: 13.5px;
+  line-height: 1.62;
+  letter-spacing: -0.004em;
+  color: var(--secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-think.is-active .sc-think-icon {
+    animation: sc-breathe 1.6s ease-in-out infinite;
+  }
+}
 .sc-plain,
 .sc-prose {
   max-width: 680px;

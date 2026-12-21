@@ -70,11 +70,15 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   await send(page, "Show me the math in JavaScript.");
   await received(page, 2);
   assert.equal(gateway.challenges.length, 1);
-  assert.deepEqual(gateway.streams[1].messages, [
-    { role: "user", content: prompt },
-    { role: "assistant", content: answer },
-    { role: "user", content: "Show me the math in JavaScript." },
-  ]);
+  assert.equal(gateway.streams[1].messages[0].role, "system");
+  assert.deepEqual(
+    gateway.streams[1].messages.filter((m) => m.role !== "system"),
+    [
+      { role: "user", content: prompt },
+      { role: "assistant", content: answer },
+      { role: "user", content: "Show me the math in JavaScript." },
+    ],
+  );
   assert.equal(gateway.streams[1].expected_prior_channel_tokens, first.cumulative_tokens);
   assert.equal(gateway.streams[1].deposit_stroops, 40000000);
   assert.equal(
@@ -596,7 +600,7 @@ test("offline drafts survive a recorded run, retry and provider change without a
   await input(page).press("Enter");
   await approve(page);
   await received(page);
-  assert.equal(server.state.streams[0].messages[0].content, prompt);
+  assert.equal(server.state.streams[0].messages.find((m) => m.role === "user")?.content, prompt);
   assert.equal(server.state.challenges.length, 1);
 });
 
@@ -1351,13 +1355,14 @@ test("regeneration and continuation preview costs and preserve drafts and signed
   server.state.reply = "New version";
   await button(dialog(page), "Regenerate reply").click();
   await received(page, 2);
-  assert.equal(server.state.streams[1].messages.length, 1);
+  assert.equal(server.state.streams[1].messages.filter((m) => m.role !== "system").length, 1);
   assert.equal(await input(page).inputValue(), "Still composing");
   await button(page, "Continue response").click();
   await button(dialog(page), "Continue reply").click();
   await received(page, 3);
-  assert.equal(server.state.streams[2].messages.length, 3);
-  assert.equal(server.state.streams[2].messages[1].content, "New version");
+  const continuedConvo = server.state.streams[2].messages.filter((m) => m.role !== "system");
+  assert.equal(continuedConvo.length, 3);
+  assert.equal(continuedConvo[1].content, "New version");
   assert.equal(server.state.streams[2].expected_prior_channel_tokens, 4);
   await page.getByText("New version of reply 1").waitFor();
   await page.getByText("Continued from reply 2").waitFor();
@@ -1384,9 +1389,10 @@ test("branching copies only the selected context and requires a separate deposit
   await approve(page);
   await received(page);
   const request = server.state.streams.at(-1);
-  assert.equal(request.messages.length, 3);
-  assert.equal(request.messages[0].content, "First message");
-  assert.equal(request.messages[2].content, "My branch");
+  const branchConvo = request.messages.filter((m) => m.role !== "system");
+  assert.equal(branchConvo.length, 3);
+  assert.equal(branchConvo[0].content, "First message");
+  assert.equal(branchConvo[2].content, "My branch");
   assert.equal(request.expected_prior_channel_tokens, 0);
   assert.equal((await ledger(page)).opens, 2);
   await fits(page);
@@ -2330,5 +2336,129 @@ test("real external provider mode verifies challenge.provider_address and routes
   await dialog(page).getByText(/External provider mode: the provider gateway submits/).waitFor();
   await button(dialog(page), "Settle channel").click();
   await page.getByText(/must be closed by provider/).waitFor();
+  await fits(page);
+});
+
+test("thinking blocks collapse away from answers, expand on toggle, and stay out of follow-up history", async (t) => {
+  const page = await visit(t);
+  server.state.thinking = "Step one verify the constraints carefully. Step two draft a concise reply.";
+  server.state.reply = "Here is the crisp final answer.";
+
+  await input(page).fill("Explain chain-of-thought separation");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+
+  // Answer renders cleanly in prose without raw reasoning text mixed in.
+  const prose = page.locator(".sc-prose").first();
+  await prose.getByText("Here is the crisp final answer.").waitFor();
+  assert.ok(!(await prose.textContent())?.includes("Step one verify"));
+
+  // Reasoning block starts collapsed once the answer finishes, then expands on click.
+  const toggle = page.locator(".sc-think-toggle").first();
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.match((await toggle.textContent()) ?? "", /Thought for|Reasoning/);
+
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  await page.locator(".sc-think-body").getByText(/Step one verify the constraints/).waitFor();
+
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+
+  // Follow-up turn sends ONLY the final answer in assistant history (never raw thinking).
+  server.state.thinking = "";
+  server.state.reply = "Second turn reply.";
+  await input(page).fill("Follow-up check");
+  await button(page, "Send").click();
+  await page.locator(".sc-prose").nth(1).getByText("Second turn reply.").waitFor();
+  const secondMsgs = server.state.streams.at(-1).messages;
+  const prevAssistant = secondMsgs.find((m) => m.role === "assistant");
+  assert.equal(prevAssistant?.content, "Here is the crisp final answer.");
+  await fits(page);
+});
+
+test("system prompt defaults to Starcast identity, supports custom instructions, and can be turned off", async (t) => {
+  const page = await visit(t);
+
+  // 1. Default mode prepends Starcast identity + today's date.
+  await input(page).fill("Who are you?");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  const firstSys = server.state.streams[0].messages[0];
+  assert.equal(firstSys.role, "system");
+  assert.match(firstSys.content, /Qwen3 30B-A3B/);
+  assert.match(firstSys.content, /Starcast/);
+  assert.match(firstSys.content, /Today's date is /);
+  assert.match(firstSys.content, /does not render LaTeX/);
+  assert.match(firstSys.content, /without filler openers/);
+
+  // 2. Custom mode sends user-edited system instructions.
+  await button(page, "Chat settings").click();
+  await button(dialog(page), "Custom").click();
+  await dialog(page).getByLabel("Custom system prompt").fill("Respond concisely in pirate voice.");
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Say ahoy");
+  await received(page, 2);
+  assert.deepEqual(server.state.streams[1].messages[0], {
+    role: "system",
+    content: "Respond concisely in pirate voice.",
+  });
+
+  // 3. Off mode sends no system prompt (raw model behavior).
+  await button(page, "Chat settings").click();
+  await button(dialog(page), "Off").click();
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Raw turn");
+  await received(page, 3);
+  assert.equal(
+    server.state.streams[2].messages.some((m) => m.role === "system"),
+    false,
+  );
+  await fits(page);
+});
+
+test("reasoning effort switch appears for capable relay models, defaults to auto, and forwards selected effort", async (t) => {
+  // Hidden on non-reasoning Tier A models.
+  const tierAPage = await visit(t);
+  assert.equal(await tierAPage.locator(".sc-effort-trigger").count(), 0);
+
+  // Shown on reasoning-capable Tier B relay models.
+  const page = await visitUrl(
+    t,
+    "/?worker=" + encodeURIComponent(server.origin + "/bedrock"),
+  );
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const trigger = page.locator(".sc-effort-trigger");
+  await trigger.waitFor();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Auto/);
+
+  // Turn 1 (Auto): omits reasoning_effort so upstream uses model default.
+  await msgBox.fill("Default effort check");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  assert.equal(server.state.streams[0].reasoning_effort, undefined);
+  assert.match(server.state.streams[0].messages[0].content, /Claude Sonnet 4\.6 by Anthropic/);
+
+  // Turn 2 (Low): 1-click switch sends reasoning_effort="low".
+  await trigger.click();
+  await page.getByRole("menuitemradio", { name: /^Low/ }).click();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Low/);
+  await msgBox.fill("Low effort check");
+  await button(page, "Send").click();
+  await received(page, 2);
+  assert.equal(server.state.streams[1].reasoning_effort, "low");
+
+  // Turn 3 (Max): sends reasoning_effort="max".
+  await trigger.click();
+  await page.getByRole("menuitemradio", { name: /^Max/ }).click();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Max/);
+  await msgBox.fill("Max effort check");
+  await button(page, "Send").click();
+  await received(page, 3);
+  assert.equal(server.state.streams[2].reasoning_effort, "max");
   await fits(page);
 });
