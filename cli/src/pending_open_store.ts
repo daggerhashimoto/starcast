@@ -81,7 +81,7 @@ export interface PersistedRecordedTurn {
   streamId: string;
   turnTokens: number;
   cumulativeTokens: number;
-  finishReason: "stop" | "length";
+  finishReason: "stop" | "length" | "tool_calls";
   traceRoot: string;
   responseHash: string;
   tokPerSec: number;

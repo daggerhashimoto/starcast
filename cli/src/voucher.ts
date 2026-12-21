@@ -21,6 +21,55 @@ import { Keypair, StrKey } from "@stellar/stellar-sdk";
 export const VOUCHER_DOMAIN_TAG = "BTSR_MPP_VOUCH_1";
 export const VOUCHER_PREIMAGE_LEN = 120;
 export const ZERO_HASH_32_HEX = "00".repeat(32);
+/** Non-UTF-8 prefix (`0xff ... 0x00`) prevents any UTF-8 plain text from colliding with tool-call hashes. */
+export const RESPONSE_V2_DOMAIN_TAG = Buffer.concat([
+  Buffer.from([0xff]),
+  Buffer.from("STARCAST_RESP_V2", "ascii"),
+  Buffer.from([0x00]),
+]);
+
+export interface CanonicalToolCallInput {
+  id: string;
+  type?: string;
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+/**
+ * Compute canonical SHA-256 `response_hash` matching Python `compute_canonical_response_hash`.
+ * Plain-text turns (`!toolCalls?.length`) keep legacy `sha256(utf8(fullText))` unchanged.
+ */
+export function computeCanonicalResponseHash(
+  fullText: string,
+  toolCalls?: readonly CanonicalToolCallInput[] | null,
+): string {
+  if (!toolCalls || toolCalls.length === 0) {
+    return sha256Hex(fullText);
+  }
+  const hash = createHash("sha256");
+  const writeU32 = (n: number) => {
+    const b = Buffer.allocUnsafe(4);
+    b.writeUInt32BE(n >>> 0, 0);
+    hash.update(b);
+  };
+  const writeUtf8 = (s: string) => {
+    const raw = Buffer.from(s, "utf8");
+    writeU32(raw.length);
+    hash.update(raw);
+  };
+  hash.update(RESPONSE_V2_DOMAIN_TAG);
+  writeUtf8(fullText);
+  writeU32(toolCalls.length);
+  for (const call of toolCalls) {
+    writeUtf8(call.id ?? "");
+    writeUtf8(call.type || "function");
+    writeUtf8(call.function?.name ?? "");
+    writeUtf8(call.function?.arguments ?? "");
+  }
+  return hash.digest("hex");
+}
 
 const MAX_U64 = (1n << 64n) - 1n;
 const MIN_I128 = -(1n << 127n);

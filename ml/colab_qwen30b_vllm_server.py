@@ -22,6 +22,7 @@ import asyncio
 import glob
 import hashlib
 import json
+import math
 import os
 import pathlib
 import struct
@@ -30,7 +31,7 @@ import uuid
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     import httpx
@@ -40,7 +41,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import poseidon2_bn254 as p2
 
@@ -61,7 +62,10 @@ WEIGHT_TREE_DEPTH = 17  # 2^17 = 131,072 >= 48 * 2048 = 98,304
 TRACE_TREE_DEPTH = 6    # 2^6 = 64 >= 48
 OUTPUT_TREE_DEPTH = 11  # 2^11 = 2,048 == 2,048
 
-MAX_NEW_TOKENS_CAP = 2048
+MAX_NEW_TOKENS_CAP = 4096
+DEFAULT_MAX_MODEL_LEN = 65536
+MIN_COMPLETION_HEADROOM = 64
+RESPONSE_V2_DOMAIN_TAG = b"\xffSTARCAST_RESP_V2\x00"
 
 MPP_PROTOCOL_NAME = "stellar-mpp-stream-v1"
 MPP_PROTOCOL_VERSION = 30
@@ -93,6 +97,72 @@ def _voucher_wait_timeout_sec() -> float:
         return val if val > 0 else 15.0
     except ValueError:
         return 15.0
+
+
+def _max_new_tokens_cap() -> int:
+    raw = os.environ.get("MPP_MAX_NEW_TOKENS_CAP", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if 1 <= val <= 16384:
+                return val
+        except ValueError:
+            pass
+    return MAX_NEW_TOKENS_CAP
+
+
+def _configured_max_model_len() -> int:
+    if _is_mock_mode():
+        mock_raw = os.environ.get("MPP_MOCK_MAX_MODEL_LEN", "").strip()
+        if mock_raw:
+            try:
+                val = int(mock_raw)
+                if val >= 64:
+                    return val
+            except ValueError:
+                pass
+    raw = os.environ.get("MPP_MAX_MODEL_LEN", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if 64 <= val <= 262144:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MAX_MODEL_LEN
+
+
+def compute_canonical_response_hash(
+    full_text: str,
+    tool_calls: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Compute canonical SHA-256 response_hash.
+
+    Plain-text turns (`not tool_calls`) keep legacy `sha256(utf8(full_text))` unchanged.
+    Tool-call turns hash a non-UTF-8 domain-prefixed length-prefixed binary preimage so
+    they can never collide with any UTF-8 plain-text response and stay bit-exact across
+    Python and TypeScript without JSON escaping/key-ordering drift.
+    """
+    if not tool_calls:
+        return hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+    h = hashlib.sha256()
+    h.update(RESPONSE_V2_DOMAIN_TAG)
+    text_bytes = full_text.encode("utf-8")
+    h.update(struct.pack(">I", len(text_bytes)))
+    h.update(text_bytes)
+    h.update(struct.pack(">I", len(tool_calls)))
+    for call in tool_calls:
+        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+        for part in (
+            str(call.get("id") or ""),
+            str(call.get("type") or "function"),
+            str(fn.get("name") or ""),
+            str(fn.get("arguments") or ""),
+        ):
+            raw = part.encode("utf-8")
+            h.update(struct.pack(">I", len(raw)))
+            h.update(raw)
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +499,140 @@ def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> Tuple[List[str], st
     return list(base), "stop"
 
 
+def _synthesize_mock_tool_args(tool_def: Dict[str, Any]) -> str:
+    fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else {}
+    params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+    props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+    required = params.get("required") if isinstance(params.get("required"), list) else []
+    args: Dict[str, Any] = {}
+    keys = [str(k) for k in required if isinstance(k, str)]
+    if not keys and props:
+        keys = [next(iter(props.keys()))]
+    for key in keys:
+        spec = props.get(key) if isinstance(props.get(key), dict) else {}
+        t = str(spec.get("type") or "string").lower()
+        kl = key.lower()
+        if "enum" in spec and isinstance(spec["enum"], list) and spec["enum"]:
+            args[key] = spec["enum"][0]
+        elif t == "integer":
+            args[key] = 1
+        elif t == "number":
+            args[key] = 1
+        elif t == "boolean":
+            args[key] = True
+        elif t == "array":
+            args[key] = []
+        elif t == "object":
+            args[key] = {}
+        elif "pattern" in kl or "glob" in kl or "query" in kl:
+            args[key] = "*.md"
+        elif "path" in kl or "file" in kl:
+            args[key] = "README.md"
+        elif "cmd" in kl or "command" in kl:
+            args[key] = "ls"
+        else:
+            args[key] = "demo"
+    return json.dumps(args, separators=(",", ":"))
+
+
+def _should_mock_tool_call(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    tool_choice: Any,
+) -> Optional[Dict[str, Any]]:
+    if not tools or tool_choice == "none":
+        return None
+    forced_name: Optional[str] = None
+    if isinstance(tool_choice, dict):
+        fn_obj = tool_choice.get("function")
+        if isinstance(fn_obj, dict) and isinstance(fn_obj.get("name"), str):
+            forced_name = fn_obj["name"]
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            last_user_idx = i
+    has_tool_after_user = any(m.get("role") == "tool" for m in messages[last_user_idx + 1 :])
+    if has_tool_after_user and forced_name is None and tool_choice != "required":
+        return None
+    if forced_name is not None:
+        for t in tools:
+            fn = t.get("function") if isinstance(t.get("function"), dict) else {}
+            if fn.get("name") == forced_name:
+                return t
+        return tools[0]
+    preferred = ("glob", "read", "list", "grep")
+    by_name = {
+        str((t.get("function") or {}).get("name") or "").lower(): t
+        for t in tools
+        if isinstance(t, dict)
+    }
+    for pname in preferred:
+        if pname in by_name:
+            return by_name[pname]
+    return tools[0]
+
+
+def _mock_stream_tool_deltas(
+    tool_def: Dict[str, Any],
+    stream_id: str,
+    max_new_tokens: int,
+) -> Tuple[List[Dict[str, Any]], str]:
+    fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else {}
+    name = str(fn.get("name") or "tool")
+    args_json = _synthesize_mock_tool_args(tool_def)
+    call_id = f"call_mock_{stream_id}_0"
+    deltas: List[Dict[str, Any]] = [
+        {"index": 0, "id": call_id, "type": "function", "function": {"name": name}},
+    ]
+    step = 8
+    for pos in range(0, len(args_json), step):
+        deltas.append({"index": 0, "function": {"arguments": args_json[pos : pos + step]}})
+    if max_new_tokens < len(deltas):
+        return deltas[:max_new_tokens], "length"
+    return deltas, "tool_calls"
+
+
+def _prepare_messages_for_template(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalize structured OpenAI messages for Qwen3 HuggingFace Jinja chat templates."""
+    prepared: List[Dict[str, Any]] = []
+    for msg in messages:
+        role = "system" if msg.get("role") == "developer" else str(msg.get("role") or "user")
+        content = msg.get("content")
+        entry: Dict[str, Any] = {"role": role, "content": "" if content is None else str(content)}
+        if role == "assistant" and msg.get("tool_calls"):
+            norm_calls: List[Dict[str, Any]] = []
+            for call in msg["tool_calls"]:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                raw_args = fn.get("arguments")
+                parsed_args: Any = "" if raw_args is None else raw_args
+                if isinstance(raw_args, str):
+                    try:
+                        loaded = json.loads(raw_args)
+                        if isinstance(loaded, dict):
+                            parsed_args = loaded
+                    except Exception:
+                        parsed_args = raw_args
+                norm_calls.append({
+                    "id": str(call.get("id") or ""),
+                    "type": str(call.get("type") or "function"),
+                    "function": {
+                        "name": str(fn.get("name") or ""),
+                        "arguments": parsed_args,
+                    },
+                })
+            if norm_calls:
+                entry["tool_calls"] = norm_calls
+        elif role == "tool":
+            if msg.get("tool_call_id") is not None:
+                entry["tool_call_id"] = str(msg["tool_call_id"])
+            if msg.get("name"):
+                entry["name"] = str(msg["name"])
+        prepared.append(entry)
+    return prepared
+
+
 class Qwen30BMppRuntime:
     def __init__(self) -> None:
         self.ready = False
@@ -450,6 +654,53 @@ class Qwen30BMppRuntime:
         self.pool: Optional[ProcessPoolExecutor] = None
         self.tokenizer: Any = None
         self.last_cosine_sim: float = 0.0
+        self.detected_vllm_max_model_len: Optional[int] = None
+
+    def effective_max_model_len(self) -> int:
+        configured = _configured_max_model_len()
+        if not self.mock_mode and self.detected_vllm_max_model_len is not None:
+            return min(configured, self.detected_vllm_max_model_len)
+        return configured
+
+    def _apply_chat_template(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        add_generation_prompt: bool = False,
+    ) -> str:
+        prepared = _prepare_messages_for_template(messages)
+        kwargs: Dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": add_generation_prompt,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        try:
+            return str(self.tokenizer.apply_chat_template(prepared, **kwargs))
+        except Exception:
+            if "tools" in kwargs:
+                try:
+                    kwargs.pop("tools", None)
+                    return str(self.tokenizer.apply_chat_template(prepared, **kwargs))
+                except Exception:
+                    pass
+            parts: List[str] = []
+            for m in prepared:
+                parts.append(f"{m.get('role', 'user')}: {m.get('content', '')}")
+                if m.get("tool_calls"):
+                    parts.append(json.dumps(m["tool_calls"], sort_keys=True, separators=(",", ":")))
+            return "\n".join(parts)
+
+    def count_prompt_tokens_sync(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
+        if not self.mock_mode and self.tokenizer is not None:
+            text = self._apply_chat_template(messages, tools=tools, add_generation_prompt=True)
+            return len(self.tokenizer.encode(text, add_special_tokens=False))
+        payload = json.dumps({"messages": messages, "tools": tools or []}, sort_keys=True, separators=(",", ":"))
+        return max(1, math.ceil(len(payload) / 4))
 
     def _ensure_mock_weight_row(self, layer_idx: int, row_idx: int) -> Tuple[np.ndarray, int]:
         key = (layer_idx, row_idx)
@@ -521,12 +772,27 @@ class Qwen30BMppRuntime:
         except Exception:
             pass
 
+        # Auto-detect live vLLM max_model_len when reachable
+        if httpx is not None:
+            try:
+                mresp = httpx.get(f"{VLLM_BASE_URL}/v1/models", timeout=5.0)
+                if mresp.status_code == 200:
+                    models_data = mresp.json().get("data") or []
+                    chosen = next(
+                        (m for m in models_data if isinstance(m, dict) and m.get("id") == VLLM_MODEL_ID),
+                        models_data[0] if models_data and isinstance(models_data[0], dict) else None,
+                    )
+                    if chosen and isinstance(chosen.get("max_model_len"), int) and chosen["max_model_len"] >= 64:
+                        self.detected_vllm_max_model_len = int(chosen["max_model_len"])
+            except Exception:
+                pass
+
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
             f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={MODEL_SLOT} | "
-            f"48L d=2048 | root={self.model_weights_root} | cap={MAX_NEW_TOKENS_CAP} tok | "
-            f"vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
+            f"48L d=2048 | root={self.model_weights_root} | cap={_max_new_tokens_cap()} tok | "
+            f"max_model_len={self.effective_max_model_len()} | vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
             flush=True,
         )
 
@@ -535,11 +801,17 @@ class Qwen30BMppRuntime:
             self.pool.shutdown(wait=False, cancel_futures=True)
             self.pool = None
 
-    async def capture_real_48l_activations(self, messages: List[Dict[str, str]]) -> Tuple[np.ndarray, float]:
-        """Send the complete generation context and answer to the live 48-layer worker hook."""
+    async def capture_real_48l_activations(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[np.ndarray, float]:
+        """Send the last 256 tokens of generation context + reply to the live 48-layer worker hook."""
         if self.mock_mode:
             seed = int.from_bytes(
-                hashlib.sha256(json.dumps(messages, sort_keys=True).encode("utf-8")).digest()[:4],
+                hashlib.sha256(
+                    json.dumps({"messages": messages, "tools": tools or []}, sort_keys=True).encode("utf-8")
+                ).digest()[:4],
                 "little",
             )
             rng = np.random.default_rng(seed)
@@ -547,8 +819,12 @@ class Qwen30BMppRuntime:
             self.last_cosine_sim = 1.0
             return x_layers, 1.0
 
-        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        token_ids = self.tokenizer.encode(text, add_special_tokens=False)
+        def _encode_tail_256() -> List[int]:
+            text = self._apply_chat_template(messages, tools=tools, add_generation_prompt=False)
+            ids = self.tokenizer.encode(text, add_special_tokens=False)
+            return ids[-256:] if len(ids) > 256 else list(ids)
+
+        token_ids = await asyncio.to_thread(_encode_tail_256)
         tmp_path = f"/tmp/bs_acts_{uuid.uuid4().hex[:12]}.npz"
         assert httpx is not None, "httpx package is required for live vLLM mode"
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -586,6 +862,7 @@ class Qwen30BMppRuntime:
         fraud_layer: int = 29,
         fraud_row: int = 412,
         fraud_delta_q10: int = 500,
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         t_trace = time.monotonic()
 
@@ -660,7 +937,7 @@ class Qwen30BMppRuntime:
             worker_out_root_target = worker_out_tree.root
 
             prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            response_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+            response_hash = compute_canonical_response_hash(full_text, tool_calls)
             trace_ms = max(1, int((time.monotonic() - t_trace) * 1000))
             fraud_proof = {
                 "layer_idx": target_layer,
@@ -795,7 +1072,7 @@ class Qwen30BMppRuntime:
         assert check_y == computed_y_q10
 
         prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        response_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+        response_hash = compute_canonical_response_hash(full_text, tool_calls)
         trace_ms = int((time.monotonic() - t_trace) * 1000)
 
         fraud_proof = {
@@ -973,21 +1250,34 @@ class MppPriorVoucherPayload(BaseModel):
 
 
 class MppStreamRequest(BaseModel):
-    prompt: Optional[str] = Field(default=None, max_length=12000)
-    messages: Optional[List[Dict[str, str]]] = None
+    prompt: Optional[str] = None
+    messages: Optional[List[Dict[str, Any]]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    parallel_tool_calls: Optional[bool] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    stop: Optional[Union[str, List[str]]] = None
+
+    @field_validator("temperature", "top_p", mode="before")
+    @classmethod
+    def _reject_bool_sampling_param(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("must be a number, not a boolean")
+        return value
     channel_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
     client_ed25519_pk_hex: Optional[str] = None
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
     expected_prior_channel_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
     price_per_token_stroops: Optional[int] = Field(default=None, ge=1)
-    max_new_tokens: int = Field(default=512, ge=1, le=MAX_NEW_TOKENS_CAP)
+    max_new_tokens: int = Field(default=512, ge=1)
     simulate_fraud: bool = False
     fraud_layer: int = Field(default=29, ge=0, le=NUM_LAYERS - 1)
     fraud_row: int = Field(default=412, ge=0, le=D_MODEL - 1)
     fraud_delta_q10: int = 500
     voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
     strict_vouchers: bool = False
-    system_prompt: Optional[str] = Field(default=None, max_length=12000)
+    system_prompt: Optional[str] = None
     prior_voucher: Optional[MppPriorVoucherPayload] = None
 
 
@@ -1071,7 +1361,9 @@ def mpp_info() -> Dict[str, Any]:
         "weights_root": runtime.model_weights_root,
         "price_per_token_stroops": _price_per_token_stroops(),
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
-        "max_new_tokens_cap": MAX_NEW_TOKENS_CAP,
+        "max_new_tokens_cap": _max_new_tokens_cap(),
+        "max_model_len": runtime.effective_max_model_len(),
+        "supports_tools": True,
         "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · vLLM Marlin MoE",
         "device": "cpu" if runtime.mock_mode else "cuda",
         "ready": runtime.ready,
@@ -1178,46 +1470,173 @@ async def mpp_stop(stream_id: str) -> Dict[str, Any]:
     return {"ok": True, "stream_id": stream_id}
 
 
-def _messages(req: MppStreamRequest) -> List[Dict[str, str]]:
-    messages = list(req.messages or [])
-    if not messages:
+def _normalize_tool_calls_input(raw_calls: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_calls, list):
+        raise HTTPException(422, "assistant tool_calls must be a list")
+    out: List[Dict[str, Any]] = []
+    for idx, call in enumerate(raw_calls):
+        if not isinstance(call, dict):
+            raise HTTPException(422, f"tool_calls[{idx}] must be an object")
+        call_type = call.get("type") or "function"
+        if call_type != "function":
+            raise HTTPException(422, f"tool_calls[{idx}].type must be 'function'")
+        fn = call.get("function")
+        if not isinstance(fn, dict):
+            raise HTTPException(422, f"tool_calls[{idx}].function must be an object")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise HTTPException(422, f"tool_calls[{idx}].function.name must be a non-empty string")
+        raw_args = fn.get("arguments")
+        if raw_args is None:
+            args_str = "{}"
+        elif isinstance(raw_args, str):
+            args_str = raw_args
+        else:
+            args_str = json.dumps(raw_args, separators=(",", ":"))
+        call_id = call.get("id")
+        if call_id is not None and not isinstance(call_id, str):
+            raise HTTPException(422, f"tool_calls[{idx}].id must be a string")
+        out.append({
+            "id": (call_id or f"call_hist_{idx}"),
+            "type": "function",
+            "function": {"name": name, "arguments": args_str},
+        })
+    return out
+
+
+def _messages(req: MppStreamRequest) -> List[Dict[str, Any]]:
+    raw_messages = list(req.messages or [])
+    if not raw_messages:
         if not req.prompt or not req.prompt.strip():
             raise HTTPException(422, "Supply a prompt or non-empty messages")
-        messages = [{"role": "user", "content": req.prompt}]
+        raw_messages = [{"role": "user", "content": req.prompt}]
     if req.system_prompt:
-        messages.insert(0, {"role": "system", "content": req.system_prompt})
-    for msg in messages:
-        if set(msg) != {"role", "content"} or msg["role"] not in ("system", "user", "assistant"):
-            raise HTTPException(422, "Expected role (system, user or assistant) and content")
-        if not msg["content"].strip() or len(msg["content"]) > 24000:
-            raise HTTPException(422, "Message content must be nonblank and at most 24000 characters")
+        raw_messages.insert(0, {"role": "system", "content": req.system_prompt})
+
+    messages: List[Dict[str, Any]] = []
+    for raw in raw_messages:
+        if not isinstance(raw, dict):
+            raise HTTPException(422, "Each message must be an object")
+        role_raw = str(raw.get("role") or "").strip().lower()
+        role = "system" if role_raw == "developer" else role_raw
+        if role in ("system", "user"):
+            content = raw.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise HTTPException(422, f"Message with role '{role}' requires nonblank string content")
+            messages.append({"role": role, "content": content})
+        elif role == "assistant":
+            content = raw.get("content")
+            if content is not None and not isinstance(content, str):
+                raise HTTPException(422, "assistant message content must be a string or null")
+            tool_calls = _normalize_tool_calls_input(raw["tool_calls"]) if raw.get("tool_calls") else None
+            if (content is None or not content.strip()) and not tool_calls:
+                raise HTTPException(422, "assistant message must include nonblank content or tool_calls")
+            entry: Dict[str, Any] = {"role": "assistant", "content": content}
+            if tool_calls:
+                entry["tool_calls"] = tool_calls
+            messages.append(entry)
+        elif role == "tool":
+            tool_call_id = raw.get("tool_call_id")
+            if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+                raise HTTPException(422, "tool message requires a non-empty tool_call_id")
+            content = raw.get("content")
+            if content is None:
+                content = ""
+            if not isinstance(content, str):
+                raise HTTPException(422, "tool message content must be a string")
+            entry = {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+            if isinstance(raw.get("name"), str) and raw["name"].strip():
+                entry["name"] = raw["name"]
+            messages.append(entry)
+        else:
+            raise HTTPException(422, "Expected role (system, developer, user, assistant, or tool)")
     return messages
 
 
-def _fit_context(messages: List[Dict[str, str]], max_tokens: int) -> List[Dict[str, str]]:
-    if runtime.mock_mode or runtime.tokenizer is None:
-        return messages
-    # Char limits alone can't bound multilingual/token-dense input. Preserve
-    # system instructions and the newest message, then fit the longest suffix.
-    def fits(context: List[Dict[str, str]]) -> bool:
-        if sum(len(m["content"]) for m in context) > 24000:
-            return False
-        text = runtime.tokenizer.apply_chat_template(context, tokenize=False, add_generation_prompt=True)
-        return len(runtime.tokenizer.encode(text, add_special_tokens=False)) + max_tokens <= 8192
+def _validate_tools_and_sampling(
+    req: MppStreamRequest,
+) -> Tuple[Optional[List[Dict[str, Any]]], Any, Optional[bool], float, float, Optional[Union[str, List[str]]]]:
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_names: set[str] = set()
+    if req.tools is not None:
+        if not isinstance(req.tools, list):
+            raise HTTPException(422, "tools must be a list")
+        cleaned_tools: List[Dict[str, Any]] = []
+        for idx, t in enumerate(req.tools):
+            if not isinstance(t, dict) or t.get("type") != "function":
+                raise HTTPException(422, f"tools[{idx}] must have type='function'")
+            fn = t.get("function")
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                raise HTTPException(422, f"tools[{idx}].function.name must be a non-empty string")
+            if "parameters" in fn and fn["parameters"] is not None and not isinstance(fn["parameters"], dict):
+                raise HTTPException(422, f"tools[{idx}].function.parameters must be a JSON object")
+            tool_names.add(fn["name"].strip())
+            cleaned_tools.append(t)
+        tools = cleaned_tools or None
 
-    if fits(messages):
-        return messages
-    lo, hi = 1, len(messages) - 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        context = [m for m in messages[:mid] if m["role"] == "system"] + messages[mid:]
-        if fits(context):
-            hi = mid - 1
+    tool_choice = req.tool_choice
+    if tool_choice is not None:
+        if isinstance(tool_choice, str):
+            if tool_choice not in ("auto", "none", "required"):
+                raise HTTPException(422, "tool_choice string must be 'auto', 'none', or 'required'")
+            if tool_choice == "required" and not tools:
+                raise HTTPException(422, "tool_choice='required' requires a non-empty tools list")
+        elif isinstance(tool_choice, dict):
+            fn = tool_choice.get("function")
+            if tool_choice.get("type") != "function" or not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                raise HTTPException(422, "tool_choice object must be {'type': 'function', 'function': {'name': '...'}}")
+            chosen_name = fn["name"].strip()
+            if not tools or chosen_name not in tool_names:
+                raise HTTPException(422, f"tool_choice function '{chosen_name}' is not declared in tools")
         else:
-            lo = mid + 1
-    if lo >= len(messages):
-        raise HTTPException(422, "Shorten the current message or system instructions to fit the context window")
-    return [m for m in messages[:lo] if m["role"] == "system"] + messages[lo:]
+            raise HTTPException(422, "Invalid tool_choice value")
+
+    parallel_tool_calls = req.parallel_tool_calls
+    if not tools:
+        tool_choice = None
+        parallel_tool_calls = None
+
+    if isinstance(req.temperature, bool):
+        raise HTTPException(422, "temperature must be a number between 0.0 and 2.0")
+    temperature = 0.7 if req.temperature is None else float(req.temperature)
+    if not math.isfinite(temperature) or temperature < 0.0 or temperature > 2.0:
+        raise HTTPException(422, "temperature must be between 0.0 and 2.0")
+
+    if isinstance(req.top_p, bool):
+        raise HTTPException(422, "top_p must be a number in (0.0, 1.0]")
+    top_p = 0.85 if req.top_p is None else float(req.top_p)
+    if not math.isfinite(top_p) or top_p <= 0.0 or top_p > 1.0:
+        raise HTTPException(422, "top_p must be in (0.0, 1.0]")
+
+    stop = req.stop
+    if stop is not None:
+        if isinstance(stop, str):
+            if not stop:
+                raise HTTPException(422, "stop sequence must be non-empty")
+        elif isinstance(stop, list):
+            if len(stop) == 0 or len(stop) > 4 or any(not isinstance(s, str) or not s for s in stop):
+                raise HTTPException(422, "stop must be a list of 1 to 4 non-empty strings")
+        else:
+            raise HTTPException(422, "stop must be a string or list of strings")
+
+    return tools, tool_choice, parallel_tool_calls, temperature, top_p, stop
+
+
+def _is_vllm_context_overflow(status_code: int, body: str) -> bool:
+    if status_code != 400:
+        return False
+    low = body.lower()
+    return any(
+        needle in low
+        for needle in (
+            "context_length_exceeded",
+            "maximum context length",
+            "max_model_len",
+            "too many tokens",
+            "longer than the maximum model length",
+            "input tokens",
+        )
+    )
 
 
 @app.post("/api/mpp/stream")
@@ -1225,7 +1644,27 @@ async def mpp_stream(req: MppStreamRequest):
     if not runtime.ready:
         raise HTTPException(503, "Qwen3-30B-A3B MPP server is still starting")
 
+    max_tokens_cap = _max_new_tokens_cap()
+    if req.max_new_tokens > max_tokens_cap:
+        raise HTTPException(422, f"max_new_tokens must be at most {max_tokens_cap}")
+
     messages = _messages(req)
+    tools, tool_choice, parallel_tool_calls, temperature, top_p, stop = _validate_tools_and_sampling(req)
+
+    max_model_len = runtime.effective_max_model_len()
+    transport_char_cap = max(512_000, max_model_len * 10)
+    approx_chars = len(json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":")))
+    if approx_chars > transport_char_cap:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "context_length_exceeded",
+                "error_code": "context_length_exceeded",
+                "detail": f"Request payload ({approx_chars} chars) exceeds gateway transport limit ({transport_char_cap} chars).",
+                "max_model_len": max_model_len,
+            },
+        )
+
     price = req.price_per_token_stroops or _price_per_token_stroops()
     cadence = req.voucher_cadence_tokens
     if req.channel_id is None or not (req.client_ed25519_pk_hex or "").strip():
@@ -1235,7 +1674,13 @@ async def mpp_stream(req: MppStreamRequest):
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
 
+    # Compute prompt token count BEFORE reading or mutating MPP_CHANNELS so the channel
+    # admission critical section (active_stream_id, expected_prior_channel_tokens, remaining_stroops,
+    # and channel registration) executes synchronously with zero intervening await.
+    prompt_tokens = await asyncio.to_thread(runtime.count_prompt_tokens_sync, messages, tools)
+
     channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
+    is_new_channel = channel is None
     if channel is None:
         if price < _price_per_token_stroops():
             raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({_price_per_token_stroops()})")
@@ -1292,16 +1737,47 @@ async def mpp_stream(req: MppStreamRequest):
         raise HTTPException(409, "Channel total changed. Check the last receipt before continuing.")
     if channel.remaining_stroops < price:
         return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
-    effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, MAX_NEW_TOKENS_CAP)
-    messages = _fit_context(messages, effective_max_tokens)
-    # Preserve the legacy prompt digest. Chat commitments cover the context actually served.
-    prompt = json.dumps(messages, sort_keys=True, separators=(",", ":")) if req.messages else req.prompt or ""
+
+    effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap)
+    headroom = max_model_len - prompt_tokens
+    min_headroom = min(effective_max_tokens, MIN_COMPLETION_HEADROOM)
+    if headroom < min_headroom or headroom < 1:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "context_length_exceeded",
+                "error_code": "context_length_exceeded",
+                "detail": (
+                    f"This model's maximum context length is {max_model_len} tokens, "
+                    f"but your messages and tools use {prompt_tokens} tokens "
+                    f"(leaving {max(0, headroom)} tokens of headroom)."
+                ),
+                "prompt_tokens": prompt_tokens,
+                "max_model_len": max_model_len,
+            },
+        )
+    effective_max_tokens = min(effective_max_tokens, headroom)
+
+    # Preserve the legacy prompt digest for single-prompt calls; include tools when present.
+    if req.messages:
+        if tools is not None or tool_choice is not None:
+            prompt = json.dumps(
+                {"messages": messages, "tools": tools or [], "tool_choice": tool_choice},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        else:
+            prompt = json.dumps(messages, sort_keys=True, separators=(",", ":"))
+    else:
+        prompt = req.prompt or ""
+
     stream_id = uuid.uuid4().hex[:16]
     prior = channel.cumulative_tokens_delivered
+    if is_new_channel:
+        MPP_CHANNELS[(req.channel_id, pk.hex())] = channel
     channel.turn_count += 1
     channel.stream_ids.append(stream_id)
     channel.active_stream_id = stream_id
-    MPP_CHANNELS[(req.channel_id, pk.hex())] = channel
     state = MppStreamState(channel, req.channel_id, channel.turn_count, prior)
     MPP_STREAMS[stream_id] = state
     turn = {
@@ -1312,6 +1788,7 @@ async def mpp_stream(req: MppStreamRequest):
         "model_slot": MODEL_SLOT,
         "model_id": DISPLAY_MODEL_ID,
         "weights_root": runtime.model_weights_root,
+        "prompt_tokens": prompt_tokens,
     }
 
     def drain_acks() -> List[str]:
@@ -1327,6 +1804,8 @@ async def mpp_stream(req: MppStreamRequest):
     async def event_generator():
         t0 = time.monotonic()
         chunks: List[str] = []
+        pending_tool_meta: Dict[int, Dict[str, str]] = {}
+        emitted_tools: Dict[int, Dict[str, Any]] = {}
         seq = 0
         yield _format_sse(
             "meta",
@@ -1345,12 +1824,40 @@ async def mpp_stream(req: MppStreamRequest):
 
         try:
             upstream_finish_reason: Optional[str] = None
+            upstream_context_error: Optional[str] = None
 
-            async def iter_tokens():
-                nonlocal upstream_finish_reason
+            async def iter_deltas():
+                nonlocal upstream_finish_reason, upstream_context_error
                 emitted = 0
                 if runtime.mock_mode:
                     delay_ms = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2"))
+                    mock_tool = _should_mock_tool_call(messages, tools, tool_choice)
+                    if mock_tool is not None:
+                        mock_deltas, mock_finish = _mock_stream_tool_deltas(mock_tool, stream_id, effective_max_tokens)
+                        for md in mock_deltas:
+                            if state.stop_requested or emitted >= effective_max_tokens:
+                                break
+                            if delay_ms > 0:
+                                await asyncio.sleep(delay_ms / 1000.0)
+                            idx = int(md["index"])
+                            fn = md["function"]
+                            if idx not in emitted_tools:
+                                emitted_tools[idx] = {
+                                    "id": str(md["id"]),
+                                    "type": str(md.get("type") or "function"),
+                                    "function": {
+                                        "name": str(fn.get("name") or ""),
+                                        "arguments": str(fn.get("arguments") or ""),
+                                    },
+                                }
+                            else:
+                                emitted_tools[idx]["function"]["name"] += str(fn.get("name") or "")
+                                emitted_tools[idx]["function"]["arguments"] += str(fn.get("arguments") or "")
+                            emitted += 1
+                            yield "", md
+                        upstream_finish_reason = "stop" if state.stop_requested else mock_finish
+                        return
+
                     mock_tokens, mock_finish = _mock_stream_tokens(prompt, effective_max_tokens)
                     for mock_tok in mock_tokens:
                         if state.stop_requested or emitted >= effective_max_tokens:
@@ -1358,27 +1865,48 @@ async def mpp_stream(req: MppStreamRequest):
                         if delay_ms > 0:
                             await asyncio.sleep(delay_ms / 1000.0)
                         emitted += 1
-                        yield mock_tok
+                        yield mock_tok, None
                     upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                     return
 
                 assert httpx is not None, "httpx package is required for live vLLM mode"
+                vllm_payload: Dict[str, Any] = {
+                    "model": VLLM_MODEL_ID,
+                    "messages": messages,
+                    "max_tokens": effective_max_tokens,
+                    "temperature": temperature,
+                    "top_p": top_p,
+                    "stream": True,
+                }
+                if stop is not None:
+                    vllm_payload["stop"] = stop
+                if tools:
+                    vllm_payload["tools"] = tools
+                    if tool_choice is not None:
+                        vllm_payload["tool_choice"] = tool_choice
+                    if parallel_tool_calls is not None:
+                        vllm_payload["parallel_tool_calls"] = parallel_tool_calls
+
                 async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
                     async with client.stream(
                         "POST",
                         f"{VLLM_BASE_URL}/v1/chat/completions",
-                        json={
-                            "model": VLLM_MODEL_ID,
-                            "messages": messages,
-                            "max_tokens": effective_max_tokens,
-                            "temperature": 0.7,
-                            "top_p": 0.85,
-                            "stream": True,
-                        },
+                        json=vllm_payload,
                     ) as vresp:
+                        status_code = getattr(vresp, "status_code", 200)
+                        if isinstance(status_code, int) and status_code >= 400:
+                            err_body = ""
+                            if hasattr(vresp, "aread"):
+                                err_body = (await vresp.aread()).decode("utf-8", errors="replace")
+                            if _is_vllm_context_overflow(status_code, err_body):
+                                upstream_context_error = err_body[:400] or "vLLM rejected prompt for exceeding context length"
+                                return
+                            raise RuntimeError(f"vLLM HTTP {status_code}: {err_body[:400]}")
                         vresp.raise_for_status()
+                        raw_to_out_idx: Dict[int, int] = {}
+                        hit_limit = False
                         async for raw_line in vresp.aiter_lines():
-                            if state.stop_requested:
+                            if state.stop_requested or hit_limit:
                                 break
                             if not raw_line or not raw_line.startswith("data:"):
                                 continue
@@ -1400,33 +1928,105 @@ async def mpp_stream(req: MppStreamRequest):
                             if tok:
                                 if emitted >= effective_max_tokens:
                                     upstream_finish_reason = "length"
+                                    hit_limit = True
                                     break
                                 emitted += 1
-                                yield tok
+                                yield str(tok), None
+                            tc_deltas = delta.get("tool_calls") or []
+                            for tc in tc_deltas:
+                                if not isinstance(tc, dict):
+                                    continue
+                                raw_idx_val = tc.get("index", 0)
+                                raw_idx = (
+                                    int(raw_idx_val)
+                                    if isinstance(raw_idx_val, int) and not isinstance(raw_idx_val, bool) and raw_idx_val >= 0
+                                    else 0
+                                )
+                                tc_id = str(tc["id"]) if isinstance(tc.get("id"), str) and tc["id"] else ""
+                                tc_type = str(tc["type"]) if isinstance(tc.get("type"), str) and tc["type"] else ""
+                                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                fn_name = str(fn["name"]) if isinstance(fn.get("name"), str) else ""
+                                fn_args = str(fn["arguments"]) if isinstance(fn.get("arguments"), str) else ""
 
-            async for tok in iter_tokens():
+                                if raw_idx not in raw_to_out_idx:
+                                    pending = pending_tool_meta.setdefault(raw_idx, {})
+                                    if tc_id and "id" not in pending:
+                                        pending["id"] = tc_id
+                                    if tc_type and "type" not in pending:
+                                        pending["type"] = tc_type
+                                    # Never bill metadata-only chunks; promote once real name or arguments arrive.
+                                    if not fn_name and not fn_args:
+                                        continue
+                                    if emitted >= effective_max_tokens:
+                                        upstream_finish_reason = "length"
+                                        hit_limit = True
+                                        break
+                                    out_idx = len(emitted_tools)
+                                    raw_to_out_idx[raw_idx] = out_idx
+                                    resolved_id = pending.get("id") or tc_id or f"call_{stream_id}_{out_idx}"
+                                    resolved_type = pending.get("type") or tc_type or "function"
+                                    pending_tool_meta.pop(raw_idx, None)
+                                    emitted_tools[out_idx] = {
+                                        "id": resolved_id,
+                                        "type": resolved_type,
+                                        "function": {"name": fn_name, "arguments": fn_args},
+                                    }
+                                    out_fn: Dict[str, str] = {}
+                                    if fn_name:
+                                        out_fn["name"] = fn_name
+                                    if fn_args:
+                                        out_fn["arguments"] = fn_args
+                                    out_delta: Dict[str, Any] = {
+                                        "index": out_idx,
+                                        "id": resolved_id,
+                                        "type": resolved_type,
+                                        "function": out_fn,
+                                    }
+                                    emitted += 1
+                                    yield "", out_delta
+                                else:
+                                    if not fn_name and not fn_args:
+                                        continue
+                                    if emitted >= effective_max_tokens:
+                                        upstream_finish_reason = "length"
+                                        hit_limit = True
+                                        break
+                                    out_idx = raw_to_out_idx[raw_idx]
+                                    emitted_tools[out_idx]["function"]["name"] += fn_name
+                                    emitted_tools[out_idx]["function"]["arguments"] += fn_args
+                                    out_fn = {}
+                                    if fn_name:
+                                        out_fn["name"] = fn_name
+                                    if fn_args:
+                                        out_fn["arguments"] = fn_args
+                                    emitted += 1
+                                    yield "", {"index": out_idx, "function": out_fn}
+
+            async for tok, tc_delta in iter_deltas():
                 seq += 1
-                chunks.append(tok)
+                if tok:
+                    chunks.append(tok)
                 state.tokens_streamed = seq
                 total = prior + seq
                 channel.cumulative_tokens_delivered = total
                 needs_voucher = seq % cadence == 0
                 elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
 
-                yield _format_sse(
-                    "token",
-                    {
-                        "stream_id": stream_id,
-                        "seq": seq,
-                        "token_text": tok,
-                        "turn_tokens": seq,
-                        "cumulative_tokens": total,
-                        "cumulative_amount_stroops": total * price,
-                        "elapsed_ms": elapsed_ms,
-                        "in_think": False,
-                        "needs_voucher": needs_voucher,
-                    },
-                )
+                token_event: Dict[str, Any] = {
+                    "stream_id": stream_id,
+                    "seq": seq,
+                    "token_text": tok,
+                    "turn_tokens": seq,
+                    "cumulative_tokens": total,
+                    "cumulative_amount_stroops": total * price,
+                    "elapsed_ms": elapsed_ms,
+                    "in_think": False,
+                    "needs_voucher": needs_voucher,
+                }
+                if tc_delta is not None:
+                    token_event["tool_call_delta"] = tc_delta
+
+                yield _format_sse("token", token_event)
 
                 if req.strict_vouchers and needs_voucher:
                     try:
@@ -1443,14 +2043,40 @@ async def mpp_stream(req: MppStreamRequest):
                 if state.stop_requested:
                     break
 
+            if upstream_context_error is not None:
+                yield _format_sse(
+                    "error",
+                    {
+                        "stream_id": stream_id,
+                        "error": "context_length_exceeded",
+                        "detail": upstream_context_error,
+                    },
+                )
+                return
+
+            # Discard any un-emitted buffered metadata so emitted deltas and hashed tool_calls match exactly.
+            pending_tool_meta.clear()
+            tool_calls_list = [emitted_tools[i] for i in sorted(emitted_tools.keys())]
+
             stream_elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
             full_text = "".join(chunks).strip()
             tok_per_sec = round(seq / (stream_elapsed_ms / 1000.0), 2) if seq > 0 else 0.0
 
-            # Capture real 48-layer GPU activations (~35ms) + build BN254 Poseidon2 trace (~1.2s)
-            x_layers, cos_sim = await runtime.capture_real_48l_activations(
-                messages + [{"role": "assistant", "content": full_text}]
+            assistant_turn_msg: Dict[str, Any] = (
+                {"role": "assistant", "content": full_text or None, "tool_calls": tool_calls_list}
+                if tool_calls_list
+                else {"role": "assistant", "content": full_text}
             )
+            # Capture real 48-layer GPU activations (~35ms) + build BN254 Poseidon2 trace (~1.2s)
+            if tools:
+                x_layers, cos_sim = await runtime.capture_real_48l_activations(
+                    messages + [assistant_turn_msg],
+                    tools=tools,
+                )
+            else:
+                x_layers, cos_sim = await runtime.capture_real_48l_activations(
+                    messages + [assistant_turn_msg]
+                )
             bundle = await asyncio.to_thread(
                 runtime.build_48l_poseidon2_trace,
                 prompt,
@@ -1460,17 +2086,24 @@ async def mpp_stream(req: MppStreamRequest):
                 req.fraud_layer,
                 req.fraud_row,
                 req.fraud_delta_q10,
+                tool_calls_list,
             )
 
             for frame in drain_acks():
                 yield frame
 
             total = prior + seq
-            finish_reason = (
-                "stop"
-                if state.stop_requested
-                else (upstream_finish_reason or ("length" if seq >= effective_max_tokens else "stop"))
-            )
+            if state.stop_requested:
+                finish_reason = "stop"
+            elif upstream_finish_reason == "length" or (not upstream_finish_reason and seq >= effective_max_tokens):
+                finish_reason = "length"
+            elif tool_calls_list:
+                finish_reason = "tool_calls"
+            elif upstream_finish_reason == "tool_calls":
+                finish_reason = "stop"
+            else:
+                finish_reason = upstream_finish_reason or "stop"
+
             accounting = {
                 **turn,
                 "turn_tokens": seq,
@@ -1483,7 +2116,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "finish_reason": finish_reason,
                 "latest_voucher": state.latest_voucher,
             }
-            receipt_payload = {
+            receipt_payload: Dict[str, Any] = {
                 **accounting,
                 "prompt_hash": bundle["prompt_hash"],
                 "response_hash": bundle["response_hash"],
@@ -1501,6 +2134,8 @@ async def mpp_stream(req: MppStreamRequest):
                 "think_text": "",
                 "answer_text": full_text,
             }
+            if tool_calls_list:
+                receipt_payload["tool_calls"] = tool_calls_list
             state.receipt = receipt_payload
             state.dispute_bundle = {**bundle, **accounting, "qproj_cosine_sim": round(cos_sim, 5)}
             yield _format_sse("receipt", receipt_payload)

@@ -649,6 +649,436 @@ def test_vllm_exact_limit_separate_stop_frame(client: TestClient) -> None:
             srv.runtime.mock_mode = True
 
 
+def test_tool_calling_context_and_canonical_hash(client: TestClient) -> None:
+    """Verify mock tool-call streaming, STARCAST_RESP_V2 hashing, sampling validation, and 400 context overflow."""
+    info = client.get("/api/mpp/info").json()
+    assert info["supports_tools"] is True
+    assert info["max_new_tokens_cap"] == 4096
+    assert info["max_model_len"] == 65536
+
+    # Canonical response_hash domain separation: plain UTF-8 text cannot collide with \xffSTARCAST_RESP_V2\x00
+    assert srv.compute_canonical_response_hash("hello", []) == hashlib.sha256(b"hello").hexdigest()
+    tc_sample = [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.ts"}'}}]
+    h_tc = srv.compute_canonical_response_hash("hello", tc_sample)
+    assert h_tc != hashlib.sha256(b"hello").hexdigest()
+    assert h_tc != srv.compute_canonical_response_hash("hello", [{**tc_sample[0], "function": {"name": "read", "arguments": '{"path":"b.ts"}'}}])
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "description": "Edit a file",
+                "parameters": {"type": "object", "required": ["filePath"], "properties": {"filePath": {"type": "string"}}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {"type": "object", "required": ["filePath"], "properties": {"filePath": {"type": "string"}}},
+                "strict": False,
+            },
+        },
+    ]
+
+    seed, pk_bytes = ed25519_keypair_from_seed(bytes([0x5a]) * 32)
+    pk_hex = pk_bytes.hex()
+    ch_id = 901
+
+    # Turn 1: tools supplied -> mock gateway streams schema-valid tool_call_delta + STARCAST_RESP_V2 receipt
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk_hex,
+            "deposit_stroops": 500_000,
+            "max_new_tokens": 64,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "stop": ["END"],
+            "tools": tools,
+            "tool_choice": "auto",
+            "parallel_tool_calls": True,
+            "messages": [
+                {"role": "developer", "content": "You are a coding assistant."},
+                {"role": "user", "content": "Inspect README.md"},
+            ],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events = parse_sse_events(resp)
+    meta = [d for e, d in events if e == "meta"][0]
+    assert meta["prompt_tokens"] > 0
+    tok_events = [d for e, d in events if e == "token"]
+    assert len(tok_events) >= 2
+    assert all("tool_call_delta" in t for t in tok_events)
+    rec1 = [d for e, d in events if e == "receipt"][0]
+    assert rec1["finish_reason"] == "tool_calls"
+    assert len(rec1["tool_calls"]) == 1
+    tc1 = rec1["tool_calls"][0]
+    assert tc1["function"]["name"] == "read"
+    parsed_args = json.loads(tc1["function"]["arguments"])
+    assert isinstance(parsed_args.get("filePath"), str) and parsed_args["filePath"]
+    assert rec1["response_hash"] == srv.compute_canonical_response_hash("", rec1["tool_calls"])
+
+    # Dispute bundle preserves exact STARCAST_RESP_V2 response_hash
+    bundle1 = client.get(f"/api/mpp/dispute-bundle/{rec1['stream_id']}").json()
+    assert bundle1["response_hash"] == rec1["response_hash"]
+
+    # Sign and post final voucher for Turn 1
+    pre1 = srv.build_voucher_preimage(
+        ch_id, 1, rec1["channel_cumulative_tokens"], rec1["channel_cumulative_amount_stroops"],
+        bytes.fromhex(rec1["trace_root"]), bytes.fromhex(rec1["response_hash"]),
+    )
+    v1 = client.post(
+        "/api/mpp/voucher",
+        json={
+            "stream_id": rec1["stream_id"],
+            "channel_id": ch_id,
+            "voucher_seq": 1,
+            "cumulative_tokens": rec1["channel_cumulative_tokens"],
+            "cumulative_amount_stroops": rec1["channel_cumulative_amount_stroops"],
+            "trace_root_hex": rec1["trace_root"],
+            "response_hash_hex": rec1["response_hash"],
+            "client_sig_hex": ed25519_sign(seed, pre1).hex(),
+        },
+    )
+    assert v1.status_code == 200
+
+    # Turn 2: assistant tool_calls (content: null) + role: "tool" result -> text answer
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk_hex,
+            "deposit_stroops": 500_000,
+            "max_new_tokens": 16,
+            "tools": tools,
+            "messages": [
+                {"role": "system", "content": "You are a coding assistant."},
+                {"role": "user", "content": "Inspect README.md"},
+                {"role": "assistant", "content": None, "tool_calls": rec1["tool_calls"]},
+                {"role": "tool", "tool_call_id": tc1["id"], "name": "read", "content": "# Starcast\n"},
+            ],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events2 = parse_sse_events(resp)
+    rec2 = [d for e, d in events2 if e == "receipt"][0]
+    assert rec2["finish_reason"] in ("stop", "length")
+    assert "tool_calls" not in rec2
+    assert rec2["response_hash"] == hashlib.sha256(rec2["full_text"].encode("utf-8")).hexdigest()
+
+    # Turn 3: new user message after previous tool result triggers a second tool call
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk_hex,
+            "deposit_stroops": 500_000,
+            "max_new_tokens": 64,
+            "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "edit"}},
+            "messages": [
+                {"role": "user", "content": "Inspect README.md"},
+                {"role": "assistant", "content": None, "tool_calls": rec1["tool_calls"]},
+                {"role": "tool", "tool_call_id": tc1["id"], "content": "# Starcast\n"},
+                {"role": "assistant", "content": rec2["full_text"]},
+                {"role": "user", "content": "Now edit it"},
+            ],
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events3 = parse_sse_events(resp)
+    rec3 = [d for e, d in events3 if e == "receipt"][0]
+    assert rec3["finish_reason"] == "tool_calls"
+    assert rec3["tool_calls"][0]["function"]["name"] == "edit"
+
+    # Sampling validation rejects out-of-range options with 422
+    bad_temp = client.post(
+        "/api/mpp/stream",
+        json={"channel_id": ch_id, "client_ed25519_pk_hex": pk_hex, "prompt": "hi", "temperature": 3.5},
+    )
+    assert bad_temp.status_code == 422
+
+    # Context overflow returns HTTP 400 context_length_exceeded without mutating turn counters
+    orig_mock_max = os.environ.get("MPP_MOCK_MAX_MODEL_LEN")
+    os.environ["MPP_MOCK_MAX_MODEL_LEN"] = "80"
+    try:
+        before_turns = srv.MPP_CHANNELS[(ch_id, pk_hex)].turn_count
+        ovf = client.post(
+            "/api/mpp/stream",
+            json={
+                "channel_id": ch_id,
+                "client_ed25519_pk_hex": pk_hex,
+                "deposit_stroops": 500_000,
+                "max_new_tokens": 64,
+                "messages": [{"role": "user", "content": "word " * 200}],
+            },
+        )
+        assert ovf.status_code == 400
+        ovf_body = ovf.json()
+        assert ovf_body["error"] == "context_length_exceeded"
+        assert srv.MPP_CHANNELS[(ch_id, pk_hex)].turn_count == before_turns
+    finally:
+        if orig_mock_max is None:
+            os.environ.pop("MPP_MOCK_MAX_MODEL_LEN", None)
+        else:
+            os.environ["MPP_MOCK_MAX_MODEL_LEN"] = orig_mock_max
+
+
+def test_vllm_tool_call_streaming_metadata_and_overflow(client: TestClient) -> None:
+    """Verify live vLLM SSE tool parsing: metadata buffering, fallback id, parallel calls, truncation, and 400 overflow."""
+    captured_payloads: List[Dict[str, Any]] = []
+    frames_to_send: List[Dict[str, Any]] = []
+    fake_status = {"code": 200, "err_body": ""}
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.status_code = fake_status["code"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def aread(self) -> bytes:
+            return fake_status["err_body"].encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        async def aiter_lines(self):
+            for item in frames_to_send:
+                yield "data: " + json.dumps({"choices": [item]})
+            yield "data: [DONE]"
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def stream(self, method: str, url: str, json: Dict[str, Any]):
+            captured_payloads.append(json)
+            return FakeStream()
+
+    orig_capture = srv.runtime.capture_real_48l_activations
+
+    async def cpu_capture(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None):
+        srv.runtime.mock_mode = True
+        return await orig_capture(messages, tools=tools)
+
+    tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+
+    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+        srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
+    ):
+        try:
+            # Case 1: Metadata-only chunk buffered (0 billed), parallel calls (index 1 missing id -> fallback),
+            # un-emitted index 2 discarded on EOF, mixed text + tool_calls with raw unstripped arguments.
+            srv.runtime.mock_mode = False
+            fake_status.update(code=200, err_body="")
+            frames_to_send[:] = [
+                {"delta": {"content": "Checking files.\n"}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 0, "id": "call_live_0", "type": "function", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 0, "function": {"name": "read", "arguments": ""}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' {"path":"a.ts"} '}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 1, "function": {"name": "read", "arguments": '{"path":"b.ts"}'}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 2, "id": "call_orphan", "type": "function", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None},
+                {"delta": {}, "finish_reason": "tool_calls"},
+            ]
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 911,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 16,
+                    "temperature": 0.1,
+                    "top_p": 0.95,
+                    "stop": "DONE",
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "messages": [{"role": "user", "content": "Read a and b"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev1 = parse_sse_events(resp)
+            toks1 = [d for e, d in ev1 if e == "token"]
+            assert len(toks1) == 4  # 1 text + 2 chunks for idx 0 + 1 chunk for idx 1 (metadata-only chunks NOT billed)
+            rec1 = [d for e, d in ev1 if e == "receipt"][0]
+            assert rec1["finish_reason"] == "tool_calls"
+            assert rec1["full_text"] == "Checking files."
+            assert len(rec1["tool_calls"]) == 2  # orphan idx 2 discarded
+            assert rec1["tool_calls"][0]["id"] == "call_live_0"
+            assert rec1["tool_calls"][0]["function"]["arguments"] == ' {"path":"a.ts"} '  # unstripped
+            assert rec1["tool_calls"][1]["id"] == f"call_{rec1['stream_id']}_1"
+            assert rec1["response_hash"] == srv.compute_canonical_response_hash("Checking files.", rec1["tool_calls"])
+            assert captured_payloads[-1]["temperature"] == 0.1
+            assert captured_payloads[-1]["top_p"] == 0.95
+            assert captured_payloads[-1]["stop"] == "DONE"
+            assert captured_payloads[-1]["tools"] == tools
+
+            # Case 2: Truncated malformed JSON on finish_reason="length" + empty tools omitted from vLLM payload
+            srv.runtime.mock_mode = False
+            frames_to_send[:] = [
+                {"delta": {"tool_calls": [{"index": 0, "id": "call_trunc", "type": "function", "function": {"name": "edit", "arguments": '{"path":"x'}}]}, "finish_reason": "length"},
+            ]
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 912,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 1,
+                    "tools": [],
+                    "messages": [{"role": "user", "content": "Edit x"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev2 = parse_sse_events(resp)
+            rec2 = [d for e, d in ev2 if e == "receipt"][0]
+            assert rec2["finish_reason"] == "length"
+            assert "tools" not in captured_payloads[-1]
+
+            # Case 3: Upstream vLLM 400 context overflow emits SSE error="context_length_exceeded"
+            srv.runtime.mock_mode = False
+            fake_status.update(
+                code=400,
+                err_body='{"error":{"message":"This model\'s maximum context length is 65536 tokens."}}',
+            )
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 913,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 16,
+                    "messages": [{"role": "user", "content": "Hi"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev3 = parse_sse_events(resp)
+            errs3 = [d for e, d in ev3 if e == "error"]
+            assert len(errs3) == 1 and errs3[0]["error"] == "context_length_exceeded"
+
+            # Case 4: Orphan metadata-only raw index 0 followed by promoted raw index 1 remaps contiguously to index 0
+            srv.runtime.mock_mode = False
+            fake_status.update(code=200, err_body="")
+            frames_to_send[:] = [
+                {"delta": {"tool_calls": [{"index": 0, "id": "call_empty_0", "type": "function", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None},
+                {"delta": {"tool_calls": [{"index": 1, "function": {"name": "read", "arguments": '{"path":"z.ts"}'}}]}, "finish_reason": None},
+                {"delta": {}, "finish_reason": "tool_calls"},
+            ]
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "channel_id": 914,
+                    "client_ed25519_pk_hex": "bb" * 32,
+                    "deposit_stroops": 100_000,
+                    "max_new_tokens": 16,
+                    "tools": tools,
+                    "messages": [{"role": "user", "content": "Read z.ts"}],
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev4 = parse_sse_events(resp)
+            toks4 = [d for e, d in ev4 if e == "token"]
+            assert len(toks4) == 1
+            assert toks4[0]["tool_call_delta"]["index"] == 0
+            rec4 = [d for e, d in ev4 if e == "receipt"][0]
+            assert len(rec4["tool_calls"]) == 1
+            assert rec4["tool_calls"][0]["id"] == f"call_{rec4['stream_id']}_0"
+            assert rec4["tool_calls"][0]["function"]["name"] == "read"
+            assert rec4["response_hash"] == srv.compute_canonical_response_hash("", rec4["tool_calls"])
+        finally:
+            srv.runtime.mock_mode = True
+
+
+def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -> None:
+    """Verify atomic channel admission (no TOCTOU across count_prompt_tokens) and strict tool/sampling validation."""
+    import asyncio
+    import httpx
+
+    # Strict validation: tool_choice against empty/missing tools, unknown function name, non-object parameters, bool temp/top_p
+    valid_tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]
+    base_req = {
+        "channel_id": 920,
+        "client_ed25519_pk_hex": "cc" * 32,
+        "deposit_stroops": 100_000,
+        "max_new_tokens": 8,
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
+    for bad_fields in [
+        {"tool_choice": "required"},
+        {"tools": [], "tool_choice": "required"},
+        {"tools": [], "tool_choice": {"type": "function", "function": {"name": "read"}}},
+        {"tools": valid_tools, "tool_choice": {"type": "function", "function": {"name": "nonexistent"}}},
+        {"tools": [{"type": "function", "function": {"name": "read", "parameters": []}}]},
+        {"tools": [{"type": "function", "function": {"name": "read", "parameters": "bad"}}]},
+        {"temperature": True},
+        {"top_p": False},
+    ]:
+        r = client.post("/api/mpp/stream", json={**base_req, **bad_fields})
+        assert r.status_code == 422, f"Expected 422 for {bad_fields}, got {r.status_code}: {r.text}"
+
+    # Concurrent channel admission: 4 simultaneous requests for the SAME new channel and existing channel
+    # while count_prompt_tokens_sync yields to the thread pool -> strictly 1 admitted, 3 rejected with 409!
+    orig_count = srv.runtime.count_prompt_tokens_sync
+
+    def slow_count(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> int:
+        time.sleep(0.05)
+        return orig_count(messages, tools)
+
+    async def race_streams(ch_id: int) -> List[int]:
+        payload = {
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": "cd" * 32,
+            "deposit_stroops": 8_000,
+            "max_new_tokens": 4,
+            "messages": [{"role": "user", "content": "Race test"}],
+        }
+        transport = httpx.ASGITransport(app=srv.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            async def invoke() -> int:
+                async with ac.stream("POST", "/api/mpp/stream", json=payload) as resp:
+                    await resp.aread()
+                    return resp.status_code
+
+            return list(await asyncio.gather(*(invoke() for _ in range(4))))
+
+    with patch.object(srv.runtime, "count_prompt_tokens_sync", slow_count):
+        # Round 1: brand-new channel
+        codes1 = asyncio.run(race_streams(921))
+        assert codes1.count(200) == 1, f"New-channel race admitted != 1 stream: {codes1}"
+        assert codes1.count(409) == 3, f"New-channel race did not reject 3 contenders with 409: {codes1}"
+        ch = srv.MPP_CHANNELS[(921, "cd" * 32)]
+        assert ch.cumulative_tokens_delivered == 4
+
+        # Round 2: existing channel with 4 tokens remaining in deposit (8,000 stroops / 1,000 stroops/tok)
+        codes2 = asyncio.run(race_streams(921))
+        assert codes2.count(200) == 1, f"Existing-channel race admitted != 1 stream: {codes2}"
+        assert codes2.count(409) == 3, f"Existing-channel race did not reject 3 contenders with 409: {codes2}"
+        assert ch.cumulative_tokens_delivered == 8
+        assert ch.remaining_stroops == 0
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -656,6 +1086,9 @@ def main() -> int:
         ("timeout_and_security_rejections", test_timeout_and_security_rejections),
         ("channel_status_price_and_ownership", test_channel_status_price_and_ownership),
         ("vllm_exact_limit_separate_stop_frame", test_vllm_exact_limit_separate_stop_frame),
+        ("tool_calling_context_and_canonical_hash", test_tool_calling_context_and_canonical_hash),
+        ("vllm_tool_call_streaming_metadata_and_overflow", test_vllm_tool_call_streaming_metadata_and_overflow),
+        ("concurrent_channel_admission_and_validation_fixes", test_concurrent_channel_admission_and_validation_fixes),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:
