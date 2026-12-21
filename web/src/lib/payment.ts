@@ -133,12 +133,13 @@ export async function ensurePaymentBalance(params: {
 }): Promise<PaymentSetupResult> {
   const { config, signer } = params;
   const address = signer.address;
+  // The balance read below is the asset's; it only means something if the asset is the token's.
+  const sdk = await loadStellarSdk();
+  const asset = paymentAsset(sdk, config);
   const before = await fetchPaymentBalance(address, config);
   if (before !== null && before >= params.minimumUnits) {
     return { balanceUnits: before, boughtUnits: 0n, addedTrustline: false, txHash: null };
   }
-  const sdk = await loadStellarSdk();
-  const asset = paymentAsset(sdk, config);
   const goal = params.targetUnits > params.minimumUnits ? params.targetUnits : params.minimumUnits;
   const buyUnits = goal - (before ?? 0n);
   const addTrustline = before === null;
@@ -189,6 +190,7 @@ export async function ensureSpendable(params: {
       status: params.status,
     });
   }
+  paymentAsset(await loadStellarSdk(), config);
   const balance = await fetchPaymentBalance(signer.address, config);
   if (balance === null || balance < neededUnits) {
     throw new PaymentBalanceError({

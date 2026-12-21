@@ -110,6 +110,19 @@ test("a channel is refused when the host's info names another token than its 402
   await refused(page, /charges in token CDLZFC3S\w+, but this client pays in CBIELTK6\w+ \(USDC\)/);
 });
 
+test("a token that is not the configured asset's contract is refused before any deposit", async (t) => {
+  // A link (or Settings) points the token at XLM without changing the asset, and the host agrees.
+  const page = await visit(t, 1440, 900, async () => {
+    server.state.token = XLM_TOKEN;
+    return `worker=${encodeURIComponent(server.origin)}&token=${XLM_TOKEN}`;
+  });
+  await input(page).fill("Pay in the linked token");
+  await input(page).press("Enter");
+  await dialog(page).locator('input[type="checkbox"]').first().check();
+  await dialog(page).getByRole("button", { name: /^Lock .* USDC & send$/ }).click();
+  await refused(page, /Payment token CDLZFC3S\w+ is not the contract of USDC:GBBD47\w+ on this network/);
+});
+
 test("a top-up is refused when the host now charges in another token", async (t) => {
   const page = await visit(t);
   await send(page, "Open a channel");
