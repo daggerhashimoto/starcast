@@ -268,7 +268,7 @@ for (const [name, balance, message] of [
   test(`a connected wallet with ${name} is told what it needs and buys only on approval`, async (t) => {
     const address = Keypair.random().publicKey();
     const page = await visit(t, 1440, 900, wallets({ usdc: { [address]: balance }, freighter: address }));
-    await button(page, "Wallet menu").click();
+    await button(page, "Session wallet · Wallet menu").click();
     await button(dialog(page), "Freighter").click();
     await button(dialog(page), "Connect Freighter").click();
     await dialog(page).getByText(balance === null ? "No USDC" : "0.50").first().waitFor();
@@ -358,10 +358,12 @@ test("a chat saved before the move to USDC still recovers and settles in its own
   await page.locator(".sc-receipt").first().waitFor();
   // Its amounts are in XLM everywhere, including the receipt and the chat list.
   assert.match(await page.locator(".sc-receipt").first().innerText(), /XLM/);
-  await button(page, "Open chats").click();
-  await dialog(page).getByText(/^#\d+ · 1\.\d+ XLM left$/).waitFor();
-  assert.doesNotMatch(await dialog(page).innerText(), /\d USDC/);
-  await button(dialog(page), "Close panel").click();
+  const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+  await sidebar.getByText(/^#\d+ · 1\.\d+ XLM left$/).waitFor();
+  assert.doesNotMatch(await sidebar.innerText(), /\d USDC/);
+  const bar = page.locator(".sc-chat-bar");
+  await bar.getByRole("button", { name: /^Channel #\d+, 1\.\d+ XLM left$/ }).waitFor();
+  assert.doesNotMatch(await bar.innerText(), /\d USDC/);
   // Adding to it is refused (it is not a USDC channel); settling works as before.
   await button(page, "Top up").click();
   await dialog(page).getByText(/was opened in XLM\. .*Settle it/).waitFor();
@@ -369,13 +371,11 @@ test("a chat saved before the move to USDC still recovers and settles in its own
   await button(dialog(page), "Close panel").click();
 
   // A new chat pays in USDC. The total keeps the two tokens apart.
-  await button(page, "Open chats").first().click();
-  await button(dialog(page), "New chat").click();
+  await button(sidebar, "Start new chat").click();
   await page.getByText(/1\.\d+ XLM left in this tab/).waitFor();
   await send(page, "Opened after the move");
   await received(page);
-  await button(page, "Open chats").first().click();
-  await button(dialog(page), "New chat").click();
+  await button(sidebar, "Start new chat").click();
   const total = await page.getByText(/left in this tab/).innerText();
   assert.match(total, /1\.\d+ XLM/);
   assert.match(total, /1\.\d+ USDC/);

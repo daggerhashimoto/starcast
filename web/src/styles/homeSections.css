@@ -7,7 +7,7 @@
   width: min(100%, 565px);
   overflow-wrap: anywhere;
 }
-.sc-home-pane h2 {
+.sc-home-pane:not(:first-child) > h1 {
   font-size: clamp(38px, 3.55vw, 52px);
   line-height: 1.09;
   letter-spacing: -0.054em;
@@ -274,7 +274,7 @@ ol.sc-home-list li:not(:last-child)::after {
     --pane-small: 12px;
     font-size: 13.5px;
   }
-  .sc-home-pane h2 {
+  .sc-home-pane:not(:first-child) > h1 {
     font-size: clamp(28px, 7.8vw, 39px);
   }
   .sc-home-actions {
@@ -373,7 +373,7 @@ ol.sc-home-list li:not(:last-child)::after {
     line-height: 1.4;
     margin-top: 8px;
   }
-  .sc-home-pane h2 {
+  .sc-home-pane:not(:first-child) > h1 {
     font-size: 26px;
   }
   .sc-rate-unit {

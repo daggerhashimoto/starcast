@@ -35,7 +35,7 @@ check-web:
 	cd web && npm run build && npm run test:ui
 
 check-ml:
-	cd ml && uv run --frozen python test_vault_coordinator.py && uv run --frozen python test_mpp_server.py && uv run --frozen python test_bedrock_relay_server.py
+	cd ml && uv run --frozen python test_vault_coordinator.py && uv run --frozen python test_mpp_server.py && uv run --frozen python test_bedrock_relay_server.py && uv run --frozen python test_relay_upstreams.py
 
 check-scripts:
 	python3 -m py_compile scripts/audit_wasm_no_floats.py scripts/colab_qwen3_gateway.py scripts/deploy_testnet_stack.py scripts/e2e_live_testnet.py scripts/demo_mpp_streaming_testnet.py

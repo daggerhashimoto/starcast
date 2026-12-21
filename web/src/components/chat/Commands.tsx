@@ -7,6 +7,10 @@ import type { Navigation } from "./navigation";
 const modifier = /mac|iphone|ipad/i.test(navigator.platform) ? "⌘" : "Ctrl";
 export const commandKeys = modifier + " Shift K";
 
+export function shortcut(key: "K" | "O", shift = false) {
+  return modifier === "⌘" ? `${shift ? "⇧ " : ""}⌘ ${key}` : `Ctrl ${shift ? "Shift " : ""}${key}`;
+}
+
 interface Command {
   label: string;
   icon: IconName;
@@ -26,7 +30,7 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
       icon: "search",
       terms: "history find",
       keys: modifier + " K",
-      run: () => nav.show("history"),
+      run: nav.searchChats,
     },
     {
       label: "Chat settings",

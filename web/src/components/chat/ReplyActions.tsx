@@ -47,7 +47,7 @@ export function ReplyActions({
         <button
           key={label}
           type="button"
-          className="sc-icon-button sc-desktop-only sc-hint"
+          className={`sc-icon-button sc-hint ${icon === "again" ? "sc-regenerate" : "sc-full-action"}`}
           disabled={chat.busy && icon === "branch"}
           onClick={run}
           aria-label={label}
@@ -57,7 +57,7 @@ export function ReplyActions({
         </button>
       ))}
       <button
-        className="sc-icon-button sc-phone-only"
+        className="sc-icon-button sc-more-actions"
         aria-label="Reply actions"
         aria-haspopup="dialog"
         onClick={() => setDialog("actions")}

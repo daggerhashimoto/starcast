@@ -55,9 +55,7 @@ export function ModelDropdown({
     setOpen(false);
     setPendingSlot(null);
     setPendingRelayId(null);
-    if (returnFocus) {
-      requestAnimationFrame(() => triggerRef.current?.focus());
-    }
+    if (returnFocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
 
   const updatePlacement = useCallback(() => {
@@ -224,6 +222,11 @@ export function ModelDropdown({
               ? `${chat.activeModel.name} offline · Switch model`
               : `${chat.activeModel.name} · Switch model`
         }
+        onMouseDown={(event) => {
+          // WebKit can focus the surrounding pane on press. That dismisses
+          // the menu before the trigger's click and opens it again.
+          if (open) event.preventDefault();
+        }}
         onClick={() => {
           if (open) close(false);
           else {
@@ -236,7 +239,11 @@ export function ModelDropdown({
         {!compactIcon && <Icon name="model" size={19} />}
         <span className="sc-model-name">{chat.activeModel.shortName}</span>
         {(!home || offline || chat.isRelay) && (
-          <small className={offline || chat.slotMismatch ? "sc-offline" : undefined}>
+          <small
+            className={
+              home && offline ? "sr-only" : offline || chat.slotMismatch ? "sc-offline" : undefined
+            }
+          >
             {chat.slotMismatch ? (
               `Slot #${chat.slotMismatch.slot}`
             ) : offline ? (
@@ -244,7 +251,10 @@ export function ModelDropdown({
             ) : chat.checking ? (
               "Checking"
             ) : chat.isRelay ? (
-              "UNVERIFIED_RELAY"
+              <>
+                <span className="sc-desktop-only">UNVERIFIED_RELAY</span>
+                <span className="sc-phone-only">Relay</span>
+              </>
             ) : /abliterat/i.test(chat.activeModel.badge) ? (
               <>
                 <span className="sc-desktop-only">Abliterated</span>

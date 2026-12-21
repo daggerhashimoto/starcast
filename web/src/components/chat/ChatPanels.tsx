@@ -24,6 +24,7 @@ import { amount, ChatError } from "./Composer";
 import { ChatList } from "./ChatList";
 import { Commands } from "./Commands";
 import type { Navigation, Panel } from "./navigation";
+import { buildDefaultSystemPrompt, type SystemPromptMode } from "../../lib/systemPrompt";
 
 interface Props {
   chat: ChatController;
@@ -839,6 +840,15 @@ function Settings({ chat, nav, panel }: Props) {
   const [fraud, setFraud] = useState(chat.isRelay ? false : settings.fraud);
   const [layer, setLayer] = useState(String(Math.min(settings.layer, maxLayer)));
   const [row, setRow] = useState(String(Math.min(settings.row, maxRow)));
+  const [promptMode, setPromptMode] = useState<SystemPromptMode>(
+    settings.systemPromptMode ?? "default",
+  );
+  const [customPrompt, setCustomPrompt] = useState(settings.customSystemPrompt ?? "");
+  const defaultPromptPreview = buildDefaultSystemPrompt({
+    modelId: chat.isRelay ? chat.selectedRelayModel : chat.activeModel.modelId,
+    modelName: chat.activeModel.name,
+    provider: chat.isRelay ? chat.selectedRelaySpec?.provider : undefined,
+  });
   useEffect(() => {
     setLayer((prev) => (/^\d+$/.test(prev) && Number(prev) > maxLayer ? String(maxLayer) : prev));
     setRow((prev) => (/^\d+$/.test(prev) && Number(prev) > maxRow ? String(maxRow) : prev));
@@ -861,6 +871,8 @@ function Settings({ chat, nav, panel }: Props) {
       maxTokens: Number(limit),
       cadence,
       fraud: effectiveFraud,
+      systemPromptMode: promptMode,
+      customSystemPrompt: promptMode === "custom" ? customPrompt : settings.customSystemPrompt,
       ...(effectiveFraud ? { layer: Number(layer), row: Number(row) } : {}),
     });
   }
@@ -995,6 +1007,61 @@ function Settings({ chat, nav, panel }: Props) {
               Each signature records the running total. Signing more often leaves fewer tokens
               between updates.
             </p>
+          </div>
+          <div className="sc-stack">
+            <strong>System prompt</strong>
+            <div className="sc-choices">
+              {(
+                [
+                  ["default", "Starcast"],
+                  ["custom", "Custom"],
+                  ["off", "Off"],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={!editable}
+                  aria-pressed={promptMode === mode}
+                  onClick={() => setPromptMode(mode)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {promptMode === "default" && (
+              <>
+                <p className="sc-small">
+                  Anchors model identity, today’s date, and concise Markdown formatting (~95 tokens).
+                </p>
+                <details className="sc-disclosure sc-prompt-preview">
+                  <summary>Preview default prompt</summary>
+                  <pre>{defaultPromptPreview}</pre>
+                </details>
+              </>
+            )}
+            {promptMode === "custom" && (
+              <>
+                <textarea
+                  className="sc-sheet-textarea"
+                  aria-label="Custom system prompt"
+                  rows={4}
+                  maxLength={4000}
+                  disabled={!editable}
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                  placeholder="Write custom instructions for the model…"
+                />
+                <p className="sc-small">
+                  Sent as the system message before Turn 1. Leave blank to send no system message.
+                </p>
+              </>
+            )}
+            {promptMode === "off" && (
+              <p className="sc-small">
+                Raw model mode. Sends only your conversation messages with no system prompt.
+              </p>
+            )}
           </div>
           <div className="sc-settings-links">
             <PanelLink
@@ -1198,8 +1265,8 @@ export function ChatPanels(props: Props) {
       return <Commands chat={chat} nav={nav} />;
     case "history":
       return (
-        <Sheet title="Chats in this tab" icon="chats" onClose={close}>
-          <ChatList chat={chat} nav={nav} />
+        <Sheet title="Starcast" drawer onClose={close}>
+          <ChatList chat={chat} nav={nav} wallet={wallet} />
         </Sheet>
       );
     case "model":

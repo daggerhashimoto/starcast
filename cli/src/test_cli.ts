@@ -10532,6 +10532,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           voucherDelayMs?: number;
           finishReason?: string;
           overrideReceipt?: (rec: Record<string, unknown>) => Record<string, unknown>;
+          body?: Record<string, unknown>;
         },
       ) => {
         const p = await startStarcastProxy({
@@ -10543,6 +10544,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           noOnchain: true,
           logger: () => {},
         });
+        let sentToGateway = null as Record<string, unknown> | null;
         let vouchersPosted = 0;
         let vouchersPostedAfterReturn = 0;
         let returned = false;
@@ -10560,6 +10562,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
               );
             }
             if (String(url).endsWith("/api/mpp/stream")) {
+              sentToGateway = JSON.parse(String(init?.body)) as Record<string, unknown>;
               const sid = "pr4_reg_s1";
               const frames: string[] = [
                 `event: meta\ndata: ${JSON.stringify({ stream_id: sid, channel_id: 0, protocol: info.protocol, model_slot: info.model_slot, model_id: info.model_id, weights_root: info.weights_root, price_per_token_stroops: 1000, deposit_stroops: 50000000, voucher_cadence_tokens: 8, strict_vouchers: false, max_new_tokens: 512, privacy_tier: "OPEN_TIER", simulate_fraud: false })}\n\n`,
@@ -10635,7 +10638,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           const resp = await origFetch(`${p.baseUrl}/v1/chat/completions`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ stream: Boolean(opts?.stream), max_tokens: 512, messages: [{ role: "user", content: "Hi" }] }),
+            body: JSON.stringify({ stream: Boolean(opts?.stream), max_tokens: 512, messages: [{ role: "user", content: "Hi" }], ...opts?.body }),
           });
           const text = await resp.text();
           returned = true;
@@ -10643,7 +10646,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
             const delayMs = opts.voucherDelayMs;
             await new Promise((r) => setTimeout(r, delayMs + 50));
           }
-          return { status: resp.status, text, vouchersPosted, vouchersPostedAfterReturn };
+          return { status: resp.status, text, sentToGateway, vouchersPosted, vouchersPostedAfterReturn };
         } finally {
           globalThis.fetch = origFetch;
           await p.shutdown();
@@ -10703,6 +10706,63 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
       ]);
       assert.equal(rEmptyFn.status, 502);
       assert.equal(rEmptyFn.vouchersPosted, 0);
+
+      // Thinking goes to `reasoning_content`, never `content`. The receipt hash still covers both,
+      // so a paid (200) reply also proves that the split leaves voucher signing alone.
+      const thinkThenAnswer = [
+        { token_text: "Check the ", in_think: true },
+        { token_text: "file first.", in_think: true },
+        { token_text: "\n\nThe answer " },
+        { token_text: "is 42." },
+      ];
+      const readCall = { index: 0, id: "call_think", type: "function", function: { name: "read", arguments: '{"path":"a"}' } };
+      const thinkThenCall = [
+        { token_text: "Need the file.", in_think: true },
+        { token_text: "", tool_call_delta: readCall },
+      ];
+      const messageOf = (r: { text: string }) => (JSON.parse(r.text) as any).choices[0].message;
+      const deltasOf = (r: { text: string }): any[] =>
+        r.text
+          .split("\n\n")
+          .filter((l) => l.startsWith("data: {"))
+          .map((l) => JSON.parse(l.slice(6)).choices[0]?.delta ?? {});
+
+      const rThink = await runRawSseTurn(thinkThenAnswer);
+      assert.equal(rThink.status, 200, rThink.text);
+      assert.deepEqual(messageOf(rThink), {
+        role: "assistant",
+        content: "The answer is 42.",
+        reasoning_content: "Check the file first.",
+      });
+      const rThinkSse = await runRawSseTurn(thinkThenAnswer, { stream: true });
+      assert.deepEqual(deltasOf(rThinkSse), [
+        { role: "assistant", content: "" },
+        { reasoning_content: "Check the " },
+        { reasoning_content: "file first." },
+        { content: "\n\nThe answer " },
+        { content: "is 42." },
+        {},
+      ]);
+
+      const rThinkCall = await runRawSseTurn(thinkThenCall);
+      assert.equal(messageOf(rThinkCall).content, null);
+      assert.equal(messageOf(rThinkCall).reasoning_content, "Need the file.");
+      assert.equal(messageOf(rThinkCall).tool_calls[0].function.name, "read");
+      const rNoThink = await runRawSseTurn([{ token_text: "Plain." }]);
+      assert.deepEqual(messageOf(rNoThink), { role: "assistant", content: "Plain." });
+      assert.ok(!("reasoning_effort" in rNoThink.sentToGateway!));
+
+      for (const [sent, forwarded] of [["low", "low"], ["High", "high"], ["xhigh", "max"], ["max", "max"], ["auto", undefined], [null, undefined]]) {
+        const r = await runRawSseTurn([{ token_text: "ok" }], { body: { reasoning_effort: sent } });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(r.sentToGateway!.reasoning_effort, forwarded, `reasoning_effort ${sent}`);
+      }
+      for (const bad of ["none", "minimal", "", 3]) {
+        const r = await runRawSseTurn([{ token_text: "ok" }], { body: { reasoning_effort: bad } });
+        assert.equal(r.status, 400);
+        assert.match(r.text, /'reasoning_effort' must be/);
+        assert.equal(r.sentToGateway, null, "nothing is billed for an effort the relays refuse");
+      }
 
       // P2-6, P2-7, P2-8 (proxy): Privacy Guard tools/metadata/stop, >16MiB & /v1/mpp/* 413, tool_choice/parameters validation
       const p = await startStarcastProxy({
@@ -11177,20 +11237,20 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(snap.verification_mode, "unverified_relay");
       assert.equal(snap.supports_opml_dispute, false);
       assert.equal(snap.bedrock_region, "eu-north-1");
-      assert.ok(Array.isArray(snap.advertised_models) && snap.advertised_models.includes("deepseek-v3.2"));
+      assert.ok(Array.isArray(snap.advertised_models) && snap.advertised_models.includes("glm-5"));
 
       const modelsResp = await fetch(`${p.baseUrl}/v1/models`);
       assert.equal(modelsResp.status, 200);
       const modelsBody = (await modelsResp.json()) as any;
       const modelIds = modelsBody.data.map((m: any) => m.id);
       assert.ok(modelIds.includes("gpt-oss-120b"));
-      assert.ok(modelIds.includes("deepseek-v3.2"));
-      assert.ok(modelIds.includes("claude-sonnet-5-5"));
+      assert.ok(modelIds.includes("glm-5"));
+      assert.ok(modelIds.includes("claude-sonnet-4-6"));
       assert.ok(modelIds.includes("starcast"));
-      const dsEntry = modelsBody.data.find((m: any) => m.id === "deepseek-v3.2");
-      assert.equal(dsEntry.starcast.bedrock_model_id, "deepseek.v3.2");
-      assert.equal(dsEntry.starcast.verification_mode, "unverified_relay");
-      assert.equal(dsEntry.starcast.supports_opml_dispute, false);
+      const glmEntry = modelsBody.data.find((m: any) => m.id === "glm-5");
+      assert.equal(glmEntry.starcast.bedrock_model_id, "zai.glm-5");
+      assert.equal(glmEntry.starcast.verification_mode, "unverified_relay");
+      assert.equal(glmEntry.starcast.supports_opml_dispute, false);
 
       // 19b. Turn 1: non-streaming request routed to `nova-lite` (returns prompt_tokens_details.cached_tokens)
       const r1 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
@@ -11211,16 +11271,16 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       assert.equal(b1.starcast.bedrock_model_id, "amazon.nova-lite-v1:0");
       assert.ok(b1.usage.prompt_tokens_details?.cached_tokens > 0);
 
-      // 19c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `deepseek.v3.2`
+      // 19c. Turn 2 on SAME channel: streaming request routed via raw Bedrock ID `zai.glm-5`
       const r2 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "deepseek.v3.2",
+          model: "zai.glm-5",
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: 32,
-          messages: [{ role: "user", content: "Stream via DeepSeek V3.2." }],
+          messages: [{ role: "user", content: "Stream via GLM-5." }],
         }),
       });
       assert.equal(r2.status, 200);
@@ -11230,18 +11290,18 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
         .split("\n\n")
         .filter((l) => l.startsWith("data: ") && !l.includes("[DONE]"))
         .map((l) => JSON.parse(l.slice(6)));
-      assert.ok(chunks2.every((c) => c.model === "deepseek-v3.2"), `expected normalized alias in all chunks, got ${chunks2.map((c) => c.model)}`);
+      assert.ok(chunks2.every((c) => c.model === "glm-5"), `expected normalized alias in all chunks, got ${chunks2.map((c) => c.model)}`);
       const usageChunk2 = chunks2.find((c) => c.usage);
       assert.ok(usageChunk2 && usageChunk2.starcast.verification_mode === "unverified_relay");
-      assert.equal(usageChunk2.starcast.bedrock_model_id, "deepseek.v3.2");
+      assert.equal(usageChunk2.starcast.bedrock_model_id, "zai.glm-5");
       assert.ok(usageChunk2.starcast.cumulative_tokens > b1.starcast.cumulative_tokens);
 
-      // 19d. Turn 3 on SAME channel: tool calling on `claude-sonnet-5-5`
+      // 19d. Turn 3 on SAME channel: tool calling on `claude-sonnet-4-6`
       const r3 = await fetch(`${p.baseUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-4-6",
           stream: false,
           max_tokens: 48,
           tools: [
@@ -11259,7 +11319,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       });
       assert.equal(r3.status, 200);
       const b3 = (await r3.json()) as any;
-      assert.equal(b3.model, "claude-sonnet-5-5");
+      assert.equal(b3.model, "claude-sonnet-4-6");
       assert.equal(b3.choices[0].finish_reason, "tool_calls");
       assert.equal(b3.choices[0].message.tool_calls[0].function.name, "read");
 
@@ -11337,19 +11397,19 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       await p.shutdown();
     }
 
-    // 19h. CLI commands (`starcast info` & `starcast stream --model deepseek-v3.2 --no-onchain`)
+    // 19h. CLI commands (`starcast info` & `starcast stream --model glm-5 --no-onchain`)
     const infoCli = await runCli(["info", "--provider", gatewayUrl, "--no-onchain"]);
     assert.equal(infoCli.code, 0, infoCli.stderr);
     assert.ok(infoCli.stderr.includes("UNVERIFIED_RELAY"));
     assert.ok(infoCli.stderr.includes("eu-north-1"));
-    assert.ok(infoCli.stderr.includes("deepseek-v3.2"));
+    assert.ok(infoCli.stderr.includes("glm-5"));
 
     const streamCli = await runCli([
       "stream",
       "--provider",
       gatewayUrl,
       "--model",
-      "deepseek-v3.2",
+      "glm-5",
       "--no-onchain",
       "--max-tokens",
       "12",
@@ -11357,8 +11417,8 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       "Hello Bedrock CLI",
     ]);
     assert.equal(streamCli.code, 0, streamCli.stderr);
-    assert.ok(streamCli.stdout.includes("[deepseek-v3.2]"));
-    assert.ok(streamCli.stderr.includes("deepseek.v3.2"));
+    assert.ok(streamCli.stdout.includes("[glm-5]"));
+    assert.ok(streamCli.stderr.includes("zai.glm-5"));
 
     const fraudCli = await runCli([
       "stream",
@@ -11598,7 +11658,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
     ["-m", "uvicorn", "bedrock_relay_server:app", "--host", "127.0.0.1", "--port", String(bedrockPort)],
     {
       cwd: ML_DIR,
-      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", STARCAST_BEDROCK_REGION: "eu-north-1" },
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", STARCAST_BEDROCK_REGION: "eu-north-1", MPP_MAX_NEW_TOKENS_CAP: "16384" },
       stdio: ["ignore", "ignore", "ignore"],
     },
   );
@@ -11678,6 +11738,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       throw new Error("getOpmlModel must not be called for UNVERIFIED_RELAY");
     };
     const seenMaxNewTokens: number[] = [];
+    let advertisedGatewayCap = 16384;
     globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       if (String(url).endsWith("/api/mpp/info")) {
         const resp = await origFetch(url, init);
@@ -11685,6 +11746,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
         info.models = info.models.map((m: any) =>
           m.id === "nova-lite" ? { ...m, supports_tools: false, max_output_tokens: 5120 } : m,
         );
+        info.max_new_tokens_cap = advertisedGatewayCap;
         return Response.json(info);
       }
       if (String(url).endsWith("/api/mpp/stream") && init?.body) {
@@ -11729,19 +11791,34 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       assert.equal(((await rNoTools.json()) as any).error.code, "tools_unsupported");
       assert.equal(seenMaxNewTokens.length, 0, "must not pay for unsupported tool model");
 
-      // nova-lite capped at 5120 even when client asks 8000; deepseek-v3.2 allows 8192
-      await origFetch(`${multiProxy.baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "nova-lite", max_tokens: 8000, messages: [{ role: "user", content: "Hi" }] }),
+      // nova-lite capped at 5120 even when client asks 8000; glm-5 allows 8192
+      const askFor8000 = async (baseUrl: string, model: string) => {
+        const res = await origFetch(`${baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, max_tokens: 8000, messages: [{ role: "user", content: "Hi" }] }),
+        });
+        assert.equal(res.status, 200, await res.text());
+        return seenMaxNewTokens.at(-1);
+      };
+      assert.equal(await askFor8000(multiProxy.baseUrl, "nova-lite"), 5120, "nova-lite must clamp max_tokens to per-model 5120");
+      assert.equal(await askFor8000(multiProxy.baseUrl, "glm-5"), 8000, "glm-5 must allow per-model 8000 (<= 8192)");
+
+      // The gateway refuses more than its own cap whatever the model could write.
+      advertisedGatewayCap = 4096;
+      const cappedProxy = await startStarcastProxy({
+        providerUrl: bedrockUrl,
+        host: "127.0.0.1",
+        port: 0,
+        budgetUsdc: 50,
+        noOnchain: true,
+        logger: () => {},
       });
-      await origFetch(`${multiProxy.baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: "deepseek-v3.2", max_tokens: 8000, messages: [{ role: "user", content: "Hi" }] }),
-      });
-      assert.equal(seenMaxNewTokens[0], 5120, "nova-lite must clamp max_tokens to per-model 5120");
-      assert.equal(seenMaxNewTokens[1], 8000, "deepseek-v3.2 must allow per-model 8000 (<= 8192)");
+      try {
+        assert.equal(await askFor8000(cappedProxy.baseUrl, "glm-5"), 4096);
+      } finally {
+        await cappedProxy.shutdown();
+      }
     } finally {
       await multiProxy.shutdown();
     }
@@ -12354,7 +12431,7 @@ print("PY_V2_OK")
           const info = (await resp.json()) as any;
           info.price_per_token_stroops = 1000;
           info.models = info.models.map((m: any) =>
-            m.id === "deepseek-v3.2"
+            m.id === "glm-5"
               ? { ...m, price_per_token_stroops: 5000 }
               : { ...m, price_per_token_stroops: 1000 },
           );
@@ -12374,7 +12451,7 @@ print("PY_V2_OK")
       await assert.rejects(
         () =>
           sCap.runTurn({
-            model: "deepseek-v3.2",
+            model: "glm-5",
             messages: [{ role: "user", content: "Hi" }],
             maxTokens: 8,
           }),
@@ -12393,11 +12470,11 @@ print("PY_V2_OK")
       await assert.rejects(
         () =>
           sOpenLow.runTurn({
-            model: "deepseek-v3.2",
+            model: "glm-5",
             messages: [{ role: "user", content: "Hi" }],
             maxTokens: 8,
           }),
-        /below model "deepseek-v3.2" price \(0\.0005 USDC\/token \(\$500 per 1M tokens\)\)/,
+        /below model "glm-5" price \(0\.0005 USDC\/token \(\$500 per 1M tokens\)\)/,
       );
       await sOpenLow.close();
 
@@ -14351,11 +14428,13 @@ async function testVaultProxy(): Promise<void> {
       assert.equal(reply.usage.completion_tokens, 10);
       assert.equal(reply.starcast.tier, "opml_verified");
       assert.equal(reply.starcast.vault_id, 1);
-      const stream = await request("POST", "/v1/chat/completions", chat("mini", { stream: true }));
+      const stream = await request("POST", "/v1/chat/completions", chat("mini", { stream: true, reasoning_effort: "xhigh" }));
       assert.equal(stream.headers.get("x-starcast-vault-id"), "1");
       const sse = await stream.text();
       assert.match(sse, /"tier":"unverified_relay"/);
       assert.match(sse, /data: \[DONE\]\n\n$/);
+      assert.equal(tierA.streams.at(-1)!.reasoning_effort, undefined);
+      assert.equal(tierB.streams.at(-1)!.reasoning_effort, "max");
 
       const status = (await (await request("GET", "/v1/mpp/vault")).json()) as any;
       assert.equal(status.balance.available_usdc, "2");

@@ -43,6 +43,7 @@ import {
   type MppErrorEvent,
   type MppMetaEvent,
   type MppProviderInfo,
+  type MppReasoningEffort,
   type MppReceiptEvent,
   type MppTokenEvent,
   type MppToolCall,
@@ -492,17 +493,18 @@ export function findAdvertisedModel(
 /** Most tokens one reply may have when a model states no limit of its own. */
 export function providerMaxNewTokens(info: MppProviderInfo): number {
   const cap = info.max_new_tokens_cap;
-  return typeof cap === "number" && Number.isInteger(cap) && cap >= 1 ? Math.min(cap, 16384) : 2048;
+  return typeof cap === "number" && Number.isInteger(cap) && cap >= 1 ? Math.min(cap, MAX_REPLY_TOKENS) : 2048;
 }
 
+/** A gateway refuses more than its own cap, even for a model that could write more. */
 export function modelMaxOutputTokens(
   matched: MppAdvertisedModel | undefined,
-  fallback: number,
+  gatewayCap: number,
 ): number {
-  const rawCap = matched?.max_output_tokens;
-  return typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1
-    ? Math.min(rawCap, 16384)
-    : fallback;
+  const modelCap = matched?.max_output_tokens;
+  return typeof modelCap === "number" && Number.isInteger(modelCap) && modelCap >= 1
+    ? Math.min(modelCap, gatewayCap)
+    : gatewayCap;
 }
 
 export function modelPricePerTokenStroops(
@@ -588,6 +590,7 @@ export interface SessionTurnRequest {
   temperature?: number;
   topP?: number;
   stop?: string | string[];
+  reasoningEffort?: MppReasoningEffort;
   maxTokens?: number;
   simulateFraud?: boolean;
   fraudLayer?: number;
@@ -3503,6 +3506,7 @@ export class MppChannelSession {
           temperature: req.temperature,
           topP: req.topP,
           stop: req.stop,
+          reasoningEffort: req.reasoningEffort,
           channelId: Number(channelId),
           clientEd25519PkHex: this.clientEd25519PkHex,
           depositStroops: Number(this.depositStroops),

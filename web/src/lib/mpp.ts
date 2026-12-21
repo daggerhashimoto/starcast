@@ -644,6 +644,7 @@ export async function fetchRelayModels(
           max_output_tokens?: number;
           supports_tools?: boolean;
           supports_prompt_caching?: boolean;
+          supports_reasoning_effort?: boolean;
           price_per_token_stroops?: number;
           verification_mode?: string;
         };
@@ -658,13 +659,14 @@ export async function fetchRelayModels(
         id: item.id,
         alias: item.id,
         bedrock_model_id: sc?.bedrock_model_id,
-        provider: item.owned_by?.replace(/^starcast-bedrock-/i, ""),
+        provider: item.owned_by?.replace(/^starcast-(?:bedrock-)?/i, ""),
         access_type: sc?.access_type,
         region: sc?.bedrock_region,
         max_context_tokens: sc?.max_context_tokens,
         max_output_tokens: sc?.max_output_tokens,
         supports_tools: sc?.supports_tools,
         supports_prompt_caching: sc?.supports_prompt_caching,
+        supports_reasoning_effort: sc?.supports_reasoning_effort,
         price_per_token_stroops: sc?.price_per_token_stroops,
         verification_mode: sc?.verification_mode,
       });
@@ -903,6 +905,7 @@ export interface StreamMppInferenceParams {
   fraudLayer: number;
   fraudRow: number;
   fraudDeltaQ10: number;
+  reasoningEffort?: "low" | "medium" | "high" | "max";
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
@@ -1002,6 +1005,7 @@ export async function streamMppInference(
         fraud_layer: params.fraudLayer,
         fraud_row: params.fraudRow,
         fraud_delta_q10: params.fraudDeltaQ10,
+        ...(params.reasoningEffort ? { reasoning_effort: params.reasoningEffort } : {}),
       }),
       signal: controller.signal,
     });

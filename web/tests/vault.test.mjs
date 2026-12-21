@@ -194,15 +194,25 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   assert.equal(funded.opens, 0);
   assert.equal(server.state.challenges.length, 0);
   const bar = page.locator(".sc-chat-bar");
-  await button(bar, "This chat cost 0.0010 USDC").waitFor();
+  await button(bar, "This chat cost 0.0010 USDC · OPML Verified").waitFor();
   await bar.getByText("OPML Verified", { exact: true }).waitFor();
   await button(page, "Vault · 4.99 USDC").waitFor();
+  const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+  const active = sidebar.locator('[aria-current="true"]');
+  await active.getByText("Vault · 0.0010 USDC", { exact: true }).waitFor();
+  await active.getByText(/Qwen3/).waitFor();
+  await message(page).fill("Keep this vault draft");
+  assert.equal(await sidebar.getByRole("heading", { name: "Drafts" }).count(), 0);
+  await button(sidebar, "Collapse sidebar").click();
+  await button(bar, "Vault · 4.99 USDC").waitFor();
+  await button(bar, "Open sidebar").click();
+  assert.equal(await message(page).inputValue(), "Keep this vault draft");
   assert.equal(await button(page, "Settle").count(), 0);
   assert.equal(await page.getByText(/before you close|settle before/i).count(), 0);
   await fits(page);
   await capture(page, "vault-chat");
 
-  await button(bar, "Start new chat").click();
+  await button(page.locator(".sc-sidebar"), "Start new chat").click();
   await button(page, "Models & pricing").click();
   const pricing = page.getByRole("region", { name: "Models & pricing" });
   await button(pricing, "Vault balance · 4.999 USDC").waitFor();
@@ -214,7 +224,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await ask(page, "And on a relay?");
   await received(page);
   assert.equal(await dialog(page).count(), 0);
-  await button(bar, "This chat cost 0.0025 USDC").waitFor();
+  await button(bar, "This chat cost 0.0025 USDC · Unverified Relay").waitFor();
   await bar.getByText("Unverified Relay", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -222,7 +232,9 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await pickModel(page, /Qwen3 30B/);
   await ask(page, "Switch back.");
   await received(page, 2);
-  await button(bar, "This chat cost 0.0035 USDC").waitFor();
+  await button(bar, "This chat cost 0.0035 USDC · Part unverified").waitFor();
+  await active.getByText("Vault · 0.0035 USDC", { exact: true }).waitFor();
+  await sidebar.getByText("Vault · 0.0010 USDC", { exact: true }).waitFor();
   await bar.getByText("Part unverified", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -286,7 +298,7 @@ test("a lease renews silently at 80% use, and the old one is released", async (t
     vault.vouchers.filter((v) => v.lease_id === second.lease_id).map((v) => v.voucher_seq),
     [1, 2, 3, 4],
   );
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC · OPML Verified").waitFor();
 });
 
 test("top-up takes one click, and withdrawal returns everything when all providers are online", async (t) => {
@@ -294,7 +306,7 @@ test("top-up takes one click, and withdrawal returns everything when all provide
   const { vault } = server.state;
   server.state.reply = "One two three four five six seven eight nine ten.";
   await fundWithFirstMessage(page);
-  await button(page, "Wallet menu").click();
+  await button(page, "Session wallet · Wallet menu").click();
   await dialog(page).getByText(/This key owns your vault/).waitFor();
   assert.equal(await button(dialog(page), "New session key").count(), 0);
   await button(dialog(page), "Close panel").click();
@@ -550,7 +562,7 @@ test("another chat never pays on a lease that has an open mismatch", async (t) =
   const [suspect] = vault.leases;
   const signed = vault.vouchers.filter((v) => v.lease_id === suspect.lease_id).length;
   // A later honest voucher on this lease would let the provider claim without a dispute.
-  await button(page.locator(".sc-chat-bar"), "Start new chat").click();
+  await button(page.locator(".sc-sidebar"), "Start new chat").click();
   await ask(page, "An honest reply");
   await received(page);
   assert.equal(vault.leases.length, 2);
@@ -665,7 +677,7 @@ test("a reload keeps the vault, its lease and voucher numbers, with nothing secr
   await fundWithFirstMessage(page);
   await page.reload();
   await received(page);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 USDC").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 USDC · OPML Verified").waitFor();
   await ask(page, "Still here?");
   await received(page, 2);
   assert.equal(vault.leases.length, 1);
@@ -752,7 +764,7 @@ test("a higher token rate needs one approval and never charges the vault first",
   await received(page, 2);
   await ask(page, "And again");
   await received(page, 3);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 USDC").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 USDC · OPML Verified").waitFor();
   assert.deepEqual(
     server.state.streams.map((s) => s.price_per_token_stroops),
     [1000, 1200, 1200],
@@ -857,6 +869,13 @@ for (const width of [375, 320])
   test(`the vault pill, chat bar and drawer fit a ${width}px phone`, async (t) => {
     const page = await openVaultApp(t, { width, height: 740 });
     await fits(page);
+    const network = button(page, "Stellar Testnet");
+    const target = await network.boundingBox();
+    assert.ok(target.width >= 44 && target.height >= 44);
+    assert.ok(target.x + target.width <= (await pill(page).boundingBox()).x);
+    await network.tap();
+    await button(dialog(page), "Save and check").waitFor();
+    await button(dialog(page), "Close panel").tap();
     await capture(page, "vault-home");
     await fundWithFirstMessage(page, "Does it fit?");
     await button(page, "Vault · 4.99 USDC").waitFor();

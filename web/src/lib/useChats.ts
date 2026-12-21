@@ -22,6 +22,7 @@ import {
   resolveModelWorkerUrl,
   type ModelDescriptor,
 } from "../config/models";
+import { resolveSystemPrompt } from "./systemPrompt";
 import {
   assertHostPaymentToken,
   ContextLengthError,
@@ -127,7 +128,7 @@ export interface Conversation {
   id: number;
   uid: string;
   name: string;
-  context: Pick<ChatTurn, "prompt" | "answer" | "modelSlot" | "modelLabel">[];
+  context: Pick<ChatTurn, "prompt" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel">[];
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
@@ -152,6 +153,10 @@ export interface Conversation {
 
 function isChatClosed(chat: Conversation): boolean {
   return Boolean(chat.settlement?.result || chat.expiredRefund);
+}
+
+export function hasOpenChannel(chat: Conversation): boolean {
+  return !!chat.channel && !isChatClosed(chat);
 }
 
 function modelQuoteKey(workerUrl: string, slot: number, relayModel?: string) {
@@ -269,6 +274,8 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
     context.push({
       prompt: turn.prompt,
       answer: turn.answer,
+      ...(turn.thinking ? { thinking: turn.thinking } : {}),
+      ...(turn.thinkingMs !== undefined ? { thinkingMs: turn.thinkingMs } : {}),
       ...(turn.modelSlot !== undefined ? { modelSlot: turn.modelSlot } : {}),
       ...(turn.modelLabel ? { modelLabel: turn.modelLabel } : {}),
     });
@@ -334,7 +341,7 @@ export function useChats(props: ChatOptions) {
   const locked = useRef(false);
   const activeStream = useRef("");
   const streamAbortRef = useRef<AbortController | null>(null);
-  const unsettled = chats.filter((c) => c.channel && !isChatClosed(c)).length;
+  const unsettled = chats.filter(hasOpenChannel).length;
   const closed = isChatClosed(chat);
   const vault = useVault({
     config: props.config,
@@ -398,7 +405,17 @@ export function useChats(props: ChatOptions) {
     if (!isRelay) return [];
     const fromV1 = activeEndpointProbe?.v1Models ?? [];
     const fromInfo = endpointInfo?.models ?? [];
-    if (fromV1.length > 0) return fromV1;
+    if (fromV1.length > 0) {
+      if (fromInfo.length === 0) return fromV1;
+      const infoById = new Map(fromInfo.map((m) => [m.id, m]));
+      return fromV1.map((m) => {
+        if (m.supports_reasoning_effort !== undefined) return m;
+        const fallback = infoById.get(m.id);
+        return fallback?.supports_reasoning_effort !== undefined
+          ? { ...m, supports_reasoning_effort: fallback.supports_reasoning_effort }
+          : m;
+      });
+    }
     if (fromInfo.length > 0) return fromInfo;
     if (endpointInfo?.model_id) {
       return [
@@ -635,8 +652,26 @@ export function useChats(props: ChatOptions) {
       ? selectedRelaySpec.max_output_tokens
       : undefined;
   const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  const systemPrompt = useMemo(
+    () =>
+      resolveSystemPrompt(settings.systemPromptMode, settings.customSystemPrompt, {
+        modelId: isRelay ? selectedRelayModel : activeModel.modelId,
+        modelName: activeModel.name,
+        provider: isRelay ? selectedRelaySpec?.provider : undefined,
+      }),
+    [
+      settings.systemPromptMode,
+      settings.customSystemPrompt,
+      isRelay,
+      selectedRelayModel,
+      selectedRelaySpec?.provider,
+      activeModel.modelId,
+      activeModel.name,
+    ],
+  );
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
+    if (systemPrompt) history.push({ role: "system", content: systemPrompt });
     for (const turn of transcript(chat)) {
       history.push(
         { role: "user", content: turn.prompt },
@@ -644,7 +679,7 @@ export function useChats(props: ChatOptions) {
       );
     }
     return [...history, { role: "user" as const, content: draft.trim() }];
-  }, [turns, chat.context, draft]);
+  }, [systemPrompt, turns, chat.context, draft]);
   const findings = useMemo(
     () => (busy ? [] : scanPromptForSecrets(messages.map((m) => m.content).join("\n"))),
     [messages, busy],
@@ -840,7 +875,7 @@ export function useChats(props: ChatOptions) {
   }
   function removeChat(id: number) {
     const removed = chats.find((c) => c.id === id);
-    if (locked.current || !removed || (removed.channel && !isChatClosed(removed))) return;
+    if (locked.current || !removed || hasOpenChannel(removed)) return;
     readingPositions.current.delete(removed.uid);
     setOverride(false);
     const rest = chats.filter((c) => c.id !== id);
@@ -1402,6 +1437,8 @@ export function useChats(props: ChatOptions) {
     isRelay,
     relayModels,
     selectedRelayModel,
+    selectedRelaySpec,
+    supportsEffort: Boolean(isRelay && selectedRelaySpec?.supports_reasoning_effort),
     maxTokensCap,
     slotMismatch,
     modelOptions,

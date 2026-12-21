@@ -37,7 +37,13 @@ import {
   type ProxyHttpOptions,
   type VaultProxyServerOptions,
 } from "./proxy.js";
-import { PROXY_TTL_LEDGERS, errorMessage, isUnverifiedRelayProvider } from "./session.js";
+import {
+  PROXY_TTL_LEDGERS,
+  errorMessage,
+  isUnverifiedRelayProvider,
+  modelMaxOutputTokens,
+  providerMaxNewTokens,
+} from "./session.js";
 import {
   SorobanCallError,
   StellarMppClient,
@@ -274,7 +280,7 @@ ${c.bold("STREAM OPTIONS")}
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
   --budget <usdc>           Max USDC locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetUsdc})
   --max-price <units>       Refuse providers charging more per token, in units of 0.0000001 USDC
-  --max-tokens <n>          Maximum tokens to generate, 1..16384 (clamped to model cap; default: ${TESTNET_DEFAULTS.defaultMaxTokens})
+  --max-tokens <n>          Maximum tokens to generate, 1..${MAX_REPLY_TOKENS} (clamped to model cap; default: ${TESTNET_DEFAULTS.defaultMaxTokens})
   --cadence <n>             Tokens per off-chain Ed25519 voucher (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
   --strict-vouchers         Require server-side pause until each cumulative voucher verifies
   --simulate-fraud          Inject bait-and-switch fault, run 5-round P25 Poseidon2 bisection,
@@ -722,8 +728,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     ? Math.trunc(getNumberFlag(flags, "fraud-delta", 500))
     : undefined;
 
-  if (maxTokens < 1 || maxTokens > 16384) {
-    throw new Error("--max-tokens must be between 1 and 16384.");
+  if (maxTokens < 1 || maxTokens > MAX_REPLY_TOKENS) {
+    throw new Error(`--max-tokens must be between 1 and ${MAX_REPLY_TOKENS}.`);
   }
   if (cadence < 1 || cadence > 128) {
     throw new Error("--cadence must be between 1 and 128.");
@@ -770,11 +776,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
             m.bedrock_model_id === requestedModel,
         )
       : undefined;
-    const rawCap = matchedModel?.max_output_tokens ?? info.max_new_tokens_cap;
-    const advertisedCap =
-      typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1
-        ? Math.min(rawCap, 16384)
-        : 2048;
+    const advertisedCap = modelMaxOutputTokens(matchedModel, providerMaxNewTokens(info));
     if (effectiveMaxTokens > advertisedCap) {
       log(
         c.yellow(
@@ -1542,8 +1544,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
 function parseMaxTokensDefault(flags: Map<string, string | boolean>): number {
   const maxTokens = Math.trunc(getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens));
-  if (maxTokens < 1 || maxTokens > 16384) {
-    throw new Error("--max-tokens must be between 1 and 16384.");
+  if (maxTokens < 1 || maxTokens > MAX_REPLY_TOKENS) {
+    throw new Error(`--max-tokens must be between 1 and ${MAX_REPLY_TOKENS}.`);
   }
   return maxTokens;
 }

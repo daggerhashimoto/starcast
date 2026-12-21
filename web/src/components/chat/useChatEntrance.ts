@@ -72,12 +72,15 @@ export function useChatEntrance(inChat: boolean, chat: ChatController) {
       ],
       timing,
     );
-    // The two-row phone controls become one row. Counter the height change
-    // on the inner labels so the text keeps its proportions during the slide.
+    // The dock changes the width as well as the height. Counter-scale the
+    // contents so the type and icons stay in proportion while the rim moves.
     const labels = Array.from(box.querySelectorAll<HTMLElement>(".sc-entry > *, .sc-terms"));
     const labelMotion = labels.map((el) =>
       el.animate(
-        Array.from({ length: 7 }, (_, i) => ({ scale: `1 ${1 / (sy + ((1 - sy) * i) / 6)}` })),
+        Array.from({ length: 7 }, (_, i) => {
+          const t = i / 6;
+          return { scale: `${1 / (sx + (1 - sx) * t)} ${1 / (sy + (1 - sy) * t)}` };
+        }),
         timing,
       ),
     );
@@ -97,5 +100,5 @@ export function useChatEntrance(inChat: boolean, chat: ChatController) {
     };
   }, [origin, departure]);
 
-  return { depart, departure, footer };
+  return { inChat, depart, departure, footer };
 }

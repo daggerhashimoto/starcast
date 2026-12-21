@@ -2,39 +2,62 @@
 
 FastAPI streaming gateways for:
 - **Tier A (`OPEN_TIER`, verifiable):** vLLM activation capture extension and Protocol 25 BN254 Poseidon2 prover for Model Slot #3 (`Qwen/Qwen3-30B-A3B-Instruct-2507`).
-- **Tier B (`UNVERIFIED_RELAY`, multi-model):** Amazon Bedrock ConverseStream relay serving allowlisted models in the project's selected Region (`eu-north-1`) over the same Stellar Protocol 30 MPP payment channel wire protocol (without `opml-judge` fraud proofs).
+- **Tier B (`UNVERIFIED_RELAY`, multi-model):** Multi-provider relay serving direct first-party frontier lab APIs (OpenAI, Anthropic, xAI, DeepSeek, Google Gemini), custom self-hosted OpenAI-compatible GPU servers, and/or Amazon Bedrock ConverseStream over the same Stellar Protocol 30 MPP payment channel and Unified Vault wire protocol (without `opml-judge` fraud proofs).
 
 ## Files
 
 - `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
-- `bedrock_relay_server.py`: Tier B (`UNVERIFIED_RELAY`) Amazon Bedrock ConverseStream multi-model MPP gateway (`eu-north-1`).
-- `bedrock_catalog.py`: Curated allowlist of verified `eu-north-1` ON_DEMAND foundation models and `eu.*` cross-Region inference profiles, with alias/ID resolution and env/JSON override support.
+- `bedrock_relay_server.py` (and launcher alias `tier_b_relay_server.py`): Tier B (`UNVERIFIED_RELAY`) multi-provider MPP & Unified Vault gateway supporting direct lab APIs, custom OpenAI-compatible servers, and Amazon Bedrock ConverseStream.
+- `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
+- `bedrock_catalog.py`: Curated allowlist and USDC margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
 - `poseidon2_bn254.py`: Reference BN254 Poseidon2 hash and Merkle verifier matching `contracts/opml-judge` bit for bit.
 - `test_mpp_server.py`: Local CPU integration test suite for Tier A (`MPP_MOCK_MODE=1`).
 - `test_bedrock_relay_server.py`: Offline unit and integration test suite for Tier B Amazon Bedrock relay.
+- `test_relay_upstreams.py`: Offline unit and live local HTTP/SSE integration test suite for direct-API upstreams (OpenAI-compat, Anthropic `2026-10-21`, mixed-lab Unified Vault leases, SSRF/redirect/secret hardening).
 - `test_vault_coordinator.py`: Offline tests for the vault wire formats and Coordinator, and the vault scenario that both gateway suites run.
 - `verify_qwen_mpp_chat.py`: Live multi-turn gateway verification script for a running GPU provider URL.
 
 ## Run local CPU tests
 
-No GPU, model weights, or live AWS calls are required.
+No GPU, model weights, or live API/AWS calls are required.
 
 ```bash
 uv sync
 uv run python test_mpp_server.py
 uv run python test_bedrock_relay_server.py
+uv run python test_relay_upstreams.py
 uv run python test_vault_coordinator.py
 ```
 
-## Run the Amazon Bedrock Tier B relay
+## Run the Tier B multi-provider relay (Direct APIs & Bedrock)
 
 Offline mock mode:
 
 ```bash
-MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 --port 8090
+MPP_MOCK_MODE=1 uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
+```
+
+Live direct first-party lab APIs (zero AWS setup required — export whichever lab keys you have):
+
+```bash
+OPENAI_API_KEY=sk-... \
+ANTHROPIC_API_KEY=sk-ant-... \
+XAI_API_KEY=xai-... \
+DEEPSEEK_API_KEY=sk-... \
+GEMINI_API_KEY=AIza... \
+  uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
+```
+
+Live custom self-hosted OpenAI-compatible GPU server (vLLM / SGLang / Modal / RunPod):
+
+```bash
+STARCAST_CUSTOM_OPENAI_BASE_URL=https://my-gpu.example.com/v1 \
+STARCAST_CUSTOM_OPENAI_MODELS="qwen3-coder=Qwen/Qwen3-Coder-Next" \
+STARCAST_CUSTOM_OPENAI_API_KEY=optional-token \
+  uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
 ```
 
 Live AWS Bedrock (`eu-north-1`, using `aws login` profile `starcast`):
@@ -45,10 +68,14 @@ AWS_PROFILE=starcast STARCAST_BEDROCK_REGION=eu-north-1 \
 ```
 
 Optional environment variables:
-- `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or Bedrock model ID (default: `gpt-oss-120b`)
-- `STARCAST_BEDROCK_MODELS`: comma-separated subset of allowlisted aliases/IDs
-- `STARCAST_BEDROCK_MODELS_FILE`: JSON file overriding the curated model catalog
-- `STARCAST_BEDROCK_PROMPT_CACHING=1`: opt-in Bedrock `cachePoint` insertion on supported models above minimum prefix token thresholds
+- `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,custom`), `all` (auto-detect from API keys), or `none` (disable direct-API auto-discovery)
+- `STARCAST_BEDROCK_ENABLED`: `1` (hybrid mode alongside direct APIs), `0` (disable Bedrock), or `auto` (default: include Bedrock only when no direct API keys are active)
+- `STARCAST_RELAY_DEFAULT_MODEL` / `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or upstream model ID
+- `STARCAST_RELAY_MODELS` / `STARCAST_BEDROCK_MODELS`: comma-separated subset of allowlisted aliases/IDs
+- `STARCAST_RELAY_MODELS_FILE` / `STARCAST_BEDROCK_MODELS_FILE`: JSON file overriding the curated catalog (use `api_key_env`, never raw `api_key`)
+- `STARCAST_BEDROCK_PROMPT_CACHING=1`: opt-in prompt caching (`cachePoint` on Bedrock, `cache_control` on Anthropic)
+- `STARCAST_ALLOW_LOCAL_UPSTREAMS=1`: opt-in to allow `127.0.0.1`/`localhost`/LAN custom OpenAI-compatible endpoints (cloud metadata hosts like `169.254.169.254` remain unconditionally blocked)
+- `ANTHROPIC_API_VERSION`: Anthropic Messages API version header (default `2026-10-21`; set `2023-06-01` for legacy `x-api-key` + sampling params)
 
 ## Accept unified vault payments
 

@@ -168,8 +168,8 @@ cd ml && MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 
 # Point starcast CLI or proxy at the Tier B relay and switch models on 1 channel
 cd cli
 node dist/index.js info --provider http://127.0.0.1:8090
-node dist/index.js stream --provider http://127.0.0.1:8090 --model deepseek-v3.2 --no-onchain --prompt "Hello"
-node dist/index.js proxy --provider http://127.0.0.1:8090 --model deepseek-v3.2 --budget 5 --port 8080
+node dist/index.js stream --provider http://127.0.0.1:8090 --model glm-5 --no-onchain --prompt "Hello"
+node dist/index.js proxy --provider http://127.0.0.1:8090 --model glm-5 --budget 5 --port 8080
 ```
 
 #### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)

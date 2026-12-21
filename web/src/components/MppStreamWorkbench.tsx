@@ -1,16 +1,26 @@
-import { lazy, memo, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { amount, formatUsdcMeter as usdc } from "../config/contracts";
-import { chatCost, type ChatController } from "../lib/useChats";
+import { chatCost, chatTitle, type ChatController } from "../lib/useChats";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
+import ThinkingBlock from "./chat/ThinkingBlock";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
-import { useChatEntrance } from "./chat/useChatEntrance";
+import type { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
 import { ReplyActions } from "./chat/ReplyActions";
 import { useSearchJump } from "./chat/search";
-import { chatTier, TierBadge } from "./chat/VaultPanels";
+import { chatTier, TierBadge, VaultPill } from "./chat/VaultPanels";
 import type { Navigation } from "./chat/navigation";
 import "./MppStreamWorkbench.css";
 
@@ -25,6 +35,7 @@ interface ChatProps {
   chat: ChatController;
   nav: Navigation;
   offline: boolean;
+  networkMatch: boolean;
 }
 
 function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; nav: Navigation }) {
@@ -69,16 +80,11 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
           />
         ))}
       </svg>
-      {receipt && (
-        <>
-          <strong>{receipt.stopped ? "Stopped" : "Receipt"}</strong>
-          <i />
-        </>
-      )}
+      {receipt?.stopped && <strong>Stopped</strong>}
       <span>
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>
+      <span className="sc-turn-cost">
         {chat.money.meter(
           receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price),
         )}{" "}
@@ -109,18 +115,16 @@ function Balance({ value, format = usdc }: { value: bigint; format?: (units: big
   );
 }
 
-function Assistant({
-  working = false,
-  modelLabel,
-}: {
-  working?: boolean;
-  modelLabel: string;
-}) {
+function Assistant({ working = false, modelLabel }: { working?: boolean; modelLabel: string }) {
   return (
-    <h3 className={`sc-assistant${working ? " is-working" : ""}`}>
+    <h2
+      className={`sc-assistant${working ? " is-working" : ""}`}
+      aria-label={`Starcast · ${modelLabel}`}
+      title={modelLabel}
+    >
       <Star size={24} />
-      Starcast <span>{modelLabel}</span>
-    </h3>
+      <span>Starcast</span> <span className="sr-only">{modelLabel}</span>
+    </h2>
   );
 }
 
@@ -218,6 +222,13 @@ function Conversation({
                 <p dir="auto">{turn.prompt}</p>
               </div>
               <Assistant modelLabel={turn.modelLabel ?? chat.activeModel.shortName} />
+              {turn.thinking && (
+                <ThinkingBlock
+                  text={turn.thinking}
+                  hasAnswer={Boolean(turn.answer)}
+                  durationMs={turn.thinkingMs}
+                />
+              )}
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
@@ -271,10 +282,27 @@ function Conversation({
                   working={streaming}
                   modelLabel={turn.modelLabel ?? chat.activeModel.shortName}
                 />
+                {turn.thinking && (
+                  <ThinkingBlock
+                    text={turn.thinking}
+                    streaming={streaming}
+                    active={Boolean(turn.isThinking)}
+                    hasAnswer={Boolean(turn.answer)}
+                    durationMs={turn.thinkingMs}
+                  />
+                )}
                 {turn.answer ? (
                   <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                     <Answer text={turn.answer} streaming={streaming} />
                   </Suspense>
+                ) : turn.thinking ? (
+                  !streaming && (
+                    <p className="sc-muted">
+                      {turn.receipt
+                        ? "Reached token limit while thinking. Increase max tokens or continue to finish the answer."
+                        : "Connection interrupted while thinking."}
+                    </p>
+                  )
                 ) : (
                   <p className="sc-muted">
                     {streaming
@@ -287,13 +315,16 @@ function Conversation({
                 {turn.receipt || streaming ? (
                   <>
                     <div className="sc-answer-tools">
-                      <TurnMeter turn={turn} chat={chat} nav={nav} />
                       {turn.receipt && (
-                        <>
-                          <CopyButton value={turn.answer} label="Copy answer" />
+                        <div className="sc-reply-buttons">
+                          <CopyButton
+                            value={turn.answer || turn.thinking || ""}
+                            label="Copy answer"
+                          />
                           <ReplyActions chat={chat} nav={nav} turn={turn} index={i} />
-                        </>
+                        </div>
                       )}
+                      <TurnMeter turn={turn} chat={chat} nav={nav} />
                     </div>
                     {turn.receipt?.bait_and_switch_tampered && (
                       <div className="sc-tamper">
@@ -397,12 +428,14 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   return (
     <button
       className="sc-channel-key"
-      aria-label={`This chat cost ${usdc(cost)} USDC`}
       title="Paid from your vault"
+      aria-haspopup="dialog"
+      aria-expanded={nav.panel === "vault"}
       onClick={() => nav.show("vault")}
     >
       <Icon name="credits" size={18} />
-      <span className="sc-bar-meter">
+      <span className="sr-only">This chat cost {usdc(cost)} USDC · </span>
+      <span className="sc-bar-meter" aria-hidden="true">
         <Balance value={cost} /> USDC
       </span>
       <TierBadge tier={tier} />
@@ -410,121 +443,193 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   );
 }
 
+function ChannelActions({
+  chat,
+  nav,
+  depleted,
+}: Pick<ChatProps, "chat" | "nav"> & { depleted: boolean }) {
+  const { channel, settlement, expiredRefund } = chat.current;
+  const hasReceipt = chat.canSettle;
+  const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
+  const settling = !!settlement && !chat.closed;
+  const channelPanel =
+    chat.open && hasReceipt && !missing && !depleted && !chat.current.syncPending
+      ? "orbit"
+      : "channel";
+  return (
+    <>
+      <button
+        className="sc-channel-key"
+        title={channel ? `Channel #${channel.channelId} · Payment details` : undefined}
+        aria-label={
+          chat.open && !missing && !chat.current.syncPending
+            ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
+            : undefined
+        }
+        aria-expanded={nav.panel === channelPanel}
+        onClick={() => nav.show(nav.panel === channelPanel ? null : channelPanel)}
+        disabled={!channel && !!chat.pendingPrompt}
+      >
+        <Icon name="channel" size={18} />
+        {channel ? (
+          <>
+            <span className="sr-only">Channel #{String(channel.channelId)}</span>
+            <span
+              className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
+            >
+              {expiredRefund ? (
+                "Refunded"
+              ) : chat.closed ? (
+                "Settled"
+              ) : settling ? (
+                "Closing"
+              ) : chat.current.recovery ? (
+                chat.current.recovery === "check" ? (
+                  "Checking…"
+                ) : (
+                  "Unverified"
+                )
+              ) : chat.current.syncPending ? (
+                "Sync pending"
+              ) : missing ? (
+                `${chat.total} tokens metered`
+              ) : (
+                <>
+                  <Balance value={chat.remaining} format={chat.money.meter} /> {chat.money.unit} left
+                </>
+              )}
+            </span>
+            <Icon name="down" size={13} />
+          </>
+        ) : chat.pendingPrompt ? (
+          "Opening channel"
+        ) : (
+          <span>
+            New deposit · {chat.current.depositInput} USDC <Icon name="down" size={12} />
+          </span>
+        )}
+      </button>
+      <div className="sc-row">
+        {channel && !settlement && !expiredRefund && !depleted && !chat.current.recovery && (
+          <button
+            className="sc-text-action sc-top-up"
+            disabled={chat.busy}
+            onClick={() => nav.show("topup")}
+          >
+            <Icon name={chat.current.syncPending ? "refresh" : "plus"} size={15} />
+            {chat.current.syncPending ? "Sync balance" : "Top up"}
+          </button>
+        )}
+        {channel &&
+          !expiredRefund &&
+          !depleted &&
+          !chat.current.recovery &&
+          (settlement ? (
+            <button className="sc-button" onClick={() => nav.go("settlement")}>
+              <Icon name="proof" size={16} />
+              {chat.closed ? "Receipt" : "Settlement"}
+            </button>
+          ) : (
+            <button
+              className={`sc-button${chat.tampered ? " sc-danger" : ""}`}
+              disabled={!hasReceipt || chat.busy}
+              title={!hasReceipt ? "Complete a turn to obtain a receipt" : undefined}
+              onClick={() => nav.show("settle")}
+            >
+              {chat.tampered ? "Dispute" : "Settle"}
+            </button>
+          ))}
+      </div>
+    </>
+  );
+}
+
 function Thread({
   chat,
   nav,
   offline,
+  networkMatch,
   footer,
 }: ChatProps & {
   footer: RefObject<HTMLDivElement | null>;
 }) {
   const editor = useDraftActions(chat);
   const { channel, settlement, expiredRefund } = chat.current;
-  const hasReceipt = chat.canSettle;
-  const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
-  const settling = !!settlement && !chat.closed;
   const depleted =
     chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
+  const title = chatTitle(chat.current);
+  const paymentActions = (
+    <div className="sc-channel-actions">
+      {nav.mobileChat && (
+        <button
+          className={networkMatch ? "sc-testnet" : "sc-testnet sc-gold"}
+          aria-label={networkMatch ? "Testnet · Wallet menu" : "Wrong network · Wallet menu"}
+          aria-haspopup="dialog"
+          aria-expanded={nav.panel === "wallet"}
+          title={networkMatch ? "Stellar Testnet · Wallet menu" : "Wrong network · Wallet menu"}
+          onClick={() => nav.show("wallet")}
+        >
+          {networkMatch ? "Testnet" : "Wrong network"}
+        </button>
+      )}
+      {chat.fromVault ? (
+        <VaultBar chat={chat} nav={nav} />
+      ) : (
+        <ChannelActions chat={chat} nav={nav} depleted={depleted} />
+      )}
+    </div>
+  );
+  const vaultPill = <VaultPill vault={chat.vault} nav={nav} />;
+  function toggleChats(event: MouseEvent<HTMLButtonElement>) {
+    if (nav.togglePin) return nav.togglePin();
+    // WebKit doesn't focus a tapped button. Give the dialog a focus target
+    // to restore so closing history doesn't reopen the software keyboard.
+    event.currentTarget.focus({ preventScroll: true });
+    nav.show("history");
+  }
   return (
     <section className="sc-live" aria-busy={chat.busy}>
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
-      <div className="sc-chat-bar">
-        {chat.fromVault ? (
-          <VaultBar chat={chat} nav={nav} />
-        ) : (
-          <button
-            className="sc-channel-key"
-            aria-label={
-              chat.open && !missing && !chat.current.syncPending
-                ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
-                : undefined
-            }
-            onClick={() => nav.show("channel")}
-            disabled={!channel && !!chat.pendingPrompt}
-          >
-            <Icon name="channel" size={18} />
-            {channel ? (
-              <>
-                <span>
-                  <span className="sc-desktop-only">Channel </span>#{String(channel.channelId)}
-                </span>
-                <span
-                  className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
-                >
-                  {expiredRefund ? (
-                    "Refunded"
-                  ) : chat.closed ? (
-                    "Settled"
-                  ) : settling ? (
-                    "Closing"
-                  ) : chat.current.recovery ? (
-                    chat.current.recovery === "check" ? (
-                      "Checking…"
-                    ) : (
-                      "Unverified"
-                    )
-                  ) : chat.current.syncPending ? (
-                    "Sync pending"
-                  ) : missing ? (
-                    `${chat.total} tokens metered`
-                  ) : (
-                    <>
-                      <Balance value={chat.remaining} format={chat.money.meter} /> {chat.money.unit} left
-                    </>
-                  )}
-                </span>
-                <Icon name="down" size={13} />
-              </>
-            ) : chat.pendingPrompt ? (
-              "Opening channel"
-            ) : (
-              <span>
-                New deposit · {chat.current.depositInput} USDC <Icon name="down" size={12} />
-              </span>
-            )}
-          </button>
-        )}
-        <div className="sc-row">
-          {channel && !settlement && !expiredRefund && !depleted && !chat.current.recovery && (
+      <header className="sc-chat-bar">
+        <div className="sc-chat-heading">
+          {!nav.pinned && (
             <button
-              className="sc-text-action sc-top-up"
-              disabled={chat.busy}
-              onClick={() => nav.show("topup")}
+              className="sc-icon-button sc-sidebar-toggle"
+              onClick={toggleChats}
+              aria-label={nav.mobileChat ? "Open chats and navigation" : "Open sidebar"}
+              aria-haspopup={nav.mobileChat ? "dialog" : undefined}
+              title="Open sidebar"
             >
-              <Icon name={chat.current.syncPending ? "refresh" : "plus"} size={15} />
-              {chat.current.syncPending ? "Sync balance" : "Top up"}
+              <Icon name="sidebar" size={19} />
             </button>
           )}
-          {channel &&
-            !expiredRefund &&
-            !depleted &&
-            !chat.current.recovery &&
-            (settlement ? (
-              <button className="sc-button" onClick={() => nav.go("settlement")}>
-                <Icon name="proof" size={16} />
-                {chat.closed ? "Receipt" : "Settlement"}
-              </button>
-            ) : (
-              <button
-                className={`sc-button${chat.tampered ? " sc-danger" : ""}`}
-                disabled={!hasReceipt || chat.busy}
-                title={!hasReceipt ? "Complete a turn to obtain a receipt" : undefined}
-                onClick={() => nav.show("settle")}
-              >
-                {chat.tampered ? "Dispute" : "Settle"}
-              </button>
-            ))}
           <button
-            className="sc-icon-button sc-new"
-            title="New chat"
-            aria-label="Start new chat"
-            disabled={chat.busy}
-            onClick={nav.newChat}
+            className="sc-thread-title"
+            onClick={toggleChats}
+            aria-expanded={nav.pinned || nav.panel === "history"}
+            aria-label={`${nav.pinned ? "Hide chats" : "Show chats"} · ${title}`}
+            aria-haspopup={nav.mobileChat ? "dialog" : undefined}
+            title={title}
           >
-            <Icon name="compose" />
+            <span dir="auto">{title}</span>
+            <Icon name="down" size={15} />
           </button>
+          {nav.mobileChat && vaultPill}
+          {nav.mobileChat && (
+            <button
+              className="sc-icon-button sc-new"
+              title="New chat"
+              aria-label="Start new chat"
+              disabled={chat.busy}
+              onClick={nav.newChat}
+            >
+              <Icon name="compose" size={19} />
+            </button>
+          )}
         </div>
-      </div>
+        {!nav.mobileChat && paymentActions}
+        {!nav.mobileChat && vaultPill}
+      </header>
       {nav.match && nav.match.index >= 0 && (
         <div className="sc-result-back sc-split">
           <button className="sc-text-action sc-mint" onClick={nav.returnToResults}>
@@ -614,14 +719,14 @@ function Thread({
                   {chat.current.draft ? "Your draft is saved. " : ""}
                   {!channel
                     ? "Top up once to keep all your chats going."
-                    : hasReceipt
+                    : chat.canSettle
                       ? "Top up to keep chatting, or settle now."
                       : "Top up to finish a reply before settling."}
                 </p>
                 <ChatError chat={chat} nav={nav} />
               </div>
               <div className="sc-split">
-                {hasReceipt && channel && (
+                {chat.canSettle && channel && (
                   <button className="sc-button" onClick={() => nav.show("settle")}>
                     {chat.tampered ? "Dispute" : "Settle"}
                   </button>
@@ -638,20 +743,18 @@ function Thread({
         ) : (
           <Composer chat={chat} nav={nav} editor={editor} offline={offline} />
         )}
+        {nav.mobileChat && paymentActions}
       </div>
     </section>
   );
 }
 
-export function MppStreamWorkbench(props: ChatProps) {
+export function MppStreamWorkbench({
+  entrance,
+  ...props
+}: ChatProps & { entrance: ReturnType<typeof useChatEntrance> }) {
   const { chat } = props;
-  const inChat = !!(
-    chat.current.channel ||
-    chat.current.turns.length ||
-    chat.current.context.length ||
-    chat.pendingPrompt
-  );
-  const { depart, departure, footer } = useChatEntrance(inChat, chat);
+  const { inChat, depart, departure, footer } = entrance;
   return (
     <>
       {(!inChat || departure) && (

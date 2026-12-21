@@ -1,5 +1,6 @@
 @import "../styles/thread.css";
 @import "../styles/sheets.css";
+@import "../styles/sidebar.css";
 @import "../styles/entrance.css";
 @import "../styles/homeSections.css";
 
@@ -210,8 +211,13 @@
   text-overflow: ellipsis;
   max-width: 148px;
 }
-.is-home .sc-options button:not(.sc-deposit) {
+.is-home .sc-options button:not(.sc-model-trigger),
+.sc-options .sc-effort-trigger {
   flex-shrink: 0;
+  white-space: nowrap;
+}
+.is-home .sc-options button:last-child {
+  min-width: 26px;
 }
 .sc-send,
 .sc-stop {
@@ -221,8 +227,61 @@
 .is-home .sc-send {
   width: 175px;
 }
+.sc-composer:has(.sc-provider-offline) .sc-send:disabled {
+  background: #212e2b;
+  border-color: #3a4945;
+  color: #9eada9;
+  opacity: 1;
+  box-shadow: none;
+}
+@media (min-width: 901px) {
+  .is-home .sc-entry-tools:has(.sc-deposit):has(.sc-effort-trigger) {
+    gap: 10px;
+  }
+  .is-home .sc-entry-tools:has(.sc-deposit):has(.sc-effort-trigger) .sc-send {
+    width: 136px;
+    padding-inline: 10px;
+    gap: 8px;
+  }
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) {
+    gap: 5px;
+    flex: 1 1 auto;
+  }
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) button {
+    gap: 5px;
+    font-size: 13px;
+  }
+  .is-home .sc-options:has(.sc-effort-trigger) button:last-child {
+    min-width: 36px;
+  }
+  /* Put the relay status below the model so the name can still use the first row. */
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-model-trigger {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 1px;
+    justify-items: start;
+    align-content: center;
+    text-align: left;
+  }
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-model-name {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-model-trigger small {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    font-size: 10px;
+    letter-spacing: -0.02em;
+    margin-left: 0;
+  }
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-model-trigger > .sc-icon:first-child,
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-deposit > .sc-icon:first-child,
+  .is-home .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-deposit .sc-budget-label {
+    display: none;
+  }
+}
 .sc-terms {
-  margin-top: 15px;
+  margin-top: 12px;
   padding: 0 3px;
   color: #adbbb8;
   font-size: 12.5px;
@@ -232,13 +291,14 @@
 .sc-terms button {
   gap: 9px;
   position: relative;
+  min-height: 25px;
 }
 .sc-starters {
   display: flex;
   align-items: flex-start;
   gap: 27px;
   flex-wrap: wrap;
-  margin-top: 29px;
+  margin-top: 23px;
 }
 .sc-starters .sc-icon {
   color: var(--mint);
@@ -246,6 +306,7 @@
 }
 .sc-starters .sc-text-action {
   gap: 9px;
+  min-height: 26px;
   line-height: 1.52;
   text-align: left;
 }
@@ -309,8 +370,40 @@
   gap: 18px;
   flex-wrap: wrap;
 }
+.sc-recovery.sc-provider-offline {
+  padding: 0;
+  border: 0;
+}
 .is-home .sc-provider-offline {
-  margin-top: 24px;
+  margin-top: 21px;
+}
+.sc-provider-offline .sc-row {
+  margin-top: 10px;
+  row-gap: 3px;
+}
+.sc-provider-offline .sc-text-action {
+  min-height: 36px;
+  margin: 0;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.sc-provider-offline .sc-retry-provider {
+  padding-inline: 12px;
+  border: 1px solid #98f3d354;
+  border-radius: 7px;
+  color: var(--mint);
+  background: #98f3d30c;
+  font-weight: 500;
+}
+.sc-provider-offline .sc-retry-provider[aria-disabled="true"] {
+  opacity: 0.7;
+  cursor: progress;
+}
+@media (hover: hover) {
+  .sc-provider-offline .sc-retry-provider:hover {
+    background: #98f3d319;
+    border-color: #98f3d390;
+  }
 }
 .sc-chat-foot .sc-entry.sc-low {
   display: flex;
@@ -380,10 +473,62 @@
     display: none;
   }
 }
+@media (min-width: 901px) and (max-width: 1230px) {
+  .has-precise-budget .sc-effort-trigger > .sc-icon:first-child {
+    display: none;
+  }
+  .is-home .sc-entry-tools:has(.has-precise-budget):has(.sc-effort-trigger) .sc-send {
+    width: 122px;
+  }
+  .is-home .has-precise-budget:has(.sc-deposit):has(.sc-effort-trigger) {
+    gap: 4px;
+  }
+}
+/* A short budget beside the relay status and a chosen effort also needs the icon's room. */
+@media (min-width: 901px) and (max-width: 1080px) {
+  .is-home .sc-options:has(.sc-deposit) .sc-effort-trigger > .sc-icon:first-child {
+    display: none;
+  }
+}
 @media (max-width: 480px), (min-width: 901px) and (max-width: 1230px) {
   .has-precise-budget small,
   .has-precise-budget .sc-deposit > .sc-icon:first-child {
     display: none;
+  }
+}
+@media (max-width: 480px) {
+  .sc-options:has(.sc-effort-trigger) {
+    gap: 6px;
+  }
+  .sc-options:has(.sc-effort-trigger) button {
+    gap: 5px;
+  }
+  .sc-options:has(.sc-effort-trigger) .sc-model-name {
+    max-width: 112px;
+  }
+  .sc-options:has(.sc-effort-trigger) .sc-model-trigger > .sc-icon:first-child,
+  .sc-options:not(.has-precise-budget) .sc-effort-trigger > .sc-icon:first-child,
+  .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-deposit > .sc-icon:first-child {
+    display: none;
+  }
+  .sc-options:has(.sc-deposit):has(.sc-effort-trigger) .sc-deposit {
+    white-space: nowrap;
+  }
+  .is-home .has-precise-budget:has(.sc-effort-trigger) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 8px;
+  }
+  .is-home .has-precise-budget:has(.sc-effort-trigger) .sc-divider {
+    display: none;
+  }
+  .is-home .has-precise-budget:has(.sc-effort-trigger) button {
+    min-height: 44px;
+    justify-content: start;
+  }
+  .is-home .has-precise-budget:has(.sc-effort-trigger) :is(.sc-deposit, button:last-child) {
+    justify-self: end;
+    justify-content: end;
   }
 }
 @media (max-height: 740px) and (min-width: 901px) {
@@ -440,6 +585,9 @@
   .is-home .sc-options {
     justify-content: space-between;
   }
+  .is-home .sc-options button:last-child {
+    min-width: 40px;
+  }
   .sc-options button {
     gap: 7px;
   }
@@ -482,8 +630,11 @@
   }
   .sc-provider-offline .sc-text-action {
     gap: 5px;
-    min-height: 36px;
-    margin-top: 2px;
+    min-height: 44px;
+  }
+  .sc-provider-offline .sc-row {
+    gap: 4px 14px;
+    margin-top: 6px;
   }
   .sc-flag {
     min-height: 36px;
@@ -517,7 +668,7 @@
     gap: 6px;
     font-size: 12.5px;
   }
-  .sc-options small:not(.sc-offline) {
+  .sc-options small:not(.sc-offline, .sr-only) {
     display: none;
   }
   .sc-options small.sc-offline {
@@ -555,6 +706,12 @@
   }
 }
 @media (max-width: 360px) {
+  .sc-provider-offline .sc-row {
+    column-gap: 11px;
+  }
+  .sc-provider-offline .sc-retry-provider {
+    padding-inline: 10px;
+  }
   .sc-provider-offline .sc-row .sc-icon {
     display: none;
   }
@@ -628,13 +785,17 @@
     color: var(--mint);
   }
 }
-.sc-options .sc-model-trigger.is-open {
+.sc-options .sc-model-trigger.is-open,
+.sc-options .sc-effort-trigger.is-open,
+.sc-options .sc-effort-trigger.is-active {
   color: var(--mint);
 }
-.sc-options .sc-model-trigger .sc-model-caret {
+.sc-options .sc-model-trigger .sc-model-caret,
+.sc-options .sc-effort-trigger .sc-model-caret {
   transition: rotate 0.2s var(--ease);
 }
-.sc-options .sc-model-trigger.is-open .sc-model-caret {
+.sc-options .sc-model-trigger.is-open .sc-model-caret,
+.sc-options .sc-effort-trigger.is-open .sc-model-caret {
   rotate: 180deg;
 }
 .sc-model-dropdown {

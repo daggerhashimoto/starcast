@@ -41,6 +41,7 @@ export const BEDROCK_RELAY_MODELS = [
     max_output_tokens: 8192,
     supports_tools: true,
     supports_prompt_caching: true,
+    supports_reasoning_effort: true,
     price_per_token_stroops: 2500,
     verification_mode: "unverified_relay",
   },
@@ -54,6 +55,7 @@ export const BEDROCK_RELAY_MODELS = [
     max_output_tokens: 4096,
     supports_tools: false,
     supports_prompt_caching: false,
+    supports_reasoning_effort: true,
     price_per_token_stroops: 1200,
     verification_mode: "unverified_relay",
   },
@@ -91,6 +93,7 @@ export async function launchTestServer() {
       channelKeys: new Map(),
       verifiedV2Vouchers: 0,
       reply: "Test answer",
+      thinking: "",
       delay: 0,
       dropAfter: undefined,
       zeroTrace: false,
@@ -258,6 +261,7 @@ export async function launchTestServer() {
             max_output_tokens: m.max_output_tokens,
             supports_tools: m.supports_tools,
             supports_prompt_caching: m.supports_prompt_caching,
+            supports_reasoning_effort: m.supports_reasoning_effort,
             price_per_token_stroops: m.price_per_token_stroops,
             verification_mode: m.verification_mode,
           },
@@ -428,6 +432,8 @@ export async function launchTestServer() {
       res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
     emit("meta", meta);
     let full_text = "",
+      think_text = "",
+      answer_text = "",
       turn_tokens = 0;
     const price = p.price_per_token_stroops;
     const limit = Math.min(
@@ -435,8 +441,13 @@ export async function launchTestServer() {
       lease ? lease.limit : p.deposit_stroops / price - prior,
     );
     if (lease) res.on("close", () => (lease.lease.busy = false));
-    const tokens = state.reply.match(/\S+\s*|\s+/g) ?? [];
-    for (const token_text of tokens.slice(0, limit)) {
+    const thinkTokens = state.thinking ? (state.thinking.match(/\S+\s*|\s+/g) ?? []) : [];
+    const answerTokens = state.reply.match(/\S+\s*|\s+/g) ?? [];
+    const streamItems = [
+      ...thinkTokens.map((t) => ({ token_text: t, in_think: true })),
+      ...answerTokens.map((t) => ({ token_text: t, in_think: false })),
+    ];
+    for (const { token_text, in_think } of streamItems.slice(0, limit)) {
       if (res.destroyed) return;
       if (state.stopped.has(stream_id)) break;
       if (turn_tokens === state.dropAfter) {
@@ -444,12 +455,15 @@ export async function launchTestServer() {
         return res.destroy();
       }
       full_text += token_text;
+      if (in_think) think_text += token_text;
+      else answer_text += token_text;
       turn_tokens++;
       const cumulative_tokens = prior + turn_tokens;
       emit("token", {
         stream_id,
         turn_tokens,
         token_text,
+        in_think,
         ...(lease
           ? lease.bill(price)
           : { cumulative_tokens, cumulative_amount_stroops: cumulative_tokens * price }),
@@ -463,6 +477,7 @@ export async function launchTestServer() {
     const receipt = {
       ...meta,
       full_text: full_text.trim(),
+      ...(state.thinking ? { think_text: think_text.trim(), answer_text: answer_text.trim() } : {}),
       turn_tokens,
       layer_hashes,
       tok_per_sec: 66.67,

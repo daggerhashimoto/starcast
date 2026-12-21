@@ -231,6 +231,8 @@ export interface MppStreamChannelRecord {
   closedAtMs: bigint;
 }
 
+export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "max";
+
 export interface MppRelayModelInfo {
   id: string;
   alias?: string;
@@ -242,6 +244,7 @@ export interface MppRelayModelInfo {
   max_output_tokens?: number;
   supports_tools?: boolean;
   supports_prompt_caching?: boolean;
+  supports_reasoning_effort?: boolean;
   price_per_token_stroops?: number;
   verification_mode?: string;
   requires_anthropic_use_case?: boolean;

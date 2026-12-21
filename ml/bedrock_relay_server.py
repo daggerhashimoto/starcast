@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 import boto3
+import httpx
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request
@@ -50,6 +51,14 @@ from bedrock_catalog import (
     UnknownBedrockModelError,
     configured_margin_multiplier,
     load_catalog_from_env,
+)
+from relay_upstreams import (
+    UpstreamRequestError,
+    UpstreamTranslationError,
+    create_upstream_http_client,
+    iter_direct_upstream_events,
+    prepare_direct_upstream_payload,
+    sanitize_upstream_error,
 )
 from mpp_wire import (
     BoundedRegistry,
@@ -445,10 +454,11 @@ def translate_openai_to_bedrock_converse(
     clamped_max_tokens = max(1, min(int(max_tokens), spec.max_output_tokens))
     inference_config: Dict[str, Any] = {"maxTokens": clamped_max_tokens}
 
-    if temperature is not None:
-        inference_config["temperature"] = float(temperature)
-    if top_p is not None and (spec.supports_both_temp_and_top_p or temperature is None):
-        inference_config["topP"] = float(top_p)
+    if spec.supports_custom_sampling:
+        if temperature is not None:
+            inference_config["temperature"] = float(temperature)
+        if top_p is not None and (spec.supports_both_temp_and_top_p or temperature is None):
+            inference_config["topP"] = float(top_p)
 
     if stop is not None:
         stop_list = [stop] if isinstance(stop, str) else list(stop)
@@ -643,7 +653,7 @@ def _mock_stream_tokens(spec: BedrockModelSpec, max_new_tokens: int) -> Tuple[Li
 
 
 class BedrockRelayRuntime:
-    """Manages the reusable `bedrock-runtime` boto3 client, bounded worker pool, and catalog."""
+    """Manages reusable Tier B upstream clients (Bedrock + direct APIs), worker pool, and catalog."""
 
     def __init__(self) -> None:
         self.ready = False
@@ -654,6 +664,7 @@ class BedrockRelayRuntime:
         self.model_slot = DEFAULT_MODEL_SLOT
         self.catalog: Optional[BedrockModelCatalog] = None
         self.bedrock_client: Any = None
+        self.http_client: Optional[httpx.AsyncClient] = None
         self.executor: Optional[ThreadPoolExecutor] = None
         self.max_workers = DEFAULT_BEDROCK_MAX_WORKERS
         self.channel_verifier = SorobanChannelVerifier()
@@ -667,6 +678,39 @@ class BedrockRelayRuntime:
             )
         return self.executor
 
+    def ensure_http_client(self) -> httpx.AsyncClient:
+        if self.http_client is None or self.http_client.is_closed:
+            self.http_client = create_upstream_http_client()
+        return self.http_client
+
+    def device_label(self, *, include_region: bool = False) -> str:
+        catalog = self.catalog
+        has_bedrock = catalog.has_bedrock_models if catalog else True
+        has_direct = catalog.has_direct_models if catalog else False
+        if has_bedrock and not has_direct:
+            base = "mock-bedrock" if self.mock_mode else "aws-bedrock"
+            return f"{base} ({self.region})" if include_region else base
+        if has_direct and not has_bedrock:
+            return "mock-direct-api" if self.mock_mode else "direct-api"
+        base = "mock-tier-b-hybrid" if self.mock_mode else "tier-b-hybrid"
+        return f"{base} ({self.region})" if include_region else base
+
+    def gpu_name_label(self) -> str:
+        catalog = self.catalog
+        has_bedrock = catalog.has_bedrock_models if catalog else True
+        has_direct = catalog.has_direct_models if catalog else False
+        if has_bedrock and not has_direct:
+            return (
+                f"Amazon Bedrock Mock ({self.region})"
+                if self.mock_mode
+                else f"Amazon Bedrock ({self.region})"
+            )
+        providers = ", ".join(catalog.upstream_providers) if catalog else "direct"
+        prefix = "Mock " if self.mock_mode else ""
+        if has_direct and not has_bedrock:
+            return f"{prefix}Direct API Relay ({providers})"
+        return f"{prefix}Tier B Multi-Provider Relay ({providers})"
+
     def startup(self) -> None:
         t0 = time.monotonic()
         self.mock_mode = _is_mock_mode()
@@ -674,9 +718,9 @@ class BedrockRelayRuntime:
         self.profile = _configured_profile()
         self.model_slot = _configured_model_slot()
         self.catalog = load_catalog_from_env(region=self.region, model_slot=self.model_slot)
-        self._ensure_executor()
 
-        if not self.mock_mode:
+        if not self.mock_mode and self.catalog.has_bedrock_models:
+            self._ensure_executor()
             session_kwargs: Dict[str, Any] = {"region_name": self.region}
             if self.profile:
                 session_kwargs["profile_name"] = self.profile
@@ -696,12 +740,22 @@ class BedrockRelayRuntime:
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
-            f"[starcast-bedrock] READY in {self.startup_sec:.2f}s | tier={MPP_PRIVACY_TIER} | "
+            f"[starcast-relay] READY in {self.startup_sec:.2f}s | tier={MPP_PRIVACY_TIER} | "
+            f"backends={','.join(self.catalog.backends)} | "
+            f"providers={','.join(self.catalog.upstream_providers)} | "
             f"region={self.region} | slot={self.model_slot} | models={len(self.catalog.models)} | "
             f"default={self.catalog.default_spec.alias} ({self.catalog.default_spec.bedrock_model_id}) | "
             f"mock={self.mock_mode} | ed25519={ED25519_BACKEND}",
             flush=True,
         )
+
+    async def aclose(self) -> None:
+        if self.http_client is not None:
+            try:
+                await self.http_client.aclose()
+            except Exception:
+                pass
+            self.http_client = None
 
     def shutdown(self) -> None:
         if self.executor is not None:
@@ -713,6 +767,7 @@ class BedrockRelayRuntime:
             except Exception:
                 pass
         self.bedrock_client = None
+        self.http_client = None
         self.ready = False
 
     def require_catalog(self) -> BedrockModelCatalog:
@@ -906,6 +961,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await runtime.aclose()
         runtime.shutdown()
 
 
@@ -939,6 +995,23 @@ class MppStreamRequest(MppPaymentFields):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     stop: Optional[Union[str, List[str]]] = None
+    reasoning_effort: Optional[str] = None
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _validate_reasoning_effort(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("reasoning_effort must be a string")
+        cleaned = value.strip().lower()
+        if not cleaned or cleaned == "auto":
+            return None
+        if cleaned == "xhigh":
+            return "max"
+        if cleaned not in ("low", "medium", "high", "max"):
+            raise ValueError("reasoning_effort must be one of: low, medium, high, max")
+        return cleaned
 
     @field_validator("temperature", "top_p", mode="before")
     @classmethod
@@ -1232,6 +1305,9 @@ def _build_402_response(
                 "model_slot": runtime.model_slot,
                 "model_id": spec.alias,
                 "bedrock_model_id": spec.bedrock_model_id,
+                "upstream_model_id": spec.upstream_model_id,
+                "backend": spec.backend,
+                "upstream_provider_id": spec.upstream_provider_id,
                 "weights_root": catalog.weights_root,
                 "privacy_tier": MPP_PRIVACY_TIER,
                 "verification_mode": MPP_VERIFICATION_MODE,
@@ -1268,17 +1344,17 @@ def opml_health() -> Dict[str, Any]:
         "verification_mode": MPP_VERIFICATION_MODE,
         "supports_opml_dispute": False,
         "bedrock_region": runtime.region,
+        "backends": list(catalog.backends) if catalog else [],
+        "upstream_providers": list(catalog.upstream_providers) if catalog else [],
+        "default_backend": catalog.default_spec.backend if catalog else "",
         "model_id": catalog.default_spec.alias if catalog else "",
         "bedrock_model_id": catalog.default_spec.bedrock_model_id if catalog else "",
+        "upstream_model_id": catalog.default_spec.upstream_model_id if catalog else "",
         "model_count": len(catalog.models) if catalog else 0,
         "model_slot": runtime.model_slot,
         "quant_scheme": 0,
         "hash_scheme": "unverified_relay_sha256",
-        "device": (
-            f"mock-bedrock ({runtime.region})"
-            if runtime.mock_mode
-            else f"aws-bedrock ({runtime.region})"
-        ),
+        "device": runtime.device_label(include_region=True),
         "num_layers": 0,
         "d_model": 0,
         "model_weights_root": catalog.weights_root if catalog else "",
@@ -1310,6 +1386,9 @@ def mpp_info() -> Dict[str, Any]:
         "settlement_mode": MPP_SETTLEMENT_MODE,
         "supports_opml_dispute": False,
         "bedrock_region": runtime.region,
+        "backends": list(catalog.backends),
+        "upstream_providers": list(catalog.upstream_providers),
+        "default_backend": default_spec.backend,
         "prompt_caching_enabled": _prompt_caching_enabled(),
         "provider_address": _provider_address(),
         "channel_contract_id": contract_id,
@@ -1319,6 +1398,7 @@ def mpp_info() -> Dict[str, Any]:
         "model_slot": runtime.model_slot,
         "model_id": default_spec.alias,
         "bedrock_model_id": default_spec.bedrock_model_id,
+        "upstream_model_id": default_spec.upstream_model_id,
         "models": catalog.list_public_models(public_price_arg, margin_multiplier=margin),
         "num_layers": 0,
         "d_model": 0,
@@ -1330,12 +1410,8 @@ def mpp_info() -> Dict[str, Any]:
         "max_new_tokens_cap": _max_new_tokens_cap(),
         "max_model_len": default_spec.max_context_tokens,
         "supports_tools": True,
-        "gpu_name": (
-            f"Amazon Bedrock Mock ({runtime.region})"
-            if runtime.mock_mode
-            else f"Amazon Bedrock ({runtime.region})"
-        ),
-        "device": "mock-bedrock" if runtime.mock_mode else "aws-bedrock",
+        "gpu_name": runtime.gpu_name_label(),
+        "device": runtime.device_label(include_region=False),
         "ready": runtime.ready,
         "mock_mode": runtime.mock_mode,
         "ed25519_backend": ED25519_BACKEND,
@@ -1354,26 +1430,37 @@ def list_v1_models() -> Dict[str, Any]:
     now = int(time.time())
     data: List[Dict[str, Any]] = []
     for entry in catalog.list_public_models(public_price_arg, margin_multiplier=margin):
+        is_bedrock_entry = entry.get("backend", "bedrock") == "bedrock"
+        owned_by = (
+            f"starcast-bedrock-{entry['provider'].lower().replace(' ', '-')}"
+            if is_bedrock_entry
+            else f"starcast-{entry.get('upstream_provider_id', 'direct')}"
+        )
         data.append(
             {
                 "id": entry["id"],
                 "object": "model",
                 "created": now,
-                "owned_by": f"starcast-bedrock-{entry['provider'].lower().replace(' ', '-')}",
+                "owned_by": owned_by,
                 "starcast": {
                     "model_slot": runtime.model_slot,
                     "weights_root": catalog.weights_root,
                     "verification_mode": MPP_VERIFICATION_MODE,
                     "privacy_tier": MPP_PRIVACY_TIER,
                     "supports_opml_dispute": False,
+                    "backend": entry["backend"],
+                    "upstream_provider_id": entry["upstream_provider_id"],
+                    "upstream_model_id": entry["upstream_model_id"],
                     "bedrock_model_id": entry["bedrock_model_id"],
-                    "bedrock_region": runtime.region,
+                    "bedrock_region": entry["region"],
                     "access_type": entry["access_type"],
                     "max_context_tokens": entry["max_context_tokens"],
                     "max_output_tokens": entry["max_output_tokens"],
                     "supports_prompt_caching": entry["supports_prompt_caching"],
                     "supports_tool_cache_point": entry["supports_tool_cache_point"],
+                    "supports_custom_sampling": entry["supports_custom_sampling"],
                     "supports_assistant_prefill": entry["supports_assistant_prefill"],
+                    "supports_reasoning_effort": entry["supports_reasoning_effort"],
                     "price_per_token_stroops": entry["price_per_token_stroops"],
                     "model_price_per_token_stroops": entry["model_price_per_token_stroops"],
                     "input_price_per_token_stroops": entry["input_price_per_token_stroops"],
@@ -1816,22 +1903,40 @@ async def mpp_stream(req: MppStreamRequest):
         headroom,
     )
 
-    # Pre-validate Converse translation before mutating channel state or starting SSE headers.
+    # Pre-validate upstream request translation before mutating channel state or starting SSE headers.
     converse_kwargs: Optional[Dict[str, Any]] = None
+    direct_payload: Optional[Dict[str, Any]] = None
+    stop_list: Optional[List[str]] = (
+        [stop] if isinstance(stop, str) else list(stop) if isinstance(stop, list) else None
+    )
     if not runtime.mock_mode:
         try:
-            converse_kwargs = translate_openai_to_bedrock_converse(
-                spec=spec,
-                messages=messages,
-                max_tokens=effective_max_tokens,
-                tools=tools,
-                tool_choice=tool_choice,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                enable_prompt_caching=_prompt_caching_enabled(),
-            )
-        except ConverseTranslationError as exc:
+            if spec.is_bedrock:
+                converse_kwargs = translate_openai_to_bedrock_converse(
+                    spec=spec,
+                    messages=messages,
+                    max_tokens=effective_max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop,
+                    enable_prompt_caching=_prompt_caching_enabled(),
+                )
+            else:
+                direct_payload = prepare_direct_upstream_payload(
+                    spec=spec,
+                    messages=messages,
+                    max_tokens=effective_max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop=stop_list,
+                    enable_prompt_caching=_prompt_caching_enabled(),
+                    reasoning_effort=req.reasoning_effort,
+                )
+        except (ConverseTranslationError, UpstreamTranslationError) as exc:
             return JSONResponse(
                 status_code=400,
                 content={
@@ -1891,7 +1996,10 @@ async def mpp_stream(req: MppStreamRequest):
         "model_slot": runtime.model_slot,
         "model_id": spec.alias,
         "bedrock_model_id": spec.bedrock_model_id,
-        "bedrock_region": runtime.region,
+        "upstream_model_id": spec.upstream_model_id,
+        "backend": spec.backend,
+        "upstream_provider_id": spec.upstream_provider_id,
+        "bedrock_region": runtime.region if spec.is_bedrock else "direct",
         "weights_root": catalog.weights_root,
         "verification_mode": MPP_VERIFICATION_MODE,
         "supports_opml_dispute": False,
@@ -2006,6 +2114,169 @@ async def mpp_stream(req: MppStreamRequest):
                     bedrock_usage["total_tokens"] = est_prompt_tokens + emitted
                     if _prompt_caching_enabled() and spec.supports_prompt_caching:
                         bedrock_usage["cache_read_input_tokens"] = max(0, est_prompt_tokens // 2)
+                    return
+
+                if not spec.is_bedrock:
+                    assert direct_payload is not None
+                    block_to_tool_idx_direct: Dict[Any, int] = {}
+                    tool_has_args_direct: Dict[int, bool] = {}
+                    next_tool_idx_direct = 0
+                    hit_limit_direct = False
+
+                    try:
+                        async for uev in iter_direct_upstream_events(
+                            client=runtime.ensure_http_client(),
+                            spec=spec,
+                            payload=direct_payload,
+                            stream_id=stream_id,
+                            cancel_event=state.cancel_event,
+                        ):
+                            if state.stop_requested or hit_limit_direct:
+                                state.cancel_event.set()
+                                break
+
+                            if uev.kind == "reasoning" and uev.text:
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    hit_limit_direct = True
+                                    state.cancel_event.set()
+                                    break
+                                bedrock_usage["reasoning_chunks"] += 1
+                                emitted += 1
+                                yield uev.text, None, True
+
+                            elif uev.kind == "redacted_reasoning":
+                                bedrock_usage["redacted_reasoning_blocks"] += 1
+
+                            elif uev.kind == "text" and uev.text:
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    hit_limit_direct = True
+                                    state.cancel_event.set()
+                                    break
+                                emitted += 1
+                                yield uev.text, None, False
+
+                            elif uev.kind == "tool_start":
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    hit_limit_direct = True
+                                    state.cancel_event.set()
+                                    break
+                                tc_idx = next_tool_idx_direct
+                                next_tool_idx_direct += 1
+                                block_to_tool_idx_direct[uev.block_key] = tc_idx
+                                init_args = uev.arguments_delta or ""
+                                tool_has_args_direct[tc_idx] = bool(init_args)
+                                emitted_tools[tc_idx] = {
+                                    "id": uev.tool_id,
+                                    "type": "function",
+                                    "function": {"name": uev.tool_name, "arguments": init_args},
+                                }
+                                out_delta = {
+                                    "index": tc_idx,
+                                    "id": uev.tool_id,
+                                    "type": "function",
+                                    "function": {"name": uev.tool_name, "arguments": init_args},
+                                }
+                                emitted += 1
+                                yield "", out_delta, False
+
+                            elif uev.kind == "tool_args" and uev.arguments_delta:
+                                tc_idx = block_to_tool_idx_direct.get(uev.block_key)
+                                if tc_idx is not None and tc_idx in emitted_tools:
+                                    if emitted >= effective_max_tokens:
+                                        upstream_finish_reason = "length"
+                                        hit_limit_direct = True
+                                        state.cancel_event.set()
+                                        break
+                                    tool_has_args_direct[tc_idx] = True
+                                    emitted_tools[tc_idx]["function"]["arguments"] += (
+                                        uev.arguments_delta
+                                    )
+                                    emitted += 1
+                                    yield "", {
+                                        "index": tc_idx,
+                                        "function": {"arguments": uev.arguments_delta},
+                                    }, False
+
+                            elif uev.kind == "tool_stop":
+                                tc_idx = block_to_tool_idx_direct.get(uev.block_key)
+                                if tc_idx is not None and not tool_has_args_direct.get(tc_idx, False):
+                                    if emitted < effective_max_tokens:
+                                        tool_has_args_direct[tc_idx] = True
+                                        emitted_tools[tc_idx]["function"]["arguments"] = "{}"
+                                        emitted += 1
+                                        yield "", {
+                                            "index": tc_idx,
+                                            "function": {"arguments": "{}"},
+                                        }, False
+                                    else:
+                                        upstream_finish_reason = "length"
+                                        hit_limit_direct = True
+                                        state.cancel_event.set()
+                                        break
+
+                            elif uev.kind == "stop":
+                                if uev.raw_stop_reason:
+                                    bedrock_stop_reason = uev.raw_stop_reason
+                                if uev.finish_reason:
+                                    upstream_finish_reason = uev.finish_reason
+
+                            elif uev.kind == "usage":
+                                if uev.input_tokens is not None:
+                                    bedrock_usage["input_tokens"] = uev.input_tokens
+                                if uev.output_tokens is not None:
+                                    bedrock_usage["output_tokens"] = uev.output_tokens
+                                if uev.total_tokens is not None:
+                                    bedrock_usage["total_tokens"] = uev.total_tokens
+                                elif uev.input_tokens is not None or uev.output_tokens is not None:
+                                    bedrock_usage["total_tokens"] = (
+                                        bedrock_usage["input_tokens"] + bedrock_usage["output_tokens"]
+                                    )
+                                if uev.cache_read_input_tokens is not None:
+                                    bedrock_usage["cache_read_input_tokens"] = (
+                                        uev.cache_read_input_tokens
+                                    )
+                                if uev.cache_write_input_tokens is not None:
+                                    bedrock_usage["cache_write_input_tokens"] = (
+                                        uev.cache_write_input_tokens
+                                    )
+                                bedrock_usage["metadata_usage_received"] = True
+
+                        # Emit `{}` for any zero-argument tool call that ended without an explicit tool_stop.
+                        if not state.stop_requested and not hit_limit_direct:
+                            for tc_idx in sorted(emitted_tools.keys()):
+                                if not tool_has_args_direct.get(tc_idx, False):
+                                    if emitted < effective_max_tokens:
+                                        tool_has_args_direct[tc_idx] = True
+                                        emitted_tools[tc_idx]["function"]["arguments"] = "{}"
+                                        emitted += 1
+                                        yield "", {
+                                            "index": tc_idx,
+                                            "function": {"arguments": "{}"},
+                                        }, False
+                                    else:
+                                        upstream_finish_reason = "length"
+                                        hit_limit_direct = True
+                                        break
+
+                    except UpstreamRequestError as exc:
+                        stream_error_tuple = (exc.error_code, exc.detail)
+                        return
+                    except Exception as exc:
+                        stream_error_tuple = (
+                            "stream_failed",
+                            sanitize_upstream_error(
+                                str(exc),
+                                fallback=f"Upstream provider '{spec.provider}' stream failed.",
+                            ),
+                        )
+                        return
+
+                    if bedrock_usage["output_tokens"] == 0 and emitted > 0:
+                        bedrock_usage["output_tokens"] = emitted
+                        bedrock_usage["total_tokens"] = bedrock_usage["input_tokens"] + emitted
                     return
 
                 assert converse_kwargs is not None
@@ -2253,7 +2524,7 @@ async def mpp_stream(req: MppStreamRequest):
 
             response_hash = compute_canonical_response_hash(full_text, tool_calls_list)
             trace_root = _compute_relay_trace_root(
-                region=runtime.region,
+                region=runtime.region if spec.is_bedrock else "direct",
                 bedrock_model_id=spec.bedrock_model_id,
                 stream_id=stream_id,
                 prompt_hash=prompt_hash,

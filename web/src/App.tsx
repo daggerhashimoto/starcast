@@ -8,6 +8,7 @@ import { ChatList } from "./components/chat/ChatList";
 import type { Match } from "./components/chat/search";
 import { OrbitDialog } from "./components/chat/Orbit";
 import { useBackLayer } from "./components/chat/useBackLayer";
+import { useChatEntrance } from "./components/chat/useChatEntrance";
 import { SettlementView } from "./components/chat/SettlementView";
 import type { MainView, Navigation, Panel } from "./components/chat/navigation";
 import "./styles/reports.css";
@@ -70,7 +71,17 @@ import type {
 const ArchivedRdView = lazy(async () => ({
   default: (await import("./components/ArchivedRdView")).ArchivedRdView,
 }));
-const desktopQuery = "(min-width:1081px)";
+function useMinWidth(width: number) {
+  const query = useMemo(() => window.matchMedia(`(min-width: ${width}px)`), [width]);
+  const [matches, setMatches] = useState(() => query.matches);
+  useEffect(() => {
+    const update = () => setMatches(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, [query]);
+  return matches;
+}
 
 function errorText(reason: unknown) {
   return reason instanceof Error ? reason.message : String(reason);
@@ -133,30 +144,17 @@ export function App() {
   const [historyQuery, setHistoryQuery] = useState("");
   const [pin, setPin] = useState(() => {
     try {
-      return localStorage.getItem("starcast.sidebar") === "pinned";
+      return localStorage.getItem("starcast.sidebar") !== "collapsed";
     } catch {
-      return false;
+      return true;
     }
   });
   const [receiptStream, setReceiptStream] = useState<string>();
   const [recordFrom, setRecordFrom] = useState<Navigation["recordFrom"]>("stream");
-  const [desktop, setDesktop] = useState(() => window.matchMedia(desktopQuery).matches);
-  const [wide, setWide] = useState(() => window.matchMedia("(min-width:1420px)").matches);
+  const desktop = useMinWidth(700);
+  const roomForInspector = useMinWidth(930);
+  const roomForBoth = useMinWidth(1230);
   const [startPage, setStartPage] = useState(0);
-  useEffect(() => {
-    const query = window.matchMedia(desktopQuery);
-    const bothSides = window.matchMedia("(min-width:1420px)");
-    const update = () => {
-      setDesktop(query.matches);
-      setWide(bothSides.matches);
-    };
-    query.addEventListener("change", update);
-    bothSides.addEventListener("change", update);
-    return () => {
-      query.removeEventListener("change", update);
-      bothSides.removeEventListener("change", update);
-    };
-  }, []);
   // Some mobile browsers pan the visual viewport instead of resizing the
   // page for a keyboard. Keep the dock and sheets inside the visible area.
   const app = useRef<HTMLDivElement>(null);
@@ -1042,25 +1040,40 @@ export function App() {
     chat.current.context.length ||
     chat.pendingPrompt
   );
-  const inline = desktop && activeView === "stream" && thread;
+  const inChat = activeView === "stream" && thread;
+  const welcome = activeView === "stream" && !thread;
+  const entrance = useChatEntrance(inChat, chat);
+  const pinned = inChat && desktop && pin;
+  // At laptop widths, float the inspector over the reading column instead
+  // of unpinning the sidebar and moving the reader's place in the thread.
+  const inline = inChat && panel !== "history" && (pinned ? roomForBoth : roomForInspector);
   const inspector =
     inline &&
     panel &&
+    !(panel === "channel" && !chat.current.channel) &&
     panel !== "settle" &&
     panel !== "topup" &&
     panel !== "commands" &&
     panel !== "model";
-  const pinned = inline && pin && panel !== "history" && (!inspector || wide);
   const searchChats = useCallback(() => {
-    const search = document.querySelector<HTMLInputElement>(".sc-chats input[type=search]");
-    if (search) {
-      search.focus();
-      search.select();
-    } else {
+    const search = document.querySelector<HTMLInputElement>(
+      ".sc-sidebar:not([inert]) input[type=search]",
+    );
+    if (!search) {
       setHistoryQuery("");
       setPanel("history");
+      return;
     }
-  }, []);
+    // A modal still owns focus until the command palette unmounts.
+    const focusSearch = () => {
+      search.focus();
+      search.select();
+    };
+    if (panel === "commands") {
+      setPanel(null);
+      requestAnimationFrame(focusSearch);
+    } else focusSearch();
+  }, [panel]);
   const go = useCallback(
     (view: MainView) => {
       if (view === "record" && activeView !== "record") {
@@ -1095,18 +1108,29 @@ export function App() {
     },
     clearMatch: () => setMatch(undefined),
     searchChats,
+    mobileChat: inChat && !desktop,
     pinned,
-    togglePin: inline
-      ? () => {
-          setPin(!pinned);
-          setPanel(null);
-          try {
-            localStorage.setItem("starcast.sidebar", pinned ? "collapsed" : "pinned");
-          } catch {
-            /* The sidebar still works in this tab. */
+    togglePin:
+      inChat && desktop
+        ? () => {
+            setPin(!pinned);
+            const fromMenu = panel === "history" || panel === "commands";
+            if (fromMenu) setPanel(null);
+            if (fromMenu || document.activeElement?.matches(".sc-sidebar-toggle")) {
+              requestAnimationFrame(() => {
+                const scope = pinned ? ".sc-chat-heading" : ".sc-sidebar";
+                document
+                  .querySelector<HTMLButtonElement>(scope + " .sc-sidebar-toggle")
+                  ?.focus({ preventScroll: true });
+              });
+            }
+            try {
+              localStorage.setItem("starcast.sidebar", pinned ? "collapsed" : "pinned");
+            } catch {
+              /* The sidebar still works in this tab. */
+            }
           }
-        }
-      : undefined,
+        : undefined,
     receiptStream,
     inspect: (id, target = "receipt") => {
       setReceiptStream(id);
@@ -1182,14 +1206,26 @@ export function App() {
   return (
     <div
       ref={app}
-      className={`sc-app view-${activeView}${activeView === "stream" && !thread ? " is-welcome" : ""}${pinned ? " has-sidebar" : ""}`}
+      className={[
+        "sc-app",
+        `view-${activeView}`,
+        welcome && "is-welcome",
+        inChat && "is-chat",
+        pinned && "has-sidebar",
+        entrance.departure && "is-entering",
+      ]
+        .filter(Boolean)
+        .join(" ")}
     >
-      <TopInstrumentBar
-        nav={nav}
-        wallet={wallet}
-        vault={chat.vault}
-        orbit={activeView !== "archive" && (activeView !== "stream" || thread)}
-      />
+      {(!inChat || entrance.departure) && (
+        <TopInstrumentBar
+          nav={nav}
+          wallet={wallet}
+          vault={chat.vault}
+          orbit={activeView !== "archive" && activeView !== "stream"}
+          leaving={!!entrance.departure}
+        />
+      )}
       {chat.storage.blocked ? (
         <Sheet compact title="Recovery paused" icon="guard" onClose={chat.storage.dismiss}>
           <p>{chat.storage.notice}</p>
@@ -1216,14 +1252,21 @@ export function App() {
           </div>
         )
       )}
-      {pinned && (
-        <div className="sc-sidebar sc-main">
-          <ChatList chat={chat} nav={nav} />
+      {inChat && desktop && (
+        <div className="sc-sidebar sc-main" inert={!pinned || panel === "history"}>
+          <ChatList chat={chat} nav={nav} wallet={wallet} docked />
         </div>
       )}
       {activeView === "stream" ? (
         <main className={`sc-main${inspector ? " with-inspector" : ""}`}>
-          <MppStreamWorkbench key={startPage} chat={chat} nav={nav} offline={chat.offline} />
+          <MppStreamWorkbench
+            key={startPage}
+            chat={chat}
+            nav={nav}
+            offline={chat.offline}
+            networkMatch={wallet.networkMatch}
+            entrance={entrance}
+          />
         </main>
       ) : activeView === "benchmarks" ? (
         <BenchmarksView nav={nav} />

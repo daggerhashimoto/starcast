@@ -137,10 +137,10 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
     : "Chat budget";
   return (
     <>
-      <h2>
+      <h1>
         Pick a model
         <span className="sc-kite" />
-      </h2>
+      </h1>
       <div className="sc-rate-unit">
         <span>USDC per 1M tokens</span>
         {priced && (
