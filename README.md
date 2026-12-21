@@ -181,7 +181,7 @@ python3 scripts/colab_qwen3_gateway.py stop
 ```text
 contracts/
   mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 28.6 KiB WASM, 0 floats; Tier A + Tier B)
-  opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (v2: 36.4 KiB WASM, 0 floats)
+  opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (v2: 36.5 KiB WASM, 0 floats)
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers
 ml/

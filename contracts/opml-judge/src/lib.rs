@@ -342,7 +342,8 @@ impl OpmlJudge {
     /// - `stake_token`: SAC token address escrowed for worker stakes & challenger bonds
     /// - `challenge_window_ledgers`: minimum ledgers before `finalize_honest` may finalize a job
     /// - `round_timeout_ledgers`: per-turn deadline during interactive bisection & proof resolution
-    /// - `challenger_bond`: anti-griefing bond locked by challengers on `open_dispute`
+    /// - `challenger_bond`: anti-griefing bond locked by challengers on `open_dispute`. Must be above
+    ///   zero, since a failed dispute restarts the window and would otherwise delay payouts for free
     pub fn __constructor(
         env: Env,
         admin: Address,
@@ -351,7 +352,7 @@ impl OpmlJudge {
         round_timeout_ledgers: u32,
         challenger_bond: i128,
     ) -> Result<(), JudgeError> {
-        if challenge_window_ledgers == 0 || round_timeout_ledgers == 0 || challenger_bond < 0 {
+        if challenge_window_ledgers == 0 || round_timeout_ledgers == 0 || challenger_bond <= 0 {
             return Err(JudgeError::InvalidConfig);
         }
         let cfg = JudgeConfig {
@@ -2346,6 +2347,23 @@ mod test {
         assert_eq!(client.get_job(&job4).status, JobStatus::Slashed);
         assert_eq!(client.get_challenger_rewards(&challenger), bond * 3);
         assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn constructor_rejects_invalid_config() {
+        let env = Env::default();
+        let deploy = |window: u32, timeout: u32, bond: i128| {
+            let a = Address::generate(&env);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                env.register(OpmlJudge, (a.clone(), a, window, timeout, bond))
+            }))
+            .is_ok()
+        };
+        assert!(deploy(1, 1, 1));
+        assert!(!deploy(0, 1, 1));
+        assert!(!deploy(1, 0, 1));
+        assert!(!deploy(1, 1, 0));
+        assert!(!deploy(1, 1, -1));
     }
 
     #[test]
