@@ -200,7 +200,13 @@ function snapshot(chat: Conversation): Snapshot {
     expiredRefund: chat.expiredRefund,
     retry: chat.retry,
     syncPending: chat.syncPending,
-    settings: { ...settings, fraud: false },
+    settings: {
+      ...settings,
+      fraud: false,
+      ...(settings.customSystemPrompt
+        ? { customSystemPrompt: clean(settings.customSystemPrompt) }
+        : {}),
+    },
   };
 }
 

@@ -18,6 +18,7 @@ import {
   resolveModelWorkerUrl,
   type ModelDescriptor,
 } from "../config/models";
+import { resolveSystemPrompt } from "./systemPrompt";
 import {
   ContextLengthError,
   ZERO_HASH_32_HEX,
@@ -584,8 +585,26 @@ export function useChats(props: ChatOptions) {
       ? selectedRelaySpec.max_output_tokens
       : undefined;
   const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  const systemPrompt = useMemo(
+    () =>
+      resolveSystemPrompt(settings.systemPromptMode, settings.customSystemPrompt, {
+        modelId: isRelay ? selectedRelayModel : activeModel.modelId,
+        modelName: activeModel.name,
+        provider: isRelay ? selectedRelaySpec?.provider : undefined,
+      }),
+    [
+      settings.systemPromptMode,
+      settings.customSystemPrompt,
+      isRelay,
+      selectedRelayModel,
+      selectedRelaySpec?.provider,
+      activeModel.modelId,
+      activeModel.name,
+    ],
+  );
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
+    if (systemPrompt) history.push({ role: "system", content: systemPrompt });
     for (const turn of transcript(chat)) {
       history.push(
         { role: "user", content: turn.prompt },
@@ -593,7 +612,7 @@ export function useChats(props: ChatOptions) {
       );
     }
     return [...history, { role: "user" as const, content: draft.trim() }];
-  }, [turns, chat.context, draft]);
+  }, [systemPrompt, turns, chat.context, draft]);
   const findings = useMemo(
     () => (busy ? [] : scanPromptForSecrets(messages.map((m) => m.content).join("\n"))),
     [messages, busy],
@@ -1319,6 +1338,7 @@ export function useChats(props: ChatOptions) {
     isRelay,
     relayModels,
     selectedRelayModel,
+    selectedRelaySpec,
     maxTokensCap,
     slotMismatch,
     modelOptions,

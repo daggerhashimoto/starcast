@@ -27,6 +27,7 @@ import type { VaultVoucher } from "./useVault";
 import type { LeaseTicket } from "./vault";
 import type { LeaseDispute } from "./vaultDispute";
 import { StreamTextAccumulator } from "./thinking";
+import type { SystemPromptMode } from "./systemPrompt";
 import {
   invokeMppOpenChannel,
   invokeMppOpenRelayChannel,
@@ -103,6 +104,8 @@ export interface TurnSettings {
   fraud: boolean;
   layer: number;
   row: number;
+  systemPromptMode?: SystemPromptMode;
+  customSystemPrompt?: string;
 }
 
 export type Balances = { buyer: bigint | null; provider: bigint | null };

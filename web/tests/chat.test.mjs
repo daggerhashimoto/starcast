@@ -70,11 +70,15 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   await send(page, "Show me the math in JavaScript.");
   await received(page, 2);
   assert.equal(gateway.challenges.length, 1);
-  assert.deepEqual(gateway.streams[1].messages, [
-    { role: "user", content: prompt },
-    { role: "assistant", content: answer },
-    { role: "user", content: "Show me the math in JavaScript." },
-  ]);
+  assert.equal(gateway.streams[1].messages[0].role, "system");
+  assert.deepEqual(
+    gateway.streams[1].messages.filter((m) => m.role !== "system"),
+    [
+      { role: "user", content: prompt },
+      { role: "assistant", content: answer },
+      { role: "user", content: "Show me the math in JavaScript." },
+    ],
+  );
   assert.equal(gateway.streams[1].expected_prior_channel_tokens, first.cumulative_tokens);
   assert.equal(gateway.streams[1].deposit_stroops, 40000000);
   assert.equal(
@@ -515,7 +519,7 @@ test("offline drafts survive a recorded run, retry and provider change without a
   await input(page).press("Enter");
   await approve(page);
   await received(page);
-  assert.equal(server.state.streams[0].messages[0].content, prompt);
+  assert.equal(server.state.streams[0].messages.find((m) => m.role === "user")?.content, prompt);
   assert.equal(server.state.challenges.length, 1);
 });
 
@@ -1264,13 +1268,14 @@ test("regeneration and continuation preview costs and preserve drafts and signed
   server.state.reply = "New version";
   await button(dialog(page), "Regenerate reply").click();
   await received(page, 2);
-  assert.equal(server.state.streams[1].messages.length, 1);
+  assert.equal(server.state.streams[1].messages.filter((m) => m.role !== "system").length, 1);
   assert.equal(await input(page).inputValue(), "Still composing");
   await button(page, "Continue response").click();
   await button(dialog(page), "Continue reply").click();
   await received(page, 3);
-  assert.equal(server.state.streams[2].messages.length, 3);
-  assert.equal(server.state.streams[2].messages[1].content, "New version");
+  const continuedConvo = server.state.streams[2].messages.filter((m) => m.role !== "system");
+  assert.equal(continuedConvo.length, 3);
+  assert.equal(continuedConvo[1].content, "New version");
   assert.equal(server.state.streams[2].expected_prior_channel_tokens, 4);
   await page.getByText("New version of reply 1").waitFor();
   await page.getByText("Continued from reply 2").waitFor();
@@ -1297,9 +1302,10 @@ test("branching copies only the selected context and requires a separate deposit
   await approve(page);
   await received(page);
   const request = server.state.streams.at(-1);
-  assert.equal(request.messages.length, 3);
-  assert.equal(request.messages[0].content, "First message");
-  assert.equal(request.messages[2].content, "My branch");
+  const branchConvo = request.messages.filter((m) => m.role !== "system");
+  assert.equal(branchConvo.length, 3);
+  assert.equal(branchConvo[0].content, "First message");
+  assert.equal(branchConvo[2].content, "My branch");
   assert.equal(request.expected_prior_channel_tokens, 0);
   assert.equal((await ledger(page)).opens, 2);
   await fits(page);
@@ -2283,5 +2289,44 @@ test("thinking blocks collapse away from answers, expand on toggle, and stay out
   const secondMsgs = server.state.streams.at(-1).messages;
   const prevAssistant = secondMsgs.find((m) => m.role === "assistant");
   assert.equal(prevAssistant?.content, "Here is the crisp final answer.");
+  await fits(page);
+});
+
+test("system prompt defaults to Starcast identity, supports custom instructions, and can be turned off", async (t) => {
+  const page = await visit(t);
+
+  // 1. Default mode prepends Starcast identity + today's date.
+  await input(page).fill("Who are you?");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  const firstSys = server.state.streams[0].messages[0];
+  assert.equal(firstSys.role, "system");
+  assert.match(firstSys.content, /Qwen3 30B-A3B/);
+  assert.match(firstSys.content, /Starcast/);
+  assert.match(firstSys.content, /Today's date is /);
+
+  // 2. Custom mode sends user-edited system instructions.
+  await button(page, "Chat settings").click();
+  await button(dialog(page), "Custom").click();
+  await dialog(page).getByLabel("Custom system prompt").fill("Respond concisely in pirate voice.");
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Say ahoy");
+  await received(page, 2);
+  assert.deepEqual(server.state.streams[1].messages[0], {
+    role: "system",
+    content: "Respond concisely in pirate voice.",
+  });
+
+  // 3. Off mode sends no system prompt (raw model behavior).
+  await button(page, "Chat settings").click();
+  await button(dialog(page), "Off").click();
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Raw turn");
+  await received(page, 3);
+  assert.equal(
+    server.state.streams[2].messages.some((m) => m.role === "system"),
+    false,
+  );
   await fits(page);
 });
