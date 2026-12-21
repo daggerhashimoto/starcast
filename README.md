@@ -49,7 +49,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
 
 ## Measured performance
 
-- Every v2 `mpp-stream-channel` entrypoint runs under 2.7% of Stellar's 100M CPU instruction limit (`open_channel` 1.49%, `open_relay_channel` 0.95%, `top_up` 0.97%, `verify_voucher_readonly` 1.30%, `initiate_close` 2.64%, `initiate_relay_close` 1.50%, `settle_channel` Tier A 2.14% / Tier B 1.04%, `cooperative_close` 1.86%, `emergency_refund` 0.85%).
+- Every v2 `mpp-stream-channel` entrypoint runs under 3.2% of Stellar's 100M CPU instruction limit (`open_channel` 2.02%, `open_relay_channel` 0.96%, `top_up` 0.98%, `verify_voucher_readonly` 1.31%, `initiate_close` 3.18%, `initiate_relay_close` 1.51%, `settle_channel` Tier A 2.14% / Tier B 1.05%, `cooperative_close` 1.86%, `emergency_refund` 0.85%).
 - `Qwen/Qwen3-30B-A3B-Instruct-2507` (30.5B total, 3.3B active MoE) runs on `vLLM 0.35.0` Marlin INT4 on one NVIDIA L4 (`15.6 GiB` VRAM) at 52 to 81.4 tok/s.
 - The pure-integer Soroban INT8 verifier matches live GPU Marlin `qkv_proj` outputs with `0.99973` cosine similarity.
 - Full numbers, binary sizes, and transaction links live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Protocol byte layouts and contract states live in [docs/SPEC.md](docs/SPEC.md).
@@ -180,7 +180,7 @@ python3 scripts/colab_qwen3_gateway.py stop
 
 ```text
 contracts/
-  mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 27.9 KiB WASM, 0 floats; Tier A + Tier B)
+  mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 28.6 KiB WASM, 0 floats; Tier A + Tier B)
   opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (v2: 36.2 KiB WASM, 0 floats)
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers

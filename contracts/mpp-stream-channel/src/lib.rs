@@ -83,8 +83,20 @@ pub struct DisputeState {
     pub challenger_bond: i128,
 }
 
+/// Mirror of `opml_judge::JudgeConfig` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JudgeConfig {
+    pub admin: Address,
+    pub stake_token: Address,
+    pub challenge_window_ledgers: u32,
+    pub round_timeout_ledgers: u32,
+    pub challenger_bond: i128,
+}
+
 #[contractclient(name = "OpmlJudgeClient")]
 pub trait OpmlJudgeInterface {
+    fn get_config(env: Env) -> JudgeConfig;
     fn get_model(env: Env, model_slot: u32) -> ModelConfig;
     fn get_job(env: Env, job_id: u64) -> InferenceJob;
     fn get_dispute(env: Env, job_id: u64) -> DisputeState;
@@ -125,6 +137,7 @@ pub enum ChannelError {
     TraceAlreadySlashed = 28,
     InvalidChannelTier = 29,
     InvalidContractAddress = 30,
+    JobWindowTooShort = 31,
 }
 
 #[contracttype]
@@ -422,6 +435,15 @@ fn ledger_timestamp_ms(env: &Env) -> Result<u64, ChannelError> {
         .ok_or(ChannelError::ArithmeticOverflow)
 }
 
+/// Ledgers after `submit_inference` before `opml-judge` lets a job be finalized.
+fn judge_challenge_window(judge: &OpmlJudgeClient) -> Result<u32, ChannelError> {
+    let cfg = judge
+        .try_get_config()
+        .map_err(|_| ChannelError::NotInitialized)?
+        .map_err(|_| ChannelError::NotInitialized)?;
+    Ok(cfg.challenge_window_ledgers)
+}
+
 fn load_config(env: &Env) -> Result<ChannelFactoryConfig, ChannelError> {
     env.storage()
         .instance()
@@ -643,6 +665,13 @@ impl MppStreamChannel {
             .map_err(|_| ChannelError::InvalidModelSlot)?
             .map_err(|_| ChannelError::InvalidModelSlot)?;
 
+        // `initiate_close` needs the judge's window to outlast this one. Leave the provider at least
+        // half of it to submit a job and close, or a client could pick a window that makes closing
+        // impossible and reclaim the whole deposit at expiry.
+        if challenge_window_ledgers > judge_challenge_window(&judge)? / 2 {
+            return Err(ChannelError::InvalidWindow);
+        }
+
         open_channel_record(
             &env,
             client,
@@ -851,7 +880,8 @@ impl MppStreamChannel {
 
     /// Unilateral close for Tier A (`OpmlVerified`) channels, initiated by `provider` with the
     /// client's final signed v2 Ed25519 voucher and a matching, unused, non-slashed, non-finalized
-    /// `opml-judge` inference commitment (`opml_job_id`).
+    /// `opml-judge` inference commitment (`opml_job_id`) that stays open to dispute for the whole
+    /// channel challenge window (`JobWindowTooShort` otherwise; submit a fresh job and retry).
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_close(
         env: Env,
@@ -939,10 +969,20 @@ impl MppStreamChannel {
         }
 
         let close_initiated_ledger = env.ledger().sequence();
-        // Ensure unlock ledger calculation cannot overflow during `settle_channel`.
-        close_initiated_ledger
+        let settle_unlock_ledger = close_initiated_ledger
             .checked_add(channel.challenge_window_ledgers)
             .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        // The judge counts its window from job submission and takes no disputes once the job is
+        // finalized. Without this, a provider could submit early, close late and finalize at once,
+        // ending disputes while the client's window has barely started.
+        let finalize_unlock_ledger = job
+            .created_ledger
+            .checked_add(judge_challenge_window(&judge)?)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+        if finalize_unlock_ledger < settle_unlock_ledger {
+            return Err(ChannelError::JobWindowTooShort);
+        }
 
         channel.status = ChannelStatus::ClosingPending;
         channel.claimed_tokens = cumulative_tokens;
@@ -1288,7 +1328,7 @@ mod test {
     use ed25519_dalek::{Signer, SigningKey};
     use opml_judge::poseidon2::{p2_leaf_slice_with_ctx, p2_node_with_ctx, Poseidon2Context};
     use opml_judge::{
-        JobStatus as RealJobStatus, OpmlJudge, OpmlJudgeClient as RealOpmlJudgeClient,
+        JobStatus as RealJobStatus, JudgeError, OpmlJudge, OpmlJudgeClient as RealOpmlJudgeClient,
     };
     use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
     use soroban_sdk::token::{StellarAssetClient, TokenClient};
@@ -1616,7 +1656,7 @@ mod test {
         (addr, token_client, asset_client)
     }
 
-    const JUDGE_CHALLENGE_WINDOW: u32 = 20;
+    const JUDGE_CHALLENGE_WINDOW: u32 = 60;
     const JUDGE_ROUND_TIMEOUT: u32 = 50;
     const JUDGE_CHALLENGER_BOND: i128 = 10_0000000; // 10 XLM
 
@@ -1948,7 +1988,7 @@ mod test {
     }
 
     #[test]
-    fn flow_b_honest_unilateral_close_window_gating_and_finalized_fast_settle() {
+    fn flow_b_honest_unilateral_close_window_gating_and_finalized_settle() {
         let env = Env::default();
         env.mock_all_auths();
         env.ledger().set_sequence_number(500);
@@ -2053,9 +2093,8 @@ mod test {
             Err(Ok(ChannelError::InvalidChannelStatus))
         );
 
-        // Channel 2: Even when `opml_judge::finalize_honest` finalizes the job earlier than
-        // `channel.challenge_window_ledgers`, `settle_channel` MUST STILL enforce the channel's
-        // own challenge window (NEVER skip on `JobStatus::Finalized`).
+        // Channel 2: closed as late as `initiate_close` allows. The judge must not finalize the job
+        // before the channel's own window ends, and a `Finalized` job then settles normally.
         let ch2 = ch_client.open_channel(
             &buyer,
             &buyer_pk,
@@ -2064,7 +2103,7 @@ mod test {
             &DEEPSEEK_MODEL_SLOT,
             &deposit,
             &price_per_token,
-            &challenge_window, // 30 ledgers > JUDGE_CHALLENGE_WINDOW (20)
+            &challenge_window, // 30 ledgers, the longest JUDGE_CHALLENGE_WINDOW (60) allows
             &1_000,
         );
         let job2_id = judge.submit_inference(
@@ -2100,6 +2139,7 @@ mod test {
             ),
             Err(Ok(ChannelError::JobAlreadyUsed))
         );
+        env.ledger().set_sequence_number(560);
         ch_client.initiate_close(
             &ch2,
             &1,
@@ -2110,16 +2150,18 @@ mod test {
             &sig2,
             &job2_id,
         );
-        // At ledger 530 + 20 = 550, opml_judge::finalize_honest succeeds (returns worker_stake)...
-        env.ledger().set_sequence_number(550);
-        judge.finalize_honest(&job2_id);
-        // ...but ch2's own challenge_window (30 ledgers -> unlock at 560) STILL blocks early settle!
+        // Job window ends at 530 + 60 = 590, the same ledger as ch2's own (560 + 30).
+        env.ledger().set_sequence_number(589);
+        assert_eq!(
+            judge.try_finalize_honest(&job2_id),
+            Err(Ok(JudgeError::ChallengeWindowActive))
+        );
         assert_eq!(
             ch_client.try_settle_channel(&ch2),
             Err(Ok(ChannelError::ChallengeWindowActive))
         );
-        // At ledger 560, ch2 settles cleanly!
-        env.ledger().set_sequence_number(560);
+        env.ledger().set_sequence_number(590);
+        judge.finalize_honest(&job2_id);
         let settled2 = ch_client.settle_channel(&ch2);
         assert_eq!(settled2.status, ChannelStatus::SettledHonest);
         assert_eq!(
@@ -2917,7 +2959,7 @@ mod test {
             &deposit,
             &price,
             &20,
-            &40, // expires at 3040
+            &80, // expires at 3080
         );
 
         let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
@@ -2960,7 +3002,7 @@ mod test {
             &trace_r,
             &150_0000000,
         );
-        env.ledger().set_sequence_number(3_020);
+        env.ledger().set_sequence_number(3_060);
         judge.finalize_honest(&job_pre_fin);
         let sig_fin = sign_voucher(
             &env,
@@ -3006,17 +3048,17 @@ mod test {
             &resp_h,
             &sig_fin,
             &job_stall,
-        ); // close_initiated = 3020, unlock = 3040, expiry = 3040
-        judge.open_dispute(&buyer, &job_stall); // turn_deadline = 3020 + 50 = 3070
+        ); // close_initiated = 3060, unlock = 3080, expiry = 3080
+        judge.open_dispute(&buyer, &job_stall); // turn_deadline = 3060 + 50 = 3110
 
-        // Still within worker turn deadline (3070) -> emergency_refund blocked with DisputeInProgress
-        env.ledger().set_sequence_number(3_070);
+        // Still within worker turn deadline (3110) -> emergency_refund blocked with DisputeInProgress
+        env.ledger().set_sequence_number(3_110);
         assert_eq!(
             ch_client.try_emergency_refund(&ch1),
             Err(Ok(ChannelError::DisputeInProgress))
         );
-        // Past worker turn deadline (3071) -> emergency_refund refunds 100% of deposit!
-        env.ledger().set_sequence_number(3_071);
+        // Past worker turn deadline (3111) -> emergency_refund refunds 100% of deposit!
+        env.ledger().set_sequence_number(3_111);
         let buyer_bal_before = token.balance(&buyer);
         let recovered = ch_client.emergency_refund(&ch1);
         assert_eq!(recovered.status, ChannelStatus::VoidedFraudRefund);
@@ -3034,7 +3076,7 @@ mod test {
             &deposit,
             &price,
             &20,
-            &25, // expires at 3096
+            &25, // expires at 3136
         );
         let job_honest = judge.submit_inference(
             &provider,
@@ -3065,8 +3107,8 @@ mod test {
             &sig2,
             &job_honest,
         );
-        // Past expiry + unlock (3097): emergency_refund refuses to steal honest provider's payout!
-        env.ledger().set_sequence_number(3_097);
+        // Past expiry + unlock (3137): emergency_refund refuses to steal honest provider's payout!
+        env.ledger().set_sequence_number(3_137);
         assert_eq!(
             ch_client.try_emergency_refund(&ch2),
             Err(Ok(ChannelError::InvalidChannelStatus))
@@ -3085,9 +3127,9 @@ mod test {
             &deposit,
             &price,
             &20,
-            &10, // expires at 3107
+            &10, // expires at 3147
         );
-        env.ledger().set_sequence_number(3_107);
+        env.ledger().set_sequence_number(3_147);
         assert_eq!(
             ch_client.try_top_up(&ch3, &5_0000000),
             Err(Ok(ChannelError::ChannelExpired))
@@ -3115,6 +3157,102 @@ mod test {
                 &job_honest,
             ),
             Err(Ok(ChannelError::ChannelExpired))
+        );
+    }
+
+    #[test]
+    fn flow_d4_client_can_dispute_for_the_whole_channel_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(5_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x22u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, _token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x44u8; 32]);
+        asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &500_0000000);
+
+        let window: u32 = 20;
+        let open = |window: u32| {
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &30_0000000,
+                &1_000_000,
+                &window,
+                &1_000,
+            )
+        };
+        // A window the provider could never close within is refused before any deposit moves.
+        assert_eq!(
+            open(JUDGE_CHALLENGE_WINDOW / 2 + 1),
+            Err(Ok(ChannelError::InvalidWindow))
+        );
+        assert!(open(JUDGE_CHALLENGE_WINDOW / 2).is_ok());
+        let ch = open(window).unwrap().unwrap();
+
+        let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x22u8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x23u8; 32]);
+        let sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch,
+            1,
+            5,
+            5_000_000,
+            &trace_r,
+            &resp_h,
+        );
+        let submit = || {
+            judge.submit_inference(
+                &provider,
+                &DEEPSEEK_MODEL_SLOT,
+                &prompt_h,
+                &resp_h,
+                &trace_r,
+                &100_0000000,
+            )
+        };
+        let close = |job: u64| {
+            ch_client.try_initiate_close(
+                &ch, &1, &5, &5_000_000, &trace_r, &resp_h, &sig, &job,
+            )
+        };
+
+        // Submitting early and closing one ledger too late is refused...
+        let stale_job = submit();
+        let last_close = 5_000 + JUDGE_CHALLENGE_WINDOW - window;
+        env.ledger().set_sequence_number(last_close + 1);
+        assert_eq!(close(stale_job), Err(Ok(ChannelError::JobWindowTooShort)));
+        assert_eq!(ch_client.get_channel(&ch).status, ChannelStatus::Open);
+
+        // ...a fresh job closed at the last allowed ledger is accepted...
+        let submitted = env.ledger().sequence();
+        let job = submit();
+        let closed = submitted + JUDGE_CHALLENGE_WINDOW - window;
+        env.ledger().set_sequence_number(closed);
+        assert!(close(job).is_ok());
+
+        // ...and in the last ledger of the client's window the job still takes a dispute.
+        env.ledger().set_sequence_number(closed + window - 1);
+        assert_eq!(
+            judge.try_finalize_honest(&job),
+            Err(Ok(JudgeError::ChallengeWindowActive))
+        );
+        judge.open_dispute(&buyer, &job);
+        env.ledger().set_sequence_number(closed + window);
+        assert_eq!(
+            ch_client.try_settle_channel(&ch),
+            Err(Ok(ChannelError::DisputeInProgress))
         );
     }
 

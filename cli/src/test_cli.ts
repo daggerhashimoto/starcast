@@ -3408,7 +3408,9 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
     await runTransportProbe("submit_inference", "poll", "close");
 
     // 10b. Early dispute failure (initiateClose fails BEFORE changing channel) + intervening close (Finding #4)
-    {
+    //      A job the contract calls too old (#31) or finalized (#25) is replaced; any other failure keeps it.
+    for (const staleCode of [null, 25, 31]) {
+      const lines: string[] = [];
       StellarMppClient.prototype.openChannel = async () => ({
         channelId: BigInt(Math.floor(Math.random() * 1_000_000_000) + 1),
         txHash: "sim-open-10b",
@@ -3422,7 +3424,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: Keypair.random().secret(),
-        logger: () => {},
+        logger: (l) => lines.push(l),
       });
       const id = await proxy.session.ensureOpen();
       const channel: StreamChannelRecord = {
@@ -3457,7 +3459,15 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
       st.submitInference = async () => ({ jobId: BigInt(++jobs), txHash: "sim-sub", ledger: 101 });
       st.initiateClose = async (arg: { opmlJobId: bigint }) => {
         initAttempts += 1;
-        if (initAttempts === 1) throw new Error("simulated failure before initiateClose");
+        if (initAttempts === 1) {
+          if (staleCode === null) throw new Error("simulated failure before initiateClose");
+          throw new SorobanCallError({
+            message: `stale job (Error #${staleCode})`,
+            contractLabel: "mpp-stream-channel",
+            code: staleCode,
+            outcome: "rejected",
+          });
+        }
         channel.status = "ClosingPending";
         channel.opmlJobId = arg.opmlJobId;
         return { txHash: "sim-ic", ledger: 102, value: { ...channel } };
@@ -3520,7 +3530,9 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
 
         const retry = await post("mpp/dispute", { turn_index: 1 });
         assert.equal(retry.status, 200);
-        assert.equal(jobs, 1);
+        assert.equal(jobs, staleCode === null ? 1 : 2);
+        assert.equal(lines.some((l) => l.includes("cannot close with OpML job #1;")), staleCode !== null);
+        assert.equal(channel.opmlJobId, BigInt(jobs));
         assert.equal(retry.body.settled_status, "VoidedFraudRefund");
       } finally {
         await proxy.shutdown();

@@ -1131,6 +1131,27 @@ test("paused settlement resumes after the last confirmed step and records the re
   assert.equal(await dialog(page).locator("li").count(), 5);
 });
 
+test("settlement submits a fresh job when the saved one is too old to close with", async (t) => {
+  const page = await visit(t, 390, 844);
+  await send(page, "A short answer");
+  await received(page);
+  await page.evaluate(async () => {
+    (await import("/tests/ledger.mjs")).testLedger.staleJobOnce = true;
+  });
+  await button(page, "Settle").tap();
+  await button(dialog(page), "Settle channel").tap();
+  await page.getByText("Settlement paused").waitFor();
+  await page.getByText("JobWindowTooShort", { exact: false }).waitFor();
+  assert.equal((await ledger(page)).closes, 0);
+  await page.reload();
+  await button(page, "View settlement").tap();
+  await button(page, "Resume settlement").tap();
+  await page.getByText("Balance returned").waitFor();
+  const stats = await ledger(page);
+  assert.equal(stats.jobs, 2);
+  assert.equal(stats.closes, 1);
+});
+
 test("receipt costs are per reply and only the latest signature can be checked", async (t) => {
   const page = await visit(t);
   await send(page, "First");

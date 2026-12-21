@@ -28,6 +28,7 @@ import type {
   OpmlFraudVerdict,
   TxLogEntry,
 } from "../types/soroban";
+import { SorobanContractError } from "../types/soroban";
 
 export interface Settlement {
   receipt: MppStreamReceiptEvent;
@@ -231,6 +232,12 @@ export async function settleChat(
       ...voucher,
       opmlJobId: jobId,
       signer: provider,
+    }).catch((err) => {
+      // The channel can never accept this job again: it is finalized (25) or its window is too
+      // short (31). Forget it so the next attempt submits a fresh one.
+      if (err instanceof SorobanContractError && (err.code === 25 || err.code === 31))
+        save({ jobId: undefined });
+      throw err;
     });
     record = closing.channel;
     log(mpp, "initiate_close", closing.meta, `Voucher #${voucher.voucherSeq}`, { jobId });
