@@ -56,8 +56,8 @@ Any change to voucher encoding, `STARCAST_RESP_V2`, `ChannelTier`, or Soroban en
 - **Auth, Timelocks, and Anti-Sybil:**
   - Keep atomic `__constructor` on both contracts; never re-introduce callable `init()`.
   - Every `opml-judge` job/dispute entrypoint must enforce `require_auth()` (`worker` or `challenger`), real SAC token balance-delta checks, exact Merkle proof depth (`expected_merkle_depth`) and `< BN254_P` scalar checks, and round timeouts (`claim_timeout`).
-  - A failed dispute (`!fraud_proven`) or challenger timeout must return the job to `Pending` and forfeit `challenger_bond`; never early-finalize a job on `!fraud_proven`.
-  - `mpp-stream-channel::settle_channel` must always enforce `sequence >= close_initiated_ledger + challenge_window_ledgers` for both tiers (never bypass on `JobStatus::Finalized`).
+  - A failed dispute (`!fraud_proven`) or challenger timeout must return the job to `Pending`, restart its window (`job.created_ledger = sequence`) and forfeit `challenger_bond`; never early-finalize a job on `!fraud_proven`.
+  - `mpp-stream-channel::settle_channel` must always enforce `sequence >= close_initiated_ledger + challenge_window_ledgers` for both tiers (never bypass on `JobStatus::Finalized`), and on Tier A count from `job.created_ledger` when that is later.
   - `cooperative_close` must remain allowed on both `Open` and `ClosingPending`; clients using dual-party `cooperative_close` (`cli/src/stellar.ts`, `web/src/lib/stellar.ts`) must re-simulate (`sim2`) after `authorizeEntry` before assembling.
 
 ### C. ML Gateways, Bedrock Relay & Colab Supervisor (`ml/`, `scripts/`)

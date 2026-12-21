@@ -103,6 +103,7 @@ pub struct InferenceJob {
     pub trace_root: BytesN<32>,
     pub stake: i128,
     pub status: JobStatus,
+    /// Ledger the challenge window counts from: submission, or the end of the last failed dispute.
     pub created_ledger: u32,
 }
 
@@ -310,6 +311,15 @@ fn payout_tokens(env: &Env, token_addr: &Address, to: &Address, amount: i128) {
     }
 }
 
+/// Return `job` to `Pending` after a failed dispute and restart its challenge window.
+///
+/// Nobody else can dispute a `Disputed` job, so without the restart a challenger working with the
+/// worker could use up the window and leave the buyer no time to dispute.
+fn reopen_after_failed_dispute(env: &Env, job: &mut InferenceJob) {
+    job.status = JobStatus::Pending;
+    job.created_ledger = env.ledger().sequence();
+}
+
 fn expected_weight_row_bytes(quant_scheme: u32, d_model: usize) -> Result<usize, JudgeError> {
     match quant_scheme {
         QUANT_TERNARY_158 => Ok(row_bytes(d_model)),
@@ -332,7 +342,8 @@ impl OpmlJudge {
     /// - `stake_token`: SAC token address escrowed for worker stakes & challenger bonds
     /// - `challenge_window_ledgers`: minimum ledgers before `finalize_honest` may finalize a job
     /// - `round_timeout_ledgers`: per-turn deadline during interactive bisection & proof resolution
-    /// - `challenger_bond`: anti-griefing bond locked by challengers on `open_dispute`
+    /// - `challenger_bond`: anti-griefing bond locked by challengers on `open_dispute`. Must be above
+    ///   zero, since a failed dispute restarts the window and would otherwise delay payouts for free
     pub fn __constructor(
         env: Env,
         admin: Address,
@@ -341,7 +352,7 @@ impl OpmlJudge {
         round_timeout_ledgers: u32,
         challenger_bond: i128,
     ) -> Result<(), JudgeError> {
-        if challenge_window_ledgers == 0 || round_timeout_ledgers == 0 || challenger_bond < 0 {
+        if challenge_window_ledgers == 0 || round_timeout_ledgers == 0 || challenger_bond <= 0 {
             return Err(JudgeError::InvalidConfig);
         }
         let cfg = JudgeConfig {
@@ -1010,7 +1021,7 @@ impl OpmlJudge {
         } else {
             // Return to Pending (NOT Finalized) so a Sybil challenger cannot exonerate a
             // fraudulent job early; forfeit challenger_bond to worker to deter spam disputes.
-            job.status = JobStatus::Pending;
+            reopen_after_failed_dispute(&env, &mut job);
 
             env.storage().persistent().set(&job_key, &job);
             env.storage().persistent().set(&dispute_key, &dispute);
@@ -1056,7 +1067,8 @@ impl OpmlJudge {
     /// - If it was the worker's turn (`lo < hi && !awaiting_challenger`): worker defaults ->
     ///   `JobStatus::Slashed`, trace marked slashed, `job.stake + challenger_bond` paid to challenger.
     /// - If it was the challenger's turn (`awaiting_challenger` or `lo == hi`): challenger defaults ->
-    ///   `challenger_bond` forfeited to worker and job returns to `Pending` (never early-finalized).
+    ///   `challenger_bond` forfeited to worker and job returns to `Pending` with a fresh challenge
+    ///   window (never early-finalized).
     pub fn claim_timeout(env: Env, job_id: u64) -> Result<InferenceJob, JudgeError> {
         let cfg = load_config(&env)?;
 
@@ -1123,7 +1135,7 @@ impl OpmlJudge {
             }
             .publish(&env);
         } else {
-            job.status = JobStatus::Pending;
+            reopen_after_failed_dispute(&env, &mut job);
 
             env.storage().persistent().set(&job_key, &job);
             env.storage().persistent().set(&dispute_key, &dispute);
@@ -1152,7 +1164,8 @@ impl OpmlJudge {
     }
 
     /// Finalize an undisputed inference job once `challenge_window_ledgers` have elapsed since
-    /// `job.created_ledger`, releasing the worker's escrowed SAC stake bond back to `job.worker`.
+    /// `job.created_ledger` (which a failed dispute moves forward), releasing the worker's escrowed
+    /// SAC stake bond back to `job.worker`.
     pub fn finalize_honest(env: Env, job_id: u64) -> Result<InferenceJob, JudgeError> {
         let cfg = load_config(&env)?;
 
@@ -2244,6 +2257,7 @@ mod test {
             &fx_int4_honest.worker_trace_proofs,
         );
         assert_eq!((d3.lo, d3.hi, d3.round), (15, 15, 4));
+        env.ledger().set_sequence_number(110);
         let v3 = client.resolve_single_row_fraud(
             &job3,
             &15,
@@ -2271,20 +2285,20 @@ mod test {
             worker_bal_before_job3 - bond + DEFAULT_CHALLENGER_BOND
         );
 
-        // Early finalize_honest MUST fail before challenge_window_ledgers!
+        // The window restarts when the dispute fails (110), so everyone else still gets all of it.
         assert_eq!(
             client.try_finalize_honest(&job3),
             Err(Ok(JudgeError::ChallengeWindowActive))
         );
         env.ledger()
-            .set_sequence_number(100 + DEFAULT_CHALLENGE_WINDOW - 1);
+            .set_sequence_number(110 + DEFAULT_CHALLENGE_WINDOW - 1);
         assert_eq!(
             client.try_finalize_honest(&job3),
             Err(Ok(JudgeError::ChallengeWindowActive))
         );
         // At unlock ledger, finalize_honest succeeds and returns worker's SAC bond!
         env.ledger()
-            .set_sequence_number(100 + DEFAULT_CHALLENGE_WINDOW);
+            .set_sequence_number(110 + DEFAULT_CHALLENGE_WINDOW);
         let fin3 = client.finalize_honest(&job3);
         assert_eq!(fin3.status, JobStatus::Finalized);
         assert_eq!(
@@ -2333,6 +2347,23 @@ mod test {
         assert_eq!(client.get_job(&job4).status, JobStatus::Slashed);
         assert_eq!(client.get_challenger_rewards(&challenger), bond * 3);
         assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn constructor_rejects_invalid_config() {
+        let env = Env::default();
+        let deploy = |window: u32, timeout: u32, bond: i128| {
+            let a = Address::generate(&env);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                env.register(OpmlJudge, (a.clone(), a, window, timeout, bond))
+            }))
+            .is_ok()
+        };
+        assert!(deploy(1, 1, 1));
+        assert!(!deploy(0, 1, 1));
+        assert!(!deploy(1, 0, 1));
+        assert!(!deploy(1, 1, 0));
+        assert!(!deploy(1, 1, -1));
     }
 
     #[test]
@@ -2536,9 +2567,15 @@ mod test {
         assert_eq!(token.balance(&worker), worker_bal_pre_to + 20);
 
         // --- Timeout Path B: Honest buyer re-disputes same Pending job; worker stalls -> Slashed! ---
+        // The job was submitted at 500 with a 50-ledger window, but the timeout at 511 restarted it.
+        env.ledger().set_sequence_number(560);
+        assert_eq!(
+            client.try_finalize_honest(&job_t),
+            Err(Ok(JudgeError::ChallengeWindowActive))
+        );
         let buyer_bal_pre_to = token.balance(&honest_buyer);
-        client.open_dispute(&honest_buyer, &job_t); // deadline = 511 + 10 = 521
-        env.ledger().set_sequence_number(522);
+        client.open_dispute(&honest_buyer, &job_t); // deadline = 560 + 10 = 570
+        env.ledger().set_sequence_number(571);
         assert_eq!(
             client.try_worker_commit_mid(
                 &job_t,

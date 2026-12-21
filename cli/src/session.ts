@@ -263,6 +263,16 @@ function isDefinitiveTxFailure(err: unknown): boolean {
   );
 }
 
+/** `initiate_close` can never accept this job again: it is finalized (25) or its window is too short (31). */
+function isStaleJobError(err: unknown): boolean {
+  return (
+    err instanceof SorobanCallError &&
+    isDefinitiveTxFailure(err) &&
+    err.contractLabel === "mpp-stream-channel" &&
+    (err.code === 25 || err.code === 31)
+  );
+}
+
 function extractTxHashFromError(err: unknown): string | null {
   if (err instanceof SorobanCallError) {
     if (err.outcome === "rejected" || err.outcome === "failed") {
@@ -4639,17 +4649,34 @@ export class MppChannelSession {
         });
         this.voucherSeq = disputeSeq;
 
-        await this.stellar.initiateClose({
-          providerSigner: this.providerKeypair!,
-          channelId: this.channelId,
-          voucherSeq: disputeSeq,
-          cumulativeTokens: disputeTokens,
-          cumulativeAmountStroops: disputeAmount,
-          traceRootHex: target.traceRoot,
-          responseHashHex: target.responseHash,
-          clientSigHex: disputeVoucher.signatureHex,
-          opmlJobId: jobId,
-        });
+        try {
+          await this.stellar.initiateClose({
+            providerSigner: this.providerKeypair!,
+            channelId: this.channelId,
+            voucherSeq: disputeSeq,
+            cumulativeTokens: disputeTokens,
+            cumulativeAmountStroops: disputeAmount,
+            traceRootHex: target.traceRoot,
+            responseHashHex: target.responseHash,
+            clientSigHex: disputeVoucher.signatureHex,
+            opmlJobId: jobId,
+          });
+        } catch (err) {
+          if (isStaleJobError(err)) {
+            // Keep the dispute, but let the next attempt submit a fresh job.
+            state.jobId = null;
+            state.submitViaRpc = false;
+            state.disputeOpened = false;
+            state.bisectionState = null;
+            state.slashed = false;
+            this.persistChannelCheckpointBestEffort();
+            this.log(
+              `Channel #${this.channelId} cannot close with OpML job #${jobId}; the next dispute attempt submits a new one. ` +
+                `Its stake returns to the provider once opml-judge finalize_honest is called for job #${jobId}.`,
+            );
+          }
+          throw err;
+        }
 
         state.closeInitiated = true;
         this.lifecycle = "disputing";

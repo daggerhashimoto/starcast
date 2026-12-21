@@ -2,6 +2,7 @@
 // keep contracts and account balances completely in this browser context.
 export * from "../src/lib/stellar.ts?original";
 export * from "../src/lib/wallet.ts?original";
+import { SorobanContractError } from "../src/types/soroban.ts";
 
 // Keep the simulated ledger alive through a page reload, like the remote ledger.
 const saved = JSON.parse(sessionStorage.getItem("test-ledger") || "{}",
@@ -17,6 +18,7 @@ export const testLedger = saved.counters ?? {
   refunds: 0,
   lastOpenProvider: null,
   failFinalizeOnce: false,
+  staleJobOnce: false,
   channelNotExpired: false,
 };
 const channels = new Map(saved.channels);
@@ -186,6 +188,13 @@ export async function invokeMppInitiateClose({
   voucherSeq,
 }) {
   const channel = channels.get(channelId);
+  if (testLedger.staleJobOnce) {
+    testLedger.staleJobOnce = false;
+    checkpoint();
+    throw new SorobanContractError({
+      message: "JobWindowTooShort (Error #31)", contract: "mpp-stream-channel", code: 31,
+    });
+  }
   testLedger.closes++;
   Object.assign(channel, {
     status: "ClosingPending",

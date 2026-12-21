@@ -121,6 +121,7 @@ const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
   28: "TraceAlreadySlashed",
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
+  31: "JobWindowTooShort",
 };
 
 export function quantSchemeLabel(scheme: number): string {
@@ -372,6 +373,9 @@ function parseContractError(
   } else if (contract === "mpp-stream-channel" && code === 30) {
     friendly =
       "InvalidContractAddress (Error #30): Executing channel contract address failed v2 domain-separation validation.";
+  } else if (contract === "mpp-stream-channel" && code === 31) {
+    friendly =
+      "JobWindowTooShort (Error #31): The opml-judge job was submitted too long ago to stay open to dispute for the whole challenge window. Try again to submit a fresh job.";
   } else if (codeName) {
     friendly = `${codeName} (Error #${code}): ${rawError}`;
   } else if (isMethodMissing) {
