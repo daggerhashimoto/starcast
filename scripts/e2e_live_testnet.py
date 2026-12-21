@@ -230,6 +230,7 @@ class LiveE2ERunner:
         else:
             raise ValueError(f"Unknown signer: {signer}")
 
+        env.setdefault("STELLAR_INCLUSION_FEE", "100000")  # a limit, not the price: outbid others when Testnet is busy
         cmd = ["stellar", "contract", "invoke", "--id", contract_id, *source_flag, "--network", "testnet"]
         if readonly:
             cmd.append("--send=no")

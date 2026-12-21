@@ -433,6 +433,13 @@ export function truncateId(id: string, head = 6, tail = 6): string {
 /** Units of the payment token per USDC. Wire amounts (`*_stroops`) count units of 1e-7 USDC. */
 export const UNITS_PER_USDC = 10_000_000n;
 
+/**
+ * Most we offer to pay per operation, in stroops of XLM (0.01 XLM). The network charges the going
+ * rate, usually 100, so this only matters when it is busy: at the 100 minimum, a wallet setup can
+ * lose out to other DEX trades until it expires.
+ */
+export const MAX_FEE_PER_OPERATION = "100000";
+
 /** Parse a USDC amount such as `"2.5"` into units. Throws on anything else, like the CLI. */
 export function usdcToUnits(usdc: number | string): bigint {
   const str = String(usdc).trim();

@@ -183,7 +183,7 @@ test("a new session wallet gets its trustline and USDC in one transaction, only 
   assert.equal(ledger.opens, 1);
   assert.equal(ledger.classicTxs.length, 1, "one setup transaction");
   const [setup] = ledger.classicTxs;
-  assert.equal(setup.fee, "200", "the fee covers both operations");
+  assert.equal(setup.fee, "200000", "the fee limit covers both operations and outbids the 100 minimum");
   assert.equal(setup.signatures, 1);
   assert.deepEqual(
     setup.ops.map((op) => op.type),
@@ -246,7 +246,7 @@ test("a new session wallet gets its trustline and USDC in one transaction, only 
   assert.equal(runs.bought, "490000000", "buys up to 50 USDC, not 50 more");
   assert.equal(runs.added, false);
   assert.equal(runs.txs.length, 1);
-  assert.equal(runs.txs[0].fee, "100");
+  assert.equal(runs.txs[0].fee, "100000");
   assert.deepEqual(
     runs.txs[0].ops.map((op) => [op.type, op.destAmount]),
     [["pathPaymentStrictReceive", "49.0000000"]],

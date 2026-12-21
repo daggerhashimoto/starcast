@@ -34,7 +34,9 @@ DEFAULT_STATE_DIR = pathlib.Path.home() / ".starcast" / "live-e2e"
 DEFAULT_SAC_ID = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"  # Testnet USDC token contract (SAC)
 DEFAULT_USDC_ASSET = "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"  # Circle Testnet issuer
 UNITS_PER_USDC = 10_000_000  # USDC has 7 decimals, like XLM
-BASE_FEE_PER_OP = 100  # stroops of XLM; a classic transaction's fee must cover every operation
+# Most to pay per operation, in stroops of XLM (0.01 XLM). The network charges the going rate, usually 100.
+# At that minimum a transaction can expire while Testnet is busy. A classic transaction needs it per operation.
+MAX_FEE_PER_OP = 100_000
 TRUSTLINE_MISSING = "Error(Contract, #13)"  # SAC error when a classic account has no trustline
 DEFAULT_RPC_URL = "https://soroban-testnet.stellar.org"
 DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
@@ -158,7 +160,7 @@ def usdc_setup_commands(address: str, *, asset: str, buy_stroops: int, send_max_
     net = ["--network", "testnet"]
     cmds = [[
         "tx", "new", "change-trust", "--source-account", address, "--line", asset,
-        "--inclusion-fee", str(BASE_FEE_PER_OP * ops), "--build-only", *net,
+        "--inclusion-fee", str(MAX_FEE_PER_OP * ops), "--build-only", *net,
     ]]
     if buy_stroops > 0:
         cmds.append([
@@ -278,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     os.umask(0o077)
+    os.environ.setdefault("STELLAR_INCLUSION_FEE", str(MAX_FEE_PER_OP))  # every `stellar` call below
 
     if args.build:
         print("[build] Running `make audit-wasm`...", flush=True)

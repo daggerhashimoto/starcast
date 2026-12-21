@@ -1,6 +1,7 @@
 import type { Account as StellarAccount, Keypair, rpc as StellarRpc, xdr as StellarXdr } from "@stellar/stellar-sdk";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
+  MAX_FEE_PER_OPERATION,
   TESTNET_DEPLOYER_ADDRESS,
   formatStroopsToXlm,
   formatUsdcMeter,
@@ -490,7 +491,7 @@ async function simulateCall<T>(params: {
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
 
   const tx = new sdk.TransactionBuilder(simAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -565,7 +566,7 @@ async function executeCall<T>(params: {
 
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
   const rawTx = new sdk.TransactionBuilder(sourceAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -700,7 +701,7 @@ async function executeDualPartyCall<T>(
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
 
   const rawTx = new sdk.TransactionBuilder(sourceAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -751,7 +752,7 @@ async function executeDualPartyCall<T>(
     // so Soroban resource fee & footprint include the co-signer signature XDR bytes.
     const freshAccount = await server.getAccount(params.signer.address);
     txToAssemble = new sdk.TransactionBuilder(freshAccount, {
-      fee: sdk.BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: params.config.networkPassphrase,
     })
       .addOperation(

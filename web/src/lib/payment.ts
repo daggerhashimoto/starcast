@@ -9,7 +9,7 @@
  *   then approve the same transaction explicitly ("Get test USDC").
  */
 import type { Account, Asset, Transaction } from "@stellar/stellar-sdk";
-import { formatUsdc, UNITS_PER_USDC, formatUsdcUnits } from "../config/contracts";
+import { formatUsdc, MAX_FEE_PER_OPERATION, UNITS_PER_USDC, formatUsdcUnits } from "../config/contracts";
 import type { ContractConfig, WalletSigner } from "../types/soroban";
 import { loadStellarSdk, type StellarSdkModule } from "./stellarSdk";
 import { PaymentTokenError } from "./mpp";
@@ -76,7 +76,7 @@ export function paymentAsset(sdk: StellarSdkModule, config: ContractConfig): Ass
 
 /**
  * One classic transaction that adds the trustline (if asked) and buys `buyUnits` of the asset with
- * XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee covers every operation.
+ * XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee limit covers every operation.
  */
 export function buildPaymentSetupTx(
   sdk: StellarSdkModule,
@@ -92,9 +92,9 @@ export function buildPaymentSetupTx(
   if (!Number.isInteger(params.maxXlmPerUnit) || params.maxXlmPerUnit < 1) {
     throw new Error(`maxXlmPerUnit must be a positive integer, got ${params.maxXlmPerUnit}.`);
   }
-  const { TransactionBuilder, Operation, Asset: AssetClass, BASE_FEE } = sdk;
+  const { TransactionBuilder, Operation, Asset: AssetClass } = sdk;
   const builder = new TransactionBuilder(params.source, {
-    fee: BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.networkPassphrase,
   });
   if (params.addTrustline) {

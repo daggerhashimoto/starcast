@@ -17,7 +17,6 @@ import {
   Account,
   Address,
   Asset,
-  BASE_FEE,
   Contract,
   Keypair,
   Operation,
@@ -32,6 +31,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import {
+  MAX_FEE_PER_OPERATION,
   TESTNET_DEFAULTS,
   UNITS_PER_USDC,
   createNetworkConfig,
@@ -627,7 +627,7 @@ export function paymentAsset(
 /**
  * One classic transaction that sets a wallet up to pay: `changeTrust` (only when the trustline is
  * missing), then `pathPaymentStrictReceive` from the wallet to itself that buys exactly `buyUnits`
- * of the asset with native XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee covers
+ * of the asset with native XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee limit covers
  * every operation.
  */
 export function buildPaymentSetupTx(params: {
@@ -642,7 +642,7 @@ export function buildPaymentSetupTx(params: {
     throw new Error(`maxXlmPerUnit must be a positive integer, got ${params.maxXlmPerUnit}.`);
   }
   const builder = new TransactionBuilder(params.source, {
-    fee: BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.networkPassphrase,
   });
   if (params.addTrustline) {
@@ -797,7 +797,7 @@ export class StellarMppClient {
       "0",
     );
     const tx = new TransactionBuilder(simSource, {
-      fee: BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: this.config.networkPassphrase,
     })
       .addOperation(contract.call(params.method, ...params.args))
@@ -843,7 +843,7 @@ export class StellarMppClient {
 
     const op = contract.call(params.method, ...params.args);
     const rawTx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: this.config.networkPassphrase,
     })
       .addOperation(op)
@@ -910,7 +910,7 @@ export class StellarMppClient {
         // then re-simulate so resource fee includes signature bytes.
         const freshAccount = await this.server.getAccount(sourceAddress);
         txToAssemble = new TransactionBuilder(freshAccount, {
-          fee: BASE_FEE,
+          fee: MAX_FEE_PER_OPERATION,
           networkPassphrase: this.config.networkPassphrase,
         })
           .addOperation(

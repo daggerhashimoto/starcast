@@ -613,7 +613,7 @@ async function testUsdcPaymentSuite(): Promise<void> {
     assert.equal(sent.length, 1, "trustline and swap go in one transaction");
     const [tx] = sent;
     assert.deepEqual(tx.operations.map((op) => op.type), ["changeTrust", "pathPaymentStrictReceive"]);
-    assert.equal(tx.fee, "200", "fee covers both operations");
+    assert.equal(tx.fee, "200000", "the fee limit covers both operations and outbids the 100 minimum");
     assert.equal(tx.source, wallet.publicKey());
     assert.ok(Keypair.fromPublicKey(wallet.publicKey()).verify(tx.hash(), tx.signatures[0].signature));
     const [trust, swap] = tx.operations;
@@ -636,7 +636,7 @@ async function testUsdcPaymentSuite(): Promise<void> {
     await setup.ensureSpendable(wallet, 2n * UNITS_PER_USDC, { autoFund: true, purpose: "Opening the channel" });
     assert.equal(sent.length, 2);
     assert.deepEqual(sent[1].operations.map((op) => op.type), ["pathPaymentStrictReceive"]);
-    assert.equal(sent[1].fee, "100");
+    assert.equal(sent[1].fee, "100000");
     assert.equal((sent[1].operations[0] as { destAmount: string }).destAmount, "49.0000000");
     // A wallet the user passed is never swapped for.
     balance = null;
