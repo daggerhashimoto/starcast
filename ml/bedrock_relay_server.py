@@ -33,7 +33,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 import boto3
 import httpx
@@ -118,7 +118,8 @@ MPP_PRIVACY_NOTE = (
 )
 TRACE_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_TRACE_V1\x00"
 
-MAX_NEW_TOKENS_CAP = 4096
+# Each model's `max_output_tokens` is the limit that usually applies; this one bounds them all.
+MAX_NEW_TOKENS_CAP = 128_000
 MIN_COMPLETION_HEADROOM = 64
 DEFAULT_MODEL_SLOT = 3
 DEFAULT_BEDROCK_MAX_WORKERS = 32
@@ -147,12 +148,46 @@ def _voucher_wait_timeout_sec() -> float:
         return 15.0
 
 
+def _sse_keepalive_sec() -> float:
+    raw = os.environ.get("MPP_SSE_KEEPALIVE_SEC", "15").strip()
+    try:
+        val = float(raw)
+        return val if val > 0 else 15.0
+    except ValueError:
+        return 15.0
+
+
+async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float) -> AsyncIterator[str]:
+    """Send an SSE comment whenever `frames` is silent for `interval_sec`.
+
+    A model that thinks without showing it can be silent for minutes, and clients give up on a
+    silent host after about 90 seconds. `frames` is still advanced only once the client has taken
+    the previous frame, so token accounting does not run ahead of delivery.
+    """
+    pending: Optional["asyncio.Future[str]"] = None
+    try:
+        while True:
+            pending = asyncio.ensure_future(frames.__anext__())
+            while not (await asyncio.wait({pending}, timeout=interval_sec))[0]:
+                yield ": keepalive\n\n"
+            try:
+                frame = pending.result()
+            except StopAsyncIteration:
+                return
+            yield frame
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+        else:
+            await frames.aclose()
+
+
 def _max_new_tokens_cap() -> int:
     raw = os.environ.get("MPP_MAX_NEW_TOKENS_CAP", "").strip()
     if raw:
         try:
             val = int(raw)
-            if 1 <= val <= 16384:
+            if 1 <= val <= MAX_NEW_TOKENS_CAP:
                 return val
         except ValueError:
             pass
@@ -2641,7 +2676,7 @@ async def mpp_stream(req: MppStreamRequest):
                 channel.active_stream_id = None
 
     return TurnResponse(
-        event_generator(),
+        _with_keepalive(event_generator(), _sse_keepalive_sec()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

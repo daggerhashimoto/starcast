@@ -46,6 +46,9 @@ export const TESTNET_DEFAULTS = {
   defaultPricePerTokenStroops: 1000n,
 } as const;
 
+/** Most tokens one reply may ever ask for. A host's and a model's own limits are usually lower. */
+export const MAX_REPLY_TOKENS = 128_000;
+
 export const STROOPS_PER_XLM = 10_000_000n;
 
 export interface StellarNetworkConfig {
