@@ -12799,7 +12799,7 @@ function vaultAuthKey(req: MockRequest): string {
   return pk;
 }
 
-/** The Lease Coordinator from `plan.md`. `state` holds the switches that tests flip. */
+/** A Lease Coordinator. `state` holds the switches that tests flip. */
 async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
   const leases: NativeRecord[] = [];
   const state = {
@@ -12962,7 +12962,7 @@ async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
   return { ...server, state, leases };
 }
 
-/** A dual-mode gateway that keeps the payment rules of `vault-http-contract.md`. */
+/** A gateway that takes vault leases and checks every ticket, voucher, and running total. */
 async function startMockVaultGateway(
   chain: FakeVaultChain,
   opts: { tier: 0 | 1; price: number; models?: NativeRecord[]; info?: NativeRecord },
@@ -13760,6 +13760,12 @@ async function testUnifiedVaultSuite(): Promise<void> {
           assert.equal(again.snapshot().usage_xlm, "0.02");
           assert.deepEqual(chain.txs, ["open_vault"]);
           again.retire();
+
+          // `starcast vault withdraw` names no hosts, but still has the saved leases released.
+          const hostless = await open({ providerUrls: [], vaultId: 1n });
+          const { withdrawnStroops, availableStroops } = await hostless.withdraw();
+          assert.deepEqual([withdrawnStroops, availableStroops], [19_800_000n, 200_000n]);
+          hostless.retire();
 
           const dir = resolveVaultStateDir();
           assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
