@@ -6,7 +6,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { formatUsdcMeter as usdc } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
 import { useBackLayer } from "./useBackLayer";
@@ -77,13 +76,13 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
             ? "Settled"
             : settlement
               ? "Closing"
-              : amount(chat.remaining) + " USDC left",
+              : `${chat.money.amount(chat.remaining)} ${chat.money.unit} left`,
           text: settlement
             ? "Review the channel’s transactions and settlement details."
             : "Settle before leaving to collect the unused balance.",
           facts: [
-            ["Total deposit", usdc(chat.deposit) + " USDC"],
-            ["Metered so far", usdc(chat.spent) + " USDC"],
+            ["Total deposit", `${chat.money.meter(chat.deposit)} ${chat.money.unit}`],
+            ["Metered so far", `${chat.money.meter(chat.spent)} ${chat.money.unit}`],
             ["Price per token", rate],
           ],
           action: "Inspect channel",
@@ -137,8 +136,8 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       text: "In this recorded Qwen3 run, the provider streamed 53 tokens. The unused deposit went back to the buyer.",
       facts: [
         ["Vouchers", "6"],
-        ["Provider paid", "0.0053 USDC"],
-        ["Refund", "1.9947 USDC"],
+        ["Provider paid", "0.0053 XLM"],
+        ["Refund", "1.9947 XLM"],
       ],
       action: "See benchmarks",
       go: () => nav.go("benchmarks"),
@@ -150,7 +149,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       facts: [
         ["Host claim", "461"],
         ["On-chain result", "−39"],
-        ["Refund", "2.0000 USDC"],
+        ["Refund", "2.0000 XLM"],
       ],
       action: "View dispute receipt",
       go: () => nav.go("record"),

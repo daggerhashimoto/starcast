@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { formatUsdcMeter as usdc } from "../../config/contracts";
+import { tokenMoney, XLM_TOKEN_CONTRACT_ID } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import type { ChatController } from "../../lib/useChats";
 import { CopyButton, Fact, TxLink } from "../Controls";
 import { Icon } from "../Icon";
-import { amount, ChatError } from "./Composer";
+import { ChatError } from "./Composer";
 import { LayerTrace } from "./LayerTrace";
 import type { Navigation } from "./navigation";
 
@@ -65,6 +65,8 @@ export function SettlementView({
     setExpanded(expanded === name ? null : name);
   const state = example ? null : chat.current.settlement;
   const channel = example ? null : chat.current.channel;
+  // The recorded dispute ran before the move to USDC.
+  const money = example ? tokenMoney(XLM_TOKEN_CONTRACT_ID, chat.appConfig) : chat.money;
   const result = state?.result;
   const paid = example
     ? recorded.paid
@@ -159,8 +161,8 @@ export function SettlementView({
           <h1 key={done ? "confirmed" : "pending"}>
             {done ? (
               <>
-                {usdc(fullySpent ? paid : deposit - paid)}{" "}
-                <small>{fullySpent ? "USDC paid" : "USDC"}</small>
+                {money.meter(fullySpent ? paid : deposit - paid)}{" "}
+                <small>{fullySpent ? `${money.unit} paid` : money.unit}</small>
               </>
             ) : paused ? (
               "Finish closing"
@@ -199,14 +201,14 @@ export function SettlementView({
             )}
           </div>
           <dl>
-            <Fact label="Deposit">{usdc(deposit)} USDC</Fact>
+            <Fact label="Deposit">{money.meter(deposit)} {money.unit}</Fact>
             <Fact label={done ? "Provider payment" : "Metered cost"}>
-              {usdc(done ? paid : chat.spent)} USDC
+              {money.meter(done ? paid : chat.spent)} {money.unit}
             </Fact>
             <Fact
               label={done ? "Returned to wallet" : dispute ? "Return if proven" : "Expected return"}
             >
-              <span className="sc-mint">{usdc(deposit - paid)} USDC</span>
+              <span className="sc-mint">{money.meter(deposit - paid)} {money.unit}</span>
             </Fact>
           </dl>
           <div className="sc-caption">Stellar network fees are separate.</div>
@@ -357,7 +359,7 @@ export function SettlementView({
                       aria-expanded={expanded === "bond"}
                       onClick={() => toggle("bond")}
                     >
-                      Provider bond slashed · {amount(verdict.slashedStakeStroops)} USDC
+                      Provider bond slashed · {money.amount(verdict.slashedStakeStroops)} {money.unit}
                       <Icon name="down" className="sc-next" size={13} />
                     </button>
                   )}
@@ -398,7 +400,7 @@ export function SettlementView({
               <div className="sc-proof-extra">
                 <p>
                   The provider posted a separate bond for the model result. The judge applied the
-                  penalty to that bond. The {amount(deposit)} USDC channel refund is shown above.
+                  penalty to that bond. The {money.amount(deposit)} {money.unit} channel refund is shown above.
                 </p>
               </div>
             )}
@@ -480,14 +482,17 @@ export function SettlementView({
                         label={role === "buyer" ? "Buyer balance" : "Provider balance"}
                         key={role}
                       >
-                        {before != null ? usdc(before) : "—"} → {after != null ? usdc(after) : "—"}{" "}
-                        USDC
+                        {before != null ? money.meter(before) : "—"} →{" "}
+                        {after != null ? money.meter(after) : "—"} {money.unit}
                       </Fact>
                     );
                   })}
               </dl>
               <p>
-                USDC balances. Network fees are paid in XLM. Judge credits are recorded separately.
+                {money.unit === "XLM"
+                  ? "Balances include Testnet transaction fees."
+                  : `${money.unit} balances. Network fees are paid in XLM.`}{" "}
+                Judge credits are recorded separately.
               </p>
             </>
           )}

@@ -1,10 +1,10 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import type { Conversation } from "./useChats";
 import type { ChatChannel } from "./mppChat";
-import type { ContractConfig, WalletMode, WalletSigner } from "../types/soroban";
+import type { WalletMode, WalletSigner } from "../types/soroban";
 import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
-import { DEFAULT_NETWORK_PASSPHRASE } from "../config/contracts";
+import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { invokeMppGetChannel } from "./stellar";
 import type { VaultLease, VaultRecord } from "./useVault";
 
@@ -114,14 +114,6 @@ function bindChannel(saved: SavedChannel, wallets: RecoveryWallets, closed: bool
     provider: boundProvider,
     key,
   };
-}
-
-/**
- * The token a saved channel was opened with. Chats saved before the move to USDC stored it as
- * `nativeXlmSacId`, so they can still be recovered, settled or refunded in that token.
- */
-function openedToken(config: ContractConfig & { nativeXlmSacId?: string }): string | undefined {
-  return config.tokenContractId ?? config.nativeXlmSacId;
 }
 
 export async function checkRecoveredChannel(

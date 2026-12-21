@@ -21,6 +21,8 @@ export const DEFAULT_TOKEN_CONTRACT_ID =
   "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 export const DEFAULT_ASSET_CODE = "USDC";
 export const DEFAULT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+/** The native XLM contract. Channels opened before the move to USDC hold this token. */
+export const XLM_TOKEN_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 export const DEFAULT_OPML_JUDGE_ID =
   "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2";
 export const DEFAULT_DEEPSEEK_MODEL_SLOT = 3;
@@ -500,4 +502,46 @@ export function formatStroopsToXlm(stroops: string | bigint | number): string {
 /** The XLM balance that pays network fees, with two decimals. */
 export function formatBalanceXlm(stroops: bigint): string {
   return formatBalanceUsdc(stroops);
+}
+
+/**
+ * The token a saved channel was opened with. Chats saved before the move to USDC stored it as
+ * `nativeXlmSacId`, so they can still be recovered, settled or refunded in that token.
+ */
+export function openedToken(
+  config: ContractConfig & { nativeXlmSacId?: string },
+): string | undefined {
+  return config.tokenContractId ?? config.nativeXlmSacId;
+}
+
+/** How to show amounts of one token. The formatters return the number; `unit` goes after it. */
+export interface TokenMoney {
+  /** False for a token other than the one this app pays in: never add it to a USDC total. */
+  isPayment: boolean;
+  unit: string;
+  /** Running cost or balance, like `formatUsdcMeter`. */
+  meter: (units: string | bigint | number) => string;
+  /** Deposit or refund, like `formatUsdcUnits`. */
+  amount: (units: string | bigint | number) => string;
+}
+
+/** XLM and USDC by name; any other token as raw units, since its decimals are unknown. */
+export function tokenMoney(token: string | undefined, config: ContractConfig): TokenMoney {
+  const isPayment = token === config.tokenContractId;
+  const unit =
+    token === XLM_TOKEN_CONTRACT_ID
+      ? "XLM"
+      : isPayment
+        ? config.assetCode
+        : token === DEFAULT_TOKEN_CONTRACT_ID
+          ? DEFAULT_ASSET_CODE
+          : undefined;
+  if (unit) return { isPayment, unit, meter: formatUsdcMeter, amount: formatUsdcUnits };
+  const raw = (units: string | bigint | number) => String(units);
+  return {
+    isPayment,
+    unit: `units of token ${token ? truncateId(token, 4, 4) : "unknown"}`,
+    meter: raw,
+    amount: raw,
+  };
 }

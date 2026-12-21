@@ -27,7 +27,8 @@ function rateCard(chat: ChatController, option: ModelOption) {
   // A single gateway may be shared by several slots. Never reuse its quote for
   // another model. The selected relay can also have a model-specific price.
   const matched = liveInfo && (relay || liveInfo.model_slot === slot);
-  const price = selected ? chat.price : option.priceStroops;
+  // A channel opened in another token has no USDC price for the next chat.
+  const price = !option.money.isPayment ? null : selected ? chat.price : option.priceStroops;
   const quoted = !loading && matched && price && price > 0n ? price : null;
   // Only the built-in provider has a known list price. It is for display only.
   const listed =
@@ -147,7 +148,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
             className="sc-text-action sc-mint"
             onClick={() => nav.show(chat.fromVault ? "vault" : "channel")}
           >
-            {budgetLabel} · {amount(chat.deposit)} USDC
+            {budgetLabel} · {amount(chat.nextDeposit)} USDC
             <Icon name="down" size={14} />
           </button>
         )}
@@ -180,7 +181,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
             <span className="sc-model-tick">
               <Icon name="check" size={12} />
             </span>
-            <Rates card={card} budget={chat.deposit} />
+            <Rates card={card} budget={chat.nextDeposit} />
           </button>
         ))}
       </div>

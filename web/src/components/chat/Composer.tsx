@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
-import type { ChatController } from "../../lib/useChats";
+import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
 import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
@@ -92,8 +92,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   const { draft, settings, channel } = chat.current;
   const { fromVault, needsReview } = chat;
   const Review = fromVault ? VaultReview : FirstMessage;
-  const budget = amount(chat.deposit);
-  const wideBudget = home && !fromVault && budget.length > 9;
+  // Layout depends on the length of the number alone, without its unit.
+  const digits = chat.money.amount(chat.deposit);
+  const budget = `${digits} ${chat.money.unit}`;
+  const wideBudget = home && !fromVault && digits.length > 9;
   const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
   const visibleDraft = sendingDraft ? "" : draft;
   useLayoutEffect(() => {
@@ -326,7 +328,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           !home && unavailable
         ) : syncPending ? (
           <div className="sc-recovery" role="status">
-            <strong>2 USDC added on Stellar</strong>
+            <strong>{chat.money.amount(TOP_UP)} {chat.money.unit} added on Stellar</strong>
             <p>Sync the provider balance to keep chatting.</p>
             <button className="sc-text-action" onClick={() => nav.show("topup")}>
               Sync balance
@@ -388,7 +390,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               Channel open. Reply interrupted.
             </strong>
             <p>
-              Your {budget} USDC is in channel #{String(channel.channelId)}. Retry here to use the
+              Your {budget} is in channel #{String(channel.channelId)}. Retry here to use the
               same deposit.
             </p>
             <button className="sc-text-action" onClick={() => nav.show("channel")}>
@@ -469,7 +471,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           <div className="sc-entry-tools sc-split">
             <div
               className={
-                home && !fromVault && budget.length > 4
+                home && !fromVault && digits.length > 4
                   ? "sc-options has-precise-budget"
                   : "sc-options"
               }
@@ -485,15 +487,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               {home && !fromVault && (
                 <>
                   <button
-                    title={`Change chat budget · ${budget} USDC deposit`}
-                    aria-label={`${budget} USDC budget`}
+                    title={`Change chat budget · ${budget} deposit`}
+                    aria-label={`${budget} budget`}
                     className="sc-deposit"
                     onClick={() => nav.show("channel")}
                   >
                     {!wideBudget && <Icon name="credits" size={17} />}
                     <span>
-                      {budget} USDC
-                      {budget.length <= 2 && <span className="sc-budget-label"> budget</span>}
+                      {budget}
+                      {digits.length <= 2 && <span className="sc-budget-label"> budget</span>}
                     </span>
                     <Icon name="down" size={13} />
                   </button>

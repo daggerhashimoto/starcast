@@ -2,9 +2,11 @@ import { useMemo, useState } from "react";
 import {
   channelBalance,
   chatCost,
+  chatMoney,
   chatTitle,
   paidFromVault,
   type ChatController,
+  type Conversation,
 } from "../../lib/useChats";
 import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
@@ -25,6 +27,10 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
     () => new Map(search ? chat.chats.map((c) => [c.id, findMessage(c, search)] as const) : []),
     [chat.chats, search],
   );
+  const leftIn = (c: Conversation) => {
+    const money = chatMoney(c.channel, chat.appConfig);
+    return `${money.meter(channelBalance(c))} ${money.unit} left`;
+  };
   const filtered = search ? chat.chats.filter((c) => results.get(c.id)) : chat.chats;
   const openChats = filtered.filter((c) => c.channel && !c.settlement?.result && !c.expiredRefund);
   const others = filtered.filter((c) => !c.channel || c.settlement?.result || c.expiredRefund);
@@ -178,7 +184,7 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                             )}
                             <span>
                               {c.channel
-                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : usdc(channelBalance(c)) + " USDC left") : c.expiredRefund ? "Refunded" : "Settled"}`
+                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : leftIn(c)) : c.expiredRefund ? "Refunded" : "Settled"}`
                                 : paidFromVault(c)
                                   ? `Vault · ${usdc(chatCost(c))} USDC`
                                   : c.draft

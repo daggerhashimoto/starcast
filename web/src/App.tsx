@@ -1283,6 +1283,7 @@ export function App() {
             <TxLogDrawer
               entries={txLog}
               chats={chat.chats}
+              config={config}
               onClose={() => setPanel(null)}
               onClear={() => {
                 chat.clearActivity();

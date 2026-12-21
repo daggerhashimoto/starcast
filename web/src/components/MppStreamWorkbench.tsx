@@ -78,7 +78,12 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
       <span>
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>{usdc(receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price))} USDC</span>
+      <span>
+        {chat.money.meter(
+          receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price),
+        )}{" "}
+        {chat.money.unit}
+      </span>
       {receipt && (
         <>
           <Icon name="down" size={12} className="sc-next" />
@@ -93,8 +98,8 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
   );
 }
 
-function Balance({ value }: { value: bigint }) {
-  const digits = usdc(value);
+function Balance({ value, format = usdc }: { value: bigint; format?: (units: bigint) => string }) {
+  const digits = format(value);
   return (
     <span className="sc-balance">
       {Array.from(digits, (digit, index) => (
@@ -431,7 +436,7 @@ function Thread({
             className="sc-channel-key"
             aria-label={
               chat.open && !missing && !chat.current.syncPending
-                ? `Channel #${channel?.channelId}, ${usdc(chat.remaining)} USDC left`
+                ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
                 : undefined
             }
             onClick={() => nav.show("channel")}
@@ -464,7 +469,7 @@ function Thread({
                     `${chat.total} tokens metered`
                   ) : (
                     <>
-                      <Balance value={chat.remaining} /> USDC left
+                      <Balance value={chat.remaining} format={chat.money.meter} /> {chat.money.unit} left
                     </>
                   )}
                 </span>
@@ -572,8 +577,8 @@ function Thread({
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
             <p>
-              This channel expired and was refunded ({usdc(expiredRefund.result.depositStroops)}{" "}
-              USDC).
+              This channel expired and was refunded ({chat.money.meter(expiredRefund.result.depositStroops)}{" "}
+              {chat.money.unit}).
             </p>
             <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
               New chat

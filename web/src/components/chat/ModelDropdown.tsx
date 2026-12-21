@@ -291,7 +291,7 @@ export function ModelDropdown({
                     Number.isSafeInteger(spec.price_per_token_stroops) &&
                     spec.price_per_token_stroops > 0
                       ? BigInt(spec.price_per_token_stroops)
-                      : chat.price > 0n
+                      : chat.price > 0n && chat.money.isPayment
                         ? chat.price
                         : null;
                   return (
@@ -392,7 +392,7 @@ export function ModelDropdown({
                         />
                         {option.status === "ready"
                           ? option.priceStroops
-                            ? `${usdc(option.priceStroops)} USDC`
+                            ? `${option.money.meter(option.priceStroops)} ${option.money.unit}`
                             : "Ready"
                           : option.status === "checking"
                             ? "Checking…"

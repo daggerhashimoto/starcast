@@ -3,6 +3,9 @@ import type { Keypair } from "@stellar/stellar-sdk";
 import {
   formatHostLabel,
   formatUsdcMeter as usdc,
+  openedToken,
+  tokenMoney,
+  type TokenMoney,
   isExternalProviderMode,
   isValidContractId,
   isValidPublicKey,
@@ -87,6 +90,8 @@ export interface ModelOption {
   loading: boolean;
   status: "ready" | "mismatch" | "offline" | "checking";
   priceStroops: bigint | null;
+  /** The token `priceStroops` is in: an open channel keeps the token it was opened with. */
+  money: TokenMoney;
   selected: boolean;
   boundToChannel: boolean;
 }
@@ -114,7 +119,7 @@ interface ChatOptions {
   onSettlement: () => void;
 }
 
-const TOP_UP = 20_000_000n;
+export const TOP_UP = 20_000_000n;
 export const FIRST_VAULT_DEPOSIT = "5";
 const initialSettings = { maxTokens: 512, cadence: 8, fraud: false, layer: 29, row: 412 };
 
@@ -213,6 +218,24 @@ export function channelBalance(chat: Conversation) {
   const { channel, turns } = chat;
   if (!channel) return 0n;
   return channel.deposit - BigInt(turns.reduce((n, t) => n + t.tokens, 0)) * channel.price;
+}
+
+/** The token a chat's amounts are in: its channel's, or the payment token without a channel. */
+export function chatMoney(channel: ChatChannel | null | undefined, config: ContractConfig) {
+  return tokenMoney(channel ? openedToken(channel.config) : config.tokenContractId, config);
+}
+
+/** What several channels hold, added up per token: "1.9998 USDC + 2 XLM". */
+export function openBalances(chats: Conversation[], config: ContractConfig) {
+  const totals = new Map<string, { money: TokenMoney; sum: bigint }>();
+  for (const chat of chats) {
+    const money = chatMoney(chat.channel, config);
+    const sum = (totals.get(money.unit)?.sum ?? 0n) + channelBalance(chat);
+    totals.set(money.unit, { money, sum });
+  }
+  return [...totals.values()]
+    .map(({ money, sum }) => `${money.amount(sum)} ${money.unit}`)
+    .join(" + ");
 }
 
 export function chatTitle(chat: Conversation) {
@@ -520,6 +543,7 @@ export function useChats(props: ChatOptions) {
         loading,
         status,
         priceStroops,
+        money: boundToChannel ? chatMoney(channel, props.config) : tokenMoney(props.config.tokenContractId, props.config),
         selected: slot === selectedSlot,
         boundToChannel,
       };
@@ -556,6 +580,9 @@ export function useChats(props: ChatOptions) {
       ? vault.balance
       : parseDeposit(vaultDeposit)
     : (channel?.deposit ?? parseDeposit(depositInput));
+  const money = chatMoney(channel, props.config);
+  // What a new chat would deposit. A channel in another token says nothing about that.
+  const nextDeposit = money.isPayment ? deposit : parseDeposit(depositInput);
   const relayAdvertised =
     isRelay &&
     selectedRelaySpec?.price_per_token_stroops &&
@@ -571,7 +598,7 @@ export function useChats(props: ChatOptions) {
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !slotMismatch && !price;
   const rateLabel = price
-    ? usdc(price) + " USDC"
+    ? `${money.meter(price)} ${money.unit}`
     : checking
       ? "Checking…"
       : slotMismatch
@@ -1176,7 +1203,7 @@ export function useChats(props: ChatOptions) {
         "mpp-stream-channel",
         "emergency_refund",
         meta,
-        `${usdc(record.depositStroops)} USDC refunded`,
+        `${money.meter(record.depositStroops)} ${money.unit} refunded`,
       );
       const after = await balances(config, channel.buyer, channel.provider);
       patch({ expiredRefund: { result: record, after }, syncPending: false });
@@ -1217,7 +1244,7 @@ export function useChats(props: ChatOptions) {
         config,
         signer: channel.buyer,
         neededUnits: TOP_UP,
-        purpose: "The top-up",
+        purpose: "This top-up",
         status: setStatus,
       });
       setStatus("Adding 2 USDC on Stellar Testnet…");
@@ -1389,7 +1416,13 @@ export function useChats(props: ChatOptions) {
     info,
     price,
     rateLabel,
+    /** The token this chat's channel holds, for every amount shown about it. */
+    money,
+    openBalance: openBalances(chats.filter((c) => c.channel && !c.settlement?.result), props.config),
+    /** The app's settings; `config` is the open channel's own. */
+    appConfig: props.config,
     deposit,
+    nextDeposit,
     total,
     spent,
     remaining,

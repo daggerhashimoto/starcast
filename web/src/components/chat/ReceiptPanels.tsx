@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatUsdcMeter as usdc, truncateId } from "../../config/contracts";
+import { truncateId } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import type { ChatController } from "../../lib/useChats";
 import type { MppSignedVoucher } from "../../types/soroban";
@@ -82,10 +82,10 @@ export function ReplyReceipt({ chat, nav }: Props) {
       </div>
       <div className="sc-ticket">
         <h3>
-          {usdc(r.turn_amount_stroops)} <small>USDC</small>
+          {chat.money.meter(r.turn_amount_stroops)} <small>{chat.money.unit}</small>
         </h3>
         <p>
-          {r.turn_tokens} tokens at {usdc(chat.price)} USDC each{r.stopped ? " · Stopped" : ""}
+          {r.turn_tokens} tokens at {chat.money.meter(chat.price)} {chat.money.unit} each{r.stopped ? " · Stopped" : ""}
         </p>
       </div>
       <section className="sc-track">
@@ -170,7 +170,7 @@ function Voucher({
           <strong>#{v.voucherSeq}</strong> {v.isFinal ? "Final" : "Interim"}
         </span>
         <span>{v.cumulativeTokens}</span>
-        <span>{usdc(v.cumulativeAmountStroops)}</span>
+        <span>{chat.money.meter(v.cumulativeAmountStroops)}</span>
         <Icon name="down" size={14} />
       </summary>
       <div className="sc-stack">
@@ -225,7 +225,7 @@ function Voucher({
               <div className="sc-caption">
                 Reply {r.turn_index} ·{" "}
                 {Number.isFinite(r.tok_per_sec) ? r.tok_per_sec.toFixed(1) + " tokens/s · " : ""}
-                {usdc(r.turn_amount_stroops)} USDC for this reply
+                {chat.money.meter(r.turn_amount_stroops)} {chat.money.unit} for this reply
               </div>
             )}
             <dl>
@@ -278,17 +278,17 @@ export function Vouchers({ chat, nav }: Props) {
             </h3>
             <p>
               Each voucher includes the previous tokens. The last one covers{" "}
-              {usdc(list.at(-1)!.cumulativeAmountStroops)} USDC in total.
+              {chat.money.meter(list.at(-1)!.cumulativeAmountStroops)} {chat.money.unit} in total.
               {r &&
                 r.prior_channel_tokens > 0 &&
-                ` This reply cost ${usdc(r.turn_amount_stroops)} USDC.`}
+                ` This reply cost ${chat.money.meter(r.turn_amount_stroops)} ${chat.money.unit}.`}
             </p>
           </div>
           <div className="sc-vouchers">
             <div className="sc-voucher-head">
               <span>Voucher</span>
               <span>Tokens</span>
-              <span>Total USDC</span>
+              <span>Total {chat.money.unit}</span>
             </div>
             {visible.map((v, i) => (
               <Voucher key={v.voucherSeq} chat={chat} v={v} initial={i === 0} />

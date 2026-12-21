@@ -253,16 +253,16 @@ test("a new session wallet gets its trustline and USDC in one transaction, only 
   );
 });
 
-for (const [name, balance, pattern] of [
+for (const [name, balance, message] of [
   [
     "no trustline",
     null,
-    /has no USDC trustline\. Opening the channel needs 2 USDC\. Add a trustline to USDC \(issuer GBBD47IF\w+\) and get at least 2 USDC\./,
+    "This wallet has no USDC yet. Starting this chat needs 2 USDC.",
   ],
   [
     "a short balance",
     "5000000",
-    /holds 0\.5 USDC, but opening the channel needs 2 USDC\. Get at least 1\.5 USDC more\./,
+    "This wallet has 0.5 USDC. Starting this chat needs 1.5 USDC more.",
   ],
 ]) {
   test(`a connected wallet with ${name} is told what it needs and buys only on approval`, async (t) => {
@@ -274,8 +274,10 @@ for (const [name, balance, pattern] of [
     await dialog(page).getByText(balance === null ? "No USDC" : "0.50").first().waitFor();
     await button(dialog(page), "Close panel").click();
     await send(page, "Pay from my own wallet");
-    await refused(page, pattern);
-    assert.match(await page.getByRole("alert").innerText(), /Get test USDC/);
+    await refused(page, message);
+    const alert = await page.getByRole("alert").innerText();
+    assert.match(alert, /Get test USDC/);
+    assert.doesNotMatch(alert, /https?:|[GC][A-Z2-7]{55}/, "no raw URL or full address");
     assert.equal((await chain(page)).approvals, 0, "never swapped without asking");
 
     await button(page.getByRole("alert"), "Get test USDC").click();
@@ -354,15 +356,65 @@ test("a chat saved before the move to USDC still recovers and settles in its own
   }, XLM_TOKEN);
   await page.reload();
   await page.locator(".sc-receipt").first().waitFor();
+  // Its amounts are in XLM everywhere, including the receipt and the chat list.
+  assert.match(await page.locator(".sc-receipt").first().innerText(), /XLM/);
+  await button(page, "Open chats").click();
+  await dialog(page).getByText(/^#\d+ · 1\.\d+ XLM left$/).waitFor();
+  assert.doesNotMatch(await dialog(page).innerText(), /\d USDC/);
+  await button(dialog(page), "Close panel").click();
   // Adding to it is refused (it is not a USDC channel); settling works as before.
   await button(page, "Top up").click();
-  await button(dialog(page), "Confirm top-up").click();
-  await dialog(page).getByRole("alert").getByText(/opened in another token/).waitFor();
+  await dialog(page).getByText(/was opened in XLM\. .*Settle it/).waitFor();
+  assert.equal(await button(dialog(page), "Confirm top-up").count(), 0);
   await button(dialog(page), "Close panel").click();
+
+  // A new chat pays in USDC. The total keeps the two tokens apart.
+  await button(page, "Open chats").first().click();
+  await button(dialog(page), "New chat").click();
+  await page.getByText(/1\.\d+ XLM left in this tab/).waitFor();
+  await send(page, "Opened after the move");
+  await received(page);
+  await button(page, "Open chats").first().click();
+  await button(dialog(page), "New chat").click();
+  const total = await page.getByText(/left in this tab/).innerText();
+  assert.match(total, /1\.\d+ XLM/);
+  assert.match(total, /1\.\d+ USDC/);
+  assert.match(total, / \+ /);
+  const before = await chain(page);
+
+  await button(page, "Open chats").first().click();
+  await dialog(page).getByRole("button", { name: /Opened before USDC/ }).first().click();
   await button(page, "Settle").click();
+  assert.doesNotMatch(await dialog(page).innerText(), /USDC/);
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
+  assert.doesNotMatch(await page.locator("main").innerText(), /\d USDC/);
   const ledger = await chain(page);
   assert.equal(ledger.topUps, 0);
-  assert.equal(ledger.classicTxs.length, 0);
+  assert.equal(ledger.classicTxs.length, before.classicTxs.length);
+});
+
+test("amounts are named by their own token, raw when its decimals are unknown", async (t) => {
+  const page = await visit(t);
+  const labels = await page.evaluate(
+    async ([xlm, other]) => {
+      const { DEFAULT_CONTRACT_CONFIG: config, tokenMoney } = await import("/src/config/contracts.ts");
+      const show = (token, c = config) => {
+        const m = tokenMoney(token, c);
+        return [m.isPayment, `${m.amount(20_000_000n)} ${m.unit}`];
+      };
+      return {
+        usdc: show(config.tokenContractId),
+        xlm: show(xlm),
+        other: show(other),
+        oldUsdc: show(config.tokenContractId, { ...config, tokenContractId: other, assetCode: "EURC" }),
+      };
+    },
+    [XLM_TOKEN, "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"],
+  );
+  assert.deepEqual(labels.usdc, [true, "2 USDC"]);
+  assert.deepEqual(labels.xlm, [false, "2 XLM"]);
+  assert.equal(labels.other[0], false);
+  assert.match(labels.other[1], /^20000000 units of token CCTY.*O3NH$/);
+  assert.deepEqual(labels.oldUsdc, [false, "2 USDC"]);
 });

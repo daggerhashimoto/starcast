@@ -14,6 +14,8 @@ import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatHostLabel,
   formatUsdcMeter,
+  openedToken,
+  XLM_TOKEN_CONTRACT_ID,
   isExternalProviderMode,
   isValidPublicKey,
   truncateId,
@@ -104,7 +106,7 @@ export interface TurnSettings {
   row: number;
 }
 
-/** Payment-token (USDC) balances in units; null with no trustline or when unreadable. */
+/** Balances in the channel's own token, in units; null with no trustline or when unreadable. */
 export type Balances = { buyer: bigint | null; provider: bigint | null };
 
 export async function balances(
@@ -112,8 +114,12 @@ export async function balances(
   buyer: WalletSigner,
   provider: WalletSigner,
 ): Promise<Balances> {
+  const read = (address: string) =>
+    openedToken(config) === XLM_TOKEN_CONTRACT_ID
+      ? fetchAccountBalance(address, config.rpcUrl).then((b) => b.balanceStroops)
+      : fetchPaymentBalance(address, config);
   const [a, b] = await Promise.all(
-    [buyer, provider].map((s) => fetchPaymentBalance(s.address, config).catch(() => null)),
+    [buyer, provider].map((s) => read(s.address).catch(() => null)),
   );
   return { buyer: a, provider: b };
 }
@@ -340,7 +346,7 @@ export async function openChatChannel({
     config: channelConfig,
     signer: buyer,
     neededUnits: deposit,
-    purpose: "Opening the channel",
+    purpose: "Starting this chat",
     status,
   });
   const before = await balances(channelConfig, buyer, effectiveProvider);

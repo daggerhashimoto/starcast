@@ -20,8 +20,6 @@ import { fetchPaymentBalance, loadSourceAccount, submitClassicTransaction } from
 export const WALLET_USDC_TARGET = 50n * UNITS_PER_USDC;
 /** Most test XLM a setup may spend per USDC bought. */
 export const MAX_XLM_PER_USDC = 5;
-/** Where to get Testnet USDC outside this app. */
-export const USDC_FAUCET_URL = "https://faucet.circle.com";
 
 export type PaymentBalanceErrorCode = "trustline_missing" | "insufficient_balance";
 
@@ -40,14 +38,13 @@ export class PaymentBalanceError extends Error {
     balanceUnits: bigint | null;
     purpose: string;
     assetCode: string;
-    assetIssuer: string;
   }) {
-    const { address, neededUnits, balanceUnits, purpose, assetCode, assetIssuer } = params;
-    const howTo = `Use Get test ${assetCode} to swap test XLM for it on the Stellar DEX, or use Circle's faucet (${USDC_FAUCET_URL}). Nothing was deposited.`;
+    const { address, neededUnits, balanceUnits, purpose, assetCode } = params;
+    // Shown on phones above a "Get test USDC" button, so no addresses, URLs or how-to here.
     super(
-      balanceUnits === null
-        ? `Wallet ${address} has no ${assetCode} trustline. ${purpose} needs ${formatUsdc(neededUnits)}. Add a trustline to ${assetCode} (issuer ${assetIssuer}) and get at least ${formatUsdc(neededUnits)}. ${howTo}`
-        : `Wallet ${address} holds ${formatUsdc(balanceUnits)}, but ${purpose.charAt(0).toLowerCase()}${purpose.slice(1)} needs ${formatUsdc(neededUnits)}. Get at least ${formatUsdc(neededUnits - balanceUnits)} more. ${howTo}`,
+      balanceUnits
+        ? `This wallet has ${formatUsdc(balanceUnits)}. ${purpose} needs ${formatUsdc(neededUnits - balanceUnits)} more.`
+        : `This wallet has no ${assetCode} yet. ${purpose} needs ${formatUsdc(neededUnits)}.`,
     );
     this.name = "PaymentBalanceError";
     this.code = balanceUnits === null ? "trustline_missing" : "insufficient_balance";
@@ -199,7 +196,6 @@ export async function ensureSpendable(params: {
       balanceUnits: balance,
       purpose,
       assetCode: config.assetCode,
-      assetIssuer: config.assetIssuer,
     });
   }
   return null;

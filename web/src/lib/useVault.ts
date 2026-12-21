@@ -403,7 +403,7 @@ export function useVault(options: Options) {
       config,
       signer,
       neededUnits: depositStroops,
-      purpose: "Opening the vault",
+      purpose: "Funding your vault",
       status,
     });
     status(`Funding your vault with ${usdc(depositStroops)} test USDC…`);
@@ -451,7 +451,7 @@ export function useVault(options: Options) {
     // Read the Coordinator again: it must still lease in this token before more is locked.
     await checkCoordinatorToken(await connect({ vaultId, fresh: true }));
     const signer = await options.getSignerOrAutoFund();
-    await ensureSpendable({ config, signer, neededUnits: extraStroops, purpose: "The vault top-up" });
+    await ensureSpendable({ config, signer, neededUnits: extraStroops, purpose: "This top-up" });
     const { vault, meta } = await invokeVaultTopUp({ config, vaultId, extraStroops, signer });
     confirmed("top_up_vault", vault, meta, `${usdc(extraStroops)} USDC added`);
   }

@@ -1,8 +1,7 @@
 import { useRef } from "react";
 import type { ChatController } from "../../lib/useChats";
-import { amount, Composer, quickPrompts } from "./Composer";
+import { Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
-import { channelBalance } from "../../lib/useChats";
 import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
 import { Orbit } from "./Orbit";
@@ -74,7 +73,7 @@ export function Home({
                     {open.length === 1 && open[0].channel
                       ? `${describeOnChainModel(open[0].channel.model).shortName} · `
                       : ""}
-                    {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} USDC left in this
+                    {chat.openBalance} left in this
                     tab
                   </p>
                 </div>

@@ -66,7 +66,8 @@ export async function visit(t, width = 1440, height = 900, setup) {
   const query = (await setup?.(context)) ?? "worker=" + encodeURIComponent(server.origin);
   await page.goto(`${server.origin}/?${query}`);
   await input(page).waitFor();
-  await page.getByTitle(/USDC \/ token/).waitFor();
+  // A link that points the token at XLM shows prices in XLM.
+  await page.getByTitle(query.includes("&token=") ? /XLM \/ token/ : /USDC \/ token/).waitFor();
   return page;
 }
 // When testing movement, avoid aiming at a control while the preceding
