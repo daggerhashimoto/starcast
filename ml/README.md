@@ -9,11 +9,13 @@ FastAPI streaming gateways for:
 - `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
 - `bedrock_relay_server.py`: Tier B (`UNVERIFIED_RELAY`) Amazon Bedrock ConverseStream multi-model MPP gateway (`eu-north-1`).
 - `bedrock_catalog.py`: Curated allowlist of verified `eu-north-1` ON_DEMAND foundation models and `eu.*` cross-Region inference profiles, with alias/ID resolution and env/JSON override support.
-- `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (120-byte `BTSR_MPP_VOUCH_1` preimage, `STARCAST_RESP_V2` hashing, Ed25519 verification).
+- `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
+- `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
 - `poseidon2_bn254.py`: Reference BN254 Poseidon2 hash and Merkle verifier matching `contracts/opml-judge` bit for bit.
 - `test_mpp_server.py`: Local CPU integration test suite for Tier A (`MPP_MOCK_MODE=1`).
 - `test_bedrock_relay_server.py`: Offline unit and integration test suite for Tier B Amazon Bedrock relay.
+- `test_vault_coordinator.py`: Offline tests for the vault wire formats and Coordinator, and the vault scenario that both gateway suites run.
 - `verify_qwen_mpp_chat.py`: Live multi-turn gateway verification script for a running GPU provider URL.
 
 ## Run local CPU tests
@@ -24,6 +26,7 @@ No GPU, model weights, or live AWS calls are required.
 uv sync
 uv run python test_mpp_server.py
 uv run python test_bedrock_relay_server.py
+uv run python test_vault_coordinator.py
 ```
 
 ## Run the Amazon Bedrock Tier B relay
@@ -46,6 +49,58 @@ Optional environment variables:
 - `STARCAST_BEDROCK_MODELS`: comma-separated subset of allowlisted aliases/IDs
 - `STARCAST_BEDROCK_MODELS_FILE`: JSON file overriding the curated model catalog
 - `STARCAST_BEDROCK_PROMPT_CACHING=1`: opt-in Bedrock `cachePoint` insertion on supported models above minimum prefix token thresholds
+
+## Accept unified vault payments
+
+With a vault, a buyer deposits once and pays any host from it. The Coordinator signs a small lease for one host, and the buyer then streams on that lease across any number of chats. Both gateways accept a lease (`vault_lease`) or a channel (`channel_id`) on the same endpoints. `docs/VAULT_SPEC.md` has the full protocol.
+
+Try it offline:
+
+```bash
+VAULT_MOCK_MODE=1 uv run python vault_coordinator.py --port 8095
+# Copy lease_signer_pk_hex from http://127.0.0.1:8095/api/vault/info, then:
+MPP_MOCK_MODE=1 VAULT_LEASE_SIGNER_PK_HEX=<pk> uv run python bedrock_relay_server.py --port 8090
+```
+
+In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk_hex, deposit_stroops}` stands in for `open_vault`.
+
+### Coordinator settings
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `VAULT_CONTRACT_ID` | none | `mpp-vault` contract. Required live. |
+| `VAULT_LEASE_SIGNER_SECRET_HEX` | none | Router key, as 64 hex characters or `S...`. Required live, random in mock mode. |
+| `VAULT_PREV_LEASE_SIGNER_PK_HEX` | none | Previous Router public key, during a rotation. |
+| `VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS` | none | Challenge window of the deployed `opml-judge`. Live Tier A leases are refused until it is set. |
+| `VAULT_DEFAULT_LEASE_STROOPS`, `VAULT_MAX_LEASE_STROOPS` | `5000000`, same | Lease size when none is requested, and the largest allowed. |
+| `VAULT_MAX_LEASE_TTL_LEDGERS`, `VAULT_CLAIM_GRACE_LEDGERS` | `360`, `60` | Must equal the contract's own configuration. |
+| `VAULT_TRUSTED_PROVIDERS` | none | Hosts whose releases free headroom early: `G...`, or `C...=<public key hex>`. |
+| `VAULT_PROVIDER_URLS` | none | `ADDRESS=https://...` for trusted hosts to call during a withdrawal. |
+| `VAULT_COORDINATOR_TOKEN` | none | Bearer token for those calls. Set the same value on the gateways. |
+| `VAULT_ALLOWED_TOKENS` | XLM contract | Token contracts a vault may hold. |
+| `VAULT_MAX_CHALLENGE_WINDOW_LEDGERS` | `17280` | Longest vault challenge window hosts will wait out. |
+| `STARCAST_VAULT_COORDINATOR_DB` | `~/.starcast/vault-coordinator.db` | SQLite file. Mock mode uses a temporary one. |
+| `VAULT_CORS_ALLOW_ORIGINS` | localhost | Browser origins allowed to call the Coordinator. |
+
+`OPML_JUDGE_ID`, `MPP_NETWORK_PASSPHRASE`, and `MPP_SOROBAN_RPC_URL` work as they do on the gateways.
+
+### Gateway settings
+
+| Variable | Purpose |
+| :--- | :--- |
+| `VAULT_CONTRACT_ID`, `VAULT_LEASE_SIGNER_PK_HEX` | Turn vault mode on. Until both are set, a live gateway reports `supports_vault: false`. |
+| `VAULT_PREV_LEASE_SIGNER_PK_HEX` | Also accept leases signed before a Router key rotation. |
+| `VAULT_PROVIDER_SIGNER_SECRET_HEX` | Key that signs lease releases. For a `G...` provider it must be that account's key. Without it, a live gateway cannot release leases early. |
+| `VAULT_COORDINATOR_TOKEN` | Lets the Coordinator request releases. |
+
+The token, challenge window, and claim grace settings above apply to gateways too. `VAULT_VERIFY_ONCHAIN=1` turns on chain checks in mock mode. It cannot turn them off in live mode.
+
+### Limits to plan for
+
+- **A release is a promise, not a contract rule.** A host that released a lease can still claim up to its cap on-chain. Only list hosts you would trust with that in `VAULT_TRUSTED_PROVIDERS`.
+- **Lease totals live in gateway memory.** Run one gateway process per provider address. After a restart, a buyer resumes by sending `prior_voucher`. Without it the gateway counts that lease from zero, and it also forgets which leases it released.
+- **Back up the Coordinator database.** It is the only record of open leases. If it is lost, wait until every old lease has passed its claim deadline (about 35 minutes by default) before starting a new one.
+- **Hosts still settle themselves.** The provider must claim on-chain before `expiry_ledger + claim_grace_ledgers`. The gateway does not do this yet. It keeps each lease's final voucher only in memory (`VAULT_LEASES`), and no endpoint exports it.
 
 ## Start vLLM for a live gateway
 

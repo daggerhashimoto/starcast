@@ -12,6 +12,7 @@ Verifies:
   7. Bait-and-switch 5-round bisection `[0..47] -> L29` and independent BN254 Poseidon2
      depth-17 weight, depth-6 trace, and depth-11 output row proof verification.
   8. Signed-only channel status, provider price floor, and per-key channel ownership.
+  9. Unified vault mode: two chats on one rolling lease, vault vouchers, and lease release.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from fastapi.testclient import TestClient
 
 import colab_qwen30b_vllm_server as srv
 from poseidon2_bn254 import p2_leaf, verify_merkle_proof
+from test_vault_coordinator import run_gateway_lease_scenario
 
 
 def _ed_encode_point(pt: Tuple[int, int, int, int]) -> bytes:
@@ -1964,6 +1966,10 @@ def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
     assert 'env["MPP_VOUCHER_VERSION"]' in boot_src
 
 
+def test_vault_rolling_lease_across_chats(_client: TestClient) -> None:
+    run_gateway_lease_scenario(srv, srv.MPP_CHANNEL_TIER)
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -1983,6 +1989,7 @@ def main() -> int:
         ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
         ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
+        ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:
