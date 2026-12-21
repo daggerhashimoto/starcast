@@ -1,6 +1,6 @@
 # Starcast
 
-Starcast lets you chat with Qwen3 without a subscription. Set a budget in free test XLM and pay for the output tokens you use.
+Starcast lets you chat with Qwen3 without a subscription. Set a budget in free test USDC and pay for the output tokens you use.
 
 ## Run locally
 
@@ -12,17 +12,25 @@ New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by 
 
 ## Model rates
 
-**Models & pricing** shows estimated USD per 1M input, output and cached input tokens. Starcast meters only output. A dash means cached input is unavailable. Both Qwen models list at 1,000 stroops per output token, or 100 test XLM per million. That’s $25 at Starcast’s default reference of $0.25 per XLM. Testnet credits have no cash value.
+**Models & pricing** shows USDC per 1M input, output and cached input tokens. Starcast meters only output. A dash means cached input is unavailable. Both Qwen models list at 10 units of 0.0000001 USDC per output token, or 1 test USDC per million. Prices are in USDC, so no exchange rate is involved. Test USDC has no cash value.
 
-Each card uses its own provider quote and the provider’s `xlm_usd_rate` when supplied. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
+Each card uses its own provider quote. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
 
-Each card also shows the XLM rate per million and how many whole output tokens the same budget covers. The comparison uses your chat budget, planned vault deposit or remaining vault balance.
+Each card also shows the USDC rate per million and how many whole output tokens the same budget covers. The comparison uses your chat budget, planned vault deposit or remaining vault balance.
 
 If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
 
-Choose **Review cost** to see the most the first reply can cost at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused XLM back.
+Choose **Review cost** to see the most the first reply can cost at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused USDC back.
 
-Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
+Confirming **Lock … USDC & send** requests an unpaid challenge and checks the contracts, model, price and payment token. Starcast can then fund the session wallet and open a channel. If the rate changes, review it again before opening the channel.
+
+## Payment token and wallets
+
+Starcast pays in Circle's Testnet USDC (contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, issuer `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`). XLM pays only network fees and the trustline reserve. **Stellar Testnet → Payment token contract**, **Payment asset code** and **Payment asset issuer** change the token. Before it adds a trustline or buys USDC, Starcast checks that the contract belongs to that asset. A `?token=` URL overrides the contract for one page load.
+
+Before any channel, top-up or vault deposit, Starcast compares the provider's and the Coordinator's advertised `token_contract_id` with this token. A provider that charges in another token, or names none (an older gateway that charges in XLM), is refused before anything is sent.
+
+The session wallet sets itself up: before its first deposit it gets test XLM from Friendbot, then adds the USDC trustline and buys 50 USDC on the Testnet DEX in one transaction, paying at most 5 XLM per USDC. It buys again only when a deposit needs more. Starcast never swaps for a Freighter wallet on its own. When a Freighter wallet has no trustline or too little USDC, the error says what it needs and **Get test USDC** prepares the same transaction for you to approve in Freighter. You can also use [Circle's faucet](https://faucet.circle.com).
 
 The GPU provider sees the conversation. Keep private keys and sensitive information out of prompts. The local warning can miss secrets.
 

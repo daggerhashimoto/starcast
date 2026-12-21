@@ -13,7 +13,7 @@ Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB 
 
 ## 2. Soroban `wasmi` CPU and RAM metering
 
-Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. Every payment-channel entrypoint stays under 3.2% of Stellar's 100M per-transaction CPU cap.
+Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. These numbers were measured before the move to USDC; payments now go through the USDC SAC and have not been re-measured. Every payment-channel entrypoint stays under 3.2% of Stellar's 100M per-transaction CPU cap.
 
 | Entrypoint | Operations executed | WASM CPU | % of 100M cap | RAM |
 | :--- | :--- | ---: | ---: | ---: |
@@ -40,6 +40,8 @@ Model: `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` (30.5B total parameters, 3.3
 - Pure-integer INT8 vs live GPU Marlin `qkv_proj` parity: `0.99973` cosine similarity.
 
 ## 4. Live Stellar Testnet transactions
+
+These transactions were recorded before the move to USDC, on contracts that used the native XLM token, so deposits, payouts, bonds and slashes below are in XLM. Network fees are paid in XLM either way. No live run in USDC is recorded here yet.
 
 ### Contract deployments and Slot #3 registration
 

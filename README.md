@@ -2,14 +2,14 @@
 
 Verifiable pay-per-token AI streaming on Stellar.
 
-Starcast pairs Stellar Protocol 30 ("Bell") one-way MPP payment channels with Protocol 25 ("X-Ray") native BN254 Poseidon2 fraud proofs. A buyer or autonomous agent locks XLM in a Soroban channel, streams tokens from a 30.5B open-weight model (`Qwen/Qwen3-30B-A3B-Instruct-2507`), signs off-chain Ed25519 vouchers at zero gas per token, and settles exact usage in one transaction with an automatic refund of every unspent stroop. If an untrusted GPU host substitutes a weaker model, 5 rounds of interactive bisection and one Soroban single-row Poseidon2 check slash the host's 10 XLM bond and refund 100% of the buyer's deposit.
+Starcast pairs Stellar Protocol 30 ("Bell") one-way MPP payment channels with Protocol 25 ("X-Ray") native BN254 Poseidon2 fraud proofs. A buyer or autonomous agent locks USDC (Circle's Testnet USDC) in a Soroban channel, streams tokens from a 30.5B open-weight model (`Qwen/Qwen3-30B-A3B-Instruct-2507`), signs off-chain Ed25519 vouchers at zero gas per token, and settles exact usage in one transaction with an automatic refund of every unspent unit. If an untrusted GPU host substitutes a weaker model, 5 rounds of interactive bisection and one Soroban single-row Poseidon2 check slash the host's USDC stake and refund 100% of the buyer's deposit.
 
 ## Why this exists
 
 Pay-per-token AI streaming over payment channels fails in practice without verification.
 
 1. Buyers without US credit cards, and autonomous CLI agents, want to fund a $1 to $5 Stellar balance, stream tokens with no API account or monthly subscription, and get unspent funds back immediately.
-2. Independent GPU operators want to sell open-weight inference directly for XLM or USDC without card fees, payout holds, or marketplace cuts.
+2. Independent GPU operators want to sell open-weight inference directly for USDC without card fees, payout holds, or marketplace cuts.
 3. Without on-chain verification, an untrusted GPU host can advertise a 30B model, silently route prompts to a cheap 1B model, collect the buyer's signed off-chain vouchers, and withdraw the channel balance.
 
 Starcast binds channel settlement directly to `contracts/opml-judge`. The payment channel contract refuses to pay a provider whose Poseidon2 trace fails verification and refunds the buyer in full.
@@ -23,6 +23,14 @@ Both Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0`
 | `mpp-stream-channel` | `20,931 B` (`20.4 KiB`), 0 floats | [`CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH`](https://lab.stellar.org/r/testnet/contract/CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH) | Honest close [`42a62bef...b4328b7`](https://stellar.expert/explorer/testnet/tx/42a62bef19e89ed424a4d5721b4f6cef44cbd3d3a4b1f821da2ea9f1bb4328b7) (53 tokens at 68.39 tok/s, 1.9947 XLM auto-refunded). Fraud refund [`c7f4d08a...8b8958c2`](https://stellar.expert/explorer/testnet/tx/c7f4d08a3bd83d8df8f566a3c94f042302ed33011fe99d89d749e69a8b8958c2) (0 to rogue host, 100% of 2.0 XLM refunded). |
 | `opml-judge` v2 | `28,328 B` (`27.7 KiB`), 0 floats | [`CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2`](https://lab.stellar.org/r/testnet/contract/CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2) | Model Slot #3 registration [`ac54e4e9...9c78a0b7`](https://stellar.expert/explorer/testnet/tx/ac54e4e919ac58c24648cd4cb94bccc777fb0f332750094a1969796d9c78a0b7) (48 layers, `d=2048`, 98,304 INT8 rows, root `1682f280...560b87`). Live slash [`e687dcf6...127788c`](https://stellar.expert/explorer/testnet/tx/e687dcf65ae98965ff59fc6a590964cc259fdfd087b3fb55674947dcf127788c) (10.0 XLM bond slashed at L29 R412). |
 | Native XLM SAC | Stellar Testnet asset | [`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`](https://lab.stellar.org/r/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC) | Token settlement for `open_channel`, `top_up`, `cooperative_close`, `settle_channel`, and `emergency_refund`. |
+
+The contracts and proofs above predate the move to USDC: they were deployed and recorded with the native XLM token, so their amounts are in XLM. Current clients (web, CLI and scripts) pay only in USDC and refuse a host that charges in another token or names none, so the default public hosts and contracts have to move to USDC (fresh contracts from `make deploy-testnet` and gateways running this version) before the quickstart below can pay them. This repository has not yet run a full live Testnet session in USDC.
+
+## Payment token
+
+Every deposit, price, budget, stake and bond is in Circle's Testnet USDC: token contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, classic asset `USDC` issued by `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`. XLM pays only network fees and account reserves (a USDC trustline reserves 0.5 XLM). USDC has 7 decimals like XLM, so wire fields such as `price_per_token_stroops`, `cap_stroops` and `cumulative_amount_stroops` keep their names and now count units of 0.0000001 USDC. The default gateway rate is 10 units per token, $1.00 per million output tokens.
+
+Hosts advertise the token they charge in as `token_contract_id` (with `asset_code`) in `/api/mpp/info`, the HTTP 402 challenge and the Coordinator's `/api/vault/info`, and serve only channels and vaults funded in a token they accept (`MPP_ALLOWED_TOKENS`). Clients compare it with their own token before any deposit. A wallet a client creates gets test XLM from Friendbot, then a USDC trustline and USDC bought from the Testnet DEX in one transaction. A wallet the user brings is only checked, and the user is told what it needs. You can also get test USDC from [Circle's faucet](https://faucet.circle.com).
 
 ## How it works
 
@@ -43,7 +51,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
                 5-round bisection on opml-judge v2 narrows 48 layers to 1 layer.
                 resolve_single_row_fraud verifies depth-17 weight, depth-6 trace, and
                 depth-11 output BN254 Poseidon2 proofs plus a 2,048-weight INT8 dot product.
-                opml-judge slashes the host's 10 XLM bond.
+                opml-judge slashes the host's USDC stake.
                 mpp-stream-channel::settle_channel voids the voucher and refunds 100% of deposit.
 ```
 
@@ -97,7 +105,7 @@ node dist/index.js stream \
   --max-tokens 128 \
   --prompt "Explain how Stellar payment channels remove per-token gas fees in 3 bullets."
 
-# Simulate a bait-and-switch host, run 5-round Poseidon2 bisection, slash 10 XLM, and refund 100%
+# Simulate a bait-and-switch host, run 5-round Poseidon2 bisection, slash the host's stake, and refund 100%
 node dist/index.js stream \
   --budget 2 \
   --max-tokens 96 \
