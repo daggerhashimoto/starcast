@@ -55,6 +55,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
                 "VAULT_COORDINATOR_TOKEN",
                 "MPP_CHANNEL_CONTRACT_ID",
                 "OPML_JUDGE_V2_ID",
+                "MPP_PRICE_PER_TOKEN_STROOPS",
             ):
                 os.environ.pop(k, None)
 
@@ -70,6 +71,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert rt_cfg["vault_judge_window"] == "240"
             assert rt_cfg["channel_contract_id"] == dep["mpp_channel_id"]
             assert rt_cfg["opml_judge_id"] == dep["opml_judge_id"]
+            assert rt_cfg["price_stroops"] == "10"  # $1.00 per 1M tokens in USDC
             assert secrets_map["VAULT_PROVIDER_SIGNER_SECRET_HEX"] == sentinel_prov
             assert secrets_map["VAULT_COORDINATOR_TOKEN"] == sentinel_tok
 

@@ -245,6 +245,9 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     assert info["num_layers"] == 48
     assert info["d_model"] == 2048
     assert info["ready"] is True and info["mock_mode"] is True
+    assert info["price_per_token_stroops"] == 10  # default 10 units of 1e-7 USDC = $1.00 per 1M tokens
+    with patch.dict(os.environ, {"MPP_PRICE_PER_TOKEN_STROOPS": "25"}):
+        assert client.get("/api/mpp/info").json()["price_per_token_stroops"] == 25
 
     # Real HTTP 402 Payment Required challenge
     r402 = client.post("/api/mpp/stream", json={"prompt": "Probe"})
@@ -541,7 +544,7 @@ def test_timeout_and_security_rejections(client: TestClient) -> None:
                 "channel_id": 702,
                 "voucher_seq": 1,
                 "cumulative_tokens": 8,
-                "cumulative_amount_stroops": 8000,
+                "cumulative_amount_stroops": 8 * srv._price_per_token_stroops(),
                 "trace_root_hex": "00" * 32,
                 "response_hash_hex": "00" * 32,
                 "client_sig_hex": bad_sig,
@@ -1115,7 +1118,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         payload = {
             "channel_id": ch_id,
             "client_ed25519_pk_hex": "cd" * 32,
-            "deposit_stroops": 8_000,
+            "deposit_stroops": 80,
             "max_new_tokens": 4,
             "messages": [{"role": "user", "content": "Race test"}],
         }
@@ -1136,7 +1139,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         ch = srv.MPP_CHANNELS[(921, "cd" * 32)]
         assert ch.cumulative_tokens_delivered == 4
 
-        # Round 2: existing channel with 4 tokens remaining in deposit (8,000 stroops / 1,000 stroops/tok)
+        # Round 2: existing channel with 4 tokens remaining in deposit (80 units / 10 units per token)
         codes2 = asyncio.run(race_streams(921))
         assert codes2.count(200) == 1, f"Existing-channel race admitted != 1 stream: {codes2}"
         assert codes2.count(409) == 3, f"Existing-channel race did not reject 3 contenders with 409: {codes2}"

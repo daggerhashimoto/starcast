@@ -49,7 +49,6 @@ from bedrock_catalog import (
     DEFAULT_BEDROCK_REGION,
     UnknownBedrockModelError,
     configured_margin_multiplier,
-    configured_xlm_usd_rate,
     load_catalog_from_env,
 )
 from mpp_wire import (
@@ -233,16 +232,16 @@ def _dynamic_pricing_enabled() -> bool:
     return not runtime.mock_mode
 
 
+DEFAULT_FLAT_PRICE_PER_TOKEN_STROOPS = 10  # 10 units of 1e-7 USDC per token = $1.00 per 1M tokens
+
+
 def _price_per_token_stroops(spec: Optional[BedrockModelSpec] = None) -> int:
     flat = _explicit_flat_price_override()
     if flat is not None:
         return flat
     if _dynamic_pricing_enabled() and spec is not None:
-        return spec.output_price_per_token_stroops(
-            xlm_usd_rate=configured_xlm_usd_rate(),
-            margin_multiplier=configured_margin_multiplier(),
-        )
-    return 1000
+        return spec.output_price_per_token_stroops(margin_multiplier=configured_margin_multiplier())
+    return DEFAULT_FLAT_PRICE_PER_TOKEN_STROOPS
 
 
 def _voucher_cadence_tokens() -> int:
@@ -1206,7 +1205,6 @@ def _build_402_response(
     max_new_tokens: int,
     error_code: str = "payment_required",
 ) -> JSONResponse:
-    xlm_usd = configured_xlm_usd_rate()
     margin = configured_margin_multiplier()
     voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     suggested_deposit = max(price_stroops * max_new_tokens, price_stroops * 512)
@@ -1244,9 +1242,8 @@ def _build_402_response(
                 "model_pricing": {
                     "input_usd_per_1m": spec.input_usd_per_1m,
                     "output_usd_per_1m": spec.output_usd_per_1m,
-                    "input_price_per_token_stroops": spec.input_price_per_token_stroops(xlm_usd, margin),
-                    "output_price_per_token_stroops": spec.output_price_per_token_stroops(xlm_usd, margin),
-                    "xlm_usd_rate": xlm_usd,
+                    "input_price_per_token_stroops": spec.input_price_per_token_stroops(margin),
+                    "output_price_per_token_stroops": spec.output_price_per_token_stroops(margin),
                     "margin_multiplier": margin,
                 },
                 "voucher_cadence_tokens": cadence_tokens,
@@ -1293,7 +1290,6 @@ def opml_health() -> Dict[str, Any]:
 def mpp_info() -> Dict[str, Any]:
     catalog = runtime.require_catalog()
     default_spec = catalog.default_spec
-    xlm_usd = configured_xlm_usd_rate()
     margin = configured_margin_multiplier()
     voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     flat_override = _explicit_flat_price_override()
@@ -1323,15 +1319,12 @@ def mpp_info() -> Dict[str, Any]:
         "model_slot": runtime.model_slot,
         "model_id": default_spec.alias,
         "bedrock_model_id": default_spec.bedrock_model_id,
-        "models": catalog.list_public_models(
-            public_price_arg, xlm_usd_rate=xlm_usd, margin_multiplier=margin
-        ),
+        "models": catalog.list_public_models(public_price_arg, margin_multiplier=margin),
         "num_layers": 0,
         "d_model": 0,
         "quant_scheme": 0,
         "weights_root": catalog.weights_root,
         "price_per_token_stroops": default_price,
-        "xlm_usd_rate": xlm_usd,
         "margin_multiplier": margin,
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
         "max_new_tokens_cap": _max_new_tokens_cap(),
@@ -1352,7 +1345,6 @@ def mpp_info() -> Dict[str, Any]:
 @app.get("/v1/models")
 def list_v1_models() -> Dict[str, Any]:
     catalog = runtime.require_catalog()
-    xlm_usd = configured_xlm_usd_rate()
     margin = configured_margin_multiplier()
     flat_override = _explicit_flat_price_override()
     default_price = _price_per_token_stroops(catalog.default_spec)
@@ -1361,9 +1353,7 @@ def list_v1_models() -> Dict[str, Any]:
     )
     now = int(time.time())
     data: List[Dict[str, Any]] = []
-    for entry in catalog.list_public_models(
-        public_price_arg, xlm_usd_rate=xlm_usd, margin_multiplier=margin
-    ):
+    for entry in catalog.list_public_models(public_price_arg, margin_multiplier=margin):
         data.append(
             {
                 "id": entry["id"],
@@ -2248,14 +2238,12 @@ async def mpp_stream(req: MppStreamRequest):
             answer_text = "".join(answer_chunks).strip() if answer_chunks else ("" if think_chunks else full_text)
             tok_per_sec = round(seq / (stream_elapsed_ms / 1000.0), 2) if seq > 0 else 0.0
 
-            xlm_usd = configured_xlm_usd_rate()
             margin = configured_margin_multiplier()
             estimated_cost_stroops = spec.estimate_turn_cost_stroops(
                 input_tokens=bedrock_usage["input_tokens"],
                 output_tokens=bedrock_usage["output_tokens"],
                 cache_read_tokens=bedrock_usage["cache_read_input_tokens"],
                 cache_write_tokens=bedrock_usage["cache_write_input_tokens"],
-                xlm_usd_rate=xlm_usd,
                 margin_multiplier=margin,
             )
             bedrock_usage["billed_stream_frames"] = seq
@@ -2340,10 +2328,9 @@ async def mpp_stream(req: MppStreamRequest):
                 "pricing": {
                     "input_usd_per_1m": spec.input_usd_per_1m,
                     "output_usd_per_1m": spec.output_usd_per_1m,
-                    "xlm_usd_rate": xlm_usd,
                     "margin_multiplier": margin,
-                    "input_price_per_token_stroops": spec.input_price_per_token_stroops(xlm_usd, margin),
-                    "output_price_per_token_stroops": spec.output_price_per_token_stroops(xlm_usd, margin),
+                    "input_price_per_token_stroops": spec.input_price_per_token_stroops(margin),
+                    "output_price_per_token_stroops": spec.output_price_per_token_stroops(margin),
                     "estimated_cost_stroops": estimated_cost_stroops,
                     "billed_stroops": seq * price,
                 },

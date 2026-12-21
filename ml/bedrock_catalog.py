@@ -1,4 +1,4 @@
-"""Curated Amazon Bedrock model catalog, allowlist, and FX/margin pricing for Starcast Tier B relays.
+"""Curated Amazon Bedrock model catalog, allowlist, and USDC margin pricing for Starcast Tier B relays.
 
 All default entries are verified active in the selected Region (`eu-north-1`) via
 `list-foundation-models` (16 in-Region `ON_DEMAND`) and `list-inference-profiles`
@@ -7,7 +7,6 @@ All default entries are verified active in the selected Region (`eu-north-1`) vi
   - `STARCAST_BEDROCK_MODELS`: comma-separated subset of aliases or Bedrock model IDs
   - `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or Bedrock model ID
   - `STARCAST_BEDROCK_IN_REGION_ONLY=1`: restrict strictly to in-Region ON_DEMAND models
-  - `MPP_XLM_USD_RATE`: USD price per 1 XLM for per-model stroop pricing (default 0.25)
   - `MPP_MARGIN_MULTIPLIER`: relay margin multiplier (default 1.10 = 10% markup)
 """
 
@@ -26,21 +25,9 @@ DEFAULT_BEDROCK_REGION = "eu-north-1"
 DEFAULT_BEDROCK_MODEL_ALIAS = "gpt-oss-120b"
 CATALOG_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_CATALOG_V1\x00"
 
-STROOPS_PER_XLM = 10_000_000
-DEFAULT_XLM_USD_RATE = 0.25
+# Payments are in USDC (7 decimals), so one on-chain unit ("stroop" on the wire) is $0.0000001.
+UNITS_PER_USD = 10_000_000
 DEFAULT_MARGIN_MULTIPLIER = 1.10
-
-
-def configured_xlm_usd_rate() -> float:
-    raw = os.environ.get("MPP_XLM_USD_RATE", "").strip()
-    if raw:
-        try:
-            val = float(raw)
-            if math.isfinite(val) and val > 0.0:
-                return val
-        except ValueError:
-            pass
-    return DEFAULT_XLM_USD_RATE
 
 
 def configured_margin_multiplier() -> float:
@@ -57,21 +44,18 @@ def configured_margin_multiplier() -> float:
 
 def usd_per_1m_to_stroops_per_token(
     usd_per_1m: float,
-    xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
     margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
 ) -> int:
-    """Convert USD per 1M tokens into stroops per token with exact Decimal FX/margin math."""
+    """Convert USD per 1M tokens into USDC units per token: ceil(usd_per_1m * margin * 10), at least 1.
+
+    Exact Decimal math. One unit per token is $0.10 per 1M tokens, so any cheaper rate rounds
+    up to that floor; this granularity is accepted for now.
+    """
     if usd_per_1m <= 0.0:
         return 1
-    rate = xlm_usd_rate if (math.isfinite(xlm_usd_rate) and xlm_usd_rate > 0.0) else DEFAULT_XLM_USD_RATE
     margin = margin_multiplier if (math.isfinite(margin_multiplier) and margin_multiplier >= 1.0) else DEFAULT_MARGIN_MULTIPLIER
-    stroops = (
-        Decimal(str(usd_per_1m))
-        * Decimal(str(margin))
-        * Decimal(STROOPS_PER_XLM)
-        / (Decimal(1_000_000) * Decimal(str(rate)))
-    )
-    return max(1, int(stroops.to_integral_value(rounding=ROUND_CEILING)))
+    units = Decimal(str(usd_per_1m)) * Decimal(str(margin)) * Decimal(UNITS_PER_USD) / Decimal(1_000_000)
+    return max(1, int(units.to_integral_value(rounding=ROUND_CEILING)))
 
 
 class UnknownBedrockModelError(ValueError):
@@ -119,19 +103,11 @@ class BedrockModelSpec:
             return self.cache_write_usd_per_1m
         return round(self.input_usd_per_1m * 1.25, 6)
 
-    def input_price_per_token_stroops(
-        self,
-        xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
-        margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
-    ) -> int:
-        return usd_per_1m_to_stroops_per_token(self.input_usd_per_1m, xlm_usd_rate, margin_multiplier)
+    def input_price_per_token_stroops(self, margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER) -> int:
+        return usd_per_1m_to_stroops_per_token(self.input_usd_per_1m, margin_multiplier)
 
-    def output_price_per_token_stroops(
-        self,
-        xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
-        margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
-    ) -> int:
-        return usd_per_1m_to_stroops_per_token(self.output_usd_per_1m, xlm_usd_rate, margin_multiplier)
+    def output_price_per_token_stroops(self, margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER) -> int:
+        return usd_per_1m_to_stroops_per_token(self.output_usd_per_1m, margin_multiplier)
 
     def estimate_turn_cost_stroops(
         self,
@@ -140,11 +116,9 @@ class BedrockModelSpec:
         output_tokens: int,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
-        xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
         margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
     ) -> int:
-        """Compute total billed stroops across input, cache-read, cache-write, and output tokens."""
-        rate = xlm_usd_rate if (math.isfinite(xlm_usd_rate) and xlm_usd_rate > 0.0) else DEFAULT_XLM_USD_RATE
+        """Compute the total USDC units (1e-7 USD) for input, cache-read, cache-write and output tokens."""
         margin = margin_multiplier if (math.isfinite(margin_multiplier) and margin_multiplier >= 1.0) else DEFAULT_MARGIN_MULTIPLIER
         in_tok = max(0, int(input_tokens))
         out_tok = max(0, int(output_tokens))
@@ -158,24 +132,18 @@ class BedrockModelSpec:
         )
         if total_usd_millionths <= 0:
             return 0
-        stroops = (
-            total_usd_millionths
-            * Decimal(str(margin))
-            * Decimal(STROOPS_PER_XLM)
-            / (Decimal(1_000_000) * Decimal(str(rate)))
-        )
-        return max(1, int(stroops.to_integral_value(rounding=ROUND_CEILING)))
+        units = total_usd_millionths * Decimal(str(margin)) * Decimal(UNITS_PER_USD) / Decimal(1_000_000)
+        return max(1, int(units.to_integral_value(rounding=ROUND_CEILING)))
 
     def to_public_dict(
         self,
         price_per_token_stroops: Optional[int],
         region: str,
         *,
-        xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
         margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
     ) -> Dict[str, Any]:
-        in_stroops = self.input_price_per_token_stroops(xlm_usd_rate, margin_multiplier)
-        out_stroops = self.output_price_per_token_stroops(xlm_usd_rate, margin_multiplier)
+        in_stroops = self.input_price_per_token_stroops(margin_multiplier)
+        out_stroops = self.output_price_per_token_stroops(margin_multiplier)
         effective_price = int(price_per_token_stroops) if price_per_token_stroops is not None else out_stroops
         return {
             "id": self.alias,
@@ -199,7 +167,6 @@ class BedrockModelSpec:
             "output_usd_per_1m": self.output_usd_per_1m,
             "cache_read_usd_per_1m": self.effective_cache_read_usd_per_1m if self.supports_prompt_caching else None,
             "cache_write_usd_per_1m": self.effective_cache_write_usd_per_1m if self.supports_prompt_caching else None,
-            "xlm_usd_rate": xlm_usd_rate,
             "margin_multiplier": margin_multiplier,
             "verification_mode": "unverified_relay",
             "requires_anthropic_use_case": self.requires_anthropic_use_case,
@@ -641,14 +608,12 @@ class BedrockModelCatalog:
         self,
         price_per_token_stroops: Optional[int],
         *,
-        xlm_usd_rate: float = DEFAULT_XLM_USD_RATE,
         margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
     ) -> List[Dict[str, Any]]:
         return [
             m.to_public_dict(
                 price_per_token_stroops,
                 self.region,
-                xlm_usd_rate=xlm_usd_rate,
                 margin_multiplier=margin_multiplier,
             )
             for m in self._models

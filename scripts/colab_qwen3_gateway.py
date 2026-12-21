@@ -118,7 +118,7 @@ DEFAULT_CLOUDFLARED_SHA256 = "56f13335143ec0e22772963290683a84a04114a35ec64cbc79
 DEFAULT_CHANNEL_CONTRACT_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 DEFAULT_OPML_JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
 DEFAULT_PROVIDER_ADDRESS = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
-DEFAULT_PRICE_STROOPS = "1000"
+DEFAULT_PRICE_STROOPS = "10"  # units of 1e-7 USDC per token: $1.00 per 1M tokens
 
 REMOTE_TOKEN_DIR = "/tmp/starcast_cf"
 REMOTE_TOKEN_STAGING = "/tmp/starcast_cf/tunnel.token.staging"
@@ -1704,7 +1704,7 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--price-stroops",
         default=None,
-        help="Price per token in stroops (default: 1000)",
+        help="Price per token in units of 1e-7 USDC (default: 10 = $1.00 per 1M tokens)",
     )
     p.add_argument(
         "--vault-contract-id",

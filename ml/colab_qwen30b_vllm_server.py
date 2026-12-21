@@ -1206,8 +1206,12 @@ def _opml_judge_id() -> str:
     return os.environ.get("OPML_JUDGE_V2_ID", DEFAULT_OPML_JUDGE_V2_ID).strip() or DEFAULT_OPML_JUDGE_V2_ID
 
 
+DEFAULT_PRICE_PER_TOKEN_STROOPS = 10  # 10 units of 1e-7 USDC per token = $1.00 per 1M tokens
+
+
 def _price_per_token_stroops() -> int:
-    return max(1, int(os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", "1000") or "1000"))
+    raw = os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", "").strip()
+    return max(1, int(raw) if raw else DEFAULT_PRICE_PER_TOKEN_STROOPS)
 
 
 def _voucher_cadence_tokens() -> int:
