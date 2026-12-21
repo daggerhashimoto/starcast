@@ -57,7 +57,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
 
 ## Measured performance
 
-- Every v2 `mpp-stream-channel` entrypoint runs under 3.2% of Stellar's 100M CPU instruction limit (`open_channel` 2.04%, `open_relay_channel` 0.97%, `top_up` 0.99%, `verify_voucher_readonly` 1.32%, `initiate_close` 3.20%, `initiate_relay_close` 1.52%, `settle_channel` Tier A 2.17% / Tier B 1.07%, `cooperative_close` 1.89%, `claim_unpaid_payout` 0.77%, `emergency_refund` 0.87%).
+- Every v2 `mpp-stream-channel` entrypoint takes at most 3.2% of Stellar's 100M CPU instruction limit (`open_channel` 2.04%, `open_relay_channel` 0.97%, `top_up` 0.99%, `verify_voucher_readonly` 1.32%, `initiate_close` 3.20%, `initiate_relay_close` 1.52%, `settle_channel` Tier A 2.17% / Tier B 1.07%, `cooperative_close` 1.89%, `claim_unpaid_payout` 0.77%, `emergency_refund` 0.87%).
 - `Qwen/Qwen3-30B-A3B-Instruct-2507` (30.5B total, 3.3B active MoE) runs on `vLLM 0.35.0` Marlin INT4 on one NVIDIA L4 (`15.6 GiB` VRAM) at 52 to 81.4 tok/s.
 - The pure-integer Soroban INT8 verifier matches live GPU Marlin `qkv_proj` outputs with `0.99973` cosine similarity.
 - Full numbers, binary sizes, and transaction links live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Protocol byte layouts and contract states live in [docs/SPEC.md](docs/SPEC.md).

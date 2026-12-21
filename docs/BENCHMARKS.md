@@ -13,7 +13,7 @@ Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB 
 
 ## 2. Soroban `wasmi` CPU and RAM metering
 
-Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the Stellar asset contract (SAC) of a test asset inside Soroban's real metered WASM host, by `cargo test -p mpp-stream-channel flow_e -- --nocapture`. Buyer and provider are contract addresses there, so reading and writing a classic account's USDC trustline has not been measured. Every payment-channel entrypoint stays under 3.2% of Stellar's 100M per-transaction CPU cap.
+Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the Stellar asset contract (SAC) of a test asset inside Soroban's real metered WASM host, by `cargo test -p mpp-stream-channel flow_e -- --nocapture`. Buyer and provider are contract addresses there, so reading and writing a classic account's USDC trustline has not been measured. Every payment-channel entrypoint takes at most 3.2% of Stellar's 100M per-transaction CPU cap.
 
 | Entrypoint | Operations executed | WASM CPU | % of 100M cap | RAM |
 | :--- | :--- | ---: | ---: | ---: |
