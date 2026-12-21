@@ -6,6 +6,7 @@ WASM_DIR := $(CARGO_TARGET_DIR)/wasm32v1-none/release
 E2E_STATE_DIR ?= $(HOME)/.starcast/live-e2e
 COLAB_GPU ?= L4
 COLAB_SESSION ?= qwen30b
+COLAB_SLOT ?= 3
 E2E_PHASES ?= all
 E2E_TIER_B ?= auto
 
@@ -49,10 +50,10 @@ deploy-testnet: audit-wasm
 	cd ml && uv run --frozen python ../scripts/deploy_testnet_stack.py --state-dir "$(E2E_STATE_DIR)" --wasm-dir "$(abspath $(WASM_DIR))"
 
 colab-up:
-	python3 scripts/colab_qwen3_gateway.py up --gpu "$(COLAB_GPU)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json" --no-supervise
+	python3 scripts/colab_qwen3_gateway.py up --gpu "$(COLAB_GPU)" --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json" --no-supervise
 
 colab-reload:
-	python3 scripts/colab_qwen3_gateway.py reload-gateway -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json"
+	python3 scripts/colab_qwen3_gateway.py reload-gateway --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json"
 
 colab-stop:
 	python3 scripts/colab_qwen3_gateway.py stop -s "$(COLAB_SESSION)"

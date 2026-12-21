@@ -53,6 +53,10 @@ DEFAULT_DISPLAY_MODEL_ID = "Qwen/Qwen3-30B-A3B-Instruct-2507"
 DEFAULT_EXPECTED_ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
 DEFAULT_MAX_MODEL_LEN = 24576  # Fits cleanly in 24 GiB L4 KV cache under vLLM 0.35+
 DEFAULT_TOOL_CALL_PARSER = "hermes"
+DEFAULT_REASONING_PARSER = ""
+DEFAULT_GPU_MEMORY_UTILIZATION = "0.88"
+DEFAULT_MAX_NUM_SEQS = 4
+DEFAULT_KV_CACHE_DTYPE = ""
 DEFAULT_VOUCHER_VERSION = "2"
 DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
 DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org"
@@ -68,6 +72,14 @@ SLOT_PRESETS: Dict[int, Dict[str, Any]] = {
         "cache_prefix": "qwen30b",
         "expected_root": "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
         "gpu_engine_label": "vLLM Marlin MoE",
+        "tool_call_parser": "hermes",
+        "reasoning_parser": "",
+        "max_model_len": DEFAULT_MAX_MODEL_LEN,
+        "gpu_memory_utilization": DEFAULT_GPU_MEMORY_UTILIZATION,
+        "max_num_seqs": DEFAULT_MAX_NUM_SEQS,
+        "kv_cache_dtype": "",
+        "weight_probe_kind": "gqa_qproj",
+        "min_transformers_major": 0,
     },
     4: {
         "model_slot": 4,
@@ -79,14 +91,61 @@ SLOT_PRESETS: Dict[int, Dict[str, Any]] = {
         "cache_prefix": "qwen14b",
         "expected_root": "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
         "gpu_engine_label": "vLLM FP8 Dense",
+        "tool_call_parser": "hermes",
+        "reasoning_parser": "",
+        "max_model_len": DEFAULT_MAX_MODEL_LEN,
+        "gpu_memory_utilization": DEFAULT_GPU_MEMORY_UTILIZATION,
+        "max_num_seqs": DEFAULT_MAX_NUM_SEQS,
+        "kv_cache_dtype": "",
+        "weight_probe_kind": "gqa_qproj",
+        "min_transformers_major": 0,
+    },
+    5: {
+        "model_slot": 5,
+        "model_id": "cyankiwi/GLM-4.7-Flash-AWQ-4bit",
+        "display_model_id": "zai-org/GLM-4.7-Flash",
+        "num_layers": 47,
+        "d_model": 2048,
+        "quant_scheme": 1,
+        "cache_prefix": "glm47flash",
+        "expected_root": "",
+        "gpu_engine_label": "vLLM Marlin MLA-MoE",
+        "tool_call_parser": "glm47",
+        "reasoning_parser": "glm45",
+        "max_model_len": 16384,  # 18.8 GiB W4A16 weights + FP8 MLA KV cache (~26.5 KiB/tok) on 22.5 GiB L4
+        "gpu_memory_utilization": "0.92",
+        "max_num_seqs": 2,
+        "kv_cache_dtype": "fp8",
+        "weight_probe_kind": "mla_shared_mlp",
+        "min_transformers_major": 5,
     },
 }
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Store an argparse value while recording that the user explicitly passed the flag."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
 def resolve_slot_settings(args: argparse.Namespace) -> Dict[str, Any]:
-    """Resolve model slot geometry and cache naming from CLI flags + built-in Slot #3/#4 presets."""
+    """Resolve model slot geometry, cache naming, and vLLM defaults from CLI flags + built-in presets."""
     slot = int(getattr(args, "model_slot", DEFAULT_MODEL_SLOT))
     preset = SLOT_PRESETS.get(slot, SLOT_PRESETS[3])
+    explicit = getattr(args, "_explicit_args", set())
+
     model_id = getattr(args, "model_id", None) or preset["model_id"]
     display_model_id = (
         getattr(args, "display_model_id", None)
@@ -100,6 +159,44 @@ def resolve_slot_settings(args: argparse.Namespace) -> Dict[str, Any]:
         expected_root = preset["expected_root"] if slot in SLOT_PRESETS else ""
     cache_prefix = preset["cache_prefix"] if slot in SLOT_PRESETS else f"slot{slot}"
     gpu_engine_label = preset["gpu_engine_label"]
+
+    max_model_len = (
+        int(getattr(args, "max_model_len"))
+        if ("max_model_len" in explicit or os.environ.get("MPP_MAX_MODEL_LEN"))
+        else int(preset.get("max_model_len", DEFAULT_MAX_MODEL_LEN))
+    )
+    tool_call_parser = (
+        str(getattr(args, "tool_call_parser"))
+        if ("tool_call_parser" in explicit or os.environ.get("VLLM_TOOL_CALL_PARSER"))
+        else str(preset.get("tool_call_parser", DEFAULT_TOOL_CALL_PARSER))
+    )
+    reasoning_parser = (
+        str(getattr(args, "reasoning_parser") or "")
+        if ("reasoning_parser" in explicit or os.environ.get("VLLM_REASONING_PARSER"))
+        else str(preset.get("reasoning_parser", DEFAULT_REASONING_PARSER))
+    )
+    gpu_memory_utilization = (
+        str(getattr(args, "gpu_memory_utilization"))
+        if ("gpu_memory_utilization" in explicit or os.environ.get("VLLM_GPU_MEMORY_UTILIZATION"))
+        else str(preset.get("gpu_memory_utilization", DEFAULT_GPU_MEMORY_UTILIZATION))
+    )
+    max_num_seqs = (
+        int(getattr(args, "max_num_seqs"))
+        if ("max_num_seqs" in explicit or os.environ.get("VLLM_MAX_NUM_SEQS"))
+        else int(preset.get("max_num_seqs", DEFAULT_MAX_NUM_SEQS))
+    )
+    kv_cache_dtype = (
+        str(getattr(args, "kv_cache_dtype") or "")
+        if ("kv_cache_dtype" in explicit or os.environ.get("VLLM_KV_CACHE_DTYPE"))
+        else str(preset.get("kv_cache_dtype", DEFAULT_KV_CACHE_DTYPE))
+    )
+    weight_probe_kind = (
+        str(getattr(args, "weight_probe_kind"))
+        if ("weight_probe_kind" in explicit or os.environ.get("STARCAST_WEIGHT_PROBE_KIND"))
+        else str(preset.get("weight_probe_kind", "gqa_qproj"))
+    )
+    min_transformers_major = int(preset.get("min_transformers_major", 0))
+    enforce_eager = bool(getattr(args, "enforce_eager", False))
     return {
         "model_slot": slot,
         "model_id": model_id,
@@ -110,6 +207,15 @@ def resolve_slot_settings(args: argparse.Namespace) -> Dict[str, Any]:
         "expected_root": expected_root,
         "cache_prefix": cache_prefix,
         "gpu_engine_label": gpu_engine_label,
+        "max_model_len": max_model_len,
+        "tool_call_parser": tool_call_parser,
+        "reasoning_parser": reasoning_parser,
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "max_num_seqs": max_num_seqs,
+        "kv_cache_dtype": kv_cache_dtype,
+        "weight_probe_kind": weight_probe_kind,
+        "min_transformers_major": min_transformers_major,
+        "enforce_eager": enforce_eager,
     }
 
 DEFAULT_CLOUDFLARED_VERSION = "2026.11.2"
@@ -522,12 +628,14 @@ def _build_setup_and_cache_script(
     d_model: int = 2048,
     quant_scheme: int = 1,
     cache_prefix: str = "qwen30b",
+    weight_probe_kind: str = "gqa_qproj",
+    min_transformers_major: int = 0,
     cloudflared_version: str = DEFAULT_CLOUDFLARED_VERSION,
     cloudflared_sha256: str = DEFAULT_CLOUDFLARED_SHA256,
 ) -> str:
     weight_tree_depth = max(1, (num_layers * d_model - 1).bit_length())
     return f"""
-import hashlib, importlib.util, json, os, pathlib, shutil, struct, subprocess, sys, time
+import hashlib, importlib.metadata, importlib.util, json, os, pathlib, re, shutil, struct, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
 
 subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"], check=False)
@@ -543,6 +651,16 @@ pkg_specs = [
     ("huggingface_hub", "huggingface_hub>=0.28.0"),
 ]
 missing = [spec for mod, spec in pkg_specs if importlib.util.find_spec(mod) is None]
+MIN_TRANSFORMERS_MAJOR = {int(min_transformers_major)}
+if MIN_TRANSFORMERS_MAJOR > 0:
+    try:
+        tf_ver = importlib.metadata.version("transformers")
+        m_ver = re.match(r"^(\\d+)", tf_ver)
+        tf_major = int(m_ver.group(1)) if m_ver else 0
+    except importlib.metadata.PackageNotFoundError:
+        tf_major = 0
+    if tf_major < MIN_TRANSFORMERS_MAJOR:
+        missing.append(f"transformers>={{MIN_TRANSFORMERS_MAJOR}}.0.0")
 t_inst = time.monotonic()
 if missing:
     if shutil.which("uv"):
@@ -593,6 +711,7 @@ print(f"[install] READY in {{time.monotonic()-t_inst:.1f}}s | vllm={{vllm.__vers
 MODEL_ID = {model_id!r}
 EXPECTED_ROOT = {expected_root!r}
 CACHE_PREFIX = {cache_prefix!r}
+WEIGHT_PROBE_KIND = {weight_probe_kind!r}
 CACHE_DIR = pathlib.Path("/content/bitsoroban_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -673,43 +792,69 @@ if not cache_valid:
     t0 = time.monotonic()
     with open(os.path.join(SNAP, "model.safetensors.index.json"), encoding="utf-8") as f:
         idx = json.load(f)
+    weight_map = idx["weight_map"]
     shifts = torch.arange(0, 32, 4, dtype=torch.int32)
     w_i8_all = np.empty((NUM_LAYERS, D_MODEL, D_MODEL), dtype=np.int8)
     scales_all = np.empty((NUM_LAYERS, D_MODEL), dtype=np.int32)
 
-    is_awq_packed = "model.layers.0.self_attn.q_proj.weight_packed" in idx["weight_map"]
-    shard_to_layers = {{}}
-    for l in range(NUM_LAYERS):
-        key = (
-            f"model.layers.{{l}}.self_attn.q_proj.weight_packed"
-            if is_awq_packed
-            else f"model.layers.{{l}}.self_attn.q_proj.weight"
-        )
-        shard_to_layers.setdefault(idx["weight_map"][key], []).append(l)
+    shard_handles = {{}}
+    def _get_tensor(key):
+        shard_name = weight_map[key]
+        handle = shard_handles.get(shard_name)
+        if handle is None:
+            handle = safe_open(os.path.join(SNAP, shard_name), framework="pt", device="cpu")
+            shard_handles[shard_name] = handle
+        return handle.get_tensor(key)
 
-    for shard_name, layers in shard_to_layers.items():
-        with safe_open(os.path.join(SNAP, shard_name), framework="pt", device="cpu") as f:
-            for l in layers:
-                if is_awq_packed:
-                    wp = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_packed")[:D_MODEL, :]
-                    ws = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_scale")[:D_MODEL, :].float()
-                    wsh = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_shape")
-                    in_f = int(wsh[1])
-                    assert in_f == D_MODEL
-                    unpacked = ((wp.unsqueeze(-1) >> shifts) & 0xF).reshape(D_MODEL, D_MODEL).to(torch.float32) - 8.0
-                    group_size = in_f // ws.shape[1]
-                    w_fp = unpacked * ws.repeat_interleave(group_size, dim=1)
+    def _load_linear_fp(prefix_key, max_rows):
+        packed_k = f"{{prefix_key}}.weight_packed"
+        if packed_k in weight_map:
+            wsh = _get_tensor(f"{{prefix_key}}.weight_shape")
+            out_f, in_f = int(wsh[0]), int(wsh[1])
+            assert in_f == D_MODEL, f"Unexpected packed in_features for {{prefix_key}}: {{in_f}} != {{D_MODEL}}"
+            rows = min(out_f, max_rows)
+            wp = _get_tensor(packed_k)[:rows, :]
+            ws = _get_tensor(f"{{prefix_key}}.weight_scale")[:rows, :].float()
+            unpacked = ((wp.unsqueeze(-1) >> shifts) & 0xF).reshape(rows, in_f).to(torch.float32) - 8.0
+            group_size = in_f // ws.shape[1]
+            return unpacked * ws.repeat_interleave(group_size, dim=1)
+        w_t = _get_tensor(f"{{prefix_key}}.weight")
+        rows = min(int(w_t.shape[0]), max_rows)
+        return w_t[:rows, :D_MODEL].float()
+
+    try:
+        for l in range(NUM_LAYERS):
+            if WEIGHT_PROBE_KIND == "mla_shared_mlp":
+                se_prefix = f"model.layers.{{l}}.mlp.shared_experts"
+                if (
+                    f"{{se_prefix}}.gate_proj.weight" in weight_map
+                    or f"{{se_prefix}}.gate_proj.weight_packed" in weight_map
+                ):
+                    base = se_prefix
                 else:
-                    w_fp = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight")[:D_MODEL, :D_MODEL].float()
-                    assert w_fp.shape == (D_MODEL, D_MODEL), f"Unexpected q_proj shape: {{w_fp.shape}}"
-                w_max = w_fp.abs().amax(dim=1)
-                safe_max = torch.where(w_max > 0, w_max, torch.ones_like(w_max))
-                w_q = torch.clamp(torch.round(w_fp / safe_max[:, None] * 127.0), -127, 127).to(torch.int8)
-                w_q = torch.where(w_max[:, None] > 0, w_q, torch.zeros_like(w_q))
-                scales_f = (w_max.double() / (127.0 * 127.0)) * float(1 << SCALE_SHIFT_Q31)
-                scales_i = torch.round(scales_f).to(torch.int32)
-                w_i8_all[l] = w_q.numpy()
-                scales_all[l] = scales_i.numpy()
+                    base = f"model.layers.{{l}}.mlp"
+                w_gate = _load_linear_fp(f"{{base}}.gate_proj", D_MODEL)
+                if w_gate.shape[0] >= D_MODEL:
+                    w_fp = w_gate[:D_MODEL, :D_MODEL]
+                else:
+                    need = D_MODEL - int(w_gate.shape[0])
+                    w_up = _load_linear_fp(f"{{base}}.up_proj", need)
+                    w_fp = torch.cat([w_gate, w_up[:need, :D_MODEL]], dim=0)
+                assert w_fp.shape == (D_MODEL, D_MODEL), f"Unexpected MLA MLP probe shape at layer {{l}}: {{w_fp.shape}}"
+            else:
+                w_fp = _load_linear_fp(f"model.layers.{{l}}.self_attn.q_proj", D_MODEL)
+                assert w_fp.shape == (D_MODEL, D_MODEL), f"Unexpected q_proj shape at layer {{l}}: {{w_fp.shape}}"
+
+            w_max = w_fp.abs().amax(dim=1)
+            safe_max = torch.where(w_max > 0, w_max, torch.ones_like(w_max))
+            w_q = torch.clamp(torch.round(w_fp / safe_max[:, None] * 127.0), -127, 127).to(torch.int8)
+            w_q = torch.where(w_max[:, None] > 0, w_q, torch.zeros_like(w_q))
+            scales_f = (w_max.double() / (127.0 * 127.0)) * float(1 << SCALE_SHIFT_Q31)
+            scales_i = torch.round(scales_f).to(torch.int32)
+            w_i8_all[l] = w_q.numpy()
+            scales_all[l] = scales_i.numpy()
+    finally:
+        shard_handles.clear()
 
     t1 = time.monotonic()
     with ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pool:
@@ -738,7 +883,7 @@ if not cache_valid:
     os.replace(w_tmp, w_path)
     os.replace(s_tmp, s_path)
     os.replace(l_tmp, l_path)
-    print(f"[weights] READY! Extracted in {{t1-t0:.2f}}s, Merkle in {{time.monotonic()-t1:.2f}}s, root={{root_hex}}", flush=True)
+    print(f"[weights] READY! Extracted in {{t1-t0:.2f}}s, Merkle in {{time.monotonic()-t1:.2f}}s, probe={{WEIGHT_PROBE_KIND}}, root={{root_hex}}", flush=True)
 """
 
 
@@ -760,6 +905,12 @@ def _build_boot_script(
     cache_prefix: str = "qwen30b",
     expected_root: str = DEFAULT_EXPECTED_ROOT,
     gpu_engine_label: str = "vLLM Marlin MoE",
+    reasoning_parser: str = DEFAULT_REASONING_PARSER,
+    gpu_memory_utilization: str = DEFAULT_GPU_MEMORY_UTILIZATION,
+    max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
+    kv_cache_dtype: str = DEFAULT_KV_CACHE_DTYPE,
+    enforce_eager: bool = False,
+    weight_probe_kind: str = "gqa_qproj",
     voucher_version: str = DEFAULT_VOUCHER_VERSION,
     network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
     soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
@@ -871,6 +1022,7 @@ env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
 env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
 env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
 env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+env["STARCAST_WEIGHT_PROBE_KIND"] = {weight_probe_kind!r}
 env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
 env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
 env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
@@ -894,14 +1046,20 @@ vllm_cmd = [
     "--model", {model_id!r},
     "--host", "127.0.0.1",
     "--port", "8000",
-    "--gpu-memory-utilization", "0.88",
+    "--gpu-memory-utilization", {str(gpu_memory_utilization)!r},
     "--max-model-len", str({int(max_model_len)}),
-    "--max-num-seqs", "4",
+    "--max-num-seqs", str({int(max_num_seqs)}),
     "--enable-prefix-caching",
     "--enable-auto-tool-choice",
     "--tool-call-parser", {tool_call_parser!r},
     "--worker-extension-cls", "bs_vllm_ext.BitSorobanHookExtension",
 ]
+if {reasoning_parser!r}:
+    vllm_cmd.extend(["--reasoning-parser", {reasoning_parser!r}])
+if {kv_cache_dtype!r}:
+    vllm_cmd.extend(["--kv-cache-dtype", {kv_cache_dtype!r}])
+if {bool(enforce_eager)!r}:
+    vllm_cmd.append("--enforce-eager")
 with open("/tmp/vllm.log", "wb") as lf:
     vllm_proc = subprocess.Popen(vllm_cmd, cwd="/content", env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
 open(os.path.join(PID_DIR, "vllm.pid"), "w", encoding="utf-8").write(str(vllm_proc.pid))
@@ -1012,7 +1170,7 @@ try:
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as r:
-        print("[boot] 48-layer GPU smoke test:", r.read().decode(), flush=True)
+        print(f"[boot] {int(num_layers)}-layer GPU smoke test:", r.read().decode(), flush=True)
 finally:
     if os.path.exists(smoke_path):
         try:
@@ -1043,6 +1201,12 @@ def _build_supervisor_cycle_script(
     cache_prefix: str = "qwen30b",
     expected_root: str = DEFAULT_EXPECTED_ROOT,
     gpu_engine_label: str = "vLLM Marlin MoE",
+    reasoning_parser: str = DEFAULT_REASONING_PARSER,
+    gpu_memory_utilization: str = DEFAULT_GPU_MEMORY_UTILIZATION,
+    max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
+    kv_cache_dtype: str = DEFAULT_KV_CACHE_DTYPE,
+    enforce_eager: bool = False,
+    weight_probe_kind: str = "gqa_qproj",
     voucher_version: str = DEFAULT_VOUCHER_VERSION,
     network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
     soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
@@ -1087,6 +1251,7 @@ env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
 env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
 env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
 env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+env["STARCAST_WEIGHT_PROBE_KIND"] = {weight_probe_kind!r}
 env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
 env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
 env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
@@ -1110,14 +1275,20 @@ vllm_cmd = [
     "--model", {model_id!r},
     "--host", "127.0.0.1",
     "--port", "8000",
-    "--gpu-memory-utilization", "0.88",
+    "--gpu-memory-utilization", {str(gpu_memory_utilization)!r},
     "--max-model-len", str({int(max_model_len)}),
-    "--max-num-seqs", "4",
+    "--max-num-seqs", str({int(max_num_seqs)}),
     "--enable-prefix-caching",
     "--enable-auto-tool-choice",
     "--tool-call-parser", {tool_call_parser!r},
     "--worker-extension-cls", "bs_vllm_ext.BitSorobanHookExtension",
 ]
+if {reasoning_parser!r}:
+    vllm_cmd.extend(["--reasoning-parser", {reasoning_parser!r}])
+if {kv_cache_dtype!r}:
+    vllm_cmd.extend(["--kv-cache-dtype", {kv_cache_dtype!r}])
+if {bool(enforce_eager)!r}:
+    vllm_cmd.append("--enforce-eager")
 
 def check_http(url, timeout=5):
     try:
@@ -1246,6 +1417,7 @@ def _build_reload_gateway_script(
     cache_prefix: str = "qwen30b",
     expected_root: str = DEFAULT_EXPECTED_ROOT,
     gpu_engine_label: str = "vLLM Marlin MoE",
+    weight_probe_kind: str = "gqa_qproj",
     voucher_version: str = DEFAULT_VOUCHER_VERSION,
     network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
     soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
@@ -1316,6 +1488,7 @@ gw_env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
 gw_env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
 gw_env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
 gw_env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+gw_env["STARCAST_WEIGHT_PROBE_KIND"] = {weight_probe_kind!r}
 gw_env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
 gw_env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
 gw_env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
@@ -1402,8 +1575,8 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         cycle_ticks=args.cycle_minutes,
         interval_sec=args.interval_sec,
         model_id=slot_cfg["model_id"],
-        max_model_len=getattr(args, "max_model_len", DEFAULT_MAX_MODEL_LEN),
-        tool_call_parser=getattr(args, "tool_call_parser", DEFAULT_TOOL_CALL_PARSER),
+        max_model_len=slot_cfg["max_model_len"],
+        tool_call_parser=slot_cfg["tool_call_parser"],
         use_named_tunnel=not getattr(args, "quick_tunnel", False),
         channel_contract_id=rt_cfg["channel_contract_id"],
         opml_judge_v2_id=rt_cfg["opml_judge_id"],
@@ -1417,6 +1590,12 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         cache_prefix=slot_cfg["cache_prefix"],
         expected_root=slot_cfg["expected_root"],
         gpu_engine_label=slot_cfg["gpu_engine_label"],
+        reasoning_parser=slot_cfg["reasoning_parser"],
+        gpu_memory_utilization=slot_cfg["gpu_memory_utilization"],
+        max_num_seqs=slot_cfg["max_num_seqs"],
+        kv_cache_dtype=slot_cfg["kv_cache_dtype"],
+        enforce_eager=slot_cfg["enforce_eager"],
+        weight_probe_kind=slot_cfg["weight_probe_kind"],
         voucher_version=args.voucher_version,
         network_passphrase=rt_cfg["network_passphrase"],
         soroban_rpc_url=rt_cfg["soroban_rpc_url"],
@@ -1522,6 +1701,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             d_model=slot_cfg["d_model"],
             quant_scheme=slot_cfg["quant_scheme"],
             cache_prefix=slot_cfg["cache_prefix"],
+            weight_probe_kind=slot_cfg["weight_probe_kind"],
+            min_transformers_major=slot_cfg["min_transformers_major"],
             cloudflared_version=args.cloudflared_version,
             cloudflared_sha256=args.cloudflared_sha256,
         ),
@@ -1542,8 +1723,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         args.session,
         _build_boot_script(
             model_id=slot_cfg["model_id"],
-            max_model_len=args.max_model_len,
-            tool_call_parser=args.tool_call_parser,
+            max_model_len=slot_cfg["max_model_len"],
+            tool_call_parser=slot_cfg["tool_call_parser"],
             use_named_tunnel=not args.quick_tunnel,
             channel_contract_id=rt_cfg["channel_contract_id"],
             opml_judge_v2_id=rt_cfg["opml_judge_id"],
@@ -1557,6 +1738,12 @@ def cmd_up(args: argparse.Namespace) -> int:
             cache_prefix=slot_cfg["cache_prefix"],
             expected_root=slot_cfg["expected_root"],
             gpu_engine_label=slot_cfg["gpu_engine_label"],
+            reasoning_parser=slot_cfg["reasoning_parser"],
+            gpu_memory_utilization=slot_cfg["gpu_memory_utilization"],
+            max_num_seqs=slot_cfg["max_num_seqs"],
+            kv_cache_dtype=slot_cfg["kv_cache_dtype"],
+            enforce_eager=slot_cfg["enforce_eager"],
+            weight_probe_kind=slot_cfg["weight_probe_kind"],
             voucher_version=args.voucher_version,
             network_passphrase=rt_cfg["network_passphrase"],
             soroban_rpc_url=rt_cfg["soroban_rpc_url"],
@@ -1610,7 +1797,7 @@ def cmd_reload_gateway(args: argparse.Namespace) -> int:
         args.session,
         _build_reload_gateway_script(
             model_id=slot_cfg["model_id"],
-            max_model_len=args.max_model_len,
+            max_model_len=slot_cfg["max_model_len"],
             channel_contract_id=rt_cfg["channel_contract_id"],
             opml_judge_v2_id=rt_cfg["opml_judge_id"],
             provider_address=rt_cfg["provider_address"],
@@ -1623,6 +1810,7 @@ def cmd_reload_gateway(args: argparse.Namespace) -> int:
             cache_prefix=slot_cfg["cache_prefix"],
             expected_root=slot_cfg["expected_root"],
             gpu_engine_label=slot_cfg["gpu_engine_label"],
+            weight_probe_kind=slot_cfg["weight_probe_kind"],
             voucher_version=args.voucher_version,
             network_passphrase=rt_cfg["network_passphrase"],
             soroban_rpc_url=rt_cfg["soroban_rpc_url"],
@@ -1749,19 +1937,59 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--max-model-len",
         type=int,
+        action=_TrackExplicitAction,
         default=int(os.environ.get("MPP_MAX_MODEL_LEN", str(DEFAULT_MAX_MODEL_LEN))),
-        help=f"vLLM --max-model-len context length (default: {DEFAULT_MAX_MODEL_LEN})",
+        help=f"vLLM --max-model-len context length (defaults per slot: {DEFAULT_MAX_MODEL_LEN} for Slot #3/#4, 16384 for Slot #5)",
     )
     p.add_argument(
         "--tool-call-parser",
+        action=_TrackExplicitAction,
         default=os.environ.get("VLLM_TOOL_CALL_PARSER", DEFAULT_TOOL_CALL_PARSER),
-        help=f"vLLM --tool-call-parser value (default: {DEFAULT_TOOL_CALL_PARSER})",
+        help=f"vLLM --tool-call-parser value (defaults per slot: {DEFAULT_TOOL_CALL_PARSER} for Slot #3/#4, glm47 for Slot #5)",
+    )
+    p.add_argument(
+        "--reasoning-parser",
+        action=_TrackExplicitAction,
+        default=os.environ.get("VLLM_REASONING_PARSER", DEFAULT_REASONING_PARSER),
+        help="Optional vLLM --reasoning-parser value (defaults per slot: empty for Slot #3/#4, glm45 for Slot #5)",
+    )
+    p.add_argument(
+        "--gpu-memory-utilization",
+        action=_TrackExplicitAction,
+        default=os.environ.get("VLLM_GPU_MEMORY_UTILIZATION", DEFAULT_GPU_MEMORY_UTILIZATION),
+        help=f"vLLM --gpu-memory-utilization fraction (defaults per slot: {DEFAULT_GPU_MEMORY_UTILIZATION} for Slot #3/#4, 0.92 for Slot #5)",
+    )
+    p.add_argument(
+        "--max-num-seqs",
+        type=int,
+        action=_TrackExplicitAction,
+        default=int(os.environ.get("VLLM_MAX_NUM_SEQS", str(DEFAULT_MAX_NUM_SEQS))),
+        help=f"vLLM --max-num-seqs concurrency cap (defaults per slot: {DEFAULT_MAX_NUM_SEQS} for Slot #3/#4, 2 for Slot #5)",
+    )
+    p.add_argument(
+        "--kv-cache-dtype",
+        action=_TrackExplicitAction,
+        default=os.environ.get("VLLM_KV_CACHE_DTYPE", DEFAULT_KV_CACHE_DTYPE),
+        help="Optional vLLM --kv-cache-dtype (defaults per slot: auto for Slot #3/#4, fp8 for Slot #5 on L4)",
+    )
+    p.add_argument(
+        "--weight-probe-kind",
+        action=_TrackExplicitAction,
+        choices=("gqa_qproj", "mla_shared_mlp"),
+        default=os.environ.get("STARCAST_WEIGHT_PROBE_KIND", "gqa_qproj"),
+        help="OpML layer probe architecture (gqa_qproj for Qwen3, mla_shared_mlp for GLM-4.7-Flash MLA)",
+    )
+    p.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        default=False,
+        help="Pass --enforce-eager to vLLM (disables CUDA graphs to save VRAM if a 24 GiB L4 is tight)",
     )
     p.add_argument(
         "--model-slot",
         type=int,
         default=int(os.environ.get("MPP_MODEL_SLOT", str(DEFAULT_MODEL_SLOT))),
-        help="opml-judge v2 model slot (3=Qwen3-30B-A3B, 4=Qwen3-14B, or custom)",
+        help="opml-judge v2 model slot (3=Qwen3-30B-A3B, 4=Qwen3-14B, 5=GLM-4.7-Flash, or custom)",
     )
     p.add_argument(
         "--display-model-id",
@@ -1772,13 +2000,13 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
         "--num-layers",
         type=int,
         default=int(os.environ["MPP_NUM_LAYERS"]) if os.environ.get("MPP_NUM_LAYERS") else None,
-        help="Override transformer layer count (defaults to slot preset: 48 for Slot #3, 40 for Slot #4)",
+        help="Override transformer layer count (defaults to slot preset: 48 for Slot #3, 40 for Slot #4, 47 for Slot #5)",
     )
     p.add_argument(
         "--d-model",
         type=int,
         default=int(os.environ["MPP_D_MODEL"]) if os.environ.get("MPP_D_MODEL") else None,
-        help="Override hidden dimension d_model (defaults to slot preset: 2048 for Slot #3, 5120 for Slot #4)",
+        help="Override hidden dimension d_model (defaults to slot preset: 2048 for Slot #3/#5, 5120 for Slot #4)",
     )
     p.add_argument(
         "--quant-scheme",

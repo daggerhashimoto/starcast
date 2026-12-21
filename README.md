@@ -166,13 +166,14 @@ node dist/index.js proxy --provider http://127.0.0.1:8090 --model deepseek-v3.2 
 
 #### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
 
-Tier A gateways (`ml/colab_qwen30b_vllm_server.py` and `scripts/colab_qwen3_gateway.py`) include built-in presets for **Slot #3** (`Qwen/Qwen3-30B-A3B-Instruct-2507`, 48L, `d=2048`) and **Slot #4** (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`, 40L, `d=5120`), configurable via `MPP_MODEL_SLOT`, `MPP_MODEL_ID`, `MPP_NUM_LAYERS`, `MPP_D_MODEL`, `MPP_QUANT_SCHEME`, `MPP_WEIGHTS_ROOT`, `MPP_VOUCHER_VERSION` (`2` default, `1` legacy), and `MPP_NETWORK_PASSPHRASE`.
+Tier A gateways (`ml/colab_qwen30b_vllm_server.py` and `scripts/colab_qwen3_gateway.py`) include built-in presets for **Slot #3** (`Qwen/Qwen3-30B-A3B-Instruct-2507`, 48L, `d=2048`), **Slot #4** (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`, 40L, `d=5120`), and **Slot #5** (`zai-org/GLM-4.7-Flash` via `cyankiwi/GLM-4.7-Flash-AWQ-4bit`, 47L, `d=2048`, MLA-MoE with `--tool-call-parser glm47 --reasoning-parser glm45 --kv-cache-dtype fp8`), configurable via `MPP_MODEL_SLOT`, `MPP_MODEL_ID`, `MPP_NUM_LAYERS`, `MPP_D_MODEL`, `MPP_QUANT_SCHEME`, `MPP_WEIGHTS_ROOT`, `MPP_VOUCHER_VERSION` (`2` default, `1` legacy), and `MPP_NETWORK_PASSPHRASE`.
 
 For standing Tier A Colab L4 sessions behind a Cloudflare Named Tunnel (`https://starcast-gateway.0ai.run`):
 
 ```bash
 python3 scripts/colab_qwen3_gateway.py up --model-slot 3
 python3 scripts/colab_qwen3_gateway.py up --model-slot 4
+python3 scripts/colab_qwen3_gateway.py up --model-slot 5 -s glm47flash
 python3 scripts/colab_qwen3_gateway.py stop
 ```
 

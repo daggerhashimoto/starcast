@@ -1966,6 +1966,250 @@ def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
     assert 'env["MPP_VOUCHER_VERSION"]' in boot_src
 
 
+def test_slot5_glm47_flash_preset_reasoning_and_mla_hook(client: TestClient) -> None:
+    """Verify Slot #5 (GLM-4.7-Flash, 47L x d=2048 MLA-MoE) proofs, reasoning SSE, and MLA hook."""
+    import bs_vllm_ext
+
+    # 1. Preset resolution + disable_thinking toggle
+    s5 = srv.resolve_tier_a_model_config({"MPP_MODEL_SLOT": "5"})
+    assert s5.model_slot == 5
+    assert s5.display_model_id == "zai-org/GLM-4.7-Flash"
+    assert s5.vllm_model_id == "cyankiwi/GLM-4.7-Flash-AWQ-4bit"
+    assert s5.num_layers == 47 and s5.d_model == 2048
+    assert s5.weight_tree_depth == 17 and s5.trace_tree_depth == 6 and s5.output_tree_depth == 11
+    assert s5.cache_prefix == "glm47flash"
+    assert s5.weight_probe_kind == "mla_shared_mlp"
+    assert s5.supports_reasoning is True
+    assert s5.expected_weights_root == ""
+
+    s5_nothink = srv.resolve_tier_a_model_config({"MPP_MODEL_SLOT": "5", "STARCAST_DISABLE_THINKING": "1"})
+    assert s5_nothink.disable_thinking is True and s5_nothink.supports_reasoning is False
+
+    # 2. Reconfigure runtime to Slot #5 -> /api/mpp/info + tampered 47L x 2048 dispute bundle at L46 R1900
+    orig_cfg = srv.runtime.model_cfg
+    try:
+        srv.runtime.reconfigure(s5)
+        info5 = client.get("/api/mpp/info").json()
+        assert info5["model_slot"] == 5
+        assert info5["model_id"] == "zai-org/GLM-4.7-Flash"
+        assert info5["num_layers"] == 47 and info5["d_model"] == 2048
+        assert info5["weight_probe_kind"] == "mla_shared_mlp"
+        assert info5["supports_reasoning"] is True
+
+        _, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-slot5-buyer").digest())
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "prompt": "Slot 5 GLM-4.7-Flash fraud proof test",
+                "channel_id": 985,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "max_new_tokens": 4,
+                "simulate_fraud": True,
+                "fraud_layer": 46,
+                "fraud_row": 1900,
+                "fraud_delta_q10": 500,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            ev = parse_sse_events(resp)
+        rec = [d for e, d in ev if e == "receipt"][0]
+        assert rec["model_slot"] == 5
+        bundle = client.get(f"/api/mpp/dispute-bundle/{rec['stream_id']}").json()
+        assert bundle["num_layers"] == 47 and bundle["d_model"] == 2048
+        assert_worker_layer_proofs(bundle, 47)
+        fp = bundle["fraud_proof"]
+        assert len(fp["weight_proof"]) == 17
+        assert len(fp["trace_layer_proof"]) == 6
+        assert len(fp["output_row_proof"]) == 11
+        w_bytes = bytes.fromhex(fp["weight_row_hex"])
+        x_bytes = bytes.fromhex(fp["input_qx_hex"])
+        assert len(w_bytes) == 2048 and len(x_bytes) == 2048
+        weight_leaf = p2_leaf(struct.pack("<HHHBi", 46, 1900, 2048, 1, fp["eff_scale"]) + w_bytes)
+        assert verify_merkle_proof(
+            bytes.fromhex(bundle["weights_root"]),
+            weight_leaf,
+            46 * 2048 + 1900,
+            [bytes.fromhex(h) for h in fp["weight_proof"]],
+        )
+        out_leaf = p2_leaf(struct.pack("<Hi", 1900, fp["claimed_y_q10"]))
+        assert verify_merkle_proof(
+            bytes.fromhex(fp["output_rows_root"]),
+            out_leaf,
+            1900,
+            [bytes.fromhex(h) for h in fp["output_row_proof"]],
+        )
+
+        # 3. Live vLLM SSE reasoning_content + content streaming -> in_think, think_text, answer_text, response_hash
+        class FakeReasoningStream:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            async def aiter_lines(self):
+                chunks = [
+                    {"choices": [{"delta": {"reasoning_content": "Step 1. "}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"reasoning": "Step 2."}, "finish_reason": None}]},
+                    {"choices": [{"delta": {"content": "Final answer."}, "finish_reason": None}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+                for c in chunks:
+                    yield "data: " + json.dumps(c)
+                yield "data: [DONE]"
+
+        class FakeReasoningClient:
+            def __init__(self, **_kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            def stream(self, _method: str, _url: str, json: Dict[str, Any]):
+                return FakeReasoningStream()
+
+        capture, prove = srv.runtime.capture_real_48l_activations, srv.runtime.build_48l_poseidon2_trace
+
+        async def cpu_capture(*args: Any, **kwargs: Any) -> Any:
+            with patch.object(srv.runtime, "mock_mode", True):
+                return await capture(*args, **kwargs)
+
+        def cpu_prove(*args: Any, **kwargs: Any) -> Any:
+            with patch.object(srv.runtime, "mock_mode", True):
+                return prove(*args, **kwargs)
+
+        with patch.object(srv.runtime, "mock_mode", False), patch.object(
+            srv.runtime, "capture_real_48l_activations", cpu_capture
+        ), patch.object(srv.runtime, "build_48l_poseidon2_trace", cpu_prove), patch.object(
+            srv, "httpx", SimpleNamespace(AsyncClient=FakeReasoningClient, Timeout=lambda *a, **kw: None)
+        ), patch.dict(os.environ, {"MPP_VERIFY_ONCHAIN": "0"}):
+            with client.stream(
+                "POST",
+                "/api/mpp/stream",
+                json={
+                    "prompt": "Think then answer",
+                    "channel_id": 986,
+                    "client_ed25519_pk_hex": pk.hex(),
+                    "deposit_stroops": 50_000,
+                    "max_new_tokens": 16,
+                    "strict_vouchers": False,
+                },
+            ) as resp:
+                assert resp.status_code == 200
+                ev_r = parse_sse_events(resp)
+        toks = [d for e, d in ev_r if e == "token"]
+        assert [(t["token_text"], t["in_think"]) for t in toks] == [
+            ("Step 1. ", True),
+            ("Step 2.", True),
+            ("Final answer.", False),
+        ]
+        rec_r = [d for e, d in ev_r if e == "receipt"][0]
+        assert rec_r["think_text"] == "Step 1. Step 2."
+        assert rec_r["answer_text"] == "Final answer."
+        assert rec_r["full_text"] == "Step 1. Step 2.Final answer."
+        assert rec_r["response_hash"] == srv.compute_canonical_response_hash(rec_r["full_text"], [])
+    finally:
+        srv.runtime.reconfigure(orig_cfg)
+
+    # 4. Verify bs_vllm_ext MLA detection (and full synthetic PyTorch MLA trace if torch is present)
+    mla_layer = SimpleNamespace(self_attn=SimpleNamespace(fused_qkv_a_proj=object()))
+    gqa_layer = SimpleNamespace(self_attn=SimpleNamespace(qkv_proj=object()))
+    assert bs_vllm_ext._is_mla_layer(mla_layer) is True
+    assert bs_vllm_ext._is_mla_layer(gqa_layer) is False
+    if bs_vllm_ext.torch is not None:
+        import tempfile
+        import numpy as np
+        torch = bs_vllm_ext.torch
+
+        class DummyLinear(torch.nn.Module):
+            def __init__(self, in_f: int, out_f: int) -> None:
+                super().__init__()
+                self.lin = torch.nn.Linear(in_f, out_f, bias=False)
+
+            def forward(self, x):
+                return self.lin(x), None
+
+        class DummyNorm(torch.nn.Module):
+            def forward(self, x, residual=None):
+                if residual is None:
+                    return x
+                h = x + residual
+                return h, h
+
+        class DummyRotary:
+            def __call__(self, _positions, q_pe, k_pe):
+                return q_pe, k_pe
+
+        class DummyMlaAttn(torch.nn.Module):
+            def __init__(self, d: int = 8) -> None:
+                super().__init__()
+                self.q_lora_rank = 4
+                self.kv_lora_rank = 4
+                self.qk_nope_head_dim = 2
+                self.qk_rope_head_dim = 2
+                self.qk_head_dim = 4
+                self.v_head_dim = 4
+                self.num_heads = 2
+                self.num_local_heads = 2
+                self.scaling = 4 ** -0.5
+                self.fused_qkv_a_proj = DummyLinear(d, 4 + 4 + 2)
+                self.q_a_layernorm = DummyNorm()
+                self.q_b_proj = DummyLinear(4, 2 * 4)
+                self.kv_a_layernorm = DummyNorm()
+                self.kv_b_proj = DummyLinear(4, 2 * (2 + 4))
+                self.rotary_emb = DummyRotary()
+                self.o_proj = DummyLinear(2 * 4, d)
+
+        class DummyDenseMlp(torch.nn.Module):
+            def __init__(self, d: int = 8) -> None:
+                super().__init__()
+                self.gate_up_proj = DummyLinear(d, d * 2)
+                self.down_proj = DummyLinear(d, d)
+
+            def forward(self, x):
+                gu, _ = self.gate_up_proj(x)
+                return self.down_proj(gu[:, : x.shape[-1]])[0]
+
+        class DummyLayer(torch.nn.Module):
+            def __init__(self, d: int = 8) -> None:
+                super().__init__()
+                self.input_layernorm = DummyNorm()
+                self.self_attn = DummyMlaAttn(d)
+                self.post_attention_layernorm = DummyNorm()
+                self.mlp = DummyDenseMlp(d)
+
+        class DummyMlaModel(torch.nn.Module):
+            def __init__(self, d: int = 8) -> None:
+                super().__init__()
+                self.embed_tokens = torch.nn.Embedding(16, d)
+                self.layers = torch.nn.ModuleList([DummyLayer(d), DummyLayer(d)])
+
+        ext = bs_vllm_ext.BitSorobanHookExtension()
+        ext.model_runner = SimpleNamespace(model=SimpleNamespace(model=DummyMlaModel(8)))
+        ext.vllm_config = None
+        ping = ext.bitsoroban_ping()
+        assert ping["probe_kind"] == "mla_shared_mlp" and ping["num_layers"] == 2
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"STARCAST_ACTS_DIR": td}):
+            res = ext.bitsoroban_trace_48l([1, 2, 3], "mla_smoke.npz")
+            assert res["ok"] is True and res["probe_kind"] == "mla_shared_mlp" and res["shape"] == [2, 8]
+            with np.load(os.path.join(td, "mla_smoke.npz")) as npz:
+                x_layers = npz["x_layers"]
+                gpu_q0 = npz["gpu_q0_sample"]
+                assert x_layers.shape == (2, 8) and gpu_q0.shape == (8,)
+                expected_q0 = ext.model_runner.model.model.layers[0].mlp.gate_up_proj(
+                    torch.tensor(x_layers[0:1])
+                )[0][0, :8].detach().numpy()
+                assert np.allclose(gpu_q0, expected_q0, atol=1e-5)
+
+
 def test_vault_rolling_lease_across_chats(_client: TestClient) -> None:
     run_gateway_lease_scenario(srv, srv.MPP_CHANNEL_TIER)
 
@@ -2045,6 +2289,7 @@ def main() -> int:
         ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
         ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
+        ("slot5_glm47_flash_preset_reasoning_and_mla_hook", test_slot5_glm47_flash_preset_reasoning_and_mla_hook),
         ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
         ("vault_live_mode", test_vault_live_mode),
         ("vault_dispute_bundle", test_vault_dispute_bundle),

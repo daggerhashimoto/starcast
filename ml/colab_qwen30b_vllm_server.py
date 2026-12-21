@@ -118,6 +118,8 @@ class TierAModelConfig:
     gpu_engine_label: str
     expected_weights_root: str = ""
     disable_thinking: bool = False
+    weight_probe_kind: str = "gqa_qproj"
+    supports_reasoning: bool = False
 
     @property
     def weight_tree_depth(self) -> int:
@@ -155,6 +157,19 @@ TIER_A_SLOT_PRESETS: Dict[int, TierAModelConfig] = {
         gpu_engine_label="vLLM FP8 Dense",
         expected_weights_root="2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
     ),
+    5: TierAModelConfig(
+        model_slot=5,
+        display_model_id="zai-org/GLM-4.7-Flash",
+        vllm_model_id="cyankiwi/GLM-4.7-Flash-AWQ-4bit",
+        num_layers=47,
+        d_model=2048,
+        quant_scheme=1,
+        cache_prefix="glm47flash",
+        gpu_engine_label="vLLM Marlin MLA-MoE",
+        expected_weights_root="",
+        weight_probe_kind="mla_shared_mlp",
+        supports_reasoning=True,
+    ),
 }
 
 
@@ -190,6 +205,12 @@ def resolve_tier_a_model_config(env: Optional[Dict[str, str]] = None) -> TierAMo
         preset.expected_weights_root if slot in TIER_A_SLOT_PRESETS else ""
     )
     disable_thinking = _get("STARCAST_DISABLE_THINKING").lower() in ("1", "true", "yes")
+    weight_probe_kind = _get("STARCAST_WEIGHT_PROBE_KIND", "MPP_WEIGHT_PROBE_KIND") or (
+        preset.weight_probe_kind if slot in TIER_A_SLOT_PRESETS else "gqa_qproj"
+    )
+    supports_reasoning = (
+        preset.supports_reasoning if slot in TIER_A_SLOT_PRESETS else False
+    ) and not disable_thinking
     if num_layers < 1 or d_model < 1:
         raise ValueError("MPP_NUM_LAYERS and MPP_D_MODEL must be >= 1")
     return TierAModelConfig(
@@ -203,6 +224,8 @@ def resolve_tier_a_model_config(env: Optional[Dict[str, str]] = None) -> TierAMo
         gpu_engine_label=gpu_engine_label,
         expected_weights_root=expected_weights_root,
         disable_thinking=disable_thinking,
+        weight_probe_kind=weight_probe_kind,
+        supports_reasoning=supports_reasoning,
     )
 
 
@@ -563,6 +586,8 @@ class Qwen30BMppRuntime:
         self.gpu_engine_label = cfg.gpu_engine_label
         self.expected_weights_root = cfg.expected_weights_root
         self.disable_thinking = cfg.disable_thinking
+        self.weight_probe_kind = cfg.weight_probe_kind
+        self.supports_reasoning = cfg.supports_reasoning
         self.weight_tree_depth = cfg.weight_tree_depth
         self.trace_tree_depth = cfg.trace_tree_depth
         self.output_tree_depth = cfg.output_tree_depth
@@ -599,6 +624,8 @@ class Qwen30BMppRuntime:
         self.gpu_engine_label = model_cfg.gpu_engine_label
         self.expected_weights_root = model_cfg.expected_weights_root
         self.disable_thinking = model_cfg.disable_thinking
+        self.weight_probe_kind = model_cfg.weight_probe_kind
+        self.supports_reasoning = model_cfg.supports_reasoning
         self.weight_tree_depth = model_cfg.weight_tree_depth
         self.trace_tree_depth = model_cfg.trace_tree_depth
         self.output_tree_depth = model_cfg.output_tree_depth
@@ -1406,6 +1433,8 @@ def mpp_info() -> Dict[str, Any]:
         "max_new_tokens_cap": _max_new_tokens_cap(),
         "max_model_len": runtime.effective_max_model_len(),
         "supports_tools": runtime.supports_tools(),
+        "supports_reasoning": runtime.supports_reasoning,
+        "weight_probe_kind": runtime.weight_probe_kind,
         "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · {runtime.gpu_engine_label}",
         "device": "cpu" if runtime.mock_mode else "cuda",
         "ready": runtime.ready,
@@ -2021,6 +2050,8 @@ async def mpp_stream(req: MppStreamRequest):
     async def event_generator():
         t0 = time.monotonic()
         chunks: List[str] = []
+        think_chunks: List[str] = []
+        answer_chunks: List[str] = []
         pending_tool_meta: Dict[int, Dict[str, str]] = {}
         emitted_tools: Dict[int, Dict[str, Any]] = {}
         seq = 0
@@ -2074,7 +2105,7 @@ async def mpp_stream(req: MppStreamRequest):
                                 emitted_tools[idx]["function"]["name"] += str(fn.get("name") or "")
                                 emitted_tools[idx]["function"]["arguments"] += str(fn.get("arguments") or "")
                             emitted += 1
-                            yield "", md
+                            yield "", md, False
                         upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                         return
 
@@ -2085,7 +2116,7 @@ async def mpp_stream(req: MppStreamRequest):
                         if delay_ms > 0:
                             await asyncio.sleep(delay_ms / 1000.0)
                         emitted += 1
-                        yield mock_tok, None
+                        yield mock_tok, None, False
                     upstream_finish_reason = "stop" if state.stop_requested else mock_finish
                     return
 
@@ -2156,6 +2187,16 @@ async def mpp_stream(req: MppStreamRequest):
                             if fr:
                                 upstream_finish_reason = str(fr)
                             delta = choices[0].get("delta") or {}
+                            reasoning_tok = delta.get("reasoning_content")
+                            if not isinstance(reasoning_tok, str) or not reasoning_tok:
+                                reasoning_tok = delta.get("reasoning")
+                            if isinstance(reasoning_tok, str) and reasoning_tok:
+                                if emitted >= effective_max_tokens:
+                                    upstream_finish_reason = "length"
+                                    hit_limit = True
+                                    break
+                                emitted += 1
+                                yield reasoning_tok, None, True
                             tok = delta.get("content")
                             if tok:
                                 if emitted >= effective_max_tokens:
@@ -2163,7 +2204,7 @@ async def mpp_stream(req: MppStreamRequest):
                                     hit_limit = True
                                     break
                                 emitted += 1
-                                yield str(tok), None
+                                yield str(tok), None, False
                             tc_deltas = delta.get("tool_calls") or []
                             for tc in tc_deltas:
                                 if not isinstance(tc, dict):
@@ -2214,7 +2255,7 @@ async def mpp_stream(req: MppStreamRequest):
                                         "function": out_fn,
                                     }
                                     emitted += 1
-                                    yield "", out_delta
+                                    yield "", out_delta, False
                                 else:
                                     if not fn_name and not fn_args:
                                         continue
@@ -2229,14 +2270,18 @@ async def mpp_stream(req: MppStreamRequest):
                                     if fn_name:
                                         out_fn["name"] = fn_name
                                     emitted += 1
-                                    yield "", {"index": out_idx, "function": out_fn}
+                                    yield "", {"index": out_idx, "function": out_fn}, False
 
-            async for tok, tc_delta in iter_deltas():
+            async for tok, tc_delta, in_think in iter_deltas():
                 if lease_session is not None and lease_session.frozen:
                     break  # the signed release already fixed this lease's final amount
                 seq += 1
                 if tok:
                     chunks.append(tok)
+                    if in_think:
+                        think_chunks.append(tok)
+                    else:
+                        answer_chunks.append(tok)
                 state.tokens_streamed = seq
                 total = prior + seq
                 spent = prior_amount + seq * price
@@ -2254,7 +2299,7 @@ async def mpp_stream(req: MppStreamRequest):
                     "cumulative_tokens": total,
                     "cumulative_amount_stroops": spent,
                     "elapsed_ms": elapsed_ms,
-                    "in_think": False,
+                    "in_think": in_think,
                     "needs_voucher": needs_voucher,
                 }
                 if tc_delta is not None:
@@ -2294,6 +2339,8 @@ async def mpp_stream(req: MppStreamRequest):
 
             stream_elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
             full_text = "".join(chunks).strip()
+            think_text = "".join(think_chunks).strip()
+            answer_text = "".join(answer_chunks).strip() if answer_chunks else ("" if think_chunks else full_text)
             tok_per_sec = round(seq / (stream_elapsed_ms / 1000.0), 2) if seq > 0 else 0.0
 
             assistant_turn_msg: Dict[str, Any] = (
@@ -2377,8 +2424,8 @@ async def mpp_stream(req: MppStreamRequest):
                 "tampered_row": bundle["tampered_row"],
                 "fraud_delta_q10": req.fraud_delta_q10 if req.simulate_fraud else 0,
                 "full_text": full_text,
-                "think_text": "",
-                "answer_text": full_text,
+                "think_text": think_text,
+                "answer_text": answer_text,
             }
             if tool_calls_list:
                 receipt_payload["tool_calls"] = tool_calls_list

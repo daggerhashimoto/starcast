@@ -53,6 +53,13 @@ SLOT_SPECS: Dict[int, Dict[str, Any]] = {
         "quant_scheme": 1,
         "weights_root": "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
     },
+    5: {
+        "model_id": "zai-org/GLM-4.7-Flash",
+        "num_layers": 47,
+        "d_model": 2048,
+        "quant_scheme": 1,
+        "weights_root": "",  # Compute via `colab_qwen3_gateway.py up --model-slot 5`, then pass `--weights-root <64-hex>`
+    },
 }
 
 _TRANSIENT_RPC_NEEDLES = (
@@ -164,7 +171,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wasm-dir", default=None, help="Directory containing compiled *.wasm files")
     p.add_argument("--build", action="store_true", help="Run `make audit-wasm` before deploying")
     p.add_argument("--reuse-keys", action="store_true", help="Reuse existing buyer/router/tier-b keys in --state-dir if present")
-    p.add_argument("--slot", type=int, default=3, choices=sorted(SLOT_SPECS.keys()), help="OPML model slot to register (default: 3)")
+    p.add_argument("--slot", type=int, default=3, choices=sorted(SLOT_SPECS.keys()), help="OPML model slot to register (default: 3; 4=Qwen3-14B, 5=GLM-4.7-Flash)")
+    p.add_argument("--weights-root", default=None, help="64-hex BN254 Poseidon2 weights_root override (required for Slot #5 until pinned)")
     p.add_argument("--judge-window", type=int, default=240, help="opml_judge challenge_window_ledgers (default: 240)")
     p.add_argument("--round-timeout", type=int, default=60, help="opml_judge round_timeout_ledgers (default: 60)")
     p.add_argument("--challenger-bond", type=int, default=10_000_000, help="opml_judge challenger_bond stroops (default: 10000000 = 1 XLM)")
@@ -226,7 +234,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         _fund_friendbot(addr)
 
     router_pk = sec["router"]["pk_hex"]
-    slot_spec = SLOT_SPECS[args.slot]
+    slot_spec = dict(SLOT_SPECS[args.slot])
+    resolved_weights_root = (args.weights_root or slot_spec.get("weights_root") or "").strip().lower()
+    if len(resolved_weights_root) != 64 or any(c not in "0123456789abcdef" for c in resolved_weights_root):
+        raise SystemExit(
+            f"Error: Model Slot #{args.slot} ({slot_spec['model_id']}) requires a 64-hex BN254 Poseidon2 --weights-root. "
+            f"Run `python3 scripts/colab_qwen3_gateway.py up --model-slot {args.slot} --no-supervise` once to compute and print it."
+        )
+    slot_spec["weights_root"] = resolved_weights_root
 
     print("[deploy] Deploying opml_judge.wasm...", flush=True)
     judge_id = _stellar_run([
