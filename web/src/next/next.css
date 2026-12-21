@@ -1,0 +1,77 @@
+/* Shared by every /next page. Page styles live next to their page and use its own prefix. */
+.nx {
+  --gutter: clamp(20px, 3.4vw, 56px);
+  --wide: 1240px;
+  --radius: 10px;
+  --card: linear-gradient(165deg, #131a19, #0b1010 70%);
+  --card-line: #ffffff17;
+  min-height: var(--screen);
+  display: flex;
+  flex-direction: column;
+}
+.nx-main {
+  flex: 1;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.nx-page {
+  width: min(var(--wide), 100% - 2 * var(--gutter));
+  margin: 0 auto;
+  padding-block: clamp(28px, 5vh, 56px) 72px;
+}
+.nx-page > header {
+  margin-bottom: 32px;
+}
+.nx-page h1 {
+  font-size: clamp(30px, 3.4vw, 44px);
+  line-height: 1.12;
+  letter-spacing: -0.05em;
+  font-weight: 560;
+  text-wrap: balance;
+}
+.nx-page > header p {
+  margin-top: 12px;
+  max-width: 60ch;
+  font-size: 16.5px;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-card {
+  background: var(--card);
+  border: 1px solid var(--card-line);
+  border-radius: var(--radius);
+  box-shadow: inset 0 1px #ffffff08;
+}
+.nx-money {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  white-space: nowrap;
+}
+.nx-meter {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: #ffffff14;
+  overflow: hidden;
+}
+.nx-meter > i {
+  display: block;
+  height: 100%;
+  width: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #4fbf9b, var(--mint));
+  transform-origin: left;
+}
+.nx-meter.is-low > i {
+  background: linear-gradient(90deg, #c47a3f, var(--warm));
+}
+.nx-loading {
+  min-height: 60vh;
+}
+@media (width < 700px) {
+  .nx-page {
+    padding-bottom: 40px;
+  }
+}

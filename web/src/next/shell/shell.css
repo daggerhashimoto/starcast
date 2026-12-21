@@ -1,0 +1,11 @@
+.nx-header {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  padding: 0 var(--gutter);
+  height: var(--header);
+}
+.nx-header nav {
+  display: flex;
+  gap: 20px;
+}
