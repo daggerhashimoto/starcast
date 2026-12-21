@@ -1177,8 +1177,11 @@ impl MppStreamChannel {
             JobStatus::Slashed => unreachable!(),
             JobStatus::Pending | JobStatus::Finalized => {
                 // ALWAYS enforce the channel's own challenge window (never skip on JobStatus::Finalized).
+                // A failed dispute moves `created_ledger` forward, so the provider is only paid after
+                // a full window in which the client could have disputed.
                 let unlock_ledger = channel
                     .close_initiated_ledger
+                    .max(job.created_ledger)
                     .checked_add(channel.challenge_window_ledgers)
                     .ok_or(ChannelError::ArithmeticOverflow)?;
                 if env.ledger().sequence() < unlock_ledger {
@@ -3254,6 +3257,134 @@ mod test {
             ch_client.try_settle_channel(&ch),
             Err(Ok(ChannelError::DisputeInProgress))
         );
+    }
+
+    #[test]
+    fn flow_d5_failed_dispute_restarts_the_clients_window() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(5_000);
+
+        let fx = build_deepseek32b_fixture(&env, 41, 2048, 88);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &fx.model_weights_root, 100_0000000);
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        // Works with the provider: the bond it forfeits goes straight to its partner.
+        let friend = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x45u8; 32]);
+        let deposit: i128 = 30_0000000;
+        let stake: i128 = 100_0000000;
+        asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &500_0000000);
+        asset.mint(&friend, &100_0000000);
+
+        let window: u32 = 20;
+        let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x22u8; 32]);
+        let open_and_close = || {
+            let ch = ch_client.open_channel(
+                &buyer,
+                &buyer_pk,
+                &provider,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &deposit,
+                &1_000_000,
+                &window,
+                &1_000,
+            );
+            let job = judge.submit_inference(
+                &provider,
+                &DEEPSEEK_MODEL_SLOT,
+                &prompt_h,
+                &resp_h,
+                &fx.worker_trace_root,
+                &stake,
+            );
+            let sig = sign_voucher(
+                &env,
+                &ch_contract_id,
+                &buyer_sk,
+                ch,
+                1,
+                5,
+                5_000_000,
+                &fx.worker_trace_root,
+                &resp_h,
+            );
+            ch_client.initiate_close(
+                &ch,
+                &1,
+                &5,
+                &5_000_000,
+                &fx.worker_trace_root,
+                &resp_h,
+                &sig,
+                &job,
+            );
+            (ch, job)
+        };
+        // Open a dispute, let the provider answer, then never take the challenger's turn.
+        let stall = |job: u64| {
+            let d = judge.open_dispute(&friend, &job);
+            let mid = ((d.lo + d.hi) / 2) as usize;
+            let d = judge.worker_commit_mid(
+                &job,
+                &fx.worker_layer_hashes[mid],
+                &fx.worker_trace_proofs[mid],
+            );
+            assert_eq!(
+                judge.try_open_dispute(&buyer, &job),
+                Err(Ok(JudgeError::InvalidJobStatus))
+            );
+            env.ledger().set_sequence_number(d.turn_deadline_ledger + 1);
+            assert_eq!(judge.claim_timeout(&job).status, RealJobStatus::Pending);
+            env.ledger().sequence()
+        };
+        let assert_unpaid = |ch: u64, job: u64| {
+            assert_eq!(
+                ch_client.try_settle_channel(&ch),
+                Err(Ok(ChannelError::ChallengeWindowActive))
+            );
+            assert_eq!(
+                judge.try_finalize_honest(&job),
+                Err(Ok(JudgeError::ChallengeWindowActive))
+            );
+        };
+
+        // If nobody disputes again, the provider is paid one full window after the failed dispute.
+        let (ch1, job1) = open_and_close();
+        let restarted = stall(job1);
+        assert!(restarted > 5_000 + window);
+        env.ledger().set_sequence_number(restarted + window - 1);
+        assert_unpaid(ch1, job1);
+        env.ledger().set_sequence_number(restarted + window);
+        assert_eq!(
+            ch_client.settle_channel(&ch1).status,
+            ChannelStatus::SettledHonest
+        );
+
+        // Stalling twice outlasts both original windows, yet the buyer can still dispute and win.
+        let (ch2, job2) = open_and_close();
+        let submitted = env.ledger().sequence();
+        stall(job2);
+        assert_unpaid(ch2, job2);
+        let restarted = stall(job2);
+        assert!(restarted > submitted + JUDGE_CHALLENGE_WINDOW);
+        env.ledger().set_sequence_number(restarted + window - 1);
+        assert_unpaid(ch2, job2);
+
+        let buyer_before = token.balance(&buyer);
+        let d = judge.open_dispute(&buyer, &job2);
+        env.ledger().set_sequence_number(d.turn_deadline_ledger + 1);
+        assert_eq!(judge.claim_timeout(&job2).status, RealJobStatus::Slashed);
+        assert_eq!(
+            ch_client.settle_channel(&ch2).status,
+            ChannelStatus::VoidedFraudRefund
+        );
+        assert_eq!(token.balance(&buyer), buyer_before + stake + deposit);
     }
 
     #[test]
