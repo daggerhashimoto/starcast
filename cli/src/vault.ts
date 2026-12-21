@@ -201,9 +201,10 @@ export class ForeignTokenVaultError extends Error {
     readonly vaultId: bigint,
     readonly token: string,
     readonly configured: string,
+    assetCode: string,
   ) {
     super(
-      `Vault #${vaultId} holds token ${token}, not the payment token ${configured} (USDC). Pass --token-contract ${token} to manage it.`,
+      `Vault #${vaultId} holds token ${token}, not the payment token ${configured} (${assetCode}). Pass --token-contract ${token} to manage it.`,
     );
     this.name = "ForeignTokenVaultError";
   }
@@ -783,7 +784,12 @@ export class MppVaultSession {
       );
     }
     if (account.token !== this.stellar.config.tokenContractId) {
-      throw new ForeignTokenVaultError(vaultId, account.token, this.stellar.config.tokenContractId);
+      throw new ForeignTokenVaultError(
+        vaultId,
+        account.token,
+        this.stellar.config.tokenContractId,
+        this.stellar.config.assetCode,
+      );
     }
     return account;
   }
@@ -949,6 +955,7 @@ export class MppVaultSession {
         `Coordinator ${this.coordinator.baseUrl}`,
         [info.tokenContractId],
         this.stellar.config.tokenContractId,
+        this.stellar.config.assetCode,
       );
     }
     await this.stellar.ensureSpendable(this.clientKeypair, units, {
@@ -2098,7 +2105,7 @@ async function connectHost(
   if (!Number.isSafeInteger(info.price_per_token_stroops) || info.price_per_token_stroops < 1) {
     throw new Error(`${url} advertised invalid price_per_token_stroops (${info.price_per_token_stroops}).`);
   }
-  assertHostPaymentToken(url, [info.token_contract_id], config.tokenContractId);
+  assertHostPaymentToken(url, [info.token_contract_id], config.tokenContractId, config.assetCode);
 
   const tier: VaultLeaseTier = isUnverifiedRelayProvider(info) ? 1 : 0;
   if (tier === 1) {

@@ -474,6 +474,7 @@ async function testUsdcPaymentSuite(): Promise<void> {
   const saved = {
     openChannel: proto.openChannel,
     openRelayChannel: proto.openRelayChannel,
+    topUp: proto.topUp,
     getOpmlModel: proto.getOpmlModel,
     getPaymentBalance: proto.getPaymentBalance,
   };
@@ -484,6 +485,11 @@ async function testUsdcPaymentSuite(): Promise<void> {
     throw new Error("open_channel must not be reached");
   };
   proto.openRelayChannel = proto.openChannel;
+  let topUps = 0;
+  proto.topUp = async () => {
+    topUps += 1;
+    throw new Error("top_up must not be reached");
+  };
   proto.getOpmlModel = async (slot: number) => {
     modelReads += 1;
     return {
@@ -564,10 +570,14 @@ async function testUsdcPaymentSuite(): Promise<void> {
         });
         proto.getPaymentBalance = async () => 5_000_000n;
         await assert.rejects(session.ensureOpen(), /holds 0\.5 USDC, but opening the channel needs 2 USDC\. Get at least 1\.5 USDC more/);
+        // The same check runs before a top-up on an open channel.
+        (session as unknown as { channelId: bigint }).channelId = 7n;
+        await assert.rejects(session.topUp(1), /holds 0\.5 USDC, but the top-up needs 1 USDC/);
       } finally {
         session.retire();
       }
       assert.equal(opens, 0);
+      assert.equal(topUps, 0, "no top-up may be sent from a wallet that cannot pay it");
     } finally {
       await gateway.close();
       proto.getPaymentBalance = saved.getPaymentBalance;
@@ -636,6 +646,18 @@ async function testUsdcPaymentSuite(): Promise<void> {
     );
     assert.equal(sent.length, 2);
 
+    // Stakes and bonds: a judge in another token is refused; a --wallet short of the bond is told so.
+    const judgeCheck = new StellarMppClient();
+    judgeCheck.getJudgeConfig = async () => ({ stakeToken: LEGACY_XLM_SAC_ID, challengerBond: 5n * UNITS_PER_USDC });
+    await assert.rejects(
+      judgeCheck.prepareJudgeDeposit(wallet, null, { autoFund: false }),
+      (err: unknown) => err instanceof PaymentTokenError && /takes stakes and bonds in token CDLZ.*Nothing was staked/.test(err.message),
+    );
+    judgeCheck.getJudgeConfig = async () => ({ stakeToken: TESTNET_DEFAULTS.tokenContractId, challengerBond: 5n * UNITS_PER_USDC });
+    judgeCheck.getPaymentBalance = async () => UNITS_PER_USDC;
+    await assert.rejects(judgeCheck.prepareJudgeDeposit(wallet, null, { autoFund: false }), /holds 1 USDC, but the challenger bond needs 5 USDC/);
+    await assert.rejects(judgeCheck.prepareJudgeDeposit(wallet, 10n * UNITS_PER_USDC, { autoFund: false }), /but the stake needs 10 USDC/);
+
     // A failed swap is reported with its operation result.
     const failing = new StellarMppClient();
     failing.getPaymentBalance = async () => null;
@@ -644,7 +666,8 @@ async function testUsdcPaymentSuite(): Promise<void> {
       sendTransaction: async (t: Transaction) => ({ status: "PENDING", hash: Buffer.from(t.hash()).toString("hex") }),
       getTransaction: async () => ({
         status: rpc.Api.GetTransactionStatus.FAILED,
-        resultXdr: new xdr.TransactionResult({
+        // Round-trip through XDR so the object has the same shape the RPC parser produces.
+        resultXdr: xdr.TransactionResult.fromXdr(new xdr.TransactionResult({
           feeCharged: 200n,
           result: xdr.TransactionResultResult.txFailed([
             xdr.OperationResult.opInner(xdr.OperationResultTr.changeTrust(xdr.ChangeTrustResult.changeTrustSuccess())),
@@ -653,7 +676,7 @@ async function testUsdcPaymentSuite(): Promise<void> {
             ),
           ]),
           ext: xdr.TransactionResultExt.v0(),
-        }),
+        }).toXdr("base64"), "base64"),
       }),
     };
     await assert.rejects(
@@ -684,9 +707,16 @@ async function testUsdcPaymentSuite(): Promise<void> {
     }
     coordinator.state.token = TESTNET_DEFAULTS.tokenContractId;
     const session = await open();
-    session.stellar.getPaymentBalance = async () => null;
+    const stellar = session.stellar as { getPaymentBalance: StellarMppClient["getPaymentBalance"] };
+    stellar.getPaymentBalance = async () => null;
     await assert.rejects(session.ensureOpen(), (err: unknown) => err instanceof PaymentBalanceError && /Opening the vault needs 2 USDC/.test(err.message));
     assert.ok(!chain.txs.includes("open_vault"), "no vault may be opened");
+    // Funded, the vault opens; a later top-up the wallet cannot pay is refused before sending.
+    stellar.getPaymentBalance = async () => 3n * UNITS_PER_USDC;
+    await session.ensureOpen();
+    assert.ok(chain.txs.includes("open_vault"));
+    await assert.rejects(session.topUp(5), /holds 3 USDC, but the vault top-up needs 5 USDC/);
+    assert.ok(!chain.txs.includes("top_up_vault"), "no vault top-up may be sent");
   });
 
   console.log(
@@ -1543,6 +1573,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
           privacy_note: "test",
           provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
           channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+          token_contract_id: TESTNET_DEFAULTS.tokenContractId,
           opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
           model_slot: 3,
           model_id: "fake/qwen3-test",
@@ -1578,6 +1609,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
             privacy_tier: "OPEN_TIER",
             provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
             channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+            token_contract_id: TESTNET_DEFAULTS.tokenContractId,
             opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
             model_slot: 3,
             model_id: "fake/qwen3-test",
@@ -4658,6 +4690,7 @@ if (process.env.PROBE_TOKEN) {
   };
 }
 StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => new Account(pk, String(781 + db.channels.length)),
@@ -5302,6 +5335,7 @@ if (process.env.PROBE_TOKEN) {
   };
 }
 StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => new Account(pk, String(781 + read().channels.length)),
@@ -6277,6 +6311,7 @@ if (process.env.PROBE_TOKEN) {
   };
 }
 StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -7165,6 +7200,7 @@ if (process.env.PROBE_TOKEN) {
   };
 }
 StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -7827,6 +7863,7 @@ if (process.env.PROBE_TOKEN) {
   };
 }
 StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -11389,6 +11426,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       const baseChallenge = {
         protocol: "starcast-mpp-v1",
         channel_contract_id: mode === "spoof_contracts" ? fakeChannelId : TESTNET_DEFAULTS.mppChannelId,
+        token_contract_id: TESTNET_DEFAULTS.tokenContractId,
         opml_judge_id: mode === "spoof_contracts" ? fakeJudgeId : TESTNET_DEFAULTS.opmlJudgeV2Id,
         provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
         model_slot: 3,
@@ -14445,6 +14483,8 @@ async function main(): Promise<void> {
     StellarMppClient.prototype.getLatestLedgerSequence = async () => 100;
     // Nor for a wallet's USDC: every simulated wallet holds plenty unless a test says otherwise.
     StellarMppClient.prototype.getPaymentBalance = async () => 1_000_000n * UNITS_PER_USDC;
+    // Nor for the judge's stake token and bond (the judge enforces them on-chain anyway).
+    StellarMppClient.prototype.getJudgeConfig = async () => null;
     testVoucherParityWithPython();
     testPrivacyGuard();
     await testUsdcPaymentSuite();

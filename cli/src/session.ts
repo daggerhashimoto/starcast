@@ -700,6 +700,8 @@ export class MppChannelSession {
   readonly clientKeypair: Keypair;
   readonly clientEd25519PkHex: string;
   readonly providerKeypair: Keypair | null;
+  /** The provider key is a demo wallet this session created and funded, not a --provider-wallet. */
+  private readonly providerAutoFunded: boolean;
   readonly providerAddress: string;
   readonly modelSlot: number;
   readonly modelId: string;
@@ -802,6 +804,7 @@ export class MppChannelSession {
     onchainModel: OpmlModelConfigRecord | null;
     clientKeypair: Keypair;
     providerKeypair: Keypair | null;
+    providerAutoFunded: boolean;
     providerAddress: string;
     depositStroops: bigint;
     pricePerTokenStroops: bigint;
@@ -836,6 +839,7 @@ export class MppChannelSession {
     this.clientKeypair = params.clientKeypair;
     this.clientEd25519PkHex = keypairRawPublicKeyHex(params.clientKeypair);
     this.providerKeypair = params.providerKeypair;
+    this.providerAutoFunded = params.providerAutoFunded;
     this.providerAddress = params.providerAddress;
     this.modelSlot = params.providerInfo.model_slot;
     this.modelId = params.providerInfo.model_id;
@@ -978,6 +982,7 @@ export class MppChannelSession {
         opts.providerUrl,
         [ch.token_contract_id, providerInfo.token_contract_id],
         networkCfg.tokenContractId,
+        networkCfg.assetCode,
       );
     }
 
@@ -1000,6 +1005,7 @@ export class MppChannelSession {
     let clientKeypair: Keypair;
     let savedWallet: SavedWallet | null = null;
     let providerKeypair: Keypair | null = null;
+    let providerAutoFunded = false;
     let providerAddress =
       opts.providerAddressOverride || ch.provider_address || TESTNET_DEFAULTS.defaultProviderAddress;
 
@@ -1026,6 +1032,7 @@ export class MppChannelSession {
           log,
         });
         providerAddress = providerKeypair.publicKey();
+        providerAutoFunded = true;
         log(`Rogue demo provider funded: ${providerAddress}`);
       }
     }
@@ -1042,6 +1049,7 @@ export class MppChannelSession {
       onchainModel,
       clientKeypair,
       providerKeypair,
+      providerAutoFunded,
       providerAddress,
       depositStroops,
       pricePerTokenStroops: BigInt(ch.price_per_token_stroops),
@@ -4518,6 +4526,11 @@ export class MppChannelSession {
       if (state.jobId === null) {
         if (!state.closeInitiated) await this.assertOpenBeforeStake();
         const minStake = this.onchainModel?.minStake ?? 100_000_000n;
+        // A demo provider this session funded can buy what is missing; a --provider-wallet cannot.
+        await this.stellar.prepareJudgeDeposit(this.providerKeypair!, minStake, {
+          autoFund: this.providerAutoFunded,
+          log: this.log,
+        });
         let preBroadcastDisputePersistErr: Error | null = null;
         try {
           const submitted = await this.stellar.submitInference({
@@ -4747,6 +4760,10 @@ export class MppChannelSession {
 
       // Step 3: open_dispute (signed strictly by buyer/challenger)
       if (!state.disputeOpened || !state.bisectionState) {
+        await this.stellar.prepareJudgeDeposit(this.clientKeypair, null, {
+          autoFund: this.savedWallet !== null,
+          log: this.log,
+        });
         const dispute = (
           await this.stellar.openDispute({
             challengerAddress: this.clientKeypair.publicKey(),

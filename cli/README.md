@@ -120,6 +120,8 @@ Before locking anything, the CLI compares the host's advertised `token_contract_
 
 Without `--wallet`, the proxy creates a Testnet wallet, funds it with test XLM through Friendbot, adds a USDC trustline and swaps XLM for 50 USDC in one transaction (paying at most 5 XLM per USDC), saves it to `~/.starcast/testnet-wallet.json` (readable only by you), and reuses it on the next run. Before each deposit it buys only what is missing. One proxy at a time can use that wallet; pass `--wallet` to run a second one.
 
+Stakes and challenger bonds on `opml-judge` are USDC too: before staking or opening a dispute, the CLI refuses a judge whose `get_config` names another stake token and checks that the wallet holds the stake or bond.
+
 A `--wallet` is never swapped for. It needs a USDC trustline and enough USDC; otherwise the CLI stops before opening or topping up and says how much is needed. On Testnet, swap test XLM for USDC on the Stellar DEX or use Circle's faucet.
 
 Command-line flags are visible to other users in the process list. Use `STARCAST_WALLET_SECRET`, `STARCAST_PROVIDER_WALLET_SECRET`, and `STARCAST_PROXY_API_KEY` instead of the matching flags.

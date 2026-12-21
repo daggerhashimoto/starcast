@@ -39,6 +39,7 @@ import {
   formatUsdcUnits,
   type StellarNetworkConfig,
 } from "./config.js";
+import { PaymentTokenError } from "./mpp.js";
 import { bytesToHex, hexToBytes } from "./voucher.js";
 
 const CHANNEL_ERROR_NAMES: Record<number, string> = {
@@ -1248,6 +1249,58 @@ export class StellarMppClient {
         assetIssuer: this.config.assetIssuer,
       });
     }
+  }
+
+  /**
+   * The judge's stake token and challenger bond, or null when they cannot be read (an older judge
+   * without `get_config`, or RPC trouble). Best effort: the judge still enforces both on-chain.
+   */
+  async getJudgeConfig(): Promise<{ stakeToken: string; challengerBond: bigint } | null> {
+    try {
+      return await this.simulateCall({
+        contractLabel: "opml-judge",
+        contractId: this.config.opmlJudgeV2Id,
+        method: "get_config",
+        args: [],
+        parser: (v) => {
+          const o = (v ?? {}) as Record<string, unknown>;
+          return {
+            stakeToken: typeof o.stake_token === "string" ? o.stake_token : "",
+            challengerBond: toBigInt(o.challenger_bond ?? 0),
+          };
+        },
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Before staking (`stakeUnits`) or posting the challenger bond (`stakeUnits` null) on the judge:
+   * refuse a judge that stakes another token, and make sure `signer` holds the amount. Wallets the
+   * CLI created buy what is missing; any other wallet gets a `PaymentBalanceError`.
+   */
+  async prepareJudgeDeposit(
+    signer: Keypair,
+    stakeUnits: bigint | null,
+    opts: { autoFund: boolean; log?: (line: string) => void },
+  ): Promise<void> {
+    const judge = await this.getJudgeConfig();
+    if (judge?.stakeToken && judge.stakeToken !== this.config.tokenContractId) {
+      throw new PaymentTokenError(
+        "token_mismatch",
+        `opml-judge ${this.config.opmlJudgeV2Id} takes stakes and bonds in token ${judge.stakeToken}, but this client pays in ${this.config.tokenContractId} (${this.config.assetCode}). Nothing was staked.`,
+        judge.stakeToken,
+        this.config.tokenContractId,
+      );
+    }
+    const units = stakeUnits ?? judge?.challengerBond ?? 0n;
+    if (units <= 0n) return;
+    await this.ensureSpendable(signer, units, {
+      autoFund: opts.autoFund,
+      purpose: stakeUnits === null ? "The challenger bond" : "The stake",
+      log: opts.log,
+    });
   }
 
   /** Send a signed classic transaction through Soroban RPC and wait for it. Returns its hash. */

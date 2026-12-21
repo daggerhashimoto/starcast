@@ -418,7 +418,7 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
       );
     }
     try {
-      assertHostPaymentToken(providerUrl, [info.token_contract_id], stellar.config.tokenContractId);
+      assertHostPaymentToken(providerUrl, [info.token_contract_id], stellar.config.tokenContractId, stellar.config.assetCode);
     } catch (err) {
       if (!(err instanceof PaymentTokenError)) throw err;
       mismatches.push(err.message);
@@ -489,12 +489,15 @@ async function cmdChannel(flags: Map<string, string | boolean>, positionals: str
   log(`Client            : ${ch.client}`);
   log(`Client Ed25519 PK : ${ch.clientEd25519PkHex}`);
   log(`Provider          : ${ch.provider}`);
-  log(`Token SAC         : ${ch.token}`);
+  // A channel funded before the move to USDC holds another token; do not call its amounts USDC.
+  const inToken = ch.token === stellar.config.tokenContractId;
+  const amount = (units: bigint) => (inToken ? formatUsdc(units) : `${formatUsdcUnits(units)} (token ${ch.token})`);
+  log(`Token SAC         : ${ch.token}${inToken ? ` (${stellar.config.assetCode})` : c.yellow(" (not the configured payment token)")}`);
   log(`Model Slot        : #${ch.modelSlot}`);
-  log(`Deposit Locked    : ${formatUsdc(ch.deposit)}`);
-  log(`Price / Token     : ${formatPricePerToken(ch.pricePerToken)}`);
+  log(`Deposit Locked    : ${amount(ch.deposit)}`);
+  log(`Price / Token     : ${inToken ? formatPricePerToken(ch.pricePerToken) : `${amount(ch.pricePerToken)} per token`}`);
   log(`Claimed Tokens    : ${ch.claimedTokens} (voucher_seq=${ch.voucherSeq})`);
-  log(`Claimed Amount    : ${formatUsdc(ch.claimedAmount)}`);
+  log(`Claimed Amount    : ${amount(ch.claimedAmount)}`);
   log(`Bound OpML Job ID : ${ch.opmlJobId}`);
   log(`Challenge Window  : ${ch.challengeWindowLedgers} ledgers (close_initiated_ledger=${ch.closeInitiatedLedger})`);
   log(`Expiry Ledger     : ${ch.expiryLedger}`);
@@ -541,8 +544,11 @@ async function cmdRefund(flags: Map<string, string | boolean>, positionals: stri
       : await stellar.settleChannel(channelId, keypair);
   const paid = settled.value.status === "SettledHonest" ? settled.value.claimedAmount : 0n;
   log(`Status            : ${c.bold(settled.value.status)}`);
-  log(`Refunded          : ${formatUsdcUnits(settled.value.deposit - paid)} USDC to ${settled.value.client}`);
-  log(`Paid to provider  : ${formatUsdcUnits(paid)} USDC`);
+  const inToken = settled.value.token === stellar.config.tokenContractId;
+  const amount = (units: bigint) =>
+    inToken ? formatUsdc(units) : `${formatUsdcUnits(units)} (token ${settled.value.token})`;
+  log(`Refunded          : ${amount(settled.value.deposit - paid)} to ${settled.value.client}`);
+  log(`Paid to provider  : ${amount(paid)}`);
   log(`tx                : ${txExplorerUrl(settled.txHash)}`);
   return 0;
 }
@@ -859,6 +865,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       providerUrl,
       [ch.token_contract_id, discoveredInfo?.token_contract_id],
       stellar.config.tokenContractId,
+      stellar.config.assetCode,
     );
     if (!isUnverifiedRelay) {
       onchainModel = await stellar.getOpmlModel(ch.model_slot);
@@ -885,6 +892,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     providerAddressOverride || ch.provider_address || TESTNET_DEFAULTS.defaultProviderAddress;
   let channelId: bigint;
   let clientBalanceBefore: bigint | null = null;
+  /** Wallets this command created, which may buy the USDC they lock or stake. */
+  let walletEphemeral = false;
+  let rogueProviderFunded = false;
 
   if (noOnchain) {
     clientKeypair = walletSecret ? Keypair.fromSecret(walletSecret) : Keypair.random();
@@ -899,6 +909,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   } else {
     const wallet = await resolveOrCreateWallet(walletSecret, stellar.config.friendbotUrl);
     clientKeypair = wallet.keypair;
+    walletEphemeral = wallet.ephemeral;
     log(
       `Client Wallet     : ${c.bold(clientKeypair.publicKey())} ${wallet.ephemeral ? c.green("(new Testnet wallet: 10,000 test XLM from Friendbot for fees and the USDC swap)") : "(from --wallet)"}`,
     );
@@ -922,6 +933,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         purpose: "The demo provider's stake",
         log,
       });
+      rogueProviderFunded = true;
       providerAddress = providerKeypair.publicKey();
       log(
         `Rogue Provider    : ${c.yellow(providerAddress)} (auto-funded demo provider for unilateral initiate_close + slash)`,
@@ -1377,6 +1389,10 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
     // 6a. Submit fraudulent inference commitment to opml-judge v2
     const workerSigner = providerKeypair ?? clientKeypair;
+    await stellar.prepareJudgeDeposit(workerSigner, stakeStroops, {
+      autoFund: providerKeypair ? rogueProviderFunded : walletEphemeral,
+      log,
+    });
     log(
       `\n[6.1] opml-judge::submit_inference (worker=${shortHex(providerAddress, 10, 6)}, stake=${formatUsdcUnits(stakeStroops)} USDC)...`,
     );
@@ -1422,6 +1438,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     }
 
     // 6c. Client opens dispute on opml-judge v2 (blocks provider withdrawal!)
+    await stellar.prepareJudgeDeposit(clientKeypair, null, { autoFund: walletEphemeral, log });
     log(`\n[6.3] opml-judge::open_dispute (challenger=${shortHex(clientKeypair.publicKey(), 10, 6)}, job=#${opmlJobId})...`);
     const openedDispute = await stellar.openDispute({
       challengerAddress: clientKeypair.publicKey(),

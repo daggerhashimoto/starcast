@@ -209,6 +209,7 @@ export function assertHostPaymentToken(
   host: string,
   advertised: ReadonlyArray<unknown>,
   configured: string,
+  assetCode = "USDC",
 ): void {
   const tokens = [
     ...new Set(
@@ -220,7 +221,7 @@ export function assertHostPaymentToken(
   if (tokens.length === 0) {
     throw new PaymentTokenError(
       "token_missing",
-      `${host} does not say which token it charges in (no token_contract_id), so it runs an older Starcast version that charges in XLM. This client pays only in USDC (${configured}). Nothing was deposited.`,
+      `${host} does not say which token it charges in (no token_contract_id), so it runs an older Starcast version that charges in XLM. This client pays only in ${assetCode} (${configured}). Nothing was deposited.`,
       null,
       configured,
     );
@@ -229,7 +230,7 @@ export function assertHostPaymentToken(
   if (foreign !== undefined) {
     throw new PaymentTokenError(
       "token_mismatch",
-      `${host} charges in token ${foreign}, but this client pays in ${configured} (USDC). Nothing was deposited. Pass --token-contract ${foreign} (with STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER) only if you trust that token.`,
+      `${host} charges in token ${foreign}, but this client pays in ${configured} (${assetCode}). Nothing was deposited. Pass --token-contract ${foreign} (with STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER) only if you trust that token.`,
       foreign,
       configured,
     );
