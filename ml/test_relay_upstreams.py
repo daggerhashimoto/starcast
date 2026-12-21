@@ -21,10 +21,13 @@ Exercises:
          verified with `STARCAST_VLT_VC1` vouchers and `STARCAST_VLT_RL1` lease release.
        - HTTP 401 API-key redaction, HTTP 429 rate-limit mapping, HTTP 302 SSRF redirect refusal,
          mid-stream `/stop` cancellation, and public-endpoint secret/URL non-leakage.
+  5. USDC settlement for direct-API models: per-model prices (minimum 1 unit), the token named in
+     `/api/mpp/info` and in 402 challenges, and refusal of channels and vaults in another token.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -34,7 +37,7 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
 
 ML_DIR = pathlib.Path(__file__).resolve().parent
@@ -48,6 +51,7 @@ import bedrock_relay_server as brs
 import mpp_wire as wire
 import relay_upstreams as up
 import test_vault_coordinator as tvc
+import tier_b_relay_server
 from test_bedrock_relay_server import (
     ed25519_keypair_from_seed,
     parse_sse_events,
@@ -1310,12 +1314,150 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
         server.server_close()
 
 
+# Units of 1e-7 USDC per token: ceil(usd_per_1m * 1.10 * 10), at least 1.
+DIRECT_PRICES = {
+    "gpt-6.2-sol": 110,  # $10.00
+    "gpt-6-luna": 6,  # $0.50: 5.5 rounds up
+    "claude-opus-5.5": 220,  # $20.00
+    "deepseek-flash": 4,  # $0.28: 3.08 rounds up
+    "deepseek-v4-pro": 10,  # $0.87: 9.57 rounds up
+    "house-tiny": 1,  # $0.02: 0.22 is lifted to the minimum
+}
+
+
+@contextlib.contextmanager
+def _usdc_relay(**extra: str) -> Iterator[TestClient]:
+    """The relay through its `tier_b_relay_server` entrypoint: direct APIs only, per-model prices."""
+    ambient = ("MPP_", "VAULT_", "STARCAST_", "OPENAI_", "ANTHROPIC_", "XAI_", "DEEPSEEK_", "GEMINI_")
+    kept = {k: v for k, v in os.environ.items() if not k.startswith(ambient)}
+    env = {
+        "MPP_MOCK_MODE": "0",
+        "OPENAI_API_KEY": "sk-test-openai",
+        "ANTHROPIC_API_KEY": "sk-ant-test-anthropic",
+        "DEEPSEEK_API_KEY": "sk-test-deepseek",
+        "STARCAST_CUSTOM_OPENAI_BASE_URL": "https://gpu.example.com/v1",
+        "STARCAST_CUSTOM_OPENAI_MODELS": "house-tiny=house/tiny",
+        "STARCAST_CUSTOM_OPENAI_INPUT_USD": "0.01",
+        "STARCAST_CUSTOM_OPENAI_OUTPUT_USD": "0.02",
+        **extra,
+    }
+    brs.MPP_CHANNELS.clear()
+    brs.MPP_STREAMS.clear()
+    with patch.dict(os.environ, {**kept, **env}, clear=True), TestClient(tier_b_relay_server.app) as client:
+        assert not brs.runtime.catalog.has_bedrock_models
+        yield client
+
+
+def _challenge(client: TestClient, model: str) -> Dict[str, Any]:
+    resp = client.post("/api/mpp/stream", json={"model": model, "prompt": "Unpaid"})
+    assert resp.status_code == 402, resp.text
+    return resp.json()["mpp_challenge"]
+
+
+def test_direct_models_are_priced_in_usdc() -> None:
+    with _usdc_relay() as client:
+        info = client.get("/api/mpp/info").json()
+        listed = {m["id"]: m for m in info["models"]}
+        v1 = {m["id"]: m["starcast"] for m in client.get("/v1/models").json()["data"]}
+        for alias, price in DIRECT_PRICES.items():
+            challenge = _challenge(client, alias)
+            seen = (
+                listed[alias]["price_per_token_stroops"],
+                v1[alias]["price_per_token_stroops"],
+                challenge["price_per_token_stroops"],
+                challenge["model_pricing"]["output_price_per_token_stroops"],
+            )
+            assert seen == (price,) * 4, f"{alias}: {seen}, expected {price}"
+        assert info["price_per_token_stroops"] == DIRECT_PRICES["gpt-6.2-sol"]
+        assert "xlm" not in json.dumps([info, v1, _challenge(client, "gpt-6.2-sol")]).lower()
+
+
+def test_direct_models_advertise_the_payment_token() -> None:
+    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, tvc.SDK_VAULT_ENTRY_TOKEN
+    with _usdc_relay() as client:
+        info = client.get("/api/mpp/info").json()
+        assert (info.get("token_contract_id"), info.get("asset_code")) == (usdc, "USDC"), "/api/mpp/info"
+        for alias in DIRECT_PRICES:
+            challenge = _challenge(client, alias)
+            assert (challenge.get("token_contract_id"), challenge.get("asset_code")) == (usdc, "USDC"), alias
+    with _usdc_relay(MPP_ALLOWED_TOKENS=xlm, MPP_ASSET_CODE="OTHER") as client:
+        for body in (client.get("/api/mpp/info").json(), _challenge(client, "claude-opus-5.5")):
+            assert (body["token_contract_id"], body["asset_code"]) == (xlm, "OTHER")
+
+
+def test_direct_models_refuse_other_tokens() -> None:
+    """A channel or vault in another token is refused before the relay calls a provider."""
+    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, tvc.SDK_VAULT_ENTRY_TOKEN
+    model, price = "claude-opus-5.5", DIRECT_PRICES["claude-opus-5.5"]
+    server, base_url, recorder = _start_stub_upstream_server()
+    upstream = {"ANTHROPIC_BASE_URL": f"{base_url}/v1", "STARCAST_ALLOW_LOCAL_UPSTREAMS": "1"}
+    _seed, pk = ed25519_keypair_from_seed(bytes([0x71]) * 32)
+
+    def channel(client: TestClient, token: str, channel_id: int) -> Any:
+        record = wire.OnChainChannelRecord(
+            channel_id=channel_id,
+            client="GCLIENT",
+            client_ed25519_pk_hex=pk.hex(),
+            provider=brs._provider_address(),
+            token=token,
+            model_slot=brs.runtime.model_slot,
+            deposit_stroops=1_000_000,
+            price_per_token_stroops=price,
+            status="Open",
+            expiry_ledger=9_999_999,
+            latest_ledger=1_000,
+            tier=wire.CHANNEL_TIER_UNVERIFIED_RELAY,
+        )
+        verifier = wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _contract: record)
+        body = {
+            "model": model,
+            "prompt": "Hi",
+            "channel_id": channel_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "max_new_tokens": 1,
+        }
+        with patch.object(brs.runtime, "channel_verifier", verifier):
+            return client.post("/api/mpp/stream", json=body)
+
+    def lease(token: str, lease_id: int) -> Tuple[int, Any]:
+        ledger = 5 * tvc.MOCK_LEDGER
+        brs.VAULT_LEASES.clear()
+        brs.vault_gate.verifier.clear_cache()
+        chain = tvc.FakeChain(tvc.make_vault(token=token), ledger)
+        ticket = tvc.lease_ticket(
+            wire.CHANNEL_TIER_UNVERIFIED_RELAY, lease_id=lease_id, cap=1_000_000, expiry_ledger=ledger + 300
+        )
+        with patch.object(brs.vault_gate.verifier, "fetch_fn", chain), tvc.serve(brs.app) as url:
+            return tvc.LeaseBuyer(url, ticket).stream(price=price, max_tokens=1, model=model)
+
+    try:
+        with _usdc_relay(**upstream, **tvc.GATEWAY_ENV, VAULT_CONTRACT_ID=tvc.CONTRACT) as client:
+            refused = channel(client, xlm, 9001)
+            assert refused.status_code == 400 and "does not accept" in refused.text, refused.text[:300]
+            status, body = lease(xlm, 1)
+            assert (status, body["error_code"] if status != 200 else "streamed") == (400, "vault_token_not_allowed")
+            assert not recorder.requests, "a refused payment must not reach the provider"
+
+            # The same requests in USDC are served, so the token is what was refused.
+            accepted = channel(client, usdc, 9002)
+            assert accepted.status_code == 200, accepted.text[:300]
+            status, _events = lease(usdc, 2)
+            assert status == 200, _events
+            assert len(recorder.requests) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> None:
     tests = [
         ("ssrf_url_validation_and_secret_scrubbing", test_ssrf_url_validation_and_secret_scrubbing),
         ("catalog_auto_discovery_hybrid_custom_and_json_security", test_catalog_auto_discovery_hybrid_custom_and_json_security),
         ("payload_translations", test_payload_translations),
         ("live_local_direct_api_streaming_and_vault_e2e", test_live_local_direct_api_streaming_and_vault_e2e),
+        ("direct_models_are_priced_in_usdc", test_direct_models_are_priced_in_usdc),
+        ("direct_models_advertise_the_payment_token", test_direct_models_advertise_the_payment_token),
+        ("direct_models_refuse_other_tokens", test_direct_models_refuse_other_tokens),
     ]
     failed = 0
     for name, fn in tests:
