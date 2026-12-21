@@ -37,6 +37,7 @@ import {
   type MppBedrockUsage,
   type MppChatMessage,
   type MppDisputeBundle,
+  type MppErrorEvent,
   type MppMetaEvent,
   type MppProviderInfo,
   type MppReceiptEvent,
@@ -111,8 +112,8 @@ import {
 
 export { VoucherIntegrityError };
 
-const CANCEL_RECEIPT_DRAIN_TIMEOUT_MS = 15_000;
-const FAILED_STREAM_VOUCHER_DRAIN_MS = 2_000;
+export const CANCEL_RECEIPT_DRAIN_TIMEOUT_MS = 15_000;
+export const FAILED_STREAM_VOUCHER_DRAIN_MS = 2_000;
 
 /** ~24h at 5s per ledger: long enough for a working day behind one proxy. */
 export const PROXY_TTL_LEDGERS = 17_280;
@@ -146,12 +147,12 @@ function isOutcomeUnknowable(
 }
 
 /** The connection was never made, so the request cannot have reached the provider. */
-function neverConnected(err: unknown): boolean {
+export function neverConnected(err: unknown): boolean {
   const cause = err instanceof Error ? (err.cause as { code?: unknown } | undefined) : undefined;
   return typeof cause?.code === "string" && CONNECT_FAILURES.has(cause.code);
 }
 
-function errorMessage(err: unknown): string {
+export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -169,6 +170,84 @@ export class PrivacyGuardError extends Error {
     this.name = "PrivacyGuardError";
     this.scan = scan;
     this.warningText = warningText;
+  }
+}
+
+/**
+ * Refuse a prompt that carries secrets. HIGH findings block in every role. MEDIUM findings (e.g.
+ * emails) block in user prompts and only warn in tool/system/assistant messages, so git metadata
+ * or package.json emails in coding-agent tool outputs do not brick the session.
+ */
+export function assertPromptIsPrivate(
+  req: Pick<SessionTurnRequest, "messages" | "tools" | "stop">,
+  privacyTier: string,
+  log: (line: string) => void,
+): void {
+  const blockingFindings: PrivacyFinding[] = [];
+  const warningFindings: PrivacyFinding[] = [];
+  const seenBlock = new Set<string>();
+  const seenWarn = new Set<string>();
+
+  const recordFindings = (text: string, blockMedium: boolean) => {
+    if (!text) return;
+    const scan = scanPromptForSecrets(text);
+    for (const f of scan.findings) {
+      const key = `${f.kind}:${f.preview}`;
+      const shouldBlock = f.severity === "HIGH" || blockMedium;
+      if (shouldBlock) {
+        if (!seenBlock.has(key) && blockingFindings.length < 20) {
+          seenBlock.add(key);
+          blockingFindings.push(f);
+        }
+      } else if (!seenWarn.has(key) && warningFindings.length < 10) {
+        seenWarn.add(key);
+        warningFindings.push(f);
+      }
+    }
+  };
+
+  for (const m of req.messages) {
+    const parts: string[] = [];
+    if (typeof m.content === "string" && m.content.length > 0) {
+      parts.push(m.content);
+    }
+    if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+      for (const call of m.tool_calls) {
+        if (call.id) parts.push(call.id);
+        if (call.function?.name) parts.push(call.function.name);
+        if (call.function?.arguments) parts.push(call.function.arguments);
+      }
+    }
+    if (m.role === "tool") {
+      if (m.tool_call_id) parts.push(m.tool_call_id);
+      if (m.name) parts.push(m.name);
+    }
+    if (parts.length > 0) {
+      recordFindings(parts.join("\n"), m.role === "user");
+    }
+  }
+  if (req.tools && req.tools.length > 0) {
+    recordFindings(JSON.stringify(req.tools), false);
+  }
+  if (req.stop !== undefined) {
+    recordFindings(Array.isArray(req.stop) ? req.stop.join("\n") : req.stop, false);
+  }
+
+  if (blockingFindings.length > 0) {
+    throw new PrivacyGuardError(
+      {
+        safe: false,
+        hasHighSeverity: blockingFindings.some((f) => f.severity === "HIGH"),
+        findings: blockingFindings,
+      },
+      privacyTier,
+    );
+  }
+  if (warningFindings.length > 0) {
+    const kinds = [...new Set(warningFindings.map((f) => f.kind))].join(", ");
+    log(
+      `[privacy] Warning (non-blocking MEDIUM PII in system/tool/assistant context): ${warningFindings.length} item(s) [${kinds}].`,
+    );
   }
 }
 
@@ -198,6 +277,28 @@ export class ContextLengthExceededError extends MppStreamRejectedError {
     });
     this.name = "ContextLengthExceededError";
   }
+}
+
+const PRE_TOKEN_ERROR_STATUS = new Map([
+  ["rate_limit_exceeded", 429],
+  ["model_access_denied", 403],
+  ["unknown_model", 400],
+  ["unverified_relay", 400],
+  ["invalid_request", 400],
+  ["upstream_unavailable", 503],
+]);
+
+/** The HTTP-style refusal behind an SSE `error` that came before any token, or null if unknown. */
+export function preTokenRejection(
+  event: MppErrorEvent,
+  promptTokens?: number,
+  maxModelLen?: number,
+): MppStreamRejectedError | null {
+  if (event.error === "context_length_exceeded") {
+    return new ContextLengthExceededError(event.detail, { promptTokens, maxModelLen });
+  }
+  const status = PRE_TOKEN_ERROR_STATUS.get(event.error);
+  return status ? new MppStreamRejectedError(status, event.detail, { errorCode: event.error }) : null;
 }
 
 export class TopUpSyncError extends Error {
@@ -365,6 +466,55 @@ export function isUnverifiedRelayProvider(info: MppProviderInfo): boolean {
   );
 }
 
+export function findAdvertisedModel(
+  info: MppProviderInfo,
+  model: string,
+): MppAdvertisedModel | undefined {
+  const target = model.trim();
+  return info.models?.find(
+    (m) => m.id === target || m.alias === target || m.bedrock_model_id === target,
+  );
+}
+
+/** Most tokens one reply may have when a model states no limit of its own. */
+export function providerMaxNewTokens(info: MppProviderInfo): number {
+  const cap = info.max_new_tokens_cap;
+  return typeof cap === "number" && Number.isInteger(cap) && cap >= 1 ? Math.min(cap, 16384) : 2048;
+}
+
+export function modelMaxOutputTokens(
+  matched: MppAdvertisedModel | undefined,
+  fallback: number,
+): number {
+  const rawCap = matched?.max_output_tokens;
+  return typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1
+    ? Math.min(rawCap, 16384)
+    : fallback;
+}
+
+export function modelPricePerTokenStroops(
+  matched: MppAdvertisedModel | undefined,
+  fallback: bigint,
+): bigint {
+  const rawPrice = matched?.price_per_token_stroops ?? matched?.output_price_per_token_stroops;
+  return typeof rawPrice === "number" && Number.isSafeInteger(rawPrice) && rawPrice >= 1
+    ? BigInt(rawPrice)
+    : fallback;
+}
+
+/** Whether a model takes tools, or null when only the provider-wide flag can tell. */
+export function advertisedToolSupport(matched: MppAdvertisedModel | undefined): boolean | null {
+  return typeof matched?.supports_tools === "boolean" ? matched.supports_tools : null;
+}
+
+export function toolsUnsupportedError(modelId?: string): MppStreamRejectedError {
+  return new MppStreamRejectedError(
+    400,
+    `${modelId ? `Model "${modelId}"` : "This provider"} does not support tool calling. Remove 'tools' or set 'tool_choice' to "none".`,
+    { errorCode: "tools_unsupported" },
+  );
+}
+
 export interface RecordedTurn {
   turnIndex: number;
   streamId: string;
@@ -498,6 +648,35 @@ export interface SessionCloseResult {
   settledChannel?: StreamChannelRecord | null;
   finalVoucher?: SignedFinalVoucher | null;
   note: string;
+}
+
+/** Use the given wallet, or lock the saved Testnet wallet, creating and funding it on first use. */
+export async function openClientWallet(
+  walletSecret: string | undefined,
+  stellar: StellarMppClient,
+  log: (line: string) => void,
+  onWalletLocked: (release: () => void) => void,
+): Promise<{ keypair: Keypair; saved: SavedWallet | null }> {
+  if (walletSecret) {
+    const { keypair } = await resolveOrCreateWallet(walletSecret);
+    log(`Client wallet ready: ${keypair.publicKey()} (provided)`);
+    return { keypair, saved: null };
+  }
+  if (stellar.config.networkPassphrase !== TESTNET_DEFAULTS.networkPassphrase) {
+    throw new Error(
+      "Auto-created Testnet wallet and Friendbot funding are only available on Stellar Testnet. Pass --wallet (or STARCAST_WALLET_SECRET) for custom/Mainnet networks.",
+    );
+  }
+  const saved = await claimSavedWallet(crypto.randomUUID(), () => Keypair.random().secret());
+  onWalletLocked(saved.release);
+  const keypair = Keypair.fromSecret(saved.secret);
+  if (saved.created) {
+    await fundWithFriendbot(keypair.publicKey(), stellar.config.friendbotUrl);
+  }
+  log(
+    `Client wallet ready: ${keypair.publicKey()} (${saved.created ? "new Testnet wallet, funded by Friendbot and saved to" : "reused saved wallet in"} ${saved.filePath})`,
+  );
+  return { keypair, saved };
 }
 
 export class MppChannelSession {
@@ -704,12 +883,7 @@ export class MppChannelSession {
     const stellar = new StellarMppClient(networkCfg);
 
     const providerInfo = await fetchMppInfo(opts.providerUrl);
-    const advertisedCap =
-      typeof providerInfo.max_new_tokens_cap === "number" &&
-      Number.isInteger(providerInfo.max_new_tokens_cap) &&
-      providerInfo.max_new_tokens_cap >= 1
-        ? Math.min(providerInfo.max_new_tokens_cap, 16384)
-        : 2048;
+    const advertisedCap = providerMaxNewTokens(providerInfo);
     const maxModelLen =
       typeof providerInfo.max_model_len === "number" &&
       Number.isInteger(providerInfo.max_model_len) &&
@@ -818,26 +992,9 @@ export class MppChannelSession {
         providerAddress = providerKeypair.publicKey();
       }
     } else {
-      if (opts.walletSecret) {
-        clientKeypair = (await resolveOrCreateWallet(opts.walletSecret)).keypair;
-        log(`Client wallet ready: ${clientKeypair.publicKey()} (provided)`);
-      } else {
-        if (networkCfg.networkPassphrase !== TESTNET_DEFAULTS.networkPassphrase) {
-          throw new Error(
-            "Auto-created Testnet wallet and Friendbot funding are only available on Stellar Testnet. Pass --wallet (or STARCAST_WALLET_SECRET) for custom/Mainnet networks.",
-          );
-        }
-        const saved = await claimSavedWallet(crypto.randomUUID(), () => Keypair.random().secret());
-        savedWallet = saved;
-        onWalletLocked(saved.release);
-        clientKeypair = Keypair.fromSecret(saved.secret);
-        if (saved.created) {
-          await fundWithFriendbot(clientKeypair.publicKey(), stellar.config.friendbotUrl);
-        }
-        log(
-          `Client wallet ready: ${clientKeypair.publicKey()} (${saved.created ? "new Testnet wallet, funded by Friendbot and saved to" : "reused saved wallet in"} ${saved.filePath})`,
-        );
-      }
+      const wallet = await openClientWallet(opts.walletSecret, stellar, log, onWalletLocked);
+      clientKeypair = wallet.keypair;
+      savedWallet = wallet.saved;
       if (opts.providerWalletSecret) {
         providerKeypair = Keypair.fromSecret(opts.providerWalletSecret);
         providerAddress = providerKeypair.publicKey();
@@ -2730,59 +2887,29 @@ export class MppChannelSession {
   }
 
   resolveAdvertisedModel(requestedModel?: string): MppAdvertisedModel | undefined {
-    const models = this.providerInfo.models;
-    if (!models || models.length === 0) return undefined;
-    const target = (requestedModel?.trim() || this.modelId).trim();
-    return models.find(
-      (m) => m.id === target || m.alias === target || m.bedrock_model_id === target,
-    );
+    return findAdvertisedModel(this.providerInfo, requestedModel?.trim() || this.modelId);
   }
 
   getModelMaxOutputTokens(requestedModel?: string): number {
-    const matched = this.resolveAdvertisedModel(requestedModel);
-    const rawCap = matched?.max_output_tokens;
-    if (typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1) {
-      return Math.min(rawCap, 16384);
-    }
-    return this.maxNewTokensCap;
+    return modelMaxOutputTokens(this.resolveAdvertisedModel(requestedModel), this.maxNewTokensCap);
   }
 
   getModelPricePerTokenStroops(requestedModel?: string): bigint {
-    const matched = this.resolveAdvertisedModel(requestedModel);
-    const rawPrice = matched?.price_per_token_stroops ?? matched?.output_price_per_token_stroops;
-    if (typeof rawPrice === "number" && Number.isSafeInteger(rawPrice) && rawPrice >= 1) {
-      return BigInt(rawPrice);
-    }
-    return this.pricePerTokenStroops;
+    return modelPricePerTokenStroops(
+      this.resolveAdvertisedModel(requestedModel),
+      this.pricePerTokenStroops,
+    );
   }
 
   /** An older gateway or non-tool model ignores `tools` and bills for a plain answer, so refuse before paying. */
   private async requireToolSupport(requestedModel?: string): Promise<void> {
-    if (this.providerInfo.models && this.providerInfo.models.length > 0) {
-      const matched = this.resolveAdvertisedModel(requestedModel);
-      if (matched) {
-        if (matched.supports_tools === false) {
-          throw new MppStreamRejectedError(
-            400,
-            `Model "${matched.id}" does not support tool calling. Remove 'tools' or set 'tool_choice' to "none".`,
-            { errorCode: "tools_unsupported" },
-          );
-        }
-        if (matched.supports_tools === true) {
-          return;
-        }
-      }
-    }
-    if (this.toolsSupported) return;
+    const matched = this.resolveAdvertisedModel(requestedModel);
+    const modelSupport = advertisedToolSupport(matched);
+    if (modelSupport === false) throw toolsUnsupportedError(matched?.id);
+    if (modelSupport === true || this.toolsSupported) return;
     // The provider may have been upgraded or restarted since this session started.
     this.toolsSupported = (await fetchMppInfo(this.providerUrl)).supports_tools === true;
-    if (!this.toolsSupported) {
-      throw new MppStreamRejectedError(
-        400,
-        "This provider does not support tool calling. Remove 'tools' or set 'tool_choice' to \"none\".",
-        { errorCode: "tools_unsupported" },
-      );
-    }
+    if (!this.toolsSupported) throw toolsUnsupportedError();
   }
 
   /**
@@ -3065,77 +3192,8 @@ export class MppChannelSession {
     }
 
     // 1. Client-side Secret & PII Guard across every message (including tool calls & tool outputs).
-    // Block all HIGH findings across every role; block MEDIUM findings (e.g. emails) in user
-    // prompts while warning only for MEDIUM-only hits in tool/system/assistant messages so git
-    // metadata or package.json emails in coding-agent tool outputs do not brick the session.
-    const allowSensitive = req.allowSensitive ?? this.allowSensitive;
-    if (!allowSensitive) {
-      const blockingFindings: PrivacyFinding[] = [];
-      const warningFindings: PrivacyFinding[] = [];
-      const seenBlock = new Set<string>();
-      const seenWarn = new Set<string>();
-
-      const recordFindings = (text: string, blockMedium: boolean) => {
-        if (!text) return;
-        const scan = scanPromptForSecrets(text);
-        for (const f of scan.findings) {
-          const key = `${f.kind}:${f.preview}`;
-          const shouldBlock = f.severity === "HIGH" || blockMedium;
-          if (shouldBlock) {
-            if (!seenBlock.has(key) && blockingFindings.length < 20) {
-              seenBlock.add(key);
-              blockingFindings.push(f);
-            }
-          } else if (!seenWarn.has(key) && warningFindings.length < 10) {
-            seenWarn.add(key);
-            warningFindings.push(f);
-          }
-        }
-      };
-
-      for (const m of req.messages) {
-        const parts: string[] = [];
-        if (typeof m.content === "string" && m.content.length > 0) {
-          parts.push(m.content);
-        }
-        if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
-          for (const call of m.tool_calls) {
-            if (call.id) parts.push(call.id);
-            if (call.function?.name) parts.push(call.function.name);
-            if (call.function?.arguments) parts.push(call.function.arguments);
-          }
-        }
-        if (m.role === "tool") {
-          if (m.tool_call_id) parts.push(m.tool_call_id);
-          if (m.name) parts.push(m.name);
-        }
-        if (parts.length > 0) {
-          recordFindings(parts.join("\n"), m.role === "user");
-        }
-      }
-      if (req.tools && req.tools.length > 0) {
-        recordFindings(JSON.stringify(req.tools), false);
-      }
-      if (req.stop !== undefined) {
-        recordFindings(Array.isArray(req.stop) ? req.stop.join("\n") : req.stop, false);
-      }
-
-      if (blockingFindings.length > 0) {
-        throw new PrivacyGuardError(
-          {
-            safe: false,
-            hasHighSeverity: blockingFindings.some((f) => f.severity === "HIGH"),
-            findings: blockingFindings,
-          },
-          this.providerInfo.privacy_tier,
-        );
-      }
-      if (warningFindings.length > 0) {
-        const kinds = [...new Set(warningFindings.map((f) => f.kind))].join(", ");
-        this.log(
-          `[privacy] Warning (non-blocking MEDIUM PII in system/tool/assistant context): ${warningFindings.length} item(s) [${kinds}].`,
-        );
-      }
+    if (!(req.allowSensitive ?? this.allowSensitive)) {
+      assertPromptIsPrivate(req, this.providerInfo.privacy_tier, (line) => this.log(line));
     }
 
     if (req.tools?.length && req.toolChoice !== "none") {
@@ -3489,36 +3547,12 @@ export class MppChannelSession {
       if (streamRes.streamError) {
         if (observedTurnTokens === 0) {
           preTokenStreamError = true;
-          if (streamRes.streamError.error === "context_length_exceeded") {
-            throw new ContextLengthExceededError(streamRes.streamError.detail, {
-              promptTokens: metaPromptTokens,
-              maxModelLen: this.maxModelLen ?? undefined,
-            });
-          }
-          if (streamRes.streamError.error === "rate_limit_exceeded") {
-            throw new MppStreamRejectedError(429, streamRes.streamError.detail, {
-              errorCode: "rate_limit_exceeded",
-            });
-          }
-          if (streamRes.streamError.error === "model_access_denied") {
-            throw new MppStreamRejectedError(403, streamRes.streamError.detail, {
-              errorCode: "model_access_denied",
-            });
-          }
-          if (
-            streamRes.streamError.error === "unknown_model" ||
-            streamRes.streamError.error === "unverified_relay" ||
-            streamRes.streamError.error === "invalid_request"
-          ) {
-            throw new MppStreamRejectedError(400, streamRes.streamError.detail, {
-              errorCode: streamRes.streamError.error,
-            });
-          }
-          if (streamRes.streamError.error === "upstream_unavailable") {
-            throw new MppStreamRejectedError(503, streamRes.streamError.detail, {
-              errorCode: "upstream_unavailable",
-            });
-          }
+          const rejection = preTokenRejection(
+            streamRes.streamError,
+            metaPromptTokens,
+            this.maxModelLen ?? undefined,
+          );
+          if (rejection) throw rejection;
         }
         if (observedTurnTokens > 0) {
           this.desyncedReason = `Upstream SSE error after ${observedTurnTokens} tokens (${streamRes.streamError.error})`;

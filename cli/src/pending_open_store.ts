@@ -15,6 +15,8 @@ import type { SubmittedTxInfo } from "./stellar.js";
  *     published `.lock` metadata file whose unreadable or corrupt contents fail closed.
  *   - `channel-state/<sha256>.json`: versioned (`version: 2`) durable off-chain voucher,
  *     in-flight turn, recorded turns, top-up, dispute, and accounting verification checkpoint.
+ *   - `vault-state/<sha256>.json`: leases, latest vouchers, and unconfirmed transactions of one
+ *     `mpp-vault`. The wallet's vaults share one `channel-leases` lock.
  *
  * Disk is the single source of truth across processes (no stale in-memory mirror), and
  * unreadable or corrupt state fails closed before any transaction is broadcast.
@@ -1304,12 +1306,11 @@ export async function claimLiveChannel(
   sessionId: string,
   channelId: bigint,
   openTxHash: string | null = null,
+  label = `Channel #${channelId}`,
 ): Promise<void> {
   const existingLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
   if (existingLocal && existingLocal !== sessionId) {
-    throw new ChannelLeaseBusyError(
-      `Channel #${channelId} is already owned by another active Starcast session.`,
-    );
+    throw new ChannelLeaseBusyError(`${label} is already owned by another active Starcast session.`);
   }
   const existingFlock = LIVE_CHANNEL_FLOCKS.get(channelOwnerKey);
   if (existingFlock?.sessionId === sessionId && !isChannelLeaseLost(channelOwnerKey, sessionId)) {
@@ -1323,13 +1324,13 @@ export async function claimLiveChannel(
   const flockPath = channelLeaseFlockFilePath(channelOwnerKey);
 
   const flockHandle = await acquireKernelFlock(flockPath, sessionId, {
-    label: `channel #${channelId} lease`,
+    label: `${label.toLowerCase()} lease`,
     timeoutMs: 250,
     onBusy: (ownerPid) =>
       new ChannelLeaseBusyError(
         ownerPid !== null
-          ? `Channel #${channelId} is already owned by active Starcast process PID ${ownerPid}.`
-          : `Channel #${channelId} is already owned by another active Starcast process.`,
+          ? `${label} is already owned by active Starcast process PID ${ownerPid}.`
+          : `${label} is already owned by another active Starcast process.`,
       ),
   });
 
@@ -1342,7 +1343,7 @@ export async function claimLiveChannel(
     const recheckLocal = LIVE_CHANNEL_OWNERS.get(channelOwnerKey);
     if (recheckLocal && recheckLocal !== sessionId) {
       throw new ChannelLeaseBusyError(
-        `Channel #${channelId} is already owned by another active Starcast session.`,
+        `${label} is already owned by another active Starcast session.`,
       );
     }
 
@@ -1513,4 +1514,173 @@ function readCheckpointFile(filePath: string): PersistedChannelCheckpoint | null
  */
 export function deleteChannelCheckpoint(channelOwnerKey: string): void {
   deleteFileIgnoreMissing(channelStateFilePath(channelOwnerKey));
+}
+
+// ---------------------------------------------------------------------------
+// `mpp-vault` checkpoints
+// ---------------------------------------------------------------------------
+
+export interface PersistedVaultVoucher {
+  voucherSeq: string;
+  cumulativeTokens: string;
+  cumulativeAmountStroops: string;
+  traceRootHex: string;
+  responseHashHex: string;
+  signatureHex: string;
+}
+
+export interface PersistedVaultLease {
+  providerUrl: string;
+  provider: string;
+  tier: 0 | 1;
+  modelSlot: number;
+  leaseId: string;
+  capStroops: string;
+  expiryLedger: number;
+  /** First ledger at which the provider can no longer claim against this lease. */
+  unlockLedger: number;
+  routerSignerPkHex: string;
+  routerSigHex: string;
+  /** Highest voucher sequence ever signed. Written before the voucher is sent. */
+  voucherSeq: string;
+  cumulativeTokens: string;
+  spentStroops: string;
+  finalVoucher: PersistedVaultVoucher | null;
+  /** No new turns use it. The provider can still claim it until `unlockLedger`. */
+  retired: boolean;
+  /** The Coordinator already returned its unused part to the vault. */
+  freed: boolean;
+}
+
+export interface PersistedVaultCheckpoint {
+  version: 1;
+  /** Network, vault contract, and wallet. */
+  ownerKey: string;
+  /** Null while the `open_vault` transaction in `pendingOpen` is unconfirmed. */
+  vaultId: string | null;
+  pendingOpen: SubmittedTxInfo | null;
+  pendingTopUp: { extraStroops: string; tx: SubmittedTxInfo } | null;
+  usageStroops: string;
+  leases: PersistedVaultLease[];
+  updatedAtMs: number;
+}
+
+export function resolveVaultStateDir(): string {
+  return path.join(resolveStateRootDir(), "vault-state");
+}
+
+function vaultStateFilePath(ownerKey: string, vaultId: string | null): string {
+  return path.join(resolveVaultStateDir(), `${sha256Hex(`${ownerKey}|${vaultId ?? "opening"}`)}.json`);
+}
+
+export function saveVaultCheckpoint(checkpoint: PersistedVaultCheckpoint): void {
+  writeJsonAtomicStrict(
+    vaultStateFilePath(checkpoint.ownerKey, checkpoint.vaultId),
+    checkpoint,
+    "vault checkpoint",
+  );
+}
+
+export function deleteVaultCheckpoint(ownerKey: string, vaultId: string | null): void {
+  deleteFileIgnoreMissing(vaultStateFilePath(ownerKey, vaultId));
+}
+
+/** Every saved vault of `ownerKey`, newest first. Throws on an unreadable or malformed file. */
+export function listVaultCheckpoints(ownerKey: string): PersistedVaultCheckpoint[] {
+  const dir = resolveVaultStateDir();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to access vault-state directory ${dir}: ${detail}`);
+  }
+  return entries
+    .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+    .map((name) => readVaultCheckpointFile(path.join(dir, name)))
+    .filter((cp) => cp.ownerKey === ownerKey)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+}
+
+function readVaultCheckpointFile(filePath: string): PersistedVaultCheckpoint {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Corrupt vault checkpoint ${filePath}: ${detail}`);
+  }
+  if (!isVaultCheckpoint(parsed)) {
+    throw new Error(`Invalid vault checkpoint schema in ${filePath}.`);
+  }
+  return parsed;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isDecimal(value: unknown): value is string {
+  return typeof value === "string" && NON_NEG_INT_RE.test(value);
+}
+
+function isHexOfBytes(value: unknown, bytes: number): value is string {
+  return typeof value === "string" && value.length === bytes * 2 && /^[0-9a-f]+$/.test(value);
+}
+
+function isSubmittedTx(value: unknown): value is SubmittedTxInfo {
+  return isRecord(value) && isHexOfBytes(value.txHash, 32) && Number.isInteger(value.submittedAtUnix);
+}
+
+function isVaultVoucher(value: unknown): value is PersistedVaultVoucher {
+  return (
+    isRecord(value) &&
+    isDecimal(value.voucherSeq) &&
+    isDecimal(value.cumulativeTokens) &&
+    isDecimal(value.cumulativeAmountStroops) &&
+    isHexOfBytes(value.traceRootHex, 32) &&
+    isHexOfBytes(value.responseHashHex, 32) &&
+    isHexOfBytes(value.signatureHex, 64)
+  );
+}
+
+function isVaultLease(value: unknown): value is PersistedVaultLease {
+  return (
+    isRecord(value) &&
+    typeof value.providerUrl === "string" &&
+    typeof value.provider === "string" &&
+    (value.tier === 0 || value.tier === 1) &&
+    Number.isInteger(value.modelSlot) &&
+    isDecimal(value.leaseId) &&
+    isDecimal(value.capStroops) &&
+    Number.isInteger(value.expiryLedger) &&
+    Number.isInteger(value.unlockLedger) &&
+    isHexOfBytes(value.routerSignerPkHex, 32) &&
+    isHexOfBytes(value.routerSigHex, 64) &&
+    isDecimal(value.voucherSeq) &&
+    isDecimal(value.cumulativeTokens) &&
+    isDecimal(value.spentStroops) &&
+    (value.finalVoucher === null || isVaultVoucher(value.finalVoucher)) &&
+    typeof value.retired === "boolean" &&
+    typeof value.freed === "boolean"
+  );
+}
+
+function isVaultCheckpoint(value: unknown): value is PersistedVaultCheckpoint {
+  return (
+    isRecord(value) &&
+    value.version === 1 &&
+    typeof value.ownerKey === "string" &&
+    (value.vaultId === null || isDecimal(value.vaultId)) &&
+    (value.pendingOpen === null || isSubmittedTx(value.pendingOpen)) &&
+    (value.pendingTopUp === null ||
+      (isRecord(value.pendingTopUp) &&
+        isDecimal(value.pendingTopUp.extraStroops) &&
+        isSubmittedTx(value.pendingTopUp.tx))) &&
+    isDecimal(value.usageStroops) &&
+    Array.isArray(value.leases) &&
+    value.leases.every(isVaultLease) &&
+    Number.isInteger(value.updatedAtMs)
+  );
 }

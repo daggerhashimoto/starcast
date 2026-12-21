@@ -9,7 +9,7 @@ npm install
 npm test
 ```
 
-`npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`).
+`npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`). The vault suite brings its own contract, Coordinator, and gateways, and checks every message against `contracts/mpp-vault/testdata/vault-vectors.json`.
 
 ## Commands
 
@@ -17,7 +17,7 @@ npm test
 # Check provider status and compare weights_root against opml-judge v2 on Stellar Testnet
 node dist/index.js info
 
-# Verify v1 (120B) & v2 (184B) voucher preimages and Ed25519 signatures locally
+# Verify v1 (120B), v2 (184B) & vault preimages and Ed25519 signatures locally
 node dist/index.js check-voucher
 
 # Stream an honest prompt over a funded Testnet MPP channel (auto-funded via Friendbot if no --wallet)
@@ -46,6 +46,12 @@ node dist/index.js channel --id 10
 
 # Start a drop-in OpenAI-compatible local MPP proxy backed by 1 Stellar channel
 node dist/index.js proxy --budget 5 --port 8080
+
+# Same, but pay any number of Tier A and Tier B hosts from 1 vault balance
+node dist/index.js proxy --vault --budget 5 \
+  --vault-contract C... \
+  --coordinator https://coordinator.example \
+  --provider https://tier-a.example,https://tier-b.example
 
 # Get the deposit of an expired channel back, or finish a close already under way
 node dist/index.js refund --id 10
@@ -127,6 +133,37 @@ Management endpoints on the same local port:
 - `POST /v1/mpp/dispute` checks for an actual Poseidon2 trace discrepancy on the latest tampered turn (or `{"turn_index": N}`), returns a no-discrepancy result with zero contract calls if all layer hashes match, and otherwise runs interactive bisection and fraud resolution. When a provider has already initiated a `ClosingPending` close with an on-chain `opml_job_id`, the buyer can execute live `open_dispute`, `challenger_select_half`, `claim_timeout`, `resolve_single_row_fraud`, and `settle_channel` steps without `--provider-wallet` (returning `"awaiting_provider_commit": true` while waiting for the provider's `worker_commit_mid`). When the channel is still `Open` and `--provider-wallet` is omitted, it checks locally and answers `"disputed": false, "dry_run": true`.
 - `POST /v1/mpp/reconcile` retries settling an interrupted reply and reports both token counts. `{"accept_tokens": N}` sets the channel's total to the amount you agree to pay, which cannot be less than what was already signed for. If the gateway counts a different total, the channel takes no more chats and can only be closed; `close_only_reason` in the status says why.
 - `POST /v1/mpp/close` waits for any active turn to finish, blocks new turns, and runs `cooperative_close` when `--provider-wallet` is configured (or unilateral `initiate_relay_close` + `settle_channel` on Tier B when `{"unilateral_relay": true}` is passed), or reports `pending_provider_close` with `expiry_ledger` recovery details otherwise. With `--provider-wallet`, it refuses to pay for a turn flagged as tampered unless you send `{"accept_tampered": true}`; `Ctrl+C` never pays for one.
+
+## One vault for many hosts (`vault`, `proxy --vault`)
+
+A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 XLM by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
+
+```bash
+export VAULT_CONTRACT_ID=C...                                # or --vault-contract
+export VAULT_COORDINATOR_URL=https://coordinator.example     # or --coordinator
+
+starcast vault open --budget 5                  # prints the vault ID
+starcast vault status --vault-id 1
+starcast vault topup --vault-id 1 --amount 2
+starcast vault withdraw --vault-id 1 --amount 1 # without --amount: everything that is free
+starcast vault exit --vault-id 1                # needs no Coordinator; cannot be undone
+starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collect the balance
+```
+
+`starcast proxy --vault` reuses the wallet's open vault, or opens one with `--budget` on the first message. `--vault-id <id>` picks a vault. `--provider` takes a comma-separated list, and each request goes to the first host that has the requested `model`. The checks on clients, prompts, tokens, prices, and receipts are the same as in channel mode. Options that only apply to a channel, such as `--simulate-fraud`, are refused.
+
+- **What it trusts:** The vault contract ID must come from you. The CLI reads the Coordinator's key from that contract and checks every lease and withdrawal ticket against it. A host with another vault contract, judge, network, or Tier A weights is refused at startup.
+- **Renewal:** A lease is renewed when a fifth of it is left, when the host suggests it, when it is about to expire, or when it cannot cover a full-length reply. If that fails, the old lease is used up first.
+- **Hosts that misbehave:** A host whose totals or receipt do not add up gets no signature for that message and is not paid again until you restart. A host that keeps refusing leases can tie up at most three mostly unused ones.
+- **Withdrawing:** A full withdrawal first asks each host to give up its lease. What a host has earned stays locked until its claim deadline, and so does the whole lease of a host that is offline. The CLI lists both with the ledger at which they unlock.
+- **Without the Coordinator:** A running lease keeps working. `vault withdraw` fails and tells you how to exit. Exiting is final, so it only starts by itself if you pass `--exit-if-unreachable`, and then only when the Coordinator gives no answer twice. A refusal never starts it.
+- **Restarts:** Leases and the latest vouchers are saved in `~/.starcast/vault-state/` (readable only by you) before each voucher is sent. One process at a time can use a wallet's vault.
+
+| Proxy route | What it does |
+| :--- | :--- |
+| `GET /v1/mpp/vault` | Balance, hosts, leases, and what can be withdrawn now |
+| `POST /v1/mpp/vault/topup` | `{"extra_xlm": 2}`. Needs `--api-key` or `--allow-unauthenticated-topup`; capped by `--max-topup-xlm` |
+| `POST /v1/mpp/vault/withdraw` | `{"amount_xlm": 1}`, or `{}` for everything. Needs `--api-key` or `--allow-unauthenticated-withdraw`. `"exit_if_unreachable": true` works like the flag |
 
 ## Privacy guard
 
