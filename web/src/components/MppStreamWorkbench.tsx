@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { amount, formatStroopsToXlm as xlm } from "../config/contracts";
+import { amount, formatUsdcMeter as usdc } from "../config/contracts";
 import { chatCost, type ChatController } from "../lib/useChats";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
@@ -78,7 +78,7 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
       <span>
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>{xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price))} XLM</span>
+      <span>{usdc(receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price))} USDC</span>
       {receipt && (
         <>
           <Icon name="down" size={12} className="sc-next" />
@@ -94,7 +94,7 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
 }
 
 function Balance({ value }: { value: bigint }) {
-  const digits = xlm(value);
+  const digits = usdc(value);
   return (
     <span className="sc-balance">
       {Array.from(digits, (digit, index) => (
@@ -295,7 +295,7 @@ function Conversation({
                         <Icon name="disputedRow" size={18} />
                         <span>
                           {turn.dispute?.result
-                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} XLM is back in your vault.`
+                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} USDC is back in your vault.`
                             : `Test mismatch at layer ${turn.receipt.tampered_layer}, row ${turn.receipt.tampered_row}.`}
                         </span>
                         {(turn.payment ? !turn.dispute?.result : chat.open) && (
@@ -392,13 +392,13 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   return (
     <button
       className="sc-channel-key"
-      aria-label={`This chat cost ${xlm(cost)} XLM`}
+      aria-label={`This chat cost ${usdc(cost)} USDC`}
       title="Paid from your vault"
       onClick={() => nav.show("vault")}
     >
       <Icon name="credits" size={18} />
       <span className="sc-bar-meter">
-        <Balance value={cost} /> XLM
+        <Balance value={cost} /> USDC
       </span>
       <TierBadge tier={tier} />
     </button>
@@ -431,7 +431,7 @@ function Thread({
             className="sc-channel-key"
             aria-label={
               chat.open && !missing && !chat.current.syncPending
-                ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
+                ? `Channel #${channel?.channelId}, ${usdc(chat.remaining)} USDC left`
                 : undefined
             }
             onClick={() => nav.show("channel")}
@@ -464,7 +464,7 @@ function Thread({
                     `${chat.total} tokens metered`
                   ) : (
                     <>
-                      <Balance value={chat.remaining} /> XLM left
+                      <Balance value={chat.remaining} /> USDC left
                     </>
                   )}
                 </span>
@@ -474,7 +474,7 @@ function Thread({
               "Opening channel"
             ) : (
               <span>
-                New deposit · {chat.current.depositInput} XLM <Icon name="down" size={12} />
+                New deposit · {chat.current.depositInput} USDC <Icon name="down" size={12} />
               </span>
             )}
           </button>
@@ -572,8 +572,8 @@ function Thread({
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
             <p>
-              This channel expired and was refunded ({xlm(expiredRefund.result.depositStroops)}{" "}
-              XLM).
+              This channel expired and was refunded ({usdc(expiredRefund.result.depositStroops)}{" "}
+              USDC).
             </p>
             <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
               New chat

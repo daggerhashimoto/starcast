@@ -121,7 +121,7 @@ export function BitGuardWorkbench({
 
   // GuardedVault cross-contract state
   const [recipient, setRecipient] = useState(TESTNET_DEPLOYER_ADDRESS);
-  const [amountXlm, setAmountXlm] = useState("25");
+  const [amountUsdc, setAmountUsdc] = useState("25");
   const [vaultMemo, setVaultMemo] = useState(VAULT_QUICK_MEMOS[0].memo);
   const [vaultBusy, setVaultBusy] = useState<"simulate" | "onchain" | null>(null);
   const [vaultStatus, setVaultStatus] = useState<string | null>(null);
@@ -196,9 +196,9 @@ export function BitGuardWorkbench({
     );
 
     try {
-      const parsedAmount = Number.parseFloat(amountXlm);
+      const parsedAmount = Number.parseFloat(amountUsdc);
       if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-        throw new Error("Enter a positive XLM transfer amount.");
+        throw new Error("Enter a positive USDC transfer amount.");
       }
       if (!recipient.trim().startsWith("G") || recipient.trim().length !== 56) {
         throw new Error(
@@ -220,7 +220,7 @@ export function BitGuardWorkbench({
         config,
         sender: senderAddr,
         recipient: recipient.trim(),
-        amountXlm: parsedAmount,
+        amountUsdc: parsedAmount,
         memo: vaultMemo,
         mode,
         signer,
@@ -233,7 +233,7 @@ export function BitGuardWorkbench({
         contract: "guarded-vault",
         contractId: config.vaultId,
         method: "safe_transfer_record",
-        summary: `Receipt #${receipt.id.toString()} · ${receipt.label} (${receipt.confidencePct.toFixed(2)}%) · ${parsedAmount} XLM`,
+        summary: `Receipt #${receipt.id.toString()} · ${receipt.label} (${receipt.confidencePct.toFixed(2)}%) · ${parsedAmount} USDC`,
         status: mode === "onchain" ? "SUCCESS" : "SIMULATED",
         txHash: meta.txHash,
         ledger: meta.ledger,
@@ -727,15 +727,15 @@ export function BitGuardWorkbench({
                   htmlFor="vault-amount"
                   className="mb-1 block text-[12px] font-semibold text-[var(--ink-secondary)]"
                 >
-                  Amount (XLM)
+                  Amount (USDC)
                 </label>
                 <input
                   id="vault-amount"
                   type="number"
                   min="0.01"
                   step="any"
-                  value={amountXlm}
-                  onChange={(e) => setAmountXlm(e.target.value)}
+                  value={amountUsdc}
+                  onChange={(e) => setAmountUsdc(e.target.value)}
                   className="font-mono-data w-full rounded-md border border-[var(--border-strong)] bg-white px-3 py-2 text-[12px] text-[var(--ink)]"
                 />
               </div>
@@ -756,7 +756,7 @@ export function BitGuardWorkbench({
                       type="button"
                       onClick={() => {
                         setVaultMemo(q.memo);
-                        setAmountXlm(q.amount);
+                        setAmountUsdc(q.amount);
                       }}
                       className="cursor-pointer rounded border border-[var(--border)] bg-white px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink)]"
                     >
@@ -875,7 +875,7 @@ export function BitGuardWorkbench({
                 <dl className="font-mono-data mt-3 space-y-1.5 border-t border-black/10 pt-2.5 text-[11px] text-[var(--ink)]">
                   <div className="flex justify-between">
                     <dt className="text-[var(--ink-secondary)]">Amount</dt>
-                    <dd className="font-semibold">{vaultOutcome.receipt.amountXlm} XLM</dd>
+                    <dd className="font-semibold">{vaultOutcome.receipt.amountUsdc} USDC</dd>
                   </div>
                   <div className="flex justify-between">
                     <dt className="text-[var(--ink-secondary)]">spam_flagged</dt>

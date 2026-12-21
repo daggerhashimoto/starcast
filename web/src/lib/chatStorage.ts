@@ -1,7 +1,7 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import type { Conversation } from "./useChats";
 import type { ChatChannel } from "./mppChat";
-import type { WalletMode, WalletSigner } from "../types/soroban";
+import type { ContractConfig, WalletMode, WalletSigner } from "../types/soroban";
 import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE } from "../config/contracts";
@@ -116,6 +116,14 @@ function bindChannel(saved: SavedChannel, wallets: RecoveryWallets, closed: bool
   };
 }
 
+/**
+ * The token a saved channel was opened with. Chats saved before the move to USDC stored it as
+ * `nativeXlmSacId`, so they can still be recovered, settled or refunded in that token.
+ */
+function openedToken(config: ContractConfig & { nativeXlmSacId?: string }): string | undefined {
+  return config.tokenContractId ?? config.nativeXlmSacId;
+}
+
 export async function checkRecoveredChannel(
   channel: ChatChannel,
   settlement: Conversation["settlement"],
@@ -136,7 +144,7 @@ export async function checkRecoveredChannel(
     record.pricePerTokenStroops !== channel.price ||
     record.depositStroops !== channel.deposit ||
     record.modelSlot !== channel.model.modelSlot ||
-    record.token !== channel.config.nativeXlmSacId ||
+    record.token !== openedToken(channel.config) ||
     record.status === "ExpiredRefunded" ||
     (record.status === "Open"
       ? settlement?.closing

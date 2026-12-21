@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import type { ChatController } from "../../lib/useChats";
 import { CopyButton, Fact, TxLink } from "../Controls";
@@ -159,8 +159,8 @@ export function SettlementView({
           <h1 key={done ? "confirmed" : "pending"}>
             {done ? (
               <>
-                {xlm(fullySpent ? paid : deposit - paid)}{" "}
-                <small>{fullySpent ? "XLM paid" : "XLM"}</small>
+                {usdc(fullySpent ? paid : deposit - paid)}{" "}
+                <small>{fullySpent ? "USDC paid" : "USDC"}</small>
               </>
             ) : paused ? (
               "Finish closing"
@@ -199,14 +199,14 @@ export function SettlementView({
             )}
           </div>
           <dl>
-            <Fact label="Deposit">{xlm(deposit)} XLM</Fact>
+            <Fact label="Deposit">{usdc(deposit)} USDC</Fact>
             <Fact label={done ? "Provider payment" : "Metered cost"}>
-              {xlm(done ? paid : chat.spent)} XLM
+              {usdc(done ? paid : chat.spent)} USDC
             </Fact>
             <Fact
               label={done ? "Returned to wallet" : dispute ? "Return if proven" : "Expected return"}
             >
-              <span className="sc-mint">{xlm(deposit - paid)} XLM</span>
+              <span className="sc-mint">{usdc(deposit - paid)} USDC</span>
             </Fact>
           </dl>
           <div className="sc-caption">Stellar network fees are separate.</div>
@@ -357,7 +357,7 @@ export function SettlementView({
                       aria-expanded={expanded === "bond"}
                       onClick={() => toggle("bond")}
                     >
-                      Provider bond slashed · {amount(verdict.slashedStakeStroops)} XLM
+                      Provider bond slashed · {amount(verdict.slashedStakeStroops)} USDC
                       <Icon name="down" className="sc-next" size={13} />
                     </button>
                   )}
@@ -398,7 +398,7 @@ export function SettlementView({
               <div className="sc-proof-extra">
                 <p>
                   The provider posted a separate bond for the model result. The judge applied the
-                  penalty to that bond. The {amount(deposit)} XLM channel refund is shown above.
+                  penalty to that bond. The {amount(deposit)} USDC channel refund is shown above.
                 </p>
               </div>
             )}
@@ -480,14 +480,14 @@ export function SettlementView({
                         label={role === "buyer" ? "Buyer balance" : "Provider balance"}
                         key={role}
                       >
-                        {before != null ? xlm(before) : "—"} → {after != null ? xlm(after) : "—"}{" "}
-                        XLM
+                        {before != null ? usdc(before) : "—"} → {after != null ? usdc(after) : "—"}{" "}
+                        USDC
                       </Fact>
                     );
                   })}
               </dl>
               <p>
-                Balances include Testnet transaction fees. Judge credits are recorded separately.
+                USDC balances. Network fees are paid in XLM. Judge credits are recorded separately.
               </p>
             </>
           )}

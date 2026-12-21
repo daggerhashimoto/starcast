@@ -116,11 +116,11 @@ function Privacy({ chat }: { chat: ChatController }) {
 const questions = [
   [
     "Do I need a card or a wallet?",
-    "No card needed. Starcast can create a wallet in your browser and fill it with free test credits.",
+    "No card needed. Starcast can create a wallet in your browser, fill it with free test XLM for network fees and swap some for test USDC.",
   ],
   [
     "Am I spending real money?",
-    "No. Starcast currently uses test XLM, free credits on Stellar’s test network. They have no cash value.",
+    "No. Starcast pays in test USDC on Stellar’s test network, and network fees use test XLM. Neither has cash value.",
   ],
   [
     "What if my budget runs out?",

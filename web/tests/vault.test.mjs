@@ -17,6 +17,7 @@ import {
 
 const message = (page) => page.getByRole("textbox", { name: /^Message / });
 const pill = (page) => page.locator(".sc-vault-pill");
+const usdPer1M = (units) => `$${(units / 10).toFixed(2)}`;
 const chain = (page) =>
   page.evaluate(async () => {
     const { testLedger, transactions } = await import("/tests/ledger.mjs");
@@ -57,7 +58,7 @@ async function fundWithFirstMessage(page, text = "Hello") {
   await dialog(page)
     .getByText("Fund your Starcast Vault once to chat across all models")
     .waitFor();
-  await button(dialog(page), "Fund 5 XLM & send").click();
+  await button(dialog(page), "Fund 5 USDC & send").click();
   await received(page);
 }
 async function pickModel(page, name) {
@@ -65,7 +66,7 @@ async function pickModel(page, name) {
   const menu = page.getByRole("menu", { name: "Choose model" });
   await menu.getByRole("menuitemradio", { name }).click();
   await menu.waitFor({ state: "hidden" });
-  await page.getByTitle(/XLM \/ token/).or(page.locator(".sc-terms").getByText("/ token")).first().waitFor();
+  await page.getByTitle(/USDC \/ token/).or(page.locator(".sc-terms").getByText("/ token")).first().waitFor();
 }
 async function openDrawer(page) {
   await pill(page).click();
@@ -162,18 +163,21 @@ test("Models & pricing compares relay and Qwen quotes without funding the vault"
   const pane = page.getByRole("region", { name: "Models & pricing" });
   const qwen = pane.getByRole("button", { name: /^Qwen3 30B/ });
   const relay = pane.getByRole("group").getByRole("button", { name: /sonnet/i });
-  await qwen.getByText("$25.00").waitFor();
-  await relay.getByText("$62.50").waitFor();
-  await button(pane, "Vault deposit · 5 XLM").waitFor();
+  // Prices are USDC per 1M tokens straight from each host's rate, with no exchange rate.
+  const qwenRate = usdPer1M(server.state.price);
+  const relayRate = usdPer1M(server.state.bedrockModels[0].price_per_token_stroops);
+  await qwen.getByText(qwenRate).waitFor();
+  await relay.getByText(relayRate).waitFor();
+  await button(pane, "Vault deposit · 5 USDC").waitFor();
   await qwen.getByText("50,000 output tokens").waitFor();
   await relay.getByText("20,000 output tokens").waitFor();
   await relay.click();
   await pane.getByText(/Unverified relay/i).waitFor();
   assert.equal(await relay.getAttribute("aria-pressed"), "true");
-  await qwen.getByText("$25.00").waitFor();
-  await relay.getByText("$62.50").waitFor();
-  await button(pane, "Vault deposit · 5 XLM").click();
-  await dialog(page).getByLabel("Vault deposit in test XLM").waitFor();
+  await qwen.getByText(qwenRate).waitFor();
+  await relay.getByText(relayRate).waitFor();
+  await button(pane, "Vault deposit · 5 USDC").click();
+  await dialog(page).getByLabel("Vault deposit in test USDC").waitFor();
   assert.deepEqual(await chain(page), before);
   assert.equal(server.state.challenges.length, 0);
 });
@@ -190,9 +194,9 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   assert.equal(funded.opens, 0);
   assert.equal(server.state.challenges.length, 0);
   const bar = page.locator(".sc-chat-bar");
-  await button(bar, "This chat cost 0.0010 XLM").waitFor();
+  await button(bar, "This chat cost 0.0010 USDC").waitFor();
   await bar.getByText("OPML Verified", { exact: true }).waitFor();
-  await button(page, "Vault · 4.99 XLM").waitFor();
+  await button(page, "Vault · 4.99 USDC").waitFor();
   assert.equal(await button(page, "Settle").count(), 0);
   assert.equal(await page.getByText(/before you close|settle before/i).count(), 0);
   await fits(page);
@@ -201,7 +205,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await button(bar, "Start new chat").click();
   await button(page, "Models & pricing").click();
   const pricing = page.getByRole("region", { name: "Models & pricing" });
-  await button(pricing, "Vault balance · 4.999 XLM").waitFor();
+  await button(pricing, "Vault balance · 4.999 USDC").waitFor();
   await pricing.getByText("49,990 output tokens").waitFor();
   await pricing.getByText("19,996 output tokens").waitFor();
   await button(pricing, "Use Qwen3 30B").click();
@@ -210,7 +214,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await ask(page, "And on a relay?");
   await received(page);
   assert.equal(await dialog(page).count(), 0);
-  await button(bar, "This chat cost 0.0025 XLM").waitFor();
+  await button(bar, "This chat cost 0.0025 USDC").waitFor();
   await bar.getByText("Unverified Relay", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -218,7 +222,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await pickModel(page, /Qwen3 30B/);
   await ask(page, "Switch back.");
   await received(page, 2);
-  await button(bar, "This chat cost 0.0035 XLM").waitFor();
+  await button(bar, "This chat cost 0.0035 USDC").waitFor();
   await bar.getByText("Part unverified", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -245,11 +249,11 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   assert.equal(server.state.streams[2].channel_id, undefined);
 
   const drawer = await openDrawer(page);
-  await drawer.getByRole("heading", { name: "4.9955 XLM" }).waitFor();
+  await drawer.getByRole("heading", { name: "4.9955 USDC" }).waitFor();
   const leases = drawer.locator(".sc-leases li");
   assert.equal(await leases.count(), 2);
   await leases.nth(0).getByText("Tier A OPML").waitFor();
-  await leases.nth(0).getByText("0.0020 / 0.5000 XLM").waitFor();
+  await leases.nth(0).getByText("0.0020 / 0.5000 USDC").waitFor();
   await leases.nth(1).getByText("Tier B Relay").waitFor();
   await leases.nth(1).getByText(/^Expires in about/).waitFor();
   await capture(page, "vault-drawer");
@@ -282,7 +286,7 @@ test("a lease renews silently at 80% use, and the old one is released", async (t
     vault.vouchers.filter((v) => v.lease_id === second.lease_id).map((v) => v.voucher_seq),
     [1, 2, 3, 4],
   );
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC").waitFor();
 });
 
 test("top-up takes one click, and withdrawal returns everything when all providers are online", async (t) => {
@@ -296,16 +300,16 @@ test("top-up takes one click, and withdrawal returns everything when all provide
   await button(dialog(page), "Close panel").click();
 
   const drawer = await openDrawer(page);
-  await button(drawer, "Add 5 XLM").click();
-  await button(drawer, "Withdraw 9.999 XLM").waitFor();
+  await button(drawer, "Add 5 USDC").click();
+  await button(drawer, "Withdraw 9.999 USDC").waitFor();
   assert.equal((await chain(page)).vaultTopUps, 1);
   await drawer.getByText("Another amount").click();
-  await drawer.getByLabel("Custom amount in test XLM").fill("0.25");
+  await drawer.getByLabel("Custom amount in test USDC").fill("0.25");
   await button(drawer, "Add").click();
-  await button(drawer, "Withdraw 10.249 XLM").click();
-  await drawer.getByText("10.249 XLM returned to your wallet").waitFor();
+  await button(drawer, "Withdraw 10.249 USDC").click();
+  await drawer.getByText("10.249 USDC returned to your wallet").waitFor();
   assert.equal(await drawer.getByText(/still held/).count(), 0);
-  await button(page, "Vault · 0.00 XLM").waitFor();
+  await button(page, "Vault · 0.00 USDC").waitFor();
   assert.equal(vault.withdrawals.length, 1);
   assert.equal(vault.leases[0].final, 10_000);
   // The provider can still claim exactly what the buyer signed for.
@@ -334,19 +338,19 @@ test("an offline provider holds back only its own lease, with a countdown", asyn
   vault.hosts["/bedrock"].offline = true;
 
   const drawer = await openDrawer(page);
-  await button(drawer, "Withdraw 4.9965 XLM").click();
-  await drawer.getByText("4.499 XLM returned to your wallet").waitFor();
-  await drawer.getByText(/0\.5 XLM is still held for 1 provider.*in about 3\d min/).waitFor();
+  await button(drawer, "Withdraw 4.9965 USDC").click();
+  await drawer.getByText("4.499 USDC returned to your wallet").waitFor();
+  await drawer.getByText(/0\.5 USDC is still held for 1 provider.*in about 3\d min/).waitFor();
   await waitForSheetMotion(page);
   await capture(page, "vault-withdraw-held");
   assert.equal([...vault.vaults.values()][0].available, 5_010_000);
-  await button(page, "Vault · 0.49 XLM").waitFor();
+  await button(page, "Vault · 0.49 USDC").waitFor();
 
   await advance(page, 430);
   await button(drawer, "Close panel").click();
   const later = await openDrawer(page);
-  await button(later, "Withdraw 0.501 XLM").click();
-  await later.getByText("0.501 XLM returned to your wallet").waitFor();
+  await button(later, "Withdraw 0.501 USDC").click();
+  await later.getByText("0.501 USDC returned to your wallet").waitFor();
   assert.equal([...vault.vaults.values()][0].available, 0);
 });
 
@@ -357,12 +361,12 @@ test("a release from a provider the Coordinator doesn't trust still shows what i
   vault.hosts[""].untrusted = true;
   await fundWithFirstMessage(page);
   const drawer = await openDrawer(page);
-  await button(drawer, "Withdraw 4.999 XLM").click();
-  await drawer.getByText("4.5 XLM returned to your wallet").waitFor();
+  await button(drawer, "Withdraw 4.999 USDC").click();
+  await drawer.getByText("4.5 USDC returned to your wallet").waitFor();
   assert.equal(vault.leases[0].final, 10_000); // The provider was online and signed its release.
-  await drawer.getByText(/0\.499 XLM is still held for 1 provider.*in about 35 min/).waitFor();
+  await drawer.getByText(/0\.499 USDC is still held for 1 provider.*in about 35 min/).waitFor();
   await drawer
-    .getByRole("img", { name: "0 XLM available, 0.499 XLM in active leases", exact: true })
+    .getByRole("img", { name: "0 USDC available, 0.499 USDC in active leases", exact: true })
     .waitFor();
   await button(drawer, "Ask providers again").waitFor();
   assert.equal(await drawer.getByRole("button", { name: /^Withdraw \d/ }).count(), 0);
@@ -370,8 +374,8 @@ test("a release from a provider the Coordinator doesn't trust still shows what i
   await advance(page, 430);
   await button(drawer, "Close panel").click();
   const later = await openDrawer(page);
-  await button(later, "Withdraw 0.5 XLM").click();
-  await later.getByText("0.5 XLM returned to your wallet").waitFor();
+  await button(later, "Withdraw 0.5 USDC").click();
+  await later.getByText("0.5 USDC returned to your wallet").waitFor();
   assert.equal(await later.getByText(/still held/).count(), 0);
 });
 
@@ -384,7 +388,7 @@ test("the drawer shows what the Coordinator holds back, not what this browser as
   vault.leases[0].final = 10_000;
   const drawer = await openDrawer(page);
   await drawer
-    .getByRole("img", { name: "4.999 XLM available, 0 XLM in active leases", exact: true })
+    .getByRole("img", { name: "4.999 USDC available, 0 USDC in active leases", exact: true })
     .waitFor();
 });
 
@@ -436,7 +440,7 @@ test("a rotated-out Router key stops working when the contract says so", async (
   const refused = /does not recognize this Coordinator’s key/;
   vault.rotated = { key, validUntil: 999 };
   await ask(page, "Hello");
-  await button(dialog(page), "Fund 5 XLM & send").click();
+  await button(dialog(page), "Fund 5 USDC & send").click();
   await page.getByText(refused).waitFor();
   assert.equal((await chain(page)).vaultOpens, undefined);
   assert.equal(server.state.streams.length, 0);
@@ -444,7 +448,7 @@ test("a rotated-out Router key stops working when the contract says so", async (
   // Inside the grace period the old key still counts, as it does on chain.
   vault.rotated = { key, validUntil: 1_200 };
   await message(page).press("Enter");
-  await button(dialog(page), "Fund 5 XLM & send").click();
+  await button(dialog(page), "Fund 5 USDC & send").click();
   await received(page);
 
   // It expires while this page is open.
@@ -471,10 +475,10 @@ test("the exit hatch returns the balance without the Coordinator", async (t) => 
   await fundWithFirstMessage(page);
   vault.coordinatorDown = true;
   await page.reload();
-  await button(page, "Vault · 4.99 XLM").waitFor();
+  await button(page, "Vault · 4.99 USDC").waitFor();
   let drawer = await openDrawer(page);
   await drawer.getByText(/The Coordinator is offline/).waitFor();
-  await button(drawer, "Withdraw 4.9998 XLM").click();
+  await button(drawer, "Withdraw 4.9998 USDC").click();
   await drawer.getByText("Couldn’t reach the vault Coordinator.").waitFor();
   await button(drawer, "Request exit").click();
   await drawer.getByText(/^in about 35 min/).waitFor();
@@ -509,7 +513,7 @@ test("a proven mismatch puts the lease claim back into the vault, even after an 
   );
   await page.reload();
   await message(page).waitFor();
-  await page.getByTitle(/XLM \/ token/).waitFor();
+  await page.getByTitle(/USDC \/ token/).waitFor();
   await askForMismatch(page);
   await fundWithFirstMessage(page, "Tamper with this reply");
   await page.getByText("Test mismatch at layer 29, row 412.").waitFor();
@@ -525,10 +529,10 @@ test("a proven mismatch puts the lease claim back into the vault, even after an 
   await waitForSheetMotion(page);
   await capture(page, "vault-dispute");
   await button(dialog(page), "Done").click();
-  await page.getByText("Mismatch proven. 0.0002 XLM is back in your vault.").waitFor();
+  await page.getByText("Mismatch proven. 0.0002 USDC is back in your vault.").waitFor();
   assert.equal((await chain(page)).jobs, 1);
   assert.equal([...vault.vaults.values()][0].available, 50_000_000);
-  await button(page, "Vault · 5.00 XLM").waitFor();
+  await button(page, "Vault · 5.00 USDC").waitFor();
 
   // The disputed lease is never used again.
   await ask(page, "An honest reply");
@@ -624,7 +628,7 @@ test("a vault from a link needs approval on every load, and is never saved", asy
     return link();
   });
   await ask(page, "Hello");
-  const fund = button(dialog(page), "Fund 5 XLM & send");
+  const fund = button(dialog(page), "Fund 5 USDC & send");
   await dialog(page).getByText("Custom endpoint or contract override active.").waitFor();
   assert.ok(await fund.isDisabled());
   await dialog(page).getByRole("checkbox").check();
@@ -636,11 +640,11 @@ test("a vault from a link needs approval on every load, and is never saved", asy
   assert.equal(await dialog(page).count(), 0);
 
   await page.reload();
-  await button(page, "Vault · 4.99 XLM").waitFor();
+  await button(page, "Vault · 4.99 USDC").waitFor();
   const drawer = await openDrawer(page);
   await capture(page, "vault-drawer-override");
-  assert.ok(await button(drawer, "Add 2 XLM").isDisabled());
-  assert.ok(await button(drawer, "Withdraw 4.9996 XLM").isDisabled());
+  assert.ok(await button(drawer, "Add 2 USDC").isDisabled());
+  assert.ok(await button(drawer, "Withdraw 4.9996 USDC").isDisabled());
   assert.ok(await drawer.getByRole("button", { name: "Request exit", includeHidden: true }).isDisabled());
   await button(drawer, "Close panel").click();
   await ask(page, "After a reload");
@@ -661,7 +665,7 @@ test("a reload keeps the vault, its lease and voucher numbers, with nothing secr
   await fundWithFirstMessage(page);
   await page.reload();
   await received(page);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 USDC").waitFor();
   await ask(page, "Still here?");
   await received(page, 2);
   assert.equal(vault.leases.length, 1);
@@ -748,7 +752,7 @@ test("a higher token rate needs one approval and never charges the vault first",
   await received(page, 2);
   await ask(page, "And again");
   await received(page, 3);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 USDC").waitFor();
   assert.deepEqual(
     server.state.streams.map((s) => s.price_per_token_stroops),
     [1000, 1200, 1200],
@@ -762,14 +766,14 @@ test("a lease or Coordinator that the contract would reject never gets a voucher
   vault.advertisedSigner = StrKey.decodeEd25519PublicKey(Keypair.random().publicKey());
   vault.advertisedSigner = Buffer.from(vault.advertisedSigner).toString("hex");
   await ask(page, "Hello");
-  await button(dialog(page), "Fund 5 XLM & send").click();
+  await button(dialog(page), "Fund 5 USDC & send").click();
   await page.getByText(/does not recognize this Coordinator’s key/).waitFor();
   assert.equal((await chain(page)).vaultOpens, undefined);
 
   vault.advertisedSigner = router;
   vault.forgeLeases = true;
   await message(page).press("Enter");
-  await button(dialog(page), "Fund 5 XLM & send").click();
+  await button(dialog(page), "Fund 5 USDC & send").click();
   await page.getByText(/sent a lease this vault would reject/).waitFor();
   assert.equal(server.state.streams.length, 0);
   assert.equal(vault.vouchers.length, 0);
@@ -829,7 +833,7 @@ test("a second tab uses the vault that the first tab funded", async (t) => {
     chainState,
   );
   await ask(other, "From the second tab");
-  await button(dialog(other), "Fund 5 XLM & send").click();
+  await button(dialog(other), "Fund 5 USDC & send").click();
   await received(other);
   assert.equal((await chain(other)).vaultOpens, undefined);
   // Each tab signs on its own lease, so voucher numbers never clash.
@@ -842,7 +846,7 @@ test("a chat can still use its own payment channel", async (t) => {
   await button(drawer, "Use a channel per chat instead").click();
   await button(drawer, "Close panel").click();
   await ask(page, "One deposit for this chat");
-  await button(dialog(page), "Lock 2 XLM & send").click();
+  await button(dialog(page), "Lock 2 USDC & send").click();
   await received(page);
   await button(page, "Settle").waitFor();
   const { opens, vaultOpens } = await chain(page);
@@ -855,7 +859,7 @@ for (const width of [375, 320])
     await fits(page);
     await capture(page, "vault-home");
     await fundWithFirstMessage(page, "Does it fit?");
-    await button(page, "Vault · 4.99 XLM").waitFor();
+    await button(page, "Vault · 4.99 USDC").waitFor();
     await fits(page);
     await capture(page, "vault-chat");
     await openDrawer(page);

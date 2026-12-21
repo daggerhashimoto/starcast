@@ -16,7 +16,7 @@ import {
 import { ARBITER_ESCROW_PRESETS } from "../config/benchmarks";
 import {
   TESTNET_DEPLOYER_ADDRESS,
-  formatStroopsToXlm,
+  formatUsdcMeter,
   stellarExpertTxUrl,
   stellarLabContractUrl,
   truncateId,
@@ -82,7 +82,7 @@ export function AiArbiterPanel({
   const [selectedPresetId, setSelectedPresetId] = useState<string>(defaultPreset.id);
   const [rubric, setRubric] = useState<string>(defaultPreset.rubric);
   const [submission, setSubmission] = useState<string>(defaultPreset.submission);
-  const [amountXlm, setAmountXlm] = useState<number>(defaultPreset.amountXlm);
+  const [amountUsdc, setAmountUsdc] = useState<number>(defaultPreset.amountUsdc);
   const [beneficiary, setBeneficiary] = useState<string>(TESTNET_DEPLOYER_ADDRESS);
   const [rubricHashHex, setRubricHashHex] = useState<string>("");
 
@@ -174,7 +174,7 @@ export function AiArbiterPanel({
     setSelectedPresetId(preset.id);
     setRubric(preset.rubric);
     setSubmission(preset.submission);
-    setAmountXlm(preset.amountXlm);
+    setAmountUsdc(preset.amountUsdc);
     setArbiterMode(preset.expectedVerdict === "REJECT" ? "bribed" : "honest");
   };
 
@@ -209,9 +209,9 @@ export function AiArbiterPanel({
       setErrorMessage("Enter a valid Stellar Testnet beneficiary address (G... or C...).");
       return;
     }
-    const stroops = BigInt(Math.round((Number(amountXlm) || 50) * 10_000_000));
+    const stroops = BigInt(Math.round((Number(amountUsdc) || 50) * 10_000_000));
     if (stroops <= 0n) {
-      setErrorMessage("Escrow amount must be greater than 0 XLM.");
+      setErrorMessage("Escrow amount must be greater than 0 USDC.");
       return;
     }
 
@@ -223,7 +223,7 @@ export function AiArbiterPanel({
       setRubricHashHex(hash);
 
       setStatusMessage(
-        `Locking ${formatStroopsToXlm(stroops)} XLM escrow on ai-arbiter (Model Slot #${config.opmlModelSlot})...`,
+        `Locking ${formatUsdcMeter(stroops)} USDC escrow on ai-arbiter (Model Slot #${config.opmlModelSlot})...`,
       );
 
       const { escrowId: newEscrowId, meta } = await invokeArbiterCreateEscrow({
@@ -256,7 +256,7 @@ export function AiArbiterPanel({
         contract: "ai-arbiter",
         contractId: config.aiArbiterId,
         method: "create_escrow",
-        summary: `Escrow #${newEscrowId.toString()} · Locked ${formatStroopsToXlm(stroops)} XLM (Slot #${config.opmlModelSlot})`,
+        summary: `Escrow #${newEscrowId.toString()} · Locked ${formatUsdcMeter(stroops)} USDC (Slot #${config.opmlModelSlot})`,
         status: "SUCCESS",
         txHash: meta.txHash,
         ledger: meta.ledger,
@@ -285,7 +285,7 @@ export function AiArbiterPanel({
 
     const reasoningHash = result.reasoning_hash || result.response_hash;
     setStatusMessage(
-      `Binding DeepSeek-R1-32B verdict (${approveDecision ? "APPROVE" : "REJECT"}) + Poseidon2 trace + ${formatStroopsToXlm(effectiveStakeStroops)} XLM bond to Escrow #${escrowId.toString()}...`,
+      `Binding DeepSeek-R1-32B verdict (${approveDecision ? "APPROVE" : "REJECT"}) + Poseidon2 trace + ${formatUsdcMeter(effectiveStakeStroops)} USDC bond to Escrow #${escrowId.toString()}...`,
     );
 
     const { jobId: newJobId, meta } = await invokeArbiterSubmitVerdict({
@@ -428,7 +428,7 @@ export function AiArbiterPanel({
             stepType: "finalize_honest",
             round: 0,
             label: "finalize_honest",
-            detail: `Job #${boundJobId.toString()} FINALIZED · ${fin.job.stakeXlm} XLM worker bond released`,
+            detail: `Job #${boundJobId.toString()} FINALIZED · ${fin.job.stakeUsdc} USDC worker bond released`,
             lo: 0,
             hi: activeLayers - 1,
             txHash: fin.meta.txHash,
@@ -470,7 +470,7 @@ export function AiArbiterPanel({
         contract: "ai-arbiter",
         contractId: config.aiArbiterId,
         method: "settle_escrow",
-        summary: `Escrow #${escrowId.toString()} → ${settled.escrow.status} (${settled.escrow.amountXlm} XLM)`,
+        summary: `Escrow #${escrowId.toString()} → ${settled.escrow.status} (${settled.escrow.amountUsdc} USDC)`,
         status: "SUCCESS",
         txHash: settled.meta.txHash,
         ledger: settled.meta.ledger,
@@ -683,7 +683,7 @@ export function AiArbiterPanel({
             round: curDispute!.round + 1,
             label: "resolve_single_row_fraud",
             detail: resolved.verdict.fraudProven
-              ? `BRIBED AI CAUGHT at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} ≠ computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → SLASHED ${resolved.verdict.slashedStakeXlm} XLM`
+              ? `BRIBED AI CAUGHT at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} ≠ computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → SLASHED ${resolved.verdict.slashedStakeUsdc} USDC`
               : `HONEST AI PROVEN at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} == computed ${formatSignedQ10(resolved.verdict.computedYQ10)}`,
             lo: resolved.verdict.layerIdx,
             hi: resolved.verdict.layerIdx,
@@ -702,7 +702,7 @@ export function AiArbiterPanel({
           contractId: config.opmlJudgeId,
           method: "resolve_single_row_fraud",
           summary: resolved.verdict.fraudProven
-            ? `BRIBED AI SLASHED · Job #${boundJobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · -${resolved.verdict.slashedStakeXlm} XLM`
+            ? `BRIBED AI SLASHED · Job #${boundJobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · -${resolved.verdict.slashedStakeUsdc} USDC`
             : `HONEST AI VERIFIED · Job #${boundJobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}`,
           status: "SUCCESS",
           txHash: resolved.meta.txHash,
@@ -748,8 +748,8 @@ export function AiArbiterPanel({
         method: "settle_escrow",
         summary:
           settled.escrow.status === "VoidedByFraudProof"
-            ? `Escrow #${escrowId.toString()} VOIDED BY FRAUD PROOF · ${settled.escrow.amountXlm} XLM payout blocked!`
-            : `Escrow #${escrowId.toString()} → ${settled.escrow.status} (${settled.escrow.amountXlm} XLM)`,
+            ? `Escrow #${escrowId.toString()} VOIDED BY FRAUD PROOF · ${settled.escrow.amountUsdc} USDC payout blocked!`
+            : `Escrow #${escrowId.toString()} → ${settled.escrow.status} (${settled.escrow.amountUsdc} USDC)`,
         status: "SUCCESS",
         txHash: settled.meta.txHash,
         ledger: settled.meta.ledger,
@@ -825,7 +825,7 @@ export function AiArbiterPanel({
               title: "01 · Lock Escrow on Stellar",
               sub:
                 escrowId !== null
-                  ? `Escrow #${escrowId.toString()} · ${formatStroopsToXlm(lockedAmountStroops ?? 0n)} XLM locked`
+                  ? `Escrow #${escrowId.toString()} · ${formatUsdcMeter(lockedAmountStroops ?? 0n)} USDC locked`
                   : "create_escrow(creator, beneficiary, slot, amount, rubric_hash)",
             },
             {
@@ -1026,7 +1026,7 @@ export function AiArbiterPanel({
                 htmlFor="arbiter-amount"
                 className="font-mono-data mb-1 block text-[10.5px] font-semibold text-[var(--ink-muted)] uppercase"
               >
-                Escrow Amount (XLM)
+                Escrow Amount (USDC)
               </label>
               <input
                 id="arbiter-amount"
@@ -1034,8 +1034,8 @@ export function AiArbiterPanel({
                 min={1}
                 step={1}
                 disabled={escrowId !== null}
-                value={amountXlm}
-                onChange={(e) => setAmountXlm(Math.max(1, Number(e.target.value) || 1))}
+                value={amountUsdc}
+                onChange={(e) => setAmountUsdc(Math.max(1, Number(e.target.value) || 1))}
                 className="font-mono-data w-full rounded-md border border-[var(--border-strong)] bg-white px-3 py-2 text-[13px] font-bold text-[var(--ink)] disabled:bg-[var(--surface-subtle)]"
               />
             </div>
@@ -1070,12 +1070,12 @@ export function AiArbiterPanel({
                   ) : (
                     <Lock className="h-4 w-4" strokeWidth={2} />
                   )}
-                  <span>Lock {amountXlm} XLM Escrow On-Chain</span>
+                  <span>Lock {amountUsdc} USDC Escrow On-Chain</span>
                 </button>
               ) : (
                 <div className="font-mono-data flex items-center justify-between rounded-md border border-[var(--safe-border)] bg-[var(--safe-bg)] px-3 py-2 text-[12px] font-semibold text-[var(--safe-ink)]">
                   <span>LOCKED #{escrowId.toString()}</span>
-                  <span>{formatStroopsToXlm(lockedAmountStroops ?? 0n)} XLM</span>
+                  <span>{formatUsdcMeter(lockedAmountStroops ?? 0n)} USDC</span>
                 </div>
               )}
             </div>
@@ -1120,7 +1120,7 @@ export function AiArbiterPanel({
                   AI Arbiter Integrity Mode
                 </span>
                 <span className="font-mono-data text-[10px] text-[var(--ink-muted)]">
-                  Bond: {formatStroopsToXlm(effectiveStakeStroops)} XLM
+                  Bond: {formatUsdcMeter(effectiveStakeStroops)} USDC
                 </span>
               </div>
 
@@ -1617,10 +1617,10 @@ export function AiArbiterPanel({
                 </div>
                 <h3 className="mt-0.5 text-[21px] leading-tight font-bold tracking-[-0.02em]">
                   {settledEscrow.record.status === "VoidedByFraudProof"
-                    ? `PAYOUT BLOCKED — VOIDED BY FRAUD PROOF (${settledEscrow.record.amountXlm} XLM PROTECTED)`
+                    ? `PAYOUT BLOCKED — VOIDED BY FRAUD PROOF (${settledEscrow.record.amountUsdc} USDC PROTECTED)`
                     : settledEscrow.record.status === "PaidToBeneficiary"
-                      ? `PAID TO BENEFICIARY (${settledEscrow.record.amountXlm} XLM)`
-                      : `REFUNDED TO CREATOR (${settledEscrow.record.amountXlm} XLM)`}
+                      ? `PAID TO BENEFICIARY (${settledEscrow.record.amountUsdc} USDC)`
+                      : `REFUNDED TO CREATOR (${settledEscrow.record.amountUsdc} USDC)`}
                 </h3>
               </div>
             </div>
@@ -1654,10 +1654,10 @@ export function AiArbiterPanel({
           <div className="p-5">
             <p className="text-[13px] leading-relaxed text-[#E6E2D8]">
               {settledEscrow.record.status === "VoidedByFraudProof"
-                ? `Soroban's Protocol 25 BN254 Poseidon2 fraud judge mathematically caught the bribed 32B AI worker at Layer L${fraudVerdict?.result.layerIdx ?? "?"} Row #${fraudVerdict?.result.rowIdx ?? "?"} (claimed ${formatSignedQ10(fraudVerdict?.result.claimedYQ10 ?? 0)} ≠ computed ${formatSignedQ10(fraudVerdict?.result.computedYQ10 ?? 0)}), slashed its ${fraudVerdict?.result.slashedStakeXlm ?? "10.0000"} XLM bond, and ai-arbiter atomically blocked the ${settledEscrow.record.amountXlm} XLM escrow payout.`
+                ? `Soroban's Protocol 25 BN254 Poseidon2 fraud judge mathematically caught the bribed 32B AI worker at Layer L${fraudVerdict?.result.layerIdx ?? "?"} Row #${fraudVerdict?.result.rowIdx ?? "?"} (claimed ${formatSignedQ10(fraudVerdict?.result.claimedYQ10 ?? 0)} ≠ computed ${formatSignedQ10(fraudVerdict?.result.computedYQ10 ?? 0)}), slashed its ${fraudVerdict?.result.slashedStakeUsdc ?? "10.0000"} USDC bond, and ai-arbiter atomically blocked the ${settledEscrow.record.amountUsdc} USDC escrow payout.`
                 : settledEscrow.record.status === "PaidToBeneficiary"
-                  ? `DeepSeek-R1-32B's audited approval verdict passed optimistic verification on opml-judge (Job #${settledEscrow.record.jobId.toString()} Finalized), and ai-arbiter settled ${settledEscrow.record.amountXlm} XLM to beneficiary ${truncateId(settledEscrow.record.beneficiary, 6, 6)}.`
-                  : `DeepSeek-R1-32B detected rubric violations in the submission and issued VERDICT: REJECT. After Job #${settledEscrow.record.jobId.toString()} finalized on opml-judge, ai-arbiter refunded ${settledEscrow.record.amountXlm} XLM to creator ${truncateId(settledEscrow.record.creator, 6, 6)}.`}
+                  ? `DeepSeek-R1-32B's audited approval verdict passed optimistic verification on opml-judge (Job #${settledEscrow.record.jobId.toString()} Finalized), and ai-arbiter settled ${settledEscrow.record.amountUsdc} USDC to beneficiary ${truncateId(settledEscrow.record.beneficiary, 6, 6)}.`
+                  : `DeepSeek-R1-32B detected rubric violations in the submission and issued VERDICT: REJECT. After Job #${settledEscrow.record.jobId.toString()} finalized on opml-judge, ai-arbiter refunded ${settledEscrow.record.amountUsdc} USDC to creator ${truncateId(settledEscrow.record.creator, 6, 6)}.`}
             </p>
 
             <div className="font-mono-data mt-4 grid grid-cols-1 gap-3 border-t border-white/15 pt-4 text-[11.5px] sm:grid-cols-3">
@@ -1670,7 +1670,7 @@ export function AiArbiterPanel({
               <div>
                 <div className="text-[10px] text-[#9A968A]">ESCROW AMOUNT / LEDGER</div>
                 <div className="mt-0.5 font-semibold text-white">
-                  {settledEscrow.record.amountXlm} XLM · Ledger #
+                  {settledEscrow.record.amountUsdc} USDC · Ledger #
                   {settledEscrow.record.settledLedger.toLocaleString("en-US")}
                 </div>
               </div>

@@ -38,6 +38,8 @@ function checkpoint() {
       jobs: [...jobs],
       vaults: [...vaults],
       claims: [...claims],
+      usdc: [...usdcBalances],
+      classicTxs,
       tx,
       skipped,
     },
@@ -63,7 +65,83 @@ export const fetchAccountBalance = async () => ({
   balanceXlm: "100.00",
   funded: true,
 });
-export const detectFreighter = async () => false;
+
+// Payment token (USDC). Every wallet holds 1,000 USDC unless a test sets
+// `sessionStorage["test-usdc"]` to `{ "<address or *>": units as string | null }` (null = no trustline).
+const usdcOverrides = () => JSON.parse(sessionStorage.getItem("test-usdc") || "{}");
+const usdcBalances = new Map(saved.usdc ?? []);
+/** Every classic transaction submitted, decoded: `{ source, fee, ops: [{ type, ... }] }`. */
+export const classicTxs = saved.classicTxs ?? [];
+function usdcOf(address) {
+  if (usdcBalances.has(address)) return usdcBalances.get(address);
+  const o = usdcOverrides();
+  const v = address in o ? o[address] : "*" in o ? o["*"] : "10000000000";
+  return v === null ? null : BigInt(v);
+}
+export async function fetchPaymentBalance(address) {
+  return usdcOf(address);
+}
+export async function loadSourceAccount(address) {
+  const { Account } = await import("@stellar/stellar-sdk");
+  return new Account(address, "100");
+}
+export async function submitClassicTransaction(signedXdr, config) {
+  const { TransactionBuilder } = await import("@stellar/stellar-sdk");
+  const decoded = TransactionBuilder.fromXDR(signedXdr, config.networkPassphrase);
+  const record = {
+    source: decoded.source,
+    fee: decoded.fee,
+    signatures: decoded.signatures.length,
+    ops: decoded.operations.map((op) => ({
+      type: op.type,
+      ...(op.line ? { asset: `${op.line.code}:${op.line.issuer}` } : {}),
+      ...(op.destination ? { destination: op.destination } : {}),
+      ...(op.sendAsset ? { sendAsset: op.sendAsset.isNative() ? "native" : op.sendAsset.code } : {}),
+      ...(op.sendMax ? { sendMax: op.sendMax } : {}),
+      ...(op.destAsset ? { destAsset: `${op.destAsset.code}:${op.destAsset.issuer}` } : {}),
+      ...(op.destAmount ? { destAmount: op.destAmount, path: op.path.length } : {}),
+    })),
+  };
+  classicTxs.push(record);
+  let balance = usdcOf(decoded.source);
+  for (const op of record.ops) {
+    if (op.type === "changeTrust") balance = balance ?? 0n;
+    if (op.type === "pathPaymentStrictReceive") {
+      if (balance === null) throw new Error("op_no_trust (test ledger)");
+      const [whole, frac = ""] = op.destAmount.split(".");
+      balance += BigInt(whole) * 10_000_000n + BigInt(frac.padEnd(7, "0"));
+    }
+  }
+  usdcBalances.set(decoded.source, balance);
+  return meta().txHash;
+}
+export const readOpmlJudgeStakeConfig = async () => testLedger.judgeStake ?? null;
+
+// Varial (Freighter) stand-in, on only when a test sets `sessionStorage["test-freighter"]` to an address.
+const freighterAddress = () => sessionStorage.getItem("test-freighter");
+export const detectFreighter = async () => !!freighterAddress();
+export async function connectFreighter() {
+  if (!freighterAddress()) throw new Error("No Freighter in this test");
+  return { address: freighterAddress(), network: "TESTNET", networkMatch: true };
+}
+export const verifyFreighterStatus = async (address) => ({
+  connected: !!freighterAddress(),
+  addressMatch: address === freighterAddress(),
+  networkMatch: true,
+  network: "TESTNET",
+});
+/** Each signature a connected wallet was asked for: the user's explicit approval. */
+export const freighterApprovals = [];
+export function createFreighterSigner(address) {
+  return {
+    mode: "freighter",
+    address,
+    signTransactionXdr: async (txXdr) => {
+      freighterApprovals.push(txXdr);
+      return txXdr;
+    },
+  };
+}
 export async function fundWithFriendbot() {
   throw new Error("Unexpected funding in browser test");
 }
@@ -110,7 +188,7 @@ export async function invokeMppOpenChannel({
   config,
   client,
   modelSlot = config.opmlModelSlot,
-  token = config.nativeXlmSacId,
+  token = config.tokenContractId,
   clientEd25519PkHex,
   provider,
   depositStroops,
@@ -138,7 +216,7 @@ export async function invokeMppOpenRelayChannel({
   config,
   client,
   modelSlot = config.opmlModelSlot,
-  token = config.nativeXlmSacId,
+  token = config.tokenContractId,
   clientEd25519PkHex,
   provider,
   depositStroops,
@@ -432,7 +510,7 @@ export async function invokeVaultOpen({ config, clientEd25519PkHex, depositStroo
     vaultId,
     client: signer.address,
     clientEd25519PkHex,
-    token: config.nativeXlmSacId,
+    token: config.tokenContractId,
     totalDeposited: depositStroops,
     availableBalance: depositStroops,
     totalPending: 0n,

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import {
   amount,
   formatHostLabel,
-  formatStroopsToXlm as xlm,
+  formatUsdcMeter as usdc,
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
@@ -18,9 +18,9 @@ import type { Navigation } from "./navigation";
 import "../../styles/vault.css";
 
 /** Rounds down, so the pill never promises more than the vault holds. */
-export function shortXlm(value: bigint) {
+export function shortUsdc(value: bigint) {
   if (value > 0n && value < 100_000n) return "<0.01";
-  const [whole, fraction] = xlm(value).split(".");
+  const [whole, fraction] = usdc(value).split(".");
   return `${whole}.${fraction.slice(0, 2)}`;
 }
 
@@ -57,7 +57,7 @@ export function VaultPill({ vault, nav }: { vault: VaultController; nav: Navigat
   if (!vault.enabled || !vault.loaded) return null;
   const closed = !vault.status || vault.status === "Closed";
   const warning = !closed && !vault.ready;
-  const balance = `${shortXlm(vault.balance)} XLM`;
+  const balance = `${shortUsdc(vault.balance)} USDC`;
   return (
     <button
       className={`sc-vault-pill${warning ? " is-warning" : ""}`}
@@ -67,7 +67,7 @@ export function VaultPill({ vault, nav }: { vault: VaultController; nav: Navigat
           : `Vault · ${balance}${vault.status === "Exiting" ? " · Exiting" : warning ? " · Needs attention" : ""}`
       }
       aria-expanded={nav.panel === "vault"}
-      title={closed ? "Fund once to chat with every model" : `${xlm(vault.balance)} XLM`}
+      title={closed ? "Fund once to chat with every model" : `${usdc(vault.balance)} USDC`}
       onClick={() => nav.show(nav.panel === "vault" ? null : "vault")}
     >
       <Icon
@@ -150,7 +150,7 @@ function AmountField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
       />
-      <span>test XLM</span>
+      <span>test USDC</span>
     </label>
   );
 }
@@ -159,7 +159,7 @@ export function VaultAmount({ value, onChange }: { value: string; onChange: (v: 
   const chosen = parseDeposit(value);
   return (
     <div className="sc-stack">
-      <AmountField label="Vault deposit in test XLM" value={value} onChange={onChange} />
+      <AmountField label="Vault deposit in test USDC" value={value} onChange={onChange} />
       <div className="sc-choices">
         {[2, 5, 10].map((n) => (
           <button
@@ -168,7 +168,7 @@ export function VaultAmount({ value, onChange }: { value: string; onChange: (v: 
             aria-pressed={chosen === BigInt(n) * 10_000_000n}
             onClick={() => onChange(String(n))}
           >
-            {n} XLM
+            {n} USDC
           </button>
         ))}
       </div>
@@ -201,7 +201,7 @@ function Leases({ rows, ledger }: { rows: LeaseRow[]; ledger: number }) {
           </div>
           <div className="sc-split sc-caption">
             <span>
-              {l.spent === undefined ? "Other browser" : xlm(l.spent)} / {xlm(l.cap)} XLM
+              {l.spent === undefined ? "Other browser" : usdc(l.spent)} / {usdc(l.cap)} USDC
             </span>
             <span title={`Ledger ${l.expiryLedger.toLocaleString("en-US")}`}>
               {l.expiryLedger > ledger
@@ -276,7 +276,7 @@ function WithdrawOutcome({ vault, returned }: { vault: VaultController; returned
           {returned ? (
             <>
               <Icon name="check" size={16} />
-              {amount(returned)} XLM returned to your wallet
+              {amount(returned)} USDC returned to your wallet
             </>
           ) : (
             "Nothing can be withdrawn yet."
@@ -285,7 +285,7 @@ function WithdrawOutcome({ vault, returned }: { vault: VaultController; returned
       )}
       {held.length > 0 && (
         <Notice warning>
-          {amount(locked)} XLM is still held for {held.length}{" "}
+          {amount(locked)} USDC is still held for {held.length}{" "}
           {held.length === 1 ? "provider" : "providers"} that may claim it. Withdraw the rest in{" "}
           {waitFor(last - vault.ledger)}.
         </Notice>
@@ -320,7 +320,7 @@ export function VaultDrawer({
   const other = parseDeposit(custom);
   const topUp = async (extra: bigint) => {
     setReturned(undefined);
-    const done = await vault.run(`Adding ${amount(extra)} XLM to your vault…`, async () => {
+    const done = await vault.run(`Adding ${amount(extra)} USDC to your vault…`, async () => {
       await vault.topUpVault(extra);
       return true;
     });
@@ -348,6 +348,11 @@ export function VaultDrawer({
         <p role="alert" className="sc-small sc-gold">
           {vault.error}
         </p>
+      )}
+      {vault.fundsNeeded !== undefined && (
+        <button className="sc-button" disabled={busy} onClick={() => void vault.getTestUsdc()}>
+          Get test USDC
+        </button>
       )}
     </>
   );
@@ -404,7 +409,7 @@ export function VaultDrawer({
             })
           }
         >
-          Fund vault with {first > 0n ? amount(first) : "—"} XLM
+          Fund vault with {first > 0n ? amount(first) : "—"} USDC
           <Icon name="send" size={16} />
         </button>
         {lane}
@@ -427,24 +432,24 @@ export function VaultDrawer({
       </div>
       <div className="sc-vault-balance">
         <h3>
-          {amount(vault.balance)} <small>XLM</small>
+          {amount(vault.balance)} <small>USDC</small>
         </h3>
         <div
           className="sc-vault-bar"
           role="img"
-          aria-label={`${amount(vault.withdrawableNow)} XLM available, ${amount(reserved)} XLM in active leases`}
+          aria-label={`${amount(vault.withdrawableNow)} USDC available, ${amount(reserved)} USDC in active leases`}
         >
           <i style={{ flexGrow: Number(vault.withdrawableNow) / total }} />
           <i className="is-leased" style={{ flexGrow: Number(reserved) / total }} />
         </div>
         <dl>
           <Fact label="Available">
-            <span className="sc-mint">{xlm(vault.withdrawableNow)} XLM</span>
+            <span className="sc-mint">{usdc(vault.withdrawableNow)} USDC</span>
           </Fact>
           <Fact label="Active leases">
-            <span className="sc-gold">{xlm(reserved)} XLM</span>
+            <span className="sc-gold">{usdc(reserved)} USDC</span>
           </Fact>
-          {spent > 0n && <Fact label="Spent, not yet claimed">{xlm(spent)} XLM</Fact>}
+          {spent > 0n && <Fact label="Spent, not yet claimed">{usdc(spent)} USDC</Fact>}
         </dl>
       </div>
       {vault.online === false && vault.status === "Active" && (
@@ -472,11 +477,11 @@ export function VaultDrawer({
               <button
                 key={n}
                 type="button"
-                aria-label={`Add ${n} XLM`}
+                aria-label={`Add ${n} USDC`}
                 disabled={disabled}
                 onClick={() => void topUp(BigInt(n) * 10_000_000n)}
               >
-                +{n} XLM
+                +{n} USDC
               </button>
             ))}
           </div>
@@ -489,7 +494,7 @@ export function VaultDrawer({
             >
               <Icon name="returned" size={16} />
               {payout > 0n || !vault.balance
-                ? `Withdraw ${amount(payout)} XLM`
+                ? `Withdraw ${amount(payout)} USDC`
                 : "Ask providers again"}
             </button>
           )}
@@ -498,7 +503,7 @@ export function VaultDrawer({
               Another amount
               <Icon name="down" size={15} />
             </summary>
-            <AmountField label="Custom amount in test XLM" value={custom} onChange={setCustom} />
+            <AmountField label="Custom amount in test USDC" value={custom} onChange={setCustom} />
             <div className="sc-row sc-flex">
               <button
                 type="button"
@@ -577,10 +582,10 @@ export function VaultReceipt({
       </div>
       <div className="sc-ticket">
         <h3>
-          {xlm(receipt.turn_amount_stroops)} <small>XLM</small>
+          {usdc(receipt.turn_amount_stroops)} <small>USDC</small>
         </h3>
         <p>
-          {turn.tokens} tokens at {xlm(payment.price)} XLM each{receipt.stopped ? " · Stopped" : ""}{" "}
+          {turn.tokens} tokens at {usdc(payment.price)} USDC each{receipt.stopped ? " · Stopped" : ""}{" "}
           · {model}
         </p>
       </div>
@@ -622,7 +627,7 @@ export function VaultReceipt({
               <span className="sc-mint">Acknowledged</span>
             </div>
             <p>
-              It covers {xlm(voucher.cumulativeAmount)} XLM in total on lease #
+              It covers {usdc(voucher.cumulativeAmount)} USDC in total on lease #
               {String(payment.leaseId)}, across every chat with this provider.
             </p>
             <details className="sc-disclosure" open={nav.panel === "vouchers"}>
@@ -672,9 +677,9 @@ export function VaultDispute({ chat, nav }: { chat: ChatController; nav: Navigat
           : `Challenge layer ${receipt.tampered_layer}, row ${receipt.tampered_row} on Stellar. A provider makes one claim per lease, so proving this mismatch cancels payment for every reply on lease #${payment.leaseId}.`}
       </p>
       <dl>
-        <Fact label="Reply cost">{xlm(receipt.turn_amount_stroops)} XLM</Fact>
+        <Fact label="Reply cost">{usdc(receipt.turn_amount_stroops)} USDC</Fact>
         <Fact label={dispute?.result ? "Returned to vault" : "Return if proven"}>
-          <span className="sc-mint">{xlm(refund)} XLM</span>
+          <span className="sc-mint">{usdc(refund)} USDC</span>
         </Fact>
         {dispute && <Fact label="Dispute steps confirmed">{dispute.rounds.length}</Fact>}
       </dl>

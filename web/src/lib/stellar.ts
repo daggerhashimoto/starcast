@@ -3,6 +3,7 @@ import {
   DEFAULT_NETWORK_PASSPHRASE,
   TESTNET_DEPLOYER_ADDRESS,
   formatStroopsToXlm,
+  formatUsdcMeter,
 } from "../config/contracts";
 import { loadStellarSdk, type StellarSdkModule } from "./stellarSdk";
 import { sha256Bytes } from "./strkey";
@@ -557,7 +558,7 @@ async function executeCall<T>(params: {
   } catch {
     throw new SorobanContractError({
       message:
-        "Wallet account is not yet funded on Stellar Testnet. Click 'Fund 10,000 XLM' in the top bar first.",
+        "Wallet account is not yet funded on Stellar Testnet. Open the wallet menu and fund it with test XLM and USDC first.",
       contract: params.contract,
     });
   }
@@ -862,7 +863,7 @@ function parseTransferReceipt(raw: unknown): TransferReceipt {
     sender: String(obj?.sender ?? ""),
     recipient: String(obj?.recipient ?? ""),
     amountStroops,
-    amountXlm: formatStroopsToXlm(amountStroops),
+    amountUsdc: formatUsdcMeter(amountStroops),
     memoText: textDecoder.decode(memoBytes),
     classId,
     label: classIdToLabel(classId),
@@ -998,15 +999,15 @@ export async function invokeVaultSafeTransfer(params: {
   config: ContractConfig;
   sender: string;
   recipient: string;
-  amountXlm: number;
+  amountUsdc: number;
   memo: string;
   mode: "simulate" | "onchain";
   signer?: WalletSigner | null;
 }): Promise<{ receipt: TransferReceipt; meta: ExecutionMeta }> {
-  const amountStroops = BigInt(Math.round(params.amountXlm * 10_000_000));
+  const amountStroops = BigInt(Math.round(params.amountUsdc * 10_000_000));
   if (amountStroops <= 0n) {
     throw new SorobanContractError({
-      message: "InvalidAmount (Error #4): Transfer amount must be greater than 0 XLM.",
+      message: "InvalidAmount (Error #4): Transfer amount must be greater than 0 USDC.",
       contract: "guarded-vault",
       code: 4,
       codeName: "InvalidAmount",
@@ -1178,7 +1179,7 @@ function parseOpmlModelConfig(raw: unknown): OpmlModelConfig {
     quantScheme: toNumber(obj?.quant_scheme),
     modelWeightsRootHex: bytesToHex(rootBytes),
     minStakeStroops,
-    minStakeXlm: formatStroopsToXlm(minStakeStroops),
+    minStakeUsdc: formatUsdcMeter(minStakeStroops),
     admin: obj?.admin ? String(obj.admin) : undefined,
   };
 }
@@ -1194,7 +1195,7 @@ function parseOpmlJob(raw: unknown): OpmlJob {
     responseHashHex: bytesToHex(toUint8Array(obj?.response_hash)),
     traceRootHex: bytesToHex(toUint8Array(obj?.trace_root)),
     stakeStroops,
-    stakeXlm: formatStroopsToXlm(stakeStroops),
+    stakeUsdc: formatUsdcMeter(stakeStroops),
     status: parseOpmlJobStatus(obj?.status),
     createdLedger: toNumber(obj?.created_ledger),
   };
@@ -1229,7 +1230,7 @@ function parseOpmlFraudVerdict(raw: unknown): OpmlFraudVerdict {
     computedYQ10: toNumber(obj?.computed_y_q10),
     fraudProven: Boolean(obj?.fraud_proven),
     slashedStakeStroops,
-    slashedStakeXlm: formatStroopsToXlm(slashedStakeStroops),
+    slashedStakeUsdc: formatUsdcMeter(slashedStakeStroops),
   };
 }
 
@@ -1250,6 +1251,37 @@ export async function probeOpmlJudgeConfig(
     parser: parseOpmlModelConfig,
   });
   return res.value;
+}
+
+/**
+ * OpML Judge: get_config() -> the token stakes and bonds are paid in, and the challenger bond.
+ * Null when it cannot be read (an older judge without `get_config`, or RPC trouble); the judge
+ * still enforces both on-chain.
+ */
+export async function readOpmlJudgeStakeConfig(
+  config: ContractConfig,
+  sourceAddress?: string | null,
+): Promise<{ stakeToken: string; challengerBond: bigint } | null> {
+  try {
+    const res = await simulateCall({
+      config,
+      contract: "opml-judge",
+      contractId: config.opmlJudgeId,
+      method: "get_config",
+      args: [],
+      sourceAddress,
+      parser: (raw: unknown) => {
+        const o = (raw ?? {}) as Record<string, unknown>;
+        return {
+          stakeToken: typeof o.stake_token === "string" ? o.stake_token : "",
+          challengerBond: toBigInt(o.challenger_bond ?? 0),
+        };
+      },
+    });
+    return res.value;
+  } catch {
+    return null;
+  }
 }
 
 /** OpML Judge v2: submit_inference(worker, model_slot, prompt_hash, response_hash, trace_root, stake) -> u64 */
@@ -1464,7 +1496,7 @@ export async function invokeOpmlGetChallengerRewards(params: {
   config: ContractConfig;
   challenger: string;
   sourceAddress?: string | null;
-}): Promise<{ rewardsStroops: bigint; rewardsXlm: string; meta: ExecutionMeta }> {
+}): Promise<{ rewardsStroops: bigint; rewardsUsdc: string; meta: ExecutionMeta }> {
   const res = await simulateCall({
     config: params.config,
     contract: "opml-judge",
@@ -1476,7 +1508,7 @@ export async function invokeOpmlGetChallengerRewards(params: {
   });
   return {
     rewardsStroops: res.value,
-    rewardsXlm: formatStroopsToXlm(res.value),
+    rewardsUsdc: formatUsdcMeter(res.value),
     meta: res.meta,
   };
 }
@@ -1525,7 +1557,7 @@ function parseEscrowRecord(raw: unknown): EscrowRecord {
     beneficiary: String(obj?.beneficiary ?? ""),
     modelSlot: toNumber(obj?.model_slot),
     amountStroops,
-    amountXlm: formatStroopsToXlm(amountStroops),
+    amountUsdc: formatUsdcMeter(amountStroops),
     rubricHashHex: bytesToHex(toUint8Array(obj?.rubric_hash)),
     status: parseEscrowStatus(obj?.status),
     jobId: toBigInt(obj?.job_id ?? 0),
@@ -1740,7 +1772,7 @@ function parseMppStreamChannel(raw: unknown): MppStreamChannelRecord {
     modelSlot: toNumber(obj?.model_slot),
     tier: parseMppChannelTier(obj?.tier),
     depositStroops,
-    depositXlm: formatStroopsToXlm(depositStroops),
+    depositUsdc: formatUsdcMeter(depositStroops),
     pricePerTokenStroops: toBigInt(obj?.price_per_token ?? 0),
     challengeWindowLedgers: toNumber(obj?.challenge_window_ledgers),
     expiryLedger: toNumber(obj?.expiry_ledger),
@@ -1748,7 +1780,7 @@ function parseMppStreamChannel(raw: unknown): MppStreamChannelRecord {
     status: parseMppChannelStatus(obj?.status),
     claimedTokens: toBigInt(obj?.claimed_tokens ?? 0),
     claimedAmountStroops,
-    claimedAmountXlm: formatStroopsToXlm(claimedAmountStroops),
+    claimedAmountUsdc: formatUsdcMeter(claimedAmountStroops),
     voucherSeq: toBigInt(obj?.voucher_seq ?? 0),
     opmlJobId: toBigInt(obj?.opml_job_id ?? 0),
     closeInitiatedLedger: toNumber(obj?.close_initiated_ledger),
@@ -1807,7 +1839,7 @@ export async function invokeMppOpenChannel(params: {
       addressScVal(params.client),
       bytesHexScVal(params.clientEd25519PkHex),
       addressScVal(params.provider),
-      addressScVal(params.token ?? params.config.nativeXlmSacId),
+      addressScVal(params.token ?? params.config.tokenContractId),
       u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
       i128ScVal(params.depositStroops),
       i128ScVal(params.pricePerTokenStroops),
@@ -1843,7 +1875,7 @@ export async function invokeMppOpenRelayChannel(params: {
       addressScVal(params.client),
       bytesHexScVal(params.clientEd25519PkHex),
       addressScVal(params.provider),
-      addressScVal(params.token ?? params.config.nativeXlmSacId),
+      addressScVal(params.token ?? params.config.tokenContractId),
       i128ScVal(params.depositStroops),
       i128ScVal(params.pricePerTokenStroops),
       u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
@@ -2156,7 +2188,7 @@ export async function invokeVaultOpen(params: {
     ...vaultTarget(params.config, "open_vault", [
       addressScVal(params.signer.address),
       bytesHexScVal(params.clientEd25519PkHex),
-      addressScVal(params.config.nativeXlmSacId),
+      addressScVal(params.config.tokenContractId),
       i128ScVal(params.depositStroops),
       u32ScVal(params.challengeWindowLedgers ?? 20),
     ]),

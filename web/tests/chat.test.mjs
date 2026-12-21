@@ -20,10 +20,15 @@ import {
   waitForSheetMotion,
 } from "./helpers.mjs";
 
+// Rates are units of 1e-7 USDC per token, so a price per 1M tokens is `units / 10` USDC, with no
+// exchange rate in between.
+const usdPer1M = (units) => `$${(units / 10).toFixed(2)}`;
+const usdcPer1M = (units) => `${units / 10} USDC / 1M`;
+
 const answer = [
   "A Stellar payment channel lets you **pay for a whole conversation with one deposit**. You don’t need to approve a transaction for every token.",
-  "1. **Open** a channel with 2 test XLM.\n2. **Stream** the answer. Your wallet signs vouchers as tokens arrive.\n3. **Settle** when you’re done. The provider gets paid and the rest returns to you.",
-  "At 0.0001 XLM per token, a 500-token reply costs **0.05 XLM**. You’d have 1.95 XLM left for follow-ups.",
+  "1. **Open** a channel with 2 test USDC.\n2. **Stream** the answer. Your wallet signs vouchers as tokens arrive.\n3. **Settle** when you’re done. The provider gets paid and the rest returns to you.",
+  "At 0.0001 USDC per token, a 500-token reply costs **0.05 USDC**. You’d have 1.95 USDC left for follow-ups.",
 ].join("\n\n");
 
 test("opens once, renders the stream, keeps context and settles the channel", async (t) => {
@@ -36,7 +41,7 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   const prompt = await input(page).inputValue();
   await input(page).press("Enter");
   assert.equal(gateway.challenges.length, 0);
-  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await dialog(page).getByText("0.0512 USDC").waitFor();
   await approve(page);
   await button(page, "Stop").waitFor();
   await received(page);
@@ -282,12 +287,12 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   server.state.price = 1500;
   await send(page, "Review this rate");
   await dialog(page).getByText("The token rate changed").waitFor();
-  await dialog(page).getByText("0.0768 XLM").waitFor();
+  await dialog(page).getByText("0.0768 USDC").waitFor();
   assert.equal(await input(page).inputValue(), "Review this rate");
   assert.equal(server.state.streams.length, 0);
   assert.equal(server.state.vouchers.length, 0);
   await button(dialog(page), "Review cost").click();
-  await dialog(page).getByText("0.00015 XLM").waitFor();
+  await dialog(page).getByText("0.00015 USDC").waitFor();
   assert.equal(server.state.challenges.length, 1);
   server.state.wrongHash = true;
   await approve(page);
@@ -400,12 +405,16 @@ test("Models & pricing compares independent million-token rates without touching
   const large = cards.getByRole("button", { name: /^Qwen3 30B/ });
   const small = cards.getByRole("button", { name: /^Qwen3 14B/ });
   await input(page).fill("A draft for either model");
-  await button(page, "Free test XLM. No card needed.").click();
+  await button(page, "Free test USDC. No card needed.").click();
   assert.ok(await pane.evaluate((el) => el === document.activeElement));
-  await pane.getByText("USD per 1M tokens").waitFor();
+  await pane.getByText("USDC per 1M tokens").waitFor();
   assert.equal(await pane.getByRole("slider").count(), 0);
   assert.doesNotMatch(await pane.innerText(), /per reply|replies|example reply/i);
-  assert.deepEqual(await large.locator(".sc-rates b").allTextContents(), ["$0.00", "$25.00", "$0.00"]);
+  assert.deepEqual(await large.locator(".sc-rates b").allTextContents(), [
+    "$0.00",
+    usdPer1M(server.state.price),
+    "$0.00",
+  ]);
   await small.getByText("Needs provider").waitFor();
   await small.getByText("No provider quote").waitFor();
   assert.doesNotMatch(await small.innerText(), /\$/);
@@ -419,15 +428,15 @@ test("Models & pricing compares independent million-token rates without touching
   await button(dialog(page), "Save URL").click();
   await dialog(page).getByText("Custom URL").waitFor();
   await button(dialog(page), "Done").click();
-  await small.getByText("$37.50").waitFor();
+  await small.getByText(usdPer1M(server.state.slot4Price)).waitFor();
   assert.equal(await small.getByText("$0.00", { exact: true }).count(), 1);
   assert.equal(await cards.getByRole("button", { name: /^Qwen3 14B.*Cached input Unavailable/ }).count(), 1);
-  await large.getByText("$25.00").waitFor();
+  await large.getByText(usdPer1M(server.state.price)).waitFor();
   await large.getByText("20,000 output tokens", { exact: true }).waitFor();
   await small.getByText("13,333 output tokens", { exact: true }).waitFor();
-  await pane.getByText("150 XLM / 1M").waitFor();
-  await button(pane, "Chat budget · 2 XLM").click();
-  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await pane.getByText(usdcPer1M(server.state.slot4Price)).waitFor();
+  await button(pane, "Chat budget · 2 USDC").click();
+  await dialog(page).getByLabel("Deposit in test USDC").fill("0.00025");
   await button(dialog(page), "Apply deposit").click();
   await large.getByText("2 output tokens", { exact: true }).waitFor();
   await small.getByText("1 output token", { exact: true }).waitFor();
@@ -435,7 +444,7 @@ test("Models & pricing compares independent million-token rates without touching
   assert.equal(await input(page).inputValue(), "A draft for either model");
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
   await button(page, "Review cost").click();
-  await dialog(page).getByText("0.00025 test XLM deposit").waitFor();
+  await dialog(page).getByText("0.00025 test USDC deposit").waitFor();
   await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
   assert.equal(server.state.challenges.length, 0);
   assert.equal((await ledger(page)).opens, 0);
@@ -449,10 +458,12 @@ test("Starcast catalog prices are labeled and cannot enable checkout while the p
   await button(page, "Rate unavailable").waitFor();
   await button(page, "Models & pricing").click();
   const pane = page.getByRole("region", { name: "Models & pricing" });
+  const { MODEL_CATALOG } = await server.loadModule("/src/config/models.ts");
+  const list = MODEL_CATALOG[0].listPriceStroops;
   assert.equal(await pane.getByText("Offline · List price").count(), 2);
-  assert.equal(await pane.getByText("$25.00", { exact: true }).count(), 2);
+  assert.equal(await pane.getByText(usdPer1M(list), { exact: true }).count(), 2);
   assert.equal(await pane.getByRole("button", { name: /^Use Qwen/ }).count(), 0);
-  assert.equal(await pane.getByText("100 XLM / 1M").count(), 2);
+  assert.equal(await pane.getByText(usdcPer1M(list)).count(), 2);
   await button(page.getByRole("navigation", { name: "Explore Starcast" }), "Chat").click();
   await input(page).fill("Keep the draft while offline");
   assert.ok(await button(page, "Review cost").isDisabled());
@@ -465,29 +476,32 @@ test("Starcast rates keep a single live model separate from the other model’s 
   const { DEFAULT_OPML_WORKER_URL } = await server.loadModule("/src/config/contracts.ts");
   await page.route(DEFAULT_OPML_WORKER_URL + "/**", (route) =>
     route.fulfill({
-      json: { ...SLOT_4_MODEL, ready: true, price_per_token_stroops: 1200, xlm_usd_rate: 0.2 },
+      json: { ...SLOT_4_MODEL, ready: true, price_per_token_stroops: 1200 },
     }),
   );
+  const { MODEL_CATALOG } = await server.loadModule("/src/config/models.ts");
+  const list = usdPer1M(MODEL_CATALOG[0].listPriceStroops);
   await page.goto(server.origin);
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
   await button(page, "Models & pricing").tap();
   const pane = page.getByRole("region", { name: "Models & pricing" });
   const live = pane.getByRole("button", { name: /^Qwen3 14B Ready/ });
   const listed = pane.getByRole("button", { name: /^Qwen3 30B Needs provider · List price/ });
-  await live.getByText("$24.00").waitFor();
-  await listed.getByText("$25.00").waitFor();
+  await live.getByText(usdPer1M(1200)).waitFor();
+  await listed.getByText(list).waitFor();
   await button(pane, "Use Qwen3 14B").waitFor();
   await listed.tap();
   await button(pane, "Choose provider").waitFor();
-  await live.getByText("$24.00").waitFor();
-  await listed.getByText("$25.00").waitFor();
+  await live.getByText(usdPer1M(1200)).waitFor();
+  await listed.getByText(list).waitFor();
   await fits(page);
   assert.equal(server.state.challenges.length, 0);
 });
 
-test("model rates use the provider reference and cache policy without changing token billing", async (t) => {
+test("model rates are USDC per 1M tokens with no exchange rate, and keep the cache policy", async (t) => {
   const page = await visit(t, 390, 844, () => {
     Object.assign(server.state.model, {
+      // A host from before the move to USDC sent an XLM rate. It must not change any price.
       xlm_usd_rate: 0.2,
       price_per_token_stroops: 37,
       supports_prompt_caching: false,
@@ -496,11 +510,11 @@ test("model rates use the provider reference and cache policy without changing t
   await button(page, "Models & pricing").tap();
   const pane = page.getByRole("region", { name: "Models & pricing" });
   const card = pane.getByRole("button", { name: /^Qwen3 30B/ });
-  await card.getByText("$0.74").waitFor();
+  await card.getByText(usdPer1M(37)).waitFor();
   await card.getByText("Unavailable", { exact: true }).waitFor();
-  await pane.getByText(/\$0.20 per XLM/).waitFor();
-  await card.getByText("3.7 XLM / 1M").waitFor();
+  await card.getByText(usdcPer1M(37)).waitFor();
   await card.getByText("540,540 output tokens").waitFor();
+  assert.doesNotMatch(await pane.innerText(), /XLM|Estimates use|per USD/);
   assert.equal(server.state.challenges.length, 0);
   await fits(page);
 });
@@ -514,13 +528,13 @@ test("model rates reflect a revised checkout price instead of the original provi
   await dialog(page).waitFor({ state: "detached" });
   await button(page, "Models & pricing").click();
   const pane = page.getByRole("region", { name: "Models & pricing" });
-  await pane.getByText("$30.00").waitFor();
-  assert.equal(await pane.getByText("$25.00").count(), 0);
+  await pane.getByText(usdPer1M(1200)).waitFor();
+  assert.equal(await pane.getByText(usdPer1M(1000)).count(), 0);
   // Browsing the other card must not resurrect the superseded price.
   await pane.getByRole("button", { name: /^Qwen3 14B/ }).click();
-  await pane.getByText("$30.00").waitFor();
+  await pane.getByText(usdPer1M(1200)).waitFor();
   await pane.getByRole("button", { name: /^Qwen3 30B/ }).click();
-  await pane.getByText("$30.00").waitFor();
+  await pane.getByText(usdPer1M(1200)).waitFor();
   assert.equal(server.state.challenges.length, 1);
   assert.equal((await ledger(page)).opens, 0);
 });
@@ -534,7 +548,7 @@ test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay sepa
   await page.keyboard.press("Home");
   await input(page).waitFor();
   await page.keyboard.press("ArrowRight");
-  await button(page, "Chat budget · 2 XLM").focus();
+  await button(page, "Chat budget · 2 USDC").focus();
   await page.keyboard.press("Escape");
   await input(page).waitFor();
   assert.ok(await input(page).evaluate((el) => el === document.activeElement));
@@ -627,7 +641,7 @@ test("a provider without a valid quote stays unavailable until retry restores pr
   await page.unroute("**/api/mpp/info");
   await button(page, "Retry connection").click();
   await button(page, "Review cost").click();
-  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await dialog(page).getByText("0.0512 USDC").waitFor();
   await dialog(page).getByText("Keep this draft while pricing is unavailable.").waitFor();
   assert.equal(server.state.challenges.length, 0);
   assert.equal((await ledger(page)).opens, 0);
@@ -690,8 +704,8 @@ test("Use in code copies the budget and reply limit without the draft or provide
   const page = await visit(t, 390, 844);
   const draft = "A draft for the browser only";
   await input(page).fill(draft);
-  await button(page, "2 XLM budget").tap();
-  await button(dialog(page), "5 XLM").tap();
+  await button(page, "2 USDC budget").tap();
+  await button(dialog(page), "5 USDC").tap();
   await button(dialog(page), "Apply deposit").tap();
   await button(page, "Chat settings").tap();
   await dialog(page).getByLabel("Reply limit").fill("73");
@@ -781,10 +795,10 @@ test("Orbit follows the active channel and preserves the draft and current conve
   await input(page).fill(question);
   await button(orbit, "Chat").press("ArrowRight");
   assert.ok(await button(orbit, "Models & pricing").evaluate((el) => el === document.activeElement));
-  await button(page, "Chat budget · 2 XLM").click();
-  await button(dialog(page), "5 XLM").click();
+  await button(page, "Chat budget · 2 USDC").click();
+  await button(dialog(page), "5 USDC").click();
   await button(dialog(page), "Apply deposit").click();
-  await button(page, "Chat budget · 5 XLM").waitFor();
+  await button(page, "Chat budget · 5 USDC").waitFor();
   await page.getByText("50,000 output tokens", { exact: true }).waitFor();
   await button(page, "Use Qwen3 30B").click();
   assert.equal(await input(page).inputValue(), question);
@@ -820,8 +834,8 @@ test("compact Orbit keeps the send button in reach and opens only one panel at a
   }
   await button(nav, "Models & pricing").tap();
   assert.equal(await dialog(page).count(), 0);
-  await button(page, "Chat budget · 2 XLM").tap();
-  await dialog(page).getByLabel("Deposit in test XLM").waitFor();
+  await button(page, "Chat budget · 2 USDC").tap();
+  await dialog(page).getByLabel("Deposit in test USDC").waitFor();
   assert.equal(await page.locator("dialog[open]").count(), 1);
   await button(dialog(page), "Apply deposit").tap();
   assert.equal(await dialog(page).count(), 0);
@@ -885,9 +899,9 @@ test("the first send survives a mid-transition rotation without a duplicate comp
   await button(dialog(page), "Change deposit").tap();
   await dialog(page).getByText("Change deposit", { exact: true }).waitFor();
   await waitForSheetMotion(page);
-  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "5 USDC").tap();
   await button(dialog(page), "Apply deposit").tap();
-  await dialog(page).getByText("5 test XLM deposit").waitFor();
+  await dialog(page).getByText("5 test USDC deposit").waitFor();
   await waitForSheetMotion(page);
   const animation = await dialog(page).evaluate(async (el) => {
     const begin = document.querySelector(".sc-home .sc-glass").getBoundingClientRect();
@@ -964,10 +978,10 @@ test("the developer starter shows the reply maximum before the shared budget", a
   await dialog(page)
     .getByText(/Use Python/)
     .waitFor();
-  const cap = dialog(page).getByText("0.0512 XLM", { exact: true });
-  const deposit = dialog(page).getByText("2 test XLM deposit", { exact: true });
+  const cap = dialog(page).getByText("0.0512 USDC", { exact: true });
+  const deposit = dialog(page).getByText("2 test USDC deposit", { exact: true });
   assert.ok((await cap.boundingBox()).y < (await deposit.boundingBox()).y);
-  await dialog(page).getByText("512 tokens × 0.0001 XLM · Network fees extra").waitFor();
+  await dialog(page).getByText("512 tokens × 0.0001 USDC · Network fees extra").waitFor();
   await button(dialog(page), "Edit message").click();
   assert.match(await input(page).inputValue(), /Use Python/);
   assert.equal((await ledger(page)).opens, 0);
@@ -978,20 +992,20 @@ test("the budget stays legible on narrow desktops and small phones", async (t) =
   const page = await visit(t);
   const budget = page.locator(".sc-deposit");
   await page.evaluate(() => document.fonts.ready);
-  assert.equal(await budget.innerText(), "2 XLM budget");
+  assert.equal(await budget.innerText(), "2 USDC budget");
   for (const width of [1191, 901, 390, 320]) {
     await page.setViewportSize({ width, height: width <= 390 ? 568 : 720 });
     await fits(page);
   }
-  assert.equal(await budget.innerText(), "2 XLM");
+  assert.equal(await budget.innerText(), "2 USDC");
   await budget.click();
-  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await dialog(page).getByLabel("Deposit in test USDC").fill("0.00025");
   await button(dialog(page), "Apply deposit").click();
-  assert.equal(await budget.innerText(), "0.00025 XLM");
+  assert.equal(await budget.innerText(), "0.00025 USDC");
   await fits(page);
   await review(page);
-  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
-  await button(dialog(page), "Lock 0.00025 XLM & send").click({ trial: true });
+  await dialog(page).getByText("0.0002 USDC", { exact: true }).waitFor();
+  await button(dialog(page), "Lock 0.00025 USDC & send").click({ trial: true });
   assert.equal((await ledger(page)).opens, 0);
   assert.equal(server.state.challenges.length, 0);
 });
@@ -1003,15 +1017,15 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   assert.ok(await button(dialog(page), "Apply settings").isDisabled());
   await dialog(page).getByLabel("Reply limit").fill("128");
   await dialog(page)
-    .getByText(/Up to 0.0128 XLM/)
+    .getByText(/Up to 0.0128 USDC/)
     .waitFor();
   await button(dialog(page), "Cancel").tap();
   await review(page);
   await dialog(page).getByText("512 tokens").waitFor();
   await button(dialog(page), "Change deposit").tap();
-  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "5 USDC").tap();
   await page.keyboard.press("Escape");
-  await dialog(page).getByText("2 test XLM deposit").waitFor();
+  await dialog(page).getByText("2 test USDC deposit").waitFor();
   await button(dialog(page), "Back").tap();
   assert.equal((await ledger(page)).opens, 0);
   assert.equal(await input(page).inputValue(), "My first question");
@@ -1022,11 +1036,11 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   await button(page, "Review cost").tap();
   await dialog(page).getByText("128 tokens").waitFor();
   await button(dialog(page), "Change deposit").tap();
-  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00000001");
+  await dialog(page).getByLabel("Deposit in test USDC").fill("0.00000001");
   assert.ok(await button(dialog(page), "Apply deposit").isDisabled());
-  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await dialog(page).getByLabel("Deposit in test USDC").fill("0.00025");
   await button(dialog(page), "Apply deposit").tap();
-  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await dialog(page).getByText("0.0002 USDC", { exact: true }).waitFor();
   await dialog(page).getByText("This deposit covers 2 of 128 tokens.").waitFor();
   assert.equal(server.state.challenges.length, 0);
   server.state.reply = "One two three four";
@@ -1052,7 +1066,7 @@ test("a failed provider sync retries the confirmed deposit without a duplicate t
   await button(page, "Top up").click();
   await button(dialog(page), "Confirm top-up").click();
   await dialog(page).getByRole("alert").waitFor();
-  await dialog(page).getByText("2 XLM added on Stellar").waitFor();
+  await dialog(page).getByText("2 USDC added on Stellar").waitFor();
   assert.equal((await ledger(page)).topUps, 1);
   await page.keyboard.press("Escape");
   await input(page).fill("Draft while syncing");
@@ -1116,7 +1130,7 @@ test("paused settlement resumes after the last confirmed step and records the re
   await button(page, "Open chats and navigation").click();
   await button(dialog(page), "Activity").click();
   await dialog(page)
-    .getByText(/Settled · 1.9998 XLM returned/)
+    .getByText(/Settled · 1.9998 USDC returned/)
     .waitFor();
   await dialog(page).getByText("Reply 1 · 2 tokens").waitFor();
   await dialog(page).getByText("Settled the channel").click();
@@ -1162,24 +1176,24 @@ test("receipt costs are per reply and only the latest signature can be checked",
     .click();
   await button(dialog(page), "Reply 1").waitFor();
   await dialog(page)
-    .getByText(/last one covers 0.0002 XLM/)
+    .getByText(/last one covers 0.0002 USDC/)
     .waitFor();
   await button(dialog(page), "See all 2 channel vouchers").click();
   await dialog(page).getByText("2 signatures").waitFor();
   await page.locator(".sc-receipt").first().click();
   assert.ok(await dialog(page).evaluate((node) => !node.matches(":modal")));
-  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await dialog(page).getByText("0.0002 USDC", { exact: true }).waitFor();
   assert.equal(await button(dialog(page), "Check signature").count(), 0);
   await page.locator(".sc-receipt").last().click();
-  await dialog(page).getByText("0.0003 XLM", { exact: true }).waitFor();
+  await dialog(page).getByText("0.0003 USDC", { exact: true }).waitFor();
   await button(dialog(page), "Check signature").click();
   await dialog(page).getByText("Signature valid").waitFor();
   await button(dialog(page), "Hashes and vouchers").click();
   await dialog(page)
-    .getByText(/last one covers 0.0005 XLM/)
+    .getByText(/last one covers 0.0005 USDC/)
     .waitFor();
   await dialog(page)
-    .getByText(/This reply cost 0.0003 XLM/)
+    .getByText(/This reply cost 0.0003 USDC/)
     .waitFor();
   const hashes = button(dialog(page), "View hashes");
   assert.equal(await hashes.getAttribute("aria-expanded"), "false");
@@ -1243,7 +1257,7 @@ test("empty drafts, affordable limits and the zero-return settlement on a small 
   await button(dialog(page), "Show full message").click();
   await button(dialog(page), "Show less").click();
   await button(dialog(page), "Change deposit").click();
-  await dialog(page).getByLabel("Deposit in test XLM").fill("0.01");
+  await dialog(page).getByLabel("Deposit in test USDC").fill("0.01");
   await button(dialog(page), "Apply deposit").click();
   await dialog(page).getByText("100 tokens", { exact: true }).waitFor();
   server.state.reply = "An answer about channels. ".repeat(50);
@@ -1256,7 +1270,7 @@ test("empty drafts, affordable limits and the zero-return settlement on a small 
   await button(page, "Settle").tap();
   await button(dialog(page), "Settle channel").tap();
   await page.getByText("Channel settled", { exact: true }).waitFor();
-  await page.getByRole("heading", { name: "0.0100 XLM paid" }).waitFor();
+  await page.getByRole("heading", { name: "0.0100 USDC paid" }).waitFor();
   await fits(page);
 });
 
@@ -1346,7 +1360,7 @@ test("regeneration and continuation preview costs and preserve drafts and signed
   await received(page);
   await input(page).fill("Still composing");
   await button(page, "Regenerate").click();
-  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await dialog(page).getByText("0.0512 USDC").waitFor();
   assert.equal(server.state.streams.length, 1);
   server.state.reply = "New version";
   await button(dialog(page), "Regenerate reply").click();
@@ -1729,7 +1743,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   assert.equal(await button(page, "Review cost").isDisabled(), true);
 
   await button(page.getByRole("alert"), "Use Qwen3 30B").click();
-  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.0001 USDC \/ token/).waitFor();
   assert.equal(await input(page).inputValue(), "Keep draft across slot recovery.");
   assert.equal(await button(page, "Review cost").isDisabled(), false);
 
@@ -1746,7 +1760,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   await button(dialog(page), "Done").click();
 
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
-  await page.getByTitle(/0\.00015 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.00015 USDC \/ token/).waitFor();
   await button(page, "Review cost").click();
   await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
   await approve(page);
@@ -1790,7 +1804,7 @@ test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute clean
   await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
   await input(page).waitFor();
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
-  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.0001 USDC \/ token/).waitFor();
   await page.locator(".sc-model-trigger").tap();
   const menu = page.getByRole("menu", { name: "Choose model" });
   await menu.waitFor();
@@ -1909,7 +1923,7 @@ test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML 
   const deepseekItem = menu.getByRole("menuitemradio", { name: /deepseek r1/i });
   await deepseekItem.click();
   await menu.waitFor({ state: "hidden" });
-  await page.getByTitle(/0\.00012 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.00012 USDC \/ token/).waitFor();
 
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
@@ -1948,7 +1962,7 @@ test("URL query-param overrides are validated, never persisted on model switch, 
       customContract +
       "&judge=INVALID_CONTRACT",
   );
-  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.0001 USDC \/ token/).waitFor();
 
   // Switching models persists only the slot patch, never the URL query-param overrides.
   await page.locator(".sc-model-trigger").click();
@@ -1966,7 +1980,7 @@ test("URL query-param overrides are validated, never persisted on model switch, 
   await input(page).fill("Verify custom override gate");
   await button(page, "Review cost").click();
   await dialog(page).getByText("Custom endpoint or contract override active.").waitFor();
-  const lockBtn = dialog(page).getByRole("button", { name: /^Lock .* XLM & send$/ });
+  const lockBtn = dialog(page).getByRole("button", { name: /^Lock .* USDC & send$/ });
   assert.equal(await lockBtn.isDisabled(), true);
 
   await dialog(page)
@@ -2077,12 +2091,12 @@ test("top_up sends client_ed25519_pk_hex and clears syncPending cleanly on HTTP 
 test("model dropdown opens while desktop inline inspector is open, leading-dot deposits parse, and context_length_exceeded shows recovery", async (t) => {
   const page = await visit(t, 1440, 900);
 
-  // Leading-dot deposit (.5) parses cleanly to 0.5 XLM.
-  await button(page, "2 XLM budget").click();
-  await dialog(page).getByLabel("Deposit in test XLM").fill(".5");
-  await dialog(page).getByText("0.5 XLM", { exact: true }).waitFor();
+  // Leading-dot deposit (.5) parses cleanly to 0.5 USDC.
+  await button(page, "2 USDC budget").click();
+  await dialog(page).getByLabel("Deposit in test USDC").fill(".5");
+  await dialog(page).getByText("0.5 USDC", { exact: true }).waitFor();
   await button(dialog(page), "Apply deposit").click();
-  await button(page, "0.5 XLM budget").waitFor();
+  await button(page, "0.5 USDC budget").waitFor();
 
   await send(page, "Open receipt inspector then model dropdown");
   await received(page);
@@ -2294,7 +2308,7 @@ test("real external provider mode verifies challenge.provider_address and routes
       "&provider=" +
       externalProviderAddr,
   );
-  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  await page.getByTitle(/0\.0001 USDC \/ token/).waitFor();
 
   // Case 1: gateway advertises wrong provider_address -> rejected before channel open.
   server.state.providerAddress = wrongProviderAddr;

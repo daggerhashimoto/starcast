@@ -1,6 +1,7 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import { truncateId } from "../config/contracts";
 import { fetchMppDisputeBundle } from "./mpp";
+import { prepareJudgeDeposit } from "./payment";
 import { balances, type Balances, type ChatChannel } from "./mppChat";
 import {
   invokeMppCooperativeClose,
@@ -180,6 +181,7 @@ export async function proveMismatch(params: {
   }
   if (job.status === "Pending") {
     status(`Opening the ${model.numLayers}-layer dispute…`);
+    await prepareJudgeDeposit({ config, signer: challenger, stakeUnits: null, status });
     const opened = await invokeOpmlOpenDispute({
       config,
       jobId,
@@ -370,6 +372,7 @@ export async function settleChat(
   if (!jobId) {
     if (record.status !== "Open") throw new Error("Channel is no longer open.");
     status("Committing the selected trace and provider bond…");
+    await prepareJudgeDeposit({ config, signer: provider, stakeUnits: model.minStakeStroops, status });
     const submitted = await invokeOpmlSubmitInference({
       config,
       worker: provider.address,

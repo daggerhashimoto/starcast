@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Keypair } from "@stellar/stellar-sdk";
 import {
-  formatStroopsToXlm as xlm,
+  formatHostLabel,
+  formatUsdcMeter as usdc,
   isExternalProviderMode,
   isValidContractId,
   isValidPublicKey,
@@ -19,7 +20,9 @@ import {
   type ModelDescriptor,
 } from "../config/models";
 import {
+  assertHostPaymentToken,
   ContextLengthError,
+  fetchMppInfo,
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
   getNetworkIdHex,
@@ -47,6 +50,7 @@ import {
   invokeMppVerifyVoucherReadonly,
   probeOpmlJudgeConfig,
 } from "./stellar";
+import { ensureSpendable, PaymentBalanceError } from "./payment";
 import { createSessionSigner } from "./wallet";
 import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
 import { useChatRecovery } from "./useChatRecovery";
@@ -103,6 +107,8 @@ interface ChatOptions {
   recoveryKeys: Omit<RecoveryWallets, "provider"> | null;
   onRestore: (buyer: WalletSigner | undefined, entries: TxLogEntry[]) => void;
   onBalanceRefresh: () => void;
+  /** Buy test USDC for the current wallet; a connected wallet asks the user to approve it. */
+  onGetTestUsdc: (neededUnits: bigint, status: (msg: string) => void) => Promise<void>;
   onLogTx: (entry: TxLogEntry) => void;
   onReprobeAll: () => void;
   onSettlement: () => void;
@@ -135,6 +141,8 @@ export interface Conversation {
   /** `advertised` is the rate the provider listed when it asked for a different one. */
   quote?: { provider: string; change: PriceChange; reviewed: boolean; advertised?: bigint };
   error: string;
+  /** Set when the connected wallet could not pay: what it needs, for "Get test USDC". */
+  fundsNeeded?: bigint;
 }
 
 function isChatClosed(chat: Conversation): boolean {
@@ -315,6 +323,7 @@ export function useChats(props: ChatOptions) {
     getVoucherKeypair,
     onLogTx,
     onBalanceRefresh,
+    onGetTestUsdc: props.onGetTestUsdc,
   });
   const [vaultDeposit, setVaultDeposit] = useState(FIRST_VAULT_DEPOSIT);
   // A link can change where payments go. Ask once per page load, even with a funded vault.
@@ -562,7 +571,7 @@ export function useChats(props: ChatOptions) {
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !slotMismatch && !price;
   const rateLabel = price
-    ? xlm(price) + " XLM"
+    ? usdc(price) + " USDC"
     : checking
       ? "Checking…"
       : slotMismatch
@@ -841,11 +850,15 @@ export function useChats(props: ChatOptions) {
     if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
-    patch({ error: "", contextExceeded: false });
+    patch({ error: "", contextExceeded: false, fundsNeeded: undefined });
     try {
       await action();
       return true;
     } catch (e) {
+      if (e instanceof PaymentBalanceError) {
+        patch({ error: e.message, fundsNeeded: e.neededUnits });
+        return false;
+      }
       if (e instanceof PriceChange) {
         patch({ quote: { provider: quoteKey, change: e, reviewed: false, advertised } });
         if (fromVault) props.onReprobeAll();
@@ -926,7 +939,7 @@ export function useChats(props: ChatOptions) {
           "mpp-stream-channel",
           active.channelTier === "UnverifiedRelay" ? "open_relay_channel" : "open_channel",
           active.opening,
-          `${xlm(deposit)} XLM deposited${active.channelTier === "UnverifiedRelay" ? " · UnverifiedRelay" : ""}`,
+          `${usdc(deposit)} USDC deposited${active.channelTier === "UnverifiedRelay" ? " · UnverifiedRelay" : ""}`,
           {
             channelId: active.channelId,
           },
@@ -1008,7 +1021,7 @@ export function useChats(props: ChatOptions) {
         dModel: 0,
         quantScheme: 0,
         minStakeStroops: 100_000_000n,
-        minStakeXlm: "10.0000",
+        minStakeUsdc: "10.0000",
       };
     const model =
       opmlProbe.slotModels?.[selectedSlot] ??
@@ -1027,6 +1040,12 @@ export function useChats(props: ChatOptions) {
   /** Funds the vault if this is its first message. After that it needs no wallet or transaction. */
   async function replyFromVault(outgoing: MppChatMessage[], action?: ChatTurn["action"]) {
     if (!host || !info) throw new Error("This provider doesn’t accept vault payments.");
+    assertHostPaymentToken(
+      formatHostLabel(config.opmlWorkerUrl),
+      [info.token_contract_id],
+      config.tokenContractId,
+      config.assetCode,
+    );
     const model = await vaultModel();
     if (!vault.ready) await vault.openVault(deposit, setStatus);
     setTrusted(true);
@@ -1156,7 +1175,7 @@ export function useChats(props: ChatOptions) {
         "mpp-stream-channel",
         "emergency_refund",
         meta,
-        `${xlm(record.depositStroops)} XLM refunded`,
+        `${usdc(record.depositStroops)} USDC refunded`,
       );
       const after = await balances(config, channel.buyer, channel.provider);
       patch({ expiredRefund: { result: record, after }, syncPending: false });
@@ -1179,7 +1198,26 @@ export function useChats(props: ChatOptions) {
     )
       return;
     return run(async () => {
-      setStatus("Adding 2 XLM on Stellar Testnet…");
+      if (channel.config.tokenContractId !== config.tokenContractId)
+        throw new Error(
+          "This channel was opened in another token than the payment token in Settings. Settle it instead of adding to it.",
+        );
+      setStatus("Checking the provider’s payment token…");
+      const hostInfo = await fetchMppInfo(channel.config.opmlWorkerUrl);
+      assertHostPaymentToken(
+        formatHostLabel(channel.config.opmlWorkerUrl),
+        [hostInfo.token_contract_id],
+        config.tokenContractId,
+        config.assetCode,
+      );
+      await ensureSpendable({
+        config,
+        signer: channel.buyer,
+        neededUnits: TOP_UP,
+        purpose: "The top-up",
+        status: setStatus,
+      });
+      setStatus("Adding 2 USDC on Stellar Testnet…");
       const { meta } = await invokeMppTopUp({
         config,
         channelId: channel.channelId,
@@ -1190,7 +1228,7 @@ export function useChats(props: ChatOptions) {
       // The payment is final even if the gateway times out. Only repeat the
       // balance check until the gateway acknowledges this exact deposit.
       patch({ channel: next, syncPending: true });
-      log("mpp-stream-channel", "top_up", meta, `${xlm(next.deposit)} XLM in total`);
+      log("mpp-stream-channel", "top_up", meta, `${usdc(next.deposit)} USDC in total`);
       onBalanceRefresh();
       await confirmBalance(next);
     });
@@ -1390,7 +1428,13 @@ export function useChats(props: ChatOptions) {
     depositInput: fromVault ? vaultDeposit : depositInput,
     setDeposit: (value: string) =>
       fromVault ? setVaultDeposit(value) : patch({ depositInput: value }),
-    clearError: () => patch({ error: "", contextExceeded: false }),
+    clearError: () => patch({ error: "", contextExceeded: false, fundsNeeded: undefined }),
+    /** After a connected wallet came up short: buy what it needs, with the user's approval. */
+    getTestUsdc: () => {
+      const needed = chat.fundsNeeded;
+      if (!needed) return;
+      return run(() => props.onGetTestUsdc(needed, setStatus));
+    },
   };
 }
 export type ChatController = ReturnType<typeof useChats>;

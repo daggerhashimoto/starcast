@@ -51,10 +51,10 @@ function Streaming({ nav }: { nav: Navigation }) {
             Payment breakdown
           </h3>
           <dl>
-            <Fact label="Deposit">2.0000 XLM</Fact>
-            <Fact label="53 tokens at 0.0001 XLM">0.0053 XLM</Fact>
+            <Fact label="Deposit">2.0000 USDC</Fact>
+            <Fact label="53 tokens at 0.0001 USDC">0.0053 USDC</Fact>
             <Fact label="Returned">
-              <span className="sc-success">1.9947 XLM</span>
+              <span className="sc-success">1.9947 USDC</span>
             </Fact>
             <Fact label="Closing fee">9,333 stroops</Fact>
           </dl>
@@ -66,11 +66,11 @@ function Streaming({ nav }: { nav: Navigation }) {
           </h3>
           <p>
             In a second test, a contract found a mismatch at layer 29. See how the buyer recovered
-            the full 2 XLM deposit.
+            the full 2 USDC deposit.
           </p>
           <button className="sc-button" onClick={() => nav.go("record")}>
             <span className="sc-desktop-only">View dispute receipt</span>
-            <span className="sc-phone-only">View the 2 XLM refund</span>{" "}
+            <span className="sc-phone-only">View the 2 USDC refund</span>{" "}
             <Icon name="send" size={16} />
           </button>
         </section>

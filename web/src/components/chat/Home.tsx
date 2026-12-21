@@ -74,7 +74,7 @@ export function Home({
                     {open.length === 1 && open[0].channel
                       ? `${describeOnChainModel(open[0].channel.model).shortName} · `
                       : ""}
-                    {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} XLM left in this
+                    {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} USDC left in this
                     tab
                   </p>
                 </div>

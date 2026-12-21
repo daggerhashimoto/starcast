@@ -51,6 +51,11 @@ export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation
       <div>
         {chat.current.error}
         <div className="sc-row">
+          {chat.current.fundsNeeded !== undefined && (
+            <button disabled={chat.busy} onClick={() => void chat.getTestUsdc()}>
+              Get test USDC
+            </button>
+          )}
           <button onClick={() => nav.show("config")}>Settings</button>
           {chat.current.channel ? (
             <button onClick={() => nav.show("channel")}>Channel details</button>
@@ -321,7 +326,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           !home && unavailable
         ) : syncPending ? (
           <div className="sc-recovery" role="status">
-            <strong>2 XLM added on Stellar</strong>
+            <strong>2 USDC added on Stellar</strong>
             <p>Sync the provider balance to keep chatting.</p>
             <button className="sc-text-action" onClick={() => nav.show("topup")}>
               Sync balance
@@ -383,7 +388,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               Channel open. Reply interrupted.
             </strong>
             <p>
-              Your {budget} XLM is in channel #{String(channel.channelId)}. Retry here to use the
+              Your {budget} USDC is in channel #{String(channel.channelId)}. Retry here to use the
               same deposit.
             </p>
             <button className="sc-text-action" onClick={() => nav.show("channel")}>
@@ -480,14 +485,14 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               {home && !fromVault && (
                 <>
                   <button
-                    title={`Change chat budget · ${budget} XLM deposit`}
-                    aria-label={`${budget} XLM budget`}
+                    title={`Change chat budget · ${budget} USDC deposit`}
+                    aria-label={`${budget} USDC budget`}
                     className="sc-deposit"
                     onClick={() => nav.show("channel")}
                   >
                     {!wideBudget && <Icon name="credits" size={17} />}
                     <span>
-                      {budget} XLM
+                      {budget} USDC
                       {budget.length <= 2 && <span className="sc-budget-label"> budget</span>}
                     </span>
                     <Icon name="down" size={13} />
@@ -545,7 +550,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             onClick={() => onExplore("models")}
           >
             <Icon name="spark" size={16} />
-            Free test XLM. No card needed.
+            Free test USDC. No card needed.
           </button>
         ) : (
           <button onClick={() => nav.show(chat.price ? "channel" : "model")}>

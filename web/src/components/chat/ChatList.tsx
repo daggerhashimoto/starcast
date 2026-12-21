@@ -6,7 +6,7 @@ import {
   paidFromVault,
   type ChatController,
 } from "../../lib/useChats";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import { PanelLink } from "../Controls";
 import { Icon } from "../Icon";
@@ -178,9 +178,9 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                             )}
                             <span>
                               {c.channel
-                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : c.expiredRefund ? "Refunded" : "Settled"}`
+                                ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : usdc(channelBalance(c)) + " USDC left") : c.expiredRefund ? "Refunded" : "Settled"}`
                                 : paidFromVault(c)
-                                  ? `Vault · ${xlm(chatCost(c))} XLM`
+                                  ? `Vault · ${usdc(chatCost(c))} USDC`
                                   : c.draft
                                   ? "Draft"
                                   : c.context.length

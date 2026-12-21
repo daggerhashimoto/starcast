@@ -33,6 +33,58 @@ export class ContextLengthError extends Error {
   }
 }
 
+export type PaymentTokenErrorCode = "token_mismatch" | "token_missing";
+
+/** A host charges in a token other than the one this app pays in, or does not say which. */
+export class PaymentTokenError extends Error {
+  constructor(
+    readonly code: PaymentTokenErrorCode,
+    message: string,
+    readonly advertised: string | null,
+    readonly configured: string,
+  ) {
+    super(message);
+    this.name = "PaymentTokenError";
+  }
+}
+
+/**
+ * Refuse a host before anything is locked unless every `token_contract_id` it advertised (from
+ * `/api/mpp/info`, its 402 challenge or `/api/vault/info`) is the token this app pays in.
+ * A host that advertises none runs an older version that charges in XLM. Same wording as the CLI.
+ */
+export function assertHostPaymentToken(
+  host: string,
+  advertised: ReadonlyArray<unknown>,
+  configured: string,
+  assetCode = "USDC",
+): void {
+  const tokens = [
+    ...new Set(
+      advertised
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim()),
+    ),
+  ];
+  if (tokens.length === 0) {
+    throw new PaymentTokenError(
+      "token_missing",
+      `${host} does not say which token it charges in (no token_contract_id), so it runs an older Starcast version that charges in XLM. This client pays only in ${assetCode} (${configured}). Nothing was deposited.`,
+      null,
+      configured,
+    );
+  }
+  const foreign = tokens.find((t) => t !== configured);
+  if (foreign !== undefined) {
+    throw new PaymentTokenError(
+      "token_mismatch",
+      `${host} charges in token ${foreign}, but this client pays in ${configured} (${assetCode}). Nothing was deposited. Set the payment token in Settings only if you trust that token.`,
+      foreign,
+      configured,
+    );
+  }
+}
+
 /** The gateway refused the request before it streamed or billed any token. */
 export class StreamRejected extends Error {
   constructor(

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { TxLogEntry } from "../types/soroban";
 import type { Conversation } from "../lib/useChats";
-import { formatStroopsToXlm as xlm } from "../config/contracts";
+import { formatUsdcMeter as usdc } from "../config/contracts";
 import { CopyButton, Fact, Sheet, TxLink } from "./Controls";
 import { Icon, type IconName } from "./Icon";
 
@@ -92,13 +92,13 @@ function ActivityGroup({
     <section className="sc-activity-group">
       <h3>{title}</h3>
       {expiredRefund ? (
-        <p>Refunded · {xlm(expiredRefund.depositStroops)} XLM returned</p>
+        <p>Refunded · {usdc(expiredRefund.depositStroops)} USDC returned</p>
       ) : result ? (
-        <p>Settled · {xlm(result.depositStroops - paid)} XLM returned</p>
+        <p>Settled · {usdc(result.depositStroops - paid)} USDC returned</p>
       ) : (
         chat && (
           <p>
-            {chat.settlement ? "Closing" : "Open"} · {xlm(chat.channel!.deposit)} XLM deposited
+            {chat.settlement ? "Closing" : "Open"} · {usdc(chat.channel!.deposit)} USDC deposited
           </p>
         )
       )}

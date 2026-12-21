@@ -12,7 +12,8 @@ import type {
 } from "../types/soroban";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
-  formatStroopsToXlm,
+  formatHostLabel,
+  formatUsdcMeter,
   isExternalProviderMode,
   isValidPublicKey,
   truncateId,
@@ -22,7 +23,8 @@ import {
   isUnverifiedRelay,
   resolveModelWorkerUrl,
 } from "../config/models";
-import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
+import { ensureSpendable } from "./payment";
+import { fetchAccountBalance, fetchPaymentBalance, fundWithFriendbot } from "./wallet";
 import type { VaultVoucher } from "./useVault";
 import type { LeaseTicket } from "./vault";
 import type { LeaseDispute } from "./vaultDispute";
@@ -33,6 +35,7 @@ import {
   sha256Hex,
 } from "./stellar";
 import {
+  assertHostPaymentToken,
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
   getNetworkIdHex,
@@ -101,6 +104,7 @@ export interface TurnSettings {
   row: number;
 }
 
+/** Payment-token (USDC) balances in units; null with no trustline or when unreadable. */
 export type Balances = { buyer: bigint | null; provider: bigint | null };
 
 export async function balances(
@@ -109,9 +113,9 @@ export async function balances(
   provider: WalletSigner,
 ): Promise<Balances> {
   const [a, b] = await Promise.all(
-    [buyer, provider].map((s) => fetchAccountBalance(s.address, config.rpcUrl)),
+    [buyer, provider].map((s) => fetchPaymentBalance(s.address, config).catch(() => null)),
   );
-  return { buyer: a.balanceStroops, provider: b.balanceStroops };
+  return { buyer: a, provider: b };
 }
 
 export function parseDeposit(value: string): bigint {
@@ -198,6 +202,14 @@ export async function openChatChannel({
     throw new Error("Gateway challenge differs from the configured Stellar contracts or price.");
   }
 
+  // Never lock a deposit in a token this host would refuse. Nothing has been sent yet.
+  assertHostPaymentToken(
+    formatHostLabel(workerUrl),
+    [challenge.token_contract_id],
+    config.tokenContractId,
+    config.assetCode,
+  );
+
   // Negotiate v1 (legacy 120B) vs v2 (domain-separated 184B) vouchers and verify network identity.
   if (
     challenge.voucher_version !== undefined &&
@@ -281,7 +293,7 @@ export async function openChatChannel({
       dModel: 0,
       quantScheme: 0,
       minStakeStroops: 100_000_000n,
-      minStakeXlm: "10.0000",
+      minStakeUsdc: "10.0000",
     };
   } else {
     model = await probeOpmlJudgeConfig(config, buyer.address, challenge.model_slot);
@@ -301,14 +313,14 @@ export async function openChatChannel({
     deepseekWeightsRoot: model.modelWeightsRootHex,
     ...(relayModelId ? { selectedRelayModel: relayModelId } : {}),
   };
-  const before = await balances(channelConfig, buyer, effectiveProvider);
+  // Accounts need test XLM for fees (and the demo provider for its USDC stake later).
   const rolesToFund = externalProvider ? (["buyer"] as const) : (["buyer", "provider"] as const);
   for (const role of rolesToFund) {
-    if (before[role] !== null) continue;
-    status(`Funding Testnet ${role} via Friendbot…`);
     const signer = role === "buyer" ? buyer : effectiveProvider;
-    before[role] = (await fundWithFriendbot(signer.address, channelConfig)).balanceStroops;
-    if (before[role] === null) throw new Error(`Could not confirm ${role} funding. Try again.`);
+    if ((await fetchAccountBalance(signer.address, channelConfig.rpcUrl)).funded) continue;
+    status(`Funding Testnet ${role} via Friendbot…`);
+    if (!(await fundWithFriendbot(signer.address, channelConfig)).funded)
+      throw new Error(`Could not confirm ${role} funding. Try again.`);
   }
   const useRelayChannel =
     unverifiedRelay &&
@@ -317,10 +329,18 @@ export async function openChatChannel({
   const channelTier: ChannelTier = useRelayChannel ? "UnverifiedRelay" : "OpmlVerified";
   const settlementMode =
     challenge.settlement_mode ?? (useRelayChannel ? "unilateral_relay_v2" : "opml_judge_v2");
+  await ensureSpendable({
+    config: channelConfig,
+    signer: buyer,
+    neededUnits: deposit,
+    purpose: "Opening the channel",
+    status,
+  });
+  const before = await balances(channelConfig, buyer, effectiveProvider);
   status(
     useRelayChannel
-      ? `Opening a Tier B relay channel with ${formatStroopsToXlm(deposit)} test XLM…`
-      : `Opening a channel with ${formatStroopsToXlm(deposit)} test XLM…`,
+      ? `Opening a Tier B relay channel with ${formatUsdcMeter(deposit)} test USDC…`
+      : `Opening a channel with ${formatUsdcMeter(deposit)} test USDC…`,
   );
   const { channelId, meta } = useRelayChannel
     ? await invokeMppOpenRelayChannel({

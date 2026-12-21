@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
 import { useBackLayer } from "./useBackLayer";
@@ -16,7 +16,7 @@ import { amount } from "./Composer";
 import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSections";
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
-import { shortXlm } from "./VaultPanels";
+import { shortUsdc } from "./VaultPanels";
 import "../../styles/orbit.css";
 
 interface Point<Id extends string> {
@@ -77,13 +77,13 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
             ? "Settled"
             : settlement
               ? "Closing"
-              : amount(chat.remaining) + " XLM left",
+              : amount(chat.remaining) + " USDC left",
           text: settlement
             ? "Review the channel’s transactions and settlement details."
             : "Settle before leaving to collect the unused balance.",
           facts: [
-            ["Total deposit", xlm(chat.deposit) + " XLM"],
-            ["Metered so far", xlm(chat.spent) + " XLM"],
+            ["Total deposit", usdc(chat.deposit) + " USDC"],
+            ["Metered so far", usdc(chat.spent) + " USDC"],
             ["Price per token", rate],
           ],
           action: "Inspect channel",
@@ -92,7 +92,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       : chat.fromVault
         ? {
             label: "Starcast Vault",
-            title: vault.ready ? `${shortXlm(vault.balance)} XLM` : "Fund once",
+            title: vault.ready ? `${shortUsdc(vault.balance)} USDC` : "Fund once",
             text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
             facts: [
               ["Price per token", rate],
@@ -104,7 +104,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           }
         : {
             label: "Payment channel",
-            title: amount(chat.deposit) + " test XLM",
+            title: amount(chat.deposit) + " test USDC",
             text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
             facts: [
               ["Price per token", rate],
@@ -137,8 +137,8 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       text: "In this recorded Qwen3 run, the provider streamed 53 tokens. The unused deposit went back to the buyer.",
       facts: [
         ["Vouchers", "6"],
-        ["Provider paid", "0.0053 XLM"],
-        ["Refund", "1.9947 XLM"],
+        ["Provider paid", "0.0053 USDC"],
+        ["Refund", "1.9947 USDC"],
       ],
       action: "See benchmarks",
       go: () => nav.go("benchmarks"),
@@ -150,7 +150,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       facts: [
         ["Host claim", "461"],
         ["On-chain result", "−39"],
-        ["Refund", "2.0000 XLM"],
+        ["Refund", "2.0000 USDC"],
       ],
       action: "View dispute receipt",
       go: () => nav.go("record"),

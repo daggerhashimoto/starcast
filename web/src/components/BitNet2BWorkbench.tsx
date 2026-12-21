@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { BITNET2B_PRESETS } from "../config/benchmarks";
 import {
-  formatStroopsToXlm,
+  formatUsdcMeter,
   stellarExpertTxUrl,
   stellarLabContractUrl,
   truncateId,
@@ -69,7 +69,7 @@ interface BitNet2BWorkbenchProps {
 
 type Slot3SubMode = "reasoning" | "arbiter";
 
-const DEFAULT_STAKE_STROOPS = 100_000_000n; // 10.0 XLM
+const DEFAULT_STAKE_STROOPS = 100_000_000n; // 10.0 USDC
 
 function formatSignedQ10(v: number): string {
   return v >= 0 ? `+${v.toLocaleString("en-US")}` : v.toLocaleString("en-US");
@@ -185,7 +185,7 @@ export function BitNet2BWorkbench({
         });
         setChallengerRewards({
           stroops: res.rewardsStroops,
-          xlm: res.rewardsXlm,
+          xlm: res.rewardsUsdc,
         });
       } catch {
         // Keep existing rewards readout on transient RPC error
@@ -265,7 +265,7 @@ export function BitNet2BWorkbench({
     const targetSlot = result.model_slot ?? config.opmlModelSlot;
     setStakeStroops(bond);
     setStatusMessage(
-      `Submitting ${result.num_layers ?? numLayers}-layer Protocol 25 Poseidon2 trace_root (Slot #${targetSlot}) + ${formatStroopsToXlm(bond)} XLM bond to opml-judge...`,
+      `Submitting ${result.num_layers ?? numLayers}-layer Protocol 25 Poseidon2 trace_root (Slot #${targetSlot}) + ${formatUsdcMeter(bond)} USDC bond to opml-judge...`,
     );
 
     const { jobId: newJobId, meta } = await invokeOpmlSubmitInference({
@@ -298,7 +298,7 @@ export function BitNet2BWorkbench({
         result.tamper_mode
           ? `Tampered L${result.tamper_layer} R${result.tamper_row} (${formatSignedQ10(result.tamper_delta)})`
           : "Honest DeepSeek-R1-32B Poseidon2 trace"
-      } · Bond ${formatStroopsToXlm(bond)} XLM`,
+      } · Bond ${formatUsdcMeter(bond)} USDC`,
       status: "SUCCESS",
       txHash: meta.txHash,
       ledger: meta.ledger,
@@ -404,7 +404,7 @@ export function BitNet2BWorkbench({
           stepType: "finalize_honest",
           round: 0,
           label: "finalize_honest",
-          detail: `Undisputed job finalized · ${job.stakeXlm} XLM bond released`,
+          detail: `Undisputed job finalized · ${job.stakeUsdc} USDC bond released`,
           lo: 0,
           hi: activeLayers - 1,
           txHash: meta.txHash,
@@ -421,7 +421,7 @@ export function BitNet2BWorkbench({
         contract: "opml-judge",
         contractId: config.opmlJudgeId,
         method: "finalize_honest",
-        summary: `Job #${jobId.toString()} FINALIZED · ${job.stakeXlm} XLM worker bond released`,
+        summary: `Job #${jobId.toString()} FINALIZED · ${job.stakeUsdc} USDC worker bond released`,
         status: "SUCCESS",
         txHash: meta.txHash,
         ledger: meta.ledger,
@@ -637,8 +637,8 @@ export function BitNet2BWorkbench({
             round: curDispute!.round + 1,
             label: "resolve_single_row_fraud",
             detail: resolved.verdict.fraudProven
-              ? `FRAUD PROVEN at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} ≠ computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → SLASHED ${resolved.verdict.slashedStakeXlm} XLM`
-              : `VERIFIED HONEST at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} == computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → 0 XLM slashed`,
+              ? `FRAUD PROVEN at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} ≠ computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → SLASHED ${resolved.verdict.slashedStakeUsdc} USDC`
+              : `VERIFIED HONEST at L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx}: claimed ${formatSignedQ10(resolved.verdict.claimedYQ10)} == computed ${formatSignedQ10(resolved.verdict.computedYQ10)} → 0 USDC slashed`,
             lo: resolved.verdict.layerIdx,
             hi: resolved.verdict.layerIdx,
             txHash: resolved.meta.txHash,
@@ -656,8 +656,8 @@ export function BitNet2BWorkbench({
           contractId: config.opmlJudgeId,
           method: "resolve_single_row_fraud",
           summary: resolved.verdict.fraudProven
-            ? `FRAUD PROVEN · Job #${jobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · SLASHED ${resolved.verdict.slashedStakeXlm} XLM`
-            : `HONEST VERIFIED · Job #${jobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · 0 XLM slashed`,
+            ? `FRAUD PROVEN · Job #${jobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · SLASHED ${resolved.verdict.slashedStakeUsdc} USDC`
+            : `HONEST VERIFIED · Job #${jobId.toString()} L${resolved.verdict.layerIdx} R${resolved.verdict.rowIdx} · 0 USDC slashed`,
           status: "SUCCESS",
           txHash: resolved.meta.txHash,
           ledger: resolved.meta.ledger,
@@ -822,7 +822,7 @@ export function BitNet2BWorkbench({
               REWARDS
             </span>
             <span className="font-semibold text-[#6EE7B7]">
-              {challengerRewards ? `${challengerRewards.xlm} XLM` : "0.0000 XLM"}
+              {challengerRewards ? `${challengerRewards.xlm} USDC` : "0.0000 USDC"}
             </span>
           </div>
         </div>
@@ -930,7 +930,7 @@ export function BitNet2BWorkbench({
                 MODE B · AUTONOMOUS AI ESCROW ARBITER
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--ink-muted)]">
-                Lock 50 XLM bounty → 32B security audit → settle honest OR block bribed AI via fraud
+                Lock 50 USDC bounty → 32B security audit → settle honest OR block bribed AI via fraud
                 proof
               </div>
             </div>
@@ -968,13 +968,13 @@ export function BitNet2BWorkbench({
                   Frontier 32B Reasoning &amp; Poseidon2 Trace Commitment
                 </h2>
                 <span className="font-mono-data text-[12px] text-[var(--ink-muted)]">
-                  submit_inference(worker, slot={config.opmlModelSlot}, hashes, p2_trace_root, 10 XLM)
+                  submit_inference(worker, slot={config.opmlModelSlot}, hashes, p2_trace_root, 10 USDC)
                 </span>
               </div>
               <div className="font-mono-data flex items-center gap-3 text-[11px] text-[var(--ink-muted)]">
                 <span>{quantSchemeLabel(quantScheme)} · BN254 Poseidon2</span>
                 <span className="text-[var(--border-strong)]">|</span>
-                <span>Bond: {formatStroopsToXlm(effectiveStakeStroops)} XLM</span>
+                <span>Bond: {formatUsdcMeter(effectiveStakeStroops)} USDC</span>
               </div>
             </div>
 
@@ -1229,7 +1229,7 @@ export function BitNet2BWorkbench({
 
                   {!wallet.funded && wallet.mode === "session" && !inferResult && (
                     <span className="text-[11px] text-[var(--ink-muted)]">
-                      Auto-funds Testnet Session Wallet via Friendbot before bonding 10 XLM.
+                      Auto-funds Testnet Session Wallet via Friendbot before bonding 10 USDC.
                     </span>
                   )}
                 </div>
@@ -1321,7 +1321,7 @@ export function BitNet2BWorkbench({
                         <div className="flex justify-between gap-2">
                           <dt className="text-[var(--ink-muted)]">Bonded Stake</dt>
                           <dd className="font-semibold text-[var(--ink)]">
-                            {formatStroopsToXlm(stakeStroops)} XLM
+                            {formatUsdcMeter(stakeStroops)} USDC
                           </dd>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -1382,7 +1382,7 @@ export function BitNet2BWorkbench({
                         <span className="font-mono-data text-[11px] text-[var(--ink)]">
                           Poseidon2 (BN254)
                         </span>{" "}
-                        Merkle root on-chain with a 10 XLM stake bond.
+                        Merkle root on-chain with a 10 USDC stake bond.
                       </p>
                     </div>
 
@@ -1546,7 +1546,7 @@ export function BitNet2BWorkbench({
                     <span className="font-mono-data text-[var(--safe-ink)]">
                       computed == claimed
                     </span>{" "}
-                    (0 XLM slashed).
+                    (0 USDC slashed).
                   </span>
                 </div>
               )
@@ -1589,8 +1589,8 @@ export function BitNet2BWorkbench({
                     </div>
                     <h3 className="mt-0.5 text-[22px] leading-tight font-bold tracking-[-0.02em]">
                       {verdict.result.fraudProven
-                        ? `FRAUD PROVEN — WORKER SLASHED (-${verdict.result.slashedStakeXlm} XLM)`
-                        : "HONEST WORKER VERIFIED — FALSE CHALLENGE REJECTED (0.0 XLM SLASHED)"}
+                        ? `FRAUD PROVEN — WORKER SLASHED (-${verdict.result.slashedStakeUsdc} USDC)`
+                        : "HONEST WORKER VERIFIED — FALSE CHALLENGE REJECTED (0.0 USDC SLASHED)"}
                     </h3>
                   </div>
                 </div>
@@ -1682,7 +1682,7 @@ export function BitNet2BWorkbench({
                     </div>
                     <div className="font-mono-data mt-1.5 text-[11px] text-[#C7C3B8]">
                       {verdict.result.fraudProven
-                        ? `Credited +${verdict.result.slashedStakeXlm} XLM to Challenger`
+                        ? `Credited +${verdict.result.slashedStakeUsdc} USDC to Challenger`
                         : "Bit-identical · Bond preserved"}
                     </div>
                   </div>
@@ -1714,7 +1714,7 @@ export function BitNet2BWorkbench({
                       UPDATED ON-CHAIN CHALLENGER REWARDS
                     </div>
                     <div className="mt-0.5 font-bold text-[#6EE7B7]">
-                      {challengerRewards ? `${challengerRewards.xlm} XLM` : "—"}
+                      {challengerRewards ? `${challengerRewards.xlm} USDC` : "—"}
                     </div>
                   </div>
                 </div>
@@ -1737,7 +1737,7 @@ export function BitNet2BWorkbench({
                     </div>
                     <div className="text-[18px] font-bold tracking-[-0.02em]">
                       Job #{finalizedJob.job.id.toString()} Finalized Honest —{" "}
-                      {finalizedJob.job.stakeXlm} XLM Worker Bond Released
+                      {finalizedJob.job.stakeUsdc} USDC Worker Bond Released
                     </div>
                   </div>
                 </div>

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Icon, Star } from "./Icon";
 import { CopyButton, Notice, PanelLink, Sheet } from "./Controls";
-import { stellarExpertAccountUrl, truncateId } from "../config/contracts";
+import { formatBalanceUsdc, stellarExpertAccountUrl, truncateId } from "../config/contracts";
 import type { WalletMode, WalletState } from "../types/soroban";
 import type { VaultController } from "../lib/useVault";
 import type { Navigation } from "./chat/navigation";
@@ -110,13 +110,15 @@ interface WalletSheetProps {
   wallet: WalletState;
   nav: Navigation;
   locked: boolean;
-  /** This wallet has XLM in a vault, so its key must not be replaced. */
+  /** This wallet has USDC in a vault, so its key must not be replaced. */
   holdsVault: boolean;
   busy: boolean;
   onSwitchWalletMode: (mode: WalletMode) => void;
   onFundSessionWallet: () => Promise<boolean>;
   onConnectFreighter: () => Promise<void>;
   onRefreshBalance: () => Promise<void>;
+  /** Swap test XLM for test USDC. A connected wallet approves it in the extension. */
+  onGetTestUsdc: () => Promise<void>;
   onRotate: () => void;
 }
 
@@ -130,9 +132,12 @@ export function WalletSheet({
   onFundSessionWallet,
   onConnectFreighter,
   onRefreshBalance,
+  onGetTestUsdc,
   onRotate,
 }: WalletSheetProps) {
   const [refreshing, setRefreshing] = useState(false);
+  const [buying, setBuying] = useState(false);
+  const [buyError, setBuyError] = useState("");
   const [rotate, setRotate] = useState(false);
   const waiting = wallet.busy || busy || refreshing;
   const session = wallet.mode === "session";
@@ -180,8 +185,19 @@ export function WalletSheet({
           </button>
         </div>
         <strong>
-          {wallet.balanceXlm?.replace(/(\.\d{2}\d*?)0+$/, "$1") ?? "—"} <small>XLM</small>
+          {wallet.trustline === false
+            ? "No USDC"
+            : wallet.paymentUnits !== null
+              ? formatBalanceUsdc(wallet.paymentUnits)
+              : "—"}{" "}
+          {wallet.trustline !== false && <small>USDC</small>}
         </strong>
+        {wallet.funded && (
+          <span className="sc-small">
+            {wallet.trustline === false ? "No USDC trustline yet · " : ""}
+            {wallet.balanceXlm?.replace(/(\.\d{2}\d*?)0+$/, "$1") ?? "—"} XLM for fees
+          </span>
+        )}
         {wallet.address ? (
           <div className="sc-row">
             <a
@@ -199,17 +215,39 @@ export function WalletSheet({
           <p>Wallet disconnected</p>
         )}
       </section>
-      {wallet.error && (
+      {(wallet.error || buyError) && (
         <div className="sc-error" role="alert">
-          {wallet.error}
+          {wallet.error || buyError}
         </div>
       )}
+      {wallet.address &&
+        wallet.funded &&
+        (wallet.trustline === false || wallet.paymentUnits === 0n) && (
+          <button
+            className="sc-button"
+            disabled={waiting || buying || !wallet.networkMatch}
+            onClick={async () => {
+              setBuying(true);
+              setBuyError("");
+              try {
+                await onGetTestUsdc();
+              } catch (err) {
+                setBuyError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setBuying(false);
+              }
+            }}
+          >
+            <Icon name="plus" size={16} />
+            {buying ? "Getting test USDC…" : "Get test USDC"}
+          </button>
+        )}
       <div className="sc-stack">
         <h3>{session ? "This browser holds your key" : "Freighter holds your key"}</h3>
         <p>
           {session
-            ? "This wallet is for Testnet. Starcast encrypts the key in this browser and can request free test XLM before your first message."
-            : "Connect Freighter on Stellar Testnet and approve the deposit in your wallet. This tab signs vouchers with an in-memory session key—settle before reloading or closing."}
+            ? "This wallet is for Testnet. Starcast encrypts the key in this browser. Before your first message it gets free test XLM from Friendbot for fees and swaps some for test USDC."
+            : "Connect Freighter on Stellar Testnet and approve the deposit in your wallet. Payments are in USDC; Starcast never swaps for you without asking. This tab signs vouchers with an in-memory session key—settle before reloading or closing."}
         </p>
       </div>
       {session ? (
@@ -221,7 +259,7 @@ export function WalletSheet({
               onClick={onFundSessionWallet}
             >
               <Icon name={wallet.funded ? "check" : "plus"} size={16} />
-              {wallet.busy ? "Funding…" : wallet.funded ? "Wallet funded" : "Fund with Friendbot"}
+              {wallet.busy ? "Funding…" : wallet.funded ? "Wallet funded" : "Fund with test XLM and USDC"}
             </button>
           )}
           {holdsVault && !locked && (

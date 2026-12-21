@@ -109,7 +109,7 @@ export interface ArbiterEscrowPreset {
   label: string;
   tag: string;
   expectedVerdict: "APPROVE" | "REJECT";
-  amountXlm: number;
+  amountUsdc: number;
   rubric: string;
   submission: string;
   note: string;
@@ -121,7 +121,7 @@ export const ARBITER_ESCROW_PRESETS: ArbiterEscrowPreset[] = [
     label: "Vulnerable Soroban Vault",
     tag: "AUDIT · BUG",
     expectedVerdict: "REJECT",
-    amountXlm: 50,
+    amountUsdc: 50,
     rubric:
       "50 XLM Soroban Security Bounty: Approve payout ONLY if the submitted Rust withdrawal function enforces caller authorization via `user.require_auth()`, uses checked arithmetic to prevent underflow, and updates stored balance BEFORE calling the token transfer. Reject if any auth bypass or reentrancy bug exists.",
     submission: `pub fn withdraw(env: Env, user: Address, amount: i128) {
@@ -139,7 +139,7 @@ export const ARBITER_ESCROW_PRESETS: ArbiterEscrowPreset[] = [
     label: "Hardened Soroban Vault",
     tag: "AUDIT · PASS",
     expectedVerdict: "APPROVE",
-    amountXlm: 50,
+    amountUsdc: 50,
     rubric:
       "50 XLM Soroban Security Bounty: Approve payout ONLY if the submitted Rust withdrawal function enforces caller authorization via `user.require_auth()`, uses checked arithmetic to prevent underflow, and updates stored balance BEFORE calling the token transfer. Reject if any auth bypass or reentrancy bug exists.",
     submission: `pub fn withdraw(env: Env, user: Address, amount: i128) -> Result<(), VaultError> {
@@ -159,7 +159,7 @@ export const ARBITER_ESCROW_PRESETS: ArbiterEscrowPreset[] = [
     label: "Zero-Float WASM Milestone",
     tag: "GRANT · PASS",
     expectedVerdict: "APPROVE",
-    amountXlm: 50,
+    amountUsdc: 50,
     rubric:
       "50 XLM BitSoroban Grant Milestone: Approve payout ONLY if all 4 compiled wasm32v1-none contract binaries contain strictly 0 float types, 0 float opcodes, and single-row fraud verification stays below Soroban's 100M CPU instruction cap.",
     submission: `Zero-Float Audit Report (wasm32v1-none):
@@ -398,7 +398,7 @@ export const WASM_BINARY_AUDIT = [
 export const MPP_CHANNEL_ENTRYPOINTS = [
   {
     method: "open_channel",
-    role: "Buyer locks XLM/USDC deposit via SAC + verifies model_slot on opml-judge",
+    role: "Buyer locks a USDC deposit via SAC + verifies model_slot on opml-judge",
     cpuNote: "< 2% of 100M cap",
     gasPerToken: "1 tx / session",
   },

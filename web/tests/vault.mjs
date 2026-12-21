@@ -51,6 +51,8 @@ export function vaultFixture({ config, lib }) {
       forgeLeases: false,
       overbill: 0,
       hintsRenewal: true,
+      // The token the Coordinator leases in; null leaves `token_contract_id` out (older Coordinator).
+      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     });
   }
   reset();
@@ -124,6 +126,7 @@ export function vaultFixture({ config, lib }) {
         network_id_hex: createHash("sha256").update(config.networkPassphrase).digest("hex"),
         default_lease_stroops: state.defaultLease,
         max_lease_stroops: 50_000_000,
+        ...(state.token !== null ? { token_contract_id: state.token, asset_code: "USDC" } : {}),
       };
     const p = body ? JSON.parse(body) : {};
     if (path === "/api/vault/lease/release") {
