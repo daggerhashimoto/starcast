@@ -38,8 +38,8 @@ from pydantic import BaseModel, Field, field_validator
 from mpp_wire import (
     CHANNEL_TIER_OPML_VERIFIED,
     DEFAULT_OPML_JUDGE_V2_ID,
+    DEFAULT_PAYMENT_TOKEN_ID,
     DEFAULT_PROVIDER_ADDRESS,
-    DEFAULT_VAULT_TOKEN_ID,
     MAX_LEDGER_KEYS,
     MOCK_PROVIDER_RELEASE_SEED,
     VAULT_STATUS_NAMES,
@@ -65,6 +65,7 @@ from mpp_wire import (
     network_id_from_passphrase,
     parse_ed25519_seed,
     parse_fixed_hex,
+    payment_token_info_fields,
     provider_xdr_hash,
     sign_vault_lease,
     sign_vault_withdraw,
@@ -295,8 +296,8 @@ class MockVaultRequest(BaseModel):
     client_ed25519_pk_hex: str = Field(..., min_length=64, max_length=66)
     deposit_stroops: int = Field(..., ge=0, lt=SQLITE_MAX_INT)
     available_balance: Optional[int] = Field(default=None, ge=0, lt=SQLITE_MAX_INT)
-    client: str = DEFAULT_VAULT_TOKEN_ID  # any address that is not a provider
-    token: str = DEFAULT_VAULT_TOKEN_ID
+    client: str = DEFAULT_PAYMENT_TOKEN_ID  # any address that is not a provider
+    token: str = DEFAULT_PAYMENT_TOKEN_ID
     challenge_window_ledgers: int = Field(default=120, ge=1, lt=2**32)
     withdraw_nonce: int = Field(default=0, ge=0, lt=SQLITE_MAX_INT)
     status: str = "Active"
@@ -491,6 +492,7 @@ class LeaseCoordinator:
             "claim_grace_ledgers": cfg.claim_grace_ledgers,
             "network_passphrase": cfg.network_passphrase,
             "network_id_hex": self.domain["network_id_bytes"].hex(),
+            **payment_token_info_fields(),
             "mock_mode": cfg.mock_mode,
         }
 

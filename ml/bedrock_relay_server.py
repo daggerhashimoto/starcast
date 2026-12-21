@@ -91,6 +91,7 @@ from mpp_wire import (
     mock_stream_tool_deltas,
     network_id_from_passphrase,
     parse_fixed_hex,
+    payment_token_info_fields,
     sanitize_public_error,
     should_mock_tool_call,
 )
@@ -1227,6 +1228,7 @@ def _build_402_response(
                 "network_id_hex": net_id.hex(),
                 "channel_contract_id": contract_id,
                 "opml_judge_id": _opml_judge_id(),
+                **payment_token_info_fields(),
                 **vault_gate.info_fields(),
                 "provider_address": _provider_address(),
                 "model_slot": runtime.model_slot,
@@ -1316,6 +1318,7 @@ def mpp_info() -> Dict[str, Any]:
         "provider_address": _provider_address(),
         "channel_contract_id": contract_id,
         "opml_judge_id": _opml_judge_id(),
+        **payment_token_info_fields(),
         **vault_gate.info_fields(),
         "model_slot": runtime.model_slot,
         "model_id": default_spec.alias,

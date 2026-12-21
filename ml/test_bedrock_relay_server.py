@@ -1061,6 +1061,16 @@ def test_soroban_xdr_channel_encoding_and_decoding() -> None:
     assert decoded.expiry_ledger == 888_888
     assert decoded.status == "Open"
     assert decoded.tier == wire.CHANNEL_TIER_OPML_VERIFIED  # legacy v1 entry lacking tier defaults to opml_verified
+    assert decoded.token == token_str
+
+    # A record without `token` cannot be checked against the allowlist, so decoding fails closed.
+    no_token_map = struct.pack(">III", 17, 1, len(entries) - 1) + b"".join(k + v for k, v in entries[:-1])
+    no_token_entry = struct.pack(">I", 6) + struct.pack(">I", 0) + key_xdr[4:] + no_token_map
+    try:
+        wire.decode_stream_channel_xdr(base64.b64encode(no_token_entry).decode("ascii"), latest_ledger=100)
+        raise AssertionError("Expected a StreamChannel without token to be rejected")
+    except ValueError as exc:
+        assert "token" in str(exc)
 
     # Wave 2 StreamChannel with `tier` = ChannelTier::UnverifiedRelay (ScVal::U32(1)) and status = ScVal::U32(0)
     v2_entries = [
@@ -1437,6 +1447,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=brs._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=100_000,
                 price_per_token_stroops=1000,
@@ -1488,6 +1499,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=brs._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=150_000,
                 price_per_token_stroops=1000,
@@ -1609,6 +1621,7 @@ def test_v2_voucher_domain_separation_and_tier_b_settlement(client: TestClient) 
         client="GCLIENT",
         client_ed25519_pk_hex=pk.hex(),
         provider=brs._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
         model_slot=3,
         deposit_stroops=50_000,
         price_per_token_stroops=1000,

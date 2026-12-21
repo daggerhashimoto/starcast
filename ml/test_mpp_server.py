@@ -1514,6 +1514,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=srv._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=20_000,
                 price_per_token_stroops=1000,
@@ -1555,6 +1556,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=srv._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=35_000,
                 price_per_token_stroops=1000,
@@ -1813,6 +1815,7 @@ def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestCl
         client="GCLIENT",
         client_ed25519_pk_hex=pk.hex(),
         provider=srv._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
         model_slot=3,
         deposit_stroops=50_000,
         price_per_token_stroops=1000,
@@ -1835,6 +1838,80 @@ def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestCl
         raise AssertionError("Expected Tier A verifier to reject UnverifiedRelay channel")
     except wire.OnChainVerificationError as exc:
         assert exc.status_code == 400 and "tier" in exc.detail.lower()
+
+
+def test_channel_token_allowlist(client: TestClient) -> None:
+    """The gateway serves only channels whose deposit is in an accepted token (USDC by default)."""
+    import dataclasses
+
+    import mpp_wire as wire
+
+    _, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-token-check").digest())
+    xlm_sac = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+    usdc_record = wire.OnChainChannelRecord(
+        channel_id=990,
+        client="GCLIENT",
+        client_ed25519_pk_hex=pk.hex(),
+        provider=srv._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
+        model_slot=3,
+        deposit_stroops=50_000,
+        price_per_token_stroops=10,
+        status="Open",
+        expiry_ledger=9_999_999,
+        latest_ledger=1_000,
+    )
+
+    def verify(record: wire.OnChainChannelRecord) -> wire.OnChainChannelRecord:
+        verifier = wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: record)
+        return verifier.get_verified_channel(
+            channel_id=record.channel_id,
+            contract_id=srv._channel_contract_id(),
+            expected_provider=srv._provider_address(),
+            expected_client_pk_hex=pk.hex(),
+            min_price_per_token=10,
+            expected_model_slot=3,
+            expected_tier=wire.CHANNEL_TIER_OPML_VERIFIED,
+        )
+
+    def expect_token_rejection(record: wire.OnChainChannelRecord) -> None:
+        try:
+            verify(record)
+        except wire.OnChainVerificationError as exc:
+            assert exc.status_code == 400 and "does not accept" in exc.detail, exc.detail
+            return
+        raise AssertionError(f"Expected token {record.token!r} to be rejected")
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("MPP_ALLOWED_TOKENS", "VAULT_ALLOWED_TOKENS")}
+    with patch.dict(os.environ, clean_env, clear=True):
+        assert verify(usdc_record).token == wire.DEFAULT_PAYMENT_TOKEN_ID
+        expect_token_rejection(dataclasses.replace(usdc_record, token=xlm_sac))
+        expect_token_rejection(dataclasses.replace(usdc_record, token=""))
+        with patch.dict(os.environ, {"MPP_ALLOWED_TOKENS": f"{wire.DEFAULT_PAYMENT_TOKEN_ID},"}):
+            expect_token_rejection(dataclasses.replace(usdc_record, token=""))  # a trailing comma admits nothing
+        with patch.dict(os.environ, {"VAULT_ALLOWED_TOKENS": xlm_sac}):
+            assert verify(dataclasses.replace(usdc_record, token=xlm_sac)).token == xlm_sac
+            expect_token_rejection(usdc_record)
+
+        # Live admission over HTTP: a channel funded in another token never gets a stream.
+        wrong = dataclasses.replace(usdc_record, channel_id=991, token=xlm_sac)
+        with patch.object(srv.runtime, "channel_verifier", wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: wrong)), patch.object(
+            srv.runtime, "mock_mode", False
+        ):
+            r = client.post(
+                "/api/mpp/stream",
+                json={"prompt": "Hi", "channel_id": 991, "client_ed25519_pk_hex": pk.hex(), "max_new_tokens": 4},
+            )
+        assert r.status_code == 400 and "does not accept" in r.text, r.text
+        assert (991, pk.hex()) not in srv.MPP_CHANNELS
+
+        # Clients learn the accepted token before they lock a deposit.
+        info = client.get("/api/mpp/info").json()
+        challenge = client.post("/api/mpp/stream", json={"prompt": "Unpaid"}).json()["mpp_challenge"]
+        for body in (info, challenge):
+            assert (body["token_contract_id"], body["asset_code"]) == (wire.DEFAULT_PAYMENT_TOKEN_ID, "USDC")
+        with patch.dict(os.environ, {"MPP_ALLOWED_TOKENS": xlm_sac}):
+            assert client.get("/api/mpp/info").json()["token_contract_id"] == xlm_sac
 
 
 def test_live_trace_tree_proofs_match_mock_tree(_: TestClient) -> None:
@@ -2043,6 +2120,7 @@ def main() -> int:
         ("body_size_limit_bounded_registry_cors_and_sanitization", test_body_size_limit_bounded_registry_cors_and_sanitization),
         ("q31_no_int64_overflow_and_bs_vllm_ext_path_confinement", test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement),
         ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
+        ("channel_token_allowlist", test_channel_token_allowlist),
         ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
         ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
