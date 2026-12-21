@@ -219,7 +219,11 @@ export function checkVaultVectors(): void {
   const client = Keypair.fromRawEd25519Seed(Buffer.from(VAULT_VECTOR_SEEDS.client, "hex"));
   const { method, path, body, timestamp, signatureHex } = VAULT_AUTH_VECTOR;
   const headers = signVaultAuthHeaders(client, method, path, body, timestamp);
-  if (!Object.values(headers).includes(signatureHex)) {
+  if (
+    headers["X-Vault-Client-Pk"] !== bytesToHex(client.rawPublicKey()) ||
+    headers["X-Vault-Timestamp"] !== String(timestamp) ||
+    headers["X-Vault-Signature"] !== signatureHex
+  ) {
     throw new Error("Vault request signature mismatch.");
   }
 }

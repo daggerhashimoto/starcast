@@ -1375,6 +1375,7 @@ export async function startStarcastProxy(opts: ProxyServerOptions): Promise<Runn
 export async function startStarcastVaultProxy(
   opts: VaultProxyServerOptions,
 ): Promise<RunningStarcastVaultProxy> {
+  if (opts.providerUrls.length === 0) throw new Error("--provider names no host.");
   let session!: MppVaultSession;
   const running = await startProxyServer(opts, async (policy, log) => {
     session = await MppVaultSession.init({ ...opts, logger: log });

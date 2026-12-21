@@ -45,6 +45,7 @@ import { StreamTurnValidator } from "./stream_validator.js";
 import {
   MppVaultSession,
   VaultCoordinatorClient,
+  readCoordinatorInfo,
   type VaultLockedLease,
   type VaultSessionOptions,
 } from "./vault.js";
@@ -1750,7 +1751,8 @@ function logExitSteps(vaultId: bigint, unlockLedger: number): void {
 async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<number> {
   const vaultId = requireVaultId(flags);
   const opts = vaultSessionOptions(flags);
-  const vault = await new StellarVaultClient(opts.networkOverrides ?? {}).getVault(vaultId);
+  const stellar = new StellarVaultClient(opts.networkOverrides ?? {});
+  const vault = await stellar.getVault(vaultId);
 
   section(`Vault #${vaultId}`);
   log(`Status            : ${vault.status === "Active" ? c.green(vault.status) : c.yellow(vault.status)}`);
@@ -1770,6 +1772,7 @@ async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<num
   }
   try {
     const coordinator = new VaultCoordinatorClient(opts.coordinatorUrl, Keypair.fromSecret(secret));
+    await readCoordinatorInfo(coordinator, stellar.config);
     const state = await coordinator.getState(vaultId);
     log(`Withdrawable now  : ${formatStroopsToXlm(state.withdrawableNow)} XLM`);
     log(`Active leases     : ${state.activeLeases.length}`);

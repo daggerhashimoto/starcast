@@ -573,6 +573,17 @@ export function vaultOwnerKey(config: StellarNetworkConfig, clientAddress: strin
   return ["vault", config.networkPassphrase, config.vaultContractId, clientAddress].join("|");
 }
 
+/** Read the Coordinator's settings, and refuse one that serves another contract or network. */
+export async function readCoordinatorInfo(
+  coordinator: VaultCoordinatorClient,
+  config: { vaultContractId: string; networkPassphrase: string },
+): Promise<VaultCoordinatorInfo> {
+  const info = await coordinator.getInfo();
+  expectEqual(info.vaultContractId, config.vaultContractId, "Coordinator vault contract");
+  expectEqual(info.networkIdHex, networkIdHexFromPassphrase(config.networkPassphrase), "Coordinator network");
+  return info;
+}
+
 /** One funded vault that pays any number of hosts. */
 export class MppVaultSession {
   readonly stellar: StellarVaultClient;
@@ -1001,7 +1012,8 @@ export class MppVaultSession {
   private requireCoordinator(): VaultCoordinatorClient {
     if (!this.coordinator) {
       throw new VaultError(
-        COORDINATOR_UNREACHABLE,
+        // Not "unreachable": a forgotten flag must never start an exit.
+        "vault_coordinator_not_configured",
         "No Lease Coordinator is configured. Pass --coordinator <url> (or set VAULT_COORDINATOR_URL).",
       );
     }
@@ -1010,10 +1022,7 @@ export class MppVaultSession {
 
   private async getCoordinatorInfo(): Promise<VaultCoordinatorInfo> {
     if (!this.coordinatorInfo) {
-      const info = await this.requireCoordinator().getInfo();
-      expectEqual(info.vaultContractId, this.stellar.config.vaultContractId, "Coordinator vault contract");
-      expectEqual(info.networkIdHex, this.networkIdHex, "Coordinator network");
-      this.coordinatorInfo = info;
+      this.coordinatorInfo = await readCoordinatorInfo(this.requireCoordinator(), this.stellar.config);
     }
     return this.coordinatorInfo;
   }
@@ -1027,18 +1036,20 @@ export class MppVaultSession {
     const now = await this.currentLedger();
     const turnCost = price * BigInt(maxTokens);
     const current = this.activeLeases.get(host.url);
-    if (!current) return this.requestLease(host, await this.leaseCap(turnCost), price, now);
+    if (!current) return this.requestLease(host, await this.leaseCap(turnCost, price), price, now);
 
     const remaining = current.capStroops - current.spentStroops;
     const canPay = remaining >= price && current.expiryLedger - now > LEASE_EXPIRY_MARGIN_LEDGERS;
     const runningLow = current.renewSuggested || remaining * 5n < current.capStroops;
     if (canPay && !runningLow && remaining >= turnCost) return current;
     try {
-      const capStroops = await this.leaseCap(turnCost);
+      // A smaller lease than what is left here would be a step back.
+      const minimumCap = canPay ? remaining + 1n : price;
+      const capStroops = await this.leaseCap(turnCost, minimumCap);
+      if (canPay && capStroops < minimumCap) return current;
       // Where even the largest lease cannot hold this reply at full length, swapping gains little.
       if (canPay && !runningLow && remaining * 2n >= capStroops) return current;
-      // A smaller lease than what is left here would be a step back.
-      const fresh = await this.requestLease(host, capStroops, canPay ? remaining + 1n : price, now);
+      const fresh = await this.requestLease(host, capStroops, minimumCap, now);
       this.log(
         `[vault] Renewed the lease on ${host.url}: #${current.leaseId} -> #${fresh.leaseId} (${formatStroopsToXlm(fresh.capStroops)} XLM).`,
       );
@@ -1050,10 +1061,15 @@ export class MppVaultSession {
     }
   }
 
-  /** Room for two full-length replies, so that a lease is at least half used before it is renewed. */
-  private async leaseCap(turnCost: bigint): Promise<bigint> {
+  /**
+   * Room for two full-length replies, so that a lease is at least half used before it is renewed.
+   * Below `minimumCap` only if the Coordinator grants no lease that large.
+   */
+  private async leaseCap(turnCost: bigint, minimumCap: bigint): Promise<bigint> {
     const { defaultLeaseStroops, maxLeaseStroops } = await this.getCoordinatorInfo();
-    const wanted = turnCost * 2n > defaultLeaseStroops ? turnCost * 2n : defaultLeaseStroops;
+    let wanted = turnCost * 2n;
+    if (wanted < defaultLeaseStroops) wanted = defaultLeaseStroops;
+    if (wanted < minimumCap) wanted = minimumCap;
     return maxLeaseStroops !== null && wanted > maxLeaseStroops ? maxLeaseStroops : wanted;
   }
 
@@ -1064,8 +1080,14 @@ export class MppVaultSession {
     now: number,
   ): Promise<ActiveLeaseState> {
     this.assertHostIsNotWasteful(host, now);
+    if (wantedCap < minimumCap) {
+      throw new VaultError(
+        "vault_lease_too_small",
+        `The Coordinator grants at most ${formatStroopsToXlm(wantedCap)} XLM per lease, but ${host.url} needs ${formatStroopsToXlm(minimumCap)} XLM.`,
+      );
+    }
     const { grant, capStroops } = await this.askForLease(host, wantedCap, minimumCap);
-    await this.verifyGrant(grant, host, capStroops, now);
+    await this.verifyGrant(grant, host, minimumCap, capStroops, now);
     const lease: ActiveLeaseState = {
       providerUrl: host.url,
       provider: grant.provider,
@@ -1154,6 +1176,7 @@ export class MppVaultSession {
   private async verifyGrant(
     grant: VaultLeaseGrant,
     host: VaultHost,
+    minimumCap: bigint,
     requestedCap: bigint,
     now: number,
   ): Promise<void> {
@@ -1163,8 +1186,10 @@ export class MppVaultSession {
     expectEqual(grant.provider, provider, "lease provider");
     expectEqual(grant.providerXdrHashHex, bytesToHex(providerXdrHash(provider)), "lease provider hash");
     expectEqual(grant.tier, TIER_NAMES[host.tier], "lease tier");
-    if (grant.capStroops <= 0n || grant.capStroops > requestedCap) {
-      throw badReply(`lease cap is ${grant.capStroops} stroops, but ${requestedCap} were requested.`);
+    if (grant.capStroops < minimumCap || grant.capStroops > requestedCap) {
+      throw badReply(
+        `lease cap is ${grant.capStroops} stroops, but ${requestedCap} were requested and ${minimumCap} are needed.`,
+      );
     }
     if (
       grant.expiryLedger <= now ||
@@ -1729,13 +1754,11 @@ export class MppVaultSession {
   ): Promise<VaultWithdrawResult> {
     const coordinator = this.requireCoordinator();
     await this.getCoordinatorInfo();
+    // Ask first even when every lease goes: a released lease is dead, so without a Coordinator to
+    // free it, giving it up would only stop a host that could still be paid.
+    const { withdrawableNow } = await coordinator.getState(vaultId);
     // Leases that need not be given up keep working after a partial withdrawal.
-    if (
-      amountStroops === undefined ||
-      (await coordinator.getState(vaultId)).withdrawableNow < amountStroops
-    ) {
-      await this.releaseAllLeases();
-    }
+    if (amountStroops === undefined || withdrawableNow < amountStroops) await this.releaseAllLeases();
 
     let prepared: Awaited<ReturnType<VaultCoordinatorClient["prepareWithdraw"]>>;
     try {
@@ -1925,7 +1948,8 @@ export class MppVaultSession {
         locked_leases: state.activeLeases.map(lockedLeaseJson),
       };
     } catch (err) {
-      coordinator = { reachable: !isCoordinatorUnreachable(err), error: errorMessage(err) };
+      const reachable = this.coordinator !== null && !isCoordinatorUnreachable(err);
+      coordinator = { reachable, error: errorMessage(err) };
     }
     return {
       ...this.snapshot(),

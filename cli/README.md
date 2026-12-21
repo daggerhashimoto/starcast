@@ -156,7 +156,7 @@ starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collec
 - **Renewal:** A lease is renewed when a fifth of it is left, when the host suggests it, when it is about to expire, or when it cannot cover a full-length reply. If that fails, the old lease is used up first.
 - **Hosts that misbehave:** A host whose totals or receipt do not add up gets no signature for that message and is not paid again until you restart. A host that keeps refusing leases can tie up at most three mostly unused ones.
 - **Withdrawing:** A full withdrawal first asks each host to give up its lease. What a host has earned stays locked until its claim deadline, and so does the whole lease of a host that is offline. The CLI lists both with the ledger at which they unlock.
-- **Without the Coordinator:** A running lease keeps working. `vault withdraw` fails and tells you how to exit. Exiting is final, so it only starts by itself if you pass `--exit-if-unreachable`, and then only when the Coordinator gives no answer twice. A refusal never starts it.
+- **Without the Coordinator:** A running lease keeps working. `vault withdraw` fails and tells you how to exit. Exiting is final, so it only starts by itself if you pass `--exit-if-unreachable`, and then only when the Coordinator gives no answer twice. A refusal or a missing `--coordinator` never starts it.
 - **Restarts:** Leases and the latest vouchers are saved in `~/.starcast/vault-state/` (readable only by you) before each voucher is sent. One process at a time can use a wallet's vault.
 
 | Proxy route | What it does |

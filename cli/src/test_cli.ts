@@ -12805,6 +12805,9 @@ async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
   const state = {
     router,
     down: false,
+    contractId: VAULT_CONTRACT,
+    defaultLease: 5_000_000,
+    maxLease: 50_000_000,
     refuseWith: null as { status: number; code: string } | null,
     /** Drop the next request to this path, then answer again. */
     dropOnce: null as string | null,
@@ -12842,11 +12845,11 @@ async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
       return {
         json: {
           protocol: "starcast-mpp-vault",
-          vault_contract_id: VAULT_CONTRACT,
+          vault_contract_id: state.contractId,
           network_id_hex: vaultDomain(0).networkId,
           lease_signer_pk_hex: bytesToHex(state.router.rawPublicKey()),
-          default_lease_stroops: 5_000_000,
-          max_lease_stroops: 50_000_000,
+          default_lease_stroops: state.defaultLease,
+          max_lease_stroops: state.maxLease,
         },
       };
     }
@@ -13493,6 +13496,41 @@ async function testUnifiedVaultSuite(): Promise<void> {
         }),
     ],
     [
+      "a renewal never leaves less to spend, and a lease too small for one token is refused",
+      () =>
+        withVaultWorld(async ({ coordinator, tierA, open }) => {
+          const { state } = coordinator;
+          Object.assign(state, { defaultLease: 5_000, maxLease: 5_000 });
+          const poor = await open();
+          await assert.rejects(poor.runTurn(vaultPrompt()), isVaultError("vault_lease_too_small"));
+          poor.retire();
+          assert.equal(coordinator.leases.length, 0);
+
+          Object.assign(state, { defaultLease: 1_000_000, maxLease: 50_000_000 });
+          const session = await open();
+          state.forge = (t) => (t.capStroops = 1);
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_invalid_reply"));
+          assert.equal(tierA.streams.length, 0, "no stream asks for zero tokens");
+          state.forge = null;
+
+          tierA.state.replyTokens = 300;
+          const { lease } = await session.runTurn(vaultPrompt(undefined, 300));
+          assert.equal(lease.capStroops, 6_000_000n);
+          tierA.state.replyTokens = 190;
+          await session.runTurn(vaultPrompt(undefined, 190));
+          assert.equal(lease.renewSuggested, true);
+
+          // 1.1M are left, more than the 1M that a short reply would ask for by itself.
+          state.forge = (t) => (t.capStroops = 1_000_000);
+          assert.equal((await session.runTurn(vaultPrompt(undefined, 10))).lease, lease);
+          state.forge = null;
+          const renewed = await session.runTurn(vaultPrompt(undefined, 10));
+          assert.notEqual(renewed.lease, lease);
+          assert.equal(renewed.lease.capStroops, 1_000_001n);
+          assert.ok(tierA.streams.every((s) => s.max_new_tokens > 0));
+        }),
+    ],
+    [
       "when no larger lease is to be had, the current one is used up before the vault is called empty",
       () =>
         withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
@@ -13516,13 +13554,16 @@ async function testUnifiedVaultSuite(): Promise<void> {
     [
       "the Coordinator can be down while a lease lasts, and a new host then fails without paying",
       () =>
-        withVaultWorld(async ({ chain, coordinator, tierB, open }) => {
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
           const session = await open();
           await session.runTurn(vaultPrompt());
           coordinator.state.down = true;
           await session.runTurn(vaultPrompt());
           await assert.rejects(session.runTurn(vaultPrompt("mini")), isVaultError("vault_coordinator_unreachable"));
           assert.equal(tierB.streams.length, 0);
+          await assert.rejects(session.withdraw(), isVaultError("vault_coordinator_unreachable"));
+          await session.runTurn(vaultPrompt()); // the failed withdrawal gave no lease up
+          assert.equal(tierA.leases.size, 1);
           assert.deepEqual(chain.txs, ["open_vault"]);
         }),
     ],
@@ -13689,6 +13730,18 @@ async function testUnifiedVaultSuite(): Promise<void> {
       "without a Coordinator the vault can still be emptied, but never by surprise",
       () =>
         withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
+          const opened = await open();
+          await opened.runTurn(vaultPrompt());
+          await opened.close();
+          const forgetful = await open({ providerUrls: [], coordinatorUrl: undefined, vaultId: 1n });
+          await assert.rejects(
+            forgetful.withdraw({ exitIfUnreachable: true }),
+            isVaultError("vault_coordinator_not_configured"),
+          );
+          assert.equal((await forgetful.getStatus()).coordinator!.reachable, false);
+          forgetful.retire();
+          assert.deepEqual(chain.txs, ["open_vault"], "a forgotten --coordinator does not start an exit");
+
           const session = await open();
           const { lease } = await session.runTurn(vaultPrompt());
 
@@ -13832,6 +13885,7 @@ async function testVaultProxy(): Promise<void> {
       ...extra,
     });
 
+    await assert.rejects(withProxy({ providerUrls: [] }, async () => {}), /names no host/);
     await withProxy({}, async (request) => {
       const topup = { extra_xlm: 1 };
       assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", topup)), [403, "topup_requires_auth"]);
@@ -13927,6 +13981,11 @@ async function testVaultCli(): Promise<void> {
       const status = (await ok("status", "--vault-id", "1")).stderr;
       assert.match(status, /Active/);
       assert.match(status, /Withdrawable now  : 4 XLM/);
+      coordinator.state.contractId = TESTNET_DEFAULTS.nativeXlmSacId;
+      const foreign = (await ok("status", "--vault-id", "1")).stderr;
+      assert.match(foreign, /Coordinator vault contract/);
+      assert.doesNotMatch(foreign, /Withdrawable now/);
+      coordinator.state.contractId = VAULT_CONTRACT;
       assert.match((await ok("withdraw", "--vault-id", "1", "--amount", "1.5")).stderr, /Withdrew 1\.5 XLM; 2\.5 XLM left/);
       coordinator.state.down = true;
       const unreachable = await vault("withdraw", "--vault-id", "1");
