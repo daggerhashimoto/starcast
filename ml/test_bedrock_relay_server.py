@@ -35,6 +35,7 @@ from unittest.mock import patch
 os.environ["MPP_MOCK_MODE"] = "1"
 os.environ["MPP_MOCK_TOKEN_DELAY_MS"] = "1"
 os.environ.setdefault("STARCAST_BEDROCK_REGION", "eu-north-1")
+os.environ["STARCAST_DIRECT_PROVIDERS"] = "none"
 
 ML_DIR = pathlib.Path(__file__).resolve().parent
 if str(ML_DIR) not in sys.path:

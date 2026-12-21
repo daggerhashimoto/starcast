@@ -1,14 +1,30 @@
-"""Curated Amazon Bedrock model catalog, allowlist, and FX/margin pricing for Starcast Tier B relays.
+"""Curated multi-provider model catalog, allowlist, and FX/margin pricing for Starcast Tier B relays.
 
-All default entries are live-verified eligible and Converse-compatible in the selected Region
-(`eu-north-1`) via `list-foundation-models`, `list-inference-profiles`, and runtime eligibility
-probes (10 in-Region `ON_DEMAND` + 7 `eu.*` geographic profiles = 17 models), with live `eu-north-1`
-AWS Pricing API rates. Operators with AWS Sales eligibility for gated `global.*` models can still
-add them via `STARCAST_BEDROCK_MODELS_FILE`. Operators can override or narrow the allowlist via:
-  - `STARCAST_BEDROCK_MODELS_FILE`: path to a JSON file containing a list of model specs
-  - `STARCAST_BEDROCK_MODELS`: comma-separated subset of aliases or Bedrock model IDs
-  - `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or Bedrock model ID
-  - `STARCAST_BEDROCK_IN_REGION_ONLY=1`: restrict strictly to in-Region ON_DEMAND models
+Supports both:
+  1. **Direct first-party lab APIs & custom OpenAI-compatible servers** (auto-enabled whenever
+     matching API keys or custom base URL env vars are set):
+     - OpenAI (`OPENAI_API_KEY`): `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6-luna`
+     - Anthropic (`ANTHROPIC_API_KEY`): `claude-sonnet-5.5`, `claude-opus-5.5`,
+       `claude-haiku-5.5`, `claude-fable-5.2`
+     - xAI (`XAI_API_KEY`): `grok-4.7`
+     - DeepSeek (`DEEPSEEK_API_KEY`): `deepseek-flash`, `deepseek-v4-pro`
+     - Google Gemini (`GEMINI_API_KEY`): `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`
+     - Custom OpenAI-compatible (`STARCAST_CUSTOM_OPENAI_BASE_URL` + `STARCAST_CUSTOM_OPENAI_MODELS`):
+       self-hosted vLLM/SGLang/Modal/RunPod or any OpenAI-compatible server
+  2. **Amazon Bedrock ConverseStream** (default when no direct-API keys are set, or hybrid when
+     `STARCAST_BEDROCK_ENABLED=1`):
+     17 live-verified eligible `eu-north-1` models (10 in-Region `ON_DEMAND` + 7 `eu.*` profiles)
+     with live `eu-north-1` AWS Pricing API rates.
+
+Operators can override or narrow the allowlist via:
+  - `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,custom`),
+    `all` (auto-detect from env keys), or `none` (disable direct-API auto-discovery)
+  - `STARCAST_BEDROCK_ENABLED`: `1`/`true` (always include Bedrock), `0`/`false` (disable Bedrock),
+    or `auto` (default: include Bedrock when no direct-API providers are active)
+  - `STARCAST_RELAY_MODELS_FILE` / `STARCAST_BEDROCK_MODELS_FILE`: JSON file of model specs
+  - `STARCAST_RELAY_MODELS` / `STARCAST_BEDROCK_MODELS`: comma-separated aliases or upstream IDs
+  - `STARCAST_RELAY_DEFAULT_MODEL` / `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or upstream ID
+  - `STARCAST_BEDROCK_IN_REGION_ONLY=1`: restrict Bedrock entries to in-Region ON_DEMAND models
   - `MPP_XLM_USD_RATE`: USD price per 1 XLM for per-model stroop pricing (default 0.25)
   - `MPP_MARGIN_MULTIPLIER`: relay margin multiplier (default 1.10 = 10% markup)
 """
@@ -20,13 +36,28 @@ import json
 import math
 import os
 import pathlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_BEDROCK_REGION = "eu-north-1"
 DEFAULT_BEDROCK_MODEL_ALIAS = "gpt-oss-120b"
 CATALOG_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_CATALOG_V1\x00"
+
+BACKEND_BEDROCK = "bedrock"
+BACKEND_OPENAI_COMPAT = "openai_compat"
+BACKEND_ANTHROPIC = "anthropic"
+VALID_BACKENDS: Tuple[str, ...] = (
+    BACKEND_BEDROCK,
+    BACKEND_OPENAI_COMPAT,
+    BACKEND_ANTHROPIC,
+)
+
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
+DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
+DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 STROOPS_PER_XLM = 10_000_000
 DEFAULT_XLM_USD_RATE = 0.25
@@ -94,7 +125,7 @@ class BedrockModelSpec:
     alias: str
     bedrock_model_id: str
     provider: str
-    access_type: str  # "on_demand" | "inference_profile_eu" | "inference_profile_global"
+    access_type: str  # "on_demand" | "inference_profile_eu" | "inference_profile_global" | "direct_api"
     max_context_tokens: int
     max_output_tokens: int
     supports_tools: bool = True
@@ -109,6 +140,20 @@ class BedrockModelSpec:
     output_usd_per_1m: float = 1.50
     cache_read_usd_per_1m: Optional[float] = None
     cache_write_usd_per_1m: Optional[float] = None
+    backend: str = BACKEND_BEDROCK
+    upstream_provider_id: str = "bedrock"
+    upstream_base_url: Optional[str] = None
+    api_key_env: Optional[str] = None
+    uses_max_completion_tokens: bool = False
+    supports_stream_options: bool = True
+
+    @property
+    def upstream_model_id(self) -> str:
+        return self.bedrock_model_id
+
+    @property
+    def is_bedrock(self) -> bool:
+        return self.backend == BACKEND_BEDROCK
 
     @property
     def effective_cache_read_usd_per_1m(self) -> float:
@@ -184,9 +229,12 @@ class BedrockModelSpec:
             "id": self.alias,
             "alias": self.alias,
             "bedrock_model_id": self.bedrock_model_id,
+            "upstream_model_id": self.bedrock_model_id,
+            "backend": self.backend,
+            "upstream_provider_id": self.upstream_provider_id,
             "provider": self.provider,
             "access_type": self.access_type,
-            "region": region,
+            "region": region if self.is_bedrock else "direct",
             "max_context_tokens": self.max_context_tokens,
             "max_output_tokens": self.max_output_tokens,
             "supports_tools": self.supports_tools,
@@ -425,24 +473,446 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
 )
 
 
+# Curated first-party direct-API model catalogs (auto-enabled when matching API keys are set).
+DIRECT_PROVIDER_CONFIG: Dict[str, Dict[str, str]] = {
+    "openai": {
+        "api_key_env": "OPENAI_API_KEY",
+        "base_url_env": "OPENAI_BASE_URL",
+        "default_base_url": DEFAULT_OPENAI_BASE_URL,
+    },
+    "anthropic": {
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "base_url_env": "ANTHROPIC_BASE_URL",
+        "default_base_url": DEFAULT_ANTHROPIC_BASE_URL,
+    },
+    "xai": {
+        "api_key_env": "XAI_API_KEY",
+        "base_url_env": "XAI_BASE_URL",
+        "default_base_url": DEFAULT_XAI_BASE_URL,
+    },
+    "deepseek": {
+        "api_key_env": "DEEPSEEK_API_KEY",
+        "base_url_env": "DEEPSEEK_BASE_URL",
+        "default_base_url": DEFAULT_DEEPSEEK_BASE_URL,
+    },
+    "gemini": {
+        "api_key_env": "GEMINI_API_KEY",
+        "base_url_env": "GEMINI_BASE_URL",
+        "default_base_url": DEFAULT_GEMINI_BASE_URL,
+    },
+}
+
+DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
+    "openai": (
+        BedrockModelSpec(
+            alias="gpt-6.2-sol",
+            bedrock_model_id="gpt-6.2-sol",
+            provider="OpenAI",
+            access_type="direct_api",
+            max_context_tokens=400_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            supports_custom_sampling=False,
+            input_usd_per_1m=2.00,
+            output_usd_per_1m=10.00,
+            cache_read_usd_per_1m=0.10,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="openai",
+            upstream_base_url=DEFAULT_OPENAI_BASE_URL,
+            api_key_env="OPENAI_API_KEY",
+            uses_max_completion_tokens=True,
+        ),
+        BedrockModelSpec(
+            alias="gpt-6.3-astra",
+            bedrock_model_id="gpt-6.3-astra",
+            provider="OpenAI",
+            access_type="direct_api",
+            max_context_tokens=1_050_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            supports_custom_sampling=False,
+            input_usd_per_1m=8.00,
+            output_usd_per_1m=40.00,
+            cache_read_usd_per_1m=0.40,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="openai",
+            upstream_base_url=DEFAULT_OPENAI_BASE_URL,
+            api_key_env="OPENAI_API_KEY",
+            uses_max_completion_tokens=True,
+        ),
+        BedrockModelSpec(
+            alias="gpt-6-luna",
+            bedrock_model_id="gpt-6-luna",
+            provider="OpenAI",
+            access_type="direct_api",
+            max_context_tokens=400_000,
+            max_output_tokens=16_384,
+            supports_prompt_caching=True,
+            supports_custom_sampling=False,
+            input_usd_per_1m=0.10,
+            output_usd_per_1m=0.50,
+            cache_read_usd_per_1m=0.01,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="openai",
+            upstream_base_url=DEFAULT_OPENAI_BASE_URL,
+            api_key_env="OPENAI_API_KEY",
+            uses_max_completion_tokens=True,
+        ),
+    ),
+    "anthropic": (
+        BedrockModelSpec(
+            alias="claude-sonnet-5.5",
+            bedrock_model_id="claude-sonnet-5-5",
+            provider="Anthropic",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            cache_min_tokens=1_024,
+            supports_tool_cache_point=True,
+            supports_both_temp_and_top_p=False,
+            supports_custom_sampling=False,
+            supports_assistant_prefill=False,
+            input_usd_per_1m=2.00,
+            output_usd_per_1m=10.00,
+            cache_read_usd_per_1m=0.10,
+            backend=BACKEND_ANTHROPIC,
+            upstream_provider_id="anthropic",
+            upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
+            api_key_env="ANTHROPIC_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="claude-opus-5.5",
+            bedrock_model_id="claude-opus-5-5",
+            provider="Anthropic",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            cache_min_tokens=1_024,
+            supports_tool_cache_point=True,
+            supports_both_temp_and_top_p=False,
+            supports_custom_sampling=False,
+            supports_assistant_prefill=False,
+            input_usd_per_1m=4.00,
+            output_usd_per_1m=20.00,
+            cache_read_usd_per_1m=0.20,
+            backend=BACKEND_ANTHROPIC,
+            upstream_provider_id="anthropic",
+            upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
+            api_key_env="ANTHROPIC_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="claude-haiku-5.5",
+            bedrock_model_id="claude-haiku-5-5",
+            provider="Anthropic",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=16_384,
+            supports_prompt_caching=True,
+            cache_min_tokens=1_024,
+            supports_tool_cache_point=True,
+            supports_both_temp_and_top_p=False,
+            supports_custom_sampling=False,
+            supports_assistant_prefill=False,
+            input_usd_per_1m=0.10,
+            output_usd_per_1m=0.50,
+            cache_read_usd_per_1m=0.01,
+            backend=BACKEND_ANTHROPIC,
+            upstream_provider_id="anthropic",
+            upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
+            api_key_env="ANTHROPIC_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="claude-fable-5.2",
+            bedrock_model_id="claude-fable-5-2",
+            provider="Anthropic",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            cache_min_tokens=1_024,
+            supports_tool_cache_point=True,
+            supports_both_temp_and_top_p=False,
+            supports_custom_sampling=False,
+            supports_assistant_prefill=False,
+            input_usd_per_1m=8.00,
+            output_usd_per_1m=40.00,
+            cache_read_usd_per_1m=0.20,
+            backend=BACKEND_ANTHROPIC,
+            upstream_provider_id="anthropic",
+            upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
+            api_key_env="ANTHROPIC_API_KEY",
+        ),
+    ),
+    "xai": (
+        BedrockModelSpec(
+            alias="grok-4.7",
+            bedrock_model_id="grok-4.7",
+            provider="xAI",
+            access_type="direct_api",
+            max_context_tokens=500_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            input_usd_per_1m=2.00,
+            output_usd_per_1m=6.00,
+            cache_read_usd_per_1m=0.50,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="xai",
+            upstream_base_url=DEFAULT_XAI_BASE_URL,
+            api_key_env="XAI_API_KEY",
+        ),
+    ),
+    "deepseek": (
+        BedrockModelSpec(
+            alias="deepseek-flash",
+            bedrock_model_id="deepseek-flash",
+            provider="DeepSeek",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=16_384,
+            supports_prompt_caching=True,
+            input_usd_per_1m=0.14,
+            output_usd_per_1m=0.28,
+            cache_read_usd_per_1m=0.0028,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="deepseek",
+            upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
+            api_key_env="DEEPSEEK_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="deepseek-v4-pro",
+            bedrock_model_id="deepseek-v4-pro",
+            provider="DeepSeek",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            input_usd_per_1m=0.435,
+            output_usd_per_1m=0.87,
+            cache_read_usd_per_1m=0.0036,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="deepseek",
+            upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
+            api_key_env="DEEPSEEK_API_KEY",
+        ),
+    ),
+    "gemini": (
+        BedrockModelSpec(
+            alias="gemini-4-neon",
+            bedrock_model_id="gemini-4-neon",
+            provider="Google",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            input_usd_per_1m=3.00,
+            output_usd_per_1m=15.00,
+            cache_read_usd_per_1m=0.15,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="gemini",
+            upstream_base_url=DEFAULT_GEMINI_BASE_URL,
+            api_key_env="GEMINI_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="gemini-4-carbon",
+            bedrock_model_id="gemini-4-carbon",
+            provider="Google",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            input_usd_per_1m=4.00,
+            output_usd_per_1m=20.00,
+            cache_read_usd_per_1m=0.20,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="gemini",
+            upstream_base_url=DEFAULT_GEMINI_BASE_URL,
+            api_key_env="GEMINI_API_KEY",
+        ),
+        BedrockModelSpec(
+            alias="gemini-4-hydrogen",
+            bedrock_model_id="gemini-4-hydrogen",
+            provider="Google",
+            access_type="direct_api",
+            max_context_tokens=1_000_000,
+            max_output_tokens=32_768,
+            supports_prompt_caching=True,
+            input_usd_per_1m=1.50,
+            output_usd_per_1m=7.50,
+            cache_read_usd_per_1m=0.075,
+            backend=BACKEND_OPENAI_COMPAT,
+            upstream_provider_id="gemini",
+            upstream_base_url=DEFAULT_GEMINI_BASE_URL,
+            api_key_env="GEMINI_API_KEY",
+        ),
+    ),
+}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    except ValueError:
+        pass
+    return default
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        if val >= minimum:
+            return val
+    except ValueError:
+        pass
+    return default
+
+
+def _load_custom_openai_models_from_env() -> List[BedrockModelSpec]:
+    base_url = os.environ.get("STARCAST_CUSTOM_OPENAI_BASE_URL", "").strip()
+    models_raw = os.environ.get("STARCAST_CUSTOM_OPENAI_MODELS", "").strip()
+    if not base_url or not models_raw:
+        return []
+    provider = os.environ.get("STARCAST_CUSTOM_OPENAI_PROVIDER", "").strip() or "Custom"
+    input_usd = _env_float("STARCAST_CUSTOM_OPENAI_INPUT_USD", 0.20)
+    output_usd = _env_float("STARCAST_CUSTOM_OPENAI_OUTPUT_USD", 0.80)
+    max_ctx = _env_int("STARCAST_CUSTOM_OPENAI_CONTEXT", 128_000, minimum=64)
+    max_out = _env_int("STARCAST_CUSTOM_OPENAI_MAX_OUTPUT", 8_192, minimum=1)
+    uses_mct = os.environ.get("STARCAST_CUSTOM_OPENAI_MAX_COMPLETION_TOKENS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    api_key_env = (
+        "STARCAST_CUSTOM_OPENAI_API_KEY"
+        if os.environ.get("STARCAST_CUSTOM_OPENAI_API_KEY", "").strip()
+        else None
+    )
+    specs: List[BedrockModelSpec] = []
+    for entry in models_raw.split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        if "=" in cleaned:
+            alias, model_id = [p.strip() for p in cleaned.split("=", 1)]
+        else:
+            alias, model_id = cleaned, cleaned
+        if not alias or not model_id:
+            raise ValueError(f"Invalid STARCAST_CUSTOM_OPENAI_MODELS entry: '{entry}'")
+        specs.append(
+            BedrockModelSpec(
+                alias=alias,
+                bedrock_model_id=model_id,
+                provider=provider,
+                access_type="direct_api",
+                max_context_tokens=max_ctx,
+                max_output_tokens=max_out,
+                input_usd_per_1m=input_usd,
+                output_usd_per_1m=output_usd,
+                backend=BACKEND_OPENAI_COMPAT,
+                upstream_provider_id="custom",
+                upstream_base_url=base_url,
+                api_key_env=api_key_env,
+                uses_max_completion_tokens=uses_mct,
+            )
+        )
+    return specs
+
+
+def _load_direct_models_from_env() -> List[BedrockModelSpec]:
+    """Build direct-API specs from configured env keys or explicit `STARCAST_DIRECT_PROVIDERS`."""
+    raw = os.environ.get("STARCAST_DIRECT_PROVIDERS", "").strip().lower()
+    if raw in ("none", "0", "false", "off"):
+        return []
+
+    explicit = raw not in ("", "auto", "all")
+    requested: List[str] = []
+    if explicit:
+        for tok in raw.split(","):
+            name = tok.strip()
+            if not name:
+                continue
+            if name not in DIRECT_PROVIDER_CONFIG and name != "custom":
+                allowed = ", ".join([*DIRECT_PROVIDER_CONFIG.keys(), "custom"])
+                raise ValueError(
+                    f"Unknown provider '{name}' in STARCAST_DIRECT_PROVIDERS. Allowed: {allowed}."
+                )
+            if name not in requested:
+                requested.append(name)
+    else:
+        requested = [*DIRECT_PROVIDER_CONFIG.keys(), "custom"]
+
+    specs: List[BedrockModelSpec] = []
+    for prov_id in requested:
+        if prov_id == "custom":
+            specs.extend(_load_custom_openai_models_from_env())
+            continue
+        cfg = DIRECT_PROVIDER_CONFIG[prov_id]
+        has_key = bool(os.environ.get(cfg["api_key_env"], "").strip())
+        if not explicit and not has_key:
+            continue
+        base_override = os.environ.get(cfg["base_url_env"], "").strip() or cfg["default_base_url"]
+        for spec in DIRECT_PROVIDER_CATALOGS[prov_id]:
+            specs.append(replace(spec, upstream_base_url=base_override))
+    return specs
+
+
 def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
+    if "api_key" in raw and raw.get("api_key"):
+        raise ValueError(
+            "Do not put raw 'api_key' secrets in models JSON; reference an environment variable via 'api_key_env'."
+        )
     alias = str(raw.get("alias") or raw.get("id") or "").strip()
-    bedrock_model_id = str(raw.get("bedrock_model_id") or "").strip()
+    bedrock_model_id = str(raw.get("upstream_model_id") or raw.get("bedrock_model_id") or "").strip()
     if not alias or not bedrock_model_id:
-        raise ValueError("Custom Bedrock model entry requires non-empty 'alias' and 'bedrock_model_id'")
+        raise ValueError(
+            "Custom model entry requires non-empty 'alias' and 'bedrock_model_id' (or 'upstream_model_id')"
+        )
+    backend = str(raw.get("backend") or BACKEND_BEDROCK).strip().lower()
+    if backend not in VALID_BACKENDS:
+        raise ValueError(
+            f"Invalid backend '{backend}' for model '{alias}'. Allowed: {', '.join(VALID_BACKENDS)}."
+        )
     provider = str(raw.get("provider") or "Custom").strip()
-    access_type = str(raw.get("access_type") or "on_demand").strip()
+    default_access = "on_demand" if backend == BACKEND_BEDROCK else "direct_api"
+    access_type = str(raw.get("access_type") or default_access).strip()
     max_context_tokens = int(raw.get("max_context_tokens") or 128_000)
     max_output_tokens = int(raw.get("max_output_tokens") or 4_096)
     if max_context_tokens < 64 or max_output_tokens < 1:
         raise ValueError(f"Invalid context/output limits for model '{alias}'")
-    is_anthropic = provider.lower() == "anthropic" or "anthropic." in bedrock_model_id.lower()
+    is_anthropic = (
+        backend == BACKEND_ANTHROPIC
+        or provider.lower() == "anthropic"
+        or "anthropic." in bedrock_model_id.lower()
+    )
     input_usd = float(raw.get("input_usd_per_1m", 0.50))
     output_usd = float(raw.get("output_usd_per_1m", 1.50))
     if not math.isfinite(input_usd) or input_usd < 0 or not math.isfinite(output_usd) or output_usd < 0:
         raise ValueError(f"Invalid USD pricing for model '{alias}'")
     cr_raw = raw.get("cache_read_usd_per_1m")
     cw_raw = raw.get("cache_write_usd_per_1m")
+    default_provider_id = (
+        "bedrock"
+        if backend == BACKEND_BEDROCK
+        else ("anthropic" if backend == BACKEND_ANTHROPIC else provider.lower().replace(" ", "_"))
+    )
+    upstream_provider_id = str(raw.get("upstream_provider_id") or default_provider_id).strip().lower()
+    upstream_base_url_raw = raw.get("upstream_base_url")
+    upstream_base_url = str(upstream_base_url_raw).strip() if upstream_base_url_raw else None
+    if backend == BACKEND_ANTHROPIC and not upstream_base_url:
+        upstream_base_url = DEFAULT_ANTHROPIC_BASE_URL
+    if backend == BACKEND_OPENAI_COMPAT and not upstream_base_url:
+        raise ValueError(f"Model '{alias}' with backend 'openai_compat' requires 'upstream_base_url'")
+    api_key_env_raw = raw.get("api_key_env")
+    api_key_env = str(api_key_env_raw).strip() if api_key_env_raw else None
     return BedrockModelSpec(
         alias=alias,
         bedrock_model_id=bedrock_model_id,
@@ -455,18 +925,30 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
         cache_min_tokens=max(1, int(raw.get("cache_min_tokens") or 1_024)),
         supports_tool_cache_point=bool(raw.get("supports_tool_cache_point", is_anthropic)),
         supports_both_temp_and_top_p=bool(raw.get("supports_both_temp_and_top_p", not is_anthropic)),
-        supports_custom_sampling=bool(raw.get("supports_custom_sampling", True)),
-        supports_assistant_prefill=bool(raw.get("supports_assistant_prefill", True)),
-        requires_anthropic_use_case=bool(raw.get("requires_anthropic_use_case", is_anthropic)),
+        supports_custom_sampling=bool(
+            raw.get("supports_custom_sampling", backend != BACKEND_ANTHROPIC)
+        ),
+        supports_assistant_prefill=bool(raw.get("supports_assistant_prefill", not is_anthropic)),
+        requires_anthropic_use_case=bool(
+            raw.get("requires_anthropic_use_case", backend == BACKEND_BEDROCK and is_anthropic)
+        ),
         input_usd_per_1m=input_usd,
         output_usd_per_1m=output_usd,
         cache_read_usd_per_1m=float(cr_raw) if cr_raw is not None else None,
         cache_write_usd_per_1m=float(cw_raw) if cw_raw is not None else None,
+        backend=backend,
+        upstream_provider_id=upstream_provider_id,
+        upstream_base_url=upstream_base_url,
+        api_key_env=api_key_env,
+        uses_max_completion_tokens=bool(raw.get("uses_max_completion_tokens", False)),
+        supports_stream_options=bool(raw.get("supports_stream_options", True)),
     )
 
 
 def _profile_matches_region(spec: BedrockModelSpec, region: str) -> bool:
-    """Return False if a geographic cross-Region inference profile cannot be called from `region`."""
+    """Return False if a Bedrock geographic inference profile cannot be called from `region`."""
+    if not spec.is_bedrock:
+        return True
     reg = region.strip().lower()
     mid = spec.bedrock_model_id.lower()
     if spec.access_type == "inference_profile_eu" or mid.startswith("eu."):
@@ -479,7 +961,7 @@ def _profile_matches_region(spec: BedrockModelSpec, region: str) -> bool:
 
 
 class BedrockModelCatalog:
-    """Allowlisted Bedrock model catalog with alias/ID resolution and catalog digest."""
+    """Allowlisted Tier B model catalog with alias/ID resolution and catalog digest."""
 
     def __init__(
         self,
@@ -497,19 +979,19 @@ class BedrockModelCatalog:
             alias_key = spec.alias.lower()
             id_key = spec.bedrock_model_id.lower()
             if alias_key in self._by_key:
-                raise ValueError(f"Duplicate Bedrock model alias in catalog: {spec.alias}")
+                raise ValueError(f"Duplicate model alias in catalog: {spec.alias}")
             if id_key != alias_key and id_key in self._by_key:
-                raise ValueError(f"Duplicate Bedrock model ID in catalog: {spec.bedrock_model_id}")
+                raise ValueError(f"Duplicate model ID in catalog: {spec.bedrock_model_id}")
             self._models.append(spec)
             self._by_key[alias_key] = spec
             self._by_key[id_key] = spec
 
         if not self._models:
-            raise ValueError("Bedrock model catalog must contain at least one model")
+            raise ValueError("Model catalog must contain at least one model")
 
         if default_model and default_model.strip():
             self.default_spec = self.resolve(default_model)
-        elif DEFAULT_BEDROCK_MODEL_ALIAS.lower() in self._by_key:
+        elif not self.has_direct_models and DEFAULT_BEDROCK_MODEL_ALIAS.lower() in self._by_key:
             self.default_spec = self._by_key[DEFAULT_BEDROCK_MODEL_ALIAS.lower()]
         else:
             self.default_spec = self._models[0]
@@ -524,8 +1006,24 @@ class BedrockModelCatalog:
     def aliases(self) -> List[str]:
         return [m.alias for m in self._models]
 
+    @property
+    def backends(self) -> Tuple[str, ...]:
+        return tuple(dict.fromkeys(m.backend for m in self._models))
+
+    @property
+    def upstream_providers(self) -> Tuple[str, ...]:
+        return tuple(dict.fromkeys(m.upstream_provider_id for m in self._models))
+
+    @property
+    def has_bedrock_models(self) -> bool:
+        return any(m.is_bedrock for m in self._models)
+
+    @property
+    def has_direct_models(self) -> bool:
+        return any(not m.is_bedrock for m in self._models)
+
     def resolve(self, requested: Optional[str]) -> BedrockModelSpec:
-        """Resolve an alias or raw Bedrock model ID against the strict allowlist."""
+        """Resolve an alias or raw upstream model ID against the strict allowlist."""
         if requested is None:
             return self.default_spec
         cleaned = requested.strip()
@@ -558,21 +1056,25 @@ class BedrockModelCatalog:
 
         Intentionally distinct from any Tier A `opml-judge` BN254 Poseidon2 weights root.
         """
+        entries: List[Dict[str, Any]] = []
+        for m in self._models:
+            item: Dict[str, Any] = {
+                "alias": m.alias,
+                "bedrock_model_id": m.bedrock_model_id,
+                "max_context_tokens": m.max_context_tokens,
+                "max_output_tokens": m.max_output_tokens,
+            }
+            if not m.is_bedrock:
+                item["backend"] = m.backend
+                item["upstream_provider_id"] = m.upstream_provider_id
+            entries.append(item)
         canonical = json.dumps(
             {
                 "tier": "UNVERIFIED_RELAY",
                 "region": self.region,
                 "model_slot": self.model_slot,
                 "default_model": self.default_spec.bedrock_model_id,
-                "models": [
-                    {
-                        "alias": m.alias,
-                        "bedrock_model_id": m.bedrock_model_id,
-                        "max_context_tokens": m.max_context_tokens,
-                        "max_output_tokens": m.max_output_tokens,
-                    }
-                    for m in self._models
-                ],
+                "models": entries,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -584,11 +1086,18 @@ def load_catalog_from_env(
     region: Optional[str] = None,
     model_slot: int = 3,
 ) -> BedrockModelCatalog:
-    """Build the active Bedrock catalog from defaults plus optional env overrides.
+    """Build the active Tier B catalog from direct-API keys, Bedrock defaults, and env overrides.
 
-    Automatically filters geographic cross-Region inference profiles (`eu.*`, `us.*`,
-    `apac.*`) that do not match the project's selected Region, and optionally restricts
-    strictly to in-Region `on_demand` models when `STARCAST_BEDROCK_IN_REGION_ONLY=1`.
+    Discovery rules:
+      - If `STARCAST_RELAY_MODELS_FILE` or `STARCAST_BEDROCK_MODELS_FILE` is set, loads from JSON.
+      - Otherwise loads direct-API models for any configured lab API key (`OPENAI_API_KEY`,
+        `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, or
+        `STARCAST_CUSTOM_OPENAI_BASE_URL` + `STARCAST_CUSTOM_OPENAI_MODELS`).
+      - Bedrock models are included when `STARCAST_BEDROCK_ENABLED=1`, OR in `auto` mode when no
+        direct-API models are active (100% backward compatible with Bedrock-only deployments).
+      - Automatically filters Bedrock geographic cross-Region inference profiles (`eu.*`, `us.*`,
+        `apac.*`) that do not match the selected Region, and restricts Bedrock models to in-Region
+        `on_demand` when `STARCAST_BEDROCK_IN_REGION_ONLY=1`.
     """
     resolved_region = (
         region
@@ -597,16 +1106,30 @@ def load_catalog_from_env(
         or DEFAULT_BEDROCK_REGION
     ).strip() or DEFAULT_BEDROCK_REGION
 
-    models_file = os.environ.get("STARCAST_BEDROCK_MODELS_FILE", "").strip()
+    models_file = (
+        os.environ.get("STARCAST_RELAY_MODELS_FILE", "").strip()
+        or os.environ.get("STARCAST_BEDROCK_MODELS_FILE", "").strip()
+    )
     if models_file:
         raw_data = json.loads(pathlib.Path(models_file).read_text(encoding="utf-8"))
         if not isinstance(raw_data, list):
             raise ValueError("STARCAST_BEDROCK_MODELS_FILE must contain a JSON array of models")
         base_models: List[BedrockModelSpec] = [_spec_from_json(item) for item in raw_data]
     else:
-        base_models = list(DEFAULT_EU_NORTH_1_MODELS)
+        direct_models = _load_direct_models_from_env()
+        bedrock_flag = os.environ.get("STARCAST_BEDROCK_ENABLED", "").strip().lower()
+        if bedrock_flag in ("1", "true", "yes"):
+            include_bedrock = True
+        elif bedrock_flag in ("0", "false", "no"):
+            include_bedrock = False
+        else:
+            include_bedrock = len(direct_models) == 0
 
-    # Enforce single-Region / geographic profile compatibility with the selected Region.
+        base_models = list(direct_models)
+        if include_bedrock:
+            base_models.extend(DEFAULT_EU_NORTH_1_MODELS)
+
+    # Enforce single-Region / geographic profile compatibility for Bedrock models only.
     in_region_only = os.environ.get("STARCAST_BEDROCK_IN_REGION_ONLY", "").strip().lower() in (
         "1",
         "true",
@@ -614,14 +1137,18 @@ def load_catalog_from_env(
     )
     filtered_region_models: List[BedrockModelSpec] = []
     for spec in base_models:
-        if in_region_only and spec.access_type != "on_demand":
-            continue
-        if not _profile_matches_region(spec, resolved_region):
-            continue
+        if spec.is_bedrock:
+            if in_region_only and spec.access_type != "on_demand":
+                continue
+            if not _profile_matches_region(spec, resolved_region):
+                continue
         filtered_region_models.append(spec)
     base_models = filtered_region_models
 
-    filter_raw = os.environ.get("STARCAST_BEDROCK_MODELS", "").strip()
+    filter_raw = (
+        os.environ.get("STARCAST_RELAY_MODELS", "").strip()
+        or os.environ.get("STARCAST_BEDROCK_MODELS", "").strip()
+    )
     if filter_raw:
         requested = [tok.strip().lower() for tok in filter_raw.split(",") if tok.strip()]
         if requested:
@@ -640,7 +1167,11 @@ def load_catalog_from_env(
                     selected.append(spec)
             base_models = selected
 
-    default_override = os.environ.get("STARCAST_BEDROCK_DEFAULT_MODEL", "").strip() or None
+    default_override = (
+        os.environ.get("STARCAST_RELAY_DEFAULT_MODEL", "").strip()
+        or os.environ.get("STARCAST_BEDROCK_DEFAULT_MODEL", "").strip()
+        or None
+    )
     return BedrockModelCatalog(
         models=base_models,
         default_model=default_override,
