@@ -141,6 +141,9 @@ export interface MppProviderInfo {
   quant_scheme: number;
   weights_root: string;
   price_per_token_stroops: number;
+  /** Stellar Asset Contract the gateway accepts deposits in. Missing on older gateways that charge in XLM. */
+  token_contract_id?: string;
+  asset_code?: string;
   voucher_cadence_tokens: number;
   max_new_tokens_cap?: number;
   max_model_len?: number;
@@ -174,8 +177,63 @@ export interface MppChallengePayload {
   verification_mode?: string;
   supports_opml_dispute?: boolean;
   price_per_token_stroops: number;
+  token_contract_id?: string;
+  asset_code?: string;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
+}
+
+export type PaymentTokenErrorCode = "token_mismatch" | "token_missing";
+
+/** A host charges in a token other than the one this client pays in. Nothing was deposited. */
+export class PaymentTokenError extends Error {
+  readonly code: PaymentTokenErrorCode;
+  readonly advertised: string | null;
+  readonly configured: string;
+
+  constructor(code: PaymentTokenErrorCode, message: string, advertised: string | null, configured: string) {
+    super(message);
+    this.name = "PaymentTokenError";
+    this.code = code;
+    this.advertised = advertised;
+    this.configured = configured;
+  }
+}
+
+/**
+ * Refuse a host before anything is locked unless every `token_contract_id` it advertised (from
+ * `/api/mpp/info`, its 402 challenge or `/api/vault/info`) is the token this client pays in.
+ * A host that advertises none runs an older version that charges in XLM.
+ */
+export function assertHostPaymentToken(
+  host: string,
+  advertised: ReadonlyArray<unknown>,
+  configured: string,
+): void {
+  const tokens = [
+    ...new Set(
+      advertised
+        .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        .map((v) => v.trim()),
+    ),
+  ];
+  if (tokens.length === 0) {
+    throw new PaymentTokenError(
+      "token_missing",
+      `${host} does not say which token it charges in (no token_contract_id), so it runs an older Starcast version that charges in XLM. This client pays only in USDC (${configured}). Nothing was deposited.`,
+      null,
+      configured,
+    );
+  }
+  const foreign = tokens.find((t) => t !== configured);
+  if (foreign !== undefined) {
+    throw new PaymentTokenError(
+      "token_mismatch",
+      `${host} charges in token ${foreign}, but this client pays in ${configured} (USDC). Nothing was deposited. Pass --token-contract ${foreign} (with STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER) only if you trust that token.`,
+      foreign,
+      configured,
+    );
+  }
 }
 
 export interface Mpp402ProbeResult {

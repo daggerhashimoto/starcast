@@ -22,9 +22,15 @@ export const TESTNET_DEFAULTS = {
   opmlJudgeV2Id:
     process.env.OPML_JUDGE_V2_ID?.trim() ||
     "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
-  nativeXlmSacId:
-    process.env.NATIVE_XLM_SAC_ID?.trim() ||
-    "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  /** Stellar Asset Contract of the token every deposit, price, stake and bond is paid in. */
+  tokenContractId:
+    process.env.STARCAST_TOKEN_CONTRACT_ID?.trim() ||
+    "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  /** Classic asset behind `tokenContractId`; wallets need a trustline to it. Default: Circle's Testnet USDC. */
+  assetCode: process.env.STARCAST_ASSET_CODE?.trim() || "USDC",
+  assetIssuer:
+    process.env.STARCAST_ASSET_ISSUER?.trim() ||
+    "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
   /** `mpp-vault` contract. Nothing is deployed on Testnet yet, so there is no built-in ID to trust. */
   vaultContractId: process.env.VAULT_CONTRACT_ID?.trim() || "",
   vaultCoordinatorUrl: process.env.VAULT_COORDINATOR_URL?.trim() || "",
@@ -39,14 +45,20 @@ export const TESTNET_DEFAULTS = {
     "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
   defaultChallengeWindowLedgers: 60,
   defaultTtlLedgers: 720,
-  defaultBudgetXlm: 2,
-  defaultMaxTopUpXlm: 10,
+  defaultBudgetUsdc: 2,
+  defaultMaxTopUpUsdc: 10,
   defaultMaxTokens: 512,
   defaultVoucherCadence: 8,
-  defaultPricePerTokenStroops: 1000n,
+  /** 10 units = 0.000001 USDC per token, $1 per 1M tokens. */
+  defaultPricePerTokenStroops: 10n,
+  /** USDC a wallet the CLI creates buys with its Friendbot XLM. */
+  walletUsdcTarget: 50,
+  /** Most test XLM a wallet setup may spend per USDC bought. */
+  maxXlmPerUsdc: 5,
 } as const;
 
-export const STROOPS_PER_XLM = 10_000_000n;
+/** Wire amounts (`*_stroops` fields) count units of 1e-7 USDC; USDC has 7 decimals like XLM. */
+export const UNITS_PER_USDC = 10_000_000n;
 
 export interface StellarNetworkConfig {
   rpcUrl: string;
@@ -54,7 +66,9 @@ export interface StellarNetworkConfig {
   networkPassphrase: string;
   mppChannelId: string;
   opmlJudgeV2Id: string;
-  nativeXlmSacId: string;
+  tokenContractId: string;
+  assetCode: string;
+  assetIssuer: string;
   /** Empty until `--vault-contract` or `VAULT_CONTRACT_ID` names one. */
   vaultContractId: string;
 }
@@ -69,34 +83,47 @@ export function createNetworkConfig(
       overrides.networkPassphrase?.trim() || TESTNET_DEFAULTS.networkPassphrase,
     mppChannelId: overrides.mppChannelId?.trim() || TESTNET_DEFAULTS.mppChannelId,
     opmlJudgeV2Id: overrides.opmlJudgeV2Id?.trim() || TESTNET_DEFAULTS.opmlJudgeV2Id,
-    nativeXlmSacId: overrides.nativeXlmSacId?.trim() || TESTNET_DEFAULTS.nativeXlmSacId,
+    tokenContractId: overrides.tokenContractId?.trim() || TESTNET_DEFAULTS.tokenContractId,
+    assetCode: overrides.assetCode?.trim() || TESTNET_DEFAULTS.assetCode,
+    assetIssuer: overrides.assetIssuer?.trim() || TESTNET_DEFAULTS.assetIssuer,
     vaultContractId: overrides.vaultContractId?.trim() || TESTNET_DEFAULTS.vaultContractId,
   };
 }
 
-/** Convert decimal XLM (number or string) into exact integer stroops (1 XLM = 10,000,000 stroops). */
-export function xlmToStroops(xlm: number | string): bigint {
-  const str = String(xlm).trim();
+/** Convert a decimal USDC amount (number or string) into exact integer units (1 USDC = 10,000,000 units). */
+export function usdcToUnits(usdc: number | string): bigint {
+  const str = String(usdc).trim();
   if (!/^\d+(\.\d+)?$/.test(str)) {
-    throw new Error(`Invalid XLM amount: "${str}"`);
+    throw new Error(`Invalid USDC amount: "${str}"`);
   }
   const [wholePart, fracPart = ""] = str.split(".");
   if (fracPart.length > 7) {
-    throw new Error(`XLM amount "${str}" has more than 7 decimal places (stroop precision).`);
+    throw new Error(`USDC amount "${str}" has more than 7 decimal places.`);
   }
   const paddedFrac = fracPart.padEnd(7, "0");
-  return BigInt(wholePart) * STROOPS_PER_XLM + BigInt(paddedFrac || "0");
+  return BigInt(wholePart) * UNITS_PER_USDC + BigInt(paddedFrac || "0");
 }
 
-/** Format integer stroops into human-readable XLM string (e.g. `1000` -> `0.0001`). */
-export function formatStroopsToXlm(stroops: bigint | number): string {
-  const value = typeof stroops === "bigint" ? stroops : BigInt(Math.trunc(stroops));
+/** Format integer units as a plain decimal USDC string (e.g. `42000` -> `0.0042`). */
+export function formatUsdcUnits(units: bigint | number): string {
+  const value = typeof units === "bigint" ? units : BigInt(Math.trunc(units));
   const neg = value < 0n;
   const abs = neg ? -value : value;
-  const whole = abs / STROOPS_PER_XLM;
-  const frac = (abs % STROOPS_PER_XLM).toString().padStart(7, "0").replace(/0+$/, "");
+  const whole = abs / UNITS_PER_USDC;
+  const frac = (abs % UNITS_PER_USDC).toString().padStart(7, "0").replace(/0+$/, "");
   const formatted = frac.length > 0 ? `${whole}.${frac}` : `${whole}`;
   return neg ? `-${formatted}` : formatted;
+}
+
+/** `42000` -> `0.0042 USDC`. */
+export function formatUsdc(units: bigint | number): string {
+  return `${formatUsdcUnits(units)} USDC`;
+}
+
+/** A per-token price with its per-1M-token equivalent, e.g. `10` -> `0.000001 USDC/token ($1 per 1M tokens)`. */
+export function formatPricePerToken(units: bigint | number): string {
+  const value = typeof units === "bigint" ? units : BigInt(Math.trunc(units));
+  return `${formatUsdcUnits(value)} USDC/token ($${formatUsdcUnits(value * 1_000_000n)} per 1M tokens)`;
 }
 
 export function txExplorerUrl(txHash: string): string {

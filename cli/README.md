@@ -20,13 +20,14 @@ node dist/index.js info
 # Verify v1 (120B), v2 (184B) & vault preimages and Ed25519 signatures locally
 node dist/index.js check-voucher
 
-# Stream an honest prompt over a funded Testnet MPP channel (auto-funded via Friendbot if no --wallet)
+# Stream an honest prompt over a Testnet MPP channel funded with 2 USDC
+# (without --wallet: a new wallet gets test XLM from Friendbot and swaps it for 50 USDC)
 node dist/index.js stream \
   --budget 2 \
   --max-tokens 128 \
   --prompt "Explain Stellar Protocol 30 payment channels in 3 bullets."
 
-# Simulate a rogue host, bisect 48 layers in 5 rounds, slash 10 XLM on Testnet, and refund 100%
+# Simulate a rogue host, bisect 48 layers in 5 rounds, slash a 10 USDC stake on Testnet, and refund 100%
 node dist/index.js stream \
   --budget 2 \
   --max-tokens 96 \
@@ -99,12 +100,12 @@ Drop this `opencode.json` into your project directory (or `~/.config/opencode/op
 
 ### Who can use the proxy
 
-Every request can spend the channel deposit, and `POST /v1/mpp/topup` can spend XLM directly from the wallet. The proxy listens on `127.0.0.1` and refuses cross-origin requests from other websites (including arbitrary `localhost:*` ports and `*.localhost` subdomains) by default.
+Every request can spend the channel deposit, and `POST /v1/mpp/topup` can spend USDC directly from the wallet. The proxy listens on `127.0.0.1` and refuses cross-origin requests from other websites (including arbitrary `localhost:*` ports and `*.localhost` subdomains) by default.
 
 - `--cors-origin https://app.example` (alias: `--allow-origin`) explicitly allows a web origin to call the proxy. Exact same-origin requests are always allowed; with `--api-key`, strict loopback origins (`localhost`, `127.0.0.1`, `::1`, no `*.localhost`) are also allowed once authenticated.
 - `--api-key <key>` makes clients send `Authorization: Bearer <key>`. It is required when `--host` is not a loopback address, and enables `POST /v1/mpp/topup`.
-- `--allow-unauthenticated-topup` explicitly enables `POST /v1/mpp/topup` without `--api-key` on loopback; `--max-topup-xlm <xlm>` caps each top-up request (default `10` XLM).
-- `--max-price <stroops>` refuses providers advertising a higher per-token price before locking any deposit.
+- `--allow-unauthenticated-topup` explicitly enables `POST /v1/mpp/topup` without `--api-key` on loopback; `--max-topup-usdc <usdc>` caps each top-up request (default `10` USDC). The old `--max-topup-xlm` flag is refused rather than read as USDC.
+- `--max-price <units>` refuses providers advertising a higher per-token price (in units of 0.0000001 USDC; `10` is $1 per 1M tokens) before locking any deposit.
 - `--allow-client-privacy-override` explicitly permits clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive: true` (blocked by default).
 
 ### Tier B Amazon Bedrock multi-model relays (`UNVERIFIED_RELAY`)
@@ -113,7 +114,13 @@ When pointed at `ml/bedrock_relay_server.py`, `starcast info`, `starcast stream 
 
 ### Wallets and secrets
 
-Without `--wallet`, the proxy creates a Testnet wallet, funds it through Friendbot, saves it to `~/.starcast/testnet-wallet.json` (readable only by you), and reuses it on the next run. One proxy at a time can use that wallet; pass `--wallet` to run a second one.
+All deposits, prices, stakes and bonds are in USDC (Circle's Testnet USDC, contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, issuer `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`). XLM pays only network fees and reserves. Wire fields such as `price_per_token_stroops` keep their names and count units of 0.0000001 USDC. Override the token with `--token-contract` (or `STARCAST_TOKEN_CONTRACT_ID`) together with `STARCAST_ASSET_CODE` and `STARCAST_ASSET_ISSUER`; the CLI checks that the contract is that asset's.
+
+Before locking anything, the CLI compares the host's advertised `token_contract_id` (from `/api/mpp/info`, the 402 challenge, or the Coordinator's `/api/vault/info`) with its own token. A host in another token, or one that advertises none (an older gateway that charges in XLM), is refused and nothing is deposited.
+
+Without `--wallet`, the proxy creates a Testnet wallet, funds it with test XLM through Friendbot, adds a USDC trustline and swaps XLM for 50 USDC in one transaction (paying at most 5 XLM per USDC), saves it to `~/.starcast/testnet-wallet.json` (readable only by you), and reuses it on the next run. Before each deposit it buys only what is missing. One proxy at a time can use that wallet; pass `--wallet` to run a second one.
+
+A `--wallet` is never swapped for. It needs a USDC trustline and enough USDC; otherwise the CLI stops before opening or topping up and says how much is needed. On Testnet, swap test XLM for USDC on the Stellar DEX or use Circle's faucet.
 
 Command-line flags are visible to other users in the process list. Use `STARCAST_WALLET_SECRET`, `STARCAST_PROVIDER_WALLET_SECRET`, and `STARCAST_PROXY_API_KEY` instead of the matching flags.
 
@@ -128,23 +135,23 @@ Command-line flags are visible to other users in the process list. Use `STARCAST
 Management endpoints on the same local port:
 
 - `GET /v1/models` returns the registered model slot and its anchored Poseidon2 weights root.
-- `GET /v1/mpp/status` returns the live channel ID, lifecycle and settlement state, usage and settled XLM totals, remaining XLM, voucher sequence, and recorded turn trace roots.
-- `POST /v1/mpp/topup` adds XLM (`{"extra_xlm": 2}`) on-chain, reads back the confirmed channel deposit, and syncs the gateway (or carries the updated balance into Turn 1 before the first turn). Pass `{"sync_only": true}` to retry only gateway synchronization after a confirmed on-chain top-up. After a failed top-up, repeating the same amount retries it and a different amount adds a new one; send your own `operation_id` to tell the two apart when the amounts match.
+- `GET /v1/mpp/status` returns the live channel ID, lifecycle and settlement state, usage and settled USDC totals, remaining USDC, voucher sequence, and recorded turn trace roots.
+- `POST /v1/mpp/topup` adds USDC (`{"extra_usdc": 2}`) on-chain, reads back the confirmed channel deposit, and syncs the gateway (or carries the updated balance into Turn 1 before the first turn). Pass `{"sync_only": true}` to retry only gateway synchronization after a confirmed on-chain top-up. After a failed top-up, repeating the same amount retries it and a different amount adds a new one; send your own `operation_id` to tell the two apart when the amounts match.
 - `POST /v1/mpp/dispute` checks for an actual Poseidon2 trace discrepancy on the latest tampered turn (or `{"turn_index": N}`), returns a no-discrepancy result with zero contract calls if all layer hashes match, and otherwise runs interactive bisection and fraud resolution. When a provider has already initiated a `ClosingPending` close with an on-chain `opml_job_id`, the buyer can execute live `open_dispute`, `challenger_select_half`, `claim_timeout`, `resolve_single_row_fraud`, and `settle_channel` steps without `--provider-wallet` (returning `"awaiting_provider_commit": true` while waiting for the provider's `worker_commit_mid`). When the channel is still `Open` and `--provider-wallet` is omitted, it checks locally and answers `"disputed": false, "dry_run": true`.
 - `POST /v1/mpp/reconcile` retries settling an interrupted reply and reports both token counts. `{"accept_tokens": N}` sets the channel's total to the amount you agree to pay, which cannot be less than what was already signed for. If the gateway counts a different total, the channel takes no more chats and can only be closed; `close_only_reason` in the status says why.
 - `POST /v1/mpp/close` waits for any active turn to finish, blocks new turns, and runs `cooperative_close` when `--provider-wallet` is configured (or unilateral `initiate_relay_close` + `settle_channel` on Tier B when `{"unilateral_relay": true}` is passed), or reports `pending_provider_close` with `expiry_ledger` recovery details otherwise. With `--provider-wallet`, it refuses to pay for a turn flagged as tampered unless you send `{"accept_tampered": true}`; `Ctrl+C` never pays for one.
 
 ## One vault for many hosts (`vault`, `proxy --vault`)
 
-A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 XLM by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
+A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 USDC by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
 
 ```bash
 export VAULT_CONTRACT_ID=C...                                # or --vault-contract
 export VAULT_COORDINATOR_URL=https://coordinator.example     # or --coordinator
 
-starcast vault open --budget 5                  # prints the vault ID
+starcast vault open --budget 5                  # 5 USDC; prints the vault ID
 starcast vault status --vault-id 1
-starcast vault topup --vault-id 1 --amount 2
+starcast vault topup --vault-id 1 --amount 2    # USDC
 starcast vault withdraw --vault-id 1 --amount 1 # without --amount: everything that is free
 starcast vault exit --vault-id 1                # needs no Coordinator; cannot be undone
 starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collect the balance
@@ -162,8 +169,8 @@ starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collec
 | Proxy route | What it does |
 | :--- | :--- |
 | `GET /v1/mpp/vault` | Balance, hosts, leases, and what can be withdrawn now |
-| `POST /v1/mpp/vault/topup` | `{"extra_xlm": 2}`. Needs `--api-key` or `--allow-unauthenticated-topup`; capped by `--max-topup-xlm` |
-| `POST /v1/mpp/vault/withdraw` | `{"amount_xlm": 1}`, or `{}` for everything. Needs `--api-key` or `--allow-unauthenticated-withdraw`. `"exit_if_unreachable": true` works like the flag |
+| `POST /v1/mpp/vault/topup` | `{"extra_usdc": 2}`. Needs `--api-key` or `--allow-unauthenticated-topup`; capped by `--max-topup-usdc` |
+| `POST /v1/mpp/vault/withdraw` | `{"amount_usdc": 1}`, or `{}` for everything. Needs `--api-key` or `--allow-unauthenticated-withdraw`. `"exit_if_unreachable": true` works like the flag |
 
 ## Privacy guard
 

@@ -18,13 +18,14 @@ import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import {
   TESTNET_DEFAULTS,
-  formatStroopsToXlm,
+  formatUsdcUnits,
   isStrictLoopbackHost,
   txExplorerUrl,
-  xlmToStroops,
+  usdcToUnits,
 } from "./config.js";
 import {
   MppStreamRejectedError,
+  PaymentTokenError,
   type MppAdvertisedModel,
   type MppBedrockUsage,
   type MppChatMessage,
@@ -56,6 +57,7 @@ import {
   lockedLeaseJson,
   type VaultSessionOptions,
 } from "./vault.js";
+import { PaymentBalanceError } from "./stellar.js";
 
 export interface ProxyHttpOptions {
   host?: string;
@@ -68,8 +70,8 @@ export interface ProxyHttpOptions {
   allowClientPrivacyOverride?: boolean;
   /** Allow top-up requests without `--api-key` on loopback (disabled by default to protect wallet funds). */
   allowUnauthenticatedTopUp?: boolean;
-  /** Maximum XLM permitted in a single top-up request (default: 10 XLM). */
-  maxTopUpXlm?: number;
+  /** Maximum USDC permitted in a single top-up request (default: 10 USDC). */
+  maxTopUpUsdc?: number;
   /** Fund the channel or vault at startup instead of on the first message. */
   eagerOpen?: boolean;
   logger?: (line: string) => void;
@@ -570,6 +572,45 @@ function parseMaxTokens(val: unknown, fieldName: string, cap: number): number | 
   return Math.min(val, cap);
 }
 
+/**
+ * Answer a wallet that cannot pay (402) or a host that charges in another token (409), and return
+ * true. Anything else is left to the caller.
+ */
+function sendPaymentError(res: ServerResponse, err: unknown): boolean {
+  if (err instanceof PaymentBalanceError) {
+    sendOpenAiError(res, 402, err.message, "insufficient_wallet_balance", err.code, {
+      address: err.address,
+      needed_stroops: Number(err.neededUnits),
+      needed_usdc: formatUsdcUnits(err.neededUnits),
+      balance_usdc: err.balanceUnits === null ? null : formatUsdcUnits(err.balanceUnits),
+    });
+    return true;
+  }
+  if (err instanceof PaymentTokenError) {
+    sendOpenAiError(res, 409, err.message, "conflict_error", err.code, {
+      advertised_token: err.advertised,
+      configured_token: err.configured,
+    });
+    return true;
+  }
+  return false;
+}
+
+/** Answer 400 and return true when a body still uses a field from before amounts were in USDC. */
+function refuseXlmFields(res: ServerResponse, body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  const old = Object.keys(body).find((key) => key.endsWith("_xlm"));
+  if (old === undefined) return false;
+  sendOpenAiError(
+    res,
+    400,
+    `Field '${old}' was renamed to '${old.replace(/_xlm$/, "_usdc")}': amounts are now in USDC.`,
+    "invalid_request_error",
+    "renamed_field",
+  );
+  return true;
+}
+
 /** A Coordinator's own HTTP status is not passed on: its 401 is not a wrong key for this proxy. */
 function sendVaultError(res: ServerResponse, err: VaultError): void {
   const extra = Object.fromEntries(
@@ -605,6 +646,7 @@ function sendVaultError(res: ServerResponse, err: VaultError): void {
 
 function sendTurnError(res: ServerResponse, err: unknown): void {
   const message = err instanceof Error ? err.message : String(err);
+  if (sendPaymentError(res, err)) return;
   if (err instanceof VaultError) {
     sendVaultError(res, err);
   } else if (err instanceof SessionClosedError) {
@@ -742,7 +784,7 @@ function refuseTopUp(res: ServerResponse, policy: ProxyPolicy, urlPath: string):
   sendOpenAiError(
     res,
     403,
-    `POST ${urlPath} can spend XLM directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.`,
+    `POST ${urlPath} can spend USDC directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.`,
     "permission_error",
     "topup_requires_auth",
   );
@@ -753,24 +795,24 @@ function refuseTopUp(res: ServerResponse, policy: ProxyPolicy, urlPath: string):
 function refuseTopUpAmount(
   res: ServerResponse,
   policy: ProxyPolicy,
-  extraXlm: number | string | undefined,
-): extraXlm is undefined {
-  if (extraXlm === undefined) {
+  extraUsdc: number | string | undefined,
+): extraUsdc is undefined {
+  if (extraUsdc === undefined) {
     sendOpenAiError(
       res,
       400,
-      "Missing required field 'extra_xlm'.",
+      "Missing required field 'extra_usdc'.",
       "invalid_request_error",
-      "missing_extra_xlm",
+      "missing_extra_usdc",
     );
     return true;
   }
-  const requestedStroops = xlmToStroops(extraXlm);
+  const requestedStroops = usdcToUnits(extraUsdc);
   if (requestedStroops <= policy.maxTopUpStroops) return false;
   sendOpenAiError(
     res,
     400,
-    `Requested top-up (${formatStroopsToXlm(requestedStroops)} XLM) exceeds configured --max-topup-xlm cap (${formatStroopsToXlm(policy.maxTopUpStroops)} XLM).`,
+    `Requested top-up (${formatUsdcUnits(requestedStroops)} USDC) exceeds configured --max-topup-usdc cap (${formatUsdcUnits(policy.maxTopUpStroops)} USDC).`,
     "invalid_request_error",
     "topup_limit_exceeded",
   );
@@ -864,34 +906,35 @@ function channelBackend(
       if (refuseTopUp(res, policy, urlPath)) return true;
       try {
         const body = (await readJsonBody(req)) as {
-          extra_xlm?: number | string;
+          extra_usdc?: number | string;
           sync_only?: boolean;
           operation_id?: string;
         };
+        if (refuseXlmFields(res, body)) return true;
         const syncOnly = Boolean(body.sync_only);
         const operationId =
           typeof body.operation_id === "string" && body.operation_id.trim().length > 0
             ? body.operation_id.trim()
             : undefined;
-        if (!syncOnly && body.extra_xlm === undefined) {
+        if (!syncOnly && body.extra_usdc === undefined) {
           sendOpenAiError(
             res,
             400,
-            "Missing required field 'extra_xlm' (or set 'sync_only': true to retry a confirmed top-up sync).",
+            "Missing required field 'extra_usdc' (or set 'sync_only': true to retry a confirmed top-up sync).",
             "invalid_request_error",
-            "missing_extra_xlm",
+            "missing_extra_usdc",
           );
           return true;
         }
-        if (!syncOnly && refuseTopUpAmount(res, policy, body.extra_xlm)) return true;
-        const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
+        if (!syncOnly && refuseTopUpAmount(res, policy, body.extra_usdc)) return true;
+        const topup = await session.topUp(body.extra_usdc, { syncOnly, operationId });
         sendJson(res, 200, {
           ok: true,
           channel_id: Number(topup.channelId),
           extra_stroops: Number(topup.extraStroops),
           deposit_stroops: Number(topup.newDepositStroops),
-          deposit_xlm: formatStroopsToXlm(topup.newDepositStroops),
-          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
+          deposit_usdc: formatUsdcUnits(topup.newDepositStroops),
+          remaining_usdc: formatUsdcUnits(session.remainingStroops),
           tx_hash: topup.txHash,
           gateway_synced: topup.gatewaySynced,
           retried_sync_only: topup.retriedSyncOnly,
@@ -905,6 +948,7 @@ function channelBackend(
           sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
           return true;
         }
+        if (sendPaymentError(res, err)) return true;
         if (err instanceof TopUpSyncError) {
           sendOpenAiError(res, 502, err.message, "upstream_sync_error", "topup_sync_failed", {
             tx_hash: err.txHash,
@@ -912,11 +956,11 @@ function channelBackend(
             ...(err.confirmedDepositStroops !== null
               ? {
                   confirmed_deposit_stroops: Number(err.confirmedDepositStroops),
-                  confirmed_deposit_xlm: formatStroopsToXlm(err.confirmedDepositStroops),
+                  confirmed_deposit_usdc: formatUsdcUnits(err.confirmedDepositStroops),
                 }
               : {
                   expected_deposit_stroops: Number(err.expectedDepositStroops),
-                  expected_deposit_xlm: formatStroopsToXlm(err.expectedDepositStroops),
+                  expected_deposit_usdc: formatUsdcUnits(err.expectedDepositStroops),
                 }),
           });
           return true;
@@ -1015,21 +1059,21 @@ function channelBackend(
           settlement_state: closed.settlementState,
           channel_id: closed.channelId !== null ? Number(closed.channelId) : null,
           cumulative_tokens: Number(closed.cumulativeTokens),
-          usage_xlm: formatStroopsToXlm(closed.usageAmountStroops),
-          settled_paid_xlm:
-            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
-          settled_refund_xlm:
+          usage_usdc: formatUsdcUnits(closed.usageAmountStroops),
+          settled_paid_usdc:
+            closed.settledPaidStroops !== null ? formatUsdcUnits(closed.settledPaidStroops) : null,
+          settled_refund_usdc:
             closed.settledRefundStroops !== null
-              ? formatStroopsToXlm(closed.settledRefundStroops)
+              ? formatUsdcUnits(closed.settledRefundStroops)
               : null,
-          spent_xlm:
-            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
-          refund_xlm:
+          spent_usdc:
+            closed.settledPaidStroops !== null ? formatUsdcUnits(closed.settledPaidStroops) : null,
+          refund_usdc:
             closed.settledRefundStroops !== null
-              ? formatStroopsToXlm(closed.settledRefundStroops)
+              ? formatUsdcUnits(closed.settledRefundStroops)
               : null,
-          expected_spent_xlm: formatStroopsToXlm(closed.expectedSpentStroops),
-          expected_refund_xlm: formatStroopsToXlm(closed.expectedRefundStroops),
+          expected_spent_usdc: formatUsdcUnits(closed.expectedSpentStroops),
+          expected_refund_usdc: formatUsdcUnits(closed.expectedRefundStroops),
           expiry_ledger: closed.expiryLedger,
           cooperative_close_tx_hash: closed.cooperativeCloseTxHash ?? null,
           settlement_tx_hash: closed.settlementTxHash ?? null,
@@ -1054,7 +1098,7 @@ function channelBackend(
         if (snap.unreconciled_voucher_seq !== null) {
           extra.unreconciled_voucher_seq = snap.unreconciled_voucher_seq;
           extra.unreconciled_tokens = snap.unreconciled_tokens;
-          extra.unreconciled_xlm = snap.unreconciled_xlm;
+          extra.unreconciled_usdc = snap.unreconciled_usdc;
         }
         if (snap.active_dispute_job_id !== null) {
           extra.active_dispute_job_id = snap.active_dispute_job_id;
@@ -1125,8 +1169,8 @@ function channelBackend(
           verification_mode: session.verificationMode,
           voucher_seq: Number(turn.finalVoucher.voucherSeq),
           cumulative_tokens: turn.cumulativeTokens,
-          spent_xlm: formatStroopsToXlm(turn.cumulativeAmountStroops),
-          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
+          spent_usdc: formatUsdcUnits(turn.cumulativeAmountStroops),
+          remaining_usdc: formatUsdcUnits(session.remainingStroops),
           tampered: turn.tampered,
         },
       };
@@ -1139,18 +1183,18 @@ function channelBackend(
         const closed = await session.close();
         if (closed.settlementTxHash && closed.settledPaidStroops !== null && closed.settledRefundStroops !== null) {
           log(
-            `[proxy] Settled channel #${closed.channelId} (${closed.settlementState}): paid ${formatStroopsToXlm(closed.settledPaidStroops)} XLM, refunded ${formatStroopsToXlm(closed.settledRefundStroops)} XLM | ${txExplorerUrl(closed.settlementTxHash)}`,
+            `[proxy] Settled channel #${closed.channelId} (${closed.settlementState}): paid ${formatUsdcUnits(closed.settledPaidStroops)} USDC, refunded ${formatUsdcUnits(closed.settledRefundStroops)} USDC | ${txExplorerUrl(closed.settlementTxHash)}`,
           );
         } else if (
           closed.settlementState === "pending_provider_close" ||
           closed.settlementState === "closing_pending"
         ) {
           log(
-            `[proxy] Local shutdown complete (${closed.settlementState}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, expected refund ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM | ${closed.note}`,
+            `[proxy] Local shutdown complete (${closed.settlementState}) | usage ${formatUsdcUnits(closed.usageAmountStroops)} USDC, expected refund ${formatUsdcUnits(closed.expectedRefundStroops)} USDC | ${closed.note}`,
           );
         } else {
           log(
-            `[proxy] Shutdown complete (${closed.note}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, remaining ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM`,
+            `[proxy] Shutdown complete (${closed.note}) | usage ${formatUsdcUnits(closed.usageAmountStroops)} USDC, remaining ${formatUsdcUnits(closed.expectedRefundStroops)} USDC`,
           );
         }
       } catch (err) {
@@ -1187,6 +1231,7 @@ function vaultBackend(
       if (body) sendJson(res, 200, body);
     } catch (err) {
       if (err instanceof PayloadTooLargeError) sendPayloadTooLarge(req, res, err);
+      else if (sendPaymentError(res, err)) return true;
       else if (err instanceof VaultError) sendVaultError(res, err);
       else {
         const message = err instanceof Error ? err.message : String(err);
@@ -1253,9 +1298,9 @@ function vaultBackend(
           provider_url: host.url,
           tier: host.tier === 1 ? "unverified_relay" : "opml_verified",
           voucher_seq: Number(lease.voucherSeq),
-          turn_xlm: formatStroopsToXlm(turn.amountStroops),
-          lease_spent_xlm: formatStroopsToXlm(lease.spentStroops),
-          lease_remaining_xlm: formatStroopsToXlm(lease.capStroops - lease.spentStroops),
+          turn_usdc: formatUsdcUnits(turn.amountStroops),
+          lease_spent_usdc: formatUsdcUnits(lease.spentStroops),
+          lease_remaining_usdc: formatUsdcUnits(lease.capStroops - lease.spentStroops),
         },
       };
     },
@@ -1266,14 +1311,16 @@ function vaultBackend(
       if (method === "POST" && urlPath === "/v1/mpp/vault/topup") {
         if (refuseTopUp(res, policy, urlPath)) return true;
         return respond(req, res, "topup_failed", async () => {
-          const { extra_xlm: extraXlm } = (await readJsonBody(req)) as { extra_xlm?: number | string };
-          if (refuseTopUpAmount(res, policy, extraXlm)) return null;
-          const topup = await session.topUp(extraXlm);
+          const body = (await readJsonBody(req)) as { extra_usdc?: number | string };
+          if (refuseXlmFields(res, body)) return null;
+          const extraUsdc = body.extra_usdc;
+          if (refuseTopUpAmount(res, policy, extraUsdc)) return null;
+          const topup = await session.topUp(extraUsdc);
           return {
             ok: true,
             vault_id: Number(session.vaultId),
-            extra_xlm: formatStroopsToXlm(topup.extraStroops),
-            available_xlm: formatStroopsToXlm(topup.availableStroops),
+            extra_usdc: formatUsdcUnits(topup.extraStroops),
+            available_usdc: formatUsdcUnits(topup.availableStroops),
             tx_hash: topup.txHash,
             recovered: topup.recovered,
           };
@@ -1294,18 +1341,19 @@ function vaultBackend(
         }
         return respond(req, res, "withdraw_failed", async () => {
           const body = (await readJsonBody(req)) as {
-            amount_xlm?: number | string;
+            amount_usdc?: number | string;
             exit_if_unreachable?: boolean;
           };
+          if (refuseXlmFields(res, body)) return null;
           const result = await session.withdraw({
-            amountStroops: body.amount_xlm === undefined ? undefined : xlmToStroops(body.amount_xlm),
+            amountStroops: body.amount_usdc === undefined ? undefined : usdcToUnits(body.amount_usdc),
             exitIfUnreachable: body.exit_if_unreachable === true,
           });
           return {
             ok: true,
             vault_id: Number(session.vaultId),
-            withdrawn_xlm: formatStroopsToXlm(result.withdrawnStroops),
-            available_xlm: formatStroopsToXlm(result.availableStroops),
+            withdrawn_usdc: formatUsdcUnits(result.withdrawnStroops),
+            available_usdc: formatUsdcUnits(result.availableStroops),
             tx_hash: result.txHash,
             locked_leases: result.lockedLeases.map(lockedLeaseJson),
             exit: result.exit && {
@@ -1397,10 +1445,10 @@ async function startProxyServer(
   const policy: ProxyPolicy = {
     authenticated: Boolean(apiKey),
     allowUnauthenticatedTopUp: opts.allowUnauthenticatedTopUp === true,
-    maxTopUpStroops: xlmToStroops(opts.maxTopUpXlm ?? TESTNET_DEFAULTS.defaultMaxTopUpXlm),
+    maxTopUpStroops: usdcToUnits(opts.maxTopUpUsdc ?? TESTNET_DEFAULTS.defaultMaxTopUpUsdc),
   };
   if (policy.maxTopUpStroops <= 0n) {
-    throw new Error("--max-topup-xlm must be greater than 0 XLM.");
+    throw new Error("--max-topup-usdc must be greater than 0 USDC.");
   }
   if (!apiKey && !isLoopbackHostname(host)) {
     throw new Error(
@@ -1585,7 +1633,7 @@ async function startProxyServer(
             return;
           }
           log(
-            `[proxy] turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatStroopsToXlm(turnRes.spentStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+            `[proxy] turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatUsdcUnits(turnRes.spentStroops)} USDC spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
@@ -1715,7 +1763,7 @@ async function startProxyServer(
 
         startSseIfNeeded(turnRes.turn.streamId);
         log(
-          `[proxy] stream turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatStroopsToXlm(turnRes.spentStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+          `[proxy] stream turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatUsdcUnits(turnRes.spentStroops)} USDC spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
         );
 
         const starcastMeta = turnMeta(turnRes, responseModel);

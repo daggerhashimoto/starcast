@@ -10,12 +10,16 @@ import {
   TESTNET_DEFAULTS,
   accountExplorerUrl,
   contractExplorerUrl,
-  formatStroopsToXlm,
+  formatPricePerToken,
+  formatUsdc,
+  formatUsdcUnits,
   shortHex,
   txExplorerUrl,
-  xlmToStroops,
+  usdcToUnits,
 } from "./config.js";
 import {
+  PaymentTokenError,
+  assertHostPaymentToken,
   fetchMppDisputeBundle,
   fetchMppInfo,
   postMppVoucher,
@@ -241,14 +245,14 @@ ${c.bold("PROXY OPTIONS")}
   --cors-origin <urls>            Comma-separated web origins allowed to call the proxy (alias: --allow-origin)
   --allow-client-privacy-override Allow X-Starcast-Allow-Sensitive header to override Secret/PII Guard
   --allow-unauthenticated-topup   Allow POST /v1/mpp/topup without --api-key on loopback
-  --max-topup-xlm <xlm>           Max XLM per POST /v1/mpp/topup call (default: ${TESTNET_DEFAULTS.defaultMaxTopUpXlm})
-  --max-price <stroops>           Refuse providers advertising a higher price per token in stroops
+  --max-topup-usdc <usdc>         Max USDC per POST /v1/mpp/topup call (default: ${TESTNET_DEFAULTS.defaultMaxTopUpUsdc})
+  --max-price <units>             Refuse providers charging more per token, in units of 0.0000001 USDC
 
 ${c.bold("VAULT")} (one balance for many providers; switching between them needs no transaction)
-  starcast vault open --budget <xlm> [--challenge-window <ledgers>]
+  starcast vault open --budget <usdc> [--challenge-window <ledgers>]
   starcast vault status --vault-id <id> [--coordinator <url>]
-  starcast vault topup --vault-id <id> --amount <xlm>
-  starcast vault withdraw --vault-id <id> [--amount <xlm>] [--coordinator <url>] [--exit-if-unreachable]
+  starcast vault topup --vault-id <id> --amount <usdc>
+  starcast vault withdraw --vault-id <id> [--amount <usdc>] [--coordinator <url>] [--exit-if-unreachable]
   starcast vault exit --vault-id <id> [--finalize]
   starcast proxy --vault --coordinator <url> --provider <url>,<url>...
 
@@ -268,8 +272,8 @@ ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
   --model <id>              Target model alias or Bedrock model ID (for multi-model relays)
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
-  --budget <xlm>            Max XLM locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetXlm})
-  --max-price <stroops>     Refuse providers advertising a higher price per token in stroops
+  --budget <usdc>           Max USDC locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetUsdc})
+  --max-price <units>       Refuse providers charging more per token, in units of 0.0000001 USDC
   --max-tokens <n>          Maximum tokens to generate, 1..16384 (clamped to model cap; default: ${TESTNET_DEFAULTS.defaultMaxTokens})
   --cadence <n>             Tokens per off-chain Ed25519 voucher (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
   --strict-vouchers         Require server-side pause until each cumulative voucher verifies
@@ -278,8 +282,9 @@ ${c.bold("STREAM OPTIONS")}
   --fraud-layer <n>         Layer index for fraud injection, 0..47 (default: 29)
   --fraud-row <n>           Row index for fraud injection, 0..2047 (default: 412)
   --fraud-delta <n>         Quantized INT8 output delta for fraud injection (default: 500)
-  --wallet <S...>           Client Stellar Testnet secret key (default: auto-fund via Friendbot;
-                            the proxy saves and reuses that wallet)
+  --wallet <S...>           Client Stellar Testnet secret key. It needs a USDC trustline and enough
+                            USDC; nothing is bought for it. Default: a new wallet funded with test XLM
+                            by Friendbot that swaps it for ${TESTNET_DEFAULTS.walletUsdcTarget} USDC (the proxy saves and reuses it)
   --provider-wallet <S...>  Provider secret key (enables instant cooperative_close / initiate_close)
   --provider-address <G...> Override provider Stellar address for open_channel
   --legacy-v1-contract      Force legacy v1 open_channel instead of v2 open_relay_channel on Tier B
@@ -294,7 +299,8 @@ ${c.bold("NETWORK OVERRIDES (DEFAULTS = STELLAR TESTNET PROTOCOL 30 'BELL')")}
   --rpc-url <url>           Soroban RPC URL (default: ${TESTNET_DEFAULTS.rpcUrl})
   --channel-contract <C...> mpp-stream-channel ID (default: ${TESTNET_DEFAULTS.mppChannelId})
   --judge-contract <C...>   opml-judge v2 ID (default: ${TESTNET_DEFAULTS.opmlJudgeV2Id})
-  --token-contract <C...>   Token SAC ID (default: ${TESTNET_DEFAULTS.nativeXlmSacId})
+  --token-contract <C...>   Payment token SAC ID (default: Testnet USDC ${TESTNET_DEFAULTS.tokenContractId});
+                            set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER to match a different token
 
 ${c.bold("EXAMPLES")}
   starcast info --provider ${TESTNET_DEFAULTS.defaultProviderUrl}
@@ -335,7 +341,7 @@ function buildStellarClient(flags: Map<string, string | boolean>): StellarMppCli
     rpcUrl: getStringFlag(flags, "rpc-url"),
     mppChannelId: getStringFlag(flags, "channel-contract"),
     opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
-    nativeXlmSacId: getStringFlag(flags, "token-contract"),
+    tokenContractId: getStringFlag(flags, "token-contract"),
   });
 }
 
@@ -344,7 +350,7 @@ function parseOptionalMaxPrice(flags: Map<string, string | boolean>): bigint | u
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed) || BigInt(trimmed) <= 0n) {
-    throw new Error(`Invalid --max-price value "${raw}": expected a positive integer number of stroops.`);
+    throw new Error(`Invalid --max-price value "${raw}": expected a positive whole number of units (1 unit = 0.0000001 USDC).`);
   }
   return BigInt(trimmed);
 }
@@ -378,7 +384,8 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
   log(`Provider Address  : ${info.provider_address}`);
   log(`Model Slot #${info.model_slot}     : ${c.bold(info.model_id)} (${info.num_layers} layers, d=${info.d_model}, ${quantSchemeName(info.quant_scheme)})`);
   log(`Weights Root      : ${c.cyan(info.weights_root)}`);
-  log(`Price / Token     : ${info.price_per_token_stroops} stroops (${formatStroopsToXlm(info.price_per_token_stroops)} XLM) | Cadence: every ${info.voucher_cadence_tokens} tokens`);
+  log(`Price / Token     : ${formatPricePerToken(info.price_per_token_stroops)} [${info.price_per_token_stroops} units] | Cadence: every ${info.voucher_cadence_tokens} tokens`);
+  log(`Payment Token     : ${info.token_contract_id ? `${info.asset_code ?? "?"} ${info.token_contract_id}` : c.yellow("not advertised (older gateway that charges in XLM)")}`);
   log(`Ed25519 Backend   : ${info.ed25519_backend}`);
   log(`Privacy Tier      : ${c.yellow(info.privacy_tier)} — ${info.privacy_note}`);
   if (info.models && info.models.length > 0) {
@@ -388,7 +395,7 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
       const access = m.access_type ?? "";
       const priceLabel =
         typeof m.price_per_token_stroops === "number"
-          ? `${m.price_per_token_stroops} stroops/tok`
+          ? formatPricePerToken(m.price_per_token_stroops)
           : "";
       log(`  - ${c.bold(m.id)} -> ${m.bedrock_model_id ?? m.id} [${[access, ctx, priceLabel].filter(Boolean).join(", ")}]`);
     }
@@ -409,6 +416,12 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
       mismatches.push(
         `opml-judge contract mismatch (provider=${advertisedJudgeContract}, trusted=${judgeContract}; pass --judge-contract if trusted)`,
       );
+    }
+    try {
+      assertHostPaymentToken(providerUrl, [info.token_contract_id], stellar.config.tokenContractId);
+    } catch (err) {
+      if (!(err instanceof PaymentTokenError)) throw err;
+      mismatches.push(err.message);
     }
     if (mismatches.length > 0) {
       log(c.red(`CONTRACT MISMATCH: ${mismatches.join("; ")}`));
@@ -434,7 +447,7 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
       onchain.quantScheme === info.quant_scheme;
 
     log(`On-Chain Slot #${onchain.modelSlot}  : ${onchain.modelId}`);
-    log(`On-Chain Dims     : ${onchain.numLayers} layers, d=${onchain.dModel}, ${quantSchemeName(onchain.quantScheme)}, min_stake=${formatStroopsToXlm(onchain.minStake)} XLM`);
+    log(`On-Chain Dims     : ${onchain.numLayers} layers, d=${onchain.dModel}, ${quantSchemeName(onchain.quantScheme)}, min_stake=${formatUsdc(onchain.minStake)}`);
     log(`On-Chain Root     : ${c.cyan(onchain.modelWeightsRootHex)}`);
 
     if (rootMatch && dimsMatch) {
@@ -478,10 +491,10 @@ async function cmdChannel(flags: Map<string, string | boolean>, positionals: str
   log(`Provider          : ${ch.provider}`);
   log(`Token SAC         : ${ch.token}`);
   log(`Model Slot        : #${ch.modelSlot}`);
-  log(`Deposit Locked    : ${ch.deposit} stroops (${formatStroopsToXlm(ch.deposit)} XLM)`);
-  log(`Price / Token     : ${ch.pricePerToken} stroops (${formatStroopsToXlm(ch.pricePerToken)} XLM)`);
+  log(`Deposit Locked    : ${formatUsdc(ch.deposit)}`);
+  log(`Price / Token     : ${formatPricePerToken(ch.pricePerToken)}`);
   log(`Claimed Tokens    : ${ch.claimedTokens} (voucher_seq=${ch.voucherSeq})`);
-  log(`Claimed Amount    : ${ch.claimedAmount} stroops (${formatStroopsToXlm(ch.claimedAmount)} XLM)`);
+  log(`Claimed Amount    : ${formatUsdc(ch.claimedAmount)}`);
   log(`Bound OpML Job ID : ${ch.opmlJobId}`);
   log(`Challenge Window  : ${ch.challengeWindowLedgers} ledgers (close_initiated_ledger=${ch.closeInitiatedLedger})`);
   log(`Expiry Ledger     : ${ch.expiryLedger}`);
@@ -528,8 +541,8 @@ async function cmdRefund(flags: Map<string, string | boolean>, positionals: stri
       : await stellar.settleChannel(channelId, keypair);
   const paid = settled.value.status === "SettledHonest" ? settled.value.claimedAmount : 0n;
   log(`Status            : ${c.bold(settled.value.status)}`);
-  log(`Refunded          : ${formatStroopsToXlm(settled.value.deposit - paid)} XLM to ${settled.value.client}`);
-  log(`Paid to provider  : ${formatStroopsToXlm(paid)} XLM`);
+  log(`Refunded          : ${formatUsdcUnits(settled.value.deposit - paid)} USDC to ${settled.value.client}`);
+  log(`Paid to provider  : ${formatUsdcUnits(paid)} USDC`);
   log(`tx                : ${txExplorerUrl(settled.txHash)}`);
   return 0;
 }
@@ -679,7 +692,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     throw new Error('Missing required --prompt "<text>" argument (or pass --prompt - for stdin).');
   }
 
-  const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const budgetUsdc = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc);
   const maxPriceStroops = parseOptionalMaxPrice(flags);
   const maxTokens = Math.trunc(getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens));
   const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
@@ -710,9 +723,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     throw new Error("--cadence must be between 1 and 128.");
   }
 
-  const depositStroops = xlmToStroops(budgetXlm);
+  const depositStroops = usdcToUnits(budgetUsdc);
   if (depositStroops <= 0n) {
-    throw new Error("--budget must be > 0 XLM.");
+    throw new Error("--budget must be > 0 USDC.");
   }
 
   // -------------------------------------------------------------------------
@@ -812,7 +825,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   );
   log(`Weights Root      : ${shortHex(ch.weights_root, 16, 12)}`);
   log(
-    `Price / Token     : ${ch.price_per_token_stroops} stroops (${formatStroopsToXlm(ch.price_per_token_stroops)} XLM) | Suggested deposit: ${formatStroopsToXlm(ch.suggested_deposit_stroops)} XLM`,
+    `Price / Token     : ${formatPricePerToken(ch.price_per_token_stroops)} | Suggested deposit: ${formatUsdcUnits(ch.suggested_deposit_stroops)} USDC`,
   );
 
   const pricePerTokenStroops = BigInt(ch.price_per_token_stroops);
@@ -821,15 +834,16 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   }
   if (maxPriceStroops !== undefined && pricePerTokenStroops > maxPriceStroops) {
     throw new Error(
-      `Provider price ${pricePerTokenStroops} stroops/token exceeds --max-price limit (${maxPriceStroops} stroops/token). Nothing was deposited.`,
+      `Provider price ${formatPricePerToken(pricePerTokenStroops)} exceeds --max-price limit (${formatPricePerToken(maxPriceStroops)}). Nothing was deposited.`,
     );
   }
   if (depositStroops < pricePerTokenStroops) {
     throw new Error(
-      `Budget ${budgetXlm} XLM (${depositStroops} stroops) is below 1 token price (${pricePerTokenStroops} stroops).`,
+      `Budget ${formatUsdc(depositStroops)} is below the price of one token (${formatPricePerToken(pricePerTokenStroops)}).`,
     );
   }
 
+  let onchainModel: Awaited<ReturnType<StellarMppClient["getOpmlModel"]>> | null = null;
   if (!noOnchain) {
     for (const [flag, configured, advertised] of [
       ["--channel-contract", stellar.config.mppChannelId, ch.channel_contract_id],
@@ -841,8 +855,13 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         );
       }
     }
+    assertHostPaymentToken(
+      providerUrl,
+      [ch.token_contract_id, discoveredInfo?.token_contract_id],
+      stellar.config.tokenContractId,
+    );
     if (!isUnverifiedRelay) {
-      const onchainModel = await stellar.getOpmlModel(ch.model_slot);
+      onchainModel = await stellar.getOpmlModel(ch.model_slot);
       if (onchainModel.modelWeightsRootHex.toLowerCase() !== ch.weights_root.toLowerCase()) {
         throw new Error(
           `Provider weights_root mismatch for Model Slot #${ch.model_slot}: provider=${ch.weights_root} vs on-chain=${onchainModel.modelWeightsRootHex}. Nothing was deposited.`,
@@ -876,12 +895,12 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     channelId = BigInt(Math.floor(Math.random() * 1_000_000_000) + 1);
     log(`Client Public Key : ${clientKeypair.publicKey()}`);
     log(`Client Ed25519 PK : ${keypairRawPublicKeyHex(clientKeypair)}`);
-    log(`Mock Channel ID   : #${channelId} (budget=${formatStroopsToXlm(depositStroops)} XLM, no on-chain txs)`);
+    log(`Mock Channel ID   : #${channelId} (budget=${formatUsdcUnits(depositStroops)} USDC, no on-chain txs)`);
   } else {
     const wallet = await resolveOrCreateWallet(walletSecret, stellar.config.friendbotUrl);
     clientKeypair = wallet.keypair;
     log(
-      `Client Wallet     : ${c.bold(clientKeypair.publicKey())} ${wallet.ephemeral ? c.green("(auto-funded 10,000 XLM via Friendbot)") : "(from --wallet)"}`,
+      `Client Wallet     : ${c.bold(clientKeypair.publicKey())} ${wallet.ephemeral ? c.green("(new Testnet wallet: 10,000 test XLM from Friendbot for fees and the USDC swap)") : "(from --wallet)"}`,
     );
     log(`  Explorer        : ${accountExplorerUrl(clientKeypair.publicKey())}`);
     log(`Client Ed25519 PK : ${keypairRawPublicKeyHex(clientKeypair)}`);
@@ -896,6 +915,13 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       // autonomously on Stellar Testnet with a single CLI invocation!
       providerKeypair = Keypair.random();
       await fundWithFriendbot(providerKeypair.publicKey(), stellar.config.friendbotUrl);
+      // It stakes on the judge (the same amount as step 6.1) and is paid by the channel.
+      const minStake = onchainModel?.minStake ?? 0n;
+      await stellar.ensureSpendable(providerKeypair, minStake > 100_000_000n ? minStake : 100_000_000n, {
+        autoFund: true,
+        purpose: "The demo provider's stake",
+        log,
+      });
       providerAddress = providerKeypair.publicKey();
       log(
         `Rogue Provider    : ${c.yellow(providerAddress)} (auto-funded demo provider for unilateral initiate_close + slash)`,
@@ -905,15 +931,20 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       log(`Provider Address  : ${providerAddress}`);
     }
 
+    await stellar.ensureSpendable(clientKeypair, depositStroops, {
+      autoFund: wallet.ephemeral,
+      purpose: "Opening the channel",
+      log,
+    });
     try {
       clientBalanceBefore = await stellar.getTokenBalance(clientKeypair.publicKey());
-      log(`Client Balance    : ${formatStroopsToXlm(clientBalanceBefore)} XLM (before channel open)`);
+      log(`Client Balance    : ${formatUsdc(clientBalanceBefore)} (before channel open)`);
     } catch {
       // Non-fatal
     }
 
     log(
-      `Locking ${formatStroopsToXlm(depositStroops)} XLM (${depositStroops} stroops) into mpp-stream-channel (${stellar.config.mppChannelId}) via ${usesRelayChannelContract ? "open_relay_channel (Tier B)" : "open_channel"}...`,
+      `Locking ${formatUsdc(depositStroops)} into mpp-stream-channel (${stellar.config.mppChannelId}) via ${usesRelayChannelContract ? "open_relay_channel (Tier B)" : "open_channel"}...`,
     );
     const openParams = {
       clientSigner: clientKeypair,
@@ -969,7 +1000,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       midStreamVouchersAcked++;
       log(
         c.dim(
-          `\n  [voucher #${ack.voucher_seq} ${label} | ${ack.cumulative_tokens} tok | ${ack.cumulative_amount_stroops} stroops (${formatStroopsToXlm(ack.cumulative_amount_stroops)} XLM) | Ed25519 verified | 0 gas]`,
+          `\n  [voucher #${ack.voucher_seq} ${label} | ${ack.cumulative_tokens} tok | ${formatUsdc(ack.cumulative_amount_stroops)} | Ed25519 verified | 0 gas]`,
         ),
       );
     });
@@ -1169,7 +1200,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   }
   log(`Tokens Streamed   : ${c.bold(String(receipt.tokens_streamed))} tokens`);
   log(
-    `Total Cost        : ${c.bold(String(receipt.cumulative_amount_stroops))} stroops (${formatStroopsToXlm(receipt.cumulative_amount_stroops)} XLM) | Refundable unspent: ${formatStroopsToXlm(unspentStroops)} XLM`,
+    `Total Cost        : ${c.bold(formatUsdc(receipt.cumulative_amount_stroops))} | Refundable unspent: ${formatUsdcUnits(unspentStroops)} USDC`,
   );
   log(`Throughput        : ${receipt.elapsed_ms} ms (${receipt.tok_per_sec} tok/s)`);
   log(`Vouchers Signed   : ${voucherSeq} total (${midStreamVouchersAcked} interim + 1 final) | ${c.green("0 ledger gas per token")}`);
@@ -1201,7 +1232,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         try {
           const settled = await stellar.settleChannel(channelId, providerKeypair);
           log(
-            `${c.green(`Channel #${channelId} ${settled.value.status}`)} | Provider paid: ${formatStroopsToXlm(settled.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(settled.value.deposit - settled.value.claimedAmount)} XLM`,
+            `${c.green(`Channel #${channelId} ${settled.value.status}`)} | Provider paid: ${formatUsdcUnits(settled.value.claimedAmount)} USDC | Client refunded: ${formatUsdcUnits(settled.value.deposit - settled.value.claimedAmount)} USDC`,
           );
           log(`  tx              : ${txExplorerUrl(settled.txHash)}`);
         } catch (err) {
@@ -1232,7 +1263,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
           providerSigner: providerKeypair,
         });
         log(
-          `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatStroopsToXlm(closed.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(closed.value.deposit - closed.value.claimedAmount)} XLM`,
+          `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatUsdcUnits(closed.value.claimedAmount)} USDC | Client refunded: ${formatUsdcUnits(closed.value.deposit - closed.value.claimedAmount)} USDC`,
         );
         log(`  tx              : ${txExplorerUrl(closed.txHash)}`);
       }
@@ -1347,7 +1378,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     // 6a. Submit fraudulent inference commitment to opml-judge v2
     const workerSigner = providerKeypair ?? clientKeypair;
     log(
-      `\n[6.1] opml-judge::submit_inference (worker=${shortHex(providerAddress, 10, 6)}, stake=${formatStroopsToXlm(stakeStroops)} XLM)...`,
+      `\n[6.1] opml-judge::submit_inference (worker=${shortHex(providerAddress, 10, 6)}, stake=${formatUsdcUnits(stakeStroops)} USDC)...`,
     );
     const submitted = await stellar.submitInference({
       workerAddress: providerAddress,
@@ -1365,7 +1396,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     let closeInitiated = false;
     if (providerKeypair && lastSignedVoucher) {
       log(
-        `\n[6.2] mpp-stream-channel::initiate_close (rogue provider tries to claim ${formatStroopsToXlm(lastSignedVoucher.cumulativeAmount)} XLM with Job #${opmlJobId})...`,
+        `\n[6.2] mpp-stream-channel::initiate_close (rogue provider tries to claim ${formatUsdcUnits(lastSignedVoucher.cumulativeAmount)} USDC with Job #${opmlJobId})...`,
       );
       const closeRes = await stellar.initiateClose({
         channelId,
@@ -1458,7 +1489,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       `     Layer L${v.layerIdx} Row R${v.rowIdx} | claimed_y_q10=${v.claimedYQ10} vs computed_y_q10=${v.computedYQ10}`,
     );
     log(
-      `     Slashed Stake : ${c.bold(formatStroopsToXlm(v.slashedStake))} XLM (${v.slashedStake} stroops) credited to challenger`,
+      `     Slashed Stake : ${c.bold(formatUsdc(v.slashedStake))} credited to challenger`,
     );
     log(`     tx            : ${txExplorerUrl(verdictRes.txHash)}`);
 
@@ -1470,14 +1501,14 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         `  -> Channel #${channelId} final status: ${c.green(c.bold(settled.value.status))}`,
       );
       log(
-        `     Provider Payout: ${c.bold("0 XLM")} | Client Refund: ${c.green(c.bold(`${formatStroopsToXlm(settled.value.deposit)} XLM (100% REFUND!)`))}`,
+        `     Provider Payout: ${c.bold("0 USDC")} | Client Refund: ${c.green(c.bold(`${formatUsdcUnits(settled.value.deposit)} USDC (100% REFUND!)`))}`,
       );
       log(`     tx            : ${txExplorerUrl(settled.txHash)}`);
 
       try {
         const clientBalanceAfter = await stellar.getTokenBalance(clientKeypair.publicKey());
         log(
-          `     Client Balance: ${formatStroopsToXlm(clientBalanceAfter)} XLM${clientBalanceBefore !== null ? ` (was ${formatStroopsToXlm(clientBalanceBefore)} XLM before open; delta = tx fees only)` : ""}`,
+          `     Client Balance: ${formatUsdcUnits(clientBalanceAfter)} USDC${clientBalanceBefore !== null ? ` (was ${formatUsdcUnits(clientBalanceBefore)} USDC before open; fees are paid in XLM)` : ""}`,
         );
       } catch {
         // Non-fatal
@@ -1514,9 +1545,9 @@ function parseProxyHttpOptions(flags: Map<string, string | boolean>): ProxyHttpO
   if (port < 0 || port > 65535) {
     throw new Error("--port must be between 0 and 65535.");
   }
-  const maxTopUpXlm = getNumberFlag(flags, "max-topup-xlm", TESTNET_DEFAULTS.defaultMaxTopUpXlm);
-  if (xlmToStroops(maxTopUpXlm) <= 0n) {
-    throw new Error("--max-topup-xlm must be > 0 XLM.");
+  const maxTopUpUsdc = getNumberFlag(flags, "max-topup-usdc", TESTNET_DEFAULTS.defaultMaxTopUpUsdc);
+  if (usdcToUnits(maxTopUpUsdc) <= 0n) {
+    throw new Error("--max-topup-usdc must be > 0 USDC.");
   }
   const apiKey = getStringFlag(flags, "api-key") || process.env.STARCAST_PROXY_API_KEY || undefined;
   const rawAllowedOrigins = [
@@ -1538,7 +1569,7 @@ function parseProxyHttpOptions(flags: Map<string, string | boolean>): ProxyHttpO
     allowedOrigins,
     allowClientPrivacyOverride: getBoolFlag(flags, "allow-client-privacy-override"),
     allowUnauthenticatedTopUp: getBoolFlag(flags, "allow-unauthenticated-topup"),
-    maxTopUpXlm,
+    maxTopUpUsdc,
     eagerOpen: getBoolFlag(flags, "eager-open"),
     logger: (line) => log(line),
   };
@@ -1562,7 +1593,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
   const defaultModel = getStringFlag(flags, "model");
   const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
-  const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const budgetUsdc = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc);
   const maxPriceStroops = parseOptionalMaxPrice(flags);
   const maxTokensDefault = parseMaxTokensDefault(flags);
   const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
@@ -1611,7 +1642,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     providerUrl,
     defaultModel,
     legacyV1Contract,
-    budgetXlm,
+    budgetUsdc,
     maxPricePerTokenStroops: maxPriceStroops,
     maxTokensDefault,
     cadence,
@@ -1634,7 +1665,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
       rpcUrl: getStringFlag(flags, "rpc-url"),
       mppChannelId: getStringFlag(flags, "channel-contract"),
       opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
-      nativeXlmSacId: getStringFlag(flags, "token-contract"),
+      tokenContractId: getStringFlag(flags, "token-contract"),
     },
   });
 
@@ -1654,7 +1685,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     log(`Advertised Models : ${snap.advertised_models.length} (${preview}${extra})`);
   }
   log(`Weights Root      : ${shortHex(snap.weights_root, 16, 12)}`);
-  log(`Channel Budget    : ${snap.deposit_xlm} XLM (${snap.price_per_token_stroops} stroops/tok)`);
+  log(`Channel Budget    : ${snap.deposit_usdc} USDC (${formatPricePerToken(snap.price_per_token_stroops)})`);
   log(
     `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (resumes or opens a channel on the first completion)"}`,
   );
@@ -1665,7 +1696,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   log(`  POST ${running.baseUrl}/v1/chat/completions  (stream: true or false)`);
   log(`  GET  ${running.baseUrl}/v1/models`);
   log(`  GET  ${running.baseUrl}/v1/mpp/status`);
-  log(`  POST ${running.baseUrl}/v1/mpp/topup   {"extra_xlm": 2}`);
+  log(`  POST ${running.baseUrl}/v1/mpp/topup   {"extra_usdc": 2}`);
   log(`  POST ${running.baseUrl}/v1/mpp/dispute`);
   log(`  POST ${running.baseUrl}/v1/mpp/reconcile`);
   log(`  POST ${running.baseUrl}/v1/mpp/close`);
@@ -1709,7 +1740,7 @@ function vaultSessionOptions(flags: Map<string, string | boolean>): VaultSession
   return {
     providerUrls: [],
     vaultId: parseVaultId(flags),
-    budgetXlm: getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm),
+    budgetUsdc: getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc),
     challengeWindowLedgers,
     coordinatorUrl: getStringFlag(flags, "coordinator") || TESTNET_DEFAULTS.vaultCoordinatorUrl || undefined,
     walletSecret: getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET,
@@ -1717,7 +1748,7 @@ function vaultSessionOptions(flags: Map<string, string | boolean>): VaultSession
       rpcUrl: getStringFlag(flags, "rpc-url"),
       vaultContractId: getStringFlag(flags, "vault-contract"),
       opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
-      nativeXlmSacId: getStringFlag(flags, "token-contract"),
+      tokenContractId: getStringFlag(flags, "token-contract"),
     },
     logger: (line) => log(line),
   };
@@ -1738,7 +1769,7 @@ async function withVaultSession<T>(
 function logLockedLeases(leases: VaultLockedLease[]): void {
   for (const lease of leases) {
     log(
-      `  ${formatStroopsToXlm(lease.lockedStroops)} XLM held by lease #${lease.leaseId} of ${lease.providerUrl ?? lease.provider} until ledger ${lease.unlockLedger}`,
+      `  ${formatUsdcUnits(lease.lockedStroops)} USDC held by lease #${lease.leaseId} of ${lease.providerUrl ?? lease.provider} until ledger ${lease.unlockLedger}`,
     );
   }
 }
@@ -1757,10 +1788,10 @@ async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<num
   section(`Vault #${vaultId}`);
   log(`Status            : ${vault.status === "Active" ? c.green(vault.status) : c.yellow(vault.status)}`);
   log(`Owner             : ${vault.client}`);
-  log(`Available         : ${c.bold(formatStroopsToXlm(vault.availableBalance))} XLM`);
-  log(`Deposited / Paid  : ${formatStroopsToXlm(vault.totalDeposited)} / ${formatStroopsToXlm(vault.totalSettled)} XLM`);
-  log(`Withdrawn         : ${formatStroopsToXlm(vault.totalWithdrawn)} XLM`);
-  log(`Open claims       : ${vault.pendingClaimCount} (${formatStroopsToXlm(vault.totalPending)} XLM)`);
+  log(`Available         : ${c.bold(formatUsdcUnits(vault.availableBalance))} USDC`);
+  log(`Deposited / Paid  : ${formatUsdcUnits(vault.totalDeposited)} / ${formatUsdcUnits(vault.totalSettled)} USDC`);
+  log(`Withdrawn         : ${formatUsdcUnits(vault.totalWithdrawn)} USDC`);
+  log(`Open claims       : ${vault.pendingClaimCount} (${formatUsdcUnits(vault.totalPending)} USDC)`);
   if (vault.status === "Exiting") log(`Exit unlocks at   : ledger ${vault.exitUnlockLedger}`);
 
   if (!opts.coordinatorUrl) return 0;
@@ -1774,7 +1805,7 @@ async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<num
     const coordinator = new VaultCoordinatorClient(opts.coordinatorUrl, Keypair.fromSecret(secret));
     await readCoordinatorInfo(coordinator, stellar.config);
     const state = await coordinator.getState(vaultId);
-    log(`Withdrawable now  : ${formatStroopsToXlm(state.withdrawableNow)} XLM`);
+    log(`Withdrawable now  : ${formatUsdcUnits(state.withdrawableNow)} USDC`);
     log(`Active leases     : ${state.activeLeases.length}`);
     logLockedLeases(state.activeLeases);
   } catch (err) {
@@ -1804,12 +1835,12 @@ async function cmdVault(
     case "topup": {
       requireVaultId(flags);
       const amount = getStringFlag(flags, "amount");
-      if (amount === undefined) throw new Error("Pass --amount <xlm>.");
+      if (amount === undefined) throw new Error("Pass --amount <usdc>.");
       return withVaultSession(vaultSessionOptions(flags), async (session) => {
         const topup = await session.topUp(amount);
         log(
           c.green(
-            `${topup.recovered ? "An earlier top-up had already gone through. Added" : "Added"} ${formatStroopsToXlm(topup.extraStroops)} XLM; ${formatStroopsToXlm(topup.availableStroops)} XLM available.`,
+            `${topup.recovered ? "An earlier top-up had already gone through. Added" : "Added"} ${formatUsdcUnits(topup.extraStroops)} USDC; ${formatUsdcUnits(topup.availableStroops)} USDC available.`,
           ),
         );
         log(`  ${txExplorerUrl(topup.txHash)}`);
@@ -1822,7 +1853,7 @@ async function cmdVault(
       const amount = getStringFlag(flags, "amount");
       return withVaultSession(vaultSessionOptions(flags), async (session) => {
         const result = await session.withdraw({
-          amountStroops: amount === undefined ? undefined : xlmToStroops(amount),
+          amountStroops: amount === undefined ? undefined : usdcToUnits(amount),
           exitIfUnreachable: getBoolFlag(flags, "exit-if-unreachable"),
         });
         if (result.exit) {
@@ -1830,7 +1861,7 @@ async function cmdVault(
           return 0;
         }
         log(
-          `Withdrew ${c.bold(formatStroopsToXlm(result.withdrawnStroops))} XLM; ${formatStroopsToXlm(result.availableStroops)} XLM left in vault #${vaultId}.`,
+          `Withdrew ${c.bold(formatUsdcUnits(result.withdrawnStroops))} USDC; ${formatUsdcUnits(result.availableStroops)} USDC left in vault #${vaultId}.`,
         );
         if (result.txHash) log(`  ${txExplorerUrl(result.txHash)}`);
         logLockedLeases(result.lockedLeases);
@@ -1843,7 +1874,7 @@ async function cmdVault(
       return withVaultSession(vaultSessionOptions(flags), async (session) => {
         if (getBoolFlag(flags, "finalize")) {
           const { refundedStroops, txHash } = await session.finalizeExit();
-          log(c.green(`Vault #${vaultId} is closed; ${formatStroopsToXlm(refundedStroops)} XLM returned.`));
+          log(c.green(`Vault #${vaultId} is closed; ${formatUsdcUnits(refundedStroops)} USDC returned.`));
           log(`  ${txExplorerUrl(txHash)}`);
           return 0;
         }
@@ -1910,7 +1941,7 @@ async function cmdVaultProxy(flags: Map<string, string | boolean>): Promise<numb
   }
   log(`Vault Contract    : ${session.stellar.config.vaultContractId}`);
   log(
-    `Vault             : ${session.vaultId !== null ? `#${session.vaultId}` : `opens with ${opts.budgetXlm} XLM on the first completion`}`,
+    `Vault             : ${session.vaultId !== null ? `#${session.vaultId}` : `opens with ${opts.budgetUsdc} USDC on the first completion`}`,
   );
   log(`Lease Coordinator : ${session.coordinator?.baseUrl}`);
   log(`Secret/PII Guard  : ${opts.allowSensitive ? "BYPASSED" : "ACTIVE"}`);
@@ -1920,8 +1951,8 @@ async function cmdVaultProxy(flags: Map<string, string | boolean>): Promise<numb
   log(`  POST ${baseUrl}/v1/chat/completions  (stream: true or false)`);
   log(`  GET  ${baseUrl}/v1/models`);
   log(`  GET  ${baseUrl}/v1/mpp/vault`);
-  log(`  POST ${baseUrl}/v1/mpp/vault/topup     {"extra_xlm": 2}`);
-  log(`  POST ${baseUrl}/v1/mpp/vault/withdraw  {"amount_xlm": 1}  (no amount: everything)`);
+  log(`  POST ${baseUrl}/v1/mpp/vault/topup     {"extra_usdc": 2}`);
+  log(`  POST ${baseUrl}/v1/mpp/vault/withdraw  {"amount_usdc": 1}  (no amount: everything)`);
   log("");
   log("Press Ctrl+C to stop. The vault stays open, and the next start reuses it.");
 
@@ -1948,6 +1979,11 @@ async function main(): Promise<void> {
   if (getBoolFlag(parsed.flags, "help") || parsed.command === "help") {
     printHelp();
     process.exit(0);
+  }
+
+  if (parsed.flags.has("max-topup-xlm")) {
+    // Reading the old flag as USDC would silently change what a number means.
+    throw new Error("--max-topup-xlm was renamed to --max-topup-usdc: amounts are now in USDC.");
   }
 
   let exitCode = 0;

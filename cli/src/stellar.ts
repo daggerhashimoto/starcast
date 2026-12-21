@@ -9,12 +9,14 @@
  *     `worker_commit_mid`, `challenger_select_half`, `resolve_single_row_fraud`, `get_job`,
  *     `get_challenger_rewards`)
  *   - `contracts/mpp-vault` through `StellarVaultClient` (unified multi-host payment vault)
- *   - Native XLM SAC (`balance`)
+ *   - The payment token's SAC (`balance`; Testnet USDC by default) and the classic wallet setup
+ *     (USDC trustline plus a swap from test XLM) for wallets the CLI creates
  */
 
 import {
   Account,
   Address,
+  Asset,
   BASE_FEE,
   Contract,
   Keypair,
@@ -22,6 +24,7 @@ import {
   ScInt,
   StrKey,
   TransactionBuilder,
+  type Transaction,
   authorizeEntry,
   nativeToScVal,
   rpc,
@@ -30,7 +33,10 @@ import {
 } from "@stellar/stellar-sdk";
 import {
   TESTNET_DEFAULTS,
+  UNITS_PER_USDC,
   createNetworkConfig,
+  formatUsdc,
+  formatUsdcUnits,
   type StellarNetworkConfig,
 } from "./config.js";
 import { bytesToHex, hexToBytes } from "./voucher.js";
@@ -155,7 +161,7 @@ const CONTRACT_ERROR_NAMES: Record<ContractLabel, Readonly<Record<number, string
   "mpp-stream-channel": CHANNEL_ERROR_NAMES,
   "opml-judge": OPML_JUDGE_ERROR_NAMES,
   "mpp-vault": VAULT_ERROR_NAMES,
-  token: {},
+  token: { 13: "TrustlineMissing" },
 };
 
 export type ChannelStatusName =
@@ -587,10 +593,134 @@ function decodeContractError(
 }
 
 // ---------------------------------------------------------------------------
+// Payment token (USDC) wallet setup
+// ---------------------------------------------------------------------------
+
+/** A Stellar Asset Contract answers `balance` with this error when the account has no trustline. */
+export const TRUSTLINE_MISSING_CODE = 13;
+
+/**
+ * The classic asset behind the configured payment token. Throws when the asset's contract on this
+ * network is not `config.tokenContractId`, so a wallet never buys or trusts the wrong asset.
+ */
+export function paymentAsset(
+  config: Pick<StellarNetworkConfig, "tokenContractId" | "assetCode" | "assetIssuer" | "networkPassphrase">,
+): Asset {
+  let asset: Asset;
+  try {
+    asset = new Asset(config.assetCode, config.assetIssuer);
+  } catch (err) {
+    throw new Error(
+      `Invalid payment asset ${config.assetCode}:${config.assetIssuer} (${err instanceof Error ? err.message : String(err)}). Set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER.`,
+    );
+  }
+  const derived = asset.contractId(config.networkPassphrase);
+  if (derived !== config.tokenContractId) {
+    throw new Error(
+      `Payment token ${config.tokenContractId} is not the contract of ${config.assetCode}:${config.assetIssuer} on this network (that is ${derived}). Set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER to the token's asset.`,
+    );
+  }
+  return asset;
+}
+
+/**
+ * One classic transaction that sets a wallet up to pay: `changeTrust` (only when the trustline is
+ * missing), then `pathPaymentStrictReceive` from the wallet to itself that buys exactly `buyUnits`
+ * of the asset with native XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee covers
+ * every operation.
+ */
+export function buildPaymentSetupTx(params: {
+  source: Account;
+  networkPassphrase: string;
+  asset: Asset;
+  addTrustline: boolean;
+  buyUnits: bigint;
+  maxXlmPerUnit: number;
+}): Transaction {
+  if (!Number.isInteger(params.maxXlmPerUnit) || params.maxXlmPerUnit < 1) {
+    throw new Error(`maxXlmPerUnit must be a positive integer, got ${params.maxXlmPerUnit}.`);
+  }
+  const builder = new TransactionBuilder(params.source, {
+    fee: BASE_FEE,
+    networkPassphrase: params.networkPassphrase,
+  });
+  if (params.addTrustline) {
+    builder.addOperation(Operation.changeTrust({ asset: params.asset }));
+  }
+  if (params.buyUnits > 0n) {
+    builder.addOperation(
+      Operation.pathPaymentStrictReceive({
+        sendAsset: Asset.native(),
+        sendMax: formatUsdcUnits(params.buyUnits * BigInt(params.maxXlmPerUnit)),
+        destination: params.source.accountId(),
+        destAsset: params.asset,
+        destAmount: formatUsdcUnits(params.buyUnits),
+        path: [],
+      }),
+    );
+  }
+  return builder.setTimeout(60).build();
+}
+
+/** Why a classic transaction failed, e.g. `txFailed: pathPaymentStrictReceiveOverSendmax`. */
+export function describeTransactionResult(result: xdr.TransactionResult): string {
+  const r = result.result;
+  if (r.type !== "txFailed") return r.type;
+  const ops = r.results.map((op) => {
+    if (op.type !== "opInner") return op.type;
+    const tr = op.tr;
+    if (tr.type === "changeTrust") return tr.changeTrustResult.type;
+    if (tr.type === "pathPaymentStrictReceive") return tr.pathPaymentStrictReceiveResult.type;
+    return tr.type;
+  });
+  return `txFailed: ${ops.join(", ")}`;
+}
+
+export type PaymentBalanceErrorCode = "trustline_missing" | "insufficient_balance";
+
+/** A wallet cannot pay what it is about to lock. Nothing was sent. */
+export class PaymentBalanceError extends Error {
+  readonly code: PaymentBalanceErrorCode;
+  readonly address: string;
+  readonly neededUnits: bigint;
+  /** Null when the wallet has no trustline. */
+  readonly balanceUnits: bigint | null;
+
+  constructor(params: {
+    address: string;
+    neededUnits: bigint;
+    balanceUnits: bigint | null;
+    purpose: string;
+    assetCode: string;
+    assetIssuer: string;
+  }) {
+    const { address, neededUnits, balanceUnits, purpose, assetCode, assetIssuer } = params;
+    const howTo = `On Testnet, swap test XLM for ${assetCode} on the Stellar DEX or use Circle's faucet (https://faucet.circle.com). Nothing was deposited.`;
+    super(
+      balanceUnits === null
+        ? `Wallet ${address} has no ${assetCode} trustline. ${purpose} needs ${formatUsdc(neededUnits)}. Add a trustline to ${assetCode} (issuer ${assetIssuer}) and get at least ${formatUsdc(neededUnits)}. ${howTo}`
+        : `Wallet ${address} holds ${formatUsdc(balanceUnits)}, but ${purpose.charAt(0).toLowerCase()}${purpose.slice(1)} needs ${formatUsdc(neededUnits)}. Get at least ${formatUsdc(neededUnits - balanceUnits)} more. ${howTo}`,
+    );
+    this.name = "PaymentBalanceError";
+    this.code = balanceUnits === null ? "trustline_missing" : "insufficient_balance";
+    this.address = address;
+    this.neededUnits = neededUnits;
+    this.balanceUnits = balanceUnits;
+  }
+}
+
+export interface PaymentSetupResult {
+  balanceUnits: bigint;
+  boughtUnits: bigint;
+  addedTrustline: boolean;
+  txHash: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // Friendbot & Ephemeral Testnet Wallet Helpers
 // ---------------------------------------------------------------------------
 
-/** Fund a Stellar Testnet public key with 10,000 test XLM via Friendbot. */
+/** Fund a Stellar Testnet public key with 10,000 test XLM (for fees and the USDC swap) via Friendbot. */
 export async function fundWithFriendbot(
   publicKey: string,
   friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
@@ -1009,12 +1139,12 @@ export class StellarMppClient {
   }
 
   // -------------------------------------------------------------------------
-  // Native XLM SAC / Token Contract
+  // Payment token (Testnet USDC by default)
   // -------------------------------------------------------------------------
 
   async getTokenBalance(
     address: string,
-    tokenContractId: string = this.config.nativeXlmSacId,
+    tokenContractId: string = this.config.tokenContractId,
   ): Promise<bigint> {
     return this.simulateCall({
       contractLabel: "token",
@@ -1024,6 +1154,129 @@ export class StellarMppClient {
       sourceAddress: address,
       parser: (v) => toBigInt(v),
     });
+  }
+
+  /** The payment token balance, or null when the account has no trustline (`Error(Contract, #13)`). */
+  async getPaymentBalance(address: string): Promise<bigint | null> {
+    try {
+      return await this.getTokenBalance(address);
+    } catch (err) {
+      if (
+        err instanceof SorobanCallError &&
+        err.contractLabel === "token" &&
+        err.code === TRUSTLINE_MISSING_CODE
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Give a wallet the CLI owns at least `minimumUnits` of the payment token. When it has less (or
+   * no trustline), one classic transaction adds the trustline if needed and swaps Friendbot XLM for
+   * enough to reach `targetUnits`. Re-running is safe: a wallet that already holds enough sends
+   * nothing.
+   */
+  async ensurePaymentBalance(params: {
+    signer: Keypair;
+    minimumUnits: bigint;
+    targetUnits: bigint;
+    maxXlmPerUsdc?: number;
+  }): Promise<PaymentSetupResult> {
+    const address = params.signer.publicKey();
+    const asset = paymentAsset(this.config);
+    const before = await this.getPaymentBalance(address);
+    if (before !== null && before >= params.minimumUnits) {
+      return { balanceUnits: before, boughtUnits: 0n, addedTrustline: false, txHash: null };
+    }
+    const target = params.targetUnits > params.minimumUnits ? params.targetUnits : params.minimumUnits;
+    const buyUnits = target - (before ?? 0n);
+    const source = await this.server.getAccount(address);
+    const tx = buildPaymentSetupTx({
+      source,
+      networkPassphrase: this.config.networkPassphrase,
+      asset,
+      addTrustline: before === null,
+      buyUnits,
+      maxXlmPerUnit: params.maxXlmPerUsdc ?? TESTNET_DEFAULTS.maxXlmPerUsdc,
+    });
+    tx.sign(params.signer);
+    const txHash = await this.submitClassicTransaction(tx, `${asset.getCode()} wallet setup`);
+    const after = await this.getPaymentBalance(address);
+    if (after === null || after < params.minimumUnits) {
+      throw new Error(
+        `Wallet setup transaction ${txHash} succeeded, but ${address} now holds ${after === null ? "no trustline" : formatUsdc(after)}, less than ${formatUsdc(params.minimumUnits)}.`,
+      );
+    }
+    return { balanceUnits: after, boughtUnits: buyUnits, addedTrustline: before === null, txHash };
+  }
+
+  /**
+   * Make sure `signer` can pay `neededUnits` before anything is locked. Wallets the CLI created
+   * (`autoFund`) are set up and topped up with test XLM; any other wallet is only checked, and a
+   * shortfall throws `PaymentBalanceError` saying how much is needed and how to get it.
+   */
+  async ensureSpendable(
+    signer: Keypair,
+    neededUnits: bigint,
+    opts: { autoFund: boolean; purpose: string; log?: (line: string) => void },
+  ): Promise<void> {
+    const address = signer.publicKey();
+    if (opts.autoFund) {
+      const walletTarget = BigInt(TESTNET_DEFAULTS.walletUsdcTarget) * UNITS_PER_USDC;
+      const setup = await this.ensurePaymentBalance({
+        signer,
+        minimumUnits: neededUnits,
+        targetUnits: neededUnits > walletTarget ? neededUnits : walletTarget,
+      });
+      if (setup.txHash) {
+        opts.log?.(
+          `Bought ${formatUsdc(setup.boughtUnits)} with test XLM for ${address}${setup.addedTrustline ? " (and added the USDC trustline)" : ""}; balance ${formatUsdc(setup.balanceUnits)} (tx ${setup.txHash}).`,
+        );
+      }
+      return;
+    }
+    const balance = await this.getPaymentBalance(address);
+    if (balance === null || balance < neededUnits) {
+      throw new PaymentBalanceError({
+        address,
+        neededUnits,
+        balanceUnits: balance,
+        purpose: opts.purpose,
+        assetCode: this.config.assetCode,
+        assetIssuer: this.config.assetIssuer,
+      });
+    }
+  }
+
+  /** Send a signed classic transaction through Soroban RPC and wait for it. Returns its hash. */
+  protected async submitClassicTransaction(tx: Transaction, label: string): Promise<string> {
+    const txHash = Buffer.from(tx.hash()).toString("hex");
+    const sent = await this.server.sendTransaction(tx);
+    if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+      const detail =
+        sent.status === "ERROR" && sent.errorResult
+          ? describeTransactionResult(sent.errorResult)
+          : sent.status;
+      throw new Error(`${label} transaction ${txHash} was rejected: ${detail}.`);
+    }
+    let res = await this.server.getTransaction(txHash);
+    for (
+      let attempt = 0;
+      attempt < 45 && res.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      res = await this.server.getTransaction(txHash);
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw new Error(`${label} transaction ${txHash} was not confirmed in time. Run the command again; it only buys what is still missing.`);
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`${label} transaction ${txHash} failed: ${describeTransactionResult(res.resultXdr)}.`);
+    }
+    return txHash;
   }
 
   // -------------------------------------------------------------------------
@@ -1051,7 +1304,7 @@ export class StellarMppClient {
         addressScVal(clientPub),
         bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
         addressScVal(params.providerAddress),
-        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        addressScVal(params.tokenContractId ?? this.config.tokenContractId),
         u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
         i128ScVal(params.depositStroops),
         i128ScVal(params.pricePerTokenStroops),
@@ -1090,7 +1343,7 @@ export class StellarMppClient {
         addressScVal(clientPub),
         bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
         addressScVal(params.providerAddress),
-        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        addressScVal(params.tokenContractId ?? this.config.tokenContractId),
         i128ScVal(params.depositStroops),
         i128ScVal(params.pricePerTokenStroops),
         u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
@@ -1691,7 +1944,7 @@ export class StellarVaultClient extends StellarMppClient {
       args: [
         addressScVal(params.clientSigner.publicKey()),
         bytesHexScVal(bytesToHex(params.clientSigner.rawPublicKey()), 32, "client_ed25519_pk"),
-        addressScVal(this.config.nativeXlmSacId),
+        addressScVal(this.config.tokenContractId),
         i128ScVal(params.depositStroops),
         u32ScVal(params.challengeWindowLedgers),
       ],

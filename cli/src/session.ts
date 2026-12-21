@@ -17,13 +17,16 @@ import { Keypair } from "@stellar/stellar-sdk";
 import {
   TESTNET_DEFAULTS,
   createNetworkConfig,
-  formatStroopsToXlm,
+  formatPricePerToken,
+  formatUsdc,
+  formatUsdcUnits,
   txExplorerUrl,
-  xlmToStroops,
+  usdcToUnits,
   type StellarNetworkConfig,
 } from "./config.js";
 import {
   MppStreamRejectedError,
+  assertHostPaymentToken,
   fetchMppChannelStatus,
   fetchMppDisputeBundle,
   fetchMppInfo,
@@ -257,7 +260,7 @@ export class ChannelBudgetError extends Error {
 
   constructor(remainingStroops: bigint, pricePerTokenStroops: bigint) {
     super(
-      `Channel budget exhausted (${formatStroopsToXlm(remainingStroops)} XLM left; need at least ${formatStroopsToXlm(pricePerTokenStroops)} XLM per token). Call top_up to add XLM.`,
+      `Channel budget exhausted (${formatUsdcUnits(remainingStroops)} USDC left; need at least ${formatUsdcUnits(pricePerTokenStroops)} USDC per token). Call top_up to add USDC.`,
     );
     this.name = "ChannelBudgetError";
     this.remainingStroops = remainingStroops;
@@ -547,7 +550,7 @@ export interface RecordedTurn {
 
 export interface SessionInitOptions {
   providerUrl: string;
-  budgetXlm: number;
+  budgetUsdc: number;
   defaultModel?: string;
   maxPricePerTokenStroops?: bigint;
   maxTokensDefault?: number;
@@ -884,9 +887,9 @@ export class MppChannelSession {
     const log = opts.logger ?? (() => {});
     const cadence = opts.cadence ?? TESTNET_DEFAULTS.defaultVoucherCadence;
     const defaultMaxTokens = opts.maxTokensDefault ?? TESTNET_DEFAULTS.defaultMaxTokens;
-    const depositStroops = xlmToStroops(opts.budgetXlm);
+    const depositStroops = usdcToUnits(opts.budgetUsdc);
     if (depositStroops <= 0n) {
-      throw new Error("Budget must be greater than 0 XLM.");
+      throw new Error("Budget must be greater than 0 USDC.");
     }
 
     const networkCfg = createNetworkConfig(opts.networkOverrides ?? {});
@@ -957,7 +960,7 @@ export class MppChannelSession {
     }
     if (opts.maxPricePerTokenStroops !== undefined && quotedPrice > opts.maxPricePerTokenStroops) {
       throw new Error(
-        `Provider price ${quotedPrice} stroops/token exceeds configured --max-price limit (${opts.maxPricePerTokenStroops} stroops/token). Nothing was deposited.`,
+        `Provider price ${formatPricePerToken(quotedPrice)} exceeds configured --max-price limit (${formatPricePerToken(opts.maxPricePerTokenStroops)}). Nothing was deposited.`,
       );
     }
     if (!opts.noOnchain) {
@@ -971,6 +974,11 @@ export class MppChannelSession {
           );
         }
       }
+      assertHostPaymentToken(
+        opts.providerUrl,
+        [ch.token_contract_id, providerInfo.token_contract_id],
+        networkCfg.tokenContractId,
+      );
     }
 
     let onchainModel: OpmlModelConfigRecord | null = null;
@@ -1011,6 +1019,12 @@ export class MppChannelSession {
       } else if (opts.simulateFraud && !opts.providerAddressOverride) {
         providerKeypair = Keypair.random();
         await fundWithFriendbot(providerKeypair.publicKey(), stellar.config.friendbotUrl);
+        // The demo provider stakes on the judge and is paid by the channel: it needs USDC and a trustline.
+        await stellar.ensureSpendable(providerKeypair, onchainModel?.minStake ?? 100_000_000n, {
+          autoFund: true,
+          purpose: "The demo provider's stake",
+          log,
+        });
         providerAddress = providerKeypair.publicKey();
         log(`Rogue demo provider funded: ${providerAddress}`);
       }
@@ -1123,11 +1137,23 @@ export class MppChannelSession {
     return "open";
   }
 
+  /**
+   * Check the wallet can pay `units` before locking them. A wallet this CLI saved buys what is
+   * missing with test XLM; a `--wallet` is only checked.
+   */
+  private async ensureFundsFor(units: bigint, purpose: string): Promise<void> {
+    await this.stellar.ensureSpendable(this.clientKeypair, units, {
+      autoFund: this.savedWallet !== null,
+      purpose,
+      log: this.log,
+    });
+  }
+
   private openRegistryKey(): string {
     return [
       this.stellar.config.networkPassphrase,
       this.stellar.config.mppChannelId,
-      this.stellar.config.nativeXlmSacId,
+      this.stellar.config.tokenContractId,
       this.clientKeypair.publicKey(),
       this.providerAddress,
       String(this.modelSlot),
@@ -1382,7 +1408,7 @@ export class MppChannelSession {
       openTxHash: this.openedTxHash,
       clientAddress: this.clientKeypair.publicKey(),
       providerAddress: this.providerAddress,
-      tokenContractId: this.stellar.config.nativeXlmSacId,
+      tokenContractId: this.stellar.config.tokenContractId,
       modelSlot: this.modelSlot,
       pricePerTokenStroops: this.pricePerTokenStroops.toString(),
       depositStroops: this.depositStroops.toString(),
@@ -1557,9 +1583,9 @@ export class MppChannelSession {
         this.pendingFinalVoucherCandidate !== null
           ? Number(this.pendingFinalVoucherCandidate.voucher.cumulativeTokens)
           : null,
-      unreconciled_xlm:
+      unreconciled_usdc:
         this.pendingFinalVoucherCandidate !== null
-          ? formatStroopsToXlm(this.pendingFinalVoucherCandidate.voucher.cumulativeAmountStroops)
+          ? formatUsdcUnits(this.pendingFinalVoucherCandidate.voucher.cumulativeAmountStroops)
           : null,
       active_dispute_job_id:
         this.activeDispute?.jobId !== null && this.activeDispute?.jobId !== undefined
@@ -1588,31 +1614,31 @@ export class MppChannelSession {
         : {}),
       price_per_token_stroops: Number(this.pricePerTokenStroops),
       deposit_stroops: Number(this.depositStroops),
-      deposit_xlm: formatStroopsToXlm(this.depositStroops),
+      deposit_usdc: formatUsdcUnits(this.depositStroops),
       usage_stroops: Number(this.cumulativeAmountStroops),
-      usage_xlm: formatStroopsToXlm(this.cumulativeAmountStroops),
+      usage_usdc: formatUsdcUnits(this.cumulativeAmountStroops),
       spent_stroops:
         settled && settled.paidStroops !== null
           ? Number(settled.paidStroops)
           : Number(this.cumulativeAmountStroops),
-      spent_xlm:
+      spent_usdc:
         settled && settled.paidStroops !== null
-          ? formatStroopsToXlm(settled.paidStroops)
-          : formatStroopsToXlm(this.cumulativeAmountStroops),
+          ? formatUsdcUnits(settled.paidStroops)
+          : formatUsdcUnits(this.cumulativeAmountStroops),
       settled_paid_stroops:
         settled && settled.paidStroops !== null ? Number(settled.paidStroops) : null,
-      settled_paid_xlm:
+      settled_paid_usdc:
         settled && settled.paidStroops !== null
-          ? formatStroopsToXlm(settled.paidStroops)
+          ? formatUsdcUnits(settled.paidStroops)
           : null,
       settled_refund_stroops:
         settled && settled.refundStroops !== null ? Number(settled.refundStroops) : null,
-      settled_refund_xlm:
+      settled_refund_usdc:
         settled && settled.refundStroops !== null
-          ? formatStroopsToXlm(settled.refundStroops)
+          ? formatUsdcUnits(settled.refundStroops)
           : null,
       remaining_stroops: Number(this.remainingStroops),
-      remaining_xlm: formatStroopsToXlm(this.remainingStroops),
+      remaining_usdc: formatUsdcUnits(this.remainingStroops),
       remaining_tokens: Number(this.remainingTokens),
       cumulative_tokens: Number(this.cumulativeTokens),
       voucher_seq: Number(this.voucherSeq),
@@ -2075,7 +2101,7 @@ export class MppChannelSession {
 
       this.clearPendingOpenTx();
       this.log(
-        `Recovered opened Stellar Testnet channel #${recoveredId} (deposit ${formatStroopsToXlm(this.depositStroops)} XLM, tokens ${this.cumulativeTokens}, tx ${lookup.txHash})`,
+        `Recovered opened Stellar Testnet channel #${recoveredId} (deposit ${formatUsdcUnits(this.depositStroops)} USDC, tokens ${this.cumulativeTokens}, tx ${lookup.txHash})`,
       );
       return recoveredId;
     }
@@ -2158,8 +2184,8 @@ export class MppChannelSession {
     if (ch.provider && ch.provider !== this.providerAddress) {
       return `Recovered channel #${id} provider ${ch.provider} does not match ${this.providerAddress}.`;
     }
-    if (ch.token && ch.token !== this.stellar.config.nativeXlmSacId) {
-      return `Recovered channel #${id} token contract ${ch.token} does not match configured token ${this.stellar.config.nativeXlmSacId}.`;
+    if (ch.token && ch.token !== this.stellar.config.tokenContractId) {
+      return `Recovered channel #${id} token contract ${ch.token} does not match configured token ${this.stellar.config.tokenContractId}.`;
     }
     if (typeof ch.modelSlot === "number" && ch.modelSlot !== this.modelSlot) {
       return `Recovered channel #${id} model slot #${ch.modelSlot} does not match provider slot #${this.modelSlot}.`;
@@ -2182,13 +2208,13 @@ export class MppChannelSession {
     if (ch.deposit !== configured.deposit) {
       this.depositStroops = ch.deposit;
       this.log(
-        `Recovered channel #${id} on-chain deposit is ${formatStroopsToXlm(ch.deposit)} XLM (overrides configured budget ${formatStroopsToXlm(configured.deposit)} XLM).`,
+        `Recovered channel #${id} on-chain deposit is ${formatUsdcUnits(ch.deposit)} USDC (overrides configured budget ${formatUsdcUnits(configured.deposit)} USDC).`,
       );
     }
     if (typeof ch.pricePerToken === "bigint" && ch.pricePerToken > 0n && ch.pricePerToken !== configured.price) {
       this.pricePerTokenStroops = ch.pricePerToken;
       this.log(
-        `Channel #${id} was opened at ${ch.pricePerToken} stroops/token and keeps that price (provider now asks ${configured.price}). If the provider refuses it, restart with --new-channel.`,
+        `Channel #${id} was opened at ${formatPricePerToken(ch.pricePerToken)} and keeps that price (provider now asks ${formatPricePerToken(configured.price)}). If the provider refuses it, restart with --new-channel.`,
       );
     }
     const before = {
@@ -2259,7 +2285,7 @@ export class MppChannelSession {
     await claimLiveChannel(this.channelOwnerKey(id), this.sessionId, id, saved?.openTxHash ?? null);
     await this.adoptChannel(id, ch, saved?.openTxHash ?? null, null, false);
     this.log(
-      `Resumed channel #${id} (${formatStroopsToXlm(this.remainingStroops)} of ${formatStroopsToXlm(this.depositStroops)} XLM left)`,
+      `Resumed channel #${id} (${formatUsdcUnits(this.remainingStroops)} of ${formatUsdcUnits(this.depositStroops)} USDC left)`,
     );
     if (this.requestedResumeChannelId !== null) await this.retireUnknowableOpens();
     return id;
@@ -2272,7 +2298,7 @@ export class MppChannelSession {
         cp.channelOwnerKey === this.channelOwnerKey(BigInt(cp.channelId)) &&
         cp.clientAddress === this.clientKeypair.publicKey() &&
         cp.providerAddress === this.providerAddress &&
-        cp.tokenContractId === this.stellar.config.nativeXlmSacId &&
+        cp.tokenContractId === this.stellar.config.tokenContractId &&
         cp.modelSlot === this.modelSlot,
     );
     for (const cp of saved) {
@@ -2303,7 +2329,7 @@ export class MppChannelSession {
       } else if (cp.closeOnlyReason) {
         skip = `can only be closed (${cp.closeOnlyReason}); restart with --resume-channel ${id} to close it`;
       } else if (ch.pricePerToken < this.pricePerTokenStroops) {
-        skip = `was opened at ${ch.pricePerToken} stroops/token and the provider now asks ${this.pricePerTokenStroops}; close it with --resume-channel ${id}, or run \`starcast refund --id ${id}\` after ledger ${ch.expiryLedger}`;
+        skip = `was opened at ${formatPricePerToken(ch.pricePerToken)} and the provider now asks ${formatPricePerToken(this.pricePerTokenStroops)}; close it with --resume-channel ${id}, or run \`starcast refund --id ${id}\` after ledger ${ch.expiryLedger}`;
       } else if (ch.deposit - BigInt(cp.cumulativeAmountStroops) < ch.pricePerToken) {
         skip = "has no budget left";
       }
@@ -2369,7 +2395,7 @@ export class MppChannelSession {
         const mockId = BigInt(Math.floor(Math.random() * 1_000_000_000) + 1);
         this.channelId = mockId;
         this.log(
-          `Opened offline mock channel #${mockId} (budget ${formatStroopsToXlm(this.depositStroops)} XLM, no on-chain txs)`,
+          `Opened offline mock channel #${mockId} (budget ${formatUsdcUnits(this.depositStroops)} USDC, no on-chain txs)`,
         );
         return mockId;
       }
@@ -2403,9 +2429,10 @@ export class MppChannelSession {
       }
 
       assertChannelLeasesAvailable();
+      await this.ensureFundsFor(this.depositStroops, "Opening the channel");
       const useRelayOpen = this.channelTier === "UnverifiedRelay" && !this.legacyV1Contract;
       this.log(
-        `Opening Stellar MPP ${useRelayOpen ? "Tier B relay " : ""}channel (${formatStroopsToXlm(this.depositStroops)} XLM, slot #${this.modelSlot})...`,
+        `Opening Stellar MPP ${useRelayOpen ? "Tier B relay " : ""}channel (${formatUsdcUnits(this.depositStroops)} USDC, slot #${this.modelSlot})...`,
       );
       try {
         const openParams = {
@@ -2757,7 +2784,7 @@ export class MppChannelSession {
         gatewaySynced = res.synced;
       } catch (err) {
         throw new TopUpSyncError(
-          `Retry gateway sync failed for confirmed on-chain top-up (deposit ${formatStroopsToXlm(this.depositStroops)} XLM${pending.txHash ? `, tx ${pending.txHash}` : ""}): ${err instanceof Error ? err.message : String(err)}.`,
+          `Retry gateway sync failed for confirmed on-chain top-up (deposit ${formatUsdcUnits(this.depositStroops)} USDC${pending.txHash ? `, tx ${pending.txHash}` : ""}): ${err instanceof Error ? err.message : String(err)}.`,
           pending.txHash,
           this.depositStroops,
         );
@@ -3217,7 +3244,7 @@ export class MppChannelSession {
         if (this.maxPricePerTokenStroops !== undefined && modelPrice > this.maxPricePerTokenStroops) {
           throw new MppStreamRejectedError(
             400,
-            `Model "${req.model ?? this.modelId}" price ${modelPrice} stroops/token exceeds configured --max-price limit (${this.maxPricePerTokenStroops} stroops/token). Nothing was deposited.`,
+            `Model "${req.model ?? this.modelId}" price ${formatPricePerToken(modelPrice)} exceeds configured --max-price limit (${formatPricePerToken(this.maxPricePerTokenStroops)}). Nothing was deposited.`,
             { errorCode: "price_exceeds_max" },
           );
         }
@@ -3228,7 +3255,7 @@ export class MppChannelSession {
       } else {
         throw new MppStreamRejectedError(
           400,
-          `Channel #${this.channelId} was opened at ${this.pricePerTokenStroops} stroops/token, which is below model "${req.model ?? this.modelId}" price (${modelPrice} stroops/token). Restart with --model ${req.model ?? this.modelId} --new-channel.`,
+          `Channel #${this.channelId} was opened at ${formatPricePerToken(this.pricePerTokenStroops)}, which is below model "${req.model ?? this.modelId}" price (${formatPricePerToken(modelPrice)}). Restart with --model ${req.model ?? this.modelId} --new-channel.`,
           { errorCode: "model_price_exceeds_channel" },
         );
       }
@@ -3864,7 +3891,7 @@ export class MppChannelSession {
   }
 
   async topUp(
-    extraXlm?: number | string,
+    extraUsdc?: number | string,
     opts: { syncOnly?: boolean; operationId?: string } = {},
   ): Promise<SessionTopUpResult> {
     if (this.lifecycle !== "open") {
@@ -3892,7 +3919,7 @@ export class MppChannelSession {
         }
       }
 
-      const requestedStroops = extraXlm === undefined ? null : xlmToStroops(extraXlm);
+      const requestedStroops = extraUsdc === undefined ? null : usdcToUnits(extraUsdc);
       // Retries repeat the operation ID, or without one the amount. Anything else is new money.
       const isNewTopUp = (pending: { operationId: string | null; extraStroops: bigint }) =>
         !opts.syncOnly &&
@@ -3939,7 +3966,7 @@ export class MppChannelSession {
       }
       const extraStroops = requestedStroops;
       if (extraStroops <= 0n) {
-        throw new Error("Top-up amount must be greater than 0 XLM.");
+        throw new Error("Top-up amount must be greater than 0 USDC.");
       }
 
       const channelId = await this.ensureOpen();
@@ -3980,6 +4007,7 @@ export class MppChannelSession {
       if (!this.noOnchain) {
         let res: { channel: StreamChannelRecord | null; txHash: string; ledger: number | null };
         let preBroadcastPersistErr: Error | null = null;
+        await this.ensureFundsFor(extraStroops, "The top-up");
         try {
           res = await this.stellar.topUp({
             clientSigner: this.clientKeypair,
@@ -4094,7 +4122,7 @@ export class MppChannelSession {
         this.pendingTopUpReconciliation = null;
         this.persistChannelCheckpointBestEffort();
         this.log(
-          `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM (will sync on Turn 1)`,
+          `Topped up channel #${channelId} by +${formatUsdcUnits(extraStroops)} USDC -> total ${formatUsdcUnits(this.depositStroops)} USDC (will sync on Turn 1)`,
         );
         return {
           channelId,
@@ -4124,7 +4152,7 @@ export class MppChannelSession {
         };
         this.persistChannelCheckpointBestEffort();
         throw new TopUpSyncError(
-          `On-chain top_up confirmed (deposit now ${formatStroopsToXlm(this.depositStroops)} XLM${txHash ? `, tx ${txHash}` : ""}), but gateway sync failed: ${err instanceof Error ? err.message : String(err)}. Retry top-up to sync without sending another on-chain transaction.`,
+          `On-chain top_up confirmed (deposit now ${formatUsdcUnits(this.depositStroops)} USDC${txHash ? `, tx ${txHash}` : ""}), but gateway sync failed: ${err instanceof Error ? err.message : String(err)}. Retry top-up to sync without sending another on-chain transaction.`,
           txHash,
           this.depositStroops,
         );
@@ -4139,7 +4167,7 @@ export class MppChannelSession {
       this.pendingTopUpReconciliation = null;
       this.persistChannelCheckpointBestEffort();
       this.log(
-        `Topped up channel #${channelId} by +${formatStroopsToXlm(extraStroops)} XLM -> total ${formatStroopsToXlm(this.depositStroops)} XLM`,
+        `Topped up channel #${channelId} by +${formatUsdcUnits(extraStroops)} USDC -> total ${formatUsdcUnits(this.depositStroops)} USDC`,
       );
       return {
         channelId,
