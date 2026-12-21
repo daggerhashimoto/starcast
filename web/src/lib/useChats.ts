@@ -933,6 +933,7 @@ export function useChats(props: ChatOptions) {
           key: getVoucherKeypair().keypair,
           getSignerOrAutoFund,
           status: setStatus,
+          infoToken: info?.token_contract_id,
         });
         patch({ channel: active });
         log(
@@ -1043,8 +1044,8 @@ export function useChats(props: ChatOptions) {
     assertHostPaymentToken(
       formatHostLabel(config.opmlWorkerUrl),
       [info.token_contract_id],
-      config.tokenContractId,
-      config.assetCode,
+      props.config.tokenContractId,
+      props.config.assetCode,
     );
     const model = await vaultModel();
     if (!vault.ready) await vault.openVault(deposit, setStatus);
@@ -1198,7 +1199,9 @@ export function useChats(props: ChatOptions) {
     )
       return;
     return run(async () => {
-      if (channel.config.tokenContractId !== config.tokenContractId)
+      // `config` is the channel's own here; the payment token to compare with is the app's setting.
+      const paying = props.config;
+      if (channel.config.tokenContractId !== paying.tokenContractId)
         throw new Error(
           "This channel was opened in another token than the payment token in Settings. Settle it instead of adding to it.",
         );
@@ -1207,8 +1210,8 @@ export function useChats(props: ChatOptions) {
       assertHostPaymentToken(
         formatHostLabel(channel.config.opmlWorkerUrl),
         [hostInfo.token_contract_id],
-        config.tokenContractId,
-        config.assetCode,
+        paying.tokenContractId,
+        paying.assetCode,
       );
       await ensureSpendable({
         config,

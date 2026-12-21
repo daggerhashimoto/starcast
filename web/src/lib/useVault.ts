@@ -448,7 +448,8 @@ export function useVault(options: Options) {
   async function topUpVault(extraStroops: bigint) {
     if (extraStroops <= 0n) throw new Error("Enter a positive amount to add.");
     const { vaultId } = current();
-    await checkCoordinatorToken(await connect({ vaultId }));
+    // Read the Coordinator again: it must still lease in this token before more is locked.
+    await checkCoordinatorToken(await connect({ vaultId, fresh: true }));
     const signer = await options.getSignerOrAutoFund();
     await ensureSpendable({ config, signer, neededUnits: extraStroops, purpose: "The vault top-up" });
     const { vault, meta } = await invokeVaultTopUp({ config, vaultId, extraStroops, signer });

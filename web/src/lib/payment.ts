@@ -214,6 +214,9 @@ export async function prepareJudgeDeposit(params: {
   status?: (message: string) => void;
 }): Promise<void> {
   const { config, signer, stakeUnits } = params;
+  // A channel saved before the move to USDC carries no `tokenContractId`: its judge takes the
+  // token it was opened in, so there is no USDC to check. Settle it as before.
+  if (!config.tokenContractId) return;
   const judge = await readOpmlJudgeStakeConfig(config, signer.address);
   if (judge?.stakeToken && judge.stakeToken !== config.tokenContractId) {
     throw new PaymentTokenError(

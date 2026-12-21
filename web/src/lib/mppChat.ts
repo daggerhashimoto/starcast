@@ -153,6 +153,8 @@ interface OpenParams {
   provider: WalletSigner;
   key: Keypair;
   status: (msg: string) => void;
+  /** The token the host's `/api/mpp/info` advertised, if it was read. Checked with the 402's. */
+  infoToken?: string;
 }
 
 export async function openChatChannel({
@@ -166,6 +168,7 @@ export async function openChatChannel({
   key,
   getSignerOrAutoFund,
   status,
+  infoToken,
 }: OpenParams): Promise<ChatChannel> {
   if (config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE)
     throw new Error("Select Stellar Testnet before opening a demo channel.");
@@ -203,12 +206,16 @@ export async function openChatChannel({
   }
 
   // Never lock a deposit in a token this host would refuse. Nothing has been sent yet.
-  assertHostPaymentToken(
-    formatHostLabel(workerUrl),
-    [challenge.token_contract_id],
-    config.tokenContractId,
-    config.assetCode,
-  );
+  // The fresh 402 must name the token itself; the info read earlier can only add a mismatch.
+  for (const advertised of infoToken === undefined
+    ? [challenge.token_contract_id]
+    : [challenge.token_contract_id, infoToken])
+    assertHostPaymentToken(
+      formatHostLabel(workerUrl),
+      [advertised],
+      config.tokenContractId,
+      config.assetCode,
+    );
 
   // Negotiate v1 (legacy 120B) vs v2 (domain-separated 184B) vouchers and verify network identity.
   if (

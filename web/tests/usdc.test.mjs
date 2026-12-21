@@ -74,8 +74,11 @@ async function refused(page, pattern) {
   await page.getByRole("alert").getByText(pattern).waitFor();
 }
 
+// Refusal tests start from wallets with no USDC, so a purchase before the check would show.
+const empty = wallets({ usdc: { "*": null } });
+
 test("a host that charges in another token is refused before any on-chain call", async (t) => {
-  const page = await visit(t);
+  const page = await visit(t, 1440, 900, empty);
   server.state.token = XLM_TOKEN;
   await send(page, "Pay me in XLM");
   await refused(
@@ -86,13 +89,25 @@ test("a host that charges in another token is refused before any on-chain call",
 });
 
 test("a host that does not name its token is refused the same way", async (t) => {
-  const page = await visit(t);
+  const page = await visit(t, 1440, 900, empty);
   server.state.token = null;
   await send(page, "Which token?");
   await refused(
     page,
     /does not say which token it charges in \(no token_contract_id\), so it runs an older Starcast version that charges in XLM\. This client pays only in USDC/,
   );
+});
+
+test("a channel is refused when the host's info names another token than its 402", async (t) => {
+  const page = await visit(t, 1440, 900, async (context) => {
+    await context.route("**/api/mpp/info", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), token_contract_id: XLM_TOKEN } });
+    });
+    return empty(context);
+  });
+  await send(page, "Two answers about the token");
+  await refused(page, /charges in token CDLZFC3S\w+, but this client pays in CBIELTK6\w+ \(USDC\)/);
 });
 
 test("a top-up is refused when the host now charges in another token", async (t) => {
@@ -119,13 +134,32 @@ test("a vault is never funded through a Coordinator or host in another token", a
     [{ hostToken: null }, /does not say which token it charges in/],
   ]) {
     await t.test(JSON.stringify(setup), async (t) => {
-      const page = await vaultApp(t, setup);
+      const page = await vaultApp(t, { ...setup, usdc: { "*": null } });
       await input(page).fill("Fund the vault");
       await input(page).press("Enter");
       await button(dialog(page), "Fund 5 USDC & send").click();
       await refused(page, pattern);
     });
   }
+});
+
+test("a vault top-up is refused once the Coordinator leases in another token", async (t) => {
+  const page = await vaultApp(t);
+  await input(page).fill("Fund the vault");
+  await input(page).press("Enter");
+  await button(dialog(page), "Fund 5 USDC & send").click();
+  await received(page);
+  const funded = await chain(page);
+  assert.equal(funded.vaultOpens, 1);
+  server.state.vault.token = XLM_TOKEN;
+  await page.locator(".sc-vault-pill").click();
+  const drawer = dialog(page);
+  await drawer.getByRole("heading", { name: "Starcast Vault" }).waitFor();
+  await button(drawer, "Add 5 USDC").click();
+  await drawer.getByRole("alert").getByText(/Coordinator .* charges in token CDLZFC3S/).waitFor();
+  const after = await chain(page);
+  assert.equal(after.vaultTopUps ?? 0, 0);
+  assert.equal(after.transactions, funded.transactions);
 });
 
 test("a new session wallet gets its trustline and USDC in one transaction, only once", async (t) => {
@@ -261,4 +295,61 @@ test("Settings checks that the payment token matches its asset before buying", a
     }
   }, XLM_TOKEN);
   assert.match(error, /^USDC: Payment token CDLZ\w+ is not the contract of USDC:GBBD47\w+ on this network \(that is CBIELTK6\w+\)/);
+});
+
+test("a chat saved before the move to USDC still recovers and settles in its own token", async (t) => {
+  const page = await visit(t);
+  await send(page, "Opened before USDC");
+  await received(page);
+  // Rewrite the saved tab and the simulated ledger into their pre-USDC shape: the channel config
+  // names `nativeXlmSacId` (no asset fields) and the channel was opened in the XLM token.
+  await page.evaluate(async (xlm) => {
+    const req = (r) => new Promise((ok, no) => ((r.onsuccess = () => ok(r.result)), (r.onerror = () => no(r.error))));
+    const db = await req(indexedDB.open("starcast.chat", 1));
+    const key = await req(db.transaction("settings").objectStore("settings").get("key"));
+    db.close();
+    const scope = new TextEncoder().encode("starcast.tab.v1");
+    const [iv, data] = sessionStorage
+      .getItem("starcast.tab.v1")
+      .split(".")
+      .map((b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0)));
+    const tab = JSON.parse(
+      new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: scope }, key, data)),
+    );
+    let rewritten = 0;
+    for (const chat of tab) {
+      const config = chat.channel?.config;
+      if (!config) continue;
+      config.nativeXlmSacId = xlm;
+      delete config.tokenContractId;
+      delete config.assetCode;
+      delete config.assetIssuer;
+      rewritten++;
+    }
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, additionalData: scope },
+      key,
+      new TextEncoder().encode(JSON.stringify(tab)),
+    );
+    const b64 = (u) => btoa(String.fromCharCode(...new Uint8Array(u)));
+    sessionStorage.setItem("starcast.tab.v1", b64(nonce) + "." + b64(sealed));
+    const ledger = JSON.parse(sessionStorage.getItem("test-ledger"));
+    for (const [, channel] of ledger.channels) channel.token = xlm;
+    sessionStorage.setItem("test-ledger", JSON.stringify(ledger));
+    if (rewritten !== 1) throw new Error(`expected one saved channel, found ${rewritten}`);
+  }, XLM_TOKEN);
+  await page.reload();
+  await page.locator(".sc-receipt").first().waitFor();
+  // Adding to it is refused (it is not a USDC channel); settling works as before.
+  await button(page, "Top up").click();
+  await button(dialog(page), "Confirm top-up").click();
+  await dialog(page).getByRole("alert").getByText(/opened in another token/).waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  const ledger = await chain(page);
+  assert.equal(ledger.topUps, 0);
+  assert.equal(ledger.classicTxs.length, 0);
 });
