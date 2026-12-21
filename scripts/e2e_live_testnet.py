@@ -8,7 +8,9 @@ and a freshly deployed Stellar Testnet 3-contract stack (`scripts/deploy_testnet
     gateway  : Live GPU `/api/mpp/info` (`ready`, `supports_tools`, `supports_vault`, `weights_root`) + HTTP 402
     channels : Tier A v2 184B multi-turn + `verify_voucher_readonly` + `cooperative_close`;
                Tier A bait-and-switch 5-round Poseidon2 bisection (`mid_layer_proof`) -> `VoidedFraudRefund`;
-               Tier B `open_relay_channel` + `cooperative_close`
+               Tier B `open_relay_channel` + `cooperative_close`;
+               Tier B settlement for a host without a USDC trustline: the buyer is refunded at once and
+               the host's share waits for `claim_unpaid_payout`
     vault    : CLI `vault open/status/topup`; CLI `proxy --vault` 0-tx multi-chat + real `hermes` tool calling +
                0-tx Tier A <-> Tier B cross-tier switch; exact 80% `lease_renew_suggested` boundary +
                `verify_lease_voucher_readonly` + `cooperative_lease_settle`;
@@ -222,8 +224,8 @@ class LiveE2ERunner:
         elif signer == "buyer":
             env["STELLAR_ACCOUNT"] = self.sec["buyer"]["secret"]
             source_flag = []
-        elif signer == "tier_b":
-            env["STELLAR_ACCOUNT"] = self.sec["tier_b"]["secret"]
+        elif signer in ("tier_b", "payout_host"):
+            env["STELLAR_ACCOUNT"] = self.sec[signer]["secret"]
             source_flag = []
         else:
             raise ValueError(f"Unknown signer: {signer}")
@@ -1025,6 +1027,99 @@ class LiveE2ERunner:
             "live_aws_bedrock": self.tier_b_live_aws,
             "paid_stroops": v_tb["cumulative_amount_stroops"],
             "tx_hash": coop_tb["hash"],
+        })
+
+        # 4. Tier B settlement when the host cannot receive USDC
+        self.check_unpaid_payout()
+
+    def settle_after_window(self, channel_id: int, *, attempts: int = 30) -> Any:
+        """`settle_channel`, retried while the challenge window is still running (about 5 s a ledger)."""
+        for attempt in range(attempts):
+            try:
+                return self.stellar_invoke(
+                    self.dep["mpp_channel_id"], ["settle_channel", "--channel_id", str(channel_id)], signer="buyer"
+                )
+            except RuntimeError as exc:
+                if "Error(Contract, #20)" not in str(exc) or attempt + 1 == attempts:  # ChallengeWindowActive
+                    raise
+            time.sleep(5.0)
+
+    def check_unpaid_payout(self) -> None:
+        """A host without a USDC trustline must not hold up the buyer's refund, nor lose its own share."""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import deploy_testnet_stack as deploy
+
+        deposit, price, tokens = 30_000, 10, 1_000  # 0.003 USDC deposit, 0.001 USDC claimed
+        claimed = price * tokens
+        channel = self.dep["mpp_channel_id"]
+
+        # Throwaway account whose key is only held in memory. It gets XLM for fees and no trustline yet.
+        host = deploy._generate_stellar_keypair()
+        self.sec["payout_host"] = host
+        host_addr = host["public"]
+        deploy._fund_friendbot(host_addr)
+        assert deploy._usdc_balance(self.token_id, host_addr) is None, "the throwaway host already has a USDC trustline"
+
+        ch = int(self.stellar_invoke(
+            channel,
+            [
+                "open_relay_channel",
+                "--client", self.buyer_addr,
+                "--client_ed25519_pk", self.buyer_pk_hex,
+                "--provider", host_addr,
+                "--token", self.token_id,
+                "--model_slot", str(self.model_slot),
+                "--deposit", str(deposit),
+                "--price_per_token", str(price),
+                "--challenge_window_ledgers", "5",
+                "--ttl_ledgers", "5000",
+            ],
+            signer="buyer",
+        ))
+        trace_root, response_hash = "00" * 32, "42" * 32
+        self.stellar_invoke(
+            channel,
+            [
+                "initiate_relay_close",
+                "--channel_id", str(ch),
+                "--voucher_seq", "1",
+                "--cumulative_tokens", str(tokens),
+                "--cumulative_amount", str(claimed),
+                "--trace_root", trace_root,
+                "--response_hash", response_hash,
+                "--client_ed25519_sig", self.sign_v2_channel_voucher(ch, 1, tokens, claimed, trace_root, response_hash),
+            ],
+            signer="payout_host",
+        )
+
+        def unpaid(payee: str) -> int:
+            args = ["get_unpaid_payout", "--channel_id", str(ch), "--payee", payee]
+            return int(self.stellar_invoke(channel, args, readonly=True))
+
+        buyer_before = self.usdc_balance(self.buyer_addr)
+        settled = self.settle_after_window(ch)
+        assert settled["status"] in (2, "SettledHonest"), settled
+        refund = self.usdc_balance(self.buyer_addr) - buyer_before
+        assert refund == deposit - claimed, f"buyer got {refund} back, expected {deposit - claimed}"
+        assert (unpaid(host_addr), unpaid(self.buyer_addr)) == (claimed, 0)
+
+        asset = self.dep.get("usdc_asset") or deploy.DEFAULT_USDC_ASSET
+        balance = deploy.ensure_usdc(
+            "payout_host", host_addr, host["secret"],
+            token_id=self.token_id, asset=asset, target_stroops=0, max_xlm_per_usdc=0,
+        )
+        assert balance == 0
+        # Anyone may send the claim. It can only pay the recorded host.
+        paid = int(self.stellar_invoke(
+            channel, ["claim_unpaid_payout", "--channel_id", str(ch), "--payee", host_addr], signer="buyer"
+        ))
+        assert paid == claimed and self.usdc_balance(host_addr) == claimed
+        assert unpaid(host_addr) == 0
+        self.record("channel_tier_b_unpaid_payout_claimed", {
+            "channel_id": ch,
+            "host": host_addr,
+            "buyer_refund_stroops": refund,
+            "claimed_stroops": paid,
         })
 
     def phase_vault(self, daemons: ManagedDaemons, workdir: pathlib.Path) -> None:

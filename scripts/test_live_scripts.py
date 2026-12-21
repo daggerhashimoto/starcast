@@ -250,11 +250,114 @@ def test_e2e_live_testnet_phases_and_daemon_cleanup() -> None:
     print("[PASS] test_e2e_live_testnet_phases_and_daemon_cleanup")
 
 
+def test_e2e_unpaid_payout_check() -> None:
+    """The live check for a host without a trustline, against a simulated channel contract and token."""
+    sys.path[:0] = [str(REPO_ROOT / "ml"), str(SCRIPTS_DIR)]
+    import deploy_testnet_stack as deploy
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from mpp_wire import build_voucher_preimage_for_version, network_id_from_passphrase
+
+    e2e = _load("e2e_live_testnet")
+    channel_id = "CBH6LST3P3KZEDJ5ETZPNBPGYKA77IEOAFO2ETM3HUFAD63QUJNFUJVT"
+    host = deploy._generate_stellar_keypair()
+    buyer = deploy._generate_stellar_keypair()
+
+    def run_check(*, records_unpaid: bool = True, window_error: str = "Error(Contract, #20)"):
+        runner = object.__new__(e2e.LiveE2ERunner)
+        runner.dep = {"mpp_channel_id": channel_id, "usdc_asset": deploy.DEFAULT_USDC_ASSET}
+        runner.sec, runner.results = {}, []
+        runner.token_id, runner.model_slot = deploy.DEFAULT_SAC_ID, 3
+        runner.buyer_addr, runner.buyer_pk_hex = buyer["public"], buyer["pk_hex"]
+        runner.buyer_sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(buyer["seed_hex"]))
+        runner.net_id = network_id_from_passphrase("Test SDF Network ; September 2015")
+        balances = {buyer["public"]: 1_000_000}  # no entry: no trustline
+        unpaid, sent, chan = {}, [], {}
+        waits = [window_error, window_error]
+
+        def invoke(contract_id, args, *, signer="provider", readonly=False):
+            opts = dict(zip(args[1::2], args[2::2]))
+            if not readonly:
+                sent.append((args[0], signer))
+            assert all(host["secret"] not in a for a in args), "secret leaked into argv"
+            if contract_id == deploy.DEFAULT_SAC_ID:
+                return str(balances[opts["--id"]])
+            assert contract_id == channel_id
+            if args[0] == "open_relay_channel":
+                assert opts["--provider"] == host["public"] and opts["--token"] == deploy.DEFAULT_SAC_ID
+                chan.update(deposit=int(opts["--deposit"]), price=int(opts["--price_per_token"]))
+                balances[buyer["public"]] -= chan["deposit"]
+                return "7"
+            assert opts["--channel_id"] == "7"
+            if args[0] == "initiate_relay_close":
+                chan["claimed"] = int(opts["--cumulative_amount"])
+                assert chan["claimed"] == int(opts["--cumulative_tokens"]) * chan["price"] < chan["deposit"]
+                preimage = build_voucher_preimage_for_version(
+                    voucher_version=2, channel_id=7, voucher_seq=int(opts["--voucher_seq"]),
+                    cumulative_tokens=int(opts["--cumulative_tokens"]), cumulative_amount=chan["claimed"],
+                    trace_root_bytes=bytes.fromhex(opts["--trace_root"]),
+                    response_hash_bytes=bytes.fromhex(opts["--response_hash"]),
+                    network_id_bytes=runner.net_id, channel_contract_id=channel_id,
+                )
+                runner.buyer_sk.public_key().verify(bytes.fromhex(opts["--client_ed25519_sig"]), preimage)
+                return {"status": 1}
+            if args[0] == "settle_channel":
+                if waits:
+                    raise RuntimeError(f"stellar invoke settle_channel failed: HostError: {waits.pop()}")
+                balances[buyer["public"]] += chan["deposit"] - chan["claimed"]
+                if records_unpaid:
+                    unpaid[host["public"]] = chan["claimed"]
+                return {"status": 2}
+            if args[0] == "get_unpaid_payout":
+                return str(unpaid.get(opts["--payee"], 0))
+            assert args[0] == "claim_unpaid_payout", args[0]
+            amount = unpaid.pop(opts["--payee"])
+            balances[opts["--payee"]] += amount
+            return str(amount)
+
+        def add_trustline(_label, address, signer, *, target_stroops, **_kwargs):
+            assert (address, signer, target_stroops) == (host["public"], host["secret"], 0)
+            assert unpaid, "the trustline must come after the settlement"
+            return balances.setdefault(address, 0)
+
+        runner.stellar_invoke = invoke
+        with patch.object(deploy, "_generate_stellar_keypair", lambda: host), \
+                patch.object(deploy, "_fund_friendbot", lambda _addr: None), \
+                patch.object(deploy, "_usdc_balance", lambda _token, addr: balances.get(addr)), \
+                patch.object(deploy, "ensure_usdc", add_trustline), \
+                patch.object(e2e.time, "sleep", lambda _s: None):
+            runner.check_unpaid_payout()
+        return runner, sent, balances
+
+    runner, sent, balances = run_check()
+    assert sent == [
+        ("open_relay_channel", "buyer"),
+        ("initiate_relay_close", "payout_host"),
+        ("settle_channel", "buyer"),  # twice too early
+        ("settle_channel", "buyer"),
+        ("settle_channel", "buyer"),
+        ("claim_unpaid_payout", "buyer"),
+    ], sent
+    assert balances == {buyer["public"]: 990_000, host["public"]: 10_000}
+    (result,) = runner.results
+    assert result["status"] == "PASS" and (result["claimed_stroops"], result["buyer_refund_stroops"]) == (10_000, 20_000)
+    assert host["secret"] not in json.dumps(runner.results)
+
+    # A contract that loses the host's share, or any other settlement error, fails the check.
+    for kwargs, error in (({"records_unpaid": False}, AssertionError), ({"window_error": "Error(Contract, #33)"}, RuntimeError)):
+        try:
+            run_check(**kwargs)
+        except error:
+            continue
+        raise AssertionError(f"Expected {error.__name__} with {kwargs}")
+    print("[PASS] test_e2e_unpaid_payout_check")
+
+
 def main() -> int:
     test_colab_gateway_vault_staging_and_scripts()
     test_deploy_testnet_stack_helpers()
     test_deploy_usdc_wallet_setup()
     test_e2e_live_testnet_phases_and_daemon_cleanup()
+    test_e2e_unpaid_payout_check()
     print("\nALL OFFLINE LIVE-SCRIPT TESTS PASSED!")
     return 0
 
