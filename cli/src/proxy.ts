@@ -29,6 +29,7 @@ import {
   type MppBedrockUsage,
   type MppChatMessage,
   type MppProviderInfo,
+  type MppReasoningEffort,
   type MppToolCall,
   type MppToolChoice,
   type MppToolDefinition,
@@ -49,6 +50,7 @@ import {
   type SessionTurnRequest,
   type SessionTurnResult,
 } from "./session.js";
+import { stripLikeGateway } from "./stream_validator.js";
 import {
   MppVaultSession,
   VaultError,
@@ -132,6 +134,7 @@ interface OpenAiChatCompletionRequest {
   tools?: unknown[] | null;
   tool_choice?: unknown;
   parallel_tool_calls?: boolean | null;
+  reasoning_effort?: string | null;
   functions?: unknown[] | null;
   function_call?: unknown;
   response_format?: { type?: string } | null;
@@ -419,6 +422,28 @@ interface ParsedChatOptions {
   temperature?: number;
   topP?: number;
   stop?: string | string[];
+  reasoningEffort?: MppReasoningEffort;
+}
+
+/** `undefined` leaves the effort to the model. `xhigh` is OpenAI's name for the relays' `max`. */
+function parseReasoningEffort(value: unknown): MppReasoningEffort | undefined {
+  if (value === undefined || value === null) return undefined;
+  const effort = typeof value === "string" ? value.trim().toLowerCase() : "";
+  switch (effort) {
+    case "auto":
+      return undefined;
+    case "low":
+    case "medium":
+    case "high":
+    case "max":
+      return effort;
+    case "xhigh":
+      return "max";
+    default:
+      throw new Error(
+        "Field 'reasoning_effort' must be \"low\", \"medium\", \"high\", \"xhigh\", \"max\", or \"auto\".",
+      );
+  }
 }
 
 /** Validate OpenAI options and reject unsupported modes rather than billing for a wrong reply. */
@@ -557,7 +582,9 @@ function parseAndValidateOptions(body: OpenAiChatCompletionRequest): ParsedChatO
     }
   }
 
-  return { tools, toolChoice, parallelToolCalls, temperature, topP, stop };
+  const reasoningEffort = parseReasoningEffort(body.reasoning_effort);
+
+  return { tools, toolChoice, parallelToolCalls, temperature, topP, stop, reasoningEffort };
 }
 
 function parseMaxTokens(val: unknown, fieldName: string, cap: number): number | undefined {
@@ -1574,7 +1601,15 @@ async function startProxyServer(
 
       if (!isStream) {
         try {
-          const turnRes = await backend.runTurn(turnRequest);
+          // `turnRes.fullText` is what the receipt commits to: thinking and answer in one string.
+          let thinking = "";
+          let answer = "";
+          const turnRes = await backend.runTurn(turnRequest, {
+            onToken: (tok) => {
+              if (tok.in_think) thinking += tok.token_text;
+              else answer += tok.token_text;
+            },
+          });
           responseModel = turnRes.modelId || responseModel;
           const completionTokens = turnRes.turn.turnTokens;
           const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
@@ -1587,9 +1622,11 @@ async function startProxyServer(
           log(
             `[proxy] turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatStroopsToXlm(turnRes.spentStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
+          const content = stripLikeGateway(answer);
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
-            content: turnRes.toolCalls.length > 0 && !turnRes.fullText ? null : turnRes.fullText,
+            content: turnRes.toolCalls.length > 0 && !content ? null : content,
+            ...(thinking ? { reasoning_content: thinking } : {}),
             ...(turnRes.toolCalls.length > 0 ? { tool_calls: turnRes.toolCalls } : {}),
           };
           sendJson(res, 200, {
@@ -1690,7 +1727,9 @@ async function startProxyServer(
                 choices: [
                   {
                     index: 0,
-                    delta: { content: tok.token_text },
+                    delta: tok.in_think
+                      ? { reasoning_content: tok.token_text }
+                      : { content: tok.token_text },
                     logprobs: null,
                     finish_reason: null,
                   },

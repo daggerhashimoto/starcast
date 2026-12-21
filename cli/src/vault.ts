@@ -1463,6 +1463,7 @@ export class MppVaultSession {
           temperature: req.temperature,
           topP: req.topP,
           stop: req.stop,
+          reasoningEffort: req.reasoningEffort,
           clientEd25519PkHex: keypairRawPublicKeyHex(this.clientKeypair),
           vaultLease: this.ticketOf(lease),
           expectedPriorLeaseAmountStroops: jsonInt(priorAmount, "expected_prior_lease_amount_stroops"),
