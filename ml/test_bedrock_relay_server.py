@@ -227,28 +227,32 @@ def test_catalog_resolution_and_overrides() -> None:
     assert catalog.resolve("starcast") == catalog.default_spec
 
     # Alias and raw Bedrock ID resolution (case-insensitive)
-    assert catalog.resolve("deepseek-v3.2").bedrock_model_id == "deepseek.v3.2"
-    assert catalog.resolve("DEEPSEEK.V3.2").alias == "deepseek-v3.2"
-    assert catalog.resolve("claude-sonnet-5-5").bedrock_model_id == "eu.anthropic.claude-sonnet-5-5"
+    assert catalog.resolve("glm-5").bedrock_model_id == "zai.glm-5"
+    assert catalog.resolve("ZAI.GLM-5").alias == "glm-5"
+    assert catalog.resolve("claude-sonnet-4-6").bedrock_model_id == "eu.anthropic.claude-sonnet-4-6"
     assert catalog.resolve("eu.anthropic.claude-haiku-4-5-20251001-v1:0").alias == "claude-haiku-4-5"
+    assert catalog.resolve("claude-opus-4-6").bedrock_model_id == "eu.anthropic.claude-opus-4-6-v1"
+    assert catalog.resolve("pixtral-large").bedrock_model_id == "eu.mistral.pixtral-large-2502-v1:0"
+    assert catalog.resolve("kimi-k2.5").bedrock_model_id == "moonshotai.kimi-k2.5"
 
-    # Unknown model strictly refused
-    try:
-        catalog.resolve("global.zai.glm-5.4")
-        raise AssertionError("Expected UnknownBedrockModelError for disallowed model")
-    except cat.UnknownBedrockModelError as exc:
-        assert "global.zai.glm-5.4" in str(exc)
+    # Retired legacy and Sales-gated models strictly refused in default allowlist
+    for blocked in ("deepseek.v3.2", "global.openai.gpt-6.3-astra", "eu.anthropic.claude-opus-5-5"):
+        try:
+            catalog.resolve(blocked)
+            raise AssertionError(f"Expected UnknownBedrockModelError for disallowed model {blocked}")
+        except cat.UnknownBedrockModelError as exc:
+            assert blocked in str(exc)
 
     # Env subset filtering & custom default
     old_models = os.environ.get("STARCAST_BEDROCK_MODELS")
     old_default = os.environ.get("STARCAST_BEDROCK_DEFAULT_MODEL")
     old_file = os.environ.get("STARCAST_BEDROCK_MODELS_FILE")
     try:
-        os.environ["STARCAST_BEDROCK_MODELS"] = "deepseek-v3.2,nova-lite"
+        os.environ["STARCAST_BEDROCK_MODELS"] = "glm-5,nova-lite"
         os.environ["STARCAST_BEDROCK_DEFAULT_MODEL"] = "nova-lite"
         os.environ.pop("STARCAST_BEDROCK_MODELS_FILE", None)
         filtered = cat.load_catalog_from_env(region="eu-north-1")
-        assert filtered.aliases == ["deepseek-v3.2", "nova-lite"]
+        assert filtered.aliases == ["glm-5", "nova-lite"]
         assert filtered.default_spec.alias == "nova-lite"
         assert filtered.weights_root != catalog.weights_root
 
@@ -298,7 +302,7 @@ def test_catalog_resolution_and_overrides() -> None:
 
 def test_openai_to_bedrock_translation() -> None:
     catalog = cat.BedrockModelCatalog(cat.DEFAULT_EU_NORTH_1_MODELS, region="eu-north-1")
-    claude_spec = catalog.resolve("claude-sonnet-5-5")
+    claude_spec = catalog.resolve("claude-sonnet-4-6")
     oss_spec = catalog.resolve("gpt-oss-120b")
 
     tools = [
@@ -345,15 +349,15 @@ def test_openai_to_bedrock_translation() -> None:
     payload = brs.translate_openai_to_bedrock_converse(
         spec=claude_spec,
         messages=messages,
-        max_tokens=99_999,
+        max_tokens=500_000,
         tools=tools,
         tool_choice={"type": "function", "function": {"name": "read_file"}},
         temperature=0.3,
         top_p=0.9,
         stop=["STOP1", "STOP2"],
-        enable_prompt_caching=True,  # prefix is tiny (< 2048 tok) -> no cachePoint injected
+        enable_prompt_caching=True,  # prefix is tiny (< 512 tok) -> no cachePoint injected
     )
-    assert payload["modelId"] == "eu.anthropic.claude-sonnet-5-5"
+    assert payload["modelId"] == "eu.anthropic.claude-sonnet-4-6"
     assert len(payload["system"]) == 2
     assert all("cachePoint" not in b for b in payload["system"])
     assert payload["inferenceConfig"]["maxTokens"] == claude_spec.max_output_tokens
@@ -377,6 +381,27 @@ def test_openai_to_bedrock_translation() -> None:
         top_p=0.85,
     )
     assert top_p_only["inferenceConfig"] == {"maxTokens": 128, "topP": 0.85}
+
+    # Custom model with supports_custom_sampling=False omits temperature/top_p cleanly (e.g., Fable 5.2 via JSON override)
+    fixed_sampling_spec = cat.BedrockModelSpec(
+        alias="custom-fixed-sampling",
+        bedrock_model_id="global.anthropic.claude-fable-5-2",
+        provider="Anthropic",
+        access_type="inference_profile_global",
+        max_context_tokens=1_000_000,
+        max_output_tokens=128_000,
+        supports_both_temp_and_top_p=False,
+        supports_custom_sampling=False,
+        supports_assistant_prefill=False,
+    )
+    fixed_payload = brs.translate_openai_to_bedrock_converse(
+        spec=fixed_sampling_spec,
+        messages=[{"role": "user", "content": "Hi"}],
+        max_tokens=256,
+        temperature=0.7,
+        top_p=0.9,
+    )
+    assert fixed_payload["inferenceConfig"] == {"maxTokens": 256}
 
     # Prompt caching enabled with large system prompt (>= 2048 tokens -> > 8200 chars)
     big_sys = "X" * 9_000
@@ -441,15 +466,15 @@ def test_tier_b_endpoints_and_multimodel_channel(client: TestClient) -> None:
     v1_models = client.get("/v1/models").json()
     assert v1_models["object"] == "list"
     ids = [m["id"] for m in v1_models["data"]]
-    assert "gpt-oss-120b" in ids and "deepseek-v3.2" in ids and "claude-sonnet-5-5" in ids
+    assert "gpt-oss-120b" in ids and "glm-5" in ids and "claude-sonnet-4-6" in ids
 
     # HTTP 402 discovery (default and explicit model)
-    r402 = client.post("/api/mpp/stream", json={"prompt": "Probe", "model": "deepseek-v3.2"})
+    r402 = client.post("/api/mpp/stream", json={"prompt": "Probe", "model": "glm-5"})
     assert r402.status_code == 402
     assert 'MPP method="stellar-channel"' in r402.headers.get("www-authenticate", "")
     ch = r402.json()["mpp_challenge"]
-    assert ch["model_id"] == "deepseek-v3.2"
-    assert ch["bedrock_model_id"] == "deepseek.v3.2"
+    assert ch["model_id"] == "glm-5"
+    assert ch["bedrock_model_id"] == "zai.glm-5"
     assert ch["privacy_tier"] == "UNVERIFIED_RELAY"
     assert ch["supports_opml_dispute"] is False
 
@@ -611,19 +636,19 @@ def test_tier_b_endpoints_and_multimodel_channel(client: TestClient) -> None:
     db_post = client.post("/api/mpp/dispute-bundle", json={"stream_id": rec1["stream_id"]})
     assert db_post.status_code == 400 and db_post.json()["error_code"] == "unverified_relay"
 
-    # Turn 2: switch to `deepseek-v3.2` on the SAME channel
+    # Turn 2: switch to `glm-5` on the SAME channel
     rec2 = run_turn(
-        "deepseek-v3.2",
-        [{"role": "user", "content": "Turn 2 on DeepSeek"}],
+        "glm-5",
+        [{"role": "user", "content": "Turn 2 on GLM-5"}],
         max_tokens=32,
         expected_prior=16,
     )
-    assert rec2["model_id"] == "deepseek-v3.2"
-    assert rec2["bedrock_model_id"] == "deepseek.v3.2"
+    assert rec2["model_id"] == "glm-5"
+    assert rec2["bedrock_model_id"] == "zai.glm-5"
     assert rec2["finish_reason"] == "stop"
     assert rec2["channel_cumulative_tokens"] == 16 + rec2["turn_tokens"]
 
-    # Turn 3: switch to `claude-sonnet-5-5` with tools on the SAME channel
+    # Turn 3: switch to `claude-sonnet-4-6` with tools on the SAME channel
     tools = [
         {
             "type": "function",
@@ -639,13 +664,13 @@ def test_tier_b_endpoints_and_multimodel_channel(client: TestClient) -> None:
         }
     ]
     rec3 = run_turn(
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
         [{"role": "user", "content": "Read README.md"}],
         max_tokens=32,
         expected_prior=rec2["channel_cumulative_tokens"],
         tools=tools,
     )
-    assert rec3["model_id"] == "claude-sonnet-5-5"
+    assert rec3["model_id"] == "claude-sonnet-4-6"
     assert rec3["finish_reason"] == "tool_calls"
     assert len(rec3["tool_calls"]) == 1
     assert rec3["response_hash"] == wire.compute_canonical_response_hash("", rec3["tool_calls"])
@@ -853,7 +878,7 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
             "POST",
             "/api/mpp/stream",
             json={
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-4-6",
                 "channel_id": 1301,
                 "client_ed25519_pk_hex": pk.hex(),
                 "deposit_stroops": 100_000,
@@ -871,7 +896,7 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
             events = parse_sse_events(resp)
 
         # Verify Bedrock call dropped topP for Claude and used EU inference profile ID
-        assert fake_client.calls[-1]["modelId"] == "eu.anthropic.claude-sonnet-5-5"
+        assert fake_client.calls[-1]["modelId"] == "eu.anthropic.claude-sonnet-4-6"
         assert "topP" not in fake_client.calls[-1]["inferenceConfig"]
 
         tok_events = [d for e, d in events if e == "token"]
@@ -900,7 +925,7 @@ def test_mocked_boto3_converse_stream_events_and_errors(client: TestClient) -> N
             ("ThrottlingException", "Too many tokens", "gpt-oss-120b", "rate_limit_exceeded"),
             ("ValidationException", "Input is too long for requested model", "gpt-oss-120b", "context_length_exceeded"),
             ("ResourceNotFoundException", "Model use case details have not been submitted", "claude-haiku-4-5", "model_access_denied"),
-            ("ServiceUnavailableException", "Upstream overloaded", "deepseek-v3.2", "upstream_unavailable"),
+            ("ServiceUnavailableException", "Upstream overloaded", "glm-5", "upstream_unavailable"),
         ]
         for idx, (boto_code, boto_msg, model_alias, expected_err) in enumerate(error_cases):
             fake_client.next_exception = ClientError(
@@ -1127,7 +1152,7 @@ def test_bedrock_hardening_nova_cache_prefill_region_and_validation(client: Test
     assert nova_big["system"][-1] == {"cachePoint": {"type": "default"}}
     assert all("cachePoint" not in t for t in nova_big["toolConfig"]["tools"])
 
-    # Claude 4.6/5.5 rejects trailing assistant prefill BEFORE HTTP 402
+    # Claude 4.6 rejects trailing assistant prefill BEFORE HTTP 402
     r_prefill = client.post(
         "/api/mpp/stream",
         json={
@@ -1239,7 +1264,7 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
         models_by_alias = {m["alias"]: m for m in info["models"]}
         opus_price = models_by_alias["claude-opus-4-6"]["output_price_per_token_stroops"]
         micro_price = models_by_alias["nova-micro"]["output_price_per_token_stroops"]
-        assert opus_price == 1100 and micro_price == 7 and opus_price > micro_price
+        assert opus_price == 1210 and micro_price == 7 and opus_price > micro_price
 
         # Multi-model underpricing prevention: open channel at nova-micro price (10), then try claude-opus-4-6 -> 400!
         with client.stream(
@@ -1282,7 +1307,7 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
                     "channel_id": 1402,
                     "client_ed25519_pk_hex": pk.hex(),
                     "deposit_stroops": 200_000,
-                    "price_per_token_stroops": 1100,
+                    "price_per_token_stroops": 1210,
                     "max_new_tokens": 32,
                     "prompt": "Think step by step",
                 },

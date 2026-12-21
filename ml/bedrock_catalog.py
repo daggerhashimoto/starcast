@@ -1,8 +1,10 @@
 """Curated Amazon Bedrock model catalog, allowlist, and FX/margin pricing for Starcast Tier B relays.
 
-All default entries are verified active in the selected Region (`eu-north-1`) via
-`list-foundation-models` (16 in-Region `ON_DEMAND`) and `list-inference-profiles`
-(10 `eu.*` cross-Region profiles). Operators can override or narrow the allowlist via:
+All default entries are live-verified eligible and Converse-compatible in the selected Region
+(`eu-north-1`) via `list-foundation-models`, `list-inference-profiles`, and runtime eligibility
+probes (10 in-Region `ON_DEMAND` + 7 `eu.*` geographic profiles = 17 models), with live `eu-north-1`
+AWS Pricing API rates. Operators with AWS Sales eligibility for gated `global.*` models can still
+add them via `STARCAST_BEDROCK_MODELS_FILE`. Operators can override or narrow the allowlist via:
   - `STARCAST_BEDROCK_MODELS_FILE`: path to a JSON file containing a list of model specs
   - `STARCAST_BEDROCK_MODELS`: comma-separated subset of aliases or Bedrock model IDs
   - `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or Bedrock model ID
@@ -100,6 +102,7 @@ class BedrockModelSpec:
     cache_min_tokens: int = 1024
     supports_tool_cache_point: bool = False
     supports_both_temp_and_top_p: bool = True
+    supports_custom_sampling: bool = True
     supports_assistant_prefill: bool = True
     requires_anthropic_use_case: bool = False
     input_usd_per_1m: float = 0.50
@@ -189,6 +192,7 @@ class BedrockModelSpec:
             "supports_tools": self.supports_tools,
             "supports_prompt_caching": self.supports_prompt_caching,
             "supports_tool_cache_point": self.supports_tool_cache_point,
+            "supports_custom_sampling": self.supports_custom_sampling,
             "supports_assistant_prefill": self.supports_assistant_prefill,
             "cache_min_tokens": self.cache_min_tokens if self.supports_prompt_caching else None,
             "price_per_token_stroops": effective_price,
@@ -206,7 +210,8 @@ class BedrockModelSpec:
         }
 
 
-# Curated models verified active in `eu-north-1` (16 in-Region ON_DEMAND + 10 eu.* profiles = 26).
+# Curated live-verified eligible models in `eu-north-1` (10 in-Region ON_DEMAND + 7 eu.* profiles = 17).
+# Rates match the live AWS Pricing API for `eu-north-1` Standard on-demand inference.
 DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
     # --- In-Region ON_DEMAND foundation models (`eu-north-1`) ---
     BedrockModelSpec(
@@ -218,36 +223,6 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         max_output_tokens=8_192,
         input_usd_per_1m=0.15,
         output_usd_per_1m=0.60,
-    ),
-    BedrockModelSpec(
-        alias="gpt-oss-20b",
-        bedrock_model_id="openai.gpt-oss-20b-1:0",
-        provider="OpenAI",
-        access_type="on_demand",
-        max_context_tokens=128_000,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.07,
-        output_usd_per_1m=0.30,
-    ),
-    BedrockModelSpec(
-        alias="deepseek-v3.2",
-        bedrock_model_id="deepseek.v3.2",
-        provider="DeepSeek",
-        access_type="on_demand",
-        max_context_tokens=128_000,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.62,
-        output_usd_per_1m=1.85,
-    ),
-    BedrockModelSpec(
-        alias="deepseek-v3",
-        bedrock_model_id="deepseek.v3-v1:0",
-        provider="DeepSeek",
-        access_type="on_demand",
-        max_context_tokens=128_000,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.58,
-        output_usd_per_1m=1.68,
     ),
     BedrockModelSpec(
         alias="qwen3-coder-480b",
@@ -270,44 +245,14 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         output_usd_per_1m=0.88,
     ),
     BedrockModelSpec(
-        alias="qwen3-coder-30b",
-        bedrock_model_id="qwen.qwen3-coder-30b-a3b-v1:0",
-        provider="Qwen",
-        access_type="on_demand",
-        max_context_tokens=262_144,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.15,
-        output_usd_per_1m=0.60,
-    ),
-    BedrockModelSpec(
-        alias="qwen3-32b",
-        bedrock_model_id="qwen.qwen3-32b-v1:0",
-        provider="Qwen",
-        access_type="on_demand",
-        max_context_tokens=131_072,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.15,
-        output_usd_per_1m=0.60,
-    ),
-    BedrockModelSpec(
         alias="glm-5",
         bedrock_model_id="zai.glm-5",
         provider="Z.AI",
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.80,
-        output_usd_per_1m=3.20,
-    ),
-    BedrockModelSpec(
-        alias="glm-4.7",
-        bedrock_model_id="zai.glm-4.7",
-        provider="Z.AI",
-        access_type="on_demand",
-        max_context_tokens=128_000,
-        max_output_tokens=8_192,
-        input_usd_per_1m=0.50,
-        output_usd_per_1m=2.00,
+        input_usd_per_1m=1.20,
+        output_usd_per_1m=3.84,
     ),
     BedrockModelSpec(
         alias="glm-4.7-flash",
@@ -316,8 +261,8 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.07,
-        output_usd_per_1m=0.28,
+        input_usd_per_1m=0.08,
+        output_usd_per_1m=0.48,
     ),
     BedrockModelSpec(
         alias="kimi-k2.5",
@@ -326,8 +271,8 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.60,
-        output_usd_per_1m=2.40,
+        input_usd_per_1m=0.72,
+        output_usd_per_1m=3.60,
     ),
     BedrockModelSpec(
         alias="minimax-m2.5",
@@ -336,8 +281,8 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.30,
-        output_usd_per_1m=1.20,
+        input_usd_per_1m=0.36,
+        output_usd_per_1m=1.44,
     ),
     BedrockModelSpec(
         alias="devstral-2-123b",
@@ -346,8 +291,8 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.40,
-        output_usd_per_1m=1.60,
+        input_usd_per_1m=0.48,
+        output_usd_per_1m=2.40,
     ),
     BedrockModelSpec(
         alias="nemotron-super-3-120b",
@@ -356,8 +301,8 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         access_type="on_demand",
         max_context_tokens=128_000,
         max_output_tokens=8_192,
-        input_usd_per_1m=0.40,
-        output_usd_per_1m=1.60,
+        input_usd_per_1m=0.18,
+        output_usd_per_1m=0.78,
     ),
     BedrockModelSpec(
         alias="nova-lite",
@@ -369,10 +314,11 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         supports_prompt_caching=True,
         cache_min_tokens=1_536,
         supports_tool_cache_point=False,
-        input_usd_per_1m=0.06,
-        output_usd_per_1m=0.24,
+        input_usd_per_1m=0.065,
+        output_usd_per_1m=0.26,
+        cache_read_usd_per_1m=0.01625,
     ),
-    # --- EU Cross-Region Inference Profiles (`eu.*`, verified active in `eu-north-1`) ---
+    # --- EU Cross-Region Inference Profiles (`eu.*`, verified eligible in `eu-north-1`) ---
     BedrockModelSpec(
         alias="nova-2-lite",
         bedrock_model_id="eu.amazon.nova-2-lite-v1:0",
@@ -383,8 +329,9 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         supports_prompt_caching=True,
         cache_min_tokens=1_024,
         supports_tool_cache_point=False,
-        input_usd_per_1m=0.30,
-        output_usd_per_1m=2.50,
+        input_usd_per_1m=0.363,
+        output_usd_per_1m=2.992,
+        cache_read_usd_per_1m=0.09075,
     ),
     BedrockModelSpec(
         alias="nova-pro",
@@ -396,8 +343,9 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         supports_prompt_caching=True,
         cache_min_tokens=1_024,
         supports_tool_cache_point=False,
-        input_usd_per_1m=0.80,
-        output_usd_per_1m=3.20,
+        input_usd_per_1m=0.87,
+        output_usd_per_1m=3.48,
+        cache_read_usd_per_1m=0.2175,
     ),
     BedrockModelSpec(
         alias="nova-micro",
@@ -409,56 +357,19 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         supports_prompt_caching=True,
         cache_min_tokens=1_536,
         supports_tool_cache_point=False,
-        input_usd_per_1m=0.035,
-        output_usd_per_1m=0.14,
+        input_usd_per_1m=0.038,
+        output_usd_per_1m=0.152,
+        cache_read_usd_per_1m=0.0095,
     ),
     BedrockModelSpec(
-        alias="claude-haiku-4-5",
-        bedrock_model_id="eu.anthropic.claude-haiku-4-5-20251001-v1:0",
-        provider="Anthropic",
+        alias="pixtral-large",
+        bedrock_model_id="eu.mistral.pixtral-large-2502-v1:0",
+        provider="Mistral AI",
         access_type="inference_profile_eu",
-        max_context_tokens=200_000,
+        max_context_tokens=128_000,
         max_output_tokens=8_192,
-        supports_prompt_caching=True,
-        cache_min_tokens=4_096,
-        supports_tool_cache_point=True,
-        supports_both_temp_and_top_p=False,
-        supports_assistant_prefill=True,
-        requires_anthropic_use_case=True,
-        input_usd_per_1m=1.00,
-        output_usd_per_1m=5.00,
-    ),
-    BedrockModelSpec(
-        alias="claude-sonnet-4-5",
-        bedrock_model_id="eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
-        provider="Anthropic",
-        access_type="inference_profile_eu",
-        max_context_tokens=200_000,
-        max_output_tokens=8_192,
-        supports_prompt_caching=True,
-        cache_min_tokens=1_024,
-        supports_tool_cache_point=True,
-        supports_both_temp_and_top_p=False,
-        supports_assistant_prefill=True,
-        requires_anthropic_use_case=True,
-        input_usd_per_1m=3.00,
-        output_usd_per_1m=15.00,
-    ),
-    BedrockModelSpec(
-        alias="claude-sonnet-4-6",
-        bedrock_model_id="eu.anthropic.claude-sonnet-4-6",
-        provider="Anthropic",
-        access_type="inference_profile_eu",
-        max_context_tokens=200_000,
-        max_output_tokens=8_192,
-        supports_prompt_caching=True,
-        cache_min_tokens=2_048,
-        supports_tool_cache_point=True,
-        supports_both_temp_and_top_p=False,
-        supports_assistant_prefill=False,
-        requires_anthropic_use_case=True,
-        input_usd_per_1m=3.00,
-        output_usd_per_1m=15.00,
+        input_usd_per_1m=2.00,
+        output_usd_per_1m=6.00,
     ),
     BedrockModelSpec(
         alias="claude-opus-4-6",
@@ -466,63 +377,50 @@ DEFAULT_EU_NORTH_1_MODELS: Tuple[BedrockModelSpec, ...] = (
         provider="Anthropic",
         access_type="inference_profile_eu",
         max_context_tokens=200_000,
-        max_output_tokens=8_192,
+        max_output_tokens=64_000,
         supports_prompt_caching=True,
         cache_min_tokens=4_096,
         supports_tool_cache_point=True,
         supports_both_temp_and_top_p=False,
         supports_assistant_prefill=False,
         requires_anthropic_use_case=True,
-        input_usd_per_1m=5.00,
-        output_usd_per_1m=25.00,
+        input_usd_per_1m=5.50,
+        output_usd_per_1m=27.50,
+        cache_read_usd_per_1m=0.55,
     ),
     BedrockModelSpec(
-        alias="claude-sonnet-5-5",
-        bedrock_model_id="eu.anthropic.claude-sonnet-5-5",
+        alias="claude-sonnet-4-6",
+        bedrock_model_id="eu.anthropic.claude-sonnet-4-6",
         provider="Anthropic",
         access_type="inference_profile_eu",
         max_context_tokens=200_000,
-        max_output_tokens=8_192,
+        max_output_tokens=64_000,
         supports_prompt_caching=True,
         cache_min_tokens=2_048,
         supports_tool_cache_point=True,
         supports_both_temp_and_top_p=False,
         supports_assistant_prefill=False,
         requires_anthropic_use_case=True,
-        input_usd_per_1m=3.00,
-        output_usd_per_1m=15.00,
+        input_usd_per_1m=3.30,
+        output_usd_per_1m=16.50,
+        cache_read_usd_per_1m=0.33,
     ),
     BedrockModelSpec(
-        alias="claude-opus-5-5",
-        bedrock_model_id="eu.anthropic.claude-opus-5-5",
+        alias="claude-haiku-4-5",
+        bedrock_model_id="eu.anthropic.claude-haiku-4-5-20251001-v1:0",
         provider="Anthropic",
         access_type="inference_profile_eu",
         max_context_tokens=200_000,
-        max_output_tokens=8_192,
+        max_output_tokens=64_000,
         supports_prompt_caching=True,
         cache_min_tokens=4_096,
         supports_tool_cache_point=True,
         supports_both_temp_and_top_p=False,
-        supports_assistant_prefill=False,
+        supports_assistant_prefill=True,
         requires_anthropic_use_case=True,
-        input_usd_per_1m=5.00,
-        output_usd_per_1m=25.00,
-    ),
-    BedrockModelSpec(
-        alias="claude-haiku-5-5",
-        bedrock_model_id="eu.anthropic.claude-haiku-5-5",
-        provider="Anthropic",
-        access_type="inference_profile_eu",
-        max_context_tokens=200_000,
-        max_output_tokens=8_192,
-        supports_prompt_caching=True,
-        cache_min_tokens=4_096,
-        supports_tool_cache_point=True,
-        supports_both_temp_and_top_p=False,
-        supports_assistant_prefill=False,
-        requires_anthropic_use_case=True,
-        input_usd_per_1m=1.00,
-        output_usd_per_1m=5.00,
+        input_usd_per_1m=1.10,
+        output_usd_per_1m=5.50,
+        cache_read_usd_per_1m=0.11,
     ),
 )
 
@@ -557,6 +455,7 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
         cache_min_tokens=max(1, int(raw.get("cache_min_tokens") or 1_024)),
         supports_tool_cache_point=bool(raw.get("supports_tool_cache_point", is_anthropic)),
         supports_both_temp_and_top_p=bool(raw.get("supports_both_temp_and_top_p", not is_anthropic)),
+        supports_custom_sampling=bool(raw.get("supports_custom_sampling", True)),
         supports_assistant_prefill=bool(raw.get("supports_assistant_prefill", True)),
         requires_anthropic_use_case=bool(raw.get("requires_anthropic_use_case", is_anthropic)),
         input_usd_per_1m=input_usd,

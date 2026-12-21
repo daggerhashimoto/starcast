@@ -445,10 +445,11 @@ def translate_openai_to_bedrock_converse(
     clamped_max_tokens = max(1, min(int(max_tokens), spec.max_output_tokens))
     inference_config: Dict[str, Any] = {"maxTokens": clamped_max_tokens}
 
-    if temperature is not None:
-        inference_config["temperature"] = float(temperature)
-    if top_p is not None and (spec.supports_both_temp_and_top_p or temperature is None):
-        inference_config["topP"] = float(top_p)
+    if spec.supports_custom_sampling:
+        if temperature is not None:
+            inference_config["temperature"] = float(temperature)
+        if top_p is not None and (spec.supports_both_temp_and_top_p or temperature is None):
+            inference_config["topP"] = float(top_p)
 
     if stop is not None:
         stop_list = [stop] if isinstance(stop, str) else list(stop)

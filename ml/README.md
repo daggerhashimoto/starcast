@@ -8,7 +8,7 @@ FastAPI streaming gateways for:
 
 - `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
 - `bedrock_relay_server.py`: Tier B (`UNVERIFIED_RELAY`) Amazon Bedrock ConverseStream multi-model MPP gateway (`eu-north-1`).
-- `bedrock_catalog.py`: Curated allowlist of verified `eu-north-1` ON_DEMAND foundation models and `eu.*` cross-Region inference profiles, with alias/ID resolution and env/JSON override support.
+- `bedrock_catalog.py`: Curated allowlist of verified `eu-north-1` ON_DEMAND foundation models plus `eu.*` and `global.*` cross-Region inference profiles, with alias/ID resolution and env/JSON override support.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
