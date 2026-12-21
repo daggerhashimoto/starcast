@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify as ed25519Verify } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 export const SLOT_3_MODEL = {
   model_slot: 3,
@@ -79,12 +80,19 @@ export async function launchTestServer() {
       disputeBundleRequests: [],
       bundles: new Map(),
       stopped: new Set(),
+      channelKeys: new Map(),
+      verifiedV2Vouchers: 0,
       reply: "Test answer",
       delay: 0,
       wrongHash: false,
       topUpNotFound: false,
       contextExceeded: false,
       maxNewTokensCap: undefined,
+      voucherVersion: undefined,
+      networkPassphrase: undefined,
+      networkIdHexOverride: undefined,
+      providerAddress: undefined,
+      bedrockUnilateralV2: false,
       price: 1000,
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
@@ -135,8 +143,38 @@ export async function launchTestServer() {
     ],
   });
   const { DEFAULT_CONTRACT_CONFIG: config } = await vite.ssrLoadModule("/src/config/contracts.ts");
+  const { buildVoucherPreimageV2 } = await vite.ssrLoadModule("/src/lib/mpp.ts");
   await vite.listen();
   const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
+
+  function protocolAdvertisements(isRelay) {
+    const activeVersion =
+      state.voucherVersion !== undefined
+        ? state.voucherVersion
+        : isRelay && state.bedrockUnilateralV2
+          ? 2
+          : undefined;
+    const passphrase = state.networkPassphrase ?? config.networkPassphrase;
+    const networkIdHex = state.networkIdHexOverride ?? hash(passphrase);
+    return {
+      ...(activeVersion !== undefined
+        ? {
+            voucher_version: activeVersion,
+            network_passphrase: passphrase,
+            network_id_hex: networkIdHex,
+          }
+        : {}),
+      ...(isRelay && state.bedrockUnilateralV2
+        ? {
+            channel_tier: "unverified_relay",
+            settlement_mode: "unilateral_relay_v2",
+          }
+        : {}),
+      ...(state.providerAddress !== undefined
+        ? { provider_address: state.providerAddress }
+        : {}),
+    };
+  }
 
   async function respond(path, req, res, activeModel, infoPrice, challengePrice, isRelay = false) {
     let body = "";
@@ -146,6 +184,7 @@ export async function launchTestServer() {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(value));
     };
+    const proto = protocolAdvertisements(isRelay);
     if (path === "/v1/models" && isRelay) {
       return json({
         object: "list",
@@ -175,6 +214,7 @@ export async function launchTestServer() {
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),
         ...activeModel,
+        ...proto,
       });
     if (path === "/api/mpp/dispute-bundle" && req.method === "POST") {
       const streamId = String(p.stream_id ?? "");
@@ -206,6 +246,37 @@ export async function launchTestServer() {
       });
     }
     if (path === "/api/mpp/voucher") {
+      if (proto.voucher_version === 2) {
+        const pkHex = state.channelKeys.get(p.channel_id);
+        if (!pkHex) {
+          return json({ detail: "Unknown channel public key for v2 verification" }, 401);
+        }
+        const preimage = buildVoucherPreimageV2({
+          networkPassphrase: proto.network_passphrase,
+          channelContractId: config.mppChannelId,
+          channelId: BigInt(p.channel_id),
+          voucherSeq: BigInt(p.voucher_seq),
+          cumulativeTokens: BigInt(p.cumulative_tokens),
+          cumulativeAmountStroops: BigInt(p.cumulative_amount_stroops),
+          traceRootHex: p.trace_root_hex,
+          responseHashHex: p.response_hash_hex,
+        });
+        const pubKey = createPublicKey({
+          key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pkHex, "hex")]),
+          format: "der",
+          type: "spki",
+        });
+        const valid = ed25519Verify(
+          null,
+          Buffer.from(preimage),
+          pubKey,
+          Buffer.from(p.client_sig_hex, "hex"),
+        );
+        if (!valid) {
+          return json({ detail: "Invalid v2 (184-byte BTSR_MPP_VOUCH_2) Ed25519 signature" }, 401);
+        }
+        state.verifiedV2Vouchers++;
+      }
       state.vouchers.push(p);
       return json({
         ...p,
@@ -238,6 +309,7 @@ export async function launchTestServer() {
             opml_judge_id: config.opmlJudgeId,
             price_per_token_stroops: effectiveChallengePrice,
             ...effectiveModel,
+            ...proto,
           },
         },
         402,
@@ -256,6 +328,9 @@ export async function launchTestServer() {
       );
     }
 
+    if (p.channel_id !== undefined && p.client_ed25519_pk_hex) {
+      state.channelKeys.set(p.channel_id, p.client_ed25519_pk_hex);
+    }
     state.streams.push(p);
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     const stream_id = "fixture-" + state.streams.length;
@@ -334,5 +409,11 @@ export async function launchTestServer() {
     emit("receipt", receipt);
     res.end();
   }
-  return { origin, state, reset, close: () => vite.close() };
+  return {
+    origin,
+    state,
+    reset,
+    loadModule: (id) => vite.ssrLoadModule(id),
+    close: () => vite.close(),
+  };
 }

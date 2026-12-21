@@ -1,4 +1,4 @@
-import { StrKey } from "@stellar/stellar-sdk";
+import { isValidContractIdStrKey, isValidPublicKeyStrKey } from "../lib/strkey";
 import type { ContractConfig } from "../types/soroban";
 import { findCatalogModel, normalizeWorkerUrl } from "./models";
 
@@ -81,21 +81,28 @@ export function isValidEndpointUrl(raw: unknown): raw is string {
 }
 
 export function isValidContractId(raw: unknown): raw is string {
-  if (!isNonEmptyString(raw)) return false;
-  try {
-    return StrKey.isValidContract(raw.trim());
-  } catch {
-    return false;
-  }
+  return isValidContractIdStrKey(raw);
 }
 
 export function isValidPublicKey(raw: unknown): raw is string {
-  if (!isNonEmptyString(raw)) return false;
-  try {
-    return StrKey.isValidEd25519PublicKey(raw.trim());
-  } catch {
-    return false;
+  return isValidPublicKeyStrKey(raw);
+}
+
+/**
+ * Returns true when channels must pay a real external provider address (verifying
+ * `challenge.provider_address === config.providerAddress`) rather than routing to
+ * the browser's 1-click Testnet demo provider signer.
+ */
+export function isExternalProviderMode(config: ContractConfig): boolean {
+  if (config.providerMode === "external") return true;
+  if (config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) return true;
+  if (
+    config.providerMode !== "demo" &&
+    config.providerAddress !== DEFAULT_PROVIDER_ADDRESS
+  ) {
+    return true;
   }
+  return false;
 }
 
 function sanitizeModelEndpoints(raw: unknown): Record<string, string> | undefined {
@@ -148,7 +155,17 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
   if (isValidContractId(urlSac)) add("nativeXlmSacId", urlSac.trim());
 
   const urlProvider = params.get("provider");
-  if (isValidPublicKey(urlProvider)) add("providerAddress", urlProvider.trim());
+  if (isValidPublicKey(urlProvider)) {
+    add("providerAddress", urlProvider.trim());
+    if (urlProvider.trim() !== DEFAULT_PROVIDER_ADDRESS) {
+      add("providerMode", "external");
+    }
+  }
+
+  const urlProviderMode = params.get("providerMode")?.trim().toLowerCase();
+  if (urlProviderMode === "external" || urlProviderMode === "demo") {
+    add("providerMode", urlProviderMode);
+  }
 
   const urlEngine = params.get("engine");
   if (isValidContractId(urlEngine)) add("engineId", urlEngine.trim());
@@ -252,6 +269,9 @@ export function loadStoredContractConfig(): ContractConfig {
     providerAddress: isValidPublicKey(stored.providerAddress)
       ? stored.providerAddress.trim()
       : DEFAULT_CONTRACT_CONFIG.providerAddress,
+    ...(stored.providerMode === "external" || stored.providerMode === "demo"
+      ? { providerMode: stored.providerMode }
+      : {}),
     deepseekWeightsRoot: isNonEmptyString(stored.deepseekWeightsRoot)
       ? stored.deepseekWeightsRoot.trim()
       : fallbackRoot,

@@ -10,9 +10,95 @@
   font-weight: 400 500;
   font-display: swap;
 }
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+html {
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
 html,
 body {
+  margin: 0;
   background: #040606;
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p,
+figure,
+blockquote,
+dl,
+dd,
+ul,
+ol,
+pre {
+  margin: 0;
+}
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-size: inherit;
+  font-weight: inherit;
+}
+ul,
+ol {
+  list-style: none;
+  padding: 0;
+}
+img,
+svg,
+video,
+canvas {
+  display: block;
+  max-width: 100%;
+}
+button,
+input,
+optgroup,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+a {
+  color: inherit;
+  text-decoration: inherit;
+}
+table {
+  border-collapse: collapse;
+}
+dialog {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
 }
 body:has(.sc-sheet:modal) {
   overflow: hidden;
@@ -62,6 +148,12 @@ body:has(.sc-sheet:modal) {
   font-family: var(--font-sans);
   letter-spacing: normal;
   min-height: calc(100svh - var(--header));
+}
+.sc-legacy-wrap {
+  width: 100%;
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 20px 24px;
 }
 :where(.sc-header, .sc-main, .sc-sheet, .sc-page),
 :where(.sc-header, .sc-main, .sc-sheet, .sc-page) * {

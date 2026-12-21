@@ -1,5 +1,11 @@
 import type { Keypair } from "@stellar/stellar-sdk";
-import { bytesToHex, hexToBytes } from "./stellar";
+import { DEFAULT_NETWORK_PASSPHRASE } from "../config/contracts";
+import { bytesToHex, hexToBytes, sha256Hex } from "./stellar";
+import {
+  decodeContractIdBytes,
+  networkIdBytesFromPassphrase,
+  sha256Bytes,
+} from "./strkey";
 import type {
   Mpp402Challenge,
   MppChatMessage,
@@ -28,9 +34,79 @@ export class ContextLengthError extends Error {
 
 export const VOUCHER_DOMAIN_TAG = "BTSR_MPP_VOUCH_1";
 export const VOUCHER_PREIMAGE_LEN = 120;
+export const VOUCHER_DOMAIN_TAG_V2 = "BTSR_MPP_VOUCH_2";
+export const VOUCHER_PREIMAGE_V2_LEN = 184;
+export type VoucherVersion = 1 | 2;
 export const ZERO_HASH_32_HEX = "00".repeat(32);
 
 const asciiEncoder = new TextEncoder();
+const RESPONSE_V2_DOMAIN_PREFIX = (() => {
+  const tag = asciiEncoder.encode("STARCAST_RESP_V2");
+  const out = new Uint8Array(tag.length + 2);
+  out[0] = 0xff;
+  out.set(tag, 1);
+  out[out.length - 1] = 0x00;
+  return out;
+})();
+
+export function getNetworkIdHex(networkPassphrase = DEFAULT_NETWORK_PASSPHRASE): string {
+  return bytesToHex(networkIdBytesFromPassphrase(networkPassphrase));
+}
+
+export interface CanonicalToolCallInput {
+  id: string;
+  type?: string;
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+/**
+ * Canonical `STARCAST_RESP_V2` response hash helper matching `cli/src/voucher.ts` and
+ * `ml/mpp_wire.py` bit-for-bit. Plain-text turns (`!toolCalls?.length`) remain legacy
+ * `sha256(utf8(fullText))`; turns with tool calls hash `0xff || "STARCAST_RESP_V2" || 0x00`
+ * followed by big-endian u32 length-prefixed UTF-8 text and structured tool calls.
+ */
+export async function computeResponseHashV2(
+  fullText: string,
+  toolCalls?: readonly CanonicalToolCallInput[] | null,
+): Promise<string> {
+  if (!toolCalls || toolCalls.length === 0) {
+    return sha256Hex(fullText);
+  }
+  const chunks: Uint8Array[] = [RESPONSE_V2_DOMAIN_PREFIX];
+  const pushU32BE = (n: number) => {
+    const buf = new Uint8Array(4);
+    const v = n >>> 0;
+    buf[0] = (v >>> 24) & 0xff;
+    buf[1] = (v >>> 16) & 0xff;
+    buf[2] = (v >>> 8) & 0xff;
+    buf[3] = v & 0xff;
+    chunks.push(buf);
+  };
+  const pushUtf8 = (s: string) => {
+    const raw = asciiEncoder.encode(s);
+    pushU32BE(raw.length);
+    chunks.push(raw);
+  };
+  pushUtf8(fullText);
+  pushU32BE(toolCalls.length);
+  for (const call of toolCalls) {
+    pushUtf8(call.id ?? "");
+    pushUtf8(call.type || "function");
+    pushUtf8(call.function?.name ?? "");
+    pushUtf8(call.function?.arguments ?? "");
+  }
+  const totalLen = chunks.reduce((sum, c) => sum + c.length, 0);
+  const payload = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const chunk of chunks) {
+    payload.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytesToHex(await sha256Bytes(payload));
+}
 
 function cleanBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
@@ -103,16 +179,119 @@ export function buildVoucherPreimage(params: VoucherPreimageParams): Uint8Array 
   return out;
 }
 
+export interface VoucherPreimageV2Params extends VoucherPreimageParams {
+  networkPassphrase?: string;
+  networkIdHex?: string;
+  channelContractId: string;
+}
+
+/**
+ * Exact 184-byte big-endian `BTSR_MPP_VOUCH_2` domain-separated preimage matching
+ * `contracts/mpp-stream-channel/src/lib.rs`, `ml/mpp_wire.py`, and `cli/src/voucher.ts` bit-for-bit.
+ *
+ * Layout:
+ *   [0..16]    "BTSR_MPP_VOUCH_2" (16B ASCII)
+ *   [16..48]   network_id = SHA-256(networkPassphrase) (32B)
+ *   [48..80]   channel_contract_id_32 = StrKey.decodeContract(channelContractId) (32B)
+ *   [80..88]   channel_id (u64 BE)
+ *   [88..96]   voucher_seq (u64 BE)
+ *   [96..104]  cumulative_tokens (u64 BE)
+ *   [104..120] cumulative_amount (i128 BE, signed two's complement)
+ *   [120..152] trace_root (32B)
+ *   [152..184] response_hash (32B)
+ */
+export function buildVoucherPreimageV2(params: VoucherPreimageV2Params): Uint8Array {
+  const domainBytes = asciiEncoder.encode(VOUCHER_DOMAIN_TAG_V2);
+  if (domainBytes.length !== 16) {
+    throw new Error("Invalid VOUCHER_DOMAIN_TAG_V2 length");
+  }
+
+  let networkIdBytes: Uint8Array;
+  if (params.networkIdHex) {
+    networkIdBytes = hexToBytes(params.networkIdHex);
+    if (networkIdBytes.length !== 32) {
+      throw new Error(`networkIdHex must decode to 32 bytes, got ${networkIdBytes.length}`);
+    }
+    if (params.networkPassphrase) {
+      const derivedHex = getNetworkIdHex(params.networkPassphrase);
+      if (derivedHex !== bytesToHex(networkIdBytes).toLowerCase()) {
+        throw new Error("networkIdHex does not match SHA-256(networkPassphrase).");
+      }
+    }
+  } else {
+    networkIdBytes = networkIdBytesFromPassphrase(
+      params.networkPassphrase ?? DEFAULT_NETWORK_PASSPHRASE,
+    );
+  }
+
+  const contractIdBytes = decodeContractIdBytes(params.channelContractId);
+  if (contractIdBytes.length !== 32) {
+    throw new Error(
+      `channelContractId must decode to 32 bytes, got ${contractIdBytes.length}`,
+    );
+  }
+
+  const traceBytes = hexToBytes(params.traceRootHex);
+  const responseBytes = hexToBytes(params.responseHashHex);
+  if (traceBytes.length !== 32) {
+    throw new Error(
+      `traceRootHex must decode to 32 bytes, got ${traceBytes.length}`,
+    );
+  }
+  if (responseBytes.length !== 32) {
+    throw new Error(
+      `responseHashHex must decode to 32 bytes, got ${responseBytes.length}`,
+    );
+  }
+
+  const out = new Uint8Array(VOUCHER_PREIMAGE_V2_LEN);
+  out.set(domainBytes, 0);
+  out.set(networkIdBytes, 16);
+  out.set(contractIdBytes, 48);
+  writeBigUInt64BE(out, 80, BigInt(params.channelId));
+  writeBigUInt64BE(out, 88, BigInt(params.voucherSeq));
+  writeBigUInt64BE(out, 96, BigInt(params.cumulativeTokens));
+  writeBigInt128BE(out, 104, BigInt(params.cumulativeAmountStroops));
+  out.set(traceBytes, 120);
+  out.set(responseBytes, 152);
+  return out;
+}
+
+export type SignMppVoucherParams = VoucherPreimageParams & {
+  voucherVersion?: VoucherVersion;
+  networkPassphrase?: string;
+  networkIdHex?: string;
+  channelContractId?: string;
+};
+
 export function signMppVoucher(
   voucherKeypair: Keypair,
-  params: VoucherPreimageParams,
-): { preimage: Uint8Array; preimageHex: string; clientSigHex: string } {
-  const preimage = buildVoucherPreimage(params);
+  params: SignMppVoucherParams,
+): {
+  preimage: Uint8Array;
+  preimageHex: string;
+  clientSigHex: string;
+  voucherVersion: VoucherVersion;
+} {
+  const version: VoucherVersion = params.voucherVersion === 2 ? 2 : 1;
+  let preimage: Uint8Array;
+  if (version === 2) {
+    if (!params.channelContractId) {
+      throw new Error("channelContractId is required to sign v2 (184-byte) MPP vouchers.");
+    }
+    preimage = buildVoucherPreimageV2({
+      ...params,
+      channelContractId: params.channelContractId,
+    });
+  } else {
+    preimage = buildVoucherPreimage(params);
+  }
   const sig = voucherKeypair.sign(preimage);
   return {
     preimage,
     preimageHex: bytesToHex(preimage),
     clientSigHex: bytesToHex(sig),
+    voucherVersion: version,
   };
 }
 
@@ -502,6 +681,7 @@ export interface MppVoucherPostRequest {
   trace_root_hex: string;
   response_hash_hex: string;
   client_sig_hex: string;
+  voucher_version?: VoucherVersion;
 }
 
 export interface MppVoucherPostResponse {

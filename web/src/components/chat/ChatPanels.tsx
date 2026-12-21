@@ -62,6 +62,16 @@ function Channel({ chat, nav, wallet }: Props) {
             ? `${chat.activeModel.name} · UNVERIFIED_RELAY`
             : `${chat.activeModel.name} · Slot #${channel.model.modelSlot}`}
         </Fact>
+        <Fact label="Channel tier">
+          {channel.channelTier ?? "OpmlVerified"}
+        </Fact>
+        <Fact label="Voucher format">
+          {channel.voucherVersion === 2 ? "v2 · 184B (BTSR_MPP_VOUCH_2)" : "v1 · 120B"}
+        </Fact>
+        <Fact label="Provider payout">
+          {channel.externalProvider ? "External" : "Demo Testnet"} ·{" "}
+          {truncateId(channel.provider.address)}
+        </Fact>
         <Fact label="Total deposit">{xlm(chat.deposit)} XLM</Fact>
         <Fact label="Metered cost">{xlm(chat.spent)} XLM</Fact>
         <Fact label="Conversation">
@@ -682,15 +692,15 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
             </dd>
           </div>
           <div className="sc-model-spec">
-            <dt>Demo provider</dt>
+            <dt>{chat.externalProvider ? "External provider" : "Demo Testnet provider"}</dt>
             <dd>
               <a
-                href={stellarExpertAccountUrl(chat.provider.address)}
+                href={stellarExpertAccountUrl(chat.payoutAddress)}
                 className="sc-link"
                 target="_blank"
                 rel="noreferrer"
               >
-                {truncateId(chat.provider.address)}
+                {truncateId(chat.payoutAddress)}
                 <Icon name="launch" size={13} />
               </a>
             </dd>
@@ -1225,6 +1235,8 @@ export function ChatPanels(props: Props) {
         : chat.total;
       const settleSpent = BigInt(settleTokens) * chat.price;
       const settleRemaining = chat.deposit - settleSpent;
+      const channelTier = chat.current.channel?.channelTier ?? "OpmlVerified";
+      const isExternal = Boolean(chat.current.channel?.externalProvider);
       return (
         <Sheet
           compact
@@ -1234,10 +1246,13 @@ export function ChatPanels(props: Props) {
           <p>
             {chat.tampered
               ? `Challenge the mismatch on reply ${chat.tampered.turn_index}. If the judge proves it on Stellar, you recover the full deposit.`
-              : `This ends the chat and pays the provider for ${settleTokens} tokens.`}{" "}
+              : channelTier === "UnverifiedRelay"
+                ? `This ends the Tier B relay chat and settles ${settleTokens} tokens via unilateral relay close (initiate_relay_close → settle_channel).`
+                : `This ends the chat and pays the provider for ${settleTokens} tokens.`}{" "}
             Keep this tab open until settlement finishes.
           </p>
           <dl>
+            <Fact label="Channel tier">{channelTier}</Fact>
             <Fact label="Deposit">{xlm(chat.deposit)} XLM</Fact>
             <Fact label={chat.tampered ? "Metered cost" : "Pay provider"}>
               {xlm(settleSpent)} XLM
@@ -1248,9 +1263,24 @@ export function ChatPanels(props: Props) {
               </span>
             </Fact>
           </dl>
+          {isExternal && (
+            <Notice warning>
+              External provider mode: the provider gateway submits channel close. Once closing is on
+              Stellar, retry here to finalize settlement, or use Emergency refund after expiry.
+            </Notice>
+          )}
           <p className="sc-small">Stellar network fees are separate.</p>
           <div className="sc-actions">
             <DismissButton className="sc-text-action">Cancel</DismissButton>
+            {!chat.tampered && !isExternal && channelTier === "UnverifiedRelay" && (
+              <button
+                className="sc-button"
+                disabled={!chat.open || chat.busy || wallet.busy || !chat.canSettle}
+                onClick={nav.cooperativeSettle}
+              >
+                Cooperative close
+              </button>
+            )}
             <button
               className="sc-primary"
               disabled={!chat.open || chat.busy || wallet.busy || !chat.canSettle}

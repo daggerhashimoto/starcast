@@ -175,6 +175,10 @@ function Voucher({
       </summary>
       <div className="sc-stack">
         <div className="sc-split">
+          <span>Preimage format</span>
+          <span>{v.voucherVersion === 2 ? "v2 · 184B (BTSR_MPP_VOUCH_2)" : "v1 · 120B"}</span>
+        </div>
+        <div className="sc-split">
           <span>Host acknowledgement</span>
           {v.verifiedByServer ? (
             <span className="sc-row">

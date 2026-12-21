@@ -565,7 +565,10 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
     sendOpenAiError(res, 400, message, "invalid_request_error", "model_not_found");
   } else if (
     err instanceof MppStreamRejectedError &&
-    (err.errorCode === "unverified_relay" || err.errorCode === "invalid_request")
+    (err.errorCode === "unverified_relay" ||
+      err.errorCode === "invalid_request" ||
+      err.errorCode === "price_exceeds_max" ||
+      err.errorCode === "model_price_exceeds_channel")
   ) {
     sendOpenAiError(res, 400, message, "invalid_request_error", err.errorCode);
   } else if (err instanceof MppStreamRejectedError && err.errorCode === "model_access_denied") {
@@ -914,6 +917,7 @@ export async function startStarcastProxy(
           turn_index: result.turnIndex,
           stream_id: result.streamId,
           dry_run: result.dryRun,
+          awaiting_provider_commit: Boolean(result.awaitingProviderCommit),
           converged_layer: result.convergedLayer,
           rounds: result.rounds,
           job_id: result.jobId !== undefined ? Number(result.jobId) : null,
@@ -969,8 +973,14 @@ export async function startStarcastProxy(
 
     if (method === "POST" && urlPath === "/v1/mpp/close") {
       try {
-        const body = (await readJsonBody(req)) as { accept_tampered?: boolean };
-        const closed = await session.close({ acceptTampered: body.accept_tampered === true });
+        const body = (await readJsonBody(req)) as {
+          accept_tampered?: boolean;
+          unilateral_relay?: boolean;
+        };
+        const closed = await session.close({
+          acceptTampered: body.accept_tampered === true,
+          unilateralRelay: body.unilateral_relay === true,
+        });
         sendJson(res, 200, {
           ok: true,
           already_closed: closed.alreadyClosed,

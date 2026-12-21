@@ -1,8 +1,12 @@
+import type { Keypair } from "@stellar/stellar-sdk";
+import { truncateId } from "../config/contracts";
 import { fetchMppDisputeBundle } from "./mpp";
 import { balances, type Balances, type ChatChannel } from "./mppChat";
 import {
+  invokeMppCooperativeClose,
   invokeMppGetChannel,
   invokeMppInitiateClose,
+  invokeMppInitiateRelayClose,
   invokeMppSettleChannel,
   invokeOpmlChallengerSelectHalf,
   invokeOpmlFinalizeHonest,
@@ -83,10 +87,12 @@ export async function settleChat(
   update: (next: Settlement) => void,
   status: (message: string) => void,
   log: LogTx,
+  options?: { cooperative?: boolean; providerKeypair?: Keypair | null },
 ) {
   const { config, buyer, provider, channelId, model } = channel;
   const { receipt, voucher, bundle } = start;
-  const source = { config, sourceAddress: provider.address };
+  const source = { config, sourceAddress: channel.externalProvider ? buyer.address : provider.address };
+  const settleSigner = channel.externalProvider ? buyer : provider;
   const judge = "opml-judge";
   const mpp = "mpp-stream-channel";
   let state = start;
@@ -103,6 +109,95 @@ export async function settleChat(
     record.pricePerTokenStroops !== channel.price
   )
     throw new Error("The funded channel differs from the local channel.");
+
+  if (channel.externalProvider && record.status === "Open") {
+    throw new Error(
+      `External provider channel #${String(channelId)} must be closed by provider ${truncateId(provider.address)}. Retry settlement here once the provider submits close, or claim an emergency refund after expiry.`,
+    );
+  }
+
+  // Fast-path cooperative close (both Open and ClosingPending, Tier A or Tier B).
+  if (options?.cooperative && !bundle && !channel.externalProvider) {
+    if (record.status === "Open" || record.status === "ClosingPending") {
+      status("Settling cooperatively on Stellar Testnet…");
+      const closed = await invokeMppCooperativeClose({
+        config,
+        ...voucher,
+        signer: buyer,
+        coSignerKeypair: options.providerKeypair ?? undefined,
+      });
+      record = closed.channel;
+      const returned = record.depositStroops - record.claimedAmountStroops;
+      log(
+        mpp,
+        "cooperative_close",
+        closed.meta,
+        returned === 0n ? "Cooperative close · Balance fully used" : "Cooperative close · Balance returned",
+      );
+      save({ closing: true, result: record });
+      save({ after: await balances(config, buyer, provider) });
+      return;
+    }
+  }
+
+  // Tier B unilateral settlement (UnverifiedRelay): initiate_relay_close -> settle_channel (no opml-judge).
+  const isUnverifiedRelayTier =
+    channel.channelTier === "UnverifiedRelay" || record.tier === "UnverifiedRelay";
+  if (isUnverifiedRelayTier) {
+    if (bundle) {
+      throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
+    }
+    if (record.status === "Open") {
+      status("Starting Tier B unilateral relay close…");
+      const closing = await invokeMppInitiateRelayClose({
+        config,
+        ...voucher,
+        signer: provider,
+      });
+      record = closing.channel;
+      log(
+        mpp,
+        "initiate_relay_close",
+        closing.meta,
+        `Voucher #${voucher.voucherSeq} · UnverifiedRelay`,
+      );
+    }
+    if (
+      record.claimedTokens !== BigInt(voucher.cumulativeTokens) ||
+      record.claimedAmountStroops !== voucher.cumulativeAmountStroops ||
+      record.voucherSeq !== BigInt(voucher.voucherSeq)
+    ) {
+      throw new Error("On-chain claim differs from the signed channel total.");
+    }
+    save({ closing: true });
+    if (record.status === "ClosingPending") {
+      status("Settling Tier B relay channel on Stellar Testnet…");
+      const settled = await invokeMppSettleChannel({
+        config,
+        channelId,
+        signer: settleSigner,
+      });
+      record = settled.channel;
+      const returned =
+        record.status === "SettledHonest"
+          ? record.depositStroops - record.claimedAmountStroops
+          : record.depositStroops;
+      log(
+        mpp,
+        "settle_channel",
+        settled.meta,
+        returned === 0n
+          ? "Balance fully used"
+          : returned === record.depositStroops
+            ? "Full deposit returned"
+            : "Balance returned",
+      );
+    }
+    save({ result: record });
+    save({ after: await balances(config, buyer, provider) });
+    return;
+  }
+
   let jobId = state.jobId;
   if (!jobId) {
     if (record.status !== "Open") throw new Error("Channel is no longer open.");
@@ -249,7 +344,7 @@ export async function settleChat(
   }
   if (record.status === "ClosingPending") {
     status("Settling the channel on Stellar Testnet…");
-    const settled = await invokeMppSettleChannel({ config, channelId, signer: provider });
+    const settled = await invokeMppSettleChannel({ config, channelId, signer: settleSigner });
     record = settled.channel;
     const returned = record.status === "SettledHonest"
       ? record.depositStroops - record.claimedAmountStroops

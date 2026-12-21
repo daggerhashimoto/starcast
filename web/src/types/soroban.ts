@@ -26,6 +26,7 @@ export interface ContractConfig {
   mppChannelId: string;
   nativeXlmSacId: string;
   providerAddress: string;
+  providerMode?: "demo" | "external";
   deepseekWeightsRoot: string;
   engineId: string;
   vaultId: string;
@@ -137,6 +138,8 @@ export type MppChannelStatus =
   | "VoidedFraudRefund"
   | "ExpiredRefunded";
 
+export type ChannelTier = "OpmlVerified" | "UnverifiedRelay";
+
 export interface MppChannelFactoryConfig {
   admin: string;
   opmlJudge: string;
@@ -149,6 +152,7 @@ export interface MppStreamChannelRecord {
   provider: string;
   token: string;
   modelSlot: number;
+  tier?: ChannelTier;
   depositStroops: bigint;
   depositXlm: string;
   pricePerTokenStroops: bigint;
@@ -188,6 +192,11 @@ export interface MppInfoResponse {
   privacy_note: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  voucher_version?: 1 | 2;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: "opml_verified" | "unverified_relay";
+  settlement_mode?: string;
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
@@ -226,6 +235,11 @@ export interface Mpp402Challenge {
   privacy_tier?: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  voucher_version?: 1 | 2;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: "opml_verified" | "unverified_relay";
+  settlement_mode?: string;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
@@ -238,6 +252,7 @@ export interface MppPriorVoucherPayload {
   trace_root_hex: string;
   response_hash_hex: string;
   client_sig_hex: string;
+  voucher_version?: 1 | 2;
 }
 
 export interface Mpp402ProbeResult {
@@ -256,6 +271,7 @@ export interface MppSignedVoucher {
   traceRootHex: string;
   responseHashHex: string;
   clientSigHex: string;
+  voucherVersion?: 1 | 2;
   isFinal: boolean;
   verifiedByServer: boolean;
   verifiedOnChainReadonly?: boolean | null;

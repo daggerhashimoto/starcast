@@ -86,19 +86,31 @@ function bindChannel(saved: SavedChannel, wallets: RecoveryWallets, closed: bool
   const { mode, voucherKey, buyer, provider, ...facts } = saved;
   const key = mode === "session" ? wallets.session : wallets.extension;
   const signer = mode === "session" ? createSessionSigner(key) : createFreighterSigner(buyer);
+  const providerMatches = facts.externalProvider ? true : wallets.provider.address === provider;
   if (
     !closed &&
     (signer.address !== buyer ||
-      wallets.provider.address !== provider ||
+      !providerMatches ||
       key.publicKey() !== voucherKey ||
       facts.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE)
   ) {
     throw new Error("The original wallet is unavailable.");
   }
+  const boundProvider: WalletSigner = facts.externalProvider
+    ? {
+        mode: "session",
+        address: provider,
+        signTransactionXdr: async () => {
+          throw new Error(
+            "External provider payouts are settled by the provider gateway. The browser cannot sign on behalf of an external provider.",
+          );
+        },
+      }
+    : { ...wallets.provider, address: provider };
   return {
     ...facts,
     buyer: { ...signer, address: buyer },
-    provider: { ...wallets.provider, address: provider },
+    provider: boundProvider,
     key,
   };
 }
@@ -112,6 +124,8 @@ export async function checkRecoveredChannel(
     sourceAddress: channel.buyer.address,
     config: channel.config,
   });
+  const isRelayTier =
+    channel.channelTier === "UnverifiedRelay" || record?.tier === "UnverifiedRelay";
   if (
     !record ||
     record.channelId !== channel.channelId ||
@@ -125,11 +139,17 @@ export async function checkRecoveredChannel(
     record.status === "ExpiredRefunded" ||
     (record.status === "Open"
       ? settlement?.closing
-      : !settlement?.jobId ||
-        record.opmlJobId !== settlement.jobId ||
-        record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
-        record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
-        record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops)
+      : isRelayTier
+        ? !settlement ||
+          record.opmlJobId !== 0n ||
+          record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
+          record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
+          record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops
+        : !settlement?.jobId ||
+          record.opmlJobId !== settlement.jobId ||
+          record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
+          record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
+          record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops)
   ) {
     throw new Error(
       "Channel details have changed. Check the original wallet and Stellar connection.",

@@ -6,7 +6,7 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import { validateProviderBaseUrl } from "./config.js";
 import type { OpmlFraudProofPayload } from "./stellar.js";
-import { signChannelStatusHeaders } from "./voucher.js";
+import { signChannelStatusHeaders, signChannelTopUpHeaders } from "./voucher.js";
 
 /** Limit for short provider calls: they share one queue, so a silent provider must not hold it. */
 const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
@@ -87,6 +87,9 @@ export interface MppAdvertisedModel {
   supports_prompt_caching?: boolean;
   cache_min_tokens?: number | null;
   price_per_token_stroops?: number;
+  model_price_per_token_stroops?: number;
+  input_price_per_token_stroops?: number;
+  output_price_per_token_stroops?: number;
   verification_mode?: string;
   requires_anthropic_use_case?: boolean;
 }
@@ -97,11 +100,18 @@ export interface MppBedrockUsage {
   total_tokens: number;
   cache_read_input_tokens?: number;
   cache_write_input_tokens?: number;
+  reasoning_chunks?: number;
+  redacted_reasoning_blocks?: number;
 }
 
 export interface MppProviderInfo {
   protocol: string;
   protocol_version: number;
+  voucher_version?: number;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: string;
+  settlement_mode?: string;
   privacy_tier: string;
   privacy_note: string;
   verification_mode?: string;
@@ -133,6 +143,11 @@ export interface MppProviderInfo {
 
 export interface MppChallengePayload {
   protocol: string;
+  voucher_version?: number;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: string;
+  settlement_mode?: string;
   channel_contract_id: string;
   opml_judge_id: string;
   provider_address: string;
@@ -565,13 +580,18 @@ export async function topUpMppChannel(
   channelId: number,
   newDepositStroops: number,
   clientEd25519PkHex: string,
+  signer?: Keypair,
 ): Promise<MppTopUpResponse> {
   const base = resolveProviderBaseUrl(providerUrl);
+  const authHeaders = signer
+    ? signChannelTopUpHeaders(signer, channelId, newDepositStroops)
+    : {};
   const resp = await fetchProviderNoRedirect(`${base}/api/mpp/channel/topup`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
+      ...authHeaders,
     },
     body: JSON.stringify({
       channel_id: channelId,

@@ -1,5 +1,6 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import type {
+  ChannelTier,
   ContractConfig,
   ExecutionMeta,
   MppChatMessage,
@@ -12,6 +13,9 @@ import type {
 import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatStroopsToXlm,
+  isExternalProviderMode,
+  isValidPublicKey,
+  truncateId,
 } from "../config/contracts";
 import {
   describeOnChainModel,
@@ -19,14 +23,21 @@ import {
   resolveModelWorkerUrl,
 } from "../config/models";
 import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
-import { invokeMppOpenChannel, probeOpmlJudgeConfig, sha256Hex } from "./stellar";
+import {
+  invokeMppOpenChannel,
+  invokeMppOpenRelayChannel,
+  probeOpmlJudgeConfig,
+  sha256Hex,
+} from "./stellar";
 import {
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
+  getNetworkIdHex,
   postMppVoucher,
   probeMpp402Challenge,
   signMppVoucher,
   streamMppInference,
+  type VoucherVersion,
 } from "./mpp";
 
 export interface ChatChannel {
@@ -40,6 +51,10 @@ export interface ChatChannel {
   price: bigint;
   opening: ExecutionMeta;
   before: Balances;
+  voucherVersion?: VoucherVersion;
+  channelTier?: ChannelTier;
+  settlementMode?: string;
+  externalProvider?: boolean;
   unverifiedRelay?: boolean;
   relayModelId?: string;
   bedrockModelId?: string;
@@ -162,6 +177,69 @@ export async function openChatChannel({
     }
     throw new Error("Gateway challenge differs from the configured Stellar contracts or price.");
   }
+
+  // Negotiate v1 (legacy 120B) vs v2 (domain-separated 184B) vouchers and verify network identity.
+  if (
+    challenge.voucher_version !== undefined &&
+    challenge.voucher_version !== 1 &&
+    challenge.voucher_version !== 2
+  ) {
+    throw new Error(`Unsupported MPP voucher version advertised by gateway: ${String(challenge.voucher_version)}.`);
+  }
+  const voucherVersion: VoucherVersion = challenge.voucher_version === 2 ? 2 : 1;
+  if (
+    challenge.network_passphrase &&
+    challenge.network_passphrase.trim() !== config.networkPassphrase
+  ) {
+    throw new Error("Gateway network passphrase differs from the configured Stellar network.");
+  }
+  const expectedNetworkIdHex = getNetworkIdHex(config.networkPassphrase);
+  if (
+    challenge.network_id_hex &&
+    challenge.network_id_hex.trim().toLowerCase() !== expectedNetworkIdHex
+  ) {
+    throw new Error(
+      "Gateway network_id_hex does not match the configured Stellar network. Channel funding blocked.",
+    );
+  }
+
+  // Real vs Demo provider verification: external mode strictly binds to config.providerAddress
+  // and verifies challenge.provider_address before funding so real payouts never route to the
+  // browser-generated demo Testnet signer.
+  const externalProvider = isExternalProviderMode(config);
+  if (
+    challenge.provider_address !== undefined &&
+    !isValidPublicKey(challenge.provider_address)
+  ) {
+    throw new Error("Gateway challenge advertised an invalid Stellar provider_address.");
+  }
+  let effectiveProvider: WalletSigner = provider;
+  if (externalProvider) {
+    if (!isValidPublicKey(config.providerAddress)) {
+      throw new Error("Configured external provider address is not a valid Stellar public key.");
+    }
+    if (!challenge.provider_address) {
+      throw new Error(
+        "External provider mode requires the gateway HTTP 402 challenge to advertise provider_address.",
+      );
+    }
+    if (challenge.provider_address.trim() !== config.providerAddress.trim()) {
+      throw new Error(
+        `Gateway provider_address (${truncateId(challenge.provider_address)}) does not match configured external provider (${truncateId(config.providerAddress)}).`,
+      );
+    }
+    const targetAddr = config.providerAddress.trim();
+    effectiveProvider = {
+      mode: "session",
+      address: targetAddr,
+      signTransactionXdr: async () => {
+        throw new Error(
+          `External provider payouts are settled by ${truncateId(targetAddr)}. The browser cannot sign transactions on behalf of an external provider.`,
+        );
+      },
+    };
+  }
+
   const price = BigInt(challenge.price_per_token_stroops);
   if (price !== expectedPrice) throw new PriceChange(expectedPrice, price);
   if (deposit < price) throw new Error("Deposit must cover at least one token.");
@@ -203,36 +281,63 @@ export async function openChatChannel({
     deepseekWeightsRoot: model.modelWeightsRootHex,
     ...(relayModelId ? { selectedRelayModel: relayModelId } : {}),
   };
-  const before = await balances(channelConfig, buyer, provider);
-  for (const role of ["buyer", "provider"] as const) {
+  const before = await balances(channelConfig, buyer, effectiveProvider);
+  const rolesToFund = externalProvider ? (["buyer"] as const) : (["buyer", "provider"] as const);
+  for (const role of rolesToFund) {
     if (before[role] !== null) continue;
     status(`Funding Testnet ${role} via Friendbot…`);
-    const signer = role === "buyer" ? buyer : provider;
+    const signer = role === "buyer" ? buyer : effectiveProvider;
     before[role] = (await fundWithFriendbot(signer.address, channelConfig)).balanceStroops;
     if (before[role] === null) throw new Error(`Could not confirm ${role} funding. Try again.`);
   }
-  status(`Opening a channel with ${formatStroopsToXlm(deposit)} test XLM…`);
-  const { channelId, meta } = await invokeMppOpenChannel({
-    config: channelConfig,
-    client: buyer.address,
-    clientEd25519PkHex: getKeypairEd25519PkHex(key),
-    provider: provider.address,
-    modelSlot: model.modelSlot,
-    depositStroops: deposit,
-    pricePerTokenStroops: price,
-    signer: buyer,
-  });
+  const useRelayChannel =
+    unverifiedRelay &&
+    (challenge.settlement_mode === "unilateral_relay_v2" ||
+      challenge.channel_tier === "unverified_relay");
+  const channelTier: ChannelTier = useRelayChannel ? "UnverifiedRelay" : "OpmlVerified";
+  const settlementMode =
+    challenge.settlement_mode ?? (useRelayChannel ? "unilateral_relay_v2" : "opml_judge_v2");
+  status(
+    useRelayChannel
+      ? `Opening a Tier B relay channel with ${formatStroopsToXlm(deposit)} test XLM…`
+      : `Opening a channel with ${formatStroopsToXlm(deposit)} test XLM…`,
+  );
+  const { channelId, meta } = useRelayChannel
+    ? await invokeMppOpenRelayChannel({
+        config: channelConfig,
+        client: buyer.address,
+        clientEd25519PkHex: getKeypairEd25519PkHex(key),
+        provider: effectiveProvider.address,
+        modelSlot: model.modelSlot,
+        depositStroops: deposit,
+        pricePerTokenStroops: price,
+        signer: buyer,
+      })
+    : await invokeMppOpenChannel({
+        config: channelConfig,
+        client: buyer.address,
+        clientEd25519PkHex: getKeypairEd25519PkHex(key),
+        provider: effectiveProvider.address,
+        modelSlot: model.modelSlot,
+        depositStroops: deposit,
+        pricePerTokenStroops: price,
+        signer: buyer,
+      });
   return {
     channelId,
     config: channelConfig,
     model,
     buyer,
-    provider,
+    provider: effectiveProvider,
     key,
     deposit,
     price,
     opening: meta,
     before,
+    voucherVersion,
+    channelTier,
+    settlementMode,
+    ...(externalProvider ? { externalProvider: true } : {}),
     ...(unverifiedRelay
       ? {
           unverifiedRelay: true,
@@ -264,11 +369,18 @@ export function voucherQueue(
     };
     if (fields.cumulativeAmountStroops > channel.deposit)
       throw new Error("Channel limit exceeded.");
-    const { clientSigHex } = signMppVoucher(channel.key, fields);
+    const voucherVersion: VoucherVersion = channel.voucherVersion === 2 ? 2 : 1;
+    const { clientSigHex } = signMppVoucher(channel.key, {
+      ...fields,
+      voucherVersion,
+      networkPassphrase: channel.config.networkPassphrase,
+      channelContractId: channel.config.mppChannelId,
+    });
     const voucher: MppSignedVoucher = {
       ...fields,
       streamId,
       clientSigHex,
+      voucherVersion,
       isFinal: !!receipt,
       verifiedByServer: false,
       signedAtMs: Date.now(),
@@ -284,6 +396,7 @@ export function voucherQueue(
         trace_root_hex: fields.traceRootHex,
         response_hash_hex: fields.responseHashHex,
         client_sig_hex: clientSigHex,
+        ...(voucherVersion === 2 ? { voucher_version: 2 as const } : {}),
       });
       if (
         !ack.ok ||

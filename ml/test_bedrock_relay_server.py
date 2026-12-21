@@ -103,16 +103,26 @@ def sign_mpp_voucher(
     cumulative_amount_stroops: int,
     trace_root_hex: str,
     response_hash_hex: str,
+    *,
+    voucher_version: Optional[int] = None,
+    network_passphrase: Optional[str] = None,
+    channel_contract_id: Optional[str] = None,
 ) -> bytes:
-    preimage = wire.build_voucher_preimage(
+    ver = wire.configured_voucher_version() if voucher_version is None else voucher_version
+    passphrase = wire.configured_network_passphrase() if network_passphrase is None else network_passphrase
+    contract_id = brs._channel_contract_id() if channel_contract_id is None else channel_contract_id
+    preimage = wire.build_voucher_preimage_for_version(
+        voucher_version=ver,
         channel_id=channel_id,
         voucher_seq=voucher_seq,
         cumulative_tokens=cumulative_tokens,
         cumulative_amount=cumulative_amount_stroops,
         trace_root_bytes=bytes.fromhex(trace_root_hex),
         response_hash_bytes=bytes.fromhex(response_hash_hex),
+        network_id_bytes=wire.network_id_from_passphrase(passphrase),
+        channel_contract_id=contract_id,
     )
-    assert len(preimage) == 120
+    assert len(preimage) == (184 if ver == 2 else 120)
     return ed25519_sign(seed32, preimage)
 
 
@@ -1048,6 +1058,28 @@ def test_soroban_xdr_channel_encoding_and_decoding() -> None:
     assert decoded.model_slot == 3
     assert decoded.expiry_ledger == 888_888
     assert decoded.status == "Open"
+    assert decoded.tier == wire.CHANNEL_TIER_OPML_VERIFIED  # legacy v1 entry lacking tier defaults to opml_verified
+
+    # Wave 2 StreamChannel with `tier` = ChannelTier::UnverifiedRelay (ScVal::U32(1)) and status = ScVal::U32(0)
+    v2_entries = [
+        (_scv_sym("channel_id"), _scv_u64(43)),
+        (_scv_sym("client"), _scv_account_addr(client_raw)),
+        (_scv_sym("client_ed25519_pk"), _scv_bytes(client_pk)),
+        (_scv_sym("deposit"), _scv_i128(50_000_000)),
+        (_scv_sym("expiry_ledger"), _scv_u32(888_888)),
+        (_scv_sym("model_slot"), _scv_u32(3)),
+        (_scv_sym("price_per_token"), _scv_i128(1_500)),
+        (_scv_sym("provider"), _scv_account_addr(provider_raw)),
+        (_scv_sym("status"), _scv_u32(0)),
+        (_scv_sym("tier"), _scv_u32(1)),
+        (_scv_sym("token"), _scv_contract_addr(token_raw)),
+    ]
+    v2_map = struct.pack(">III", 17, 1, len(v2_entries)) + b"".join(k + v for k, v in v2_entries)
+    v2_entry = struct.pack(">I", 6) + struct.pack(">I", 0) + key_xdr[4:] + v2_map
+    decoded_v2 = wire.decode_stream_channel_xdr(base64.b64encode(v2_entry).decode("ascii"), latest_ledger=100)
+    assert decoded_v2.channel_id == 43
+    assert decoded_v2.status == "Open"
+    assert decoded_v2.tier == wire.CHANNEL_TIER_UNVERIFIED_RELAY
 
 
 # ---------------------------------------------------------------------------
@@ -1265,6 +1297,9 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
             assert rec["bedrock_usage"]["reasoning_chunks"] == 1
             assert rec["bedrock_usage"]["redacted_reasoning_blocks"] == 1
             assert rec["bedrock_usage"]["output_tokens"] == 25
+            assert rec["bedrock_usage"]["metadata_usage_received"] is True
+            assert rec["bedrock_usage"]["latency_ms"] == 95
+            assert rec["bedrock_usage"]["output_token_delta"] == 25 - 2
             assert rec["pricing"]["estimated_cost_stroops"] > 0
             assert rec["response_hash"] == wire.compute_canonical_response_hash(rec["full_text"])
         finally:
@@ -1406,6 +1441,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 status="Open",
                 expiry_ledger=9_999_999,
                 latest_ledger=1_000,
+                tier=wire.CHANNEL_TIER_UNVERIFIED_RELAY,
             )
             fake_client.next_exception = ClientError(
                 {
@@ -1456,6 +1492,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 status="Open",
                 expiry_ledger=9_999_999,
                 latest_ledger=1_000,
+                tier=wire.CHANNEL_TIER_UNVERIFIED_RELAY,
             )
             now_ts = int(time.time())
             sig = ed25519_sign(seed, wire.build_topup_preimage(1461, now_ts, 150_000))
@@ -1488,6 +1525,112 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
 
 
 # ---------------------------------------------------------------------------
+# Test 11: Wave 2 v2 Vouchers (184B Vector), Tier B Metadata & Tier Guard
+# ---------------------------------------------------------------------------
+
+
+def test_v2_voucher_domain_separation_and_tier_b_settlement(client: TestClient) -> None:
+    # 1. Exact 184B vector parity with contracts/mpp-stream-channel (#67)
+    net_id = wire.network_id_from_passphrase("Test SDF Network ; September 2015")
+    c32 = wire.decode_stellar_contract_id_32("CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH")
+    pre = wire.build_voucher_preimage_v2(
+        network_id_bytes=net_id,
+        channel_contract_id_32=c32,
+        channel_id=7,
+        voucher_seq=42,
+        cumulative_tokens=128,
+        cumulative_amount=25_600_000,
+        trace_root_bytes=bytes([0xAA]) * 32,
+        response_hash_bytes=bytes([0x55]) * 32,
+    )
+    assert pre.hex() == (
+        "425453525f4d50505f564f5543485f32"
+        "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472"
+        "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77"
+        "0000000000000007000000000000002a00000000000000800000000000000000000000000186a000"
+        + ("aa" * 32)
+        + ("55" * 32)
+    )
+
+    # 2. Tier B /api/mpp/info and 402 advertise voucher_version=2, channel_tier="unverified_relay", settlement_mode="unilateral_relay_v2"
+    info = client.get("/api/mpp/info").json()
+    assert info["voucher_version"] == 2
+    assert info["network_id_hex"] == net_id.hex()
+    assert info["channel_tier"] == "unverified_relay"
+    assert info["settlement_mode"] == "unilateral_relay_v2"
+    r402 = client.post("/api/mpp/stream", json={"prompt": "Probe v2 Tier B"})
+    assert r402.status_code == 402
+    ch402 = r402.json()["mpp_challenge"]
+    assert ch402["voucher_version"] == 2
+    assert ch402["network_id_hex"] == net_id.hex()
+    assert ch402["channel_tier"] == "unverified_relay"
+    assert ch402["settlement_mode"] == "unilateral_relay_v2"
+
+    # 3. Cross-version / cross-network / cross-contract vouchers rejected with 401
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-v2-domain-sep").digest())
+    ch_id = 1480
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "prompt": "Domain sep Tier B",
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": 50_000,
+            "max_new_tokens": 4,
+        },
+    ) as resp:
+        ev = parse_sse_events(resp)
+    rec = [d for e, d in ev if e == "receipt"][0]
+    base_v = {
+        "stream_id": rec["stream_id"],
+        "channel_id": ch_id,
+        "voucher_seq": 1,
+        "cumulative_tokens": rec["channel_cumulative_tokens"],
+        "cumulative_amount_stroops": rec["channel_cumulative_amount_stroops"],
+        "trace_root_hex": rec["trace_root"],
+        "response_hash_hex": rec["response_hash"],
+    }
+    s_v1 = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=1)
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": s_v1.hex()}).status_code == 401
+    s_main = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2, network_passphrase="Public Global Stellar Network ; September 2015")
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": s_main.hex()}).status_code == 401
+    s_other_c = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2, channel_contract_id="CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2")
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": s_other_c.hex()}).status_code == 401
+    s_ok = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2)
+    r_ok = client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": s_ok.hex()})
+    assert r_ok.status_code == 200 and r_ok.json()["voucher_version"] == 2
+
+    # 4. Tier B on-chain verifier rejects OpmlVerified channels (400) and accepts UnverifiedRelay
+    opml_rec = wire.OnChainChannelRecord(
+        channel_id=1481,
+        client="GCLIENT",
+        client_ed25519_pk_hex=pk.hex(),
+        provider=brs._provider_address(),
+        model_slot=3,
+        deposit_stroops=50_000,
+        price_per_token_stroops=1000,
+        status="Open",
+        expiry_ledger=9_999_999,
+        latest_ledger=1_000,
+        tier=wire.CHANNEL_TIER_OPML_VERIFIED,
+    )
+    real_verifier = wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: opml_rec)
+    orig_mock = brs.runtime.mock_mode
+    with patch.object(brs.runtime, "channel_verifier", real_verifier):
+        try:
+            brs.runtime.mock_mode = False
+            r_wrong_tier = client.post(
+                "/api/mpp/stream",
+                json={"prompt": "Wrong tier", "channel_id": 1481, "client_ed25519_pk_hex": pk.hex()},
+            )
+            assert r_wrong_tier.status_code == 400
+            assert "tier" in r_wrong_tier.text.lower()
+        finally:
+            brs.runtime.mock_mode = orig_mock
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -1505,6 +1648,7 @@ def main() -> int:
         ("Nova caching, Claude prefill, Region hygiene & PR4 parity", test_bedrock_hardening_nova_cache_prefill_region_and_validation),
         ("reasoningContent streaming, FX/margin pricing & multi-model floor", test_reasoning_content_dynamic_pricing_and_multi_model_floor),
         ("Voucher integrity, 413 cap, on-chain admission & error sanitization", test_voucher_integrity_413_onchain_and_error_sanitization),
+        ("Wave 2 v2 vouchers, domain separation & Tier B settlement", test_v2_voucher_domain_separation_and_tier_b_settlement),
     ]
 
     passed = 0

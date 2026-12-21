@@ -46,7 +46,6 @@ import {
   detectFreighter,
   fetchAccountBalance,
   fundWithFriendbot,
-  getOrCreateProviderDemoKeypair,
   getOrCreateSessionKeypair,
   getOrCreateVarialVoucherKeypair,
   initBrowserKeypairs,
@@ -189,26 +188,15 @@ export function App() {
   const [txLog, setTxLog] = useState<TxLogEntry[]>([]);
 
   const sessionKeypairRef = useRef<Keypair | null>(null);
-  if (sessionKeypairRef.current === null) {
-    sessionKeypairRef.current = getOrCreateSessionKeypair();
-  }
-
   const providerKeypairRef = useRef<Keypair | null>(null);
-  if (providerKeypairRef.current === null) {
-    providerKeypairRef.current = getOrCreateProviderDemoKeypair();
-  }
-
   const varialVoucherKeypairRef = useRef<Keypair | null>(null);
-  if (varialVoucherKeypairRef.current === null) {
-    varialVoucherKeypairRef.current = getOrCreateVarialVoucherKeypair();
-  }
 
   const [walletsReady, setWalletsReady] = useState(false);
-  const [providerKeypair, setProviderKeypair] = useState<Keypair>(() => providerKeypairRef.current!);
-  const [recoveryKeys, setRecoveryKeys] = useState(() => ({
-    session: sessionKeypairRef.current!,
-    extension: varialVoucherKeypairRef.current!,
-  }));
+  const [providerKeypair, setProviderKeypair] = useState<Keypair | null>(null);
+  const [recoveryKeys, setRecoveryKeys] = useState<{
+    session: Keypair;
+    extension: Keypair;
+  } | null>(null);
 
   const [wallet, setWallet] = useState<WalletState>(() => ({
     mode: "session",
@@ -740,7 +728,7 @@ export function App() {
   const handleRotateSessionWallet = useCallback(async () => {
     const kp = await rotateSessionKeypair();
     sessionKeypairRef.current = kp;
-    setRecoveryKeys((prev) => ({ ...prev, session: kp }));
+    setRecoveryKeys((prev) => (prev ? { ...prev, session: kp } : null));
     const addr = kp.publicKey();
     setWallet((prev) => ({
       ...prev,
@@ -1070,6 +1058,12 @@ export function App() {
       setPanel(null);
       chat.settle(receipt);
     },
+    cooperativeSettle: () => {
+      const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastReceipt;
+      if (!receipt || chat.busy || wallet.busy) return;
+      setPanel(null);
+      chat.settle(receipt, { cooperative: true });
+    },
   };
   const locked = chat.unsettled > 0;
   useBackLayer(!!nav.match && nav.match.index >= 0, nav.returnToResults, 2);
@@ -1158,7 +1152,7 @@ export function App() {
         <BenchmarksView nav={nav} />
       ) : activeView === "archive" ? (
         <main className="sc-legacy">
-          <div className="mx-auto w-full max-w-[1380px] space-y-5 px-4 py-5 sm:px-6">
+          <div className="sc-legacy-wrap">
             <Suspense fallback={<p role="status">Loading archive…</p>}>
               <ArchivedRdView
                 config={config}

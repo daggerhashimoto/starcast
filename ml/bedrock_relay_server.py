@@ -54,6 +54,7 @@ from bedrock_catalog import (
 )
 from mpp_wire import (
     BoundedRegistry,
+    CHANNEL_TIER_UNVERIFIED_RELAY,
     DEFAULT_MAX_CHANNELS,
     DEFAULT_MAX_STREAMS,
     DEFAULT_MPP_CHANNEL_ID,
@@ -71,12 +72,18 @@ from mpp_wire import (
     SorobanChannelVerifier,
     build_topup_preimage,
     build_voucher_preimage,
+    build_voucher_preimage_for_version,
     compute_canonical_response_hash,
+    configured_network_passphrase,
+    configured_voucher_version,
     cors_middleware_kwargs,
+    decode_stellar_contract_id_32,
     ed25519_verify,
     ed25519_verify_voucher,
+    ed25519_verify_voucher_for_version,
     format_sse,
     mock_stream_tool_deltas,
+    network_id_from_passphrase,
     parse_fixed_hex,
     sanitize_public_error,
     should_mock_tool_call,
@@ -88,6 +95,8 @@ from mpp_wire import (
 
 MPP_PRIVACY_TIER = "UNVERIFIED_RELAY"
 MPP_VERIFICATION_MODE = "unverified_relay"
+MPP_CHANNEL_TIER = CHANNEL_TIER_UNVERIFIED_RELAY
+MPP_SETTLEMENT_MODE = "unilateral_relay_v2"
 MPP_PRIVACY_NOTE = (
     "On-chain: hashes only (zero prompts on Stellar). "
     "Execution: Tier B Amazon Bedrock relay (not verifiable by opml-judge fraud proofs)."
@@ -190,6 +199,15 @@ def _opml_judge_id() -> str:
         os.environ.get("OPML_JUDGE_V2_ID", DEFAULT_OPML_JUDGE_V2_ID).strip()
         or DEFAULT_OPML_JUDGE_V2_ID
     )
+
+
+def _voucher_domain_context() -> Tuple[int, str, bytes, str, bytes]:
+    ver = configured_voucher_version()
+    passphrase = configured_network_passphrase()
+    net_id = network_id_from_passphrase(passphrase)
+    contract_id = _channel_contract_id()
+    contract_32 = decode_stellar_contract_id_32(contract_id)
+    return ver, passphrase, net_id, contract_id, contract_32
 
 
 def _explicit_flat_price_override() -> Optional[int]:
@@ -1188,13 +1206,14 @@ def _build_402_response(
 ) -> JSONResponse:
     xlm_usd = configured_xlm_usd_rate()
     margin = configured_margin_multiplier()
+    voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     suggested_deposit = max(price_stroops * max_new_tokens, price_stroops * 512)
     return JSONResponse(
         status_code=402,
         headers={
             "WWW-Authenticate": (
                 f'MPP method="stellar-channel", model_slot="{runtime.model_slot}", '
-                f'price_per_token_stroops="{price_stroops}"'
+                f'price_per_token_stroops="{price_stroops}", voucher_version="{voucher_version}"'
             )
         },
         content={
@@ -1202,7 +1221,10 @@ def _build_402_response(
             "error_code": error_code,
             "mpp_challenge": {
                 "protocol": MPP_PROTOCOL_NAME,
-                "channel_contract_id": _channel_contract_id(),
+                "voucher_version": voucher_version,
+                "network_passphrase": network_passphrase,
+                "network_id_hex": net_id.hex(),
+                "channel_contract_id": contract_id,
                 "opml_judge_id": _opml_judge_id(),
                 "provider_address": _provider_address(),
                 "model_slot": runtime.model_slot,
@@ -1211,6 +1233,8 @@ def _build_402_response(
                 "weights_root": catalog.weights_root,
                 "privacy_tier": MPP_PRIVACY_TIER,
                 "verification_mode": MPP_VERIFICATION_MODE,
+                "channel_tier": MPP_CHANNEL_TIER,
+                "settlement_mode": MPP_SETTLEMENT_MODE,
                 "supports_opml_dispute": False,
                 "price_per_token_stroops": price_stroops,
                 "model_pricing": {
@@ -1267,6 +1291,7 @@ def mpp_info() -> Dict[str, Any]:
     default_spec = catalog.default_spec
     xlm_usd = configured_xlm_usd_rate()
     margin = configured_margin_multiplier()
+    voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     flat_override = _explicit_flat_price_override()
     default_price = _price_per_token_stroops(default_spec)
     public_price_arg: Optional[int] = (
@@ -1275,14 +1300,19 @@ def mpp_info() -> Dict[str, Any]:
     return {
         "protocol": MPP_PROTOCOL_NAME,
         "protocol_version": MPP_PROTOCOL_VERSION,
+        "voucher_version": voucher_version,
+        "network_passphrase": network_passphrase,
+        "network_id_hex": net_id.hex(),
         "privacy_tier": MPP_PRIVACY_TIER,
         "privacy_note": MPP_PRIVACY_NOTE,
         "verification_mode": MPP_VERIFICATION_MODE,
+        "channel_tier": MPP_CHANNEL_TIER,
+        "settlement_mode": MPP_SETTLEMENT_MODE,
         "supports_opml_dispute": False,
         "bedrock_region": runtime.region,
         "prompt_caching_enabled": _prompt_caching_enabled(),
         "provider_address": _provider_address(),
-        "channel_contract_id": _channel_contract_id(),
+        "channel_contract_id": contract_id,
         "opml_judge_id": _opml_judge_id(),
         "model_slot": runtime.model_slot,
         "model_id": default_spec.alias,
@@ -1460,6 +1490,7 @@ async def mpp_topup(req: MppTopUpRequest, request: Request) -> Dict[str, Any]:
                 expected_client_pk_hex=channel.client_ed25519_pk_hex,
                 min_price_per_token=channel.price_per_token_stroops,
                 expected_model_slot=runtime.model_slot,
+                expected_tier=MPP_CHANNEL_TIER,
                 force_refresh=True,
             )
         except OnChainVerificationError as exc:
@@ -1619,6 +1650,7 @@ async def mpp_stream(req: MppStreamRequest):
                 expected_client_pk_hex=pk.hex(),
                 min_price_per_token=server_price_floor,
                 expected_model_slot=runtime.model_slot,
+                expected_tier=MPP_CHANNEL_TIER,
             )
         except OnChainVerificationError as exc:
             if exc.status_code == 402:
@@ -1666,13 +1698,17 @@ async def mpp_stream(req: MppStreamRequest):
                 raise HTTPException(
                     400, "prior_voucher cumulative_amount_stroops exceeds channel deposit"
                 )
-            preimage = build_voucher_preimage(
-                req.channel_id,
-                pv.voucher_seq,
-                pv.cumulative_tokens,
-                pv.cumulative_amount_stroops,
-                pv_trace,
-                pv_resp,
+            voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
+            preimage = build_voucher_preimage_for_version(
+                voucher_version=voucher_version,
+                channel_id=req.channel_id,
+                voucher_seq=pv.voucher_seq,
+                cumulative_tokens=pv.cumulative_tokens,
+                cumulative_amount=pv.cumulative_amount_stroops,
+                trace_root_bytes=pv_trace,
+                response_hash_bytes=pv_resp,
+                network_id_bytes=net_id,
+                channel_contract_id_32=contract_32,
             )
             if not ed25519_verify(pk, preimage, pv_sig):
                 raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
@@ -2055,6 +2091,10 @@ async def mpp_stream(req: MppStreamRequest):
                                 bedrock_usage["total_tokens"] = tot_tok
                                 bedrock_usage["cache_read_input_tokens"] = cache_read
                                 bedrock_usage["cache_write_input_tokens"] = cache_write
+                                bedrock_usage["metadata_usage_received"] = True
+                            metrics = meta_ev.get("metrics")
+                            if isinstance(metrics, dict) and metrics.get("latencyMs") is not None:
+                                bedrock_usage["latency_ms"] = int(metrics["latencyMs"])
 
                 except Exception as exc:
                     stream_error_tuple = _classify_bedrock_exception(exc, spec, runtime.region)
@@ -2148,7 +2188,9 @@ async def mpp_stream(req: MppStreamRequest):
                 margin_multiplier=margin,
             )
             bedrock_usage["billed_stream_frames"] = seq
+            bedrock_usage["output_token_delta"] = int(bedrock_usage["output_tokens"]) - seq
             bedrock_usage["estimated_cost_stroops"] = estimated_cost_stroops
+            bedrock_usage.setdefault("metadata_usage_received", False)
 
             response_hash = compute_canonical_response_hash(full_text, tool_calls_list)
             trace_root = _compute_relay_trace_root(
@@ -2320,7 +2362,9 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
                 detail="Final voucher cumulative_tokens does not match turn receipt",
             )
 
-    valid = ed25519_verify_voucher(
+    voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
+    valid = ed25519_verify_voucher_for_version(
+        voucher_version=voucher_version,
         client_pk_bytes=channel.client_ed25519_pk_bytes,
         channel_id=req.channel_id,
         voucher_seq=req.voucher_seq,
@@ -2329,6 +2373,8 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
         trace_root_bytes=trace_root_bytes,
         response_hash_bytes=response_hash_bytes,
         sig_bytes=sig_bytes,
+        network_id_bytes=net_id,
+        channel_contract_id_32=contract_32,
     )
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid Ed25519 voucher signature")
@@ -2336,6 +2382,7 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     ack_payload = {
         "stream_id": req.stream_id,
         "channel_id": req.channel_id,
+        "voucher_version": voucher_version,
         "voucher_seq": req.voucher_seq,
         "cumulative_tokens": req.cumulative_tokens,
         "cumulative_amount_stroops": req.cumulative_amount_stroops,

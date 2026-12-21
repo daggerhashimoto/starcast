@@ -29,13 +29,14 @@ Both Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0`
 ```text
 Buyer (Starcast web app, CLI or autonomous agent)
   1. Probes POST /api/mpp/stream -> receives HTTP 402 Payment Required challenge
-  2. Calls mpp-stream-channel::open_channel on Stellar Testnet (locks XLM deposit)
-  3. Streams Qwen3-30B-A3B tokens and OpenAI tool calls via SSE across 1 or more turns (up to 4,096 tok/turn, 64K L4 FP8 KV context)
-  4. Signs 120-byte Ed25519 cumulative vouchers every 8 tokens off-chain (0 gas per token)
+  2. Calls mpp-stream-channel::open_channel (Tier A) or open_relay_channel (Tier B) on Stellar Testnet
+  3. Streams Qwen3-30B-A3B (Slot #3), Qwen3-14B (Slot #4), or Bedrock tokens and OpenAI tool calls via SSE across 1 or more turns (up to 4,096 tok/turn, 64K L4 FP8 KV context)
+  4. Signs 184-byte BTSR_MPP_VOUCH_2 network+contract domain-separated Ed25519 cumulative vouchers every 8 tokens off-chain (0 gas per token; auto-negotiates legacy 120B BTSR_MPP_VOUCH_1 on older gateways)
   5. Can call top_up on-chain to extend the deposit without closing the channel
          |
          +--> Honest session:
-         |      cooperative_close (or settle_channel) pays exact tokens * price to provider
+         |      cooperative_close (Open or ClosingPending) or settle_channel (Tier A via opml-judge /
+         |      Tier B via initiate_relay_close + settle_channel) pays exact tokens * price to provider
          |      and refunds deposit - spent to buyer in 1 transaction.
          |
          +--> Bait-and-switch host:
@@ -48,7 +49,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
 
 ## Measured performance
 
-- Every `mpp-stream-channel` entrypoint runs under 2.0% of Stellar's 100M CPU instruction limit (`open_channel` 1.30%, `top_up` 0.81%, `verify_voucher_readonly` 1.27%, `initiate_close` 1.97%, `settle_channel` 1.51%, `cooperative_close` 1.80%, `emergency_refund` 0.81%).
+- Every v2 `mpp-stream-channel` entrypoint runs under 2.7% of Stellar's 100M CPU instruction limit (`open_channel` 1.49%, `open_relay_channel` 0.95%, `top_up` 0.97%, `verify_voucher_readonly` 1.30%, `initiate_close` 2.64%, `initiate_relay_close` 1.50%, `settle_channel` Tier A 2.14% / Tier B 1.04%, `cooperative_close` 1.86%, `emergency_refund` 0.85%).
 - `Qwen/Qwen3-30B-A3B-Instruct-2507` (30.5B total, 3.3B active MoE) runs on `vLLM 0.35.0` Marlin INT4 on one NVIDIA L4 (`15.6 GiB` VRAM) at 52 to 81.4 tok/s.
 - The pure-integer Soroban INT8 verifier matches live GPU Marlin `qkv_proj` outputs with `0.99973` cosine similarity.
 - Full numbers, binary sizes, and transaction links live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Protocol byte layouts and contract states live in [docs/SPEC.md](docs/SPEC.md).
@@ -150,25 +151,28 @@ uv run python test_bedrock_relay_server.py
 
 #### Amazon Bedrock Tier B multi-model relay (`UNVERIFIED_RELAY`)
 
-Starcast also includes an opt-in Tier B multi-model relay (`ml/bedrock_relay_server.py`) backed by Amazon Bedrock ConverseStream (`eu-north-1`) over the same Stellar Protocol 30 MPP payment channel wire protocol. Unlike Tier A self-hosted GPUs, Tier B providers explicitly advertise `UNVERIFIED_RELAY` (`supports_opml_dispute: false`) and refuse `--simulate-fraud` and `/v1/mpp/dispute` because closed API weights cannot be proven via `opml-judge`.
+Starcast also includes an opt-in Tier B multi-model relay (`ml/bedrock_relay_server.py`) backed by Amazon Bedrock ConverseStream (`eu-north-1`) over the same Stellar Protocol 30 MPP payment channel wire protocol. Tier B providers advertise `UNVERIFIED_RELAY` (`channel_tier: "unverified_relay"`, `settlement_mode: "unilateral_relay_v2"`, `supports_opml_dispute: false`), open `ChannelTier::UnverifiedRelay` channels via `open_relay_channel`, support unilateral settlement via `initiate_relay_close` + `settle_channel` (without requiring an `opml-judge` job), and refuse `--simulate-fraud` and `/v1/mpp/dispute` because closed API weights cannot be proven via `opml-judge`.
 
 ```bash
-# Run Tier B Bedrock relay locally in offline mock mode (26 allowlisted models)
+# Run Tier B Bedrock relay locally in offline mock mode (26 allowlisted models, v2 184B vouchers)
 cd ml && MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 --port 8090
 
 # Point starcast CLI or proxy at the Tier B relay and switch models on 1 channel
 cd cli
 node dist/index.js info --provider http://127.0.0.1:8090
 node dist/index.js stream --provider http://127.0.0.1:8090 --model deepseek-v3.2 --no-onchain --prompt "Hello"
-node dist/index.js proxy --provider http://127.0.0.1:8090 --budget 5 --port 8080
+node dist/index.js proxy --provider http://127.0.0.1:8090 --model deepseek-v3.2 --budget 5 --port 8080
 ```
 
-#### Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
+#### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
+
+Tier A gateways (`ml/colab_qwen30b_vllm_server.py` and `scripts/colab_qwen3_gateway.py`) include built-in presets for **Slot #3** (`Qwen/Qwen3-30B-A3B-Instruct-2507`, 48L, `d=2048`) and **Slot #4** (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`, 40L, `d=5120`), configurable via `MPP_MODEL_SLOT`, `MPP_MODEL_ID`, `MPP_NUM_LAYERS`, `MPP_D_MODEL`, `MPP_QUANT_SCHEME`, `MPP_WEIGHTS_ROOT`, `MPP_VOUCHER_VERSION` (`2` default, `1` legacy), and `MPP_NETWORK_PASSPHRASE`.
 
 For standing Tier A Colab L4 sessions behind a Cloudflare Named Tunnel (`https://starcast-gateway.0ai.run`):
 
 ```bash
-python3 scripts/colab_qwen3_gateway.py up
+python3 scripts/colab_qwen3_gateway.py up --model-slot 3
+python3 scripts/colab_qwen3_gateway.py up --model-slot 4
 python3 scripts/colab_qwen3_gateway.py stop
 ```
 
@@ -176,16 +180,16 @@ python3 scripts/colab_qwen3_gateway.py stop
 
 ```text
 contracts/
-  mpp-stream-channel/   Protocol 30 MPP payment channel contract (20.4 KiB WASM, 0 floats)
-  opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (27.7 KiB WASM, 0 floats)
+  mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 27.9 KiB WASM, 0 floats; Tier A + Tier B)
+  opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (v2: 36.2 KiB WASM, 0 floats)
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers
 ml/
-  colab_qwen30b_vllm_server.py  Tier A vLLM Marlin MoE MPP streaming gateway (+ CPU mock mode)
+  colab_qwen30b_vllm_server.py  Tier A vLLM Marlin MoE MPP streaming gateway (Slot #3/#4 + CPU mock mode)
   bedrock_relay_server.py       Tier B (UNVERIFIED_RELAY) Amazon Bedrock ConverseStream multi-model relay
-  bedrock_catalog.py            Curated eu-north-1 Bedrock model catalog & alias resolver
-  mpp_wire.py                   Shared 120-byte voucher, Ed25519, and STARCAST_RESP_V2 wire helpers
-  bs_vllm_ext.py                vLLM worker extension capturing 48-layer GPU activations
+  bedrock_catalog.py            Curated eu-north-1 Bedrock model catalog & alias resolver (26 models)
+  mpp_wire.py                   Shared v1 (120B) & v2 (184B) voucher, Ed25519, XDR, and STARCAST_RESP_V2 wire helpers
+  bs_vllm_ext.py                vLLM worker extension capturing multi-layer GPU activations
   poseidon2_bn254.py            Reference BN254 Poseidon2 implementation matching Soroban
   test_mpp_server.py            Local CPU Tier A gateway test suite
   test_bedrock_relay_server.py  Offline Tier B Bedrock relay test suite
@@ -197,7 +201,7 @@ scripts/
   colab_qwen3_gateway.py        Colab L4 Qwen3 gateway provisioning and Named Tunnel supervisor
   demo_mpp_streaming_testnet.py End-to-end Stellar Testnet honest + fraud-slashing runner
 docs/
-  SPEC.md               Protocol, contract, and 120-byte voucher specification
+  SPEC.md               Protocol, contract, and v1/v2 voucher specification
   BENCHMARKS.md         Measured WASM CPU, GPU throughput, and live Testnet tx proofs
 ```
 
@@ -205,10 +209,10 @@ docs/
 
 Starcast separates ledger privacy from GPU host privacy and states both plainly.
 
-- **On-chain privacy.** Prompts and completions never go on Stellar. Contracts store only 32-byte Poseidon2 or SHA-256 hashes, channel deposits, and settlement totals. Even during a fraud dispute, Soroban checks one 2,048-byte quantized internal activation vector, never prompt text.
+- **On-chain privacy.** Prompts and completions never go on Stellar. Contracts store only 32-byte Poseidon2 or SHA-256 hashes, channel deposits, and settlement totals. Even during a fraud dispute, Soroban checks one quantized internal activation vector, never prompt text.
 - **Host privacy (Open Tier).** On commodity GPUs such as Colab L4 or RTX 4090, the host sees prompt plaintext in VRAM. Use the Open Tier for non-sensitive workloads such as open-source code, public Soroban contract audits, and public documentation. The CLI runs a client-side secret and PII check before sending prompts. Sensitive workloads require GPU hardware enclaves (NVIDIA H100 or B200 Confidential Computing), which are not deployed in this Testnet prototype.
-- **Verification scope.** `opml-judge` v2 commits and verifies all `48 x 2,048 = 98,304` INT8 rows of `q_proj[:2048]` across all 48 layers of `Qwen3-30B-A3B`. Covering full attention K/V projections, MoE router gates, and MLP blocks uses the same bisection protocol with deeper Merkle indices and remains future work.
-- **Wire compatibility.** The 120-byte off-chain voucher preimage keeps the 16-byte domain tag `BTSR_MPP_VOUCH_1` so this repository stays compatible with the live Stellar Testnet contracts deployed at `CCTYBEIB...XO3NH`.
+- **Verification scope.** `opml-judge` v2 commits and verifies all `48 x 2,048 = 98,304` INT8 rows of `q_proj[:2048]` across all 48 layers of `Qwen3-30B-A3B` (Slot #3) and `40 x 5,120` rows for Slot #4. Covering full attention K/V projections, MoE router gates, and MLP blocks uses the same bisection protocol with deeper Merkle indices and remains future work.
+- **Voucher wire versions.** Hardened v2 contracts and gateways default to the 184-byte network- and contract-domain-separated `BTSR_MPP_VOUCH_2` preimage (binding `sha256(network_passphrase)` and the 32-byte `mpp-stream-channel` contract hash to prevent cross-network/cross-contract replay). Clients automatically negotiate `voucher_version` (`1` vs `2`) from `/api/mpp/info` and `402` challenges so the CLI, web app, and scripts remain backward-compatible with live v1 Testnet deployments (`CCTYBEIB...XO3NH`, 120-byte `BTSR_MPP_VOUCH_1`).
 
 ## License
 

@@ -33,13 +33,20 @@ import {
 } from "./pending_open_store.js";
 import { MppChannelSession, PROXY_TTL_LEDGERS, TopUpSyncError, VoucherIntegrityError } from "./session.js";
 import { SorobanCallError, StellarMppClient, type StreamChannelRecord } from "./stellar.js";
+import { StreamTurnValidator } from "./stream_validator.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
+  VOUCHER_V2_DOMAIN_TAG,
+  VOUCHER_V2_PREIMAGE_LEN,
   ZERO_HASH_32_HEX,
   buildVoucherPreimage,
+  buildVoucherPreimageV2,
   bytesToHex,
   computeCanonicalResponseHash,
+  decodeContractIdBytes,
+  networkIdHexFromPassphrase,
+  resolveVoucherVersion,
   sha256Hex,
   signVoucher,
   verifyVoucher,
@@ -4942,7 +4949,8 @@ StellarMppClient.prototype.getOpmlModel = async function () {
     assert.equal(c.status, "Open");
     const sig = signVoucher(arg.clientSigner, {
       channelId: arg.channelId, voucherSeq: arg.voucherSeq, cumulativeTokens: arg.cumulativeTokens,
-      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex
+      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex,
+      voucherVersion: info.voucher_version ?? 1, networkPassphrase: this.config.networkPassphrase, channelContractId: this.config.mppChannelId
     });
     assert.equal(arg.clientSigHex, sig.signatureHex);
     Object.assign(c, { status: "SettledHonest", seq: Number(arg.voucherSeq), amount: Number(arg.cumulativeAmountStroops), tokens: Number(arg.cumulativeTokens) });
@@ -5932,7 +5940,8 @@ StellarMppClient.prototype.getOpmlModel = async function () {
     assert.equal(c.status, "Open");
     const sig = signVoucher(arg.clientSigner, {
       channelId: arg.channelId, voucherSeq: arg.voucherSeq, cumulativeTokens: arg.cumulativeTokens,
-      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex
+      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex,
+      voucherVersion: info.voucher_version ?? 1, networkPassphrase: this.config.networkPassphrase, channelContractId: this.config.mppChannelId
     });
     assert.equal(arg.clientSigHex, sig.signatureHex);
     db.closedVoucher = { trace: arg.traceRootHex, response: arg.responseHashHex, sig: arg.clientSigHex };
@@ -6801,7 +6810,8 @@ StellarMppClient.prototype.getOpmlModel = async function () {
     assert.equal(c.status, "Open");
     const sig = signVoucher(arg.clientSigner, {
       channelId: arg.channelId, voucherSeq: arg.voucherSeq, cumulativeTokens: arg.cumulativeTokens,
-      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex
+      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex,
+      voucherVersion: info.voucher_version ?? 1, networkPassphrase: this.config.networkPassphrase, channelContractId: this.config.mppChannelId
     });
     assert.equal(arg.clientSigHex, sig.signatureHex);
     db.closedVoucher = { trace: arg.traceRootHex, response: arg.responseHashHex, sig: arg.clientSigHex };
@@ -7448,7 +7458,8 @@ StellarMppClient.prototype.getOpmlModel = async function () {
     assert.equal(c.status, "Open");
     const sig = signVoucher(arg.clientSigner, {
       channelId: arg.channelId, voucherSeq: arg.voucherSeq, cumulativeTokens: arg.cumulativeTokens,
-      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex
+      cumulativeAmount: arg.cumulativeAmountStroops, traceRootHex: arg.traceRootHex, responseHashHex: arg.responseHashHex,
+      voucherVersion: info.voucher_version ?? 1, networkPassphrase: this.config.networkPassphrase, channelContractId: this.config.mppChannelId
     });
     assert.equal(arg.clientSigHex, sig.signatureHex);
     Object.assign(c, { status: "SettledHonest", seq: Number(arg.voucherSeq), amount: Number(arg.cumulativeAmountStroops), tokens: Number(arg.cumulativeTokens) });
@@ -11284,7 +11295,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       assert.equal(friendbotHits, 1, "existing saved wallet must not call Friendbot on restart");
       s2.retire();
 
-      // Non-Testnet passphrase without --wallet refuses auto-Friendbot
+      // Cross-network passphrase against Testnet-advertised gateway must be rejected before wallet funding
       await assert.rejects(
         () =>
           MppChannelSession.init({
@@ -11294,8 +11305,47 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
             networkOverrides: { networkPassphrase: "Public Global Stellar Network ; September 2015" },
             logger: () => {},
           }),
-        /only available on Stellar Testnet/,
+        /does not match configured Stellar network/,
       );
+
+      // Non-Testnet passphrase matching gateway's network_id_hex without --wallet refuses auto-Friendbot
+      const prevFetchForNet = globalThis.fetch;
+      const mainnetPassphrase = "Public Global Stellar Network ; September 2015";
+      const mainnetNetId = networkIdHexFromPassphrase(mainnetPassphrase);
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const resp = await prevFetchForNet(url, init);
+        if (String(url).endsWith("/api/mpp/info")) {
+          const data = (await resp.json()) as Record<string, unknown>;
+          return Response.json({ ...data, network_id_hex: mainnetNetId, network_passphrase: mainnetPassphrase });
+        }
+        if (String(url).endsWith("/api/mpp/stream") && resp.status === 402) {
+          const data = (await resp.json()) as { mpp_challenge?: Record<string, unknown>; [k: string]: unknown };
+          if (data.mpp_challenge) {
+            data.mpp_challenge = {
+              ...data.mpp_challenge,
+              network_id_hex: mainnetNetId,
+              network_passphrase: mainnetPassphrase,
+            };
+          }
+          return Response.json(data, { status: 402, headers: { "www-authenticate": resp.headers.get("www-authenticate") || "" } });
+        }
+        return resp;
+      }) as typeof fetch;
+      try {
+        await assert.rejects(
+          () =>
+            MppChannelSession.init({
+              providerUrl: bedrockUrl,
+              budgetXlm: 2,
+              noOnchain: false,
+              networkOverrides: { networkPassphrase: mainnetPassphrase },
+              logger: () => {},
+            }),
+          /only available on Stellar Testnet/,
+        );
+      } finally {
+        globalThis.fetch = prevFetchForNet;
+      }
 
       // Medium #14 & Low #16: symlink state dir rejected; permissive 0755 dir tightened to 0700; non-numeric checkpoint rejected
       const permDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-t20-perms-"));
@@ -11373,6 +11423,911 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
   console.log("  PASS: All unified review hardening regressions (20a-20d) verified!");
 }
 
+async function testWave2ProtocolAndCliHardeningSuite(): Promise<void> {
+  console.log(
+    "[Test 21] Wave 2: v2 184B voucher parity (#67), v1/v2 negotiation, Tier B relay settlement, per-model pricing, StreamTurnValidator & buyer-only ClosingPending disputes...",
+  );
+
+  // -------------------------------------------------------------------------
+  // 21a. Exact #67 Rust/Python 184B BTSR_MPP_VOUCH_2 vector + cross-domain rejection
+  // -------------------------------------------------------------------------
+  {
+    const testnetPassphrase = "Test SDF Network ; September 2015";
+    const mainnetPassphrase = "Public Global Stellar Network ; September 2015";
+    const contractA = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
+    const contractB = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2";
+
+    const expectedNetIdHex =
+      "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472";
+    const expectedContractHashHex =
+      "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77";
+    const expectedVectorHex =
+      "425453525f4d50505f564f5543485f32" +
+      expectedNetIdHex +
+      expectedContractHashHex +
+      "0000000000000007000000000000002a00000000000000800000000000000000000000000186a000" +
+      "aa".repeat(32) +
+      "55".repeat(32);
+
+    assert.equal(networkIdHexFromPassphrase(testnetPassphrase), expectedNetIdHex);
+    assert.equal(bytesToHex(decodeContractIdBytes(contractA)), expectedContractHashHex);
+
+    const preimageV2 = buildVoucherPreimageV2(
+      expectedNetIdHex,
+      contractA,
+      7n,
+      42n,
+      128n,
+      25_600_000n,
+      "aa".repeat(32),
+      "55".repeat(32),
+    );
+    assert.equal(preimageV2.length, VOUCHER_V2_PREIMAGE_LEN);
+    assert.equal(Buffer.from(preimageV2.slice(0, 16)).toString("ascii"), VOUCHER_V2_DOMAIN_TAG);
+    assert.equal(bytesToHex(preimageV2), expectedVectorHex, "must match Rust #67 184B vector bit-for-bit");
+
+    const kp = Keypair.fromRawEd25519Seed(Buffer.from("22".repeat(32), "hex"));
+    const v2Fields = {
+      channelId: 7n,
+      voucherSeq: 42n,
+      cumulativeTokens: 128n,
+      cumulativeAmount: 25_600_000n,
+      traceRootHex: "aa".repeat(32),
+      responseHashHex: "55".repeat(32),
+      voucherVersion: 2 as const,
+      networkPassphrase: testnetPassphrase,
+      channelContractId: contractA,
+    };
+    const signedV2 = signVoucher(kp, v2Fields);
+    assert.equal(signedV2.voucherVersion, 2);
+    assert.equal(signedV2.preimageHex, expectedVectorHex);
+    assert.equal(verifyVoucher(kp, v2Fields, signedV2.signatureHex), true);
+    assert.equal(
+      verifyVoucher(kp, { ...v2Fields, networkPassphrase: mainnetPassphrase }, signedV2.signatureHex),
+      false,
+      "v2 voucher must fail cross-network verification",
+    );
+    assert.equal(
+      verifyVoucher(kp, { ...v2Fields, channelContractId: contractB }, signedV2.signatureHex),
+      false,
+      "v2 voucher must fail cross-contract verification",
+    );
+    assert.equal(
+      verifyVoucher(kp, { ...v2Fields, voucherVersion: 1 }, signedV2.signatureHex),
+      false,
+      "v2 voucher must fail v1 verification",
+    );
+
+    // Cross-check JS -> Python ml/mpp_wire.py build_voucher_preimage_v2 & ed25519_verify_voucher_v2
+    const pyCheck = spawnSync(
+      findPython(),
+      [
+        "-c",
+        `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(ML_DIR)})
+import mpp_wire
+req = json.loads(sys.stdin.read())
+pre = mpp_wire.build_voucher_preimage_v2(
+    network_id_bytes=mpp_wire.network_id_from_passphrase(req["passphrase"]),
+    channel_contract_id_32=mpp_wire.decode_stellar_contract_id_32(req["contract"]),
+    channel_id=int(req["channel_id"]),
+    voucher_seq=int(req["voucher_seq"]),
+    cumulative_tokens=int(req["cumulative_tokens"]),
+    cumulative_amount=int(req["cumulative_amount"]),
+    trace_root_bytes=bytes.fromhex(req["trace_root"]),
+    response_hash_bytes=bytes.fromhex(req["response_hash"]),
+)
+assert pre.hex() == req["preimage_hex"], f"preimage mismatch: {pre.hex()}"
+ok = mpp_wire.ed25519_verify_voucher_v2(
+    bytes.fromhex(req["pk_hex"]),
+    mpp_wire.network_id_from_passphrase(req["passphrase"]),
+    mpp_wire.decode_stellar_contract_id_32(req["contract"]),
+    int(req["channel_id"]),
+    int(req["voucher_seq"]),
+    int(req["cumulative_tokens"]),
+    int(req["cumulative_amount"]),
+    bytes.fromhex(req["trace_root"]),
+    bytes.fromhex(req["response_hash"]),
+    bytes.fromhex(req["sig_hex"]),
+)
+assert ok, "Python ed25519_verify_voucher_v2 rejected JS v2 signature"
+print("PY_V2_OK")
+`,
+      ],
+      {
+        input: JSON.stringify({
+          passphrase: testnetPassphrase,
+          contract: contractA,
+          channel_id: 7,
+          voucher_seq: 42,
+          cumulative_tokens: 128,
+          cumulative_amount: 25_600_000,
+          trace_root: "aa".repeat(32),
+          response_hash: "55".repeat(32),
+          preimage_hex: signedV2.preimageHex,
+          pk_hex: signedV2.clientEd25519PkHex,
+          sig_hex: signedV2.signatureHex,
+        }),
+        encoding: "utf8",
+      },
+    );
+    assert.equal(pyCheck.status, 0, `Python v2 parity failed: ${pyCheck.stderr}`);
+    assert.match(pyCheck.stdout, /PY_V2_OK/);
+
+    // resolveVoucherVersion negotiation rules
+    assert.equal(
+      resolveVoucherVersion({ configuredNetworkPassphrase: testnetPassphrase }),
+      1,
+      "omitted voucher_version must default to 1 for legacy gateways",
+    );
+    assert.equal(
+      resolveVoucherVersion({
+        advertisedVersion: 2,
+        advertisedNetworkIdHex: expectedNetIdHex,
+        configuredNetworkPassphrase: testnetPassphrase,
+      }),
+      2,
+    );
+    assert.throws(
+      () =>
+        resolveVoucherVersion({
+          advertisedVersion: 2,
+          advertisedNetworkIdHex: networkIdHexFromPassphrase(mainnetPassphrase),
+          configuredNetworkPassphrase: testnetPassphrase,
+        }),
+      /does not match configured Stellar network/,
+    );
+    assert.throws(
+      () =>
+        resolveVoucherVersion({
+          advertisedVersion: 3,
+          configuredNetworkPassphrase: testnetPassphrase,
+        }),
+      /Unsupported provider voucher_version/,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 21b. Live v1 vs v2 negotiation against real Tier A Python gateway
+  // -------------------------------------------------------------------------
+  {
+    const portV1 = await getFreePort();
+    const urlV1 = `http://127.0.0.1:${portV1}`;
+    const pyV1 = spawn(
+      findPython(),
+      [
+        "-m",
+        "uvicorn",
+        "colab_qwen30b_vllm_server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(portV1),
+      ],
+      {
+        cwd: ML_DIR,
+        env: { ...process.env, MPP_MOCK_MODE: "1", MPP_VOUCHER_VERSION: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    try {
+      await waitForServer(urlV1);
+      const sV1 = await MppChannelSession.init({
+        providerUrl: urlV1,
+        budgetXlm: 2,
+        noOnchain: true,
+        strictVouchers: true,
+        logger: () => {},
+      });
+      assert.equal(sV1.voucherVersion, 1, "must negotiate v1 on MPP_VOUCHER_VERSION=1 gateway");
+      const t1 = await sV1.runTurn({
+        messages: [{ role: "user", content: "Explain Stellar in one line." }],
+        maxTokens: 16,
+      });
+      assert.ok(t1.turn.turnTokens > 0);
+      await sV1.close();
+    } finally {
+      pyV1.kill("SIGTERM");
+    }
+
+    const portV2 = await getFreePort();
+    const urlV2 = `http://127.0.0.1:${portV2}`;
+    const pyV2 = spawn(
+      findPython(),
+      [
+        "-m",
+        "uvicorn",
+        "colab_qwen30b_vllm_server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(portV2),
+      ],
+      {
+        cwd: ML_DIR,
+        env: { ...process.env, MPP_MOCK_MODE: "1", MPP_VOUCHER_VERSION: "2" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    try {
+      await waitForServer(urlV2);
+      const sV2 = await MppChannelSession.init({
+        providerUrl: urlV2,
+        budgetXlm: 2,
+        noOnchain: true,
+        strictVouchers: true,
+        logger: () => {},
+      });
+      assert.equal(sV2.voucherVersion, 2, "must negotiate v2 on MPP_VOUCHER_VERSION=2 gateway");
+      const t2 = await sV2.runTurn({
+        messages: [{ role: "user", content: "Explain Stellar in one line." }],
+        maxTokens: 16,
+      });
+      assert.ok(t2.turn.turnTokens > 0);
+      await sV2.close();
+    } finally {
+      pyV2.kill("SIGTERM");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 21c & 21d. Tier B open_relay_channel, initiate_relay_close -> settle_channel,
+  //            per-model price_per_token_stroops, and StreamTurnValidator
+  // -------------------------------------------------------------------------
+  {
+    const bPort = await getFreePort();
+    const bUrl = `http://127.0.0.1:${bPort}`;
+    const bGw = spawn(
+      findPython(),
+      [
+        "-m",
+        "uvicorn",
+        "bedrock_relay_server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(bPort),
+      ],
+      {
+        cwd: ML_DIR,
+        env: { ...process.env, MPP_MOCK_MODE: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const origOpenChannel = StellarMppClient.prototype.openChannel;
+    const origOpenRelayChannel = StellarMppClient.prototype.openRelayChannel;
+    const origInitiateRelayClose = StellarMppClient.prototype.initiateRelayClose;
+    const origSettleChannel = StellarMppClient.prototype.settleChannel;
+    const origGetChannel = StellarMppClient.prototype.getChannel;
+    const origFetch = globalThis.fetch;
+    const w2Dir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-t21-relay-"));
+    const prevState = process.env.STARCAST_STATE_DIR;
+    process.env.STARCAST_STATE_DIR = w2Dir;
+    try {
+      await waitForServer(bUrl);
+      const channels = new Map<bigint, StreamChannelRecord>();
+      let nextId = 8000n;
+      let openChannelCalls = 0;
+      let openRelayChannelCalls = 0;
+      let relayCloseCalls = 0;
+      let settleCalls = 0;
+      let simulateChallengeWindowActive = false;
+
+      StellarMppClient.prototype.openChannel = async function (p) {
+        openChannelCalls += 1;
+        const id = nextId++;
+        const rec: StreamChannelRecord = {
+          channelId: id,
+          client: p.clientSigner.publicKey(),
+          clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
+          provider: p.providerAddress,
+          token: this.config.nativeXlmSacId,
+          modelSlot: p.modelSlot ?? 3,
+          deposit: p.depositStroops,
+          pricePerToken: p.pricePerTokenStroops,
+          challengeWindowLedgers: 60,
+          expiryLedger: 1000,
+          openedAtMs: BigInt(Date.now()),
+          status: "Open",
+          tier: "OpmlVerified",
+          claimedTokens: 0n,
+          claimedAmount: 0n,
+          voucherSeq: 0n,
+          opmlJobId: 0n,
+          closeInitiatedLedger: 0,
+          closedAtMs: 0n,
+        };
+        channels.set(id, rec);
+        return { channelId: id, txHash: "11".repeat(32), ledger: 100 };
+      };
+      StellarMppClient.prototype.openRelayChannel = async function (p) {
+        openRelayChannelCalls += 1;
+        const id = nextId++;
+        const rec: StreamChannelRecord = {
+          channelId: id,
+          client: p.clientSigner.publicKey(),
+          clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
+          provider: p.providerAddress,
+          token: this.config.nativeXlmSacId,
+          modelSlot: p.modelSlot ?? 3,
+          deposit: p.depositStroops,
+          pricePerToken: p.pricePerTokenStroops,
+          challengeWindowLedgers: 0,
+          expiryLedger: 1000,
+          openedAtMs: BigInt(Date.now()),
+          status: "Open",
+          tier: "UnverifiedRelay",
+          claimedTokens: 0n,
+          claimedAmount: 0n,
+          voucherSeq: 0n,
+          opmlJobId: 0n,
+          closeInitiatedLedger: 0,
+          closedAtMs: 0n,
+        };
+        channels.set(id, rec);
+        return { channelId: id, txHash: "22".repeat(32), ledger: 100 };
+      };
+      StellarMppClient.prototype.getChannel = async (id) => {
+        const c = channels.get(BigInt(id));
+        assert.ok(c, `missing mock channel ${id}`);
+        return { ...c };
+      };
+      StellarMppClient.prototype.initiateRelayClose = async (p) => {
+        relayCloseCalls += 1;
+        const c = channels.get(BigInt(p.channelId))!;
+        assert.equal(c.tier, "UnverifiedRelay", "initiate_relay_close requires UnverifiedRelay tier");
+        c.status = "ClosingPending";
+        c.claimedTokens = BigInt(p.cumulativeTokens);
+        c.claimedAmount = BigInt(p.cumulativeAmountStroops);
+        c.voucherSeq = BigInt(p.voucherSeq);
+        c.closeInitiatedLedger = 105;
+        return { txHash: "33".repeat(32), ledger: 105, value: { ...c } };
+      };
+      StellarMppClient.prototype.settleChannel = async (id) => {
+        settleCalls += 1;
+        if (simulateChallengeWindowActive) {
+          throw new SorobanCallError({
+            message: "mpp-stream-channel reverted with ChallengeWindowActive (Error #20)",
+            contractLabel: "mpp-stream-channel",
+            code: 20,
+            codeName: "ChallengeWindowActive",
+          });
+        }
+        const c = channels.get(BigInt(id))!;
+        c.status = "SettledHonest";
+        return { txHash: "44".repeat(32), ledger: 110, value: { ...c } };
+      };
+
+      // 1) Tier B opens via openRelayChannel and settles unilaterally via initiateRelayClose -> settleChannel
+      const buyer = Keypair.random();
+      const provider = Keypair.random();
+      const sRelay = await MppChannelSession.init({
+        providerUrl: bUrl,
+        budgetXlm: 5,
+        walletSecret: buyer.secret(),
+        providerWalletSecret: provider.secret(),
+        noOnchain: false,
+        logger: () => {},
+      });
+      assert.equal(sRelay.voucherVersion, 2);
+      assert.equal(sRelay.channelTier, "UnverifiedRelay");
+      const turn = await sRelay.runTurn({
+        model: "nova-lite",
+        messages: [{ role: "user", content: "Hello Bedrock relay" }],
+        maxTokens: 16,
+      });
+      assert.ok(turn.turn.turnTokens > 0);
+      assert.equal(openRelayChannelCalls, 1, "Tier B must open via openRelayChannel");
+      assert.equal(openChannelCalls, 0, "Tier B must not call openChannel unless legacyV1Contract");
+
+      const closedImmediate = await sRelay.close({ unilateralRelay: true });
+      assert.equal(relayCloseCalls, 1);
+      assert.equal(settleCalls, 1);
+      assert.equal(closedImmediate.settlementState, "settled_honest");
+      assert.equal(closedImmediate.settledOnChain, true);
+
+      // 2) ChallengeWindowActive on settleChannel cleanly records closing_pending
+      simulateChallengeWindowActive = true;
+      const sRelayPending = await MppChannelSession.init({
+        providerUrl: bUrl,
+        budgetXlm: 5,
+        walletSecret: Keypair.random().secret(),
+        providerWalletSecret: provider.secret(),
+        noOnchain: false,
+        newChannel: true,
+        logger: () => {},
+      });
+      await sRelayPending.runTurn({
+        model: "nova-lite",
+        messages: [{ role: "user", content: "Second relay turn" }],
+        maxTokens: 12,
+      });
+      const closedPending = await sRelayPending.close({ unilateralRelay: true });
+      assert.equal(closedPending.settlementState, "closing_pending");
+      assert.equal(closedPending.settledOnChain, false);
+      simulateChallengeWindowActive = false;
+
+      // 3) legacyV1Contract falls back to openChannel
+      const sLegacy = await MppChannelSession.init({
+        providerUrl: bUrl,
+        budgetXlm: 5,
+        walletSecret: Keypair.random().secret(),
+        noOnchain: false,
+        legacyV1Contract: true,
+        newChannel: true,
+        logger: () => {},
+      });
+      await sLegacy.ensureOpen();
+      assert.equal(openChannelCalls, 1, "legacyV1Contract must use openChannel");
+      sLegacy.retire();
+
+      // 4) Per-model pricing: lazy open upgrades price to requested model; open channel rejects pricier model
+      globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const resp = await origFetch(url, init);
+        if (String(url).endsWith("/api/mpp/info")) {
+          const info = (await resp.json()) as any;
+          info.price_per_token_stroops = 1000;
+          info.models = info.models.map((m: any) =>
+            m.id === "deepseek-v3.2"
+              ? { ...m, price_per_token_stroops: 5000 }
+              : { ...m, price_per_token_stroops: 1000 },
+          );
+          return Response.json(info);
+        }
+        return resp;
+      }) as typeof fetch;
+
+      // 4a. Lazy-open enforces --max-price on pricier model before opening
+      const sCap = await MppChannelSession.init({
+        providerUrl: bUrl,
+        budgetXlm: 5,
+        maxPricePerTokenStroops: 2000n,
+        noOnchain: true,
+        logger: () => {},
+      });
+      await assert.rejects(
+        () =>
+          sCap.runTurn({
+            model: "deepseek-v3.2",
+            messages: [{ role: "user", content: "Hi" }],
+            maxTokens: 8,
+          }),
+        /exceeds configured --max-price limit/,
+      );
+      await sCap.close();
+
+      // 4b. Already-open lower-priced channel fails fast with model_price_exceeds_channel
+      const sOpenLow = await MppChannelSession.init({
+        providerUrl: bUrl,
+        budgetXlm: 5,
+        noOnchain: true,
+        eagerOpen: true,
+        logger: () => {},
+      });
+      await assert.rejects(
+        () =>
+          sOpenLow.runTurn({
+            model: "deepseek-v3.2",
+            messages: [{ role: "user", content: "Hi" }],
+            maxTokens: 8,
+          }),
+        /below model "deepseek-v3.2" price \(5000 stroops\/token\)/,
+      );
+      await sOpenLow.close();
+
+      // 4c. StreamTurnValidator unit test: standard strict byte ratio vs Tier B 1-stroop unit-priced metering
+      const strictVal = new StreamTurnValidator({
+        priorTokens: 0n,
+        maxNewTokens: 16,
+        pricePerTokenStroops: 1000n,
+        depositStroops: 100_000n,
+        modelSlot: 3,
+        weightsRoot: "aa".repeat(32),
+        isUnverifiedRelay: false,
+      });
+      assert.throws(
+        () =>
+          strictVal.validateToken({
+            stream_id: "s1",
+            seq: 1,
+            token_text: "",
+            turn_tokens: 1,
+            cumulative_tokens: 1,
+            cumulative_amount_stroops: 1000,
+            elapsed_ms: 1,
+            in_think: false,
+            needs_voucher: false,
+          }),
+        /empty billed token frame/,
+      );
+      const unitVal = new StreamTurnValidator({
+        priorTokens: 0n,
+        maxNewTokens: 16,
+        pricePerTokenStroops: 1n,
+        depositStroops: 100_000n,
+        modelSlot: 3,
+        weightsRoot: "aa".repeat(32),
+        isUnverifiedRelay: true,
+      });
+      assert.equal(unitVal.usesUnitPricedMetering, true);
+      // Empty frames are STILL rejected even under 1-stroop unit metering
+      assert.throws(
+        () =>
+          unitVal.validateToken({
+            stream_id: "s2",
+            seq: 1,
+            token_text: "",
+            turn_tokens: 1,
+            cumulative_tokens: 1,
+            cumulative_amount_stroops: 1,
+            elapsed_ms: 1,
+            in_think: true,
+            needs_voucher: false,
+          }),
+        /empty billed token frame/,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      StellarMppClient.prototype.openChannel = origOpenChannel;
+      StellarMppClient.prototype.openRelayChannel = origOpenRelayChannel;
+      StellarMppClient.prototype.initiateRelayClose = origInitiateRelayClose;
+      StellarMppClient.prototype.settleChannel = origSettleChannel;
+      StellarMppClient.prototype.getChannel = origGetChannel;
+      if (prevState === undefined) delete process.env.STARCAST_STATE_DIR;
+      else process.env.STARCAST_STATE_DIR = prevState;
+      fs.rmSync(w2Dir, { recursive: true, force: true });
+      bGw.kill("SIGTERM");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 21e. Buyer-only live dispute on provider-initiated ClosingPending channel (NO --provider-wallet!)
+  // -------------------------------------------------------------------------
+  {
+    const tPort = await getFreePort();
+    const tUrl = `http://127.0.0.1:${tPort}`;
+    const tGw = spawn(
+      findPython(),
+      [
+        "-m",
+        "uvicorn",
+        "colab_qwen30b_vllm_server:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(tPort),
+      ],
+      {
+        cwd: ML_DIR,
+        env: { ...process.env, MPP_MOCK_MODE: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const origProto = {
+      getOpmlModel: StellarMppClient.prototype.getOpmlModel,
+      openChannel: StellarMppClient.prototype.openChannel,
+      getChannel: StellarMppClient.prototype.getChannel,
+      getOpmlJob: StellarMppClient.prototype.getOpmlJob,
+      getOpmlDispute: StellarMppClient.prototype.getOpmlDispute,
+      submitInference: StellarMppClient.prototype.submitInference,
+      initiateClose: StellarMppClient.prototype.initiateClose,
+      openDispute: StellarMppClient.prototype.openDispute,
+      workerCommitMid: StellarMppClient.prototype.workerCommitMid,
+      challengerSelectHalf: StellarMppClient.prototype.challengerSelectHalf,
+      resolveSingleRowFraud: StellarMppClient.prototype.resolveSingleRowFraud,
+      claimTimeout: StellarMppClient.prototype.claimTimeout,
+      settleChannel: StellarMppClient.prototype.settleChannel,
+      getLatestLedgerSequence: StellarMppClient.prototype.getLatestLedgerSequence,
+    };
+    const dDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-t21-dispute-"));
+    const prevState = process.env.STARCAST_STATE_DIR;
+    process.env.STARCAST_STATE_DIR = dDir;
+    try {
+      await waitForServer(tUrl);
+      const info = await fetchMppInfo(tUrl);
+      const buyer = Keypair.random();
+      const chMap = new Map<bigint, StreamChannelRecord>();
+      let submitCalls = 0;
+      let initCloseCalls = 0;
+      let workerCommitCalls = 0;
+      let openDisputeCalls = 0;
+      let selectHalfCalls = 0;
+      let resolveCalls = 0;
+      let timeoutCalls = 0;
+      let currentLedger = 120;
+
+      interface MockDispute {
+        jobId: bigint;
+        lo: number;
+        hi: number;
+        round: number;
+        awaitingChallenger: boolean;
+        resolved: boolean;
+        turnDeadlineLedger: number;
+      }
+      const disputes = new Map<bigint, MockDispute>();
+      const jobs = new Map<
+        bigint,
+        { traceRootHex: string; responseHashHex: string; status: "Pending" | "Disputed" | "Slashed" }
+      >();
+
+      StellarMppClient.prototype.getLatestLedgerSequence = async () => currentLedger;
+      StellarMppClient.prototype.getOpmlModel = async () => ({
+        modelSlot: 3,
+        modelId: info.model_id,
+        numLayers: 48,
+        dModel: 2048,
+        quantScheme: 1,
+        modelWeightsRootHex: info.weights_root,
+        minStake: 100_000_000n,
+      });
+      StellarMppClient.prototype.openChannel = async function (p) {
+        const id = 9100n + BigInt(chMap.size);
+        chMap.set(id, {
+          channelId: id,
+          client: p.clientSigner.publicKey(),
+          clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
+          provider: p.providerAddress,
+          token: this.config.nativeXlmSacId,
+          modelSlot: 3,
+          deposit: p.depositStroops,
+          pricePerToken: p.pricePerTokenStroops,
+          challengeWindowLedgers: 60,
+          expiryLedger: 1000,
+          openedAtMs: BigInt(Date.now()),
+          status: "Open",
+          tier: "OpmlVerified",
+          claimedTokens: 0n,
+          claimedAmount: 0n,
+          voucherSeq: 0n,
+          opmlJobId: 0n,
+          closeInitiatedLedger: 0,
+          closedAtMs: 0n,
+        });
+        return { channelId: id, txHash: "55".repeat(32), ledger: 100 };
+      };
+      StellarMppClient.prototype.getChannel = async (id) => ({ ...chMap.get(BigInt(id))! });
+      StellarMppClient.prototype.getOpmlJob = async (jobId) => {
+        const j = jobs.get(BigInt(jobId))!;
+        return {
+          id: BigInt(jobId),
+          modelSlot: 3,
+          worker: info.provider_address,
+          promptHashHex: "00".repeat(32),
+          responseHashHex: j.responseHashHex,
+          traceRootHex: j.traceRootHex,
+          stake: 100_000_000n,
+          status: j.status,
+          createdLedger: 110,
+        };
+      };
+      StellarMppClient.prototype.getOpmlDispute = async (jobId) => {
+        const d = disputes.get(BigInt(jobId))!;
+        return {
+          jobId: d.jobId,
+          challenger: buyer.publicKey(),
+          lo: d.lo,
+          hi: d.hi,
+          round: d.round,
+          awaitingChallenger: d.awaitingChallenger,
+          pendingMidIdx: Math.floor((d.lo + d.hi) / 2),
+          pendingMidHashHex: "00".repeat(32),
+          resolved: d.resolved,
+          turnDeadlineLedger: d.turnDeadlineLedger,
+        };
+      };
+      StellarMppClient.prototype.submitInference = async () => {
+        submitCalls += 1;
+        throw new Error("submitInference must not be called in buyer-only ClosingPending dispute");
+      };
+      StellarMppClient.prototype.initiateClose = async () => {
+        initCloseCalls += 1;
+        throw new Error("initiateClose must not be called in buyer-only ClosingPending dispute");
+      };
+      StellarMppClient.prototype.workerCommitMid = async () => {
+        workerCommitCalls += 1;
+        throw new Error("workerCommitMid must not be called without --provider-wallet");
+      };
+      StellarMppClient.prototype.openDispute = async (p) => {
+        openDisputeCalls += 1;
+        assert.equal(p.signer.publicKey(), buyer.publicKey());
+        const d: MockDispute = {
+          jobId: BigInt(p.jobId),
+          lo: 0,
+          hi: 47,
+          round: 0,
+          awaitingChallenger: false,
+          resolved: false,
+          turnDeadlineLedger: 200,
+        };
+        disputes.set(d.jobId, d);
+        jobs.get(d.jobId)!.status = "Disputed";
+        return {
+          txHash: "66".repeat(32),
+          ledger: currentLedger,
+          value: {
+            jobId: d.jobId,
+            challenger: p.challengerAddress,
+            lo: d.lo,
+            hi: d.hi,
+            round: d.round,
+            awaitingChallenger: d.awaitingChallenger,
+            pendingMidIdx: 0,
+            pendingMidHashHex: "00".repeat(32),
+            resolved: false,
+            turnDeadlineLedger: d.turnDeadlineLedger,
+          },
+        };
+      };
+      StellarMppClient.prototype.challengerSelectHalf = async (p) => {
+        selectHalfCalls += 1;
+        assert.equal(p.signer.publicKey(), buyer.publicKey());
+        const d = disputes.get(BigInt(p.jobId))!;
+        const mid = Math.floor((d.lo + d.hi) / 2);
+        if (p.agreesWithMid) d.lo = mid + 1;
+        else d.hi = mid;
+        d.round += 1;
+        d.awaitingChallenger = false;
+        return {
+          txHash: "77".repeat(32),
+          ledger: currentLedger,
+          value: {
+            jobId: d.jobId,
+            challenger: buyer.publicKey(),
+            lo: d.lo,
+            hi: d.hi,
+            round: d.round,
+            awaitingChallenger: d.awaitingChallenger,
+            pendingMidIdx: mid,
+            pendingMidHashHex: "00".repeat(32),
+            resolved: false,
+            turnDeadlineLedger: d.turnDeadlineLedger,
+          },
+        };
+      };
+      StellarMppClient.prototype.resolveSingleRowFraud = async (p) => {
+        resolveCalls += 1;
+        assert.equal(p.signer.publicKey(), buyer.publicKey());
+        const d = disputes.get(BigInt(p.jobId))!;
+        d.resolved = true;
+        jobs.get(d.jobId)!.status = "Slashed";
+        return {
+          txHash: "88".repeat(32),
+          ledger: currentLedger,
+          value: {
+            jobId: d.jobId,
+            layerIdx: p.proof.layer_idx,
+            rowIdx: p.proof.row_idx,
+            claimedYQ10: p.proof.claimed_y_q10,
+            computedYQ10: p.proof.computed_y_q10 ?? 0,
+            fraudProven: true,
+            slashedStake: 100_000_000n,
+          },
+        };
+      };
+      StellarMppClient.prototype.claimTimeout = async (p) => {
+        timeoutCalls += 1;
+        assert.equal(p.signer.publicKey(), buyer.publicKey());
+        const d = disputes.get(BigInt(p.jobId))!;
+        d.resolved = true;
+        jobs.get(d.jobId)!.status = "Slashed";
+        return {
+          txHash: "99".repeat(32),
+          ledger: currentLedger,
+          value: await StellarMppClient.prototype.getOpmlJob.call(
+            {} as StellarMppClient,
+            p.jobId,
+          ),
+        };
+      };
+      StellarMppClient.prototype.settleChannel = async (id, signer) => {
+        assert.equal(signer.publicKey(), buyer.publicKey());
+        const c = chMap.get(BigInt(id))!;
+        c.status = "VoidedFraudRefund";
+        return { txHash: "aa".repeat(32), ledger: currentLedger, value: { ...c } };
+      };
+
+      // Case 1: Full buyer-only interactive dispute (NO providerWalletSecret!)
+      const sBuyer = await MppChannelSession.init({
+        providerUrl: tUrl,
+        budgetXlm: 2,
+        walletSecret: buyer.secret(),
+        noOnchain: false,
+        logger: () => {},
+      });
+      const turnRes = await sBuyer.runTurn({
+        messages: [{ role: "user", content: "Audit contract" }],
+        maxTokens: 16,
+        simulateFraud: true,
+      });
+      const chId1 = sBuyer.channelId!;
+      const jobId1 = 777n;
+      jobs.set(jobId1, {
+        traceRootHex: turnRes.turn.traceRoot,
+        responseHashHex: turnRes.turn.responseHash,
+        status: "Pending",
+      });
+      Object.assign(chMap.get(chId1)!, {
+        status: "ClosingPending",
+        opmlJobId: jobId1,
+        claimedTokens: BigInt(turnRes.turn.cumulativeTokens),
+        claimedAmount: turnRes.turn.cumulativeAmountStroops,
+        voucherSeq: turnRes.turn.finalVoucher.voucherSeq,
+      });
+
+      // Step A: Buyer opens dispute without provider wallet -> pauses waiting for worker_commit_mid
+      const step1 = await sBuyer.disputeTurn();
+      assert.equal(step1.disputed, true);
+      assert.equal(step1.dryRun, false);
+      assert.equal(step1.awaitingProviderCommit, true);
+      assert.equal(step1.jobId, jobId1);
+      assert.equal(openDisputeCalls, 1);
+
+      // Step B: Simulate provider committing mid each round; buyer drives bisection + resolve + VoidedFraudRefund
+      let finalDisputeRes = step1;
+      for (let guard = 0; guard < 10 && finalDisputeRes.awaitingProviderCommit; guard++) {
+        disputes.get(jobId1)!.awaitingChallenger = true;
+        finalDisputeRes = await sBuyer.disputeTurn();
+      }
+      assert.equal(finalDisputeRes.awaitingProviderCommit, undefined);
+      assert.equal(finalDisputeRes.convergedLayer, 29);
+      assert.equal(finalDisputeRes.settledChannel?.status, "VoidedFraudRefund");
+      assert.equal(submitCalls, 0);
+      assert.equal(initCloseCalls, 0);
+      assert.equal(workerCommitCalls, 0);
+      assert.equal(selectHalfCalls > 0, true);
+      assert.equal(resolveCalls, 1);
+
+      // Case 2: Provider stalls past turnDeadlineLedger -> buyer calls claim_timeout + settle_channel!
+      const sTimeout = await MppChannelSession.init({
+        providerUrl: tUrl,
+        budgetXlm: 2,
+        walletSecret: buyer.secret(),
+        noOnchain: false,
+        newChannel: true,
+        logger: () => {},
+      });
+      const turn2 = await sTimeout.runTurn({
+        messages: [{ role: "user", content: "Audit timeout path" }],
+        maxTokens: 16,
+        simulateFraud: true,
+      });
+      const chId2 = sTimeout.channelId!;
+      const jobId2 = 778n;
+      jobs.set(jobId2, {
+        traceRootHex: turn2.turn.traceRoot,
+        responseHashHex: turn2.turn.responseHash,
+        status: "Pending",
+      });
+      Object.assign(chMap.get(chId2)!, {
+        status: "ClosingPending",
+        opmlJobId: jobId2,
+        claimedTokens: BigInt(turn2.turn.cumulativeTokens),
+        claimedAmount: turn2.turn.cumulativeAmountStroops,
+        voucherSeq: turn2.turn.finalVoucher.voucherSeq,
+      });
+      const waitRes = await sTimeout.disputeTurn();
+      assert.equal(waitRes.awaitingProviderCommit, true);
+      // Advance ledger past turnDeadlineLedger (200)
+      currentLedger = 205;
+      const timeoutRes = await sTimeout.disputeTurn();
+      assert.equal(timeoutCalls, 1, "buyer must call claimTimeout after turnDeadlineLedger");
+      assert.equal(timeoutRes.settledChannel?.status, "VoidedFraudRefund");
+    } finally {
+      Object.assign(StellarMppClient.prototype, origProto);
+      if (prevState === undefined) delete process.env.STARCAST_STATE_DIR;
+      else process.env.STARCAST_STATE_DIR = prevState;
+      fs.rmSync(dDir, { recursive: true, force: true });
+      tGw.kill("SIGTERM");
+    }
+  }
+
+  console.log(
+    "  PASS: Wave 2 v2 184B parity (#67), v1/v2 negotiation, Tier B relay settlement, per-model pricing, StreamTurnValidator & buyer-only disputes verified!",
+  );
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -11399,6 +12354,7 @@ async function main(): Promise<void> {
     await testPullRequest4ReviewFixes();
     await testBedrockMultiModelRelaySuite();
     await testUnifiedReviewHardeningSuite();
+    await testWave2ProtocolAndCliHardeningSuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {

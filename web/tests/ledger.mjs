@@ -9,9 +9,13 @@ const saved = JSON.parse(sessionStorage.getItem("test-ledger") || "{}",
 export const testLedger = saved.counters ?? {
   topUps: 0,
   opens: 0,
+  relayOpens: 0,
   closes: 0,
+  relayCloses: 0,
+  cooperativeCloses: 0,
   jobs: 0,
   refunds: 0,
+  lastOpenProvider: null,
   failFinalizeOnce: false,
   channelNotExpired: false,
 };
@@ -97,16 +101,48 @@ export async function invokeMppOpenChannel({
   pricePerTokenStroops,
 }) {
   testLedger.opens++;
+  testLedger.lastOpenProvider = provider;
   const channelId = BigInt(channels.size + 81);
   channels.set(channelId, {
     channelId,
     modelSlot,
+    tier: "OpmlVerified",
     token,
     clientEd25519PkHex,
     client,
     provider,
     depositStroops,
     pricePerTokenStroops,
+    opmlJobId: 0n,
+    status: "Open",
+  });
+  return { channelId, meta: meta() };
+}
+export async function invokeMppOpenRelayChannel({
+  config,
+  client,
+  modelSlot = config.opmlModelSlot,
+  token = config.nativeXlmSacId,
+  clientEd25519PkHex,
+  provider,
+  depositStroops,
+  pricePerTokenStroops,
+}) {
+  testLedger.opens++;
+  testLedger.relayOpens = (testLedger.relayOpens ?? 0) + 1;
+  testLedger.lastOpenProvider = provider;
+  const channelId = BigInt(channels.size + 81);
+  channels.set(channelId, {
+    channelId,
+    modelSlot,
+    tier: "UnverifiedRelay",
+    token,
+    clientEd25519PkHex,
+    client,
+    provider,
+    depositStroops,
+    pricePerTokenStroops,
+    opmlJobId: 0n,
     status: "Open",
   });
   return { channelId, meta: meta() };
@@ -129,6 +165,7 @@ export async function invokeMppEmergencyRefund({ channelId }) {
 }
 export const invokeMppVerifyVoucherReadonly = async () => ({ valid: true, meta: meta(true) });
 export const invokeMppGetChannel = async ({ channelId }) => ({ channel: channels.get(channelId) });
+export const readMppChannel = invokeMppGetChannel;
 export async function invokeOpmlSubmitInference({
   config,
   modelSlot,
@@ -159,6 +196,44 @@ export async function invokeMppInitiateClose({
   });
   return { channel, meta: meta() };
 }
+export async function invokeMppInitiateRelayClose({
+  channelId,
+  cumulativeTokens,
+  cumulativeAmountStroops,
+  voucherSeq,
+}) {
+  const channel = channels.get(channelId);
+  if (channel.tier !== "UnverifiedRelay") {
+    throw new Error("InvalidChannelTier (Error #29)");
+  }
+  testLedger.closes++;
+  testLedger.relayCloses = (testLedger.relayCloses ?? 0) + 1;
+  Object.assign(channel, {
+    status: "ClosingPending",
+    opmlJobId: 0n,
+    claimedTokens: BigInt(cumulativeTokens),
+    claimedAmountStroops: cumulativeAmountStroops,
+    voucherSeq: BigInt(voucherSeq),
+  });
+  return { channel, meta: meta() };
+}
+export async function invokeMppCooperativeClose({
+  channelId,
+  cumulativeTokens,
+  cumulativeAmountStroops,
+  voucherSeq,
+}) {
+  const channel = channels.get(channelId);
+  testLedger.closes++;
+  testLedger.cooperativeCloses = (testLedger.cooperativeCloses ?? 0) + 1;
+  Object.assign(channel, {
+    status: "SettledHonest",
+    claimedTokens: BigInt(cumulativeTokens),
+    claimedAmountStroops: cumulativeAmountStroops,
+    voucherSeq: BigInt(voucherSeq),
+  });
+  return { channel, meta: meta() };
+}
 export const invokeOpmlGetJob = async ({ jobId }) => ({ job: jobs.get(jobId) });
 export async function invokeOpmlFinalizeHonest({ jobId }) {
   if (testLedger.failFinalizeOnce) {
@@ -172,8 +247,12 @@ export async function invokeOpmlFinalizeHonest({ jobId }) {
 }
 export async function invokeMppSettleChannel({ channelId }) {
   const channel = channels.get(channelId);
-  channel.status =
-    jobs.get(channel.opmlJobId).status === "Slashed" ? "VoidedFraudRefund" : "SettledHonest";
+  if (channel.tier === "UnverifiedRelay") {
+    channel.status = "SettledHonest";
+  } else {
+    channel.status =
+      jobs.get(channel.opmlJobId).status === "Slashed" ? "VoidedFraudRefund" : "SettledHonest";
+  }
   return { channel, meta: meta() };
 }
 export async function invokeOpmlOpenDispute({ jobId }) {

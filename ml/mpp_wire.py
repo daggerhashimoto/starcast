@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Tuple
 MPP_PROTOCOL_NAME = "stellar-mpp-stream-v1"
 MPP_PROTOCOL_VERSION = 30
 VOUCHER_DOMAIN_TAG = b"BTSR_MPP_VOUCH_1"
+VOUCHER_V2_DOMAIN_TAG = b"BTSR_MPP_VOUCH_2"
 MPP_STATUS_DOMAIN_TAG = b"BTSR_MPP_STATUS1"
 MPP_TOPUP_DOMAIN_TAG = b"BTSR_MPP_TOPUP01"
 MPP_STATUS_MAX_SKEW_SEC = 300
@@ -37,6 +38,41 @@ DEFAULT_PROVIDER_ADDRESS = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M
 DEFAULT_OPML_JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
 DEFAULT_MPP_CHANNEL_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org"
+DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
+DEFAULT_VOUCHER_VERSION = 2
+
+CHANNEL_TIER_OPML_VERIFIED = "opml_verified"
+CHANNEL_TIER_UNVERIFIED_RELAY = "unverified_relay"
+
+
+def configured_voucher_version() -> int:
+    """Return active MPP voucher protocol version (`1` = 120B v1, `2` = 184B domain-separated v2)."""
+    raw = os.environ.get("MPP_VOUCHER_VERSION", "").strip()
+    if not raw:
+        return DEFAULT_VOUCHER_VERSION
+    try:
+        ver = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MPP_VOUCHER_VERSION {raw!r}; expected 1 or 2") from exc
+    if ver not in (1, 2):
+        raise ValueError(f"Unsupported MPP_VOUCHER_VERSION {ver}; expected 1 or 2")
+    return ver
+
+
+def configured_network_passphrase() -> str:
+    """Return Stellar network passphrase used to derive the 32-byte `network_id`."""
+    return (
+        os.environ.get("MPP_NETWORK_PASSPHRASE", "").strip()
+        or os.environ.get("STELLAR_NETWORK_PASSPHRASE", "").strip()
+        or DEFAULT_NETWORK_PASSPHRASE
+    )
+
+
+def network_id_from_passphrase(passphrase: str) -> bytes:
+    """Compute Stellar 32-byte network ID (`sha256(network_passphrase)`)."""
+    if not isinstance(passphrase, str) or not passphrase:
+        raise ValueError("network_passphrase must be a non-empty string")
+    return hashlib.sha256(passphrase.encode("utf-8")).digest()
 
 DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB raw HTTP request body limit
 DEFAULT_MAX_CHANNELS = 4096
@@ -474,7 +510,7 @@ def build_voucher_preimage(
     trace_root_bytes: bytes,
     response_hash_bytes: bytes,
 ) -> bytes:
-    """Build exact 120-byte big-endian `BTSR_MPP_VOUCH_1` preimage."""
+    """Build exact 120-byte big-endian v1 `BTSR_MPP_VOUCH_1` preimage."""
     if len(trace_root_bytes) != 32 or len(response_hash_bytes) != 32:
         raise ValueError("trace_root_bytes and response_hash_bytes must be 32 bytes each")
     return (
@@ -486,6 +522,84 @@ def build_voucher_preimage(
         + trace_root_bytes
         + response_hash_bytes
     )
+
+
+def build_voucher_preimage_v2(
+    network_id_bytes: bytes,
+    channel_contract_id_32: bytes,
+    channel_id: int,
+    voucher_seq: int,
+    cumulative_tokens: int,
+    cumulative_amount: int,
+    trace_root_bytes: bytes,
+    response_hash_bytes: bytes,
+) -> bytes:
+    """Build exact 184-byte network- and contract-domain-separated v2 `BTSR_MPP_VOUCH_2` preimage."""
+    if len(network_id_bytes) != 32:
+        raise ValueError("network_id_bytes must be 32 bytes")
+    if len(channel_contract_id_32) != 32:
+        raise ValueError("channel_contract_id_32 must be 32 bytes")
+    if len(trace_root_bytes) != 32 or len(response_hash_bytes) != 32:
+        raise ValueError("trace_root_bytes and response_hash_bytes must be 32 bytes each")
+    return (
+        VOUCHER_V2_DOMAIN_TAG
+        + network_id_bytes
+        + channel_contract_id_32
+        + int(channel_id).to_bytes(8, "big", signed=False)
+        + int(voucher_seq).to_bytes(8, "big", signed=False)
+        + int(cumulative_tokens).to_bytes(8, "big", signed=False)
+        + int(cumulative_amount).to_bytes(16, "big", signed=True)
+        + trace_root_bytes
+        + response_hash_bytes
+    )
+
+
+def build_voucher_preimage_for_version(
+    *,
+    voucher_version: int,
+    channel_id: int,
+    voucher_seq: int,
+    cumulative_tokens: int,
+    cumulative_amount: int,
+    trace_root_bytes: bytes,
+    response_hash_bytes: bytes,
+    network_id_bytes: Optional[bytes] = None,
+    channel_contract_id: Optional[str] = None,
+    channel_contract_id_32: Optional[bytes] = None,
+) -> bytes:
+    """Build either v1 (120B) or v2 (184B) voucher preimage for the requested version."""
+    if voucher_version == 1:
+        return build_voucher_preimage(
+            channel_id=channel_id,
+            voucher_seq=voucher_seq,
+            cumulative_tokens=cumulative_tokens,
+            cumulative_amount=cumulative_amount,
+            trace_root_bytes=trace_root_bytes,
+            response_hash_bytes=response_hash_bytes,
+        )
+    if voucher_version == 2:
+        net_id = (
+            network_id_bytes
+            if network_id_bytes is not None
+            else network_id_from_passphrase(configured_network_passphrase())
+        )
+        if channel_contract_id_32 is not None:
+            contract_32 = channel_contract_id_32
+        elif channel_contract_id:
+            contract_32 = decode_stellar_contract_id_32(channel_contract_id)
+        else:
+            raise ValueError("channel_contract_id or channel_contract_id_32 is required for v2 vouchers")
+        return build_voucher_preimage_v2(
+            network_id_bytes=net_id,
+            channel_contract_id_32=contract_32,
+            channel_id=channel_id,
+            voucher_seq=voucher_seq,
+            cumulative_tokens=cumulative_tokens,
+            cumulative_amount=cumulative_amount,
+            trace_root_bytes=trace_root_bytes,
+            response_hash_bytes=response_hash_bytes,
+        )
+    raise ValueError(f"Unsupported voucher_version: {voucher_version}")
 
 
 def build_topup_preimage(channel_id: int, signed_at: int, new_deposit_stroops: int) -> bytes:
@@ -516,6 +630,65 @@ def ed25519_verify_voucher(
         cumulative_amount=cumulative_amount,
         trace_root_bytes=trace_root_bytes,
         response_hash_bytes=response_hash_bytes,
+    )
+    return ed25519_verify(client_pk_bytes, preimage, sig_bytes)
+
+
+def ed25519_verify_voucher_v2(
+    client_pk_bytes: bytes,
+    network_id_bytes: bytes,
+    channel_contract_id_32: bytes,
+    channel_id: int,
+    voucher_seq: int,
+    cumulative_tokens: int,
+    cumulative_amount: int,
+    trace_root_bytes: bytes,
+    response_hash_bytes: bytes,
+    sig_bytes: bytes,
+) -> bool:
+    if len(client_pk_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    preimage = build_voucher_preimage_v2(
+        network_id_bytes=network_id_bytes,
+        channel_contract_id_32=channel_contract_id_32,
+        channel_id=channel_id,
+        voucher_seq=voucher_seq,
+        cumulative_tokens=cumulative_tokens,
+        cumulative_amount=cumulative_amount,
+        trace_root_bytes=trace_root_bytes,
+        response_hash_bytes=response_hash_bytes,
+    )
+    return ed25519_verify(client_pk_bytes, preimage, sig_bytes)
+
+
+def ed25519_verify_voucher_for_version(
+    *,
+    voucher_version: int,
+    client_pk_bytes: bytes,
+    channel_id: int,
+    voucher_seq: int,
+    cumulative_tokens: int,
+    cumulative_amount: int,
+    trace_root_bytes: bytes,
+    response_hash_bytes: bytes,
+    sig_bytes: bytes,
+    network_id_bytes: Optional[bytes] = None,
+    channel_contract_id: Optional[str] = None,
+    channel_contract_id_32: Optional[bytes] = None,
+) -> bool:
+    if len(client_pk_bytes) != 32 or len(sig_bytes) != 64:
+        return False
+    preimage = build_voucher_preimage_for_version(
+        voucher_version=voucher_version,
+        channel_id=channel_id,
+        voucher_seq=voucher_seq,
+        cumulative_tokens=cumulative_tokens,
+        cumulative_amount=cumulative_amount,
+        trace_root_bytes=trace_root_bytes,
+        response_hash_bytes=response_hash_bytes,
+        network_id_bytes=network_id_bytes,
+        channel_contract_id=channel_contract_id,
+        channel_contract_id_32=channel_contract_id_32,
     )
     return ed25519_verify(client_pk_bytes, preimage, sig_bytes)
 
@@ -554,6 +727,33 @@ _CHANNEL_STATUS_NAMES = {
     3: "VoidedFraudRefund",
     4: "ExpiredRefunded",
 }
+
+_CHANNEL_TIER_NAMES = {
+    0: CHANNEL_TIER_OPML_VERIFIED,
+    1: CHANNEL_TIER_UNVERIFIED_RELAY,
+}
+
+
+def normalize_channel_tier(raw: Any) -> str:
+    """Normalize Soroban `ChannelTier` XDR or string into canonical snake_case tier name."""
+    if raw is None:
+        return CHANNEL_TIER_OPML_VERIFIED
+    if isinstance(raw, int):
+        return _CHANNEL_TIER_NAMES.get(raw, f"unknown({raw})")
+    if isinstance(raw, list) and raw:
+        raw = raw[0]
+    cleaned = str(raw).strip()
+    lower = cleaned.lower()
+    if lower in ("opmlverified", "opml_verified", "0"):
+        return CHANNEL_TIER_OPML_VERIFIED
+    if lower in ("unverifiedrelay", "unverified_relay", "1"):
+        return CHANNEL_TIER_UNVERIFIED_RELAY
+    return cleaned or CHANNEL_TIER_OPML_VERIFIED
+
+
+def decode_stellar_contract_id_32(contract_id: str) -> bytes:
+    """Decode a Soroban `C...` StrKey contract address into its verified 32-byte contract hash."""
+    return decode_strkey(contract_id, _STRKEY_VERSION_CONTRACT)
 
 
 def _crc16_xmodem(data: bytes) -> int:
@@ -715,6 +915,7 @@ class OnChainChannelRecord:
     expiry_ledger: int
     status: str  # "Open" | "ClosingPending" | "SettledHonest" | "VoidedFraudRefund" | "ExpiredRefunded"
     latest_ledger: int = 0
+    tier: str = CHANNEL_TIER_OPML_VERIFIED  # "opml_verified" | "unverified_relay"
 
 
 def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnChainChannelRecord:
@@ -741,6 +942,9 @@ def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnC
     else:
         status_str = str(raw_status or "Unknown")
 
+    # Backward-compatible decode: v1 deployed channels lack `tier` -> default OpmlVerified.
+    tier_str = normalize_channel_tier(val.get("tier"))
+
     return OnChainChannelRecord(
         channel_id=int(val["channel_id"]),
         client=str(val["client"]),
@@ -752,6 +956,7 @@ def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnC
         expiry_ledger=int(val["expiry_ledger"]),
         status=status_str,
         latest_ledger=int(latest_ledger),
+        tier=tier_str,
     )
 
 
@@ -828,6 +1033,7 @@ class SorobanChannelVerifier:
         expected_client_pk_hex: str,
         min_price_per_token: int,
         expected_model_slot: Optional[int] = None,
+        expected_tier: Optional[str] = None,
         force_refresh: bool = False,
         expiry_margin_ledgers: int = EXPIRY_MARGIN_LEDGERS,
     ) -> OnChainChannelRecord:
@@ -872,6 +1078,15 @@ class SorobanChannelVerifier:
                 f"On-chain channel #{channel_id} model_slot ({record.model_slot}) "
                 f"does not match gateway slot ({expected_model_slot}).",
             )
+        if expected_tier is not None:
+            want_tier = normalize_channel_tier(expected_tier)
+            got_tier = normalize_channel_tier(record.tier)
+            if got_tier != want_tier:
+                raise OnChainVerificationError(
+                    400,
+                    f"On-chain channel #{channel_id} tier ({got_tier}) "
+                    f"does not match gateway tier ({want_tier}).",
+                )
         if record.price_per_token_stroops < min_price_per_token:
             raise OnChainVerificationError(
                 400,

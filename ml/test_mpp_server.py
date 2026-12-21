@@ -95,16 +95,26 @@ def sign_mpp_voucher(
     cumulative_amount_stroops: int,
     trace_root_hex: str,
     response_hash_hex: str,
+    *,
+    voucher_version: Optional[int] = None,
+    network_passphrase: Optional[str] = None,
+    channel_contract_id: Optional[str] = None,
 ) -> bytes:
-    preimage = srv.build_voucher_preimage(
+    ver = srv.configured_voucher_version() if voucher_version is None else voucher_version
+    passphrase = srv.configured_network_passphrase() if network_passphrase is None else network_passphrase
+    contract_id = srv._channel_contract_id() if channel_contract_id is None else channel_contract_id
+    preimage = srv.build_voucher_preimage_for_version(
+        voucher_version=ver,
         channel_id=channel_id,
         voucher_seq=voucher_seq,
         cumulative_tokens=cumulative_tokens,
         cumulative_amount=cumulative_amount_stroops,
         trace_root_bytes=bytes.fromhex(trace_root_hex),
         response_hash_bytes=bytes.fromhex(response_hash_hex),
+        network_id_bytes=srv.network_id_from_passphrase(passphrase),
+        channel_contract_id=contract_id,
     )
-    assert len(preimage) == 120
+    assert len(preimage) == (184 if ver == 2 else 120)
     return ed25519_sign(seed32, preimage)
 
 
@@ -731,9 +741,14 @@ def test_tool_calling_context_and_canonical_hash(client: TestClient) -> None:
     assert bundle1["response_hash"] == rec1["response_hash"]
 
     # Sign and post final voucher for Turn 1
-    pre1 = srv.build_voucher_preimage(
-        ch_id, 1, rec1["channel_cumulative_tokens"], rec1["channel_cumulative_amount_stroops"],
-        bytes.fromhex(rec1["trace_root"]), bytes.fromhex(rec1["response_hash"]),
+    sig1 = sign_mpp_voucher(
+        seed,
+        ch_id,
+        1,
+        rec1["channel_cumulative_tokens"],
+        rec1["channel_cumulative_amount_stroops"],
+        rec1["trace_root"],
+        rec1["response_hash"],
     )
     v1 = client.post(
         "/api/mpp/voucher",
@@ -745,7 +760,7 @@ def test_tool_calling_context_and_canonical_hash(client: TestClient) -> None:
             "cumulative_amount_stroops": rec1["channel_cumulative_amount_stroops"],
             "trace_root_hex": rec1["trace_root"],
             "response_hash_hex": rec1["response_hash"],
-            "client_sig_hex": ed25519_sign(seed, pre1).hex(),
+            "client_sig_hex": sig1.hex(),
         },
     )
     assert v1.status_code == 200
@@ -1656,6 +1671,268 @@ def test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement(_client: TestCli
     assert safe.parent == bs_vllm_ext._acts_dir()
 
 
+def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestClient) -> None:
+    """Verify exact 184B BTSR_MPP_VOUCH_2 vector parity, cross-network/contract rejection, v1 fallback, and tier guard."""
+    import mpp_wire as wire
+
+    # 1. Verbatim byte-for-byte parity with contracts/mpp-stream-channel Wave 2 Rust test vector (#67)
+    net_id = wire.network_id_from_passphrase("Test SDF Network ; September 2015")
+    assert net_id.hex() == "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472"
+    contract_32 = wire.decode_stellar_contract_id_32("CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH")
+    assert contract_32.hex() == "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77"
+    preimage_v2 = wire.build_voucher_preimage_v2(
+        network_id_bytes=net_id,
+        channel_contract_id_32=contract_32,
+        channel_id=7,
+        voucher_seq=42,
+        cumulative_tokens=128,
+        cumulative_amount=25_600_000,
+        trace_root_bytes=bytes([0xAA]) * 32,
+        response_hash_bytes=bytes([0x55]) * 32,
+    )
+    assert len(preimage_v2) == 184
+    expected_hex = (
+        "425453525f4d50505f564f5543485f32"
+        "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472"
+        "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77"
+        "0000000000000007000000000000002a00000000000000800000000000000000000000000186a000"
+        + ("aa" * 32)
+        + ("55" * 32)
+    )
+    assert preimage_v2.hex() == expected_hex
+
+    # 2. /api/mpp/info and 402 advertise voucher_version=2, network_id_hex, channel_tier, settlement_mode
+    info = client.get("/api/mpp/info").json()
+    assert info["voucher_version"] == 2
+    assert info["network_passphrase"] == "Test SDF Network ; September 2015"
+    assert info["network_id_hex"] == net_id.hex()
+    assert info["channel_tier"] == "opml_verified"
+    assert info["settlement_mode"] == "opml_judge_v2"
+    r402 = client.post("/api/mpp/stream", json={"prompt": "Probe v2"})
+    assert r402.status_code == 402
+    assert 'voucher_version="2"' in r402.headers.get("www-authenticate", "")
+    ch402 = r402.json()["mpp_challenge"]
+    assert ch402["voucher_version"] == 2
+    assert ch402["network_id_hex"] == net_id.hex()
+    assert ch402["channel_tier"] == "opml_verified"
+    assert ch402["settlement_mode"] == "opml_judge_v2"
+
+    # 3. Cross-version (v1), cross-network (Mainnet), and cross-contract vouchers rejected with 401
+    seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-v2-domain-sep").digest())
+    ch_id = 970
+    with client.stream(
+        "POST",
+        "/api/mpp/stream",
+        json={
+            "prompt": "Domain sep test",
+            "channel_id": ch_id,
+            "client_ed25519_pk_hex": pk.hex(),
+            "deposit_stroops": 50_000,
+            "max_new_tokens": 6,
+        },
+    ) as resp:
+        ev = parse_sse_events(resp)
+    rec = [d for e, d in ev if e == "receipt"][0]
+    base_v = {
+        "stream_id": rec["stream_id"],
+        "channel_id": ch_id,
+        "voucher_seq": 1,
+        "cumulative_tokens": rec["channel_cumulative_tokens"],
+        "cumulative_amount_stroops": rec["channel_cumulative_amount_stroops"],
+        "trace_root_hex": rec["trace_root"],
+        "response_hash_hex": rec["response_hash"],
+    }
+    # v1 (120B) signature rejected by v2 gateway
+    sig_v1 = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=1)
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": sig_v1.hex()}).status_code == 401
+    # Mainnet v2 signature rejected by Testnet gateway
+    sig_mainnet = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2, network_passphrase="Public Global Stellar Network ; September 2015")
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": sig_mainnet.hex()}).status_code == 401
+    # Wrong contract v2 signature rejected
+    sig_wrong_contract = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2, channel_contract_id="CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2")
+    assert client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": sig_wrong_contract.hex()}).status_code == 401
+    # Matching Testnet v2 signature accepted
+    sig_v2_ok = sign_mpp_voucher(seed, ch_id, 1, base_v["cumulative_tokens"], base_v["cumulative_amount_stroops"], rec["trace_root"], rec["response_hash"], voucher_version=2)
+    r_ok = client.post("/api/mpp/voucher", json={**base_v, "client_sig_hex": sig_v2_ok.hex()})
+    assert r_ok.status_code == 200 and r_ok.json()["voucher_version"] == 2
+
+    # 4. MPP_VOUCHER_VERSION=1 backward compatibility: rejects v2, accepts v1
+    with patch.dict(os.environ, {"MPP_VOUCHER_VERSION": "1"}):
+        assert client.get("/api/mpp/info").json()["voucher_version"] == 1
+        ch_id_v1 = 971
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "prompt": "v1 compat",
+                "channel_id": ch_id_v1,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "max_new_tokens": 4,
+            },
+        ) as resp:
+            ev1 = parse_sse_events(resp)
+        rec1 = [d for e, d in ev1 if e == "receipt"][0]
+        b1 = {
+            "stream_id": rec1["stream_id"],
+            "channel_id": ch_id_v1,
+            "voucher_seq": 1,
+            "cumulative_tokens": rec1["channel_cumulative_tokens"],
+            "cumulative_amount_stroops": rec1["channel_cumulative_amount_stroops"],
+            "trace_root_hex": rec1["trace_root"],
+            "response_hash_hex": rec1["response_hash"],
+        }
+        s_v2 = sign_mpp_voucher(seed, ch_id_v1, 1, b1["cumulative_tokens"], b1["cumulative_amount_stroops"], rec1["trace_root"], rec1["response_hash"], voucher_version=2)
+        assert client.post("/api/mpp/voucher", json={**b1, "client_sig_hex": s_v2.hex()}).status_code == 401
+        s_v1 = sign_mpp_voucher(seed, ch_id_v1, 1, b1["cumulative_tokens"], b1["cumulative_amount_stroops"], rec1["trace_root"], rec1["response_hash"], voucher_version=1)
+        r1_ok = client.post("/api/mpp/voucher", json={**b1, "client_sig_hex": s_v1.hex()})
+        assert r1_ok.status_code == 200 and r1_ok.json()["voucher_version"] == 1
+
+    # 5. Tier A on-chain verifier rejects UnverifiedRelay channels (HTTP 400)
+    relay_record = wire.OnChainChannelRecord(
+        channel_id=972,
+        client="GCLIENT",
+        client_ed25519_pk_hex=pk.hex(),
+        provider=srv._provider_address(),
+        model_slot=3,
+        deposit_stroops=50_000,
+        price_per_token_stroops=1000,
+        status="Open",
+        expiry_ledger=9_999_999,
+        latest_ledger=1_000,
+        tier=wire.CHANNEL_TIER_UNVERIFIED_RELAY,
+    )
+    verifier = wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: relay_record)
+    try:
+        verifier.get_verified_channel(
+            channel_id=972,
+            contract_id=srv._channel_contract_id(),
+            expected_provider=srv._provider_address(),
+            expected_client_pk_hex=pk.hex(),
+            min_price_per_token=1000,
+            expected_model_slot=3,
+            expected_tier=wire.CHANNEL_TIER_OPML_VERIFIED,
+        )
+        raise AssertionError("Expected Tier A verifier to reject UnverifiedRelay channel")
+    except wire.OnChainVerificationError as exc:
+        assert exc.status_code == 400 and "tier" in exc.detail.lower()
+
+
+def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
+    """Verify Slot #4 (40L x d=5120, non-power-of-2 depth 18/6/13) Poseidon2 proofs and Colab supervisor config."""
+    import importlib.util
+    import numpy as np
+
+    # 1. resolve_tier_a_model_config resolves Slot #4 preset and custom env overrides
+    s4 = srv.resolve_tier_a_model_config({"MPP_MODEL_SLOT": "4"})
+    assert s4.model_slot == 4
+    assert s4.display_model_id == "huihui-ai/Huihui-Qwen3-14B-abliterated-v2"
+    assert s4.num_layers == 40 and s4.d_model == 5120
+    assert s4.weight_tree_depth == 18 and s4.trace_tree_depth == 6 and s4.output_tree_depth == 13
+    assert s4.expected_weights_root == "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347"
+
+    custom = srv.resolve_tier_a_model_config({
+        "MPP_MODEL_SLOT": "7",
+        "MPP_MODEL_ID": "org/custom-8b",
+        "MPP_NUM_LAYERS": "32",
+        "MPP_D_MODEL": "4096",
+        "MPP_QUANT_SCHEME": "2",
+        "MPP_WEIGHTS_ROOT": "ab" * 32,
+    })
+    assert custom.model_slot == 7 and custom.num_layers == 32 and custom.d_model == 4096
+    assert custom.weight_tree_depth == 17 and custom.trace_tree_depth == 5 and custom.output_tree_depth == 12
+
+    # 2. Verify _hash_trace_layer_worker pads non-power-of-2 d_model=5120 to exact depth 13
+    out_empties = srv._compute_empty_hashes(13)
+    y_vec = np.arange(5120, dtype=np.int32)
+    qx = np.ones(5120, dtype=np.int8)
+    l_idx, in_h, out_root, l_leaf = srv._hash_trace_layer_worker((12, 1024, qx.tobytes(), y_vec, 13, out_empties))
+    assert l_idx == 12 and len(in_h) == 32 and len(out_root) == 32 and len(l_leaf) == 32
+
+    # 3. Live runtime reconfigure to Slot #4 -> /api/mpp/info + tampered 40L x 5120 dispute bundle at L29 R4120
+    orig_cfg = srv.runtime.model_cfg
+    try:
+        srv.runtime.reconfigure(s4)
+        info4 = client.get("/api/mpp/info").json()
+        assert info4["model_slot"] == 4
+        assert info4["model_id"] == "huihui-ai/Huihui-Qwen3-14B-abliterated-v2"
+        assert info4["num_layers"] == 40 and info4["d_model"] == 5120
+
+        _, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-slot4-buyer").digest())
+        with client.stream(
+            "POST",
+            "/api/mpp/stream",
+            json={
+                "prompt": "Slot 4 fraud proof test",
+                "channel_id": 980,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 50_000,
+                "max_new_tokens": 4,
+                "simulate_fraud": True,
+                "fraud_layer": 29,
+                "fraud_row": 4120,
+                "fraud_delta_q10": 500,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            ev = parse_sse_events(resp)
+        rec = [d for e, d in ev if e == "receipt"][0]
+        assert rec["model_slot"] == 4
+        bundle = client.get(f"/api/mpp/dispute-bundle/{rec['stream_id']}").json()
+        assert bundle["num_layers"] == 40 and bundle["d_model"] == 5120
+        fp = bundle["fraud_proof"]
+        assert len(fp["weight_proof"]) == 18
+        assert len(fp["trace_layer_proof"]) == 6
+        assert len(fp["output_row_proof"]) == 13
+        w_bytes = bytes.fromhex(fp["weight_row_hex"])
+        x_bytes = bytes.fromhex(fp["input_qx_hex"])
+        assert len(w_bytes) == 5120 and len(x_bytes) == 5120
+        weight_leaf = p2_leaf(struct.pack("<HHHBi", 29, 4120, 5120, 1, fp["eff_scale"]) + w_bytes)
+        assert verify_merkle_proof(
+            bytes.fromhex(bundle["weights_root"]),
+            weight_leaf,
+            29 * 5120 + 4120,
+            [bytes.fromhex(h) for h in fp["weight_proof"]],
+        )
+        out_root_b = bytes.fromhex(fp["output_rows_root"])
+        out_leaf = p2_leaf(struct.pack("<Hi", 4120, fp["claimed_y_q10"]))
+        assert verify_merkle_proof(
+            out_root_b,
+            out_leaf,
+            4120,
+            [bytes.fromhex(h) for h in fp["output_row_proof"]],
+        )
+    finally:
+        srv.runtime.reconfigure(orig_cfg)
+
+    # 4. Verify scripts/colab_qwen3_gateway.py resolves Slot #4 preset and compiles generated scripts
+    gw_script = ML_DIR.parent / "scripts" / "colab_qwen3_gateway.py"
+    spec = importlib.util.spec_from_file_location("colab_qwen3_gateway_slot4", gw_script)
+    assert spec and spec.loader
+    gw_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gw_mod)
+    parsed = gw_mod.build_parser().parse_args(["up", "--model-slot", "4", "--gpu", "A100", "--no-supervise"])
+    cfg4 = gw_mod.resolve_slot_settings(parsed)
+    assert cfg4["model_slot"] == 4 and cfg4["num_layers"] == 40 and cfg4["d_model"] == 5120
+    assert cfg4["cache_prefix"] == "qwen14b"
+    setup_src = gw_mod._build_setup_and_cache_script(
+        cfg4["model_id"], cfg4["expected_root"],
+        num_layers=cfg4["num_layers"], d_model=cfg4["d_model"], cache_prefix=cfg4["cache_prefix"],
+    )
+    compile(setup_src, "<slot4_setup>", "exec")
+    assert "WEIGHT_TREE_DEPTH = 18" in setup_src
+    boot_src = gw_mod._build_boot_script(
+        model_id=cfg4["model_id"], max_model_len=32768, tool_call_parser="hermes",
+        use_named_tunnel=True, channel_contract_id=gw_mod.DEFAULT_CHANNEL_CONTRACT_ID,
+        opml_judge_v2_id=gw_mod.DEFAULT_OPML_JUDGE_V2_ID, provider_address=gw_mod.DEFAULT_PROVIDER_ADDRESS,
+        price_stroops="1000", model_slot=4, display_model_id=cfg4["display_model_id"],
+        num_layers=40, d_model=5120, cache_prefix="qwen14b", expected_root=cfg4["expected_root"],
+    )
+    compile(boot_src, "<slot4_boot>", "exec")
+    assert 'env["MPP_MODEL_SLOT"] = str(4)' in boot_src
+    assert 'env["MPP_VOUCHER_VERSION"]' in boot_src
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -1672,6 +1949,8 @@ def main() -> int:
         ("live_mode_onchain_admission_strict_cadence_and_signed_topup", test_live_mode_onchain_admission_strict_cadence_and_signed_topup),
         ("body_size_limit_bounded_registry_cors_and_sanitization", test_body_size_limit_bounded_registry_cors_and_sanitization),
         ("q31_no_int64_overflow_and_bs_vllm_ext_path_confinement", test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement),
+        ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
+        ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

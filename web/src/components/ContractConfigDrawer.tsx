@@ -1,8 +1,10 @@
 import { useState } from "react";
 import {
   DEFAULT_CONTRACT_CONFIG as defaults,
+  isExternalProviderMode,
   isValidContractId,
   isValidEndpointUrl,
+  isValidPublicKey,
   stellarLabContractUrl,
   type UrlConfigOverrides,
 } from "../config/contracts";
@@ -25,7 +27,12 @@ interface Props {
 
 type Field = Exclude<
   keyof ContractConfig,
-  "networkPassphrase" | "friendbotUrl" | "deepseekWeightsRoot" | "modelEndpoints" | "selectedRelayModel"
+  | "networkPassphrase"
+  | "friendbotUrl"
+  | "deepseekWeightsRoot"
+  | "modelEndpoints"
+  | "selectedRelayModel"
+  | "providerMode"
 >;
 export function ContractConfigDrawer({
   config,
@@ -93,7 +100,9 @@ export function ContractConfigDrawer({
     if (busy) return;
     const next = { ...draft };
     for (const key of Object.keys(next) as (keyof ContractConfig)[]) {
-      if (key === "modelEndpoints" || key === "selectedRelayModel") continue;
+      if (key === "modelEndpoints" || key === "selectedRelayModel" || key === "providerMode") {
+        continue;
+      }
       const value = String(next[key] ?? "").trim();
       if (
         key === "opmlModelSlot" ||
@@ -106,6 +115,10 @@ export function ContractConfigDrawer({
     next.opmlWorkerUrl = next.opmlWorkerUrl.replace(/\/+$/, "");
     if ([next.opmlWorkerUrl, next.rpcUrl].some((value) => !isValidEndpointUrl(value))) {
       setProblem("Enter an HTTPS URL (or http://localhost for local testing).");
+      return;
+    }
+    if (!isValidPublicKey(next.providerAddress)) {
+      setProblem("Invalid Stellar provider address. Expected a valid G... Ed25519 public key.");
       return;
     }
     const contractKeys = [
@@ -201,6 +214,37 @@ export function ContractConfigDrawer({
           {field("opmlJudgeId", "OpML judge contract", "contract")}
           {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
           {field("opmlModelSlot", "Model slot", "number")}
+          <div className="sc-field">
+            <span>Provider payout mode</span>
+            <div className="sc-choices">
+              <button
+                type="button"
+                aria-pressed={!isExternalProviderMode(draft)}
+                onClick={() => {
+                  setDraft({ ...draft, providerMode: "demo" });
+                  setSaved(false);
+                }}
+              >
+                Demo Testnet signer
+              </button>
+              <button
+                type="button"
+                aria-pressed={isExternalProviderMode(draft)}
+                onClick={() => {
+                  setDraft({ ...draft, providerMode: "external" });
+                  setSaved(false);
+                }}
+              >
+                External provider
+              </button>
+            </div>
+            <p className="sc-small">
+              {isExternalProviderMode(draft)
+                ? "External mode verifies the gateway’s advertised provider_address against the Stellar G... address below and routes funds directly to that provider."
+                : "Demo Testnet mode uses a browser-funded ephemeral provider keypair so you can run full open/dispute/settle flows in 1 click without a hot wallet."}
+            </p>
+          </div>
+          {field("providerAddress", "External provider address (G…)", "text")}
           <p className="sc-small">
             Use the model picker to switch registered slots (such as Slot #3 for Qwen3 30B-A3B or
             Slot #4 for Qwen3 14B Abliterated) or set per-model provider URLs.

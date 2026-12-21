@@ -1,13 +1,7 @@
-import { Keypair, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
-import {
-  getAddress as freighterGetAddress,
-  getNetwork as freighterGetNetwork,
-  isConnected as freighterIsConnected,
-  requestAccess as freighterRequestAccess,
-  signTransaction as freighterSignTransaction,
-} from "@stellar/freighter-api";
+import type { Keypair } from "@stellar/stellar-sdk";
 import { DEFAULT_NETWORK_PASSPHRASE, formatBalanceXlm } from "../config/contracts";
 import type { ContractConfig, WalletSigner } from "../types/soroban";
+import { loadFreighterApi, loadStellarSdk } from "./stellarSdk";
 
 const SESSION_SECRET_STORAGE_KEY = "bitsoroban_testnet_session_secret_v1";
 const PROVIDER_DEMO_SECRET_STORAGE_KEY =
@@ -104,6 +98,7 @@ async function unsealSecret(blob: string, scope: string, wrapKey: CryptoKey): Pr
 }
 
 async function loadOrCreateEncryptedKeypair(storageKey: string): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
   let raw: string | null = null;
   try {
     raw = window.localStorage.getItem(storageKey);
@@ -156,6 +151,7 @@ async function loadOrCreateEncryptedKeypair(storageKey: string): Promise<Keypair
 }
 
 async function rotateEncryptedKeypair(storageKey: string): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
   const fresh = Keypair.random();
   try {
     const wrapKey = await getOrCreateWrapKey();
@@ -186,19 +182,25 @@ export async function initBrowserKeypairs(): Promise<{
   } catch {
     // Ignore restricted storage modes
   }
-  const [session, provider] = await Promise.all([
-    loadOrCreateEncryptedKeypair(SESSION_SECRET_STORAGE_KEY),
-    loadOrCreateEncryptedKeypair(PROVIDER_DEMO_SECRET_STORAGE_KEY),
+  const [{ Keypair }, [session, provider]] = await Promise.all([
+    loadStellarSdk(),
+    Promise.all([
+      loadOrCreateEncryptedKeypair(SESSION_SECRET_STORAGE_KEY),
+      loadOrCreateEncryptedKeypair(PROVIDER_DEMO_SECRET_STORAGE_KEY),
+    ]),
   ]);
   memorySessionKeypair = session;
   memoryProviderKeypair = provider;
-  const voucher = getOrCreateVarialVoucherKeypair();
+  if (!memoryVarialVoucherKeypair) {
+    memoryVarialVoucherKeypair = Keypair.random();
+  }
+  const voucher = memoryVarialVoucherKeypair;
   return { session, provider, voucher };
 }
 
 export function getOrCreateSessionKeypair(): Keypair {
   if (!memorySessionKeypair) {
-    memorySessionKeypair = Keypair.random();
+    throw new Error("Session keypair requested before initBrowserKeypairs() completed.");
   }
   return memorySessionKeypair;
 }
@@ -209,16 +211,6 @@ export async function rotateSessionKeypair(): Promise<Keypair> {
   return kp;
 }
 
-export function regenerateSessionKeypair(): Keypair {
-  const kp = Keypair.random();
-  memorySessionKeypair = kp;
-  void getOrCreateWrapKey()
-    .then((wrapKey) => sealSecret(kp.secret(), SESSION_SECRET_STORAGE_KEY, wrapKey))
-    .then((sealed) => window.localStorage.setItem(SESSION_SECRET_STORAGE_KEY, sealed))
-    .catch(() => undefined);
-  return kp;
-}
-
 /**
  * Ephemeral Ed25519 Voucher Keypair bound as `client_ed25519_pk` when a user connects via
  * Varial (Freighter). Held strictly in JS memory (never written to sessionStorage/localStorage)
@@ -226,12 +218,13 @@ export function regenerateSessionKeypair(): Keypair {
  */
 export function getOrCreateVarialVoucherKeypair(): Keypair {
   if (!memoryVarialVoucherKeypair) {
-    memoryVarialVoucherKeypair = Keypair.random();
+    throw new Error("Voucher keypair requested before initBrowserKeypairs() completed.");
   }
   return memoryVarialVoucherKeypair;
 }
 
-export function regenerateVarialVoucherKeypair(): Keypair {
+export async function regenerateVarialVoucherKeypair(): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
   memoryVarialVoucherKeypair = Keypair.random();
   return memoryVarialVoucherKeypair;
 }
@@ -244,18 +237,14 @@ export function regenerateVarialVoucherKeypair(): Keypair {
  */
 export function getOrCreateProviderDemoKeypair(): Keypair {
   if (!memoryProviderKeypair) {
-    memoryProviderKeypair = Keypair.random();
+    throw new Error("Provider demo keypair requested before initBrowserKeypairs() completed.");
   }
   return memoryProviderKeypair;
 }
 
-export function regenerateProviderDemoKeypair(): Keypair {
-  const kp = Keypair.random();
+export async function regenerateProviderDemoKeypair(): Promise<Keypair> {
+  const kp = await rotateEncryptedKeypair(PROVIDER_DEMO_SECRET_STORAGE_KEY);
   memoryProviderKeypair = kp;
-  void getOrCreateWrapKey()
-    .then((wrapKey) => sealSecret(kp.secret(), PROVIDER_DEMO_SECRET_STORAGE_KEY, wrapKey))
-    .then((sealed) => window.localStorage.setItem(PROVIDER_DEMO_SECRET_STORAGE_KEY, sealed))
-    .catch(() => undefined);
   return kp;
 }
 
@@ -269,6 +258,7 @@ export async function fetchAccountBalance(
   address: string,
   rpcUrl: string,
 ): Promise<BalanceQueryResult> {
+  const { rpc } = await loadStellarSdk();
   const server = new rpc.Server(rpcUrl);
   try {
     const entry = await server.getAccountEntry(address);
@@ -331,6 +321,7 @@ export function createSessionSigner(keypair: Keypair): WalletSigner {
       if (networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
         throw new Error("Refusing to sign with browser session key outside Stellar Testnet.");
       }
+      const { TransactionBuilder } = await loadStellarSdk();
       const tx = TransactionBuilder.fromXDR(txXdr, networkPassphrase);
       tx.sign(keypair);
       return tx.toXDR();
@@ -352,7 +343,8 @@ export async function verifyFreighterStatus(
     return { connected: false, addressMatch: false, networkMatch: false, network: null };
   }
   try {
-    const [addrRes, net] = await Promise.all([freighterGetAddress(), freighterGetNetwork()]);
+    const freighter = await loadFreighterApi();
+    const [addrRes, net] = await Promise.all([freighter.getAddress(), freighter.getNetwork()]);
     const network = net.network || null;
     const networkMatch = net.networkPassphrase === expectedPassphrase;
     const addressMatch = Boolean(addrRes.address && addrRes.address === expectedAddress);
@@ -364,7 +356,8 @@ export async function verifyFreighterStatus(
 
 export async function detectFreighter(): Promise<boolean> {
   try {
-    const res = await freighterIsConnected();
+    const freighter = await loadFreighterApi();
+    const res = await freighter.isConnected();
     return Boolean(res?.isConnected && !res?.error);
   } catch {
     return false;
@@ -383,7 +376,8 @@ export async function connectFreighter(expectedPassphrase: string): Promise<{
     );
   }
 
-  const access = await freighterRequestAccess();
+  const freighter = await loadFreighterApi();
+  const access = await freighter.requestAccess();
   if (access.error) {
     const msg =
       typeof access.error === "string"
@@ -394,14 +388,14 @@ export async function connectFreighter(expectedPassphrase: string): Promise<{
 
   let address = access.address;
   if (!address) {
-    const addrRes = await freighterGetAddress();
+    const addrRes = await freighter.getAddress();
     address = addrRes.address;
   }
   if (!address) {
     throw new Error("Varial (Freighter) did not return a Stellar account address.");
   }
 
-  const net = await freighterGetNetwork();
+  const net = await freighter.getNetwork();
   const network = net.network || "UNKNOWN";
   const networkMatch = net.networkPassphrase === expectedPassphrase;
 
@@ -413,7 +407,8 @@ export function createFreighterSigner(address: string): WalletSigner {
     mode: "freighter",
     address,
     signTransactionXdr: async (txXdr: string, networkPassphrase: string) => {
-      const res = await freighterSignTransaction(txXdr, {
+      const freighter = await loadFreighterApi();
+      const res = await freighter.signTransaction(txXdr, {
         networkPassphrase,
         address,
       });

@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field, field_validator
 import poseidon2_bn254 as p2
 from mpp_wire import (
     BoundedRegistry,
+    CHANNEL_TIER_OPML_VERIFIED,
     DEFAULT_MAX_CHANNELS,
     DEFAULT_MAX_STREAMS,
     DEFAULT_MPP_CHANNEL_ID,
@@ -64,6 +65,7 @@ from mpp_wire import (
     RESPONSE_V2_DOMAIN_TAG,
     SorobanChannelVerifier,
     VOUCHER_DOMAIN_TAG,
+    VOUCHER_V2_DOMAIN_TAG,
     _ED_B,
     _ED_L,
     _ED_P,
@@ -71,12 +73,19 @@ from mpp_wire import (
     _ed_scalar_mul,
     build_topup_preimage,
     build_voucher_preimage,
+    build_voucher_preimage_for_version,
+    build_voucher_preimage_v2,
     compute_canonical_response_hash,
+    configured_network_passphrase,
+    configured_voucher_version,
     cors_middleware_kwargs,
+    decode_stellar_contract_id_32,
     ed25519_verify,
     ed25519_verify_voucher,
+    ed25519_verify_voucher_for_version,
     format_sse as _format_sse,
     mock_stream_tool_deltas as _mock_stream_tool_deltas,
+    network_id_from_passphrase,
     parse_fixed_hex,
     sanitize_public_error,
     should_mock_tool_call as _should_mock_tool_call,
@@ -84,21 +93,127 @@ from mpp_wire import (
 )
 
 # ---------------------------------------------------------------------------
-# Constants (matching Stellar Testnet `opml-judge` v2 Model Slot 3 & `mpp-stream-channel`)
+# Configurable Tier A Model Slots (Slot #3 Qwen3-30B-A3B & Slot #4 Qwen3-14B)
 # ---------------------------------------------------------------------------
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-VLLM_MODEL_ID = "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
-DISPLAY_MODEL_ID = "Qwen/Qwen3-30B-A3B-Instruct-2507"
-MODEL_SLOT = 3
-NUM_LAYERS = 48
-D_MODEL = 2048
-QUANT_INT8 = 1
 SCALE_SHIFT_Q31 = 31
 
-WEIGHT_TREE_DEPTH = 17  # 2^17 = 131,072 >= 48 * 2048 = 98,304
-TRACE_TREE_DEPTH = 6    # 2^6 = 64 >= 48
-OUTPUT_TREE_DEPTH = 11  # 2^11 = 2,048 == 2,048
+
+@dataclass(frozen=True)
+class TierAModelConfig:
+    model_slot: int
+    display_model_id: str
+    vllm_model_id: str
+    num_layers: int
+    d_model: int
+    quant_scheme: int
+    cache_prefix: str
+    gpu_engine_label: str
+    expected_weights_root: str = ""
+    disable_thinking: bool = False
+
+    @property
+    def weight_tree_depth(self) -> int:
+        return max(1, (self.num_layers * self.d_model - 1).bit_length())
+
+    @property
+    def trace_tree_depth(self) -> int:
+        return max(1, (self.num_layers - 1).bit_length())
+
+    @property
+    def output_tree_depth(self) -> int:
+        return max(1, (self.d_model - 1).bit_length())
+
+
+TIER_A_SLOT_PRESETS: Dict[int, TierAModelConfig] = {
+    3: TierAModelConfig(
+        model_slot=3,
+        display_model_id="Qwen/Qwen3-30B-A3B-Instruct-2507",
+        vllm_model_id="stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ",
+        num_layers=48,
+        d_model=2048,
+        quant_scheme=1,
+        cache_prefix="qwen30b",
+        gpu_engine_label="vLLM Marlin MoE",
+        expected_weights_root="1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
+    ),
+    4: TierAModelConfig(
+        model_slot=4,
+        display_model_id="huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+        vllm_model_id="huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+        num_layers=40,
+        d_model=5120,
+        quant_scheme=1,
+        cache_prefix="qwen14b",
+        gpu_engine_label="vLLM FP8 Dense",
+        expected_weights_root="2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
+    ),
+}
+
+
+def resolve_tier_a_model_config(env: Optional[Dict[str, str]] = None) -> TierAModelConfig:
+    """Resolve Tier A OpML model geometry from `MPP_*` or `STARCAST_*` env vars + slot presets."""
+    src = os.environ if env is None else env
+
+    def _get(*keys: str) -> str:
+        for k in keys:
+            v = src.get(k, "").strip()
+            if v:
+                return v
+        return ""
+
+    slot_raw = _get("MPP_MODEL_SLOT", "STARCAST_MODEL_SLOT")
+    slot = int(slot_raw) if slot_raw else 3
+    preset = TIER_A_SLOT_PRESETS.get(slot, TIER_A_SLOT_PRESETS[3])
+
+    display_model_id = _get("MPP_MODEL_ID", "STARCAST_DISPLAY_MODEL_ID") or preset.display_model_id
+    vllm_model_id = _get("MPP_VLLM_MODEL_ID", "STARCAST_VLLM_MODEL_ID") or (
+        display_model_id
+        if (_get("MPP_MODEL_ID") and slot not in TIER_A_SLOT_PRESETS)
+        else preset.vllm_model_id
+    )
+    num_layers = int(_get("MPP_NUM_LAYERS", "STARCAST_NUM_LAYERS") or preset.num_layers)
+    d_model = int(_get("MPP_D_MODEL", "STARCAST_D_MODEL") or preset.d_model)
+    quant_scheme = int(_get("MPP_QUANT_SCHEME", "STARCAST_QUANT_SCHEME") or preset.quant_scheme)
+    cache_prefix = _get("STARCAST_CACHE_PREFIX", "MPP_CACHE_PREFIX") or (
+        preset.cache_prefix if slot in TIER_A_SLOT_PRESETS else f"slot{slot}"
+    )
+    gpu_engine_label = _get("STARCAST_GPU_ENGINE_LABEL") or preset.gpu_engine_label
+    expected_weights_root = _get("MPP_WEIGHTS_ROOT", "STARCAST_WEIGHTS_ROOT") or (
+        preset.expected_weights_root if slot in TIER_A_SLOT_PRESETS else ""
+    )
+    disable_thinking = _get("STARCAST_DISABLE_THINKING").lower() in ("1", "true", "yes")
+    if num_layers < 1 or d_model < 1:
+        raise ValueError("MPP_NUM_LAYERS and MPP_D_MODEL must be >= 1")
+    return TierAModelConfig(
+        model_slot=slot,
+        display_model_id=display_model_id,
+        vllm_model_id=vllm_model_id,
+        num_layers=num_layers,
+        d_model=d_model,
+        quant_scheme=quant_scheme,
+        cache_prefix=cache_prefix,
+        gpu_engine_label=gpu_engine_label,
+        expected_weights_root=expected_weights_root,
+        disable_thinking=disable_thinking,
+    )
+
+
+DEFAULT_MODEL_CFG = resolve_tier_a_model_config()
+VLLM_MODEL_ID = DEFAULT_MODEL_CFG.vllm_model_id
+DISPLAY_MODEL_ID = DEFAULT_MODEL_CFG.display_model_id
+MODEL_SLOT = DEFAULT_MODEL_CFG.model_slot
+NUM_LAYERS = DEFAULT_MODEL_CFG.num_layers
+D_MODEL = DEFAULT_MODEL_CFG.d_model
+QUANT_INT8 = DEFAULT_MODEL_CFG.quant_scheme
+CACHE_PREFIX = DEFAULT_MODEL_CFG.cache_prefix
+GPU_ENGINE_LABEL = DEFAULT_MODEL_CFG.gpu_engine_label
+DISABLE_THINKING = DEFAULT_MODEL_CFG.disable_thinking
+
+WEIGHT_TREE_DEPTH = DEFAULT_MODEL_CFG.weight_tree_depth  # 17 for 48*2048, 18 for 40*5120
+TRACE_TREE_DEPTH = DEFAULT_MODEL_CFG.trace_tree_depth    # 6 for 48 or 40 layers
+OUTPUT_TREE_DEPTH = DEFAULT_MODEL_CFG.output_tree_depth  # 11 for 2048, 13 for 5120
 
 MAX_NEW_TOKENS_CAP = 4096
 DEFAULT_MAX_MODEL_LEN = 65536
@@ -106,6 +221,8 @@ MIN_COMPLETION_HEADROOM = 64
 TOOLS_PROBE_RETRY_SEC = 10.0
 
 MPP_PRIVACY_TIER = "OPEN_TIER"
+MPP_CHANNEL_TIER = CHANNEL_TIER_OPML_VERIFIED
+MPP_SETTLEMENT_MODE = "opml_judge_v2"
 MPP_PRIVACY_NOTE = (
     "On-chain: hashes only (zero prompts on Stellar). "
     "Host VRAM: plaintext on commodity GPU — use for non-sensitive workloads only."
@@ -116,7 +233,7 @@ CACHE_DIR = pathlib.Path(
     or os.environ.get("BITSOROBAN_CACHE_DIR")
     or "/content/bitsoroban_cache"
 )
-MOCK_DEFAULT_WEIGHT_ROWS = (0, 1, 42, 412, 1024, 2047)
+MOCK_DEFAULT_WEIGHT_ROWS = (0, 1, 42, 412, 1024, 2047, 4120)
 
 
 def _acts_dir() -> pathlib.Path:
@@ -280,16 +397,20 @@ def get_proof_from_levels(levels: List[List[bytes]], depth: int, empties: List[b
     return proof
 
 
-def _hash_trace_layer_worker(args: Tuple[int, int, bytes, np.ndarray]) -> Tuple[int, bytes, bytes, bytes]:
-    layer_idx, max_abs, qx_bytes, y_q10_vec = args
+def _hash_trace_layer_worker(
+    args: Tuple[int, int, bytes, np.ndarray, int, List[bytes]],
+) -> Tuple[int, bytes, bytes, bytes]:
+    layer_idx, max_abs, qx_bytes, y_q10_vec, output_depth, output_empties = args
     pack = struct.pack
     leaf_fn = p2.p2_leaf
     node_fn = p2.p2_node
 
     input_hash = leaf_fn(pack("<Hi", layer_idx, max_abs) + qx_bytes)
     cur = [leaf_fn(pack("<Hi", r, int(y_q10_vec[r]))) for r in range(len(y_q10_vec))]
-    # D_MODEL = 2048 = 2^11 exact power of two!
-    while len(cur) > 1:
+    # Handles both power-of-2 d_model (2048 -> depth 11) and non-power-of-2 d_model (5120 -> depth 13)
+    for lvl in range(output_depth):
+        if len(cur) % 2 == 1:
+            cur.append(output_empties[lvl])
         cur = [node_fn(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
     output_rows_root = cur[0]
     layer_leaf = leaf_fn(pack("<H", layer_idx) + input_hash + output_rows_root)
@@ -330,13 +451,13 @@ class _SparseZeroPoseidonTree:
         return proof
 
 
-def _mock_weight_row(layer_idx: int, row_idx: int) -> Tuple[np.ndarray, int]:
+def _mock_weight_row(layer_idx: int, row_idx: int, d_model: int = D_MODEL, model_slot: int = MODEL_SLOT) -> Tuple[np.ndarray, int]:
     seed = int.from_bytes(
-        hashlib.sha256(f"starcast-slot3-mock-w-{layer_idx}-{row_idx}".encode("ascii")).digest()[:4],
+        hashlib.sha256(f"starcast-slot{model_slot}-mock-w-{layer_idx}-{row_idx}".encode("ascii")).digest()[:4],
         "little",
     )
     rng = np.random.default_rng(seed)
-    w = rng.integers(-127, 128, size=D_MODEL, dtype=np.int8)
+    w = rng.integers(-127, 128, size=d_model, dtype=np.int8)
     scale = 1_048_576 + ((layer_idx * 131 + row_idx * 17) % 65536)
     return w, int(scale)
 
@@ -355,7 +476,7 @@ def _mock_stream_tokens(prompt: str, max_new_tokens: int) -> Tuple[List[str], st
     return list(base), "stop"
 
 
-def _vllm_accepts_tools() -> bool:
+def _vllm_accepts_tools(vllm_model_id: Optional[str] = None) -> bool:
     """Ask vLLM itself: `/v1/models` does not say whether it was started with a tool parser.
 
     vLLM validates the request before it sends stream headers, so the status alone answers this
@@ -364,7 +485,7 @@ def _vllm_accepts_tools() -> bool:
     if httpx is None:
         return False
     probe = {
-        "model": VLLM_MODEL_ID,
+        "model": vllm_model_id or runtime.vllm_model_id,
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}}}}],
         "tool_choice": "auto",
@@ -420,20 +541,33 @@ def _prepare_messages_for_template(messages: List[Dict[str, Any]]) -> List[Dict[
 
 
 class Qwen30BMppRuntime:
-    def __init__(self) -> None:
+    def __init__(self, model_cfg: Optional[TierAModelConfig] = None) -> None:
+        cfg = model_cfg or DEFAULT_MODEL_CFG
         self.ready = False
         self.mock_mode = False
         self.startup_sec = 0.0
-        self.num_layers = NUM_LAYERS
-        self.d_model = D_MODEL
+        self.model_cfg = cfg
+        self.model_slot = cfg.model_slot
+        self.display_model_id = cfg.display_model_id
+        self.vllm_model_id = cfg.vllm_model_id
+        self.num_layers = cfg.num_layers
+        self.d_model = cfg.d_model
+        self.quant_scheme = cfg.quant_scheme
+        self.cache_prefix = cfg.cache_prefix
+        self.gpu_engine_label = cfg.gpu_engine_label
+        self.expected_weights_root = cfg.expected_weights_root
+        self.disable_thinking = cfg.disable_thinking
+        self.weight_tree_depth = cfg.weight_tree_depth
+        self.trace_tree_depth = cfg.trace_tree_depth
+        self.output_tree_depth = cfg.output_tree_depth
         self.gpu_name = "NVIDIA L4"
         self.model_weights_root = ""
         self.qproj_i8: Optional[np.ndarray] = None
         self.qproj_scales: Optional[np.ndarray] = None
         self.weight_levels: List[List[bytes]] = []
-        self.weight_empties: List[bytes] = _compute_empty_hashes(WEIGHT_TREE_DEPTH)
-        self.trace_empties: List[bytes] = _compute_empty_hashes(TRACE_TREE_DEPTH)
-        self.output_empties: List[bytes] = _compute_empty_hashes(OUTPUT_TREE_DEPTH)
+        self.weight_empties: List[bytes] = _compute_empty_hashes(self.weight_tree_depth)
+        self.trace_empties: List[bytes] = _compute_empty_hashes(self.trace_tree_depth)
+        self.output_empties: List[bytes] = _compute_empty_hashes(self.output_tree_depth)
         self._mock_weight_entries: Dict[int, bytes] = {}
         self._mock_weight_tree: Optional[_SparseZeroPoseidonTree] = None
         self._mock_weight_cache: Dict[Tuple[int, int], Tuple[np.ndarray, int]] = {}
@@ -446,13 +580,40 @@ class Qwen30BMppRuntime:
         self._tools_probed_at = float("-inf")
         self.channel_verifier = SorobanChannelVerifier()
 
+    def reconfigure(self, model_cfg: TierAModelConfig) -> None:
+        """Apply a new Tier A model slot configuration and re-initialize mock/tree geometry."""
+        self.model_cfg = model_cfg
+        self.model_slot = model_cfg.model_slot
+        self.display_model_id = model_cfg.display_model_id
+        self.vllm_model_id = model_cfg.vllm_model_id
+        self.num_layers = model_cfg.num_layers
+        self.d_model = model_cfg.d_model
+        self.quant_scheme = model_cfg.quant_scheme
+        self.cache_prefix = model_cfg.cache_prefix
+        self.gpu_engine_label = model_cfg.gpu_engine_label
+        self.expected_weights_root = model_cfg.expected_weights_root
+        self.disable_thinking = model_cfg.disable_thinking
+        self.weight_tree_depth = model_cfg.weight_tree_depth
+        self.trace_tree_depth = model_cfg.trace_tree_depth
+        self.output_tree_depth = model_cfg.output_tree_depth
+        self.weight_empties = _compute_empty_hashes(self.weight_tree_depth)
+        self.trace_empties = _compute_empty_hashes(self.trace_tree_depth)
+        self.output_empties = _compute_empty_hashes(self.output_tree_depth)
+        self._mock_weight_entries.clear()
+        self._mock_weight_cache.clear()
+        self._mock_weight_tree = None
+        self.weight_levels = []
+        self.model_weights_root = ""
+        if self.mock_mode:
+            self.startup()
+
     def supports_tools(self) -> bool:
         """Whether tool calls work right now. Blocks on a vLLM request until one has succeeded."""
         if self.mock_mode or self.tools_confirmed:
             return True
         with self._tools_probe_lock:
             if not self.tools_confirmed and time.monotonic() - self._tools_probed_at >= TOOLS_PROBE_RETRY_SEC:
-                self.tools_confirmed = _vllm_accepts_tools()
+                self.tools_confirmed = _vllm_accepts_tools(self.vllm_model_id)
                 self._tools_probed_at = time.monotonic()
             return self.tools_confirmed
 
@@ -509,13 +670,13 @@ class Qwen30BMppRuntime:
         cached = self._mock_weight_cache.get(key)
         if cached is not None:
             return cached
-        w, scale = _mock_weight_row(layer_idx, row_idx)
+        w, scale = _mock_weight_row(layer_idx, row_idx, d_model=self.d_model, model_slot=self.model_slot)
         self._mock_weight_cache[key] = (w, scale)
-        flat_idx = layer_idx * D_MODEL + row_idx
-        leaf = p2.p2_leaf(struct.pack("<HHHBi", layer_idx, row_idx, D_MODEL, QUANT_INT8, scale) + w.tobytes())
+        flat_idx = layer_idx * self.d_model + row_idx
+        leaf = p2.p2_leaf(struct.pack("<HHHBi", layer_idx, row_idx, self.d_model, self.quant_scheme, scale) + w.tobytes())
         self._mock_weight_entries[flat_idx] = leaf
         self._mock_weight_tree = _SparseZeroPoseidonTree(
-            self._mock_weight_entries, WEIGHT_TREE_DEPTH, self.weight_empties
+            self._mock_weight_entries, self.weight_tree_depth, self.weight_empties
         )
         self.model_weights_root = self._mock_weight_tree.root.hex()
         return w, scale
@@ -524,15 +685,18 @@ class Qwen30BMppRuntime:
         t0 = time.monotonic()
         self.mock_mode = _is_mock_mode()
         if self.mock_mode:
-            self.gpu_name = "CPU Mock (Qwen3-30B-A3B Slot #3)"
-            for l in (0, 29, 37, 47):
+            self.gpu_name = f"CPU Mock ({self.display_model_id} Slot #{self.model_slot})"
+            mock_layers = sorted({0, min(29, self.num_layers - 1), min(37, self.num_layers - 1), self.num_layers - 1})
+            for l in mock_layers:
                 for r in MOCK_DEFAULT_WEIGHT_ROWS:
-                    w, scale = _mock_weight_row(l, r)
+                    if r >= self.d_model:
+                        continue
+                    w, scale = _mock_weight_row(l, r, d_model=self.d_model, model_slot=self.model_slot)
                     self._mock_weight_cache[(l, r)] = (w, scale)
-                    leaf = p2.p2_leaf(struct.pack("<HHHBi", l, r, D_MODEL, QUANT_INT8, scale) + w.tobytes())
-                    self._mock_weight_entries[l * D_MODEL + r] = leaf
+                    leaf = p2.p2_leaf(struct.pack("<HHHBi", l, r, self.d_model, self.quant_scheme, scale) + w.tobytes())
+                    self._mock_weight_entries[l * self.d_model + r] = leaf
             self._mock_weight_tree = _SparseZeroPoseidonTree(
-                self._mock_weight_entries, WEIGHT_TREE_DEPTH, self.weight_empties
+                self._mock_weight_entries, self.weight_tree_depth, self.weight_empties
             )
             self.model_weights_root = self._mock_weight_tree.root.hex()
             self.last_cosine_sim = 1.0
@@ -542,27 +706,32 @@ class Qwen30BMppRuntime:
 
         self.pool = ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4))
 
-        # Load cached 48x2048x2048 INT8 q_proj[:2048] weights & BN254 Poseidon2 leaves
-        w_path = CACHE_DIR / "qwen30b_qproj_i8.npy"
-        s_path = CACHE_DIR / "qwen30b_qproj_scales.npy"
-        l_path = CACHE_DIR / "qwen30b_p2_leaves.bin"
+        # Load cached NUM_LAYERS x D_MODEL x D_MODEL INT8 q_proj[:D_MODEL] weights & BN254 Poseidon2 leaves
+        w_path = CACHE_DIR / f"{self.cache_prefix}_qproj_i8.npy"
+        s_path = CACHE_DIR / f"{self.cache_prefix}_qproj_scales.npy"
+        l_path = CACHE_DIR / f"{self.cache_prefix}_p2_leaves.bin"
         if not (w_path.exists() and s_path.exists() and l_path.exists()):
-            raise RuntimeError(f"Missing cached Qwen3-30B-A3B Poseidon2 weights in {CACHE_DIR}")
+            raise RuntimeError(f"Missing cached {self.display_model_id} Poseidon2 weights in {CACHE_DIR}")
 
         self.qproj_i8 = np.load(w_path)
         self.qproj_scales = np.load(s_path)
         raw_leaves = l_path.read_bytes()
-        expected_n = NUM_LAYERS * D_MODEL
+        expected_n = self.num_layers * self.d_model
         assert len(raw_leaves) == expected_n * 32, f"Unexpected leaves size: {len(raw_leaves)}"
         leaves = [raw_leaves[i * 32 : (i + 1) * 32] for i in range(expected_n)]
-        self.weight_levels, self.weight_empties = build_parallel_merkle_levels(leaves, WEIGHT_TREE_DEPTH, self.pool)
-        self.model_weights_root = self.weight_levels[WEIGHT_TREE_DEPTH][0].hex()
+        self.weight_levels, self.weight_empties = build_parallel_merkle_levels(leaves, self.weight_tree_depth, self.pool)
+        self.model_weights_root = self.weight_levels[self.weight_tree_depth][0].hex()
+        if self.expected_weights_root and self.model_weights_root.lower() != self.expected_weights_root.lower():
+            raise RuntimeError(
+                f"Cached Poseidon2 weights root {self.model_weights_root} != expected {self.expected_weights_root}"
+            )
 
         # Load HuggingFace tokenizer from local cache (zero network!)
         from transformers import AutoTokenizer
 
-        snaps = glob.glob("/root/.cache/huggingface/hub/models--stelterlab--Qwen3-30B-A3B-Instruct-2507-AWQ/snapshots/*")
-        tok_src = snaps[0] if snaps else VLLM_MODEL_ID
+        hf_slug = "models--" + self.vllm_model_id.replace("/", "--")
+        snaps = glob.glob(f"/root/.cache/huggingface/hub/{hf_slug}/snapshots/*")
+        tok_src = snaps[0] if snaps else self.vllm_model_id
         self.tokenizer = AutoTokenizer.from_pretrained(tok_src, local_files_only=bool(snaps))
 
         # Check GPU name
@@ -581,7 +750,7 @@ class Qwen30BMppRuntime:
                 if mresp.status_code == 200:
                     models_data = mresp.json().get("data") or []
                     chosen = next(
-                        (m for m in models_data if isinstance(m, dict) and m.get("id") == VLLM_MODEL_ID),
+                        (m for m in models_data if isinstance(m, dict) and m.get("id") == self.vllm_model_id),
                         models_data[0] if models_data and isinstance(models_data[0], dict) else None,
                     )
                     if chosen and isinstance(chosen.get("max_model_len"), int) and chosen["max_model_len"] >= 64:
@@ -593,8 +762,8 @@ class Qwen30BMppRuntime:
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
-            f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={MODEL_SLOT} | "
-            f"48L d=2048 | root={self.model_weights_root} | cap={_max_new_tokens_cap()} tok | "
+            f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={self.model_slot} | "
+            f"{self.num_layers}L d={self.d_model} | root={self.model_weights_root} | cap={_max_new_tokens_cap()} tok | "
             f"max_model_len={self.effective_max_model_len()} | tools={'yes' if tools_ok else 'no'} | vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
             flush=True,
         )
@@ -618,7 +787,7 @@ class Qwen30BMppRuntime:
                 "little",
             )
             rng = np.random.default_rng(seed)
-            x_layers = rng.normal(0.0, 0.75, size=(NUM_LAYERS, D_MODEL)).astype(np.float32)
+            x_layers = rng.normal(0.0, 0.75, size=(self.num_layers, self.d_model)).astype(np.float32)
             self.last_cosine_sim = 1.0
             return x_layers, 1.0
 
@@ -671,8 +840,8 @@ class Qwen30BMppRuntime:
     ) -> Dict[str, Any]:
         t_trace = time.monotonic()
 
-        target_layer = max(0, min(NUM_LAYERS - 1, int(fraud_layer)))
-        target_row = max(0, min(D_MODEL - 1, int(fraud_row)))
+        target_layer = max(0, min(self.num_layers - 1, int(fraud_layer)))
+        target_row = max(0, min(self.d_model - 1, int(fraud_row)))
 
         if self.mock_mode:
             w_row, eff_scale = self._ensure_mock_weight_row(target_layer, target_row)
@@ -681,16 +850,16 @@ class Qwen30BMppRuntime:
             computed_y_q10 = int8_linear_single_row_py(w_row, qx_target, max_abs_target, eff_scale)
             claimed_y_q10 = computed_y_q10 + int(fraud_delta_q10) if simulate_fraud else computed_y_q10
 
-            # Build genuine depth-11 sparse output row tree for target_layer
+            # Build genuine sparse output row tree for target_layer (depth = output_tree_depth)
             honest_out_tree = _SparseZeroPoseidonTree(
                 {target_row: p2.p2_leaf(struct.pack("<Hi", target_row, computed_y_q10))},
-                OUTPUT_TREE_DEPTH,
+                self.output_tree_depth,
                 self.output_empties,
             )
             worker_out_tree = (
                 _SparseZeroPoseidonTree(
                     {target_row: p2.p2_leaf(struct.pack("<Hi", target_row, claimed_y_q10))},
-                    OUTPUT_TREE_DEPTH,
+                    self.output_tree_depth,
                     self.output_empties,
                 )
                 if simulate_fraud
@@ -698,7 +867,7 @@ class Qwen30BMppRuntime:
             )
             input_hash_target = p2.p2_leaf(struct.pack("<Hi", target_layer, max_abs_target) + qx_target.tobytes())
             honest_layer_leaves: List[bytes] = []
-            for l in range(NUM_LAYERS):
+            for l in range(self.num_layers):
                 if l == target_layer:
                     honest_layer_leaves.append(
                         p2.p2_leaf(struct.pack("<H", l) + input_hash_target + honest_out_tree.root)
@@ -711,7 +880,7 @@ class Qwen30BMppRuntime:
 
             honest_trace_tree = _SparseZeroPoseidonTree(
                 {i: h for i, h in enumerate(honest_layer_leaves)},
-                TRACE_TREE_DEPTH,
+                self.trace_tree_depth,
                 self.trace_empties,
             )
             honest_trace_root = honest_trace_tree.root
@@ -722,21 +891,21 @@ class Qwen30BMppRuntime:
                     struct.pack("<H", target_layer) + input_hash_target + worker_out_tree.root
                 )
                 worker_layer_leaves[target_layer] = worker_leaf_target
-                for downstream_l in range(target_layer + 1, NUM_LAYERS):
+                for downstream_l in range(target_layer + 1, self.num_layers):
                     worker_layer_leaves[downstream_l] = p2.p2_node(
                         worker_layer_leaves[downstream_l],
                         worker_leaf_target,
                     )
                 worker_trace_tree = _SparseZeroPoseidonTree(
                     {i: h for i, h in enumerate(worker_layer_leaves)},
-                    TRACE_TREE_DEPTH,
+                    self.trace_tree_depth,
                     self.trace_empties,
                 )
             else:
                 worker_trace_tree = honest_trace_tree
 
             worker_trace_root = worker_trace_tree.root
-            weight_proof = self._mock_weight_tree.get_proof(target_layer * D_MODEL + target_row)
+            weight_proof = self._mock_weight_tree.get_proof(target_layer * self.d_model + target_row)
             trace_layer_proof = worker_trace_tree.get_proof(target_layer)
             output_row_proof = worker_out_tree.get_proof(target_row)
             worker_out_root_target = worker_out_tree.root
@@ -759,11 +928,11 @@ class Qwen30BMppRuntime:
                 "output_rows_root": worker_out_root_target.hex(),
             }
             return {
-                "model_slot": MODEL_SLOT,
-                "model_id": DISPLAY_MODEL_ID,
-                "num_layers": NUM_LAYERS,
-                "d_model": D_MODEL,
-                "quant_scheme": QUANT_INT8,
+                "model_slot": self.model_slot,
+                "model_id": self.display_model_id,
+                "num_layers": self.num_layers,
+                "d_model": self.d_model,
+                "quant_scheme": self.quant_scheme,
                 "hash_scheme": "protocol25_poseidon2_bn254",
                 "weights_root": self.model_weights_root,
                 "model_weights_root": self.model_weights_root,
@@ -806,7 +975,7 @@ class Qwen30BMppRuntime:
         qx_list: List[np.ndarray] = []
         y_honest_all: List[np.ndarray] = []
 
-        for l in range(NUM_LAYERS):
+        for l in range(self.num_layers):
             max_abs, qx = quantize_activation_int8(x_layers[l])
             max_abs_list.append(max_abs)
             qx_list.append(qx)
@@ -814,16 +983,19 @@ class Qwen30BMppRuntime:
             y_q10 = _scale_q31_exact_vec(acc, max_abs, self.qproj_scales[l])
             y_honest_all.append(y_q10)
 
-        # Hash all 48 honest layers in parallel via 12-core gmpy2 Poseidon2
-        tasks = [(l, max_abs_list[l], qx_list[l].tobytes(), y_honest_all[l]) for l in range(NUM_LAYERS)]
-        honest_layer_leaves = [b""] * NUM_LAYERS
-        honest_out_roots = [b""] * NUM_LAYERS
+        # Hash all honest layers in parallel via ProcessPool Poseidon2
+        tasks = [
+            (l, max_abs_list[l], qx_list[l].tobytes(), y_honest_all[l], self.output_tree_depth, self.output_empties)
+            for l in range(self.num_layers)
+        ]
+        honest_layer_leaves = [b""] * self.num_layers
+        honest_out_roots = [b""] * self.num_layers
         for l, _in_h, out_r, l_leaf in self.pool.map(_hash_trace_layer_worker, tasks):
             honest_out_roots[l] = out_r
             honest_layer_leaves[l] = l_leaf
 
-        honest_levels, _ = build_parallel_merkle_levels(honest_layer_leaves, TRACE_TREE_DEPTH, self.pool)
-        honest_trace_root = honest_levels[TRACE_TREE_DEPTH][0]
+        honest_levels, _ = build_parallel_merkle_levels(honest_layer_leaves, self.trace_tree_depth, self.pool)
+        honest_trace_root = honest_levels[self.trace_tree_depth][0]
 
         # Build worker trace (identical if honest; tampered at target_layer, target_row if bait-and-switch!)
         worker_layer_leaves = list(honest_layer_leaves)
@@ -834,40 +1006,42 @@ class Qwen30BMppRuntime:
         if simulate_fraud:
             worker_y_target[target_row] = np.int32(claimed_y_q10)
             _, _, worker_out_root_target, worker_leaf_target = _hash_trace_layer_worker(
-                (target_layer, max_abs_list[target_layer], qx_list[target_layer].tobytes(), worker_y_target)
+                (target_layer, max_abs_list[target_layer], qx_list[target_layer].tobytes(), worker_y_target, self.output_tree_depth, self.output_empties)
             )
             worker_layer_leaves[target_layer] = worker_leaf_target
-            # Cascade divergence downstream to layers (target_layer+1 .. NUM_LAYERS-1) so binary search
+            # Cascade divergence downstream to layers (target_layer+1 .. num_layers-1) so binary search
             # uniquely converges on `target_layer` (the first disagreeing layer in a causal stack).
-            for downstream_l in range(target_layer + 1, NUM_LAYERS):
+            for downstream_l in range(target_layer + 1, self.num_layers):
                 worker_layer_leaves[downstream_l] = p2.p2_node(
                     worker_layer_leaves[downstream_l],
                     worker_leaf_target,
                 )
-            worker_levels, _ = build_parallel_merkle_levels(worker_layer_leaves, TRACE_TREE_DEPTH, self.pool)
-            worker_trace_root = worker_levels[TRACE_TREE_DEPTH][0]
+            worker_levels, _ = build_parallel_merkle_levels(worker_layer_leaves, self.trace_tree_depth, self.pool)
+            worker_trace_root = worker_levels[self.trace_tree_depth][0]
         else:
             worker_out_root_target = honest_out_roots[target_layer]
             worker_levels = honest_levels
             worker_trace_root = honest_trace_root
 
         # Build single-row dispute Merkle proofs for (target_layer, target_row)
-        flat_weight_idx = target_layer * D_MODEL + target_row
-        weight_proof = get_proof_from_levels(self.weight_levels, WEIGHT_TREE_DEPTH, self.weight_empties, flat_weight_idx)
-        trace_layer_proof = get_proof_from_levels(worker_levels, TRACE_TREE_DEPTH, self.trace_empties, target_layer)
+        flat_weight_idx = target_layer * self.d_model + target_row
+        weight_proof = get_proof_from_levels(self.weight_levels, self.weight_tree_depth, self.weight_empties, flat_weight_idx)
+        trace_layer_proof = get_proof_from_levels(worker_levels, self.trace_tree_depth, self.trace_empties, target_layer)
 
-        # Output row Merkle proof inside target_layer (depth 11)
+        # Output row Merkle proof inside target_layer (handles both 2048 and non-power-of-2 5120!)
         out_leaves = [
             p2.p2_leaf(struct.pack("<Hi", r, int(worker_y_target[r])))
-            for r in range(D_MODEL)
+            for r in range(self.d_model)
         ]
-        out_levels = [out_leaves]
-        cur = out_leaves
-        for _ in range(OUTPUT_TREE_DEPTH):
+        out_levels = [list(out_leaves)]
+        cur = list(out_leaves)
+        for lvl in range(self.output_tree_depth):
+            if len(cur) % 2 == 1:
+                cur.append(self.output_empties[lvl])
             cur = [p2.p2_node(cur[i], cur[i + 1]) for i in range(0, len(cur), 2)]
             out_levels.append(cur)
-        output_row_proof = get_proof_from_levels(out_levels, OUTPUT_TREE_DEPTH, self.output_empties, target_row)
-        assert out_levels[OUTPUT_TREE_DEPTH][0] == worker_out_root_target
+        output_row_proof = get_proof_from_levels(out_levels, self.output_tree_depth, self.output_empties, target_row)
+        assert out_levels[self.output_tree_depth][0] == worker_out_root_target
 
         # Exact integer parity check
         w_row = self.qproj_i8[target_layer, target_row]
@@ -895,11 +1069,11 @@ class Qwen30BMppRuntime:
         }
 
         return {
-            "model_slot": MODEL_SLOT,
-            "model_id": DISPLAY_MODEL_ID,
-            "num_layers": NUM_LAYERS,
-            "d_model": D_MODEL,
-            "quant_scheme": QUANT_INT8,
+            "model_slot": self.model_slot,
+            "model_id": self.display_model_id,
+            "num_layers": self.num_layers,
+            "d_model": self.d_model,
+            "quant_scheme": self.quant_scheme,
             "hash_scheme": "protocol25_poseidon2_bn254",
             "weights_root": self.model_weights_root,
             "model_weights_root": self.model_weights_root,
@@ -1104,8 +1278,8 @@ class MppStreamRequest(BaseModel):
     price_per_token_stroops: Optional[int] = Field(default=None, ge=1, lt=2**127)
     max_new_tokens: int = Field(default=512, ge=1)
     simulate_fraud: bool = False
-    fraud_layer: int = Field(default=29, ge=0, le=NUM_LAYERS - 1)
-    fraud_row: int = Field(default=412, ge=0, le=D_MODEL - 1)
+    fraud_layer: int = Field(default=29, ge=0, le=1024)
+    fraud_row: int = Field(default=412, ge=0, le=65536)
     fraud_delta_q10: int = 500
     voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
     strict_vouchers: bool = False
@@ -1128,14 +1302,24 @@ class MppDisputeBundleRequest(BaseModel):
     stream_id: str = Field(..., min_length=1, max_length=128)
 
 
+def _voucher_domain_context() -> Tuple[int, str, bytes, str, bytes]:
+    ver = configured_voucher_version()
+    passphrase = configured_network_passphrase()
+    net_id = network_id_from_passphrase(passphrase)
+    contract_id = _channel_contract_id()
+    contract_32 = decode_stellar_contract_id_32(contract_id)
+    return ver, passphrase, net_id, contract_id, contract_32
+
+
 def _build_402_response(price_stroops: int, cadence_tokens: int, max_new_tokens: int, error_code: str = "payment_required") -> JSONResponse:
+    voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     suggested_deposit = max(price_stroops * max_new_tokens, price_stroops * 512)
     return JSONResponse(
         status_code=402,
         headers={
             "WWW-Authenticate": (
-                f'MPP method="stellar-channel", model_slot="{MODEL_SLOT}", '
-                f'price_per_token_stroops="{price_stroops}"'
+                f'MPP method="stellar-channel", model_slot="{runtime.model_slot}", '
+                f'price_per_token_stroops="{price_stroops}", voucher_version="{voucher_version}"'
             )
         },
         content={
@@ -1143,12 +1327,19 @@ def _build_402_response(price_stroops: int, cadence_tokens: int, max_new_tokens:
             "error_code": error_code,
             "mpp_challenge": {
                 "protocol": MPP_PROTOCOL_NAME,
-                "channel_contract_id": _channel_contract_id(),
+                "voucher_version": voucher_version,
+                "network_passphrase": network_passphrase,
+                "network_id_hex": net_id.hex(),
+                "channel_contract_id": contract_id,
                 "opml_judge_id": _opml_judge_id(),
                 "provider_address": _provider_address(),
-                "model_slot": MODEL_SLOT,
-                "model_id": DISPLAY_MODEL_ID,
+                "model_slot": runtime.model_slot,
+                "model_id": runtime.display_model_id,
                 "weights_root": runtime.model_weights_root,
+                "privacy_tier": MPP_PRIVACY_TIER,
+                "channel_tier": MPP_CHANNEL_TIER,
+                "settlement_mode": MPP_SETTLEMENT_MODE,
+                "supports_opml_dispute": True,
                 "price_per_token_stroops": price_stroops,
                 "voucher_cadence_tokens": cadence_tokens,
                 "suggested_deposit_stroops": suggested_deposit,
@@ -1162,13 +1353,13 @@ def opml_health() -> Dict[str, Any]:
     return {
         "status": "ok" if runtime.ready else "loading",
         "ready": runtime.ready,
-        "model_id": DISPLAY_MODEL_ID,
-        "model_slot": MODEL_SLOT,
-        "quant_scheme": QUANT_INT8,
+        "model_id": runtime.display_model_id,
+        "model_slot": runtime.model_slot,
+        "quant_scheme": runtime.quant_scheme,
         "hash_scheme": "protocol25_poseidon2_bn254",
-        "device": f"cuda ({runtime.gpu_name} · vLLM Marlin INT4 MoE)",
-        "num_layers": NUM_LAYERS,
-        "d_model": D_MODEL,
+        "device": f"cuda ({runtime.gpu_name} · {runtime.gpu_engine_label})",
+        "num_layers": runtime.num_layers,
+        "d_model": runtime.d_model,
         "model_weights_root": runtime.model_weights_root,
         "startup_sec": round(runtime.startup_sec, 1),
         "last_cosine_sim": round(runtime.last_cosine_sim, 5),
@@ -1177,26 +1368,33 @@ def opml_health() -> Dict[str, Any]:
 
 @app.get("/api/mpp/info")
 def mpp_info() -> Dict[str, Any]:
+    voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
     return {
         "protocol": MPP_PROTOCOL_NAME,
         "protocol_version": MPP_PROTOCOL_VERSION,
+        "voucher_version": voucher_version,
+        "network_passphrase": network_passphrase,
+        "network_id_hex": net_id.hex(),
         "privacy_tier": MPP_PRIVACY_TIER,
         "privacy_note": MPP_PRIVACY_NOTE,
+        "channel_tier": MPP_CHANNEL_TIER,
+        "settlement_mode": MPP_SETTLEMENT_MODE,
+        "supports_opml_dispute": True,
         "provider_address": _provider_address(),
-        "channel_contract_id": _channel_contract_id(),
+        "channel_contract_id": contract_id,
         "opml_judge_id": _opml_judge_id(),
-        "model_slot": MODEL_SLOT,
-        "model_id": DISPLAY_MODEL_ID,
-        "num_layers": NUM_LAYERS,
-        "d_model": D_MODEL,
-        "quant_scheme": QUANT_INT8,
+        "model_slot": runtime.model_slot,
+        "model_id": runtime.display_model_id,
+        "num_layers": runtime.num_layers,
+        "d_model": runtime.d_model,
+        "quant_scheme": runtime.quant_scheme,
         "weights_root": runtime.model_weights_root,
         "price_per_token_stroops": _price_per_token_stroops(),
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
         "max_new_tokens_cap": _max_new_tokens_cap(),
         "max_model_len": runtime.effective_max_model_len(),
         "supports_tools": runtime.supports_tools(),
-        "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · vLLM Marlin MoE",
+        "gpu_name": runtime.gpu_name if runtime.mock_mode else f"{runtime.gpu_name} · {runtime.gpu_engine_label}",
         "device": "cpu" if runtime.mock_mode else "cuda",
         "ready": runtime.ready,
         "mock_mode": runtime.mock_mode,
@@ -1315,7 +1513,8 @@ async def mpp_topup(req: MppTopUpRequest, request: Request) -> Dict[str, Any]:
                 expected_provider=_provider_address(),
                 expected_client_pk_hex=channel.client_ed25519_pk_hex,
                 min_price_per_token=channel.price_per_token_stroops,
-                expected_model_slot=MODEL_SLOT,
+                expected_model_slot=runtime.model_slot,
+                expected_tier=MPP_CHANNEL_TIER,
                 force_refresh=True,
             )
         except OnChainVerificationError as exc:
@@ -1620,7 +1819,8 @@ async def mpp_stream(req: MppStreamRequest):
                 expected_provider=_provider_address(),
                 expected_client_pk_hex=pk.hex(),
                 min_price_per_token=server_price_floor,
-                expected_model_slot=MODEL_SLOT,
+                expected_model_slot=runtime.model_slot,
+                expected_tier=MPP_CHANNEL_TIER,
             )
         except OnChainVerificationError as exc:
             if exc.status_code == 402:
@@ -1652,13 +1852,17 @@ async def mpp_stream(req: MppStreamRequest):
                 raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
             if pv.cumulative_amount_stroops > channel.deposit_stroops:
                 raise HTTPException(400, "prior_voucher cumulative_amount_stroops exceeds channel deposit")
-            preimage = build_voucher_preimage(
-                req.channel_id,
-                pv.voucher_seq,
-                pv.cumulative_tokens,
-                pv.cumulative_amount_stroops,
-                pv_trace,
-                pv_resp,
+            voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
+            preimage = build_voucher_preimage_for_version(
+                voucher_version=voucher_version,
+                channel_id=req.channel_id,
+                voucher_seq=pv.voucher_seq,
+                cumulative_tokens=pv.cumulative_tokens,
+                cumulative_amount=pv.cumulative_amount_stroops,
+                trace_root_bytes=pv_trace,
+                response_hash_bytes=pv_resp,
+                network_id_bytes=net_id,
+                channel_contract_id_32=contract_32,
             )
             if not ed25519_verify(pk, preimage, pv_sig):
                 raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
@@ -1729,8 +1933,8 @@ async def mpp_stream(req: MppStreamRequest):
         "channel_id": channel.channel_id,
         "turn_index": state.turn_index,
         "prior_channel_tokens": prior,
-        "model_slot": MODEL_SLOT,
-        "model_id": DISPLAY_MODEL_ID,
+        "model_slot": runtime.model_slot,
+        "model_id": runtime.display_model_id,
         "weights_root": runtime.model_weights_root,
         "prompt_tokens": prompt_tokens,
     }
@@ -1819,13 +2023,15 @@ async def mpp_stream(req: MppStreamRequest):
 
                 assert httpx is not None, "httpx package is required for live vLLM mode"
                 vllm_payload: Dict[str, Any] = {
-                    "model": VLLM_MODEL_ID,
+                    "model": runtime.vllm_model_id,
                     "messages": messages,
                     "max_tokens": effective_max_tokens,
                     "temperature": temperature,
                     "top_p": top_p,
                     "stream": True,
                 }
+                if runtime.disable_thinking:
+                    vllm_payload["chat_template_kwargs"] = {"enable_thinking": False}
                 if stop is not None:
                     vllm_payload["stop"] = stop
                 if tools:
@@ -2073,6 +2279,7 @@ async def mpp_stream(req: MppStreamRequest):
             }
             receipt_payload: Dict[str, Any] = {
                 **accounting,
+                "weights_root": bundle["weights_root"],
                 "prompt_hash": bundle["prompt_hash"],
                 "response_hash": bundle["response_hash"],
                 "trace_root": bundle["trace_root"],
@@ -2092,7 +2299,12 @@ async def mpp_stream(req: MppStreamRequest):
             if tool_calls_list:
                 receipt_payload["tool_calls"] = tool_calls_list
             state.receipt = receipt_payload
-            state.dispute_bundle = {**bundle, **accounting, "qproj_cosine_sim": round(cos_sim, 5)}
+            state.dispute_bundle = {
+                **bundle,
+                **accounting,
+                "weights_root": bundle["weights_root"],
+                "qproj_cosine_sim": round(cos_sim, 5),
+            }
             yield _format_sse("receipt", receipt_payload)
 
         except Exception as exc:
@@ -2173,7 +2385,9 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
                 detail="Final voucher cumulative_tokens does not match turn receipt",
             )
 
-    valid = ed25519_verify_voucher(
+    voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
+    valid = ed25519_verify_voucher_for_version(
+        voucher_version=voucher_version,
         client_pk_bytes=channel.client_ed25519_pk_bytes,
         channel_id=req.channel_id,
         voucher_seq=req.voucher_seq,
@@ -2182,6 +2396,8 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
         trace_root_bytes=trace_root_bytes,
         response_hash_bytes=response_hash_bytes,
         sig_bytes=sig_bytes,
+        network_id_bytes=net_id,
+        channel_contract_id_32=contract_32,
     )
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid Ed25519 voucher signature")
@@ -2189,6 +2405,7 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     ack_payload = {
         "stream_id": req.stream_id,
         "channel_id": req.channel_id,
+        "voucher_version": voucher_version,
         "voucher_seq": req.voucher_seq,
         "cumulative_tokens": req.cumulative_tokens,
         "cumulative_amount_stroops": req.cumulative_amount_stroops,

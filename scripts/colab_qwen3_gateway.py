@@ -47,10 +47,69 @@ DEFAULT_SESSION = "qwen30b"
 DEFAULT_GPU = "L4"
 DEFAULT_TUNNEL_NAME = "starcast-gateway"
 DEFAULT_PUBLIC_URL = "https://starcast-gateway.0ai.run"
+DEFAULT_MODEL_SLOT = 3
 DEFAULT_MODEL_ID = "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
+DEFAULT_DISPLAY_MODEL_ID = "Qwen/Qwen3-30B-A3B-Instruct-2507"
 DEFAULT_EXPECTED_ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
 DEFAULT_MAX_MODEL_LEN = 65536
 DEFAULT_TOOL_CALL_PARSER = "hermes"
+DEFAULT_VOUCHER_VERSION = "2"
+DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
+
+SLOT_PRESETS: Dict[int, Dict[str, Any]] = {
+    3: {
+        "model_slot": 3,
+        "model_id": "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ",
+        "display_model_id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "num_layers": 48,
+        "d_model": 2048,
+        "quant_scheme": 1,
+        "cache_prefix": "qwen30b",
+        "expected_root": "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
+        "gpu_engine_label": "vLLM Marlin MoE",
+    },
+    4: {
+        "model_slot": 4,
+        "model_id": "huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+        "display_model_id": "huihui-ai/Huihui-Qwen3-14B-abliterated-v2",
+        "num_layers": 40,
+        "d_model": 5120,
+        "quant_scheme": 1,
+        "cache_prefix": "qwen14b",
+        "expected_root": "2dd563e5cf6298205f59848903db243fed782f40f549ae329137ce926c619347",
+        "gpu_engine_label": "vLLM FP8 Dense",
+    },
+}
+
+
+def resolve_slot_settings(args: argparse.Namespace) -> Dict[str, Any]:
+    """Resolve model slot geometry and cache naming from CLI flags + built-in Slot #3/#4 presets."""
+    slot = int(getattr(args, "model_slot", DEFAULT_MODEL_SLOT))
+    preset = SLOT_PRESETS.get(slot, SLOT_PRESETS[3])
+    model_id = getattr(args, "model_id", None) or preset["model_id"]
+    display_model_id = (
+        getattr(args, "display_model_id", None)
+        or (preset["display_model_id"] if model_id == preset["model_id"] else model_id)
+    )
+    num_layers = int(getattr(args, "num_layers", None) or preset["num_layers"])
+    d_model = int(getattr(args, "d_model", None) or preset["d_model"])
+    quant_scheme = int(getattr(args, "quant_scheme", None) or preset["quant_scheme"])
+    expected_root = getattr(args, "expected_root", None)
+    if expected_root is None:
+        expected_root = preset["expected_root"] if slot in SLOT_PRESETS else ""
+    cache_prefix = preset["cache_prefix"] if slot in SLOT_PRESETS else f"slot{slot}"
+    gpu_engine_label = preset["gpu_engine_label"]
+    return {
+        "model_slot": slot,
+        "model_id": model_id,
+        "display_model_id": display_model_id,
+        "num_layers": num_layers,
+        "d_model": d_model,
+        "quant_scheme": quant_scheme,
+        "expected_root": expected_root,
+        "cache_prefix": cache_prefix,
+        "gpu_engine_label": gpu_engine_label,
+    }
 
 DEFAULT_CLOUDFLARED_VERSION = "2026.11.2"
 DEFAULT_CLOUDFLARED_SHA256 = "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
@@ -352,9 +411,14 @@ def _build_setup_and_cache_script(
     model_id: str,
     expected_root: str,
     *,
+    num_layers: int = 48,
+    d_model: int = 2048,
+    quant_scheme: int = 1,
+    cache_prefix: str = "qwen30b",
     cloudflared_version: str = DEFAULT_CLOUDFLARED_VERSION,
     cloudflared_sha256: str = DEFAULT_CLOUDFLARED_SHA256,
 ) -> str:
+    weight_tree_depth = max(1, (num_layers * d_model - 1).bit_length())
     return f"""
 import hashlib, importlib.util, json, os, pathlib, shutil, struct, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -421,6 +485,7 @@ print(f"[install] READY in {{time.monotonic()-t_inst:.1f}}s | vllm={{vllm.__vers
 
 MODEL_ID = {model_id!r}
 EXPECTED_ROOT = {expected_root!r}
+CACHE_PREFIX = {cache_prefix!r}
 CACHE_DIR = pathlib.Path("/content/bitsoroban_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -432,11 +497,11 @@ print(f"[weights] Snapshot ready in {{time.monotonic()-t_dl:.1f}}s at {{SNAP}}",
 sys.path.insert(0, "/content")
 import poseidon2_bn254 as p2
 
-NUM_LAYERS = 48
-D_MODEL = 2048
-QUANT_INT8 = 1
+NUM_LAYERS = {int(num_layers)}
+D_MODEL = {int(d_model)}
+QUANT_INT8 = {int(quant_scheme)}
 SCALE_SHIFT_Q31 = 31
-WEIGHT_TREE_DEPTH = 17
+WEIGHT_TREE_DEPTH = {int(weight_tree_depth)}
 EXPECTED_LEAVES = NUM_LAYERS * D_MODEL
 
 def _hash_layer_worker(args):
@@ -474,9 +539,9 @@ def build_parallel_merkle_root_and_levels(leaves, depth, pool):
         cur = nxt
     return levels, empties
 
-w_path = CACHE_DIR / "qwen30b_qproj_i8.npy"
-s_path = CACHE_DIR / "qwen30b_qproj_scales.npy"
-l_path = CACHE_DIR / "qwen30b_p2_leaves.bin"
+w_path = CACHE_DIR / f"{{CACHE_PREFIX}}_qproj_i8.npy"
+s_path = CACHE_DIR / f"{{CACHE_PREFIX}}_qproj_scales.npy"
+l_path = CACHE_DIR / f"{{CACHE_PREFIX}}_p2_leaves.bin"
 
 cache_valid = False
 if w_path.exists() and s_path.exists() and l_path.exists():
@@ -486,9 +551,10 @@ if w_path.exists() and s_path.exists() and l_path.exists():
             cached_leaves = [raw_leaves[i * 32 : (i + 1) * 32] for i in range(EXPECTED_LEAVES)]
             with ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as pool:
                 levels, _ = build_parallel_merkle_root_and_levels(cached_leaves, WEIGHT_TREE_DEPTH, pool)
-            if levels[WEIGHT_TREE_DEPTH][0].hex() == EXPECTED_ROOT:
+            cached_root = levels[WEIGHT_TREE_DEPTH][0].hex()
+            if (not EXPECTED_ROOT) or cached_root == EXPECTED_ROOT:
                 cache_valid = True
-                print("[weights] Verified Poseidon2 cache in /content/bitsoroban_cache.", flush=True)
+                print(f"[weights] Verified Poseidon2 cache in /content/bitsoroban_cache (root={{cached_root}}).", flush=True)
             else:
                 print("[weights] Cached Poseidon2 root mismatch; rebuilding atomically...", flush=True)
         else:
@@ -504,22 +570,31 @@ if not cache_valid:
     w_i8_all = np.empty((NUM_LAYERS, D_MODEL, D_MODEL), dtype=np.int8)
     scales_all = np.empty((NUM_LAYERS, D_MODEL), dtype=np.int32)
 
+    is_awq_packed = "model.layers.0.self_attn.q_proj.weight_packed" in idx["weight_map"]
     shard_to_layers = {{}}
     for l in range(NUM_LAYERS):
-        key = f"model.layers.{{l}}.self_attn.q_proj.weight_packed"
+        key = (
+            f"model.layers.{{l}}.self_attn.q_proj.weight_packed"
+            if is_awq_packed
+            else f"model.layers.{{l}}.self_attn.q_proj.weight"
+        )
         shard_to_layers.setdefault(idx["weight_map"][key], []).append(l)
 
     for shard_name, layers in shard_to_layers.items():
         with safe_open(os.path.join(SNAP, shard_name), framework="pt", device="cpu") as f:
             for l in layers:
-                wp = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_packed")[:D_MODEL, :]
-                ws = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_scale")[:D_MODEL, :].float()
-                wsh = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_shape")
-                in_f = int(wsh[1])
-                assert in_f == D_MODEL
-                unpacked = ((wp.unsqueeze(-1) >> shifts) & 0xF).reshape(D_MODEL, D_MODEL).to(torch.float32) - 8.0
-                group_size = in_f // ws.shape[1]
-                w_fp = unpacked * ws.repeat_interleave(group_size, dim=1)
+                if is_awq_packed:
+                    wp = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_packed")[:D_MODEL, :]
+                    ws = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_scale")[:D_MODEL, :].float()
+                    wsh = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight_shape")
+                    in_f = int(wsh[1])
+                    assert in_f == D_MODEL
+                    unpacked = ((wp.unsqueeze(-1) >> shifts) & 0xF).reshape(D_MODEL, D_MODEL).to(torch.float32) - 8.0
+                    group_size = in_f // ws.shape[1]
+                    w_fp = unpacked * ws.repeat_interleave(group_size, dim=1)
+                else:
+                    w_fp = f.get_tensor(f"model.layers.{{l}}.self_attn.q_proj.weight")[:D_MODEL, :D_MODEL].float()
+                    assert w_fp.shape == (D_MODEL, D_MODEL), f"Unexpected q_proj shape: {{w_fp.shape}}"
                 w_max = w_fp.abs().amax(dim=1)
                 safe_max = torch.where(w_max > 0, w_max, torch.ones_like(w_max))
                 w_q = torch.clamp(torch.round(w_fp / safe_max[:, None] * 127.0), -127, 127).to(torch.int8)
@@ -541,12 +616,13 @@ if not cache_valid:
         levels, _ = build_parallel_merkle_root_and_levels(all_leaves, WEIGHT_TREE_DEPTH, pool)
 
     root_hex = levels[WEIGHT_TREE_DEPTH][0].hex()
-    assert root_hex == EXPECTED_ROOT, f"Root mismatch: {{root_hex}} != {{EXPECTED_ROOT}}"
+    if EXPECTED_ROOT:
+        assert root_hex == EXPECTED_ROOT, f"Root mismatch: {{root_hex}} != {{EXPECTED_ROOT}}"
 
     # Atomic writes via temporary files + os.replace so partial writes never poison reuse checks.
-    w_tmp = CACHE_DIR / "qwen30b_qproj_i8.tmp.npy"
-    s_tmp = CACHE_DIR / "qwen30b_qproj_scales.tmp.npy"
-    l_tmp = CACHE_DIR / "qwen30b_p2_leaves.tmp.bin"
+    w_tmp = CACHE_DIR / f"{{CACHE_PREFIX}}_qproj_i8.tmp.npy"
+    s_tmp = CACHE_DIR / f"{{CACHE_PREFIX}}_qproj_scales.tmp.npy"
+    l_tmp = CACHE_DIR / f"{{CACHE_PREFIX}}_p2_leaves.tmp.bin"
     with open(w_tmp, "wb") as wf:
         np.save(wf, w_i8_all)
     with open(s_tmp, "wb") as sf:
@@ -569,6 +645,16 @@ def _build_boot_script(
     opml_judge_v2_id: str,
     provider_address: str,
     price_stroops: str,
+    model_slot: int = DEFAULT_MODEL_SLOT,
+    display_model_id: str = DEFAULT_DISPLAY_MODEL_ID,
+    num_layers: int = 48,
+    d_model: int = 2048,
+    quant_scheme: int = 1,
+    cache_prefix: str = "qwen30b",
+    expected_root: str = DEFAULT_EXPECTED_ROOT,
+    gpu_engine_label: str = "vLLM Marlin MoE",
+    voucher_version: str = DEFAULT_VOUCHER_VERSION,
+    network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
 ) -> str:
     return f"""
 import json, os, re, shutil, signal, subprocess, time, urllib.request
@@ -648,6 +734,17 @@ env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
 env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
+env["MPP_MODEL_SLOT"] = str({int(model_slot)})
+env["MPP_MODEL_ID"] = {display_model_id!r}
+env["MPP_VLLM_MODEL_ID"] = {model_id!r}
+env["MPP_NUM_LAYERS"] = str({int(num_layers)})
+env["MPP_D_MODEL"] = str({int(d_model)})
+env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
+env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
+env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
+env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
+env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
 
 vllm_cmd = [
     "python3", "-m", "vllm.entrypoints.openai.api_server",
@@ -791,6 +888,16 @@ def _build_supervisor_cycle_script(
     provider_address: str,
     price_stroops: str,
     max_vllm_restarts: int = 3,
+    model_slot: int = DEFAULT_MODEL_SLOT,
+    display_model_id: str = DEFAULT_DISPLAY_MODEL_ID,
+    num_layers: int = 48,
+    d_model: int = 2048,
+    quant_scheme: int = 1,
+    cache_prefix: str = "qwen30b",
+    expected_root: str = DEFAULT_EXPECTED_ROOT,
+    gpu_engine_label: str = "vLLM Marlin MoE",
+    voucher_version: str = DEFAULT_VOUCHER_VERSION,
+    network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
 ) -> str:
     return f"""
 import os, re, signal, subprocess, time, urllib.request
@@ -816,6 +923,17 @@ env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
 env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
+env["MPP_MODEL_SLOT"] = str({int(model_slot)})
+env["MPP_MODEL_ID"] = {display_model_id!r}
+env["MPP_VLLM_MODEL_ID"] = {model_id!r}
+env["MPP_NUM_LAYERS"] = str({int(num_layers)})
+env["MPP_D_MODEL"] = str({int(d_model)})
+env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
+env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
+env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
+env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
+env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
 
 vllm_cmd = [
     "python3", "-m", "vllm.entrypoints.openai.api_server",
@@ -974,10 +1092,11 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         print(f"[supervisor] Restarting Jupyter kernel on `{args.session}` (leaves vLLM/gateway/tunnel running)...", flush=True)
         _run([colab_bin, "restart-kernel", "-s", args.session])
 
+    slot_cfg = resolve_slot_settings(args)
     cycle_code = _build_supervisor_cycle_script(
         cycle_ticks=args.cycle_minutes,
         interval_sec=args.interval_sec,
-        model_id=getattr(args, "model_id", DEFAULT_MODEL_ID),
+        model_id=slot_cfg["model_id"],
         max_model_len=getattr(args, "max_model_len", DEFAULT_MAX_MODEL_LEN),
         tool_call_parser=getattr(args, "tool_call_parser", DEFAULT_TOOL_CALL_PARSER),
         use_named_tunnel=not getattr(args, "quick_tunnel", False),
@@ -985,6 +1104,16 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         opml_judge_v2_id=args.opml_judge_id,
         provider_address=args.provider_address,
         price_stroops=args.price_stroops,
+        model_slot=slot_cfg["model_slot"],
+        display_model_id=slot_cfg["display_model_id"],
+        num_layers=slot_cfg["num_layers"],
+        d_model=slot_cfg["d_model"],
+        quant_scheme=slot_cfg["quant_scheme"],
+        cache_prefix=slot_cfg["cache_prefix"],
+        expected_root=slot_cfg["expected_root"],
+        gpu_engine_label=slot_cfg["gpu_engine_label"],
+        voucher_version=args.voucher_version,
+        network_passphrase=args.network_passphrase,
     )
     print(
         f"[supervisor] Supervising session `{args.session}` "
@@ -1044,13 +1173,22 @@ def cmd_up(args: argparse.Namespace) -> int:
         local_path = str(ML_DIR / name)
         _run([colab_bin, "upload", "-s", args.session, local_path, f"/content/{name}"])
 
-    print("[setup] Installing deps and preparing Qwen3-30B-A3B Slot #3 Poseidon2 cache...", flush=True)
+    slot_cfg = resolve_slot_settings(args)
+    print(
+        f"[setup] Installing deps and preparing Slot #{slot_cfg['model_slot']} "
+        f"({slot_cfg['display_model_id']}, {slot_cfg['num_layers']}L d={slot_cfg['d_model']}) Poseidon2 cache...",
+        flush=True,
+    )
     setup_proc = _colab_exec(
         colab_bin,
         args.session,
         _build_setup_and_cache_script(
-            args.model_id,
-            args.expected_root,
+            slot_cfg["model_id"],
+            slot_cfg["expected_root"],
+            num_layers=slot_cfg["num_layers"],
+            d_model=slot_cfg["d_model"],
+            quant_scheme=slot_cfg["quant_scheme"],
+            cache_prefix=slot_cfg["cache_prefix"],
             cloudflared_version=args.cloudflared_version,
             cloudflared_sha256=args.cloudflared_sha256,
         ),
@@ -1068,7 +1206,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         colab_bin,
         args.session,
         _build_boot_script(
-            model_id=args.model_id,
+            model_id=slot_cfg["model_id"],
             max_model_len=args.max_model_len,
             tool_call_parser=args.tool_call_parser,
             use_named_tunnel=not args.quick_tunnel,
@@ -1076,6 +1214,16 @@ def cmd_up(args: argparse.Namespace) -> int:
             opml_judge_v2_id=args.opml_judge_id,
             provider_address=args.provider_address,
             price_stroops=args.price_stroops,
+            model_slot=slot_cfg["model_slot"],
+            display_model_id=slot_cfg["display_model_id"],
+            num_layers=slot_cfg["num_layers"],
+            d_model=slot_cfg["d_model"],
+            quant_scheme=slot_cfg["quant_scheme"],
+            cache_prefix=slot_cfg["cache_prefix"],
+            expected_root=slot_cfg["expected_root"],
+            gpu_engine_label=slot_cfg["gpu_engine_label"],
+            voucher_version=args.voucher_version,
+            network_passphrase=args.network_passphrase,
         ),
         timeout=0,
     )
@@ -1168,6 +1316,46 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
         default=os.environ.get("VLLM_TOOL_CALL_PARSER", DEFAULT_TOOL_CALL_PARSER),
         help=f"vLLM --tool-call-parser value (default: {DEFAULT_TOOL_CALL_PARSER})",
     )
+    p.add_argument(
+        "--model-slot",
+        type=int,
+        default=int(os.environ.get("MPP_MODEL_SLOT", str(DEFAULT_MODEL_SLOT))),
+        help="opml-judge v2 model slot (3=Qwen3-30B-A3B, 4=Qwen3-14B, or custom)",
+    )
+    p.add_argument(
+        "--display-model-id",
+        default=os.environ.get("MPP_MODEL_ID") or None,
+        help="Public model ID advertised on /api/mpp/info (defaults to slot preset)",
+    )
+    p.add_argument(
+        "--num-layers",
+        type=int,
+        default=int(os.environ["MPP_NUM_LAYERS"]) if os.environ.get("MPP_NUM_LAYERS") else None,
+        help="Override transformer layer count (defaults to slot preset: 48 for Slot #3, 40 for Slot #4)",
+    )
+    p.add_argument(
+        "--d-model",
+        type=int,
+        default=int(os.environ["MPP_D_MODEL"]) if os.environ.get("MPP_D_MODEL") else None,
+        help="Override hidden dimension d_model (defaults to slot preset: 2048 for Slot #3, 5120 for Slot #4)",
+    )
+    p.add_argument(
+        "--quant-scheme",
+        type=int,
+        default=int(os.environ["MPP_QUANT_SCHEME"]) if os.environ.get("MPP_QUANT_SCHEME") else None,
+        help="Override opml-judge quant_scheme (default: 1 = INT8)",
+    )
+    p.add_argument(
+        "--voucher-version",
+        default=os.environ.get("MPP_VOUCHER_VERSION", DEFAULT_VOUCHER_VERSION),
+        choices=("1", "2"),
+        help=f"MPP voucher version (1=120B v1, 2=184B domain-separated v2; default: {DEFAULT_VOUCHER_VERSION})",
+    )
+    p.add_argument(
+        "--network-passphrase",
+        default=os.environ.get("MPP_NETWORK_PASSPHRASE", DEFAULT_NETWORK_PASSPHRASE),
+        help="Stellar network passphrase for v2 voucher domain separation",
+    )
 
 
 def _add_supervisor_args(p: argparse.ArgumentParser) -> None:
@@ -1196,8 +1384,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_gateway_env_args(p_up)
     _add_supervisor_args(p_up)
     p_up.add_argument("--gpu", default=DEFAULT_GPU, help=f"Colab GPU tier (default: {DEFAULT_GPU})")
-    p_up.add_argument("--model-id", default=DEFAULT_MODEL_ID, help=f"HuggingFace model ID (default: {DEFAULT_MODEL_ID})")
-    p_up.add_argument("--expected-root", default=DEFAULT_EXPECTED_ROOT, help="Expected Slot #3 BN254 Poseidon2 root hex")
+    p_up.add_argument("--model-id", default=None, help=f"HuggingFace model ID (defaults to slot preset, Slot #3: {DEFAULT_MODEL_ID})")
+    p_up.add_argument("--expected-root", "--weights-root", dest="expected_root", default=None, help="Expected BN254 Poseidon2 root hex (defaults to slot preset)")
     p_up.add_argument(
         "--cloudflared-version",
         default=os.environ.get("CLOUDFLARED_VERSION", DEFAULT_CLOUDFLARED_VERSION),
@@ -1220,7 +1408,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_args(p_sup)
     _add_gateway_env_args(p_sup)
     _add_supervisor_args(p_sup)
-    p_sup.add_argument("--model-id", default=DEFAULT_MODEL_ID, help=f"HuggingFace model ID for vLLM restarts (default: {DEFAULT_MODEL_ID})")
+    p_sup.add_argument("--model-id", default=None, help=f"HuggingFace model ID for vLLM restarts (defaults to slot preset, Slot #3: {DEFAULT_MODEL_ID})")
+    p_sup.add_argument("--expected-root", "--weights-root", dest="expected_root", default=None, help="Expected BN254 Poseidon2 root hex (defaults to slot preset)")
     p_sup.add_argument("--quick-tunnel", action="store_true", help="Restart as quick tunnel instead of named tunnel if cloudflared drops")
     p_sup.add_argument(
         "--restart-kernel",

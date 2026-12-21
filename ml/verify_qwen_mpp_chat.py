@@ -12,6 +12,11 @@ import time
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from mpp_wire import (
+    DEFAULT_NETWORK_PASSPHRASE,
+    build_voucher_preimage_for_version,
+    network_id_from_passphrase,
+)
 from poseidon2_bn254 import p2_leaf, p2_node, verify_merkle_proof
 
 ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
@@ -73,12 +78,29 @@ def run(client):
     messages, receipts = [], []
     total = seq = 0
 
+    voucher_version = int(info.get("voucher_version") or 1)
+    channel_contract_id = info.get("channel_contract_id") or ""
+    network_id_bytes = (
+        bytes.fromhex(info["network_id_hex"])
+        if info.get("network_id_hex")
+        else network_id_from_passphrase(info.get("network_passphrase") or DEFAULT_NETWORK_PASSPHRASE)
+    )
+
     def voucher(stream, root="00"*32, response="00"*32):
         nonlocal seq
         seq += 1
-        message = (b"BTSR_MPP_VOUCH_1" + struct.pack(">QQQ", channel, seq, total)
-                   + (total * price).to_bytes(16, "big") + bytes.fromhex(root + response))
-        assert len(message) == 120
+        message = build_voucher_preimage_for_version(
+            voucher_version=voucher_version,
+            channel_id=channel,
+            voucher_seq=seq,
+            cumulative_tokens=total,
+            cumulative_amount=total * price,
+            trace_root_bytes=bytes.fromhex(root),
+            response_hash_bytes=bytes.fromhex(response),
+            network_id_bytes=network_id_bytes,
+            channel_contract_id=channel_contract_id,
+        )
+        assert len(message) == (184 if voucher_version == 2 else 120)
         data = dict(stream_id=stream, channel_id=channel, voucher_seq=seq, cumulative_tokens=total,
                     cumulative_amount_stroops=total*price, trace_root_hex=root,
                     response_hash_hex=response, client_sig_hex=key.sign(message).hex())

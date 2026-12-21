@@ -21,24 +21,31 @@ import {
   postMppVoucher,
   probeMpp402,
   streamMppInference,
+  type MppProviderInfo,
   type MppReceiptEvent,
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
 import { PROXY_TTL_LEDGERS, isUnverifiedRelayProvider } from "./session.js";
 import {
+  SorobanCallError,
   StellarMppClient,
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
+import { StreamTurnValidator } from "./stream_validator.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
+  VOUCHER_V2_DOMAIN_TAG,
+  VOUCHER_V2_PREIMAGE_LEN,
   ZERO_HASH_32_HEX,
   buildVoucherPreimage,
+  buildVoucherPreimageV2,
   bytesToHex,
-  computeCanonicalResponseHash,
   keypairRawPublicKeyHex,
+  networkIdHexFromPassphrase,
+  resolveVoucherVersion,
   sha256Hex,
   signVoucher,
   verifyVoucher,
@@ -195,11 +202,13 @@ ${c.bold("COMMANDS")}
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
   channel         Inspect a live MPP payment channel on Stellar Testnet
   refund          Get an expired channel's deposit back, or finish a close already under way
-  check-voucher   Run self-test verifying 120-byte BTSR_MPP_VOUCH_1 preimage & Ed25519 parity
+  check-voucher   Run self-test verifying v1 (120B) & v2 (184B) voucher preimages & Ed25519 parity
 
 ${c.bold("PROXY OPTIONS")}
   --host <addr>             Bind address for local proxy (default: 127.0.0.1)
   --port <n>                Listen port for local proxy (default: 8080)
+  --model <id>              Default model alias for multi-model relays (sets opening channel price)
+  --legacy-v1-contract      Force legacy v1 open_channel instead of v2 open_relay_channel on Tier B
   --eager-open              Open the on-chain MPP channel at startup instead of on first request
   --resume-open-tx <hash>   Resume a previously submitted open_channel transaction hash (64 hex)
   --resume-channel <id>     Resume this channel (by default a matching open channel is reused)
@@ -231,6 +240,8 @@ ${c.bold("STREAM OPTIONS")}
                             the proxy saves and reuses that wallet)
   --provider-wallet <S...>  Provider secret key (enables instant cooperative_close / initiate_close)
   --provider-address <G...> Override provider Stellar address for open_channel
+  --legacy-v1-contract      Force legacy v1 open_channel instead of v2 open_relay_channel on Tier B
+  --unilateral-relay        Settle Tier B channel via initiate_relay_close + settle_channel (requires --provider-wallet)
   --allow-sensitive         Override client-side Secret/PII Guard warning on Open Tier host
   --no-onchain              Skip Friendbot & Soroban txs (local HTTP 402 + SSE + Ed25519 test mode)
 
@@ -283,11 +294,6 @@ function buildStellarClient(flags: Map<string, string | boolean>): StellarMppCli
   });
 }
 
-function stripLikeGateway(text: string): string {
-  const ws = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+";
-  return text.replace(new RegExp(`^${ws}|${ws}$`, "g"), "");
-}
-
 function parseOptionalMaxPrice(flags: Map<string, string | boolean>): bigint | undefined {
   const raw = getStringFlag(flags, "max-price");
   if (raw === undefined) return undefined;
@@ -320,6 +326,7 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
   log(`Protocol          : ${info.protocol} (Stellar Protocol ${info.protocol_version})`);
   log(`Ready / Mode      : ${info.ready ? c.green("READY") : c.yellow("LOADING")} | ${info.mock_mode ? c.yellow("MOCK_MODE") : c.green("LIVE")} (${info.gpu_name})`);
   log(`Verification Mode : ${unverifiedRelay ? c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)") : c.green("OPML_POSEIDON2 (Tier A)")}`);
+  log(`Voucher Wire      : v${info.voucher_version ?? 1} (${(info.voucher_version ?? 1) === 2 ? "184B BTSR_MPP_VOUCH_2 domain-separated" : "120B BTSR_MPP_VOUCH_1 legacy"})${info.settlement_mode ? ` | Settlement: ${info.settlement_mode}` : ""}`);
   if (info.bedrock_region) {
     log(`Bedrock Region    : ${info.bedrock_region}`);
   }
@@ -334,7 +341,11 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
     for (const m of info.models) {
       const ctx = m.max_context_tokens ? `${Math.round(m.max_context_tokens / 1000)}k ctx` : "";
       const access = m.access_type ?? "";
-      log(`  - ${c.bold(m.id)} -> ${m.bedrock_model_id ?? m.id} [${[access, ctx].filter(Boolean).join(", ")}]`);
+      const priceLabel =
+        typeof m.price_per_token_stroops === "number"
+          ? `${m.price_per_token_stroops} stroops/tok`
+          : "";
+      log(`  - ${c.bold(m.id)} -> ${m.bedrock_model_id ?? m.id} [${[access, ctx, priceLabel].filter(Boolean).join(", ")}]`);
     }
   }
   log(`MPP Channel ID    : ${advertisedChannelContract || channelContract}`);
@@ -416,7 +427,7 @@ async function cmdChannel(flags: Map<string, string | boolean>, positionals: str
 
   section(`MPP Stream Channel #${channelId} (Stellar Testnet)`);
   const ch = await stellar.getChannel(channelId);
-  log(`Status            : ${c.bold(ch.status)}`);
+  log(`Status            : ${c.bold(ch.status)} | Tier: ${ch.tier ?? "OpmlVerified"}`);
   log(`Client            : ${ch.client}`);
   log(`Client Ed25519 PK : ${ch.clientEd25519PkHex}`);
   log(`Provider          : ${ch.provider}`);
@@ -483,7 +494,7 @@ async function cmdRefund(flags: Map<string, string | boolean>, positionals: stri
 // ---------------------------------------------------------------------------
 
 function cmdCheckVoucher(): number {
-  section("Starcast MPP 120-Byte Voucher Parity Self-Test");
+  section("Starcast MPP v1 (120B) & v2 (184B) Voucher Parity Self-Test");
   // Deterministic 32-byte test seed
   const seed = Buffer.from(
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -533,15 +544,71 @@ function cmdCheckVoucher(): number {
   const forgedSigOk = verifyVoucher(kp, fields, forgedSig);
 
   if (!validByKp || !validByHexPk || !validByStrKey || tamperedAmountOk || forgedSigOk) {
-    throw new Error("Voucher cryptographic self-test failed!");
+    throw new Error("v1 voucher cryptographic self-test failed!");
   }
 
-  log(`Domain Tag        : ${domainAscii} (${VOUCHER_PREIMAGE_LEN} bytes exact)`);
+  // Exact v2 (184B BTSR_MPP_VOUCH_2) cross-language Soroban Testnet test vector
+  const testnetNetId = networkIdHexFromPassphrase(TESTNET_DEFAULTS.networkPassphrase);
+  const expectedTestnetNetId =
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472";
+  if (testnetNetId !== expectedTestnetNetId) {
+    throw new Error(`Testnet network_id mismatch: ${testnetNetId} != ${expectedTestnetNetId}`);
+  }
+  const vectorContractId = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
+  const v2Preimage = buildVoucherPreimageV2(
+    testnetNetId,
+    vectorContractId,
+    7n,
+    42n,
+    128n,
+    25_600_000n,
+    "aa".repeat(32),
+    "55".repeat(32),
+  );
+  const expectedV2Hex =
+    "425453525f4d50505f564f5543485f32" +
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472" +
+    "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77" +
+    "0000000000000007000000000000002a00000000000000800000000000000000000000000186a000" +
+    "aa".repeat(32) +
+    "55".repeat(32);
+  if (v2Preimage.length !== VOUCHER_V2_PREIMAGE_LEN || bytesToHex(v2Preimage) !== expectedV2Hex) {
+    throw new Error(`v2 184-byte Testnet parity vector mismatch: got ${bytesToHex(v2Preimage)}`);
+  }
+
+  const v2Fields = {
+    ...fields,
+    voucherVersion: 2 as const,
+    networkPassphrase: TESTNET_DEFAULTS.networkPassphrase,
+    channelContractId: vectorContractId,
+  };
+  const signedV2 = signVoucher(kp, v2Fields);
+  const v2Valid = verifyVoucher(kp, v2Fields, signedV2.signature);
+  const v2WrongNetOk = verifyVoucher(
+    kp,
+    { ...v2Fields, networkPassphrase: "Public Global Stellar Network ; September 2015" },
+    signedV2.signature,
+  );
+  const v2WrongContractOk = verifyVoucher(
+    kp,
+    { ...v2Fields, channelContractId: TESTNET_DEFAULTS.opmlJudgeV2Id },
+    signedV2.signature,
+  );
+  const v2AsV1Ok = verifyVoucher(kp, fields, signedV2.signature);
+  if (!v2Valid || v2WrongNetOk || v2WrongContractOk || v2AsV1Ok) {
+    throw new Error("v2 domain-separated voucher self-test failed!");
+  }
+
+  log(`v1 Domain Tag     : ${domainAscii} (${VOUCHER_PREIMAGE_LEN} bytes exact)`);
+  log(`v2 Domain Tag     : ${VOUCHER_V2_DOMAIN_TAG} (${VOUCHER_V2_PREIMAGE_LEN} bytes exact, network+contract bound)`);
+  log(`Testnet Net ID    : ${testnetNetId}`);
   log(`Stellar Public    : ${kp.publicKey()}`);
   log(`Raw Ed25519 PK    : ${signed.clientEd25519PkHex}`);
-  log(`Preimage (120B)   : ${signed.preimageHex}`);
-  log(`Signature (64B)   : ${signed.signatureHex}`);
+  log(`v1 Preimage (120B): ${signed.preimageHex}`);
+  log(`v2 Preimage (184B): ${signedV2.preimageHex}`);
+  log(`v2 Signature (64B): ${signedV2.signatureHex}`);
   log(c.green("PASS: 120-byte big-endian layout, Keypair.sign/verify, and tamper rejection verified!"));
+  log(c.green("PASS: 184-byte BTSR_MPP_VOUCH_2 exact Soroban parity & cross-network/contract rejection verified!"));
   return 0;
 }
 
@@ -568,6 +635,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
   const noOnchain = getBoolFlag(flags, "no-onchain");
+  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
+  const unilateralRelay = getBoolFlag(flags, "unilateral-relay");
   const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
   const providerWalletSecret =
     getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
@@ -618,8 +687,10 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // -------------------------------------------------------------------------
   section("Step 2 — HTTP 402 MPP Payment Required Discovery");
   let effectiveMaxTokens = maxTokens;
+  let discoveredInfo: MppProviderInfo | null = null;
   try {
     const info = await fetchMppInfo(providerUrl);
+    discoveredInfo = info;
     const matchedModel = requestedModel
       ? info.models?.find(
           (m) =>
@@ -655,6 +726,28 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       "Cannot use --simulate-fraud against a Tier B UNVERIFIED_RELAY provider (no opml-judge fraud proofs).",
     );
   }
+  if (
+    discoveredInfo?.voucher_version !== undefined &&
+    ch.voucher_version !== undefined &&
+    discoveredInfo.voucher_version !== ch.voucher_version
+  ) {
+    throw new Error(
+      `Provider describes two different voucher versions: /api/mpp/info says v${discoveredInfo.voucher_version}, its 402 challenge says v${ch.voucher_version}.`,
+    );
+  }
+  const stellar = buildStellarClient(flags);
+  const voucherVersion = resolveVoucherVersion({
+    advertisedVersion: ch.voucher_version ?? discoveredInfo?.voucher_version,
+    advertisedNetworkIdHex: ch.network_id_hex ?? discoveredInfo?.network_id_hex,
+    configuredNetworkPassphrase: stellar.config.networkPassphrase,
+  });
+  const usesRelayChannelContract =
+    isUnverifiedRelay &&
+    !legacyV1Contract &&
+    (ch.settlement_mode === "unilateral_relay_v2" ||
+      discoveredInfo?.settlement_mode === "unilateral_relay_v2" ||
+      ch.channel_tier === "unverified_relay" ||
+      discoveredInfo?.channel_tier === "unverified_relay");
 
   log(`${c.yellow(`HTTP ${probe.status} Payment Required`)} (${probe.error})`);
   log(`WWW-Authenticate  : ${c.cyan(probe.wwwAuthenticate)}`);
@@ -662,6 +755,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   if (isUnverifiedRelay) {
     log(`Verification Mode : ${c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)")}`);
   }
+  log(
+    `Voucher Wire      : v${voucherVersion} (${voucherVersion === 2 ? "184B BTSR_MPP_VOUCH_2 domain-separated" : "120B BTSR_MPP_VOUCH_1 legacy"})${usesRelayChannelContract ? " | Tier: UnverifiedRelay (open_relay_channel)" : ""}`,
+  );
   log(`Weights Root      : ${shortHex(ch.weights_root, 16, 12)}`);
   log(
     `Price / Token     : ${ch.price_per_token_stroops} stroops (${formatStroopsToXlm(ch.price_per_token_stroops)} XLM) | Suggested deposit: ${formatStroopsToXlm(ch.suggested_deposit_stroops)} XLM`,
@@ -682,7 +778,6 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     );
   }
 
-  const stellar = buildStellarClient(flags);
   if (!noOnchain) {
     for (const [flag, configured, advertised] of [
       ["--channel-contract", stellar.config.mppChannelId, ch.channel_contract_id],
@@ -766,15 +861,18 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     }
 
     log(
-      `Locking ${formatStroopsToXlm(depositStroops)} XLM (${depositStroops} stroops) into mpp-stream-channel (${stellar.config.mppChannelId})...`,
+      `Locking ${formatStroopsToXlm(depositStroops)} XLM (${depositStroops} stroops) into mpp-stream-channel (${stellar.config.mppChannelId}) via ${usesRelayChannelContract ? "open_relay_channel (Tier B)" : "open_channel"}...`,
     );
-    const opened = await stellar.openChannel({
+    const openParams = {
       clientSigner: clientKeypair,
       providerAddress,
       modelSlot: ch.model_slot,
       depositStroops,
       pricePerTokenStroops,
-    });
+    };
+    const opened = usesRelayChannelContract
+      ? await stellar.openRelayChannel(openParams)
+      : await stellar.openChannel(openParams);
     channelId = opened.channelId;
     log(
       `${c.green(`Channel #${channelId} OPENED`)} (ledger ${opened.ledger ?? "?"}) | tx: ${txExplorerUrl(opened.txHash)}`,
@@ -789,7 +887,6 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   );
 
   let streamId = "";
-  let accumulatedText = "";
   let voucherSeq = 0;
   let midStreamVouchersAcked = 0;
   let lastWasThink = false;
@@ -830,21 +927,37 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     return voucherChain;
   };
 
+  const signStreamVoucher = (
+    seq: bigint,
+    cumulativeTokens: bigint,
+    cumulativeAmount: bigint,
+    traceRootHex: string,
+    responseHashHex: string,
+  ): SignedVoucher =>
+    signVoucher(clientKeypair, {
+      channelId,
+      voucherSeq: seq,
+      cumulativeTokens,
+      cumulativeAmount,
+      traceRootHex,
+      responseHashHex,
+      voucherVersion,
+      networkPassphrase: stellar.config.networkPassphrase,
+      channelContractId: stellar.config.mppChannelId,
+    });
+
   let finalReceipt: MppReceiptEvent | null = null;
-  let observedTokens = 0;
-  let observedPayloadBytes = 0;
-  let consecutiveWhitespaceFrames = 0;
-  let letterFrames = 0;
-  let singleLetterFrames = 0;
-  let splitWordTransitions = 0;
-  let recentPayload = "";
+  const validator = new StreamTurnValidator({
+    priorTokens: 0n,
+    maxNewTokens: effectiveMaxTokens,
+    pricePerTokenStroops,
+    depositStroops,
+    modelSlot: ch.model_slot,
+    weightsRoot: ch.weights_root,
+    isUnverifiedRelay,
+  });
   let streamIntegrityError: Error | null = null;
   const streamAbort = new AbortController();
-
-  const failStreamIntegrity = (reason: string): void => {
-    streamIntegrityError = new Error(reason);
-    streamAbort.abort();
-  };
 
   let streamOutcome: Awaited<ReturnType<typeof streamMppInference>> | null = null;
   try {
@@ -877,138 +990,41 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         onToken(evt) {
           if (streamIntegrityError) return;
           streamId = streamId || evt.stream_id;
-          observedTokens += 1;
 
-          const expectedCumTokens = BigInt(observedTokens);
-          const expectedCumAmount = expectedCumTokens * pricePerTokenStroops;
+          let validated;
+          try {
+            validated = validator.validateToken(evt);
+          } catch (err) {
+            streamIntegrityError = err instanceof Error ? err : new Error(String(err));
+            streamAbort.abort();
+            return;
+          }
 
-          if (observedTokens > effectiveMaxTokens) {
-            failStreamIntegrity(
-              `Provider emitted ${observedTokens} tokens, exceeding max-tokens cap ${effectiveMaxTokens}; refusing to sign vouchers.`,
-            );
-            return;
-          }
-          if (
-            evt.turn_tokens !== undefined &&
-            (!Number.isSafeInteger(evt.turn_tokens) || evt.turn_tokens !== observedTokens)
-          ) {
-            failStreamIntegrity(
-              `Inconsistent turn_tokens from provider: reported ${evt.turn_tokens}, observed ${observedTokens}; refusing to sign vouchers.`,
-            );
-            return;
-          }
-          if (
-            !Number.isSafeInteger(evt.cumulative_tokens) ||
-            BigInt(evt.cumulative_tokens) !== expectedCumTokens
-          ) {
-            failStreamIntegrity(
-              `Inconsistent cumulative_tokens from provider: reported ${evt.cumulative_tokens}, expected ${expectedCumTokens}; refusing to sign vouchers.`,
-            );
-            return;
-          }
-          if (
-            !Number.isSafeInteger(evt.cumulative_amount_stroops) ||
-            BigInt(evt.cumulative_amount_stroops) !== expectedCumAmount
-          ) {
-            failStreamIntegrity(
-              `Inconsistent cumulative_amount_stroops from provider: reported ${evt.cumulative_amount_stroops}, expected ${expectedCumAmount}; refusing to sign vouchers.`,
-            );
-            return;
-          }
-          if (expectedCumAmount > depositStroops) {
-            failStreamIntegrity(
-              `Provider token cost (${expectedCumAmount}) exceeds channel deposit (${depositStroops}); refusing to sign vouchers.`,
-            );
-            return;
-          }
-          if (typeof evt.token_text !== "string") {
-            failStreamIntegrity(
-              "Provider emitted non-string token_text; refusing to sign vouchers.",
-            );
-            return;
-          }
-          const frameBytes = Buffer.byteLength(evt.token_text, "utf8");
-          if (frameBytes === 0) {
-            failStreamIntegrity(
-              "Provider emitted an empty billed token frame; refusing to sign vouchers.",
-            );
-            return;
-          }
-          if (evt.token_text.trim().length === 0) {
-            consecutiveWhitespaceFrames += 1;
-            if (consecutiveWhitespaceFrames > 16) {
-              failStreamIntegrity(
-                `Provider emitted ${consecutiveWhitespaceFrames} consecutive whitespace-only frames; refusing to sign vouchers.`,
-              );
-              return;
+          if (validated.textPiece) {
+            if (!printedAnyToken && evt.in_think) {
+              process.stdout.write(c.think("[thinking] "));
+              lastWasThink = true;
+            } else if (printedAnyToken && lastWasThink && !evt.in_think) {
+              process.stdout.write("\n\n");
+              lastWasThink = false;
+            } else if (printedAnyToken && !lastWasThink && evt.in_think) {
+              process.stdout.write(c.think("\n[thinking] "));
+              lastWasThink = true;
             }
-          } else {
-            consecutiveWhitespaceFrames = 0;
-          }
-          observedPayloadBytes += frameBytes;
-          if (observedTokens > observedPayloadBytes) {
-            failStreamIntegrity(
-              `Provider billed ${observedTokens} tokens for only ${observedPayloadBytes} streamed UTF-8 bytes; refusing to sign vouchers.`,
-            );
-            return;
-          }
-          const candidateWindow = (recentPayload + evt.token_text).slice(-48);
-          const trailingHex = /[0-9a-fA-F]+$/.exec(candidateWindow)?.[0] ?? "";
-          const inHexRun =
-            /^[0-9a-fA-F]+$/.test(evt.token_text) &&
-            trailingHex.length >= 8 &&
-            /[0-9]/.test(trailingHex);
-          if (/[A-Za-z]/.test(evt.token_text) && !inHexRun) {
-            letterFrames += 1;
-            if (/^[A-Za-z]$/.test(evt.token_text)) {
-              singleLetterFrames += 1;
-              if (
-                (/[a-z]$/.test(recentPayload) && /^[a-z]$/.test(evt.token_text)) ||
-                (/[A-Z]$/.test(recentPayload) && /^[A-Z]$/.test(evt.token_text))
-              ) {
-                splitWordTransitions += 1;
-              }
-            }
-          }
-          recentPayload = candidateWindow;
-          if (
-            letterFrames >= 32 &&
-            singleLetterFrames / letterFrames > 0.8 &&
-            singleLetterFrames > 0 &&
-            splitWordTransitions / singleLetterFrames > 0.5
-          ) {
-            failStreamIntegrity(
-              `Provider appears to be splitting words into single-character billed frames (${singleLetterFrames}/${letterFrames}); refusing to sign vouchers.`,
-            );
-            return;
-          }
 
-          accumulatedText += evt.token_text;
-
-          if (!printedAnyToken && evt.in_think) {
-            process.stdout.write(c.think("[thinking] "));
-            lastWasThink = true;
-          } else if (printedAnyToken && lastWasThink && !evt.in_think) {
-            process.stdout.write("\n\n");
-            lastWasThink = false;
-          } else if (printedAnyToken && !lastWasThink && evt.in_think) {
-            process.stdout.write(c.think("\n[thinking] "));
-            lastWasThink = true;
+            process.stdout.write(evt.in_think ? c.think(validated.textPiece) : validated.textPiece);
+            printedAnyToken = true;
           }
-
-          process.stdout.write(evt.in_think ? c.think(evt.token_text) : evt.token_text);
-          printedAnyToken = true;
 
           if (evt.needs_voucher) {
             voucherSeq += 1;
-            const signed = signVoucher(clientKeypair, {
-              channelId,
-              voucherSeq: BigInt(voucherSeq),
-              cumulativeTokens: expectedCumTokens,
-              cumulativeAmount: expectedCumAmount,
-              traceRootHex: ZERO_HASH_32_HEX,
-              responseHashHex: ZERO_HASH_32_HEX,
-            });
+            const signed = signStreamVoucher(
+              BigInt(voucherSeq),
+              validated.expectedCumTokens,
+              validated.expectedCumAmount,
+              ZERO_HASH_32_HEX,
+              ZERO_HASH_32_HEX,
+            );
             lastSignedVoucher = signed;
             void enqueueVoucherPost(streamId, signed, "interim");
           }
@@ -1052,78 +1068,22 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
   // Strictly validate final receipt fields against observed tokens, price, deposit, and canonical hash
   // BEFORE signing the final settlement voucher.
-  for (const field of ["weights_root", "response_hash", "trace_root"] as const) {
-    const val: unknown = receipt[field];
-    if (typeof val !== "string" || !/^[0-9a-f]{64}$/i.test(val) || val === ZERO_HASH_32_HEX) {
-      throw new Error(`Receipt has invalid ${field}; refusing to sign final settlement voucher.`);
-    }
-  }
-  if (streamId && receipt.stream_id !== streamId) {
-    throw new Error(
-      `Receipt stream_id (${receipt.stream_id}) does not match active stream (${streamId}); refusing to sign final settlement voucher.`,
-    );
-  }
-  if (
-    receipt.model_slot !== ch.model_slot ||
-    receipt.weights_root.toLowerCase() !== ch.weights_root.toLowerCase()
-  ) {
-    throw new Error(
-      `Receipt model/weights_root mismatch (slot #${receipt.model_slot}, root=${receipt.weights_root}); refusing to sign final settlement voucher.`,
-    );
-  }
-  const expectedFinalTokens = BigInt(observedTokens);
-  const expectedFinalAmount = expectedFinalTokens * pricePerTokenStroops;
-  if (
-    !Number.isSafeInteger(receipt.tokens_streamed) ||
-    BigInt(receipt.tokens_streamed) !== expectedFinalTokens
-  ) {
-    throw new Error(
-      `Receipt tokens_streamed (${receipt.tokens_streamed}) does not match observed tokens (${expectedFinalTokens}); refusing to sign final settlement voucher.`,
-    );
-  }
-  if (
-    !Number.isSafeInteger(receipt.cumulative_amount_stroops) ||
-    BigInt(receipt.cumulative_amount_stroops) !== expectedFinalAmount
-  ) {
-    throw new Error(
-      `Receipt cumulative_amount_stroops (${receipt.cumulative_amount_stroops}) does not match expected (${expectedFinalAmount}); refusing to sign final settlement voucher.`,
-    );
-  }
-  if (expectedFinalAmount > depositStroops) {
-    throw new Error(
-      `Receipt cumulative amount (${expectedFinalAmount}) exceeds channel deposit (${depositStroops}); refusing to sign final settlement voucher.`,
-    );
-  }
-  const strippedResponseText = stripLikeGateway(accumulatedText);
-  const expectedResponseHash = computeCanonicalResponseHash(
-    strippedResponseText,
-    receipt.tool_calls,
-  );
-  if (receipt.response_hash.toLowerCase() !== expectedResponseHash) {
-    throw new Error(
-      "Receipt response_hash does not match streamed text; refusing to sign final settlement voucher.",
-    );
-  }
-  const committedBytes = Buffer.byteLength(strippedResponseText, "utf8");
-  if (observedTokens > committedBytes + 8) {
-    throw new Error(
-      `Provider billed ${observedTokens} tokens for only ${committedBytes} committed UTF-8 bytes; refusing to sign final settlement voucher.`,
-    );
-  }
+  const validatedReceipt = validator.validateReceipt(receipt, streamId || receipt.stream_id);
+  const expectedFinalTokens = validatedReceipt.expectedCumTokens;
+  const expectedFinalAmount = validatedReceipt.expectedCumAmount;
 
   // -------------------------------------------------------------------------
   // Step 5 — Final Settlement Voucher Binding (trace_root, response_hash)
   // -------------------------------------------------------------------------
   section("Step 5 — Final Settlement Voucher & Inference Receipt");
   voucherSeq += 1;
-  const finalVoucher = signVoucher(clientKeypair, {
-    channelId,
-    voucherSeq: BigInt(voucherSeq),
-    cumulativeTokens: expectedFinalTokens,
-    cumulativeAmount: expectedFinalAmount,
-    traceRootHex: receipt.trace_root,
-    responseHashHex: receipt.response_hash,
-  });
+  const finalVoucher = signStreamVoucher(
+    BigInt(voucherSeq),
+    expectedFinalTokens,
+    expectedFinalAmount,
+    receipt.trace_root,
+    receipt.response_hash,
+  );
   lastSignedVoucher = finalVoucher;
 
   const finalAck = await postMppVoucher(providerUrl, {
@@ -1171,22 +1131,59 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // Honest settlement / readonly verification when NOT simulating fraud
   if (!simulateFraud && !noOnchain) {
     if (providerKeypair) {
-      section("Honest Fast-Path Settlement (cooperative_close)");
-      const closed = await stellar.cooperativeClose({
-        channelId,
-        voucherSeq: finalVoucher.voucherSeq,
-        cumulativeTokens: finalVoucher.cumulativeTokens,
-        cumulativeAmountStroops: finalVoucher.cumulativeAmount,
-        traceRootHex: finalVoucher.traceRootHex,
-        responseHashHex: finalVoucher.responseHashHex,
-        clientSigHex: finalVoucher.signatureHex,
-        clientSigner: clientKeypair,
-        providerSigner: providerKeypair,
-      });
-      log(
-        `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatStroopsToXlm(closed.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(closed.value.deposit - closed.value.claimedAmount)} XLM`,
-      );
-      log(`  tx              : ${txExplorerUrl(closed.txHash)}`);
+      if (unilateralRelay && usesRelayChannelContract) {
+        section("Tier B Unilateral Settlement (initiate_relay_close -> settle_channel)");
+        const initiated = await stellar.initiateRelayClose({
+          channelId,
+          voucherSeq: finalVoucher.voucherSeq,
+          cumulativeTokens: finalVoucher.cumulativeTokens,
+          cumulativeAmountStroops: finalVoucher.cumulativeAmount,
+          traceRootHex: finalVoucher.traceRootHex,
+          responseHashHex: finalVoucher.responseHashHex,
+          clientSigHex: finalVoucher.signatureHex,
+          providerSigner: providerKeypair,
+        });
+        log(
+          `${c.yellow(`Channel #${channelId} ${initiated.value.status}`)} | initiate_relay_close tx: ${txExplorerUrl(initiated.txHash)}`,
+        );
+        try {
+          const settled = await stellar.settleChannel(channelId, providerKeypair);
+          log(
+            `${c.green(`Channel #${channelId} ${settled.value.status}`)} | Provider paid: ${formatStroopsToXlm(settled.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(settled.value.deposit - settled.value.claimedAmount)} XLM`,
+          );
+          log(`  tx              : ${txExplorerUrl(settled.txHash)}`);
+        } catch (err) {
+          if (
+            err instanceof SorobanCallError &&
+            (err.code === 20 || err.codeName === "ChallengeWindowActive")
+          ) {
+            log(
+              c.dim(
+                `Challenge window active (${initiated.value.challengeWindowLedgers} ledgers). Finish settlement later with \`starcast refund --id ${channelId}\`.`,
+              ),
+            );
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        section("Honest Fast-Path Settlement (cooperative_close)");
+        const closed = await stellar.cooperativeClose({
+          channelId,
+          voucherSeq: finalVoucher.voucherSeq,
+          cumulativeTokens: finalVoucher.cumulativeTokens,
+          cumulativeAmountStroops: finalVoucher.cumulativeAmount,
+          traceRootHex: finalVoucher.traceRootHex,
+          responseHashHex: finalVoucher.responseHashHex,
+          clientSigHex: finalVoucher.signatureHex,
+          clientSigner: clientKeypair,
+          providerSigner: providerKeypair,
+        });
+        log(
+          `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatStroopsToXlm(closed.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(closed.value.deposit - closed.value.claimedAmount)} XLM`,
+        );
+        log(`  tx              : ${txExplorerUrl(closed.txHash)}`);
+      }
     } else {
       const okReadonly = await stellar.verifyVoucherReadonly({
         channelId,
@@ -1442,6 +1439,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
 async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const defaultModel = getStringFlag(flags, "model");
+  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
   const host = getStringFlag(flags, "host") || "127.0.0.1";
   const port = Math.trunc(getNumberFlag(flags, "port", 8080));
   const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
@@ -1520,6 +1519,8 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   section("Starcast OpenAI-Compatible MPP Proxy");
   const running = await startStarcastProxy({
     providerUrl,
+    defaultModel,
+    legacyV1Contract,
     host,
     port,
     budgetXlm,
@@ -1560,6 +1561,9 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   log(`${c.green(c.bold("PROXY READY"))}        : ${running.baseUrl}/v1`);
   log(`Model Slot #${snap.model_slot}     : ${snap.model_id}`);
   log(`Verification Mode : ${snap.supports_opml_dispute ? c.green(snap.verification_mode) : c.yellow(`${snap.verification_mode} (Tier B — no opml-judge fraud proofs)`)}`);
+  log(
+    `Voucher / Tier    : v${snap.voucher_version} (${snap.voucher_version === 2 ? "184B BTSR_MPP_VOUCH_2" : "120B BTSR_MPP_VOUCH_1"}) | tier=${snap.channel_tier} | settlement=${snap.settlement_mode}`,
+  );
   if (snap.bedrock_region) {
     log(`Bedrock Region    : ${snap.bedrock_region}`);
   }

@@ -173,6 +173,11 @@ export function FirstMessage({
   const hostLabel = formatHostLabel(chat.activeWorkerUrl);
   const customContracts = hasNonDefaultContracts(chat.config);
   const needsOverrideAck = chat.urlOverrides.hasUntrustedOverride || customContracts;
+  const isUnilateralRelayV2 =
+    chat.isRelay &&
+    (chat.info?.settlement_mode === "unilateral_relay_v2" ||
+      chat.info?.channel_tier === "unverified_relay");
+  const isV2Voucher = chat.info?.voucher_version === 2;
   if (change) return <DepositSheet nested chat={chat} onClose={() => setChange(false)} />;
   return (
     <Sheet
@@ -234,8 +239,13 @@ export function FirstMessage({
           </button>
         </div>
         <p>
-          Provider host: <code>{hostLabel}</code>. This deposit is shared across replies. Settle to
-          get unused XLM back.
+          Provider host: <code>{hostLabel}</code>. Payout:{" "}
+          <strong>
+            {chat.externalProvider ? "External provider" : "Demo Testnet signer"}
+          </strong>{" "}
+          (<code>{truncateId(chat.payoutAddress)}</code>).
+          {isV2Voucher ? " Vouchers: v2 (184B domain-separated)." : ""} This deposit is shared
+          across replies. Settle to get unused XLM back.
         </p>
         {tokens > 0 && tokens < settings.maxTokens && (
           <p className="sc-caption">
@@ -279,6 +289,9 @@ export function FirstMessage({
             <span>
               <strong>UNVERIFIED_RELAY (Tier B):</strong> Closed-weight relay with SHA-256
               commitments only. OPML fraud disputes are unavailable on this provider.
+              {isUnilateralRelayV2
+                ? " Opens an UnverifiedRelay channel (open_relay_channel) with unilateral relay settlement."
+                : ""}
             </span>
           </div>
         )}

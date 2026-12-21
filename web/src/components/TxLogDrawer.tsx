@@ -7,10 +7,13 @@ import { Icon, type IconName } from "./Icon";
 
 const events: Record<string, [string, IconName]> = {
   open_channel: ["Opened the channel", "channel"],
+  open_relay_channel: ["Opened Tier B relay channel", "channel"],
   top_up: ["Topped up", "plus"],
   verify_voucher_readonly: ["Checked signature", "validSignature"],
   submit_inference: ["Submitted inference", "proof"],
   initiate_close: ["Started closing", "channel"],
+  initiate_relay_close: ["Started Tier B relay close", "channel"],
+  cooperative_close: ["Cooperatively closed channel", "returned"],
   finalize_honest: ["Finalized result", "check"],
   open_dispute: ["Opened a dispute", "dispute"],
   worker_commit_mid: ["Submitted midpoint", "bisection"],

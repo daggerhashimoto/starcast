@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Keypair } from "@stellar/stellar-sdk";
-import { formatStroopsToXlm as xlm, type UrlConfigOverrides } from "../config/contracts";
+import {
+  formatStroopsToXlm as xlm,
+  isExternalProviderMode,
+  type UrlConfigOverrides,
+} from "../config/contracts";
 import {
   MODEL_CATALOG,
   describeGatewayInfo,
@@ -79,7 +83,7 @@ interface ChatOptions {
   config: ContractConfig;
   urlOverrides: UrlConfigOverrides;
   walletsReady: boolean;
-  providerKeypair: Keypair;
+  providerKeypair: Keypair | null;
   wallet: WalletState;
   mppProbe: MppProbeState;
   opmlProbe: OpmlProbeState;
@@ -88,7 +92,7 @@ interface ChatOptions {
   onSetModelEndpoint: (slot: number, url: string) => void;
   getSignerOrAutoFund: (onStatus?: (msg: string) => void) => Promise<WalletSigner>;
   getVoucherKeypair: () => { keypair: Keypair; label: string };
-  recoveryKeys: Omit<RecoveryWallets, "provider">;
+  recoveryKeys: Omit<RecoveryWallets, "provider"> | null;
   onRestore: (buyer: WalletSigner | undefined, entries: TxLogEntry[]) => void;
   onBalanceRefresh: () => void;
   onLogTx: (entry: TxLogEntry) => void;
@@ -204,9 +208,18 @@ export function useChats(props: ChatOptions) {
     getSignerOrAutoFund,
     getVoucherKeypair,
   } = props;
-  const provider = useMemo(
-    () => createSessionSigner(props.providerKeypair),
-    [props.providerKeypair],
+  const provider = useMemo<WalletSigner>(
+    () =>
+      props.providerKeypair
+        ? createSessionSigner(props.providerKeypair)
+        : {
+            mode: "session",
+            address: props.config.providerAddress,
+            signTransactionXdr: async () => {
+              throw new Error("Session provider wallet is still initializing.");
+            },
+          },
+    [props.providerKeypair, props.config.providerAddress],
   );
   // The first entry is the selected chat. Each stream retains its own running totals.
   const [chats, setChats] = useState<Conversation[]>(() => [blank(1)]);
@@ -215,6 +228,7 @@ export function useChats(props: ChatOptions) {
   const storage = useChatRecovery(
     chats,
     (store) => {
+      if (!props.recoveryKeys) return;
       const restored = store.restore({ ...props.recoveryKeys, provider }, blank);
       nextId.current = restored.length + 1;
       setChats(restored);
@@ -765,9 +779,15 @@ export function useChats(props: ChatOptions) {
           status: setStatus,
         });
         patch({ channel: active });
-        log("mpp-stream-channel", "open_channel", active.opening, `${xlm(deposit)} XLM deposited`, {
-          channelId: active.channelId,
-        });
+        log(
+          "mpp-stream-channel",
+          active.channelTier === "UnverifiedRelay" ? "open_relay_channel" : "open_channel",
+          active.opening,
+          `${xlm(deposit)} XLM deposited${active.channelTier === "UnverifiedRelay" ? " · UnverifiedRelay" : ""}`,
+          {
+            channelId: active.channelId,
+          },
+        );
         onBalanceRefresh();
       }
       setStatus(active.unverifiedRelay ? "Waiting for relay…" : "Waiting for the GPU…");
@@ -793,6 +813,7 @@ export function useChats(props: ChatOptions) {
             trace_root_hex: latestFinalVoucher.traceRootHex,
             response_hash_hex: latestFinalVoucher.responseHashHex,
             client_sig_hex: latestFinalVoucher.clientSigHex,
+            ...(latestFinalVoucher.voucherVersion === 2 ? { voucher_version: 2 as const } : {}),
           }
         : undefined;
       const abortController = new AbortController();
@@ -948,7 +969,7 @@ export function useChats(props: ChatOptions) {
     });
   }
 
-  function settle(receipt: MppStreamReceiptEvent) {
+  function settle(receipt: MppStreamReceiptEvent, options?: { cooperative?: boolean }) {
     if (!channel || closed || (tampered && !receipt.bait_and_switch_tampered)) return;
     void run(async () => {
       let start = settlement;
@@ -1004,17 +1025,25 @@ export function useChats(props: ChatOptions) {
         setSettlement(start);
         props.onSettlement();
       }
-      await settleChat(channel, start, setSettlement, setStatus, log);
+      await settleChat(channel, start, setSettlement, setStatus, log, {
+        cooperative: options?.cooperative,
+        providerKeypair: props.providerKeypair,
+      });
       onBalanceRefresh();
       props.onReprobeAll();
     });
   }
+
+  const externalProvider = channel ? Boolean(channel.externalProvider) : isExternalProviderMode(config);
+  const payoutAddress = channel?.provider.address ?? (externalProvider ? config.providerAddress : provider.address);
 
   return {
     current: chat,
     readingPositions,
     storage,
     urlOverrides: props.urlOverrides,
+    externalProvider,
+    payoutAddress,
     clearActivity: () =>
       setChats((prev) =>
         prev.map((c) =>

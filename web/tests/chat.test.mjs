@@ -1,5 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { Keypair } from "@stellar/stellar-sdk";
 import { chromium, webkit } from "playwright";
 import { launchTestServer, SLOT_4_MODEL } from "./gateway.mjs";
 
@@ -2054,4 +2056,231 @@ test("model dropdown opens while desktop inline inspector is open, leading-dot d
   await button(page.getByRole("alert"), "Branch thread").waitFor();
   await button(page.getByRole("alert"), "New chat").click();
   await input(page).waitFor();
+});
+
+test("v2 184-byte BTSR_MPP_VOUCH_2 preimage and STARCAST_RESP_V2 hash match exact contract & CLI protocol vectors", async () => {
+  const mpp = await server.loadModule("/src/lib/mpp.ts");
+  const strkey = await server.loadModule("/src/lib/strkey.ts");
+
+  const passphrase = "Test SDF Network ; September 2015";
+  const contractId = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
+  assert.equal(
+    mpp.getNetworkIdHex(passphrase),
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472",
+  );
+  assert.equal(
+    Buffer.from(strkey.decodeContractIdBytes(contractId)).toString("hex"),
+    "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77",
+  );
+
+  const preimage = mpp.buildVoucherPreimageV2({
+    networkPassphrase: passphrase,
+    channelContractId: contractId,
+    channelId: 7n,
+    voucherSeq: 42n,
+    cumulativeTokens: 128n,
+    cumulativeAmountStroops: 25600000n,
+    traceRootHex: "aa".repeat(32),
+    responseHashHex: "55".repeat(32),
+  });
+  assert.equal(preimage.length, 184);
+  const expected184Hex =
+    "425453525f4d50505f564f5543485f32" +
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472" +
+    "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77" +
+    "0000000000000007" +
+    "000000000000002a" +
+    "0000000000000080" +
+    "0000000000000000000000000186a000" +
+    "aa".repeat(32) +
+    "55".repeat(32);
+  assert.equal(Buffer.from(preimage).toString("hex"), expected184Hex);
+
+  // STARCAST_RESP_V2: plain text preserves legacy SHA-256; tool calls use length-prefixed framing.
+  assert.equal(
+    await mpp.computeResponseHashV2("plain answer", []),
+    createHash("sha256").update("plain answer", "utf8").digest("hex"),
+  );
+  const toolCalls = [
+    {
+      id: "call_1",
+      type: "function",
+      function: { name: "get_weather", arguments: '{"city":"Zurich"}' },
+    },
+  ];
+  const expectedRespHash = (() => {
+    const h = createHash("sha256");
+    const u32 = (n) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt32BE(n, 0);
+      h.update(b);
+    };
+    const utf8 = (s) => {
+      const b = Buffer.from(s, "utf8");
+      u32(b.length);
+      h.update(b);
+    };
+    h.update(Buffer.from([0xff]));
+    h.update(Buffer.from("STARCAST_RESP_V2", "ascii"));
+    h.update(Buffer.from([0x00]));
+    utf8("Checking weather");
+    u32(1);
+    utf8("call_1");
+    utf8("function");
+    utf8("get_weather");
+    utf8('{"city":"Zurich"}');
+    return h.digest("hex");
+  })();
+  assert.equal(
+    await mpp.computeResponseHashV2("Checking weather", toolCalls),
+    expectedRespHash,
+  );
+});
+
+test("v2 voucher negotiation verifies 184B Ed25519 signatures and rejects mismatched network_id_hex", async (t) => {
+  const page = await visit(t, 1440, 900);
+  // First: mismatched network_id_hex MUST block channel funding before any open_channel call.
+  server.state.voucherVersion = 2;
+  server.state.networkIdHexOverride = "ff".repeat(32);
+  await page.reload();
+  await input(page).waitFor();
+  await review(page, "Reject wrong network_id_hex");
+  await approve(page);
+  await page.getByText(/network_id_hex does not match/).waitFor();
+  assert.equal((await ledger(page)).opens, 0);
+
+  // Second: valid v2 network_id_hex negotiates v2 184B vouchers verified cryptographically by server.
+  server.state.networkIdHexOverride = undefined;
+  await button(page, "Review cost").click();
+  await dialog(page).getByText(/v2 \(184B domain-separated\)/).waitFor();
+  await approve(page);
+  await received(page);
+
+  assert.equal((await ledger(page)).opens, 1);
+  assert.ok(server.state.verifiedV2Vouchers >= 1, "Expected cryptographic v2 voucher verification");
+  assert.equal(server.state.vouchers.at(-1).voucher_version, 2);
+
+  await page.locator(".sc-channel-key").click();
+  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
+  await dialog(page).getByText("OpmlVerified", { exact: true }).waitFor();
+  await button(dialog(page), "Signed vouchers").click();
+  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
+  await fits(page);
+});
+
+test("Tier B unilateral_relay_v2 opens via open_relay_channel, settles via initiate_relay_close without opml-judge, and supports cooperative close", async (t) => {
+  server.reset();
+  server.state.bedrockUnilateralV2 = true;
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    return url.origin === server.origin ? route.continue() : route.abort();
+  });
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  await page.goto(
+    server.origin + "/?worker=" + encodeURIComponent(server.origin + "/bedrock"),
+  );
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  await msgBox.waitFor();
+  await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
+
+  await msgBox.fill("Test Tier B unilateral v2 settlement");
+  await button(page, "Review cost").click();
+  await dialog(page).getByText(/open_relay_channel/).waitFor();
+  await dialog(page).getByText(/v2 \(184B domain-separated\)/).waitFor();
+  await approve(page);
+  await received(page);
+
+  assert.equal((await ledger(page)).relayOpens, 1);
+  assert.equal((await ledger(page)).jobs, 0);
+  assert.ok(server.state.verifiedV2Vouchers >= 1);
+
+  await page.locator(".sc-channel-key").click();
+  await dialog(page).getByText("UnverifiedRelay", { exact: true }).waitFor();
+  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  // Path 1: Unilateral Tier B relay settlement (initiate_relay_close -> settle_channel, 0 opml-judge calls).
+  await button(page, "Settle").click();
+  await dialog(page).getByText("UnverifiedRelay", { exact: true }).waitFor();
+  await dialog(page).getByText(/initiate_relay_close/).waitFor();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  await page.getByText("UnverifiedRelay", { exact: true }).waitFor();
+  assert.equal((await ledger(page)).relayCloses, 1);
+  assert.equal((await ledger(page)).jobs, 0);
+
+  // Path 2: Cooperative close fast-path on a second Tier B UnverifiedRelay channel.
+  await button(page, "New chat").click();
+  await msgBox.fill("Test Tier B cooperative close");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  assert.equal((await ledger(page)).relayOpens, 2);
+
+  await button(page, "Settle").click();
+  await button(dialog(page), "Cooperative close").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  assert.equal((await ledger(page)).cooperativeCloses, 1);
+  assert.equal((await ledger(page)).jobs, 0);
+  await fits(page);
+});
+
+test("real external provider mode verifies challenge.provider_address and routes payouts to configured address instead of demo keypair", async (t) => {
+  const externalProviderAddr = Keypair.random().publicKey();
+  const wrongProviderAddr = Keypair.random().publicKey();
+  const page = await visitUrl(
+    t,
+    "/?worker=" +
+      encodeURIComponent(server.origin) +
+      "&provider=" +
+      externalProviderAddr,
+  );
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+
+  // Case 1: gateway advertises wrong provider_address -> rejected before channel open.
+  server.state.providerAddress = wrongProviderAddr;
+  await input(page).fill("Verify external provider address check");
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("External provider", { exact: true }).waitFor();
+  await dialog(page)
+    .getByLabel("I trust this custom provider and contract configuration")
+    .check();
+  await approve(page);
+  await page.getByText(/does not match configured external provider/).waitFor();
+  assert.equal((await ledger(page)).opens, 0);
+
+  // Case 2: gateway advertises matching provider_address -> opens channel paying externalProviderAddr!
+  server.state.providerAddress = externalProviderAddr;
+  await button(page, "Review cost").click();
+  await dialog(page)
+    .getByLabel("I trust this custom provider and contract configuration")
+    .check();
+  await approve(page);
+  await received(page);
+
+  const l = await ledger(page);
+  assert.equal(l.opens, 1);
+  assert.equal(l.lastOpenProvider, externalProviderAddr);
+
+  await page.locator(".sc-channel-key").click();
+  await dialog(page).getByText(/External · G/).waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  // External provider channels explain that provider submits close (or buyer uses emergency refund).
+  await button(page, "Settle").click();
+  await dialog(page).getByText(/External provider mode: the provider gateway submits/).waitFor();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText(/must be closed by provider/).waitFor();
+  await fits(page);
 });
