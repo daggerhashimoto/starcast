@@ -1,105 +1,130 @@
-# Starcast Agent Guide (`AGENTS.md`)
+# Starcast agent guide (`AGENTS.md`)
 
-Starcast is a verifiable pay-per-token AI streaming stack on Stellar Protocol 30 ("Bell") and Protocol 25 ("X-Ray", native BN254 Poseidon2).
+Starcast is a verifiable pay-per-token AI streaming stack on Stellar Protocol 30 ("Bell") and Protocol 25 ("X-Ray", native BN254 Poseidon2). It supports single-provider payment channels (`mpp-stream-channel`) and the multi-provider Unified Vault (`mpp-vault`).
 
-This file defines project architecture, hard protocol/security invariants, and verification commands for coding agents working in this repository. Where workspace-level AWS rules exist in parent directories, project instructions here govern Starcast code while parent AWS account/Region/spend-limit rules apply to live AWS operations.
+This file defines repository layout, protocol and security invariants, offline verification commands, and the replicable live GPU plus Stellar Testnet end-to-end process for coding agents. Where workspace-level AWS rules exist in parent directories, project instructions here govern Starcast code while parent AWS project, Region, and spend-limit rules apply to live AWS operations.
 
 ---
 
-## 1. Repository Map & Toolchains
+## 1. Repository map and toolchains
 
-| Path | Stack & Toolchain | Role |
+| Path | Stack and toolchain | Role |
 | :--- | :--- | :--- |
 | `contracts/mpp-stream-channel/` | Rust `no_std`, `soroban-sdk 30.0.0`, `stellar-cli 30.0.1`, `wasm32v1-none` | One-way MPP payment channel contract (`Tier A` OPML-verified + `Tier B` unilateral relay settlement, 184B `BTSR_MPP_VOUCH_2`) |
-| `contracts/opml-judge/` | Rust `no_std`, `soroban-sdk 30.0.0`, Protocol 25 BN254 Poseidon2 | Interactive 5–6 round bisection & single-row INT8/INT4/ternary fraud judge with SAC token staking/slashing |
+| `contracts/mpp-vault/` | Rust `no_std`, `soroban-sdk 30.0.0`, `wasm32v1-none` | Multi-provider Unified Vault contract with Router-signed leases (`STARCAST_VLT_LS1`), buyer vouchers (`STARCAST_VLT_VC1`), instant withdrawals (`STARCAST_VLT_WD1`), off-chain provider releases (`STARCAST_VLT_RL1`), and trustless exit hatch. Canonical test vectors live in `contracts/mpp-vault/testdata/vault-vectors.json`. |
+| `contracts/opml-judge/` | Rust `no_std`, `soroban-sdk 30.0.0`, Protocol 25 BN254 Poseidon2 | Interactive 5-6 round bisection and single-row INT8/INT4/ternary fraud judge with SAC token staking and slashing |
 | `crates/starcast-math/` | Rust `no_std`, zero-float | Pure-integer checked linear kernels (`int8`, `int4`, ternary) shared by `opml-judge` |
-| `ml/` | Python `3.11–3.12` via `uv`, FastAPI, `cryptography`, `boto3` | Tier A vLLM Qwen3 MPP gateway (`colab_qwen30b_vllm_server.py`), Tier B Amazon Bedrock relay (`bedrock_relay_server.py`, `bedrock_catalog.py`), shared wire/XDR module (`mpp_wire.py`), Poseidon2 reference (`poseidon2_bn254.py`), vLLM worker hook (`bs_vllm_ext.py`) |
-| `cli/` | TypeScript, Node `>=22.12`, `@stellar/stellar-sdk 17.4.0` | Standalone `starcast` CLI & local OpenAI-compatible MPP proxy (`index.ts`, `proxy.ts`, `session.ts`, `stream_validator.ts`, `stellar.ts`, `voucher.ts`, `mpp.ts`, `privacy.ts`, `pending_open_store.ts`) |
-| `web/` | React 19, Vite 6, TypeScript, Playwright, `@stellar/stellar-sdk 17.4.0`, `@stellar/freighter-api` | Browser chat app, Stellar channel management, reply receipts, OPML dispute & settlement UI |
-| `scripts/` | Python 3 | Zero-float WASM bytecode auditor (`audit_wasm_no_floats.py`), Colab L4 GPU gateway supervisor (`colab_qwen3_gateway.py`), Testnet demo runner (`demo_mpp_streaming_testnet.py`) |
-| `docs/` | Markdown | Protocol spec (`docs/SPEC.md`) and measured WASM/GPU benchmarks (`docs/BENCHMARKS.md`) |
+| `ml/` | Python `3.11-3.12` via `uv`, FastAPI, `cryptography`, `boto3` | Tier A vLLM Qwen3 MPP gateway (`colab_qwen30b_vllm_server.py`), Tier B Amazon Bedrock relay (`bedrock_relay_server.py`, `bedrock_catalog.py`), SQLite-backed Unified Vault Lease Coordinator (`vault_coordinator.py`, `test_vault_coordinator.py`), shared channel and vault wire/XDR module (`mpp_wire.py`), Poseidon2 reference (`poseidon2_bn254.py`), vLLM worker hook (`bs_vllm_ext.py`) |
+| `cli/` | TypeScript, Node `>=22.12`, `@stellar/stellar-sdk 17.4.0` | Standalone `starcast` CLI and local OpenAI-compatible MPP proxy (`index.ts`, `proxy.ts`, `session.ts`, `stream_validator.ts`, `stellar.ts`, `voucher.ts`, `vault.ts`, `vault_vectors.ts`, `mpp.ts`, `privacy.ts`, `pending_open_store.ts`) |
+| `web/` | React 19, Vite 6, TypeScript, Playwright, `@stellar/stellar-sdk 17.4.0`, `@stellar/freighter-api` | Browser chat app, Stellar channel and Unified Vault management (`lib/vault.ts`, `lib/vaultChat.ts`, `lib/vaultDispute.ts`, `lib/useVault.ts`, `components/chat/VaultPanels.tsx`), reply receipts, OPML dispute and settlement UI |
+| `scripts/` | Python 3, Node `>=22.12` | Zero-float WASM bytecode auditor (`audit_wasm_no_floats.py`), Colab GPU gateway supervisor (`colab_qwen3_gateway.py`), fresh Testnet stack deployer (`deploy_testnet_stack.py`), live GPU plus Testnet E2E runner (`e2e_live_testnet.py`, `soroban_multiauth.mjs`), script unit tests (`test_live_scripts.py`), legacy channel demo (`demo_mpp_streaming_testnet.py`) |
+| `docs/` | Markdown | Channel and OPML spec (`docs/SPEC.md`), Unified Vault spec (`docs/VAULT_SPEC.md`), measured WASM and GPU benchmarks (`docs/BENCHMARKS.md`) |
 
-- **Companion Admin Control Panel (separate private repo):** `../starcast-admin` (`kimbotai1337/starcast-admin`) is an external operator control plane that auto-discovers this repository via `STARCAST_REPO_ROOT` or relative sibling lookup. Keep admin panel code out of this repo.
+- **Companion Admin Control Panel (separate private repo).** `../starcast-admin` (`kimbotai1337/starcast-admin`) is an external operator control plane that discovers this repository via `STARCAST_REPO_ROOT` or relative sibling lookup. Keep admin panel code out of this repo.
 
 ---
 
-## 2. Deployed Testnet vs. Current `main` Boundary
+## 2. Deployed Testnet vs. current source boundary
 
-Do not confuse already-deployed Testnet contract instances with the hardened v2 contract source on `main`:
+Do not confuse already-deployed public Testnet contract instances with the current contract source in `contracts/`:
 
-- **Live Testnet IDs (v1/v2 deployed):**
+- **Public Testnet IDs (legacy v1/v2 deployed):**
   - `mpp-stream-channel`: `CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH` (runs v1 120-byte `BTSR_MPP_VOUCH_1`, no `tier` field on `StreamChannel`)
   - `opml-judge` v2: `CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2` (anchored Slot #3 `Qwen3-30B-A3B` and Slot #4 `Huihui-Qwen3-14B`)
   - Native XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-- **Hardened v2 Contract Source (`contracts/` on `main`):** Uses atomic `__constructor`, enforces 184-byte `BTSR_MPP_VOUCH_2`, adds `ChannelTier` (`open_relay_channel` / `initiate_relay_close`), real SAC staking in `opml-judge`, `worker_commit_mid(..., mid_layer_proof)`, and `claim_timeout`.
-- **Backward Compatibility:** ML gateways default to `MPP_VOUCHER_VERSION=2` and support `MPP_VOUCHER_VERSION=1` for live v1 deployments. CLI, Web, and scripts auto-negotiate `voucher_version` (`1` vs `2`) from `/api/mpp/info` and `402` challenges and default missing XDR `tier` fields to `OpmlVerified`. Preserve this negotiation until v2 contracts replace the live Testnet addresses.
+- **Current contract source (`contracts/`):** Uses atomic `__constructor` on all three contracts, enforces 184-byte `BTSR_MPP_VOUCH_2`, adds `ChannelTier` (`open_relay_channel` and `initiate_relay_close`), real SAC staking in `opml-judge`, `worker_commit_mid(..., mid_layer_proof)`, `claim_timeout`, and the `mpp-vault` contract.
+- **Backward compatibility:** ML gateways default to `MPP_VOUCHER_VERSION=2` and support `MPP_VOUCHER_VERSION=1` for live v1 deployments. CLI, Web, and scripts auto-negotiate `voucher_version` (`1` vs `2`) from `/api/mpp/info` and `402` challenges and default missing XDR `tier` fields to `OpmlVerified`. Preserve this negotiation until v2 contracts replace the default public Testnet addresses.
+- **Ephemeral live E2E deployments:** `make deploy-testnet` deploys fresh `opml-judge`, `mpp-stream-channel`, and `mpp-vault` instances and writes their IDs to `~/.starcast/live-e2e/deployment.json` (outside git). Never hardcode ephemeral test contract IDs into committed defaults.
 
 ---
 
-## 3. Hard Protocol & Security Invariants
+## 3. Hard protocol and security invariants
 
-### A. Cross-Layer Wire Parity (Must Stay Bit-for-Bit Identical)
-Any change to voucher encoding, `STARCAST_RESP_V2`, `ChannelTier`, or Soroban entrypoints must be updated in lockstep across `contracts/mpp-stream-channel/src/lib.rs`, `ml/mpp_wire.py`, `cli/src/{voucher,stellar}.ts`, `web/src/lib/{mpp,stellar}.ts`, and `docs/SPEC.md`:
+### A. Cross-layer wire parity (must stay bit-for-bit identical)
+Update channel wire changes in lockstep across `contracts/mpp-stream-channel/src/lib.rs`, `ml/mpp_wire.py`, `cli/src/{voucher,stellar}.ts`, `web/src/lib/{mpp,stellar}.ts`, `../starcast-admin/shared/stellarCli.ts`, and `docs/SPEC.md`. Update vault wire changes in lockstep across `contracts/mpp-vault/src/lib.rs`, `contracts/mpp-vault/testdata/vault-vectors.json`, `ml/mpp_wire.py`, `ml/vault_coordinator.py`, `cli/src/{vault,vault_vectors}.ts`, `web/src/lib/vault.ts`, `../starcast-admin/shared/stellarCli.ts`, and `docs/VAULT_SPEC.md`.
 
-- **v2 Voucher Preimage (`BTSR_MPP_VOUCH_2`, 184 bytes BE):**
+- **v2 channel voucher preimage (`BTSR_MPP_VOUCH_2`, 184 bytes BE):**
   `b"BTSR_MPP_VOUCH_2"` (16B) || `network_id` (`SHA-256(network_passphrase)`, 32B) || `channel_contract_id_32` (raw 32B contract hash, 32B) || `channel_id` (`u64`) || `voucher_seq` (`u64`) || `cumulative_tokens` (`u64`) || `cumulative_amount` (`i128`) || `trace_root` (32B) || `response_hash` (32B).
-  Verify changes against the canonical Testnet vector in `docs/SPEC.md` and `node cli/dist/index.js check-voucher`.
-- **Channel Tiers (`ChannelTier` as `ScVal::U32`):** `OpmlVerified = 0` (Tier A), `UnverifiedRelay = 1` (Tier B).
+- **Unified Vault wire preimages (big-endian, verified against `contracts/mpp-vault/testdata/vault-vectors.json`):**
+  - `STARCAST_VLT_LS1` (152 bytes): Router-signed lease ticket binding vault, provider XDR hash, `lease_id`, `tier`, `cap_stroops`, and `expiry_ledger`.
+  - `STARCAST_VLT_VC1` (224 bytes): Buyer-signed cumulative vault voucher binding lease, `voucher_seq`, `cumulative_tokens`, `cumulative_amount`, `model_slot`, `trace_root`, and `response_hash`.
+  - `STARCAST_VLT_WD1` (116 bytes): Router-signed instant-withdraw ticket.
+  - `STARCAST_VLT_RL1` (144 bytes): Off-chain provider lease release signed by the provider to unlock unused headroom immediately.
+  - `STARCAST_VLT_AUTH1`: HTTP authentication signature sent by clients to Coordinator `/api/vault/*` endpoints.
+  - Verify all channel and vault vectors with `cargo test`, `uv run --frozen python test_vault_coordinator.py`, and `node cli/dist/index.js check-voucher`.
+- **Channel tiers (`ChannelTier` as `ScVal::U32`):** `OpmlVerified = 0` (Tier A), `UnverifiedRelay = 1` (Tier B).
   - Note the argument order difference: `open_channel(..., model_slot, deposit, price_per_token, ...)` vs. `open_relay_channel(..., deposit, price_per_token, model_slot, ...)`.
   - `initiate_close` is strictly Tier A (`InvalidChannelTier = 29` on Tier B); `initiate_relay_close` is strictly Tier B (`InvalidChannelTier = 29` on Tier A).
-- **Canonical Response Hash:** Plain-text turns use `SHA-256(utf8(strip(text)))`. Tool-call turns use `STARCAST_RESP_V2` (`0xff || "STARCAST_RESP_V2" || 0x00 || ...`) as defined in `docs/SPEC.md`.
-- **Poseidon2 Empty Leaves:** Sparse BN254 Poseidon2 Merkle trees pad empty slots with `p2_leaf(b"")` (`02a8d438a602afd0b988cb70a66615d71f39540f58a727c2815c3bbccee4acbb`), never 32 zero bytes.
+- **Canonical response hash:** Plain-text turns use `SHA-256(utf8(strip(text)))`. Tool-call turns use `STARCAST_RESP_V2` (`0xff || "STARCAST_RESP_V2" || 0x00 || ...`) as defined in `docs/SPEC.md`.
+- **Poseidon2 empty leaves:** Sparse BN254 Poseidon2 Merkle trees pad empty slots with `p2_leaf(b"")` (`02a8d438a602afd0b988cb70a66615d71f39540f58a727c2815c3bbccee4acbb`), never 32 zero bytes.
 
-### B. Rust Contracts & `starcast-math`
-- **Zero floats, zero `unsafe` on WASM:** `contracts/*` and `crates/starcast-math` must compile with zero float types/opcodes (enforced by `scripts/audit_wasm_no_floats.py` failing closed on imports, `0xFD` SIMD, `0x1C`, and unknown opcodes), `< 128 KiB` WASM size, `overflow-checks = true`, and zero `clippy -D warnings` diagnostics.
+### B. Rust contracts and `starcast-math`
+- **Zero floats, zero `unsafe` on WASM:** `contracts/*` and `crates/starcast-math` must compile with zero float types or opcodes (enforced by `scripts/audit_wasm_no_floats.py` failing closed on imports, `0xFD` SIMD, `0x1C`, and unknown opcodes), `< 128 KiB` WASM size per contract, `overflow-checks = true`, and zero `clippy -D warnings` diagnostics.
 - **No silent truncation:** Use checked `i128 -> i32` conversion (`finalize_scaled_i32`) and canonical zero-padding validation in `starcast-math`.
-- **Auth, Timelocks, and Anti-Sybil:**
-  - Keep atomic `__constructor` on both contracts; never re-introduce callable `init()`.
-  - Every `opml-judge` job/dispute entrypoint must enforce `require_auth()` (`worker` or `challenger`), real SAC token balance-delta checks, exact Merkle proof depth (`expected_merkle_depth`) and `< BN254_P` scalar checks, and round timeouts (`claim_timeout`).
-  - A failed dispute (`!fraud_proven`) or challenger timeout must return the job to `Pending`, restart its window (`job.created_ledger = sequence`) and forfeit `challenger_bond`; never early-finalize a job on `!fraud_proven`.
-  - `mpp-stream-channel::settle_channel` must always enforce `sequence >= close_initiated_ledger + challenge_window_ledgers` for both tiers (never bypass on `JobStatus::Finalized`), and on Tier A count from `job.created_ledger` when that is later.
-  - `cooperative_close` must remain allowed on both `Open` and `ClosingPending`; clients using dual-party `cooperative_close` (`cli/src/stellar.ts`, `web/src/lib/stellar.ts`) must re-simulate (`sim2`) after `authorizeEntry` before assembling.
+- **Auth, timelocks, and anti-Sybil (`opml-judge` and `mpp-stream-channel`):**
+  - Keep atomic `__constructor` on every contract; never re-introduce callable `init()`.
+  - Every `opml-judge` job and dispute entrypoint must enforce `require_auth()` (`worker` or `challenger`), real SAC token balance-delta checks, exact Merkle proof depth (`expected_merkle_depth`) and `< BN254_P` scalar checks, and round timeouts (`claim_timeout`).
+  - A failed dispute (`!fraud_proven`) or challenger timeout must return the job to `Pending`, restart its window (`job.created_ledger = sequence`), and forfeit `challenger_bond`; never early-finalize a job on `!fraud_proven`.
+  - `mpp-stream-channel::settle_channel` must enforce `sequence >= close_initiated_ledger + challenge_window_ledgers` for both tiers (never bypass on `JobStatus::Finalized`), and on Tier A count from `job.created_ledger` when that is later.
+  - `cooperative_close` must stay allowed on both `Open` and `ClosingPending`; clients using dual-party `cooperative_close` (`cli/src/stellar.ts`, `web/src/lib/stellar.ts`, `scripts/soroban_multiauth.mjs`) must rebuild the invoke op and re-simulate after `authorizeEntry` before assembling.
+- **Unified Vault contract invariants (`contracts/mpp-vault/`):**
+  - Enforce the solvency invariant `total_deposited == available_balance + total_pending + total_settled + total_withdrawn` inside `save_vault` on every state mutation.
+  - Pass `router_signer_pk` immediately before `router_sig` on all 5 Router-signed entrypoints (`verify_lease_voucher_readonly`, `cooperative_lease_settle`, `initiate_opml_lease_claim`, `initiate_relay_lease_claim`, `withdraw_instant`) and validate `router_signer_pk` against the active or grace signer before calling `ed25519_verify` so key rotation returns a typed error instead of trapping.
+  - Keep all Soroban entrypoint names at or under 32 characters (`verify_lease_voucher_readonly` is 29 characters).
+  - On Tier A `initiate_opml_lease_claim`, require `job.created_ledger + judge_window >= now + vault.challenge_window_ledgers`. In `verify_lease_voucher_readonly`, require `vault.challenge_window_ledgers <= judge_window / 2`.
+  - On Tier A `settle_lease_claim`, count the challenge window from `max(claim.close_initiated_ledger, job.created_ledger) + vault.challenge_window_ledgers` to block friendly-challenger stalls, while keeping immediate `VoidedFraudRefund` whenever the judge job is `Slashed` or `judge.is_trace_slashed(...)` returns true.
+  - Preserve trustless user recovery (`request_exit`, `finalize_exit`, `reclaim_stalled_claim`) so neither an unreachable Coordinator nor a stalled provider can trap buyer funds.
 
-### C. ML Gateways, Bedrock Relay & Colab Supervisor (`ml/`, `scripts/`)
-- **Strict Voucher Math:** Both gateways must enforce exact `cumulative_amount_stroops == cumulative_tokens * channel.price_per_token_stroops` on `POST /api/mpp/voucher`, verify `last_voucher_amount` in `wait_for_voucher()`, and verify final voucher `trace_root`, `response_hash`, and `cumulative_tokens` against `state.receipt`.
-- **Live-Mode Fail-Closed Admission:** In non-mock mode, keep `SorobanChannelVerifier` (`getLedgerEntries`) active, verify `expected_tier` (`opml_verified` for Tier A, `unverified_relay` for Tier B), enforce `strict_vouchers=True`, clamp `voucher_cadence_tokens`, and verify `/api/mpp/channel/topup` on-chain or via Ed25519 `BTSR_MPP_TOPUP01` signature.
-- **DoS & Confinement:** Preserve SSE-safe ASGI 413 `MaxBodySizeMiddleware`, `BoundedRegistry` (LRU/TTL with active-stream pinning), bounded `ThreadPoolExecutor`, strict loopback/`MPP_CORS_ALLOW_ORIGINS` CORS, ARN/account error redaction (`sanitize_public_error`), and `0700` activation directory confinement in `bs_vllm_ext.py`.
-- **Tier A Multi-Model & Colab Supervisor:** Support Slot #3 (`48L, d=2048`) and Slot #4 (`40L, d=5120`) via `MPP_MODEL_*` env vars. In `scripts/colab_qwen3_gateway.py`, preserve `--enable-auto-tool-choice --tool-call-parser hermes`, pinned `cloudflared` SHA-256 verification, `mpp_wire.py` in `UPLOAD_FILES`, `0700` tunnel token staging/cleanup, PID-file `SIGTERM`, and atomic weight cache writes.
-- **Amazon Bedrock Conventions (`ml/bedrock_*.py`):**
+### C. ML gateways, Vault Coordinator, Bedrock relay, and Colab supervisor (`ml/`, `scripts/`)
+- **Strict voucher math:** Both gateways must enforce exact `cumulative_amount_stroops == cumulative_tokens * price_per_token_stroops` on `POST /api/mpp/voucher`, verify `last_voucher_amount` in `wait_for_voucher()`, and verify final voucher `trace_root`, `response_hash`, and `cumulative_tokens` against `state.receipt` in both channel mode and vault mode.
+- **Live-mode fail-closed admission:** In non-mock mode, keep `SorobanChannelVerifier` and vault on-chain checks (`getLedgerEntries`) active, verify `expected_tier` (`opml_verified` for Tier A, `unverified_relay` for Tier B), enforce `strict_vouchers=True`, clamp `voucher_cadence_tokens`, and verify `/api/mpp/channel/topup` on-chain or via Ed25519 `BTSR_MPP_TOPUP01` signature.
+- **Vault Coordinator and gateway lease endpoints:**
+  - `ml/vault_coordinator.py` serves `/api/vault/info`, `/api/vault/lease`, `/api/vault/lease/release`, and `/api/vault/prepare-withdraw`. It enforces `STARCAST_VLT_AUTH1` client auth, persists lease counters, active leases, and withdrawal pauses in SQLite (`STARCAST_VAULT_COORDINATOR_DB`) inside an exclusive write transaction before returning any signed ticket, refuses Tier A leases unless `VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS` is set, and runs `check_vault_spendable` (`ml/mpp_wire.py`) enforcing `vault.challenge_window_ledgers <= judge_window / 2` for Tier A.
+  - Both Tier A and Tier B gateways expose `POST /api/mpp/lease/release` (returning a provider-signed `STARCAST_VLT_RL1` release) and set `lease_renew_suggested` in voucher receipts at 80% of lease cap so clients rotate leases before hitting the cap.
+- **Cloudflare WAF `User-Agent` requirement:** Stellar Testnet RPC (`soroban-testnet.stellar.org`), Friendbot (`friendbot.stellar.org`), and Cloudflare-tunneled gateways block default `Python-urllib/*` requests with `HTTP 403`. Always set an explicit `User-Agent` header on Python HTTP requests in `ml/mpp_wire.py`, `ml/vault_coordinator.py`, and `scripts/`.
+- **DoS and confinement:** Preserve SSE-safe ASGI 413 `MaxBodySizeMiddleware`, `BoundedRegistry` (LRU/TTL with active-stream pinning), bounded `ThreadPoolExecutor`, strict loopback or `MPP_CORS_ALLOW_ORIGINS` / `VAULT_CORS_ALLOW_ORIGINS` CORS, ARN/project error redaction (`sanitize_public_error`), and `0700` activation directory confinement in `bs_vllm_ext.py`.
+- **Tier A multi-model and Colab supervisor (`scripts/colab_qwen3_gateway.py`):**
+  - Support Slot #3 (`48L, d=2048`) and Slot #4 (`40L, d=5120`) via `MPP_MODEL_*` env vars.
+  - Keep `DEFAULT_MAX_MODEL_LEN = 24576` for 24 GiB NVIDIA L4 GPUs under `vLLM 0.35+` (uses ~2.25 GiB KV cache inside ~3.06 GiB remaining VRAM after 15.6 GiB AWQ weights). Only override to `65536` on A100 or H100 GPUs.
+  - Stage Vault secrets on Colab in mode-`0600` `/tmp/starcast_cf/vault.secrets.json` inside mode-`0700` `/tmp/starcast_cf` and pass them only to `uvicorn` (never to `vLLM`, CLI argv, or cell source).
+  - Preserve `--enable-auto-tool-choice --tool-call-parser hermes`, pinned `cloudflared` SHA-256 verification, `mpp_wire.py` in `UPLOAD_FILES`, `0700` tunnel token staging/cleanup, PID-file `SIGTERM`, atomic weight cache writes, `--alloc-retries` on Colab 503s, and `reload-gateway` (~15s `uvicorn`-only restart keeping `vLLM` weights loaded).
+  - Never set `COLAB_CLI_PUBLIC_API=1` when driving `colab exec` (causes websocket disconnects and lacks `/v1beta/runtimes` OAuth scope).
+- **Amazon Bedrock conventions (`ml/bedrock_*.py`):**
   - Use `BotoConfig(retries={"total_max_attempts": 5, "mode": "adaptive"})`.
   - Always set explicit `inferenceConfig.maxTokens`; drop `topP` when both `temperature` and `top_p` are supplied to Claude 4.5+/5.x; reject trailing assistant prefill on Claude 4.6+; enforce Nova `cache_min_tokens = 1536` and `supports_tool_cache_point = False`.
   - Filter region-mismatched `eu.*` profiles (`STARCAST_BEDROCK_IN_REGION_ONLY` / single-Region compliance).
 
-### D. TypeScript CLI & Local Proxy (`cli/`)
-- **Never Trust Provider 402 Contract IDs:** Validate `channel_contract_id`, `opml_judge_id`, and `network_id_hex` strictly against trusted defaults/flags and verify `opml-judge::get_model` on Tier A before funding `open_channel`.
-- **No Blind Voucher Signing:** Keep all streaming token/price/deposit/anti-inflation/hash verification routed through `cli/src/stream_validator.ts` for both `session.ts` and `index.ts` (`cmdStream`).
-- **Local Proxy Hardening:** Keep `X-Starcast-Allow-Sensitive` blocked unless `--allow-client-privacy-override` is passed, reject wildcard `*.localhost` CORS origins, gate `POST /v1/mpp/topup` behind `--api-key` (or `--allow-unauthenticated-topup`) and `--max-topup-xlm`, disallow HTTP redirects (`redirect: "error"`), and keep `src/test_cli.ts` excluded from production `cli/dist/` (`tsconfig.test.json` + `"!dist/.test"`).
+### D. TypeScript CLI and local proxy (`cli/`)
+- **Never trust provider 402 contract IDs:** Validate `channel_contract_id`, `vault_contract_id`, `opml_judge_id`, and `network_id_hex` strictly against trusted defaults or flags, verify `opml-judge::get_model` on Tier A before funding `open_channel`, and verify Coordinator signer keys against on-chain `mpp-vault::get_config()`.
+- **No blind voucher signing:** Keep all streaming token, price, deposit, anti-inflation, and hash checks routed through `cli/src/stream_validator.ts` for channels and vaults alike.
+- **Vault CLI and multi-provider proxy:** Preserve `starcast vault open|status|topup|withdraw|exit`, `starcast proxy --vault` (0-tx switching across comma-separated Tier A and Tier B providers), and `node dist/index.js check-voucher` (validates v1, v2, and all `contracts/mpp-vault/testdata/vault-vectors.json` vectors).
+- **Local proxy hardening:** Keep `X-Starcast-Allow-Sensitive` blocked unless `--allow-client-privacy-override` is passed, reject wildcard `*.localhost` CORS origins, gate `POST /v1/mpp/topup` behind `--api-key` (or `--allow-unauthenticated-topup`) and `--max-topup-xlm`, disallow HTTP redirects (`redirect: "error"`), and keep `src/test_cli.ts` excluded from production `cli/dist/` (`tsconfig.test.json` + `"!dist/.test"`).
 
-### E. Web Frontend (`web/`)
-- **Key & Storage Safety:** Never write plaintext Stellar `S...` seeds to `localStorage` or `sessionStorage`. Keep session/demo keys encrypted with the non-extractable IndexedDB WebCrypto AES-GCM key (`enc.v1.*` in `wallet.ts`) and keep Freighter ephemeral voucher keys strictly in memory.
-- **URL Overrides & CSP:** Validate URL query params strictly (`strkey.ts`), keep them memory-only (`saveContractConfigPatch`), gate non-default contracts/endpoints in `FirstMessage.tsx`, preserve strict `script-src 'self'` production CSP with external `public/starcast/polyfills.js`, and keep `@stellar/stellar-sdk` and `@stellar/freighter-api` lazy-loaded via `web/src/lib/stellarSdk.ts`.
-- **Settlement & Gateway Continuity:** Keep `lastReceipt`/`canSettle` independent of a failed follow-up turn, keep `emergency_refund` accessible, send `client_ed25519_pk_hex` in `syncMppTopUp` (clearing `syncPending` cleanly on `404`), send `prior_voucher` on Turn 2+, use `POST /api/mpp/dispute-bundle`, and preserve explicit Demo vs. External provider mode checks.
+### E. Web frontend (`web/`)
+- **Key and storage safety:** Never write plaintext Stellar `S...` seeds to `localStorage` or `sessionStorage`. Keep session and demo keys encrypted with the non-extractable IndexedDB WebCrypto AES-GCM key (`enc.v1.*` in `wallet.ts`) and keep Freighter ephemeral voucher keys strictly in memory.
+- **URL overrides and CSP:** Validate URL query params strictly (`strkey.ts`), keep them memory-only (`saveContractConfigPatch`), gate non-default contracts and endpoints (including `mppVaultId` and `vaultCoordinatorUrl`) behind the confirmation guard in `FirstMessage.tsx`, preserve strict `script-src 'self'` production CSP with external `public/starcast/polyfills.js`, and keep `@stellar/stellar-sdk` and `@stellar/freighter-api` lazy-loaded via `web/src/lib/stellarSdk.ts`.
+- **Settlement, vault UX, and gateway continuity:** Keep `lastReceipt`/`canSettle` independent of a failed follow-up turn, keep `emergency_refund` accessible, send `client_ed25519_pk_hex` in `syncMppTopUp` (clearing `syncPending` cleanly on `404`), send `prior_voucher` on Turn 2+, use `POST /api/mpp/dispute-bundle`, keep 1-click Vault funding/withdrawal (`useVault.ts`, `VaultPanels.tsx`) and lease disputes (`vaultDispute.ts`) working cleanly, and preserve explicit Demo vs. External provider mode checks.
 
 ---
 
-## 4. Verification Commands
+## 4. Offline verification commands
 
 Run the targeted suite(s) for every layer you modify (use `CARGO_INCREMENTAL=0` for Rust commands to keep `target/` disk usage bounded):
 
 ```bash
-# Rust contracts, starcast-math, clippy, and zero-float WASM audit
+# Rust contracts (mpp-stream-channel, opml-judge, mpp-vault), starcast-math, clippy, and 0-float WASM audit
 CARGO_INCREMENTAL=0 cargo clippy --all-targets -- -D warnings
 CARGO_INCREMENTAL=0 cargo test -- --nocapture
 CARGO_INCREMENTAL=0 make audit-wasm
 
-# Python ML gateways, Bedrock relay, Poseidon2 parity, and Colab script syntax
-cd ml
-uv run --frozen python test_mpp_server.py
-uv run --frozen python test_bedrock_relay_server.py
-uv run --frozen python poseidon2_bn254.py
-python3 -m py_compile ../scripts/colab_qwen3_gateway.py ../scripts/demo_mpp_streaming_testnet.py
+# Python ML gateways, Vault Coordinator, Bedrock relay, and Poseidon2 parity
+make check-ml
+cd ml && uv run --frozen python poseidon2_bn254.py
 
-# TypeScript CLI typecheck, tests (spawns mock Python gateways), and voucher parity check
+# Deployment, Colab, and live E2E script syntax + offline unit tests
+make check-scripts
+
+# TypeScript CLI typecheck, tests (spawns mock Python gateways), and channel + vault vector parity check
 cd cli
 npm run typecheck
 npm test
@@ -111,7 +136,7 @@ npx tsc --noEmit -p tsconfig.app.json && npx tsc --noEmit -p tsconfig.node.json
 npm run build
 npm run test:ui
 
-# Full cross-stack verification from repo root
+# Full offline cross-stack verification from repo root
 make check-typecheck
 make check-all
 ```
@@ -120,9 +145,53 @@ make check-all
 
 ---
 
-## 5. Git, Secrets & Workspace Hygiene
+## 5. Replicable live GPU + Stellar Testnet E2E process
 
-- **Never commit or push:** `strategy/`, `bedrock/`, `.stellar/`, `.env*`, `*.key`, `ml/.venv/`, `target/`, `cli/dist/`, `web/dist/`, or local untracked review notes such as `docs/REVIEW.md`.
-- **No hardcoded local paths or secrets:** Never commit `/Users/...` paths, Stellar `S...` seeds, AWS credentials/account IDs, Cloudflare tunnel tokens, or `HF_TOKEN`.
-- **Prefer `POST /api/mpp/dispute-bundle`:** Avoid putting `stream_id` in query strings or URL paths because `stream_id` authorizes `/stop` and URLs are logged by tunnels/proxies.
+Use the `Makefile` workflow (documented in detail in `scripts/README.md`) whenever validating real Colab GPU inference, live 48-layer BN254 Poseidon2 fraud proofs, Unified Vault flows, headless Chromium Web UI, and `../starcast-admin` end to end on Stellar Testnet.
+
+### Standard 4-step run
+
+```bash
+# 1. Build and audit all 3 zero-float WASMs, deploy fresh Testnet contracts,
+#    register Slot #3, and save state outside git under ~/.starcast/live-e2e/
+make deploy-testnet
+
+# 2. Provision Colab NVIDIA L4 (Qwen3-30B-A3B, 24k context, Unified Vault + Cloudflare tunnel auto-wired)
+make colab-up
+# If Colab L4 capacity returns HTTP 503 after retries, override to A100 (same Slot #3 weights & proofs):
+#   make colab-up COLAB_GPU=A100
+
+# 3. Run the full live E2E suite (writes ~/.starcast/live-e2e/e2e_report.json)
+make e2e-live
+# Or target specific phases (gateway, channels, vault, web, admin, rotation):
+#   make e2e-live E2E_PHASES=gateway,vault,web
+
+# 4. Stop the Colab GPU VM immediately when finished to end compute-unit billing
+make colab-stop
+```
+
+### Fast iteration loop (keep `vLLM` GPU weights warm)
+
+When editing `ml/*.py` or re-deploying Testnet contracts while the Colab VM is already running, reload only `uvicorn` (~15 seconds instead of reloading 15.6 GiB of weights):
+
+```bash
+make deploy-testnet   # only needed when contracts changed
+make colab-reload
+make e2e-live
+```
+
+### Live Testnet operational rules and gotchas
+
+- **State and secrets stay outside git:** `~/.starcast/live-e2e/` is created mode `0700` with non-secret `deployment.json`, mode-`0600` `secrets.json` and `provider_secret.txt`, and `e2e_report.json`. Never copy those files into the repository.
+- **Transient Soroban RPC congestion (`-32004 preflight queue full`):** Testnet RPC occasionally rejects rapid back-to-back dispute transactions; `deploy_testnet_stack.py`, `e2e_live_testnet.py`, and `soroban_multiauth.mjs` retry with backoff automatically.
+- **AWS Bedrock Tier B on Free Tier projects:** In `eu-north-1`, an AWS project with `accountPlanType: "FREE"` receives `ThrottlingException: Too many tokens` on Bedrock until upgraded in **AWS Settings > Billing**. `E2E_TIER_B=auto` (default) probes Bedrock first and falls back to local reply text while keeping full Testnet on-chain verification (`MPP_VERIFY_ONCHAIN=1`, `VAULT_VERIFY_ONCHAIN=1`) and real Tier B Ed25519 lease releases.
+- **Companion daemon cleanup:** `e2e_live_testnet.py` spawns and tears down its own local Lease Coordinator, Tier B relay, Vite dev server, and isolated `../starcast-admin` server (with a temporary `STARCAST_ADMIN_DATA_DIR`). Always finish with `make colab-stop` so no remote GPU assignment keeps burning compute units.
+
+---
+
+## 6. Git, secrets, and workspace hygiene
+
+- **Never commit or push:** `strategy/`, `bedrock/`, `.stellar/`, `.env*`, `*.key`, `ml/.venv/`, `target/`, `cli/dist/`, `web/dist/`, `~/.starcast/live-e2e/`, or local untracked review notes such as `docs/REVIEW.md`.
+- **No hardcoded local paths or secrets:** Never commit `/Users/...` paths, Stellar `S...` seeds, Vault lease signer secrets, AWS credentials or project IDs, Cloudflare tunnel tokens, or `HF_TOKEN`.
+- **Prefer `POST /api/mpp/dispute-bundle`:** Avoid putting `stream_id` in query strings or URL paths because `stream_id` authorizes `/stop` and URLs are logged by tunnels and proxies.
 - **No unrequested remote writes:** Do not run `git push`, `gh pr merge`, or `stellar contract deploy` unless explicitly asked by the user.
