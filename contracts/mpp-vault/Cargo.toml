@@ -1,0 +1,18 @@
+[package]
+name = "mpp-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Starcast Unified Vault: one non-custodial deposit streaming across many chats, models, and Tier A/B hosts"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils", "hazmat-crypto"] }
+opml-judge = { path = "../opml-judge" }
+ed25519-dalek = "2.2.0"
+serde_json = "1.0"

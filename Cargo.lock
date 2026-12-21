@@ -1207,6 +1207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mpp-vault"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "opml-judge",
+ "serde_json",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
