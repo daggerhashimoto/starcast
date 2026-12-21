@@ -211,6 +211,7 @@ body:has(.sc-sheet:modal) {
 }
 :where(.sc-main, .sc-header, .sc-sheet, .sc-page) summary {
   list-style: none;
+  min-height: 26px;
 }
 .sc-icon,
 .sc-star {
@@ -358,6 +359,9 @@ body:has(.sc-sheet:modal) {
   flex-direction: column;
   align-items: stretch;
   gap: 11px;
+}
+:where(.sc-link, .sc-text-action, .sc-icon-button) {
+  min-height: 26px;
 }
 .sc-link,
 .sc-text-action,
@@ -538,10 +542,15 @@ body:has(.sc-sheet:modal) {
   border-color: transparent;
 }
 .sc-header-left {
-  gap: 24px;
+  gap: clamp(14px, 1.8vw, 24px);
 }
 .sc-header-right {
-  gap: 29px;
+  gap: clamp(14px, 10vw - 76px, 29px);
+}
+@media (min-width: 901px) {
+  .sc-header button {
+    white-space: nowrap;
+  }
 }
 .sc-header button {
   min-height: 38px;
@@ -739,6 +748,38 @@ body:has(.sc-sheet:modal) {
   from {
     opacity: 0;
     translate: 0 7px;
+  }
+}
+/* In system color modes the glass edges, selection fills and focus shadows disappear. */
+@media (forced-colors: active) {
+  .sc-app :is(.sc-icon, .sc-star) {
+    forced-color-adjust: auto;
+    --facet: currentColor;
+  }
+  .sc-chat-foot .sc-entry,
+  .sc-chat-nav .sc-start-chat,
+  .sc-chat-nav .sc-search {
+    outline: 1px solid ButtonText;
+    outline-offset: -2px;
+  }
+  .sc-chat-nav .sc-conversation.is-selected {
+    outline: 2px solid ButtonText;
+    outline-offset: -2px;
+  }
+  .sc-chat-nav .sc-search:focus-within,
+  .sc-chat-nav button[aria-expanded="true"],
+  .sc-model-choices button[aria-pressed="true"],
+  .sc-choices button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .sc-app .sc-writing textarea:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+  .sc-point[aria-pressed="true"] {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
   }
 }
 @media (prefers-reduced-motion: reduce) {

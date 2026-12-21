@@ -39,9 +39,6 @@
 .sc-app:has(.sc-sheet.is-inline.is-closing) .sc-main.with-inspector {
   margin-right: 0;
 }
-.sc-app:has(.sc-sheet.is-inline.is-closing) .with-inspector .sc-live {
-  max-width: 792px;
-}
 .sc-sheet.sc-modal {
   inset: 0;
   width: min(490px, 100vw - 40px);
@@ -75,6 +72,9 @@
    it so moving the glass doesn't have to resample the entire viewport. */
 .sc-app:has(.sc-sheet:modal:not(.is-closing)) {
   filter: blur(7px);
+}
+.sc-app.is-chat:has(.sc-sheet:modal:not(.is-closing, .sc-modal)) {
+  filter: blur(3px);
 }
 @media (prefers-reduced-motion: no-preference) {
   .sc-app:has(.sc-sheet:modal) {
@@ -399,25 +399,44 @@
   display: grid;
   gap: 6px;
 }
-.sc-prompt-list button {
-  text-align: left;
+.sc-prompt-row {
+  position: relative;
   padding: 14px;
-  justify-content: flex-start;
-  align-items: flex-start;
-  gap: 13px;
   font-size: 13px;
   color: var(--secondary);
   border-radius: 8px;
 }
-.sc-prompt-list button:hover,
-.sc-prompt-list button[aria-pressed="true"] {
+.sc-prompt-row button {
+  display: flex;
+  min-height: 24px;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 13px;
+  width: 100%;
+  margin-bottom: 5px;
+}
+.sc-prompt-row button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.sc-prompt-row > span {
+  display: block;
+  margin-left: 32px;
+}
+.sc-prompt-row:is(:hover, :has([aria-pressed="true"])) {
   background: #8bffdc0d;
 }
+.sc-prompt-row:has(:focus-visible) {
+  outline: 2px solid var(--mint);
+  outline-offset: -2px;
+}
+.sc-prompt-row button:focus-visible {
+  outline: none;
+}
 .sc-prompt-list strong {
-  display: block;
   font-size: 14px;
   color: var(--main);
-  margin-bottom: 5px;
 }
 .sc-quote {
   border: 1px solid #c2f0e120;
@@ -545,7 +564,7 @@
   display: block;
 }
 .sc-sep {
-  color: #65706c;
+  color: var(--muted);
   padding: 0 3px;
 }
 .sc-ticket {
@@ -693,6 +712,43 @@
 .sc-orbit-sheet .sc-sheet-body {
   gap: 0;
 }
+.is-chat :is(.sc-reply, .sc-orbit-sheet) {
+  --rail: clamp(19px, 1.96vw, 30px);
+  background: radial-gradient(ellipse 95% 85% at -20% -20%, #1c302b, transparent), #0c1211;
+  font-size: clamp(12.25px, 0.938vw, 14px);
+  font-weight: 419;
+  letter-spacing: -0.013em;
+}
+.is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header {
+  min-height: var(--bar);
+}
+.is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header h2 {
+  font-size: 1.18em;
+}
+.is-chat .sc-reply .sc-ticket h3 {
+  font-size: 3.2em;
+  font-weight: 530;
+}
+.is-chat .sc-reply .sc-ticket {
+  margin: 1.5em 0 1.68em;
+}
+.is-chat .sc-reply :is(.sc-track, .sc-verify) {
+  padding-block: 1.68em;
+}
+.is-chat .sc-reply .sc-track p,
+.is-chat .sc-reply .sc-verify p {
+  font-size: 0.98em;
+}
+.is-chat .sc-reply .sc-verify .sc-button {
+  margin-top: 1.38em;
+}
+.is-chat .sc-reply .sc-panel-link {
+  min-height: 4.5em;
+  font-size: inherit;
+}
+.is-chat .sc-orbit-sheet .sc-sheet-body {
+  padding-top: clamp(11px, 1.3dvh, 15px);
+}
 .sc-chats {
   display: flex;
   flex-direction: column;
@@ -702,80 +758,6 @@
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
-}
-.sc-chats .sc-pin {
-  align-self: flex-start;
-  min-height: 32px;
-  color: var(--secondary);
-  margin-bottom: -10px;
-}
-.sc-app {
-  --sidebar: clamp(248px, 21vw, 310px);
-}
-.sc-sidebar {
-  position: fixed;
-  z-index: 2;
-  inset: var(--header) auto 0 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: #435952 transparent;
-  border-right: 1px solid var(--line);
-  background: radial-gradient(ellipse 140% 54% at 5% 0, #17292477, transparent), #0a0e0d;
-  padding: 14px 17px 28px;
-  width: var(--sidebar);
-  font-size: 14px;
-  animation: sc-sidebar-in 0.35s var(--glide);
-}
-.sc-sidebar .sc-search {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: 8px;
-  border: 1px solid var(--outline);
-  border-radius: 8px;
-  background: var(--bg);
-  padding: 0 9px;
-}
-.sc-sidebar input {
-  min-width: 0;
-  width: 100%;
-  outline: none;
-  color: var(--main);
-}
-.sc-sidebar .sc-search:focus-within {
-  border-color: var(--mint);
-}
-.sc-sidebar .sc-button {
-  min-width: 0;
-  font-size: 13px;
-  padding-inline: 11px;
-}
-.sc-sidebar .sc-history p {
-  color: var(--muted);
-  font-size: 12.5px;
-}
-.sc-sidebar .sc-conversation-name {
-  padding-inline: 9px;
-}
-.sc-sidebar .sc-history {
-  min-width: 0;
-}
-.sc-sidebar .sc-rename input {
-  border: 1px solid var(--outline);
-  padding: 7px;
-}
-.has-sidebar main.sc-main {
-  margin-left: var(--sidebar);
-}
-.sc-main:has(.sc-live) {
-  transition:
-    margin-left 0.35s var(--glide),
-    margin-right 0.375s var(--glide);
-}
-@keyframes sc-sidebar-in {
-  from {
-    transform: translateX(-100%);
-  }
 }
 .sc-result-back {
   margin: 0 16px;
@@ -811,9 +793,6 @@
   color: var(--secondary);
   overflow-wrap: anywhere;
   margin-block: 2px;
-}
-.sc-chats > .sc-split {
-  gap: 9px;
 }
 .sc-search {
   flex: 1;
@@ -878,7 +857,7 @@
 .sc-command-list:empty {
   display: none;
 }
-.sc-history > h3 {
+.sc-history-label {
   font-size: 15px;
   margin-bottom: 9px;
 }
@@ -899,7 +878,7 @@
 .sc-history.is-filtered .sc-conversation:is(.is-selected, :hover) {
   box-shadow: inset 0 0 0 1px #a6ffdf4a;
 }
-.sc-history.is-filtered h3 span {
+.sc-history.is-filtered .sc-history-label span {
   font-weight: 410;
 }
 .sc-history.is-filtered .sc-conversation-name {
@@ -929,6 +908,7 @@
 }
 .sc-conversation {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   min-height: 64px;
   padding-right: 5px;
@@ -975,23 +955,6 @@
 }
 .sc-conversation-name small:not(.sc-mint) {
   color: var(--secondary);
-}
-.sc-conversation-actions,
-.sc-conversation form {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.sc-conversation form {
-  width: 100%;
-  padding-left: 7px;
-}
-.sc-delete-chat {
-  gap: 18px;
-  margin-left: 13px;
-}
-.sc-delete-chat .sc-danger {
-  color: var(--negative);
 }
 .sc-wallet-balance {
   background: #0c1715 url(/starcast/arc.png) right -35px bottom -70px/445px auto no-repeat;
@@ -1478,9 +1441,6 @@
   .sc-choices button {
     font-size: 12.5px;
   }
-  .sc-history .sc-conversation-actions button {
-    width: 38px;
-  }
   .sc-history > p {
     margin-bottom: 12px;
   }
@@ -1595,6 +1555,52 @@
   }
   .sc-review .sc-sheet-body {
     scroll-padding-bottom: 66px;
+  }
+}
+/* A tablet can fit the history dock and a floating inspector. Reserve
+   bottom sheets for phones and the compact confirmation forms. */
+@media (700px <= width <= 900px) {
+  .is-chat .sc-sheet:not(.sc-modal, .sc-drawer) {
+    inset: var(--keyboard-top, 0px) 0 auto auto;
+    margin: 0;
+    border-width: 0 0 0 1px;
+    border-radius: 0;
+    width: var(--inspector);
+    height: var(--screen);
+    max-height: var(--screen);
+    animation: sc-panel-in 0.35s var(--glide) both;
+  }
+  .is-chat .sc-sheet.is-closing:not(.sc-modal, .sc-drawer) {
+    animation: sc-panel-out 0.2s ease-in both;
+  }
+  .is-chat .sc-sheet:not(.sc-modal) .sc-handle {
+    display: none;
+  }
+  .is-chat :is(.sc-orbit-sheet, .sc-reply) {
+    --rail: 16px;
+    --inspector: 300px;
+  }
+}
+@media (width < 700px) {
+  .is-chat :is(.sc-reply, .sc-orbit-sheet) {
+    --rail: clamp(16px, 5vw, 24px);
+    max-width: 518px;
+    font-size: clamp(12.5px, 3.43vw, 14px);
+    border-top-color: #4f675e;
+  }
+  .is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header {
+    min-height: 43px;
+    padding-bottom: 9px;
+  }
+  .is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-body {
+    padding-bottom: calc(var(--rail) + 5px + env(safe-area-inset-bottom));
+  }
+  .is-chat .sc-reply .sc-track p,
+  .is-chat .sc-reply .sc-verify p {
+    margin-top: 1.1em;
+  }
+  .is-chat .sc-reply .sc-track .sc-trace {
+    margin-top: 10px;
   }
 }
 @keyframes sc-panel-in {

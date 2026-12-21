@@ -25,10 +25,10 @@ function HowItWorks({ chat }: { chat: ChatController }) {
   if (chat.fromVault)
     return (
       <>
-        <h2>
+        <h1>
           One vault for every chat
           <span className="sc-kite" />
-        </h2>
+        </h1>
         <ol className="sc-home-list">
           <li>
             <strong>Fund it once</strong>
@@ -51,10 +51,10 @@ function HowItWorks({ chat }: { chat: ChatController }) {
     );
   return (
     <>
-      <h2>
+      <h1>
         One budget per chat
         <span className="sc-kite" />
-      </h2>
+      </h1>
       <ol className="sc-home-list">
         <li>
           <strong>Ask a question</strong>
@@ -84,7 +84,7 @@ function HowItWorks({ chat }: { chat: ChatController }) {
 function Privacy({ chat }: { chat: ChatController }) {
   return (
     <>
-      <h2>Who can read my chat?</h2>
+      <h1>Who can read my chat?</h1>
       <p className="sc-intro">
         The AI provider can read your messages and replies. Leave out passwords, private keys and
         sensitive details.
@@ -150,10 +150,10 @@ function FAQ({ chat }: { chat: ChatController }) {
   const id = useId();
   return (
     <>
-      <h2>
+      <h1>
         Common questions
         <span className="sc-kite" />
-      </h2>
+      </h1>
       <div className="sc-home-faq">
         {questions.map(([question, answer], i) => (
           <div key={question}>

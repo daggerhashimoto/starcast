@@ -142,6 +142,10 @@ function isChatClosed(chat: Conversation): boolean {
   return Boolean(chat.settlement?.result || chat.expiredRefund);
 }
 
+export function hasOpenChannel(chat: Conversation): boolean {
+  return !!chat.channel && !isChatClosed(chat);
+}
+
 function modelQuoteKey(workerUrl: string, slot: number, relayModel?: string) {
   return `${workerUrl}#${slot}${relayModel ? `#${relayModel}` : ""}`;
 }
@@ -306,7 +310,7 @@ export function useChats(props: ChatOptions) {
   const locked = useRef(false);
   const activeStream = useRef("");
   const streamAbortRef = useRef<AbortController | null>(null);
-  const unsettled = chats.filter((c) => c.channel && !isChatClosed(c)).length;
+  const unsettled = chats.filter(hasOpenChannel).length;
   const closed = isChatClosed(chat);
   const vault = useVault({
     config: props.config,
@@ -835,7 +839,7 @@ export function useChats(props: ChatOptions) {
   }
   function removeChat(id: number) {
     const removed = chats.find((c) => c.id === id);
-    if (locked.current || !removed || (removed.channel && !isChatClosed(removed))) return;
+    if (locked.current || !removed || hasOpenChannel(removed)) return;
     readingPositions.current.delete(removed.uid);
     setOverride(false);
     const rest = chats.filter((c) => c.id !== id);

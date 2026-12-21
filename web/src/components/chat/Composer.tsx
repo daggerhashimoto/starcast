@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
+import { DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
@@ -87,6 +88,17 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   const close = () => setDialog(null);
   const { draft, settings, channel } = chat.current;
   const { fromVault, needsReview } = chat;
+  const promptId = useId();
+  const providerStatusId = useId();
+  const [retrying, setRetrying] = useState(false);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!retrying || chat.checking) return;
+    setRetrying(false);
+    if (chat.price && document.activeElement === retryButton.current) {
+      input.current?.focus({ preventScroll: true });
+    }
+  }, [retrying, chat.checking, chat.price, input]);
   const Review = fromVault ? VaultReview : FirstMessage;
   const budget = amount(chat.deposit);
   const wideBudget = home && !fromVault && budget.length > 9;
@@ -113,8 +125,20 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     // Reflow long drafts when the sidebar changes width. Resizing the
     // textarea during a parent resize delivery triggers a loop in WebKit.
     let width = field.clientWidth,
+      height = field.clientHeight,
       frame = 0;
     const resize = new ResizeObserver(() => {
+      // A keyboard can shorten the field without changing the text or width.
+      // Keep an end caret in view without moving a selection in an earlier line.
+      if (
+        !home &&
+        field.clientHeight < height &&
+        field === document.activeElement &&
+        field.selectionStart === field.value.length
+      ) {
+        field.scrollTop = field.scrollHeight;
+      }
+      height = field.clientHeight;
       if (width === field.clientWidth) return;
       width = field.clientWidth;
       cancelAnimationFrame(frame);
@@ -125,7 +149,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       cancelAnimationFrame(frame);
       resize.disconnect();
     };
-  }, [visibleDraft, input]);
+  }, [visibleDraft, input, home]);
   useLayoutEffect(() => {
     if (
       previousBusy.current &&
@@ -161,6 +185,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   }
   const needsFunds = chat.remaining < chat.price;
   const { retry, syncPending } = chat.current;
+  const compactSend = !home && (chat.busy || (!needsReview && !chat.guarded && !retry));
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const disabled =
     chat.busy ||
@@ -169,18 +194,35 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     !!chat.slotMismatch ||
     !draft.trim() ||
     (!(home && needsReview) && !chat.canSend && !chat.guarded);
-  const unavailable = offline && (
-    <div className="sc-recovery sc-provider-offline" role="alert">
-      <strong>
-        <Icon name="attention" size={16} />
-        Provider unavailable
+  const unavailable = (offline || retrying) && (
+    <div className="sc-recovery sc-provider-offline" role="alert" aria-busy={retrying}>
+      <strong id={providerStatusId}>
+        <Icon
+          name={retrying ? "loading" : "attention"}
+          className={retrying ? "sc-spin" : ""}
+          size={16}
+        />
+        {retrying ? "Checking connection…" : "Provider unavailable"}
       </strong>
       <p>
-        {draft ? "Your draft is here. " : ""}
-        {needsReview ? "No deposit was made." : "Your vault wasn’t charged."}
+        {!draft
+          ? "You can still write a draft."
+          : fromVault
+            ? "Your draft is here. Your vault wasn’t charged."
+            : "Your draft is here. No deposit was made."}
       </p>
       <div className="sc-row">
-        <button className="sc-text-action" aria-label="Retry connection" onClick={chat.refresh}>
+        <button
+          className="sc-text-action sc-retry-provider"
+          ref={retryButton}
+          aria-label="Retry connection"
+          aria-disabled={retrying}
+          onClick={() => {
+            if (retrying || chat.checking) return;
+            setRetrying(true);
+            chat.refresh();
+          }}
+        >
           <Icon name="refresh" size={15} />
           <span>
             Retry<span className="sc-desktop-only"> connection</span>
@@ -208,22 +250,21 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       {dialog === "prompts" && (
         <Sheet title="Starter prompts" icon="prompts" compact onClose={close}>
           <div className="sc-prompt-list">
-            {starters.map((item) => (
-              <button
-                key={item.label}
-                aria-label={item.label}
-                aria-pressed={draft === item.prompt}
-                onClick={() => {
-                  close();
-                  editor.reuse(item.prompt);
-                }}
-              >
-                <Icon name={item.icon} size={19} />
-                <span>
+            {starters.map((item, index) => (
+              <div className="sc-prompt-row" key={item.label}>
+                <button
+                  aria-describedby={`${promptId}-${index}`}
+                  aria-pressed={draft === item.prompt}
+                  onClick={() => {
+                    close();
+                    editor.reuse(item.prompt);
+                  }}
+                >
+                  <Icon name={item.icon} size={19} />
                   <strong>{item.label}</strong>
-                  {item.prompt}
-                </span>
-              </button>
+                </button>
+                <span id={`${promptId}-${index}`}>{item.prompt}</span>
+              </div>
             ))}
           </div>
         </Sheet>
@@ -318,7 +359,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             </div>
           </div>
-        ) : offline ? (
+        ) : unavailable ? (
           !home && unavailable
         ) : syncPending ? (
           <div className="sc-recovery" role="status">
@@ -427,6 +468,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           <div className="sc-writing">
             <textarea
               aria-label={`Message ${chat.activeModel.name}`}
+              aria-describedby={unavailable ? providerStatusId : undefined}
               ref={input}
               rows={1}
               maxLength={12000}
@@ -474,7 +516,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 chat={chat}
                 nav={nav}
                 home={home}
-                offline={offline}
+                offline={offline || retrying}
                 compactIcon={wideBudget}
               />
               <i className="sc-divider" />
@@ -508,7 +550,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 onClick={() => nav.show("settings")}
               >
                 <Icon name="tune" size={17} />
-                {!home && <span className="sc-desktop-only">Settings</span>}
+                {!home && <span>Settings</span>}
               </button>
             </div>
             {chat.streamId ? (
@@ -518,26 +560,39 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             ) : (
               <button
-                className={"sc-primary sc-send" + (needsReview && !home ? " sc-branch-send" : "")}
+                className={`sc-primary sc-send${compactSend ? " sc-send-icon" : needsReview && !home ? " sc-branch-send" : ""}`}
                 disabled={disabled}
+                aria-describedby={unavailable ? providerStatusId : undefined}
                 onClick={submit}
                 title={
-                  chat.guarded
-                    ? "Review sensitive text"
-                    : !draft.trim()
-                      ? "Type a message to begin"
-                      : "Enter to continue · Shift+Enter adds a line"
+                  chat.checking
+                    ? "Checking provider rate…"
+                    : offline
+                      ? "Reconnect to the provider to continue"
+                      : chat.guarded
+                        ? "Review sensitive text"
+                        : !draft.trim()
+                          ? "Type a message to begin"
+                          : "Enter to continue · Shift+Enter adds a line"
                 }
               >
                 {chat.busy ? (
                   <>
                     <Icon className="sc-spin" name="loading" size={16} />
-                    Working…
+                    <span className={compactSend ? "sr-only" : undefined}>Working…</span>
                   </>
                 ) : (
                   <>
-                    {chat.guarded ? "Review" : needsReview ? "Review cost" : retry ? "Retry" : "Send"}
-                    <Icon name="send" size={16} />
+                    <span className={compactSend ? "sr-only" : undefined}>
+                      {chat.guarded
+                        ? "Review"
+                        : needsReview
+                          ? "Review cost"
+                          : retry
+                            ? "Retry"
+                            : "Send"}
+                    </span>
+                    <Icon name="send" size={compactSend ? 21 : 16} />
                   </>
                 )}
               </button>
@@ -546,13 +601,13 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         </div>
       </div>
       <div className="sc-terms sc-split">
-        {onExplore && !offline ? (
+        {onExplore && (!unavailable || chat.activeWorkerUrl === DEFAULT_OPML_WORKER_URL) ? (
           <button
             title={chat.price ? `${chat.rateLabel} / token · Models & pricing` : "Models & pricing"}
             onClick={() => onExplore("models")}
           >
-            <Icon name="spark" size={16} />
-            Free test XLM. No card needed.
+            <Icon name={unavailable ? "price" : "spark"} size={16} />
+            {unavailable ? "View pricing" : "Free test XLM. No card needed."}
           </button>
         ) : (
           <button onClick={() => nav.show(chat.price ? "channel" : "model")}>
@@ -577,8 +632,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         ) : (
           <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
             <Icon name="guard" size={16} />
-            <span className="sc-desktop-only">Privacy and data</span>
-            <span className="sc-phone-only">Privacy</span>
+            <span>Privacy and data</span>
             <Icon name="down" size={12} className="sc-next" />
           </button>
         )}

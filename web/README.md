@@ -6,7 +6,7 @@ Starcast lets you chat with Qwen3 without a subscription. Set a budget in free t
 
 Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the URL Vite prints.
 
-New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the header and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
+New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the home header or at the bottom of the chat sidebar and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
 
 **Models & pricing** and the chat picker share the same selection. The catalog includes Qwen3 30B-A3B and Huihui’s Qwen3 14B Abliterated. If a model shows **Needs provider**, the configured gateway serves a different model. In **Models & pricing → Provider settings**, select the model, choose **Edit URL** and save its gateway URL. A chat with an open channel keeps its original model.
 
@@ -34,10 +34,13 @@ Run `npm ci` and `npm run build` in `cli/`. In bash or zsh, set `SC_PROVIDER` to
 
 ## Chat
 
-- On the homepage, **Chat**, **Models & pricing**, **How it works**, **Privacy** and **FAQ** replace one another in place. Use **1–5** or the arrow keys on the Orbit arc. **Escape** returns to your draft. In a conversation or report, open **Orbit** beside the Starcast logo for channel tools and recorded examples.
+- On the homepage, **Chat**, **Models & pricing**, **How it works**, **Privacy** and **FAQ** replace one another in place. Use **1–5** or the arrow keys on the Orbit arc. **Escape** returns to your draft.
+- Select **Chats** on the homepage to open the left drawer. Desktop conversations open with the sidebar visible. Use the sidebar icon to hide or show it. The browser remembers your choice. On phones, tap the sidebar icon to open the drawer. **Orbit** in the sidebar opens channel tools and recorded examples.
 - On the home screen, press **/** to focus the message box. **Prompts** inserts an example you can edit before sending.
 - Press **Enter** to review the first message or send a follow-up, and **Shift+Enter** for a new line. Reusing a prompt offers **Insert** or **Replace** when a draft exists.
-- Press **⌘/Ctrl K** to search titles, drafts and replies. Select an excerpt to see the passage in context. **Search results** takes you back to the query. Use **Pin sidebar** to keep history beside a desktop conversation.
+- Press **⌘/Ctrl K** to search titles, drafts and replies. Use the arrow keys to move through matches, **Enter** to open one and **Escape** to clear the search. **Search results** takes you back to the query. On desktop, the first **Tab** stop in the sidebar is **Skip to chat**.
+- Open **Chat actions** next to a title to rename a chat or delete it with confirmation. Chats with an opening or open payment channel cannot be deleted. **Escape** cancels an edit.
+- If the provider is unavailable, you can still draft a message. **Retry connection** checks the rate without sending the draft or funding a chat.
 - Press **⌘/Ctrl Shift K** to filter commands, use the arrow keys to move through them and press **Enter** to choose one. **⌘/Ctrl Shift O** starts a new chat. On a phone, find **Commands** in the chat list. Use Back or swipe down from a sheet’s handle to dismiss it.
 - **Regenerate** and **Continue response** show the maximum extra cost before requesting another paid reply. Both preserve an unfinished draft. Receipts stay attached to each reply. Subsequent prompts use the latest version of a regenerated answer.
 - **Branch from here** copies the conversation through that reply. The first send in the branch reviews a separate deposit and shares the copied context with the selected provider. The original channel stays in your chats. On phones, open **Reply actions** beside the receipt.

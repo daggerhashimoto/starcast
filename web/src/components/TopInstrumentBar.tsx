@@ -6,19 +6,21 @@ import type { WalletMode, WalletState } from "../types/soroban";
 import type { VaultController } from "../lib/useVault";
 import type { Navigation } from "./chat/navigation";
 import { VaultPill } from "./chat/VaultPanels";
+import { NetworkButton, WalletButton } from "./chat/WalletControls";
 
 interface TopInstrumentBarProps {
   vault: VaultController;
   nav: Navigation;
   wallet: WalletState;
   orbit: boolean;
+  leaving?: boolean;
 }
 
-export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBarProps) {
-  const toggle = (next: "history" | "activity" | "wallet" | "config" | "orbit") =>
+export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInstrumentBarProps) {
+  const toggle = (next: "history" | "activity" | "orbit") =>
     nav.show(nav.panel === next ? null : next);
   return (
-    <header className={`sc-header${vault.enabled ? " has-vault" : ""}`}>
+    <header className={`sc-header${vault.enabled ? " has-vault" : ""}`} inert={leaving}>
       <div className="sc-header-left">
         <button className="sc-brand" onClick={() => nav.go("stream")} aria-label="Starcast chat">
           <Star size={32} />
@@ -40,10 +42,10 @@ export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBar
       <nav className="sc-header-right" aria-label="Starcast navigation">
         <button
           className="sc-desktop-nav"
-          aria-label={nav.panel === "history" || nav.pinned ? "Collapse chats" : "Open chats"}
-          aria-expanded={nav.panel === "history" || nav.pinned}
+          aria-label={nav.panel === "history" ? "Collapse chats" : "Open chats"}
+          aria-expanded={nav.panel === "history"}
           title="Search chats (⌘ K or Ctrl K)"
-          onClick={() => (nav.pinned ? nav.togglePin?.() : toggle("history"))}
+          onClick={() => toggle("history")}
         >
           <Icon name="chats" size={17} />
           Chats
@@ -57,42 +59,9 @@ export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBar
           Activity
         </button>
         <i className="sc-divider sc-desktop-nav" />
-        <button
-          className="sc-network"
-          aria-label={wallet.networkMatch ? "Stellar Testnet" : "Wrong network"}
-          title="Provider and contract settings"
-          onClick={() => toggle("config")}
-        >
-          <i className={wallet.networkMatch ? "sc-led" : "sc-led is-warning"} />
-          {wallet.networkMatch ? (
-            <span>
-              <span className="sc-desktop-only">Stellar </span>Testnet
-            </span>
-          ) : (
-            "Wrong network"
-          )}
-        </button>
+        <NetworkButton nav={nav} wallet={wallet} />
         <VaultPill vault={vault} nav={nav} />
-        <button
-          className="sc-wallet"
-          onClick={() => toggle("wallet")}
-          aria-label="Wallet menu"
-          aria-expanded={nav.panel === "wallet"}
-        >
-          <Icon
-            name={wallet.busy ? "loading" : "wallet"}
-            className={wallet.busy ? "sc-spin" : ""}
-            size={18}
-          />
-          <span>
-            {wallet.mode === "session"
-              ? "Session wallet"
-              : wallet.address
-                ? truncateId(wallet.address, 4, 4)
-                : "Connect wallet"}
-          </span>
-          <Icon name="down" size={14} />
-        </button>
+        <WalletButton nav={nav} wallet={wallet} />
         <button
           className="sc-compact-nav sc-icon-button"
           onClick={() => nav.show("history")}
@@ -138,7 +107,7 @@ export function WalletSheet({
   const session = wallet.mode === "session";
   return (
     <Sheet title="Wallet" icon="wallet" onClose={() => nav.show(null)}>
-      <div className="sc-choices" aria-label="Wallet type">
+      <div className="sc-choices" role="group" aria-label="Wallet type">
         <button
           disabled={waiting || locked}
           aria-pressed={session}
