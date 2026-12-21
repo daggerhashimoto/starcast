@@ -531,7 +531,7 @@
   display: block;
 }
 .sc-sep {
-  color: #65706c;
+  color: var(--muted);
   padding: 0 3px;
 }
 .sc-ticket {
