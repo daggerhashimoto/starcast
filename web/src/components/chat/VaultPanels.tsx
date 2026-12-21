@@ -267,7 +267,7 @@ function ExitHatch({ vault, disabled }: { vault: VaultController; disabled: bool
 function WithdrawOutcome({ vault, returned }: { vault: VaultController; returned?: bigint }) {
   const held = vault.lockedLeases;
   if (returned === undefined && !held.length) return null;
-  const locked = held.reduce((sum, l) => sum + l.locked, 0n);
+  const locked = held.reduce((sum, l) => sum + l.locked - (l.finalAmount ?? 0n), 0n);
   const last = Math.max(0, ...held.map((l) => l.unlockLedger));
   return (
     <div role="status" className="sc-stack">
@@ -308,8 +308,10 @@ export function VaultDrawer({
   const [deposit, setDeposit] = useState(FIRST_VAULT_DEPOSIT);
   const [returned, setReturned] = useState<bigint>();
   const [trusted, setTrusted] = useState(false);
-  const disabled = chat.busy || wallet.busy;
   const closed = !vault.status || vault.status === "Closed";
+  const busy = chat.busy || wallet.busy;
+  // Settings from a link decide which contract and network an approval reaches.
+  const disabled = busy || (!closed && !chat.trusted);
   useEffect(() => {
     if (!closed && !chat.busy) void vault.refresh().catch(() => undefined);
   }, []);
@@ -353,7 +355,7 @@ export function VaultDrawer({
     <button
       type="button"
       className="sc-text-action"
-      disabled={disabled}
+      disabled={busy}
       onClick={() => vault.usePerChat(vault.mode === "vault")}
     >
       <Icon name="channel" size={15} />
@@ -456,6 +458,9 @@ export function VaultDrawer({
           This browser no longer holds the vault’s signing key, so it can’t chat or withdraw
           instantly. Use the exit hatch to recover the balance.
         </Notice>
+      )}
+      {!chat.trusted && (
+        <OverrideCheck chat={chat} checked={false} onChange={() => chat.trustOverrides()} />
       )}
       {feedback}
       <WithdrawOutcome vault={vault} returned={returned} />

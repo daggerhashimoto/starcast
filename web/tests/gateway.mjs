@@ -89,6 +89,7 @@ export async function launchTestServer() {
       reply: "Test answer",
       delay: 0,
       dropAfter: undefined,
+      zeroTrace: false,
       wrongHash: false,
       topUpNotFound: false,
       contextExceeded: false,
@@ -184,7 +185,7 @@ export async function launchTestServer() {
         lease.claimed = claims.includes(`${lease.vault_id}:${lease.provider}:${lease.lease_id}`);
       return res.end("{}");
     }
-    if (path === "/fixture/router") return res.end(JSON.stringify(vault.state.router));
+    if (path === "/fixture/router") return res.end(JSON.stringify(vault.routerKeys()));
     return vault.coordinator(req, res, path, body);
   }
 
@@ -387,7 +388,7 @@ export async function launchTestServer() {
     if (p.vault_lease) {
       try {
         if (p.price_per_token_stroops < (relaySpec?.price_per_token_stroops ?? challengePrice))
-          throw new Refusal(400, "price_below_minimum");
+          throw new Refusal(400, "price_below_minimum", { detail: "Offer refused." });
         lease = await vault.begin(name, p, isRelay);
       } catch (error) {
         return answer(res, () => Promise.reject(error));
@@ -473,7 +474,7 @@ export async function launchTestServer() {
       tampered_layer: p.fraud_layer,
       tampered_row: p.fraud_row,
       prompt_hash: hash(p.messages.at(-1).content),
-      trace_root: hash(stream_id),
+      trace_root: state.zeroTrace ? "0".repeat(64) : hash(stream_id),
       response_hash: hash(state.wrongHash ? "wrong" : full_text.trim()),
     };
     if (!isRelay && p.simulate_fraud) {

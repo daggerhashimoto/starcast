@@ -2200,7 +2200,7 @@ export function invokeVaultFinalizeExit(params: VaultCall): VaultResult {
 
 /** mpp-vault: get_config() -> VaultConfig */
 export async function readVaultConfig(config: ContractConfig): Promise<VaultConfigRecord> {
-  const { value } = await simulateCall({
+  const { value, meta } = await simulateCall({
     ...vaultTarget(config, "get_config", []),
     parser: (raw) => {
       const obj = raw as Record<string, unknown>;
@@ -2214,7 +2214,8 @@ export async function readVaultConfig(config: ContractConfig): Promise<VaultConf
       };
     },
   });
-  return value;
+  // Without a ledger, treat a rotated-out key as expired.
+  return { ...value, ledger: meta.ledger ?? Infinity, readAt: Date.now() };
 }
 
 /** mpp-vault: get_vault(vault_id) -> VaultAccount. `meta.ledger` is the current ledger. */

@@ -142,6 +142,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     routerSigHex: lease.routerSigHex,
   };
   const amountAfter = (tokens: number) => prior + BigInt(tokens) * price;
+  let opened = false;
   try {
     const { meta, receipt } = await streamMppInference({
       workerUrl,
@@ -173,6 +174,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       fraudDeltaQ10: 500,
       signal: params.signal,
       onMeta(m) {
+        opened = true;
         if (Number.isSafeInteger(m.price_per_token_stroops) && m.price_per_token_stroops > 0) {
           const quoted = BigInt(m.price_per_token_stroops);
           if (quoted !== price) throw new PriceChange(price, quoted);
@@ -232,6 +234,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       !Array.isArray(receipt.layer_hashes) ||
       receipt.layer_hashes.length !== (relay ? 0 : model.numLayers) ||
       !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
+      receipt.trace_root === ZERO_HASH_32_HEX ||
       receipt.full_text !== turn.answer.trim() ||
       receipt.response_hash !== (await sha256Hex(receipt.full_text))
     )
@@ -250,11 +253,12 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     // A later honest voucher would let the provider claim around this mismatch.
     if (fraud) handle.retire();
   } catch (error) {
-    if (rejectsLease(error)) handle.retire();
+    // Once a turn has opened, the provider's total for this lease may differ from ours.
+    if (opened || rejectsLease(error)) handle.retire();
     if (error instanceof StreamRejected && !needsNewLease(error)) {
       const quoted =
         error.challenge?.price_per_token_stroops ??
-        (/price/i.test(error.message)
+        (error.code === "price_below_minimum" || /price/i.test(error.message)
           ? await probeMpp402Challenge(workerUrl, "Price check", limit, 8_000, params.relayModelId).then(
               ({ challenge }) => challenge.price_per_token_stroops,
               () => undefined,

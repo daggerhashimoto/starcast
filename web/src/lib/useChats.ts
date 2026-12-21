@@ -1301,6 +1301,8 @@ export function useChats(props: ChatOptions) {
     vaultHost: host,
     vaultNotice,
     needsReview,
+    /** False until the user approves settings that came from a link. */
+    trusted,
     trustOverrides: () => setTrusted(true),
     selectChat,
     newChat,

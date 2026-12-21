@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { VAULT_CONTRACT } from "./vault.mjs";
@@ -285,6 +286,11 @@ test("top-up takes one click, and withdrawal returns everything when all provide
   await activity.getByRole("heading", { name: "Vault #7" }).waitFor();
   await activity.getByText("Withdrew from the vault").waitFor();
   assert.equal(await activity.getByText("Topped up the vault").count(), 2);
+  await button(activity, "Close panel").click();
+  await button(page, "Start new chat").click();
+  await message(page).fill("Can I still send?");
+  await page.getByText("Top up your vault to keep chatting").waitFor();
+  assert.ok(await button(page, "Send").isDisabled());
 });
 
 test("an offline provider holds back only its own lease, with a countdown", async (t) => {
@@ -313,6 +319,121 @@ test("an offline provider holds back only its own lease, with a countdown", asyn
   await button(later, "Withdraw 0.501 XLM").click();
   await later.getByText("0.501 XLM returned to your wallet").waitFor();
   assert.equal([...vault.vaults.values()][0].available, 0);
+});
+
+test("a release from a provider the Coordinator doesn't trust still shows what is held, and until when", async (t) => {
+  const page = await openVaultApp(t);
+  const { vault } = server.state;
+  server.state.reply = "One two three four five six seven eight nine ten.";
+  vault.hosts[""].untrusted = true;
+  await fundWithFirstMessage(page);
+  const drawer = await openDrawer(page);
+  await button(drawer, "Withdraw 4.999 XLM").click();
+  await drawer.getByText("4.5 XLM returned to your wallet").waitFor();
+  assert.equal(vault.leases[0].final, 10_000); // The provider was online and signed its release.
+  await drawer.getByText(/0\.499 XLM is still held for 1 provider.*in about 35 min/).waitFor();
+  await drawer
+    .getByRole("img", { name: "0 XLM available, 0.499 XLM in active leases", exact: true })
+    .waitFor();
+  await button(drawer, "Ask providers again").waitFor();
+  assert.equal(await drawer.getByRole("button", { name: /^Withdraw \d/ }).count(), 0);
+
+  await advance(page, 430);
+  await button(drawer, "Close panel").click();
+  const later = await openDrawer(page);
+  await button(later, "Withdraw 0.5 XLM").click();
+  await later.getByText("0.5 XLM returned to your wallet").waitFor();
+  assert.equal(await later.getByText(/still held/).count(), 0);
+});
+
+test("the drawer shows what the Coordinator holds back, not what this browser assumes", async (t) => {
+  const page = await openVaultApp(t);
+  const { vault } = server.state;
+  server.state.reply = "One two three four five six seven eight nine ten.";
+  await fundWithFirstMessage(page);
+  // The Coordinator got this release from the provider itself.
+  vault.leases[0].final = 10_000;
+  const drawer = await openDrawer(page);
+  await drawer
+    .getByRole("img", { name: "4.999 XLM available, 0 XLM in active leases", exact: true })
+    .waitFor();
+});
+
+test("a rotated-out Router key stops working when the contract says so", async (t) => {
+  const { checkVaultInfo } = await server.loadModule("/src/lib/vault.ts");
+  const domain = {
+    networkPassphrase: "Test SDF Network ; September 2015",
+    vaultContractId: VAULT_CONTRACT,
+    vaultId: 7n,
+  };
+  const old = "ab".repeat(32);
+  const accepts = (onChain, key = old) => {
+    try {
+      checkVaultInfo(
+        {
+          vaultContractId: VAULT_CONTRACT,
+          networkIdHex: createHash("sha256").update(domain.networkPassphrase).digest("hex"),
+          leaseSignerPkHex: key,
+        },
+        {
+          domain,
+          onChain: {
+            leaseSignerPkHex: "cd".repeat(32),
+            prevLeaseSignerPkHex: old,
+            prevSignerValidUntil: 1_050,
+            ledger: 1_000,
+            readAt: Date.now(),
+            ...onChain,
+          },
+        },
+      );
+      return true;
+    } catch (error) {
+      assert.match(error.message, /does not recognize this Coordinator’s key/);
+      return false;
+    }
+  };
+  assert.ok(accepts({}));
+  assert.ok(accepts({ ledger: 1_050 }));
+  assert.ok(!accepts({ ledger: 1_051 }));
+  assert.ok(!accepts({ ledger: Infinity }));
+  assert.ok(!accepts({ readAt: Date.now() - 600_000 })); // Read ten minutes ago.
+  assert.ok(accepts({ ledger: Infinity }, "cd".repeat(32)));
+  assert.ok(!accepts({ prevLeaseSignerPkHex: "0".repeat(64) }, "0".repeat(64)));
+
+  const page = await openVaultApp(t);
+  const { vault } = server.state;
+  const key = Buffer.from(Keypair.random().rawPublicKey()).toString("hex");
+  const refused = /does not recognize this Coordinator’s key/;
+  vault.rotated = { key, validUntil: 999 };
+  await ask(page, "Hello");
+  await button(dialog(page), "Fund 5 XLM & send").click();
+  await page.getByText(refused).waitFor();
+  assert.equal((await chain(page)).vaultOpens, undefined);
+  assert.equal(server.state.streams.length, 0);
+
+  // Inside the grace period the old key still counts, as it does on chain.
+  vault.rotated = { key, validUntil: 1_200 };
+  await message(page).press("Enter");
+  await button(dialog(page), "Fund 5 XLM & send").click();
+  await received(page);
+
+  // It expires while this page is open.
+  await advance(page, 400);
+  const signed = vault.vouchers.length;
+  await ask(page, "On a new lease");
+  await page.getByText(/sent a lease this vault would reject/).waitFor();
+  assert.equal(server.state.streams.length, 1);
+  assert.equal(vault.vouchers.length, signed);
+  const drawer = await openDrawer(page);
+  await drawer.getByRole("button", { name: /^Withdraw \d/ }).click();
+  await drawer.getByText(refused).waitFor();
+  assert.equal(vault.withdrawals.length, 0);
+
+  // The Coordinator moves to the current key. No reload is needed.
+  vault.rotated = undefined;
+  await drawer.getByRole("button", { name: /^Withdraw \d/ }).click();
+  await drawer.getByText(/returned to your wallet/).waitFor();
 });
 
 test("the exit hatch returns the balance without the Coordinator", async (t) => {
@@ -487,6 +608,12 @@ test("a vault from a link needs approval on every load, and is never saved", asy
 
   await page.reload();
   await button(page, "Vault · 4.99 XLM").waitFor();
+  const drawer = await openDrawer(page);
+  await capture(page, "vault-drawer-override");
+  assert.ok(await button(drawer, "Add 2 XLM").isDisabled());
+  assert.ok(await button(drawer, "Withdraw 4.9996 XLM").isDisabled());
+  assert.ok(await drawer.getByRole("button", { name: "Request exit", includeHidden: true }).isDisabled());
+  await button(drawer, "Close panel").click();
   await ask(page, "After a reload");
   await dialog(page).getByRole("heading", { name: "Check this provider" }).waitFor();
   assert.ok(await button(dialog(page), "Send").isDisabled());
@@ -637,9 +764,25 @@ test("a gateway that bills more than the agreed rate gets no voucher for it", as
   assert.equal(vault.vouchers.length, signed);
   vault.overbill = 0;
   await page.locator('.sc-live[aria-busy="false"]').waitFor();
+  const requests = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/api/mpp/stream")) requests.push(r.postDataJSON().vault_lease.lease_id);
+  });
   await ask(page, "Honest again");
   await received(page, 2);
-  assert.equal(vault.leases.length, 2);
+  // The suspect lease is dropped at once, before the gateway has to refuse it.
+  assert.deepEqual(requests, [vault.leases[1].lease_id]);
+});
+
+test("a receipt without a trace commitment gets no final voucher", async (t) => {
+  const page = await openVaultApp(t);
+  const { vault } = server.state;
+  await fundWithFirstMessage(page);
+  const signed = vault.vouchers.length;
+  server.state.zeroTrace = true;
+  await ask(page, "Nothing to dispute");
+  await page.getByText("Final voucher withheld").waitFor();
+  assert.equal(vault.vouchers.length, signed);
 });
 
 test("a second tab uses the vault that the first tab funded", async (t) => {

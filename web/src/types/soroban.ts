@@ -152,9 +152,13 @@ export interface VaultConfigRecord {
   leaseSignerPkHex: string;
   /** All zeros when the Router key has never rotated. */
   prevLeaseSignerPkHex: string;
+  /** Last ledger at which the contract still accepts the previous key. */
   prevSignerValidUntil: number;
   maxLeaseTtlLedgers: number;
   claimGraceLedgers: number;
+  /** Ledger and local time at which this was read. */
+  ledger: number;
+  readAt: number;
 }
 
 export interface VaultAccountRecord {

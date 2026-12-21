@@ -227,7 +227,10 @@ async function call(
   return json;
 }
 
-function integer(value: unknown, name: string): bigint {
+/** Rough time between ledgers, for countdowns and expiry estimates. */
+export const LEDGER_MS = 5_000;
+
+export function integer(value: unknown, name: string): bigint {
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   if (typeof value === "string" && /^\d{1,39}$/.test(value)) return BigInt(value);
   throw new Error(`The Coordinator sent an invalid ${name}.`);
@@ -266,8 +269,8 @@ export interface HostLease {
   locked: bigint;
   expiryLedger: number;
   unlockLedger: number;
-  /** The provider has let go. Only what was spent is still set aside. */
-  released: boolean;
+  /** Signed by the provider when it released the lease. The Coordinator may keep more locked. */
+  finalAmount?: bigint;
 }
 
 function hostLeases(value: unknown): HostLease[] {
@@ -281,7 +284,10 @@ function hostLeases(value: unknown): HostLease[] {
     locked: integer(item.locked_stroops, "locked amount"),
     expiryLedger: ledger(item.expiry_ledger, "lease expiry"),
     unlockLedger: ledger(item.unlock_ledger, "unlock ledger"),
-    released: item.released === true,
+    finalAmount:
+      item.final_amount_stroops == null
+        ? undefined
+        : integer(item.final_amount_stroops, "final amount"),
   }));
 }
 
@@ -317,10 +323,16 @@ export interface VaultTrust {
   onChain: VaultConfigRecord;
 }
 
-function isRouterKey(onChain: VaultConfigRecord, publicKeyHex: string) {
+/** Same rule as the contract's `check_router_signer`: a rotated-out key works only until its last ledger. */
+function isRouterKey(onChain: VaultConfigRecord, publicKeyHex: string, reportedLedger = 0) {
+  if (publicKeyHex === onChain.leaseSignerPkHex) return true;
+  // The Coordinator can only move this forward, so it can't keep an expired key alive.
+  const elapsed = Math.floor((Date.now() - onChain.readAt) / LEDGER_MS);
+  const now = Math.max(onChain.ledger + elapsed, reportedLedger);
   return (
-    publicKeyHex === onChain.leaseSignerPkHex ||
-    (publicKeyHex === onChain.prevLeaseSignerPkHex && !/^0*$/.test(publicKeyHex))
+    publicKeyHex === onChain.prevLeaseSignerPkHex &&
+    !/^0*$/.test(publicKeyHex) &&
+    now <= onChain.prevSignerValidUntil
   );
 }
 
@@ -362,6 +374,7 @@ export async function requestVaultLease(
     routerPkHex: hex(json.router_signer_pk_hex),
     routerSigHex: hex(json.router_sig_hex),
   };
+  const currentLedger = ledger(json.current_ledger, "ledger");
   if (
     integer(json.vault_id, "vault ID") !== domain.vaultId ||
     json.provider !== want.provider ||
@@ -369,7 +382,7 @@ export async function requestVaultLease(
     json.vault_contract_id !== domain.vaultContractId ||
     ticket.cap <= 0n ||
     ticket.cap > want.cap ||
-    !isRouterKey(onChain, ticket.routerPkHex) ||
+    !isRouterKey(onChain, ticket.routerPkHex, currentLedger) ||
     !(await verifyEd25519(
       await buildVaultLeasePreimage(domain, ticket),
       ticket.routerSigHex,
@@ -377,7 +390,7 @@ export async function requestVaultLease(
     ))
   )
     throw new Error("The Coordinator sent a lease this vault would reject. No voucher was signed.");
-  return { ticket, currentLedger: ledger(json.current_ledger, "ledger") };
+  return { ticket, currentLedger };
 }
 
 /** The fields a gateway needs to check a lease for itself. */
@@ -474,9 +487,11 @@ export async function prepareVaultWithdraw(
     routerPkHex: hex(json.router_signer_pk_hex),
     routerSigHex: hex(json.router_sig_hex),
   };
+  const currentLedger = ledger(json.current_ledger, "ledger");
   if (
     integer(json.vault_id, "vault ID") !== domain.vaultId ||
-    !isRouterKey(onChain, ticket.routerPkHex) ||
+    ticket.maxWithdrawAmount <= 0n ||
+    !isRouterKey(onChain, ticket.routerPkHex, currentLedger) ||
     !(await verifyEd25519(
       buildVaultWithdrawPreimage(domain, ticket),
       ticket.routerSigHex,
@@ -487,6 +502,6 @@ export async function prepareVaultWithdraw(
   return {
     ticket,
     lockedLeases: hostLeases(json.locked_leases),
-    currentLedger: ledger(json.current_ledger, "ledger"),
+    currentLedger,
   };
 }

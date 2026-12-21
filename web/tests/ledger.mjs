@@ -386,7 +386,11 @@ export function adopt(json) {
   for (const [id, vault] of other.vaults) vaults.set(id, vault);
   tx = other.tx;
 }
-const routerKey = async () => (await fetch("/fixture/router")).json();
+const routerKeys = async () => (await fetch("/fixture/router")).json();
+async function acceptsRouter(key) {
+  const { current, previous, validUntil } = await routerKeys();
+  return key === current || (key === previous && now() <= validUntil);
+}
 function contractCheck(ok, name) {
   if (!ok) throw new Error(`${name} (vault fixture)`);
 }
@@ -395,14 +399,19 @@ async function committed(result) {
   await publish();
   return { ...structuredClone(result), meta: receipt };
 }
-export const readVaultConfig = async (config) => ({
-  opmlJudge: config.opmlJudgeId,
-  leaseSignerPkHex: await routerKey(),
-  prevLeaseSignerPkHex: "0".repeat(64),
-  prevSignerValidUntil: 0,
-  maxLeaseTtlLedgers: TTL,
-  claimGraceLedgers: GRACE,
-});
+export async function readVaultConfig(config) {
+  const { current, previous, validUntil } = await routerKeys();
+  return {
+    opmlJudge: config.opmlJudgeId,
+    leaseSignerPkHex: current,
+    prevLeaseSignerPkHex: previous,
+    prevSignerValidUntil: validUntil,
+    maxLeaseTtlLedgers: TTL,
+    claimGraceLedgers: GRACE,
+    ledger: now(),
+    readAt: Date.now(),
+  };
+}
 export async function readVaultAccount({ vaultId }) {
   return { vault: structuredClone(vaults.get(vaultId)), meta: meta(true) };
 }
@@ -446,7 +455,7 @@ export async function invokeVaultWithdrawInstant(p) {
   contractCheck(p.amount > 0n && p.amount <= p.maxWithdrawAmount, "InvalidWithdrawAmount");
   contractCheck(p.amount <= vault.availableBalance, "AmountExceedsAvailable");
   contractCheck(
-    p.routerPkHex === (await routerKey()) &&
+    (await acceptsRouter(p.routerPkHex)) &&
       (await verifyEd25519(buildVaultWithdrawPreimage(domain(p), p), p.routerSigHex, p.routerPkHex)),
     "InvalidRouterSigner",
   );
@@ -481,7 +490,7 @@ export async function invokeVaultInitiateOpmlLeaseClaim(p) {
   contractCheck(!claims.has(claimKey(p)), "ClaimAlreadyExists");
   contractCheck(p.cumulativeAmount <= p.cap, "AmountExceedsLeaseCap");
   contractCheck(
-    p.routerPkHex === (await routerKey()) &&
+    (await acceptsRouter(p.routerPkHex)) &&
       (await verifyEd25519(
         await buildVaultLeasePreimage(domain(p), p),
         p.routerSigHex,

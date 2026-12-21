@@ -30,13 +30,15 @@ export function vaultFixture({ config, lib }) {
   function reset() {
     const host = () => {
       const key = Keypair.random();
-      return { key, address: key.publicKey(), offline: false };
+      return { key, address: key.publicKey(), offline: false, untrusted: false };
     };
     Object.assign(state, {
       enabled: false,
       coordinatorDown: false,
       advertisedSigner: undefined,
       router: keyHex(router),
+      // Set to { key, validUntil } once the contract has moved on to another Router key.
+      rotated: undefined,
       // Written by the simulated contract in the page.
       ledger: 1000,
       vaults: new Map(),
@@ -66,7 +68,14 @@ export function vaultFixture({ config, lib }) {
     expiryLedger: l.expiry_ledger,
   });
   const unlock = (l) => l.expiry_ledger + GRACE + 1;
-  const held = (l) => (state.ledger >= unlock(l) || l.claimed ? 0 : (l.final ?? l.cap_stroops));
+  const hostOf = (provider) => Object.values(state.hosts).find((h) => h.address === provider);
+  // A release frees nothing early unless the Coordinator trusts that provider.
+  const held = (l) =>
+    state.ledger >= unlock(l) || l.claimed
+      ? 0
+      : hostOf(l.provider)?.untrusted
+        ? l.cap_stroops
+        : (l.final ?? l.cap_stroops);
   const listed = (vaultId) =>
     state.leases
       .filter((l) => l.vault_id === vaultId && held(l) > 0)
@@ -123,7 +132,7 @@ export function vaultFixture({ config, lib }) {
           l.vault_id === p.vault_id && l.lease_id === p.lease_id && l.provider === p.provider,
       );
       if (!lease) throw new Refusal(404, "lease_not_found");
-      const host = Object.values(state.hosts).find((h) => h.address === p.provider);
+      const host = hostOf(p.provider);
       const message = await lib.buildVaultReleasePreimage(domain(p.vault_id), {
         provider: p.provider,
         leaseId: BigInt(p.lease_id),
@@ -135,7 +144,11 @@ export function vaultFixture({ config, lib }) {
       )
         throw new Refusal(401, "invalid_release_signature");
       lease.final = p.final_amount_stroops;
-      return { freed_stroops: lease.cap_stroops - lease.final };
+      return {
+        released: true,
+        trusted_early_free: !host.untrusted,
+        freed_stroops: lease.cap_stroops - held(lease),
+      };
     }
     const vault = active(path.match(/^\/api\/vault\/(\d+)\/state$/)?.[1] ?? p.vault_id);
     authorize(req, path, body, vault.clientPk);
@@ -233,6 +246,12 @@ export function vaultFixture({ config, lib }) {
   return {
     state,
     reset,
+    /** The Router keys as the contract stores them. */
+    routerKeys: () => ({
+      current: state.rotated?.key ?? state.router,
+      previous: state.rotated ? state.router : ZERO_HASH,
+      validUntil: state.rotated?.validUntil ?? 0,
+    }),
     async coordinator(req, res, path, body) {
       if (state.coordinatorDown) return res.destroy();
       await answer(res, () => coordinator(req, path, body));

@@ -31,6 +31,8 @@ import {
   checkVaultInfo,
   fetchVaultInfo,
   fetchVaultState,
+  integer,
+  LEDGER_MS,
   prepareVaultWithdraw,
   releaseVaultLease,
   requestVaultLease,
@@ -42,7 +44,6 @@ import {
   type VaultTrust,
 } from "./vault";
 
-const LEDGER_MS = 5_000;
 // Never start a reply on a lease that could expire while it streams.
 const EXPIRY_MARGIN = 24;
 
@@ -261,15 +262,15 @@ export function useVault(options: Options) {
     return key;
   }
 
-  // The contract decides which Coordinator key counts. Ask it once per connection.
+  // The contract decides which Coordinator key counts. Leases reuse the answer; money moves don't.
   const connection = useRef<{ key: string; value: Promise<[VaultTrust["onChain"], VaultServiceInfo]> }>(
     undefined,
   );
-  async function connect(vaultId = 0n) {
+  async function connect({ vaultId = 0n, fresh = false } = {}) {
     if (!contractId || !coordinatorUrl) throw new Error("No unified vault is configured.");
     const domain = domainOf({ contractId, vaultId });
     const key = [contractId, coordinatorUrl, config.rpcUrl, config.opmlJudgeId].join("|");
-    if (connection.current?.key !== key) {
+    if (fresh || connection.current?.key !== key) {
       const value = Promise.all([readVaultConfig(config), fetchVaultInfo(coordinatorUrl)]).then(
         (pair) => {
           const [onChain, info] = pair;
@@ -372,7 +373,7 @@ export function useVault(options: Options) {
     if (!contractId) throw new Error("No unified vault is configured.");
     if (depositStroops <= 0n) throw new Error("Enter a positive amount to deposit.");
     status("Checking the vault and its Coordinator…");
-    await connect();
+    await connect({ fresh: true });
     const signer = await options.getSignerOrAutoFund(status);
     const { keypair } = options.getVoucherKeypair();
     // Another tab may have funded this wallet's vault already. Never pay for a second one.
@@ -443,7 +444,20 @@ export function useVault(options: Options) {
         { ...lease, ticket: lease },
         timeoutMs,
       );
-      if (freed > 0n) patchLease(leaseKey(lease), { released: true });
+      if (freed > 0n) {
+        patchLease(leaseKey(lease), { released: true });
+        setService(
+          (prev) =>
+            prev && {
+              ...prev,
+              leases: prev.leases.map((l) =>
+                l.provider === lease.provider && l.leaseId === lease.leaseId
+                  ? { ...l, locked: atLeastZero(l.locked - freed) }
+                  : l,
+              ),
+            },
+        );
+      }
       return freed > 0n;
     } catch {
       return false; // An offline host keeps its lease until the claim deadline.
@@ -506,7 +520,7 @@ export function useVault(options: Options) {
       return handle(r, key, usable);
 
     try {
-      const { trust, info } = await connect(r.vaultId);
+      const { trust, info } = await connect({ vaultId: r.vaultId });
       let cap = info.defaultLeaseStroops;
       let freedIdle = false;
       for (let attempt = 0; ; attempt++) {
@@ -548,8 +562,7 @@ export function useVault(options: Options) {
             );
             if ((await Promise.all(idle.map((l) => release(l)))).some(Boolean)) continue;
           }
-          const headroom = error.body.available_headroom_stroops;
-          const rest = typeof headroom === "number" && headroom > 0 ? BigInt(headroom) : 0n;
+          const rest = integer(error.body.available_headroom_stroops ?? 0, "available balance");
           if (rest < reply.price || rest >= cap) throw error;
           cap = rest;
         }
@@ -562,11 +575,11 @@ export function useVault(options: Options) {
     }
   }
 
-  /** Returns the amount paid out. `lockedLeases` lists what offline providers still hold. */
+  /** Returns the amount paid out. `lockedLeases` lists what is held back until a lease ends. */
   async function withdrawVault(amount?: bigint): Promise<bigint> {
     const r = current();
     const key = requireKey(r);
-    const { trust } = await connect(r.vaultId);
+    const { trust } = await connect({ vaultId: r.vaultId, fresh: true });
     const now = ledgerOf(r);
     // Ask each host to let go of its lease. A host that is offline keeps it until it expires.
     await Promise.all(
@@ -580,7 +593,8 @@ export function useVault(options: Options) {
       trust,
       amount,
     );
-    setLockedLeases(lockedLeases.filter((l) => l.locked > 0n && !l.released));
+    // A released lease can stay locked in full if the Coordinator doesn't trust its provider.
+    setLockedLeases(lockedLeases.filter((l) => l.locked > (l.finalAmount ?? 0n)));
     setService({ online: true, leases: lockedLeases });
     saveRecord({ ...current(), ledger: currentLedger, readAt: Date.now() });
     if (!ticket) return 0n;
@@ -621,8 +635,8 @@ export function useVault(options: Options) {
       );
       patchLease(leaseKey(l), { claim });
     }
-    const returned = (await readVaultAccount({ config, vaultId: r.vaultId })).vault.availableBalance;
     const { vault, meta } = await invokeVaultFinalizeExit({ config, vaultId: r.vaultId, signer });
+    const returned = vault.totalWithdrawn - r.account.totalWithdrawn;
     confirmed("finalize_exit", vault, meta, `${xlm(returned)} XLM returned · Vault closed`);
   }
 
@@ -669,7 +683,8 @@ export function useVault(options: Options) {
           leaseId: l.leaseId,
           cap: l.cap,
           spent: l.spent,
-          locked: l.released ? l.spent : l.cap,
+          // The Coordinator decides what a lease holds back. Without it, assume the most.
+          locked: rows.get(rowId)?.locked ?? (l.released ? l.spent : l.cap),
           expiryLedger: l.expiryLedger,
           unlockLedger: l.deadline + 1,
         });

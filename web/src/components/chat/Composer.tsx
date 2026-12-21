@@ -167,7 +167,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     offline ||
     !!chat.slotMismatch ||
     !draft.trim() ||
-    (!home && !chat.canSend && !chat.guarded);
+    (!(home && needsReview) && !chat.canSend && !chat.guarded);
   const unavailable = offline && (
     <div className="sc-recovery sc-provider-offline" role="alert">
       <strong>
