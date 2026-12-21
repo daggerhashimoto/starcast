@@ -6,6 +6,7 @@ import {
   networkIdBytesFromPassphrase,
   sha256Bytes,
 } from "./strkey";
+import type { leaseWire } from "./vault";
 import type {
   Mpp402Challenge,
   MppChatMessage,
@@ -29,6 +30,19 @@ export class ContextLengthError extends Error {
   ) {
     super(message);
     this.name = "ContextLengthError";
+  }
+}
+
+/** The gateway refused the request before it streamed or billed any token. */
+export class StreamRejected extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly challenge?: Partial<Mpp402Challenge>,
+  ) {
+    super(message);
+    this.name = "StreamRejected";
   }
 }
 
@@ -112,7 +126,7 @@ function cleanBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
-function writeBigUInt64BE(buf: Uint8Array, offset: number, value: bigint): void {
+export function writeBigUInt64BE(buf: Uint8Array, offset: number, value: bigint): void {
   if (value < 0n || value > 0xffff_ffff_ffff_ffffn) {
     throw new RangeError(`u64 out of range: ${value.toString()}`);
   }
@@ -123,7 +137,7 @@ function writeBigUInt64BE(buf: Uint8Array, offset: number, value: bigint): void 
   }
 }
 
-function writeBigInt128BE(buf: Uint8Array, offset: number, value: bigint): void {
+export function writeBigInt128BE(buf: Uint8Array, offset: number, value: bigint): void {
   const minI128 = -(1n << 127n);
   const maxI128 = (1n << 127n) - 1n;
   if (value < minI128 || value > maxI128) {
@@ -684,7 +698,22 @@ export interface MppVoucherPostRequest {
   voucher_version?: VoucherVersion;
 }
 
+export interface VaultVoucherPostRequest {
+  stream_id: string;
+  vault_id: number;
+  lease_id: number;
+  model_slot: number;
+  voucher_seq: number;
+  cumulative_amount_stroops: number;
+  trace_root_hex: string;
+  response_hash_hex: string;
+  client_sig_hex: string;
+}
+
 export interface MppVoucherPostResponse {
+  vault_id?: number;
+  lease_id?: number;
+  lease_renew_suggested?: boolean;
   ok: boolean;
   verified_ed25519: boolean;
   voucher_seq: number;
@@ -695,7 +724,7 @@ export interface MppVoucherPostResponse {
 
 export async function postMppVoucher(
   workerUrl: string,
-  payload: MppVoucherPostRequest,
+  payload: MppVoucherPostRequest | VaultVoucherPostRequest,
   timeoutMs = 15_000,
 ): Promise<MppVoucherPostResponse> {
   const base = cleanBaseUrl(workerUrl);
@@ -805,9 +834,15 @@ export interface StreamMppInferenceParams {
   messages?: MppChatMessage[];
   priorChannelTokens?: number;
   priorVoucher?: MppPriorVoucherPayload;
-  channelId: bigint;
+  /** Pays from a channel, or from a vault lease when `vault` is set. */
+  channelId?: bigint;
+  vault?: {
+    lease: ReturnType<typeof leaseWire>;
+    priorAmount: bigint;
+    priorVoucher?: Omit<MppPriorVoucherPayload, "cumulative_tokens"> & { model_slot: number };
+  };
   clientEd25519PkHex: string;
-  depositStroops: bigint;
+  depositStroops?: bigint;
   pricePerTokenStroops: bigint;
   maxNewTokens: number;
   voucherCadenceTokens: number;
@@ -894,11 +929,19 @@ export async function streamMppInference(
         ...(params.model ? { model: params.model } : {}),
         prompt: params.prompt,
         messages: params.messages,
-        expected_prior_channel_tokens: params.priorChannelTokens,
-        ...(params.priorVoucher ? { prior_voucher: params.priorVoucher } : {}),
-        channel_id: Number(params.channelId),
+        ...(params.vault
+          ? {
+              vault_lease: params.vault.lease,
+              expected_prior_lease_amount_stroops: Number(params.vault.priorAmount),
+              ...(params.vault.priorVoucher ? { prior_voucher: params.vault.priorVoucher } : {}),
+            }
+          : {
+              expected_prior_channel_tokens: params.priorChannelTokens,
+              ...(params.priorVoucher ? { prior_voucher: params.priorVoucher } : {}),
+              channel_id: Number(params.channelId),
+              deposit_stroops: Number(params.depositStroops),
+            }),
         client_ed25519_pk_hex: params.clientEd25519PkHex,
-        deposit_stroops: Number(params.depositStroops),
         price_per_token_stroops: Number(params.pricePerTokenStroops),
         max_new_tokens: params.maxNewTokens,
         voucher_cadence_tokens: params.voucherCadenceTokens,
@@ -929,6 +972,7 @@ export async function streamMppInference(
     let errorCode: string | undefined;
     let promptTokens: number | undefined;
     let maxModelLen: number | undefined;
+    let challenge: Partial<Mpp402Challenge> | undefined;
     try {
       const json = (await res.json()) as {
         detail?: string;
@@ -936,7 +980,9 @@ export async function streamMppInference(
         error_code?: string;
         prompt_tokens?: number;
         max_model_len?: number;
+        mpp_challenge?: Partial<Mpp402Challenge>;
       };
+      challenge = json.mpp_challenge;
       detail = json.detail ?? json.error ?? detail;
       errorCode = json.error_code ?? json.error;
       promptTokens = json.prompt_tokens;
@@ -948,7 +994,12 @@ export async function streamMppInference(
     if (errorCode === "context_length_exceeded") {
       throw new ContextLengthError(detail, promptTokens, maxModelLen);
     }
-    throw new Error(`MPP stream rejected (${res.status}): ${detail}`);
+    throw new StreamRejected(
+      `MPP stream rejected (${res.status}): ${detail}`,
+      res.status,
+      errorCode ?? "",
+      challenge,
+    );
   }
 
   if (!res.body) {

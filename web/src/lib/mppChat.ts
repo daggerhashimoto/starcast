@@ -23,6 +23,9 @@ import {
   resolveModelWorkerUrl,
 } from "../config/models";
 import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
+import type { VaultVoucher } from "./useVault";
+import type { LeaseTicket } from "./vault";
+import type { LeaseDispute } from "./vaultDispute";
 import {
   invokeMppOpenChannel,
   invokeMppOpenRelayChannel,
@@ -61,7 +64,24 @@ export interface ChatChannel {
   bedrockRegion?: string;
 }
 
+/** Which vault lease paid for a reply. Absent for a reply paid by the chat's own channel. */
+export interface VaultPayment {
+  vaultId: bigint;
+  leaseId: bigint;
+  provider: string;
+  tier: ChannelTier;
+  price: bigint;
+  workerUrl: string;
+  model: OpmlModelConfig;
+  /** The signed terms and final voucher: what a dispute over this reply needs. */
+  lease?: LeaseTicket;
+  voucher?: VaultVoucher;
+}
+
 export interface ChatTurn {
+  payment?: VaultPayment;
+  /** Progress of a dispute over a lease payment. */
+  dispute?: LeaseDispute;
   action?: "regenerate" | "continue";
   prompt: string;
   streamId: string;

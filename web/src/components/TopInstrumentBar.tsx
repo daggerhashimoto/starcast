@@ -3,19 +3,22 @@ import { Icon, Star } from "./Icon";
 import { CopyButton, Notice, PanelLink, Sheet } from "./Controls";
 import { stellarExpertAccountUrl, truncateId } from "../config/contracts";
 import type { WalletMode, WalletState } from "../types/soroban";
+import type { VaultController } from "../lib/useVault";
 import type { Navigation } from "./chat/navigation";
+import { VaultPill } from "./chat/VaultPanels";
 
 interface TopInstrumentBarProps {
+  vault: VaultController;
   nav: Navigation;
   wallet: WalletState;
   orbit: boolean;
 }
 
-export function TopInstrumentBar({ nav, wallet, orbit }: TopInstrumentBarProps) {
+export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBarProps) {
   const toggle = (next: "history" | "activity" | "wallet" | "config" | "orbit") =>
     nav.show(nav.panel === next ? null : next);
   return (
-    <header className="sc-header">
+    <header className={`sc-header${vault.enabled ? " has-vault" : ""}`}>
       <div className="sc-header-left">
         <button className="sc-brand" onClick={() => nav.go("stream")} aria-label="Starcast chat">
           <Star size={32} />
@@ -69,6 +72,7 @@ export function TopInstrumentBar({ nav, wallet, orbit }: TopInstrumentBarProps) 
             "Wrong network"
           )}
         </button>
+        <VaultPill vault={vault} nav={nav} />
         <button
           className="sc-wallet"
           onClick={() => toggle("wallet")}
@@ -106,6 +110,8 @@ interface WalletSheetProps {
   wallet: WalletState;
   nav: Navigation;
   locked: boolean;
+  /** This wallet has XLM in a vault, so its key must not be replaced. */
+  holdsVault: boolean;
   busy: boolean;
   onSwitchWalletMode: (mode: WalletMode) => void;
   onFundSessionWallet: () => Promise<boolean>;
@@ -118,6 +124,7 @@ export function WalletSheet({
   wallet,
   nav,
   locked,
+  holdsVault,
   busy,
   onSwitchWalletMode,
   onFundSessionWallet,
@@ -217,7 +224,13 @@ export function WalletSheet({
               {wallet.busy ? "Funding…" : wallet.funded ? "Wallet funded" : "Fund with Friendbot"}
             </button>
           )}
+          {holdsVault && !locked && (
+            <p className="sc-small">
+              This key owns your vault. Withdraw its balance before you replace the key.
+            </p>
+          )}
           {!locked &&
+            !holdsVault &&
             (rotate ? (
               <div className="sc-stack">
                 <Notice warning>

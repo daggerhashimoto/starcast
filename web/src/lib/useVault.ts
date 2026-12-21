@@ -1,0 +1,753 @@
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import type { Keypair } from "@stellar/stellar-sdk";
+import { formatStroopsToXlm as xlm } from "../config/contracts";
+import { normalizeWorkerUrl } from "../config/models";
+import type {
+  ChannelTier,
+  ContractConfig,
+  ExecutionMeta,
+  TxLogEntry,
+  VaultAccountRecord,
+  VaultLeaseClaimRecord,
+  VaultStatus,
+  WalletSigner,
+  WalletState,
+} from "../types/soroban";
+import type { VaultStore } from "./chatStorage";
+import { getKeypairEd25519PkHex } from "./mpp";
+import {
+  invokeVaultFinalizeExit,
+  invokeVaultOpen,
+  invokeVaultReclaimStalledClaim,
+  invokeVaultRequestExit,
+  invokeVaultSettleLeaseClaim,
+  invokeVaultTopUp,
+  invokeVaultWithdrawInstant,
+  readVaultAccount,
+  readVaultConfig,
+  readVaultLeaseClaim,
+} from "./stellar";
+import {
+  checkVaultInfo,
+  fetchVaultInfo,
+  fetchVaultState,
+  integer,
+  LEDGER_MS,
+  prepareVaultWithdraw,
+  releaseVaultLease,
+  requestVaultLease,
+  VaultServiceError,
+  type HostLease,
+  type LeaseTicket,
+  type VaultDomain,
+  type VaultServiceInfo,
+  type VaultTrust,
+} from "./vault";
+
+// Never start a reply on a lease that could expire while it streams.
+const EXPIRY_MARGIN = 24;
+
+export interface VaultVoucher {
+  streamId: string;
+  modelSlot: number;
+  voucherSeq: number;
+  cumulativeAmount: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+  clientSigHex: string;
+}
+
+export interface VaultLease extends LeaseTicket {
+  contractId: string;
+  vaultId: bigint;
+  workerUrl: string;
+  /** Last ledger at which the provider can still claim. */
+  deadline: number;
+  /** Only this tab may sign with the lease, so a voucher number is never reused. */
+  tab: string;
+  seq: number;
+  /** Lease-wide cost of every token received, across all chats. */
+  spent: bigint;
+  /** Newest reply voucher that the provider accepted. */
+  final?: VaultVoucher;
+  renew?: boolean;
+  /** No new reply may use this lease. */
+  retired?: boolean;
+  /** The Coordinator has already freed the unspent part. */
+  released?: boolean;
+  claim?: VaultLeaseClaimRecord;
+}
+
+export interface VaultRecord {
+  contractId: string;
+  owner: string;
+  /** Public key bound to the vault. Its private half stays in `wallet.ts`. */
+  signingKey: string;
+  vaultId: bigint;
+  account: VaultAccountRecord;
+  ledger: number;
+  readAt: number;
+  transactions: TxLogEntry[];
+}
+
+export interface LeaseHandle {
+  readonly domain: VaultDomain;
+  readonly key: Keypair;
+  current(): VaultLease;
+  /** Updates the running cost on screen. */
+  meter(spent: bigint): void;
+  save(changes: Partial<VaultLease>): void;
+  /** No later reply may use this lease. */
+  retire(): void;
+}
+
+export interface LeaseRow {
+  id: string;
+  provider: string;
+  tier: ChannelTier;
+  leaseId: bigint;
+  cap: bigint;
+  /** Unknown for a lease that another browser opened. */
+  spent?: bigint;
+  locked: bigint;
+  expiryLedger: number;
+  unlockLedger: number;
+}
+
+interface Options {
+  config: ContractConfig;
+  wallet: WalletState;
+  store: VaultStore | undefined;
+  storageReady: boolean;
+  /** Shared with chat, so a payment and a reply never run at the same time. */
+  lock: RefObject<boolean>;
+  getSignerOrAutoFund: (onStatus?: (msg: string) => void) => Promise<WalletSigner>;
+  getVoucherKeypair: () => { keypair: Keypair };
+  onLogTx: (entry: TxLogEntry) => void;
+  onBalanceRefresh: () => void;
+}
+
+const leaseKey = (l: Pick<VaultLease, "contractId" | "vaultId" | "provider" | "leaseId">) =>
+  `lease:${l.contractId}:${l.vaultId}:${l.provider}:${l.leaseId}`;
+const recordKey = (r: Pick<VaultRecord, "contractId" | "owner">) => `${r.contractId}:${r.owner}`;
+const least = (a: bigint, b: bigint) => (a < b ? a : b);
+const atLeastZero = (value: bigint) => (value > 0n ? value : 0n);
+
+export function useVault(options: Options) {
+  const { config, wallet, store, lock } = options;
+  const contractId = config.mppVaultId;
+  const coordinatorUrl = config.vaultCoordinatorUrl;
+  const enabled = !!(contractId && coordinatorUrl);
+  const [perChat, setPerChat] = useState(false);
+  const mode: "vault" | "channel" = enabled && !perChat ? "vault" : "channel";
+  const tab = useRef("");
+  tab.current = store?.tab ?? (tab.current || crypto.randomUUID());
+
+  const [loaded, setLoaded] = useState(false);
+  const [data, setData] = useState<{ records: VaultRecord[]; leases: VaultLease[] }>({
+    records: [],
+    leases: [],
+  });
+  const latest = useRef(data);
+  const [service, setService] = useState<{ online: boolean; leases: HostLease[] }>();
+  const [lockedLeases, setLockedLeases] = useState<HostLease[]>([]);
+  const [action, setAction] = useState({ busy: "", error: "" });
+  const [, tick] = useState(0);
+
+  const id = enabled && wallet.address ? `${contractId}:${wallet.address}` : "";
+  const identity = useRef(id);
+  identity.current = id;
+  const record = data.records.find((r) => recordKey(r) === id);
+
+  function commit(next: Partial<typeof data>) {
+    latest.current = { ...latest.current, ...next };
+    setData(latest.current);
+  }
+  function persist(key: string, value: VaultRecord | VaultLease | null) {
+    void store?.put(key, value).catch(() =>
+      setAction((prev) => ({
+        ...prev,
+        error: "Couldn’t save the vault in this browser. Keep this tab open.",
+      })),
+    );
+  }
+  function saveRecord(next: VaultRecord) {
+    const key = recordKey(next);
+    commit({ records: [...latest.current.records.filter((r) => recordKey(r) !== key), next] });
+    persist(key, next);
+  }
+  function patchLease(key: string, changes: Partial<VaultLease>, save = true) {
+    commit({
+      leases: latest.current.leases.map((lease) => {
+        if (leaseKey(lease) !== key) return lease;
+        const next = { ...lease, ...changes };
+        if (save) persist(key, next);
+        return next;
+      }),
+    });
+  }
+
+  /** Picks up what other tabs of this browser saved since this one loaded. */
+  async function reload() {
+    const rows = await store?.load().catch(() => undefined);
+    if (!rows) return;
+    const mine = new Set(
+      latest.current.leases.filter((l) => l.tab === tab.current).map((l) => leaseKey(l)),
+    );
+    const known = new Set(latest.current.records.map((r) => recordKey(r)));
+    const saved = (r: VaultRecord) => rows.records.find((n) => recordKey(n) === recordKey(r));
+    commit({
+      records: [
+        ...latest.current.records.map((r) => {
+          const other = saved(r);
+          return other && other.vaultId > r.vaultId ? other : r;
+        }),
+        ...rows.records.filter((r) => !known.has(recordKey(r))),
+      ],
+      leases: [
+        ...latest.current.leases.filter((l) => mine.has(leaseKey(l))),
+        ...rows.leases.filter((l) => l.tab !== tab.current),
+      ],
+    });
+  }
+
+  useEffect(() => {
+    if (!options.storageReady) return;
+    if (!store) return setLoaded(true);
+    let cancelled = false;
+    void store
+      .load()
+      .catch(() => ({ records: [], leases: [] }))
+      .then((rows) => {
+        if (cancelled) return;
+        commit(rows);
+        for (const row of rows.records) for (const entry of row.transactions) options.onLogTx(entry);
+        setLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [store, options.storageReady]);
+
+  function current(): VaultRecord {
+    const found = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (!found) throw new Error("Fund your vault first.");
+    return found;
+  }
+  const domainOf = (r: { contractId: string; vaultId: bigint }): VaultDomain => ({
+    networkPassphrase: config.networkPassphrase,
+    vaultContractId: r.contractId,
+    vaultId: r.vaultId,
+  });
+  const leasesOf = (r: VaultRecord) =>
+    latest.current.leases.filter((l) => l.contractId === r.contractId && l.vaultId === r.vaultId);
+  const ledgerOf = (r: VaultRecord) =>
+    r.ledger + Math.max(0, Math.floor((Date.now() - r.readAt) / LEDGER_MS));
+
+  /** The key bound to the vault. A Freighter voucher key does not survive a reload. */
+  function signingKey(r: VaultRecord): Keypair | undefined {
+    try {
+      const { keypair } = options.getVoucherKeypair();
+      return keypair.publicKey() === r.signingKey ? keypair : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  function requireKey(r: VaultRecord) {
+    const key = signingKey(r);
+    if (!key)
+      throw new Error(
+        "This browser no longer holds the signing key for this vault. Use the exit hatch to recover its balance.",
+      );
+    return key;
+  }
+
+  // The contract decides which Coordinator key counts. Leases reuse the answer; money moves don't.
+  const connection = useRef<{ key: string; value: Promise<[VaultTrust["onChain"], VaultServiceInfo]> }>(
+    undefined,
+  );
+  async function connect({ vaultId = 0n, fresh = false } = {}) {
+    if (!contractId || !coordinatorUrl) throw new Error("No unified vault is configured.");
+    const domain = domainOf({ contractId, vaultId });
+    const key = [contractId, coordinatorUrl, config.rpcUrl, config.opmlJudgeId].join("|");
+    if (fresh || connection.current?.key !== key) {
+      const value = Promise.all([readVaultConfig(config), fetchVaultInfo(coordinatorUrl)]).then(
+        (pair) => {
+          const [onChain, info] = pair;
+          if (onChain.opmlJudge !== config.opmlJudgeId)
+            throw new Error("The vault contract uses a different judge than Settings. No payment was sent.");
+          checkVaultInfo(info, { domain, onChain });
+          return pair;
+        },
+      );
+      connection.current = { key, value };
+      value.catch(() => {
+        if (connection.current?.value === value) connection.current = undefined;
+      });
+    }
+    const [onChain, info] = await connection.current.value;
+    return { trust: { domain, onChain }, info };
+  }
+
+  function log(
+    r: VaultRecord,
+    method: string,
+    meta: ExecutionMeta,
+    summary: string,
+  ): VaultRecord {
+    const entry: TxLogEntry = {
+      ...meta,
+      id: meta.txHash ?? crypto.randomUUID(),
+      vaultId: r.vaultId,
+      contract: "mpp-vault",
+      contractId: r.contractId,
+      method,
+      summary,
+      status: "SUCCESS",
+    };
+    options.onLogTx(entry);
+    return { ...r, transactions: [...r.transactions, entry].slice(-40) };
+  }
+  function confirmed(method: string, account: VaultAccountRecord, meta: ExecutionMeta, summary: string) {
+    const r = current();
+    const at = meta.ledger ? { ledger: meta.ledger, readAt: Date.now() } : {};
+    const next = log({ ...r, account, ...at }, method, meta, summary);
+    saveRecord(next);
+    options.onBalanceRefresh();
+    return next;
+  }
+
+  /** Reads the vault from the contract. The Coordinator only adds leases from other browsers. */
+  async function refresh() {
+    await reload();
+    const before = current();
+    const { vault: account, meta } = await readVaultAccount({ config, vaultId: before.vaultId });
+    if (account.vaultId !== before.vaultId || account.client !== before.owner)
+      throw new Error("The saved vault does not match its contract record.");
+    const ledger = meta.ledger ?? ledgerOf(before);
+    const claims = await Promise.all(
+      leasesOf(before)
+        .filter((l) => l.spent > 0n)
+        .map(async (l) => {
+          const claim = await readVaultLeaseClaim({ config, ...l }).catch(() => undefined);
+          return [leaseKey(l), claim] as const;
+        }),
+    );
+    // A payment that confirmed meanwhile already saved a newer balance.
+    if (identity.current !== recordKey(before) || current().account !== before.account) return;
+    for (const [key, claim] of claims) if (claim) patchLease(key, { claim, retired: true });
+    const done = leasesOf(before).filter(
+      (l) => l.deadline < ledger && l.claim?.status !== "ClosingPending",
+    );
+    if (done.length) {
+      for (const l of done) persist(leaseKey(l), null);
+      commit({ leases: latest.current.leases.filter((l) => !done.includes(l)) });
+    }
+    saveRecord({ ...current(), account, ledger, readAt: Date.now() });
+    const key = signingKey(before);
+    if (!key || !coordinatorUrl || account.status !== "Active") return;
+    await fetchVaultState(coordinatorUrl, key, before.vaultId).then(
+      (state) => setService({ online: true, leases: state.leases }),
+      () => setService({ online: false, leases: [] }),
+    );
+  }
+
+  useEffect(() => {
+    setService(undefined);
+    setLockedLeases([]);
+    setAction({ busy: "", error: "" });
+    if (!loaded || !record || record.account.status === "Closed") return;
+    void refresh().catch(() => undefined);
+    if (record.account.status === "Active") void connect().catch(() => undefined);
+  }, [id, loaded, coordinatorUrl, config.rpcUrl]);
+
+  // Keep countdowns moving while something is waiting for a ledger.
+  const waiting = record?.account.status === "Exiting" || lockedLeases.length > 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => tick((n) => n + 1), LEDGER_MS);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
+
+  async function openVault(depositStroops: bigint, status: (message: string) => void = () => {}) {
+    if (!contractId) throw new Error("No unified vault is configured.");
+    if (depositStroops <= 0n) throw new Error("Enter a positive amount to deposit.");
+    status("Checking the vault and its Coordinator…");
+    await connect({ fresh: true });
+    const signer = await options.getSignerOrAutoFund(status);
+    const { keypair } = options.getVoucherKeypair();
+    // Another tab may have funded this wallet's vault already. Never pay for a second one.
+    await reload();
+    identity.current = `${contractId}:${signer.address}`;
+    const existing = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (existing && existing.account.status !== "Closed") {
+      await refresh();
+      if (current().account.status !== "Closed") return;
+    }
+    status(`Funding your vault with ${xlm(depositStroops)} test XLM…`);
+    const clientEd25519PkHex = getKeypairEd25519PkHex(keypair);
+    const { vaultId, meta } = await invokeVaultOpen({
+      config,
+      clientEd25519PkHex,
+      depositStroops,
+      signer,
+    });
+    // Save the vault number first. Without it, this browser can't find the deposit again.
+    const opened: VaultRecord = {
+      contractId,
+      owner: signer.address,
+      signingKey: keypair.publicKey(),
+      vaultId,
+      ledger: meta.ledger ?? 0,
+      readAt: Date.now(),
+      transactions: [],
+      account: {
+        vaultId,
+        client: signer.address,
+        clientEd25519PkHex,
+        token: config.nativeXlmSacId,
+        totalDeposited: depositStroops,
+        availableBalance: depositStroops,
+        totalPending: 0n,
+        totalSettled: 0n,
+        totalWithdrawn: 0n,
+        challengeWindowLedgers: 20,
+        withdrawNonce: 0n,
+        pendingClaimCount: 0,
+        status: "Active",
+        exitUnlockLedger: 0,
+      },
+    };
+    identity.current = recordKey(opened);
+    saveRecord(log(opened, "open_vault", meta, `${xlm(depositStroops)} XLM deposited`));
+    options.onBalanceRefresh();
+  }
+
+  async function topUpVault(extraStroops: bigint) {
+    if (extraStroops <= 0n) throw new Error("Enter a positive amount to add.");
+    const { vaultId } = current();
+    const signer = await options.getSignerOrAutoFund();
+    const { vault, meta } = await invokeVaultTopUp({ config, vaultId, extraStroops, signer });
+    confirmed("top_up_vault", vault, meta, `${xlm(extraStroops)} XLM added`);
+  }
+
+  async function release(lease: VaultLease, timeoutMs?: number) {
+    const r = current();
+    const key = signingKey(r);
+    patchLease(leaseKey(lease), { retired: true });
+    if (!key || !coordinatorUrl) return false;
+    try {
+      const freed = await releaseVaultLease(
+        coordinatorUrl,
+        key,
+        domainOf(r),
+        { ...lease, ticket: lease },
+        timeoutMs,
+      );
+      if (freed > 0n) {
+        patchLease(leaseKey(lease), { released: true });
+        setService(
+          (prev) =>
+            prev && {
+              ...prev,
+              leases: prev.leases.map((l) =>
+                l.provider === lease.provider && l.leaseId === lease.leaseId
+                  ? { ...l, locked: atLeastZero(l.locked - freed) }
+                  : l,
+              ),
+            },
+        );
+      }
+      return freed > 0n;
+    } catch {
+      return false; // An offline host keeps its lease until the claim deadline.
+    }
+  }
+
+  function handle(r: VaultRecord, key: Keypair, lease: VaultLease): LeaseHandle {
+    const name = leaseKey(lease);
+    return {
+      domain: domainOf(r),
+      key,
+      current: () => latest.current.leases.find((l) => leaseKey(l) === name) ?? lease,
+      meter: (spent) => patchLease(name, { spent }, false),
+      save: (changes) => patchLease(name, changes),
+      retire: () => patchLease(name, { retired: true }),
+    };
+  }
+
+  /**
+   * Returns a lease that can pay this provider. Reuses the current one below 80% use,
+   * and otherwise asks the Coordinator for the next. Never opens a wallet or sends a transaction.
+   */
+  async function ensureHostLease(
+    provider: string,
+    tier: ChannelTier,
+    providerUrl: string,
+    reply: { price: bigint; tokens: number },
+  ): Promise<LeaseHandle> {
+    const r = current();
+    const key = requireKey(r);
+    if (r.account.status !== "Active")
+      throw new Error("This vault is closing. It can’t pay for new messages.");
+    if (provider === r.owner)
+      throw new Error("This provider uses your own wallet address, so your vault can’t pay it.");
+    const workerUrl = normalizeWorkerUrl(providerUrl);
+    const now = ledgerOf(r);
+    const here = leasesOf(r).filter(
+      (l) =>
+        l.tab === tab.current &&
+        l.provider === provider &&
+        l.tier === tier &&
+        l.workerUrl === workerUrl,
+    );
+    const usable = here
+      .filter(
+        (l) =>
+          !l.retired &&
+          // An interrupted reply leaves the provider's total uncertain.
+          l.spent === (l.final?.cumulativeAmount ?? 0n) &&
+          now + EXPIRY_MARGIN < l.expiryLedger,
+      )
+      .at(-1);
+    const left = usable ? usable.cap - usable.spent : 0n;
+    if (
+      usable &&
+      !usable.renew &&
+      usable.spent * 100n < usable.cap * 80n &&
+      left >= least(BigInt(reply.tokens) * reply.price, usable.cap / 2n)
+    )
+      return handle(r, key, usable);
+
+    try {
+      const { trust, info } = await connect({ vaultId: r.vaultId });
+      let cap = info.defaultLeaseStroops;
+      let freedIdle = false;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const { ticket, currentLedger } = await requestVaultLease(coordinatorUrl!, key, trust, {
+            provider,
+            tier,
+            cap,
+            providerUrl: workerUrl,
+          });
+          const lease: VaultLease = {
+            ...ticket,
+            contractId: r.contractId,
+            vaultId: r.vaultId,
+            workerUrl,
+            deadline: ticket.expiryLedger + trust.onChain.claimGraceLedgers,
+            tab: tab.current,
+            seq: 0,
+            spent: 0n,
+          };
+          commit({ leases: [...latest.current.leases, lease] });
+          persist(leaseKey(lease), lease);
+          saveRecord({ ...current(), ledger: currentLedger, readAt: Date.now() });
+          // Give back the unused part of every older lease at this host.
+          for (const old of here)
+            if (!old.released && !old.claim && old.deadline >= now) void release(old);
+          return handle(r, key, lease);
+        } catch (error) {
+          if (
+            attempt >= 3 ||
+            !(error instanceof VaultServiceError) ||
+            error.code !== "insufficient_vault_balance"
+          )
+            throw error;
+          if (!freedIdle) {
+            freedIdle = true;
+            const idle = leasesOf(r).filter(
+              (l) => l.tab === tab.current && l !== usable && !l.released && l.deadline >= now,
+            );
+            if ((await Promise.all(idle.map((l) => release(l)))).some(Boolean)) continue;
+          }
+          const rest = integer(error.body.available_headroom_stroops ?? 0, "available balance");
+          if (rest < reply.price || rest >= cap) throw error;
+          cap = rest;
+        }
+      }
+    } catch (error) {
+      // The rest of the old lease still pays for a shorter reply.
+      if (usable && left >= reply.price) return handle(r, key, usable);
+      if (!(error instanceof VaultServiceError)) connection.current = undefined;
+      throw error;
+    }
+  }
+
+  /** Returns the amount paid out. `lockedLeases` lists what is held back until a lease ends. */
+  async function withdrawVault(amount?: bigint): Promise<bigint> {
+    const r = current();
+    const key = requireKey(r);
+    const { trust } = await connect({ vaultId: r.vaultId, fresh: true });
+    const now = ledgerOf(r);
+    // Ask each host to let go of its lease. A host that is offline keeps it until it expires.
+    await Promise.all(
+      leasesOf(r)
+        .filter((l) => !l.released && !l.claim && l.deadline >= now)
+        .map((l) => release(l)),
+    );
+    const { ticket, lockedLeases, currentLedger } = await prepareVaultWithdraw(
+      coordinatorUrl!,
+      key,
+      trust,
+      amount,
+    );
+    // A released lease can stay locked in full if the Coordinator doesn't trust its provider.
+    setLockedLeases(lockedLeases.filter((l) => l.locked > (l.finalAmount ?? 0n)));
+    setService({ online: true, leases: lockedLeases });
+    saveRecord({ ...current(), ledger: currentLedger, readAt: Date.now() });
+    if (!ticket) return 0n;
+    const payout = amount === undefined ? ticket.maxWithdrawAmount : least(amount, ticket.maxWithdrawAmount);
+    const signer = await options.getSignerOrAutoFund();
+    const { vault, meta } = await invokeVaultWithdrawInstant({
+      config,
+      vaultId: r.vaultId,
+      amount: payout,
+      ...ticket,
+      signer,
+    });
+    confirmed("withdraw_instant", vault, meta, `${xlm(payout)} XLM returned to your wallet`);
+    return payout;
+  }
+
+  /** Needs only the wallet and Stellar. Works when the Coordinator is gone. */
+  async function requestVaultExit() {
+    const { vaultId } = current();
+    const signer = await options.getSignerOrAutoFund();
+    const { vault, meta } = await invokeVaultRequestExit({ config, vaultId, signer });
+    for (const l of leasesOf(current())) patchLease(leaseKey(l), { retired: true });
+    confirmed("request_exit", vault, meta, "Exit countdown started");
+  }
+
+  async function finalizeVaultExit() {
+    const signer = await options.getSignerOrAutoFund();
+    await refresh();
+    const r = current();
+    for (const l of leasesOf(r)) {
+      if (l.claim?.status !== "ClosingPending") continue;
+      const target = { config, ...l, signer };
+      // A claim whose dispute can never finish must not hold the rest of the vault.
+      const { claim } = await invokeVaultSettleLeaseClaim(target).catch((reason) =>
+        invokeVaultReclaimStalledClaim(target).catch(() => {
+          throw reason;
+        }),
+      );
+      patchLease(leaseKey(l), { claim });
+    }
+    const { vault, meta } = await invokeVaultFinalizeExit({ config, vaultId: r.vaultId, signer });
+    const returned = vault.totalWithdrawn - r.account.totalWithdrawn;
+    confirmed("finalize_exit", vault, meta, `${xlm(returned)} XLM returned · Vault closed`);
+  }
+
+  /** Runs one drawer action, with its progress and error shown in the drawer. */
+  async function run<T>(
+    busy: string,
+    task: (status: (message: string) => void) => Promise<T>,
+  ): Promise<T | undefined> {
+    if (lock.current) return undefined;
+    lock.current = true;
+    setAction({ busy, error: "" });
+    try {
+      const value = await task((message) => setAction({ busy: message, error: "" }));
+      setAction({ busy: "", error: "" });
+      return value;
+    } catch (error) {
+      setAction({ busy: "", error: error instanceof Error ? error.message : String(error) });
+      return undefined;
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  const ledger = record ? ledgerOf(record) : 0;
+  const leases = useMemo(
+    () =>
+      record
+        ? data.leases.filter((l) => l.contractId === record.contractId && l.vaultId === record.vaultId)
+        : [],
+    [data.leases, record?.contractId, record?.vaultId],
+  );
+  const activeLeases = useMemo<LeaseRow[]>(() => {
+    const rows = new Map<string, LeaseRow>();
+    for (const l of service?.leases ?? [])
+      rows.set(l.provider + l.leaseId, { id: l.provider + l.leaseId, ...l });
+    for (const l of leases) {
+      const rowId = l.provider + l.leaseId;
+      if (l.claim) rows.delete(rowId);
+      else
+        rows.set(rowId, {
+          id: rowId,
+          provider: l.provider,
+          tier: l.tier,
+          leaseId: l.leaseId,
+          cap: l.cap,
+          spent: l.spent,
+          // The Coordinator decides what a lease holds back. Without it, assume the most.
+          locked: rows.get(rowId)?.locked ?? (l.released ? l.spent : l.cap),
+          expiryLedger: l.expiryLedger,
+          unlockLedger: l.deadline + 1,
+        });
+    }
+    return [...rows.values()].filter((l) => l.locked > 0n && l.unlockLedger > ledger);
+  }, [service, leases, ledger]);
+
+  const available = record?.account.availableBalance ?? 0n;
+  const status: VaultStatus | undefined = record?.account.status;
+  // Signed for, but not yet claimed: the contract still counts it as ours.
+  const owed = activeLeases.reduce((sum, l) => sum + (l.spent ?? 0n), 0n);
+  const leased = least(
+    activeLeases.reduce((sum, l) => sum + l.locked, 0n),
+    available,
+  );
+  const canSign = !!record && !!signingKey(record);
+  return {
+    enabled,
+    mode,
+    /** Falls back to one deposit per chat until the page reloads. */
+    usePerChat: setPerChat,
+    loaded,
+    contractId,
+    coordinatorUrl,
+    vaultId: record?.vaultId,
+    status,
+    funded: status === "Active",
+    /** This wallet still has XLM in a vault at any contract, even with vault payments turned off. */
+    holdsBalance: data.records.some(
+      ({ owner, account: a }) =>
+        owner === wallet.address &&
+        a.status !== "Closed" &&
+        (a.availableBalance > 0n || a.pendingClaimCount > 0),
+    ),
+    /** A Freighter voucher key is gone after a reload. */
+    keyInMemory: wallet.mode === "freighter",
+    canSign,
+    ready: status === "Active" && canSign,
+    totalDeposited: record?.account.totalDeposited ?? 0n,
+    availableBalance: available,
+    balance: atLeastZero(available - owed),
+    leased,
+    pendingClaims: record?.account.pendingClaimCount ?? 0,
+    activeLeases,
+    withdrawableNow: atLeastZero(available - leased),
+    lockedLeases: lockedLeases.filter((l) => l.unlockLedger > ledger),
+    exitUnlockLedger: record?.account.exitUnlockLedger ?? 0,
+    ledger,
+    online: service?.online,
+    busy: action.busy,
+    error: action.error,
+    clearError: () => setAction((prev) => ({ ...prev, error: "" })),
+    clearTransactions: () => {
+      if (record?.transactions.length) saveRecord({ ...record, transactions: [] });
+    },
+    run,
+    refresh,
+    openVault,
+    topUpVault,
+    ensureHostLease,
+    withdrawVault,
+    requestVaultExit,
+    finalizeVaultExit,
+  };
+}
+export type VaultController = ReturnType<typeof useVault>;

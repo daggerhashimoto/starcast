@@ -60,10 +60,16 @@ from mpp_wire import (
     MPP_STATUS_DOMAIN_TAG,
     MPP_STATUS_MAX_SKEW_SEC,
     MaxBodySizeMiddleware,
+    MppPaymentFields,
+    MppVoucherRequest,
     OnChainChannelRecord,
     OnChainVerificationError,
     RESPONSE_V2_DOMAIN_TAG,
     SorobanChannelVerifier,
+    VaultError,
+    VaultLeaseGate,
+    VaultLeaseReleaseRequest,
+    VaultLeaseSession,
     VOUCHER_DOMAIN_TAG,
     VOUCHER_V2_DOMAIN_TAG,
     _ED_B,
@@ -1151,10 +1157,12 @@ class MppChannelSession:
 
 @dataclass
 class MppStreamState:
-    channel: MppChannelSession
-    channel_id: int
+    channel: Union[MppChannelSession, VaultLeaseSession]
+    channel_id: Optional[int]  # None when a vault lease pays
     turn_index: int
     prior_channel_tokens: int
+    prior_amount: int
+    price_per_token_stroops: int
     tokens_streamed: int = 0
     stop_requested: bool = False
     voucher_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1254,17 +1262,23 @@ app = FastAPI(title="Starcast Qwen3-30B-A3B vLLM MPP Streaming Provider", lifesp
 app.add_middleware(MaxBodySizeMiddleware)
 app.add_middleware(CORSMiddleware, **cors_middleware_kwargs())
 
+vault_gate = VaultLeaseGate(
+    tier=MPP_CHANNEL_TIER,
+    provider_address=_provider_address,
+    model_slot=lambda: runtime.model_slot,
+    mock_mode=lambda: runtime.mock_mode,
+    verify_onchain=_should_verify_onchain,
+    max_leases=int(os.environ.get("MPP_MAX_CHANNELS", str(DEFAULT_MAX_CHANNELS)) or DEFAULT_MAX_CHANNELS),
+)
+VAULT_LEASES = vault_gate.leases  # (vault_id, lease_id, client_ed25519_pk_hex) -> VaultLeaseSession
 
-class MppPriorVoucherPayload(BaseModel):
-    voucher_seq: int = Field(..., ge=1, lt=2**64)
-    cumulative_tokens: int = Field(..., ge=1, lt=2**64)
-    cumulative_amount_stroops: int = Field(..., ge=1, lt=2**127)
-    trace_root_hex: str = Field(..., min_length=64, max_length=66)
-    response_hash_hex: str = Field(..., min_length=64, max_length=66)
-    client_sig_hex: str = Field(..., min_length=128, max_length=130)
+
+@app.exception_handler(VaultError)
+async def _vault_error_response(_request: Request, exc: VaultError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content=exc.body())
 
 
-class MppStreamRequest(BaseModel):
+class MppStreamRequest(MppPaymentFields):
     prompt: Optional[str] = None
     messages: Optional[List[Dict[str, Any]]] = None
     tools: Optional[List[Dict[str, Any]]] = None
@@ -1280,7 +1294,6 @@ class MppStreamRequest(BaseModel):
         if isinstance(value, bool):
             raise ValueError("must be a number, not a boolean")
         return value
-    channel_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
     client_ed25519_pk_hex: Optional[str] = None
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
     expected_prior_channel_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
@@ -1293,18 +1306,6 @@ class MppStreamRequest(BaseModel):
     voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
     strict_vouchers: bool = False
     system_prompt: Optional[str] = None
-    prior_voucher: Optional[MppPriorVoucherPayload] = None
-
-
-class MppVoucherRequest(BaseModel):
-    stream_id: str = Field(..., min_length=1, max_length=128)
-    channel_id: int = Field(..., ge=0, lt=2**64)
-    voucher_seq: int = Field(..., ge=1, lt=2**64)
-    cumulative_tokens: int = Field(..., ge=0, lt=2**64)
-    cumulative_amount_stroops: int = Field(..., ge=0, lt=2**127)
-    trace_root_hex: str = Field(..., min_length=64, max_length=66)
-    response_hash_hex: str = Field(..., min_length=64, max_length=66)
-    client_sig_hex: str = Field(..., min_length=128, max_length=130)
 
 
 class MppDisputeBundleRequest(BaseModel):
@@ -1341,6 +1342,7 @@ def _build_402_response(price_stroops: int, cadence_tokens: int, max_new_tokens:
                 "network_id_hex": net_id.hex(),
                 "channel_contract_id": contract_id,
                 "opml_judge_id": _opml_judge_id(),
+                **vault_gate.info_fields(),
                 "provider_address": _provider_address(),
                 "model_slot": runtime.model_slot,
                 "model_id": runtime.display_model_id,
@@ -1392,6 +1394,7 @@ def mpp_info() -> Dict[str, Any]:
         "provider_address": _provider_address(),
         "channel_contract_id": contract_id,
         "opml_judge_id": _opml_judge_id(),
+        **vault_gate.info_fields(),
         "model_slot": runtime.model_slot,
         "model_id": runtime.display_model_id,
         "num_layers": runtime.num_layers,
@@ -1548,14 +1551,34 @@ async def mpp_topup(req: MppTopUpRequest, request: Request) -> Dict[str, Any]:
     }
 
 
+def _request_stop(state: MppStreamState) -> None:
+    """Cancel upstream generation but keep SSE alive through the partial receipt."""
+    state.stop_requested = True
+    state.voucher_event.set()
+
+
 @app.post("/api/mpp/stream/{stream_id}/stop")
 async def mpp_stop(stream_id: str) -> Dict[str, Any]:
-    # Cancel upstream generation but keep SSE alive through the partial receipt.
     state = _get_stream(stream_id)
     if state.channel.active_stream_id == stream_id:
-        state.stop_requested = True
-        state.voucher_event.set()
+        _request_stop(state)
     return {"ok": True, "stream_id": stream_id}
+
+
+@app.post("/api/mpp/lease/release")
+async def mpp_lease_release(req: VaultLeaseReleaseRequest, request: Request) -> Dict[str, Any]:
+    """Freeze a vault lease and return the provider-signed `STARCAST_VLT_RL1` release."""
+    pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
+    from_coordinator = vault_gate.authorize_release(
+        request.headers, request.method, request.url.path, await request.body(), pk.hex()
+    )
+    ledger: Optional[int] = None
+    if not vault_gate.is_known(req.vault_id, req.lease_id):
+        ledger = await asyncio.to_thread(vault_gate.check_unseen_release, req, pk.hex(), from_coordinator)
+    session, release = vault_gate.release(req, pk, ledger)
+    if session.active_stream_id:
+        _request_stop(MPP_STREAMS[session.active_stream_id])
+    return release
 
 
 def _normalize_tool_calls_input(raw_calls: Any) -> List[Dict[str, Any]]:
@@ -1809,110 +1832,137 @@ async def mpp_stream(req: MppStreamRequest):
     price = req.price_per_token_stroops or server_price_floor
     cadence = min(req.voucher_cadence_tokens, _voucher_cadence_tokens())
     strict_vouchers = _effective_strict_vouchers(req.strict_vouchers)
-    if req.channel_id is None or not (req.client_ed25519_pk_hex or "").strip():
+    if req.vault_lease is not None:
+        if req.channel_id is not None or not (req.client_ed25519_pk_hex or "").strip():
+            raise VaultError(
+                400, "vault_lease_invalid", "Send vault_lease with client_ed25519_pk_hex and without channel_id."
+            )
+    elif req.channel_id is None or not (req.client_ed25519_pk_hex or "").strip():
         return _build_402_response(price, cadence, req.max_new_tokens)
 
     pk = _parse_fixed_hex(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
     if req.simulate_fraud and req.fraud_delta_q10 == 0:
         raise HTTPException(400, "fraud_delta_q10 must be non-zero when simulate_fraud=True")
 
-    # Verify on-chain Soroban channel state BEFORE reading/mutating MPP_CHANNELS so the
-    # admission critical section below executes synchronously with zero intervening await.
-    onchain_record: Optional[OnChainChannelRecord] = None
-    if _should_verify_onchain():
-        try:
-            onchain_record = await asyncio.to_thread(
-                runtime.channel_verifier.get_verified_channel,
-                channel_id=req.channel_id,
-                contract_id=_channel_contract_id(),
-                expected_provider=_provider_address(),
-                expected_client_pk_hex=pk.hex(),
-                min_price_per_token=server_price_floor,
-                expected_model_slot=runtime.model_slot,
-                expected_tier=MPP_CHANNEL_TIER,
+    lease_session: Optional[VaultLeaseSession] = None
+    if req.vault_lease is not None:
+        if price < server_price_floor:
+            raise VaultError(
+                400,
+                "price_below_minimum",
+                f"price_per_token_stroops is below this provider's price ({server_price_floor})",
             )
-        except OnChainVerificationError as exc:
-            if exc.status_code == 402:
-                return _build_402_response(server_price_floor, cadence, req.max_new_tokens, "payment_required")
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-
-    channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
-    is_new_channel = channel is None
-    if channel is None:
-        if onchain_record is not None:
-            admitted_price = onchain_record.price_per_token_stroops
-            if req.price_per_token_stroops and req.price_per_token_stroops != admitted_price:
-                raise HTTPException(400, "price_per_token_stroops does not match on-chain channel")
-            price = admitted_price
-            deposit = onchain_record.deposit_stroops
-        else:
-            if price < server_price_floor:
-                raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({server_price_floor})")
-            deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
-        channel = MppChannelSession(req.channel_id, pk.hex(), pk, deposit, price)
-        if req.prior_voucher is not None:
-            pv = req.prior_voucher
-            pv_trace = _parse_fixed_hex(pv.trace_root_hex, 32, "prior_voucher.trace_root_hex")
-            pv_resp = _parse_fixed_hex(pv.response_hash_hex, 32, "prior_voucher.response_hash_hex")
-            pv_sig = _parse_fixed_hex(pv.client_sig_hex, 64, "prior_voucher.client_sig_hex")
-            if pv_trace == _ZERO_HASH_32 or pv_resp == _ZERO_HASH_32:
-                raise HTTPException(400, "prior_voucher must be a final settlement voucher with non-zero trace and response hashes")
-            if pv.cumulative_amount_stroops != pv.cumulative_tokens * price:
-                raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
-            if pv.cumulative_amount_stroops > channel.deposit_stroops:
-                raise HTTPException(400, "prior_voucher cumulative_amount_stroops exceeds channel deposit")
-            voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
-            preimage = build_voucher_preimage_for_version(
-                voucher_version=voucher_version,
-                channel_id=req.channel_id,
-                voucher_seq=pv.voucher_seq,
-                cumulative_tokens=pv.cumulative_tokens,
-                cumulative_amount=pv.cumulative_amount_stroops,
-                trace_root_bytes=pv_trace,
-                response_hash_bytes=pv_resp,
-                network_id_bytes=net_id,
-                channel_contract_id_32=contract_32,
-            )
-            if not ed25519_verify(pk, preimage, pv_sig):
-                raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
-            channel.cumulative_tokens_delivered = pv.cumulative_tokens
-            channel.last_voucher_seq = pv.voucher_seq
-            channel.last_voucher_tokens = pv.cumulative_tokens
-            channel.last_voucher_amount = pv.cumulative_amount_stroops
-            channel.turn_count = 1
-            channel.latest_voucher = {
-                "stream_id": "restored-prior-voucher",
-                "channel_id": req.channel_id,
-                "voucher_seq": pv.voucher_seq,
-                "cumulative_tokens": pv.cumulative_tokens,
-                "cumulative_amount_stroops": pv.cumulative_amount_stroops,
-                "verified_ed25519": True,
-                "is_final_settlement_voucher": True,
-                "trace_root_hex": pv_trace.hex(),
-                "response_hash_hex": pv_resp.hex(),
-                "client_sig_hex": pv_sig.hex(),
-            }
-        candidate_deposit = channel.deposit_stroops
+        vault_gate.check_ticket(req.vault_lease)
+        ledger = await asyncio.to_thread(vault_gate.check_lease_onchain, req.vault_lease, pk.hex())
+        # No await from here until the turn is registered, so two turns cannot share a lease.
+        channel = lease_session = vault_gate.admit(
+            req.vault_lease,
+            pk,
+            ledger,
+            expected_prior_amount=req.expected_prior_lease_amount_stroops,
+            prior_voucher=req.prior_voucher,
+        )
+        if lease_session.remaining_stroops < price:
+            return _build_402_response(price, cadence, req.max_new_tokens, "lease_exhausted")
     else:
-        if req.price_per_token_stroops and price != channel.price_per_token_stroops:
-            raise HTTPException(400, "Channel token price is fixed")
-        if channel.active_stream_id:
-            raise HTTPException(409, "A turn is still streaming on this channel")
-        price = channel.price_per_token_stroops
-        if onchain_record is not None:
-            candidate_deposit = max(channel.deposit_stroops, onchain_record.deposit_stroops)
+        # Verify on-chain Soroban channel state BEFORE reading/mutating MPP_CHANNELS so the
+        # admission critical section below executes synchronously with zero intervening await.
+        onchain_record: Optional[OnChainChannelRecord] = None
+        if _should_verify_onchain():
+            try:
+                onchain_record = await asyncio.to_thread(
+                    runtime.channel_verifier.get_verified_channel,
+                    channel_id=req.channel_id,
+                    contract_id=_channel_contract_id(),
+                    expected_provider=_provider_address(),
+                    expected_client_pk_hex=pk.hex(),
+                    min_price_per_token=server_price_floor,
+                    expected_model_slot=runtime.model_slot,
+                    expected_tier=MPP_CHANNEL_TIER,
+                )
+            except OnChainVerificationError as exc:
+                if exc.status_code == 402:
+                    return _build_402_response(server_price_floor, cadence, req.max_new_tokens, "payment_required")
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+        channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
+        is_new_channel = channel is None
+        if channel is None:
+            if onchain_record is not None:
+                admitted_price = onchain_record.price_per_token_stroops
+                if req.price_per_token_stroops and req.price_per_token_stroops != admitted_price:
+                    raise HTTPException(400, "price_per_token_stroops does not match on-chain channel")
+                price = admitted_price
+                deposit = onchain_record.deposit_stroops
+            else:
+                if price < server_price_floor:
+                    raise HTTPException(400, f"price_per_token_stroops is below this provider's price ({server_price_floor})")
+                deposit = price * req.max_new_tokens if req.deposit_stroops is None else req.deposit_stroops
+            channel = MppChannelSession(req.channel_id, pk.hex(), pk, deposit, price)
+            if req.prior_voucher is not None:
+                pv = req.prior_voucher
+                pv_trace = _parse_fixed_hex(pv.trace_root_hex, 32, "prior_voucher.trace_root_hex")
+                pv_resp = _parse_fixed_hex(pv.response_hash_hex, 32, "prior_voucher.response_hash_hex")
+                pv_sig = _parse_fixed_hex(pv.client_sig_hex, 64, "prior_voucher.client_sig_hex")
+                if pv_trace == _ZERO_HASH_32 or pv_resp == _ZERO_HASH_32:
+                    raise HTTPException(400, "prior_voucher must be a final settlement voucher with non-zero trace and response hashes")
+                if pv.cumulative_amount_stroops != pv.cumulative_tokens * price:
+                    raise HTTPException(400, "prior_voucher cumulative_amount_stroops does not match cumulative_tokens * price")
+                if pv.cumulative_amount_stroops > channel.deposit_stroops:
+                    raise HTTPException(400, "prior_voucher cumulative_amount_stroops exceeds channel deposit")
+                voucher_version, _passphrase, net_id, _cid, contract_32 = _voucher_domain_context()
+                preimage = build_voucher_preimage_for_version(
+                    voucher_version=voucher_version,
+                    channel_id=req.channel_id,
+                    voucher_seq=pv.voucher_seq,
+                    cumulative_tokens=pv.cumulative_tokens,
+                    cumulative_amount=pv.cumulative_amount_stroops,
+                    trace_root_bytes=pv_trace,
+                    response_hash_bytes=pv_resp,
+                    network_id_bytes=net_id,
+                    channel_contract_id_32=contract_32,
+                )
+                if not ed25519_verify(pk, preimage, pv_sig):
+                    raise HTTPException(400, "Invalid prior_voucher Ed25519 signature")
+                channel.cumulative_tokens_delivered = pv.cumulative_tokens
+                channel.last_voucher_seq = pv.voucher_seq
+                channel.last_voucher_tokens = pv.cumulative_tokens
+                channel.last_voucher_amount = pv.cumulative_amount_stroops
+                channel.turn_count = 1
+                channel.latest_voucher = {
+                    "stream_id": "restored-prior-voucher",
+                    "channel_id": req.channel_id,
+                    "voucher_seq": pv.voucher_seq,
+                    "cumulative_tokens": pv.cumulative_tokens,
+                    "cumulative_amount_stroops": pv.cumulative_amount_stroops,
+                    "verified_ed25519": True,
+                    "is_final_settlement_voucher": True,
+                    "trace_root_hex": pv_trace.hex(),
+                    "response_hash_hex": pv_resp.hex(),
+                    "client_sig_hex": pv_sig.hex(),
+                }
+            candidate_deposit = channel.deposit_stroops
         else:
-            candidate_deposit = max(channel.deposit_stroops, req.deposit_stroops or 0)
+            if req.price_per_token_stroops and price != channel.price_per_token_stroops:
+                raise HTTPException(400, "Channel token price is fixed")
+            if channel.active_stream_id:
+                raise HTTPException(409, "A turn is still streaming on this channel")
+            price = channel.price_per_token_stroops
+            if onchain_record is not None:
+                candidate_deposit = max(channel.deposit_stroops, onchain_record.deposit_stroops)
+            else:
+                candidate_deposit = max(channel.deposit_stroops, req.deposit_stroops or 0)
 
-    if (req.expected_prior_channel_tokens is not None
-            and req.expected_prior_channel_tokens != channel.cumulative_tokens_delivered):
-        raise HTTPException(409, "Channel total changed. Check the last receipt before continuing.")
-    remaining_after_candidate = candidate_deposit - channel.cumulative_tokens_delivered * channel.price_per_token_stroops
-    if remaining_after_candidate < price:
-        return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
+        if (req.expected_prior_channel_tokens is not None
+                and req.expected_prior_channel_tokens != channel.cumulative_tokens_delivered):
+            raise HTTPException(409, "Channel total changed. Check the last receipt before continuing.")
+        remaining_after_candidate = candidate_deposit - channel.cumulative_tokens_delivered * channel.price_per_token_stroops
+        if remaining_after_candidate < price:
+            return _build_402_response(price, cadence, req.max_new_tokens, "insufficient_deposit")
 
-    # Commit deposit update only after all validation checks succeed.
-    channel.deposit_stroops = candidate_deposit
+        # Commit deposit update only after all validation checks succeed.
+        channel.deposit_stroops = candidate_deposit
+
     effective_max_tokens = min(req.max_new_tokens, channel.remaining_stroops // price, max_tokens_cap, headroom)
 
     # Preserve the legacy prompt digest for single-prompt calls; include tools when present.
@@ -1930,18 +1980,24 @@ async def mpp_stream(req: MppStreamRequest):
 
     stream_id = uuid.uuid4().hex[:16]
     prior = channel.cumulative_tokens_delivered
-    if is_new_channel:
-        MPP_CHANNELS[(req.channel_id, pk.hex())] = channel
+    if lease_session is not None:
+        prior_amount = lease_session.cumulative_amount_delivered
+        payer_fields = lease_session.turn_fields()
+        vault_gate.begin_turn(lease_session)
+    else:
+        prior_amount = prior * price
+        payer_fields = {"channel_id": channel.channel_id, "prior_channel_tokens": prior}
+        if is_new_channel:
+            MPP_CHANNELS[(req.channel_id, pk.hex())] = channel
     channel.turn_count += 1
     channel.stream_ids.append(stream_id)
     channel.active_stream_id = stream_id
-    state = MppStreamState(channel, req.channel_id, channel.turn_count, prior)
+    state = MppStreamState(channel, channel.channel_id, channel.turn_count, prior, prior_amount, price)
     MPP_STREAMS[stream_id] = state
     turn = {
         "stream_id": stream_id,
-        "channel_id": channel.channel_id,
+        **payer_fields,
         "turn_index": state.turn_index,
-        "prior_channel_tokens": prior,
         "model_slot": runtime.model_slot,
         "model_id": runtime.display_model_id,
         "weights_root": runtime.model_weights_root,
@@ -1954,7 +2010,7 @@ async def mpp_stream(req: MppStreamRequest):
         return frames
 
     async def wait_for_voucher(required_tokens: int) -> None:
-        required_amount = required_tokens * price
+        required_amount = prior_amount + (required_tokens - prior) * price
         while (
             channel.last_voucher_tokens < required_tokens
             or channel.last_voucher_amount < required_amount
@@ -1975,6 +2031,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "protocol": MPP_PROTOCOL_NAME,
                 "price_per_token_stroops": price,
                 "deposit_stroops": channel.deposit_stroops,
+                **({} if lease_session is None else lease_session.status_fields()),
                 "voucher_cadence_tokens": cadence,
                 "strict_vouchers": strict_vouchers,
                 "max_new_tokens": effective_max_tokens,
@@ -2000,6 +2057,8 @@ async def mpp_stream(req: MppStreamRequest):
                                 break
                             if delay_ms > 0:
                                 await asyncio.sleep(delay_ms / 1000.0)
+                            if lease_session is not None and lease_session.frozen:
+                                break
                             idx = int(md["index"])
                             fn = md["function"]
                             if idx not in emitted_tools:
@@ -2173,12 +2232,17 @@ async def mpp_stream(req: MppStreamRequest):
                                     yield "", {"index": out_idx, "function": out_fn}
 
             async for tok, tc_delta in iter_deltas():
+                if lease_session is not None and lease_session.frozen:
+                    break  # the signed release already fixed this lease's final amount
                 seq += 1
                 if tok:
                     chunks.append(tok)
                 state.tokens_streamed = seq
                 total = prior + seq
+                spent = prior_amount + seq * price
                 channel.cumulative_tokens_delivered = total
+                if lease_session is not None:
+                    lease_session.cumulative_amount_delivered = spent
                 needs_voucher = seq % cadence == 0
                 elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
 
@@ -2188,7 +2252,7 @@ async def mpp_stream(req: MppStreamRequest):
                     "token_text": tok,
                     "turn_tokens": seq,
                     "cumulative_tokens": total,
-                    "cumulative_amount_stroops": total * price,
+                    "cumulative_amount_stroops": spent,
                     "elapsed_ms": elapsed_ms,
                     "in_think": False,
                     "needs_voucher": needs_voucher,
@@ -2263,6 +2327,18 @@ async def mpp_stream(req: MppStreamRequest):
                 yield frame
 
             total = prior + seq
+            spent = prior_amount + seq * price
+            if lease_session is None:
+                payer_totals = {
+                    "channel_cumulative_tokens": total,
+                    "channel_cumulative_amount_stroops": spent,
+                }
+            else:
+                payer_totals = {
+                    "lease_cumulative_tokens": total,
+                    "lease_cumulative_amount_stroops": spent,
+                    **lease_session.status_fields(),
+                }
             if state.stop_requested:
                 finish_reason = "stop"
             elif upstream_finish_reason == "length" or (not upstream_finish_reason and seq >= effective_max_tokens):
@@ -2279,9 +2355,8 @@ async def mpp_stream(req: MppStreamRequest):
                 "turn_tokens": seq,
                 "turn_amount_stroops": seq * price,
                 "tokens_streamed": total,
-                "channel_cumulative_tokens": total,
-                "channel_cumulative_amount_stroops": total * price,
-                "cumulative_amount_stroops": total * price,
+                **payer_totals,
+                "cumulative_amount_stroops": spent,
                 "stopped": state.stop_requested,
                 "finish_reason": finish_reason,
                 "latest_voucher": state.latest_voucher,
@@ -2345,6 +2420,8 @@ async def mpp_stream(req: MppStreamRequest):
 @app.post("/api/mpp/voucher")
 async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     state = _get_stream(req.stream_id)
+    if req.is_vault:
+        return {"ok": True, **vault_gate.accept_voucher(state, req)}
     channel = state.channel
     if req.channel_id != state.channel_id:
         raise HTTPException(status_code=400, detail=f"channel_id mismatch: expected {state.channel_id}, got {req.channel_id}")

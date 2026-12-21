@@ -49,7 +49,7 @@ export function ContractConfigDrawer({
   const [problem, setProblem] = useState("");
   const [saved, setSaved] = useState(false);
   const [preview, setPreview] = useState(false);
-  const dirty = (Object.keys(draft) as (keyof ContractConfig)[]).some((k) => {
+  const dirty = (Object.keys({ ...config, ...draft }) as (keyof ContractConfig)[]).some((k) => {
     if (k === "modelEndpoints") {
       return (
         JSON.stringify(draft.modelEndpoints ?? {}) !== JSON.stringify(config.modelEndpoints ?? {})
@@ -66,7 +66,7 @@ export function ContractConfigDrawer({
       <div className="sc-field">
         <div className="sc-split">
           <label htmlFor={id}>{title}</label>
-          {kind === "contract" && (
+          {kind === "contract" && draft[key] && (
             <a
               className="sc-link"
               href={stellarLabContractUrl(String(draft[key]))}
@@ -83,8 +83,8 @@ export function ContractConfigDrawer({
           type={kind === "contract" ? "text" : kind}
           spellCheck={false}
           min={kind === "number" ? 1 : undefined}
-          placeholder={String(defaults[key])}
-          value={draft[key]}
+          placeholder={String(defaults[key] ?? "Not set")}
+          value={draft[key] ?? ""}
           onChange={(e) => {
             setDraft({ ...draft, [key]: e.target.value });
             setProblem("");
@@ -104,6 +104,11 @@ export function ContractConfigDrawer({
         continue;
       }
       const value = String(next[key] ?? "").trim();
+      if (key === "mppVaultId" || key === "vaultCoordinatorUrl") {
+        if (value) next[key] = value.replace(/\/+$/, "");
+        else delete next[key];
+        continue;
+      }
       if (
         key === "opmlModelSlot" ||
         key === "bitguardCartridgeId" ||
@@ -134,6 +139,18 @@ export function ContractConfigDrawer({
         setProblem(`Invalid Stellar contract ID for ${key}. Expected a valid C... StrKey.`);
         return;
       }
+    }
+    if (next.mppVaultId && !isValidContractId(next.mppVaultId)) {
+      setProblem("Invalid vault contract ID. Expected a valid C... StrKey.");
+      return;
+    }
+    if (next.vaultCoordinatorUrl && !isValidEndpointUrl(next.vaultCoordinatorUrl)) {
+      setProblem("Enter an HTTPS URL for the vault Coordinator (or http://localhost).");
+      return;
+    }
+    if (!next.mppVaultId !== !next.vaultCoordinatorUrl) {
+      setProblem("The vault needs both a contract and a Coordinator. Fill in both or clear both.");
+      return;
     }
     setProblem("");
     setPreview(false);
@@ -212,6 +229,12 @@ export function ContractConfigDrawer({
           </summary>
           {field("mppChannelId", "Payment channel contract", "contract")}
           {field("opmlJudgeId", "OpML judge contract", "contract")}
+          {field("mppVaultId", "Unified vault contract", "contract")}
+          {field("vaultCoordinatorUrl", "Vault Coordinator", "url")}
+          <p className="sc-small">
+            With both set, one vault pays every compatible provider. Leave both empty to use a
+            separate deposit for each chat.
+          </p>
           {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
           {field("opmlModelSlot", "Model slot", "number")}
           <div className="sc-field">

@@ -21,6 +21,14 @@ const events: Record<string, [string, IconName]> = {
   resolve_single_row_fraud: ["Checked disputed row", "disputedRow"],
   settle_channel: ["Settled the channel", "returned"],
   emergency_refund: ["Claimed emergency refund", "returned"],
+  open_vault: ["Funded the vault", "credits"],
+  top_up_vault: ["Topped up the vault", "plus"],
+  withdraw_instant: ["Withdrew from the vault", "returned"],
+  request_exit: ["Requested exit", "refund"],
+  finalize_exit: ["Closed the vault", "returned"],
+  initiate_opml_lease_claim: ["Provider claimed a lease", "channel"],
+  settle_lease_claim: ["Settled the lease claim", "returned"],
+  claim_timeout: ["Claimed a missed deadline", "dispute"],
 };
 
 function Transaction({ tx }: { tx: TxLogEntry }) {
@@ -69,11 +77,11 @@ function Transaction({ tx }: { tx: TxLogEntry }) {
 }
 
 function ActivityGroup({
-  channelId,
+  title,
   entries,
   chat,
 }: {
-  channelId?: bigint;
+  title: string;
   entries: TxLogEntry[];
   chat?: Conversation;
 }) {
@@ -82,7 +90,7 @@ function ActivityGroup({
   const paid = result?.status === "SettledHonest" ? result.claimedAmountStroops : 0n;
   return (
     <section className="sc-activity-group">
-      <h3>{channelId != null ? "Channel #" + channelId : "Other activity"}</h3>
+      <h3>{title}</h3>
       {expiredRefund ? (
         <p>Refunded · {xlm(expiredRefund.depositStroops)} XLM returned</p>
       ) : result ? (
@@ -117,11 +125,17 @@ export function TxLogDrawer({
   onRecord: () => void;
 }) {
   const [confirm, setConfirm] = useState(false);
-  const groups = new Map<bigint | undefined, TxLogEntry[]>();
+  const groups = new Map<string, TxLogEntry[]>();
   for (const tx of entries) {
-    const list = groups.get(tx.channelId) ?? [];
+    const title =
+      tx.vaultId != null
+        ? `Vault #${tx.vaultId}`
+        : tx.channelId != null
+          ? `Channel #${tx.channelId}`
+          : "Other activity";
+    const list = groups.get(title) ?? [];
     list.push(tx);
-    groups.set(tx.channelId, list);
+    groups.set(title, list);
   }
   return (
     <Sheet title="Activity" icon="ledger" onClose={onClose}>
@@ -160,15 +174,15 @@ export function TxLogDrawer({
       )}
       {entries.length ? (
         <>
-          {[...groups].map(([channelId, list]) => (
+          {[...groups].map(([title, list]) => (
             <ActivityGroup
-              key={String(channelId)}
-              channelId={channelId}
+              key={title}
+              title={title}
               entries={list}
               chat={
-                channelId == null
+                list[0].channelId == null
                   ? undefined
-                  : chats.find((c) => c.channel?.channelId === channelId)
+                  : chats.find((c) => c.channel?.channelId === list[0].channelId)
               }
             />
           ))}

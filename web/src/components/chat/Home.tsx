@@ -47,8 +47,9 @@ export function Home({
                 <span className="sc-kite" />
               </h1>
               <p>
-                Set a budget and pay as you go. Get your unused credits back when you finish the
-                chat.
+                {chat.fromVault
+                  ? "Fund one vault and pay as you go with any model. Withdraw what you don’t use."
+                  : "Set a budget and pay as you go. Get your unused credits back when you finish the chat."}
               </p>
             </div>
             <div ref={entry} className="sc-home-entry">

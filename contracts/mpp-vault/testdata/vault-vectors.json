@@ -1,0 +1,1083 @@
+{
+  "encoding": "u64 and i128 values are decimal strings; u32 values are JSON numbers. All preimage integers are big-endian. type field lists are in alphabetical ScMap key order. Enums are ScVal::U32.",
+  "entrypoints": [
+    {
+      "name": "__constructor",
+      "params": [
+        {
+          "name": "admin",
+          "type": "Address"
+        },
+        {
+          "name": "opml_judge",
+          "type": "Address"
+        },
+        {
+          "name": "lease_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "max_lease_ttl_ledgers",
+          "type": "u32"
+        },
+        {
+          "name": "claim_grace_ledgers",
+          "type": "u32"
+        },
+        {
+          "name": "protocol_fee_bps",
+          "type": "u32"
+        },
+        {
+          "name": "treasury",
+          "type": "Address"
+        }
+      ],
+      "returns": "Result<(), VaultError>"
+    },
+    {
+      "name": "rotate_lease_signer",
+      "params": [
+        {
+          "name": "new_lease_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "grace_ledgers",
+          "type": "u32"
+        }
+      ],
+      "returns": "Result<VaultConfig, VaultError>"
+    },
+    {
+      "name": "open_vault",
+      "params": [
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "client_ed25519_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "token",
+          "type": "Address"
+        },
+        {
+          "name": "deposit",
+          "type": "i128"
+        },
+        {
+          "name": "challenge_window_ledgers",
+          "type": "u32"
+        }
+      ],
+      "returns": "Result<u64, VaultError>"
+    },
+    {
+      "name": "top_up_vault",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "extra_deposit",
+          "type": "i128"
+        }
+      ],
+      "returns": "Result<VaultAccount, VaultError>"
+    },
+    {
+      "name": "verify_lease_voucher_readonly",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "tier",
+          "type": "LeaseTier"
+        },
+        {
+          "name": "model_slot",
+          "type": "u32"
+        },
+        {
+          "name": "cap_stroops",
+          "type": "i128"
+        },
+        {
+          "name": "lease_expiry_ledger",
+          "type": "u32"
+        },
+        {
+          "name": "router_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "router_sig",
+          "type": "BytesN<64>"
+        },
+        {
+          "name": "voucher_seq",
+          "type": "u64"
+        },
+        {
+          "name": "cumulative_amount",
+          "type": "i128"
+        },
+        {
+          "name": "trace_root",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "response_hash",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "client_sig",
+          "type": "BytesN<64>"
+        }
+      ],
+      "returns": "Result<bool, VaultError>"
+    },
+    {
+      "name": "cooperative_lease_settle",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "tier",
+          "type": "LeaseTier"
+        },
+        {
+          "name": "model_slot",
+          "type": "u32"
+        },
+        {
+          "name": "cap_stroops",
+          "type": "i128"
+        },
+        {
+          "name": "lease_expiry_ledger",
+          "type": "u32"
+        },
+        {
+          "name": "router_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "router_sig",
+          "type": "BytesN<64>"
+        },
+        {
+          "name": "voucher_seq",
+          "type": "u64"
+        },
+        {
+          "name": "cumulative_amount",
+          "type": "i128"
+        },
+        {
+          "name": "trace_root",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "response_hash",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "client_sig",
+          "type": "BytesN<64>"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "initiate_opml_lease_claim",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "model_slot",
+          "type": "u32"
+        },
+        {
+          "name": "cap_stroops",
+          "type": "i128"
+        },
+        {
+          "name": "lease_expiry_ledger",
+          "type": "u32"
+        },
+        {
+          "name": "router_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "router_sig",
+          "type": "BytesN<64>"
+        },
+        {
+          "name": "voucher_seq",
+          "type": "u64"
+        },
+        {
+          "name": "cumulative_amount",
+          "type": "i128"
+        },
+        {
+          "name": "trace_root",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "response_hash",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "client_sig",
+          "type": "BytesN<64>"
+        },
+        {
+          "name": "opml_job_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "initiate_relay_lease_claim",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "model_slot",
+          "type": "u32"
+        },
+        {
+          "name": "cap_stroops",
+          "type": "i128"
+        },
+        {
+          "name": "lease_expiry_ledger",
+          "type": "u32"
+        },
+        {
+          "name": "router_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "router_sig",
+          "type": "BytesN<64>"
+        },
+        {
+          "name": "voucher_seq",
+          "type": "u64"
+        },
+        {
+          "name": "cumulative_amount",
+          "type": "i128"
+        },
+        {
+          "name": "trace_root",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "response_hash",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "client_sig",
+          "type": "BytesN<64>"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "settle_lease_claim",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "reclaim_stalled_claim",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "withdraw_instant",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        },
+        {
+          "name": "withdraw_nonce",
+          "type": "u64"
+        },
+        {
+          "name": "max_withdraw_amount",
+          "type": "i128"
+        },
+        {
+          "name": "expiry_ledger",
+          "type": "u32"
+        },
+        {
+          "name": "router_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "router_sig",
+          "type": "BytesN<64>"
+        }
+      ],
+      "returns": "Result<VaultAccount, VaultError>"
+    },
+    {
+      "name": "request_exit",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<VaultAccount, VaultError>"
+    },
+    {
+      "name": "finalize_exit",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<VaultAccount, VaultError>"
+    },
+    {
+      "name": "get_config",
+      "params": [],
+      "returns": "Result<VaultConfig, VaultError>"
+    },
+    {
+      "name": "get_vault",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<VaultAccount, VaultError>"
+    },
+    {
+      "name": "get_lease_claim",
+      "params": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        }
+      ],
+      "returns": "Result<LeaseClaim, VaultError>"
+    },
+    {
+      "name": "get_vault_count",
+      "params": [],
+      "returns": "u64"
+    }
+  ],
+  "enums": {
+    "LeaseClaimStatus": {
+      "ClosingPending": 0,
+      "SettledHonest": 1,
+      "VoidedFraudRefund": 2
+    },
+    "LeaseTier": {
+      "OpmlVerified": 0,
+      "UnverifiedRelay": 1
+    },
+    "VaultStatus": {
+      "Active": 0,
+      "Closed": 2,
+      "Exiting": 1
+    }
+  },
+  "errors": {
+    "VaultError": {
+      "AmountExceedsAvailable": 14,
+      "AmountExceedsLeaseCap": 13,
+      "ArithmeticOverflow": 45,
+      "ChallengeWindowActive": 34,
+      "ClaimAlreadyExists": 9,
+      "ClaimNotFound": 8,
+      "ClaimNotStalled": 36,
+      "DisputeInProgress": 35,
+      "ExitNotUnlocked": 40,
+      "ExternalCallFailed": 43,
+      "InvalidClaimAmount": 12,
+      "InvalidClaimStatus": 10,
+      "InvalidConfig": 2,
+      "InvalidContractAddress": 44,
+      "InvalidDeposit": 4,
+      "InvalidLeaseTerms": 16,
+      "InvalidLeaseTier": 15,
+      "InvalidRouterSigner": 21,
+      "InvalidSignerKey": 3,
+      "InvalidVaultStatus": 7,
+      "InvalidVoucherSeq": 11,
+      "InvalidWindow": 5,
+      "InvalidWithdrawAmount": 38,
+      "InvalidWithdrawNonce": 37,
+      "JobAlreadyFinalized": 30,
+      "JobAlreadySlashed": 29,
+      "JobAlreadyUsed": 31,
+      "JobModelMismatch": 26,
+      "JobNotFound": 24,
+      "JobResponseMismatch": 28,
+      "JobTraceMismatch": 27,
+      "JobWorkerMismatch": 25,
+      "JudgeWindowTooShort": 33,
+      "LeaseExceedsExitWindow": 19,
+      "LeaseExceedsMaxTtl": 17,
+      "LeaseExpired": 18,
+      "LeaseNotExpired": 20,
+      "NotInitialized": 1,
+      "PayoutRefused": 42,
+      "PendingClaimsExist": 41,
+      "SelfLeaseNotAllowed": 22,
+      "SolvencyViolation": 46,
+      "TraceAlreadySlashed": 32,
+      "VaultNotFound": 6,
+      "WithdrawTicketExpired": 39,
+      "ZeroCommitmentNotAllowed": 23
+    }
+  },
+  "events": {
+    "LeaseClaimFraudVoided": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "opml_job_id",
+          "type": "u64"
+        },
+        {
+          "name": "restored_amount",
+          "type": "i128"
+        }
+      ],
+      "topic": "lease_claim_fraud_voided"
+    },
+    "LeaseClaimInitiated": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "tier",
+          "type": "LeaseTier"
+        },
+        {
+          "name": "model_slot",
+          "type": "u32"
+        },
+        {
+          "name": "opml_job_id",
+          "type": "u64"
+        },
+        {
+          "name": "voucher_seq",
+          "type": "u64"
+        },
+        {
+          "name": "claimed_amount",
+          "type": "i128"
+        },
+        {
+          "name": "trace_root",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "response_hash",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "close_initiated_ledger",
+          "type": "u32"
+        }
+      ],
+      "topic": "lease_claim_initiated"
+    },
+    "LeaseClaimReclaimed": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "opml_job_id",
+          "type": "u64"
+        },
+        {
+          "name": "restored_amount",
+          "type": "i128"
+        }
+      ],
+      "topic": "lease_claim_reclaimed"
+    },
+    "LeaseSettledHonest": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider",
+          "type": "Address"
+        },
+        {
+          "name": "lease_id",
+          "type": "u64"
+        },
+        {
+          "name": "tier",
+          "type": "LeaseTier"
+        },
+        {
+          "name": "opml_job_id",
+          "type": "u64"
+        },
+        {
+          "name": "provider_payout",
+          "type": "i128"
+        },
+        {
+          "name": "protocol_fee",
+          "type": "i128"
+        },
+        {
+          "name": "cooperative",
+          "type": "bool"
+        }
+      ],
+      "topic": "lease_settled_honest"
+    },
+    "LeaseSignerRotated": {
+      "data": [
+        {
+          "name": "lease_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "prev_lease_signer_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "prev_signer_valid_until",
+          "type": "u32"
+        }
+      ],
+      "topic": "lease_signer_rotated"
+    },
+    "VaultClosed": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "refunded_amount",
+          "type": "i128"
+        }
+      ],
+      "topic": "vault_closed"
+    },
+    "VaultExitRequested": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "exit_unlock_ledger",
+          "type": "u32"
+        }
+      ],
+      "topic": "vault_exit_requested"
+    },
+    "VaultOpened": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "client_ed25519_pk",
+          "type": "BytesN<32>"
+        },
+        {
+          "name": "token",
+          "type": "Address"
+        },
+        {
+          "name": "deposit",
+          "type": "i128"
+        },
+        {
+          "name": "challenge_window_ledgers",
+          "type": "u32"
+        },
+        {
+          "name": "opened_at_ms",
+          "type": "u64"
+        }
+      ],
+      "topic": "vault_opened"
+    },
+    "VaultToppedUp": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "extra_deposit",
+          "type": "i128"
+        },
+        {
+          "name": "available_balance",
+          "type": "i128"
+        }
+      ],
+      "topic": "vault_topped_up"
+    },
+    "VaultWithdrawn": {
+      "data": [
+        {
+          "name": "vault_id",
+          "type": "u64"
+        },
+        {
+          "name": "client",
+          "type": "Address"
+        },
+        {
+          "name": "amount",
+          "type": "i128"
+        },
+        {
+          "name": "withdraw_nonce",
+          "type": "u64"
+        },
+        {
+          "name": "available_balance",
+          "type": "i128"
+        }
+      ],
+      "topic": "vault_withdrawn"
+    }
+  },
+  "network_id_hex": "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472",
+  "network_passphrase": "Test SDF Network ; September 2015",
+  "preimages": {
+    "STARCAST_VLT_LS1": {
+      "inputs": {
+        "cap_stroops": "5000000",
+        "expiry_ledger": 1200300,
+        "lease_id": "7",
+        "provider": "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
+        "provider_xdr_hash_hex": "dffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c459",
+        "tier": 0,
+        "vault_id": "42"
+      },
+      "length": 152,
+      "preimage_hex": "53544152434153545f564c545f4c5331cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002adffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c459000000000000000700000000000000000000000000000000004c4b40001250ac",
+      "signature_hex": "ede82ba3807ad5747fe84e334b26a5a7499bb6303d8cab1482a72059799a8d0e6abf6550a9c65566c78de614b466d2c7d0abc97bc576b1fe292a1938dbf6c409",
+      "signer": "router"
+    },
+    "STARCAST_VLT_RL1": {
+      "inputs": {
+        "final_amount_stroops": "1234567",
+        "lease_id": "7",
+        "provider": "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
+        "provider_xdr_hash_hex": "dffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c459",
+        "vault_id": "42"
+      },
+      "length": 144,
+      "preimage_hex": "53544152434153545f564c545f524c31cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002adffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c45900000000000000070000000000000000000000000012d687",
+      "signature_hex": "34fe20e6032e53359c6157d8e79ec584f682d2930c59d50b4eca8a1d0805e961618099eb0a532a814cbfa99bb492015748673fca1a9416e893b86d150f271603",
+      "signer": "provider"
+    },
+    "STARCAST_VLT_VC1": {
+      "inputs": {
+        "cumulative_amount": "1234567",
+        "lease_id": "7",
+        "model_slot": 3,
+        "provider": "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
+        "provider_xdr_hash_hex": "dffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c459",
+        "response_hash_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+        "tier": 0,
+        "trace_root_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "vault_id": "42",
+        "voucher_seq": "12"
+      },
+      "length": 224,
+      "preimage_hex": "53544152434153545f564c545f564331cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002adffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c45900000000000000070000000000000003000000000000000c0000000000000000000000000012d687aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5555555555555555555555555555555555555555555555555555555555555555",
+      "signature_hex": "5b6da5226c3808caee97b8d1102d2448274f80097299b5f5c816563b0cd42ae1a9808021e4087239623f2f2c17a91ee7cc435c3a2eceeb664d1f9414d219b700",
+      "signer": "client"
+    },
+    "STARCAST_VLT_WD1": {
+      "inputs": {
+        "expiry_ledger": 1200024,
+        "max_withdraw_amount": "30000000",
+        "vault_id": "42",
+        "withdraw_nonce": "5"
+      },
+      "length": 116,
+      "preimage_hex": "53544152434153545f564c545f574431cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002a000000000000000500000000000000000000000001c9c38000124f98",
+      "signature_hex": "943dd3e680a95c155f78e53d2f8cfe2115a6df9ffea68ff19d32a736ffaa3a6a07861b61623cc4f40b2b0a260a95b854af2a1d96eec1acf06e5be26059fa960a",
+      "signer": "router"
+    }
+  },
+  "preimages_contract_provider_tier_b": {
+    "STARCAST_VLT_LS1": {
+      "inputs": {
+        "cap_stroops": "5000000",
+        "expiry_ledger": 1200300,
+        "lease_id": "8",
+        "provider": "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+        "provider_xdr_hash_hex": "743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f2",
+        "tier": 1,
+        "vault_id": "42"
+      },
+      "length": 152,
+      "preimage_hex": "53544152434153545f564c545f4c5331cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002a743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f2000000000000000800000001000000000000000000000000004c4b40001250ac",
+      "signature_hex": "1f7d5c051fe57176e2f5d17c1179c7d87a626f45ad3444a9d05ad02b5c163337f47a58586e9ed7e8b093f553e914f224dd84970f269522727724e44b222a8c0c",
+      "signer": "router"
+    },
+    "STARCAST_VLT_RL1": {
+      "inputs": {
+        "final_amount_stroops": "1234567",
+        "lease_id": "8",
+        "provider": "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+        "provider_xdr_hash_hex": "743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f2",
+        "vault_id": "42"
+      },
+      "length": 144,
+      "preimage_hex": "53544152434153545f564c545f524c31cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002a743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f200000000000000080000000000000000000000000012d687",
+      "signature_hex": "0bb2a4786dfb929f0fe2d1b494664d2a0008b327f904d1dffa830d025f05965ec83266e47d10f955893151395b5faea53b633bb57975b830a8819f9953ed940f",
+      "signer": "provider"
+    },
+    "STARCAST_VLT_VC1": {
+      "inputs": {
+        "cumulative_amount": "1234567",
+        "lease_id": "8",
+        "model_slot": 17,
+        "provider": "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+        "provider_xdr_hash_hex": "743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f2",
+        "response_hash_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+        "tier": 1,
+        "trace_root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "vault_id": "42",
+        "voucher_seq": "12"
+      },
+      "length": 224,
+      "preimage_hex": "53544152434153545f564c545f564331cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77000000000000002a743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f200000000000000080000000100000011000000000000000c0000000000000000000000000012d68700000000000000000000000000000000000000000000000000000000000000005555555555555555555555555555555555555555555555555555555555555555",
+      "signature_hex": "fd781ef0484bf060c66185ff5af33a0772e95b1b69e460deaff282d5c11d975fd8b7aafb2ef4cb94e18410a7e9badb1c1fb2ea3e98eef7bd6771561bdaa81a0b",
+      "signer": "client"
+    }
+  },
+  "sample_provider_account": "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
+  "sample_provider_account_xdr_hash_hex": "dffde9c9dd07c3797a006e6f79748ef6fa91377365a35d81fedde2aa83d3c459",
+  "sample_provider_contract": "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+  "sample_provider_contract_xdr_hash_hex": "743a0281f8b2b40373519c8195cf4a6eac98a94eb50e7f10ded810737ead39f2",
+  "sample_vault_contract_id": "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+  "sample_vault_contract_id_32_hex": "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77",
+  "schema": "starcast-vault-vectors/1",
+  "test_keys": {
+    "client": {
+      "public_key_hex": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+      "seed_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "note": "Public test-only Ed25519 seeds. The provider key signs the RL1 vectors only; it is not the key of either sample provider address.",
+    "provider": {
+      "public_key_hex": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+      "seed_hex": "3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "router": {
+      "public_key_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "seed_hex": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  },
+  "types": {
+    "LeaseClaim": [
+      {
+        "name": "cap_stroops",
+        "type": "i128"
+      },
+      {
+        "name": "claimed_amount",
+        "type": "i128"
+      },
+      {
+        "name": "close_initiated_ledger",
+        "type": "u32"
+      },
+      {
+        "name": "lease_expiry_ledger",
+        "type": "u32"
+      },
+      {
+        "name": "lease_id",
+        "type": "u64"
+      },
+      {
+        "name": "model_slot",
+        "type": "u32"
+      },
+      {
+        "name": "opml_job_id",
+        "type": "u64"
+      },
+      {
+        "name": "provider",
+        "type": "Address"
+      },
+      {
+        "name": "status",
+        "type": "LeaseClaimStatus"
+      },
+      {
+        "name": "tier",
+        "type": "LeaseTier"
+      },
+      {
+        "name": "vault_id",
+        "type": "u64"
+      },
+      {
+        "name": "voucher_seq",
+        "type": "u64"
+      }
+    ],
+    "VaultAccount": [
+      {
+        "name": "available_balance",
+        "type": "i128"
+      },
+      {
+        "name": "challenge_window_ledgers",
+        "type": "u32"
+      },
+      {
+        "name": "client",
+        "type": "Address"
+      },
+      {
+        "name": "client_ed25519_pk",
+        "type": "BytesN<32>"
+      },
+      {
+        "name": "exit_unlock_ledger",
+        "type": "u32"
+      },
+      {
+        "name": "opened_at_ms",
+        "type": "u64"
+      },
+      {
+        "name": "pending_claim_count",
+        "type": "u32"
+      },
+      {
+        "name": "status",
+        "type": "VaultStatus"
+      },
+      {
+        "name": "token",
+        "type": "Address"
+      },
+      {
+        "name": "total_deposited",
+        "type": "i128"
+      },
+      {
+        "name": "total_pending",
+        "type": "i128"
+      },
+      {
+        "name": "total_settled",
+        "type": "i128"
+      },
+      {
+        "name": "total_withdrawn",
+        "type": "i128"
+      },
+      {
+        "name": "vault_id",
+        "type": "u64"
+      },
+      {
+        "name": "withdraw_nonce",
+        "type": "u64"
+      }
+    ],
+    "VaultConfig": [
+      {
+        "name": "admin",
+        "type": "Address"
+      },
+      {
+        "name": "claim_grace_ledgers",
+        "type": "u32"
+      },
+      {
+        "name": "lease_signer_pk",
+        "type": "BytesN<32>"
+      },
+      {
+        "name": "max_lease_ttl_ledgers",
+        "type": "u32"
+      },
+      {
+        "name": "opml_judge",
+        "type": "Address"
+      },
+      {
+        "name": "prev_lease_signer_pk",
+        "type": "BytesN<32>"
+      },
+      {
+        "name": "prev_signer_valid_until",
+        "type": "u32"
+      },
+      {
+        "name": "protocol_fee_bps",
+        "type": "u32"
+      },
+      {
+        "name": "treasury",
+        "type": "Address"
+      }
+    ]
+  }
+}

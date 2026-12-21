@@ -280,133 +280,133 @@ export function ModelDropdown({
             onKeyDown={handleMenuKeyDown}
           >
             <div className="sc-dropdown-models">
-              {showRelayCatalog
-                ? chat.relayModels.map((spec) => {
-                    const desc = describeRelayModel(spec, chat.info!);
-                    const isSelected = spec.id === chat.selectedRelayModel;
-                    const isBound = Boolean(channel && isSelected);
-                    const isPending = pendingRelay?.id === spec.id;
-                    const priceStroops =
-                      spec.price_per_token_stroops &&
-                      Number.isSafeInteger(spec.price_per_token_stroops) &&
-                      spec.price_per_token_stroops > 0
-                        ? BigInt(spec.price_per_token_stroops)
-                        : chat.price > 0n
-                          ? chat.price
-                          : null;
-                    return (
-                      <button
-                        key={spec.id}
-                        type="button"
-                        role="menuitemradio"
-                        className="sc-dropdown-item"
-                        aria-checked={isSelected}
-                        data-pending={isPending ? "true" : undefined}
-                        disabled={chat.busy}
-                        onClick={() => handleRelaySelect(spec)}
-                      >
-                        <span className="sc-dropdown-check" aria-hidden="true">
-                          {isSelected && <Icon name="check" size={14} />}
-                        </span>
-                        <span className="sc-dropdown-main">
-                          <span className="sc-dropdown-title">
-                            <strong>{desc.name}</strong>
-                            <span
-                              className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}
-                            >
-                              {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
-                            </span>
-                          </span>
-                          <span className="sc-dropdown-meta">
-                            {desc.summary}
-                            {desc.maxContextTokens
-                              ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
-                              : ""}
-                          </span>
-                        </span>
-                        <span className="sc-dropdown-state">
-                          <span className="sc-model-status is-ready">
-                            <i className="sc-led" />
-                            {priceStroops ? `${xlm(priceStroops)} XLM` : "Ready"}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })
-                : chat.modelOptions.map((option) => {
-                    const isPending = pendingOption?.slot === option.slot;
-                    return (
-                      <button
-                        key={option.slot}
-                        type="button"
-                        role="menuitemradio"
-                        className="sc-dropdown-item"
-                        aria-checked={option.selected}
-                        data-pending={isPending ? "true" : undefined}
-                        disabled={chat.busy}
-                        onClick={() => handleOptionSelect(option)}
-                      >
-                        <span className="sc-dropdown-check" aria-hidden="true">
-                          {option.selected && <Icon name="check" size={14} />}
-                        </span>
-                        <span className="sc-dropdown-main">
-                          <span className="sc-dropdown-title">
-                            <strong>{option.descriptor.name}</strong>
-                            <span
-                              className={
-                                option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
-                              }
-                            >
-                              {option.boundToChannel
-                                ? `Channel · #${option.slot}`
-                                : `Slot #${option.slot}`}
-                            </span>
-                          </span>
-                          <span className="sc-dropdown-meta">
-                            {option.descriptor.summary}
-                            {option.descriptor.numLayers > 0
-                              ? ` · ${option.descriptor.numLayers}L`
-                              : ""}
-                          </span>
-                        </span>
-                        <span className="sc-dropdown-state">
+              {showRelayCatalog &&
+                chat.relayModels.map((spec) => {
+                  const desc = describeRelayModel(spec, chat.info!);
+                  const isSelected = spec.id === chat.selectedRelayModel;
+                  const isBound = Boolean(channel && isSelected);
+                  const isPending = pendingRelay?.id === spec.id;
+                  const priceStroops =
+                    spec.price_per_token_stroops &&
+                    Number.isSafeInteger(spec.price_per_token_stroops) &&
+                    spec.price_per_token_stroops > 0
+                      ? BigInt(spec.price_per_token_stroops)
+                      : chat.price > 0n
+                        ? chat.price
+                        : null;
+                  return (
+                    <button
+                      key={spec.id}
+                      type="button"
+                      role="menuitemradio"
+                      className="sc-dropdown-item"
+                      aria-checked={isSelected}
+                      data-pending={isPending ? "true" : undefined}
+                      disabled={chat.busy}
+                      onClick={() => handleRelaySelect(spec)}
+                    >
+                      <span className="sc-dropdown-check" aria-hidden="true">
+                        {isSelected && <Icon name="check" size={14} />}
+                      </span>
+                      <span className="sc-dropdown-main">
+                        <span className="sc-dropdown-title">
+                          <strong>{desc.name}</strong>
                           <span
-                            className={
-                              option.status === "ready"
-                                ? "sc-model-status is-ready"
-                                : option.status === "mismatch"
-                                  ? "sc-model-status is-warn"
-                                  : option.status === "offline"
-                                    ? "sc-model-status is-off"
-                                    : "sc-model-status"
-                            }
+                            className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}
                           >
-                            <i
-                              className={
-                                option.status === "ready"
-                                  ? "sc-led"
-                                  : option.status === "mismatch"
-                                    ? "sc-led is-warn"
-                                    : "sc-led is-off"
-                              }
-                            />
-                            {option.status === "ready"
-                              ? option.priceStroops
-                                ? `${xlm(option.priceStroops)} XLM`
-                                : "Ready"
-                              : option.status === "checking"
-                                ? "Checking…"
-                                : option.status === "mismatch" && option.endpointInfo
-                                  ? `Slot #${option.endpointInfo.model_slot} live`
-                                  : "Offline"}
+                            {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
                           </span>
-                          {option.hasCustomEndpoint && (
-                            <small className="sc-model-endpoint-tag">Custom URL</small>
-                          )}
                         </span>
-                      </button>
-                    );
-                  })}
+                        <span className="sc-dropdown-meta">
+                          {desc.summary}
+                          {desc.maxContextTokens
+                            ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
+                            : ""}
+                        </span>
+                      </span>
+                      <span className="sc-dropdown-state">
+                        <span className="sc-model-status is-ready">
+                          <i className="sc-led" />
+                          {priceStroops ? `${xlm(priceStroops)} XLM` : "Ready"}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              {(showRelayCatalog ? chat.otherProviders : chat.modelOptions).map((option) => {
+                const isPending = pendingOption?.slot === option.slot;
+                return (
+                  <button
+                    key={option.slot}
+                    type="button"
+                    role="menuitemradio"
+                    className="sc-dropdown-item"
+                    aria-checked={option.selected}
+                    data-pending={isPending ? "true" : undefined}
+                    disabled={chat.busy}
+                    onClick={() => handleOptionSelect(option)}
+                  >
+                    <span className="sc-dropdown-check" aria-hidden="true">
+                      {option.selected && <Icon name="check" size={14} />}
+                    </span>
+                    <span className="sc-dropdown-main">
+                      <span className="sc-dropdown-title">
+                        <strong>{option.descriptor.name}</strong>
+                        <span
+                          className={
+                            option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
+                          }
+                        >
+                          {option.boundToChannel
+                            ? `Channel · #${option.slot}`
+                            : `Slot #${option.slot}`}
+                        </span>
+                      </span>
+                      <span className="sc-dropdown-meta">
+                        {option.descriptor.summary}
+                        {option.descriptor.numLayers > 0
+                          ? ` · ${option.descriptor.numLayers}L`
+                          : ""}
+                      </span>
+                    </span>
+                    <span className="sc-dropdown-state">
+                      <span
+                        className={
+                          option.status === "ready"
+                            ? "sc-model-status is-ready"
+                            : option.status === "mismatch"
+                              ? "sc-model-status is-warn"
+                              : option.status === "offline"
+                                ? "sc-model-status is-off"
+                                : "sc-model-status"
+                        }
+                      >
+                        <i
+                          className={
+                            option.status === "ready"
+                              ? "sc-led"
+                              : option.status === "mismatch"
+                                ? "sc-led is-warn"
+                                : "sc-led is-off"
+                          }
+                        />
+                        {option.status === "ready"
+                          ? option.priceStroops
+                            ? `${xlm(option.priceStroops)} XLM`
+                            : "Ready"
+                          : option.status === "checking"
+                            ? "Checking…"
+                            : option.status === "mismatch" && option.endpointInfo
+                              ? `Slot #${option.endpointInfo.model_slot} live`
+                              : "Offline"}
+                      </span>
+                      {option.hasCustomEndpoint && (
+                        <small className="sc-model-endpoint-tag">Custom URL</small>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             {channel && pendingOption && (

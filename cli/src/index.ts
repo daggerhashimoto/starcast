@@ -26,15 +26,30 @@ import {
   type MppReceiptEvent,
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
-import { startStarcastProxy } from "./proxy.js";
-import { PROXY_TTL_LEDGERS, isUnverifiedRelayProvider } from "./session.js";
+import { readSavedWalletSecret } from "./pending_open_store.js";
+import {
+  startStarcastProxy,
+  startStarcastVaultProxy,
+  type ProxyHttpOptions,
+  type VaultProxyServerOptions,
+} from "./proxy.js";
+import { PROXY_TTL_LEDGERS, errorMessage, isUnverifiedRelayProvider } from "./session.js";
 import {
   SorobanCallError,
   StellarMppClient,
+  StellarVaultClient,
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
 import { StreamTurnValidator } from "./stream_validator.js";
+import {
+  MppVaultSession,
+  VaultCoordinatorClient,
+  readCoordinatorInfo,
+  type VaultLockedLease,
+  type VaultSessionOptions,
+} from "./vault.js";
+import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
@@ -109,6 +124,10 @@ const BOOLEAN_FLAGS = new Set([
   "allow-sensitive",
   "allow-client-privacy-override",
   "allow-unauthenticated-topup",
+  "allow-unauthenticated-withdraw",
+  "vault",
+  "finalize",
+  "exit-if-unreachable",
   "no-color",
   "version",
   "v",
@@ -201,9 +220,11 @@ ${c.bold("COMMANDS")}
   info            Query provider /api/mpp/info & verify canonical weights_root against opml-judge v2
   stream          Pay-per-token SSE stream over a Stellar MPP channel (+ optional --simulate-fraud)
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
+                  (or, with --vault, by 1 vault that pays many providers)
+  vault           Open, inspect, top up, withdraw from or exit a payment vault
   channel         Inspect a live MPP payment channel on Stellar Testnet
   refund          Get an expired channel's deposit back, or finish a close already under way
-  check-voucher   Run self-test verifying v1 (120B) & v2 (184B) voucher preimages & Ed25519 parity
+  check-voucher   Run self-test verifying v1 (120B), v2 (184B) & vault preimages & Ed25519 parity
 
 ${c.bold("PROXY OPTIONS")}
   --host <addr>             Bind address for local proxy (default: 127.0.0.1)
@@ -222,6 +243,26 @@ ${c.bold("PROXY OPTIONS")}
   --allow-unauthenticated-topup   Allow POST /v1/mpp/topup without --api-key on loopback
   --max-topup-xlm <xlm>           Max XLM per POST /v1/mpp/topup call (default: ${TESTNET_DEFAULTS.defaultMaxTopUpXlm})
   --max-price <stroops>           Refuse providers advertising a higher price per token in stroops
+
+${c.bold("VAULT")} (one balance for many providers; switching between them needs no transaction)
+  starcast vault open --budget <xlm> [--challenge-window <ledgers>]
+  starcast vault status --vault-id <id> [--coordinator <url>]
+  starcast vault topup --vault-id <id> --amount <xlm>
+  starcast vault withdraw --vault-id <id> [--amount <xlm>] [--coordinator <url>] [--exit-if-unreachable]
+  starcast vault exit --vault-id <id> [--finalize]
+  starcast proxy --vault --coordinator <url> --provider <url>,<url>...
+
+  --vault                   Pay from a vault; reuses the wallet's open vault, or opens one with --budget
+  --vault-id <id>           Use this vault (implies --vault)
+  --vault-contract <C...>   mpp-vault contract ID (or set VAULT_CONTRACT_ID)
+  --coordinator <url>       Lease Coordinator URL (or set VAULT_COORDINATOR_URL)
+  --provider <urls>         With --vault: comma-separated; the first one that has a model serves it
+  --challenge-window <n>    Ledgers a provider's claim waits before it settles (default: ${TESTNET_DEFAULTS.defaultChallengeWindowLedgers})
+  --exit-if-unreachable     If the Coordinator gives no answer, start the exit that needs only your
+                            wallet. This cannot be undone: the vault pays nobody after that
+  --finalize                Collect the balance after the exit has unlocked
+  --allow-unauthenticated-withdraw
+                            Allow POST /v1/mpp/vault/withdraw without --api-key on loopback
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
@@ -269,6 +310,9 @@ ${c.bold("EXAMPLES")}
     --prompt "Audit a Soroban withdraw function missing require_auth()."
 
   starcast proxy --budget 5 --port 8080
+
+  starcast proxy --vault --budget 5 --coordinator https://coordinator.example \\
+    --vault-contract C... --provider https://tier-a.example,https://tier-b.example
 
   starcast refund --id 42
 
@@ -495,7 +539,7 @@ async function cmdRefund(flags: Map<string, string | boolean>, positionals: stri
 // ---------------------------------------------------------------------------
 
 function cmdCheckVoucher(): number {
-  section("Starcast MPP v1 (120B) & v2 (184B) Voucher Parity Self-Test");
+  section("Starcast MPP v1 (120B), v2 (184B) & Vault Voucher Parity Self-Test");
   // Deterministic 32-byte test seed
   const seed = Buffer.from(
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -600,6 +644,8 @@ function cmdCheckVoucher(): number {
     throw new Error("v2 domain-separated voucher self-test failed!");
   }
 
+  checkVaultVectors();
+
   log(`v1 Domain Tag     : ${domainAscii} (${VOUCHER_PREIMAGE_LEN} bytes exact)`);
   log(`v2 Domain Tag     : ${VOUCHER_V2_DOMAIN_TAG} (${VOUCHER_V2_PREIMAGE_LEN} bytes exact, network+contract bound)`);
   log(`Testnet Net ID    : ${testnetNetId}`);
@@ -610,6 +656,11 @@ function cmdCheckVoucher(): number {
   log(`v2 Signature (64B): ${signedV2.signatureHex}`);
   log(c.green("PASS: 120-byte big-endian layout, Keypair.sign/verify, and tamper rejection verified!"));
   log(c.green("PASS: 184-byte BTSR_MPP_VOUCH_2 exact Soroban parity & cross-network/contract rejection verified!"));
+  log(
+    c.green(
+      `PASS: ${VAULT_VECTORS.length} vault preimages & signatures (${VAULT_VECTORS.map((v) => v.name).join(", ")}) match the mpp-vault contract!`,
+    ),
+  );
   return 0;
 }
 
@@ -1441,29 +1492,84 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   return 0;
 }
 
-async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
-  const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
-  const defaultModel = getStringFlag(flags, "model");
-  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
-  const host = getStringFlag(flags, "host") || "127.0.0.1";
+function parseMaxTokensDefault(flags: Map<string, string | boolean>): number {
+  const maxTokens = Math.trunc(getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens));
+  if (maxTokens < 1 || maxTokens > 16384) {
+    throw new Error("--max-tokens must be between 1 and 16384.");
+  }
+  return maxTokens;
+}
+
+function parseStreamTimeoutMs(flags: Map<string, string | boolean>): number {
+  const seconds = getNumberFlag(flags, "stream-timeout", 90);
+  if (seconds < 1 || seconds > 3600) {
+    throw new Error("--stream-timeout must be between 1 and 3600 seconds.");
+  }
+  return seconds * 1000;
+}
+
+/** Options of the local server itself, the same whether it pays from a channel or a vault. */
+function parseProxyHttpOptions(flags: Map<string, string | boolean>): ProxyHttpOptions {
   const port = Math.trunc(getNumberFlag(flags, "port", 8080));
-  const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
-  const maxPriceStroops = parseOptionalMaxPrice(flags);
+  if (port < 0 || port > 65535) {
+    throw new Error("--port must be between 0 and 65535.");
+  }
   const maxTopUpXlm = getNumberFlag(flags, "max-topup-xlm", TESTNET_DEFAULTS.defaultMaxTopUpXlm);
   if (xlmToStroops(maxTopUpXlm) <= 0n) {
     throw new Error("--max-topup-xlm must be > 0 XLM.");
   }
-  const maxTokensDefault = Math.trunc(
-    getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens),
-  );
+  const apiKey = getStringFlag(flags, "api-key") || process.env.STARCAST_PROXY_API_KEY || undefined;
+  const rawAllowedOrigins = [
+    getStringFlag(flags, "cors-origin"),
+    getStringFlag(flags, "allow-origin"),
+  ]
+    .filter((v): v is string => Boolean(v))
+    .join(",");
+  const allowedOrigins = rawAllowedOrigins
+    ? rawAllowedOrigins
+        .split(",")
+        .map((o) => o.trim().replace(/\/$/, ""))
+        .filter(Boolean)
+    : undefined;
+  return {
+    host: getStringFlag(flags, "host") || "127.0.0.1",
+    port,
+    apiKey,
+    allowedOrigins,
+    allowClientPrivacyOverride: getBoolFlag(flags, "allow-client-privacy-override"),
+    allowUnauthenticatedTopUp: getBoolFlag(flags, "allow-unauthenticated-topup"),
+    maxTopUpXlm,
+    eagerOpen: getBoolFlag(flags, "eager-open"),
+    logger: (line) => log(line),
+  };
+}
+
+async function runUntilSignal(shutdown: () => Promise<void>): Promise<void> {
+  await new Promise<void>((resolve) => {
+    const onSignal = () => {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      log("\nShutting down Starcast proxy... (Ctrl+C again to quit without settling)");
+      void shutdown().finally(resolve);
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+  });
+}
+
+async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
+  if (getBoolFlag(flags, "vault") || flags.has("vault-id")) return cmdVaultProxy(flags);
+  const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const defaultModel = getStringFlag(flags, "model");
+  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
+  const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const maxPriceStroops = parseOptionalMaxPrice(flags);
+  const maxTokensDefault = parseMaxTokensDefault(flags);
   const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
   const strictVouchers = getBoolFlag(flags, "strict-vouchers");
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
-  const allowClientPrivacyOverride = getBoolFlag(flags, "allow-client-privacy-override");
-  const allowUnauthenticatedTopUp = getBoolFlag(flags, "allow-unauthenticated-topup");
   const noOnchain = getBoolFlag(flags, "no-onchain");
-  const eagerOpen = getBoolFlag(flags, "eager-open");
   const resumeOpenTxHashRaw = getStringFlag(flags, "resume-open-tx");
   const resumeOpenTxHash = resumeOpenTxHashRaw ? resumeOpenTxHashRaw.trim().toLowerCase() : undefined;
   if (resumeOpenTxHash !== undefined && !/^[0-9a-f]{64}$/.test(resumeOpenTxHash)) {
@@ -1482,23 +1588,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   if (!Number.isInteger(ttlLedgers) || ttlLedgers < 120 || ttlLedgers > 500_000) {
     throw new Error("--ttl-ledgers must be between 120 and 500000.");
   }
-  const streamTimeoutSec = getNumberFlag(flags, "stream-timeout", 90);
-  if (streamTimeoutSec < 1 || streamTimeoutSec > 3600) {
-    throw new Error("--stream-timeout must be between 1 and 3600 seconds.");
-  }
-  const apiKey = getStringFlag(flags, "api-key") || process.env.STARCAST_PROXY_API_KEY || undefined;
-  const rawAllowedOrigins = [
-    getStringFlag(flags, "cors-origin"),
-    getStringFlag(flags, "allow-origin"),
-  ]
-    .filter((v): v is string => Boolean(v))
-    .join(",");
-  const allowedOrigins = rawAllowedOrigins
-    ? rawAllowedOrigins
-        .split(",")
-        .map((o) => o.trim().replace(/\/$/, ""))
-        .filter(Boolean)
-    : undefined;
+  const streamIdleTimeoutMs = parseStreamTimeoutMs(flags);
   const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
   const providerWalletSecret =
     getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
@@ -1513,20 +1603,14 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     ? Math.trunc(getNumberFlag(flags, "fraud-delta", 500))
     : undefined;
 
-  if (port < 0 || port > 65535) {
-    throw new Error("--port must be between 0 and 65535.");
-  }
-  if (maxTokensDefault < 1 || maxTokensDefault > 16384) {
-    throw new Error("--max-tokens must be between 1 and 16384.");
-  }
+  const http = parseProxyHttpOptions(flags);
 
   section("Starcast OpenAI-Compatible MPP Proxy");
   const running = await startStarcastProxy({
+    ...http,
     providerUrl,
     defaultModel,
     legacyV1Contract,
-    host,
-    port,
     budgetXlm,
     maxPricePerTokenStroops: maxPriceStroops,
     maxTokensDefault,
@@ -1537,18 +1621,12 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     fraudRow,
     fraudDelta,
     allowSensitive,
-    allowClientPrivacyOverride,
-    allowUnauthenticatedTopUp,
-    maxTopUpXlm,
     noOnchain,
-    eagerOpen,
     resumeOpenTxHash,
     resumeChannelId: resumeChannelRaw !== undefined ? BigInt(resumeChannelRaw) : undefined,
     newChannel,
     ttlLedgers,
-    streamIdleTimeoutMs: streamTimeoutSec * 1000,
-    apiKey,
-    allowedOrigins,
+    streamIdleTimeoutMs,
     walletSecret,
     providerWalletSecret,
     providerAddressOverride,
@@ -1558,7 +1636,6 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
       opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
       nativeXlmSacId: getStringFlag(flags, "token-contract"),
     },
-    logger: (line) => log(line),
   });
 
   const snap = running.session.getStatusSnapshot();
@@ -1584,7 +1661,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   log(`Privacy Tier      : ${snap.privacy_tier} (Secret/PII Guard ${allowSensitive ? "BYPASSED" : "ACTIVE"})`);
   log("");
   log("OpenAI SDK / curl usage:");
-  log(`  OPENAI_BASE_URL=${running.baseUrl}/v1 OPENAI_API_KEY=${apiKey ? "<your --api-key>" : "starcast"}`);
+  log(`  OPENAI_BASE_URL=${running.baseUrl}/v1 OPENAI_API_KEY=${http.apiKey ? "<your --api-key>" : "starcast"}`);
   log(`  POST ${running.baseUrl}/v1/chat/completions  (stream: true or false)`);
   log(`  GET  ${running.baseUrl}/v1/models`);
   log(`  GET  ${running.baseUrl}/v1/mpp/status`);
@@ -1599,17 +1676,256 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
       : "Press Ctrl+C to stop the local proxy (prints channel recovery info while awaiting provider settlement; pass --provider-wallet for instant cooperative_close).",
   );
 
-  await new Promise<void>((resolve) => {
-    const onSignal = () => {
-      process.off("SIGINT", onSignal);
-      process.off("SIGTERM", onSignal);
-      log("\nShutting down Starcast proxy... (Ctrl+C again to quit without settling)");
-      void running.shutdown().finally(resolve);
-    };
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
-  });
+  await runUntilSignal(running.shutdown);
+  return 0;
+}
 
+// ---------------------------------------------------------------------------
+// Command: `vault`, and `proxy --vault`
+// ---------------------------------------------------------------------------
+
+function parseVaultId(flags: Map<string, string | boolean>): bigint | undefined {
+  const raw = getStringFlag(flags, "vault-id")?.trim();
+  if (raw === undefined && !flags.has("vault-id")) return undefined;
+  if (raw === undefined || !/^\d+$/.test(raw)) throw new Error("--vault-id must be a vault ID.");
+  return BigInt(raw);
+}
+
+function requireVaultId(flags: Map<string, string | boolean>): bigint {
+  const vaultId = parseVaultId(flags);
+  if (vaultId === undefined) throw new Error("Pass --vault-id <id>.");
+  return vaultId;
+}
+
+function vaultSessionOptions(flags: Map<string, string | boolean>): VaultSessionOptions {
+  const challengeWindowLedgers = getNumberFlag(
+    flags,
+    "challenge-window",
+    TESTNET_DEFAULTS.defaultChallengeWindowLedgers,
+  );
+  if (!Number.isInteger(challengeWindowLedgers) || challengeWindowLedgers < 1) {
+    throw new Error("--challenge-window must be a positive number of ledgers.");
+  }
+  return {
+    providerUrls: [],
+    vaultId: parseVaultId(flags),
+    budgetXlm: getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm),
+    challengeWindowLedgers,
+    coordinatorUrl: getStringFlag(flags, "coordinator") || TESTNET_DEFAULTS.vaultCoordinatorUrl || undefined,
+    walletSecret: getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET,
+    networkOverrides: {
+      rpcUrl: getStringFlag(flags, "rpc-url"),
+      vaultContractId: getStringFlag(flags, "vault-contract"),
+      opmlJudgeV2Id: getStringFlag(flags, "judge-contract"),
+      nativeXlmSacId: getStringFlag(flags, "token-contract"),
+    },
+    logger: (line) => log(line),
+  };
+}
+
+async function withVaultSession<T>(
+  opts: VaultSessionOptions,
+  work: (session: MppVaultSession) => Promise<T>,
+): Promise<T> {
+  const session = await MppVaultSession.init(opts);
+  try {
+    return await work(session);
+  } finally {
+    await session.close();
+  }
+}
+
+function logLockedLeases(leases: VaultLockedLease[]): void {
+  for (const lease of leases) {
+    log(
+      `  ${formatStroopsToXlm(lease.lockedStroops)} XLM held by lease #${lease.leaseId} of ${lease.providerUrl ?? lease.provider} until ledger ${lease.unlockLedger}`,
+    );
+  }
+}
+
+function logExitSteps(vaultId: bigint, unlockLedger: number): void {
+  log(`The vault pays nobody from now on. Its balance unlocks at ledger ${unlockLedger}. After that, run:`);
+  log(`  starcast vault exit --vault-id ${vaultId} --finalize`);
+}
+
+async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<number> {
+  const vaultId = requireVaultId(flags);
+  const opts = vaultSessionOptions(flags);
+  const stellar = new StellarVaultClient(opts.networkOverrides ?? {});
+  const vault = await stellar.getVault(vaultId);
+
+  section(`Vault #${vaultId}`);
+  log(`Status            : ${vault.status === "Active" ? c.green(vault.status) : c.yellow(vault.status)}`);
+  log(`Owner             : ${vault.client}`);
+  log(`Available         : ${c.bold(formatStroopsToXlm(vault.availableBalance))} XLM`);
+  log(`Deposited / Paid  : ${formatStroopsToXlm(vault.totalDeposited)} / ${formatStroopsToXlm(vault.totalSettled)} XLM`);
+  log(`Withdrawn         : ${formatStroopsToXlm(vault.totalWithdrawn)} XLM`);
+  log(`Open claims       : ${vault.pendingClaimCount} (${formatStroopsToXlm(vault.totalPending)} XLM)`);
+  if (vault.status === "Exiting") log(`Exit unlocks at   : ledger ${vault.exitUnlockLedger}`);
+
+  if (!opts.coordinatorUrl) return 0;
+  // Leases are private to the vault's owner, so the Coordinator wants a signature.
+  const secret = opts.walletSecret ?? readSavedWalletSecret();
+  if (!secret) {
+    log(c.dim("Leases: pass the vault owner's --wallet to list them."));
+    return 0;
+  }
+  try {
+    const coordinator = new VaultCoordinatorClient(opts.coordinatorUrl, Keypair.fromSecret(secret));
+    await readCoordinatorInfo(coordinator, stellar.config);
+    const state = await coordinator.getState(vaultId);
+    log(`Withdrawable now  : ${formatStroopsToXlm(state.withdrawableNow)} XLM`);
+    log(`Active leases     : ${state.activeLeases.length}`);
+    logLockedLeases(state.activeLeases);
+  } catch (err) {
+    log(c.yellow(`Leases: ${errorMessage(err)}`));
+  }
+  return 0;
+}
+
+async function cmdVault(
+  flags: Map<string, string | boolean>,
+  positionals: string[],
+): Promise<number> {
+  const action = positionals[0];
+  switch (action) {
+    case "status":
+      return cmdVaultStatus(flags);
+
+    case "open":
+      if (flags.has("vault-id")) throw new Error("vault open creates a new vault, so it takes no --vault-id.");
+      return withVaultSession({ ...vaultSessionOptions(flags), newVault: true }, async (session) => {
+        const vaultId = await session.ensureOpen();
+        log(c.green(`Vault #${vaultId} is open.`));
+        process.stdout.write(`${vaultId}\n`);
+        return 0;
+      });
+
+    case "topup": {
+      requireVaultId(flags);
+      const amount = getStringFlag(flags, "amount");
+      if (amount === undefined) throw new Error("Pass --amount <xlm>.");
+      return withVaultSession(vaultSessionOptions(flags), async (session) => {
+        const topup = await session.topUp(amount);
+        log(
+          c.green(
+            `${topup.recovered ? "An earlier top-up had already gone through. Added" : "Added"} ${formatStroopsToXlm(topup.extraStroops)} XLM; ${formatStroopsToXlm(topup.availableStroops)} XLM available.`,
+          ),
+        );
+        log(`  ${txExplorerUrl(topup.txHash)}`);
+        return 0;
+      });
+    }
+
+    case "withdraw": {
+      const vaultId = requireVaultId(flags);
+      const amount = getStringFlag(flags, "amount");
+      return withVaultSession(vaultSessionOptions(flags), async (session) => {
+        const result = await session.withdraw({
+          amountStroops: amount === undefined ? undefined : xlmToStroops(amount),
+          exitIfUnreachable: getBoolFlag(flags, "exit-if-unreachable"),
+        });
+        if (result.exit) {
+          logExitSteps(vaultId, result.exit.unlockLedger);
+          return 0;
+        }
+        log(
+          `Withdrew ${c.bold(formatStroopsToXlm(result.withdrawnStroops))} XLM; ${formatStroopsToXlm(result.availableStroops)} XLM left in vault #${vaultId}.`,
+        );
+        if (result.txHash) log(`  ${txExplorerUrl(result.txHash)}`);
+        logLockedLeases(result.lockedLeases);
+        return result.withdrawnStroops > 0n ? 0 : 1;
+      });
+    }
+
+    case "exit": {
+      const vaultId = requireVaultId(flags);
+      return withVaultSession(vaultSessionOptions(flags), async (session) => {
+        if (getBoolFlag(flags, "finalize")) {
+          const { refundedStroops, txHash } = await session.finalizeExit();
+          log(c.green(`Vault #${vaultId} is closed; ${formatStroopsToXlm(refundedStroops)} XLM returned.`));
+          log(`  ${txExplorerUrl(txHash)}`);
+          return 0;
+        }
+        const { unlockLedger } = await session.requestExit();
+        logExitSteps(vaultId, unlockLedger);
+        return 0;
+      });
+    }
+
+    default:
+      throw new Error(
+        `Unknown vault command "${action ?? ""}". Use open, status, topup, withdraw or exit.`,
+      );
+  }
+}
+
+/** Flags that only mean something for a payment channel. Ignoring one could surprise its user. */
+const CHANNEL_ONLY_FLAGS = [
+  "simulate-fraud",
+  "fraud-layer",
+  "fraud-row",
+  "fraud-delta",
+  "no-onchain",
+  "resume-open-tx",
+  "resume-channel",
+  "new-channel",
+  "ttl-ledgers",
+  "legacy-v1-contract",
+  "provider-wallet",
+  "provider-address",
+  "channel-contract",
+];
+
+async function cmdVaultProxy(flags: Map<string, string | boolean>): Promise<number> {
+  const misplaced = CHANNEL_ONLY_FLAGS.filter((flag) => flags.has(flag));
+  if (misplaced.length > 0) {
+    throw new Error(`${misplaced.map((f) => `--${f}`).join(", ")} cannot be used with --vault.`);
+  }
+  const http = parseProxyHttpOptions(flags);
+  const opts: VaultProxyServerOptions = {
+    ...vaultSessionOptions(flags),
+    ...http,
+    providerUrls: (getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl)
+      .split(",")
+      .map((url) => url.trim())
+      .filter(Boolean),
+    defaultModel: getStringFlag(flags, "model"),
+    maxPricePerTokenStroops: parseOptionalMaxPrice(flags),
+    maxTokensDefault: parseMaxTokensDefault(flags),
+    cadence: Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence)),
+    strictVouchers: getBoolFlag(flags, "strict-vouchers"),
+    allowSensitive: getBoolFlag(flags, "allow-sensitive"),
+    streamIdleTimeoutMs: parseStreamTimeoutMs(flags),
+    allowUnauthenticatedWithdraw: getBoolFlag(flags, "allow-unauthenticated-withdraw"),
+  };
+
+  section("Starcast OpenAI-Compatible MPP Proxy (one vault, many providers)");
+  const { session, baseUrl, shutdown } = await startStarcastVaultProxy(opts);
+  log(`${c.green(c.bold("PROXY READY"))}        : ${baseUrl}/v1`);
+  for (const host of session.hosts) {
+    const tier = host.tier === 0 ? c.green("Tier A, OPML verified") : c.yellow("Tier B, UNVERIFIED_RELAY");
+    const models = host.info.models?.length ? `${host.info.models.length} models` : host.info.model_id;
+    log(`Provider          : ${host.url} (${tier}, ${models}, privacy ${host.info.privacy_tier})`);
+  }
+  log(`Vault Contract    : ${session.stellar.config.vaultContractId}`);
+  log(
+    `Vault             : ${session.vaultId !== null ? `#${session.vaultId}` : `opens with ${opts.budgetXlm} XLM on the first completion`}`,
+  );
+  log(`Lease Coordinator : ${session.coordinator?.baseUrl}`);
+  log(`Secret/PII Guard  : ${opts.allowSensitive ? "BYPASSED" : "ACTIVE"}`);
+  log("");
+  log("OpenAI SDK / curl usage:");
+  log(`  OPENAI_BASE_URL=${baseUrl}/v1 OPENAI_API_KEY=${http.apiKey ? "<your --api-key>" : "starcast"}`);
+  log(`  POST ${baseUrl}/v1/chat/completions  (stream: true or false)`);
+  log(`  GET  ${baseUrl}/v1/models`);
+  log(`  GET  ${baseUrl}/v1/mpp/vault`);
+  log(`  POST ${baseUrl}/v1/mpp/vault/topup     {"extra_xlm": 2}`);
+  log(`  POST ${baseUrl}/v1/mpp/vault/withdraw  {"amount_xlm": 1}  (no amount: everything)`);
+  log("");
+  log("Press Ctrl+C to stop. The vault stays open, and the next start reuses it.");
+
+  await runUntilSignal(shutdown);
   return 0;
 }
 
@@ -1644,6 +1960,9 @@ async function main(): Promise<void> {
       break;
     case "proxy":
       exitCode = await cmdProxy(parsed.flags);
+      break;
+    case "vault":
+      exitCode = await cmdVault(parsed.flags, parsed.positionals);
       break;
     case "channel":
       exitCode = await cmdChannel(parsed.flags, parsed.positionals);

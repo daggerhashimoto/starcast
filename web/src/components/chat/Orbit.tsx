@@ -16,6 +16,7 @@ import { amount } from "./Composer";
 import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSections";
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
+import { shortXlm } from "./VaultPanels";
 import "../../styles/orbit.css";
 
 interface Point<Id extends string> {
@@ -47,6 +48,7 @@ interface Detail {
 
 function destinations(chat: ChatController, nav: Navigation): Record<Destination, Detail> {
   const { channel, vouchers, settings, settlement } = chat.current;
+  const { vault } = chat;
   const channelName = channel ? "Channel #" + channel.channelId : "Payment channel";
   const interval = "Every " + settings.cadence + " tokens";
   const rate = chat.rateLabel;
@@ -87,21 +89,34 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           action: "Inspect channel",
           go: () => nav.show("channel"),
         }
-      : {
-          label: "Payment channel",
-          title: amount(chat.deposit) + " test XLM",
-          text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
-          facts: [
-            ["Price per token", rate],
-            [
-              "Token capacity",
-              chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
+      : chat.fromVault
+        ? {
+            label: "Starcast Vault",
+            title: vault.ready ? `${shortXlm(vault.balance)} XLM` : "Fund once",
+            text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
+            facts: [
+              ["Price per token", rate],
+              ["Active leases", String(vault.activeLeases.length)],
+              ["Gas per message", "0"],
             ],
-            ["Gas per token", "0"],
-          ],
-          action: "Set deposit",
-          go: () => nav.show("channel"),
-        },
+            action: "Open vault",
+            go: () => nav.show("vault"),
+          }
+        : {
+            label: "Payment channel",
+            title: amount(chat.deposit) + " test XLM",
+            text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
+            facts: [
+              ["Price per token", rate],
+              [
+                "Token capacity",
+                chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
+              ],
+              ["Gas per token", "0"],
+            ],
+            action: "Set deposit",
+            go: () => nav.show("channel"),
+          },
     vouchers: {
       label: channel ? channelName : "Payment vouchers",
       title: channel
@@ -494,7 +509,7 @@ export function OrbitDialog({ chat, nav, view }: OrbitProps & { view: MainView }
   const flight = useOrbitFlight(selected);
   const detail = destinations(chat, nav)[selected];
   const tool = tools.find((t) => t.id === selected)!;
-  const live = selected === "channel" && chat.open;
+  const live = selected === "channel" && !!chat.current.channel && chat.open;
   function select(id: Tool) {
     if (id !== "chat") setSelected(id);
     else if (view === "stream") nav.show(null);

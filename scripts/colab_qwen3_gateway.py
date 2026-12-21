@@ -51,10 +51,11 @@ DEFAULT_MODEL_SLOT = 3
 DEFAULT_MODEL_ID = "stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ"
 DEFAULT_DISPLAY_MODEL_ID = "Qwen/Qwen3-30B-A3B-Instruct-2507"
 DEFAULT_EXPECTED_ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
-DEFAULT_MAX_MODEL_LEN = 65536
+DEFAULT_MAX_MODEL_LEN = 24576  # Fits cleanly in 24 GiB L4 KV cache under vLLM 0.35+
 DEFAULT_TOOL_CALL_PARSER = "hermes"
 DEFAULT_VOUCHER_VERSION = "2"
 DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
+DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org"
 
 SLOT_PRESETS: Dict[int, Dict[str, Any]] = {
     3: {
@@ -122,6 +123,8 @@ DEFAULT_PRICE_STROOPS = "1000"
 REMOTE_TOKEN_DIR = "/tmp/starcast_cf"
 REMOTE_TOKEN_STAGING = "/tmp/starcast_cf/tunnel.token.staging"
 REMOTE_TOKEN_PATH = "/tmp/starcast_cf/tunnel.token"
+REMOTE_VAULT_SECRETS_STAGING = "/tmp/starcast_cf/vault.secrets.staging"
+REMOTE_VAULT_SECRETS_PATH = "/tmp/starcast_cf/vault.secrets.json"
 REMOTE_PID_DIR = "/tmp/starcast_pids"
 REMOTE_ACTS_DIR = "/tmp/starcast_vllm_acts"
 
@@ -229,7 +232,7 @@ def _prepare_remote_token_dir(colab_bin: str, session: str) -> None:
 def _cleanup_remote_token_files(colab_bin: str, session: str) -> None:
     cleanup_code = (
         "import os\n"
-        f"for p in ({REMOTE_TOKEN_STAGING!r}, {REMOTE_TOKEN_PATH!r}):\n"
+        f"for p in ({REMOTE_TOKEN_STAGING!r}, {REMOTE_TOKEN_PATH!r}, {REMOTE_VAULT_SECRETS_STAGING!r}, {REMOTE_VAULT_SECRETS_PATH!r}):\n"
         "    if os.path.exists(p):\n"
         "        try:\n"
         "            os.remove(p)\n"
@@ -237,6 +240,110 @@ def _cleanup_remote_token_files(colab_bin: str, session: str) -> None:
         "            pass\n"
     )
     _colab_exec(colab_bin, session, cleanup_code, timeout=30)
+
+
+def _upload_vault_secrets(colab_bin: str, session: str, secrets_map: Dict[str, str]) -> None:
+    """Upload sensitive gateway vault env vars into a mode-0700 remote dir via a 0600 tempfile."""
+    clean = {k: v.strip() for k, v in secrets_map.items() if v and v.strip()}
+    if not clean:
+        return
+    _prepare_remote_token_dir(colab_bin, session)
+    fd, tmp_path = tempfile.mkstemp(prefix="starcast_vault_sec_", suffix=".json")
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(clean, f)
+        _run([colab_bin, "upload", "-s", session, tmp_path, REMOTE_VAULT_SECRETS_STAGING])
+        chmod_proc = _colab_exec(
+            colab_bin,
+            session,
+            f"import os; os.chmod({REMOTE_VAULT_SECRETS_STAGING!r}, 0o600)\n",
+            timeout=30,
+        )
+        if chmod_proc.returncode != 0:
+            raise RuntimeError("Failed to chmod staged vault secrets file to 0600.")
+    except Exception:
+        _cleanup_remote_token_files(colab_bin, session)
+        raise
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def resolve_gateway_runtime_settings(args: argparse.Namespace) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Resolve non-secret gateway config and sensitive vault secrets from deployment file, flags, and env."""
+    dep_data: Dict[str, Any] = {}
+    dep_dir: Optional[pathlib.Path] = None
+    dep_path_raw = getattr(args, "deployment_file", None)
+    if dep_path_raw:
+        dep_path = pathlib.Path(dep_path_raw).expanduser().resolve()
+        if not dep_path.is_file():
+            raise SystemExit(f"Error: deployment file not found: {dep_path}")
+        dep_data = json.loads(dep_path.read_text(encoding="utf-8"))
+        dep_dir = dep_path.parent
+
+    def _pick(flag_attr: str, env_key: str, dep_key: str, default: str = "") -> str:
+        val = getattr(args, flag_attr, None)
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            return env_val
+        dep_val = dep_data.get(dep_key)
+        if dep_val is not None and str(dep_val).strip() != "":
+            return str(dep_val).strip()
+        return default
+
+    public_cfg: Dict[str, str] = {
+        "channel_contract_id": _pick("channel_contract_id", "MPP_CHANNEL_CONTRACT_ID", "mpp_channel_id", DEFAULT_CHANNEL_CONTRACT_ID),
+        "opml_judge_id": _pick("opml_judge_id", "OPML_JUDGE_V2_ID", "opml_judge_id", DEFAULT_OPML_JUDGE_V2_ID),
+        "provider_address": _pick("provider_address", "MPP_PROVIDER_ADDRESS", "admin_provider_address", DEFAULT_PROVIDER_ADDRESS),
+        "price_stroops": _pick("price_stroops", "MPP_PRICE_PER_TOKEN_STROOPS", "price_per_token_stroops", DEFAULT_PRICE_STROOPS),
+        "network_passphrase": _pick("network_passphrase", "MPP_NETWORK_PASSPHRASE", "network_passphrase", DEFAULT_NETWORK_PASSPHRASE),
+        "soroban_rpc_url": _pick("soroban_rpc_url", "MPP_SOROBAN_RPC_URL", "rpc_url", DEFAULT_SOROBAN_RPC_URL),
+        "vault_contract_id": _pick("vault_contract_id", "VAULT_CONTRACT_ID", "mpp_vault_id", ""),
+        "vault_lease_signer_pk": _pick("vault_lease_signer_pk", "VAULT_LEASE_SIGNER_PK_HEX", "router_pk_hex", ""),
+        "vault_prev_lease_signer_pk": _pick("vault_prev_lease_signer_pk", "VAULT_PREV_LEASE_SIGNER_PK_HEX", "", ""),
+        "vault_judge_window": _pick("vault_judge_window", "VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS", "judge_challenge_window_ledgers", ""),
+        "cors_origins": _pick("cors_origins", "MPP_CORS_ALLOW_ORIGINS", "cors_origins", ""),
+    }
+
+    secrets_map: Dict[str, str] = {}
+    # 1. Provider release signing key (never passed on CLI argv)
+    prov_sec = os.environ.get("VAULT_PROVIDER_SIGNER_SECRET_HEX", "").strip()
+    prov_sec_file = getattr(args, "provider_secret_file", None)
+    if not prov_sec and prov_sec_file:
+        prov_sec = pathlib.Path(prov_sec_file).expanduser().read_text(encoding="utf-8").strip()
+    if not prov_sec and dep_dir and (dep_dir / "provider_secret.txt").is_file():
+        prov_sec = (dep_dir / "provider_secret.txt").read_text(encoding="utf-8").strip()
+    stellar_id = getattr(args, "provider_stellar_identity", None) or dep_data.get("provider_stellar_identity")
+    if not prov_sec and stellar_id and public_cfg["vault_contract_id"]:
+        stellar_bin = shutil.which("stellar")
+        if stellar_bin:
+            proc = subprocess.run(
+                [stellar_bin, "keys", "show", str(stellar_id)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                prov_sec = proc.stdout.strip()
+    if prov_sec:
+        secrets_map["VAULT_PROVIDER_SIGNER_SECRET_HEX"] = prov_sec
+
+    # 2. Coordinator release bearer token
+    coord_tok = os.environ.get("VAULT_COORDINATOR_TOKEN", "").strip()
+    if not coord_tok and dep_dir and (dep_dir / "secrets.json").is_file():
+        try:
+            coord_tok = str(json.loads((dep_dir / "secrets.json").read_text(encoding="utf-8")).get("coord_token") or "").strip()
+        except Exception:
+            coord_tok = ""
+    if coord_tok:
+        secrets_map["VAULT_COORDINATOR_TOKEN"] = coord_tok
+
+    return public_cfg, secrets_map
 
 
 def _upload_tunnel_token(colab_bin: str, session: str, token: str) -> None:
@@ -655,6 +762,13 @@ def _build_boot_script(
     gpu_engine_label: str = "vLLM Marlin MoE",
     voucher_version: str = DEFAULT_VOUCHER_VERSION,
     network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
+    soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
+    vault_contract_id: str = "",
+    vault_lease_signer_pk: str = "",
+    vault_prev_lease_signer_pk: str = "",
+    vault_judge_window: str = "",
+    cors_origins: str = "",
+    has_vault_secrets: bool = False,
 ) -> str:
     return f"""
 import json, os, re, shutil, signal, subprocess, time, urllib.request
@@ -663,8 +777,12 @@ PID_DIR = {REMOTE_PID_DIR!r}
 TOKEN_DIR = {REMOTE_TOKEN_DIR!r}
 STAGING = {REMOTE_TOKEN_STAGING!r}
 TOKEN_PATH = {REMOTE_TOKEN_PATH!r}
+VAULT_SEC_STAGING = {REMOTE_VAULT_SECRETS_STAGING!r}
+VAULT_SEC_PATH = {REMOTE_VAULT_SECRETS_PATH!r}
 ACTS_DIR = {REMOTE_ACTS_DIR!r}
 USE_NAMED_TUNNEL = {use_named_tunnel!r}
+HAS_VAULT_SECRETS = {bool(has_vault_secrets)!r}
+EXPECT_VAULT = {bool(vault_contract_id and vault_lease_signer_pk)!r}
 
 os.makedirs(PID_DIR, mode=0o700, exist_ok=True)
 os.chmod(PID_DIR, 0o700)
@@ -724,6 +842,15 @@ else:
         if os.path.exists(p):
             os.remove(p)
 
+if HAS_VAULT_SECRETS:
+    os.makedirs(TOKEN_DIR, mode=0o700, exist_ok=True)
+    os.chmod(TOKEN_DIR, 0o700)
+    assert os.path.exists(VAULT_SEC_STAGING), f"Missing staged vault secrets at {{VAULT_SEC_STAGING}}"
+    os.replace(VAULT_SEC_STAGING, VAULT_SEC_PATH)
+    os.chmod(VAULT_SEC_PATH, 0o600)
+elif os.path.exists(VAULT_SEC_STAGING):
+    os.remove(VAULT_SEC_STAGING)
+
 env = os.environ.copy()
 env["PYTHONPATH"] = "/content"
 env["PYTHONUNBUFFERED"] = "1"
@@ -731,6 +858,7 @@ env["VLLM_SERVER_DEV_MODE"] = "1"
 env["STARCAST_ACTS_DIR"] = ACTS_DIR
 env["MPP_CHANNEL_CONTRACT_ID"] = {channel_contract_id!r}
 env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
+env["OPML_JUDGE_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
 env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
@@ -745,6 +873,21 @@ env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
 env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
 env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
 env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
+env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
+if {vault_contract_id!r}:
+    env["VAULT_CONTRACT_ID"] = {vault_contract_id!r}
+if {vault_lease_signer_pk!r}:
+    env["VAULT_LEASE_SIGNER_PK_HEX"] = {vault_lease_signer_pk!r}
+if {vault_prev_lease_signer_pk!r}:
+    env["VAULT_PREV_LEASE_SIGNER_PK_HEX"] = {vault_prev_lease_signer_pk!r}
+if {vault_judge_window!r}:
+    env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
+if {cors_origins!r}:
+    env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+
+gw_env = env.copy()
+if os.path.exists(VAULT_SEC_PATH):
+    gw_env.update(json.loads(open(VAULT_SEC_PATH, encoding="utf-8").read()))
 
 vllm_cmd = [
     "python3", "-m", "vllm.entrypoints.openai.api_server",
@@ -786,7 +929,7 @@ with open("/tmp/uvicorn.log", "wb") as uf:
     uv_proc = subprocess.Popen(
         ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
         cwd="/content",
-        env=env,
+        env=gw_env,
         stdout=uf,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -832,6 +975,10 @@ assert gw_info.get("supports_tools") is True, (
     "Gateway reported supports_tools=False. Verify vLLM started with "
     "--enable-auto-tool-choice --tool-call-parser " + {tool_call_parser!r}
 )
+if EXPECT_VAULT:
+    assert gw_info.get("supports_vault") is True, (
+        "Gateway reported supports_vault=False despite VAULT_CONTRACT_ID + VAULT_LEASE_SIGNER_PK_HEX."
+    )
 
 if USE_NAMED_TUNNEL:
     cf_ok = False
@@ -898,12 +1045,19 @@ def _build_supervisor_cycle_script(
     gpu_engine_label: str = "vLLM Marlin MoE",
     voucher_version: str = DEFAULT_VOUCHER_VERSION,
     network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
+    soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
+    vault_contract_id: str = "",
+    vault_lease_signer_pk: str = "",
+    vault_prev_lease_signer_pk: str = "",
+    vault_judge_window: str = "",
+    cors_origins: str = "",
 ) -> str:
     return f"""
-import os, re, signal, subprocess, time, urllib.request
+import json, os, re, signal, subprocess, time, urllib.request
 
 PID_DIR = {REMOTE_PID_DIR!r}
 TOKEN_PATH = {REMOTE_TOKEN_PATH!r}
+VAULT_SEC_PATH = {REMOTE_VAULT_SECRETS_PATH!r}
 ACTS_DIR = {REMOTE_ACTS_DIR!r}
 USE_NAMED_TUNNEL = {use_named_tunnel!r}
 TICKS = {int(cycle_ticks)}
@@ -920,6 +1074,7 @@ env["VLLM_SERVER_DEV_MODE"] = "1"
 env["STARCAST_ACTS_DIR"] = ACTS_DIR
 env["MPP_CHANNEL_CONTRACT_ID"] = {channel_contract_id!r}
 env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
+env["OPML_JUDGE_ID"] = {opml_judge_v2_id!r}
 env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
 env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
 env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
@@ -934,6 +1089,21 @@ env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
 env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
 env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
 env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
+env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
+if {vault_contract_id!r}:
+    env["VAULT_CONTRACT_ID"] = {vault_contract_id!r}
+if {vault_lease_signer_pk!r}:
+    env["VAULT_LEASE_SIGNER_PK_HEX"] = {vault_lease_signer_pk!r}
+if {vault_prev_lease_signer_pk!r}:
+    env["VAULT_PREV_LEASE_SIGNER_PK_HEX"] = {vault_prev_lease_signer_pk!r}
+if {vault_judge_window!r}:
+    env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
+if {cors_origins!r}:
+    env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+
+gw_env = env.copy()
+if os.path.exists(VAULT_SEC_PATH):
+    gw_env.update(json.loads(open(VAULT_SEC_PATH, encoding="utf-8").read()))
 
 vllm_cmd = [
     "python3", "-m", "vllm.entrypoints.openai.api_server",
@@ -1029,7 +1199,7 @@ for tick in range(1, TICKS + 1):
         with open("/tmp/uvicorn.log", "ab") as uf:
             up = subprocess.Popen(
                 ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
-                cwd="/content", env=env, stdout=uf, stderr=subprocess.STDOUT, start_new_session=True,
+                cwd="/content", env=gw_env, stdout=uf, stderr=subprocess.STDOUT, start_new_session=True,
             )
         open(os.path.join(PID_DIR, "uvicorn.pid"), "w", encoding="utf-8").write(str(up.pid))
 
@@ -1060,6 +1230,139 @@ for tick in range(1, TICKS + 1):
 """
 
 
+def _build_reload_gateway_script(
+    *,
+    model_id: str,
+    max_model_len: int,
+    channel_contract_id: str,
+    opml_judge_v2_id: str,
+    provider_address: str,
+    price_stroops: str,
+    model_slot: int = DEFAULT_MODEL_SLOT,
+    display_model_id: str = DEFAULT_DISPLAY_MODEL_ID,
+    num_layers: int = 48,
+    d_model: int = 2048,
+    quant_scheme: int = 1,
+    cache_prefix: str = "qwen30b",
+    expected_root: str = DEFAULT_EXPECTED_ROOT,
+    gpu_engine_label: str = "vLLM Marlin MoE",
+    voucher_version: str = DEFAULT_VOUCHER_VERSION,
+    network_passphrase: str = DEFAULT_NETWORK_PASSPHRASE,
+    soroban_rpc_url: str = DEFAULT_SOROBAN_RPC_URL,
+    vault_contract_id: str = "",
+    vault_lease_signer_pk: str = "",
+    vault_prev_lease_signer_pk: str = "",
+    vault_judge_window: str = "",
+    cors_origins: str = "",
+    has_vault_secrets: bool = False,
+) -> str:
+    return f"""
+import json, os, signal, subprocess, time, urllib.request
+
+PID_DIR = {REMOTE_PID_DIR!r}
+TOKEN_DIR = {REMOTE_TOKEN_DIR!r}
+VAULT_SEC_STAGING = {REMOTE_VAULT_SECRETS_STAGING!r}
+VAULT_SEC_PATH = {REMOTE_VAULT_SECRETS_PATH!r}
+ACTS_DIR = {REMOTE_ACTS_DIR!r}
+HAS_VAULT_SECRETS = {bool(has_vault_secrets)!r}
+EXPECT_VAULT = {bool(vault_contract_id and vault_lease_signer_pk)!r}
+
+os.makedirs(PID_DIR, mode=0o700, exist_ok=True)
+os.makedirs(ACTS_DIR, mode=0o700, exist_ok=True)
+if HAS_VAULT_SECRETS:
+    os.makedirs(TOKEN_DIR, mode=0o700, exist_ok=True)
+    os.chmod(TOKEN_DIR, 0o700)
+    assert os.path.exists(VAULT_SEC_STAGING), f"Missing staged vault secrets at {{VAULT_SEC_STAGING}}"
+    os.replace(VAULT_SEC_STAGING, VAULT_SEC_PATH)
+    os.chmod(VAULT_SEC_PATH, 0o600)
+
+pfile = os.path.join(PID_DIR, "uvicorn.pid")
+if os.path.exists(pfile):
+    try:
+        old_pid = int(open(pfile, encoding="utf-8").read().strip())
+        if old_pid > 1 and old_pid != os.getpid():
+            try:
+                os.killpg(old_pid, signal.SIGTERM)
+            except OSError:
+                os.kill(old_pid, signal.SIGTERM)
+            for _ in range(20):
+                try:
+                    os.kill(old_pid, 0)
+                    time.sleep(0.25)
+                except ProcessLookupError:
+                    break
+    except Exception:
+        pass
+subprocess.run(["pkill", "-f", "uvicorn colab_qwen30b_vllm_server:app"], check=False)
+time.sleep(1.0)
+
+gw_env = os.environ.copy()
+gw_env["PYTHONPATH"] = "/content"
+gw_env["PYTHONUNBUFFERED"] = "1"
+gw_env["VLLM_SERVER_DEV_MODE"] = "1"
+gw_env["STARCAST_ACTS_DIR"] = ACTS_DIR
+gw_env["MPP_CHANNEL_CONTRACT_ID"] = {channel_contract_id!r}
+gw_env["OPML_JUDGE_V2_ID"] = {opml_judge_v2_id!r}
+gw_env["OPML_JUDGE_ID"] = {opml_judge_v2_id!r}
+gw_env["MPP_PROVIDER_ADDRESS"] = {provider_address!r}
+gw_env["MPP_PRICE_PER_TOKEN_STROOPS"] = {price_stroops!r}
+gw_env["MPP_MAX_MODEL_LEN"] = str({int(max_model_len)})
+gw_env["MPP_MODEL_SLOT"] = str({int(model_slot)})
+gw_env["MPP_MODEL_ID"] = {display_model_id!r}
+gw_env["MPP_VLLM_MODEL_ID"] = {model_id!r}
+gw_env["MPP_NUM_LAYERS"] = str({int(num_layers)})
+gw_env["MPP_D_MODEL"] = str({int(d_model)})
+gw_env["MPP_QUANT_SCHEME"] = str({int(quant_scheme)})
+gw_env["MPP_WEIGHTS_ROOT"] = {expected_root!r}
+gw_env["STARCAST_CACHE_PREFIX"] = {cache_prefix!r}
+gw_env["STARCAST_GPU_ENGINE_LABEL"] = {gpu_engine_label!r}
+gw_env["MPP_VOUCHER_VERSION"] = {str(voucher_version)!r}
+gw_env["MPP_NETWORK_PASSPHRASE"] = {network_passphrase!r}
+gw_env["MPP_SOROBAN_RPC_URL"] = {soroban_rpc_url!r}
+if {vault_contract_id!r}:
+    gw_env["VAULT_CONTRACT_ID"] = {vault_contract_id!r}
+if {vault_lease_signer_pk!r}:
+    gw_env["VAULT_LEASE_SIGNER_PK_HEX"] = {vault_lease_signer_pk!r}
+if {vault_prev_lease_signer_pk!r}:
+    gw_env["VAULT_PREV_LEASE_SIGNER_PK_HEX"] = {vault_prev_lease_signer_pk!r}
+if {vault_judge_window!r}:
+    gw_env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
+if {cors_origins!r}:
+    gw_env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+if os.path.exists(VAULT_SEC_PATH):
+    gw_env.update(json.loads(open(VAULT_SEC_PATH, encoding="utf-8").read()))
+
+with open("/tmp/uvicorn.log", "wb") as uf:
+    proc = subprocess.Popen(
+        ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
+        cwd="/content",
+        env=gw_env,
+        stdout=uf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+open(pfile, "w", encoding="utf-8").write(str(proc.pid))
+
+gw_info = None
+for _ in range(45):
+    time.sleep(1)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8787/api/mpp/info", timeout=5) as r:
+            if r.status == 200:
+                info = json.loads(r.read().decode())
+                if info.get("ready"):
+                    gw_info = info
+                    break
+    except Exception:
+        pass
+assert gw_info is not None, "Gateway reload failed:\\n" + open("/tmp/uvicorn.log", errors="ignore").read()[-2000:]
+assert gw_info.get("supports_tools") is True, "Gateway reported supports_tools=False after reload."
+if EXPECT_VAULT:
+    assert gw_info.get("supports_vault") is True, "Gateway reported supports_vault=False after reload."
+print("[reload] Gateway READY:", json.dumps(gw_info), flush=True)
+"""
+
+
 # ---------------------------------------------------------------------------
 # Subcommand Handlers
 # ---------------------------------------------------------------------------
@@ -1074,7 +1377,8 @@ def _probe_public_gateway(public_url: str) -> None:
         print(
             f"[verify] {url} -> ready={info.get('ready')} model={info.get('model_id')} "
             f"slot={info.get('model_slot')} max_model_len={info.get('max_model_len')} "
-            f"supports_tools={info.get('supports_tools')} mock={info.get('mock_mode')}",
+            f"supports_tools={info.get('supports_tools')} supports_vault={info.get('supports_vault')} "
+            f"mock={info.get('mock_mode')}",
             flush=True,
         )
         if info.get("supports_tools") is not True:
@@ -1093,6 +1397,7 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         _run([colab_bin, "restart-kernel", "-s", args.session])
 
     slot_cfg = resolve_slot_settings(args)
+    rt_cfg, _ = resolve_gateway_runtime_settings(args)
     cycle_code = _build_supervisor_cycle_script(
         cycle_ticks=args.cycle_minutes,
         interval_sec=args.interval_sec,
@@ -1100,10 +1405,10 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         max_model_len=getattr(args, "max_model_len", DEFAULT_MAX_MODEL_LEN),
         tool_call_parser=getattr(args, "tool_call_parser", DEFAULT_TOOL_CALL_PARSER),
         use_named_tunnel=not getattr(args, "quick_tunnel", False),
-        channel_contract_id=args.channel_contract_id,
-        opml_judge_v2_id=args.opml_judge_id,
-        provider_address=args.provider_address,
-        price_stroops=args.price_stroops,
+        channel_contract_id=rt_cfg["channel_contract_id"],
+        opml_judge_v2_id=rt_cfg["opml_judge_id"],
+        provider_address=rt_cfg["provider_address"],
+        price_stroops=rt_cfg["price_stroops"],
         model_slot=slot_cfg["model_slot"],
         display_model_id=slot_cfg["display_model_id"],
         num_layers=slot_cfg["num_layers"],
@@ -1113,7 +1418,13 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         expected_root=slot_cfg["expected_root"],
         gpu_engine_label=slot_cfg["gpu_engine_label"],
         voucher_version=args.voucher_version,
-        network_passphrase=args.network_passphrase,
+        network_passphrase=rt_cfg["network_passphrase"],
+        soroban_rpc_url=rt_cfg["soroban_rpc_url"],
+        vault_contract_id=rt_cfg["vault_contract_id"],
+        vault_lease_signer_pk=rt_cfg["vault_lease_signer_pk"],
+        vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
+        vault_judge_window=rt_cfg["vault_judge_window"],
+        cors_origins=rt_cfg["cors_origins"],
     )
     print(
         f"[supervisor] Supervising session `{args.session}` "
@@ -1162,12 +1473,34 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
         print(f"[cf] Resolved Named Tunnel token for {tunnel_label}", flush=True)
 
+    rt_cfg, vault_secrets = resolve_gateway_runtime_settings(args)
+
     if _colab_session_exists(colab_bin, args.session, retries=1):
         print(f"[colab] Reusing active session `{args.session}` (restarting kernel for clean state)...", flush=True)
         _run([colab_bin, "restart-kernel", "-s", args.session])
     else:
-        print(f"[colab] Creating session `{args.session}` (--gpu {args.gpu})...", flush=True)
-        _run([colab_bin, "new", "-s", args.session, "--gpu", args.gpu])
+        alloc_retries = max(1, int(getattr(args, "alloc_retries", 2)))
+        alloc_delay = max(5, int(getattr(args, "alloc_retry_delay", 20)))
+        for attempt in range(1, alloc_retries + 1):
+            print(f"[colab] Creating session `{args.session}` (--gpu {args.gpu}, attempt {attempt}/{alloc_retries})...", flush=True)
+            proc = _run([colab_bin, "new", "-s", args.session, "--gpu", args.gpu], check=False)
+            if proc.returncode == 0:
+                break
+            if attempt < alloc_retries:
+                print(
+                    f"[colab] Allocation attempt {attempt} failed (exit {proc.returncode}); "
+                    f"retrying in {alloc_delay}s...",
+                    flush=True,
+                )
+                time.sleep(alloc_delay)
+            else:
+                print(
+                    f"[colab] Failed to allocate --gpu {args.gpu} after {alloc_retries} attempts. "
+                    "Tip: retry later or pass `--gpu A100`.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return proc.returncode
 
     for name in UPLOAD_FILES:
         local_path = str(ML_DIR / name)
@@ -1197,9 +1530,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     if setup_proc.returncode != 0:
         return setup_proc.returncode
 
-    # Stage tunnel token ONLY immediately before boot (after setup succeeds) inside mode-0700 dir.
+    # Stage secrets ONLY immediately before boot (after setup succeeds) inside mode-0700 dir.
     if tunnel_token is not None:
         _upload_tunnel_token(colab_bin, args.session, tunnel_token)
+    if vault_secrets:
+        _upload_vault_secrets(colab_bin, args.session, vault_secrets)
 
     print("[boot] Starting vLLM, Starcast MPP gateway, and Cloudflare tunnel...", flush=True)
     boot_proc = _colab_exec(
@@ -1210,10 +1545,10 @@ def cmd_up(args: argparse.Namespace) -> int:
             max_model_len=args.max_model_len,
             tool_call_parser=args.tool_call_parser,
             use_named_tunnel=not args.quick_tunnel,
-            channel_contract_id=args.channel_contract_id,
-            opml_judge_v2_id=args.opml_judge_id,
-            provider_address=args.provider_address,
-            price_stroops=args.price_stroops,
+            channel_contract_id=rt_cfg["channel_contract_id"],
+            opml_judge_v2_id=rt_cfg["opml_judge_id"],
+            provider_address=rt_cfg["provider_address"],
+            price_stroops=rt_cfg["price_stroops"],
             model_slot=slot_cfg["model_slot"],
             display_model_id=slot_cfg["display_model_id"],
             num_layers=slot_cfg["num_layers"],
@@ -1223,12 +1558,19 @@ def cmd_up(args: argparse.Namespace) -> int:
             expected_root=slot_cfg["expected_root"],
             gpu_engine_label=slot_cfg["gpu_engine_label"],
             voucher_version=args.voucher_version,
-            network_passphrase=args.network_passphrase,
+            network_passphrase=rt_cfg["network_passphrase"],
+            soroban_rpc_url=rt_cfg["soroban_rpc_url"],
+            vault_contract_id=rt_cfg["vault_contract_id"],
+            vault_lease_signer_pk=rt_cfg["vault_lease_signer_pk"],
+            vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
+            vault_judge_window=rt_cfg["vault_judge_window"],
+            cors_origins=rt_cfg["cors_origins"],
+            has_vault_secrets=bool(vault_secrets),
         ),
         timeout=0,
     )
     if boot_proc.returncode != 0:
-        if tunnel_token is not None:
+        if tunnel_token is not None or vault_secrets:
             _cleanup_remote_token_files(colab_bin, args.session)
         return boot_proc.returncode
 
@@ -1244,6 +1586,60 @@ def cmd_up(args: argparse.Namespace) -> int:
         return 0
 
     return _run_supervisor_loop(colab_bin, args)
+
+
+def cmd_reload_gateway(args: argparse.Namespace) -> int:
+    """Upload updated ml/*.py and reload ONLY uvicorn (keeps vLLM GPU weights warm and tunnel up)."""
+    colab_bin = _require_colab_cli()
+    if not _colab_session_exists(colab_bin, args.session, retries=2):
+        print(f"[reload] Session `{args.session}` is not active.", file=sys.stderr)
+        return 1
+    for name in UPLOAD_FILES:
+        path = ML_DIR / name
+        if not path.is_file():
+            raise SystemExit(f"Error: missing required file {path}")
+        _run([colab_bin, "upload", "-s", args.session, str(path), f"/content/{name}"])
+
+    slot_cfg = resolve_slot_settings(args)
+    rt_cfg, vault_secrets = resolve_gateway_runtime_settings(args)
+    if vault_secrets:
+        _upload_vault_secrets(colab_bin, args.session, vault_secrets)
+
+    proc = _colab_exec(
+        colab_bin,
+        args.session,
+        _build_reload_gateway_script(
+            model_id=slot_cfg["model_id"],
+            max_model_len=args.max_model_len,
+            channel_contract_id=rt_cfg["channel_contract_id"],
+            opml_judge_v2_id=rt_cfg["opml_judge_id"],
+            provider_address=rt_cfg["provider_address"],
+            price_stroops=rt_cfg["price_stroops"],
+            model_slot=slot_cfg["model_slot"],
+            display_model_id=slot_cfg["display_model_id"],
+            num_layers=slot_cfg["num_layers"],
+            d_model=slot_cfg["d_model"],
+            quant_scheme=slot_cfg["quant_scheme"],
+            cache_prefix=slot_cfg["cache_prefix"],
+            expected_root=slot_cfg["expected_root"],
+            gpu_engine_label=slot_cfg["gpu_engine_label"],
+            voucher_version=args.voucher_version,
+            network_passphrase=rt_cfg["network_passphrase"],
+            soroban_rpc_url=rt_cfg["soroban_rpc_url"],
+            vault_contract_id=rt_cfg["vault_contract_id"],
+            vault_lease_signer_pk=rt_cfg["vault_lease_signer_pk"],
+            vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
+            vault_judge_window=rt_cfg["vault_judge_window"],
+            cors_origins=rt_cfg["cors_origins"],
+            has_vault_secrets=bool(vault_secrets),
+        ),
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        return proc.returncode
+    if args.public_url:
+        _probe_public_gateway(args.public_url)
+    return 0
 
 
 def cmd_supervise(args: argparse.Namespace) -> int:
@@ -1286,24 +1682,69 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
 
 def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
+        "--deployment-file",
+        default=os.environ.get("STARCAST_DEPLOYMENT_FILE") or None,
+        help="Path to deployment.json from scripts/deploy_testnet_stack.py (populates contract IDs, Router PK, and sibling secrets)",
+    )
+    p.add_argument(
         "--channel-contract-id",
-        default=os.environ.get("MPP_CHANNEL_CONTRACT_ID", DEFAULT_CHANNEL_CONTRACT_ID),
+        default=None,
         help="Stellar Testnet MPP stream channel contract ID",
     )
     p.add_argument(
         "--opml-judge-id",
-        default=os.environ.get("OPML_JUDGE_V2_ID", DEFAULT_OPML_JUDGE_V2_ID),
+        default=None,
         help="Stellar Testnet opml-judge v2 contract ID",
     )
     p.add_argument(
         "--provider-address",
-        default=os.environ.get("MPP_PROVIDER_ADDRESS", DEFAULT_PROVIDER_ADDRESS),
+        default=None,
         help="Stellar provider public address",
     )
     p.add_argument(
         "--price-stroops",
-        default=os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", DEFAULT_PRICE_STROOPS),
+        default=None,
         help="Price per token in stroops (default: 1000)",
+    )
+    p.add_argument(
+        "--vault-contract-id",
+        default=None,
+        help="Stellar mpp-vault contract ID (enables Unified Vault mode when paired with --vault-lease-signer-pk)",
+    )
+    p.add_argument(
+        "--vault-lease-signer-pk",
+        default=None,
+        help="Router Ed25519 public key hex (64 hex chars) for verifying STARCAST_VLT_LS1 leases",
+    )
+    p.add_argument(
+        "--vault-prev-lease-signer-pk",
+        default=None,
+        help="Optional outgoing Router Ed25519 public key hex during a key rotation grace window",
+    )
+    p.add_argument(
+        "--vault-judge-window",
+        default=None,
+        help="Deployed opml-judge challenge_window_ledgers for Tier A vault half-window checks",
+    )
+    p.add_argument(
+        "--cors-origins",
+        default=None,
+        help="Comma-separated allowed browser origins (MPP_CORS_ALLOW_ORIGINS)",
+    )
+    p.add_argument(
+        "--soroban-rpc-url",
+        default=None,
+        help=f"Soroban RPC URL (default: {DEFAULT_SOROBAN_RPC_URL})",
+    )
+    p.add_argument(
+        "--provider-secret-file",
+        default=None,
+        help="Mode-0600 local file containing provider Ed25519 secret (S... or 64-hex) for /api/mpp/lease/release signing",
+    )
+    p.add_argument(
+        "--provider-stellar-identity",
+        default=None,
+        help="Stellar CLI identity name to export provider release secret from (e.g. bitsoroban-deployer)",
     )
     p.add_argument(
         "--max-model-len",
@@ -1401,8 +1842,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--account-id", default=None, help="Explicit Cloudflare Account ID (optional)")
     p_up.add_argument("--tunnel-token", default=None, help="Direct Cloudflare Named Tunnel token (prefer CLOUDFLARE_TUNNEL_TOKEN env)")
     p_up.add_argument("--quick-tunnel", action="store_true", help="Use an ephemeral trycloudflare.com quick tunnel instead of a Named Tunnel")
+    p_up.add_argument("--alloc-retries", type=int, default=2, help="Retries on transient Colab GPU allocation errors (default: 2)")
+    p_up.add_argument("--alloc-retry-delay", type=int, default=20, help="Seconds to wait between allocation retries (default: 20)")
     p_up.add_argument("--no-supervise", action="store_true", help="Exit after boot instead of running the in-kernel supervisor")
     p_up.set_defaults(func=cmd_up)
+
+    p_rel = sub.add_parser("reload-gateway", help="Upload ml/*.py and reload ONLY uvicorn (keeps vLLM GPU weights warm)")
+    _add_common_args(p_rel)
+    _add_gateway_env_args(p_rel)
+    p_rel.add_argument("--model-id", default=None, help=f"HuggingFace model ID (defaults to slot preset, Slot #3: {DEFAULT_MODEL_ID})")
+    p_rel.add_argument("--expected-root", "--weights-root", dest="expected_root", default=None, help="Expected BN254 Poseidon2 root hex (defaults to slot preset)")
+    p_rel.set_defaults(func=cmd_reload_gateway)
 
     p_sup = sub.add_parser("supervise", help="Attach the 45-minute auto-refreshing supervisor to an existing session")
     _add_common_args(p_sup)

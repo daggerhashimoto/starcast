@@ -114,6 +114,19 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
         });
     }
   }
+  if (chat.vault.enabled)
+    commands.splice(2, 0, {
+      label: "Starcast Vault",
+      icon: "credits",
+      terms: "balance fund top up withdraw exit lease",
+      run: () => nav.show("vault"),
+    });
+  if (!chat.current.channel && chat.tampered && !chat.busy)
+    commands.splice(3, 0, {
+      label: "Review dispute",
+      icon: "proof",
+      run: () => nav.show("settle"),
+    });
   const results = commands.filter((c) =>
     (c.label + " " + (c.terms ?? "")).toLowerCase().includes(filter.trim().toLowerCase()),
   );

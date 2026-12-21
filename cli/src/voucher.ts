@@ -26,10 +26,12 @@
  *   [104..120] cumulative_amount   = i128 BE (two's complement signed)
  *   [120..152] trace_root          = BytesN<32>
  *   [152..184] response_hash       = BytesN<32>
+ *
+ * The Unified Vault formats (`STARCAST_VLT_*`) are at the end of this file.
  */
 
 import { createHash } from "node:crypto";
-import { Keypair, StrKey } from "@stellar/stellar-sdk";
+import { Address, Keypair, StrKey } from "@stellar/stellar-sdk";
 
 export const VOUCHER_DOMAIN_TAG = "BTSR_MPP_VOUCH_1";
 export const VOUCHER_PREIMAGE_LEN = 120;
@@ -279,6 +281,16 @@ export function buildVoucherPreimage(
   return out;
 }
 
+function networkIdToBytes(networkIdHexOrBytes: string | Uint8Array): Uint8Array {
+  if (typeof networkIdHexOrBytes === "string") {
+    return hexToBytes(networkIdHexOrBytes, 32, "networkIdHex");
+  }
+  if (networkIdHexOrBytes.length !== 32) {
+    throw new Error(`networkIdBytes must be exactly 32 bytes, got ${networkIdHexOrBytes.length}`);
+  }
+  return networkIdHexOrBytes;
+}
+
 /**
  * Construct the exact 184-byte network- and contract-domain-separated `BTSR_MPP_VOUCH_2` preimage
  * verified by v2 Soroban `mpp-stream-channel` and Python `build_voucher_preimage_v2`.
@@ -293,17 +305,7 @@ export function buildVoucherPreimageV2(
   traceRootHex: string,
   responseHashHex: string,
 ): Uint8Array {
-  const networkIdBytes =
-    networkIdHexOrBytes instanceof Uint8Array
-      ? (() => {
-          if (networkIdHexOrBytes.length !== 32) {
-            throw new Error(
-              `networkIdBytes must be exactly 32 bytes, got ${networkIdHexOrBytes.length}`,
-            );
-          }
-          return networkIdHexOrBytes;
-        })()
-      : hexToBytes(networkIdHexOrBytes, 32, "networkIdHex");
+  const networkIdBytes = networkIdToBytes(networkIdHexOrBytes);
   const contractIdBytes = decodeContractIdBytes(channelContractId);
   const traceRootBytes = hexToBytes(traceRootHex, 32, "traceRootHex");
   const responseHashBytes = hexToBytes(responseHashHex, 32, "responseHashHex");
@@ -447,6 +449,19 @@ export function verifyVoucher(
 ): boolean {
   try {
     const { preimage } = buildPreimageForFields(fields);
+    return verifyPreimage(publicKeyOrKeypair, preimage, signatureOrHex);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify a raw Ed25519 signature over `preimage`. Any malformed key or signature is `false`. */
+function verifyPreimage(
+  publicKeyOrKeypair: Keypair | Uint8Array | string,
+  preimage: Uint8Array,
+  signatureOrHex: Uint8Array | string,
+): boolean {
+  try {
     const sigBytes =
       typeof signatureOrHex === "string"
         ? hexToBytes(signatureOrHex, 64, "signature")
@@ -515,5 +530,175 @@ export function signChannelTopUpHeaders(
     "X-Mpp-Client-Pk": keypairRawPublicKeyHex(keypair),
     "X-Mpp-Timestamp": String(signedAt),
     "X-Mpp-Signature": Buffer.from(keypair.sign(Buffer.from(preimage))).toString("hex"),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified Vault (`contracts/mpp-vault`) wire formats, see `docs/VAULT_SPEC.md` section 3.3
+// ---------------------------------------------------------------------------
+
+export const VAULT_LEASE_DOMAIN_TAG = "STARCAST_VLT_LS1";
+export const VAULT_LEASE_PREIMAGE_LEN = 152;
+export const VAULT_VOUCHER_DOMAIN_TAG = "STARCAST_VLT_VC1";
+export const VAULT_VOUCHER_PREIMAGE_LEN = 224;
+export const VAULT_WITHDRAW_DOMAIN_TAG = "STARCAST_VLT_WD1";
+export const VAULT_WITHDRAW_PREIMAGE_LEN = 116;
+export const VAULT_RELEASE_DOMAIN_TAG = "STARCAST_VLT_RL1";
+export const VAULT_RELEASE_PREIMAGE_LEN = 144;
+export const VAULT_AUTH_DOMAIN_TAG = "STARCAST_VLT_AUTH1";
+
+/** On-chain `LeaseTier` discriminant: 0 = `OpmlVerified` (Tier A), 1 = `UnverifiedRelay` (Tier B). */
+export type VaultLeaseTier = 0 | 1;
+
+/** Fields every vault preimage binds, so no signature works on another network, contract, or vault. */
+export interface VaultDomain {
+  /** 32-byte `sha256(networkPassphrase)`, as hex or raw bytes. */
+  networkId: string | Uint8Array;
+  /** `mpp-vault` contract as a `C...` StrKey, 32-byte hex, or raw bytes. */
+  vaultContractId: string | Uint8Array;
+  vaultId: bigint | number;
+}
+
+export interface VaultLeaseFields extends VaultDomain {
+  /** Provider `G...` account or `C...` smart account. */
+  provider: string;
+  leaseId: bigint | number;
+  tier: VaultLeaseTier;
+  capStroops: bigint | number;
+  expiryLedger: number;
+}
+
+export interface VaultVoucherFields extends VaultDomain {
+  provider: string;
+  leaseId: bigint | number;
+  tier: VaultLeaseTier;
+  modelSlot: number;
+  voucherSeq: bigint | number;
+  cumulativeAmount: bigint | number;
+  traceRootHex: string;
+  responseHashHex: string;
+}
+
+export interface VaultWithdrawFields extends VaultDomain {
+  withdrawNonce: bigint | number;
+  maxWithdrawAmount: bigint | number;
+  expiryLedger: number;
+}
+
+export interface VaultReleaseFields extends VaultDomain {
+  provider: string;
+  leaseId: bigint | number;
+  finalAmountStroops: bigint | number;
+}
+
+/** `SHA-256(ScVal::Address(provider).to_xdr())`: 44 bytes of XDR for `G...`, 40 for `C...`. */
+export function providerXdrHash(address: string): Uint8Array {
+  const scValXdr = Address.fromString(address.trim()).toScVal().toXDR();
+  return new Uint8Array(createHash("sha256").update(scValXdr).digest());
+}
+
+function writeU32BE(buf: Uint8Array, offset: number, value: number, name: string): void {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
+    throw new RangeError(`${name} out of u32 range: ${value}`);
+  }
+  new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setUint32(offset, value);
+}
+
+function vaultTierU32(tier: VaultLeaseTier): number {
+  if (tier !== 0 && tier !== 1) {
+    throw new RangeError(`Unknown vault lease tier: ${String(tier)}`);
+  }
+  return tier;
+}
+
+/** Bytes `0..88`, shared by all four formats: domain tag, network, vault contract, and vault ID. */
+function startVaultPreimage(domainTag: string, length: number, domain: VaultDomain): Uint8Array {
+  const out = new Uint8Array(length);
+  out.set(Buffer.from(domainTag, "ascii"), 0);
+  out.set(networkIdToBytes(domain.networkId), 16);
+  out.set(decodeContractIdBytes(domain.vaultContractId), 48);
+  writeU64BE(out, 80, domain.vaultId, "vaultId");
+  return out;
+}
+
+/** 152-byte Router Lease Ticket preimage, signed by the Lease Coordinator. */
+export function buildVaultLeasePreimage(fields: VaultLeaseFields): Uint8Array {
+  const out = startVaultPreimage(VAULT_LEASE_DOMAIN_TAG, VAULT_LEASE_PREIMAGE_LEN, fields);
+  out.set(providerXdrHash(fields.provider), 88);
+  writeU64BE(out, 120, fields.leaseId, "leaseId");
+  writeU32BE(out, 128, vaultTierU32(fields.tier), "tier");
+  writeI128BE(out, 132, fields.capStroops, "capStroops");
+  writeU32BE(out, 148, fields.expiryLedger, "expiryLedger");
+  return out;
+}
+
+/** 224-byte Buyer Vault Voucher preimage, signed by the buyer's Ed25519 key. */
+export function buildVaultVoucherPreimage(fields: VaultVoucherFields): Uint8Array {
+  const out = startVaultPreimage(VAULT_VOUCHER_DOMAIN_TAG, VAULT_VOUCHER_PREIMAGE_LEN, fields);
+  out.set(providerXdrHash(fields.provider), 88);
+  writeU64BE(out, 120, fields.leaseId, "leaseId");
+  writeU32BE(out, 128, vaultTierU32(fields.tier), "tier");
+  writeU32BE(out, 132, fields.modelSlot, "modelSlot");
+  writeU64BE(out, 136, fields.voucherSeq, "voucherSeq");
+  writeI128BE(out, 144, fields.cumulativeAmount, "cumulativeAmount");
+  out.set(hexToBytes(fields.traceRootHex, 32, "traceRootHex"), 160);
+  out.set(hexToBytes(fields.responseHashHex, 32, "responseHashHex"), 192);
+  return out;
+}
+
+/** 116-byte Router Instant-Withdraw Ticket preimage, signed by the Lease Coordinator. */
+export function buildVaultWithdrawPreimage(fields: VaultWithdrawFields): Uint8Array {
+  const out = startVaultPreimage(VAULT_WITHDRAW_DOMAIN_TAG, VAULT_WITHDRAW_PREIMAGE_LEN, fields);
+  writeU64BE(out, 88, fields.withdrawNonce, "withdrawNonce");
+  writeI128BE(out, 96, fields.maxWithdrawAmount, "maxWithdrawAmount");
+  writeU32BE(out, 112, fields.expiryLedger, "expiryLedger");
+  return out;
+}
+
+/** 144-byte off-chain Lease Release preimage, signed by the provider for the Coordinator. */
+export function buildVaultReleasePreimage(fields: VaultReleaseFields): Uint8Array {
+  const out = startVaultPreimage(VAULT_RELEASE_DOMAIN_TAG, VAULT_RELEASE_PREIMAGE_LEN, fields);
+  out.set(providerXdrHash(fields.provider), 88);
+  writeU64BE(out, 120, fields.leaseId, "leaseId");
+  writeI128BE(out, 128, fields.finalAmountStroops, "finalAmountStroops");
+  return out;
+}
+
+/** Sign any vault preimage with a raw Ed25519 key and return the 64-byte signature as hex. */
+export function signVaultPreimage(keypair: Keypair, preimage: Uint8Array): string {
+  return bytesToHex(new Uint8Array(keypair.sign(Buffer.from(preimage))));
+}
+
+/** Verify a vault preimage signature against a raw 32-byte key (hex or bytes) or a `G...` StrKey. */
+export function verifyVaultPreimage(
+  publicKey: Keypair | Uint8Array | string,
+  preimage: Uint8Array,
+  signature: Uint8Array | string,
+): boolean {
+  return verifyPreimage(publicKey, preimage, signature);
+}
+
+/**
+ * Prove control of the vault's Ed25519 key to the Lease Coordinator and gateways.
+ * `path` is the endpoint path without a query string, and `body` the exact bytes that are sent.
+ */
+export function signVaultAuthHeaders(
+  keypair: Keypair,
+  method: string,
+  path: string,
+  body: string | Uint8Array,
+  signedAtUnix: number = Math.floor(Date.now() / 1000),
+): Record<string, string> {
+  const message = [
+    VAULT_AUTH_DOMAIN_TAG,
+    method.toUpperCase(),
+    path,
+    String(signedAtUnix),
+    sha256Hex(body),
+  ].join("\n");
+  return {
+    "X-Vault-Client-Pk": keypairRawPublicKeyHex(keypair),
+    "X-Vault-Timestamp": String(signedAtUnix),
+    "X-Vault-Signature": signVaultPreimage(keypair, Buffer.from(message, "utf8")),
   };
 }

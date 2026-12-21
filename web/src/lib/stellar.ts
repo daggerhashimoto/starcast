@@ -28,7 +28,12 @@ import {
   type OpmlModelConfig,
   type SessionSummary,
   type SorobanContractName,
+  type LeaseClaimStatus,
   type TransferReceipt,
+  type VaultAccountRecord,
+  type VaultConfigRecord,
+  type VaultLeaseClaimRecord,
+  type VaultStatus,
   type WalletSigner,
 } from "../types/soroban";
 
@@ -122,6 +127,56 @@ const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
   31: "JobWindowTooShort",
+};
+
+/** `VaultError` from `contracts/mpp-vault`. Names match `vault-vectors.json`. */
+export const MPP_VAULT_ERRORS: Record<number, readonly [name: string, message: string]> = {
+  1: ["NotInitialized", "This vault contract has not been set up."],
+  2: ["InvalidConfig", "This vault contract rejected its configuration."],
+  3: ["InvalidSignerKey", "The signing key for this vault is invalid."],
+  4: ["InvalidDeposit", "Enter a positive amount to deposit."],
+  5: ["InvalidWindow", "The vault’s challenge window is out of range."],
+  6: ["VaultNotFound", "This vault does not exist on the configured contract."],
+  7: ["InvalidVaultStatus", "The vault’s current status does not allow this step."],
+  8: ["ClaimNotFound", "This provider has not claimed any payment on this lease."],
+  9: ["ClaimAlreadyExists", "A payment claim already exists for this lease."],
+  10: ["InvalidClaimStatus", "This claim has already been settled or voided."],
+  11: ["InvalidVoucherSeq", "A newer voucher has already been used for this lease."],
+  12: ["InvalidClaimAmount", "The claimed amount is not valid."],
+  13: ["AmountExceedsLeaseCap", "The voucher exceeds the limit of its lease."],
+  14: ["AmountExceedsAvailable", "The vault does not have enough available balance."],
+  15: ["InvalidLeaseTier", "The claim does not match the tier of its lease."],
+  16: ["InvalidLeaseTerms", "The lease terms differ from the pending claim."],
+  17: ["LeaseExceedsMaxTtl", "The lease lasts longer than this vault allows."],
+  18: ["LeaseExpired", "This lease has expired."],
+  19: ["LeaseExceedsExitWindow", "The lease outlasts the vault’s exit window."],
+  20: ["LeaseNotExpired", "This lease has not expired yet."],
+  21: ["InvalidRouterSigner", "The vault contract does not recognize the Coordinator’s key."],
+  22: ["SelfLeaseNotAllowed", "A vault can’t pay its own owner."],
+  23: ["ZeroCommitmentNotAllowed", "The final voucher has no reply commitment."],
+  24: ["JobNotFound", "The judge has no inference job for this claim."],
+  25: ["JobWorkerMismatch", "The inference job belongs to another provider."],
+  26: ["JobModelMismatch", "The inference job used a different model."],
+  27: ["JobTraceMismatch", "The inference job’s trace differs from the signed voucher."],
+  28: ["JobResponseMismatch", "The inference job’s reply differs from the signed voucher."],
+  29: ["JobAlreadySlashed", "The provider already lost a dispute on this job."],
+  30: ["JobAlreadyFinalized", "The judge has already finalized this job."],
+  31: ["JobAlreadyUsed", "This inference job already backs another claim."],
+  32: ["TraceAlreadySlashed", "The provider already lost a dispute on this trace."],
+  33: ["JudgeWindowTooShort", "The judge’s dispute window is shorter than this vault requires."],
+  34: ["ChallengeWindowActive", "The challenge window is still open. Try again when it ends."],
+  35: ["DisputeInProgress", "A dispute is still open. The claim is frozen until it ends."],
+  36: ["ClaimNotStalled", "This claim is still progressing, so it can’t be reclaimed."],
+  37: ["InvalidWithdrawNonce", "This withdrawal ticket was already used. Request a new one."],
+  38: ["InvalidWithdrawAmount", "The amount exceeds what the withdrawal ticket allows."],
+  39: ["WithdrawTicketExpired", "The withdrawal ticket expired. Request a new one."],
+  40: ["ExitNotUnlocked", "The exit countdown has not finished."],
+  41: ["PendingClaimsExist", "A provider claim is still pending. Finalize the exit once it settles."],
+  42: ["PayoutRefused", "The token contract refused the payout."],
+  43: ["ExternalCallFailed", "A linked contract did not respond as expected."],
+  44: ["InvalidContractAddress", "The vault contract could not verify its own address."],
+  45: ["ArithmeticOverflow", "The amount is too large."],
+  46: ["SolvencyViolation", "The vault’s totals no longer match its deposits. Nothing was moved."],
 };
 
 export function quantSchemeLabel(scheme: number): string {
@@ -295,8 +350,10 @@ function parseContractError(
 ): SorobanContractError {
   const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/i);
   const code = match ? Number.parseInt(match[1], 10) : null;
-  const map =
-    contract === "mpp-stream-channel"
+  const vaultError = contract === "mpp-vault" && code !== null ? MPP_VAULT_ERRORS[code] : undefined;
+  const map: Record<number, string> = vaultError
+    ? { [code!]: vaultError[0] }
+    : contract === "mpp-stream-channel"
       ? MPP_CHANNEL_ERROR_NAMES
       : contract === "guarded-vault"
         ? VAULT_ERROR_NAMES
@@ -316,7 +373,9 @@ function parseContractError(
     (lower.includes("wasmvm") && lower.includes("function"));
 
   let friendly = rawError;
-  if (isPhishingBlock) {
+  if (vaultError) {
+    friendly = `${vaultError[1]} (${vaultError[0]}, error #${code})`;
+  } else if (isPhishingBlock) {
     friendly =
       "Atomic revert: GuardedVault synchronously invoked BitGuard on-chain, classified this memo as PHISHING, and aborted with Error(Contract, #3) BlockedPhishingMemo.";
   } else if (contract === "bitsoroban-engine" && code === 1) {
@@ -380,7 +439,9 @@ function parseContractError(
     friendly = `${codeName} (Error #${code}): ${rawError}`;
   } else if (isMethodMissing) {
     friendly =
-      contract === "mpp-stream-channel"
+      contract === "mpp-vault"
+        ? "Method not found on the configured mpp-vault contract. Check the unified vault contract in Settings."
+        : contract === "mpp-stream-channel"
         ? "Method not found on the configured mpp-stream-channel contract. Verify the MPP Channel Contract ID in Contract Settings."
         : contract === "opml-judge"
           ? "Method not found on the configured opml-judge contract. Verify the opml-judge v2 Contract ID in Contract Settings."
@@ -607,6 +668,152 @@ async function executeCall<T>(params: {
       feeStroops,
       feeXlm: feeStroops ? formatStroopsToXlm(feeStroops) : null,
       minResourceFeeStroops: sim.minResourceFee ?? null,
+      elapsedMs,
+      timestampIso: new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * Runs a call that needs a second party's authorization. The co-signer signs its auth entry,
+ * then the call is simulated again so fees and footprint cover that signature.
+ */
+async function executeDualPartyCall<T>(
+  params: Parameters<typeof executeCall<T>>[0] & { coSignerKeypair?: Keypair },
+): Promise<{ value: T; meta: ExecutionMeta }> {
+  const started = performance.now();
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: params.contract,
+    });
+  }
+  if (!params.coSignerKeypair || params.coSignerKeypair.publicKey() === params.signer.address) {
+    return executeCall(params);
+  }
+  // Dual-party Soroban invocation: simulate, authorize non-source co-signer auth entries, then assemble & submit.
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(params.config.rpcUrl);
+  const contract = new sdk.Contract(params.contractId);
+  const sourceAccount = await server.getAccount(params.signer.address);
+  const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
+
+  const rawTx = new sdk.TransactionBuilder(sourceAccount, {
+    fee: sdk.BASE_FEE,
+    networkPassphrase: params.config.networkPassphrase,
+  })
+    .addOperation(contract.call(params.method, ...scArgs))
+    .setTimeout(60)
+    .build();
+
+  let simToAssemble = await server.simulateTransaction(rawTx);
+  if (sdk.rpc.Api.isSimulationError(simToAssemble)) {
+    throw parseContractError(simToAssemble.error, params.contract);
+  }
+  if (!sdk.rpc.Api.isSimulationSuccess(simToAssemble)) {
+    throw new SorobanContractError({
+      message:
+        `${params.contract}::${params.method} simulation did not succeed (may require ledger restoration).`,
+      contract: params.contract,
+    });
+  }
+
+  let txToAssemble = rawTx;
+  const latestLedger = simToAssemble.latestLedger ?? 0;
+  const authEntries = simToAssemble.result?.auth ?? [];
+  const coSignerAddr = params.coSignerKeypair.publicKey();
+  const coSignerKp = params.coSignerKeypair;
+  let signedAnyExtra = false;
+  const signedAuth = await Promise.all(
+    authEntries.map(async (entry) => {
+      const info = sdk.inspectAuthEntry(entry);
+      if (info.address !== coSignerAddr) return entry;
+      signedAnyExtra = true;
+      return sdk.authorizeEntry(
+        entry,
+        coSignerKp,
+        latestLedger + 100,
+        params.config.networkPassphrase,
+      );
+    }),
+  );
+
+  if (signedAnyExtra) {
+    const invoke = rawTx.operations[0];
+    if (!invoke || invoke.type !== "invokeHostFunction") {
+      throw new SorobanContractError({
+        message: `Expected invokeHostFunction operation for dual-party ${params.method}.`,
+        contract: params.contract,
+      });
+    }
+    // Rebuild with fresh Account sequence and signed auth entries, then re-simulate
+    // so Soroban resource fee & footprint include the co-signer signature XDR bytes.
+    const freshAccount = await server.getAccount(params.signer.address);
+    txToAssemble = new sdk.TransactionBuilder(freshAccount, {
+      fee: sdk.BASE_FEE,
+      networkPassphrase: params.config.networkPassphrase,
+    })
+      .addOperation(
+        sdk.Operation.invokeHostFunction({
+          source: invoke.source,
+          func: invoke.func,
+          auth: signedAuth,
+        }),
+      )
+      .setTimeout(60)
+      .build();
+
+    const sim2 = await server.simulateTransaction(txToAssemble);
+    if (sdk.rpc.Api.isSimulationError(sim2)) {
+      throw parseContractError(sim2.error, params.contract);
+    }
+    if (!sdk.rpc.Api.isSimulationSuccess(sim2)) {
+      throw new SorobanContractError({
+        message:
+          `${params.contract}::${params.method} re-simulation did not succeed (may require ledger restoration).`,
+        contract: params.contract,
+      });
+    }
+    simToAssemble = sim2;
+  }
+
+  const preparedTx = sdk.rpc.assembleTransaction(txToAssemble, simToAssemble).build();
+  const signedXdr = await params.signer.signTransactionXdr(
+    preparedTx.toXDR(),
+    params.config.networkPassphrase,
+  );
+  const signedTx = sdk.TransactionBuilder.fromXDR(signedXdr, params.config.networkPassphrase);
+  const sendRes = await server.sendTransaction(signedTx);
+  if (sendRes.status === "ERROR") {
+    throw parseContractError("Transaction rejected by Soroban RPC.", params.contract, sendRes.hash);
+  }
+  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(sendRes.hash);
+  for (
+    let attempt = 0;
+    attempt < 60 && finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
+    attempt++
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    finalRes = await server.getTransaction(sendRes.hash);
+  }
+  const elapsedMs = Math.round(performance.now() - started);
+  if (finalRes.status !== sdk.rpc.Api.GetTransactionStatus.SUCCESS || !finalRes.returnValue) {
+    throw parseContractError(
+      `${params.method} failed on-chain (status: ${finalRes.status}).`,
+      params.contract,
+      sendRes.hash,
+    );
+  }
+  const feeCharged = finalRes.resultXdr.feeCharged.toString();
+  return {
+    value: params.parser(sdk.scValToNative(finalRes.returnValue)),
+    meta: {
+      mode: "onchain",
+      txHash: sendRes.hash,
+      ledger: finalRes.ledger ?? null,
+      feeStroops: feeCharged,
+      feeXlm: formatStroopsToXlm(feeCharged),
+      minResourceFeeStroops: simToAssemble.minResourceFee ?? null,
       elapsedMs,
       timestampIso: new Date().toISOString(),
     },
@@ -1198,6 +1405,24 @@ export async function invokeOpmlFinalizeHonest(params: {
   return { job: res.value, meta: res.meta };
 }
 
+/** OpML Judge v2: claim_timeout(job_id) -> InferenceJob. The side that missed its turn loses. */
+export async function invokeOpmlClaimTimeout(params: {
+  config: ContractConfig;
+  jobId: bigint;
+  signer: WalletSigner;
+}): Promise<{ job: OpmlJob; meta: ExecutionMeta }> {
+  const res = await executeCall({
+    config: params.config,
+    contract: "opml-judge",
+    contractId: params.config.opmlJudgeId,
+    method: "claim_timeout",
+    args: [u64ScVal(params.jobId)],
+    signer: params.signer,
+    parser: parseOpmlJob,
+  });
+  return { job: res.value, meta: res.meta };
+}
+
 /** OpML Judge v2: get_job(job_id) -> InferenceJob */
 export async function invokeOpmlGetJob(params: {
   config: ContractConfig;
@@ -1761,168 +1986,25 @@ export async function invokeMppCooperativeClose(params: {
   signer: WalletSigner;
   coSignerKeypair?: Keypair;
 }): Promise<{ channel: MppStreamChannelRecord; meta: ExecutionMeta }> {
-  const started = performance.now();
-  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
-    throw new SorobanContractError({
-      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
-      contract: "mpp-stream-channel",
-    });
-  }
-  if (!params.coSignerKeypair || params.coSignerKeypair.publicKey() === params.signer.address) {
-    const res = await executeCall({
-      config: params.config,
-      contract: "mpp-stream-channel",
-      contractId: params.config.mppChannelId,
-      method: "cooperative_close",
-      args: [
-        u64ScVal(params.channelId),
-        u64ScVal(params.voucherSeq),
-        u64ScVal(params.cumulativeTokens),
-        i128ScVal(params.cumulativeAmountStroops),
-        bytesHexScVal(params.traceRootHex),
-        bytesHexScVal(params.responseHashHex),
-        bytesHexScVal(params.clientSigHex),
-      ],
-      signer: params.signer,
-      parser: parseMppStreamChannel,
-    });
-    return { channel: res.value, meta: res.meta };
-  }
-  // Dual-party Soroban invocation: simulate, authorize non-source co-signer auth entries, then assemble & submit.
-  const sdk = await loadStellarSdk();
-  const server = new sdk.rpc.Server(params.config.rpcUrl);
-  const contract = new sdk.Contract(params.config.mppChannelId);
-  const sourceAccount = await server.getAccount(params.signer.address);
-  const scArgs = [
-    u64ScVal(params.channelId),
-    u64ScVal(params.voucherSeq),
-    u64ScVal(params.cumulativeTokens),
-    i128ScVal(params.cumulativeAmountStroops),
-    bytesHexScVal(params.traceRootHex),
-    bytesHexScVal(params.responseHashHex),
-    bytesHexScVal(params.clientSigHex),
-  ].map((arg) => encodeLazyScArg(sdk, arg));
-
-  const rawTx = new sdk.TransactionBuilder(sourceAccount, {
-    fee: sdk.BASE_FEE,
-    networkPassphrase: params.config.networkPassphrase,
-  })
-    .addOperation(contract.call("cooperative_close", ...scArgs))
-    .setTimeout(60)
-    .build();
-
-  let simToAssemble = await server.simulateTransaction(rawTx);
-  if (sdk.rpc.Api.isSimulationError(simToAssemble)) {
-    throw parseContractError(simToAssemble.error, "mpp-stream-channel");
-  }
-  if (!sdk.rpc.Api.isSimulationSuccess(simToAssemble)) {
-    throw new SorobanContractError({
-      message:
-        "mpp-stream-channel::cooperative_close simulation did not succeed (may require ledger restoration).",
-      contract: "mpp-stream-channel",
-    });
-  }
-
-  let txToAssemble = rawTx;
-  const latestLedger = simToAssemble.latestLedger ?? 0;
-  const authEntries = simToAssemble.result?.auth ?? [];
-  const coSignerAddr = params.coSignerKeypair.publicKey();
-  const coSignerKp = params.coSignerKeypair;
-  let signedAnyExtra = false;
-  const signedAuth = await Promise.all(
-    authEntries.map(async (entry) => {
-      const info = sdk.inspectAuthEntry(entry);
-      if (info.address !== coSignerAddr) return entry;
-      signedAnyExtra = true;
-      return sdk.authorizeEntry(
-        entry,
-        coSignerKp,
-        latestLedger + 100,
-        params.config.networkPassphrase,
-      );
-    }),
-  );
-
-  if (signedAnyExtra) {
-    const invoke = rawTx.operations[0];
-    if (!invoke || invoke.type !== "invokeHostFunction") {
-      throw new SorobanContractError({
-        message: "Expected invokeHostFunction operation for dual-party cooperative_close.",
-        contract: "mpp-stream-channel",
-      });
-    }
-    // Rebuild with fresh Account sequence and signed auth entries, then re-simulate
-    // so Soroban resource fee & footprint include the co-signer signature XDR bytes.
-    const freshAccount = await server.getAccount(params.signer.address);
-    txToAssemble = new sdk.TransactionBuilder(freshAccount, {
-      fee: sdk.BASE_FEE,
-      networkPassphrase: params.config.networkPassphrase,
-    })
-      .addOperation(
-        sdk.Operation.invokeHostFunction({
-          source: invoke.source,
-          func: invoke.func,
-          auth: signedAuth,
-        }),
-      )
-      .setTimeout(60)
-      .build();
-
-    const sim2 = await server.simulateTransaction(txToAssemble);
-    if (sdk.rpc.Api.isSimulationError(sim2)) {
-      throw parseContractError(sim2.error, "mpp-stream-channel");
-    }
-    if (!sdk.rpc.Api.isSimulationSuccess(sim2)) {
-      throw new SorobanContractError({
-        message:
-          "mpp-stream-channel::cooperative_close re-simulation did not succeed (may require ledger restoration).",
-        contract: "mpp-stream-channel",
-      });
-    }
-    simToAssemble = sim2;
-  }
-
-  const preparedTx = sdk.rpc.assembleTransaction(txToAssemble, simToAssemble).build();
-  const signedXdr = await params.signer.signTransactionXdr(
-    preparedTx.toXDR(),
-    params.config.networkPassphrase,
-  );
-  const signedTx = sdk.TransactionBuilder.fromXDR(signedXdr, params.config.networkPassphrase);
-  const sendRes = await server.sendTransaction(signedTx);
-  if (sendRes.status === "ERROR") {
-    throw parseContractError("Cooperative close rejected by Soroban RPC.", "mpp-stream-channel", sendRes.hash);
-  }
-  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(sendRes.hash);
-  for (
-    let attempt = 0;
-    attempt < 60 && finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
-    attempt++
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    finalRes = await server.getTransaction(sendRes.hash);
-  }
-  const elapsedMs = Math.round(performance.now() - started);
-  if (finalRes.status !== sdk.rpc.Api.GetTransactionStatus.SUCCESS || !finalRes.returnValue) {
-    throw parseContractError(
-      `Cooperative close failed on-chain (status: ${finalRes.status}).`,
-      "mpp-stream-channel",
-      sendRes.hash,
-    );
-  }
-  const feeCharged = finalRes.resultXdr.feeCharged.toString();
-  return {
-    channel: parseMppStreamChannel(sdk.scValToNative(finalRes.returnValue)),
-    meta: {
-      mode: "onchain",
-      txHash: sendRes.hash,
-      ledger: finalRes.ledger ?? null,
-      feeStroops: feeCharged,
-      feeXlm: formatStroopsToXlm(feeCharged),
-      minResourceFeeStroops: simToAssemble.minResourceFee ?? null,
-      elapsedMs,
-      timestampIso: new Date().toISOString(),
-    },
-  };
+  const res = await executeDualPartyCall({
+    config: params.config,
+    contract: "mpp-stream-channel",
+    contractId: params.config.mppChannelId,
+    method: "cooperative_close",
+    args: [
+      u64ScVal(params.channelId),
+      u64ScVal(params.voucherSeq),
+      u64ScVal(params.cumulativeTokens),
+      i128ScVal(params.cumulativeAmountStroops),
+      bytesHexScVal(params.traceRootHex),
+      bytesHexScVal(params.responseHashHex),
+      bytesHexScVal(params.clientSigHex),
+    ],
+    signer: params.signer,
+    coSignerKeypair: params.coSignerKeypair,
+    parser: parseMppStreamChannel,
+  });
+  return { channel: res.value, meta: res.meta };
 }
 
 /** mpp-stream-channel: settle_channel(channel_id) -> StreamChannel (permissionless!) */
@@ -1980,3 +2062,289 @@ export async function invokeMppGetChannel(params: {
 }
 
 export const readMppChannel = invokeMppGetChannel;
+
+// ---------------------------------------------------------------------------
+// Unified multi-provider payment vault — contracts/mpp-vault
+// ---------------------------------------------------------------------------
+
+function enumName<T extends string>(raw: unknown, names: readonly T[]): T {
+  const name = names[Number(raw)];
+  if (!name) throw new Error(`Unexpected contract enum value: ${String(raw)}`);
+  return name;
+}
+const VAULT_STATUSES: readonly VaultStatus[] = ["Active", "Exiting", "Closed"];
+const CLAIM_STATUSES: readonly LeaseClaimStatus[] = [
+  "ClosingPending",
+  "SettledHonest",
+  "VoidedFraudRefund",
+];
+
+function parseVaultAccount(raw: unknown): VaultAccountRecord {
+  const obj = raw as Record<string, unknown>;
+  return {
+    vaultId: toBigInt(obj.vault_id),
+    client: String(obj.client),
+    clientEd25519PkHex: bytesToHex(toUint8Array(obj.client_ed25519_pk)),
+    token: String(obj.token),
+    totalDeposited: toBigInt(obj.total_deposited),
+    availableBalance: toBigInt(obj.available_balance),
+    totalPending: toBigInt(obj.total_pending),
+    totalSettled: toBigInt(obj.total_settled),
+    totalWithdrawn: toBigInt(obj.total_withdrawn),
+    challengeWindowLedgers: toNumber(obj.challenge_window_ledgers),
+    withdrawNonce: toBigInt(obj.withdraw_nonce),
+    pendingClaimCount: toNumber(obj.pending_claim_count),
+    status: enumName(obj.status, VAULT_STATUSES),
+    exitUnlockLedger: toNumber(obj.exit_unlock_ledger),
+  };
+}
+
+function parseLeaseClaim(raw: unknown): VaultLeaseClaimRecord {
+  const obj = raw as Record<string, unknown>;
+  return {
+    vaultId: toBigInt(obj.vault_id),
+    provider: String(obj.provider),
+    leaseId: toBigInt(obj.lease_id),
+    tier: enumName(obj.tier, ["OpmlVerified", "UnverifiedRelay"] as const),
+    modelSlot: toNumber(obj.model_slot),
+    capStroops: toBigInt(obj.cap_stroops),
+    leaseExpiryLedger: toNumber(obj.lease_expiry_ledger),
+    claimedAmount: toBigInt(obj.claimed_amount),
+    voucherSeq: toBigInt(obj.voucher_seq),
+    opmlJobId: toBigInt(obj.opml_job_id),
+    closeInitiatedLedger: toNumber(obj.close_initiated_ledger),
+    status: enumName(obj.status, CLAIM_STATUSES),
+  };
+}
+
+function vaultTarget(config: ContractConfig, method: string, args: LazyScArg[]) {
+  if (!config.mppVaultId) throw new Error("No unified vault contract is configured.");
+  return {
+    config,
+    contract: "mpp-vault" as const,
+    contractId: config.mppVaultId,
+    method,
+    args,
+  };
+}
+
+interface VaultCall {
+  config: ContractConfig;
+  vaultId: bigint;
+  signer: WalletSigner;
+}
+type VaultResult = Promise<{ vault: VaultAccountRecord; meta: ExecutionMeta }>;
+
+async function vaultCall(params: VaultCall, method: string, args: LazyScArg[] = []): VaultResult {
+  const { value, meta } = await executeCall({
+    ...vaultTarget(params.config, method, [u64ScVal(params.vaultId), ...args]),
+    signer: params.signer,
+    parser: parseVaultAccount,
+  });
+  return { vault: value, meta };
+}
+
+/** mpp-vault: open_vault(client, client_ed25519_pk, token, deposit, challenge_window_ledgers) -> u64 */
+export async function invokeVaultOpen(params: {
+  config: ContractConfig;
+  clientEd25519PkHex: string;
+  depositStroops: bigint;
+  challengeWindowLedgers?: number;
+  signer: WalletSigner;
+}): Promise<{ vaultId: bigint; meta: ExecutionMeta }> {
+  const { value, meta } = await executeCall({
+    ...vaultTarget(params.config, "open_vault", [
+      addressScVal(params.signer.address),
+      bytesHexScVal(params.clientEd25519PkHex),
+      addressScVal(params.config.nativeXlmSacId),
+      i128ScVal(params.depositStroops),
+      u32ScVal(params.challengeWindowLedgers ?? 20),
+    ]),
+    signer: params.signer,
+    parser: toBigInt,
+  });
+  return { vaultId: value, meta };
+}
+
+/** mpp-vault: top_up_vault(vault_id, extra_deposit) -> VaultAccount */
+export function invokeVaultTopUp(params: VaultCall & { extraStroops: bigint }): VaultResult {
+  return vaultCall(params, "top_up_vault", [i128ScVal(params.extraStroops)]);
+}
+
+/** mpp-vault: withdraw_instant(vault_id, amount, nonce, max, expiry, router_signer_pk, router_sig) */
+export function invokeVaultWithdrawInstant(
+  params: VaultCall & {
+    amount: bigint;
+    withdrawNonce: bigint;
+    maxWithdrawAmount: bigint;
+    expiryLedger: number;
+    routerPkHex: string;
+    routerSigHex: string;
+  },
+): VaultResult {
+  return vaultCall(params, "withdraw_instant", [
+    i128ScVal(params.amount),
+    u64ScVal(params.withdrawNonce),
+    i128ScVal(params.maxWithdrawAmount),
+    u32ScVal(params.expiryLedger),
+    bytesHexScVal(params.routerPkHex),
+    bytesHexScVal(params.routerSigHex),
+  ]);
+}
+
+/** mpp-vault: request_exit(vault_id) -> VaultAccount. Needs no Coordinator. */
+export function invokeVaultRequestExit(params: VaultCall): VaultResult {
+  return vaultCall(params, "request_exit");
+}
+
+/** mpp-vault: finalize_exit(vault_id) -> VaultAccount (permissionless) */
+export function invokeVaultFinalizeExit(params: VaultCall): VaultResult {
+  return vaultCall(params, "finalize_exit");
+}
+
+/** mpp-vault: get_config() -> VaultConfig */
+export async function readVaultConfig(config: ContractConfig): Promise<VaultConfigRecord> {
+  const { value, meta } = await simulateCall({
+    ...vaultTarget(config, "get_config", []),
+    parser: (raw) => {
+      const obj = raw as Record<string, unknown>;
+      return {
+        opmlJudge: String(obj.opml_judge),
+        leaseSignerPkHex: bytesToHex(toUint8Array(obj.lease_signer_pk)),
+        prevLeaseSignerPkHex: bytesToHex(toUint8Array(obj.prev_lease_signer_pk)),
+        prevSignerValidUntil: toNumber(obj.prev_signer_valid_until),
+        maxLeaseTtlLedgers: toNumber(obj.max_lease_ttl_ledgers),
+        claimGraceLedgers: toNumber(obj.claim_grace_ledgers),
+      };
+    },
+  });
+  // Without a ledger, treat a rotated-out key as expired.
+  return { ...value, ledger: meta.ledger ?? Infinity, readAt: Date.now() };
+}
+
+/** mpp-vault: get_vault(vault_id) -> VaultAccount. `meta.ledger` is the current ledger. */
+export async function readVaultAccount(params: {
+  config: ContractConfig;
+  vaultId: bigint;
+}): VaultResult {
+  const { value, meta } = await simulateCall({
+    ...vaultTarget(params.config, "get_vault", [u64ScVal(params.vaultId)]),
+    parser: parseVaultAccount,
+  });
+  return { vault: value, meta };
+}
+
+interface LeaseRef {
+  config: ContractConfig;
+  vaultId: bigint;
+  provider: string;
+  leaseId: bigint;
+}
+const leaseRef = (p: LeaseRef) => [
+  u64ScVal(p.vaultId),
+  addressScVal(p.provider),
+  u64ScVal(p.leaseId),
+];
+
+/** mpp-vault: get_lease_claim(vault_id, provider, lease_id). Null until the provider claims. */
+export async function readVaultLeaseClaim(params: LeaseRef): Promise<VaultLeaseClaimRecord | null> {
+  try {
+    const { value } = await simulateCall({
+      ...vaultTarget(params.config, "get_lease_claim", leaseRef(params)),
+      parser: parseLeaseClaim,
+    });
+    return value;
+  } catch (error) {
+    if (error instanceof SorobanContractError && error.codeName === "ClaimNotFound") return null;
+    throw error;
+  }
+}
+
+export interface VaultClaimParams extends LeaseRef {
+  tier: ChannelTier;
+  modelSlot: number;
+  cap: bigint;
+  expiryLedger: number;
+  routerPkHex: string;
+  routerSigHex: string;
+  voucherSeq: number;
+  cumulativeAmount: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+  clientSigHex: string;
+  signer: WalletSigner;
+}
+type ClaimResult = Promise<{ claim: VaultLeaseClaimRecord; meta: ExecutionMeta }>;
+
+const claimTerms = (p: VaultClaimParams) => [
+  u32ScVal(p.modelSlot),
+  i128ScVal(p.cap),
+  u32ScVal(p.expiryLedger),
+  bytesHexScVal(p.routerPkHex),
+  bytesHexScVal(p.routerSigHex),
+  u64ScVal(p.voucherSeq),
+  i128ScVal(p.cumulativeAmount),
+  bytesHexScVal(p.traceRootHex),
+  bytesHexScVal(p.responseHashHex),
+  bytesHexScVal(p.clientSigHex),
+];
+
+async function claimCall(
+  params: LeaseRef & { signer: WalletSigner },
+  method: string,
+  args: LazyScArg[],
+  coSignerKeypair?: Keypair,
+): ClaimResult {
+  const { value, meta } = await executeDualPartyCall({
+    ...vaultTarget(params.config, method, args),
+    signer: params.signer,
+    coSignerKeypair,
+    parser: parseLeaseClaim,
+  });
+  return { claim: value, meta };
+}
+
+/** mpp-vault: cooperative_lease_settle(...). Needs both the buyer and the provider. */
+export function invokeVaultCooperativeLeaseSettle(
+  params: VaultClaimParams & { coSignerKeypair: Keypair },
+): ClaimResult {
+  const args = [
+    ...leaseRef(params),
+    u32ScVal(params.tier === "UnverifiedRelay" ? 1 : 0),
+    ...claimTerms(params),
+  ];
+  return claimCall(params, "cooperative_lease_settle", args, params.coSignerKeypair);
+}
+
+/** mpp-vault: initiate_opml_lease_claim(..., opml_job_id), signed by the provider (Tier A) */
+export function invokeVaultInitiateOpmlLeaseClaim(
+  params: VaultClaimParams & { opmlJobId: bigint },
+): ClaimResult {
+  return claimCall(params, "initiate_opml_lease_claim", [
+    ...leaseRef(params),
+    ...claimTerms(params),
+    u64ScVal(params.opmlJobId),
+  ]);
+}
+
+/** mpp-vault: initiate_relay_lease_claim(...), signed by the provider (Tier B) */
+export function invokeVaultInitiateRelayLeaseClaim(params: VaultClaimParams): ClaimResult {
+  return claimCall(params, "initiate_relay_lease_claim", [
+    ...leaseRef(params),
+    ...claimTerms(params),
+  ]);
+}
+
+/** mpp-vault: settle_lease_claim(vault_id, provider, lease_id) (permissionless) */
+export function invokeVaultSettleLeaseClaim(
+  params: LeaseRef & { signer: WalletSigner },
+): ClaimResult {
+  return claimCall(params, "settle_lease_claim", leaseRef(params));
+}
+
+/** mpp-vault: reclaim_stalled_claim(vault_id, provider, lease_id) */
+export function invokeVaultReclaimStalledClaim(
+  params: LeaseRef & { signer: WalletSigner },
+): ClaimResult {
+  return claimCall(params, "reclaim_stalled_claim", leaseRef(params));
+}

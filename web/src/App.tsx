@@ -965,7 +965,12 @@ export function App() {
       setActiveView("settlement");
     },
   });
-  const thread = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
+  const thread = !!(
+    chat.current.channel ||
+    chat.current.turns.length ||
+    chat.current.context.length ||
+    chat.pendingPrompt
+  );
   const inline = desktop && activeView === "stream" && thread;
   const inspector =
     inline &&
@@ -1111,6 +1116,7 @@ export function App() {
       <TopInstrumentBar
         nav={nav}
         wallet={wallet}
+        vault={chat.vault}
         orbit={activeView !== "archive" && (activeView !== "stream" || thread)}
       />
       {chat.storage.blocked ? (
@@ -1193,6 +1199,7 @@ export function App() {
               wallet={wallet}
               nav={nav}
               locked={locked}
+              holdsVault={chat.vault.holdsBalance}
               busy={chat.busy}
               onSwitchWalletMode={handleSwitchWalletMode}
               onFundSessionWallet={handleFundSessionWallet}

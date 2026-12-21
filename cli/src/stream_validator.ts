@@ -64,8 +64,14 @@ export function receiptProblem(
 
 export interface StreamTurnValidatorOptions {
   priorTokens: bigint;
+  /**
+   * Amount already billed before this turn. Defaults to `priorTokens * pricePerTokenStroops`; a
+   * vault lease must set it, because its earlier turns may have used models with other prices.
+   */
+  priorAmountStroops?: bigint;
   maxNewTokens: number;
   pricePerTokenStroops: bigint;
+  /** Most that may ever be billed: the channel deposit, or the cap of a vault lease. */
   depositStroops: bigint;
   modelSlot: number;
   weightsRoot: string;
@@ -139,12 +145,18 @@ export class StreamTurnValidator {
     return Boolean(this.opts.isUnverifiedRelay && this.opts.pricePerTokenStroops === 1n);
   }
 
+  private expectedCumulativeAmount(): bigint {
+    const { priorTokens, pricePerTokenStroops } = this.opts;
+    const prior = this.opts.priorAmountStroops ?? priorTokens * pricePerTokenStroops;
+    return prior + BigInt(this._observedTurnTokens) * pricePerTokenStroops;
+  }
+
   /** Validate one SSE `token` frame and update turn accounting. Throws `VoucherIntegrityError` on failure. */
   validateToken(t: MppTokenEvent): ValidatedTokenFrame {
     this._observedTurnTokens += 1;
 
     const expectedCumTokens = this.opts.priorTokens + BigInt(this._observedTurnTokens);
-    const expectedCumAmount = expectedCumTokens * this.opts.pricePerTokenStroops;
+    const expectedCumAmount = this.expectedCumulativeAmount();
 
     if (this._observedTurnTokens > this.opts.maxNewTokens) {
       throw new VoucherIntegrityError(
@@ -372,13 +384,16 @@ export class StreamTurnValidator {
     }
 
     const expectedCumTokens = this.opts.priorTokens + BigInt(this._observedTurnTokens);
-    const expectedCumAmount = expectedCumTokens * this.opts.pricePerTokenStroops;
+    const expectedCumAmount = this.expectedCumulativeAmount();
+    const cumulativeTokens = receipt.channel_cumulative_tokens ?? receipt.lease_cumulative_tokens;
     const reportedCumTokens = parseNonNegBigInt(
-      receipt.channel_cumulative_tokens ?? receipt.tokens_streamed,
+      cumulativeTokens ?? receipt.tokens_streamed,
       "receipt cumulative_tokens",
     );
     const reportedCumAmount = parseNonNegBigInt(
-      receipt.channel_cumulative_amount_stroops ?? receipt.cumulative_amount_stroops,
+      receipt.channel_cumulative_amount_stroops ??
+        receipt.lease_cumulative_amount_stroops ??
+        receipt.cumulative_amount_stroops,
       "receipt cumulative_amount_stroops",
     );
 
@@ -396,7 +411,7 @@ export class StreamTurnValidator {
       );
     }
     if (
-      receipt.channel_cumulative_tokens === undefined &&
+      cumulativeTokens === undefined &&
       this.opts.priorTokens === 0n &&
       (!Number.isSafeInteger(receipt.tokens_streamed) ||
         BigInt(receipt.tokens_streamed) !== expectedCumTokens)

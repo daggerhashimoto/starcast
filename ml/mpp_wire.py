@@ -2,24 +2,31 @@
 
 Pure Python (no numpy, torch, or vLLM dependencies) so lightweight relay gateways
 such as `bedrock_relay_server.py` stay bit-exact with `colab_qwen30b_vllm_server.py`,
-`cli/src/voucher.ts`, and `contracts/mpp-stream-channel`.
+`cli/src/voucher.ts`, `contracts/mpp-stream-channel`, and `contracts/mpp-vault`.
+
+Vault lease admission and metering live here too, not in a module of their own: the Colab
+supervisor uploads a fixed file list, so the Tier A gateway can only import from this file.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Generic, Iterator, List, Optional, Tuple, TypeVar
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Generic, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union
+
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Wire Constants (bit-exact with Soroban `mpp-stream-channel`)
@@ -115,42 +122,34 @@ def configured_max_body_bytes() -> int:
     return DEFAULT_MAX_BODY_BYTES
 
 
-def cors_middleware_kwargs() -> Dict[str, Any]:
-    """Return strict CORS middleware configuration from `MPP_CORS_ALLOW_ORIGINS`.
+_CORS_ALLOW_HEADERS = (
+    "Content-Type",
+    "Accept",
+    "Authorization",
+    "x-mpp-client-pk",
+    "x-mpp-timestamp",
+    "x-mpp-signature",
+    "x-vault-client-pk",
+    "x-vault-timestamp",
+    "x-vault-signature",
+)
+
+
+def cors_middleware_kwargs(origins_env: str = "MPP_CORS_ALLOW_ORIGINS") -> Dict[str, Any]:
+    """Return strict CORS middleware configuration from the `origins_env` variable.
 
     Defaults to loopback-only origins (`localhost` / `127.0.0.1`) so untrusted remote
     websites cannot trigger paid gateway calls from a browser unless explicitly allowed.
     """
-    raw = os.environ.get("MPP_CORS_ALLOW_ORIGINS", "").strip()
-    if raw:
-        origins = [o.strip() for o in raw.split(",") if o.strip()]
-        return {
-            "allow_origins": origins,
-            "allow_methods": ["GET", "POST", "OPTIONS"],
-            "allow_headers": [
-                "Content-Type",
-                "Accept",
-                "Authorization",
-                "x-mpp-client-pk",
-                "x-mpp-timestamp",
-                "x-mpp-signature",
-            ],
-            "expose_headers": ["WWW-Authenticate", "X-MPP-Stream-Id"],
-        }
-    return {
-        "allow_origins": [],
-        "allow_origin_regex": _DEFAULT_LOCAL_CORS_REGEX,
+    kwargs: Dict[str, Any] = {
+        "allow_origins": [o.strip() for o in os.environ.get(origins_env, "").split(",") if o.strip()],
         "allow_methods": ["GET", "POST", "OPTIONS"],
-        "allow_headers": [
-            "Content-Type",
-            "Accept",
-            "Authorization",
-            "x-mpp-client-pk",
-            "x-mpp-timestamp",
-            "x-mpp-signature",
-        ],
+        "allow_headers": list(_CORS_ALLOW_HEADERS),
         "expose_headers": ["WWW-Authenticate", "X-MPP-Stream-Id"],
     }
+    if not kwargs["allow_origins"]:
+        kwargs["allow_origin_regex"] = _DEFAULT_LOCAL_CORS_REGEX
+    return kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -378,11 +377,13 @@ def compute_canonical_response_hash(
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519Priv,
         Ed25519PublicKey as _CryptoEd25519Pub,
     )
 
     ED25519_BACKEND = "cryptography"
 except Exception:
+    _CryptoEd25519Priv = None
     _CryptoEd25519Pub = None
     ED25519_BACKEND = "pure_python_rfc8032"
 
@@ -500,6 +501,39 @@ def ed25519_verify(public_key_bytes: bytes, message: bytes, signature_bytes: byt
         except Exception:
             return False
     return _ed25519_verify_pure(public_key_bytes, message, signature_bytes)
+
+
+def _ed_encode_point(point: Tuple[int, int, int, int]) -> bytes:
+    x, y, z, _t = point
+    z_inv = pow(z, _ED_P - 2, _ED_P)
+    return (((y * z_inv) % _ED_P) | ((((x * z_inv) % _ED_P) & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_sign_pure(seed32: bytes, message: bytes) -> Tuple[bytes, bytes]:
+    """RFC 8032 `(public_key, signature)`."""
+    digest = hashlib.sha512(seed32).digest()
+    a = (int.from_bytes(digest[:32], "little") & ((1 << 254) - 8)) | (1 << 254)
+    pk = _ed_encode_point(_ed_scalar_mul(a, _ED_B))
+    r = int.from_bytes(hashlib.sha512(digest[32:] + message).digest(), "little") % _ED_L
+    r_enc = _ed_encode_point(_ed_scalar_mul(r, _ED_B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pk + message).digest(), "little") % _ED_L
+    return pk, r_enc + ((r + k * a) % _ED_L).to_bytes(32, "little")
+
+
+def ed25519_public_key(seed32: bytes) -> bytes:
+    if len(seed32) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    if _CryptoEd25519Priv is not None:
+        return _CryptoEd25519Priv.from_private_bytes(seed32).public_key().public_bytes_raw()
+    return _ed25519_sign_pure(seed32, b"")[0]
+
+
+def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
+    if len(seed32) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    if _CryptoEd25519Priv is not None:
+        return _CryptoEd25519Priv.from_private_bytes(seed32).sign(message)
+    return _ed25519_sign_pure(seed32, message)[1]
 
 
 def build_voucher_preimage(
@@ -918,17 +952,22 @@ class OnChainChannelRecord:
     tier: str = CHANNEL_TIER_OPML_VERIFIED  # "opml_verified" | "unverified_relay"
 
 
-def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnChainChannelRecord:
-    """Decode a Soroban `LedgerEntryData::CONTRACT_DATA` `StreamChannel` record."""
+def _decode_contract_data(entry_xdr_b64: str) -> Tuple[str, Any, Any]:
+    """Decode a Soroban `LedgerEntryData::CONTRACT_DATA` into `(contract, key, value)`."""
     r = _XdrReader(base64.b64decode(entry_xdr_b64))
     entry_type = r.read_u32()
     if entry_type != 6:  # CONTRACT_DATA
         raise ValueError(f"Expected LedgerEntryType CONTRACT_DATA (6), got {entry_type}")
     _ext = r.read_u32()
-    _contract = r.read_sc_address()
-    _key = r.read_scval()
+    contract = r.read_sc_address()
+    key = r.read_scval()
     _durability = r.read_u32()
-    val = r.read_scval()
+    return contract, key, r.read_scval()
+
+
+def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnChainChannelRecord:
+    """Decode a Soroban `LedgerEntryData::CONTRACT_DATA` `StreamChannel` record."""
+    _contract, _key, val = _decode_contract_data(entry_xdr_b64)
     if not isinstance(val, dict):
         raise ValueError("Expected StreamChannel ScVal::Map")
 
@@ -960,6 +999,34 @@ def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnC
     )
 
 
+def _get_ledger_entries(keys_b64: Sequence[str], rpc_url: Optional[str], timeout_sec: float) -> Dict[str, Any]:
+    """Call Soroban RPC `getLedgerEntries`. Every returned entry is from the same ledger."""
+    url = (rpc_url or os.environ.get("MPP_SOROBAN_RPC_URL") or DEFAULT_SOROBAN_RPC_URL).strip()
+    req_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getLedgerEntries",
+            "params": {"keys": list(keys_b64)},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=req_body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "starcast-mpp/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if "error" in payload and payload["error"]:
+        raise RuntimeError(f"Soroban RPC error: {payload['error']}")
+    return payload.get("result") or {}
+
+
 def fetch_onchain_channel(
     channel_id: int,
     contract_id: str,
@@ -967,27 +1034,7 @@ def fetch_onchain_channel(
     timeout_sec: float = 10.0,
 ) -> Optional[OnChainChannelRecord]:
     """Query Soroban RPC `getLedgerEntries` for `mpp-stream-channel::DataKey::Channel(id)`."""
-    url = (rpc_url or os.environ.get("MPP_SOROBAN_RPC_URL") or DEFAULT_SOROBAN_RPC_URL).strip()
-    key_b64 = encode_channel_ledger_key_xdr(contract_id, channel_id)
-    req_body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "getLedgerEntries",
-            "params": {"keys": [key_b64]},
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=req_body,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    if "error" in payload and payload["error"]:
-        raise RuntimeError(f"Soroban RPC error: {payload['error']}")
-    result = payload.get("result") or {}
+    result = _get_ledger_entries([encode_channel_ledger_key_xdr(contract_id, channel_id)], rpc_url, timeout_sec)
     latest_ledger = int(result.get("latestLedger") or 0)
     entries = result.get("entries") or []
     if not entries:
@@ -1104,6 +1151,1082 @@ class SorobanChannelVerifier:
                 f"(within {expiry_margin_ledgers} ledgers of current ledger {record.latest_ledger}).",
             )
         return record
+
+
+# ---------------------------------------------------------------------------
+# Unified Vault (`mpp-vault`) Wire Formats
+# Byte-exact with `contracts/mpp-vault/testdata/vault-vectors.json`.
+# ---------------------------------------------------------------------------
+
+VAULT_LEASE_DOMAIN_TAG = b"STARCAST_VLT_LS1"
+VAULT_VOUCHER_DOMAIN_TAG = b"STARCAST_VLT_VC1"
+VAULT_WITHDRAW_DOMAIN_TAG = b"STARCAST_VLT_WD1"
+VAULT_RELEASE_DOMAIN_TAG = b"STARCAST_VLT_RL1"
+VAULT_AUTH_DOMAIN = "STARCAST_VLT_AUTH1"
+VAULT_AUTH_MAX_SKEW_SEC = 300
+
+DEFAULT_VAULT_TOKEN_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"  # native XLM SAC
+MOCK_VAULT_CONTRACT_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
+# Published test key: mock gateways sign releases with it, and only a mock Coordinator accepts it.
+MOCK_PROVIDER_RELEASE_SEED = hashlib.sha256(b"starcast-vault-mock-provider-release").digest()
+DEFAULT_MOCK_LEDGER = 1_000_000
+DEFAULT_MAX_CHALLENGE_WINDOW_LEDGERS = 17_280  # ~1 day
+LEASE_RENEW_PERCENT = 80
+
+_ZERO_HASH_32 = b"\x00" * 32
+_STRKEY_VERSION_SEED = 18 << 3  # 'S' (144)
+_TIER_U32 = {CHANNEL_TIER_OPML_VERIFIED: 0, CHANNEL_TIER_UNVERIFIED_RELAY: 1}
+
+
+class VaultError(Exception):
+    """A refused vault request, rendered as `{error, error_code, detail, **extra}`."""
+
+    def __init__(self, status_code: int, error_code: str, detail: str, **extra: Any) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.detail = detail
+        self.extra = extra
+
+    def body(self) -> Dict[str, Any]:
+        return {"error": self.error_code, "error_code": self.error_code, "detail": self.detail, **self.extra}
+
+
+def env_flag(name: str) -> Optional[bool]:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return None
+
+
+def vault_tier_u32(tier: Union[int, str]) -> int:
+    """Map a `LeaseTier` name or discriminant to its on-chain `u32`."""
+    if tier in _TIER_U32:
+        return _TIER_U32[str(tier)]
+    if not isinstance(tier, bool) and tier in (0, 1):
+        return int(tier)
+    raise ValueError(f"tier must be one of {sorted(_TIER_U32)}")
+
+
+def vault_tier_name(tier_u32: int) -> str:
+    return _CHANNEL_TIER_NAMES[tier_u32]
+
+
+def encode_address_xdr(address: str) -> bytes:
+    """Encode `ScVal::Address` XDR: 44 bytes for `G...` accounts, 40 bytes for `C...` contracts.
+
+    Only the canonical StrKey spelling is accepted. A second spelling of one provider would get
+    its own lease counter while hashing to the same on-chain provider.
+    """
+    if address.startswith("G"):
+        version, header = _STRKEY_VERSION_ED25519, struct.pack(">III", 18, 0, 0)
+    elif address.startswith("C"):
+        version, header = _STRKEY_VERSION_CONTRACT, struct.pack(">II", 18, 1)
+    else:
+        raise ValueError("Address must be a Stellar G... account or C... contract")
+    raw = decode_strkey(address, version)
+    if encode_strkey(version, raw) != address:
+        raise ValueError("Address is not a canonical StrKey")
+    return header + raw
+
+
+def decode_ed25519_address(address: str) -> bytes:
+    """Return the Ed25519 public key inside a `G...` account address."""
+    return decode_strkey(address, _STRKEY_VERSION_ED25519)
+
+
+def provider_xdr_hash(address: str) -> bytes:
+    """`SHA-256(provider.to_xdr())`, the provider binding in every vault preimage."""
+    return hashlib.sha256(encode_address_xdr(address)).digest()
+
+
+def _uint_be(value: int, size: int, field_name: str) -> bytes:
+    """Encode a non-negative integer. `i128` amounts use size 16 and stay below 2**127."""
+    limit = 1 << (127 if size == 16 else size * 8)
+    if not 0 <= int(value) < limit:
+        raise ValueError(f"{field_name} is out of range")
+    return int(value).to_bytes(size, "big")
+
+
+def _vault_prefix(tag: bytes, network_id_bytes: bytes, vault_contract_id_32: bytes, vault_id: int) -> bytes:
+    if len(network_id_bytes) != 32 or len(vault_contract_id_32) != 32:
+        raise ValueError("network_id_bytes and vault_contract_id_32 must be 32 bytes each")
+    return tag + network_id_bytes + vault_contract_id_32 + _uint_be(vault_id, 8, "vault_id")
+
+
+def build_vault_lease_preimage(
+    *,
+    network_id_bytes: bytes,
+    vault_contract_id_32: bytes,
+    vault_id: int,
+    provider: str,
+    lease_id: int,
+    tier: Union[int, str],
+    cap_stroops: int,
+    expiry_ledger: int,
+) -> bytes:
+    """Build the 152-byte Router lease ticket (`STARCAST_VLT_LS1`)."""
+    return (
+        _vault_prefix(VAULT_LEASE_DOMAIN_TAG, network_id_bytes, vault_contract_id_32, vault_id)
+        + provider_xdr_hash(provider)
+        + _uint_be(lease_id, 8, "lease_id")
+        + _uint_be(vault_tier_u32(tier), 4, "tier")
+        + _uint_be(cap_stroops, 16, "cap_stroops")
+        + _uint_be(expiry_ledger, 4, "expiry_ledger")
+    )
+
+
+def build_vault_voucher_preimage(
+    *,
+    network_id_bytes: bytes,
+    vault_contract_id_32: bytes,
+    vault_id: int,
+    provider: str,
+    lease_id: int,
+    tier: Union[int, str],
+    model_slot: int,
+    voucher_seq: int,
+    cumulative_amount: int,
+    trace_root_bytes: bytes,
+    response_hash_bytes: bytes,
+) -> bytes:
+    """Build the 224-byte buyer voucher (`STARCAST_VLT_VC1`)."""
+    if len(trace_root_bytes) != 32 or len(response_hash_bytes) != 32:
+        raise ValueError("trace_root_bytes and response_hash_bytes must be 32 bytes each")
+    return (
+        _vault_prefix(VAULT_VOUCHER_DOMAIN_TAG, network_id_bytes, vault_contract_id_32, vault_id)
+        + provider_xdr_hash(provider)
+        + _uint_be(lease_id, 8, "lease_id")
+        + _uint_be(vault_tier_u32(tier), 4, "tier")
+        + _uint_be(model_slot, 4, "model_slot")
+        + _uint_be(voucher_seq, 8, "voucher_seq")
+        + _uint_be(cumulative_amount, 16, "cumulative_amount")
+        + trace_root_bytes
+        + response_hash_bytes
+    )
+
+
+def build_vault_withdraw_preimage(
+    *,
+    network_id_bytes: bytes,
+    vault_contract_id_32: bytes,
+    vault_id: int,
+    withdraw_nonce: int,
+    max_withdraw_amount: int,
+    expiry_ledger: int,
+) -> bytes:
+    """Build the 116-byte Router instant-withdraw ticket (`STARCAST_VLT_WD1`)."""
+    return (
+        _vault_prefix(VAULT_WITHDRAW_DOMAIN_TAG, network_id_bytes, vault_contract_id_32, vault_id)
+        + _uint_be(withdraw_nonce, 8, "withdraw_nonce")
+        + _uint_be(max_withdraw_amount, 16, "max_withdraw_amount")
+        + _uint_be(expiry_ledger, 4, "expiry_ledger")
+    )
+
+
+def build_vault_release_preimage(
+    *,
+    network_id_bytes: bytes,
+    vault_contract_id_32: bytes,
+    vault_id: int,
+    provider: str,
+    lease_id: int,
+    final_amount_stroops: int,
+) -> bytes:
+    """Build the 144-byte off-chain provider release (`STARCAST_VLT_RL1`)."""
+    return (
+        _vault_prefix(VAULT_RELEASE_DOMAIN_TAG, network_id_bytes, vault_contract_id_32, vault_id)
+        + provider_xdr_hash(provider)
+        + _uint_be(lease_id, 8, "lease_id")
+        + _uint_be(final_amount_stroops, 16, "final_amount_stroops")
+    )
+
+
+def sign_vault_lease(seed32: bytes, **fields: Any) -> bytes:
+    return ed25519_sign(seed32, build_vault_lease_preimage(**fields))
+
+
+def verify_vault_lease(public_key: bytes, signature: bytes, **fields: Any) -> bool:
+    return ed25519_verify(public_key, build_vault_lease_preimage(**fields), signature)
+
+
+def sign_vault_voucher(seed32: bytes, **fields: Any) -> bytes:
+    return ed25519_sign(seed32, build_vault_voucher_preimage(**fields))
+
+
+def verify_vault_voucher(public_key: bytes, signature: bytes, **fields: Any) -> bool:
+    return ed25519_verify(public_key, build_vault_voucher_preimage(**fields), signature)
+
+
+def sign_vault_withdraw(seed32: bytes, **fields: Any) -> bytes:
+    return ed25519_sign(seed32, build_vault_withdraw_preimage(**fields))
+
+
+def verify_vault_withdraw(public_key: bytes, signature: bytes, **fields: Any) -> bool:
+    return ed25519_verify(public_key, build_vault_withdraw_preimage(**fields), signature)
+
+
+def sign_vault_release(seed32: bytes, **fields: Any) -> bytes:
+    return ed25519_sign(seed32, build_vault_release_preimage(**fields))
+
+
+def verify_vault_release(public_key: bytes, signature: bytes, **fields: Any) -> bool:
+    return ed25519_verify(public_key, build_vault_release_preimage(**fields), signature)
+
+
+def build_vault_auth_message(method: str, path: str, timestamp: Union[int, str], body: bytes) -> bytes:
+    """Build the `STARCAST_VLT_AUTH1` request-signing message. `path` carries no origin or query."""
+    digest = hashlib.sha256(body).hexdigest()
+    return "\n".join((VAULT_AUTH_DOMAIN, method.upper(), path, str(timestamp), digest)).encode("utf-8")
+
+
+def sign_vault_auth_headers(
+    seed32: bytes, method: str, path: str, body: bytes = b"", timestamp: Optional[int] = None
+) -> Dict[str, str]:
+    ts = int(time.time()) if timestamp is None else timestamp
+    return {
+        "X-Vault-Client-Pk": ed25519_public_key(seed32).hex(),
+        "X-Vault-Timestamp": str(ts),
+        "X-Vault-Signature": ed25519_sign(seed32, build_vault_auth_message(method, path, ts, body)).hex(),
+    }
+
+
+def verify_vault_auth_headers(headers: Mapping[str, str], method: str, path: str, body: bytes) -> str:
+    """Verify `STARCAST_VLT_AUTH1` headers and return the signer's public key as lowercase hex."""
+    pk_hex, raw_ts, sig_hex = (
+        headers.get(name) for name in ("x-vault-client-pk", "x-vault-timestamp", "x-vault-signature")
+    )
+    if not pk_hex or not raw_ts or not sig_hex:
+        raise VaultError(
+            401,
+            "vault_auth_required",
+            "X-Vault-Client-Pk, X-Vault-Timestamp and X-Vault-Signature headers are required.",
+        )
+    try:
+        pk = parse_fixed_hex(pk_hex, 32, "X-Vault-Client-Pk")
+        sig = parse_fixed_hex(sig_hex, 64, "X-Vault-Signature")
+        if not re.fullmatch(r"[0-9]{1,12}", raw_ts):
+            raise ValueError("X-Vault-Timestamp must be unix seconds")
+    except ValueError as exc:
+        raise VaultError(401, "vault_auth_invalid", str(exc)) from exc
+    if abs(time.time() - int(raw_ts)) > VAULT_AUTH_MAX_SKEW_SEC:
+        raise VaultError(401, "vault_auth_expired", "X-Vault-Timestamp is outside the accepted window.")
+    if not ed25519_verify(pk, build_vault_auth_message(method, path, raw_ts, body), sig):
+        raise VaultError(401, "vault_auth_invalid", "Invalid vault request signature.")
+    return pk.hex()
+
+
+def parse_ed25519_seed(raw: str, field_name: str) -> bytes:
+    """Parse an Ed25519 seed from 64 hex characters or a Stellar `S...` secret. Never echoes it."""
+    cleaned = raw.strip()
+    try:
+        if cleaned.startswith("S"):
+            return decode_strkey(cleaned, _STRKEY_VERSION_SEED)
+        seed = bytes.fromhex(cleaned)
+    except ValueError:
+        seed = b""
+    if len(seed) != 32:
+        raise ValueError(f"{field_name} must be 64 hex characters or a Stellar S... secret")
+    return seed
+
+
+# ---------------------------------------------------------------------------
+# `mpp-vault` Ledger Entries & On-Chain Verifier
+# ---------------------------------------------------------------------------
+
+VAULT_STATUS_NAMES = {0: "Active", 1: "Exiting", 2: "Closed"}
+LEASE_CLAIM_STATUS_NAMES = {0: "ClosingPending", 1: "SettledHonest", 2: "VoidedFraudRefund"}
+MAX_LEDGER_KEYS = 200  # Soroban RPC `getLedgerEntries` limit
+
+VAULT_ACCOUNT_FIELDS = (
+    "available_balance",
+    "challenge_window_ledgers",
+    "client",
+    "client_ed25519_pk",
+    "exit_unlock_ledger",
+    "opened_at_ms",
+    "pending_claim_count",
+    "status",
+    "token",
+    "total_deposited",
+    "total_pending",
+    "total_settled",
+    "total_withdrawn",
+    "vault_id",
+    "withdraw_nonce",
+)
+LEASE_CLAIM_FIELDS = (
+    "cap_stroops",
+    "claimed_amount",
+    "close_initiated_ledger",
+    "lease_expiry_ledger",
+    "lease_id",
+    "model_slot",
+    "opml_job_id",
+    "provider",
+    "status",
+    "tier",
+    "vault_id",
+    "voucher_seq",
+)
+
+LeaseKey = Tuple[str, int]  # (provider, lease_id)
+
+
+@dataclass(frozen=True)
+class OnChainVaultRecord:
+    vault_id: int
+    client: str
+    client_ed25519_pk: bytes
+    token: str
+    total_deposited: int
+    available_balance: int
+    total_pending: int
+    total_settled: int
+    total_withdrawn: int
+    challenge_window_ledgers: int
+    withdraw_nonce: int
+    pending_claim_count: int
+    status: str  # "Active" | "Exiting" | "Closed"
+    exit_unlock_ledger: int
+    opened_at_ms: int
+
+
+@dataclass(frozen=True)
+class OnChainLeaseClaimRecord:
+    vault_id: int
+    provider: str
+    lease_id: int
+    tier: str
+    model_slot: int
+    cap_stroops: int
+    lease_expiry_ledger: int
+    claimed_amount: int
+    voucher_seq: int
+    opml_job_id: int
+    close_initiated_ledger: int
+    status: str  # "ClosingPending" | "SettledHonest" | "VoidedFraudRefund"
+
+
+@dataclass(frozen=True)
+class VaultSnapshot:
+    """A vault and its lease claims, all read at `latest_ledger`."""
+
+    vault: OnChainVaultRecord
+    latest_ledger: int
+    claims: Mapping[LeaseKey, OnChainLeaseClaimRecord] = field(default_factory=dict)
+
+
+def _scv_u64(value: int) -> bytes:
+    return struct.pack(">IQ", 5, int(value))
+
+
+def _vault_ledger_key_xdr(contract_id: str, variant: bytes, args: Sequence[bytes]) -> str:
+    """Encode the persistent `LedgerKey::ContractData` of a `DataKey` enum variant as base64 XDR."""
+    symbol = struct.pack(">II", 15, len(variant)) + variant + b"\x00" * (-len(variant) % 4)
+    return base64.b64encode(
+        struct.pack(">II", 6, 1)  # CONTRACT_DATA, SC_ADDRESS_TYPE_CONTRACT
+        + decode_stellar_contract_id_32(contract_id)
+        + struct.pack(">III", 16, 1, 1 + len(args))  # SCV_VEC
+        + symbol
+        + b"".join(args)
+        + struct.pack(">I", 1)  # PERSISTENT
+    ).decode("ascii")
+
+
+def encode_vault_ledger_key_xdr(contract_id: str, vault_id: int) -> str:
+    """Encode the ledger key of `DataKey::Vault(vault_id)`."""
+    return _vault_ledger_key_xdr(contract_id, b"Vault", [_scv_u64(vault_id)])
+
+
+def encode_lease_claim_ledger_key_xdr(contract_id: str, vault_id: int, provider: str, lease_id: int) -> str:
+    """Encode the ledger key of `DataKey::LeaseClaim(vault_id, provider, lease_id)`."""
+    return _vault_ledger_key_xdr(
+        contract_id, b"LeaseClaim", [_scv_u64(vault_id), encode_address_xdr(provider), _scv_u64(lease_id)]
+    )
+
+
+def _decode_vault_struct(entry_xdr_b64: str, fields: Tuple[str, ...], statuses: Dict[int, str]) -> Dict[str, Any]:
+    _contract, _key, value = _decode_contract_data(entry_xdr_b64)
+    if not isinstance(value, dict) or tuple(value) != fields:
+        raise ValueError("Ledger entry does not match the mpp-vault ABI")
+    return {**value, "status": statuses[value["status"]]}
+
+
+def decode_vault_account_xdr(entry_xdr_b64: str) -> OnChainVaultRecord:
+    return OnChainVaultRecord(**_decode_vault_struct(entry_xdr_b64, VAULT_ACCOUNT_FIELDS, VAULT_STATUS_NAMES))
+
+
+def decode_lease_claim_xdr(entry_xdr_b64: str) -> OnChainLeaseClaimRecord:
+    value = _decode_vault_struct(entry_xdr_b64, LEASE_CLAIM_FIELDS, LEASE_CLAIM_STATUS_NAMES)
+    return OnChainLeaseClaimRecord(**{**value, "tier": vault_tier_name(value["tier"])})
+
+
+def fetch_vault_snapshot(
+    vault_id: int,
+    contract_id: str,
+    lease_keys: Sequence[LeaseKey] = (),
+    rpc_url: Optional[str] = None,
+    timeout_sec: float = 10.0,
+) -> Optional[VaultSnapshot]:
+    """Read a vault and the claims on `lease_keys` in one RPC call, so they share a ledger.
+
+    Separate calls could see a claim but not the balance it reserved, or the reverse.
+    """
+    keys = [encode_vault_ledger_key_xdr(contract_id, vault_id)] + [
+        encode_lease_claim_ledger_key_xdr(contract_id, vault_id, provider, lease_id)
+        for provider, lease_id in lease_keys[: MAX_LEDGER_KEYS - 1]
+    ]
+    result = _get_ledger_entries(keys, rpc_url, timeout_sec)
+    vault: Optional[OnChainVaultRecord] = None
+    claims: Dict[LeaseKey, OnChainLeaseClaimRecord] = {}
+    for entry in result.get("entries") or []:
+        entry_contract, key, _value = _decode_contract_data(entry["xdr"])
+        if entry_contract != contract_id:
+            raise ValueError("RPC returned an entry of another contract")
+        if key[0] == "Vault":
+            vault = decode_vault_account_xdr(entry["xdr"])
+        else:
+            claim = decode_lease_claim_xdr(entry["xdr"])
+            claims[(claim.provider, claim.lease_id)] = claim
+    if vault is None:
+        return None
+    if any(record.vault_id != vault_id for record in (vault, *claims.values())):
+        raise ValueError("RPC returned an entry of another vault")
+    return VaultSnapshot(vault=vault, latest_ledger=int(result["latestLedger"]), claims=claims)
+
+
+VaultFetchFn = Callable[[int, str, Sequence[LeaseKey]], Optional[VaultSnapshot]]
+
+
+class SorobanVaultVerifier:
+    """Injectable Soroban RPC reader for `mpp-vault` accounts, lease claims, and the current ledger."""
+
+    def __init__(self, fetch_fn: Optional[VaultFetchFn] = None, cache_ttl_sec: float = 0.0) -> None:
+        self.fetch_fn: VaultFetchFn = fetch_fn or fetch_vault_snapshot
+        self.cache_ttl_sec = cache_ttl_sec
+        self._cache: BoundedRegistry[Any, Tuple[float, VaultSnapshot]] = BoundedRegistry(max_entries=1024)
+        # Gateways call this from worker threads, and `BoundedRegistry` is not thread-safe.
+        self._cache_lock = threading.Lock()
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cache.clear()
+
+    def get_snapshot(
+        self, *, vault_id: int, contract_id: str, lease_keys: Sequence[LeaseKey] = ()
+    ) -> VaultSnapshot:
+        cache_key = (contract_id, vault_id, tuple(lease_keys))
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
+        if cached is not None and time.monotonic() - cached[0] < self.cache_ttl_sec:
+            return cached[1]
+        try:
+            snapshot = self.fetch_fn(vault_id, contract_id, lease_keys)
+            if snapshot is not None and snapshot.latest_ledger <= 0:
+                raise ValueError("RPC did not report the current ledger")
+        except Exception as exc:
+            print(f"[starcast-vault] Soroban RPC read failed for vault={vault_id}: {exc}", file=sys.stderr, flush=True)
+            raise VaultError(503, "vault_rpc_unavailable", "Unable to read vault state from Soroban RPC.") from exc
+        if snapshot is None:
+            raise VaultError(404, "vault_not_found", f"Vault #{vault_id} was not found on-chain.")
+        if self.cache_ttl_sec > 0:
+            with self._cache_lock:
+                self._cache[cache_key] = (time.monotonic(), snapshot)
+        return snapshot
+
+
+def configured_vault_contract_id(mock_mode: bool) -> str:
+    """Return `VAULT_CONTRACT_ID`, or the sample contract offline. Empty when a live host has none."""
+    return os.environ.get("VAULT_CONTRACT_ID", "").strip() or (MOCK_VAULT_CONTRACT_ID if mock_mode else "")
+
+
+def configured_mock_ledger() -> int:
+    """Current ledger assumed when nothing is read on-chain. Shared by the Coordinator and gateways."""
+    return int(os.environ.get("VAULT_MOCK_LEDGER", "").strip() or DEFAULT_MOCK_LEDGER)
+
+
+def configured_judge_window() -> Optional[int]:
+    """The deployed `opml-judge` challenge window in ledgers, if the operator has set it."""
+    raw = os.environ.get("VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS", "").strip()
+    return int(raw) if raw else None
+
+
+def check_vault_owner(vault: OnChainVaultRecord, client_pk_hex: str) -> None:
+    if vault.client_ed25519_pk.hex() != client_pk_hex.lower():
+        raise VaultError(403, "client_key_mismatch", f"This key does not sign for vault #{vault.vault_id}.")
+
+
+def check_vault_active(vault: OnChainVaultRecord) -> None:
+    if vault.status != "Active":
+        raise VaultError(409, "vault_not_active", f"Vault #{vault.vault_id} is {vault.status}.")
+
+
+def check_vault_spendable(vault: OnChainVaultRecord, *, client_pk_hex: str, provider: str, tier: str) -> None:
+    """Apply the off-chain rules of VAULT_SPEC section 3.6: a host must be able to settle this vault."""
+    check_vault_owner(vault, client_pk_hex)
+    check_vault_active(vault)
+    if provider == vault.client:
+        raise VaultError(400, "self_lease_not_allowed", "A vault cannot lease to its own client address.")
+    allowed = os.environ.get("VAULT_ALLOWED_TOKENS", "").strip() or DEFAULT_VAULT_TOKEN_ID
+    if vault.token not in [t.strip() for t in allowed.split(",")]:
+        raise VaultError(400, "vault_token_not_allowed", "This vault holds a token that hosts do not accept.")
+    max_window = int(
+        os.environ.get("VAULT_MAX_CHALLENGE_WINDOW_LEDGERS", "").strip() or DEFAULT_MAX_CHALLENGE_WINDOW_LEDGERS
+    )
+    judge_window = configured_judge_window()
+    if tier == CHANNEL_TIER_OPML_VERIFIED and judge_window is not None:
+        max_window = min(max_window, judge_window // 2)
+    if vault.challenge_window_ledgers > max_window:
+        raise VaultError(
+            400,
+            "challenge_window_too_long",
+            f"Vault challenge window ({vault.challenge_window_ledgers} ledgers) exceeds {max_window} for {tier}.",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Gateway Vault Leases (shared by the Tier A and Tier B servers)
+# ---------------------------------------------------------------------------
+
+
+class MppPriorVoucherPayload(BaseModel):
+    voucher_seq: int = Field(..., ge=1, lt=2**64)
+    cumulative_tokens: Optional[int] = Field(default=None, ge=1, lt=2**64)  # required in channel mode
+    cumulative_amount_stroops: int = Field(..., ge=1, lt=2**127)
+    trace_root_hex: str = Field(..., min_length=64, max_length=66)
+    response_hash_hex: str = Field(..., min_length=64, max_length=66)
+    client_sig_hex: str = Field(..., min_length=128, max_length=130)
+    model_slot: Optional[int] = Field(default=None, ge=0, lt=2**32)
+
+
+class MppVoucherRequest(BaseModel):
+    """A channel voucher (`channel_id`) or a vault voucher (`vault_id` + `lease_id`)."""
+
+    stream_id: str = Field(..., min_length=1, max_length=128)
+    channel_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
+    vault_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
+    lease_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
+    model_slot: Optional[int] = Field(default=None, ge=0, lt=2**32)
+    voucher_seq: int = Field(..., ge=1, lt=2**64)
+    cumulative_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
+    cumulative_amount_stroops: int = Field(..., ge=0, lt=2**127)
+    trace_root_hex: str = Field(..., min_length=64, max_length=66)
+    response_hash_hex: str = Field(..., min_length=64, max_length=66)
+    client_sig_hex: str = Field(..., min_length=128, max_length=130)
+
+    @property
+    def is_vault(self) -> bool:
+        return self.vault_id is not None
+
+    @model_validator(mode="after")
+    def _exactly_one_payment_mode(self) -> "MppVoucherRequest":
+        if self.is_vault:
+            if self.lease_id is None or self.channel_id is not None:
+                raise ValueError("a vault voucher needs vault_id and lease_id, and no channel_id")
+        elif self.channel_id is None or self.cumulative_tokens is None or self.lease_id is not None:
+            raise ValueError("a channel voucher needs channel_id and cumulative_tokens, and no lease_id")
+        return self
+
+
+class VaultLeasePayload(BaseModel):
+    """A Router-signed `STARCAST_VLT_LS1` ticket as returned by the Lease Coordinator."""
+
+    vault_id: int = Field(..., ge=0, lt=2**64)
+    vault_contract_id: str
+    provider: str
+    lease_id: int = Field(..., ge=0, lt=2**64)
+    tier: str
+    cap_stroops: int = Field(..., ge=1, lt=2**127)
+    expiry_ledger: int = Field(..., ge=0, lt=2**32)
+    router_signer_pk_hex: str = Field(..., min_length=64, max_length=66)
+    router_sig_hex: str = Field(..., min_length=128, max_length=130)
+
+    @field_validator("tier")
+    @classmethod
+    def _known_tier(cls, value: str) -> str:
+        return vault_tier_name(vault_tier_u32(value))
+
+
+class MppPaymentFields(BaseModel):
+    """How a `/api/mpp/stream` turn is paid: a 1-to-1 channel or a vault lease."""
+
+    channel_id: Optional[int] = Field(default=None, ge=0, lt=2**64)
+    vault_lease: Optional[VaultLeasePayload] = None
+    expected_prior_lease_amount_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
+    prior_voucher: Optional[MppPriorVoucherPayload] = None
+
+    @model_validator(mode="after")
+    def _channel_prior_voucher_needs_tokens(self) -> "MppPaymentFields":
+        if self.vault_lease is None and self.prior_voucher and self.prior_voucher.cumulative_tokens is None:
+            raise ValueError("prior_voucher.cumulative_tokens is required in channel mode")
+        return self
+
+
+class VaultLeaseReleaseRequest(BaseModel):
+    vault_id: int = Field(..., ge=0, lt=2**64)
+    lease_id: int = Field(..., ge=0, lt=2**64)
+    client_ed25519_pk_hex: str = Field(..., min_length=64, max_length=66)
+    vault_lease: Optional[VaultLeasePayload] = None
+
+
+@dataclass
+class VaultLeaseSession:
+    """Rolling spend on one lease across every chat it funds.
+
+    Shares the bookkeeping attributes of the gateways' `MppChannelSession`, so one stream loop
+    serves both. Spend is counted in stroops because models on one lease can have different prices.
+    """
+
+    lease: VaultLeasePayload
+    client_ed25519_pk_hex: str
+    client_ed25519_pk_bytes: bytes
+    evictable_after: float
+    cumulative_tokens_delivered: int = 0
+    cumulative_amount_delivered: int = 0
+    last_voucher_seq: int = 0
+    last_voucher_tokens: int = 0
+    last_voucher_amount: int = 0
+    latest_voucher: Optional[Dict[str, Any]] = None
+    latest_settlement_voucher: Optional[Dict[str, Any]] = None  # only final vouchers settle on-chain
+    turn_count: int = 0
+    stream_ids: List[str] = field(default_factory=list)
+    active_stream_id: Optional[str] = None
+    frozen: bool = False
+
+    channel_id = None  # not a dataclass field: marks the session as vault-funded
+
+    @property
+    def key(self) -> Tuple[int, int, str]:
+        return (self.lease.vault_id, self.lease.lease_id, self.client_ed25519_pk_hex)
+
+    @property
+    def deposit_stroops(self) -> int:
+        return self.lease.cap_stroops
+
+    @property
+    def remaining_stroops(self) -> int:
+        return self.lease.cap_stroops - self.cumulative_amount_delivered
+
+    def status_fields(self) -> Dict[str, Any]:
+        """Headroom hints sent with every `voucher_ack` and `receipt`."""
+        return {
+            "lease_remaining_stroops": self.remaining_stroops,
+            "lease_renew_suggested": (
+                self.cumulative_amount_delivered * 100 >= self.lease.cap_stroops * LEASE_RENEW_PERCENT
+            ),
+        }
+
+    def turn_fields(self) -> Dict[str, Any]:
+        return {
+            "channel_id": None,
+            "vault_id": self.lease.vault_id,
+            "lease_id": self.lease.lease_id,
+            "cap_stroops": self.lease.cap_stroops,
+            "prior_lease_tokens": self.cumulative_tokens_delivered,
+            "prior_lease_amount_stroops": self.cumulative_amount_delivered,
+        }
+
+
+class VaultLeaseGate:
+    """Admits, meters, and releases vault leases for one gateway.
+
+    Methods that touch `leases` never block, so they are atomic on the gateway's event loop.
+    `check_lease_onchain` does block and must run in a thread before `admit`.
+    """
+
+    def __init__(
+        self,
+        *,
+        tier: str,
+        provider_address: Callable[[], str],
+        model_slot: Callable[[], int],
+        mock_mode: Callable[[], bool],
+        verify_onchain: Callable[[], bool],
+        max_leases: int = DEFAULT_MAX_CHANNELS,
+    ) -> None:
+        self.tier = tier
+        self.provider_address = provider_address
+        self.model_slot = model_slot
+        self.mock_mode = mock_mode
+        # A live gateway always checks the chain: without it, expiry would be judged by the mock ledger.
+        self.verify_onchain = (
+            lambda: not mock_mode() or verify_onchain() or env_flag("VAULT_VERIFY_ONCHAIN") is True
+        )
+        self.verifier = SorobanVaultVerifier(cache_ttl_sec=15.0)
+        self.leases: BoundedRegistry[Tuple[int, int, str], VaultLeaseSession] = BoundedRegistry(
+            max_entries=max_leases,
+            # A lease dropped before its deadline could be replayed from zero, or streamed after release.
+            can_evict=lambda _k, s: s.active_stream_id is None and time.monotonic() > s.evictable_after,
+        )
+
+    # -- Configuration ------------------------------------------------------
+
+    def contract_id(self) -> str:
+        return configured_vault_contract_id(self.mock_mode())
+
+    def lease_signer_pk_hex(self) -> str:
+        return os.environ.get("VAULT_LEASE_SIGNER_PK_HEX", "").strip().lower()
+
+    def info_fields(self) -> Dict[str, Any]:
+        contract_id, signer = self.contract_id(), self.lease_signer_pk_hex()
+        return {
+            "supports_vault": self.mock_mode() or bool(contract_id and signer),
+            "vault_contract_id": contract_id,
+            "lease_signer_pk_hex": signer,
+        }
+
+    def _domain(self) -> Dict[str, bytes]:
+        try:
+            contract_32 = decode_stellar_contract_id_32(self.contract_id())
+        except ValueError as exc:
+            raise VaultError(503, "vault_not_configured", "This gateway has no valid VAULT_CONTRACT_ID.") from exc
+        return {
+            "network_id_bytes": network_id_from_passphrase(configured_network_passphrase()),
+            "vault_contract_id_32": contract_32,
+        }
+
+    # -- Admission ----------------------------------------------------------
+
+    def check_ticket(self, lease: VaultLeasePayload) -> None:
+        """Verify that the Router issued this ticket for this gateway."""
+        domain = self._domain()
+        signers = {self.lease_signer_pk_hex(), os.environ.get("VAULT_PREV_LEASE_SIGNER_PK_HEX", "").strip().lower()}
+        signers.discard("")
+        if not signers:
+            raise VaultError(503, "vault_not_configured", "This gateway has no VAULT_LEASE_SIGNER_PK_HEX.")
+        if lease.tier != self.tier:
+            raise VaultError(
+                400, "vault_tier_mismatch", f"Lease tier ({lease.tier}) does not match gateway tier ({self.tier})."
+            )
+        if lease.vault_contract_id != self.contract_id():
+            raise VaultError(400, "vault_lease_invalid", "Lease is for a different vault contract.")
+        if lease.provider != self.provider_address():
+            raise VaultError(400, "vault_lease_invalid", "Lease provider does not match this gateway.")
+        try:
+            signer = parse_fixed_hex(lease.router_signer_pk_hex, 32, "router_signer_pk_hex")
+            sig = parse_fixed_hex(lease.router_sig_hex, 64, "router_sig_hex")
+        except ValueError as exc:
+            raise VaultError(400, "vault_lease_invalid", str(exc)) from exc
+        if signer.hex() not in signers:
+            raise VaultError(400, "vault_lease_invalid", "router_signer_pk_hex is not a trusted lease signer.")
+        if not verify_vault_lease(
+            signer,
+            sig,
+            **domain,
+            vault_id=lease.vault_id,
+            provider=lease.provider,
+            lease_id=lease.lease_id,
+            tier=lease.tier,
+            cap_stroops=lease.cap_stroops,
+            expiry_ledger=lease.expiry_ledger,
+        ):
+            raise VaultError(401, "invalid_router_signature", "Invalid Router signature on vault lease.")
+
+    def check_lease_onchain(self, lease: VaultLeasePayload, client_pk_hex: str) -> int:
+        """Check expiry and, in live mode, the vault itself. Blocking. Returns the current ledger."""
+        if not self.verify_onchain():
+            ledger = configured_mock_ledger()
+        else:
+            key = (lease.provider, lease.lease_id)
+            snapshot = self.verifier.get_snapshot(
+                vault_id=lease.vault_id, contract_id=lease.vault_contract_id, lease_keys=(key,)
+            )
+            check_vault_spendable(
+                snapshot.vault, client_pk_hex=client_pk_hex, provider=lease.provider, tier=lease.tier
+            )
+            if key in snapshot.claims:
+                raise VaultError(409, "lease_claimed", "This lease was already claimed on-chain. Request a new one.")
+            if snapshot.vault.available_balance < lease.cap_stroops:
+                raise VaultError(409, "insufficient_vault_balance", "Vault balance no longer covers this lease.")
+            ledger = snapshot.latest_ledger
+        if ledger > lease.expiry_ledger:
+            raise VaultError(400, "vault_lease_expired", f"Lease expired at ledger {lease.expiry_ledger}.")
+        return ledger
+
+    def _sessions(self, vault_id: int, lease_id: int) -> List[VaultLeaseSession]:
+        return [s for (vid, lid, _pk), s in self.leases.items() if (vid, lid) == (vault_id, lease_id)]
+
+    def _new_session(self, lease: VaultLeasePayload, client_pk: bytes, ledger: int) -> VaultLeaseSession:
+        grace = int(os.environ.get("VAULT_CLAIM_GRACE_LEDGERS", "").strip() or 60)
+        # Ledgers close in 5-6 s. Assume 8 s so a slow network cannot free the entry early.
+        ttl_sec = min((lease.expiry_ledger - ledger + grace) * 8.0, DEFAULT_STATE_TTL_SEC)
+        return VaultLeaseSession(lease, client_pk.hex(), client_pk, time.monotonic() + ttl_sec)
+
+    def _store(self, session: VaultLeaseSession) -> None:
+        self.leases[session.key] = session
+        if len(self.leases) > self.leases.max_entries:
+            self.leases.pop(session.key)
+            raise VaultError(503, "gateway_busy", "This gateway is tracking too many open leases.")
+
+    def admit(
+        self,
+        lease: VaultLeasePayload,
+        client_pk: bytes,
+        ledger: int,
+        *,
+        expected_prior_amount: Optional[int] = None,
+        prior_voucher: Optional[MppPriorVoucherPayload] = None,
+    ) -> VaultLeaseSession:
+        """Return the lease's rolling session, without storing a new one. Call `begin_turn` next."""
+        existing = self._sessions(lease.vault_id, lease.lease_id)
+        if any(s.client_ed25519_pk_hex != client_pk.hex() for s in existing):
+            raise VaultError(403, "client_key_mismatch", "This lease belongs to another client key.")
+        if any(s.frozen for s in existing):
+            raise VaultError(409, "lease_released", "This lease was released. Request a new one.")
+        session = self.leases.get((lease.vault_id, lease.lease_id, client_pk.hex()))
+        if session is None:
+            session = self._new_session(lease, client_pk, ledger)
+            if prior_voucher is not None:
+                self._restore(session, prior_voucher)
+        elif (lease.cap_stroops, lease.expiry_ledger) != (session.lease.cap_stroops, session.lease.expiry_ledger):
+            raise VaultError(400, "vault_lease_invalid", "Lease terms changed since its first turn.")
+        elif session.active_stream_id:
+            raise VaultError(
+                409, "lease_busy", "A turn is still streaming on this lease. Use a second lease for parallel chats."
+            )
+        if expected_prior_amount is not None and expected_prior_amount != session.cumulative_amount_delivered:
+            raise VaultError(
+                409, "lease_total_mismatch", "Lease total changed. Check the last receipt before continuing."
+            )
+        return session
+
+    def begin_turn(self, session: VaultLeaseSession) -> None:
+        if session.key not in self.leases:
+            self._store(session)
+
+    def _restore(self, session: VaultLeaseSession, prior: MppPriorVoucherPayload) -> None:
+        """Rehydrate lease totals after a gateway restart from the buyer's last final voucher."""
+        trace_root, response_hash, sig = self._parse_voucher_hex(prior)
+        if trace_root == _ZERO_HASH_32 or response_hash == _ZERO_HASH_32:
+            raise VaultError(400, "vault_voucher_invalid", "prior_voucher must be a final settlement voucher.")
+        if prior.cumulative_amount_stroops > session.lease.cap_stroops:
+            raise VaultError(400, "vault_voucher_invalid", "prior_voucher exceeds the lease cap.")
+        self._verify_voucher_sig(session, prior, trace_root, response_hash, sig)
+        tokens = prior.cumulative_tokens or 0
+        session.cumulative_tokens_delivered = session.last_voucher_tokens = tokens
+        session.cumulative_amount_delivered = session.last_voucher_amount = prior.cumulative_amount_stroops
+        session.last_voucher_seq = prior.voucher_seq
+        session.turn_count = 1
+        session.latest_voucher = session.latest_settlement_voucher = {
+            "stream_id": "restored-prior-voucher",
+            "vault_id": session.lease.vault_id,
+            "lease_id": session.lease.lease_id,
+            "model_slot": self.model_slot(),
+            "voucher_seq": prior.voucher_seq,
+            "cumulative_tokens": tokens,
+            "cumulative_amount_stroops": prior.cumulative_amount_stroops,
+            "verified_ed25519": True,
+            "is_final_settlement_voucher": True,
+            "trace_root_hex": trace_root.hex(),
+            "response_hash_hex": response_hash.hex(),
+            "client_sig_hex": sig.hex(),
+        }
+
+    # -- Vouchers -----------------------------------------------------------
+
+    @staticmethod
+    def _parse_voucher_hex(voucher: Any) -> Tuple[bytes, bytes, bytes]:
+        try:
+            return (
+                parse_fixed_hex(voucher.trace_root_hex, 32, "trace_root_hex"),
+                parse_fixed_hex(voucher.response_hash_hex, 32, "response_hash_hex"),
+                parse_fixed_hex(voucher.client_sig_hex, 64, "client_sig_hex"),
+            )
+        except ValueError as exc:
+            raise VaultError(400, "vault_voucher_invalid", str(exc)) from exc
+
+    def _verify_voucher_sig(
+        self, session: VaultLeaseSession, voucher: Any, trace_root: bytes, response_hash: bytes, sig: bytes
+    ) -> None:
+        if voucher.model_slot is not None and voucher.model_slot != self.model_slot():
+            raise VaultError(400, "vault_voucher_invalid", "Voucher model_slot does not match this gateway.")
+        if not verify_vault_voucher(
+            session.client_ed25519_pk_bytes,
+            sig,
+            **self._domain(),
+            vault_id=session.lease.vault_id,
+            provider=session.lease.provider,
+            lease_id=session.lease.lease_id,
+            tier=self.tier,
+            model_slot=self.model_slot(),
+            voucher_seq=voucher.voucher_seq,
+            cumulative_amount=voucher.cumulative_amount_stroops,
+            trace_root_bytes=trace_root,
+            response_hash_bytes=response_hash,
+        ):
+            raise VaultError(401, "invalid_voucher_signature", "Invalid Ed25519 vault voucher signature.")
+
+    def accept_voucher(self, state: Any, req: MppVoucherRequest) -> Dict[str, Any]:
+        """Verify and record a `STARCAST_VLT_VC1` voucher for the stream `state` of either gateway."""
+
+        def reject(detail: str) -> VaultError:
+            return VaultError(400, "vault_voucher_invalid", detail)
+
+        session = state.channel
+        if not isinstance(session, VaultLeaseSession) or session.key[:2] != (req.vault_id, req.lease_id):
+            raise reject("stream_id does not belong to this vault lease")
+        if req.stream_id != session.stream_ids[-1]:
+            raise reject("Cannot submit voucher for a superseded stream_id")
+        trace_root, response_hash, sig = self._parse_voucher_hex(req)
+
+        amount = req.cumulative_amount_stroops
+        if amount > session.lease.cap_stroops:
+            raise reject("cumulative_amount_stroops exceeds the lease cap")
+        if amount > session.cumulative_amount_delivered:
+            raise reject("Voucher exceeds delivered spend")
+        turn_tokens, remainder = divmod(amount - state.prior_amount, state.price_per_token_stroops)
+        if amount == 0 or turn_tokens < 0 or remainder:
+            raise reject("cumulative_amount_stroops must equal the lease total of a delivered token")
+        tokens = state.prior_channel_tokens + turn_tokens
+        if req.cumulative_tokens is not None and req.cumulative_tokens != tokens:
+            raise reject("cumulative_tokens does not match cumulative_amount_stroops")
+
+        is_final = trace_root != _ZERO_HASH_32 or response_hash != _ZERO_HASH_32
+        if is_final:
+            if state.receipt is None:
+                raise reject("Final settlement voucher submitted before turn receipt is ready")
+            if trace_root.hex() != state.receipt["trace_root"]:
+                raise reject("Final voucher trace_root_hex does not match turn receipt")
+            if response_hash.hex() != state.receipt["response_hash"]:
+                raise reject("Final voucher response_hash_hex does not match turn receipt")
+            if amount != state.receipt["cumulative_amount_stroops"]:
+                raise reject("Final voucher cumulative_amount_stroops does not match turn receipt")
+
+        self._verify_voucher_sig(session, req, trace_root, response_hash, sig)
+        if req.voucher_seq <= session.last_voucher_seq:
+            raise reject("Non-monotonic voucher_seq")
+        if amount < session.last_voucher_amount:
+            raise reject("Cumulative amount must be non-decreasing")
+
+        ack = {
+            "stream_id": req.stream_id,
+            "vault_id": session.lease.vault_id,
+            "lease_id": session.lease.lease_id,
+            "model_slot": self.model_slot(),
+            "voucher_seq": req.voucher_seq,
+            "cumulative_tokens": tokens,
+            "cumulative_amount_stroops": amount,
+            "verified_ed25519": True,
+            "is_final_settlement_voucher": is_final,
+            **session.status_fields(),
+        }
+        record = {
+            **ack,
+            "trace_root_hex": trace_root.hex(),
+            "response_hash_hex": response_hash.hex(),
+            "client_sig_hex": sig.hex(),
+        }
+        session.last_voucher_seq = req.voucher_seq
+        session.last_voucher_tokens = tokens
+        session.last_voucher_amount = amount
+        session.latest_voucher = state.latest_voucher = record
+        if is_final:
+            session.latest_settlement_voucher = record
+        for published in (state.receipt, getattr(state, "dispute_bundle", None)):
+            if published is not None:
+                published["latest_voucher"] = record
+        if session.active_stream_id == req.stream_id:
+            state.pending_voucher_acks.append(ack)
+            state.voucher_event.set()
+        return ack
+
+    # -- Release ------------------------------------------------------------
+
+    def _release_seed(self) -> bytes:
+        raw = os.environ.get("VAULT_PROVIDER_SIGNER_SECRET_HEX", "").strip()
+        if not raw:
+            if self.mock_mode():
+                return MOCK_PROVIDER_RELEASE_SEED
+            raise VaultError(503, "vault_not_configured", "This gateway has no VAULT_PROVIDER_SIGNER_SECRET_HEX.")
+        try:
+            seed = parse_ed25519_seed(raw, "VAULT_PROVIDER_SIGNER_SECRET_HEX")
+        except ValueError as exc:
+            raise VaultError(503, "vault_not_configured", str(exc)) from exc
+        provider = self.provider_address()
+        if (
+            not self.mock_mode()
+            and provider.startswith("G")
+            and ed25519_public_key(seed) != decode_ed25519_address(provider)
+        ):
+            raise VaultError(503, "vault_not_configured", "The release signing key is not this provider's key.")
+        return seed
+
+    def authorize_release(
+        self, headers: Mapping[str, str], method: str, path: str, body: bytes, client_pk_hex: str
+    ) -> bool:
+        """Authenticate a release. Returns True for the Coordinator, False for the vault's client."""
+        authorization = headers.get("authorization") or ""
+        if authorization:
+            token = os.environ.get("VAULT_COORDINATOR_TOKEN", "").strip()
+            if token and hmac.compare_digest(authorization.encode("utf-8"), f"Bearer {token}".encode("utf-8")):
+                return True
+            raise VaultError(401, "vault_auth_invalid", "Invalid Coordinator token.")
+        if verify_vault_auth_headers(headers, method, path, body) != client_pk_hex:
+            raise VaultError(403, "client_key_mismatch", "Request signer does not match client_ed25519_pk_hex.")
+        return False
+
+    def check_unseen_release(self, req: VaultLeaseReleaseRequest, client_pk_hex: str, trusted: bool) -> int:
+        """Validate the release of a lease this gateway has never streamed on. Blocking.
+
+        Without the ticket a buyer could collect zero-spend releases for lease ids that are not
+        issued yet and use them later to free headroom twice.
+        """
+        lease = req.vault_lease
+        if lease is None or (lease.vault_id, lease.lease_id) != (req.vault_id, req.lease_id):
+            raise VaultError(
+                404, "lease_not_found", "This gateway has not served this lease. Send its ticket as vault_lease."
+            )
+        self.check_ticket(lease)
+        if not self.verify_onchain():
+            return configured_mock_ledger()
+        snapshot = self.verifier.get_snapshot(vault_id=lease.vault_id, contract_id=lease.vault_contract_id)
+        if not trusted:
+            check_vault_owner(snapshot.vault, client_pk_hex)
+        return snapshot.latest_ledger
+
+    def is_known(self, vault_id: int, lease_id: int) -> bool:
+        return bool(self._sessions(vault_id, lease_id))
+
+    def release(
+        self, req: VaultLeaseReleaseRequest, client_pk: bytes, ledger: Optional[int]
+    ) -> Tuple[VaultLeaseSession, Dict[str, Any]]:
+        """Freeze the lease and sign `STARCAST_VLT_RL1` for the spend delivered so far. Idempotent.
+
+        Signing delivered rather than vouchered spend leaves room for the last turn's final voucher.
+        """
+        seed = self._release_seed()
+        sessions = self._sessions(req.vault_id, req.lease_id)
+        if any(s.client_ed25519_pk_hex != client_pk.hex() for s in sessions):
+            raise VaultError(403, "client_key_mismatch", "This lease belongs to another client key.")
+        if sessions:
+            session = sessions[0]
+        elif req.vault_lease is not None and ledger is not None:
+            session = self._new_session(req.vault_lease, client_pk, ledger)
+            self._store(session)
+        else:
+            raise VaultError(404, "lease_not_found", "This gateway has not served this lease.")
+        session.frozen = True
+        provider = session.lease.provider
+        final_amount = session.cumulative_amount_delivered
+        signature = sign_vault_release(
+            seed,
+            **self._domain(),
+            vault_id=req.vault_id,
+            provider=provider,
+            lease_id=req.lease_id,
+            final_amount_stroops=final_amount,
+        )
+        return session, {
+            "vault_id": req.vault_id,
+            "provider": provider,
+            "lease_id": req.lease_id,
+            "final_amount_stroops": final_amount,
+            "provider_ed25519_pk_hex": ed25519_public_key(seed).hex(),
+            "release_sig_hex": signature.hex(),
+        }
 
 
 # ---------------------------------------------------------------------------

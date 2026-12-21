@@ -173,6 +173,15 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
   const urlVault = params.get("vault");
   if (isValidContractId(urlVault)) add("vaultId", urlVault.trim());
 
+  // `vault` above is the archived GuardedVault; the payment vault has its own parameters.
+  const urlMppVault = params.get("mppVault");
+  if (isValidContractId(urlMppVault)) add("mppVaultId", urlMppVault.trim());
+
+  const urlCoordinator = params.get("coordinator");
+  if (isValidEndpointUrl(urlCoordinator)) {
+    add("vaultCoordinatorUrl", normalizeWorkerUrl(urlCoordinator));
+  }
+
   const urlJudge = params.get("judge");
   if (isValidContractId(urlJudge)) add("opmlJudgeId", urlJudge.trim());
 
@@ -203,17 +212,22 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
     add("tinystoryCartridgeId", parsedTinystory);
   }
 
-  let nonLoopbackWorkerOverride = false;
-  if (fields.opmlWorkerUrl && fields.opmlWorkerUrl !== DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl) {
+  const isRemoteUrl = (url: string) => {
     try {
-      nonLoopbackWorkerOverride = !isLoopbackHost(new URL(fields.opmlWorkerUrl).hostname);
+      return !isLoopbackHost(new URL(url).hostname);
     } catch {
-      nonLoopbackWorkerOverride = true;
+      return true;
     }
-  }
+  };
+  const nonLoopbackWorkerOverride =
+    !!fields.opmlWorkerUrl &&
+    fields.opmlWorkerUrl !== DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl &&
+    isRemoteUrl(fields.opmlWorkerUrl);
 
   const hasUntrustedOverride =
     nonLoopbackWorkerOverride ||
+    fields.mppVaultId !== undefined ||
+    (fields.vaultCoordinatorUrl !== undefined && isRemoteUrl(fields.vaultCoordinatorUrl)) ||
     (fields.rpcUrl !== undefined && fields.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl) ||
     (fields.mppChannelId !== undefined &&
       fields.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId) ||
@@ -307,6 +321,10 @@ export function loadStoredContractConfig(): ContractConfig {
       stored.tinystoryCartridgeId > 0
         ? stored.tinystoryCartridgeId
         : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
+    ...(isValidContractId(stored.mppVaultId) ? { mppVaultId: stored.mppVaultId.trim() } : {}),
+    ...(isValidEndpointUrl(stored.vaultCoordinatorUrl)
+      ? { vaultCoordinatorUrl: normalizeWorkerUrl(stored.vaultCoordinatorUrl) }
+      : {}),
   };
 }
 
@@ -387,6 +405,11 @@ export function stellarExpertAccountUrl(address: string): string {
 export function truncateId(id: string, head = 6, tail = 6): string {
   if (id.length <= head + tail + 3) return id;
   return `${id.slice(0, head)}...${id.slice(-tail)}`;
+}
+
+/** XLM without trailing zeros, for amounts that people chose or compare. */
+export function amount(stroops: bigint): string {
+  return formatStroopsToXlm(stroops).replace(/\.?0+$/, "");
 }
 
 export function formatStroopsToXlm(stroops: string | bigint | number): string {

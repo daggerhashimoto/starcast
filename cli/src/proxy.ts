@@ -1,18 +1,17 @@
 /**
- * Drop-in OpenAI-compatible local HTTP/SSE proxy backed by a single Stellar Protocol 30
- * MPP payment channel (`starcast proxy`).
+ * Drop-in OpenAI-compatible local HTTP/SSE proxy (`starcast proxy`). It pays from a single Stellar
+ * Protocol 30 MPP payment channel, or with `--vault` from one vault across many hosts.
  *
  * Exposes:
  *   - GET  /v1/models
  *   - POST /v1/chat/completions  (`stream: true` SSE chunks AND `stream: false` JSON)
  *   - GET  /health, GET /v1/mpp/status
- *   - POST /v1/mpp/topup
- *   - POST /v1/mpp/dispute
- *   - POST /v1/mpp/reconcile
- *   - POST /v1/mpp/close
+ *   - Channel: POST /v1/mpp/topup, /v1/mpp/dispute, /v1/mpp/reconcile, /v1/mpp/close
+ *   - Vault:   GET /v1/mpp/vault, POST /v1/mpp/vault/topup, /v1/mpp/vault/withdraw
  *
- * Every route can spend the channel deposit, so requests from other websites are refused, and a
- * non-loopback `host` needs an API key.
+ * Every route can spend the user's deposit, so requests from other websites are refused, and a
+ * non-loopback `host` needs an API key. Both modes run behind the same checks in
+ * `startProxyServer`, and only supply a `ProxyBackend`.
  */
 
 import crypto from "node:crypto";
@@ -26,8 +25,10 @@ import {
 } from "./config.js";
 import {
   MppStreamRejectedError,
+  type MppAdvertisedModel,
   type MppBedrockUsage,
   type MppChatMessage,
+  type MppProviderInfo,
   type MppToolCall,
   type MppToolChoice,
   type MppToolDefinition,
@@ -42,10 +43,21 @@ import {
   TamperedTurnError,
   TopUpSyncError,
   VoucherIntegrityError,
+  type RecordedTurn,
   type SessionInitOptions,
+  type SessionTurnCallbacks,
+  type SessionTurnRequest,
+  type SessionTurnResult,
 } from "./session.js";
+import {
+  MppVaultSession,
+  VaultError,
+  isCoordinatorUnreachable,
+  lockedLeaseJson,
+  type VaultSessionOptions,
+} from "./vault.js";
 
-export interface ProxyServerOptions extends SessionInitOptions {
+export interface ProxyHttpOptions {
   host?: string;
   port?: number;
   /** Require `Authorization: Bearer <apiKey>` on every request. */
@@ -54,10 +66,20 @@ export interface ProxyServerOptions extends SessionInitOptions {
   allowedOrigins?: string[];
   /** Allow clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive`. */
   allowClientPrivacyOverride?: boolean;
-  /** Allow `POST /v1/mpp/topup` without `--api-key` on loopback (disabled by default to protect wallet funds). */
+  /** Allow top-up requests without `--api-key` on loopback (disabled by default to protect wallet funds). */
   allowUnauthenticatedTopUp?: boolean;
-  /** Maximum XLM permitted in a single `POST /v1/mpp/topup` request (default: 10 XLM). */
+  /** Maximum XLM permitted in a single top-up request (default: 10 XLM). */
   maxTopUpXlm?: number;
+  /** Fund the channel or vault at startup instead of on the first message. */
+  eagerOpen?: boolean;
+  logger?: (line: string) => void;
+}
+
+export interface ProxyServerOptions extends SessionInitOptions, ProxyHttpOptions {}
+
+export interface VaultProxyServerOptions extends VaultSessionOptions, ProxyHttpOptions {
+  /** Allow `POST /v1/mpp/vault/withdraw` without `--api-key` on loopback. */
+  allowUnauthenticatedWithdraw?: boolean;
 }
 
 /** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */
@@ -548,9 +570,44 @@ function parseMaxTokens(val: unknown, fieldName: string, cap: number): number | 
   return Math.min(val, cap);
 }
 
+/** A Coordinator's own HTTP status is not passed on: its 401 is not a wrong key for this proxy. */
+function sendVaultError(res: ServerResponse, err: VaultError): void {
+  const extra = Object.fromEntries(
+    ["available_stroops", "retry_after_ledger", "tx_hash"]
+      .filter((key) => err.details[key] !== undefined)
+      .map((key) => [key, err.details[key]]),
+  );
+  if (
+    isCoordinatorUnreachable(err) ||
+    err.code === "coordinator_busy" ||
+    err.code === "vault_rpc_unavailable"
+  ) {
+    sendOpenAiError(res, 503, err.message, "server_error", err.code, extra);
+    return;
+  }
+  switch (err.code) {
+    case "vault_budget_exhausted":
+    case "insufficient_vault_balance":
+      sendOpenAiError(res, 402, err.message, "insufficient_vault_budget", err.code, extra);
+      return;
+    case "vault_not_open":
+    case "vault_not_active":
+    case "vault_tx_pending":
+    case "vault_session_closed":
+    case "vault_lock_lost":
+    case "withdraw_in_progress":
+      sendOpenAiError(res, 409, err.message, "conflict_error", err.code, extra);
+      return;
+    default:
+      sendOpenAiError(res, 502, err.message, "upstream_error", err.code, extra);
+  }
+}
+
 function sendTurnError(res: ServerResponse, err: unknown): void {
   const message = err instanceof Error ? err.message : String(err);
-  if (err instanceof SessionClosedError) {
+  if (err instanceof VaultError) {
+    sendVaultError(res, err);
+  } else if (err instanceof SessionClosedError) {
     sendOpenAiError(res, 409, message, "conflict_error", "channel_closed");
   } else if (err instanceof ChannelExpiredError) {
     sendOpenAiError(res, 402, message, "insufficient_channel_budget", "channel_expired");
@@ -628,27 +685,721 @@ function buildOpenAiUsage(
   return usage;
 }
 
-export interface RunningStarcastProxy {
+/** Where one chat request goes. */
+interface ProxyRoute {
+  /** Model name for `runTurn`; undefined means the default. */
+  model: string | undefined;
+  modelId: string;
+  maxOutputTokens: number;
+  sseHeaders: () => Record<string, string>;
+}
+
+interface ProxyTurnResult extends Omit<SessionTurnResult, "turn"> {
+  turn: Pick<
+    RecordedTurn,
+    "turnIndex" | "streamId" | "turnTokens" | "traceRoot" | "responseHash" | "tokPerSec" | "finishReason"
+  >;
+  /** What paid for the turn, for the log. */
+  account: string;
+  totalTokens: number;
+  spentStroops: bigint;
+  /** Payment details for the `starcast` field of the reply. */
+  payment: Record<string, unknown>;
+}
+
+/** What a payment mode supplies. `startProxyServer` does everything else. */
+interface ProxyBackend {
+  startingMessage: string;
+  defaultMaxTokens: number;
+  status: () => unknown;
+  models: (created: number) => Record<string, unknown>[];
+  /** Pick the host and model for a request, or throw. */
+  route: (model: string | undefined) => ProxyRoute;
+  runTurn: (req: SessionTurnRequest, callbacks?: SessionTurnCallbacks) => Promise<ProxyTurnResult>;
+  /** Handle a route that only this mode has. False if there is no such route. */
+  handle: (
+    method: string,
+    urlPath: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ) => Promise<boolean>;
+  ensureOpen: () => Promise<unknown>;
+  cancelActiveTurns: () => void;
+  close: () => Promise<void>;
+  retire: () => void;
+}
+
+/** Who may move wallet funds through the proxy. */
+interface ProxyPolicy {
+  authenticated: boolean;
+  allowUnauthenticatedTopUp: boolean;
+  maxTopUpStroops: bigint;
+}
+
+/** Answer 403 and return true if this proxy does not take top-ups. */
+function refuseTopUp(res: ServerResponse, policy: ProxyPolicy, urlPath: string): boolean {
+  if (policy.authenticated || policy.allowUnauthenticatedTopUp) return false;
+  sendOpenAiError(
+    res,
+    403,
+    `POST ${urlPath} can spend XLM directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.`,
+    "permission_error",
+    "topup_requires_auth",
+  );
+  return true;
+}
+
+/** Answer 400 and return true if a top-up is missing its amount or is above the cap. */
+function refuseTopUpAmount(
+  res: ServerResponse,
+  policy: ProxyPolicy,
+  extraXlm: number | string | undefined,
+): extraXlm is undefined {
+  if (extraXlm === undefined) {
+    sendOpenAiError(
+      res,
+      400,
+      "Missing required field 'extra_xlm'.",
+      "invalid_request_error",
+      "missing_extra_xlm",
+    );
+    return true;
+  }
+  const requestedStroops = xlmToStroops(extraXlm);
+  if (requestedStroops <= policy.maxTopUpStroops) return false;
+  sendOpenAiError(
+    res,
+    400,
+    `Requested top-up (${formatStroopsToXlm(requestedStroops)} XLM) exceeds configured --max-topup-xlm cap (${formatStroopsToXlm(policy.maxTopUpStroops)} XLM).`,
+    "invalid_request_error",
+    "topup_limit_exceeded",
+  );
+  return true;
+}
+
+function turnMeta(turnRes: ProxyTurnResult, responseModel: string): Record<string, unknown> {
+  return {
+    ...turnRes.payment,
+    stream_id: turnRes.turn.streamId,
+    turn_index: turnRes.turn.turnIndex,
+    model_id: responseModel,
+    ...(turnRes.receipt.bedrock_model_id
+      ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
+      : {}),
+    ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
+    trace_root: turnRes.turn.traceRoot,
+  };
+}
+
+const STARCAST_MODEL_ALIAS = { id: "starcast", object: "model", owned_by: "starcast-stellar-mpp" };
+
+/** `/v1/models` entries for one provider. `terms` says how its models are paid for. */
+function modelEntries(
+  created: number,
+  provider: {
+    info: MppProviderInfo;
+    modelId: string;
+    modelSlot: number;
+    weightsRoot: string;
+    verificationMode: string;
+    isUnverifiedRelay: boolean;
+    pricePerTokenStroops: bigint;
+  },
+  terms: Record<string, unknown>,
+): Record<string, unknown>[] {
+  const { info } = provider;
+  const model = { model_slot: provider.modelSlot, weights_root: provider.weightsRoot };
+  if (!info.models?.length) {
+    return [
+      {
+        id: provider.modelId,
+        object: "model",
+        created,
+        owned_by: "starcast-stellar-mpp",
+        starcast: {
+          ...model,
+          price_per_token_stroops: Number(provider.pricePerTokenStroops),
+          ...terms,
+        },
+      },
+    ];
+  }
+  return info.models.map((m: MppAdvertisedModel) => ({
+    id: m.id,
+    object: "model",
+    created,
+    owned_by: m.provider
+      ? `starcast-bedrock-${m.provider.toLowerCase().replace(/\s+/g, "-")}`
+      : "starcast-stellar-mpp",
+    starcast: {
+      ...model,
+      verification_mode: m.verification_mode ?? provider.verificationMode,
+      privacy_tier: info.privacy_tier,
+      supports_opml_dispute: !provider.isUnverifiedRelay,
+      ...(m.bedrock_model_id ? { bedrock_model_id: m.bedrock_model_id } : {}),
+      ...(m.region || info.bedrock_region ? { bedrock_region: m.region ?? info.bedrock_region } : {}),
+      ...(m.access_type ? { access_type: m.access_type } : {}),
+      ...(m.max_context_tokens ? { max_context_tokens: m.max_context_tokens } : {}),
+      ...(m.max_output_tokens ? { max_output_tokens: m.max_output_tokens } : {}),
+      ...(m.supports_prompt_caching !== undefined
+        ? { supports_prompt_caching: m.supports_prompt_caching }
+        : {}),
+      price_per_token_stroops: m.price_per_token_stroops ?? Number(provider.pricePerTokenStroops),
+      ...terms,
+    },
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Payment channel mode
+// ---------------------------------------------------------------------------
+
+function channelBackend(
+  session: MppChannelSession,
+  policy: ProxyPolicy,
+  log: (line: string) => void,
+): ProxyBackend {
+  const handle: ProxyBackend["handle"] = async (method, urlPath, req, res) => {
+    if (method === "POST" && urlPath === "/v1/mpp/topup") {
+      if (refuseTopUp(res, policy, urlPath)) return true;
+      try {
+        const body = (await readJsonBody(req)) as {
+          extra_xlm?: number | string;
+          sync_only?: boolean;
+          operation_id?: string;
+        };
+        const syncOnly = Boolean(body.sync_only);
+        const operationId =
+          typeof body.operation_id === "string" && body.operation_id.trim().length > 0
+            ? body.operation_id.trim()
+            : undefined;
+        if (!syncOnly && body.extra_xlm === undefined) {
+          sendOpenAiError(
+            res,
+            400,
+            "Missing required field 'extra_xlm' (or set 'sync_only': true to retry a confirmed top-up sync).",
+            "invalid_request_error",
+            "missing_extra_xlm",
+          );
+          return true;
+        }
+        if (!syncOnly && refuseTopUpAmount(res, policy, body.extra_xlm)) return true;
+        const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
+        sendJson(res, 200, {
+          ok: true,
+          channel_id: Number(topup.channelId),
+          extra_stroops: Number(topup.extraStroops),
+          deposit_stroops: Number(topup.newDepositStroops),
+          deposit_xlm: formatStroopsToXlm(topup.newDepositStroops),
+          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
+          tx_hash: topup.txHash,
+          gateway_synced: topup.gatewaySynced,
+          retried_sync_only: topup.retriedSyncOnly,
+        });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return true;
+        }
+        if (err instanceof SessionClosedError) {
+          sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
+          return true;
+        }
+        if (err instanceof TopUpSyncError) {
+          sendOpenAiError(res, 502, err.message, "upstream_sync_error", "topup_sync_failed", {
+            tx_hash: err.txHash,
+            tx_confirmed: err.txConfirmed,
+            ...(err.confirmedDepositStroops !== null
+              ? {
+                  confirmed_deposit_stroops: Number(err.confirmedDepositStroops),
+                  confirmed_deposit_xlm: formatStroopsToXlm(err.confirmedDepositStroops),
+                }
+              : {
+                  expected_deposit_stroops: Number(err.expectedDepositStroops),
+                  expected_deposit_xlm: formatStroopsToXlm(err.expectedDepositStroops),
+                }),
+          });
+          return true;
+        }
+        sendOpenAiError(
+          res,
+          400,
+          err instanceof Error ? err.message : String(err),
+          "invalid_request_error",
+          "topup_failed",
+        );
+      }
+      return true;
+    }
+
+    if (method === "POST" && urlPath === "/v1/mpp/dispute") {
+      try {
+        const body = (await readJsonBody(req)) as { turn_index?: number };
+        const result = await session.disputeTurn(body.turn_index);
+        sendJson(res, 200, {
+          ok: true,
+          disputed: result.disputed,
+          discrepancy_found: result.discrepancyFound,
+          reason: result.reason ?? null,
+          turn_index: result.turnIndex,
+          stream_id: result.streamId,
+          dry_run: result.dryRun,
+          awaiting_provider_commit: Boolean(result.awaitingProviderCommit),
+          converged_layer: result.convergedLayer,
+          rounds: result.rounds,
+          job_id: result.jobId !== undefined ? Number(result.jobId) : null,
+          slash_tx_hash: result.slashTxHash ?? null,
+          settle_tx_hash: result.settleTxHash ?? null,
+          settled_status: result.settledChannel?.status ?? null,
+          claimed_y_q10: result.bundle.claimed_y_q10,
+          computed_y_q10: result.bundle.computed_y_q10,
+        });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return true;
+        }
+        if (err instanceof SessionClosedError) {
+          sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
+          return true;
+        }
+        sendOpenAiError(
+          res,
+          400,
+          err instanceof Error ? err.message : String(err),
+          "invalid_request_error",
+          "dispute_failed",
+          session.activeDisputeJobId !== null
+            ? { active_dispute_job_id: Number(session.activeDisputeJobId) }
+            : undefined,
+        );
+      }
+      return true;
+    }
+
+    if (method === "POST" && urlPath === "/v1/mpp/reconcile") {
+      try {
+        const body = (await readJsonBody(req)) as { accept_tokens?: number };
+        await session.reconcileUsage(body.accept_tokens);
+        sendJson(res, 200, session.getStatusSnapshot());
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return true;
+        }
+        sendOpenAiError(
+          res,
+          409,
+          err instanceof Error ? err.message : String(err),
+          "conflict_error",
+          "reconcile_failed",
+        );
+      }
+      return true;
+    }
+
+    if (method === "POST" && urlPath === "/v1/mpp/close") {
+      try {
+        const body = (await readJsonBody(req)) as {
+          accept_tampered?: boolean;
+          unilateral_relay?: boolean;
+        };
+        const closed = await session.close({
+          acceptTampered: body.accept_tampered === true,
+          unilateralRelay: body.unilateral_relay === true,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          already_closed: closed.alreadyClosed,
+          settled_on_chain: closed.settledOnChain,
+          settlement_state: closed.settlementState,
+          channel_id: closed.channelId !== null ? Number(closed.channelId) : null,
+          cumulative_tokens: Number(closed.cumulativeTokens),
+          usage_xlm: formatStroopsToXlm(closed.usageAmountStroops),
+          settled_paid_xlm:
+            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
+          settled_refund_xlm:
+            closed.settledRefundStroops !== null
+              ? formatStroopsToXlm(closed.settledRefundStroops)
+              : null,
+          spent_xlm:
+            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
+          refund_xlm:
+            closed.settledRefundStroops !== null
+              ? formatStroopsToXlm(closed.settledRefundStroops)
+              : null,
+          expected_spent_xlm: formatStroopsToXlm(closed.expectedSpentStroops),
+          expected_refund_xlm: formatStroopsToXlm(closed.expectedRefundStroops),
+          expiry_ledger: closed.expiryLedger,
+          cooperative_close_tx_hash: closed.cooperativeCloseTxHash ?? null,
+          settlement_tx_hash: closed.settlementTxHash ?? null,
+          note: closed.note,
+        });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendPayloadTooLarge(req, res, err);
+          return true;
+        }
+        if (err instanceof TamperedTurnError) {
+          sendOpenAiError(res, 409, err.message, "conflict_error", "tampered_turn", {
+            turn_indexes: err.turnIndexes,
+          });
+          return true;
+        }
+        const snap = session.getStatusSnapshot();
+        const extra: Record<string, unknown> = {};
+        if (snap.pending_open_tx !== null) {
+          extra.pending_open_tx = snap.pending_open_tx;
+        }
+        if (snap.unreconciled_voucher_seq !== null) {
+          extra.unreconciled_voucher_seq = snap.unreconciled_voucher_seq;
+          extra.unreconciled_tokens = snap.unreconciled_tokens;
+          extra.unreconciled_xlm = snap.unreconciled_xlm;
+        }
+        if (snap.active_dispute_job_id !== null) {
+          extra.active_dispute_job_id = snap.active_dispute_job_id;
+        }
+        sendOpenAiError(
+          res,
+          500,
+          err instanceof Error ? err.message : String(err),
+          "server_error",
+          "close_failed",
+          Object.keys(extra).length > 0 ? extra : undefined,
+        );
+      }
+      return true;
+    }
+
+    return false;
+  };
+
+  return {
+    startingMessage: "Starcast proxy is starting and opening its MPP channel.",
+    defaultMaxTokens: session.defaultMaxTokens,
+    status: () => session.getStatusSnapshot(),
+    models: (created) =>
+      modelEntries(
+        created,
+        {
+          info: session.providerInfo,
+          modelId: session.modelId,
+          modelSlot: session.modelSlot,
+          weightsRoot: session.weightsRoot,
+          verificationMode: session.verificationMode,
+          isUnverifiedRelay: session.isUnverifiedRelay,
+          pricePerTokenStroops: session.pricePerTokenStroops,
+        },
+        {
+          channel_contract_id: session.stellar.config.mppChannelId,
+          opml_judge_id: session.stellar.config.opmlJudgeV2Id,
+        },
+      ),
+    route: (requested) => {
+      const name = requested?.trim();
+      // A single-model provider serves its one model whatever name the client sends.
+      const model =
+        session.providerInfo.models?.length && name && name.toLowerCase() !== "starcast"
+          ? name
+          : undefined;
+      return {
+        model,
+        modelId: model ?? session.modelId,
+        maxOutputTokens: session.getModelMaxOutputTokens(model),
+        sseHeaders: () => ({
+          "X-Starcast-Channel-Id": String(session.channelId),
+          "X-Starcast-Model-Slot": String(session.modelSlot),
+        }),
+      };
+    },
+    runTurn: async (req, callbacks) => {
+      const turnRes = await session.runTurn(req, callbacks);
+      const { turn } = turnRes;
+      return {
+        ...turnRes,
+        account: `ch=#${session.channelId}`,
+        totalTokens: turn.cumulativeTokens,
+        spentStroops: turn.cumulativeAmountStroops,
+        payment: {
+          channel_id: Number(session.channelId),
+          verification_mode: session.verificationMode,
+          voucher_seq: Number(turn.finalVoucher.voucherSeq),
+          cumulative_tokens: turn.cumulativeTokens,
+          spent_xlm: formatStroopsToXlm(turn.cumulativeAmountStroops),
+          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
+          tampered: turn.tampered,
+        },
+      };
+    },
+    handle,
+    ensureOpen: () => session.ensureOpen(),
+    cancelActiveTurns: () => session.cancelActiveTurn(),
+    close: async () => {
+      try {
+        const closed = await session.close();
+        if (closed.settlementTxHash && closed.settledPaidStroops !== null && closed.settledRefundStroops !== null) {
+          log(
+            `[proxy] Settled channel #${closed.channelId} (${closed.settlementState}): paid ${formatStroopsToXlm(closed.settledPaidStroops)} XLM, refunded ${formatStroopsToXlm(closed.settledRefundStroops)} XLM | ${txExplorerUrl(closed.settlementTxHash)}`,
+          );
+        } else if (
+          closed.settlementState === "pending_provider_close" ||
+          closed.settlementState === "closing_pending"
+        ) {
+          log(
+            `[proxy] Local shutdown complete (${closed.settlementState}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, expected refund ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM | ${closed.note}`,
+          );
+        } else {
+          log(
+            `[proxy] Shutdown complete (${closed.note}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, remaining ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM`,
+          );
+        }
+      } catch (err) {
+        log(`[proxy] Warning during channel close: ${err instanceof Error ? err.message : String(err)}`);
+        if (session.channelId !== null) {
+          log(
+            `[proxy] Channel #${session.channelId} is still open and its records are saved. To act on it, restart with the same options plus --resume-channel ${session.channelId} --eager-open.`,
+          );
+        }
+      }
+    },
+    retire: () => session.retire(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Vault mode
+// ---------------------------------------------------------------------------
+
+function vaultBackend(
+  session: MppVaultSession,
+  policy: ProxyPolicy & { allowUnauthenticatedWithdraw: boolean },
+  log: (line: string) => void,
+): ProxyBackend {
+  /** Run a vault route and answer with its result, or with the error it threw. */
+  const respond = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    failureCode: string,
+    work: () => Promise<Record<string, unknown> | null>,
+  ): Promise<true> => {
+    try {
+      const body = await work();
+      if (body) sendJson(res, 200, body);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) sendPayloadTooLarge(req, res, err);
+      else if (err instanceof VaultError) sendVaultError(res, err);
+      else {
+        const message = err instanceof Error ? err.message : String(err);
+        sendOpenAiError(res, 400, message, "invalid_request_error", failureCode);
+      }
+    }
+    return true;
+  };
+
+  return {
+    startingMessage: "Starcast proxy is starting and opening its vault.",
+    defaultMaxTokens: session.defaultMaxTokens,
+    status: () => session.snapshot(),
+    models: (created) => {
+      const byId = new Map<unknown, Record<string, unknown>>();
+      for (const host of session.hosts) {
+        const entries = modelEntries(
+          created,
+          {
+            info: host.info,
+            modelId: host.info.model_id,
+            modelSlot: host.info.model_slot,
+            weightsRoot: host.info.weights_root,
+            verificationMode: host.tier === 1 ? "UNVERIFIED_RELAY" : "OPML_VERIFIED",
+            isUnverifiedRelay: host.tier === 1,
+            pricePerTokenStroops: host.pricePerTokenStroops,
+          },
+          {
+            tier: host.tier === 1 ? "unverified_relay" : "opml_verified",
+            provider_url: host.url,
+            vault_contract_id: session.stellar.config.vaultContractId,
+            opml_judge_id: session.stellar.config.opmlJudgeV2Id,
+          },
+        );
+        // Same rule as routing: the first host that has a model serves it.
+        for (const entry of entries) if (!byId.has(entry.id)) byId.set(entry.id, entry);
+      }
+      return [...byId.values()];
+    },
+    route: (requested) => {
+      const { host, modelId, maxOutputTokens } = session.resolveModel(requested);
+      return {
+        model: requested,
+        modelId,
+        maxOutputTokens,
+        sseHeaders: () => ({
+          "X-Starcast-Vault-Id": String(session.vaultId),
+          "X-Starcast-Model-Slot": String(host.info.model_slot),
+        }),
+      };
+    },
+    runTurn: async (req, callbacks) => {
+      const turnRes = await session.runTurn(req, callbacks);
+      const { host, lease, turn } = turnRes;
+      return {
+        ...turnRes,
+        account: `vault=#${session.vaultId} lease=#${lease.leaseId} host=${host.url}`,
+        totalTokens: Number(lease.cumulativeTokens),
+        spentStroops: lease.spentStroops,
+        payment: {
+          vault_id: Number(session.vaultId),
+          lease_id: Number(lease.leaseId),
+          provider: lease.provider,
+          provider_url: host.url,
+          tier: host.tier === 1 ? "unverified_relay" : "opml_verified",
+          voucher_seq: Number(lease.voucherSeq),
+          turn_xlm: formatStroopsToXlm(turn.amountStroops),
+          lease_spent_xlm: formatStroopsToXlm(lease.spentStroops),
+          lease_remaining_xlm: formatStroopsToXlm(lease.capStroops - lease.spentStroops),
+        },
+      };
+    },
+    handle: async (method, urlPath, req, res) => {
+      if (method === "GET" && urlPath === "/v1/mpp/vault") {
+        return respond(req, res, "vault_status_failed", () => session.getStatus());
+      }
+      if (method === "POST" && urlPath === "/v1/mpp/vault/topup") {
+        if (refuseTopUp(res, policy, urlPath)) return true;
+        return respond(req, res, "topup_failed", async () => {
+          const { extra_xlm: extraXlm } = (await readJsonBody(req)) as { extra_xlm?: number | string };
+          if (refuseTopUpAmount(res, policy, extraXlm)) return null;
+          const topup = await session.topUp(extraXlm);
+          return {
+            ok: true,
+            vault_id: Number(session.vaultId),
+            extra_xlm: formatStroopsToXlm(topup.extraStroops),
+            available_xlm: formatStroopsToXlm(topup.availableStroops),
+            tx_hash: topup.txHash,
+            recovered: topup.recovered,
+          };
+        });
+      }
+      if (method === "POST" && urlPath === "/v1/mpp/vault/withdraw") {
+        // The money goes back to the user's own wallet, but any local process could stop the proxy
+        // from working by emptying the vault or starting its exit.
+        if (!policy.authenticated && !policy.allowUnauthenticatedWithdraw) {
+          sendOpenAiError(
+            res,
+            403,
+            `POST ${urlPath} can empty your vault. Start the proxy with --api-key or --allow-unauthenticated-withdraw to enable it.`,
+            "permission_error",
+            "withdraw_requires_auth",
+          );
+          return true;
+        }
+        return respond(req, res, "withdraw_failed", async () => {
+          const body = (await readJsonBody(req)) as {
+            amount_xlm?: number | string;
+            exit_if_unreachable?: boolean;
+          };
+          const result = await session.withdraw({
+            amountStroops: body.amount_xlm === undefined ? undefined : xlmToStroops(body.amount_xlm),
+            exitIfUnreachable: body.exit_if_unreachable === true,
+          });
+          return {
+            ok: true,
+            vault_id: Number(session.vaultId),
+            withdrawn_xlm: formatStroopsToXlm(result.withdrawnStroops),
+            available_xlm: formatStroopsToXlm(result.availableStroops),
+            tx_hash: result.txHash,
+            locked_leases: result.lockedLeases.map(lockedLeaseJson),
+            exit: result.exit && {
+              unlock_ledger: result.exit.unlockLedger,
+              tx_hash: result.exit.txHash,
+            },
+          };
+        });
+      }
+      if (["topup", "dispute", "reconcile", "close"].some((name) => urlPath === `/v1/mpp/${name}`)) {
+        sendOpenAiError(
+          res,
+          404,
+          `${urlPath} is for payment channels, and this proxy pays from a vault. See GET /v1/mpp/vault.`,
+          "invalid_request_error",
+          "not_found",
+        );
+        return true;
+      }
+      return false;
+    },
+    ensureOpen: () => session.ensureOpen(),
+    cancelActiveTurns: () => session.cancelActiveTurns(),
+    close: async () => {
+      await session.close();
+      if (session.vaultId !== null) {
+        log(
+          `[proxy] Shutdown complete. Vault #${session.vaultId} stays open for next time. To take the money out, run \`starcast vault withdraw --vault-id ${session.vaultId}\`.`,
+        );
+      }
+    },
+    retire: () => session.retire(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+interface RunningProxyServer {
   server: http.Server;
-  session: MppChannelSession;
   host: string;
   port: number;
   baseUrl: string;
   shutdown: () => Promise<void>;
 }
 
-export async function startStarcastProxy(
-  opts: ProxyServerOptions,
-): Promise<RunningStarcastProxy> {
+export interface RunningStarcastProxy extends RunningProxyServer {
+  session: MppChannelSession;
+}
+
+export interface RunningStarcastVaultProxy extends RunningProxyServer {
+  session: MppVaultSession;
+}
+
+/** Serve chat requests paid from one payment channel. */
+export async function startStarcastProxy(opts: ProxyServerOptions): Promise<RunningStarcastProxy> {
+  let session!: MppChannelSession;
+  const running = await startProxyServer(opts, async (policy, log) => {
+    session = await MppChannelSession.init({ ...opts, eagerOpen: false, logger: log });
+    return channelBackend(session, policy, log);
+  });
+  return { ...running, session };
+}
+
+/** Serve chat requests paid from one vault, each by the host that has the requested model. */
+export async function startStarcastVaultProxy(
+  opts: VaultProxyServerOptions,
+): Promise<RunningStarcastVaultProxy> {
+  if (opts.providerUrls.length === 0) throw new Error("--provider names no host.");
+  let session!: MppVaultSession;
+  const running = await startProxyServer(opts, async (policy, log) => {
+    session = await MppVaultSession.init({ ...opts, logger: log });
+    const allowUnauthenticatedWithdraw = opts.allowUnauthenticatedWithdraw === true;
+    return vaultBackend(session, { ...policy, allowUnauthenticatedWithdraw }, log);
+  });
+  return { ...running, session };
+}
+
+async function startProxyServer(
+  opts: ProxyHttpOptions,
+  openBackend: (policy: ProxyPolicy, log: (line: string) => void) => Promise<ProxyBackend>,
+): Promise<RunningProxyServer> {
   const host = opts.host || "127.0.0.1";
   const requestedPort = opts.port ?? 8080;
   const log = opts.logger ?? ((line: string) => process.stderr.write(`${line}\n`));
   const { apiKey } = opts;
   const allowClientPrivacyOverride = opts.allowClientPrivacyOverride === true;
-  const allowUnauthenticatedTopUp = opts.allowUnauthenticatedTopUp === true;
-  const maxTopUpXlm = opts.maxTopUpXlm ?? TESTNET_DEFAULTS.defaultMaxTopUpXlm;
-  const maxTopUpStroops = xlmToStroops(maxTopUpXlm);
-  if (maxTopUpStroops <= 0n) {
+  const policy: ProxyPolicy = {
+    authenticated: Boolean(apiKey),
+    allowUnauthenticatedTopUp: opts.allowUnauthenticatedTopUp === true,
+    maxTopUpStroops: xlmToStroops(opts.maxTopUpXlm ?? TESTNET_DEFAULTS.defaultMaxTopUpXlm),
+  };
+  if (policy.maxTopUpStroops <= 0n) {
     throw new Error("--max-topup-xlm must be greater than 0 XLM.");
   }
   if (!apiKey && !isLoopbackHostname(host)) {
@@ -673,13 +1424,9 @@ export async function startStarcastProxy(
     isOwnOrigin(origin) ||
     (Boolean(apiKey) && isLoopbackUrl(origin));
 
-  // Never open an on-chain channel until the HTTP listener has successfully bound its port.
+  // Never fund a channel or vault until the HTTP listener has successfully bound its port.
   // Otherwise a busy port (EADDRINUSE) would leave a freshly funded deposit locked on-chain.
-  const session = await MppChannelSession.init({
-    ...opts,
-    eagerOpen: false,
-    logger: log,
-  });
+  const backend = await openBackend(policy, log);
 
   let ready = false;
 
@@ -728,7 +1475,7 @@ export async function startStarcastProxy(
       sendOpenAiError(
         res,
         503,
-        "Starcast proxy is starting and opening its MPP channel.",
+        backend.startingMessage,
         "server_error",
         "proxy_starting",
       );
@@ -736,311 +1483,16 @@ export async function startStarcastProxy(
     }
 
     if (method === "GET" && (urlPath === "/health" || urlPath === "/v1/mpp/status")) {
-      sendJson(res, 200, session.getStatusSnapshot());
+      sendJson(res, 200, backend.status());
       return;
     }
 
     if (method === "GET" && (urlPath === "/v1/models" || urlPath === "/models")) {
-      const now = Math.floor(Date.now() / 1000);
-      const advertised = session.providerInfo.models;
-      if (advertised && advertised.length > 0) {
-        sendJson(res, 200, {
-          object: "list",
-          data: [
-            ...advertised.map((m) => ({
-              id: m.id,
-              object: "model",
-              created: now,
-              owned_by: m.provider
-                ? `starcast-bedrock-${m.provider.toLowerCase().replace(/\s+/g, "-")}`
-                : "starcast-stellar-mpp",
-              starcast: {
-                model_slot: session.modelSlot,
-                weights_root: session.weightsRoot,
-                verification_mode: m.verification_mode ?? session.verificationMode,
-                privacy_tier: session.providerInfo.privacy_tier,
-                supports_opml_dispute: !session.isUnverifiedRelay,
-                ...(m.bedrock_model_id ? { bedrock_model_id: m.bedrock_model_id } : {}),
-                ...(m.region || session.providerInfo.bedrock_region
-                  ? { bedrock_region: m.region ?? session.providerInfo.bedrock_region }
-                  : {}),
-                ...(m.access_type ? { access_type: m.access_type } : {}),
-                ...(m.max_context_tokens ? { max_context_tokens: m.max_context_tokens } : {}),
-                ...(m.max_output_tokens ? { max_output_tokens: m.max_output_tokens } : {}),
-                ...(m.supports_prompt_caching !== undefined
-                  ? { supports_prompt_caching: m.supports_prompt_caching }
-                  : {}),
-                price_per_token_stroops: m.price_per_token_stroops ?? Number(session.pricePerTokenStroops),
-                channel_contract_id: session.stellar.config.mppChannelId,
-                opml_judge_id: session.stellar.config.opmlJudgeV2Id,
-              },
-            })),
-            {
-              id: "starcast",
-              object: "model",
-              created: now,
-              owned_by: "starcast-stellar-mpp",
-            },
-          ],
-        });
-        return;
-      }
+      const created = Math.floor(Date.now() / 1000);
       sendJson(res, 200, {
         object: "list",
-        data: [
-          {
-            id: session.modelId,
-            object: "model",
-            created: now,
-            owned_by: "starcast-stellar-mpp",
-            starcast: {
-              model_slot: session.modelSlot,
-              weights_root: session.weightsRoot,
-              price_per_token_stroops: Number(session.pricePerTokenStroops),
-              channel_contract_id: session.stellar.config.mppChannelId,
-              opml_judge_id: session.stellar.config.opmlJudgeV2Id,
-            },
-          },
-          {
-            id: "starcast",
-            object: "model",
-            created: now,
-            owned_by: "starcast-stellar-mpp",
-          },
-        ],
+        data: [...backend.models(created), { ...STARCAST_MODEL_ALIAS, created }],
       });
-      return;
-    }
-
-    if (method === "POST" && urlPath === "/v1/mpp/topup") {
-      if (!apiKey && !allowUnauthenticatedTopUp) {
-        sendOpenAiError(
-          res,
-          403,
-          "POST /v1/mpp/topup can spend XLM directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.",
-          "permission_error",
-          "topup_requires_auth",
-        );
-        return;
-      }
-      try {
-        const body = (await readJsonBody(req)) as {
-          extra_xlm?: number | string;
-          sync_only?: boolean;
-          operation_id?: string;
-        };
-        const syncOnly = Boolean(body.sync_only);
-        const operationId =
-          typeof body.operation_id === "string" && body.operation_id.trim().length > 0
-            ? body.operation_id.trim()
-            : undefined;
-        if (!syncOnly && body.extra_xlm === undefined) {
-          sendOpenAiError(
-            res,
-            400,
-            "Missing required field 'extra_xlm' (or set 'sync_only': true to retry a confirmed top-up sync).",
-            "invalid_request_error",
-            "missing_extra_xlm",
-          );
-          return;
-        }
-        if (!syncOnly && body.extra_xlm !== undefined) {
-          const requestedStroops = xlmToStroops(body.extra_xlm);
-          if (requestedStroops > maxTopUpStroops) {
-            sendOpenAiError(
-              res,
-              400,
-              `Requested top-up (${formatStroopsToXlm(requestedStroops)} XLM) exceeds configured --max-topup-xlm cap (${formatStroopsToXlm(maxTopUpStroops)} XLM).`,
-              "invalid_request_error",
-              "topup_limit_exceeded",
-            );
-            return;
-          }
-        }
-        const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
-        sendJson(res, 200, {
-          ok: true,
-          channel_id: Number(topup.channelId),
-          extra_stroops: Number(topup.extraStroops),
-          deposit_stroops: Number(topup.newDepositStroops),
-          deposit_xlm: formatStroopsToXlm(topup.newDepositStroops),
-          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
-          tx_hash: topup.txHash,
-          gateway_synced: topup.gatewaySynced,
-          retried_sync_only: topup.retriedSyncOnly,
-        });
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendPayloadTooLarge(req, res, err);
-          return;
-        }
-        if (err instanceof SessionClosedError) {
-          sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
-          return;
-        }
-        if (err instanceof TopUpSyncError) {
-          sendOpenAiError(res, 502, err.message, "upstream_sync_error", "topup_sync_failed", {
-            tx_hash: err.txHash,
-            tx_confirmed: err.txConfirmed,
-            ...(err.confirmedDepositStroops !== null
-              ? {
-                  confirmed_deposit_stroops: Number(err.confirmedDepositStroops),
-                  confirmed_deposit_xlm: formatStroopsToXlm(err.confirmedDepositStroops),
-                }
-              : {
-                  expected_deposit_stroops: Number(err.expectedDepositStroops),
-                  expected_deposit_xlm: formatStroopsToXlm(err.expectedDepositStroops),
-                }),
-          });
-          return;
-        }
-        sendOpenAiError(
-          res,
-          400,
-          err instanceof Error ? err.message : String(err),
-          "invalid_request_error",
-          "topup_failed",
-        );
-      }
-      return;
-    }
-
-    if (method === "POST" && urlPath === "/v1/mpp/dispute") {
-      try {
-        const body = (await readJsonBody(req)) as { turn_index?: number };
-        const result = await session.disputeTurn(body.turn_index);
-        sendJson(res, 200, {
-          ok: true,
-          disputed: result.disputed,
-          discrepancy_found: result.discrepancyFound,
-          reason: result.reason ?? null,
-          turn_index: result.turnIndex,
-          stream_id: result.streamId,
-          dry_run: result.dryRun,
-          awaiting_provider_commit: Boolean(result.awaitingProviderCommit),
-          converged_layer: result.convergedLayer,
-          rounds: result.rounds,
-          job_id: result.jobId !== undefined ? Number(result.jobId) : null,
-          slash_tx_hash: result.slashTxHash ?? null,
-          settle_tx_hash: result.settleTxHash ?? null,
-          settled_status: result.settledChannel?.status ?? null,
-          claimed_y_q10: result.bundle.claimed_y_q10,
-          computed_y_q10: result.bundle.computed_y_q10,
-        });
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendPayloadTooLarge(req, res, err);
-          return;
-        }
-        if (err instanceof SessionClosedError) {
-          sendOpenAiError(res, 409, err.message, "conflict_error", "channel_closed");
-          return;
-        }
-        sendOpenAiError(
-          res,
-          400,
-          err instanceof Error ? err.message : String(err),
-          "invalid_request_error",
-          "dispute_failed",
-          session.activeDisputeJobId !== null
-            ? { active_dispute_job_id: Number(session.activeDisputeJobId) }
-            : undefined,
-        );
-      }
-      return;
-    }
-
-    if (method === "POST" && urlPath === "/v1/mpp/reconcile") {
-      try {
-        const body = (await readJsonBody(req)) as { accept_tokens?: number };
-        await session.reconcileUsage(body.accept_tokens);
-        sendJson(res, 200, session.getStatusSnapshot());
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendPayloadTooLarge(req, res, err);
-          return;
-        }
-        sendOpenAiError(
-          res,
-          409,
-          err instanceof Error ? err.message : String(err),
-          "conflict_error",
-          "reconcile_failed",
-        );
-      }
-      return;
-    }
-
-    if (method === "POST" && urlPath === "/v1/mpp/close") {
-      try {
-        const body = (await readJsonBody(req)) as {
-          accept_tampered?: boolean;
-          unilateral_relay?: boolean;
-        };
-        const closed = await session.close({
-          acceptTampered: body.accept_tampered === true,
-          unilateralRelay: body.unilateral_relay === true,
-        });
-        sendJson(res, 200, {
-          ok: true,
-          already_closed: closed.alreadyClosed,
-          settled_on_chain: closed.settledOnChain,
-          settlement_state: closed.settlementState,
-          channel_id: closed.channelId !== null ? Number(closed.channelId) : null,
-          cumulative_tokens: Number(closed.cumulativeTokens),
-          usage_xlm: formatStroopsToXlm(closed.usageAmountStroops),
-          settled_paid_xlm:
-            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
-          settled_refund_xlm:
-            closed.settledRefundStroops !== null
-              ? formatStroopsToXlm(closed.settledRefundStroops)
-              : null,
-          spent_xlm:
-            closed.settledPaidStroops !== null ? formatStroopsToXlm(closed.settledPaidStroops) : null,
-          refund_xlm:
-            closed.settledRefundStroops !== null
-              ? formatStroopsToXlm(closed.settledRefundStroops)
-              : null,
-          expected_spent_xlm: formatStroopsToXlm(closed.expectedSpentStroops),
-          expected_refund_xlm: formatStroopsToXlm(closed.expectedRefundStroops),
-          expiry_ledger: closed.expiryLedger,
-          cooperative_close_tx_hash: closed.cooperativeCloseTxHash ?? null,
-          settlement_tx_hash: closed.settlementTxHash ?? null,
-          note: closed.note,
-        });
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendPayloadTooLarge(req, res, err);
-          return;
-        }
-        if (err instanceof TamperedTurnError) {
-          sendOpenAiError(res, 409, err.message, "conflict_error", "tampered_turn", {
-            turn_indexes: err.turnIndexes,
-          });
-          return;
-        }
-        const snap = session.getStatusSnapshot();
-        const extra: Record<string, unknown> = {};
-        if (snap.pending_open_tx !== null) {
-          extra.pending_open_tx = snap.pending_open_tx;
-        }
-        if (snap.unreconciled_voucher_seq !== null) {
-          extra.unreconciled_voucher_seq = snap.unreconciled_voucher_seq;
-          extra.unreconciled_tokens = snap.unreconciled_tokens;
-          extra.unreconciled_xlm = snap.unreconciled_xlm;
-        }
-        if (snap.active_dispute_job_id !== null) {
-          extra.active_dispute_job_id = snap.active_dispute_job_id;
-        }
-        sendOpenAiError(
-          res,
-          500,
-          err instanceof Error ? err.message : String(err),
-          "server_error",
-          "close_failed",
-          Object.keys(extra).length > 0 ? extra : undefined,
-        );
-      }
       return;
     }
 
@@ -1049,22 +1501,13 @@ export async function startStarcastProxy(
       let messages: MppChatMessage[];
       let options: ParsedChatOptions;
       let maxTokens: number;
-      let requestedModel: string | undefined;
+      let route: ProxyRoute;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
         options = parseAndValidateOptions(parsed);
         messages = normalizeOpenAiMessages(parsed.messages);
-        const isMultiModelProvider = Boolean(
-          session.providerInfo.models && session.providerInfo.models.length > 0,
-        );
-        requestedModel =
-          isMultiModelProvider &&
-          typeof parsed.model === "string" &&
-          parsed.model.trim().length > 0 &&
-          parsed.model.trim().toLowerCase() !== "starcast"
-            ? parsed.model.trim()
-            : undefined;
-        const modelMaxCap = session.getModelMaxOutputTokens(requestedModel);
+        route = backend.route(typeof parsed.model === "string" ? parsed.model : undefined);
+        const modelMaxCap = route.maxOutputTokens;
         const maxCompletionTokens = parseMaxTokens(
           parsed.max_completion_tokens,
           "max_completion_tokens",
@@ -1075,10 +1518,14 @@ export async function startStarcastProxy(
           "max_tokens",
           modelMaxCap,
         );
-        maxTokens = maxCompletionTokens ?? maxTokensField ?? Math.min(session.defaultMaxTokens, modelMaxCap);
+        maxTokens = maxCompletionTokens ?? maxTokensField ?? Math.min(backend.defaultMaxTokens, modelMaxCap);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
           sendPayloadTooLarge(req, res, err);
+          return;
+        }
+        if (err instanceof MppStreamRejectedError) {
+          sendTurnError(res, err);
           return;
         }
         sendOpenAiError(
@@ -1105,7 +1552,7 @@ export async function startStarcastProxy(
 
       const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
       const created = Math.floor(Date.now() / 1000);
-      let responseModel = requestedModel ?? session.modelId;
+      let responseModel = route.modelId;
       const estimatedPromptTokens = estimatePromptTokens(messages, options.tools);
 
       const abortController = new AbortController();
@@ -1115,33 +1562,30 @@ export async function startStarcastProxy(
         }
       });
 
+      const turnRequest: SessionTurnRequest = {
+        model: route.model,
+        messages,
+        ...options,
+        maxTokens,
+        simulateFraud,
+        allowSensitive,
+        signal: abortController.signal,
+      };
+
       if (!isStream) {
         try {
-          const turnRes = await session.runTurn({
-            model: requestedModel,
-            messages,
-            tools: options.tools,
-            toolChoice: options.toolChoice,
-            parallelToolCalls: options.parallelToolCalls,
-            temperature: options.temperature,
-            topP: options.topP,
-            stop: options.stop,
-            maxTokens,
-            simulateFraud,
-            allowSensitive,
-            signal: abortController.signal,
-          });
+          const turnRes = await backend.runTurn(turnRequest);
           responseModel = turnRes.modelId || responseModel;
           const completionTokens = turnRes.turn.turnTokens;
           const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
           if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
             log(
-              `[proxy] aborted turn #${turnRes.turn.turnIndex} ch=#${session.channelId} accounted +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok)`,
+              `[proxy] aborted turn #${turnRes.turn.turnIndex} ${turnRes.account} accounted +${completionTokens} tok (total ${turnRes.totalTokens} tok)`,
             );
             return;
           }
           log(
-            `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+            `[proxy] turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatStroopsToXlm(turnRes.spentStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
@@ -1163,22 +1607,8 @@ export async function startStarcastProxy(
             ],
             usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
             starcast: {
-              channel_id: Number(session.channelId),
-              stream_id: turnRes.turn.streamId,
-              turn_index: turnRes.turn.turnIndex,
-              model_id: responseModel,
-              verification_mode: session.verificationMode,
-              ...(turnRes.receipt.bedrock_model_id
-                ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
-                : {}),
-              ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
-              voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
-              cumulative_tokens: turnRes.turn.cumulativeTokens,
-              spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
-              remaining_xlm: formatStroopsToXlm(session.remainingStroops),
-              trace_root: turnRes.turn.traceRoot,
+              ...turnMeta(turnRes, responseModel),
               response_hash: turnRes.turn.responseHash,
-              tampered: turnRes.turn.tampered,
             },
           });
         } catch (err) {
@@ -1200,15 +1630,14 @@ export async function startStarcastProxy(
         }
       };
 
-      const startSseIfNeeded = (channelId: bigint, streamId?: string) => {
+      const startSseIfNeeded = (streamId?: string) => {
         if (headersSent || res.writableEnded || res.destroyed) return;
         headersSent = true;
         res.writeHead(200, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
-          "X-Starcast-Channel-Id": channelId.toString(),
-          "X-Starcast-Model-Slot": String(session.modelSlot),
+          ...route.sseHeaders(),
           ...(streamId ? { "X-Starcast-Stream-Id": streamId } : {}),
         });
         writeChunk({
@@ -1228,73 +1657,55 @@ export async function startStarcastProxy(
       };
 
       try {
-        const turnRes = await session.runTurn(
-          {
-            model: requestedModel,
-            messages,
-            tools: options.tools,
-            toolChoice: options.toolChoice,
-            parallelToolCalls: options.parallelToolCalls,
-            temperature: options.temperature,
-            topP: options.topP,
-            stop: options.stop,
-            maxTokens,
-            simulateFraud,
-            allowSensitive,
-            signal: abortController.signal,
+        const turnRes = await backend.runTurn(turnRequest, {
+          onMeta: (m) => {
+            if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
+              responseModel = m.model_id.trim();
+            }
           },
-          {
-            onMeta: (m) => {
-              if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
-                responseModel = m.model_id.trim();
-              }
-            },
-            onToken: (tok) => {
-              if (session.channelId !== null) {
-                startSseIfNeeded(session.channelId, tok.stream_id);
-              }
-              if (tok.tool_call_delta) {
-                writeChunk({
-                  id: completionId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: responseModel,
-                  choices: [
-                    {
-                      index: 0,
-                      delta: { tool_calls: [tok.tool_call_delta] },
-                      logprobs: null,
-                      finish_reason: null,
-                    },
-                  ],
-                });
-              }
-              if (tok.token_text) {
-                writeChunk({
-                  id: completionId,
-                  object: "chat.completion.chunk",
-                  created,
-                  model: responseModel,
-                  choices: [
-                    {
-                      index: 0,
-                      delta: { content: tok.token_text },
-                      logprobs: null,
-                      finish_reason: null,
-                    },
-                  ],
-                });
-              }
-            },
+          onToken: (tok) => {
+            startSseIfNeeded(tok.stream_id);
+            if (tok.tool_call_delta) {
+              writeChunk({
+                id: completionId,
+                object: "chat.completion.chunk",
+                created,
+                model: responseModel,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { tool_calls: [tok.tool_call_delta] },
+                    logprobs: null,
+                    finish_reason: null,
+                  },
+                ],
+              });
+            }
+            if (tok.token_text) {
+              writeChunk({
+                id: completionId,
+                object: "chat.completion.chunk",
+                created,
+                model: responseModel,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { content: tok.token_text },
+                    logprobs: null,
+                    finish_reason: null,
+                  },
+                ],
+              });
+            }
           },
-        );
+        });
 
         responseModel = turnRes.modelId || responseModel;
         const completionTokens = turnRes.turn.turnTokens;
         const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
         if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
           log(
-            `[proxy] aborted stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} accounted +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok)`,
+            `[proxy] aborted stream turn #${turnRes.turn.turnIndex} ${turnRes.account} accounted +${completionTokens} tok (total ${turnRes.totalTokens} tok)`,
           );
           if (!res.writableEnded && !res.destroyed) {
             res.end();
@@ -1302,30 +1713,12 @@ export async function startStarcastProxy(
           return;
         }
 
-        if (session.channelId !== null) {
-          startSseIfNeeded(session.channelId, turnRes.turn.streamId);
-        }
+        startSseIfNeeded(turnRes.turn.streamId);
         log(
-          `[proxy] stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+          `[proxy] stream turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatStroopsToXlm(turnRes.spentStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
         );
 
-        const starcastMeta = {
-          channel_id: Number(session.channelId),
-          stream_id: turnRes.turn.streamId,
-          turn_index: turnRes.turn.turnIndex,
-          model_id: responseModel,
-          verification_mode: session.verificationMode,
-          ...(turnRes.receipt.bedrock_model_id
-            ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
-            : {}),
-          ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
-          voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
-          cumulative_tokens: turnRes.turn.cumulativeTokens,
-          spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
-          remaining_xlm: formatStroopsToXlm(session.remainingStroops),
-          trace_root: turnRes.turn.traceRoot,
-          tampered: turnRes.turn.tampered,
-        };
+        const starcastMeta = turnMeta(turnRes, responseModel);
 
         // OpenAI streaming spec: finish choice chunk first (no usage), then optional separate
         // usage chunk with `choices: []` when `stream_options.include_usage` is true.
@@ -1383,6 +1776,8 @@ export async function startStarcastProxy(
       return;
     }
 
+    if (await backend.handle(method, urlPath, req, res)) return;
+
     sendOpenAiError(res, 404, `Unknown route ${method} ${urlPath}`, "invalid_request_error", "not_found");
   };
 
@@ -1414,7 +1809,7 @@ export async function startStarcastProxy(
       });
     });
   } catch (err) {
-    session.retire();
+    backend.retire();
     throw err;
   }
 
@@ -1424,9 +1819,9 @@ export async function startStarcastProxy(
 
   if (opts.eagerOpen) {
     try {
-      await session.ensureOpen();
+      await backend.ensureOpen();
     } catch (err) {
-      session.retire();
+      backend.retire();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
@@ -1446,35 +1841,12 @@ export async function startStarcastProxy(
     });
     server.closeIdleConnections?.();
     // close() waits for the running reply, so cut a long one short. Its tokens are still settled.
-    const cancelTimer = setTimeout(() => session.cancelActiveTurn(), SHUTDOWN_TURN_GRACE_MS);
+    const cancelTimer = setTimeout(() => backend.cancelActiveTurns(), SHUTDOWN_TURN_GRACE_MS);
     try {
-      const closed = await session.close();
-      if (closed.settlementTxHash && closed.settledPaidStroops !== null && closed.settledRefundStroops !== null) {
-        log(
-          `[proxy] Settled channel #${closed.channelId} (${closed.settlementState}): paid ${formatStroopsToXlm(closed.settledPaidStroops)} XLM, refunded ${formatStroopsToXlm(closed.settledRefundStroops)} XLM | ${txExplorerUrl(closed.settlementTxHash)}`,
-        );
-      } else if (
-        closed.settlementState === "pending_provider_close" ||
-        closed.settlementState === "closing_pending"
-      ) {
-        log(
-          `[proxy] Local shutdown complete (${closed.settlementState}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, expected refund ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM | ${closed.note}`,
-        );
-      } else {
-        log(
-          `[proxy] Shutdown complete (${closed.note}) | usage ${formatStroopsToXlm(closed.usageAmountStroops)} XLM, remaining ${formatStroopsToXlm(closed.expectedRefundStroops)} XLM`,
-        );
-      }
-    } catch (err) {
-      log(`[proxy] Warning during channel close: ${err instanceof Error ? err.message : String(err)}`);
-      if (session.channelId !== null) {
-        log(
-          `[proxy] Channel #${session.channelId} is still open and its records are saved. To act on it, restart with the same options plus --resume-channel ${session.channelId} --eager-open.`,
-        );
-      }
+      await backend.close();
     } finally {
       clearTimeout(cancelTimer);
-      session.retire();
+      backend.retire();
     }
     server.closeIdleConnections?.();
     const forceClose = setTimeout(() => server.closeAllConnections(), 2_000);
@@ -1482,5 +1854,5 @@ export async function startStarcastProxy(
     clearTimeout(forceClose);
   };
 
-  return { server, session, host, port: actualPort, baseUrl, shutdown };
+  return { server, host, port: actualPort, baseUrl, shutdown };
 }

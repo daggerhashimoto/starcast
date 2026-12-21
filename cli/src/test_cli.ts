@@ -16,11 +16,23 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Account, Keypair, SorobanDataBuilder, nativeToScVal, rpc, scValToNative } from "@stellar/stellar-sdk";
+import {
+  Account,
+  Address,
+  Keypair,
+  SorobanDataBuilder,
+  StrKey,
+  TransactionBuilder,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+  type Transaction,
+} from "@stellar/stellar-sdk";
 import { TESTNET_DEFAULTS, createNetworkConfig, formatStroopsToXlm, xlmToStroops } from "./config.js";
 import { fetchMppChannelStatus, fetchMppDisputeBundle, fetchMppInfo, probeMpp402, requireMidLayerProof } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
-import { startStarcastProxy } from "./proxy.js";
+import { startStarcastProxy, startStarcastVaultProxy, type VaultProxyServerOptions } from "./proxy.js";
 import {
   claimLiveChannel,
   claimSavedWallet,
@@ -30,26 +42,51 @@ import {
   resolveChannelLeaseDir,
   resolveChannelStateDir,
   resolvePendingOpenDir,
+  resolveVaultStateDir,
 } from "./pending_open_store.js";
-import { MppChannelSession, PROXY_TTL_LEDGERS, TopUpSyncError, VoucherIntegrityError } from "./session.js";
-import { SorobanCallError, StellarMppClient, type StreamChannelRecord } from "./stellar.js";
+import {
+  MppChannelSession,
+  PROXY_TTL_LEDGERS,
+  PrivacyGuardError,
+  TopUpSyncError,
+  VoucherIntegrityError,
+  type SessionTurnRequest,
+} from "./session.js";
+import {
+  SorobanCallError,
+  StellarMppClient,
+  StellarVaultClient,
+  VAULT_ERROR_NAMES,
+  type StreamChannelRecord,
+} from "./stellar.js";
 import { StreamTurnValidator } from "./stream_validator.js";
+import { MppVaultSession, VaultError, type VaultSessionOptions } from "./vault.js";
+import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
   VOUCHER_V2_DOMAIN_TAG,
   VOUCHER_V2_PREIMAGE_LEN,
   ZERO_HASH_32_HEX,
+  buildVaultLeasePreimage,
+  buildVaultReleasePreimage,
+  buildVaultVoucherPreimage,
+  buildVaultWithdrawPreimage,
   buildVoucherPreimage,
   buildVoucherPreimageV2,
   bytesToHex,
   computeCanonicalResponseHash,
   decodeContractIdBytes,
   networkIdHexFromPassphrase,
+  providerXdrHash,
   resolveVoucherVersion,
   sha256Hex,
+  signVaultPreimage,
   signVoucher,
+  verifyVaultPreimage,
   verifyVoucher,
+  type VaultLeaseFields,
+  type VaultWithdrawFields,
 } from "./voucher.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -12359,6 +12396,1652 @@ print("PY_V2_OK")
   );
 }
 
+// ---------------------------------------------------------------------------
+// Test 22: Unified vault, against an in-process contract, Coordinator and gateways
+// ---------------------------------------------------------------------------
+
+interface VaultSpecField {
+  name: string;
+  type: string;
+}
+interface VaultSpec {
+  entrypoints: { name: string; params: VaultSpecField[] }[];
+  types: Record<string, VaultSpecField[]>;
+  errors: { VaultError: Record<string, number> };
+  preimages: Record<string, { preimage_hex: string; signature_hex: string }>;
+  preimages_contract_provider_tier_b: Record<string, { preimage_hex: string; signature_hex: string }>;
+  sample_provider_account: string;
+  sample_provider_account_xdr_hash_hex: string;
+  sample_provider_contract: string;
+  sample_provider_contract_xdr_hash_hex: string;
+  sample_vault_contract_id: string;
+}
+type NativeRecord = Record<string, any>;
+
+const VAULT_SPEC = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, "contracts/mpp-vault/testdata/vault-vectors.json"), "utf8"),
+) as VaultSpec;
+const VAULT_CONTRACT = VAULT_SPEC.sample_vault_contract_id;
+const VAULT_RPC_URL = "https://rpc.vault.test";
+const VAULT_SCV_TYPES: Record<string, string> = {
+  Address: "scvAddress",
+  "BytesN<32>": "scvBytes",
+  "BytesN<64>": "scvBytes",
+  u64: "scvU64",
+  i128: "scvI128",
+};
+
+/** Read contract arguments by the names in the committed contract spec, checking every type. */
+function readVaultArgs(method: string, args: xdr.ScVal[]): NativeRecord {
+  const entrypoint = VAULT_SPEC.entrypoints.find((e) => e.name === method);
+  assert.ok(entrypoint, `mpp-vault has no entrypoint ${method}`);
+  assert.equal(args.length, entrypoint.params.length, `${method} argument count`);
+  return Object.fromEntries(
+    entrypoint.params.map(({ name, type }, i) => {
+      assert.equal(args[i].type, VAULT_SCV_TYPES[type] ?? "scvU32", `${method}(${name}: ${type})`);
+      const value = scValToNative(args[i]) as unknown;
+      if (!type.startsWith("BytesN")) return [name, value];
+      const hex = bytesToHex(value as Uint8Array);
+      assert.equal(hex.length, type === "BytesN<64>" ? 128 : 64, `${method}(${name}: ${type})`);
+      return [name, hex];
+    }),
+  );
+}
+
+function encodeVaultStruct(typeName: string, record: NativeRecord): xdr.ScVal {
+  const value: NativeRecord = {};
+  const type: NativeRecord = {};
+  for (const field of VAULT_SPEC.types[typeName]) {
+    assert.notEqual(record[field.name], undefined, `${typeName}.${field.name}`);
+    const isBytes = field.type.startsWith("BytesN");
+    value[field.name] = isBytes ? Buffer.from(record[field.name], "hex") : record[field.name];
+    type[field.name] = [
+      "symbol",
+      isBytes ? "bytes" : field.type === "Address" ? "address" : VAULT_SCV_TYPES[field.type] ? field.type : "u32",
+    ];
+  }
+  return nativeToScVal(value, { type });
+}
+
+/** The `mpp-vault` contract behind a Soroban RPC endpoint. */
+class FakeVaultChain {
+  ledger = 1_000;
+  /** Contract functions that landed in a transaction, in order. */
+  readonly txs: string[] = [];
+  vaults = new Map<bigint, NativeRecord>();
+  claims = new Map<string, NativeRecord>();
+  readonly weightsRoot = "ab".repeat(32);
+  readonly config: NativeRecord;
+  /** Apply the next transaction, but lose the answer. */
+  loseNextReply = false;
+  private readonly results = new Map<string, NativeRecord>();
+
+  constructor(router: Keypair) {
+    const admin = Keypair.random().publicKey();
+    this.config = {
+      admin,
+      claim_grace_ledgers: 60,
+      lease_signer_pk: bytesToHex(router.rawPublicKey()),
+      max_lease_ttl_ledgers: 360,
+      opml_judge: TESTNET_DEFAULTS.opmlJudgeV2Id,
+      prev_lease_signer_pk: ZERO_HASH_32_HEX,
+      prev_signer_valid_until: 0,
+      protocol_fee_bps: 0,
+      treasury: admin,
+    };
+  }
+
+  isRouterKey(pkHex: string): boolean {
+    const c = this.config;
+    return (
+      pkHex === c.lease_signer_pk ||
+      (pkHex === c.prev_lease_signer_pk && this.ledger <= c.prev_signer_valid_until)
+    );
+  }
+
+  private fail(name: string): never {
+    throw new Error(`HostError: Error(Contract, #${VAULT_SPEC.errors.VaultError[name]})`);
+  }
+
+  private call(contract: string, method: string, args: xdr.ScVal[], source: string): xdr.ScVal {
+    if (contract === TESTNET_DEFAULTS.opmlJudgeV2Id && method === "get_model") {
+      return nativeToScVal(
+        {
+          d_model: 2048,
+          model_id: Buffer.from("qwen-verified"),
+          model_slot: scValToNative(args[0]),
+          model_weights_root: Buffer.from(this.weightsRoot, "hex"),
+          num_layers: 48,
+          quant_scheme: 1,
+        },
+        {
+          type: {
+            d_model: ["symbol", "u32"],
+            model_id: ["symbol", "bytes"],
+            model_slot: ["symbol", "u32"],
+            model_weights_root: ["symbol", "bytes"],
+            num_layers: ["symbol", "u32"],
+            quant_scheme: ["symbol", "u32"],
+          },
+        },
+      );
+    }
+    assert.equal(contract, VAULT_CONTRACT);
+    const a = readVaultArgs(method, args);
+    if (method === "get_config") return encodeVaultStruct("VaultConfig", this.config);
+    if (method === "open_vault") {
+      assert.equal(a.client, source);
+      const vaultId = BigInt(this.vaults.size + 1);
+      this.vaults.set(vaultId, {
+        available_balance: a.deposit,
+        challenge_window_ledgers: a.challenge_window_ledgers,
+        client: a.client,
+        client_ed25519_pk: a.client_ed25519_pk,
+        exit_unlock_ledger: 0,
+        opened_at_ms: 1n,
+        pending_claim_count: 0,
+        status: 0,
+        token: a.token,
+        total_deposited: a.deposit,
+        total_pending: 0n,
+        total_settled: 0n,
+        total_withdrawn: 0n,
+        vault_id: vaultId,
+        withdraw_nonce: 0n,
+      });
+      return nativeToScVal(vaultId, { type: "u64" });
+    }
+
+    const vault = this.vaults.get(a.vault_id) ?? this.fail("VaultNotFound");
+    const claimKey = `${a.vault_id}|${a.provider}|${a.lease_id}`;
+    switch (method) {
+      case "get_vault":
+        break;
+      case "top_up_vault":
+        assert.equal(source, vault.client);
+        if (vault.status !== 0) this.fail("InvalidVaultStatus");
+        vault.available_balance += a.extra_deposit;
+        vault.total_deposited += a.extra_deposit;
+        break;
+      case "withdraw_instant": {
+        assert.equal(source, vault.client);
+        if (vault.status !== 0) this.fail("InvalidVaultStatus");
+        if (a.withdraw_nonce !== vault.withdraw_nonce) this.fail("InvalidWithdrawNonce");
+        if (this.ledger > a.expiry_ledger) this.fail("WithdrawTicketExpired");
+        if (!this.isRouterKey(a.router_signer_pk)) this.fail("InvalidRouterSigner");
+        const preimage = buildVaultWithdrawPreimage({
+          ...vaultDomain(a.vault_id),
+          withdrawNonce: a.withdraw_nonce,
+          maxWithdrawAmount: a.max_withdraw_amount,
+          expiryLedger: a.expiry_ledger,
+        });
+        assert.ok(verifyVaultPreimage(a.router_signer_pk, preimage, a.router_sig), "WD1 signature");
+        if (a.amount <= 0n || a.amount > a.max_withdraw_amount) this.fail("InvalidWithdrawAmount");
+        if (a.amount > vault.available_balance) this.fail("AmountExceedsAvailable");
+        vault.withdraw_nonce += 1n;
+        vault.available_balance -= a.amount;
+        vault.total_withdrawn += a.amount;
+        break;
+      }
+      case "request_exit":
+        assert.equal(source, vault.client);
+        if (vault.status !== 0) this.fail("InvalidVaultStatus");
+        vault.status = 1;
+        vault.exit_unlock_ledger =
+          this.ledger + this.config.max_lease_ttl_ledgers + this.config.claim_grace_ledgers;
+        break;
+      case "finalize_exit":
+        if (vault.status !== 1) this.fail("InvalidVaultStatus");
+        if (this.ledger < vault.exit_unlock_ledger) this.fail("ExitNotUnlocked");
+        if (vault.pending_claim_count > 0) this.fail("PendingClaimsExist");
+        vault.status = 2;
+        vault.total_withdrawn += vault.available_balance;
+        vault.available_balance = 0n;
+        break;
+      case "get_lease_claim":
+        return encodeVaultStruct("LeaseClaim", this.claims.get(claimKey) ?? this.fail("ClaimNotFound"));
+      case "settle_lease_claim": {
+        const claim = this.claims.get(claimKey) ?? this.fail("ClaimNotFound");
+        claim.status = 1;
+        vault.pending_claim_count -= 1;
+        vault.total_pending -= claim.claimed_amount;
+        vault.total_settled += claim.claimed_amount;
+        return encodeVaultStruct("LeaseClaim", claim);
+      }
+      default:
+        assert.fail(`the fake contract does not implement ${method}`);
+    }
+    return encodeVaultStruct("VaultAccount", vault);
+  }
+
+  private invoke(tx: Transaction): { method: string; returned: xdr.ScVal } {
+    const op = tx.operations[0];
+    assert.ok(op.type === "invokeHostFunction" && op.func.type === "hostFunctionTypeInvokeContract");
+    const { contractAddress, functionName, args } = op.func.invokeContract;
+    const method = String(functionName);
+    const contract = Address.fromScAddress(contractAddress).toString();
+    return { method, returned: this.call(contract, method, args, tx.source) };
+  }
+
+  /** Answer one JSON-RPC request. */
+  rpc(request: { id: unknown; method: string; params: any }): unknown {
+    const reply = (result: NativeRecord) => ({
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { latestLedger: this.ledger, ...result },
+    });
+    const parseTx = (envelope: string) =>
+      TransactionBuilder.fromXDR(envelope, TESTNET_DEFAULTS.networkPassphrase) as Transaction;
+    switch (request.method) {
+      case "getLatestLedger":
+        return reply({
+          id: "0".repeat(64),
+          protocolVersion: 26,
+          sequence: this.ledger,
+          // All-zero XDR is a valid, empty LedgerHeader and LedgerCloseMeta.
+          headerXdr: Buffer.alloc(324).toString("base64"),
+          metadataXdr: Buffer.alloc(412).toString("base64"),
+        });
+      case "getLedgerEntries": {
+        const key = xdr.LedgerKey.fromXdr(request.params.keys[0], "base64");
+        assert.ok(key.type === "account");
+        const account = xdr.LedgerEntryData.account(
+          new xdr.AccountEntry({
+            accountId: key.account.accountId,
+            balance: 1_000_000_000n,
+            seqNum: BigInt(this.txs.length),
+            numSubEntries: 0,
+            inflationDest: null,
+            flags: 0,
+            homeDomain: "",
+            thresholds: Buffer.from([1, 0, 0, 0]),
+            signers: [],
+            ext: xdr.AccountEntryExt.v0(),
+          }),
+        );
+        return reply({
+          entries: [{ key: request.params.keys[0], xdr: account.toXdr("base64"), lastModifiedLedgerSeq: 1 }],
+        });
+      }
+      case "simulateTransaction": {
+        const before = structuredClone({ vaults: this.vaults, claims: this.claims });
+        try {
+          const { returned } = this.invoke(parseTx(request.params.transaction));
+          return reply({
+            id: "1",
+            events: [],
+            minResourceFee: "100",
+            transactionData: new SorobanDataBuilder().build().toXdr("base64"),
+            results: [{ auth: [], xdr: returned.toXdr("base64") }],
+          });
+        } catch (err) {
+          if (!(err as Error).message.startsWith("HostError")) throw err;
+          return reply({ id: "1", events: [], error: (err as Error).message });
+        } finally {
+          Object.assign(this, before);
+        }
+      }
+      case "sendTransaction": {
+        const tx = parseTx(request.params.transaction);
+        const hash = Buffer.from(tx.hash()).toString("hex");
+        assert.ok(
+          Keypair.fromPublicKey(tx.source).verify(tx.hash(), tx.signatures[0].signature),
+          "transaction signature",
+        );
+        const { method, returned } = this.invoke(tx);
+        this.txs.push(method);
+        this.ledger += 1;
+        const ext = xdr.ExtensionPoint.v0();
+        this.results.set(hash, {
+          status: "SUCCESS",
+          ledger: this.ledger,
+          createdAt: "0",
+          applicationOrder: 1,
+          feeBump: false,
+          envelopeXdr: request.params.transaction,
+          resultXdr: new xdr.TransactionResult({
+            feeCharged: 100n,
+            result: xdr.TransactionResultResult.txSuccess([]),
+            ext: xdr.TransactionResultExt.v0(),
+          }).toXdr("base64"),
+          resultMetaXdr: xdr.TransactionMeta.v4(
+            new xdr.TransactionMetaV4({
+              ext,
+              txChangesBefore: [],
+              operations: [],
+              txChangesAfter: [],
+              sorobanMeta: new xdr.SorobanTransactionMetaV2({
+                ext: xdr.SorobanTransactionMetaExt.v0(),
+                returnValue: returned,
+              }),
+              events: [],
+              diagnosticEvents: [],
+            }),
+          ).toXdr("base64"),
+        });
+        if (this.loseNextReply) {
+          this.loseNextReply = false;
+          throw new Error("connection reset");
+        }
+        return reply({ status: "PENDING", hash, latestLedgerCloseTime: "0" });
+      }
+      case "getTransaction":
+        return reply(this.results.get(request.params.hash) ?? { status: "NOT_FOUND" });
+      default:
+        return assert.fail(`unexpected RPC method ${request.method}`);
+    }
+  }
+}
+
+function vaultDomain(vaultId: bigint | number) {
+  return {
+    networkId: networkIdHexFromPassphrase(TESTNET_DEFAULTS.networkPassphrase),
+    vaultContractId: VAULT_CONTRACT,
+    vaultId: BigInt(vaultId),
+  };
+}
+
+interface MockRequest {
+  method: string;
+  path: string;
+  raw: string;
+  body: any;
+  headers: http.IncomingHttpHeaders;
+}
+/** `null` drops the connection without an answer. */
+type MockReply = { status?: number; json: unknown } | { sse: string; cut?: boolean } | null;
+
+async function startMockServer(
+  handle: (req: MockRequest) => MockReply,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let reply: MockReply;
+      try {
+        reply = handle({
+          method: req.method ?? "",
+          path: req.url ?? "",
+          raw,
+          body: raw ? JSON.parse(raw) : undefined,
+          headers: req.headers,
+        });
+      } catch (err) {
+        reply = { status: 500, json: { error_code: "mock_assertion", detail: String(err) } };
+      }
+      if (reply === null) return void req.socket.destroy();
+      if ("sse" in reply) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        const { cut } = reply;
+        res.write(reply.sse, () => (cut ? setTimeout(() => req.socket.destroy(), 30) : res.end()));
+        return;
+      }
+      res.writeHead(reply.status ?? 200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(reply.json));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+const refuse = (status: number, code: string, extra: NativeRecord = {}): MockReply => ({
+  status,
+  json: { error: code, error_code: code, detail: `mock says ${code}`, ...extra },
+});
+
+/** Check a `STARCAST_VLT_AUTH1` signature without the client's own code. Returns the signer's key. */
+function vaultAuthKey(req: MockRequest): string {
+  const pk = String(req.headers["x-vault-client-pk"]);
+  const timestamp = String(req.headers["x-vault-timestamp"]);
+  assert.ok(Math.abs(Date.now() / 1000 - Number(timestamp)) < 60, "request timestamp");
+  const message = ["STARCAST_VLT_AUTH1", req.method, req.path, timestamp, sha256Hex(req.raw)].join("\n");
+  const key = Keypair.fromPublicKey(StrKey.encodeEd25519PublicKey(Buffer.from(pk, "hex")));
+  assert.ok(
+    key.verify(Buffer.from(message), Buffer.from(String(req.headers["x-vault-signature"]), "hex")),
+    "request signature",
+  );
+  return pk;
+}
+
+/** A Lease Coordinator. `state` holds the switches that tests flip. */
+async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
+  const leases: NativeRecord[] = [];
+  const state = {
+    router,
+    down: false,
+    contractId: VAULT_CONTRACT,
+    defaultLease: 5_000_000,
+    maxLease: 50_000_000,
+    refuseWith: null as { status: number; code: string } | null,
+    /** Drop the next request to this path, then answer again. */
+    dropOnce: null as string | null,
+    /** Change a signed reply before it is sent. */
+    tamper: null as ((reply: NativeRecord) => void) | null,
+    /** Change what gets signed. */
+    forge: null as ((terms: NativeRecord) => void) | null,
+  };
+  const locked = (vaultId: bigint) =>
+    leases
+      .filter((l) => l.vault_id === vaultId && chain.ledger < l.unlock_ledger)
+      .map((l) => ({
+        provider: l.provider,
+        provider_url: l.provider_url,
+        lease_id: l.lease_id,
+        tier: l.tier,
+        cap_stroops: l.cap_stroops,
+        locked_stroops: l.final ?? l.cap_stroops,
+        expiry_ledger: l.expiry_ledger,
+        unlock_ledger: l.unlock_ledger,
+        released: l.final !== null,
+        final_amount_stroops: l.final,
+      }));
+  const headroom = (vaultId: bigint) =>
+    Number(chain.vaults.get(vaultId)!.available_balance) -
+    locked(vaultId).reduce((sum, l) => sum + l.locked_stroops, 0);
+
+  const server = await startMockServer((req) => {
+    if (state.down) return null;
+    if (state.dropOnce === req.path) {
+      state.dropOnce = null;
+      return null;
+    }
+    if (req.path === "/api/vault/info") {
+      return {
+        json: {
+          protocol: "starcast-mpp-vault",
+          vault_contract_id: state.contractId,
+          network_id_hex: vaultDomain(0).networkId,
+          lease_signer_pk_hex: bytesToHex(state.router.rawPublicKey()),
+          default_lease_stroops: state.defaultLease,
+          max_lease_stroops: state.maxLease,
+        },
+      };
+    }
+    const pk = vaultAuthKey(req);
+    const stateId = /^\/api\/vault\/(\d+)\/state$/.exec(req.path)?.[1];
+    const vaultId = BigInt(stateId ?? req.body.vault_id);
+    const vault = chain.vaults.get(vaultId);
+    if (!vault) return refuse(404, "vault_not_found");
+    if (vault.client_ed25519_pk !== pk) return refuse(403, "client_key_mismatch");
+    if (state.refuseWith) return refuse(state.refuseWith.status, state.refuseWith.code);
+    if (stateId) {
+      return {
+        json: {
+          vault_id: Number(vaultId),
+          status: ["Active", "Exiting", "Closed"][vault.status],
+          available_balance: String(vault.available_balance),
+          active_leases_total: locked(vaultId).reduce((sum, l) => sum + l.locked_stroops, 0),
+          withdrawable_now: Math.max(0, headroom(vaultId)),
+          active_leases: locked(vaultId),
+        },
+      };
+    }
+    if (vault.status !== 0) return refuse(409, "vault_not_active");
+    const routerFields = () => ({ router_signer_pk_hex: bytesToHex(state.router.rawPublicKey()) });
+
+    if (req.path === "/api/vault/lease") {
+      const free = headroom(vaultId);
+      if (req.body.requested_cap_stroops > free) {
+        return refuse(409, "insufficient_vault_balance", { available_headroom_stroops: Math.max(0, free) });
+      }
+      const terms: NativeRecord = {
+        provider: req.body.provider,
+        leaseId: 100 + leases.length * 3,
+        tier: req.body.tier === "opml_verified" ? 0 : 1,
+        capStroops: req.body.requested_cap_stroops,
+        expiryLedger: chain.ledger + 360,
+      };
+      state.forge?.(terms);
+      leases.push({
+        vault_id: vaultId,
+        provider: terms.provider,
+        provider_url: req.body.provider_url,
+        lease_id: terms.leaseId,
+        tier: req.body.tier,
+        cap_stroops: terms.capStroops,
+        expiry_ledger: terms.expiryLedger,
+        unlock_ledger: terms.expiryLedger + 61,
+        final: null,
+      });
+      const json: NativeRecord = {
+        vault_id: Number(vaultId),
+        vault_contract_id: VAULT_CONTRACT,
+        provider: terms.provider,
+        provider_xdr_hash_hex: bytesToHex(providerXdrHash(terms.provider)),
+        lease_id: terms.leaseId,
+        tier: req.body.tier,
+        tier_u32: terms.tier,
+        cap_stroops: terms.capStroops,
+        expiry_ledger: terms.expiryLedger,
+        claim_grace_ledgers: 60,
+        ...routerFields(),
+        router_sig_hex: signVaultPreimage(
+          state.router,
+          buildVaultLeasePreimage({ ...vaultDomain(vaultId), ...terms } as VaultLeaseFields),
+        ),
+      };
+      state.tamper?.(json);
+      return { json };
+    }
+    if (req.path === "/api/vault/lease/release") {
+      const b = req.body;
+      const lease = leases.find((l) => l.provider === b.provider && l.lease_id === b.lease_id);
+      if (!lease) return refuse(404, "lease_not_found");
+      const preimage = buildVaultReleasePreimage({
+        ...vaultDomain(vaultId),
+        provider: b.provider,
+        leaseId: b.lease_id,
+        finalAmountStroops: b.final_amount_stroops,
+      });
+      const providerKey = bytesToHex(StrKey.decodeEd25519PublicKey(b.provider));
+      if (!verifyVaultPreimage(providerKey, preimage, b.release_sig_hex)) {
+        return refuse(401, "invalid_release_signature");
+      }
+      lease.final = b.final_amount_stroops;
+      return { json: { released: true, trusted_early_free: true } };
+    }
+    if (req.path === "/api/vault/prepare-withdraw") {
+      const free = headroom(vaultId);
+      if (free <= 0) return refuse(409, "nothing_withdrawable", { locked_leases: locked(vaultId) });
+      const terms: NativeRecord = {
+        withdrawNonce: vault.withdraw_nonce,
+        maxWithdrawAmount: Math.min(req.body.requested_amount_stroops ?? free, free),
+        expiryLedger: chain.ledger + 24,
+      };
+      state.forge?.(terms);
+      const json: NativeRecord = {
+        vault_id: Number(vaultId),
+        withdraw_nonce: Number(terms.withdrawNonce),
+        max_withdraw_amount: terms.maxWithdrawAmount,
+        expiry_ledger: terms.expiryLedger,
+        ...routerFields(),
+        router_sig_hex: signVaultPreimage(
+          state.router,
+          buildVaultWithdrawPreimage({ ...vaultDomain(vaultId), ...terms } as VaultWithdrawFields),
+        ),
+        locked_leases: locked(vaultId),
+      };
+      state.tamper?.(json);
+      return { json };
+    }
+    return refuse(404, "not_found");
+  });
+  return { ...server, state, leases };
+}
+
+/** A gateway that takes vault leases and checks every ticket, voucher, and running total. */
+async function startMockVaultGateway(
+  chain: FakeVaultChain,
+  opts: { tier: 0 | 1; price: number; models?: NativeRecord[]; info?: NativeRecord },
+) {
+  const provider = Keypair.random();
+  const tierName = opts.tier === 0 ? "opml_verified" : "unverified_relay";
+  const weightsRoot = opts.tier === 0 ? chain.weightsRoot : ZERO_HASH_32_HEX.replace(/^00/, "0b");
+  const slot = opts.tier === 0 ? 3 : 17;
+  const leases = new Map<number, NativeRecord>();
+  const streams: NativeRecord[] = [];
+  const vouchers: NativeRecord[] = [];
+  const state = {
+    offline: false,
+    releaseFails: false,
+    replyTokens: 10,
+    suggestRenewal: true,
+    /** Refuse every stream with this 409 code. */
+    refuseWith: null as string | null,
+    /** Add this many stroops to the last token's total. */
+    overcharge: 0,
+    /** Drop the connection after this many tokens. */
+    cutAfter: null as number | null,
+    /** Tokens that were counted but lost on the way. */
+    lostTokens: 0,
+  };
+  let streamCount = 0;
+
+  const checkTicket = (t: NativeRecord) => {
+    assert.equal(t.vault_contract_id, VAULT_CONTRACT);
+    assert.equal(t.provider, provider.publicKey());
+    assert.equal(t.tier, tierName);
+    assert.ok(chain.isRouterKey(t.router_signer_pk_hex), "ticket signer");
+    const preimage = buildVaultLeasePreimage({
+      ...vaultDomain(t.vault_id),
+      provider: t.provider,
+      leaseId: t.lease_id,
+      tier: opts.tier,
+      capStroops: t.cap_stroops,
+      expiryLedger: t.expiry_ledger,
+    });
+    assert.ok(verifyVaultPreimage(t.router_signer_pk_hex, preimage, t.router_sig_hex), "LS1 signature");
+  };
+  const checkVoucher = (v: NativeRecord, vaultId: number, leaseId: number) => {
+    const preimage = buildVaultVoucherPreimage({
+      ...vaultDomain(vaultId),
+      provider: provider.publicKey(),
+      leaseId,
+      tier: opts.tier,
+      modelSlot: slot,
+      voucherSeq: v.voucher_seq,
+      cumulativeAmount: v.cumulative_amount_stroops,
+      traceRootHex: v.trace_root_hex,
+      responseHashHex: v.response_hash_hex,
+    });
+    const { client_ed25519_pk: clientPk } = chain.vaults.get(BigInt(vaultId))!;
+    assert.ok(verifyVaultPreimage(clientPk, preimage, v.client_sig_hex), "VC1 signature");
+  };
+  const headroomFields = (lease: NativeRecord) => ({
+    lease_remaining_stroops: lease.cap - lease.amount,
+    lease_renew_suggested: state.suggestRenewal && lease.amount * 5 >= lease.cap * 4,
+  });
+
+  const server = await startMockServer((req) => {
+    if (state.offline) return null;
+    if (req.path === "/api/mpp/info") {
+      return {
+        json: {
+          ready: true,
+          protocol: "mpp",
+          protocol_version: 30,
+          supports_vault: true,
+          vault_contract_id: VAULT_CONTRACT,
+          channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+          opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
+          network_id_hex: vaultDomain(0).networkId,
+          provider_address: provider.publicKey(),
+          model_id: opts.tier === 0 ? "qwen-verified" : "relay-default",
+          model_slot: slot,
+          weights_root: weightsRoot,
+          verification_mode: opts.tier === 0 ? "OPML_POSEIDON2" : "UNVERIFIED_RELAY",
+          supports_opml_dispute: opts.tier === 0,
+          price_per_token_stroops: opts.price,
+          max_new_tokens_cap: 4096,
+          supports_tools: true,
+          privacy_tier: "OPEN_TIER",
+          ...(opts.models ? { models: opts.models } : {}),
+          ...opts.info,
+        },
+      };
+    }
+    if (req.path === "/api/mpp/stream") {
+      const b = req.body;
+      assert.equal(b.channel_id, undefined, "vault streams carry no channel_id");
+      const ticket = b.vault_lease;
+      checkTicket(ticket);
+      assert.equal(b.client_ed25519_pk_hex, chain.vaults.get(BigInt(ticket.vault_id))!.client_ed25519_pk);
+      streams.push(b);
+      if (state.refuseWith) return refuse(409, state.refuseWith);
+      let lease = leases.get(ticket.lease_id);
+      if (!lease) {
+        lease = { cap: ticket.cap_stroops, amount: 0, tokens: 0, seq: 0, released: false };
+        const prior = b.prior_voucher;
+        if (prior) {
+          checkVoucher(prior, ticket.vault_id, ticket.lease_id);
+          assert.notEqual(prior.response_hash_hex, ZERO_HASH_32_HEX);
+          Object.assign(lease, {
+            amount: prior.cumulative_amount_stroops,
+            tokens: prior.cumulative_tokens,
+            seq: prior.voucher_seq,
+          });
+        }
+        leases.set(ticket.lease_id, lease);
+      }
+      if (lease.released) return refuse(409, "lease_released");
+      if (b.expected_prior_lease_amount_stroops !== lease.amount) return refuse(409, "lease_total_mismatch");
+      const price = b.price_per_token_stroops;
+      assert.ok(lease.amount + b.max_new_tokens * price <= lease.cap, "the turn fits in the lease");
+
+      const streamId = `s${(streamCount += 1)}`;
+      const prior = { amount: lease.amount, tokens: lease.tokens };
+      const count = Math.min(state.replyTokens, b.max_new_tokens);
+      const frames: string[] = [];
+      const frame = (event: string, data: NativeRecord) =>
+        frames.push(`event: ${event}\ndata: ${JSON.stringify({ stream_id: streamId, ...data })}\n\n`);
+      frame("meta", {
+        channel_id: null,
+        vault_id: ticket.vault_id,
+        lease_id: ticket.lease_id,
+        model_id: b.model ?? (opts.tier === 0 ? "qwen-verified" : "relay-default"),
+        model_slot: slot,
+        prompt_tokens: 5,
+      });
+      let text = "";
+      for (let i = 1; i <= count; i += 1) {
+        lease.tokens += 1;
+        lease.amount += price;
+        if (state.cutAfter !== null && i > state.cutAfter + state.lostTokens) {
+          lease.tokens -= 1;
+          lease.amount -= price;
+          return { sse: frames.join(""), cut: true };
+        }
+        if (state.cutAfter !== null && i > state.cutAfter) continue;
+        text += "word ";
+        frame("token", {
+          seq: i,
+          token_text: "word ",
+          turn_tokens: i,
+          cumulative_tokens: lease.tokens,
+          cumulative_amount_stroops: lease.amount + (i === count ? state.overcharge : 0),
+          needs_voucher: i % b.voucher_cadence_tokens === 0,
+        });
+      }
+      frame("receipt", {
+        channel_id: null,
+        vault_id: ticket.vault_id,
+        lease_id: ticket.lease_id,
+        model_slot: slot,
+        weights_root: weightsRoot,
+        turn_tokens: count,
+        tokens_streamed: count,
+        prior_lease_amount_stroops: prior.amount,
+        lease_cumulative_tokens: lease.tokens,
+        lease_cumulative_amount_stroops: lease.amount,
+        cumulative_amount_stroops: lease.amount,
+        trace_root: sha256Hex(streamId),
+        response_hash: computeCanonicalResponseHash(text.trim(), []),
+        tok_per_sec: 100,
+        finish_reason: "stop",
+        ...headroomFields(lease),
+      });
+      return { sse: frames.join("") };
+    }
+    if (req.path === "/api/mpp/voucher") {
+      const b = req.body;
+      assert.equal(b.channel_id, undefined, "vault vouchers carry no channel_id");
+      checkVoucher(b, b.vault_id, b.lease_id);
+      const lease = leases.get(b.lease_id)!;
+      assert.ok(b.voucher_seq > lease.seq, "voucher sequence");
+      assert.ok(b.cumulative_amount_stroops <= lease.amount, "voucher amount");
+      lease.seq = b.voucher_seq;
+      vouchers.push(b);
+      return { json: { ok: true, verified_ed25519: true, ...headroomFields(lease) } };
+    }
+    if (req.path === "/api/mpp/lease/release") {
+      const b = req.body;
+      assert.equal(vaultAuthKey(req), b.client_ed25519_pk_hex);
+      if (state.releaseFails) return refuse(500, "broken");
+      checkTicket(b.vault_lease);
+      const lease = leases.get(b.lease_id) ?? { amount: 0 };
+      lease.released = true;
+      leases.set(b.lease_id, lease);
+      const preimage = buildVaultReleasePreimage({
+        ...vaultDomain(b.vault_id),
+        provider: provider.publicKey(),
+        leaseId: b.lease_id,
+        finalAmountStroops: lease.amount,
+      });
+      return {
+        json: {
+          vault_id: b.vault_id,
+          provider: provider.publicKey(),
+          lease_id: b.lease_id,
+          final_amount_stroops: lease.amount,
+          provider_ed25519_pk_hex: bytesToHex(provider.rawPublicKey()),
+          release_sig_hex: signVaultPreimage(provider, preimage),
+        },
+      };
+    }
+    return refuse(404, "not_found");
+  });
+  return { ...server, provider, state, leases, streams, vouchers };
+}
+
+interface VaultWorld {
+  chain: FakeVaultChain;
+  coordinator: Awaited<ReturnType<typeof startMockCoordinator>>;
+  tierA: Awaited<ReturnType<typeof startMockVaultGateway>>;
+  tierB: Awaited<ReturnType<typeof startMockVaultGateway>>;
+  client: Keypair;
+  logs: string[];
+  options: VaultSessionOptions;
+  open: (overrides?: Partial<VaultSessionOptions>) => Promise<MppVaultSession>;
+}
+
+/** Run `test` in a fresh world. The Tier A host costs 10000 stroops a token, the Tier B host 2000. */
+async function withVaultWorld(test: (w: VaultWorld) => Promise<void>): Promise<void> {
+  const router = Keypair.random();
+  const chain = new FakeVaultChain(router);
+  const coordinator = await startMockCoordinator(chain, router);
+  const tierA = await startMockVaultGateway(chain, { tier: 0, price: 10_000 });
+  const tierB = await startMockVaultGateway(chain, {
+    tier: 1,
+    price: 2_000,
+    models: [
+      { id: "relay-default", price_per_token_stroops: 2_000, max_output_tokens: 4096, supports_tools: true },
+      { id: "relay-mini", alias: "mini", price_per_token_stroops: 1_000, supports_tools: false },
+    ],
+  });
+  const client = Keypair.random();
+  const logs: string[] = [];
+  const options: VaultSessionOptions = {
+    providerUrls: [tierA.url, tierB.url],
+    coordinatorUrl: coordinator.url,
+    budgetXlm: 2,
+    maxTokensDefault: 100,
+    walletSecret: client.secret(),
+    networkOverrides: { rpcUrl: VAULT_RPC_URL, vaultContractId: VAULT_CONTRACT },
+    logger: (line) => logs.push(line),
+  };
+  const sessions: MppVaultSession[] = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (!String(url).startsWith(VAULT_RPC_URL)) return origFetch(url, init);
+    return Response.json(chain.rpc(JSON.parse(String(init?.body))));
+  }) as typeof fetch;
+  // `main` pins every client's ledger at 100; vault clients follow the fake chain instead.
+  const vaultClient = StellarVaultClient.prototype as { getLatestLedgerSequence?: () => Promise<number> };
+  vaultClient.getLatestLedgerSequence = async () => chain.ledger;
+  try {
+    await test({
+      chain,
+      coordinator,
+      tierA,
+      tierB,
+      client,
+      logs,
+      options,
+      open: async (overrides = {}) => {
+        const session = await MppVaultSession.init({ ...options, ...overrides });
+        sessions.push(session);
+        return session;
+      },
+    });
+  } finally {
+    for (const session of sessions) session.retire();
+    globalThis.fetch = origFetch;
+    delete vaultClient.getLatestLedgerSequence;
+    await Promise.all([coordinator.close(), tierA.close(), tierB.close()]);
+  }
+}
+
+const isVaultError = (code: string) => (err: unknown) => {
+  assert.ok(err instanceof VaultError, `expected VaultError ${code}, got ${String(err)}`);
+  assert.equal(err.code, code, err.message);
+  return true;
+};
+const vaultPrompt = (model?: string, maxTokens?: number): SessionTurnRequest => ({
+  model,
+  maxTokens,
+  messages: [{ role: "user", content: "Say something about vaults." }],
+});
+
+function testVaultWireParity(): void {
+  checkVaultVectors();
+  const committed = [
+    ...Object.entries(VAULT_SPEC.preimages),
+    ...Object.entries(VAULT_SPEC.preimages_contract_provider_tier_b),
+  ];
+  assert.equal(committed.length, 7);
+  assert.deepEqual(
+    new Set(VAULT_VECTORS.map((v) => `${v.preimageHex}:${v.signatureHex}`)),
+    new Set(committed.map(([, v]) => `${v.preimage_hex}:${v.signature_hex}`)),
+  );
+  assert.equal(
+    bytesToHex(providerXdrHash(VAULT_SPEC.sample_provider_account)),
+    VAULT_SPEC.sample_provider_account_xdr_hash_hex,
+  );
+  assert.equal(
+    bytesToHex(providerXdrHash(VAULT_SPEC.sample_provider_contract)),
+    VAULT_SPEC.sample_provider_contract_xdr_hash_hex,
+  );
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(VAULT_ERROR_NAMES).map(([code, name]) => [name, Number(code)])),
+    VAULT_SPEC.errors.VaultError,
+  );
+}
+
+/** Every client method passes the arguments that the committed contract spec asks for, in order. */
+async function testVaultEntrypoints(): Promise<void> {
+  const signer = Keypair.random();
+  const client = new StellarVaultClient({ vaultContractId: VAULT_CONTRACT });
+  const calls: { method: string; args: xdr.ScVal[] }[] = [];
+  const record = async (call: { method: string; args: xdr.ScVal[] }) => {
+    calls.push(call);
+    return { value: null, txHash: "" };
+  };
+  Object.assign(client, { simulateCall: record, executeCall: record });
+
+  const provider = VAULT_SPEC.sample_provider_contract;
+  const claim = { vaultId: 42n, provider, leaseId: 7n };
+  const voucher = {
+    ...claim,
+    modelSlot: 3,
+    capStroops: 5_000_000n,
+    leaseExpiryLedger: 1_200_300,
+    routerSignerPkHex: "01".repeat(32),
+    routerSigHex: "02".repeat(64),
+    voucherSeq: 12n,
+    cumulativeAmountStroops: 1_234_567n,
+    traceRootHex: "03".repeat(32),
+    responseHashHex: "04".repeat(32),
+    clientSigHex: "05".repeat(64),
+  };
+  const expected: NativeRecord = {
+    vault_id: 42n,
+    provider,
+    lease_id: 7n,
+    tier: 1,
+    model_slot: 3,
+    cap_stroops: 5_000_000n,
+    lease_expiry_ledger: 1_200_300,
+    router_signer_pk: "01".repeat(32),
+    router_sig: "02".repeat(64),
+    voucher_seq: 12n,
+    cumulative_amount: 1_234_567n,
+    trace_root: "03".repeat(32),
+    response_hash: "04".repeat(32),
+    client_sig: "05".repeat(64),
+    opml_job_id: 9n,
+    client: signer.publicKey(),
+    client_ed25519_pk: bytesToHex(signer.rawPublicKey()),
+    token: TESTNET_DEFAULTS.nativeXlmSacId,
+    deposit: 111n,
+    challenge_window_ledgers: 60,
+    extra_deposit: 222n,
+    amount: 333n,
+    withdraw_nonce: 5n,
+    max_withdraw_amount: 444n,
+    expiry_ledger: 1_200_024,
+  };
+
+  await client.openVault({ clientSigner: signer, depositStroops: 111n, challengeWindowLedgers: 60 });
+  await client.topUpVault({ clientSigner: signer, vaultId: 42n, extraDepositStroops: 222n });
+  await client.getConfig();
+  await client.getVault(42n);
+  await client.getVaultCount();
+  await client.getLeaseClaim(42n, provider, 7n);
+  await client.verifyLeaseVoucherReadonly({ ...voucher, tier: "UnverifiedRelay" });
+  await client.cooperativeLeaseSettle({
+    ...voucher,
+    tier: "UnverifiedRelay",
+    clientSigner: signer,
+    providerSigner: signer,
+  });
+  await client.initiateOpmlLeaseClaim({ ...voucher, opmlJobId: 9n, providerSigner: signer });
+  await client.initiateRelayLeaseClaim({ ...voucher, providerSigner: signer });
+  await client.settleLeaseClaim({ ...claim, signer });
+  await client.reclaimStalledClaim({ ...claim, signer });
+  await client.withdrawInstant({
+    clientSigner: signer,
+    vaultId: 42n,
+    amountStroops: 333n,
+    withdrawNonce: 5n,
+    maxWithdrawAmountStroops: 444n,
+    expiryLedger: 1_200_024,
+    routerSignerPkHex: "01".repeat(32),
+    routerSigHex: "02".repeat(64),
+  });
+  await client.requestExit({ clientSigner: signer, vaultId: 42n });
+  await client.finalizeExit({ signer, vaultId: 42n });
+
+  for (const { method, args } of calls) {
+    for (const [name, value] of Object.entries(readVaultArgs(method, args))) {
+      assert.equal(value, expected[name], `${method}(${name})`);
+    }
+  }
+  assert.deepEqual(
+    new Set(calls.map((c) => c.method)),
+    new Set(VAULT_SPEC.entrypoints.map((e) => e.name).filter((n) => !["__constructor", "rotate_lease_signer"].includes(n))),
+  );
+}
+
+async function testUnifiedVaultSuite(): Promise<void> {
+  console.log("[Test 22] Unified vault: wire parity, multi-host leases, renewal, withdraw, trustless exit, proxy & CLI...");
+
+  const cases: Array<[string, () => Promise<void>]> = [
+    ["all 7 preimages, signatures, provider hashes and 46 error codes match the contract", async () => testVaultWireParity()],
+    ["every contract call passes the arguments of the committed contract spec, in order", testVaultEntrypoints],
+    [
+      "one vault pays a Tier A and a Tier B host, and switching between them sends no transaction",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
+          const session = await open();
+          assert.deepEqual(chain.txs, [], "nothing is funded before the first message");
+          const [a1, b1] = await Promise.all([
+            session.runTurn(vaultPrompt("qwen-verified")),
+            session.runTurn(vaultPrompt("mini")),
+          ]);
+          const b2 = await session.runTurn(vaultPrompt("relay-default"));
+          const a2 = await session.runTurn(vaultPrompt());
+          assert.deepEqual(chain.txs, ["open_vault"]);
+
+          assert.equal(a1.host.url, tierA.url);
+          assert.equal(b1.host.url, tierB.url);
+          assert.equal(b1.modelId, "relay-mini");
+          assert.equal(a2.host.url, tierA.url, "the first host serves the default model");
+          assert.equal(a2.lease.leaseId, a1.lease.leaseId, "a host keeps its lease across turns");
+          assert.equal(b2.lease.leaseId, b1.lease.leaseId);
+          assert.equal(coordinator.leases.length, 2);
+          // Two prices on one lease: 10 tokens at 1000, then 10 at 2000.
+          assert.equal(b1.turn.amountStroops, 10_000n);
+          assert.equal(b2.turn.amountStroops, 20_000n);
+          assert.equal(tierB.vouchers.at(-1)!.cumulative_amount_stroops, 30_000);
+          assert.equal(tierA.vouchers.at(-1)!.cumulative_amount_stroops, 200_000);
+          assert.equal(session.snapshot().usage_xlm, formatStroopsToXlm(230_000n));
+          for (const { vouchers } of [tierA, tierB]) {
+            const last = vouchers.at(-1)!;
+            assert.notEqual(last.trace_root_hex, ZERO_HASH_32_HEX);
+            assert.notEqual(last.response_hash_hex, ZERO_HASH_32_HEX);
+          }
+        }),
+    ],
+    [
+      "secrets, unknown models, tools a model lacks and prices above --max-price are refused before any payment",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
+          const session = await open({ maxPricePerTokenStroops: 10_000n });
+          await assert.rejects(
+            session.runTurn({
+              messages: [{ role: "user", content: `my key is ${Keypair.random().secret()}` }],
+            }),
+            PrivacyGuardError,
+          );
+          await assert.rejects(session.runTurn(vaultPrompt("no-such-model")), { errorCode: "unknown_model" });
+          await assert.rejects(
+            session.runTurn({
+              ...vaultPrompt("mini"),
+              tools: [{ type: "function", function: { name: "read" } }],
+            }),
+            { errorCode: "tools_unsupported" },
+          );
+          await assert.rejects(session.runTurn({ ...vaultPrompt(), simulateFraud: true }), {
+            errorCode: "invalid_request",
+          });
+          session.retire();
+          const thrifty = await open({ providerUrls: [tierB.url], maxPricePerTokenStroops: 1_500n });
+          await assert.rejects(thrifty.runTurn(vaultPrompt("relay-default")), { errorCode: "price_exceeds_max" });
+          thrifty.retire();
+          await assert.rejects(open({ maxPricePerTokenStroops: 1_500n }), { errorCode: "price_exceeds_max" });
+          assert.deepEqual([chain.txs.length, coordinator.leases.length], [0, 0]);
+          assert.deepEqual([tierA.streams.length, tierB.streams.length], [0, 0]);
+        }),
+    ],
+    [
+      "a host that settles through other contracts, keys or networks is refused",
+      () =>
+        withVaultWorld(async ({ chain, open }) => {
+          const other = TESTNET_DEFAULTS.mppChannelId === VAULT_CONTRACT ? TESTNET_DEFAULTS.nativeXlmSacId : TESTNET_DEFAULTS.mppChannelId;
+          const bad: [NativeRecord, RegExp][] = [
+            [{ supports_vault: false }, /does not take vault leases/],
+            [{ vault_contract_id: other }, /--vault-contract/],
+            [{ opml_judge_id: other }, /--judge-contract/],
+            [{ network_id_hex: "11".repeat(32) }, /different Stellar network/],
+            [{ weights_root: "cd".repeat(32) }, /weights_root mismatch/],
+            [{ price_per_token_stroops: 0 }, /price_per_token_stroops/],
+            [{ provider_address: "nobody" }, /invalid provider address/],
+          ];
+          for (const [info, message] of bad) {
+            const gateway = await startMockVaultGateway(chain, { tier: 0, price: 1_000, info });
+            await assert.rejects(open({ providerUrls: [gateway.url] }), message);
+            await gateway.close();
+          }
+          chain.config.opml_judge = other;
+          await assert.rejects(open(), /settles Tier A claims through judge/);
+        }),
+    ],
+    [
+      "a lease is renewed silently at 80% use, on the host's hint or by the client's own count",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
+          tierA.state.replyTokens = 100; // 0.1 XLM a turn, on a 0.5 XLM lease
+          const session = await open();
+          const leaseIds: bigint[] = [];
+          for (let i = 0; i < 5; i += 1) leaseIds.push((await session.runTurn(vaultPrompt())).lease.leaseId);
+          assert.equal(new Set(leaseIds.slice(0, 4)).size, 1);
+          assert.notEqual(leaseIds[4], leaseIds[3], "the fifth turn runs on a new lease");
+
+          tierA.state.suggestRenewal = false;
+          for (let i = 0; i < 4; i += 1) await session.runTurn(vaultPrompt(undefined, 101));
+          await session.close();
+          assert.equal(coordinator.leases.length, 3);
+          assert.deepEqual(
+            coordinator.leases.map((l) => l.final),
+            [4_000_000, 4_000_000, null],
+            "used leases are released, and the vault gets their rest back",
+          );
+          assert.deepEqual(chain.txs, ["open_vault"]);
+        }),
+    ],
+    [
+      "a renewal never leaves less to spend, and a lease too small for one token is refused",
+      () =>
+        withVaultWorld(async ({ coordinator, tierA, open }) => {
+          const { state } = coordinator;
+          Object.assign(state, { defaultLease: 5_000, maxLease: 5_000 });
+          const poor = await open();
+          await assert.rejects(poor.runTurn(vaultPrompt()), isVaultError("vault_lease_too_small"));
+          poor.retire();
+          assert.equal(coordinator.leases.length, 0);
+
+          Object.assign(state, { defaultLease: 1_000_000, maxLease: 50_000_000 });
+          const session = await open();
+          state.forge = (t) => (t.capStroops = 1);
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_invalid_reply"));
+          assert.equal(tierA.streams.length, 0, "no stream asks for zero tokens");
+          state.forge = null;
+
+          tierA.state.replyTokens = 300;
+          const { lease } = await session.runTurn(vaultPrompt(undefined, 300));
+          assert.equal(lease.capStroops, 6_000_000n);
+          tierA.state.replyTokens = 190;
+          await session.runTurn(vaultPrompt(undefined, 190));
+          assert.equal(lease.renewSuggested, true);
+
+          // 1.1M are left, more than the 1M that a short reply would ask for by itself.
+          state.forge = (t) => (t.capStroops = 1_000_000);
+          assert.equal((await session.runTurn(vaultPrompt(undefined, 10))).lease, lease);
+          state.forge = null;
+          const renewed = await session.runTurn(vaultPrompt(undefined, 10));
+          assert.notEqual(renewed.lease, lease);
+          assert.equal(renewed.lease.capStroops, 1_000_001n);
+          assert.ok(tierA.streams.every((s) => s.max_new_tokens > 0));
+        }),
+    ],
+    [
+      "when no larger lease is to be had, the current one is used up before the vault is called empty",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
+          tierA.state.replyTokens = 100;
+          const session = await open({ budgetXlm: 0.52 });
+          let paid = 0n;
+          const reply = async () => (paid += (await session.runTurn(vaultPrompt())).turn.amountStroops);
+          for (let i = 0; i < 5; i += 1) await reply();
+          assert.equal(coordinator.leases.length, 1);
+          // The last 0.02 XLM still buys 20 tokens.
+          await reply();
+          assert.equal(paid, 5_200_000n);
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_budget_exhausted"));
+          assert.equal(coordinator.leases.length, 2);
+
+          assert.equal((await session.topUp("0.5")).availableStroops, 10_200_000n);
+          await reply();
+          assert.deepEqual(chain.txs, ["open_vault", "top_up_vault"]);
+        }),
+    ],
+    [
+      "the Coordinator can be down while a lease lasts, and a new host then fails without paying",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
+          const session = await open();
+          await session.runTurn(vaultPrompt());
+          coordinator.state.down = true;
+          await session.runTurn(vaultPrompt());
+          await assert.rejects(session.runTurn(vaultPrompt("mini")), isVaultError("vault_coordinator_unreachable"));
+          assert.equal(tierB.streams.length, 0);
+          await assert.rejects(session.withdraw(), isVaultError("vault_coordinator_unreachable"));
+          await session.runTurn(vaultPrompt()); // the failed withdrawal gave no lease up
+          assert.equal(tierA.leases.size, 1);
+          assert.deepEqual(chain.txs, ["open_vault"]);
+        }),
+    ],
+    [
+      "forged, enlarged, replayed and misdirected lease tickets are refused",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
+          const session = await open({ budgetXlm: 10 });
+          const { state } = coordinator;
+          const honest = state.router;
+          await session.runTurn(vaultPrompt("mini"));
+          const refused = async (label: string) => {
+            await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_invalid_reply"), label);
+            Object.assign(state, { router: honest, forge: null, tamper: null });
+          };
+          state.router = Keypair.random();
+          await refused("signed by a key the contract does not know");
+          state.tamper = (r) => (r.router_sig_hex = `00${r.router_sig_hex.slice(2)}`);
+          await refused("broken signature");
+          state.tamper = (r) => (r.cap_stroops += 1);
+          await refused("cap differs from the signed one");
+          state.forge = (t) => (t.capStroops += 1);
+          await refused("cap above the request");
+          state.forge = (t) => (t.provider = tierB.provider.publicKey());
+          await refused("made out to another provider");
+          state.forge = (t) => (t.expiryLedger = chain.ledger + 5_000);
+          await refused("lives longer than the contract allows");
+          assert.equal(tierA.streams.length, 0);
+
+          tierA.state.replyTokens = 100;
+          const { lease } = await session.runTurn(vaultPrompt());
+          for (let i = 0; i < 3; i += 1) await session.runTurn(vaultPrompt());
+          state.forge = (t) => (t.leaseId = Number(lease.leaseId));
+          await session.runTurn(vaultPrompt()); // the replayed ID is refused; the old lease still pays
+          assert.equal(lease.spentStroops, 5_000_000n);
+          state.forge = null;
+
+          // After a rotation, the new key works at once and the old one until its grace period ends.
+          const rotated = Keypair.random();
+          Object.assign(chain.config, {
+            prev_lease_signer_pk: chain.config.lease_signer_pk,
+            prev_signer_valid_until: chain.ledger + 10,
+            lease_signer_pk: bytesToHex(rotated.rawPublicKey()),
+          });
+          state.router = rotated;
+          assert.notEqual((await session.runTurn(vaultPrompt())).lease.leaseId, lease.leaseId);
+        }),
+    ],
+    [
+      "a host that overcharges gets no signature for it and is not paid again",
+      () =>
+        withVaultWorld(async ({ chain, tierA, open }) => {
+          const session = await open();
+          await session.runTurn(vaultPrompt());
+          tierA.state.overcharge = 1;
+          await assert.rejects(session.runTurn(vaultPrompt()), VoucherIntegrityError);
+          assert.ok(tierA.vouchers.every((v) => v.cumulative_amount_stroops % 10_000 === 0));
+          assert.ok(tierA.vouchers.at(-1)!.cumulative_amount_stroops < 200_000);
+          tierA.state.overcharge = 0;
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_host_blocked"));
+          await session.runTurn(vaultPrompt("mini"));
+          assert.deepEqual(chain.txs, ["open_vault"]);
+        }),
+    ],
+    [
+      "a dropped stream is paid on the next turn, a disputed total moves to a new lease, and a restarted gateway resumes",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
+          const session = await open();
+          tierA.state.cutAfter = 5;
+          await assert.rejects(session.runTurn(vaultPrompt()));
+          tierA.state.cutAfter = null;
+          const resumed = await session.runTurn(vaultPrompt());
+          assert.equal(resumed.lease.spentStroops, 150_000n, "5 tokens from the cut reply and 10 more");
+          assert.equal(tierA.vouchers.at(-1)!.cumulative_amount_stroops, 150_000);
+
+          tierA.leases.clear(); // a restart loses the gateway's books
+          const restarted = await session.runTurn(vaultPrompt());
+          assert.equal(restarted.lease.leaseId, resumed.lease.leaseId);
+          assert.equal(restarted.lease.spentStroops, 250_000n);
+
+          Object.assign(tierA.state, { cutAfter: 5, lostTokens: 2 });
+          await assert.rejects(session.runTurn(vaultPrompt()));
+          Object.assign(tierA.state, { cutAfter: null, lostTokens: 0 });
+          const moved = await session.runTurn(vaultPrompt());
+          assert.notEqual(moved.lease.leaseId, resumed.lease.leaseId);
+          assert.equal(coordinator.leases.length, 2);
+          const sequences = tierA.vouchers.filter((v) => v.lease_id === Number(resumed.lease.leaseId));
+          assert.ok(sequences.every((v, i) => i === 0 || v.voucher_seq > sequences[i - 1].voucher_seq));
+          assert.deepEqual(chain.txs, ["open_vault"]);
+        }),
+    ],
+    [
+      "a host that refuses lease after lease cannot tie up more than three",
+      () =>
+        withVaultWorld(async ({ coordinator, tierA, open }) => {
+          const session = await open({ budgetXlm: 5 });
+          Object.assign(tierA.state, { refuseWith: "lease_exhausted", releaseFails: true });
+          for (let i = 0; i < 4; i += 1) await assert.rejects(session.runTurn(vaultPrompt()));
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_host_blocked"));
+          assert.equal(coordinator.leases.length, 3);
+          await session.runTurn(vaultPrompt("mini"));
+        }),
+    ],
+    [
+      "withdraw returns everything but what an offline host's lease locks, and the rest once it is back",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
+          const session = await open();
+          const first = await session.runTurn(vaultPrompt());
+          await session.runTurn(vaultPrompt("mini"));
+
+          const partial = await session.withdraw({ amountStroops: 1_000_000n });
+          assert.equal(partial.withdrawnStroops, 1_000_000n);
+          assert.equal((await session.runTurn(vaultPrompt())).lease.leaseId, first.lease.leaseId, "leases survive");
+
+          tierB.state.offline = true;
+          const most = await session.withdraw();
+          // 19M are left: 0.2M are owed to the Tier A host, and the Tier B lease holds its full 5M.
+          assert.equal(most.withdrawnStroops, 13_800_000n);
+          assert.deepEqual(
+            most.lockedLeases.map((l) => [l.providerUrl, l.lockedStroops]),
+            [
+              [tierA.url, 200_000n],
+              [tierB.url, 5_000_000n],
+            ],
+          );
+          tierB.state.offline = false;
+          assert.equal((await session.withdraw()).withdrawnStroops, 4_990_000n);
+          const nothing = await session.withdraw();
+          assert.deepEqual([nothing.withdrawnStroops, nothing.txHash], [0n, null]);
+          assert.equal(nothing.lockedLeases.length, 2);
+          assert.equal(nothing.availableStroops, 210_000n, "what both hosts can still claim");
+
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_budget_exhausted"));
+          await session.topUp(1);
+          await session.runTurn(vaultPrompt());
+          assert.deepEqual(chain.txs, [
+            "open_vault",
+            "withdraw_instant",
+            "withdraw_instant",
+            "withdraw_instant",
+            "top_up_vault",
+          ]);
+
+          const { state } = coordinator;
+          const honest = state.router;
+          const forgeries: (() => void)[] = [
+            () => (state.router = Keypair.random()),
+            () => (state.forge = (t) => (t.maxWithdrawAmount = 10_000_000_000)),
+            () => (state.forge = (t) => (t.withdrawNonce = 99n)),
+            () => (state.forge = (t) => (t.expiryLedger = 1)),
+            () => (state.tamper = (r) => (r.max_withdraw_amount -= 1)),
+          ];
+          for (const forge of forgeries) {
+            forge();
+            await assert.rejects(session.withdraw({ amountStroops: 100n }), isVaultError("vault_invalid_reply"));
+            Object.assign(state, { router: honest, forge: null, tamper: null });
+          }
+          assert.equal(chain.txs.length, 5, "no forged ticket reached the chain");
+        }),
+    ],
+    [
+      "without a Coordinator the vault can still be emptied, but never by surprise",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
+          const opened = await open();
+          await opened.runTurn(vaultPrompt());
+          await opened.close();
+          const forgetful = await open({ providerUrls: [], coordinatorUrl: undefined, vaultId: 1n });
+          await assert.rejects(
+            forgetful.withdraw({ exitIfUnreachable: true }),
+            isVaultError("vault_coordinator_not_configured"),
+          );
+          assert.equal((await forgetful.getStatus()).coordinator!.reachable, false);
+          forgetful.retire();
+          assert.deepEqual(chain.txs, ["open_vault"], "a forgotten --coordinator does not start an exit");
+
+          const session = await open();
+          const { lease } = await session.runTurn(vaultPrompt());
+
+          for (const refusal of [
+            { status: 403, code: "client_key_mismatch" },
+            { status: 503, code: "coordinator_busy" },
+          ]) {
+            coordinator.state.refuseWith = refusal;
+            await assert.rejects(session.withdraw({ exitIfUnreachable: true }), isVaultError(refusal.code));
+          }
+          coordinator.state.refuseWith = null;
+          coordinator.state.dropOnce = "/api/vault/prepare-withdraw";
+          await assert.rejects(
+            session.withdraw({ exitIfUnreachable: true }),
+            isVaultError("vault_coordinator_unreachable"),
+            "one lost request does not start an exit",
+          );
+          coordinator.state.down = true;
+          await assert.rejects(session.withdraw(), (err: Error) => {
+            assert.match(err.message, /starcast vault exit/);
+            return isVaultError("vault_coordinator_unreachable")(err);
+          });
+          assert.deepEqual(chain.txs, ["open_vault"], "none of these started an exit");
+
+          const { exit } = await session.withdraw({ exitIfUnreachable: true });
+          assert.equal(exit!.unlockLedger, chain.ledger - 1 + 420);
+          assert.deepEqual(await session.requestExit(), { unlockLedger: exit!.unlockLedger, txHash: null });
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_not_active"));
+          await assert.rejects(session.finalizeExit(), isVaultError("vault_exit_locked"));
+
+          // The host claimed its last voucher and then never came back to settle it.
+          const vault = chain.vaults.get(1n)!;
+          Object.assign(vault, { available_balance: 19_900_000n, total_pending: 100_000n, pending_claim_count: 1 });
+          chain.claims.set(`1|${tierA.provider.publicKey()}|${lease.leaseId}`, {
+            cap_stroops: lease.capStroops,
+            claimed_amount: 100_000n,
+            close_initiated_ledger: chain.ledger,
+            lease_expiry_ledger: lease.expiryLedger,
+            lease_id: lease.leaseId,
+            model_slot: 3,
+            opml_job_id: 0n,
+            provider: tierA.provider.publicKey(),
+            status: 0,
+            tier: 0,
+            vault_id: 1n,
+            voucher_seq: lease.voucherSeq,
+          });
+          chain.ledger = exit!.unlockLedger;
+          assert.equal((await session.finalizeExit()).refundedStroops, 19_900_000n);
+          assert.deepEqual(chain.txs, ["open_vault", "request_exit", "settle_lease_claim", "finalize_exit"]);
+        }),
+    ],
+    [
+      "a restart reuses the vault and its leases, and never repeats a voucher sequence",
+      () =>
+        withVaultWorld(async ({ chain, client, tierA, open }) => {
+          const session = await open();
+          const before = await session.runTurn(vaultPrompt());
+          await assert.rejects(open(), /vault/i, "one wallet's vault serves one process at a time");
+          const seq = before.lease.voucherSeq;
+          await session.close();
+          await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_session_closed"));
+
+          const again = await open();
+          const after = await again.runTurn(vaultPrompt());
+          assert.equal(after.lease.leaseId, before.lease.leaseId);
+          assert.ok(after.lease.voucherSeq > seq);
+          assert.equal(tierA.vouchers.at(-1)!.cumulative_amount_stroops, 200_000);
+          assert.equal(again.snapshot().usage_xlm, "0.02");
+          assert.deepEqual(chain.txs, ["open_vault"]);
+          again.retire();
+
+          // `starcast vault withdraw` names no hosts, but still has the saved leases released.
+          const hostless = await open({ providerUrls: [], vaultId: 1n });
+          const { withdrawnStroops, availableStroops } = await hostless.withdraw();
+          assert.deepEqual([withdrawnStroops, availableStroops], [19_800_000n, 200_000n]);
+          hostless.retire();
+
+          const dir = resolveVaultStateDir();
+          assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+          for (const file of fs.readdirSync(dir)) {
+            assert.equal(fs.statSync(path.join(dir, file)).mode & 0o077, 0);
+            assert.ok(!fs.readFileSync(path.join(dir, file), "utf8").includes(client.secret()));
+          }
+          await assert.rejects(open({ walletSecret: Keypair.random().secret(), vaultId: 1n }), /belongs to/);
+        }),
+    ],
+    [
+      "a lost reply to open_vault or top_up_vault never pays twice",
+      () =>
+        withVaultWorld(async ({ chain, open }) => {
+          chain.loseNextReply = true;
+          const session = await open();
+          await assert.rejects(session.runTurn(vaultPrompt()), /outcome is unknown/);
+          session.retire();
+          const recovered = await open();
+          assert.equal(recovered.vaultId, 1n);
+          await recovered.runTurn(vaultPrompt());
+          chain.loseNextReply = true;
+          await assert.rejects(recovered.topUp(1), /outcome is unknown/);
+          const retried = await recovered.topUp(1);
+          assert.deepEqual([retried.recovered, retried.availableStroops], [true, 30_000_000n]);
+          assert.deepEqual(chain.txs, ["open_vault", "top_up_vault"]);
+          assert.equal((await recovered.topUp(1)).recovered, false);
+        }),
+    ],
+    ["starcast proxy --vault serves both hosts and guards top-ups and withdrawals", testVaultProxy],
+    ["starcast vault open, status, topup, withdraw and exit work end to end", testVaultCli],
+  ];
+  for (const [label, run] of cases) {
+    await run();
+    console.log(`  PASS: ${label}`);
+  }
+}
+
+async function testVaultProxy(): Promise<void> {
+  await withVaultWorld(async ({ chain, coordinator, tierA, tierB, options }) => {
+    const withProxy = async (
+      extra: Partial<VaultProxyServerOptions>,
+      run: (
+        request: (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>,
+      ) => Promise<void>,
+    ) => {
+      const proxy = await startStarcastVaultProxy({ ...options, host: "127.0.0.1", port: 0, ...extra });
+      try {
+        await run((method, urlPath, body, headers = {}) =>
+          fetch(`${proxy.baseUrl}${urlPath}`, {
+            method,
+            headers: { "Content-Type": "application/json", ...headers },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          }),
+        );
+      } finally {
+        await proxy.shutdown();
+      }
+    };
+    const errorOf = async (res: Response) => [res.status, ((await res.json()) as any).error.code];
+    const chat = (model: string, extra: object = {}) => ({
+      model,
+      messages: [{ role: "user", content: "Say something about vaults." }],
+      ...extra,
+    });
+
+    await assert.rejects(withProxy({ providerUrls: [] }, async () => {}), /names no host/);
+    await withProxy({}, async (request) => {
+      const topup = { extra_xlm: 1 };
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", topup)), [403, "topup_requires_auth"]);
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/withdraw", {})), [403, "withdraw_requires_auth"]);
+      const evil = { Origin: "https://evil.example" };
+      assert.deepEqual(await errorOf(await request("GET", "/v1/mpp/vault", undefined, evil)), [403, "origin_not_allowed"]);
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/dispute", {})), [404, "not_found"]);
+      assert.deepEqual(await errorOf(await request("POST", "/v1/chat/completions", chat("nope"))), [400, "model_not_found"]);
+      const secret = chat("starcast", { messages: [{ role: "user", content: Keypair.random().secret() }] });
+      const override = { "X-Starcast-Allow-Sensitive": "1" };
+      assert.deepEqual(await errorOf(await request("POST", "/v1/chat/completions", secret, override)), [400, "secret_detected"]);
+      assert.deepEqual(chain.txs, []);
+      assert.equal(((await (await request("GET", "/health")).json()) as any).vault_status, "NotOpen");
+
+      const models = ((await (await request("GET", "/v1/models")).json()) as any).data;
+      assert.deepEqual(models.map((m: any) => m.id), ["qwen-verified", "relay-default", "relay-mini", "starcast"]);
+      assert.deepEqual(models.slice(0, 2).map((m: any) => m.starcast.provider_url), [tierA.url, tierB.url]);
+
+      const reply = (await (await request("POST", "/v1/chat/completions", chat("starcast"))).json()) as any;
+      assert.equal(reply.choices[0].message.content, "word ".repeat(10).trim());
+      assert.equal(reply.usage.completion_tokens, 10);
+      assert.equal(reply.starcast.tier, "opml_verified");
+      assert.equal(reply.starcast.vault_id, 1);
+      const stream = await request("POST", "/v1/chat/completions", chat("mini", { stream: true }));
+      assert.equal(stream.headers.get("x-starcast-vault-id"), "1");
+      const sse = await stream.text();
+      assert.match(sse, /"tier":"unverified_relay"/);
+      assert.match(sse, /data: \[DONE\]\n\n$/);
+
+      const status = (await (await request("GET", "/v1/mpp/vault")).json()) as any;
+      assert.equal(status.balance.available_xlm, "2");
+      assert.equal(status.coordinator.leased_xlm, "1");
+      assert.equal(status.hosts.every((h: any) => h.lease !== null), true);
+      assert.deepEqual(chain.txs, ["open_vault"]);
+    });
+    assert.equal(chain.vaults.get(1n)!.status, 0, "stopping the proxy leaves the vault open");
+
+    await withProxy({ apiKey: "k", maxTopUpXlm: 1.5 }, async (request) => {
+      const auth = { Authorization: "Bearer k" };
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/withdraw", {})), [401, "invalid_api_key"]);
+      const tooMuch = await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 2 }, auth);
+      assert.deepEqual(await errorOf(tooMuch), [400, "topup_limit_exceeded"]);
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", {}, auth)), [400, "missing_extra_xlm"]);
+      const topup = await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 1 }, auth);
+      assert.equal(((await topup.json()) as any).available_xlm, "3");
+
+      coordinator.state.down = true;
+      const down = await request("POST", "/v1/mpp/vault/withdraw", {}, auth);
+      assert.deepEqual(await errorOf(down), [503, "vault_coordinator_unreachable"]);
+      const status = (await (await request("GET", "/v1/mpp/vault", undefined, auth)).json()) as any;
+      assert.equal(status.coordinator.reachable, false);
+      coordinator.state.down = false;
+      const some = await request("POST", "/v1/mpp/vault/withdraw", { amount_xlm: 0.5 }, auth);
+      assert.equal(((await some.json()) as any).withdrawn_xlm, "0.5");
+      const rest = (await (await request("POST", "/v1/mpp/vault/withdraw", {}, auth)).json()) as any;
+      assert.equal(rest.withdrawn_xlm, "2.489");
+      assert.equal(rest.exit, null);
+      assert.equal(rest.locked_leases.length, 2);
+      const broke = await request("POST", "/v1/chat/completions", chat("starcast"), auth);
+      assert.deepEqual(await errorOf(broke), [402, "vault_budget_exhausted"]);
+    });
+    assert.deepEqual(chain.txs, ["open_vault", "top_up_vault", "withdraw_instant", "withdraw_instant"]);
+
+    await withProxy({ allowUnauthenticatedTopUp: true, allowUnauthenticatedWithdraw: true }, async (request) => {
+      assert.equal((await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 1 })).status, 200);
+      assert.equal((await request("POST", "/v1/mpp/vault/withdraw", { amount_xlm: 1 })).status, 200);
+    });
+  });
+}
+
+async function testVaultCli(): Promise<void> {
+  await withVaultWorld(async ({ chain, coordinator, client }) => {
+    const rpcServer = await startMockServer((req) => ({ json: chain.rpc(req.body) }));
+    // The SDK refuses plain-HTTP RPC, so the child process redirects the fake HTTPS host itself.
+    const redirect = `const f=globalThis.fetch;globalThis.fetch=(u,i)=>f(String(u).replace(${JSON.stringify(VAULT_RPC_URL)},${JSON.stringify(rpcServer.url)}),i)`;
+    const env = {
+      NODE_OPTIONS: `--import data:text/javascript;base64,${Buffer.from(redirect).toString("base64")}`,
+      STARCAST_WALLET_SECRET: client.secret(),
+      VAULT_CONTRACT_ID: VAULT_CONTRACT,
+      VAULT_COORDINATOR_URL: coordinator.url,
+    };
+    const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    const vault = (...args: string[]) => runCli(["vault", ...args, "--rpc-url", VAULT_RPC_URL]);
+    const ok = async (...args: string[]) => {
+      const result = await vault(...args);
+      assert.equal(result.code, 0, `starcast vault ${args.join(" ")}: ${result.stderr}`);
+      return result;
+    };
+    try {
+      assert.equal((await ok("open", "--budget", "3")).stdout, "1\n");
+      assert.match((await ok("topup", "--vault-id", "1", "--amount", "1")).stderr, /4 XLM available/);
+      const status = (await ok("status", "--vault-id", "1")).stderr;
+      assert.match(status, /Active/);
+      assert.match(status, /Withdrawable now  : 4 XLM/);
+      coordinator.state.contractId = TESTNET_DEFAULTS.nativeXlmSacId;
+      const foreign = (await ok("status", "--vault-id", "1")).stderr;
+      assert.match(foreign, /Coordinator vault contract/);
+      assert.doesNotMatch(foreign, /Withdrawable now/);
+      coordinator.state.contractId = VAULT_CONTRACT;
+      assert.match((await ok("withdraw", "--vault-id", "1", "--amount", "1.5")).stderr, /Withdrew 1\.5 XLM; 2\.5 XLM left/);
+      coordinator.state.down = true;
+      const unreachable = await vault("withdraw", "--vault-id", "1");
+      assert.equal(unreachable.code, 1);
+      assert.match(unreachable.stderr, /starcast vault exit --vault-id 1/);
+      assert.match((await ok("exit", "--vault-id", "1")).stderr, /--finalize/);
+      assert.equal((await vault("exit", "--vault-id", "1", "--finalize")).code, 1);
+      chain.ledger += 1_000;
+      assert.match((await ok("exit", "--vault-id", "1", "--finalize")).stderr, /2\.5 XLM returned/);
+      assert.deepEqual(chain.txs, [
+        "open_vault",
+        "top_up_vault",
+        "withdraw_instant",
+        "request_exit",
+        "finalize_exit",
+      ]);
+
+      for (const [args, message] of [
+        [["status"], /--vault-id/],
+        [["topup", "--vault-id", "1"], /--amount/],
+        [["open", "--vault-id", "1"], /takes no --vault-id/],
+        [["burn"], /Unknown vault command/],
+      ] as [string[], RegExp][]) {
+        const result = await vault(...args);
+        assert.equal(result.code, 1);
+        assert.match(result.stderr, message);
+      }
+      const mixed = await runCli(["proxy", "--vault", "--simulate-fraud", "--resume-channel", "1"]);
+      assert.match(mixed.stderr, /--simulate-fraud, --resume-channel cannot be used with --vault/);
+      delete process.env.VAULT_CONTRACT_ID;
+      assert.match((await vault("status", "--vault-id", "1")).stderr, /--vault-contract/);
+      const parity = await runCli(["check-voucher"]);
+      assert.equal(parity.code, 0);
+      assert.match(parity.stderr, /7 vault preimages & signatures/);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rpcServer.close();
+    }
+  });
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -12386,6 +14069,7 @@ async function main(): Promise<void> {
     await testBedrockMultiModelRelaySuite();
     await testUnifiedReviewHardeningSuite();
     await testWave2ProtocolAndCliHardeningSuite();
+    await testUnifiedVaultSuite();
     console.log("\nALL CLI TESTS PASSED!");
   } finally {
     if (origStateDir === undefined) {

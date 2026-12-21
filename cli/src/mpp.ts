@@ -9,13 +9,13 @@ import type { OpmlFraudProofPayload } from "./stellar.js";
 import { signChannelStatusHeaders, signChannelTopUpHeaders } from "./voucher.js";
 
 /** Limit for short provider calls: they share one queue, so a silent provider must not hold it. */
-const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
+export const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 /** Longest silence allowed inside a stream (covers strict voucher waits and trace generation). */
 const STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 const warnedInsecureOrigins = new Set<string>();
 
-function resolveProviderBaseUrl(providerUrl: string): string {
+export function resolveProviderBaseUrl(providerUrl: string): string {
   const { baseUrl, insecureRemoteHttp } = validateProviderBaseUrl(providerUrl);
   if (insecureRemoteHttp) {
     const origin = new URL(baseUrl).origin;
@@ -29,7 +29,7 @@ function resolveProviderBaseUrl(providerUrl: string): string {
   return baseUrl;
 }
 
-async function fetchProviderNoRedirect(url: string, init: RequestInit): Promise<Response> {
+export async function fetchProviderNoRedirect(url: string, init: RequestInit): Promise<Response> {
   let resp: Response;
   try {
     resp = await fetch(url, { ...init, redirect: "error" });
@@ -53,6 +53,17 @@ async function fetchProviderNoRedirect(url: string, init: RequestInit): Promise<
     );
   }
   return resp;
+}
+
+/** The provider answered a voucher POST with an HTTP error, so it did not record the voucher. */
+export class MppVoucherRejectedError extends Error {
+  constructor(
+    readonly status: number,
+    body: string,
+  ) {
+    super(`POST /api/mpp/voucher rejected (HTTP ${status}): ${body.slice(0, 400)}`);
+    this.name = "MppVoucherRejectedError";
+  }
 }
 
 /** The provider answered the stream request with an HTTP error instead of starting a stream. */
@@ -134,6 +145,10 @@ export interface MppProviderInfo {
   max_new_tokens_cap?: number;
   max_model_len?: number;
   supports_tools?: boolean;
+  /** The gateway takes `mpp-vault` leases as well as channels. */
+  supports_vault?: boolean;
+  vault_contract_id?: string;
+  lease_signer_pk_hex?: string;
   gpu_name: string;
   device: string;
   ready: boolean;
@@ -225,6 +240,22 @@ export type MppChatMessage =
       name?: string;
     };
 
+/** Lease tier as the Coordinator and gateways spell it in JSON. */
+export type MppLeaseTier = "opml_verified" | "unverified_relay";
+
+/** Router-signed lease ticket (`STARCAST_VLT_LS1`) that funds a stream from an `mpp-vault`. */
+export interface MppVaultLeaseTicket {
+  vault_id: number;
+  vault_contract_id: string;
+  provider: string;
+  lease_id: number;
+  tier: MppLeaseTier;
+  cap_stroops: number;
+  expiry_ledger: number;
+  router_signer_pk_hex: string;
+  router_sig_hex: string;
+}
+
 export interface MppPriorVoucherPayload {
   voucher_seq: number;
   cumulative_tokens: number;
@@ -234,7 +265,23 @@ export interface MppPriorVoucherPayload {
   client_sig_hex: string;
 }
 
-export interface MppStreamParams {
+/** A stream is paid from a payment channel or from a vault lease, never both. */
+type MppStreamFunding =
+  | {
+      channelId: number;
+      depositStroops: number;
+      expectedPriorChannelTokens?: number;
+      vaultLease?: undefined;
+    }
+  | {
+      vaultLease: MppVaultLeaseTicket;
+      /** Lease-wide spend so far; the gateway answers 409 `lease_total_mismatch` if it disagrees. */
+      expectedPriorLeaseAmountStroops: number;
+    };
+
+export type MppStreamParams = MppStreamCommonParams & MppStreamFunding;
+
+interface MppStreamCommonParams {
   model?: string;
   prompt?: string;
   messages?: MppChatMessage[];
@@ -244,10 +291,7 @@ export interface MppStreamParams {
   temperature?: number;
   topP?: number;
   stop?: string | string[];
-  channelId: number;
   clientEd25519PkHex: string;
-  depositStroops: number;
-  expectedPriorChannelTokens?: number;
   pricePerTokenStroops: number;
   maxNewTokens: number;
   simulateFraud: boolean;
@@ -264,7 +308,8 @@ export interface MppStreamParams {
 
 export interface MppMetaEvent {
   stream_id: string;
-  channel_id: number;
+  /** Null when a vault lease pays for the stream. */
+  channel_id: number | null;
   turn_index?: number;
   prior_channel_tokens?: number;
   prompt_tokens?: number;
@@ -298,9 +343,16 @@ export interface MppTokenEvent {
   needs_voucher: boolean;
 }
 
-export interface MppVoucherAckEvent {
+/** Lease headroom that the gateway reports on vault streams. */
+interface MppLeaseHeadroom {
+  lease_remaining_stroops?: number;
+  /** At least 80% of the lease cap is spent. */
+  lease_renew_suggested?: boolean;
+}
+
+export interface MppVoucherAckEvent extends MppLeaseHeadroom {
   stream_id: string;
-  channel_id: number;
+  channel_id?: number;
   voucher_seq: number;
   cumulative_tokens: number;
   cumulative_amount_stroops: number;
@@ -308,9 +360,9 @@ export interface MppVoucherAckEvent {
   is_final_settlement_voucher: boolean;
 }
 
-export interface MppReceiptEvent {
+export interface MppReceiptEvent extends MppLeaseHeadroom {
   stream_id: string;
-  channel_id: number;
+  channel_id: number | null;
   turn_index?: number;
   prior_channel_tokens?: number;
   prompt_tokens?: number;
@@ -318,6 +370,9 @@ export interface MppReceiptEvent {
   turn_amount_stroops?: number;
   channel_cumulative_tokens?: number;
   channel_cumulative_amount_stroops?: number;
+  /** Vault streams report lease-wide totals in place of the `channel_cumulative_*` fields. */
+  lease_cumulative_tokens?: number;
+  lease_cumulative_amount_stroops?: number;
   stopped?: boolean;
   finish_reason?: string;
   tool_calls?: MppToolCall[];
@@ -365,9 +420,11 @@ export interface MppErrorEvent {
   required_tokens?: number;
 }
 
-export interface MppVoucherPostPayload {
+export type MppVoucherPostPayload = MppVoucherFields &
+  ({ channel_id: number } | { vault_id: number; lease_id: number; model_slot: number });
+
+interface MppVoucherFields {
   stream_id: string;
-  channel_id: number;
   voucher_seq: number;
   cumulative_tokens: number;
   cumulative_amount_stroops: number;
@@ -376,7 +433,7 @@ export interface MppVoucherPostPayload {
   client_sig_hex: string;
 }
 
-export interface MppVoucherPostResponse {
+export interface MppVoucherPostResponse extends MppLeaseHeadroom {
   ok: boolean;
   verified_ed25519: boolean;
   voucher_seq: number;
@@ -531,7 +588,7 @@ export async function postMppVoucher(
   });
   const text = await resp.text();
   if (!resp.ok) {
-    throw new Error(`POST /api/mpp/voucher rejected (HTTP ${resp.status}): ${text.slice(0, 400)}`);
+    throw new MppVoucherRejectedError(resp.status, text);
   }
   return JSON.parse(text) as MppVoucherPostResponse;
 }
@@ -674,9 +731,19 @@ export async function streamMppInference(
 }> {
   const base = resolveProviderBaseUrl(providerUrl);
   const body: Record<string, unknown> = {
-    channel_id: params.channelId,
+    ...(params.vaultLease
+      ? {
+          vault_lease: params.vaultLease,
+          expected_prior_lease_amount_stroops: params.expectedPriorLeaseAmountStroops,
+        }
+      : {
+          channel_id: params.channelId,
+          deposit_stroops: params.depositStroops,
+          ...(params.expectedPriorChannelTokens !== undefined
+            ? { expected_prior_channel_tokens: params.expectedPriorChannelTokens }
+            : {}),
+        }),
     client_ed25519_pk_hex: params.clientEd25519PkHex,
-    deposit_stroops: params.depositStroops,
     price_per_token_stroops: params.pricePerTokenStroops,
     max_new_tokens: params.maxNewTokens,
     simulate_fraud: params.simulateFraud,
@@ -699,9 +766,6 @@ export async function streamMppInference(
   if (params.temperature !== undefined) body.temperature = params.temperature;
   if (params.topP !== undefined) body.top_p = params.topP;
   if (params.stop !== undefined) body.stop = params.stop;
-  if (params.expectedPriorChannelTokens !== undefined) {
-    body.expected_prior_channel_tokens = params.expectedPriorChannelTokens;
-  }
   if (params.fraudLayer !== undefined) body.fraud_layer = params.fraudLayer;
   if (params.fraudRow !== undefined) body.fraud_row = params.fraudRow;
   if (params.fraudDeltaQ10 !== undefined) body.fraud_delta_q10 = params.fraudDeltaQ10;

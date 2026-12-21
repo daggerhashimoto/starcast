@@ -4,6 +4,7 @@ members = [
     "crates/starcast-math",
     "contracts/opml-judge",
     "contracts/mpp-stream-channel",
+    "contracts/mpp-vault",
 ]
 
 [workspace.package]

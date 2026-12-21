@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { formatStroopsToXlm as xlm } from "../config/contracts";
-import type { ChatController } from "../lib/useChats";
+import { amount, formatStroopsToXlm as xlm } from "../config/contracts";
+import { chatCost, type ChatController } from "../lib/useChats";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
@@ -10,6 +10,7 @@ import { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
 import { ReplyActions } from "./chat/ReplyActions";
 import { useSearchJump } from "./chat/search";
+import { chatTier, TierBadge } from "./chat/VaultPanels";
 import type { Navigation } from "./chat/navigation";
 import "./MppStreamWorkbench.css";
 
@@ -27,7 +28,8 @@ interface ChatProps {
 }
 
 function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; nav: Navigation }) {
-  const { receipt, tokens } = turn;
+  const { receipt, tokens, payment } = turn;
+  const reply = chat.current.turns.indexOf(turn) + 1;
   const [wasLive] = useState(!receipt);
   const mismatch = receipt?.bait_and_switch_tampered;
   const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
@@ -76,12 +78,14 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
       <span>
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>{xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * chat.price)} XLM</span>
+      <span>{xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price))} XLM</span>
       {receipt && (
         <>
           <Icon name="down" size={12} className="sc-next" />
           <span className="sr-only">
-            Reply {receipt.turn_index} receipt · Channel {String(chat.current.channel?.channelId)}
+            {payment
+              ? `Reply ${reply} receipt · Vault ${payment.vaultId}`
+              : `Reply ${receipt.turn_index} receipt · Channel ${chat.current.channel?.channelId}`}
           </span>
         </>
       )}
@@ -290,10 +294,11 @@ function Conversation({
                       <div className="sc-tamper">
                         <Icon name="disputedRow" size={18} />
                         <span>
-                          Test mismatch at layer {turn.receipt.tampered_layer}, row{" "}
-                          {turn.receipt.tampered_row}.
+                          {turn.dispute?.result
+                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} XLM is back in your vault.`
+                            : `Test mismatch at layer ${turn.receipt.tampered_layer}, row ${turn.receipt.tampered_row}.`}
                         </span>
-                        {chat.open && (
+                        {(turn.payment ? !turn.dispute?.result : chat.open) && (
                           <button
                             className="sc-text-action"
                             disabled={chat.busy || !chat.canSettle}
@@ -313,14 +318,21 @@ function Conversation({
                     </strong>
                     <p>
                       We couldn’t match the receipt to this answer. {turn.tokens} tokens metered.{" "}
-                      {chat.open &&
+                      {turn.payment &&
+                        "Your vault pays at most what you signed for, and your next message uses a new lease."}
+                      {chat.current.channel &&
+                        chat.open &&
                         (!chat.canSettle
                           ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
                           : "You can still settle earlier verified replies.")}
                     </p>
                     <div className="sc-row">
                       <button className="sc-text-action" onClick={() => nav.show("channel")}>
-                        {chat.open && !chat.canSettle ? "Channel & refund" : "Channel details"}
+                        {turn.payment
+                          ? "Vault details"
+                          : chat.open && !chat.canSettle
+                            ? "Channel & refund"
+                            : "Channel details"}
                         <Icon name="down" className="sc-next" size={12} />
                       </button>
                       {chat.open && (
@@ -372,6 +384,27 @@ function Conversation({
   );
 }
 
+/** What this chat has cost, and whether its replies can be disputed. */
+function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
+  const cost = chatCost(chat.current);
+  const tier =
+    chatTier(chat.current.turns) ?? (chat.isRelay ? "UnverifiedRelay" : "OpmlVerified");
+  return (
+    <button
+      className="sc-channel-key"
+      aria-label={`This chat cost ${xlm(cost)} XLM`}
+      title="Paid from your vault"
+      onClick={() => nav.show("vault")}
+    >
+      <Icon name="credits" size={18} />
+      <span className="sc-bar-meter">
+        <Balance value={cost} /> XLM
+      </span>
+      <TierBadge tier={tier} />
+    </button>
+  );
+}
+
 function Thread({
   chat,
   nav,
@@ -391,57 +424,61 @@ function Thread({
     <section className="sc-live" aria-busy={chat.busy}>
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
       <div className="sc-chat-bar">
-        <button
-          className="sc-channel-key"
-          aria-label={
-            chat.open && !missing && !chat.current.syncPending
-              ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
-              : undefined
-          }
-          onClick={() => nav.show("channel")}
-          disabled={!channel && !!chat.pendingPrompt}
-        >
-          <Icon name="channel" size={18} />
-          {channel ? (
-            <>
-              <span>
-                <span className="sc-desktop-only">Channel </span>#{String(channel.channelId)}
-              </span>
-              <span
-                className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
-              >
-                {expiredRefund ? (
-                  "Refunded"
-                ) : chat.closed ? (
-                  "Settled"
-                ) : settling ? (
-                  "Closing"
-                ) : chat.current.recovery ? (
-                  chat.current.recovery === "check" ? (
-                    "Checking…"
+        {chat.fromVault ? (
+          <VaultBar chat={chat} nav={nav} />
+        ) : (
+          <button
+            className="sc-channel-key"
+            aria-label={
+              chat.open && !missing && !chat.current.syncPending
+                ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
+                : undefined
+            }
+            onClick={() => nav.show("channel")}
+            disabled={!channel && !!chat.pendingPrompt}
+          >
+            <Icon name="channel" size={18} />
+            {channel ? (
+              <>
+                <span>
+                  <span className="sc-desktop-only">Channel </span>#{String(channel.channelId)}
+                </span>
+                <span
+                  className={`sc-bar-meter${chat.remaining < chat.price || chat.current.syncPending ? " sc-gold" : ""}`}
+                >
+                  {expiredRefund ? (
+                    "Refunded"
+                  ) : chat.closed ? (
+                    "Settled"
+                  ) : settling ? (
+                    "Closing"
+                  ) : chat.current.recovery ? (
+                    chat.current.recovery === "check" ? (
+                      "Checking…"
+                    ) : (
+                      "Unverified"
+                    )
+                  ) : chat.current.syncPending ? (
+                    "Sync pending"
+                  ) : missing ? (
+                    `${chat.total} tokens metered`
                   ) : (
-                    "Unverified"
-                  )
-                ) : chat.current.syncPending ? (
-                  "Sync pending"
-                ) : missing ? (
-                  `${chat.total} tokens metered`
-                ) : (
-                  <>
-                    <Balance value={chat.remaining} /> XLM left
-                  </>
-                )}
+                    <>
+                      <Balance value={chat.remaining} /> XLM left
+                    </>
+                  )}
+                </span>
+                <Icon name="down" size={13} />
+              </>
+            ) : chat.pendingPrompt ? (
+              "Opening channel"
+            ) : (
+              <span>
+                New deposit · {chat.current.depositInput} XLM <Icon name="down" size={12} />
               </span>
-              <Icon name="down" size={13} />
-            </>
-          ) : chat.pendingPrompt ? (
-            "Opening channel"
-          ) : (
-            <span>
-              New deposit · {chat.current.depositInput} XLM <Icon name="down" size={12} />
-            </span>
-          )}
-        </button>
+            )}
+          </button>
+        )}
         <div className="sc-row">
           {channel && !settlement && !expiredRefund && !depleted && !chat.current.recovery && (
             <button
@@ -561,25 +598,34 @@ function Thread({
             <div className="sc-entry sc-low">
               <div>
                 <strong role="status">
-                  <Icon name="channel" size={17} />
-                  {chat.remaining === 0n ? "Deposit used up" : "Balance below one token"}
+                  <Icon name={channel ? "channel" : "credits"} size={17} />
+                  {!channel
+                    ? "Your vault is empty"
+                    : chat.remaining === 0n
+                      ? "Deposit used up"
+                      : "Balance below one token"}
                 </strong>
                 <p>
                   {chat.current.draft ? "Your draft is saved. " : ""}
-                  {hasReceipt
-                    ? "Top up to keep chatting, or settle now."
-                    : "Top up to finish a reply before settling."}
+                  {!channel
+                    ? "Top up once to keep all your chats going."
+                    : hasReceipt
+                      ? "Top up to keep chatting, or settle now."
+                      : "Top up to finish a reply before settling."}
                 </p>
                 <ChatError chat={chat} nav={nav} />
               </div>
               <div className="sc-split">
-                {hasReceipt && (
+                {hasReceipt && channel && (
                   <button className="sc-button" onClick={() => nav.show("settle")}>
                     {chat.tampered ? "Dispute" : "Settle"}
                   </button>
                 )}
-                <button className="sc-primary" onClick={() => nav.show("topup")}>
-                  Review top-up <Icon name="send" size={16} />
+                <button
+                  className="sc-primary"
+                  onClick={() => nav.show(channel ? "topup" : "vault")}
+                >
+                  {channel ? "Review top-up" : "Top up vault"} <Icon name="send" size={16} />
                 </button>
               </div>
             </div>
@@ -594,7 +640,12 @@ function Thread({
 
 export function MppStreamWorkbench(props: ChatProps) {
   const { chat } = props;
-  const inChat = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
+  const inChat = !!(
+    chat.current.channel ||
+    chat.current.turns.length ||
+    chat.current.context.length ||
+    chat.pendingPrompt
+  );
   const { depart, departure, footer } = useChatEntrance(inChat, chat);
   return (
     <>
