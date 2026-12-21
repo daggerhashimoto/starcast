@@ -68,9 +68,12 @@ import {
   type SessionTurnRequest,
 } from "./session.js";
 import {
+  MAX_SENDS,
   PaymentBalanceError,
   SorobanCallError,
   StellarMppClient,
+  failedOutsideFootprint,
+  resendDelayMs,
   paymentAsset,
   StellarVaultClient,
   VAULT_ERROR_NAMES,
@@ -12957,6 +12960,66 @@ function encodeVaultStruct(typeName: string, record: NativeRecord): xdr.ScVal {
   return nativeToScVal(value, { type });
 }
 
+type FailReason = "footprint" | "footprint-in-meta" | "other-limit" | "contract-error" | "no-events";
+
+/** A `getTransaction` answer for a contract call that failed on the ledger. */
+function failedTransaction(ledger: number, envelopeXdr: string, reason: FailReason): NativeRecord {
+  const storageLimit = xdr.ScError.sceStorage(xdr.ScErrorCode.scecExceededLimit);
+  const [error, message] =
+    reason === "contract-error"
+      ? [xdr.ScError.sceContract(12), "escalating Ok(ScErrorType::Contract) frame-exit to Err"]
+      : reason === "other-limit"
+        ? [storageLimit, "contract data key size exceeds the network limit"]
+        : [storageLimit, "trying to access contract data key outside of the footprint"];
+  const event = new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: false,
+    event: new xdr.ContractEvent({
+      ext: xdr.ExtensionPoint.v0(),
+      contractId: null,
+      type: xdr.ContractEventType.diagnostic,
+      body: xdr.ContractEventBody.v0(
+        new xdr.ContractEventV0({
+          topics: [xdr.ScVal.scvSymbol("error"), xdr.ScVal.scvError(error)],
+          data: xdr.ScVal.scvVec([
+            xdr.ScVal.scvString(message),
+            xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Channel"), nativeToScVal(11n, { type: "u64" })]),
+          ]),
+        }),
+      ),
+    }),
+  });
+  const inMeta = reason === "footprint-in-meta";
+  return {
+    status: "FAILED",
+    ledger,
+    createdAt: "0",
+    applicationOrder: 1,
+    feeBump: false,
+    envelopeXdr,
+    ...(inMeta || reason === "no-events" ? {} : { diagnosticEventsXdr: [event.toXdr("base64")] }),
+    resultXdr: new xdr.TransactionResult({
+      feeCharged: 100n,
+      result: xdr.TransactionResultResult.txFailed([
+        xdr.OperationResult.opInner(
+          xdr.OperationResultTr.invokeHostFunction(xdr.InvokeHostFunctionResult.invokeHostFunctionTrapped()),
+        ),
+      ]),
+      ext: xdr.TransactionResultExt.v0(),
+    }).toXdr("base64"),
+    resultMetaXdr: xdr.TransactionMeta.v4(
+      new xdr.TransactionMetaV4({
+        ext: xdr.ExtensionPoint.v0(),
+        txChangesBefore: [],
+        operations: [],
+        txChangesAfter: [],
+        sorobanMeta: null,
+        events: [],
+        diagnosticEvents: inMeta ? [event] : [],
+      }),
+    ).toXdr("base64"),
+  };
+}
+
 /** The `mpp-vault` contract behind a Soroban RPC endpoint. */
 class FakeVaultChain {
   ledger = 1_000;
@@ -12968,6 +13031,12 @@ class FakeVaultChain {
   readonly config: NativeRecord;
   /** Apply the next transaction, but lose the answer. */
   loseNextReply = false;
+  /** Confirm the next transactions as failed for these reasons, one each, instead of applying them. */
+  readonly failNext: FailReason[] = [];
+  /** Called with the hash and sequence of every transaction sent, before anything else happens to it. */
+  onSend?: (hash: string, sequence: bigint) => void;
+  /** Runs before a request is answered; throw to fail it. */
+  onRequest?: (method: string) => void;
   /** USDC held per account; an account missing here has no trustline. */
   readonly usdc = new Map<string, bigint>();
   private readonly results = new Map<string, NativeRecord>();
@@ -13000,6 +13069,9 @@ class FakeVaultChain {
   }
 
   private call(contract: string, method: string, args: xdr.ScVal[], source: string): xdr.ScVal {
+    if (method === "open_channel" || method === "open_relay_channel" || method === "submit_inference") {
+      return nativeToScVal(7n, { type: "u64" });
+    }
     if (contract === TESTNET_DEFAULTS.opmlJudgeV2Id && method === "get_model") {
       return nativeToScVal(
         {
@@ -13134,6 +13206,7 @@ class FakeVaultChain {
     });
     const parseTx = (envelope: string) =>
       TransactionBuilder.fromXDR(envelope, TESTNET_DEFAULTS.networkPassphrase) as Transaction;
+    this.onRequest?.(request.method);
     switch (request.method) {
       case "getLatestLedger":
         return reply({
@@ -13190,6 +13263,13 @@ class FakeVaultChain {
           Keypair.fromPublicKey(tx.source).verify(tx.hash(), tx.signatures[0].signature),
           "transaction signature",
         );
+        this.onSend?.(hash, BigInt(tx.sequence));
+        const reason = this.failNext.shift();
+        if (reason) {
+          this.ledger += 1;
+          this.results.set(hash, failedTransaction(this.ledger, request.params.transaction, reason));
+          return reply({ status: "PENDING", hash, latestLedgerCloseTime: "0" });
+        }
         const { method, returned } = this.invoke(tx);
         this.txs.push(method);
         this.ledger += 1;
@@ -14552,8 +14632,8 @@ async function testVaultCli(): Promise<void> {
       }
       const mixed = await runCli(["proxy", "--vault", "--simulate-fraud", "--resume-channel", "1"]);
       assert.match(mixed.stderr, /--simulate-fraud, --resume-channel cannot be used with --vault/);
-      delete process.env.VAULT_CONTRACT_ID;
-      assert.match((await vault("status", "--vault-id", "1")).stderr, /--vault-contract/);
+      const mistyped = await vault("status", "--vault-id", "1", "--vault-contract", "CNOTAVAULT");
+      assert.match(mistyped.stderr, /Invalid mpp-vault contract ID/);
       const parity = await runCli(["check-voucher"]);
       assert.equal(parity.code, 0);
       assert.match(parity.stderr, /7 vault preimages & signatures/);
@@ -14565,6 +14645,274 @@ async function testVaultCli(): Promise<void> {
       await rpcServer.close();
     }
   });
+}
+
+/**
+ * Opens that collide: each takes the next number, so the ledger fails all but one with "outside of
+ * the footprint". Only that confirmed failure may be sent again.
+ */
+async function testSimultaneousOpens(): Promise<void> {
+  console.log("[Test 2c] Simultaneous opens: resend after a confirmed collision only...");
+  const proto = StellarMppClient.prototype as unknown as {
+    waitBeforeResend: (resend: number) => Promise<void>;
+    getOpmlModel: StellarMppClient["getOpmlModel"];
+  };
+  const saved = { waitBeforeResend: proto.waitBeforeResend, getOpmlModel: proto.getOpmlModel };
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const origStateDir = process.env.STARCAST_STATE_DIR;
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-collide-"));
+  const gateway = await startTokenProbeGateway(TESTNET_DEFAULTS.tokenContractId);
+  const sessions: MppChannelSession[] = [];
+  let waits: number[] = [];
+  proto.getOpmlModel = async (slot: number) => ({
+    modelSlot: slot,
+    modelId: "Qwen3-30B-A3B",
+    numLayers: 48,
+    dModel: 2048,
+    quantScheme: 1,
+    modelWeightsRootHex: TESTNET_DEFAULTS.defaultWeightsRoot,
+    minStake: 100_000_000n,
+  });
+
+  /** Hashes of the unconfirmed opens on disk. */
+  const pendingHashes = () => {
+    const dir = resolvePendingOpenDir();
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.json$/.test(f)).map((f) => f.slice(0, 64));
+  };
+  let world = 0;
+  /** A fresh wallet, state directory and chain. `sends` holds what was on disk at each broadcast. */
+  const start = async (...failNext: FailReason[]) => {
+    while (sessions.length) sessions.pop()!.retire();
+    process.env.STARCAST_STATE_DIR = path.join(base, String(++world));
+    waits = [];
+    proto.waitBeforeResend = async (resend) => void waits.push(resend);
+    const chain = new FakeVaultChain(Keypair.random());
+    chain.failNext.push(...failNext);
+    globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      String(url).startsWith(VAULT_RPC_URL)
+        ? Response.json(chain.rpc(JSON.parse(String(init?.body))))
+        : origFetch(url, init)) as typeof fetch;
+    const sends: { hash: string; sequence: bigint; onDisk: string[] }[] = [];
+    chain.onSend = (hash, sequence) => sends.push({ hash, sequence, onDisk: pendingHashes() });
+    const logs: string[] = [];
+    const session = await MppChannelSession.init({
+      providerUrl: gateway.url,
+      budgetUsdc: 2,
+      walletSecret: Keypair.random().secret(),
+      networkOverrides: { rpcUrl: VAULT_RPC_URL },
+      logger: (line) => logs.push(line),
+    });
+    sessions.push(session);
+    return { chain, session, sends, logs };
+  };
+  const failedWith = (outcome: string, pattern: RegExp) => (err: unknown) => {
+    assert.ok(err instanceof SorobanCallError, String(err));
+    assert.equal(err.outcome, outcome, err.message);
+    assert.match(err.message, pattern);
+    return true;
+  };
+
+  try {
+    // 2c-a. The waits: at least a second, up to 10 s more each time.
+    assert.equal(MAX_SENDS, 6);
+    assert.deepEqual([1, 2, 5].map((n) => resendDelayMs(n, () => 0)), [1_000, 1_000, 1_000]);
+    assert.deepEqual([1, 2, 5].map((n) => resendDelayMs(n, () => 1)), [10_000, 20_000, 50_000]);
+
+    // 2c-b. Only the footprint error counts, wherever the RPC reports it.
+    for (const [reason, expected] of [
+      ["footprint", true],
+      ["footprint-in-meta", true],
+      ["other-limit", false],
+      ["contract-error", false],
+      ["no-events", false],
+    ] as const) {
+      const raw = failedTransaction(5, "", reason);
+      const parsed = {
+        resultXdr: xdr.TransactionResult.fromXdr(raw.resultXdr, "base64"),
+        resultMetaXdr: xdr.TransactionMeta.fromXdr(raw.resultMetaXdr, "base64"),
+        diagnosticEventsXdr: raw.diagnosticEventsXdr?.map((e: string) => xdr.DiagnosticEvent.fromXdr(e, "base64")),
+      } as unknown as rpc.Api.GetFailedTransactionResponse;
+      assert.equal(failedOutsideFootprint(parsed), expected, reason);
+    }
+
+    // 2c-c. Two collisions, then success. The saved record is always the one being sent.
+    {
+      const { chain, session, sends, logs } = await start("footprint", "footprint-in-meta");
+      assert.equal(await session.ensureOpen(), 7n);
+      assert.deepEqual(chain.txs, ["open_channel"], "one deposit");
+      assert.equal(sends.length, 3);
+      assert.equal(new Set(sends.map((s) => s.hash)).size, 3, "each send is a new transaction");
+      for (const { hash, onDisk } of sends) assert.deepEqual(onDisk, [hash], "the record follows the new hash before it is sent");
+      // This RPC node never shows the failed transactions, but their sequence numbers are used up.
+      assert.deepEqual(sends.map((s) => s.sequence - sends[0].sequence), [0n, 1n, 2n]);
+      assert.deepEqual(waits, [1, 2]);
+      assert.deepEqual(pendingHashes(), [], "nothing is left to recover");
+      assert.match(logs.join("\n"), /Another buyer opened at the same moment, so nothing was deposited\. Trying again \(2 of 6\)/);
+    }
+
+    // 2c-d. An unknown outcome is never sent again, on the first try or on a resend. The saved
+    // hash leads to the one deposit that was made.
+    const unknown: Record<string, (chain: FakeVaultChain) => void> = {
+      "lost sendTransaction reply": (chain) => {
+        const { onSend } = chain;
+        chain.onSend = (...sent) => {
+          onSend!(...sent);
+          chain.loseNextReply = chain.failNext.length === 0;
+        };
+      },
+      "getTransaction error": (chain) => {
+        chain.onRequest = (method) => {
+          if (method === "getTransaction" && chain.txs.length) throw new Error("connection reset");
+        };
+      },
+      "NOT_FOUND until the timeout": (chain) => {
+        const rpcOf = chain.rpc.bind(chain);
+        chain.rpc = (request) =>
+          rpcOf(request.method === "getTransaction" && chain.txs.length ? { ...request, params: { hash: "" } } : request);
+        // Poll without waiting; other timers (HTTP timeouts) keep their time.
+        globalThis.setTimeout = ((fn: () => void, ms?: number) => origSetTimeout(fn, ms === 1_000 ? 0 : ms)) as typeof setTimeout;
+      },
+    };
+    for (const [label, breakRpc] of Object.entries(unknown)) {
+      for (const collisions of [0, 1]) {
+        const { chain, session, sends } = await start(...Array<FailReason>(collisions).fill("footprint"));
+        const { rpc: realRpc } = chain;
+        breakRpc(chain);
+        await assert.rejects(session.ensureOpen(), failedWith("unknown", /unknown|lookup failed|timed out/), label);
+        globalThis.setTimeout = origSetTimeout;
+        assert.equal(sends.length, collisions + 1, `${label}: not sent again`);
+        assert.deepEqual(waits, collisions ? [1] : [], label);
+        assert.deepEqual(pendingHashes(), [sends.at(-1)!.hash], `${label}: only the unknown transaction is kept`);
+
+        chain.rpc = realRpc;
+        chain.onRequest = undefined;
+        const recovered = await session.stellar.lookupOpenChannelTx(sends.at(-1)!.hash);
+        assert.deepEqual([recovered.status, chain.txs], ["SUCCESS", ["open_channel"]], label);
+      }
+    }
+
+    // 2c-e. Every other failure is reported once, as before.
+    for (const reason of ["contract-error", "other-limit", "no-events"] as const) {
+      const { session, sends } = await start(reason);
+      await assert.rejects(session.ensureOpen(), failedWith("failed", /call failed: txFailed/), reason);
+      assert.deepEqual([sends.length, waits, pendingHashes()], [1, [], []], reason);
+    }
+    {
+      const { chain, session, sends } = await start();
+      const realRpc = chain.rpc.bind(chain);
+      chain.rpc = (request) =>
+        request.method === "sendTransaction"
+          ? { jsonrpc: "2.0", id: request.id, result: { status: "TRY_AGAIN_LATER", hash: "", latestLedger: 1, latestLedgerCloseTime: "0" } }
+          : realRpc(request);
+      await assert.rejects(session.ensureOpen(), failedWith("rejected", /TRY_AGAIN_LATER/));
+      assert.deepEqual([sends.length, waits], [0, []]);
+    }
+
+    // 2c-f. Giving up after the limit: a plain message, no record, and the next request may open again.
+    {
+      const { chain, session, sends } = await start(...Array<FailReason>(MAX_SENDS).fill("footprint"));
+      await assert.rejects(session.ensureOpen(), (err: unknown) => {
+        assert.ok(err instanceof SorobanCallError);
+        assert.equal(err.outcome, "failed");
+        assert.equal(
+          err.message,
+          "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute.",
+        );
+        return true;
+      });
+      assert.equal(sends.length, MAX_SENDS);
+      assert.deepEqual([waits, pendingHashes(), chain.txs], [[1, 2, 3, 4, 5], [], []]);
+      assert.equal(await session.ensureOpen(), 7n);
+    }
+
+    // 2c-g. The RPC drops out during the wait: nothing was sent, so nothing is left to recover.
+    {
+      const { chain, session, sends } = await start("footprint");
+      proto.waitBeforeResend = async () => {
+        chain.onRequest = (method) => {
+          if (method === "simulateTransaction") throw new Error("connection reset");
+        };
+      };
+      await assert.rejects(session.ensureOpen(), failedWith("failed", /could not be sent again \(.*Nothing was deposited/));
+      assert.deepEqual([sends.length, pendingHashes()], [1, []]);
+    }
+
+    // 2c-h. A proxy that is shutting down does not deposit after the wait.
+    {
+      const { session, sends } = await start("footprint");
+      proto.waitBeforeResend = async () => session.cancelActiveTurn();
+      await assert.rejects(session.ensureOpen(), /shutting down. Nothing was deposited/);
+      assert.deepEqual([sends.length, pendingHashes()], [1, []]);
+    }
+
+    // Once a resend is out, a shutdown must not call it undone, even if the RPC names another hash.
+    {
+      const { chain, session, sends } = await start("footprint");
+      const realRpc = chain.rpc.bind(chain);
+      chain.rpc = (request) => {
+        const answer = realRpc(request) as { result: NativeRecord };
+        if (request.method === "sendTransaction" && sends.length === 2) {
+          session.cancelActiveTurn();
+          answer.result.hash = "f".repeat(64);
+        }
+        return answer;
+      };
+      globalThis.setTimeout = ((fn: () => void, ms?: number) => origSetTimeout(fn, ms === 1_000 ? 0 : ms)) as typeof setTimeout;
+      await assert.rejects(session.ensureOpen(), failedWith("unknown", /timed out/));
+      globalThis.setTimeout = origSetTimeout;
+      assert.ok(pendingHashes().includes(sends[1].hash), "the sent transaction stays recoverable");
+    }
+
+    // 2c-i. Judge jobs are numbered the same way.
+    {
+      const { chain, session, sends } = await start("footprint");
+      const submitted: (string | undefined)[][] = [];
+      const { jobId } = await session.stellar.submitInference({
+        workerAddress: TESTNET_DEFAULTS.defaultProviderAddress,
+        modelSlot: 3,
+        promptHashHex: "11".repeat(32),
+        responseHashHex: "22".repeat(32),
+        traceRootHex: "33".repeat(32),
+        stakeStroops: 1n,
+        signer: Keypair.random(),
+        onSubmitted: (hash, _meta, replaces) => submitted.push([hash, replaces]),
+      });
+      assert.deepEqual([jobId, chain.txs], [7n, ["submit_inference"]]);
+      assert.deepEqual(submitted, [[sends[0].hash, undefined], [sends[1].hash, sends[0].hash]]);
+    }
+
+    // 2c-j. Vaults: the checkpoint follows the resend, and an unknown resend is recovered, not repeated.
+    await withVaultWorld(async ({ chain, open }) => {
+      process.env.STARCAST_STATE_DIR = path.join(base, "vault");
+      proto.getOpmlModel = saved.getOpmlModel;
+      proto.waitBeforeResend = async () => {};
+      const sends: [string, string[]][] = [];
+      chain.onSend = (hash) => {
+        const dir = resolveVaultStateDir();
+        const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+        sends.push([hash, files.map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).pendingOpen?.txHash)]);
+        chain.loseNextReply = sends.length === 2;
+      };
+      chain.failNext.push("footprint");
+      const session = await open();
+      await assert.rejects(session.ensureOpen(), /outcome is unknown/);
+      assert.equal(sends.length, 2);
+      for (const [hash, onDisk] of sends) assert.deepEqual(onDisk, [hash]);
+      assert.equal(await session.ensureOpen(), 1n);
+      assert.deepEqual([sends.length, chain.txs], [2, ["open_vault"]], "one deposit");
+    });
+    console.log("  PASS: Simultaneous channel, vault and job opens retry safely!");
+  } finally {
+    for (const session of sessions) session.retire();
+    Object.assign(proto, saved);
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+    process.env.STARCAST_STATE_DIR = origStateDir;
+    await gateway.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 }
 
 async function main(): Promise<void> {
@@ -14582,6 +14930,7 @@ async function main(): Promise<void> {
     testVoucherParityWithPython();
     testPrivacyGuard();
     await testUsdcPaymentSuite();
+    await testSimultaneousOpens();
     await testEndToEndMockServer();
     await testCancelAndCloseSerialization();
     await testAccountingSettlementAndVoucherIntegrity();

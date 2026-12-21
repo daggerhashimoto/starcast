@@ -40,6 +40,7 @@ import {
   openChatChannel,
   parseDeposit,
   PriceChange,
+  refusesChannel,
   streamTurn,
   voucherQueue,
   type Balances,
@@ -567,9 +568,11 @@ export function useChats(props: ChatOptions) {
     });
   }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot, vault.mode, chat.quote]);
 
-  // One vault pays every provider, so a chat on a relay can move back to a Tier A model.
+  // One vault pays every provider, so a chat on a relay can move back to a Tier A model elsewhere.
   const otherProviders =
-    !channel && isRelay && vault.mode === "vault" ? modelOptions.filter((o) => !o.selected) : [];
+    !channel && isRelay && vault.mode === "vault"
+      ? modelOptions.filter((o) => !o.selected && o.workerUrl !== activeWorkerUrl)
+      : [];
 
   const checking =
     !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
@@ -996,6 +999,7 @@ export function useChats(props: ChatOptions) {
           getSignerOrAutoFund,
           status: setStatus,
           infoToken: info?.token_contract_id,
+          mockHost: info?.mock_mode,
         });
         patch({ channel: active });
         log(
@@ -1419,6 +1423,9 @@ export function useChats(props: ChatOptions) {
     fromVault,
     vaultChat,
     vaultHost: host,
+    /** False when this provider would refuse a channel for one chat. */
+    takesChannels:
+      isExternalProviderMode(config) || !info || !refusesChannel(info, provider.address),
     vaultNotice,
     needsReview,
     /** False until the user approves settings that came from a link. */

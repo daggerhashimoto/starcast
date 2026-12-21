@@ -106,8 +106,7 @@ export function ContractConfigDrawer({
       }
       const value = String(next[key] ?? "").trim();
       if (key === "mppVaultId" || key === "vaultCoordinatorUrl") {
-        if (value) next[key] = value.replace(/\/+$/, "");
-        else delete next[key];
+        next[key] = value.replace(/\/+$/, ""); // empty turns the vault off
         continue;
       }
       if (

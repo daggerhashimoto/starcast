@@ -429,6 +429,53 @@ test("settings saved before the move to USDC use the new built-in contracts, kee
   assert.equal(custom.asksFirst, true);
 });
 
+test("the public vault pays by default, and clearing it in Settings keeps it off", async (t) => {
+  const page = await visit(t);
+  const { defaults, ...seen } = await page.evaluate(async () => {
+    const c = await import("/src/config/contracts.ts");
+    const load = (saved) => {
+      if (saved) localStorage.setItem(c.STORAGE_KEY, JSON.stringify(saved));
+      else localStorage.removeItem(c.STORAGE_KEY);
+      const { mppVaultId, vaultCoordinatorUrl } = c.loadStoredContractConfig();
+      return [mppVaultId, vaultCoordinatorUrl];
+    };
+    const own = { mppVaultId: c.DEFAULT_VAULT_ID, vaultCoordinatorUrl: "https://vault.example" };
+    const link = (query) => c.parseUrlConfigOverrides(query).hasUntrustedOverride;
+    return {
+      defaults: [c.DEFAULT_MPP_VAULT_ID, c.DEFAULT_VAULT_COORDINATOR_URL],
+      fresh: load(),
+      savedBefore: load({ opmlModelSlot: 3 }),
+      half: load({ mppVaultId: own.mppVaultId }),
+      own: load(own),
+      cleared: load({ mppVaultId: "", vaultCoordinatorUrl: "" }),
+      links: [
+        link(`mppVault=${c.DEFAULT_MPP_VAULT_ID}&coordinator=${c.DEFAULT_VAULT_COORDINATOR_URL}`),
+        link(`mppVault=${own.mppVaultId}`),
+        link(`coordinator=${own.vaultCoordinatorUrl}`),
+      ],
+    };
+  });
+  assert.equal(defaults[1], "https://starcast-gateway.0ai.run");
+  assert.deepEqual([seen.fresh, seen.savedBefore, seen.half], [defaults, defaults, defaults]);
+  assert.equal(seen.own[1], "https://vault.example");
+  assert.deepEqual(seen.cleared, ["", ""]);
+  assert.deepEqual(seen.links, [false, true, true]);
+});
+
+test("a live host that would refuse this page's channel is refused before any deposit", async (t) => {
+  const page = await visit(t);
+  server.state.live = true;
+  server.state.providerAddress = Keypair.random().publicKey();
+  await page.reload();
+  await input(page).waitFor();
+  await page.getByTitle(/USDC \/ token/).waitFor();
+  await send(page, "Take my deposit?");
+  await page.getByText(/won’t accept a channel opened from this page, so nothing was deposited/).first().waitFor();
+  const { opens, transactions, classicTxs } = await chain(page);
+  assert.deepEqual([opens, transactions, classicTxs], [0, 0, []]);
+  assert.equal(server.state.streams.length, 0);
+});
+
 test("amounts are named by their own token, raw when its decimals are unknown", async (t) => {
   const page = await visit(t);
   const labels = await page.evaluate(

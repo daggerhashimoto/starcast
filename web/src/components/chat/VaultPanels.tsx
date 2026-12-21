@@ -356,7 +356,7 @@ export function VaultDrawer({
       )}
     </>
   );
-  const lane = (
+  const lane = (vault.mode === "channel" || chat.takesChannels) && (
     <button
       type="button"
       className="sc-text-action"

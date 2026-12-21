@@ -105,6 +105,8 @@ export async function launchTestServer() {
       networkPassphrase: undefined,
       networkIdHexOverride: undefined,
       providerAddress: undefined,
+      // A live host checks deposits on chain; a simulated one takes any channel.
+      live: false,
       bedrockUnilateralV2: false,
       price: 1000,
       // The token hosts advertise; null leaves `token_contract_id` out, like an older host.
@@ -272,7 +274,7 @@ export async function launchTestServer() {
     if (path === "/api/mpp/info")
       return json({
         ready: true,
-        mock_mode: true,
+        mock_mode: !state.live,
         price_per_token_stroops: infoPrice,
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),

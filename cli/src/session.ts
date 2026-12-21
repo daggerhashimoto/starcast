@@ -793,6 +793,8 @@ export class MppChannelSession {
   /** A total the user chose while the gateway's own count could not be read. */
   private uncheckedChoice: bigint | null = null;
   private retired = false;
+  /** Set at shutdown: an open that has to be sent again is given up instead. */
+  private stopResending = false;
   private ledgerSample: { sequence: number; atMs: number } | null = null;
   private cancelTurn: (() => void) | null = null;
   private activeDispute: ActiveDisputeState | null = null;
@@ -1191,9 +1193,11 @@ export class MppChannelSession {
     return `${this.stellar.config.networkPassphrase}|${this.stellar.config.mppChannelId}|${channelId.toString()}`;
   }
 
-  private recordPendingOpenTx(tx: SubmittedTxInfo): void {
+  /** `replaces` is an earlier open the ledger confirmed as failed; its record is dropped. */
+  private recordPendingOpenTx(tx: SubmittedTxInfo, replaces?: string): void {
     // Persist strictly to disk BEFORE mutating in-memory state or broadcasting.
     recordOwnedPendingOpen(this.openRegistryKey(), this.sessionId, tx);
+    if (replaces) clearOwnedPendingOpen(this.sessionId, replaces);
     this.pendingOpenTx = tx;
     this.pendingOpenBackedByLocalFile = true;
   }
@@ -1526,12 +1530,14 @@ export class MppChannelSession {
 
   /** Stop the turn being streamed, keeping its partial receipt so it can still be settled. */
   cancelActiveTurn(): void {
+    this.stopResending = true;
     this.cancelTurn?.();
   }
 
   /** Give up every lock at shutdown. Requests that arrive later must not sign or spend. */
   retire(): void {
     this.retired = true;
+    this.stopResending = true;
     this.releasePendingOpenOwnership();
     this.releaseChannelOwnership();
     this.releaseWallet();
@@ -2454,9 +2460,14 @@ export class MppChannelSession {
           depositStroops: this.depositStroops,
           pricePerTokenStroops: this.pricePerTokenStroops,
           ttlLedgers: this.ttlLedgers,
-          onSubmitted: (txHash: string, meta?: SubmittedTxInfo) => {
-            this.recordPendingOpenTx(meta ?? fallbackSubmittedTx(txHash));
+          onSubmitted: (txHash: string, meta?: SubmittedTxInfo, replaces?: string) => {
+            if (replaces && this.stopResending) {
+              this.clearPendingOpenTx();
+              throw new SessionClosedError(this.lifecycle, "The proxy is shutting down. Nothing was deposited.");
+            }
+            this.recordPendingOpenTx(meta ?? fallbackSubmittedTx(txHash), replaces);
           },
+          onResend: this.log,
         };
         const opened = useRelayOpen
           ? await this.stellar.openRelayChannel(openParams)

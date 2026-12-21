@@ -535,15 +535,135 @@ async function simulateCall<T>(params: {
   };
 }
 
-async function executeCall<T>(params: {
+/**
+ * How often one call is sent, counting the first time.
+ *
+ * Channel, vault and job numbers come from a counter, and a transaction may only write the number
+ * it was simulated with. So at most one waiting open lands per 5-second ledger, and 10 buyers need
+ * at least 10 ledgers. The CLI uses the same numbers; see `MAX_SENDS` in `cli/src/stellar.ts`.
+ */
+const MAX_SENDS = 6;
+
+/** A random wait before resend number `resend` (1 = first): 1 second up to 10, 20, 30, 40, 50. */
+function resendDelayMs(resend: number): number {
+  return 1_000 + Math.floor(Math.random() * (resend * 10_000 - 1_000));
+}
+
+const OPEN_METHODS = new Set(["open_channel", "open_relay_channel", "open_vault"]);
+
+/**
+ * Whether a transaction the ledger confirmed as failed stopped because it touched a key outside
+ * its simulated footprint. Nothing it did was kept, so the call can be simulated and sent again.
+ */
+function failedOutsideFootprint(res: StellarRpc.Api.GetFailedTransactionResponse): boolean {
+  try {
+    const { result } = res.resultXdr;
+    const trapped =
+      result.type === "txFailed" &&
+      result.results.some(
+        (op) =>
+          op.type === "opInner" &&
+          op.tr.type === "invokeHostFunction" &&
+          op.tr.invokeHostFunctionResult.type === "invokeHostFunctionTrapped",
+      );
+    if (!trapped) return false;
+    const meta = res.resultMetaXdr;
+    const events = [
+      ...(res.diagnosticEventsXdr ?? []),
+      ...(meta.type === "v4" ? meta.value.diagnosticEvents : []),
+      ...(meta.type === "v3" ? (meta.value.sorobanMeta?.diagnosticEvents ?? []) : []),
+    ];
+    return events.some(({ event }) => {
+      const { topics, data } = event.body.v0;
+      return (
+        topics.some(
+          (t) =>
+            t.type === "scvError" &&
+            t.error.type === "sceStorage" &&
+            t.error.code.name === "scecExceededLimit",
+        ) &&
+        (data.type === "scvVec" ? (data.vec ?? []) : [data]).some(
+          (v) => v.type === "scvString" && String(v.str).includes("outside of the footprint"),
+        )
+      );
+    });
+  } catch {
+    // Without a readable reason this is an ordinary failure.
+    return false;
+  }
+}
+
+/** Confirmed on the ledger as failed by `failedOutsideFootprint`. The only error that is retried. */
+class FootprintConflictError extends SorobanContractError {
+  /** The sequence number the failed transaction used up. */
+  readonly sequence: string;
+
+  constructor(contract: SorobanContractName, txHash: string, ledger: number, sequence: string) {
+    super({
+      message: "Another transaction took the same number first.",
+      contract,
+      txHash,
+      ledger,
+    });
+    this.sequence = sequence;
+  }
+}
+
+interface ExecuteCallParams<T> {
   config: ContractConfig;
   contract: SorobanContractName;
   contractId: string;
   method: string;
   args: LazyScArg[];
   signer: WalletSigner;
+  /** Told why, each time the call is about to be sent (and with Freighter, approved) again. */
+  status?: (message: string) => void;
   parser: (nativeVal: unknown) => T;
-}): Promise<{ value: T; meta: ExecutionMeta }> {
+}
+
+/**
+ * Simulate, sign and send one contract call. It is sent again only after the ledger confirmed that
+ * it failed because another transaction took its number (`failedOutsideFootprint`). Any unknown
+ * outcome is thrown as is: that transaction may still land and lock a deposit.
+ */
+async function executeCall<T>(
+  params: ExecuteCallParams<T>,
+): Promise<{ value: T; meta: ExecutionMeta }> {
+  const opening = OPEN_METHODS.has(params.method);
+  let failed: FootprintConflictError | undefined;
+  for (let send = 1; ; send++) {
+    try {
+      return await sendCallOnce(params, failed?.sequence);
+    } catch (err) {
+      if (!(err instanceof FootprintConflictError)) throw err;
+      failed = err;
+      if (send === MAX_SENDS) {
+        throw new SorobanContractError({
+          message: opening
+            ? "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute."
+            : "Many transactions are arriving at once, and others got in first each time. Nothing changed on the ledger. Try again in a minute.",
+          contract: params.contract,
+          txHash: err.txHash,
+          ledger: err.ledger,
+        });
+      }
+      params.status?.(
+        (opening
+          ? "Another buyer opened at the same moment, so nothing was deposited. "
+          : "Another transaction got in first, so nothing changed on the ledger. ") +
+          (params.signer.mode === "freighter"
+            ? `Freighter will ask you to approve again (try ${send + 1} of ${MAX_SENDS})…`
+            : `Trying again (${send + 1} of ${MAX_SENDS})…`),
+      );
+      await new Promise((resolve) => setTimeout(resolve, resendDelayMs(send)));
+    }
+  }
+}
+
+async function sendCallOnce<T>(
+  params: ExecuteCallParams<T>,
+  usedSequence?: string,
+): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
   if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
     throw new SorobanContractError({
@@ -564,6 +684,10 @@ async function executeCall<T>(params: {
         "Wallet account is not yet funded on Stellar Testnet. Open the wallet menu and fund it with test XLM and USDC first.",
       contract: params.contract,
     });
+  }
+  // The failed transaction used up its sequence number, even if this RPC node has not seen it yet.
+  if (usedSequence && BigInt(sourceAccount.sequenceNumber()) < BigInt(usedSequence)) {
+    sourceAccount = new sdk.Account(params.signer.address, usedSequence);
   }
 
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
@@ -629,6 +753,9 @@ async function executeCall<T>(params: {
   }
 
   if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.FAILED) {
+    if (failedOutsideFootprint(finalRes)) {
+      throw new FootprintConflictError(params.contract, txHash, finalRes.ledger, preparedTx.sequence);
+    }
     let feeText = "";
     try {
       feeText = ` (fee charged: ${finalRes.resultXdr.feeCharged.toString()} stroops)`;
@@ -1832,6 +1959,7 @@ export async function invokeMppOpenChannel(params: {
   challengeWindowLedgers?: number;
   ttlLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
 }): Promise<{ channelId: bigint; meta: ExecutionMeta }> {
   const res = await executeCall({
     config: params.config,
@@ -1850,6 +1978,7 @@ export async function invokeMppOpenChannel(params: {
       u32ScVal(params.ttlLedgers ?? 1000),
     ],
     signer: params.signer,
+    status: params.status,
     parser: (nativeVal) => toBigInt(nativeVal),
   });
   return { channelId: res.value, meta: res.meta };
@@ -1868,6 +1997,7 @@ export async function invokeMppOpenRelayChannel(params: {
   challengeWindowLedgers?: number;
   ttlLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
 }): Promise<{ channelId: bigint; meta: ExecutionMeta }> {
   const res = await executeCall({
     config: params.config,
@@ -1886,6 +2016,7 @@ export async function invokeMppOpenRelayChannel(params: {
       u32ScVal(params.ttlLedgers ?? 1000),
     ],
     signer: params.signer,
+    status: params.status,
     parser: (nativeVal) => toBigInt(nativeVal),
   });
   return { channelId: res.value, meta: res.meta };
@@ -2186,6 +2317,7 @@ export async function invokeVaultOpen(params: {
   depositStroops: bigint;
   challengeWindowLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
 }): Promise<{ vaultId: bigint; meta: ExecutionMeta }> {
   const { value, meta } = await executeCall({
     ...vaultTarget(params.config, "open_vault", [
@@ -2196,6 +2328,7 @@ export async function invokeVaultOpen(params: {
       u32ScVal(params.challengeWindowLedgers ?? 20),
     ]),
     signer: params.signer,
+    status: params.status,
     parser: toBigInt,
   });
   return { vaultId: value, meta };

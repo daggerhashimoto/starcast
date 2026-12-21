@@ -368,6 +368,95 @@ export class SorobanCallError extends Error {
   }
 }
 
+/**
+ * `replaces` is the hash of an earlier transaction of the same call that the ledger confirmed as
+ * failed. It is set only when the call is sent again, so a saved record can move to the new hash.
+ */
+export type SubmittedCallback = (
+  txHash: string,
+  meta?: SubmittedTxInfo,
+  replaces?: string,
+) => void;
+
+// ---------------------------------------------------------------------------
+// Sending again after another buyer took the same number
+// ---------------------------------------------------------------------------
+
+/**
+ * How often one call is sent, counting the first time.
+ *
+ * Channel, vault and job numbers come from a counter, and a transaction may only write the number
+ * it was simulated with. So at most one waiting open lands per 5-second ledger, and 10 buyers need
+ * at least 10 ledgers. Waits that spread the losers over more and more ledgers get 10 simultaneous
+ * buyers through in about 3 tries each (a simulation gave fewer than 1 in 1,000 giving up), while
+ * two or three buyers are done within a few ledgers.
+ */
+export const MAX_SENDS = 6;
+
+/** A random wait before resend number `resend` (1 = first): 1 second up to 10, 20, 30, 40, 50. */
+export function resendDelayMs(resend: number, random: () => number = Math.random): number {
+  return 1_000 + Math.floor(random() * (resend * 10_000 - 1_000));
+}
+
+const OPEN_METHODS = new Set(["open_channel", "open_relay_channel", "open_vault"]);
+
+/**
+ * Whether a transaction the ledger confirmed as failed stopped because it touched a key outside
+ * its simulated footprint. Nothing it did was kept, so the call can be simulated and sent again.
+ */
+export function failedOutsideFootprint(res: rpc.Api.GetFailedTransactionResponse): boolean {
+  try {
+    const { result } = res.resultXdr;
+    const trapped =
+      result.type === "txFailed" &&
+      result.results.some(
+        (op) =>
+          op.type === "opInner" &&
+          op.tr.type === "invokeHostFunction" &&
+          op.tr.invokeHostFunctionResult.type === "invokeHostFunctionTrapped",
+      );
+    if (!trapped) return false;
+    const meta = res.resultMetaXdr as xdr.TransactionMeta | undefined;
+    const events = [
+      ...(res.diagnosticEventsXdr ?? []),
+      ...(meta?.type === "v4" ? meta.value.diagnosticEvents : []),
+      ...(meta?.type === "v3" ? (meta.value.sorobanMeta?.diagnosticEvents ?? []) : []),
+    ];
+    return events.some(({ event }) => {
+      const { topics, data } = event.body.v0;
+      return (
+        topics.some(
+          (t) =>
+            t.type === "scvError" &&
+            t.error.type === "sceStorage" &&
+            t.error.code.name === "scecExceededLimit",
+        ) &&
+        (data.type === "scvVec" ? (data.vec ?? []) : [data]).some(
+          (v) => v.type === "scvString" && String(v.str).includes("outside of the footprint"),
+        )
+      );
+    });
+  } catch {
+    // Without a readable reason this is an ordinary failure.
+    return false;
+  }
+}
+
+/** Confirmed on the ledger as failed by `failedOutsideFootprint`. The only error that is retried. */
+class FootprintConflictError extends SorobanCallError {
+  constructor(
+    contractLabel: string,
+    readonly failedTx: SubmittedTxInfo,
+  ) {
+    super({
+      message: `Transaction ${failedTx.txHash} failed: another transaction took the same number first.`,
+      contractLabel,
+      txHash: failedTx.txHash,
+      outcome: "failed",
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // ScVal encoding & decoding helpers
 // ---------------------------------------------------------------------------
@@ -776,6 +865,19 @@ export async function resolveOrCreateWallet(
 // Soroban Protocol 30 ("Bell") Client
 // ---------------------------------------------------------------------------
 
+interface ExecuteCallParams<T> {
+  contractLabel: ContractLabel;
+  contractId: string;
+  method: string;
+  args: xdr.ScVal[];
+  signer: Keypair;
+  additionalSigners?: Keypair[];
+  onSubmitted?: SubmittedCallback;
+  /** Told why, each time the call is about to be sent again. */
+  onResend?: (message: string) => void;
+  parser: (nativeVal: unknown) => T;
+}
+
 export class StellarMppClient {
   readonly config: StellarNetworkConfig;
   readonly server: rpc.Server;
@@ -820,16 +922,69 @@ export class StellarMppClient {
     return params.parser(nativeVal);
   }
 
-  protected async executeCall<T>(params: {
-    contractLabel: ContractLabel;
-    contractId: string;
-    method: string;
-    args: xdr.ScVal[];
-    signer: Keypair;
-    additionalSigners?: Keypair[];
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
-    parser: (nativeVal: unknown) => T;
-  }): Promise<TxResult<T>> {
+  /** Wait before resend number `resend`. */
+  protected async waitBeforeResend(resend: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, resendDelayMs(resend)));
+  }
+
+  /**
+   * Simulate, sign and send one contract call. It is sent again only after the ledger confirmed
+   * that it failed because another transaction took its number (`failedOutsideFootprint`). Any
+   * unknown outcome is thrown as is: that transaction may still land and lock a deposit.
+   */
+  protected async executeCall<T>(params: ExecuteCallParams<T>): Promise<TxResult<T>> {
+    const opening = OPEN_METHODS.has(params.method);
+    let failedTx: SubmittedTxInfo | undefined;
+    for (let send = 1; ; send++) {
+      let handedOver = false;
+      try {
+        return await this.sendCallOnce(
+          {
+            ...params,
+            onSubmitted: (txHash, meta) => {
+              // Only the call before the broadcast replaces the failed transaction. A later one
+              // corrects the hash of a transaction that is already out.
+              const replaces = handedOver ? undefined : failedTx?.txHash;
+              handedOver = true;
+              params.onSubmitted?.(txHash, meta, replaces);
+            },
+          },
+          failedTx,
+        );
+      } catch (err) {
+        if (!(err instanceof FootprintConflictError)) {
+          if (!failedTx || handedOver || err instanceof SorobanCallError) throw err;
+          // The last transaction failed on the ledger and the next was never sent.
+          throw new SorobanCallError({
+            message: `${params.contractLabel}::${params.method} could not be sent again (${err instanceof Error ? err.message : String(err)}). ${opening ? "Nothing was deposited." : "Nothing changed on the ledger."}`,
+            contractLabel: params.contractLabel,
+            txHash: failedTx.txHash,
+            outcome: "failed",
+          });
+        }
+        failedTx = err.failedTx;
+        if (send === MAX_SENDS) {
+          throw new SorobanCallError({
+            message: opening
+              ? "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute."
+              : `Many transactions are arriving at once, and others got in first each time. ${params.contractLabel}::${params.method} changed nothing on the ledger. Try again in a minute.`,
+            contractLabel: params.contractLabel,
+            txHash: failedTx.txHash,
+            outcome: "failed",
+          });
+        }
+        params.onResend?.(
+          `${opening ? "Another buyer opened at the same moment, so nothing was deposited." : "Another transaction got in first, so nothing changed on the ledger."} Trying again (${send + 1} of ${MAX_SENDS})...`,
+        );
+        await this.waitBeforeResend(send);
+      }
+    }
+  }
+
+  private async sendCallOnce<T>(
+    params: ExecuteCallParams<T>,
+    failedTx?: SubmittedTxInfo,
+  ): Promise<TxResult<T>> {
     const contract = new Contract(params.contractId);
     const sourceAddress = params.signer.publicKey();
 
@@ -841,6 +996,10 @@ export class StellarMppClient {
         message: `Account ${sourceAddress} not found on Stellar Testnet (${err instanceof Error ? err.message : String(err)}). Fund it via Friendbot first.`,
         contractLabel: params.contractLabel,
       });
+    }
+    // The failed transaction used up its sequence number, even if this RPC node has not seen it yet.
+    if (failedTx?.sequence && BigInt(sourceAccount.sequenceNumber()) < BigInt(failedTx.sequence)) {
+      sourceAccount = new Account(sourceAddress, failedTx.sequence);
     }
 
     const op = contract.call(params.method, ...params.args);
@@ -1038,6 +1197,9 @@ export class StellarMppClient {
     }
 
     if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+      if (failedOutsideFootprint(finalRes)) {
+        throw new FootprintConflictError(params.contractLabel, effectiveSubmittedTx);
+      }
       let failDetail = "On-chain transaction execution failed.";
       try {
         failDetail = finalRes.resultXdr.result.type;
@@ -1347,7 +1509,8 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -1368,6 +1531,7 @@ export class StellarMppClient {
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
@@ -1386,7 +1550,8 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -1407,6 +1572,7 @@ export class StellarMppClient {
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
@@ -1416,7 +1582,7 @@ export class StellarMppClient {
     clientSigner: Keypair;
     channelId: bigint | number;
     extraDepositStroops: bigint;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
   }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "mpp-stream-channel",
@@ -1664,7 +1830,7 @@ export class StellarMppClient {
     traceRootHex: string;
     stakeStroops: bigint;
     signer: Keypair;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
   }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "opml-judge",
@@ -1944,7 +2110,6 @@ function leaseVoucherArgs(p: LeaseVoucherParams, tier?: ChannelTierName): xdr.Sc
   ];
 }
 
-type SubmittedCallback = (txHash: string, meta?: SubmittedTxInfo) => void;
 
 /** `StellarMppClient` plus every `contracts/mpp-vault` entrypoint a buyer or provider calls. */
 export class StellarVaultClient extends StellarMppClient {

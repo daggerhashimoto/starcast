@@ -865,6 +865,20 @@ test("a chat can still use its own payment channel", async (t) => {
   assert.deepEqual([opens, vaultOpens], [1, undefined]);
 });
 
+test("a live host is paid from the vault, and a channel it would refuse is not offered", async (t) => {
+  const page = await openVaultApp(t, {
+    prepare: () => {
+      server.state.live = true;
+    },
+  });
+  const drawer = await openDrawer(page);
+  await button(drawer, "Use a channel per chat instead").waitFor({ state: "detached" });
+  await button(drawer, "Close panel").click();
+  await fundWithFirstMessage(page);
+  const { opens, vaultOpens } = await chain(page);
+  assert.deepEqual([opens, vaultOpens], [0, 1]);
+});
+
 for (const width of [375, 320])
   test(`the vault pill, chat bar and drawer fit a ${width}px phone`, async (t) => {
     const page = await openVaultApp(t, { width, height: 740 });

@@ -31,9 +31,13 @@ export const TESTNET_DEFAULTS = {
   assetIssuer:
     process.env.STARCAST_ASSET_ISSUER?.trim() ||
     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-  /** `mpp-vault` contract. No public Vault Coordinator is hosted yet, so there is no built-in ID to trust. */
-  vaultContractId: process.env.VAULT_CONTRACT_ID?.trim() || "",
-  vaultCoordinatorUrl: process.env.VAULT_COORDINATOR_URL?.trim() || "",
+  /** `mpp-vault` contract. Its Coordinator runs on the public host; its key is checked against this contract. */
+  vaultContractId:
+    process.env.VAULT_CONTRACT_ID?.trim() ||
+    "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN",
+  vaultCoordinatorUrl:
+    process.env.VAULT_COORDINATOR_URL?.trim() ||
+    "https://starcast-gateway.0ai.run",
   defaultProviderAddress:
     process.env.MPP_PROVIDER_ADDRESS?.trim() ||
     "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",

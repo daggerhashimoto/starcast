@@ -4,6 +4,7 @@ import type {
   ContractConfig,
   ExecutionMeta,
   MppChatMessage,
+  MppInfoResponse,
   MppPriorVoucherPayload,
   MppSignedVoucher,
   MppStreamReceiptEvent,
@@ -170,7 +171,15 @@ interface OpenParams {
   status: (msg: string) => void;
   /** The token the host's `/api/mpp/info` advertised, if it was read. Checked with the 402's. */
   infoToken?: string;
+  /** The host said it only simulates payments, so it takes a channel that pays the demo account. */
+  mockHost?: boolean;
 }
+
+/** A live host serves only channels that pay its own account, so any other deposit would be stuck. */
+export const refusesChannel = (
+  host: Partial<Pick<MppInfoResponse, "mock_mode" | "provider_address">>,
+  payee: string,
+) => !host.mock_mode && !!host.provider_address && host.provider_address.trim() !== payee;
 
 export async function openChatChannel({
   config,
@@ -184,6 +193,7 @@ export async function openChatChannel({
   getSignerOrAutoFund,
   status,
   infoToken,
+  mockHost,
 }: OpenParams): Promise<ChatChannel> {
   if (config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE)
     throw new Error("Select Stellar Testnet before opening a demo channel.");
@@ -294,6 +304,16 @@ export async function openChatChannel({
     };
   }
 
+  if (
+    refusesChannel(
+      { mock_mode: mockHost, provider_address: challenge.provider_address },
+      effectiveProvider.address,
+    )
+  )
+    throw new Error(
+      `${formatHostLabel(workerUrl)} won’t accept a channel opened from this page, so nothing was deposited. Pay from your Starcast Vault, or choose another provider.`,
+    );
+
   const price = BigInt(challenge.price_per_token_stroops);
   if (price !== expectedPrice) throw new PriceChange(expectedPrice, price);
   if (deposit < price) throw new Error("Deposit must cover at least one token.");
@@ -374,6 +394,7 @@ export async function openChatChannel({
         depositStroops: deposit,
         pricePerTokenStroops: price,
         signer: buyer,
+        status,
       })
     : await invokeMppOpenChannel({
         config: channelConfig,
@@ -384,6 +405,7 @@ export async function openChatChannel({
         depositStroops: deposit,
         pricePerTokenStroops: price,
         signer: buyer,
+        status,
       });
   return {
     channelId,

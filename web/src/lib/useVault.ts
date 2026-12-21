@@ -413,6 +413,7 @@ export function useVault(options: Options) {
       clientEd25519PkHex,
       depositStroops,
       signer,
+      status,
     });
     // Save the vault number first. Without it, this browser can't find the deposit again.
     const opened: VaultRecord = {

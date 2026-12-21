@@ -32,6 +32,10 @@ export const DEFAULT_DEEPSEEK_WEIGHTS_ROOT =
 export const DEFAULT_PROVIDER_ADDRESS =
   "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV";
 export const DEFAULT_OPML_WORKER_URL = "https://starcast-gateway.0ai.run";
+/** The unified vault that pays for chats by default. The public host also runs its Coordinator. */
+export const DEFAULT_MPP_VAULT_ID =
+  "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN";
+export const DEFAULT_VAULT_COORDINATOR_URL = DEFAULT_OPML_WORKER_URL;
 
 // Archived R&D Testnet contracts (preserved for interactive reproducibility)
 export const DEFAULT_ENGINE_ID =
@@ -65,6 +69,8 @@ export const DEFAULT_CONTRACT_CONFIG: ContractConfig = {
   opmlModelSlot: DEFAULT_OPML_MODEL_SLOT,
   bitguardCartridgeId: DEFAULT_BITGUARD_CARTRIDGE_ID,
   tinystoryCartridgeId: DEFAULT_TINYSTORY_CARTRIDGE_ID,
+  mppVaultId: DEFAULT_MPP_VAULT_ID,
+  vaultCoordinatorUrl: DEFAULT_VAULT_COORDINATOR_URL,
 };
 
 export const STORAGE_KEY = "bitsoroban_contract_config_v6";
@@ -255,8 +261,11 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
 
   const hasUntrustedOverride =
     nonLoopbackWorkerOverride ||
-    fields.mppVaultId !== undefined ||
-    (fields.vaultCoordinatorUrl !== undefined && isRemoteUrl(fields.vaultCoordinatorUrl)) ||
+    (fields.mppVaultId !== undefined &&
+      fields.mppVaultId !== DEFAULT_CONTRACT_CONFIG.mppVaultId) ||
+    (fields.vaultCoordinatorUrl !== undefined &&
+      fields.vaultCoordinatorUrl !== DEFAULT_CONTRACT_CONFIG.vaultCoordinatorUrl &&
+      isRemoteUrl(fields.vaultCoordinatorUrl)) ||
     (fields.rpcUrl !== undefined && fields.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl) ||
     (fields.mppChannelId !== undefined &&
       fields.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId) ||
@@ -268,6 +277,20 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
       fields.providerAddress !== DEFAULT_CONTRACT_CONFIG.providerAddress);
 
   return { fields, keys, hasUntrustedOverride };
+}
+
+/** The vault and its Coordinator belong together. Empty means the user cleared them in Settings. */
+function storedVault({ mppVaultId, vaultCoordinatorUrl }: Partial<ContractConfig>) {
+  if (mppVaultId === "" && vaultCoordinatorUrl === "") return { mppVaultId, vaultCoordinatorUrl };
+  if (isValidContractId(mppVaultId) && isValidEndpointUrl(vaultCoordinatorUrl))
+    return {
+      mppVaultId: mppVaultId.trim(),
+      vaultCoordinatorUrl: normalizeWorkerUrl(vaultCoordinatorUrl),
+    };
+  return {
+    mppVaultId: DEFAULT_CONTRACT_CONFIG.mppVaultId,
+    vaultCoordinatorUrl: DEFAULT_CONTRACT_CONFIG.vaultCoordinatorUrl,
+  };
 }
 
 export function loadStoredContractConfig(): ContractConfig {
@@ -357,10 +380,7 @@ export function loadStoredContractConfig(): ContractConfig {
       stored.tinystoryCartridgeId > 0
         ? stored.tinystoryCartridgeId
         : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
-    ...(isValidContractId(stored.mppVaultId) ? { mppVaultId: stored.mppVaultId.trim() } : {}),
-    ...(isValidEndpointUrl(stored.vaultCoordinatorUrl)
-      ? { vaultCoordinatorUrl: normalizeWorkerUrl(stored.vaultCoordinatorUrl) }
-      : {}),
+    ...storedVault(stored),
   };
 }
 

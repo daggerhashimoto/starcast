@@ -50,8 +50,6 @@ node dist/index.js proxy --budget 5 --port 8080
 
 # Same, but pay any number of Tier A and Tier B hosts from 1 vault balance
 node dist/index.js proxy --vault --budget 5 \
-  --vault-contract C... \
-  --coordinator https://coordinator.example \
   --provider https://tier-a.example,https://tier-b.example
 
 # Get the deposit of an expired channel back, or finish a close already under way
@@ -151,6 +149,7 @@ Management endpoints on the same local port:
 A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 USDC by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
 
 ```bash
+# Only for your own vault. Without these, the CLI uses the public Testnet vault and its Coordinator.
 export VAULT_CONTRACT_ID=C...                                # or --vault-contract
 export VAULT_COORDINATOR_URL=https://coordinator.example     # or --coordinator
 
@@ -164,7 +163,7 @@ starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collec
 
 `starcast proxy --vault` reuses the wallet's open vault, or opens one with `--budget` on the first message. `--vault-id <id>` picks a vault. `--provider` takes a comma-separated list, and each request goes to the first host that has the requested `model`. The checks on clients, prompts, tokens, prices, and receipts are the same as in channel mode. Options that only apply to a channel, such as `--simulate-fraud`, are refused.
 
-- **What it trusts:** The vault contract ID must come from you. The CLI reads the Coordinator's key from that contract and checks every lease and withdrawal ticket against it. A host with another vault contract, judge, network, or Tier A weights is refused at startup.
+- **What it trusts:** The vault contract ID comes from the built-in default or from you, never from a host. The CLI reads the Coordinator's key from that contract and checks every lease and withdrawal ticket against it. A host with another vault contract, judge, network, or Tier A weights is refused at startup.
 - **Renewal:** A lease is renewed when a fifth of it is left, when the host suggests it, when it is about to expire, or when it cannot cover a full-length reply. If that fails, the old lease is used up first.
 - **Hosts that misbehave:** A host whose totals or receipt do not add up gets no signature for that message and is not paid again until you restart. A host that keeps refusing leases can tie up at most three mostly unused ones.
 - **Withdrawing:** A full withdrawal first asks each host to give up its lease. What a host has earned stays locked until its claim deadline, and so does the whole lease of a host that is offline. The CLI lists both with the ledger at which they unlock.
