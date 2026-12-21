@@ -388,7 +388,11 @@ test("a chat saved before the move to USDC still recovers and settles in its own
   assert.doesNotMatch(await dialog(page).innerText(), /USDC/);
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
-  assert.doesNotMatch(await page.locator("main").innerText(), /\d USDC/);
+  await page.getByRole("button", { name: /transactions/i }).first().click();
+  await page.getByText("Buyer balance").waitFor();
+  const settled = await page.locator("main").innerText();
+  assert.doesNotMatch(settled, /\d USDC/);
+  assert.match(settled, /→ 100\.0000 XLM/, "wallet balances are read in XLM too");
   const ledger = await chain(page);
   assert.equal(ledger.topUps, 0);
   assert.equal(ledger.classicTxs.length, before.classicTxs.length);

@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import type { ChatController } from "../../lib/useChats";
+import { openBalances, type ChatController } from "../../lib/useChats";
 import { Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
 import { describeOnChainModel } from "../../config/models";
@@ -73,7 +73,7 @@ export function Home({
                     {open.length === 1 && open[0].channel
                       ? `${describeOnChainModel(open[0].channel.model).shortName} · `
                       : ""}
-                    {chat.openBalance} left in this
+                    {openBalances(open, chat.appConfig)} left in this
                     tab
                   </p>
                 </div>

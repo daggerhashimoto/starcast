@@ -529,10 +529,10 @@ export interface TokenMoney {
 export function tokenMoney(token: string | undefined, config: ContractConfig): TokenMoney {
   const isPayment = token === config.tokenContractId;
   const unit =
-    token === XLM_TOKEN_CONTRACT_ID
-      ? "XLM"
-      : isPayment
-        ? config.assetCode
+    isPayment
+      ? config.assetCode
+      : token === XLM_TOKEN_CONTRACT_ID
+        ? "XLM"
         : token === DEFAULT_TOKEN_CONTRACT_ID
           ? DEFAULT_ASSET_CODE
           : undefined;

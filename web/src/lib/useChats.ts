@@ -1418,7 +1418,6 @@ export function useChats(props: ChatOptions) {
     rateLabel,
     /** The token this chat's channel holds, for every amount shown about it. */
     money,
-    openBalance: openBalances(chats.filter((c) => c.channel && !c.settlement?.result), props.config),
     /** The app's settings; `config` is the open channel's own. */
     appConfig: props.config,
     deposit,
