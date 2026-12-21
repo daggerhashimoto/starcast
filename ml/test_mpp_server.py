@@ -2092,6 +2092,51 @@ def test_vault_live_mode(_client: TestClient) -> None:
         run_gateway_live_scenario(srv, srv.MPP_CHANNEL_TIER)
 
 
+def test_host_serves_coordinator_only_with_router_key(_client: TestClient) -> None:
+    """The Router key alone decides it, at import time, so each case runs in its own process."""
+    import tempfile
+
+    import mpp_wire as wire
+
+    probe = (
+        "import json, colab_qwen30b_vllm_server as srv\n"
+        "from fastapi.testclient import TestClient\n"
+        "h = {'Origin': 'https://starcast.example'}\n"
+        "with TestClient(srv.app) as c:\n"
+        "    info = c.get('/api/vault/info', headers=h)\n"
+        "    lease = c.post('/api/vault/lease', json={'vault_id': 1, 'provider': srv._provider_address(), 'tier': 'opml_verified'})\n"
+        "    asked = 'content-type,x-vault-client-pk,x-vault-timestamp,x-vault-signature'\n"
+        "    preflight = c.options('/api/vault/lease', headers={**h, 'Access-Control-Request-Method': 'POST',\n"
+        "        'Access-Control-Request-Headers': asked})\n"
+        "    print(json.dumps([c.get('/api/mpp/info').status_code, info.status_code, info.json().get('lease_signer_pk_hex'),\n"
+        "        info.headers.get_list('access-control-allow-origin'), lease.status_code, preflight.status_code]))\n"
+    )
+    seed = bytes(range(32))
+    with tempfile.TemporaryDirectory() as folder:
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("VAULT_", "MPP_", "STARCAST_"))},
+            "MPP_MOCK_MODE": "1",
+            "VAULT_MOCK_MODE": "1",
+            "MPP_CORS_ALLOW_ORIGINS": "https://starcast.example",
+            "STARCAST_VAULT_COORDINATOR_DB": f"{folder}/vault/coordinator.db",
+        }
+
+        def run(extra: Dict[str, str]) -> List[Any]:
+            out = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=pathlib.Path(__file__).parent, env={**env, **extra}, capture_output=True, text=True, timeout=60,
+            )
+            assert out.returncode == 0, out.stderr[-1500:]
+            return json.loads(out.stdout.strip().splitlines()[-1])
+
+        assert run({})[:2] == [200, 404]
+        # Served, signing with the given key, CORS from the host's own list, and still asking for a signed request.
+        signer = wire.ed25519_public_key(seed).hex()
+        assert run({"VAULT_LEASE_SIGNER_SECRET_HEX": seed.hex()}) == [
+            200, 200, signer, ["https://starcast.example"], 401, 200,
+        ]
+
+
 def test_vault_dispute_bundle(client: TestClient) -> None:
     """A Tier A turn paid from a vault lease can be disputed like any other."""
     import test_vault_coordinator as tv
@@ -2128,6 +2173,7 @@ def main() -> int:
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
         ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
         ("vault_live_mode", test_vault_live_mode),
+        ("host_serves_coordinator_only_with_router_key", test_host_serves_coordinator_only_with_router_key),
         ("vault_dispute_bundle", test_vault_dispute_bundle),
     ]
     with TestClient(srv.app) as client:

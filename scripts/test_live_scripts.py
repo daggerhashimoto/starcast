@@ -78,6 +78,37 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert secrets_map["VAULT_PROVIDER_SIGNER_SECRET_HEX"] == sentinel_prov
             assert secrets_map["VAULT_COORDINATOR_TOKEN"] == sentinel_tok
 
+            assert not any("LEASE_SIGNER_SECRET" in k for k in secrets_map)  # the Router key stays home by default
+
+            # A host that also serves the Coordinator gets the Router key and settings, with the secrets
+            router_seed = "bb" * 32
+            (td_path / "secrets.json").write_text(
+                json.dumps({"coord_token": sentinel_tok, "router": {"seed_hex": router_seed}}), encoding="utf-8"
+            )
+            os.environ.pop("VAULT_LEASE_SIGNER_SECRET_HEX", None)
+            hosted = {**dep, "vault_max_lease_ttl_ledgers": 360, "vault_claim_grace_ledgers": 60}
+            dep_file.write_text(json.dumps(hosted), encoding="utf-8")
+            by_flag = gw.resolve_gateway_runtime_settings(
+                gw.build_parser().parse_args(["up", "--deployment-file", str(dep_file), "--host-coordinator"])
+            )[1]
+            dep_file.write_text(json.dumps({**hosted, "host_coordinator": True}), encoding="utf-8")
+            args_hosted = gw.build_parser().parse_args(["reload-gateway", "--deployment-file", str(dep_file)])
+            secrets_map = gw.resolve_gateway_runtime_settings(args_hosted)[1]
+            assert by_flag == secrets_map
+            provider = dep["admin_provider_address"]
+            assert secrets_map["VAULT_LEASE_SIGNER_SECRET_HEX"] == router_seed
+            assert secrets_map["VAULT_TRUSTED_PROVIDERS"] == provider
+            assert secrets_map["VAULT_PROVIDER_URLS"] == f"{provider}={args_hosted.public_url}"
+            assert secrets_map["VAULT_MAX_LEASE_TTL_LEDGERS"] == "360"
+            assert secrets_map["VAULT_CLAIM_GRACE_LEDGERS"] == "60"
+            assert "vault_coordinator.py" in gw.UPLOAD_FILES
+            (td_path / "secrets.json").write_text(json.dumps({"coord_token": sentinel_tok}), encoding="utf-8")
+            try:
+                gw.resolve_gateway_runtime_settings(args_hosted)
+                raise AssertionError("a Coordinator host without the Router key must be refused")
+            except SystemExit as exc:
+                assert "Router key" in str(exc)
+
             # Verify reload-gateway subcommand parses cleanly
             args_rel = gw.build_parser().parse_args(["reload-gateway", "--deployment-file", str(dep_file)])
             assert args_rel.command == "reload-gateway"
@@ -109,6 +140,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             # Secrets MUST NEVER be interpolated into generated Python cell source!
             assert sentinel_prov not in src, f"Provider secret leaked into {label} script!"
             assert sentinel_tok not in src, f"Coordinator token leaked into {label} script!"
+            assert router_seed not in src, f"Router key leaked into {label} script!"
             assert "VAULT_CONTRACT_ID" in src
             assert "gw_env" in src
             assert f'["MPP_ALLOWED_TOKENS"] = {dep["token_contract_id"]!r}' in src, f"{label} drops the payment token"

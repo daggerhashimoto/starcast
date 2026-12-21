@@ -116,6 +116,7 @@ In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk
 | Variable | Purpose |
 | :--- | :--- |
 | `VAULT_CONTRACT_ID`, `VAULT_LEASE_SIGNER_PK_HEX` | Turn vault mode on. Until both are set, a live gateway reports `supports_vault: false`. |
+| `VAULT_LEASE_SIGNER_SECRET_HEX` | Tier A gateway only: also serve the Coordinator (`/api/vault/*`) from this process, with the Coordinator settings above. |
 | `VAULT_PREV_LEASE_SIGNER_PK_HEX` | Also accept leases signed before a Router key rotation. |
 | `VAULT_PROVIDER_SIGNER_SECRET_HEX` | Key that signs lease releases. For a `G...` provider it must be that account's key. Without it, a live gateway cannot release leases early. |
 | `VAULT_COORDINATOR_TOKEN` | Lets the Coordinator request releases. |

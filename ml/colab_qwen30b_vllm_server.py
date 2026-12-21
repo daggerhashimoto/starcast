@@ -25,6 +25,7 @@ import json
 import math
 import os
 import pathlib
+import sqlite3
 import struct
 import sys
 import threading
@@ -1281,6 +1282,14 @@ VAULT_LEASES = vault_gate.leases  # (vault_id, lease_id, client_ed25519_pk_hex) 
 @app.exception_handler(VaultError)
 async def _vault_error_response(_request: Request, exc: VaultError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content=exc.body())
+
+
+# A host given the Router's signing key also serves the vault Lease Coordinator, on the same address.
+if os.environ.get("VAULT_LEASE_SIGNER_SECRET_HEX", "").strip():
+    import vault_coordinator
+
+    app.include_router(vault_coordinator.app.router)  # brings its routes and its startup
+    app.add_exception_handler(sqlite3.OperationalError, vault_coordinator._database_error_response)
 
 
 class MppStreamRequest(MppPaymentFields):

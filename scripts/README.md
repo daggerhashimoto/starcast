@@ -52,6 +52,10 @@ make colab-reload     # ~15s: re-uploads ml/*.py + vault config, restarts ONLY u
 make e2e-live
 ```
 
+### Hosting the Vault Coordinator on the Same Machine
+
+The web app and CLI need a public Lease Coordinator to pay from a vault. Add `"host_coordinator": true` to `deployment.json`, or pass `--host-coordinator` to `up` or `reload-gateway`, and the gateway serves `/api/vault/*` next to `/api/mpp/*`. This copies the Router signing key to the VM, together with the other Vault secrets. It needs a fixed public URL, so it does not work with `--quick-tunnel`. The lease records live on the VM's disk: a reload keeps them, a replaced VM starts empty.
+
 ### Keeping a Long-Running Colab Session Alive
 
 Colab reclaims idle kernels after ~25 minutes when booted with `--no-supervise`. To keep a live session online for interactive testing, attach the 45-minute refreshing supervisor in a separate terminal:

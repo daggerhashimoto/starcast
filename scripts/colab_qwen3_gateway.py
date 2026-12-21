@@ -125,6 +125,7 @@ REMOTE_TOKEN_STAGING = "/tmp/starcast_cf/tunnel.token.staging"
 REMOTE_TOKEN_PATH = "/tmp/starcast_cf/tunnel.token"
 REMOTE_VAULT_SECRETS_STAGING = "/tmp/starcast_cf/vault.secrets.staging"
 REMOTE_VAULT_SECRETS_PATH = "/tmp/starcast_cf/vault.secrets.json"
+REMOTE_COORDINATOR_DB = "/content/starcast_vault/coordinator.db"  # lost when Colab replaces the VM
 REMOTE_PID_DIR = "/tmp/starcast_pids"
 REMOTE_ACTS_DIR = "/tmp/starcast_vllm_acts"
 
@@ -132,6 +133,7 @@ UPLOAD_FILES = (
     "mpp_wire.py",
     "poseidon2_bn254.py",
     "bs_vllm_ext.py",
+    "vault_coordinator.py",
     "colab_qwen30b_vllm_server.py",
 )
 
@@ -345,7 +347,47 @@ def resolve_gateway_runtime_settings(args: argparse.Namespace) -> Tuple[Dict[str
     if coord_tok:
         secrets_map["VAULT_COORDINATOR_TOKEN"] = coord_tok
 
+    # 3. Router key and settings, only when this host also serves the vault Lease Coordinator.
+    # They travel with the secrets, so a supervisor restart brings the Coordinator back too.
+    if getattr(args, "host_coordinator", False) or dep_data.get("host_coordinator") is True:
+        secrets_map.update(_coordinator_env(public_cfg, dep_data, dep_dir, args))
+
     return public_cfg, secrets_map
+
+
+def _hosted_signer_pk(public_cfg: Dict[str, str], secrets_map: Dict[str, str]) -> str:
+    """The key the Coordinator on this host must sign with, or "" when it serves none."""
+    return public_cfg["vault_lease_signer_pk"] if "VAULT_LEASE_SIGNER_SECRET_HEX" in secrets_map else ""
+
+
+def _coordinator_env(
+    public_cfg: Dict[str, str], dep_data: Dict[str, Any], dep_dir: Optional[pathlib.Path], args: argparse.Namespace
+) -> Dict[str, str]:
+    signer = os.environ.get("VAULT_LEASE_SIGNER_SECRET_HEX", "").strip()
+    if not signer and dep_dir and (dep_dir / "secrets.json").is_file():
+        router = json.loads((dep_dir / "secrets.json").read_text(encoding="utf-8")).get("router") or {}
+        signer = str(router.get("seed_hex") or "").strip()
+    if not signer or not public_cfg["vault_contract_id"]:
+        raise SystemExit(
+            "Error: --host-coordinator needs a vault contract and the Router key "
+            "(secrets.json beside --deployment-file, or VAULT_LEASE_SIGNER_SECRET_HEX)."
+        )
+    if getattr(args, "quick_tunnel", False) or not args.public_url:
+        raise SystemExit("Error: --host-coordinator needs a fixed --public-url, so it cannot run on a quick tunnel.")
+    provider = public_cfg["provider_address"]
+    env = {
+        "VAULT_LEASE_SIGNER_SECRET_HEX": signer,
+        "VAULT_TRUSTED_PROVIDERS": provider,
+        "VAULT_PROVIDER_URLS": f"{provider}={args.public_url.rstrip('/')}",
+        "STARCAST_VAULT_COORDINATOR_DB": REMOTE_COORDINATOR_DB,
+    }
+    for env_key, dep_key in (
+        ("VAULT_MAX_LEASE_TTL_LEDGERS", "vault_max_lease_ttl_ledgers"),
+        ("VAULT_CLAIM_GRACE_LEDGERS", "vault_claim_grace_ledgers"),
+    ):
+        if dep_data.get(dep_key) is not None:
+            env[env_key] = str(dep_data[dep_key])
+    return env
 
 
 def _upload_tunnel_token(colab_bin: str, session: str, token: str) -> None:
@@ -1379,7 +1421,7 @@ print("[reload] Gateway READY:", json.dumps(gw_info), flush=True)
 # ---------------------------------------------------------------------------
 
 
-def _probe_public_gateway(public_url: str) -> None:
+def _probe_public_gateway(public_url: str, coordinator_signer_pk: str = "") -> None:
     url = public_url.rstrip("/") + "/api/mpp/info"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "starcast-gateway-check/1.0"})
@@ -1400,6 +1442,23 @@ def _probe_public_gateway(public_url: str) -> None:
             )
     except Exception as exc:
         print(f"[verify] Warning: {url} probe failed ({exc})", flush=True)
+    if not coordinator_signer_pk:
+        return
+    # A host that cannot serve the vault it advertises would strand every new chat, so this one is fatal.
+    url = public_url.rstrip("/") + "/api/vault/info"
+    req = urllib.request.Request(url, headers={"User-Agent": "starcast-gateway-check/1.0"})
+    signer = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                signer = json.loads(r.read().decode("utf-8")).get("lease_signer_pk_hex")
+            break
+        except (OSError, ValueError) as exc:
+            print(f"[verify] {url} not ready yet ({exc})", flush=True)
+            time.sleep(2 * (attempt + 1))
+    if signer != coordinator_signer_pk:
+        raise SystemExit(f"Error: {url} signs with {signer}, but the vault expects {coordinator_signer_pk}.")
+    print(f"[verify] {url} -> Coordinator ready, signer={signer}", flush=True)
 
 
 def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
@@ -1588,7 +1647,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         return boot_proc.returncode
 
     if not args.quick_tunnel and args.public_url:
-        _probe_public_gateway(args.public_url)
+        _probe_public_gateway(args.public_url, _hosted_signer_pk(rt_cfg, vault_secrets))
 
     if args.no_supervise:
         print(
@@ -1652,7 +1711,7 @@ def cmd_reload_gateway(args: argparse.Namespace) -> int:
     if proc.returncode != 0:
         return proc.returncode
     if args.public_url:
-        _probe_public_gateway(args.public_url)
+        _probe_public_gateway(args.public_url, _hosted_signer_pk(rt_cfg, vault_secrets))
     return 0
 
 
@@ -1695,6 +1754,12 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
 
 
 def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--host-coordinator",
+        action="store_true",
+        help="Also serve the vault Lease Coordinator from this host (same as \"host_coordinator\": true in deployment.json). "
+        "Sends the Router signing key to the VM",
+    )
     p.add_argument(
         "--deployment-file",
         default=os.environ.get("STARCAST_DEPLOYMENT_FILE") or None,
