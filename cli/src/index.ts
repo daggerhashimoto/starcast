@@ -20,6 +20,7 @@ import {
   fetchMppInfo,
   postMppVoucher,
   probeMpp402,
+  requireMidLayerProof,
   streamMppInference,
   type MppProviderInfo,
   type MppReceiptEvent,
@@ -1365,6 +1366,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       const commitRes = await stellar.workerCommitMid({
         jobId: opmlJobId,
         midLayerHashHex: workerMidHash,
+        // Only judges with turn deadlines take a midpoint proof; the older one rejects the argument.
+        midLayerProof:
+          dispute.turnDeadlineLedger !== undefined ? requireMidLayerProof(bundle, mid) : undefined,
         signer: workerSigner,
       });
       const selectRes = await stellar.challengerSelectHalf({

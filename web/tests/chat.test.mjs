@@ -321,6 +321,38 @@ test("dispute UI uses the selected layer and row, then displays the full refund"
   await button(page, "New chat").click();
   await button(page, "Open chats and navigation").click();
   await dialog(page).getByText("#81 · Settled", { exact: true }).waitFor();
+  const { worker_layer_proofs } = [...server.state.bundles.values()].at(-1);
+  const { midProofs } = await ledger(page);
+  assert.ok(midProofs.length >= 5);
+  for (const { mid, midLayerProof } of midProofs)
+    assert.deepEqual(midLayerProof, worker_layer_proofs[mid]);
+});
+
+test("disputes send no midpoint proof to the older judge and stop if a newer one lacks it", async (t) => {
+  for (const legacyJudge of [true, false]) {
+    const page = await visit(t);
+    server.state.omitLayerProofs = true;
+    await page.evaluate(async (legacy) => {
+      (await import("/tests/ledger.mjs")).testLedger.legacyJudge = legacy;
+    }, legacyJudge);
+    await button(page, "Chat settings").click();
+    await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
+    await button(dialog(page), "Mismatch next turn").click();
+    await button(dialog(page), "Apply settings").click();
+    await send(page, "Test the trace");
+    await received(page);
+    await button(page, "Dispute").click();
+    await button(dialog(page), "Prove mismatch").click();
+    if (legacyJudge) {
+      await page.getByText("Full deposit returned", { exact: true }).waitFor();
+      const { midProofs } = await ledger(page);
+      assert.ok(midProofs.length >= 5);
+      assert.ok(midProofs.every(({ midLayerProof }) => midLayerProof === undefined));
+    } else {
+      await page.getByText(/no Merkle proof for layer 23/).first().waitFor();
+      assert.equal((await ledger(page)).midProofs, undefined);
+    }
+  }
 });
 
 test("blocks sensitive text and mismatched pricing before signing, with draft recovery", async (t) => {

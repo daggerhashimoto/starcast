@@ -906,7 +906,9 @@ class Qwen30BMppRuntime:
 
             worker_trace_root = worker_trace_tree.root
             weight_proof = self._mock_weight_tree.get_proof(target_layer * self.d_model + target_row)
-            trace_layer_proof = worker_trace_tree.get_proof(target_layer)
+            # `worker_commit_mid` needs the proof for whichever layer each bisection round lands on.
+            worker_layer_proofs = [worker_trace_tree.get_proof(l) for l in range(self.num_layers)]
+            trace_layer_proof = worker_layer_proofs[target_layer]
             output_row_proof = worker_out_tree.get_proof(target_row)
             worker_out_root_target = worker_out_tree.root
 
@@ -944,6 +946,7 @@ class Qwen30BMppRuntime:
                 "layer_hashes": [h.hex() for h in worker_layer_leaves],
                 "worker_layer_hashes": [h.hex() for h in worker_layer_leaves],
                 "honest_layer_hashes": [h.hex() for h in honest_layer_leaves],
+                "worker_layer_proofs": [[h.hex() for h in proof] for proof in worker_layer_proofs],
                 "tampered": simulate_fraud,
                 "tampered_layer": target_layer,
                 "tampered_row": target_row,
@@ -1026,7 +1029,12 @@ class Qwen30BMppRuntime:
         # Build single-row dispute Merkle proofs for (target_layer, target_row)
         flat_weight_idx = target_layer * self.d_model + target_row
         weight_proof = get_proof_from_levels(self.weight_levels, self.weight_tree_depth, self.weight_empties, flat_weight_idx)
-        trace_layer_proof = get_proof_from_levels(worker_levels, self.trace_tree_depth, self.trace_empties, target_layer)
+        # `worker_commit_mid` needs the proof for whichever layer each bisection round lands on.
+        worker_layer_proofs = [
+            get_proof_from_levels(worker_levels, self.trace_tree_depth, self.trace_empties, l)
+            for l in range(self.num_layers)
+        ]
+        trace_layer_proof = worker_layer_proofs[target_layer]
 
         # Output row Merkle proof inside target_layer (handles both 2048 and non-power-of-2 5120!)
         out_leaves = [
@@ -1085,6 +1093,7 @@ class Qwen30BMppRuntime:
             "layer_hashes": [h.hex() for h in worker_layer_leaves],
             "worker_layer_hashes": [h.hex() for h in worker_layer_leaves],
             "honest_layer_hashes": [h.hex() for h in honest_layer_leaves],
+            "worker_layer_proofs": [[h.hex() for h in proof] for proof in worker_layer_proofs],
             "tampered": simulate_fraud,
             "tampered_layer": target_layer,
             "tampered_row": target_row,

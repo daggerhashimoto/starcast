@@ -259,11 +259,17 @@ export async function invokeOpmlOpenDispute({ jobId }) {
   const job = jobs.get(jobId);
   job.status = "Disputed";
   const numLayers = SLOT_MODELS[job.modelSlot]?.numLayers ?? 48;
-  job.dispute = { lo: 0, hi: numLayers - 1, round: 0 };
+  job.dispute = {
+    lo: 0,
+    hi: numLayers - 1,
+    round: 0,
+    ...(testLedger.legacyJudge ? {} : { turnDeadlineLedger: 1_000 }),
+  };
   return { dispute: job.dispute, meta: meta() };
 }
-export async function invokeOpmlWorkerCommitMid({ jobId, midLayerHashHex }) {
+export async function invokeOpmlWorkerCommitMid({ jobId, midLayerHashHex, midLayerProof }) {
   const d = jobs.get(jobId).dispute;
+  (testLedger.midProofs ??= []).push({ mid: Math.floor((d.lo + d.hi) / 2), midLayerProof });
   return {
     dispute: {
       ...d,
@@ -275,12 +281,13 @@ export async function invokeOpmlWorkerCommitMid({ jobId, midLayerHashHex }) {
 }
 export async function invokeOpmlChallengerSelectHalf({ jobId, agreesWithMid }) {
   const job = jobs.get(jobId);
-  const { lo, hi, round } = job.dispute;
+  const { lo, hi, round, ...rest } = job.dispute;
   const mid = Math.floor((lo + hi) / 2);
   job.dispute = {
     lo: agreesWithMid ? mid + 1 : lo,
     hi: agreesWithMid ? hi : mid,
     round: round + 1,
+    ...rest,
   };
   return { dispute: job.dispute, meta: meta() };
 }

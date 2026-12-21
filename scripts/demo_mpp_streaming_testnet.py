@@ -523,8 +523,10 @@ def main() -> int:
         channel_contract_id=channel_contract_id,
     )
 
-    with urllib.request.urlopen(f"{worker_url}/api/mpp/dispute-bundle/{receipt2['stream_id']}", timeout=60) as resp:
-        bundle = json.loads(resp.read().decode("utf-8"))
+    status_bundle, _, bundle = post_json(
+        f"{worker_url}/api/mpp/dispute-bundle", {"stream_id": receipt2["stream_id"]}
+    )
+    assert status_bundle == 200, f"Dispute bundle fetch failed: {status_bundle} {bundle}"
     fp = bundle["fraud_proof"]
     assert bundle["tampered"] is True
     print(f"  -> Dispute bundle fetched: tampered L{fp['layer_idx']} R{fp['row_idx']} (claimed={fp['claimed_y_q10']} vs computed={fp['computed_y_q10']})")
@@ -576,7 +578,11 @@ def main() -> int:
         worker_mid = worker_layers[mid]
         agrees = worker_mid == honest_layers[mid]
         print(f"     Bisection R{dispute['round'] + 1}: [{lo:02d}..{hi:02d}] mid={mid:02d} agrees={agrees}")
-        invoke(JUDGE_V2_ID, ["worker_commit_mid", "--job_id", str(job_id), "--mid_layer_hash", worker_mid])
+        commit_args = ["worker_commit_mid", "--job_id", str(job_id), "--mid_layer_hash", worker_mid]
+        # Only judges with turn deadlines take a midpoint proof; the older one rejects the argument.
+        if "turn_deadline_ledger" in dispute:
+            commit_args += ["--mid_layer_proof", json.dumps(bundle["worker_layer_proofs"][mid])]
+        invoke(JUDGE_V2_ID, commit_args)
         dispute = json.loads(
             invoke(
                 JUDGE_V2_ID,

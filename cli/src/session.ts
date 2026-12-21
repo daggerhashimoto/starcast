@@ -29,6 +29,7 @@ import {
   fetchMppInfo,
   postMppVoucher,
   probeMpp402,
+  requireMidLayerProof,
   stopMppStream,
   streamMppInference,
   topUpMppChannel,
@@ -58,6 +59,7 @@ import {
   listAdoptablePendingOpens,
   listChannelCheckpoints,
   setAsidePendingOpen,
+  type BisectionState,
   type SavedWallet,
   loadChannelCheckpoint,
   recordOwnedPendingOpen,
@@ -328,7 +330,7 @@ export interface ActiveDisputeState {
   jobId: bigint | null;
   closeInitiated: boolean;
   disputeOpened: boolean;
-  bisectionState: { lo: number; hi: number; round: number; awaitChallenger: boolean } | null;
+  bisectionState: BisectionState | null;
   slashed: boolean;
   slashTxHash?: string;
   verdict?: OpmlFraudVerdictRecord;
@@ -4606,6 +4608,7 @@ export class MppChannelSession {
               hi: onChainDispute.hi,
               round: onChainDispute.round,
               awaitChallenger: Boolean(onChainDispute.awaitingChallenger),
+              needsMidProof: onChainDispute.turnDeadlineLedger !== undefined,
             };
             lastKnownTurnDeadline = onChainDispute.turnDeadlineLedger;
             if (onChainDispute.resolved) {
@@ -4668,6 +4671,7 @@ export class MppChannelSession {
           hi: dispute.hi,
           round: dispute.round,
           awaitChallenger: Boolean(dispute.awaitingChallenger),
+          needsMidProof: dispute.turnDeadlineLedger !== undefined,
         };
         lastKnownTurnDeadline = dispute.turnDeadlineLedger;
         this.persistChannelCheckpointBestEffort();
@@ -4683,6 +4687,9 @@ export class MppChannelSession {
             await this.stellar.workerCommitMid({
               jobId,
               midLayerHashHex: workerMid,
+              midLayerProof: state.bisectionState.needsMidProof
+                ? requireMidLayerProof(bundle, mid)
+                : undefined,
               signer: this.providerKeypair,
             });
             state.bisectionState.awaitChallenger = true;
@@ -4699,6 +4706,7 @@ export class MppChannelSession {
                 hi: latestDispute.hi,
                 round: latestDispute.round,
                 awaitChallenger: Boolean(latestDispute.awaitingChallenger),
+                needsMidProof: latestDispute.turnDeadlineLedger !== undefined,
               };
               lastKnownTurnDeadline = latestDispute.turnDeadlineLedger;
               if (latestDispute.resolved) {
@@ -4768,6 +4776,7 @@ export class MppChannelSession {
               ? nextDispute.round
               : state.bisectionState.round + 1,
           awaitChallenger: Boolean(nextDispute.awaitingChallenger),
+          needsMidProof: state.bisectionState.needsMidProof,
         };
         lastKnownTurnDeadline = nextDispute.turnDeadlineLedger;
         this.persistChannelCheckpointBestEffort();

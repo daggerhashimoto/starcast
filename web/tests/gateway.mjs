@@ -78,6 +78,7 @@ export async function launchTestServer() {
       challenges: [],
       toppedUp: [],
       disputeBundleRequests: [],
+      omitLayerProofs: false,
       bundles: new Map(),
       stopped: new Set(),
       channelKeys: new Map(),
@@ -403,6 +404,9 @@ export async function launchTestServer() {
         honest_layer_hashes: layer_hashes.map((h, i) =>
           i < p.fraud_layer ? h : hash("other" + i),
         ),
+        ...(state.omitLayerProofs
+          ? {}
+          : { worker_layer_proofs: layer_hashes.map((h) => Array(6).fill(h)) }),
         fraud_proof: { layer_idx: p.fraud_layer, row_idx: p.fraud_row },
       });
     }

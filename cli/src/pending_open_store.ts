@@ -136,6 +136,15 @@ export interface PersistedOpmlFraudVerdict {
   slashedStake: string;
 }
 
+export interface BisectionState {
+  lo: number;
+  hi: number;
+  round: number;
+  awaitChallenger: boolean;
+  /** The judge verifies a Merkle proof on `worker_commit_mid`; kept so a resume need not guess. */
+  needsMidProof?: boolean;
+}
+
 export interface PersistedActiveDispute {
   turnIndex: number;
   streamId: string;
@@ -146,7 +155,7 @@ export interface PersistedActiveDispute {
   jobId: string | null;
   closeInitiated: boolean;
   disputeOpened: boolean;
-  bisectionState: { lo: number; hi: number; round: number; awaitChallenger: boolean } | null;
+  bisectionState: BisectionState | null;
   slashed: boolean;
   slashTxHash?: string;
   verdict?: PersistedOpmlFraudVerdict;
