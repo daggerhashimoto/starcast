@@ -176,6 +176,10 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       fraudLayer: settings.layer,
       fraudRow: settings.row,
       fraudDeltaQ10: 500,
+      reasoningEffort:
+        relay && settings.reasoningEffort && settings.reasoningEffort !== "auto"
+          ? settings.reasoningEffort
+          : undefined,
       signal: params.signal,
       onMeta(m) {
         opened = true;

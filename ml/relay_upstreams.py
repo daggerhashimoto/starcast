@@ -43,6 +43,22 @@ from mpp_wire import sanitize_public_error
 
 DEFAULT_ANTHROPIC_API_VERSION = "2026-10-21"
 RELAY_USER_AGENT = "starcast-tier-b-relay/1.0"
+VALID_REASONING_EFFORTS: Tuple[str, ...] = ("low", "medium", "high", "max")
+
+
+def normalize_reasoning_effort(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    if cleaned == "xhigh":
+        return "max"
+    if cleaned not in VALID_REASONING_EFFORTS:
+        raise UpstreamTranslationError(
+            f"Invalid reasoning_effort '{raw}'. Allowed: {', '.join(VALID_REASONING_EFFORTS)}."
+        )
+    return cleaned
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -385,6 +401,7 @@ def translate_openai_compat_payload(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     stop: Optional[List[str]] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a normalized OpenAI-compatible `/chat/completions` streaming request body."""
     if not spec.upstream_base_url:
@@ -469,6 +486,19 @@ def translate_openai_compat_payload(
         payload["tools"] = tools
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
+
+    effort = normalize_reasoning_effort(reasoning_effort)
+    if effort and spec.supports_reasoning_effort:
+        if effort == "max":
+            if spec.upstream_provider_id == "deepseek":
+                mapped_effort = "max"
+            elif spec.upstream_provider_id in ("xai", "gemini"):
+                mapped_effort = "xhigh"
+            else:
+                mapped_effort = "high"
+        else:
+            mapped_effort = effort
+        payload["reasoning_effort"] = mapped_effort
 
     return payload
 
@@ -661,6 +691,7 @@ def translate_openai_responses_payload(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     stop: Optional[List[str]] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Translate OpenAI chat messages/tools into an OpenAI `/v1/responses` streaming payload.
 
@@ -749,6 +780,13 @@ def translate_openai_responses_payload(
     }
     if instructions_parts:
         payload["instructions"] = "\n\n".join(instructions_parts)
+
+    effort = normalize_reasoning_effort(reasoning_effort)
+    if spec.supports_reasoning_effort:
+        reasoning_cfg: Dict[str, Any] = {"summary": "auto"}
+        if effort:
+            reasoning_cfg["effort"] = "xhigh" if effort == "max" else effort
+        payload["reasoning"] = reasoning_cfg
 
     if spec.supports_custom_sampling:
         if temperature is not None:
@@ -1055,6 +1093,7 @@ def translate_openai_to_anthropic_messages(
     stop: Optional[List[str]] = None,
     enable_prompt_caching: bool = False,
     anthropic_version: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Translate OpenAI chat messages/tools into an Anthropic `/v1/messages` streaming request."""
     if not spec.upstream_base_url:
@@ -1164,6 +1203,11 @@ def translate_openai_to_anthropic_messages(
 
     if stop:
         payload["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
+
+    effort = normalize_reasoning_effort(reasoning_effort)
+    if effort and spec.supports_reasoning_effort:
+        payload["thinking"] = {"type": "adaptive"}
+        payload["output_config"] = {"effort": effort}
 
     if tools:
         anth_tools: List[Dict[str, Any]] = []
@@ -1478,8 +1522,9 @@ def prepare_direct_upstream_payload(
     top_p: Optional[float] = None,
     stop: Optional[List[str]] = None,
     enable_prompt_caching: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Validate URL safety and build the translated payload for `openai_compat` or `anthropic`."""
+    """Validate URL safety and build the translated payload for direct-API backends."""
     try:
         validate_upstream_base_url(spec.upstream_base_url or "")
     except UpstreamConfigError as exc:
@@ -1495,6 +1540,7 @@ def prepare_direct_upstream_payload(
             temperature=temperature,
             top_p=top_p,
             stop=stop,
+            reasoning_effort=reasoning_effort,
         )
     if spec.backend == BACKEND_OPENAI_RESPONSES:
         return translate_openai_responses_payload(
@@ -1506,6 +1552,7 @@ def prepare_direct_upstream_payload(
             temperature=temperature,
             top_p=top_p,
             stop=stop,
+            reasoning_effort=reasoning_effort,
         )
     if spec.backend == BACKEND_ANTHROPIC:
         return translate_openai_to_anthropic_messages(
@@ -1518,6 +1565,7 @@ def prepare_direct_upstream_payload(
             top_p=top_p,
             stop=stop,
             enable_prompt_caching=enable_prompt_caching,
+            reasoning_effort=reasoning_effort,
         )
     raise UpstreamTranslationError(f"Unsupported direct backend '{spec.backend}'.")
 

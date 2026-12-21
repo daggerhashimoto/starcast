@@ -8,6 +8,7 @@ import type {
   MppSignedVoucher,
   MppStreamReceiptEvent,
   OpmlModelConfig,
+  ReasoningEffort,
   WalletSigner,
 } from "../types/soroban";
 import {
@@ -106,6 +107,7 @@ export interface TurnSettings {
   row: number;
   systemPromptMode?: SystemPromptMode;
   customSystemPrompt?: string;
+  reasoningEffort?: ReasoningEffort;
 }
 
 export type Balances = { buyer: bigint | null; provider: bigint | null };
@@ -506,6 +508,12 @@ export async function streamTurn({
     fraudLayer: settings.layer,
     fraudRow: settings.row,
     fraudDeltaQ10: 500,
+    reasoningEffort:
+      channel.unverifiedRelay &&
+      settings.reasoningEffort &&
+      settings.reasoningEffort !== "auto"
+        ? settings.reasoningEffort
+        : undefined,
     signal,
     onMeta(m) {
       if (

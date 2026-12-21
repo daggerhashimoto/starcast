@@ -360,7 +360,17 @@ export function useChats(props: ChatOptions) {
     if (!isRelay) return [];
     const fromV1 = activeEndpointProbe?.v1Models ?? [];
     const fromInfo = endpointInfo?.models ?? [];
-    if (fromV1.length > 0) return fromV1;
+    if (fromV1.length > 0) {
+      if (fromInfo.length === 0) return fromV1;
+      const infoById = new Map(fromInfo.map((m) => [m.id, m]));
+      return fromV1.map((m) => {
+        if (m.supports_reasoning_effort !== undefined) return m;
+        const fallback = infoById.get(m.id);
+        return fallback?.supports_reasoning_effort !== undefined
+          ? { ...m, supports_reasoning_effort: fallback.supports_reasoning_effort }
+          : m;
+      });
+    }
     if (fromInfo.length > 0) return fromInfo;
     if (endpointInfo?.model_id) {
       return [
@@ -1339,6 +1349,7 @@ export function useChats(props: ChatOptions) {
     relayModels,
     selectedRelayModel,
     selectedRelaySpec,
+    supportsEffort: Boolean(isRelay && selectedRelaySpec?.supports_reasoning_effort),
     maxTokensCap,
     slotMismatch,
     modelOptions,

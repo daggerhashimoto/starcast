@@ -2330,3 +2330,45 @@ test("system prompt defaults to Starcast identity, supports custom instructions,
   );
   await fits(page);
 });
+
+test("reasoning effort switch appears for capable relay models, defaults to auto, and forwards selected effort", async (t) => {
+  // Hidden on non-reasoning Tier A models.
+  const tierAPage = await visit(t);
+  assert.equal(await tierAPage.locator(".sc-effort-trigger").count(), 0);
+
+  // Shown on reasoning-capable Tier B relay models.
+  const page = await visitUrl(
+    t,
+    "/?worker=" + encodeURIComponent(server.origin + "/bedrock"),
+  );
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const trigger = page.locator(".sc-effort-trigger");
+  await trigger.waitFor();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Auto/);
+
+  // Turn 1 (Auto): omits reasoning_effort so upstream uses model default.
+  await msgBox.fill("Default effort check");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  assert.equal(server.state.streams[0].reasoning_effort, undefined);
+
+  // Turn 2 (Low): 1-click switch sends reasoning_effort="low".
+  await trigger.click();
+  await page.getByRole("menuitemradio", { name: /^Low/ }).click();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Low/);
+  await msgBox.fill("Low effort check");
+  await button(page, "Send").click();
+  await received(page, 2);
+  assert.equal(server.state.streams[1].reasoning_effort, "low");
+
+  // Turn 3 (Max): sends reasoning_effort="max".
+  await trigger.click();
+  await page.getByRole("menuitemradio", { name: /^Max/ }).click();
+  assert.match((await trigger.getAttribute("aria-label")) ?? "", /Max/);
+  await msgBox.fill("Max effort check");
+  await button(page, "Send").click();
+  await received(page, 3);
+  assert.equal(server.state.streams[2].reasoning_effort, "max");
+  await fits(page);
+});

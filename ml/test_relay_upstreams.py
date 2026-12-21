@@ -740,9 +740,11 @@ def test_payload_translations() -> None:
         tool_choice={"type": "function", "function": {"name": "get_weather"}},
         temperature=0.7,
         top_p=0.9,
+        reasoning_effort="max",
     )
     assert gpt_resp_payload["max_output_tokens"] == 256
     assert gpt_resp_payload["store"] is False
+    assert gpt_resp_payload["reasoning"] == {"summary": "auto", "effort": "xhigh"}
     assert gpt_resp_payload["instructions"] == "Be concise."
     assert "temperature" not in gpt_resp_payload
     assert "top_p" not in gpt_resp_payload
@@ -791,8 +793,10 @@ def test_payload_translations() -> None:
         max_tokens=128,
         temperature=0.3,
         top_p=0.95,
+        reasoning_effort="low",
     )
     assert ds_payload["max_tokens"] == 128
+    assert ds_payload["reasoning_effort"] == "low"
     assert ds_payload["messages"][0]["role"] == "system"
     assert ds_payload["temperature"] == 0.3
     assert ds_payload["top_p"] == 0.95
@@ -836,8 +840,11 @@ def test_payload_translations() -> None:
         stop=["END"],
         enable_prompt_caching=True,
         anthropic_version="2026-10-21",
+        reasoning_effort="high",
     )
     assert anth_payload["model"] == "claude-sonnet-5-5"
+    assert anth_payload["thinking"] == {"type": "adaptive"}
+    assert anth_payload["output_config"] == {"effort": "high"}
     assert "temperature" not in anth_payload
     assert "top_p" not in anth_payload
     assert anth_payload["system"][-1]["cache_control"] == {"type": "ephemeral"}

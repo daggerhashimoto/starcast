@@ -995,6 +995,23 @@ class MppStreamRequest(MppPaymentFields):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     stop: Optional[Union[str, List[str]]] = None
+    reasoning_effort: Optional[str] = None
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _validate_reasoning_effort(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("reasoning_effort must be a string")
+        cleaned = value.strip().lower()
+        if not cleaned or cleaned == "auto":
+            return None
+        if cleaned == "xhigh":
+            return "max"
+        if cleaned not in ("low", "medium", "high", "max"):
+            raise ValueError("reasoning_effort must be one of: low, medium, high, max")
+        return cleaned
 
     @field_validator("temperature", "top_p", mode="before")
     @classmethod
@@ -1450,6 +1467,7 @@ def list_v1_models() -> Dict[str, Any]:
                     "supports_tool_cache_point": entry["supports_tool_cache_point"],
                     "supports_custom_sampling": entry["supports_custom_sampling"],
                     "supports_assistant_prefill": entry["supports_assistant_prefill"],
+                    "supports_reasoning_effort": entry["supports_reasoning_effort"],
                     "price_per_token_stroops": entry["price_per_token_stroops"],
                     "model_price_per_token_stroops": entry["model_price_per_token_stroops"],
                     "input_price_per_token_stroops": entry["input_price_per_token_stroops"],
@@ -1923,6 +1941,7 @@ async def mpp_stream(req: MppStreamRequest):
                     top_p=top_p,
                     stop=stop_list,
                     enable_prompt_caching=_prompt_caching_enabled(),
+                    reasoning_effort=req.reasoning_effort,
                 )
         except (ConverseTranslationError, UpstreamTranslationError) as exc:
             return JSONResponse(

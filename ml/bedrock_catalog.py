@@ -148,6 +148,7 @@ class BedrockModelSpec:
     api_key_env: Optional[str] = None
     uses_max_completion_tokens: bool = False
     supports_stream_options: bool = True
+    supports_reasoning_effort: bool = False
 
     @property
     def upstream_model_id(self) -> str:
@@ -244,6 +245,7 @@ class BedrockModelSpec:
             "supports_tool_cache_point": self.supports_tool_cache_point,
             "supports_custom_sampling": self.supports_custom_sampling,
             "supports_assistant_prefill": self.supports_assistant_prefill,
+            "supports_reasoning_effort": self.supports_reasoning_effort,
             "cache_min_tokens": self.cache_min_tokens if self.supports_prompt_caching else None,
             "price_per_token_stroops": effective_price,
             "model_price_per_token_stroops": out_stroops,
@@ -523,6 +525,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
             uses_max_completion_tokens=True,
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="gpt-6.3-astra",
@@ -541,6 +544,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
             uses_max_completion_tokens=True,
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="gpt-6-luna",
@@ -559,6 +563,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
             uses_max_completion_tokens=True,
+            supports_reasoning_effort=True,
         ),
     ),
     "anthropic": (
@@ -582,6 +587,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="anthropic",
             upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env="ANTHROPIC_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="claude-opus-5.5",
@@ -603,6 +609,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="anthropic",
             upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env="ANTHROPIC_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="claude-haiku-5.5",
@@ -624,6 +631,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="anthropic",
             upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env="ANTHROPIC_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="claude-fable-5.2",
@@ -645,6 +653,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="anthropic",
             upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
             api_key_env="ANTHROPIC_API_KEY",
+            supports_reasoning_effort=True,
         ),
     ),
     "xai": (
@@ -663,6 +672,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="xai",
             upstream_base_url=DEFAULT_XAI_BASE_URL,
             api_key_env="XAI_API_KEY",
+            supports_reasoning_effort=True,
         ),
     ),
     "deepseek": (
@@ -681,6 +691,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="deepseek",
             upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
             api_key_env="DEEPSEEK_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="deepseek-v4-pro",
@@ -697,6 +708,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="deepseek",
             upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
             api_key_env="DEEPSEEK_API_KEY",
+            supports_reasoning_effort=True,
         ),
     ),
     "gemini": (
@@ -715,6 +727,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="gemini",
             upstream_base_url=DEFAULT_GEMINI_BASE_URL,
             api_key_env="GEMINI_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="gemini-4-carbon",
@@ -731,6 +744,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="gemini",
             upstream_base_url=DEFAULT_GEMINI_BASE_URL,
             api_key_env="GEMINI_API_KEY",
+            supports_reasoning_effort=True,
         ),
         BedrockModelSpec(
             alias="gemini-4-hydrogen",
@@ -747,6 +761,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             upstream_provider_id="gemini",
             upstream_base_url=DEFAULT_GEMINI_BASE_URL,
             api_key_env="GEMINI_API_KEY",
+            supports_reasoning_effort=True,
         ),
     ),
 }
@@ -950,6 +965,7 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
         api_key_env=api_key_env,
         uses_max_completion_tokens=bool(raw.get("uses_max_completion_tokens", False)),
         supports_stream_options=bool(raw.get("supports_stream_options", True)),
+        supports_reasoning_effort=bool(raw.get("supports_reasoning_effort", False)),
     )
 
 
