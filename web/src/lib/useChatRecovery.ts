@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { hasSnapshot, openChatStore } from "./chatStorage";
+import { hasSnapshot, openChatStore, type VaultStore } from "./chatStorage";
 import type { Conversation } from "./useChats";
 
 type ChatStore = Awaited<ReturnType<typeof openChatStore>>;
@@ -18,6 +18,7 @@ export function useChatRecovery(
   const [notice, setNotice] = useState("");
   const [unavailable, setUnavailable] = useState(false);
   const [blocked, setBlocked] = useState(false);
+  const [vaults, setVaults] = useState<VaultStore>();
 
   useEffect(() => {
     if (!walletsReady) return;
@@ -28,6 +29,7 @@ export function useChatRecovery(
         if (cancelled) return db.close();
         store.current = db;
         initial.current(db);
+        setVaults(db.vaults);
         setRemember(db.remember);
         if (db.duplicate)
           setNotice("This is a copy of another tab. Continue open channels in the original tab.");
@@ -96,6 +98,7 @@ export function useChatRecovery(
   }
   return {
     ready,
+    vaults,
     remember,
     saving,
     setHistory,

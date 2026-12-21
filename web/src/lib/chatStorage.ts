@@ -6,6 +6,7 @@ import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE } from "../config/contracts";
 import { invokeMppGetChannel } from "./stellar";
+import type { VaultLease, VaultRecord } from "./useVault";
 
 const sessionKey = "starcast.tab.v1";
 const ownerKey = "starcast.owner.v1";
@@ -40,14 +41,14 @@ async function ownTab() {
       release();
       throw error;
     }
-    return { duplicate: false, release };
+    return { id, duplicate: false, release };
   }
   const next = crypto.randomUUID();
   sessionStorage.removeItem(sessionKey);
   sessionStorage.setItem(ownerKey, next);
   const fresh = await claim(next);
   if (!fresh) throw new Error("Cannot verify tab ownership.");
-  return { duplicate: true, release: fresh };
+  return { id: next, duplicate: true, release: fresh };
 }
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -255,6 +256,7 @@ export async function openChatStore(onErase: () => void) {
     const store = await load(db, onErase);
     return {
       ...store,
+      vaults: { ...store.vaults, tab: owner.id },
       duplicate: owner.duplicate,
       close() {
         store.close();
@@ -372,7 +374,9 @@ async function load(db: IDBDatabase, onErase: () => void) {
       cache.set(c, value);
       return value;
     });
-    if (snapshots.some((c) => c.channel || c.context.length || c.draft || c.name)) {
+    if (
+      snapshots.some((c) => c.channel || c.turns.length || c.context.length || c.draft || c.name)
+    ) {
       const { iv, data } = await encrypt(snapshots, sessionKey);
       if (revision !== version) return;
       sessionStorage.setItem(sessionKey, toBase64(iv.buffer) + "." + toBase64(data));
@@ -418,10 +422,43 @@ async function load(db: IDBDatabase, onErase: () => void) {
     last.clear();
     if (!enabled) notifications?.postMessage("erased");
   }
+
+  // A vault outlives its tab. Rows hold public facts and signed totals, never a private key.
+  // One row per lease means that tabs never overwrite each other's voucher sequence.
+  let writes = Promise.resolve();
+  const vaults = {
+    async load() {
+      const store = db.transaction("settings").objectStore("settings");
+      const range = IDBKeyRange.bound("vault:", "vault:\uffff");
+      const [ids, rows] = await Promise.all([
+        request(store.getAllKeys(range)),
+        request<Sealed[]>(store.getAll(range)),
+      ]);
+      const records: VaultRecord[] = [];
+      const leases: VaultLease[] = [];
+      for (const [i, row] of rows.entries()) {
+        const id = String(ids[i]);
+        const value = await decrypt<VaultRecord & VaultLease>(row, id).catch(() => null);
+        if (value) (id.startsWith("vault:lease:") ? leases : records).push(value);
+      }
+      return { records, leases };
+    },
+    put(id: string, value: VaultRecord | VaultLease | null) {
+      const key = "vault:" + id;
+      const write = writes.then(async () => {
+        const row = value && (await encrypt(value, key));
+        const store = db.transaction("settings", "readwrite").objectStore("settings");
+        await (row ? request(store.put(row, key)) : request(store.delete(key)));
+      });
+      writes = write.catch(() => undefined);
+      return write;
+    },
+  };
   return {
     restore,
     save,
     persist,
+    vaults,
     remember,
     close() {
       ++version;
@@ -430,3 +467,5 @@ async function load(db: IDBDatabase, onErase: () => void) {
     },
   };
 }
+
+export type VaultStore = Awaited<ReturnType<typeof openChatStore>>["vaults"];

@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, verify as ed25519Verify } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
+import { answer, Refusal, vaultFixture } from "./vault.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
@@ -71,7 +72,9 @@ export const BEDROCK_RELAY_MODEL = {
 
 export async function launchTestServer() {
   const state = {};
-  const reset = () =>
+  let vault;
+  const reset = () => {
+    vault?.reset();
     Object.assign(state, {
       streams: [],
       vouchers: [],
@@ -85,6 +88,7 @@ export async function launchTestServer() {
       verifiedV2Vouchers: 0,
       reply: "Test answer",
       delay: 0,
+      dropAfter: undefined,
       wrongHash: false,
       topUpNotFound: false,
       contextExceeded: false,
@@ -99,6 +103,7 @@ export async function launchTestServer() {
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
     });
+  };
   reset();
   const vite = await createServer({
     server: { host: "127.0.0.1", port: 0, watch: null, hmr: false },
@@ -116,10 +121,21 @@ export async function launchTestServer() {
               res.setHeader("Content-Type", "text/javascript");
               return res.end('export * from "/tests/ledger.mjs"');
             }
+            if (pathname.startsWith("/fixture/") || pathname.startsWith("/api/vault/")) {
+              vaultRequest(pathname, req, res).catch((e) => res.destroy(e));
+              return;
+            }
             if (pathname.startsWith("/slot4/api/")) {
-              respond(pathname.slice(6), req, res, SLOT_4_MODEL, state.slot4Price, state.slot4Price).catch(
-                (e) => res.destroy(e),
-              );
+              respond(
+                pathname.slice(6),
+                req,
+                res,
+                SLOT_4_MODEL,
+                state.slot4Price,
+                state.slot4Price,
+                false,
+                "/slot4",
+              ).catch((e) => res.destroy(e));
               return;
             }
             if (pathname.startsWith("/bedrock/api/") || pathname === "/bedrock/v1/models") {
@@ -131,6 +147,7 @@ export async function launchTestServer() {
                 state.bedrockModels[0].price_per_token_stroops,
                 state.bedrockModels[0].price_per_token_stroops,
                 true,
+                "/bedrock",
               ).catch((e) => res.destroy(e));
               return;
             }
@@ -145,10 +162,33 @@ export async function launchTestServer() {
   });
   const { DEFAULT_CONTRACT_CONFIG: config } = await vite.ssrLoadModule("/src/config/contracts.ts");
   const { buildVoucherPreimageV2 } = await vite.ssrLoadModule("/src/lib/mpp.ts");
+  vault = vaultFixture({ config, lib: await vite.ssrLoadModule("/src/lib/vault.ts") });
+  state.vault = vault.state;
   await vite.listen();
   const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
 
-  function protocolAdvertisements(isRelay) {
+  async function read(req) {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    return body;
+  }
+
+  /** `/fixture/vaults` is how the simulated contract in the page tells the Coordinator its state. */
+  async function vaultRequest(path, req, res) {
+    const body = await read(req);
+    if (path === "/fixture/vaults") {
+      const { ledger, vaults, claims } = JSON.parse(body);
+      vault.state.ledger = ledger;
+      vault.state.vaults = new Map(vaults.map((v) => [v.id, v]));
+      for (const lease of vault.state.leases)
+        lease.claimed = claims.includes(`${lease.vault_id}:${lease.provider}:${lease.lease_id}`);
+      return res.end("{}");
+    }
+    if (path === "/fixture/router") return res.end(JSON.stringify(vault.state.router));
+    return vault.coordinator(req, res, path, body);
+  }
+
+  function protocolAdvertisements(isRelay, name) {
     const activeVersion =
       state.voucherVersion !== undefined
         ? state.voucherVersion
@@ -174,18 +214,28 @@ export async function launchTestServer() {
       ...(state.providerAddress !== undefined
         ? { provider_address: state.providerAddress }
         : {}),
+      ...vault.advertise(name),
     };
   }
 
-  async function respond(path, req, res, activeModel, infoPrice, challengePrice, isRelay = false) {
-    let body = "";
-    for await (const chunk of req) body += chunk;
+  async function respond(
+    path,
+    req,
+    res,
+    activeModel,
+    infoPrice,
+    challengePrice,
+    isRelay = false,
+    name = "",
+  ) {
+    const body = await read(req);
+    if (vault.state.hosts[name].offline) return res.destroy();
     const p = JSON.parse(body || "{}");
     const json = (value, status = 200) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(value));
     };
-    const proto = protocolAdvertisements(isRelay);
+    const proto = protocolAdvertisements(isRelay, name);
     if (path === "/v1/models" && isRelay) {
       return json({
         object: "list",
@@ -246,6 +296,10 @@ export async function launchTestServer() {
         remaining_stroops: p.new_deposit_stroops - (current?.cumulative_amount_stroops ?? 0),
       });
     }
+    if (path === "/api/mpp/lease/release")
+      return answer(res, () => vault.release(name, req, path, body));
+    if (path === "/api/mpp/voucher" && p.vault_id !== undefined)
+      return answer(res, () => vault.voucher(name, p, activeModel.model_slot));
     if (path === "/api/mpp/voucher") {
       if (proto.voucher_version === 2) {
         const pkHex = state.channelKeys.get(p.channel_id);
@@ -300,7 +354,7 @@ export async function launchTestServer() {
         }
       : activeModel;
     const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
-    if (p.channel_id === undefined) {
+    if (p.channel_id === undefined && !p.vault_lease) {
       state.challenges.push(p);
       res.setHeader("WWW-Authenticate", "MPP fixture");
       return json(
@@ -329,21 +383,35 @@ export async function launchTestServer() {
       );
     }
 
+    let lease;
+    if (p.vault_lease) {
+      try {
+        if (p.price_per_token_stroops < (relaySpec?.price_per_token_stroops ?? challengePrice))
+          throw new Refusal(400, "price_below_minimum");
+        lease = await vault.begin(name, p, isRelay);
+      } catch (error) {
+        return answer(res, () => Promise.reject(error));
+      }
+    }
     if (p.channel_id !== undefined && p.client_ed25519_pk_hex) {
       state.channelKeys.set(p.channel_id, p.client_ed25519_pk_hex);
     }
     state.streams.push(p);
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     const stream_id = "fixture-" + state.streams.length;
-    const prior = p.expected_prior_channel_tokens;
+    const prior = lease ? 0 : p.expected_prior_channel_tokens;
     const meta = {
       ...effectiveModel,
       stream_id,
-      channel_id: p.channel_id,
-      turn_index: state.streams.filter((s) => s.channel_id === p.channel_id).length,
+      ...(lease
+        ? lease.meta
+        : {
+            channel_id: p.channel_id,
+            turn_index: state.streams.filter((s) => s.channel_id === p.channel_id).length,
+            deposit_stroops: p.deposit_stroops,
+            prior_channel_tokens: prior,
+          }),
       price_per_token_stroops: p.price_per_token_stroops,
-      deposit_stroops: p.deposit_stroops,
-      prior_channel_tokens: prior,
       simulate_fraud: isRelay ? false : p.simulate_fraud,
       voucher_cadence_tokens: p.voucher_cadence_tokens,
       max_new_tokens: p.max_new_tokens,
@@ -354,11 +422,19 @@ export async function launchTestServer() {
     let full_text = "",
       turn_tokens = 0;
     const price = p.price_per_token_stroops;
-    const limit = Math.min(p.max_new_tokens, p.deposit_stroops / price - prior);
+    const limit = Math.min(
+      p.max_new_tokens,
+      lease ? lease.limit : p.deposit_stroops / price - prior,
+    );
+    if (lease) res.on("close", () => (lease.lease.busy = false));
     const tokens = state.reply.match(/\S+\s*|\s+/g) ?? [];
     for (const token_text of tokens.slice(0, limit)) {
       if (res.destroyed) return;
       if (state.stopped.has(stream_id)) break;
+      if (turn_tokens === state.dropAfter) {
+        await new Promise((r) => setTimeout(r, 50)); // Let the page receive what was sent.
+        return res.destroy();
+      }
       full_text += token_text;
       turn_tokens++;
       const cumulative_tokens = prior + turn_tokens;
@@ -366,8 +442,9 @@ export async function launchTestServer() {
         stream_id,
         turn_tokens,
         token_text,
-        cumulative_tokens,
-        cumulative_amount_stroops: cumulative_tokens * price,
+        ...(lease
+          ? lease.bill(price)
+          : { cumulative_tokens, cumulative_amount_stroops: cumulative_tokens * price }),
         elapsed_ms: turn_tokens * 15,
       });
       if (state.delay) await delay(state.delay);
@@ -383,9 +460,13 @@ export async function launchTestServer() {
       tok_per_sec: 66.67,
       stopped: state.stopped.has(stream_id),
       turn_amount_stroops: turn_tokens * price,
-      cumulative_amount_stroops: total * price,
-      channel_cumulative_amount_stroops: total * price,
-      channel_cumulative_tokens: total,
+      ...(lease
+        ? lease.totals()
+        : {
+            cumulative_amount_stroops: total * price,
+            channel_cumulative_amount_stroops: total * price,
+            channel_cumulative_tokens: total,
+          }),
       tokens_streamed: total,
       bait_and_switch_tampered: isRelay ? false : p.simulate_fraud,
       // The live gateway reports the audited coordinates even for honest replies.
@@ -410,6 +491,7 @@ export async function launchTestServer() {
         fraud_proof: { layer_idx: p.fraud_layer, row_idx: p.fraud_row },
       });
     }
+    if (lease) lease.lease.busy = false;
     emit("receipt", receipt);
     res.end();
   }
@@ -417,6 +499,7 @@ export async function launchTestServer() {
     origin,
     state,
     reset,
+    vault,
     loadModule: (id) => vite.ssrLoadModule(id),
     close: () => vite.close(),
   };

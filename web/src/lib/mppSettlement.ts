@@ -9,6 +9,7 @@ import {
   invokeMppInitiateRelayClose,
   invokeMppSettleChannel,
   invokeOpmlChallengerSelectHalf,
+  invokeOpmlClaimTimeout,
   invokeOpmlFinalizeHonest,
   invokeOpmlGetDispute,
   invokeOpmlGetJob,
@@ -19,6 +20,7 @@ import {
 } from "./stellar";
 import type {
   BisectRoundLog,
+  ContractConfig,
   ExecutionMeta,
   MppDisputeBundle,
   MppSignedVoucher,
@@ -26,7 +28,10 @@ import type {
   MppStreamReceiptEvent,
   OpmlDisputeState,
   OpmlFraudVerdict,
+  OpmlJob,
+  OpmlModelConfig,
   TxLogEntry,
+  WalletSigner,
 } from "../types/soroban";
 
 export interface Settlement {
@@ -48,28 +53,42 @@ export type LogTx = (
   method: string,
   meta: ExecutionMeta,
   summary: string,
-  context?: Pick<TxLogEntry, "channelId" | "jobId" | "signatureCheck">,
+  context?: Pick<TxLogEntry, "channelId" | "vaultId" | "jobId" | "signatureCheck">,
 ) => void;
 
 export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamReceiptEvent) {
   if (channel.unverifiedRelay) {
     throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
   }
-  const b = await fetchMppDisputeBundle(channel.config.opmlWorkerUrl, receipt.stream_id);
-  const traceDepth = Math.max(1, Math.ceil(Math.log2(channel.model.numLayers)));
+  return fetchEvidence(
+    channel.config.opmlWorkerUrl,
+    channel.model,
+    receipt,
+    (b) => b.channel_id === Number(channel.channelId),
+  );
+}
+
+export async function fetchEvidence(
+  workerUrl: string,
+  model: OpmlModelConfig,
+  receipt: MppStreamReceiptEvent,
+  paidHere: (bundle: MppDisputeBundle) => boolean,
+) {
+  const b = await fetchMppDisputeBundle(workerUrl, receipt.stream_id);
+  const traceDepth = Math.max(1, Math.ceil(Math.log2(model.numLayers)));
   if (
     !b.tampered ||
     b.stream_id !== receipt.stream_id ||
-    b.channel_id !== Number(channel.channelId) ||
-    b.model_slot !== channel.model.modelSlot ||
-    b.weights_root !== channel.model.modelWeightsRootHex ||
+    !paidHere(b) ||
+    b.model_slot !== model.modelSlot ||
+    b.weights_root !== model.modelWeightsRootHex ||
     b.worker_trace_root !== receipt.trace_root ||
     b.prompt_hash !== receipt.prompt_hash ||
     b.response_hash !== receipt.response_hash ||
-    b.worker_layer_hashes.length !== channel.model.numLayers ||
-    b.honest_layer_hashes.length !== channel.model.numLayers ||
+    b.worker_layer_hashes.length !== model.numLayers ||
+    b.honest_layer_hashes.length !== model.numLayers ||
     (b.worker_layer_proofs !== undefined &&
-      (b.worker_layer_proofs.length !== channel.model.numLayers ||
+      (b.worker_layer_proofs.length !== model.numLayers ||
         b.worker_layer_proofs.some((proof) => proof.length !== traceDepth))) ||
     b.fraud_proof.layer_idx !== receipt.tampered_layer ||
     b.fraud_proof.row_idx !== receipt.tampered_row ||
@@ -79,8 +98,152 @@ export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamRe
         (hash !== b.honest_layer_hashes[i]) !== i >= b.fraud_proof.layer_idx,
     )
   )
-    throw new Error("Dispute bundle does not match this turn. Channel remains open.");
+    throw new Error("Dispute bundle does not match this turn. Nothing was submitted.");
   return b;
+}
+
+/**
+ * Bisects the disputed trace to one row and lets the judge decide.
+ * Without a `worker` signer, the provider must answer each round itself.
+ */
+export async function proveMismatch(params: {
+  config: ContractConfig;
+  jobId: bigint;
+  job: OpmlJob;
+  model: OpmlModelConfig;
+  bundle: MppDisputeBundle;
+  challenger: WalletSigner;
+  worker?: WalletSigner;
+  progress: Pick<Settlement, "history" | "rounds">;
+  save: (fields: Partial<Pick<Settlement, "dispute" | "verdict" | "history" | "rounds">>) => void;
+  status: (message: string) => void;
+  log: LogTx;
+}) {
+  // opml-judge enforces challenger.require_auth() on open_dispute,
+  // challenger_select_half, and resolve_single_row_fraud, so the buyer
+  // must sign each challenger step directly.
+  const { config, jobId, model, bundle, challenger, worker, save, status, log } = params;
+  const source = { config, jobId, sourceAddress: challenger.address };
+  const judge = "opml-judge";
+  let { job } = params;
+  let { history, rounds } = params.progress;
+  let d: OpmlDisputeState;
+  const step = (
+    stepType: BisectRoundLog["stepType"],
+    meta: ExecutionMeta,
+    label: string,
+    agreesWithMid?: boolean,
+  ) => {
+    const detail = `Round ${d.round} · [L${d.lo}..L${d.hi}]`;
+    log(judge, stepType, meta, detail, { jobId });
+    if (stepType !== "worker_commit_mid" && stepType !== "resolve_single_row_fraud")
+      history = [...history, { lo: d.lo, hi: d.hi }];
+    rounds = [
+      ...rounds,
+      {
+        ...meta,
+        id: meta.txHash!,
+        label,
+        detail,
+        stepType,
+        round: d.round,
+        lo: d.lo,
+        hi: d.hi,
+        agreesWithMid,
+      },
+    ];
+    save({ dispute: d, history, rounds });
+  };
+  // The provider answers from its own machine. Give it a moment, then let the buyer come back later.
+  async function awaitMidpoint(at: OpmlDisputeState, mid: number) {
+    status(`Round ${at.round + 1} · waiting for the provider to answer for layer ${mid}…`);
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const { dispute, meta } = await invokeOpmlGetDispute(source);
+      if (dispute.awaitingChallenger) return dispute;
+      if (
+        dispute.turnDeadlineLedger !== undefined &&
+        (meta.ledger ?? 0) > dispute.turnDeadlineLedger
+      ) {
+        status("The provider missed its deadline. Closing the dispute in your favor…");
+        const timeout = await invokeOpmlClaimTimeout({ config, jobId, signer: challenger });
+        log(judge, "claim_timeout", timeout.meta, "Provider missed its deadline", { jobId });
+        job = timeout.job;
+        if (job.status === "Slashed") return undefined;
+        throw new Error("The judge didn’t rule against the provider. Retry the dispute.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5_000));
+    }
+    throw new Error(
+      `The provider hasn’t answered for layer ${mid} yet. Your progress is saved. Retry in a minute.`,
+    );
+  }
+  if (job.status === "Pending") {
+    status(`Opening the ${model.numLayers}-layer dispute…`);
+    const opened = await invokeOpmlOpenDispute({
+      config,
+      jobId,
+      challenger: challenger.address,
+      signer: challenger,
+    });
+    d = opened.dispute;
+    step("open_dispute", opened.meta, "OPEN");
+  } else if (job.status === "Disputed") {
+    d = (await invokeOpmlGetDispute(source)).dispute;
+  } else throw new Error("The judge already finalized this job.");
+  while (d.lo < d.hi) {
+    const mid = Math.floor((d.lo + d.hi) / 2);
+    status(`Round ${d.round + 1} · comparing layer ${mid} on Stellar Testnet…`);
+    if (!d.awaitingChallenger && !worker) {
+      const reply = await awaitMidpoint(d, mid);
+      if (!reply) return;
+      d = reply;
+    } else if (!d.awaitingChallenger) {
+      // Only judges with turn deadlines take a midpoint proof; the older one rejects the argument.
+      const needsProof = d.turnDeadlineLedger !== undefined;
+      const midLayerProof = needsProof ? bundle.worker_layer_proofs?.[mid] : undefined;
+      if (needsProof && !midLayerProof)
+        throw new Error(
+          `The provider sent no Merkle proof for layer ${mid}, which this judge requires.`,
+        );
+      const committed = await invokeOpmlWorkerCommitMid({
+        config,
+        jobId,
+        midLayerHashHex: bundle.worker_layer_hashes[mid],
+        midLayerProof,
+        signer: worker!,
+      });
+      d = committed.dispute;
+      step("worker_commit_mid", committed.meta, `MID L${mid}`);
+    }
+    if (d.pendingMidIdx !== mid || d.pendingMidHashHex !== bundle.worker_layer_hashes[mid])
+      throw new Error("Committed midpoint differs from the receipt.");
+    const agrees = d.pendingMidHashHex === bundle.honest_layer_hashes[mid];
+    const selected = await invokeOpmlChallengerSelectHalf({
+      config,
+      jobId,
+      agreesWithMid: agrees,
+      signer: challenger,
+    });
+    d = selected.dispute;
+    step("challenger_select_half", selected.meta, agrees ? "AGREE" : "DIVERGE", agrees);
+  }
+  if (d.lo !== bundle.fraud_proof.layer_idx)
+    throw new Error("Bisection did not reach the disputed layer.");
+  status("Verifying three Poseidon2 proofs and the INT8 row…");
+  const resolved = await invokeOpmlResolveSingleRowFraud({
+    config,
+    jobId,
+    proof: bundle.fraud_proof,
+    signer: challenger,
+  });
+  d = { ...d, resolved: true };
+  save({ verdict: resolved.verdict });
+  step(
+    "resolve_single_row_fraud",
+    resolved.meta,
+    resolved.verdict.fraudProven ? "SLASHED" : "REJECTED",
+  );
+  if (!resolved.verdict.fraudProven) throw new Error("The judge rejected this proof.");
 }
 
 // Persist progress after each confirmed tx. A retry reads the actual channel,
@@ -250,105 +413,19 @@ export async function settleChat(
     throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
   }
   if (bundle && job.status !== "Slashed") {
-    // opml-judge enforces challenger.require_auth() on open_dispute,
-    // challenger_select_half, and resolve_single_row_fraud, so the buyer
-    // must sign each challenger step directly.
-    const challenger = buyer;
-    let d: OpmlDisputeState;
-    const step = (
-      stepType: BisectRoundLog["stepType"],
-      meta: ExecutionMeta,
-      label: string,
-      agreesWithMid?: boolean,
-    ) => {
-      const detail = `Round ${d.round} · [L${d.lo}..L${d.hi}]`;
-      log(judge, stepType, meta, detail, { jobId });
-      const history =
-        stepType === "worker_commit_mid" || stepType === "resolve_single_row_fraud"
-          ? state.history
-          : [...state.history, { lo: d.lo, hi: d.hi }];
-      save({
-        dispute: d,
-        history,
-        rounds: [
-          ...state.rounds,
-          {
-            ...meta,
-            id: meta.txHash!,
-            label,
-            detail,
-            stepType,
-            round: d.round,
-            lo: d.lo,
-            hi: d.hi,
-            agreesWithMid,
-          },
-        ],
-      });
-    };
-    if (job.status === "Pending") {
-      status(`Opening the ${model.numLayers}-layer dispute…`);
-      const opened = await invokeOpmlOpenDispute({
-        config,
-        jobId,
-        challenger: buyer.address,
-        signer: challenger,
-      });
-      d = opened.dispute;
-      step("open_dispute", opened.meta, "OPEN");
-    } else if (job.status === "Disputed") {
-      d = (await invokeOpmlGetDispute({ ...source, jobId })).dispute;
-    } else throw new Error("The judge already finalized this job.");
-    while (d.lo < d.hi) {
-      const mid = Math.floor((d.lo + d.hi) / 2);
-      status(`Round ${d.round + 1} · comparing layer ${mid} on Stellar Testnet…`);
-      if (!d.awaitingChallenger) {
-        // Only judges with turn deadlines take a midpoint proof; the older one rejects the argument.
-        const needsProof = d.turnDeadlineLedger !== undefined;
-        const midLayerProof = needsProof ? bundle.worker_layer_proofs?.[mid] : undefined;
-        if (needsProof && !midLayerProof)
-          throw new Error(
-            `The provider sent no Merkle proof for layer ${mid}, which this judge requires.`,
-          );
-        const committed = await invokeOpmlWorkerCommitMid({
-          config,
-          jobId,
-          midLayerHashHex: bundle.worker_layer_hashes[mid],
-          midLayerProof,
-          signer: provider,
-        });
-        d = committed.dispute;
-        step("worker_commit_mid", committed.meta, `MID L${mid}`);
-      }
-      if (d.pendingMidIdx !== mid || d.pendingMidHashHex !== bundle.worker_layer_hashes[mid])
-        throw new Error("Committed midpoint differs from the receipt.");
-      const agrees = d.pendingMidHashHex === bundle.honest_layer_hashes[mid];
-      const selected = await invokeOpmlChallengerSelectHalf({
-        config,
-        jobId,
-        agreesWithMid: agrees,
-        signer: challenger,
-      });
-      d = selected.dispute;
-      step("challenger_select_half", selected.meta, agrees ? "AGREE" : "DIVERGE", agrees);
-    }
-    if (d.lo !== bundle.fraud_proof.layer_idx)
-      throw new Error("Bisection did not reach the disputed layer.");
-    status("Verifying three Poseidon2 proofs and the INT8 row…");
-    const resolved = await invokeOpmlResolveSingleRowFraud({
+    await proveMismatch({
       config,
       jobId,
-      proof: bundle.fraud_proof,
-      signer: challenger,
+      job,
+      model,
+      bundle,
+      challenger: buyer,
+      worker: provider,
+      progress: state,
+      save,
+      status,
+      log,
     });
-    d = { ...d, resolved: true };
-    save({ verdict: resolved.verdict });
-    step(
-      "resolve_single_row_fraud",
-      resolved.meta,
-      resolved.verdict.fraudProven ? "SLASHED" : "REJECTED",
-    );
-    if (!resolved.verdict.fraudProven) throw new Error("The judge rejected this proof.");
   } else if (!bundle && job.status === "Pending") {
     status("Finalizing the honest inference…");
     const final = await invokeOpmlFinalizeHonest({ config, jobId, signer: provider });

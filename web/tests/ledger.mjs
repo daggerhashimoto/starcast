@@ -21,10 +21,24 @@ export const testLedger = saved.counters ?? {
 };
 const channels = new Map(saved.channels);
 const jobs = new Map(saved.jobs);
+const vaults = new Map(saved.vaults);
+const claims = new Map(saved.claims);
 let tx = saved.tx ?? 0;
+let skipped = saved.skipped ?? 0;
+const now = () => 1000 + tx + skipped;
+/** Every submitted transaction, whoever signed it. */
+export const transactions = () => tx;
 function checkpoint() {
   sessionStorage.setItem("test-ledger", JSON.stringify(
-    { counters: testLedger, channels: [...channels], jobs: [...jobs], tx },
+    {
+      counters: testLedger,
+      channels: [...channels],
+      jobs: [...jobs],
+      vaults: [...vaults],
+      claims: [...claims],
+      tx,
+      skipped,
+    },
     (_, v) => typeof v === "bigint" ? { big: String(v) } : v,
   ));
 }
@@ -37,7 +51,7 @@ function meta(simulation = false) {
     mode: simulation ? "simulate" : "submit",
     txHash: simulation ? null : tx.toString(16).padStart(64, "0"),
     timestampIso: new Date().toISOString(),
-    ledger: 1000 + tx,
+    ledger: now(),
     feeStroops: "100",
     feeXlm: "0.00001",
   };
@@ -292,6 +306,11 @@ export async function invokeOpmlChallengerSelectHalf({ jobId, agreesWithMid }) {
   return { dispute: job.dispute, meta: meta() };
 }
 export async function invokeOpmlResolveSingleRowFraud({ jobId, proof }) {
+  if (testLedger.failResolveOnce) {
+    testLedger.failResolveOnce = false;
+    checkpoint();
+    throw new Error("Test network interruption");
+  }
   jobs.get(jobId).status = "Slashed";
   return {
     verdict: {
@@ -304,4 +323,221 @@ export async function invokeOpmlResolveSingleRowFraud({ jobId, proof }) {
     },
     meta: meta(),
   };
+}
+/** The provider plays its own turn: it has already committed the midpoint when the buyer looks. */
+export async function invokeOpmlGetDispute({ jobId }) {
+  const { dispute } = jobs.get(jobId);
+  const mid = Math.floor((dispute.lo + dispute.hi) / 2);
+  const answered = testLedger.remoteLayerHashes && dispute.lo < dispute.hi;
+  return {
+    dispute: answered
+      ? {
+          ...dispute,
+          awaitingChallenger: true,
+          pendingMidIdx: mid,
+          pendingMidHashHex: testLedger.remoteLayerHashes[mid],
+        }
+      : dispute,
+    meta: meta(true),
+  };
+}
+export async function invokeOpmlClaimTimeout({ jobId }) {
+  const job = jobs.get(jobId);
+  if (now() <= job.dispute.turnDeadlineLedger) throw new Error("TurnDeadlineNotReached");
+  job.status = "Slashed";
+  return { job, meta: meta() };
+}
+
+// --- mpp-vault. Checks the same signatures, limits and states as the contract.
+const TTL = 360;
+const GRACE = 60;
+const claimKey = (p) => `${p.vaultId}:${p.provider}:${p.leaseId}`;
+const wire = () => import("/src/lib/vault.ts");
+const domain = ({ config, vaultId }) => ({
+  networkPassphrase: config.networkPassphrase,
+  vaultContractId: config.mppVaultId,
+  vaultId,
+});
+async function publish() {
+  await fetch("/fixture/vaults", {
+    method: "POST",
+    body: JSON.stringify({
+      ledger: now(),
+      claims: [...claims.keys()],
+      vaults: [...vaults.values()].map((v) => ({
+        id: Number(v.vaultId),
+        clientPk: v.clientEd25519PkHex,
+        available: Number(v.availableBalance),
+        nonce: Number(v.withdrawNonce),
+        status: v.status,
+      })),
+    }),
+  });
+}
+export async function advanceLedger(ledgers) {
+  skipped += ledgers;
+  checkpoint();
+  await publish();
+}
+/** Another tab sees the same chain. */
+export const snapshot = () => sessionStorage.getItem("test-ledger");
+export function adopt(json) {
+  const other = JSON.parse(json, (_, v) => (typeof v?.big === "string" ? BigInt(v.big) : v));
+  for (const [id, vault] of other.vaults) vaults.set(id, vault);
+  tx = other.tx;
+}
+const routerKey = async () => (await fetch("/fixture/router")).json();
+function contractCheck(ok, name) {
+  if (!ok) throw new Error(`${name} (vault fixture)`);
+}
+async function committed(result) {
+  const receipt = meta();
+  await publish();
+  return { ...structuredClone(result), meta: receipt };
+}
+export const readVaultConfig = async (config) => ({
+  opmlJudge: config.opmlJudgeId,
+  leaseSignerPkHex: await routerKey(),
+  prevLeaseSignerPkHex: "0".repeat(64),
+  prevSignerValidUntil: 0,
+  maxLeaseTtlLedgers: TTL,
+  claimGraceLedgers: GRACE,
+});
+export async function readVaultAccount({ vaultId }) {
+  return { vault: structuredClone(vaults.get(vaultId)), meta: meta(true) };
+}
+export const readVaultLeaseClaim = async (ref) => structuredClone(claims.get(claimKey(ref))) ?? null;
+export async function invokeVaultOpen({ config, clientEd25519PkHex, depositStroops, signer }) {
+  testLedger.vaultOpens = (testLedger.vaultOpens ?? 0) + 1;
+  const vaultId = BigInt(vaults.size + 7);
+  vaults.set(vaultId, {
+    vaultId,
+    client: signer.address,
+    clientEd25519PkHex,
+    token: config.nativeXlmSacId,
+    totalDeposited: depositStroops,
+    availableBalance: depositStroops,
+    totalPending: 0n,
+    totalSettled: 0n,
+    totalWithdrawn: 0n,
+    challengeWindowLedgers: 20,
+    withdrawNonce: 0n,
+    pendingClaimCount: 0,
+    status: "Active",
+    exitUnlockLedger: 0,
+  });
+  return committed({ vaultId });
+}
+export async function invokeVaultTopUp({ vaultId, extraStroops }) {
+  const vault = vaults.get(vaultId);
+  contractCheck(vault.status === "Active", "InvalidVaultStatus");
+  testLedger.vaultTopUps = (testLedger.vaultTopUps ?? 0) + 1;
+  vault.totalDeposited += extraStroops;
+  vault.availableBalance += extraStroops;
+  return committed({ vault });
+}
+export async function invokeVaultWithdrawInstant(p) {
+  const { buildVaultWithdrawPreimage, verifyEd25519 } = await wire();
+  const vault = vaults.get(p.vaultId);
+  contractCheck(vault.status === "Active", "InvalidVaultStatus");
+  contractCheck(p.signer.address === vault.client, "Auth");
+  contractCheck(p.withdrawNonce === vault.withdrawNonce, "InvalidWithdrawNonce");
+  contractCheck(now() <= p.expiryLedger, "WithdrawTicketExpired");
+  contractCheck(p.amount > 0n && p.amount <= p.maxWithdrawAmount, "InvalidWithdrawAmount");
+  contractCheck(p.amount <= vault.availableBalance, "AmountExceedsAvailable");
+  contractCheck(
+    p.routerPkHex === (await routerKey()) &&
+      (await verifyEd25519(buildVaultWithdrawPreimage(domain(p), p), p.routerSigHex, p.routerPkHex)),
+    "InvalidRouterSigner",
+  );
+  vault.withdrawNonce++;
+  vault.availableBalance -= p.amount;
+  vault.totalWithdrawn += p.amount;
+  return committed({ vault });
+}
+export async function invokeVaultRequestExit({ vaultId, signer }) {
+  const vault = vaults.get(vaultId);
+  contractCheck(vault.status === "Active" && signer.address === vault.client, "InvalidVaultStatus");
+  vault.status = "Exiting";
+  vault.exitUnlockLedger = now() + TTL + GRACE;
+  return committed({ vault });
+}
+export async function invokeVaultFinalizeExit({ vaultId }) {
+  const vault = vaults.get(vaultId);
+  contractCheck(vault.status === "Exiting", "InvalidVaultStatus");
+  contractCheck(now() >= vault.exitUnlockLedger, "ExitNotUnlocked");
+  contractCheck(vault.pendingClaimCount === 0, "PendingClaimsExist");
+  vault.totalWithdrawn += vault.availableBalance;
+  vault.availableBalance = 0n;
+  vault.status = "Closed";
+  return committed({ vault });
+}
+export async function invokeVaultInitiateOpmlLeaseClaim(p) {
+  const { buildVaultLeasePreimage, buildVaultVoucherPreimage, verifyEd25519 } = await wire();
+  const vault = vaults.get(p.vaultId);
+  const job = jobs.get(p.opmlJobId);
+  contractCheck(p.signer.address === p.provider && p.provider !== vault.client, "Auth");
+  contractCheck(p.tier === "OpmlVerified", "InvalidLeaseTier");
+  contractCheck(!claims.has(claimKey(p)), "ClaimAlreadyExists");
+  contractCheck(p.cumulativeAmount <= p.cap, "AmountExceedsLeaseCap");
+  contractCheck(
+    p.routerPkHex === (await routerKey()) &&
+      (await verifyEd25519(
+        await buildVaultLeasePreimage(domain(p), p),
+        p.routerSigHex,
+        p.routerPkHex,
+      )),
+    "InvalidRouterSigner",
+  );
+  contractCheck(
+    await verifyEd25519(
+      await buildVaultVoucherPreimage(domain(p), p),
+      p.clientSigHex,
+      vault.clientEd25519PkHex,
+    ),
+    "InvalidVoucherSignature",
+  );
+  contractCheck(
+    job.traceRootHex === p.traceRootHex && job.responseHashHex === p.responseHashHex,
+    "JobTraceMismatch",
+  );
+  const claim = {
+    vaultId: p.vaultId,
+    provider: p.provider,
+    leaseId: p.leaseId,
+    tier: p.tier,
+    modelSlot: p.modelSlot,
+    capStroops: p.cap,
+    leaseExpiryLedger: p.expiryLedger,
+    claimedAmount: p.cumulativeAmount,
+    voucherSeq: BigInt(p.voucherSeq),
+    opmlJobId: p.opmlJobId,
+    closeInitiatedLedger: now(),
+    status: "ClosingPending",
+  };
+  claims.set(claimKey(p), claim);
+  vault.availableBalance -= p.cumulativeAmount;
+  vault.totalPending += p.cumulativeAmount;
+  vault.pendingClaimCount++;
+  return committed({ claim });
+}
+export async function invokeVaultSettleLeaseClaim(p) {
+  const vault = vaults.get(p.vaultId);
+  const claim = claims.get(claimKey(p));
+  const job = jobs.get(claim.opmlJobId);
+  contractCheck(claim.status === "ClosingPending", "InvalidClaimStatus");
+  contractCheck(job.status === "Slashed" || job.status === "Finalized", "DisputeInProgress");
+  vault.totalPending -= claim.claimedAmount;
+  vault.pendingClaimCount--;
+  if (job.status === "Slashed") {
+    vault.availableBalance += claim.claimedAmount;
+    claim.status = "VoidedFraudRefund";
+  } else {
+    vault.totalSettled += claim.claimedAmount;
+    claim.status = "SettledHonest";
+  }
+  return committed({ claim });
+}
+export async function invokeVaultReclaimStalledClaim() {
+  throw new Error("ClaimNotStalled (vault fixture)");
 }

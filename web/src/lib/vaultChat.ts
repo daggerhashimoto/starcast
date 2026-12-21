@@ -1,0 +1,271 @@
+import type {
+  ContractConfig,
+  MppChatMessage,
+  MppStreamReceiptEvent,
+  OpmlModelConfig,
+} from "../types/soroban";
+import {
+  ZERO_HASH_32_HEX,
+  getKeypairEd25519PkHex,
+  postMppVoucher,
+  probeMpp402Challenge,
+  StreamRejected,
+  streamMppInference,
+} from "./mpp";
+import { PriceChange, type ChatTurn, type TurnSettings } from "./mppChat";
+import { bytesToHex, sha256Hex } from "./stellar";
+import type { LeaseHandle, VaultVoucher } from "./useVault";
+import { buildVaultVoucherPreimage, leaseWire, type LeaseTicket } from "./vault";
+
+/** Lease problems that a new lease fixes. The gateway reports them before it bills a token. */
+const staleLease = new Set([
+  "lease_total_mismatch",
+  "lease_busy",
+  "lease_released",
+  "lease_claimed",
+  "lease_exhausted",
+  "vault_lease_expired",
+]);
+export const needsNewLease = (error: unknown) =>
+  error instanceof StreamRejected && staleLease.has(error.code);
+const rejectsLease = (error: unknown) =>
+  needsNewLease(error) ||
+  (error instanceof StreamRejected && /^(vault_lease_|vault_tier_|invalid_router_)/.test(error.code));
+
+/** Signs over the lease's running total. Voucher numbers are lease-wide, across every chat. */
+export async function signVaultVoucher(
+  handle: LeaseHandle,
+  fields: Omit<VaultVoucher, "voucherSeq" | "clientSigHex">,
+): Promise<VaultVoucher> {
+  const lease = handle.current();
+  if (fields.cumulativeAmount <= 0n || fields.cumulativeAmount > lease.cap)
+    throw new Error("Lease limit exceeded. No voucher was signed.");
+  const voucherSeq = lease.seq + 1;
+  // Reserve the number before anything can fail, so it is never used twice.
+  handle.save({ seq: voucherSeq, spent: fields.cumulativeAmount });
+  const preimage = await buildVaultVoucherPreimage(handle.domain, { ...lease, ...fields, voucherSeq });
+  return { ...fields, voucherSeq, clientSigHex: bytesToHex(handle.key.sign(preimage)) };
+}
+
+function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number) {
+  let pending = Promise.resolve();
+  function enqueue(streamId: string, amount: bigint, receipt?: MppStreamReceiptEvent) {
+    const signed = signVaultVoucher(handle, {
+      streamId,
+      modelSlot,
+      cumulativeAmount: amount,
+      traceRootHex: receipt?.trace_root ?? ZERO_HASH_32_HEX,
+      responseHashHex: receipt?.response_hash ?? ZERO_HASH_32_HEX,
+    });
+    const delivery = pending.then(async () => {
+      const voucher = await signed;
+      const { vaultId, leaseId } = handle.current();
+      const ack = await postMppVoucher(workerUrl, {
+        stream_id: streamId,
+        vault_id: Number(vaultId),
+        lease_id: Number(leaseId),
+        model_slot: modelSlot,
+        voucher_seq: voucher.voucherSeq,
+        cumulative_amount_stroops: Number(amount),
+        trace_root_hex: voucher.traceRootHex,
+        response_hash_hex: voucher.responseHashHex,
+        client_sig_hex: voucher.clientSigHex,
+      });
+      if (
+        !ack.ok ||
+        !ack.verified_ed25519 ||
+        ack.vault_id !== Number(vaultId) ||
+        ack.lease_id !== Number(leaseId) ||
+        ack.voucher_seq !== voucher.voucherSeq ||
+        ack.cumulative_amount_stroops !== Number(amount) ||
+        ack.is_final_settlement_voucher !== !!receipt
+      )
+        throw new Error("Gateway returned a mismatched voucher acknowledgement.");
+      if (receipt) handle.save({ final: voucher, renew: !!ack.lease_renew_suggested });
+      return voucher;
+    });
+    // A later cumulative voucher supersedes a failed interim delivery.
+    pending = delivery.then(
+      () => undefined,
+      () => undefined,
+    );
+    return delivery;
+  }
+  return { enqueue, drain: () => pending };
+}
+
+interface VaultTurnParams {
+  handle: LeaseHandle;
+  config: ContractConfig;
+  model: OpmlModelConfig;
+  modelLabel: string;
+  /** Sent as `model` to a relay that serves several. */
+  relayModelId?: string;
+  price: bigint;
+  settings: TurnSettings;
+  messages: MppChatMessage[];
+  signal: AbortSignal;
+  update: (turn: ChatTurn) => void;
+  status: (message: string) => void;
+}
+
+/** One reply paid from a vault lease. Checks every total here before it signs for it. */
+export async function streamVaultTurn(params: VaultTurnParams) {
+  const { handle, config, model, price, settings, messages, update, status } = params;
+  const workerUrl = config.opmlWorkerUrl;
+  const lease = handle.current();
+  const { tier, vaultId, leaseId, provider } = lease;
+  const relay = tier === "UnverifiedRelay";
+  const prior = lease.spent;
+  const fraud = !relay && settings.fraud;
+  const affordable = (lease.cap - prior) / price;
+  const limit = BigInt(settings.maxTokens) < affordable ? settings.maxTokens : Number(affordable);
+  if (limit < 1) throw new Error("This lease can’t cover another token.");
+  const queue = leaseVouchers(handle, workerUrl, model.modelSlot);
+  const turn: ChatTurn = {
+    prompt: messages[messages.length - 1].content,
+    streamId: "",
+    answer: "",
+    tokens: 0,
+    rate: 0,
+    modelSlot: model.modelSlot,
+    modelLabel: params.modelLabel,
+    payment: { vaultId, leaseId, provider, tier, price, workerUrl, model },
+  };
+  const ticket: LeaseTicket = {
+    provider,
+    leaseId,
+    tier,
+    cap: lease.cap,
+    expiryLedger: lease.expiryLedger,
+    routerPkHex: lease.routerPkHex,
+    routerSigHex: lease.routerSigHex,
+  };
+  const amountAfter = (tokens: number) => prior + BigInt(tokens) * price;
+  try {
+    const { meta, receipt } = await streamMppInference({
+      workerUrl,
+      messages,
+      model: params.relayModelId,
+      vault: {
+        lease: leaseWire(handle.domain, lease),
+        priorAmount: prior,
+        ...(lease.final
+          ? {
+              priorVoucher: {
+                voucher_seq: lease.final.voucherSeq,
+                cumulative_amount_stroops: Number(lease.final.cumulativeAmount),
+                trace_root_hex: lease.final.traceRootHex,
+                response_hash_hex: lease.final.responseHashHex,
+                client_sig_hex: lease.final.clientSigHex,
+                model_slot: lease.final.modelSlot,
+              },
+            }
+          : {}),
+      },
+      clientEd25519PkHex: getKeypairEd25519PkHex(handle.key),
+      pricePerTokenStroops: price,
+      maxNewTokens: limit,
+      voucherCadenceTokens: settings.cadence,
+      simulateFraud: fraud,
+      fraudLayer: settings.layer,
+      fraudRow: settings.row,
+      fraudDeltaQ10: 500,
+      signal: params.signal,
+      onMeta(m) {
+        if (Number.isSafeInteger(m.price_per_token_stroops) && m.price_per_token_stroops > 0) {
+          const quoted = BigInt(m.price_per_token_stroops);
+          if (quoted !== price) throw new PriceChange(price, quoted);
+        }
+        if (
+          m.price_per_token_stroops !== Number(price) ||
+          m.vault_id !== Number(vaultId) ||
+          m.lease_id !== Number(leaseId) ||
+          m.prior_lease_amount_stroops !== Number(prior) ||
+          m.model_slot !== model.modelSlot ||
+          m.weights_root.toLowerCase() !== model.modelWeightsRootHex.toLowerCase() ||
+          m.voucher_cadence_tokens !== settings.cadence ||
+          Boolean(m.simulate_fraud) !== fraud ||
+          !m.stream_id ||
+          m.max_new_tokens > limit
+        )
+          throw new Error("Gateway returned inconsistent lease metadata. No voucher signed.");
+        turn.streamId = m.stream_id;
+        update({ ...turn });
+        status(`Streaming · signing every ${settings.cadence} tokens`);
+      },
+      onToken(frame) {
+        const amount = amountAfter(turn.tokens + 1);
+        if (
+          !turn.streamId ||
+          frame.stream_id !== turn.streamId ||
+          frame.turn_tokens !== turn.tokens + 1 ||
+          frame.turn_tokens > limit ||
+          BigInt(frame.cumulative_amount_stroops) !== amount ||
+          amount > lease.cap
+        )
+          throw new Error("Unexpected token counter or price. Voucher signing stopped.");
+        turn.answer += frame.token_text;
+        turn.tokens++;
+        turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
+        update({ ...turn });
+        if (turn.tokens % settings.cadence === 0) {
+          queue.enqueue(turn.streamId, amount).catch(() => undefined);
+        } else handle.meter(amount);
+      },
+    });
+    const amount = amountAfter(turn.tokens);
+    if (
+      !meta ||
+      !receipt ||
+      receipt.stream_id !== turn.streamId ||
+      receipt.vault_id !== Number(vaultId) ||
+      receipt.lease_id !== Number(leaseId) ||
+      receipt.turn_tokens !== turn.tokens ||
+      BigInt(receipt.turn_amount_stroops) !== BigInt(turn.tokens) * price ||
+      BigInt(receipt.cumulative_amount_stroops) !== amount ||
+      Boolean(receipt.bait_and_switch_tampered) !== fraud ||
+      (fraud &&
+        (receipt.tampered_layer !== settings.layer || receipt.tampered_row !== settings.row)) ||
+      receipt.weights_root.toLowerCase() !== meta.weights_root.toLowerCase() ||
+      receipt.model_slot !== meta.model_slot ||
+      !Array.isArray(receipt.layer_hashes) ||
+      receipt.layer_hashes.length !== (relay ? 0 : model.numLayers) ||
+      !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
+      receipt.full_text !== turn.answer.trim() ||
+      receipt.response_hash !== (await sha256Hex(receipt.full_text))
+    )
+      throw new Error("Incomplete or inconsistent turn receipt. Final voucher withheld.");
+    update({ ...turn, receipt, answer: receipt.full_text, rate: receipt.tok_per_sec });
+    if (amount === 0n) return; // Nothing was billed on this lease, so there is nothing to sign.
+    status("Confirming the reply voucher…");
+    const voucher = await queue.enqueue(turn.streamId, amount, receipt);
+    update({
+      ...turn,
+      receipt,
+      answer: receipt.full_text,
+      rate: receipt.tok_per_sec,
+      payment: { ...turn.payment!, lease: ticket, voucher },
+    });
+    // A later honest voucher would let the provider claim around this mismatch.
+    if (fraud) handle.retire();
+  } catch (error) {
+    if (rejectsLease(error)) handle.retire();
+    if (error instanceof StreamRejected && !needsNewLease(error)) {
+      const quoted =
+        error.challenge?.price_per_token_stroops ??
+        (/price/i.test(error.message)
+          ? await probeMpp402Challenge(workerUrl, "Price check", limit, 8_000, params.relayModelId).then(
+              ({ challenge }) => challenge.price_per_token_stroops,
+              () => undefined,
+            )
+          : undefined);
+      if (quoted && Number.isSafeInteger(quoted) && BigInt(quoted) !== price)
+        throw new PriceChange(price, BigInt(quoted));
+    }
+    throw error;
+  } finally {
+    await queue.drain();
+    handle.save({ spent: handle.current().spent });
+  }
+}

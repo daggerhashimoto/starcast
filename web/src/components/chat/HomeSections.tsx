@@ -110,7 +110,9 @@ function Models({ chat }: { chat: ChatController }) {
         <span className="sc-kite" />
       </h2>
       <p className="sc-intro">
-        Choose before you send your first message. You can start a new chat to switch models later.
+        {chat.fromVault
+          ? "Switch whenever you like, even in the middle of a chat. Your vault pays for all of them."
+          : "Choose before you send your first message. You can start a new chat to switch models later."}
       </p>
       <div className="sc-model-choices" role="group" aria-label="Model for your next chat">
         {chat.modelOptions.map(({ slot, descriptor, selected, status, priceStroops }) => (
@@ -155,7 +157,34 @@ function Models({ chat }: { chat: ChatController }) {
   );
 }
 
-function HowItWorks() {
+function HowItWorks({ chat }: { chat: ChatController }) {
+  if (chat.fromVault)
+    return (
+      <>
+        <h2>
+          One vault for every chat
+          <span className="sc-kite" />
+        </h2>
+        <ol className="sc-home-list">
+          <li>
+            <strong>Fund it once</strong>
+            <p>Your first message sets aside one balance. You can use free test credits.</p>
+          </li>
+          <li>
+            <strong>Chat with any model</strong>
+            <p>
+              Later messages send right away, with no approval. Each chat shows what it has cost.
+            </p>
+          </li>
+          <li>
+            <strong>Withdraw the rest</strong>
+            <p>
+              Open <b>Vault</b> to add credits or return what you haven’t used to your wallet.
+            </p>
+          </li>
+        </ol>
+      </>
+    );
   return (
     <>
       <h2>
@@ -202,7 +231,7 @@ function Privacy({ chat }: { chat: ChatController }) {
           <strong>On this device</strong>
           <p>
             {chat.storage.unavailable
-              ? "Recovery is unavailable. Keep this tab open until you settle."
+              ? `Recovery is unavailable. Keep this tab open until you ${chat.fromVault ? "withdraw" : "settle"}.`
               : chat.storage.remember
                 ? "Saving history on this device is on. You can erase saved chats in data settings."
                 : "This tab keeps a temporary copy for recovery. Saving chat history for future visits is off by default."}
@@ -243,7 +272,16 @@ const questions = [
   ],
 ];
 
-function FAQ() {
+const vaultAnswers: Record<string, string> = {
+  "What if my budget runs out?":
+    "Replies stop. Top up the vault once and all your chats can continue. Starcast asks before adding to it.",
+  "What happens if I close this tab?":
+    "A session wallet keeps your vault in this browser, so it’s there when you return. With Freighter, withdraw before you close the tab.",
+  "Can I dispute a charge?":
+    "On OPML Verified models, a proven mismatch in the provider’s calculation returns the money to your vault. A wrong answer alone can’t. Unverified Relay replies can’t be disputed.",
+};
+
+function FAQ({ chat }: { chat: ChatController }) {
   const [open, setOpen] = useState(0);
   const id = useId();
   return (
@@ -264,7 +302,7 @@ function FAQ() {
               <Icon name="plus" size={18} />
             </button>
             <p id={`${id}-${i}`} hidden={open !== i}>
-              {answer}
+              {(chat.fromVault && vaultAnswers[question]) || answer}
             </p>
           </div>
         ))}
@@ -279,9 +317,9 @@ export function HomeSectionContent({ section, chat, nav, select }: SectionProps)
     <>
       {section === "pricing" && <Pricing chat={chat} nav={nav} />}
       {section === "models" && <Models chat={chat} />}
-      {section === "how" && <HowItWorks />}
+      {section === "how" && <HowItWorks chat={chat} />}
       {section === "privacy" && <Privacy chat={chat} />}
-      {section === "faq" && <FAQ />}
+      {section === "faq" && <FAQ chat={chat} />}
       <div className="sc-home-actions">
         <button
           className={backLink ? "sc-text-action sc-mint" : "sc-primary"}

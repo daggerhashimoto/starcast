@@ -3,7 +3,7 @@ import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
-import { PriceReview, SensitiveReview, FirstMessage, amount } from "./FirstMessage";
+import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
 import { ModelDropdown } from "./ModelDropdown";
 import type { DraftActions } from "./useDraftActions";
 import type { Navigation } from "./navigation";
@@ -54,6 +54,8 @@ export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation
           <button onClick={() => nav.show("config")}>Settings</button>
           {chat.current.channel ? (
             <button onClick={() => nav.show("channel")}>Channel details</button>
+          ) : chat.fromVault ? (
+            <button onClick={() => nav.show("vault")}>Vault details</button>
           ) : (
             <button onClick={() => nav.go("benchmarks")}>View recorded run</button>
           )}
@@ -83,8 +85,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   );
   const close = () => setDialog(null);
   const { draft, settings, channel } = chat.current;
+  const { fromVault, needsReview } = chat;
+  const Review = fromVault ? VaultReview : FirstMessage;
   const budget = amount(chat.deposit);
-  const wideBudget = home && budget.length > 9;
+  const wideBudget = home && !fromVault && budget.length > 9;
   const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
   const visibleDraft = sendingDraft ? "" : draft;
   useLayoutEffect(() => {
@@ -135,11 +139,11 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   function send() {
     if (!chat.canSend) return;
     nav.clearMatch();
-    if (onFirstSend) setDialog("retiring");
+    if (onFirstSend && dialog === "review") setDialog("retiring");
     else close();
     editor.clearUndo();
     onFirstSend?.();
-    chat.send(!channel ? chat.price : undefined);
+    chat.send(needsReview ? chat.price : undefined);
   }
   function submit() {
     if (chat.busy || offline || !!chat.slotMismatch || chat.checking) return;
@@ -151,7 +155,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       input.current?.focus();
       return;
     }
-    if (!channel) setDialog("review");
+    if (needsReview) setDialog("review");
     else send();
   }
   const needsFunds = chat.remaining < chat.price;
@@ -170,7 +174,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         <Icon name="attention" size={16} />
         Provider unavailable
       </strong>
-      <p>{draft ? "Your draft is here. " : ""}No deposit was made.</p>
+      <p>
+        {draft ? "Your draft is here. " : ""}
+        {needsReview ? "No deposit was made." : "Your vault wasn’t charged."}
+      </p>
       <div className="sc-row">
         <button className="sc-text-action" aria-label="Retry connection" onClick={chat.refresh}>
           <Icon name="refresh" size={15} />
@@ -226,12 +233,12 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           onClose={chat.acknowledgePrice}
           onReview={() => {
             chat.acknowledgePrice();
-            setDialog("review");
+            if (needsReview) setDialog("review");
           }}
         />
       ) : (
         (dialog === "review" || dialog === "retiring") && (
-          <FirstMessage
+          <Review
             retiring={dialog === "retiring"}
             chat={chat}
             onClose={close}
@@ -351,6 +358,24 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             </div>
           </div>
+        ) : chat.vaultNotice ? (
+          <div className="sc-recovery" role="alert">
+            <strong>
+              <Icon name="attention" size={16} />
+              This chat can’t continue here
+            </strong>
+            <p>{chat.vaultNotice}</p>
+            <div className="sc-row">
+              <button className="sc-text-action" disabled={chat.busy} onClick={nav.newChat}>
+                <Icon name="compose" size={15} />
+                New chat
+              </button>
+              <button className="sc-text-action" onClick={() => nav.show("vault")}>
+                <Icon name="credits" size={15} />
+                Vault
+              </button>
+            </div>
+          </div>
         ) : retry && channel ? (
           <div className="sc-recovery" role="alert">
             <strong>
@@ -390,7 +415,9 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         {needsFunds && !syncPending && !chat.busy && !channel && (
           <button className="sc-flag" onClick={() => nav.show("channel")}>
             <Icon name="plus" size={15} />
-            Deposit enough for at least one token
+            {needsReview
+              ? "Deposit enough for at least one token"
+              : "Top up your vault to keep chatting"}
           </button>
         )}
       </div>
@@ -408,7 +435,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 home
                   ? "Ask Starcast anything…"
                   : sendingDraft
-                    ? channel
+                    ? channel || !needsReview
                       ? "Sending…"
                       : "Opening your chat…"
                     : "Ask a follow-up…"
@@ -436,7 +463,11 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           </div>
           <div className="sc-entry-tools sc-split">
             <div
-              className={home && budget.length > 4 ? "sc-options has-precise-budget" : "sc-options"}
+              className={
+                home && !fromVault && budget.length > 4
+                  ? "sc-options has-precise-budget"
+                  : "sc-options"
+              }
             >
               <ModelDropdown
                 chat={chat}
@@ -446,7 +477,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 compactIcon={wideBudget}
               />
               <i className="sc-divider" />
-              {home && (
+              {home && !fromVault && (
                 <>
                   <button
                     title={`Change chat budget · ${budget} XLM deposit`}
@@ -480,7 +511,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             ) : (
               <button
-                className={"sc-primary sc-send" + (!channel && !home ? " sc-branch-send" : "")}
+                className={"sc-primary sc-send" + (needsReview && !home ? " sc-branch-send" : "")}
                 disabled={disabled}
                 onClick={submit}
                 title={
@@ -498,7 +529,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                   </>
                 ) : (
                   <>
-                    {chat.guarded ? "Review" : !channel ? "Review cost" : retry ? "Retry" : "Send"}
+                    {chat.guarded ? "Review" : needsReview ? "Review cost" : retry ? "Retry" : "Send"}
                     <Icon name="send" size={16} />
                   </>
                 )}

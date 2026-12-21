@@ -1,0 +1,110 @@
+.sc-header .sc-vault-pill {
+  height: 39px;
+  padding: 0 13px;
+  gap: 8px;
+  border: 1px solid #2b443a;
+  border-radius: 20px;
+  background: linear-gradient(147deg, #1a2826, #101817);
+  box-shadow: inset 0 1px #ffffff08;
+  color: #c3ebdf;
+  font-weight: 450;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sc-header .sc-vault-pill.is-warning {
+  color: var(--warm);
+  border-color: #fabb7944;
+}
+.sc-vault-balance h3 {
+  font-size: 46px;
+  font-weight: 490;
+  line-height: 1.18;
+  letter-spacing: -0.06em;
+  overflow-wrap: anywhere;
+}
+.sc-vault-balance h3 small {
+  font-size: 0.52em;
+  letter-spacing: -0.04em;
+  color: var(--secondary);
+  font-weight: 440;
+}
+.sc-vault-bar {
+  display: flex;
+  gap: 3px;
+  height: 6px;
+  margin: 12px 0 10px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #ffffff12;
+}
+.sc-vault-bar i {
+  flex: 0 1 0;
+  background: var(--mint);
+  transition: flex-grow 0.4s var(--ease);
+}
+.sc-vault-bar i.is-leased {
+  background: var(--warm);
+}
+.sc-review .sc-heading {
+  margin-block: 22px 14px;
+}
+.sc-leases {
+  display: grid;
+}
+.sc-leases li {
+  display: grid;
+  gap: 3px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.sc-leases li:last-child {
+  border: 0;
+}
+.sc-leases .sc-split > span:first-child {
+  font-family: var(--mono);
+  letter-spacing: -0.02em;
+}
+.sc-tier {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid #fabb7944;
+  border-radius: 10px;
+  color: var(--warm);
+  font: 400 11px/1.5 var(--mono);
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.sc-tier.is-verified {
+  border-color: #79d8b765;
+  color: var(--mint);
+}
+@media (max-width: 900px) {
+  .sc-header .sc-vault-pill {
+    height: 32px;
+    min-height: 32px;
+    margin-right: 4px;
+    padding: 0 10px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .sc-vault-word,
+  .sc-header.has-vault .sc-network > span {
+    display: none;
+  }
+}
+@media (max-width: 420px) {
+  .sc-header .sc-vault-pill .sc-icon {
+    display: none;
+  }
+  .sc-tier {
+    padding: 1px 6px;
+    font-size: 10px;
+  }
+}
+@media (max-width: 350px) {
+  .sc-header.has-vault .sc-brand:not(:last-child) {
+    gap: 0;
+    font-size: 0;
+  }
+}

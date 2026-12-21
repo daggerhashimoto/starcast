@@ -38,6 +38,9 @@ export interface ContractConfig {
   selectedRelayModel?: string;
   bitguardCartridgeId: number;
   tinystoryCartridgeId: number;
+  /** `mpp-vault` contract and its Lease Coordinator. Vault mode needs both; there is no default. */
+  mppVaultId?: string;
+  vaultCoordinatorUrl?: string;
 }
 
 export interface CartridgeInfo {
@@ -126,6 +129,7 @@ export interface GeneratedTokenRecord {
 
 export type SorobanContractName =
   | "mpp-stream-channel"
+  | "mpp-vault"
   | "bitsoroban-engine"
   | "guarded-vault"
   | "opml-judge"
@@ -139,6 +143,51 @@ export type MppChannelStatus =
   | "ExpiredRefunded";
 
 export type ChannelTier = "OpmlVerified" | "UnverifiedRelay";
+
+export type VaultStatus = "Active" | "Exiting" | "Closed";
+export type LeaseClaimStatus = "ClosingPending" | "SettledHonest" | "VoidedFraudRefund";
+
+export interface VaultConfigRecord {
+  opmlJudge: string;
+  leaseSignerPkHex: string;
+  /** All zeros when the Router key has never rotated. */
+  prevLeaseSignerPkHex: string;
+  prevSignerValidUntil: number;
+  maxLeaseTtlLedgers: number;
+  claimGraceLedgers: number;
+}
+
+export interface VaultAccountRecord {
+  vaultId: bigint;
+  client: string;
+  clientEd25519PkHex: string;
+  token: string;
+  totalDeposited: bigint;
+  availableBalance: bigint;
+  totalPending: bigint;
+  totalSettled: bigint;
+  totalWithdrawn: bigint;
+  challengeWindowLedgers: number;
+  withdrawNonce: bigint;
+  pendingClaimCount: number;
+  status: VaultStatus;
+  exitUnlockLedger: number;
+}
+
+export interface VaultLeaseClaimRecord {
+  vaultId: bigint;
+  provider: string;
+  leaseId: bigint;
+  tier: ChannelTier;
+  modelSlot: number;
+  capStroops: bigint;
+  leaseExpiryLedger: number;
+  claimedAmount: bigint;
+  voucherSeq: bigint;
+  opmlJobId: bigint;
+  closeInitiatedLedger: number;
+  status: LeaseClaimStatus;
+}
 
 export interface MppChannelFactoryConfig {
   admin: string;
@@ -220,6 +269,9 @@ export interface MppInfoResponse {
   ready: boolean;
   mock_mode: boolean;
   ed25519_backend: string;
+  supports_vault?: boolean;
+  vault_contract_id?: string;
+  lease_signer_pk_hex?: string;
 }
 
 export interface Mpp402Challenge {
@@ -243,6 +295,17 @@ export interface Mpp402Challenge {
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
+}
+
+/** Lease facts a gateway adds to stream frames in vault mode, where `channel_id` is null. */
+export interface VaultFrameFields {
+  vault_id?: number;
+  lease_id?: number;
+  cap_stroops?: number;
+  prior_lease_amount_stroops?: number;
+  lease_cumulative_amount_stroops?: number;
+  lease_remaining_stroops?: number;
+  lease_renew_suggested?: boolean;
 }
 
 export interface MppPriorVoucherPayload {
@@ -291,11 +354,11 @@ export interface MppTopUpResult {
   remaining_tokens: number;
 }
 
-export interface MppStreamMetaEvent {
+export interface MppStreamMetaEvent extends VaultFrameFields {
   turn_index: number;
   prior_channel_tokens: number;
   stream_id: string;
-  channel_id: number;
+  channel_id: number | null;
   protocol: string;
   model_slot: number;
   model_id: string;
@@ -336,9 +399,9 @@ export interface MppVoucherAckEvent {
   is_final_settlement_voucher: boolean;
 }
 
-export interface MppStreamReceiptEvent {
+export interface MppStreamReceiptEvent extends VaultFrameFields {
   stream_id: string;
-  channel_id: number;
+  channel_id: number | null;
   model_slot: number;
   model_id?: string;
   bedrock_model_id?: string;
@@ -374,7 +437,10 @@ export interface MppStreamReceiptEvent {
 
 export interface MppDisputeBundle {
   stream_id: string;
-  channel_id: number;
+  /** Null for a reply paid from a vault lease. */
+  channel_id: number | null;
+  vault_id?: number;
+  lease_id?: number;
   model_slot: number;
   model_id: string;
   num_layers: number;
@@ -616,6 +682,8 @@ export interface TxLogEntry {
   signatureCheck?: { voucherSeq: number; valid: boolean };
   id: string;
   timestampIso: string;
+  /** Set for vault transactions, which belong to no single chat. */
+  vaultId?: bigint;
   contract: SorobanContractName;
   contractId: string;
   method: string;
