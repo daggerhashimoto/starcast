@@ -1,15 +1,12 @@
-import { useId, useState, type CSSProperties } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
-import { replyCap } from "../../lib/mppChat";
+import { useId, useState } from "react";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
-import { amount } from "./FirstMessage";
+import { ModelsAndPricing } from "./ModelsAndPricing";
 import type { Navigation } from "./navigation";
 
 export const homeSections = [
   { id: "chat", name: "Chat", icon: "stream" },
-  { id: "pricing", name: "Pricing", icon: "credits" },
-  { id: "models", name: "Models", icon: "model" },
+  { id: "models", name: "Models & pricing", icon: "model" },
   { id: "how", name: "How it works", icon: "how" },
   { id: "privacy", name: "Privacy", icon: "guard" },
   { id: "faq", name: "FAQ", icon: "faq" },
@@ -22,139 +19,6 @@ interface SectionProps {
   chat: ChatController;
   nav: Navigation;
   select: (id: HomeSection) => void;
-}
-
-// Stellar Testnet run #10 paid 0.0053 XLM for 53 tokens on Qwen3 30B.
-// This fallback is for the illustration only. It never populates a provider quote.
-const recordedRate = 1_000n;
-
-function Pricing({ chat, nav }: Pick<SectionProps, "chat" | "nav">) {
-  const [length, setLength] = useState(53);
-  const slider = useId();
-  const quoted = !chat.checking && chat.price > 0n;
-  const rate = quoted ? chat.price : recordedRate;
-  const model = quoted ? chat.activeModel.shortName : "Qwen3 30B";
-  const limit = Number(
-    replyCap(Math.min(512, chat.current.settings.maxTokens), rate, chat.deposit) / rate,
-  );
-  const tokens = Math.min(length, limit);
-  const cost = BigInt(tokens) * rate;
-  return (
-    <>
-      <h2>What will I pay?</h2>
-      <p className="sc-intro">
-        Shorter replies cost less. The price depends on how many pieces of text, or tokens, the
-        model writes.
-      </p>
-      <div className="sc-glass sc-price-example">
-        <div className="sc-entry">
-          <div className="sc-split">
-            <strong>
-              <Icon name="model" size={17} />
-              {model}
-            </strong>
-            <span>{xlm(rate)} test XLM per token</span>
-          </div>
-          <div className="sc-split sc-price-total">
-            <span>
-              <output htmlFor={slider} aria-label="Example reply cost">
-                {xlm(cost)}
-              </output>{" "}
-              XLM
-            </span>
-            <label htmlFor={slider}>
-              {tokens} {tokens === 1 ? "token" : "tokens"}
-            </label>
-          </div>
-          <input
-            id={slider}
-            type="range"
-            min={limit ? 1 : 0}
-            max={limit}
-            value={tokens}
-            disabled={limit <= 1}
-            style={
-              {
-                "--fill": limit > 1 ? `${(100 * (tokens - 1)) / (limit - 1)}%` : "0%",
-              } as CSSProperties
-            }
-            onChange={(event) => setLength(event.target.valueAsNumber)}
-            aria-label="Example reply length in tokens"
-          />
-          <div className="sc-split">
-            <button title="Change budget" onClick={() => nav.show("channel")}>
-              Returned from {amount(chat.deposit)} XLM <Icon name="down" size={13} />
-            </button>
-            <output htmlFor={slider} aria-label="Example unused budget">
-              {xlm(chat.deposit - cost)} XLM
-            </output>
-          </div>
-        </div>
-      </div>
-      <p className="sc-price-note">
-        {quoted
-          ? "Example using the provider’s current Testnet rate."
-          : `No quote for ${chat.activeModel.shortName}. This example uses a recorded Qwen3 30B rate.`}{" "}
-        Network fees are separate.
-        {!limit && " Increase the budget to cover one token."}
-      </p>
-    </>
-  );
-}
-
-function Models({ chat }: { chat: ChatController }) {
-  return (
-    <>
-      <h2>
-        Pick a model
-        <span className="sc-kite" />
-      </h2>
-      <p className="sc-intro">
-        {chat.fromVault
-          ? "Switch whenever you like, even in the middle of a chat. Your vault pays for all of them."
-          : "Choose before you send your first message. You can start a new chat to switch models later."}
-      </p>
-      <div className="sc-model-choices" role="group" aria-label="Model for your next chat">
-        {chat.modelOptions.map(({ slot, descriptor, selected, status, priceStroops }) => (
-          <button
-            key={slot}
-            aria-pressed={selected}
-            onClick={() => chat.selectModel(slot)}
-            disabled={chat.busy}
-            title={descriptor.name}
-          >
-            <Icon name={slot === 4 ? "gem" : "model"} size={42} />
-            <span>
-              <strong>
-                {descriptor.shortName}
-                {(status !== "ready" || !priceStroops) && (
-                  <span className="sc-availability">
-                    {status === "checking"
-                      ? "Checking…"
-                      : status === "offline"
-                        ? "Offline"
-                        : status === "mismatch"
-                          ? "Needs provider"
-                          : "No rate"}
-                  </span>
-                )}
-              </strong>
-              <small>
-                {slot === 3
-                  ? "For everyday questions, writing and code."
-                  : slot === 4
-                    ? "A smaller edition of Qwen3 tuned by Huihui."
-                    : descriptor.summary}
-              </small>
-            </span>
-            <span className="sc-model-tick">
-              <Icon name="check" size={12} />
-            </span>
-          </button>
-        ))}
-      </div>
-    </>
-  );
 }
 
 function HowItWorks({ chat }: { chat: ChatController }) {
@@ -312,11 +176,12 @@ function FAQ({ chat }: { chat: ChatController }) {
 }
 
 export function HomeSectionContent({ section, chat, nav, select }: SectionProps) {
+  if (section === "models") {
+    return <ModelsAndPricing chat={chat} nav={nav} onUse={() => select("chat")} />;
+  }
   const backLink = section === "privacy" || section === "faq";
   return (
     <>
-      {section === "pricing" && <Pricing chat={chat} nav={nav} />}
-      {section === "models" && <Models chat={chat} />}
       {section === "how" && <HowItWorks chat={chat} />}
       {section === "privacy" && <Privacy chat={chat} />}
       {section === "faq" && <FAQ chat={chat} />}
@@ -326,21 +191,12 @@ export function HomeSectionContent({ section, chat, nav, select }: SectionProps)
           onClick={() => select("chat")}
         >
           {backLink && <Icon name="send" className="sc-back" size={16} />}
-          {section === "models"
-            ? `Use ${chat.activeModel.shortName}`
-            : section === "how"
-              ? "Try a chat"
-              : "Back to chat"}
+          {section === "how" ? "Try a chat" : "Back to chat"}
           {!backLink && <Icon name="send" size={16} />}
         </button>
-        {section === "pricing" && (
-          <button className="sc-text-action" onClick={() => select("how")}>
-            How it works
-          </button>
-        )}
-        {(section === "models" || section === "how") && (
-          <button className="sc-text-action" onClick={() => select("pricing")}>
-            {section === "models" ? "See pricing" : "See an example"}
+        {section === "how" && (
+          <button className="sc-text-action" onClick={() => select("models")}>
+            Models &amp; pricing
           </button>
         )}
         {section === "privacy" && (

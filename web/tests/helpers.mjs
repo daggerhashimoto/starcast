@@ -104,7 +104,7 @@ export async function fits(page) {
   const overflow = await page.evaluate(() =>
     [
       ...document.querySelectorAll(
-        ".sc-header,.sc-live,.sc-chat-bar,.sc-thread,.sc-entry-tools,.sc-options,.sc-deposit,.sc-deposit>span,.sc-user,.sc-prose,.sc-chat-foot,.sc-terms,.sc-sheet-body,.sc-sheet-inner,.sc-cli code,.sc-trace,.sc-report-grid",
+        ".sc-header,.sc-live,.sc-chat-bar,.sc-thread,.sc-entry-tools,.sc-options,.sc-deposit,.sc-deposit>span,.sc-user,.sc-prose,.sc-chat-foot,.sc-terms,.sc-sheet-body,.sc-sheet-inner,.sc-cli code,.sc-trace,.sc-report-grid,.sc-model-choices button,.sc-rates,.sc-rate-details,.sc-rate-unit",
       ),
     ]
       .filter((el) => el.scrollWidth > el.clientWidth + 2)

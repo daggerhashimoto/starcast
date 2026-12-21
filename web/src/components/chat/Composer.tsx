@@ -73,7 +73,7 @@ interface ComposerProps {
   nav: Navigation;
   editor: DraftActions;
   offline?: boolean;
-  onExplore?: (section: "pricing" | "privacy") => void;
+  onExplore?: (section: "models" | "privacy") => void;
   onFirstSend?: () => void;
 }
 
@@ -541,8 +541,8 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       <div className="sc-terms sc-split">
         {onExplore && !offline ? (
           <button
-            title={chat.price ? `${chat.rateLabel} / token · See pricing` : "See pricing"}
-            onClick={() => onExplore("pricing")}
+            title={chat.price ? `${chat.rateLabel} / token · Models & pricing` : "Models & pricing"}
+            onClick={() => onExplore("models")}
           >
             <Icon name="spark" size={16} />
             Free test XLM. No card needed.

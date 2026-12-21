@@ -253,6 +253,8 @@ export interface MppInfoResponse {
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
+  supports_prompt_caching?: boolean;
+  xlm_usd_rate?: number;
   models?: MppRelayModelInfo[];
   provider_address: string;
   channel_contract_id: string;

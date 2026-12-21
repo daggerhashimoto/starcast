@@ -160,21 +160,12 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
 
 // Normalized against the 1440 × 900 and 390 × 260 glass plates. The
 // controls stay full-sized as the orbit stretches with the viewport.
-const wide = [
-  [1323, 164],
-  [1283, 296],
-  [1210, 415],
-  [1114, 524],
-  [987, 650],
-  [841, 749],
-];
-const narrow = [
-  [34, 159],
-  [97, 143],
-  [161, 121],
-  [226, 93],
-  [291, 58],
-  [354, 16],
+const homePositions = [
+  { wide: [1323, 149], phone: [35, 159], compact: 39 },
+  { wide: [1256, 334], phone: [120, 135], compact: 31 },
+  { wide: [1145, 498], phone: [202, 103], compact: 20 },
+  { wide: [1002, 635], phone: [280, 62], compact: 6 },
+  { wide: [841, 749], phone: [354, 14], compact: -11 },
 ];
 const marks = Array.from({ length: 125 }, (_, i) => {
   const t = i / 125,
@@ -246,7 +237,7 @@ function OrbitTrack<Id extends string>({
         return;
 
       const { items: curItems, selected: curSelected, select: curSelect } = latestRef.current;
-      if (/^[1-6]$/.test(e.key)) {
+      if (/^[1-9]$/.test(e.key) && Number(e.key) <= curItems.length) {
         e.preventDefault();
         const index = Number(e.key) - 1;
         track.current?.querySelectorAll("button")[index]?.focus({ preventScroll: true });
@@ -297,13 +288,16 @@ function OrbitTrack<Id extends string>({
           aria-controls={controls && `${controls}-${id}`}
           style={
             {
-              "--wide-x": wide[i][0] / 14.4 + "%",
-              "--wide-y": wide[i][1] / 9 + "%",
-              "--phone-x": narrow[i][0] / 3.9 + "%",
-              "--phone-y": narrow[i][1] / 2.6 + "%",
-              "--compact-y": [39, 35, 27, 17, 4, -12][i] + "px",
-              "--mini-y": [18, 16, 10, 2, -11, -27][i] + "px",
-              animationDelay: `${(5 - i) * 16}ms`,
+              ...(mini
+                ? { "--mini-y": [18, 16, 10, 2, -11, -27][i] + "px" }
+                : {
+                    "--wide-x": homePositions[i].wide[0] / 14.4 + "%",
+                    "--wide-y": homePositions[i].wide[1] / 9 + "%",
+                    "--phone-x": homePositions[i].phone[0] / 3.9 + "%",
+                    "--phone-y": homePositions[i].phone[1] / 2.6 + "%",
+                    "--compact-y": homePositions[i].compact + "px",
+                  }),
+              animationDelay: `${(items.length - 1 - i) * 16}ms`,
             } as CSSProperties
           }
           aria-keyshortcuts={String(i + 1)}
@@ -326,7 +320,7 @@ function OrbitTrack<Id extends string>({
           <span className="sc-orb">
             <Icon name={icon} size={23} />
           </span>
-          <span className={`sc-orbit-label${id === "how" ? " sc-how-label" : ""}`}>
+          <span className={`sc-orbit-label${id === "how" || id === "models" ? " sc-wrap-label" : ""}`}>
             {id === "benchmarks" ? (
               <>
                 <span>Benchmarks</span>
@@ -452,7 +446,8 @@ export function Orbit({
           <section
             key={id}
             id={`${controls}-${id}`}
-            tabIndex={-1}
+            // Chat focuses its editor. A focusable wrapper steals taps from the picker in WebKit.
+            tabIndex={id === "chat" ? undefined : -1}
             aria-label={name}
             aria-hidden={selected !== id}
             inert={selected !== id}

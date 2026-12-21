@@ -972,7 +972,7 @@ function Settings({ chat, nav, panel }: Props) {
             <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
               {validLimit &&
                 (chat.price
-                  ? `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM per reply at this rate. `
+                  ? `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM at this token limit. `
                   : "Cost available when the provider connects. ")}
               Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
             </p>

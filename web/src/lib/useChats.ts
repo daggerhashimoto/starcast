@@ -141,6 +141,15 @@ function isChatClosed(chat: Conversation): boolean {
   return Boolean(chat.settlement?.result || chat.expiredRefund);
 }
 
+function modelQuoteKey(workerUrl: string, slot: number, relayModel?: string) {
+  return `${workerUrl}#${slot}${relayModel ? `#${relayModel}` : ""}`;
+}
+
+// A vault chat has no fixed rate, so a newly listed rate replaces an accepted quote.
+function currentQuote(previous: Conversation["quote"], advertised: bigint, fromVault: boolean) {
+  return fromVault && previous?.reviewed && previous.advertised !== advertised ? undefined : previous;
+}
+
 function blank(id: number): Conversation {
   return {
     id,
@@ -479,7 +488,17 @@ export function useChats(props: ChatOptions) {
           : onChain
             ? describeOnChainModel(onChain)
             : describeModel({ slot });
-      const priceStroops = boundToChannel ? channel!.price : liveRate > 0n ? liveRate : null;
+      // Keep a revised quote on its own card while the user compares other models.
+      const relayId = isUnverifiedRelay(liveInfo) ? descriptor.modelId : undefined;
+      const revised =
+        chat.quote?.provider === modelQuoteKey(workerUrl, slot, relayId)
+          ? currentQuote(chat.quote, liveRate, vault.mode === "vault")
+          : undefined;
+      const priceStroops = boundToChannel
+        ? channel!.price
+        : liveRate > 0n
+          ? (revised?.change.current ?? liveRate)
+          : null;
       return {
         slot,
         descriptor,
@@ -496,7 +515,7 @@ export function useChats(props: ChatOptions) {
         boundToChannel,
       };
     });
-  }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot, vault.mode]);
+  }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot, vault.mode, chat.quote]);
 
   // One vault pays every provider, so a chat on a relay can move back to a Tier A model.
   const otherProviders =
@@ -536,11 +555,9 @@ export function useChats(props: ChatOptions) {
       ? BigInt(selectedRelaySpec.price_per_token_stroops)
       : 0n;
   const advertised = relayAdvertised > 0n ? relayAdvertised : providerRate(info);
-  const quoteKey = `${config.opmlWorkerUrl}#${selectedSlot}${selectedRelayModel ? `#${selectedRelayModel}` : ""}`;
+  const quoteKey = modelQuoteKey(config.opmlWorkerUrl, selectedSlot, selectedRelayModel);
   const lastQuote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
-  // A vault chat has no fixed rate, so a newly listed rate replaces an accepted quote.
-  const quote =
-    fromVault && lastQuote?.reviewed && lastQuote.advertised !== advertised ? undefined : lastQuote;
+  const quote = currentQuote(lastQuote, advertised, fromVault);
   const quoted = advertised ? (quote?.change.current ?? advertised) : 0n;
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !slotMismatch && !price;
