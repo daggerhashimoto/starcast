@@ -7,6 +7,7 @@
 
 import { Keypair } from "@stellar/stellar-sdk";
 import {
+  MAX_REPLY_TOKENS,
   TESTNET_DEFAULTS,
   accountExplorerUrl,
   contractExplorerUrl,

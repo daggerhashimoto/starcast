@@ -11658,7 +11658,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
     ["-m", "uvicorn", "bedrock_relay_server:app", "--host", "127.0.0.1", "--port", String(bedrockPort)],
     {
       cwd: ML_DIR,
-      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", STARCAST_BEDROCK_REGION: "eu-north-1", MPP_MAX_NEW_TOKENS_CAP: "16384" },
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", STARCAST_BEDROCK_REGION: "eu-north-1" },
       stdio: ["ignore", "ignore", "ignore"],
     },
   );
@@ -11738,7 +11738,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       throw new Error("getOpmlModel must not be called for UNVERIFIED_RELAY");
     };
     const seenMaxNewTokens: number[] = [];
-    let advertisedGatewayCap = 16384;
+    let advertisedGatewayCap: number | null = null;
     globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
       if (String(url).endsWith("/api/mpp/info")) {
         const resp = await origFetch(url, init);
@@ -11746,7 +11746,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
         info.models = info.models.map((m: any) =>
           m.id === "nova-lite" ? { ...m, supports_tools: false, max_output_tokens: 5120 } : m,
         );
-        info.max_new_tokens_cap = advertisedGatewayCap;
+        if (advertisedGatewayCap !== null) info.max_new_tokens_cap = advertisedGatewayCap;
         return Response.json(info);
       }
       if (String(url).endsWith("/api/mpp/stream") && init?.body) {
@@ -14012,6 +14012,21 @@ async function testUnifiedVaultSuite(): Promise<void> {
             "used leases are released, and the vault gets their rest back",
           );
           assert.deepEqual(chain.txs, ["open_vault"]);
+        }),
+    ],
+    [
+      "a reply starts only on a lease with over 120 ledgers (~10 minutes) left",
+      () =>
+        withVaultWorld(async ({ chain, coordinator, open }) => {
+          const { state } = coordinator;
+          const session = await open();
+          state.forge = (t) => (t.expiryLedger = chain.ledger + 135);
+          const { lease } = await session.runTurn(vaultPrompt());
+          assert.equal((await session.runTurn(vaultPrompt())).lease, lease);
+          state.forge = (t) => (t.expiryLedger = chain.ledger + 115);
+          const short = await session.runTurn(vaultPrompt("mini"));
+          state.forge = null;
+          assert.notEqual((await session.runTurn(vaultPrompt("mini"))).lease.leaseId, short.lease.leaseId);
         }),
     ],
     [

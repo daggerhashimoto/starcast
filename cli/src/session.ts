@@ -15,6 +15,7 @@
 import crypto from "node:crypto";
 import { Keypair } from "@stellar/stellar-sdk";
 import {
+  MAX_REPLY_TOKENS,
   TESTNET_DEFAULTS,
   createNetworkConfig,
   formatPricePerToken,

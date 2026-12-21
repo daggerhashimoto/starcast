@@ -96,8 +96,8 @@ import {
   type VaultLeaseTier,
 } from "./voucher.js";
 
-/** Stop starting replies on a lease ~5 minutes before it expires, so a long reply still fits. */
-const LEASE_EXPIRY_MARGIN_LEDGERS = 60;
+/** Stop starting replies on a lease ~10 minutes before it expires, so a long reply still fits. */
+const LEASE_EXPIRY_MARGIN_LEDGERS = 120;
 /** RPC nodes lag each other by a few ledgers, so a ticket may look slightly longer than allowed. */
 const LEDGER_SKEW = 12;
 const LEDGER_SAMPLE_MAX_AGE_MS = 60_000;

@@ -57,6 +57,9 @@ export const TESTNET_DEFAULTS = {
   maxXlmPerUsdc: 5,
 } as const;
 
+/** Most tokens one reply may ever ask for. A host's and a model's own limits are usually lower. */
+export const MAX_REPLY_TOKENS = 128_000;
+
 /** Wire amounts (`*_stroops` fields) count units of 1e-7 USDC; USDC has 7 decimals like XLM. */
 export const UNITS_PER_USDC = 10_000_000n;
 

@@ -19,6 +19,7 @@ Verifies:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -1715,6 +1716,74 @@ def test_usdc_unit_pricing() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Test 12: Reply limits and keepalives
+# ---------------------------------------------------------------------------
+
+
+def test_reply_cap_and_sse_keepalive() -> None:
+    with patch.dict(os.environ):
+        for raw, expected in ((None, 128_000), ("4096", 4096), ("128000", 128_000), ("128001", 128_000), ("x", 128_000)):
+            os.environ.pop("MPP_MAX_NEW_TOKENS_CAP", None)
+            if raw is not None:
+                os.environ["MPP_MAX_NEW_TOKENS_CAP"] = raw
+            assert brs._max_new_tokens_cap() == expected, raw
+
+    produced: List[str] = []
+    closed: List[bool] = []
+
+    async def frames(silence_sec: float):
+        try:
+            for name in ("meta", "token", "receipt"):
+                if name == "token":
+                    await asyncio.sleep(silence_sec)
+                produced.append(name)
+                yield name
+        finally:
+            closed.append(True)
+
+    async def scenario() -> None:
+        assert [f async for f in brs._with_keepalive(frames(0), 5.0)] == ["meta", "token", "receipt"]
+
+        got = [f async for f in brs._with_keepalive(frames(0.35), 0.1)]
+        assert [f for f in got if f != ": keepalive\n\n"] == ["meta", "token", "receipt"]
+        assert got[1] == ": keepalive\n\n" and 2 <= got.count(": keepalive\n\n") <= 4, got
+
+        # Nothing is produced (and so counted as delivered) before the client takes the last frame.
+        produced.clear()
+        closed.clear()
+        slow_reader = brs._with_keepalive(frames(0), 0.01)
+        assert await slow_reader.__anext__() == "meta"
+        await asyncio.sleep(0.05)
+        assert produced == ["meta"]
+        await slow_reader.aclose()
+        assert closed == [True]
+
+        # A client that leaves during a silence stops the upstream work.
+        closed.clear()
+        leaving = brs._with_keepalive(frames(60), 0.01)
+        assert await leaving.__anext__() == "meta"
+        assert await leaving.__anext__() == ": keepalive\n\n"
+        await leaving.aclose()
+        await asyncio.sleep(0.01)
+        assert closed == [True]
+
+        async def failing():
+            yield "meta"
+            raise RuntimeError("upstream broke")
+
+        seen: List[str] = []
+        try:
+            async for f in brs._with_keepalive(failing(), 5.0):
+                seen.append(f)
+        except RuntimeError as exc:
+            assert str(exc) == "upstream broke" and seen == ["meta"]
+        else:
+            raise AssertionError("errors must reach the caller")
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -1726,6 +1795,7 @@ def main() -> int:
         ("OpenAI -> Bedrock Converse translation", test_openai_to_bedrock_translation),
         ("Soroban XDR channel key & StreamChannel roundtrip", test_soroban_xdr_channel_encoding_and_decoding),
         ("USDC unit pricing", test_usdc_unit_pricing),
+        ("Reply cap & SSE keepalive", test_reply_cap_and_sse_keepalive),
     ]
     client_tests = [
         ("Tier B endpoints, multi-model channel & strict vouchers", test_tier_b_endpoints_and_multimodel_channel),
