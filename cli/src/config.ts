@@ -60,6 +60,13 @@ export const TESTNET_DEFAULTS = {
 /** Wire amounts (`*_stroops` fields) count units of 1e-7 USDC; USDC has 7 decimals like XLM. */
 export const UNITS_PER_USDC = 10_000_000n;
 
+/**
+ * Most we offer to pay per operation, in stroops of XLM (0.01 XLM). The network charges the going
+ * rate, usually 100, so this only matters when it is busy: at the 100 minimum, a wallet setup can
+ * lose out to other DEX trades until it expires.
+ */
+export const MAX_FEE_PER_OPERATION = "100000";
+
 export interface StellarNetworkConfig {
   rpcUrl: string;
   friendbotUrl: string;

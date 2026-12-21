@@ -150,12 +150,12 @@ def test_deploy_usdc_wallet_setup() -> None:
     new_tx, add_op = dep.usdc_setup_commands(addr, asset=asset, buy_stroops=500_000_000, send_max_stroops=2_500_000_000)
     assert new_tx[:3] == ["tx", "new", "change-trust"] and add_op[:4] == ["tx", "op", "add", "path-payment-strict-receive"]
     flag = lambda cmd, name: cmd[cmd.index(name) + 1]  # noqa: E731
-    assert flag(new_tx, "--line") == asset and flag(new_tx, "--inclusion-fee") == "200" and "--build-only" in new_tx
+    assert flag(new_tx, "--line") == asset and flag(new_tx, "--inclusion-fee") == "200000" and "--build-only" in new_tx
     assert flag(add_op, "--send-asset") == "native" and flag(add_op, "--dest-asset") == asset
     assert flag(add_op, "--destination") == flag(add_op, "--source-account") == addr
     assert (flag(add_op, "--dest-amount"), flag(add_op, "--send-max")) == ("500000000", "2500000000")
     (only,) = dep.usdc_setup_commands(addr, asset=asset, buy_stroops=0, send_max_stroops=0)
-    assert only[:3] == ["tx", "new", "change-trust"] and flag(only, "--inclusion-fee") == "100"
+    assert only[:3] == ["tx", "new", "change-trust"] and flag(only, "--inclusion-fee") == "100000"
 
     secret = "S" + "B" * 55
     calls = []
