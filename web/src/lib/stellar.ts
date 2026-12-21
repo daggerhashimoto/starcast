@@ -129,6 +129,8 @@ const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
   31: "JobWindowTooShort",
+  32: "NoUnpaidPayout",
+  33: "TokenTransferFailed",
 };
 
 /** `VaultError` from `contracts/mpp-vault`. Names match `vault-vectors.json`. */

@@ -74,6 +74,8 @@ const CHANNEL_ERROR_NAMES: Record<number, string> = {
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
   31: "JobWindowTooShort",
+  32: "NoUnpaidPayout",
+  33: "TokenTransferFailed",
 };
 
 const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
