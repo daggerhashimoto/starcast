@@ -58,7 +58,7 @@ SLOT_SPECS: Dict[int, Dict[str, Any]] = {
         "num_layers": 47,
         "d_model": 2048,
         "quant_scheme": 1,
-        "weights_root": "",  # Compute via `colab_qwen3_gateway.py up --model-slot 5`, then pass `--weights-root <64-hex>`
+        "weights_root": "",  # Compute via `colab_gpu_gateway.py up --model-slot 5`, then pass `--weights-root <64-hex>`
     },
 }
 
@@ -239,7 +239,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if len(resolved_weights_root) != 64 or any(c not in "0123456789abcdef" for c in resolved_weights_root):
         raise SystemExit(
             f"Error: Model Slot #{args.slot} ({slot_spec['model_id']}) requires a 64-hex BN254 Poseidon2 --weights-root. "
-            f"Run `python3 scripts/colab_qwen3_gateway.py up --model-slot {args.slot} --no-supervise` once to compute and print it."
+            f"Run `python3 scripts/colab_gpu_gateway.py up --model-slot {args.slot} --no-supervise` once to compute and print it."
         )
     slot_spec["weights_root"] = resolved_weights_root
 
@@ -344,9 +344,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"\n[done] Saved deployment manifest to {dep_path}", flush=True)
     print("\nNext steps:", flush=True)
-    print(f"  1. Boot Colab L4 GPU : python3 scripts/colab_qwen3_gateway.py up --deployment-file {dep_path} --no-supervise", flush=True)
+    print(f"  1. Boot Colab L4 GPU : python3 scripts/colab_gpu_gateway.py up --deployment-file {dep_path} --no-supervise", flush=True)
     print(f"  2. Run full live E2E : cd ml && uv run python ../scripts/e2e_live_testnet.py --state-dir {state_dir}", flush=True)
-    print("  3. Stop GPU when done: python3 scripts/colab_qwen3_gateway.py stop", flush=True)
+    print("  3. Stop GPU when done: python3 scripts/colab_gpu_gateway.py stop", flush=True)
     return 0
 
 

@@ -24,8 +24,10 @@ def _load(name: str):
 
 
 def test_colab_gateway_vault_staging_and_scripts() -> None:
-    gw = _load("colab_qwen3_gateway")
+    gw = _load("colab_gpu_gateway")
     assert gw.DEFAULT_MAX_MODEL_LEN == 24576
+    assert gw.DEFAULT_SESSION == "starcast-gpu"
+    assert "tier_a_vllm_server.py" in gw.UPLOAD_FILES
 
     with tempfile.TemporaryDirectory() as td:
         td_path = pathlib.Path(td)
@@ -105,6 +107,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert sentinel_tok not in src, f"Coordinator token leaked into {label} script!"
             assert "VAULT_CONTRACT_ID" in src
             assert "gw_env" in src
+            assert "tier_a_vllm_server:app" in src
 
         # Least privilege: vLLM receives `env`, uvicorn receives `gw_env`
         assert "vllm_cmd, cwd=\"/content\", env=env" in boot_src
@@ -134,7 +137,7 @@ def test_deploy_testnet_stack_helpers() -> None:
 
 
 def test_slot5_glm47_flash_colab_preset() -> None:
-    gw = _load("colab_qwen3_gateway")
+    gw = _load("colab_gpu_gateway")
     with patch.dict(os.environ, {}, clear=False):
         for k in (
             "MPP_MAX_MODEL_LEN",
@@ -251,6 +254,8 @@ def test_slot5_glm47_flash_colab_preset() -> None:
 
         for label, src in (("setup5", setup_src), ("boot5", boot_src), ("sup5", sup_src), ("rel5", rel_src)):
             compile(src, f"<{label}>", "exec")
+        for src in (boot_src, sup_src, rel_src):
+            assert "tier_a_vllm_server:app" in src
         assert "WEIGHT_TREE_DEPTH = 17" in setup_src
         assert "WEIGHT_PROBE_KIND = 'mla_shared_mlp'" in setup_src
         assert "MIN_TRANSFORMERS_MAJOR = 5" in setup_src

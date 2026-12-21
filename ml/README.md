@@ -1,12 +1,12 @@
 # Starcast ML gateway
 
 FastAPI streaming gateways for:
-- **Tier A (`OPEN_TIER`, verifiable):** vLLM activation capture extension and Protocol 25 BN254 Poseidon2 prover for Model Slot #3 (`Qwen/Qwen3-30B-A3B-Instruct-2507`).
+- **Tier A (`OPEN_TIER`, verifiable):** vLLM activation capture extension and Protocol 25 BN254 Poseidon2 prover for Model Slots #3 (`Qwen/Qwen3-30B-A3B-Instruct-2507`), #4 (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`), and #5 (`zai-org/GLM-4.7-Flash`).
 - **Tier B (`UNVERIFIED_RELAY`, multi-model):** Multi-provider relay serving direct first-party frontier lab APIs (OpenAI, Anthropic, xAI, DeepSeek, Google Gemini), custom self-hosted OpenAI-compatible GPU servers, and/or Amazon Bedrock ConverseStream over the same Stellar Protocol 30 MPP payment channel and Unified Vault wire protocol (without `opml-judge` fraud proofs).
 
 ## Files
 
-- `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
+- `tier_a_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and multi-layer Poseidon2 dispute bundles.
 - `bedrock_relay_server.py` (and launcher alias `tier_b_relay_server.py`): Tier B (`UNVERIFIED_RELAY`) multi-provider MPP & Unified Vault gateway supporting direct lab APIs, custom OpenAI-compatible servers, and Amazon Bedrock ConverseStream.
 - `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
 - `bedrock_catalog.py`: Curated allowlist and FX/margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.

@@ -3,7 +3,7 @@
 MPP streaming relay (`ml/bedrock_relay_server.py`, `ml/bedrock_catalog.py`, `ml/mpp_wire.py`).
 
 Verifies:
-  1. Bit-exact `mpp_wire.py` <-> `colab_qwen30b_vllm_server.py` 120-byte voucher & hash parity
+  1. Bit-exact `mpp_wire.py` <-> `tier_a_vllm_server.py` 120-byte voucher & hash parity
   2. Curated `eu-north-1` model catalog allowlist, alias/ID resolution, env/JSON overrides
   3. OpenAI -> Bedrock Converse translation (role merging, tools, Anthropic temp/topP guard,
      explicit maxTokens clamping, opt-in prompt caching thresholds)
@@ -46,7 +46,7 @@ from fastapi.testclient import TestClient
 
 import bedrock_catalog as cat
 import bedrock_relay_server as brs
-import colab_qwen30b_vllm_server as qwen_srv
+import tier_a_vllm_server as tier_a_srv
 import mpp_wire as wire
 from test_vault_coordinator import run_gateway_lease_scenario, run_gateway_live_scenario
 
@@ -181,7 +181,7 @@ def parse_sse_events(
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Wire Parity with `colab_qwen30b_vllm_server.py`
+# Test 1: Wire Parity with `tier_a_vllm_server.py`
 # ---------------------------------------------------------------------------
 
 
@@ -189,8 +189,8 @@ def test_wire_parity_with_tier_a() -> None:
     tr = bytes(range(32))
     rh = bytes(range(32, 64))
     p_wire = wire.build_voucher_preimage(99, 12, 128, 128_000, tr, rh)
-    p_qwen = qwen_srv.build_voucher_preimage(99, 12, 128, 128_000, tr, rh)
-    assert p_wire == p_qwen and len(p_wire) == 120
+    p_tier_a = tier_a_srv.build_voucher_preimage(99, 12, 128, 128_000, tr, rh)
+    assert p_wire == p_tier_a and len(p_wire) == 120
 
     tc = [
         {
@@ -199,8 +199,8 @@ def test_wire_parity_with_tier_a() -> None:
             "function": {"name": "read", "arguments": '{"path":"README.md"}'},
         }
     ]
-    assert wire.compute_canonical_response_hash("hello") == qwen_srv.compute_canonical_response_hash("hello")
-    assert wire.compute_canonical_response_hash("hello", tc) == qwen_srv.compute_canonical_response_hash("hello", tc)
+    assert wire.compute_canonical_response_hash("hello") == tier_a_srv.compute_canonical_response_hash("hello")
+    assert wire.compute_canonical_response_hash("hello", tc) == tier_a_srv.compute_canonical_response_hash("hello", tc)
 
     seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-wire-parity").digest())
     sig = ed25519_sign(seed, p_wire)

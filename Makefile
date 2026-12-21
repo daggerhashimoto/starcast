@@ -5,7 +5,7 @@ CARGO_TARGET_DIR ?= target
 WASM_DIR := $(CARGO_TARGET_DIR)/wasm32v1-none/release
 E2E_STATE_DIR ?= $(HOME)/.starcast/live-e2e
 COLAB_GPU ?= L4
-COLAB_SESSION ?= qwen30b
+COLAB_SESSION ?= starcast-gpu
 COLAB_SLOT ?= 3
 E2E_PHASES ?= all
 E2E_TIER_B ?= auto
@@ -39,7 +39,7 @@ check-ml:
 	cd ml && uv run --frozen python test_vault_coordinator.py && uv run --frozen python test_mpp_server.py && uv run --frozen python test_bedrock_relay_server.py && uv run --frozen python test_relay_upstreams.py
 
 check-scripts:
-	python3 -m py_compile scripts/audit_wasm_no_floats.py scripts/colab_qwen3_gateway.py scripts/deploy_testnet_stack.py scripts/e2e_live_testnet.py scripts/demo_mpp_streaming_testnet.py
+	python3 -m py_compile scripts/audit_wasm_no_floats.py scripts/colab_gpu_gateway.py scripts/deploy_testnet_stack.py scripts/e2e_live_testnet.py scripts/demo_mpp_streaming_testnet.py
 	node --check scripts/soroban_multiauth.mjs
 	cd ml && uv run --frozen python ../scripts/test_live_scripts.py
 
@@ -50,13 +50,13 @@ deploy-testnet: audit-wasm
 	cd ml && uv run --frozen python ../scripts/deploy_testnet_stack.py --state-dir "$(E2E_STATE_DIR)" --wasm-dir "$(abspath $(WASM_DIR))"
 
 colab-up:
-	python3 scripts/colab_qwen3_gateway.py up --gpu "$(COLAB_GPU)" --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json" --no-supervise
+	python3 scripts/colab_gpu_gateway.py up --gpu "$(COLAB_GPU)" --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json" --no-supervise
 
 colab-reload:
-	python3 scripts/colab_qwen3_gateway.py reload-gateway --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json"
+	python3 scripts/colab_gpu_gateway.py reload-gateway --model-slot "$(COLAB_SLOT)" -s "$(COLAB_SESSION)" --deployment-file "$(E2E_STATE_DIR)/deployment.json"
 
 colab-stop:
-	python3 scripts/colab_qwen3_gateway.py stop -s "$(COLAB_SESSION)"
+	python3 scripts/colab_gpu_gateway.py stop -s "$(COLAB_SESSION)"
 
 e2e-live:
 	cd ml && uv run --frozen python ../scripts/e2e_live_testnet.py --state-dir "$(E2E_STATE_DIR)" --phases "$(E2E_PHASES)" --tier-b "$(E2E_TIER_B)"

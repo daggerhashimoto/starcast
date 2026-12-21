@@ -161,7 +161,7 @@ export interface VoucherPreimageParams {
 
 /**
  * Exact 120-byte big-endian `BTSR_MPP_VOUCH_1` preimage matching
- * `contracts/mpp-stream-channel/src/lib.rs` and `ml/colab_qwen30b_vllm_server.py` bit-for-bit.
+ * `contracts/mpp-stream-channel/src/lib.rs` and `ml/tier_a_vllm_server.py` bit-for-bit.
  */
 export function buildVoucherPreimage(params: VoucherPreimageParams): Uint8Array {
   const domainBytes = asciiEncoder.encode(VOUCHER_DOMAIN_TAG);

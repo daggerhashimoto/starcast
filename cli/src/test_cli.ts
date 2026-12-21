@@ -1,6 +1,6 @@
 /**
  * Local verification suite for `starcast`:
- *   1. Cross-language JS (@stellar/stellar-sdk 17.4.0) <-> Python (`colab_qwen30b_vllm_server.py`)
+ *   1. Cross-language JS (@stellar/stellar-sdk 17.4.0) <-> Python (`tier_a_vllm_server.py`)
  *      bit-exact 120-byte `BTSR_MPP_VOUCH_1` preimage & Ed25519 signature parity.
  *   2. Client-side Secret/PII Guard detection & clean-prompt pass tests.
  *   3. Live end-to-end HTTP 402 + SSE streaming + strict mid-stream & final Ed25519
@@ -260,7 +260,7 @@ function testVoucherParityWithPython(): void {
 import json, sys, os
 os.environ["MPP_MOCK_MODE"] = "1"
 sys.path.insert(0, ${JSON.stringify(ML_DIR)})
-import colab_qwen30b_vllm_server as srv
+import tier_a_vllm_server as srv
 
 vectors = json.loads(sys.stdin.read())
 for vec in vectors:
@@ -412,7 +412,7 @@ async function testEndToEndMockServer(): Promise<void> {
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -953,7 +953,7 @@ async function testCancelAndCloseSerialization(): Promise<void> {
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -1799,7 +1799,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -2329,7 +2329,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -3080,7 +3080,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -3814,7 +3814,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -4902,7 +4902,7 @@ async function testSixthReviewDurabilityLeasesIdentityAndRefreshSuite(): Promise
     [
       "-m",
       "uvicorn",
-      "colab_qwen30b_vllm_server:app",
+      "tier_a_vllm_server:app",
       "--host",
       "127.0.0.1",
       "--port",
@@ -5800,7 +5800,7 @@ async function testSeventhReviewUpgradeLeasesRestartAndWriteResilienceSuite(): P
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",
@@ -6696,7 +6696,7 @@ async function testEighthReviewFlockTopUpInterimUpgradeAndCandidateSuite(): Prom
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",
@@ -7364,7 +7364,7 @@ async function testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite(): Promise
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",
@@ -7963,7 +7963,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
   const spawnGateway = (gatewayPort: number) =>
     spawn(
       findPython(),
-      ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(gatewayPort), "--log-level", "warning"],
+      ["-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", String(gatewayPort), "--log-level", "warning"],
       {
         cwd: ML_DIR,
         env: {
@@ -9433,7 +9433,7 @@ async function testOpenCodeToolCallingAndAntiCheatingSuite(): Promise<void> {
     const pyScript = `
 import json, sys
 sys.path.insert(0, ${JSON.stringify(ML_DIR)})
-import colab_qwen30b_vllm_server as srv
+import tier_a_vllm_server as srv
 cases = json.loads(sys.argv[1])
 print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCalls"]) for c in cases]))
 `;
@@ -9455,7 +9455,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
   const gatewayUrl = `http://127.0.0.1:${port}`;
   const gateway = spawn(
     findPython(),
-    ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port)],
+    ["-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", String(port)],
     {
       cwd: ML_DIR,
       env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
@@ -10415,7 +10415,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
       const capPort = await getFreePort();
       const capGateway = spawn(
         findPython(),
-        ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(capPort), "--log-level", "warning"],
+        ["-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", String(capPort), "--log-level", "warning"],
         {
           cwd: ML_DIR,
           env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", MPP_MAX_NEW_TOKENS_CAP: "2048" },
@@ -10465,7 +10465,7 @@ async function testPullRequest4ReviewFixes(): Promise<void> {
   const gatewayUrl = `http://127.0.0.1:${port}`;
   const gateway = spawn(
     findPython(),
-    ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"],
+    ["-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"],
     {
       cwd: ML_DIR,
       env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
@@ -11667,7 +11667,7 @@ print("PY_V2_OK")
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",
@@ -11706,7 +11706,7 @@ print("PY_V2_OK")
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",
@@ -12060,7 +12060,7 @@ print("PY_V2_OK")
       [
         "-m",
         "uvicorn",
-        "colab_qwen30b_vllm_server:app",
+        "tier_a_vllm_server:app",
         "--host",
         "127.0.0.1",
         "--port",

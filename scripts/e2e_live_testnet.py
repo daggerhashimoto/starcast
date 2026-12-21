@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Replicable End-to-End Live GPU + Stellar Testnet Verification Suite for Starcast.
 
-Exercises every Starcast layer against a live Tier A GPU gateway (e.g. Colab L4 Qwen3-30B-A3B)
+Exercises every Starcast layer against a live Tier A GPU gateway (e.g. Colab L4 running
+Slot #3 Qwen3-30B-A3B, Slot #4 Qwen3-14B, or Slot #5 GLM-4.7-Flash)
 and a freshly deployed Stellar Testnet 3-contract stack (`scripts/deploy_testnet_stack.py`):
 
   Phases (`--phases all` or comma-separated subset):

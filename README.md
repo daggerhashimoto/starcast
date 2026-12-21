@@ -164,17 +164,17 @@ node dist/index.js stream --provider http://127.0.0.1:8090 --model deepseek-v3.2
 node dist/index.js proxy --provider http://127.0.0.1:8090 --model deepseek-v3.2 --budget 5 --port 8080
 ```
 
-#### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
+#### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_gpu_gateway.py`)
 
-Tier A gateways (`ml/colab_qwen30b_vllm_server.py` and `scripts/colab_qwen3_gateway.py`) include built-in presets for **Slot #3** (`Qwen/Qwen3-30B-A3B-Instruct-2507`, 48L, `d=2048`), **Slot #4** (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`, 40L, `d=5120`), and **Slot #5** (`zai-org/GLM-4.7-Flash` via `cyankiwi/GLM-4.7-Flash-AWQ-4bit`, 47L, `d=2048`, MLA-MoE with `--tool-call-parser glm47 --reasoning-parser glm45 --kv-cache-dtype fp8`), configurable via `MPP_MODEL_SLOT`, `MPP_MODEL_ID`, `MPP_NUM_LAYERS`, `MPP_D_MODEL`, `MPP_QUANT_SCHEME`, `MPP_WEIGHTS_ROOT`, `MPP_VOUCHER_VERSION` (`2` default, `1` legacy), and `MPP_NETWORK_PASSPHRASE`.
+Tier A gateways (`ml/tier_a_vllm_server.py` and `scripts/colab_gpu_gateway.py`) include built-in presets for **Slot #3** (`Qwen/Qwen3-30B-A3B-Instruct-2507`, 48L, `d=2048`), **Slot #4** (`huihui-ai/Huihui-Qwen3-14B-abliterated-v2`, 40L, `d=5120`), and **Slot #5** (`zai-org/GLM-4.7-Flash` via `cyankiwi/GLM-4.7-Flash-AWQ-4bit`, 47L, `d=2048`, MLA-MoE with `--tool-call-parser glm47 --reasoning-parser glm45 --kv-cache-dtype fp8`), configurable via `MPP_MODEL_SLOT`, `MPP_MODEL_ID`, `MPP_NUM_LAYERS`, `MPP_D_MODEL`, `MPP_QUANT_SCHEME`, `MPP_WEIGHTS_ROOT`, `MPP_VOUCHER_VERSION` (`2` default, `1` legacy), and `MPP_NETWORK_PASSPHRASE`.
 
 For standing Tier A Colab L4 sessions behind a Cloudflare Named Tunnel (`https://starcast-gateway.0ai.run`):
 
 ```bash
-python3 scripts/colab_qwen3_gateway.py up --model-slot 3
-python3 scripts/colab_qwen3_gateway.py up --model-slot 4
-python3 scripts/colab_qwen3_gateway.py up --model-slot 5 -s glm47flash
-python3 scripts/colab_qwen3_gateway.py stop
+python3 scripts/colab_gpu_gateway.py up --model-slot 3
+python3 scripts/colab_gpu_gateway.py up --model-slot 4
+python3 scripts/colab_gpu_gateway.py up --model-slot 5 -s glm47flash
+python3 scripts/colab_gpu_gateway.py stop
 ```
 
 ## Repository layout
@@ -186,7 +186,7 @@ contracts/
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers
 ml/
-  colab_qwen30b_vllm_server.py  Tier A vLLM Marlin MoE MPP streaming gateway (Slot #3/#4 + CPU mock mode)
+  tier_a_vllm_server.py         Tier A vLLM MPP streaming gateway (Slot #3/#4/#5 + CPU mock mode)
   bedrock_relay_server.py       Tier B (UNVERIFIED_RELAY) Amazon Bedrock ConverseStream multi-model relay
   bedrock_catalog.py            Curated eu-north-1 Bedrock model catalog & alias resolver (26 models)
   mpp_wire.py                   Shared v1 (120B) & v2 (184B) voucher, Ed25519, XDR, and STARCAST_RESP_V2 wire helpers
@@ -199,7 +199,7 @@ cli/                    Standalone `starcast` CLI (@stellar/stellar-sdk 17.4.0)
 web/                    Starcast chat, payment channels, reply receipts and settlement
 scripts/
   audit_wasm_no_floats.py       WASM binary parser enforcing 0 float types and 0 float opcodes
-  colab_qwen3_gateway.py        Colab L4 Qwen3 gateway provisioning and Named Tunnel supervisor
+  colab_gpu_gateway.py          Colab GPU gateway provisioning and Named Tunnel supervisor
   demo_mpp_streaming_testnet.py End-to-end Stellar Testnet honest + fraud-slashing runner
 docs/
   SPEC.md               Protocol, contract, and v1/v2 voucher specification

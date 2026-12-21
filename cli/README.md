@@ -9,7 +9,7 @@ npm install
 npm test
 ```
 
-`npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`). The vault suite brings its own contract, Coordinator, and gateways, and checks every message against `contracts/mpp-vault/testdata/vault-vectors.json`.
+`npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/tier_a_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`). The vault suite brings its own contract, Coordinator, and gateways, and checks every message against `contracts/mpp-vault/testdata/vault-vectors.json`.
 
 ## Commands
 

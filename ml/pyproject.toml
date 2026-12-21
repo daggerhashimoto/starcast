@@ -1,7 +1,7 @@
 [project]
 name = "starcast-ml"
 version = "0.1.0"
-description = "Starcast Qwen3-30B-A3B vLLM MPP streaming gateway and Protocol 25 BN254 Poseidon2 prover"
+description = "Starcast Tier A vLLM MPP streaming gateway and Protocol 25 BN254 Poseidon2 prover"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "fastapi>=0.115.0",

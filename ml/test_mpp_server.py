@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local CPU unit and integration test suite for the Starcast MPP streaming gateway
-(`ml/colab_qwen30b_vllm_server.py`) running in `MPP_MOCK_MODE=1`.
+(`ml/tier_a_vllm_server.py`) running in `MPP_MOCK_MODE=1`.
 
 Verifies:
   1. 120-byte `BTSR_MPP_VOUCH_1` voucher preimage layout (bit-exact with Soroban)
@@ -42,7 +42,7 @@ if str(ML_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient
 
-import colab_qwen30b_vllm_server as srv
+import tier_a_vllm_server as srv
 from poseidon2_bn254 import p2_leaf, verify_merkle_proof
 from test_vault_coordinator import run_gateway_lease_scenario, run_gateway_live_scenario
 
@@ -180,6 +180,9 @@ def parse_sse_events(
 
 
 def test_voucher_preimage_and_ed25519() -> None:
+    assert srv.Qwen30BMppRuntime is srv.TierAMppRuntime
+    assert isinstance(srv.runtime, srv.TierAMppRuntime)
+    assert srv.app.title == "Starcast Tier A vLLM MPP Streaming Provider"
     tr = bytes(range(32))
     rh = bytes(range(32, 64))
     preimage = srv.build_voucher_preimage(42, 7, 64, 64_000, tr, rh)
@@ -1938,9 +1941,9 @@ def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
     finally:
         srv.runtime.reconfigure(orig_cfg)
 
-    # 4. Verify scripts/colab_qwen3_gateway.py resolves Slot #4 preset and compiles generated scripts
-    gw_script = ML_DIR.parent / "scripts" / "colab_qwen3_gateway.py"
-    spec = importlib.util.spec_from_file_location("colab_qwen3_gateway_slot4", gw_script)
+    # 4. Verify scripts/colab_gpu_gateway.py resolves Slot #4 preset and compiles generated scripts
+    gw_script = ML_DIR.parent / "scripts" / "colab_gpu_gateway.py"
+    spec = importlib.util.spec_from_file_location("colab_gpu_gateway_slot4", gw_script)
     assert spec and spec.loader
     gw_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gw_mod)

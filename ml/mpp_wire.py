@@ -1,7 +1,7 @@
 """Shared Starcast MPP wire-protocol, security middleware, and cryptographic helpers.
 
 Pure Python (no numpy, torch, or vLLM dependencies) so lightweight relay gateways
-such as `bedrock_relay_server.py` stay bit-exact with `colab_qwen30b_vllm_server.py`,
+such as `bedrock_relay_server.py` stay bit-exact with `tier_a_vllm_server.py`,
 `cli/src/voucher.ts`, `contracts/mpp-stream-channel`, and `contracts/mpp-vault`.
 
 Vault lease admission and metering live here too, not in a module of their own: the Colab

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Provision, boot, and supervise the Starcast Qwen3-30B-A3B gateway on Google Colab.
+"""Provision, boot, and supervise the Starcast Tier A vLLM gateway on Google Colab.
 
 Automates the end-to-end Colab GPU workflow via `colab` CLI (`google-colab-cli`):
-  1. Provisions (or reuses) a Colab GPU runtime (default: NVIDIA L4, session `qwen30b`).
+  1. Provisions (or reuses) a Colab GPU runtime (default: NVIDIA L4, session `starcast-gpu`).
   2. Uploads `ml/mpp_wire.py`, `ml/poseidon2_bn254.py`, `ml/bs_vllm_ext.py`, and
-     `ml/colab_qwen30b_vllm_server.py`.
+     `ml/tier_a_vllm_server.py`.
   3. Installs pinned gateway deps + `vllm` via `uv` (falling back to `pip`) and a
      pinned, SHA-256-verified `cloudflared` binary.
-  4. Downloads `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` and atomically caches the
-     verified Slot #3 48x2048x2048 INT8 `q_proj` depth-17 BN254 Poseidon2 Merkle leaves.
-  5. Boots `vLLM` (with `--enable-auto-tool-choice --tool-call-parser hermes` and
-     configurable `--max-model-len`), `uvicorn colab_qwen30b_vllm_server:app`, and a
-     Cloudflare Named Tunnel (or ephemeral quick tunnel with `--quick-tunnel`), then
-     verifies `supports_tools=True` and the 48-layer GPU hook.
+  4. Downloads the selected slot preset model (Slot #3 Qwen3-30B-A3B, Slot #4 Qwen3-14B,
+     or Slot #5 GLM-4.7-Flash) and atomically caches its verified BN254 Poseidon2
+     Merkle leaves.
+  5. Boots `vLLM` (with `--enable-auto-tool-choice --tool-call-parser hermes` for
+     Slot #3/#4 and slot-specific parsers for Slot #5, plus configurable
+     `--max-model-len`), `uvicorn tier_a_vllm_server:app`, and a Cloudflare Named
+     Tunnel (or ephemeral quick tunnel with `--quick-tunnel`), then verifies
+     `supports_tools=True` and the GPU hook.
   6. Runs a 45-minute-cycle in-kernel supervisor loop across Colab's 60-minute proxy
      JWT rotation with bounded `vLLM`, `uvicorn`, and `cloudflared` recovery.
 
@@ -43,7 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ML_DIR = REPO_ROOT / "ml"
 
-DEFAULT_SESSION = "qwen30b"
+DEFAULT_SESSION = "starcast-gpu"
 DEFAULT_GPU = "L4"
 DEFAULT_TUNNEL_NAME = "starcast-gateway"
 DEFAULT_PUBLIC_URL = "https://starcast-gateway.0ai.run"
@@ -238,7 +240,7 @@ UPLOAD_FILES = (
     "mpp_wire.py",
     "poseidon2_bn254.py",
     "bs_vllm_ext.py",
-    "colab_qwen30b_vllm_server.py",
+    "tier_a_vllm_server.py",
 )
 
 _SESSION_MISSING_NEEDLES = (
@@ -1085,7 +1087,7 @@ assert ready, "vLLM failed to start:\\n" + open("/tmp/vllm.log", errors="ignore"
 
 with open("/tmp/uvicorn.log", "wb") as uf:
     uv_proc = subprocess.Popen(
-        ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
+        ["python3", "-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
         cwd="/content",
         env=gw_env,
         stdout=uf,
@@ -1369,7 +1371,7 @@ for tick in range(1, TICKS + 1):
         _stop_pidfile("uvicorn", grace_sec=5.0)
         with open("/tmp/uvicorn.log", "ab") as uf:
             up = subprocess.Popen(
-                ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
+                ["python3", "-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
                 cwd="/content", env=gw_env, stdout=uf, stderr=subprocess.STDOUT, start_new_session=True,
             )
         open(os.path.join(PID_DIR, "uvicorn.pid"), "w", encoding="utf-8").write(str(up.pid))
@@ -1465,7 +1467,7 @@ if os.path.exists(pfile):
                     break
     except Exception:
         pass
-subprocess.run(["pkill", "-f", "uvicorn colab_qwen30b_vllm_server:app"], check=False)
+subprocess.run(["pkill", "-f", "uvicorn tier_a_vllm_server:app"], check=False)
 time.sleep(1.0)
 
 gw_env = os.environ.copy()
@@ -1507,7 +1509,7 @@ if os.path.exists(VAULT_SEC_PATH):
 
 with open("/tmp/uvicorn.log", "wb") as uf:
     proc = subprocess.Popen(
-        ["python3", "-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
+        ["python3", "-m", "uvicorn", "tier_a_vllm_server:app", "--host", "127.0.0.1", "--port", "8787"],
         cwd="/content",
         env=gw_env,
         stdout=uf,
@@ -1608,7 +1610,7 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
     print(
         f"[supervisor] Supervising session `{args.session}` "
         f"({args.cycle_minutes} x {args.interval_sec}s per cycle; Ctrl+C detaches, "
-        f"`python3 scripts/colab_qwen3_gateway.py stop -s {args.session}` terminates VM).",
+        f"`python3 scripts/colab_gpu_gateway.py stop -s {args.session}` terminates VM).",
         flush=True,
     )
     try:
@@ -1767,7 +1769,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if args.no_supervise:
         print(
             "[done] Boot finished (`--no-supervise` set). Note: Colab may reclaim an IDLE kernel "
-            f"after ~25 minutes unless you run `python3 scripts/colab_qwen3_gateway.py supervise -s {args.session}`.",
+            f"after ~25 minutes unless you run `python3 scripts/colab_gpu_gateway.py supervise -s {args.session}`.",
             flush=True,
         )
         return 0
@@ -1977,7 +1979,7 @@ def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
         action=_TrackExplicitAction,
         choices=("gqa_qproj", "mla_shared_mlp"),
         default=os.environ.get("STARCAST_WEIGHT_PROBE_KIND", "gqa_qproj"),
-        help="OpML layer probe architecture (gqa_qproj for Qwen3, mla_shared_mlp for GLM-4.7-Flash MLA)",
+        help="OpML layer probe architecture (gqa_qproj for Slot #3/#4, mla_shared_mlp for Slot #5 GLM-4.7-Flash MLA)",
     )
     p.add_argument(
         "--enforce-eager",
@@ -2044,7 +2046,7 @@ def _add_supervisor_args(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Provision, boot, and supervise the Starcast Qwen3-30B-A3B gateway on Google Colab."
+        description="Provision, boot, and supervise the Starcast Tier A vLLM gateway (Slot #3 Qwen3-30B-A3B, Slot #4 Qwen3-14B, Slot #5 GLM-4.7-Flash) on Google Colab."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

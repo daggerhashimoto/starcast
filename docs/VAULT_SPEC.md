@@ -306,7 +306,7 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 | `POST /api/vault/prepare-withdraw` | Client Ed25519 sig | Freezes new leases briefly, asks online providers with open leases to return `STARCAST_VLT_RL1` release tickets (`<200ms` timeout per host), computes `max_withdraw_amount = vault.available_balance - sum(still_locked_leases)`, and returns a signed `STARCAST_VLT_WD1` ticket plus any remaining locked-lease countdowns. |
 | `GET /api/vault/{vault_id}/state` | Client Ed25519 sig | Returns live vault balance, active leases per provider, spent vs. leased breakdown, and withdrawable amount. |
 
-### Gateway Integration (`ml/colab_qwen30b_vllm_server.py` & `ml/bedrock_relay_server.py`)
+### Gateway Integration (`ml/tier_a_vllm_server.py` & `ml/bedrock_relay_server.py`)
 - Accept either existing `channel_id` (1-to-1 channel mode) **or** `vault_id + lease_ticket` (Unified Vault mode) on `POST /api/mpp/stream` and `POST /api/mpp/voucher`.
 - Track cumulative spend per `(vault_id, lease_id, client_ed25519_pk)` across **all** chats/streams served under that lease.
 - Expose `POST /api/mpp/lease/release` so the Lease Coordinator (or client) can request a signed `STARCAST_VLT_RL1` release ticket in `<50ms` when a chat idles or the user clicks Withdraw.
@@ -334,7 +334,7 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 | Stage | Scope | Deliverable & Verification |
 | :--- | :--- | :--- |
 | **Stage 1 — Contract** | `contracts/mpp-vault/` | Implement `mpp-vault`, exact wire preimages (`LS1`/`VC1`/`WD1`), dual-tier claims, `withdraw_instant` + `request_exit`/`finalize_exit`, `rotate_lease_signer`, `wasmi` metering tests, `clippy -D warnings`, and `audit_wasm_no_floats.py` (0 floats, `< 35 KiB`). |
-| **Stage 2 — Coordinator & Gateways** | `ml/vault_coordinator.py`, `ml/mpp_wire.py`, `ml/colab_qwen30b_vllm_server.py`, `ml/bedrock_relay_server.py` | Implement Lease Coordinator (SQLite persistence, on-chain `get_vault` check, `LS1`/`WD1` signing, `RL1` release handling) + dual-mode vault/channel acceptance on both Tier A & Tier B gateways + full cross-language parity tests. |
+| **Stage 2 — Coordinator & Gateways** | `ml/vault_coordinator.py`, `ml/mpp_wire.py`, `ml/tier_a_vllm_server.py`, `ml/bedrock_relay_server.py` | Implement Lease Coordinator (SQLite persistence, on-chain `get_vault` check, `LS1`/`WD1` signing, `RL1` release handling) + dual-mode vault/channel acceptance on both Tier A & Tier B gateways + full cross-language parity tests. |
 | **Stage 3 — CLI & Local Proxy** | `cli/src/vault.ts`, `stellar.ts`, `proxy.ts`, `index.ts` | Add `starcast vault` subcommands and `--vault` mode in `starcast proxy` with automatic silent lease renewal, multi-host routing, and instant withdraw. |
 | **Stage 4 — Web Chat UX** | `web/src/lib/vault.ts`, `useVault.ts`, `TopInstrumentBar.tsx`, `useChats.ts`, `FirstMessage.tsx` | Switch Web chat default to Unified Vault in header (unlimited 0-tx chats, seamless Tier A/B model switching, 1-click Top Up / Withdraw, Playwright UI test suite). |
 | **Stage 5 — Admin Control Plane** | `../starcast-admin` | Add Unified Vaults & Active Leases inspector, Lease Coordinator health/key-rotation panel, and vault CLI command generator. |

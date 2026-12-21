@@ -1,6 +1,6 @@
 /**
  * HTTP 402 + SSE Streaming + Off-Chain Ed25519 Voucher client for Starcast MPP Providers
- * (`ml/colab_qwen30b_vllm_server.py`, aligned with `docs/SPEC.md`).
+ * (`ml/tier_a_vllm_server.py`, aligned with `docs/SPEC.md`).
  */
 
 import type { Keypair } from "@stellar/stellar-sdk";

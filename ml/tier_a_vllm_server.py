@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Starcast MPP streaming gateway for Qwen3-30B-A3B-Instruct-2507 (vLLM Marlin MoE).
+"""Starcast Tier A MPP streaming gateway (vLLM, multi-model slots).
 
 Architecture:
-  - Serving engine : vLLM 0.35.0 on NVIDIA L4 (`stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ`,
-                     30.5B total / 3.3B active MoE, FlashAttention + Marlin INT4 CUDA kernels,
-                     50-81 tok/s live streaming, direct Instruct without `<think>` bloat,
-                     up to 2,048 streamed tokens per turn).
-  - Verifiability  : Stellar Protocol 25 native BN254 `Poseidon2` (`opml-judge` v2 Model Slot 3:
-                     48 layers, d_model=2048, 98,304 `q_proj[:2048]` INT8 rows, depth-17 tree,
+  - Serving engine : vLLM 0.35+ on NVIDIA L4 with built-in OpML model-slot presets
+                     (Slot #3 Qwen3-30B-A3B MoE, Slot #4 Qwen3-14B dense,
+                     Slot #5 GLM-4.7-Flash MLA-MoE), configurable via `MPP_*` env vars.
+  - Verifiability  : Stellar Protocol 25 native BN254 `Poseidon2` (`opml-judge` v2),
+                     caching and proving INT8 `q_proj[:d_model]` rows across every layer
+                     (e.g. Slot #3 48 layers, d_model=2048, 98,304 rows, depth-17 tree,
                      canonical root `1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87`).
   - Payments       : Stellar Protocol 30 ("Bell") MPP one-way payment channels (`HTTP 402`,
-                     live SSE token streaming, off-chain 120-byte `BTSR_MPP_VOUCH_1` Ed25519
-                     cumulative vouchers verified at 0 gas/token, bait-and-switch dispute bundles).
-  - Local CPU test : Set `MPP_MOCK_MODE=1` to run deterministic 48-layer Slot #3 mock streaming
-                     with genuine depth-17/6/11 BN254 Poseidon2 proofs and real Ed25519 checks.
+                     live SSE token streaming, off-chain Ed25519 cumulative vouchers
+                     verified at 0 gas/token, bait-and-switch dispute bundles).
+  - Local CPU test : Set `MPP_MOCK_MODE=1` to run deterministic mock streaming for the
+                     selected slot with genuine BN254 Poseidon2 proofs and real Ed25519 checks.
 """
 
 from __future__ import annotations
@@ -99,7 +99,7 @@ from mpp_wire import (
 )
 
 # ---------------------------------------------------------------------------
-# Configurable Tier A Model Slots (Slot #3 Qwen3-30B-A3B & Slot #4 Qwen3-14B)
+# Configurable Tier A Model Slots (Slot #3 Qwen3-30B-A3B, Slot #4 Qwen3-14B, Slot #5 GLM-4.7-Flash)
 # ---------------------------------------------------------------------------
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -569,7 +569,7 @@ def _prepare_messages_for_template(messages: List[Dict[str, Any]]) -> List[Dict[
     return prepared
 
 
-class Qwen30BMppRuntime:
+class TierAMppRuntime:
     def __init__(self, model_cfg: Optional[TierAModelConfig] = None) -> None:
         cfg = model_cfg or DEFAULT_MODEL_CFG
         self.ready = False
@@ -795,7 +795,7 @@ class Qwen30BMppRuntime:
         self.startup_sec = time.monotonic() - t0
         self.ready = True
         print(
-            f"[starcast-qwen30b] READY in {self.startup_sec:.2f}s | slot={self.model_slot} | "
+            f"[starcast-tier-a] READY in {self.startup_sec:.2f}s | slot={self.model_slot} | "
             f"{self.num_layers}L d={self.d_model} | root={self.model_weights_root} | cap={_max_new_tokens_cap()} tok | "
             f"max_model_len={self.effective_max_model_len()} | tools={'yes' if tools_ok else 'no'} | vLLM={VLLM_BASE_URL} | ed25519={_ED25519_BACKEND}",
             flush=True,
@@ -1153,7 +1153,10 @@ class Qwen30BMppRuntime:
         }
 
 
-runtime = Qwen30BMppRuntime()
+# Backward-compatible alias for existing imports.
+Qwen30BMppRuntime = TierAMppRuntime
+
+runtime = TierAMppRuntime()
 
 
 # ---------------------------------------------------------------------------
@@ -1285,7 +1288,7 @@ async def lifespan(_app: FastAPI):
         runtime.shutdown()
 
 
-app = FastAPI(title="Starcast Qwen3-30B-A3B vLLM MPP Streaming Provider", lifespan=lifespan)
+app = FastAPI(title="Starcast Tier A vLLM MPP Streaming Provider", lifespan=lifespan)
 app.add_middleware(MaxBodySizeMiddleware)
 app.add_middleware(CORSMiddleware, **cors_middleware_kwargs())
 
@@ -1797,7 +1800,7 @@ def _is_vllm_context_overflow(status_code: int, body: str) -> bool:
 @app.post("/api/mpp/stream")
 async def mpp_stream(req: MppStreamRequest):
     if not runtime.ready:
-        raise HTTPException(503, "Qwen3-30B-A3B MPP server is still starting")
+        raise HTTPException(503, "Tier A MPP server is still starting")
 
     max_tokens_cap = _max_new_tokens_cap()
     if req.max_new_tokens > max_tokens_cap:
@@ -2160,7 +2163,7 @@ async def mpp_stream(req: MppStreamRequest):
                             if "--tool-call-parser" in err_body:
                                 runtime.tools_confirmed = False  # vLLM was restarted without the flags
                             print(
-                                f"[starcast-qwen30b] vLLM upstream error status={status_code}: {err_body[:400]}",
+                                f"[starcast-tier-a] vLLM upstream error status={status_code}: {err_body[:400]}",
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -2439,7 +2442,7 @@ async def mpp_stream(req: MppStreamRequest):
             yield _format_sse("receipt", receipt_payload)
 
         except Exception as exc:
-            print(f"[starcast-qwen30b] Unhandled stream error sid={stream_id}: {exc}", file=sys.stderr, flush=True)
+            print(f"[starcast-tier-a] Unhandled stream error sid={stream_id}: {exc}", file=sys.stderr, flush=True)
             yield _format_sse(
                 "error",
                 {

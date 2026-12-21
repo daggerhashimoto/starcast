@@ -126,7 +126,7 @@ Only one dispute can run at a time, so a challenger working with the worker coul
 
 > **Verifier scope note:** Single-row verification proves exact integer matmul correctness `W_L[row] · x_L == y_L[row]` for the committed per-layer inputs and outputs; full end-to-end prompt-to-response and cross-layer attention/MLP continuity remain off-chain / future-work extensions beyond Soroban's single-tx WASM budget.
 
-## HTTP 402 and SSE gateway (`ml/colab_qwen30b_vllm_server.py`)
+## HTTP 402 and SSE gateway (`ml/tier_a_vllm_server.py`)
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
