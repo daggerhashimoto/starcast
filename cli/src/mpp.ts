@@ -195,6 +195,9 @@ export interface MppToolDefinition {
   };
 }
 
+/** Values that Tier B relays accept in `reasoning_effort`. */
+export type MppReasoningEffort = "low" | "medium" | "high" | "max";
+
 export type MppToolChoice =
   | "auto"
   | "none"
@@ -291,6 +294,7 @@ interface MppStreamCommonParams {
   temperature?: number;
   topP?: number;
   stop?: string | string[];
+  reasoningEffort?: MppReasoningEffort;
   clientEd25519PkHex: string;
   pricePerTokenStroops: number;
   maxNewTokens: number;
@@ -766,6 +770,7 @@ export async function streamMppInference(
   if (params.temperature !== undefined) body.temperature = params.temperature;
   if (params.topP !== undefined) body.top_p = params.topP;
   if (params.stop !== undefined) body.stop = params.stop;
+  if (params.reasoningEffort !== undefined) body.reasoning_effort = params.reasoningEffort;
   if (params.fraudLayer !== undefined) body.fraud_layer = params.fraudLayer;
   if (params.fraudRow !== undefined) body.fraud_row = params.fraudRow;
   if (params.fraudDeltaQ10 !== undefined) body.fraud_delta_q10 = params.fraudDeltaQ10;
