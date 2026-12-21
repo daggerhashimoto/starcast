@@ -53,8 +53,27 @@
   gap: 0.39em;
   color: #f5f8f7;
 }
+.sc-sidebar-top .sc-brand {
+  order: -1;
+  min-width: 32px;
+  min-height: 34px;
+}
 .sc-sidebar-top .sc-brand:disabled {
   opacity: 1;
+}
+.sc-sidebar-top .sc-skip-chat {
+  min-height: 34px;
+  padding-inline: 12px;
+  background: #17251f;
+  color: var(--mint);
+}
+.sc-skip-chat:not(:focus) {
+  position: absolute;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+.sc-skip-chat:focus + .sc-brand span {
+  display: none;
 }
 .sc-sidebar-top .sc-star,
 .sc-drawer .sc-star {
@@ -73,7 +92,7 @@
   gap: 2px;
   margin: clamp(9px, 1.6dvh, 21px) 0 clamp(17px, 3.3dvh, 32px);
 }
-.sc-sidebar-tools > :is(button, label),
+.sc-sidebar-tools > :is(button, .sc-search),
 .sc-chat-nav .sc-panel-link {
   justify-content: flex-start;
   min-height: var(--item);
@@ -87,7 +106,7 @@
   color: #dce6e3;
   white-space: nowrap;
 }
-.sc-sidebar-tools > :is(button, label) .sc-icon {
+.sc-sidebar-tools > :is(button, .sc-search) .sc-icon {
   width: 18px;
   height: 18px;
   color: #c0cec9;
@@ -108,6 +127,9 @@
   letter-spacing: -0.03em;
   margin-left: auto;
 }
+.sc-start-chat kbd::before {
+  content: attr(data-keys);
+}
 .sc-start-chat kbd {
   color: #adbfba;
 }
@@ -120,12 +142,27 @@
     background-color 0.18s,
     box-shadow 0.18s;
 }
+.sc-search label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  gap: 11px;
+}
 .sc-sidebar-tools .sc-search input[type="search"] {
+  height: 100%;
   min-width: 0;
   flex: 1;
   outline: 0;
   font: inherit;
   color: inherit;
+}
+.sc-sidebar-tools input::-webkit-search-cancel-button {
+  display: none;
+}
+.sc-sidebar-tools .sc-search .sc-icon-button {
+  margin-right: -6px;
 }
 .sc-sidebar-tools input::placeholder {
   color: #dce6e3;
@@ -145,14 +182,39 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+  padding-bottom: 16px;
+  scroll-padding-block: 6px 16px;
+  mask-image: linear-gradient(#000 calc(100% - 16px), transparent);
 }
 .sc-chat-scroll :focus-visible {
   outline-offset: -2px;
 }
+.sc-empty-chats {
+  padding: 6px 11px 10px;
+}
+.sc-empty-chats strong {
+  color: var(--main);
+  font-weight: 490;
+}
+.sc-empty-chats p {
+  margin-top: 4px;
+  color: var(--secondary);
+  font-size: max(12px, 0.9em);
+  line-height: 1.5;
+}
+.sc-chat-nav .sc-storage-link {
+  min-height: var(--item);
+  padding-inline: 12px;
+  gap: 12px;
+  border-radius: 7px;
+}
+.sc-history + .sc-storage-link {
+  margin-top: 6px;
+}
 .sc-chat-nav .sc-history + .sc-history {
   margin-top: clamp(14px, 2.65dvh, 26px);
 }
-.sc-chat-nav .sc-history > h3 {
+.sc-chat-nav .sc-history-label {
   display: flex;
   align-items: center;
   min-height: 26px;
@@ -193,21 +255,67 @@
 .sc-chat-nav .sc-conversation-name small {
   max-width: 100%;
 }
-.sc-chat-nav .sc-conversation-actions {
-  gap: 0;
+.sc-conversation-actions {
+  align-self: center;
+  color: var(--secondary);
+}
+.sc-conversation-actions[aria-expanded="true"] {
+  color: var(--mint);
+}
+.sc-chat-nav .sc-conversation:has(.sc-row-tools) {
+  background-color: #17221f;
+}
+.sc-chat-nav .sc-conversation form,
+.sc-delete-chat {
+  width: 100%;
+  padding: 6px 1px 0 6px;
 }
 .sc-chat-nav .sc-conversation form input {
-  min-width: 0;
-  flex: 1;
-  padding-inline: 5px;
-  outline-offset: 0;
+  display: block;
+  width: 100%;
+  height: 36px;
+  font: inherit;
+  padding: 0 8px;
+  background: #080f0e;
+  border: 1px solid var(--mint);
+  border-radius: 5px;
 }
-.sc-chat-nav .sc-delete-chat {
-  min-height: var(--item);
-  margin-left: 11px;
+.sc-chat-nav .sc-conversation form input:focus-visible {
+  outline: none;
+}
+.sc-delete-chat {
+  padding-top: 0;
+}
+.sc-delete-chat p {
+  padding: 0 5px 4px;
+  color: var(--main);
+}
+.sc-row-tools {
+  flex-basis: 100%;
+  display: flex;
+  gap: 4px;
+  padding: 2px 0 4px;
+}
+.sc-conversation > .sc-row-tools {
+  padding-left: 5px;
+}
+.sc-row-tools button {
+  flex: 1;
+  min-height: 34px;
+  gap: 6px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 470;
+}
+.sc-row-tools .sc-danger {
+  color: var(--negative);
+}
+.sc-row-tools .sc-cancel {
+  background: #a5dbc410;
 }
 .sc-chat-nav .sc-settings-links {
-  padding-block: 4px 12px;
+  border-top: 1px solid #dcfff110;
+  padding-block: 8px 10px;
 }
 .sc-chat-nav .sc-panel-link {
   min-height: calc(var(--item) - 2px);
@@ -219,24 +327,28 @@
   display: none;
 }
 .sc-account {
-  --bottom: calc(clamp(15px, 2.2dvh, 25px) + env(safe-area-inset-bottom));
-  position: relative;
   border-top: 1px solid var(--line);
-  padding: clamp(13px, 1.94dvh, 20px) 8px var(--bottom);
+  padding: 7px 0 calc(10px + env(safe-area-inset-bottom));
   font-size: 0.98em;
   font-weight: 494;
   line-height: 1.36;
 }
-.sc-account-wallet {
+.sc-account button {
   width: 100%;
-  gap: 11px;
   justify-content: flex-start;
-  align-items: flex-start;
   min-height: 38px;
+  gap: 11px;
+  border-radius: 7px;
+  padding: 0 11px;
 }
-.sc-account-wallet > span {
-  width: 35px;
-  height: 35px;
+.sc-account .sc-account-wallet {
+  min-height: 46px;
+  padding-left: 5px;
+  gap: 5px;
+}
+.sc-account-wallet .sc-account-icon {
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
   align-self: center;
@@ -248,32 +360,33 @@
     0 3px 4px #0002;
   color: #dbede6;
 }
-.sc-account-wallet > .sc-icon {
+.sc-account button > .sc-icon {
   align-self: center;
   margin-left: auto;
   color: var(--secondary);
 }
 .sc-account .sc-network {
-  position: absolute;
-  left: 54px;
-  bottom: var(--bottom);
-  min-height: 17px;
-  font-size: 0.86em;
-  font-weight: 413;
-  color: #a9b9b3;
-  gap: 7px;
+  font-size: max(12px, 0.91em);
+  font-weight: 428;
+  color: var(--secondary);
 }
 .sc-account .sc-led {
-  width: 5px;
-  height: 5px;
+  margin-inline: 6px;
+  width: 6px;
+  height: 6px;
+}
+.sc-chat-nav :is(.sc-panel-link, .sc-account button)[aria-expanded="true"] {
+  background-color: #98f7d50d;
+  color: var(--mint);
 }
 @media (hover: hover) {
-  .sc-chat-nav :is(.sc-panel-link, .sc-search, .sc-sidebar-tools button):hover {
+  .sc-chat-nav :is(.sc-panel-link, .sc-search, .sc-sidebar-tools button, .sc-account button):hover,
+  .sc-row-tools button:enabled:hover {
     background-color: #9ff9df0b;
   }
   .sc-chat-nav
     .sc-conversation:not(.is-selected, :hover, :focus-within)
-    .sc-conversation-actions:not(:has([aria-expanded="true"])) {
+    .sc-conversation-actions[aria-expanded="false"] {
     opacity: 0;
   }
 }
@@ -352,44 +465,55 @@
     min-height: 34px;
   }
   .sc-account {
-    --bottom: calc(10px + env(safe-area-inset-bottom));
-    padding-top: 10px;
+    padding-block: 4px calc(5px + env(safe-area-inset-bottom));
   }
 }
-@media (max-height: 500px) {
+@media (max-height: 600px) {
   .sc-chat-nav .sc-chat-scroll {
     flex: none;
     min-height: 0;
     overflow: visible;
+    mask-image: none;
   }
 }
-/* With the software keyboard up, use one continuous scroll area. */
-@container (height < 460px) {
+/* On short screens and with the keyboard up, avoid a one-row history scroller. */
+@container (height < 610px) {
   .sc-drawer .sc-chat-scroll {
     flex: none;
     min-height: 0;
     overflow: visible;
+    mask-image: none;
   }
 }
 @media (700px <= width < 880px) {
-  .sc-chat-nav .sc-history > h3,
+  .sc-chat-nav .sc-history-label,
   .sc-chat-nav .sc-history:not(.is-filtered) .sc-conversation-name {
     padding-left: 8px;
   }
   .sc-chat-nav .sc-reminder {
     margin-inline: 8px;
   }
-  .sc-chat-nav .sc-conversation-actions button {
-    width: 24px;
+}
+@media (pointer: coarse), (width < 700px) {
+  .sc-drawer .sc-chat-nav .sc-panel-link,
+  .sc-chat-nav .sc-account button,
+  .sc-chat-nav .sc-row-tools button,
+  .sc-chat-nav .sc-conversation .sc-conversation-name,
+  .sc-chat-nav .sc-conversation-actions {
+    min-height: 44px;
   }
-  .sc-chat-nav .sc-conversation-actions button::before {
-    min-width: 0;
+  .sc-chat-nav .sc-conversation-actions {
+    width: 44px;
+  }
+  .sc-chat-nav .sc-conversation form input {
+    height: 44px;
+    font-size: 16px;
   }
 }
 @media (hover: none) {
   .sc-chat-nav
     .sc-conversation:not(.is-selected, :focus-within)
-    .sc-conversation-actions:not(:has([aria-expanded="true"])) {
+    .sc-conversation-actions[aria-expanded="false"] {
     opacity: 0.66;
   }
 }

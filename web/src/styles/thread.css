@@ -125,6 +125,7 @@
   font-size: 0.98em;
 }
 .sc-top-up {
+  min-height: 34px;
   font-size: inherit;
   color: #c2d1cc;
 }
@@ -812,8 +813,9 @@
 .sc-send-icon:enabled:hover .sc-icon {
   translate: 0 -2px;
 }
-.sc-send-icon:disabled .sc-icon {
-  opacity: 0.8;
+.sc-chat-foot .sc-send-icon:disabled:not(:has(.sc-spin)) {
+  opacity: 0.58;
+  box-shadow: none;
 }
 .sc-chat-foot .sc-terms {
   min-height: 36px;
@@ -1031,12 +1033,15 @@
   }
   .sc-app .sc-chat-foot .sc-writing textarea {
     font-size: 16px;
-    line-height: 1.44;
-    min-height: 1.44em;
+    line-height: 1.5;
+    min-height: 1.5em;
   }
   .sc-chat-foot .sc-options button {
     font-size: 12.25px;
     gap: 7px;
+  }
+  .sc-chat-foot .sc-options button:last-child {
+    min-width: 36px;
   }
   .sc-chat-foot :is(.sc-send, .sc-stop) {
     min-height: 37px;

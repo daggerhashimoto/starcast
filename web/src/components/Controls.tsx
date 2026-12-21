@@ -276,14 +276,22 @@ export function PanelLink({
   children,
   onClick,
   detail,
+  expanded,
 }: {
   icon: IconName;
   children: ReactNode;
   onClick: () => void;
   detail?: ReactNode;
+  expanded?: boolean;
 }) {
   return (
-    <button type="button" className="sc-panel-link" onClick={onClick}>
+    <button
+      type="button"
+      className="sc-panel-link"
+      aria-expanded={expanded}
+      aria-haspopup={expanded === undefined ? undefined : "dialog"}
+      onClick={onClick}
+    >
       <Icon name={icon} size={17} />
       {children}
       <span>{detail}</span>

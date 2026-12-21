@@ -366,25 +366,44 @@
   display: grid;
   gap: 6px;
 }
-.sc-prompt-list button {
-  text-align: left;
+.sc-prompt-row {
+  position: relative;
   padding: 14px;
-  justify-content: flex-start;
-  align-items: flex-start;
-  gap: 13px;
   font-size: 13px;
   color: var(--secondary);
   border-radius: 8px;
 }
-.sc-prompt-list button:hover,
-.sc-prompt-list button[aria-pressed="true"] {
+.sc-prompt-row button {
+  display: flex;
+  min-height: 24px;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 13px;
+  width: 100%;
+  margin-bottom: 5px;
+}
+.sc-prompt-row button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+.sc-prompt-row > span {
+  display: block;
+  margin-left: 32px;
+}
+.sc-prompt-row:is(:hover, :has([aria-pressed="true"])) {
   background: #8bffdc0d;
 }
+.sc-prompt-row:has(:focus-visible) {
+  outline: 2px solid var(--mint);
+  outline-offset: -2px;
+}
+.sc-prompt-row button:focus-visible {
+  outline: none;
+}
 .sc-prompt-list strong {
-  display: block;
   font-size: 14px;
   color: var(--main);
-  margin-bottom: 5px;
 }
 .sc-quote {
   border: 1px solid #c2f0e120;
@@ -805,7 +824,7 @@
 .sc-command-list:empty {
   display: none;
 }
-.sc-history > h3 {
+.sc-history-label {
   font-size: 15px;
   margin-bottom: 9px;
 }
@@ -826,7 +845,7 @@
 .sc-history.is-filtered .sc-conversation:is(.is-selected, :hover) {
   box-shadow: inset 0 0 0 1px #a6ffdf4a;
 }
-.sc-history.is-filtered h3 span {
+.sc-history.is-filtered .sc-history-label span {
   font-weight: 410;
 }
 .sc-history.is-filtered .sc-conversation-name {
@@ -856,6 +875,7 @@
 }
 .sc-conversation {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   min-height: 64px;
   padding-right: 5px;
@@ -902,23 +922,6 @@
 }
 .sc-conversation-name small:not(.sc-mint) {
   color: var(--secondary);
-}
-.sc-conversation-actions,
-.sc-conversation form {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.sc-conversation form {
-  width: 100%;
-  padding-left: 7px;
-}
-.sc-delete-chat {
-  gap: 18px;
-  margin-left: 13px;
-}
-.sc-delete-chat .sc-danger {
-  color: var(--negative);
 }
 .sc-wallet-balance {
   background: #0c1715 url(/starcast/arc.png) right -35px bottom -70px/445px auto no-repeat;
@@ -1404,9 +1407,6 @@
   }
   .sc-choices button {
     font-size: 12.5px;
-  }
-  .sc-history .sc-conversation-actions button {
-    width: 38px;
   }
   .sc-history > p {
     margin-bottom: 12px;

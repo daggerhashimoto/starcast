@@ -153,7 +153,7 @@ test("phone layout, keyboard, drafts, chat search, rename and switching", async 
     .click();
   assert.equal(await input(page).inputValue(), "Can I keep using the same deposit?");
   assert.equal(gateway.streams.length, 1);
-  await button(page, "Wallet menu").click();
+  await button(page, "Testnet · Wallet menu").click();
   await dialog(page).getByText("Wallet changes locked").waitFor();
   assert.equal(await button(dialog(page), "New session key").count(), 0);
   assert.ok(await button(dialog(page), "Freighter").isDisabled());
@@ -452,8 +452,7 @@ test("Starcast catalog prices are labeled and cannot enable checkout while the p
   const { DEFAULT_OPML_WORKER_URL } = await server.loadModule("/src/config/contracts.ts");
   await page.route(DEFAULT_OPML_WORKER_URL + "/**", (route) => route.abort());
   await page.goto(server.origin);
-  await button(page, "Rate unavailable").waitFor();
-  await button(page, "Models & pricing").click();
+  await button(page, "View pricing").click();
   const pane = page.getByRole("region", { name: "Models & pricing" });
   assert.equal(await pane.getByText("Offline · List price").count(), 2);
   assert.equal(await pane.getByText("$25.00", { exact: true }).count(), 2);
@@ -631,8 +630,28 @@ test("a provider without a valid quote stays unavailable until retry restores pr
   await button(pricing, "Choose provider").waitFor();
   await button(page, "Chat").click();
   await page.unroute("**/api/mpp/info");
-  await button(page, "Retry connection").click();
+  const checking = Promise.withResolvers();
+  let probes = 0;
+  await page.route("**/api/mpp/info", async (route) => {
+    probes++;
+    await checking.promise;
+    await route.continue();
+  });
+  const retry = button(page, "Retry connection");
+  try {
+    await retry.click();
+    await page.getByText("Checking connection…").waitFor();
+    assert.ok(await retry.isDisabled());
+    await retry.press("Enter");
+    await input(page).press("Enter");
+    assert.ok(await button(page, "Review cost").isDisabled());
+    assert.equal(await dialog(page).count(), 0);
+    assert.equal(await input(page).inputValue(), "Keep this draft while pricing is unavailable.");
+  } finally {
+    checking.resolve();
+  }
   await button(page, "Review cost").click();
+  assert.equal(probes, 1);
   await dialog(page).getByText("0.0512 XLM").waitFor();
   await dialog(page).getByText("Keep this draft while pricing is unavailable.").waitFor();
   assert.equal(server.state.challenges.length, 0);
@@ -939,6 +958,102 @@ test("first send docks the chat beside the sidebar while the channel opens", asy
   assert.equal(server.state.challenges.length, 1);
   assert.equal((await ledger(page)).opens, 1);
   await fits(page);
+});
+
+test("sidebar search, rename and delete preserve focus and protect open channels", async (t) => {
+  const page = await visit(t);
+  for (const draft of ["First saved draft", "Second saved draft"]) {
+    await input(page).fill(draft);
+    await page.keyboard.press("Control+Shift+o");
+  }
+  await send(page, "A funded conversation");
+  await received(page);
+  const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+  const row = (text) => sidebar.locator(".sc-conversation").filter({ hasText: text });
+  const active = sidebar.locator(".sc-conversation:has([aria-current])");
+  const first = row("First saved draft");
+  const second = row("Second saved draft");
+  const skip = button(sidebar, "Skip to chat");
+  await skip.focus();
+  await page.keyboard.press("Enter");
+  assert.ok(await input(page).evaluate((el) => el === document.activeElement));
+  await button(active, "Chat actions").click();
+  await button(active, "Rename chat").waitFor();
+  assert.equal(await button(active, "Delete chat").count(), 0);
+  // One press should work even when dismissing the row above shrinks the list.
+  await button(second, "Chat actions").click();
+  await button(second, "Rename chat").click();
+  const name = sidebar.getByRole("textbox", { name: "Conversation title" });
+  assert.ok(await name.evaluate((el) => el.selectionEnd - el.selectionStart === el.value.length));
+  await name.fill(" ");
+  assert.ok(await button(sidebar, "Save name").isDisabled());
+  await name.press("Escape");
+  await second.locator(".sc-conversation-actions:focus").waitFor();
+  const search = sidebar.getByRole("searchbox");
+  await search.fill("saved");
+  await search.press("ArrowDown");
+  await second.locator(".sc-conversation-name:focus").waitFor();
+  await page.keyboard.press("End");
+  await first.locator(".sc-conversation-name:focus").waitFor();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowUp");
+  assert.ok(await search.evaluate((el) => el === document.activeElement));
+  await button(sidebar, "Clear search").click();
+  assert.equal(await search.inputValue(), "");
+  await button(second, "Chat actions").click();
+  await button(second, "Delete chat").click();
+  assert.ok(await button(second, "Cancel").evaluate((el) => el === document.activeElement));
+  await page.keyboard.press("Escape");
+  await second.locator(".sc-conversation-actions:focus").waitFor();
+  await button(second, "Chat actions").click();
+  await button(second, "Delete chat").click();
+  await button(second, "Confirm delete").click();
+  await first.locator(".sc-conversation-name:focus").waitFor();
+  assert.equal(await second.count(), 0);
+  assert.equal(await active.count(), 1);
+  assert.equal((await ledger(page)).opens, 1);
+});
+
+test("clearing search reveals the field on short screens and rotation keeps one history", async (t) => {
+  const page = await visit(t);
+  for (let i = 0; i < 8; i++) {
+    await input(page).fill(`Saved draft ${i}`);
+    await page.keyboard.press("Control+Shift+o");
+  }
+  await send(page, "A conversation with drafts");
+  await received(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button(page, "Open chats and navigation").click();
+  const draft = dialog(page).locator(".sc-conversation").filter({ hasText: "Saved draft 7" });
+  await button(draft, "Chat actions").click();
+  await button(dialog(page), "Rename chat").click();
+  await page.setViewportSize({ width: 390, height: 418 });
+  await page.waitForFunction(() => {
+    const controls = document.querySelector(".sc-conversation form")?.getBoundingClientRect();
+    return controls && controls.top >= 0 && controls.bottom <= innerHeight;
+  });
+  await page.keyboard.press("Escape");
+  const search = page.getByRole("searchbox");
+  await search.fill("Saved draft");
+  await search.press("ArrowDown");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Escape");
+  assert.equal(await search.inputValue(), "");
+  assert.ok(
+    await search.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return el === document.activeElement && el === document.elementFromPoint(r.x + 5, r.y + 5);
+    }),
+  );
+  await search.fill("Saved draft 4");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await button(dialog(page), "Collapse sidebar").waitFor();
+  assert.equal(await search.count(), 1);
+  assert.equal(await search.inputValue(), "Saved draft 4");
+  await search.press("Enter");
+  await page.locator(".sc-home").waitFor();
+  assert.equal(await input(page).inputValue(), "Saved draft 4");
+  assert.equal(server.state.streams.length, 1);
 });
 
 test("the welcome screen opens the same left drawer on desktop and phone without leaving Orbit", async (t) => {
@@ -2226,6 +2341,13 @@ test("zero-receipt channel can recover funds via emergency refund", async (t) =>
   await button(dialog(page), "Claim emergency refund").click();
   await page.getByText(/This channel expired and was refunded/).waitFor();
   await page.getByText("Refunded", { exact: true }).waitFor();
+  await button(page, "Skip to chat").press("Enter");
+  assert.ok(await page.getByRole("log").evaluate((el) => el === document.activeElement));
+  await button(page, "Start new chat").click();
+  await input(page).waitFor();
+  assert.equal(await button(page, "Resume chat").count(), 0);
+  await button(page, "Open chats").click();
+  await dialog(page).getByText(/Refunded/).waitFor();
 });
 
 test("top_up sends client_ed25519_pk_hex and clears syncPending cleanly on HTTP 404", async (t) => {

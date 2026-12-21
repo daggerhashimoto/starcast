@@ -1,8 +1,7 @@
 import { useRef } from "react";
-import type { ChatController } from "../../lib/useChats";
+import { channelBalance, hasOpenChannel, type ChatController } from "../../lib/useChats";
 import { amount, Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
-import { channelBalance } from "../../lib/useChats";
 import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
 import { Orbit } from "./Orbit";
@@ -23,7 +22,7 @@ export function Home({
   onDepart: (entry: HTMLDivElement) => void;
 }) {
   const editor = useDraftActions(chat);
-  const open = chat.chats.filter((c) => c.channel && !c.settlement?.result);
+  const open = chat.chats.filter(hasOpenChannel);
   const entry = useRef<HTMLDivElement>(null);
   return (
     <section
@@ -90,6 +89,7 @@ export function Home({
               </div>
             ) : (
               !offline &&
+              !chat.checking &&
               !chat.slotMismatch &&
               !chat.current.error &&
               !chat.current.draft && (

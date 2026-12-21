@@ -113,14 +113,14 @@ function Balance({ value }: { value: bigint }) {
 
 function Assistant({ working = false, modelLabel }: { working?: boolean; modelLabel: string }) {
   return (
-    <h3
+    <h2
       className={`sc-assistant${working ? " is-working" : ""}`}
       aria-label={`Starcast · ${modelLabel}`}
       title={modelLabel}
     >
       <Star size={24} />
       <span>Starcast</span> <span className="sr-only">{modelLabel}</span>
-    </h3>
+    </h2>
   );
 }
 
@@ -397,12 +397,14 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   return (
     <button
       className="sc-channel-key"
-      aria-label={`This chat cost ${xlm(cost)} XLM`}
       title="Paid from your vault"
+      aria-haspopup="dialog"
+      aria-expanded={nav.panel === "vault"}
       onClick={() => nav.show("vault")}
     >
       <Icon name="credits" size={18} />
-      <span className="sc-bar-meter">
+      <span className="sr-only">This chat cost {xlm(cost)} XLM · </span>
+      <span className="sc-bar-meter" aria-hidden="true">
         <Balance value={cost} /> XLM
       </span>
       <TierBadge tier={tier} />
@@ -530,7 +532,9 @@ function Thread({
       {nav.mobileChat && (
         <button
           className={networkMatch ? "sc-testnet" : "sc-testnet sc-gold"}
-          aria-label="Wallet menu"
+          aria-label={networkMatch ? "Testnet · Wallet menu" : "Wrong network · Wallet menu"}
+          aria-haspopup="dialog"
+          aria-expanded={nav.panel === "wallet"}
           title={networkMatch ? "Stellar Testnet · Wallet menu" : "Wrong network · Wallet menu"}
           onClick={() => nav.show("wallet")}
         >

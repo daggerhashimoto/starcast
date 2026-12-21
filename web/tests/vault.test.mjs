@@ -190,7 +190,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   assert.equal(funded.opens, 0);
   assert.equal(server.state.challenges.length, 0);
   const bar = page.locator(".sc-chat-bar");
-  await button(bar, "This chat cost 0.0010 XLM").waitFor();
+  await button(bar, "This chat cost 0.0010 XLM · OPML Verified").waitFor();
   await bar.getByText("OPML Verified", { exact: true }).waitFor();
   await button(page, "Vault · 4.99 XLM").waitFor();
   const sidebar = page.getByRole("complementary", { name: "Conversation history" });
@@ -220,7 +220,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await ask(page, "And on a relay?");
   await received(page);
   assert.equal(await dialog(page).count(), 0);
-  await button(bar, "This chat cost 0.0025 XLM").waitFor();
+  await button(bar, "This chat cost 0.0025 XLM · Unverified Relay").waitFor();
   await bar.getByText("Unverified Relay", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -228,7 +228,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await pickModel(page, /Qwen3 30B/);
   await ask(page, "Switch back.");
   await received(page, 2);
-  await button(bar, "This chat cost 0.0035 XLM").waitFor();
+  await button(bar, "This chat cost 0.0035 XLM · Part unverified").waitFor();
   await active.getByText("Vault · 0.0035 XLM", { exact: true }).waitFor();
   await sidebar.getByText("Vault · 0.0010 XLM", { exact: true }).waitFor();
   await bar.getByText("Part unverified", { exact: true }).waitFor();
@@ -294,7 +294,7 @@ test("a lease renews silently at 80% use, and the old one is released", async (t
     vault.vouchers.filter((v) => v.lease_id === second.lease_id).map((v) => v.voucher_seq),
     [1, 2, 3, 4],
   );
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 XLM · OPML Verified").waitFor();
 });
 
 test("top-up takes one click, and withdrawal returns everything when all providers are online", async (t) => {
@@ -302,7 +302,7 @@ test("top-up takes one click, and withdrawal returns everything when all provide
   const { vault } = server.state;
   server.state.reply = "One two three four five six seven eight nine ten.";
   await fundWithFirstMessage(page);
-  await button(page, "Wallet menu").click();
+  await button(page, "Session wallet · Wallet menu").click();
   await dialog(page).getByText(/This key owns your vault/).waitFor();
   assert.equal(await button(dialog(page), "New session key").count(), 0);
   await button(dialog(page), "Close panel").click();
@@ -673,7 +673,7 @@ test("a reload keeps the vault, its lease and voucher numbers, with nothing secr
   await fundWithFirstMessage(page);
   await page.reload();
   await received(page);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 XLM · OPML Verified").waitFor();
   await ask(page, "Still here?");
   await received(page, 2);
   assert.equal(vault.leases.length, 1);
@@ -760,7 +760,7 @@ test("a higher token rate needs one approval and never charges the vault first",
   await received(page, 2);
   await ask(page, "And again");
   await received(page, 3);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 XLM").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 XLM · OPML Verified").waitFor();
   assert.deepEqual(
     server.state.streams.map((s) => s.price_per_token_stroops),
     [1000, 1200, 1200],
@@ -865,6 +865,13 @@ for (const width of [375, 320])
   test(`the vault pill, chat bar and drawer fit a ${width}px phone`, async (t) => {
     const page = await openVaultApp(t, { width, height: 740 });
     await fits(page);
+    const network = button(page, "Stellar Testnet");
+    const target = await network.boundingBox();
+    assert.ok(target.width >= 44 && target.height >= 44);
+    assert.ok(target.x + target.width <= (await pill(page).boundingBox()).x);
+    await network.tap();
+    await button(dialog(page), "Save and check").waitFor();
+    await button(dialog(page), "Close panel").tap();
     await capture(page, "vault-home");
     await fundWithFirstMessage(page, "Does it fit?");
     await button(page, "Vault · 4.99 XLM").waitFor();

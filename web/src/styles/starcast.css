@@ -211,6 +211,7 @@ body:has(.sc-sheet:modal) {
 }
 :where(.sc-main, .sc-header, .sc-sheet, .sc-page) summary {
   list-style: none;
+  min-height: 26px;
 }
 .sc-icon,
 .sc-star {
@@ -358,6 +359,9 @@ body:has(.sc-sheet:modal) {
   flex-direction: column;
   align-items: stretch;
   gap: 11px;
+}
+:where(.sc-link, .sc-text-action, .sc-icon-button) {
+  min-height: 26px;
 }
 .sc-link,
 .sc-text-action,
@@ -538,10 +542,15 @@ body:has(.sc-sheet:modal) {
   border-color: transparent;
 }
 .sc-header-left {
-  gap: 24px;
+  gap: clamp(14px, 1.8vw, 24px);
 }
 .sc-header-right {
-  gap: 29px;
+  gap: clamp(14px, 10vw - 76px, 29px);
+}
+@media (min-width: 901px) {
+  .sc-header button {
+    white-space: nowrap;
+  }
 }
 .sc-header button {
   min-height: 38px;

@@ -1182,7 +1182,7 @@ export function App() {
         )
       )}
       {inChat && desktop && (
-        <div className="sc-sidebar sc-main" inert={!pinned}>
+        <div className="sc-sidebar sc-main" inert={!pinned || panel === "history"}>
           <ChatList chat={chat} nav={nav} wallet={wallet} docked />
         </div>
       )}

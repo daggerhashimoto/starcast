@@ -6,6 +6,7 @@ import type { WalletMode, WalletState } from "../types/soroban";
 import type { VaultController } from "../lib/useVault";
 import type { Navigation } from "./chat/navigation";
 import { VaultPill } from "./chat/VaultPanels";
+import { NetworkButton, WalletButton } from "./chat/WalletControls";
 
 interface TopInstrumentBarProps {
   vault: VaultController;
@@ -16,7 +17,7 @@ interface TopInstrumentBarProps {
 }
 
 export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInstrumentBarProps) {
-  const toggle = (next: "history" | "activity" | "wallet" | "config" | "orbit") =>
+  const toggle = (next: "history" | "activity" | "orbit") =>
     nav.show(nav.panel === next ? null : next);
   return (
     <header className={`sc-header${vault.enabled ? " has-vault" : ""}`} inert={leaving}>
@@ -58,42 +59,9 @@ export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInst
           Activity
         </button>
         <i className="sc-divider sc-desktop-nav" />
-        <button
-          className="sc-network"
-          aria-label={wallet.networkMatch ? "Stellar Testnet" : "Wrong network"}
-          title="Provider and contract settings"
-          onClick={() => toggle("config")}
-        >
-          <i className={wallet.networkMatch ? "sc-led" : "sc-led is-warning"} />
-          {wallet.networkMatch ? (
-            <span>
-              <span className="sc-desktop-only">Stellar </span>Testnet
-            </span>
-          ) : (
-            "Wrong network"
-          )}
-        </button>
+        <NetworkButton nav={nav} wallet={wallet} />
         <VaultPill vault={vault} nav={nav} />
-        <button
-          className="sc-wallet"
-          onClick={() => toggle("wallet")}
-          aria-label="Wallet menu"
-          aria-expanded={nav.panel === "wallet"}
-        >
-          <Icon
-            name={wallet.busy ? "loading" : "wallet"}
-            className={wallet.busy ? "sc-spin" : ""}
-            size={18}
-          />
-          <span>
-            {wallet.mode === "session"
-              ? "Session wallet"
-              : wallet.address
-                ? truncateId(wallet.address, 4, 4)
-                : "Connect wallet"}
-          </span>
-          <Icon name="down" size={14} />
-        </button>
+        <WalletButton nav={nav} wallet={wallet} />
         <button
           className="sc-compact-nav sc-icon-button"
           onClick={() => nav.show("history")}
@@ -139,7 +107,7 @@ export function WalletSheet({
   const session = wallet.mode === "session";
   return (
     <Sheet title="Wallet" icon="wallet" onClose={() => nav.show(null)}>
-      <div className="sc-choices" aria-label="Wallet type">
+      <div className="sc-choices" role="group" aria-label="Wallet type">
         <button
           disabled={waiting || locked}
           aria-pressed={session}
