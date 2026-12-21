@@ -1,4 +1,3 @@
-import { useId, useState } from "react";
 import { amount, DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
 import { findCatalogModel, isUnverifiedRelay } from "../../config/models";
 import type { ChatController, ModelOption } from "../../lib/useChats";
@@ -67,13 +66,12 @@ function rateCard(chat: ChatController, option: ModelOption) {
     quoted,
     cache,
     usdPerXlm,
-    description: catalog?.description ?? model.summary,
   };
 }
 
 type Card = ReturnType<typeof rateCard>;
 
-function Rates({ card, budget }: { card: Card; budget?: bigint }) {
+function Rates({ card, budget }: { card: Card; budget: bigint }) {
   if (!card.rate) {
     return (
       <span className="sc-rate-missing">
@@ -85,7 +83,7 @@ function Rates({ card, budget }: { card: Card; budget?: bigint }) {
   // cache capability as a discounted or free cache offer.
   const xlm = amount(card.rate * million);
   const output = Number(xlm) * card.usdPerXlm;
-  const tokens = budget === undefined ? null : budget / card.rate;
+  const tokens = budget / card.rate;
   return (
     <>
       <span className="sc-rates">
@@ -109,14 +107,12 @@ function Rates({ card, budget }: { card: Card; budget?: bigint }) {
           </b>
         </span>
       </span>
-      {tokens !== null && (
-        <span className="sc-rate-details">
-          <span>{xlm} XLM / 1M</span>
-          <span>
-            {tokens.toLocaleString("en-US")} {tokens === 1n ? "output token" : "output tokens"}
-          </span>
+      <span className="sc-rate-details">
+        <span>{xlm} XLM / 1M</span>
+        <span>
+          {tokens.toLocaleString("en-US")} {tokens === 1n ? "output token" : "output tokens"}
         </span>
-      )}
+      </span>
     </>
   );
 }
@@ -128,8 +124,6 @@ interface Props {
 }
 
 export function ModelsAndPricing({ chat, nav, onUse }: Props) {
-  const [expanded, setExpanded] = useState(false);
-  const id = useId();
   const cards = chat.modelOptions
     .filter(
       (item) =>
@@ -156,7 +150,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
       </h2>
       <div className="sc-rate-unit">
         <span>USD per 1M tokens</span>
-        {expanded && reference && (
+        {reference && (
           <button
             className="sc-text-action sc-mint"
             onClick={() => nav.show(chat.fromVault ? "vault" : "channel")}
@@ -168,7 +162,6 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
       </div>
       <div
         className="sc-model-choices"
-        id={id}
         role="group"
         aria-label="Model for your next chat"
         aria-live="polite"
@@ -179,7 +172,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
             aria-pressed={card.selected}
             onClick={() => chat.selectModel(card.slot)}
             disabled={chat.busy}
-            title={expanded ? card.model.modelId : card.model.name}
+            title={card.model.modelId}
           >
             <Icon name={card.slot === 4 ? "gem" : "model"} size={36} />
             <span>
@@ -190,24 +183,16 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
                   {card.rate && !card.quoted && " · List price"}
                 </span>
               </strong>
-              <small>{expanded ? card.model.summary : card.description}</small>
+              <small>{card.model.summary}</small>
             </span>
             <span className="sc-model-tick">
               <Icon name="check" size={12} />
             </span>
-            <Rates card={card} budget={expanded ? chat.deposit : undefined} />
+            <Rates card={card} budget={chat.deposit} />
           </button>
         ))}
       </div>
-      {reference && (
-        <p className="sc-price-note">
-          {sameFx
-            ? `Estimates use ${usd.format(reference)} per XLM.`
-            : "USD estimates vary by provider."}{" "}
-          Testnet credits are free.
-        </p>
-      )}
-      <div className="sc-home-actions">
+      <div className="sc-home-actions sc-rate-footer">
         <button
           className="sc-primary"
           onClick={ready ? onUse : () => nav.show("model")}
@@ -216,14 +201,14 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
           {ready ? `Use ${active.model.shortName}` : "Choose provider"}
           <Icon name="send" size={16} />
         </button>
-        <button
-          className="sc-text-action sc-details-toggle"
-          aria-controls={id}
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          Model details <Icon name="plus" size={15} />
-        </button>
+        {reference && (
+          <p className="sc-price-note">
+            {sameFx
+              ? `Estimates use ${usd.format(reference)} per XLM.`
+              : "USD estimates vary by provider."}{" "}
+            Testnet credits are free.
+          </p>
+        )}
       </div>
     </>
   );

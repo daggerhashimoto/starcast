@@ -349,7 +349,9 @@ test("the home Orbit replaces one section at a time without resetting the scene 
     assert.deepEqual(await orbit.boundingBox(), arc);
     assert.ok(await stars.evaluate((el) => el === document.querySelector(".sc-stardust")));
     if (name === "Models & pricing") {
-      await button(pane, "Model details").tap();
+      assert.equal(await button(pane, "Model details").count(), 0);
+      await pane.getByText("30.5B MoE · Standard instruct").waitFor();
+      await pane.getByText("14B dense · Abliterated v2").waitFor();
       await pane.getByText("20,000 output tokens").waitFor();
     }
     await fits(page);
@@ -421,7 +423,6 @@ test("Models & pricing compares independent million-token rates without touching
   assert.equal(await small.getByText("$0.00", { exact: true }).count(), 1);
   assert.equal(await cards.getByRole("button", { name: /^Qwen3 14B.*Cached input Unavailable/ }).count(), 1);
   await large.getByText("$25.00").waitFor();
-  await button(pane, "Model details").click();
   await large.getByText("20,000 output tokens", { exact: true }).waitFor();
   await small.getByText("13,333 output tokens", { exact: true }).waitFor();
   await pane.getByText("150 XLM / 1M").waitFor();
@@ -451,7 +452,6 @@ test("Starcast catalog prices are labeled and cannot enable checkout while the p
   assert.equal(await pane.getByText("Offline · List price").count(), 2);
   assert.equal(await pane.getByText("$25.00", { exact: true }).count(), 2);
   assert.equal(await pane.getByRole("button", { name: /^Use Qwen/ }).count(), 0);
-  await button(pane, "Model details").click();
   assert.equal(await pane.getByText("100 XLM / 1M").count(), 2);
   await button(page.getByRole("navigation", { name: "Explore Starcast" }), "Chat").click();
   await input(page).fill("Keep the draft while offline");
@@ -499,7 +499,6 @@ test("model rates use the provider reference and cache policy without changing t
   await card.getByText("$0.74").waitFor();
   await card.getByText("Unavailable", { exact: true }).waitFor();
   await pane.getByText(/\$0.20 per XLM/).waitFor();
-  await button(pane, "Model details").tap();
   await card.getByText("3.7 XLM / 1M").waitFor();
   await card.getByText("540,540 output tokens").waitFor();
   assert.equal(server.state.challenges.length, 0);
@@ -535,7 +534,7 @@ test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay sepa
   await page.keyboard.press("Home");
   await input(page).waitFor();
   await page.keyboard.press("ArrowRight");
-  await button(page, "Model details").focus();
+  await button(page, "Chat budget · 2 XLM").focus();
   await page.keyboard.press("Escape");
   await input(page).waitFor();
   assert.ok(await input(page).evaluate((el) => el === document.activeElement));
@@ -782,7 +781,6 @@ test("Orbit follows the active channel and preserves the draft and current conve
   await input(page).fill(question);
   await button(orbit, "Chat").press("ArrowRight");
   assert.ok(await button(orbit, "Models & pricing").evaluate((el) => el === document.activeElement));
-  await button(page, "Model details").click();
   await button(page, "Chat budget · 2 XLM").click();
   await button(dialog(page), "5 XLM").click();
   await button(dialog(page), "Apply deposit").click();
@@ -822,7 +820,6 @@ test("compact Orbit keeps the send button in reach and opens only one panel at a
   }
   await button(nav, "Models & pricing").tap();
   assert.equal(await dialog(page).count(), 0);
-  await button(page, "Model details").tap();
   await button(page, "Chat budget · 2 XLM").tap();
   await dialog(page).getByLabel("Deposit in test XLM").waitFor();
   assert.equal(await page.locator("dialog[open]").count(), 1);

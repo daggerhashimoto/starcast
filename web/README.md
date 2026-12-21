@@ -16,7 +16,7 @@ New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by 
 
 Each card uses its own provider quote and the provider’s `xlm_usd_rate` when supplied. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
 
-Open **Model details** to see the XLM rate per million and how many whole output tokens the same budget covers on each model. The comparison uses your chat budget, planned vault deposit or remaining vault balance.
+Each card also shows the XLM rate per million and how many whole output tokens the same budget covers. The comparison uses your chat budget, planned vault deposit or remaining vault balance.
 
 If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
 

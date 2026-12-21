@@ -164,7 +164,6 @@ test("Models & pricing compares relay and Qwen quotes without funding the vault"
   const relay = pane.getByRole("group").getByRole("button", { name: /sonnet/i });
   await qwen.getByText("$25.00").waitFor();
   await relay.getByText("$62.50").waitFor();
-  await button(pane, "Model details").click();
   await button(pane, "Vault deposit · 5 XLM").waitFor();
   await qwen.getByText("50,000 output tokens").waitFor();
   await relay.getByText("20,000 output tokens").waitFor();
@@ -202,7 +201,6 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await button(bar, "Start new chat").click();
   await button(page, "Models & pricing").click();
   const pricing = page.getByRole("region", { name: "Models & pricing" });
-  await button(pricing, "Model details").click();
   await button(pricing, "Vault balance · 4.999 XLM").waitFor();
   await pricing.getByText("49,990 output tokens").waitFor();
   await pricing.getByText("19,996 output tokens").waitFor();
