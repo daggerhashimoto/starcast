@@ -80,7 +80,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
               : amount(chat.remaining) + " XLM left",
           text: settlement
             ? "Review the channel’s transactions and settlement details."
-            : "Settle before leaving to collect the unused balance.",
+            : "Settle before closing this tab to collect the unused balance.",
           facts: [
             ["Total deposit", xlm(chat.deposit) + " XLM"],
             ["Metered so far", xlm(chat.spent) + " XLM"],
@@ -521,10 +521,23 @@ export function OrbitDialog({ chat, nav, view }: OrbitProps & { view: MainView }
         <img alt="" className="sc-orbit-art" src={`/starcast/${selected}.svg`} />
       )}
       <div className="sc-split">
-        <strong className="sc-orbit-caption">
-          <Icon name={tool.icon} size={16} />
-          {detail.label}
-        </strong>
+        {live ? (
+          <button
+            className="sc-orbit-caption"
+            aria-label="Inspect channel"
+            title="Inspect channel"
+            onClick={detail.go}
+          >
+            <Icon name={tool.icon} size={16} />
+            {detail.label}
+            <Icon name="down" className="sc-next" size={12} />
+          </button>
+        ) : (
+          <strong className="sc-orbit-caption">
+            <Icon name={tool.icon} size={16} />
+            {detail.label}
+          </strong>
+        )}
         {live && <span className="sc-mint sc-small">Open</span>}
       </div>
       <h2>{detail.title}</h2>

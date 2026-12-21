@@ -304,6 +304,77 @@
 .sc-mini-orbit .sc-orb svg {
   width: 18px;
 }
+.is-chat .sc-orbit-sheet {
+  --orb: clamp(31px, 2.79vw, 42px);
+}
+.is-chat .sc-mini-orbit {
+  height: clamp(81px, 11.5dvh, 102px);
+  margin-inline: 3px;
+}
+.is-chat .sc-mini-orbit .sc-orb {
+  width: var(--orb);
+  height: var(--orb);
+}
+.is-chat .sc-mini-orbit .sc-orbit-label {
+  font-size: clamp(10px, 0.795vw, 12px);
+}
+.is-chat .sc-orbit-art {
+  height: clamp(96px, 16.5dvh, 165px);
+  margin-bottom: clamp(13px, 2.45dvh, 27px);
+}
+.is-chat .sc-orbit-detail .sc-split {
+  font-size: 1.08em;
+}
+.is-chat .sc-orbit-caption {
+  font-weight: 520;
+}
+.is-chat button.sc-orbit-caption:is(:hover, :focus-visible) {
+  color: var(--mint);
+}
+.is-chat .sc-orbit-detail h2 {
+  font-size: 2.15em;
+}
+.is-chat .sc-orbit-detail p {
+  font-size: inherit;
+  max-width: 34ch;
+}
+.is-chat .sc-orbit-detail dl {
+  margin-block: 1.5em;
+}
+.is-chat .sc-orbit-actions :is(.sc-primary, .sc-button) {
+  font-size: 0.97em;
+  gap: 0.8em;
+  padding-inline: 1em;
+}
+@media (max-height: 660px) {
+  .is-chat .sc-orbit-detail .sc-fact {
+    min-height: 34px;
+  }
+  .is-chat .sc-orbit-detail dl {
+    margin-block: 12px;
+  }
+  .is-chat .sc-orbit-detail h2 {
+    margin-block: 7px 4px;
+  }
+  .is-chat .sc-orbit-detail .sc-orbit-art {
+    margin-bottom: 9px;
+  }
+}
+@media (width < 700px) {
+  .is-chat .sc-orbit-sheet {
+    --orb: clamp(30px, 9.3vw, 40px);
+  }
+  .is-chat .sc-mini-orbit .sc-orbit-label {
+    font-size: clamp(10px, 2.88vw, 12px);
+  }
+  .is-chat .sc-orbit-art {
+    height: clamp(85px, 14dvh, 128px);
+    margin-bottom: 14px;
+  }
+  .is-chat .sc-orbit-actions :is(.sc-primary, .sc-button) {
+    min-height: 44px;
+  }
+}
 @media (min-width: 901px) and (max-width: 1250px) {
   .sc-orbit {
     left: auto;

@@ -1179,8 +1179,8 @@ export function ChatPanels(props: Props) {
       return <Commands chat={chat} nav={nav} />;
     case "history":
       return (
-        <Sheet title="Chats in this tab" icon="chats" onClose={close}>
-          <ChatList chat={chat} nav={nav} />
+        <Sheet title="Starcast" drawer onClose={close}>
+          <ChatList chat={chat} nav={nav} wallet={wallet} />
         </Sheet>
       );
     case "model":

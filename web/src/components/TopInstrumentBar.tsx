@@ -12,13 +12,14 @@ interface TopInstrumentBarProps {
   nav: Navigation;
   wallet: WalletState;
   orbit: boolean;
+  leaving?: boolean;
 }
 
-export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBarProps) {
+export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInstrumentBarProps) {
   const toggle = (next: "history" | "activity" | "wallet" | "config" | "orbit") =>
     nav.show(nav.panel === next ? null : next);
   return (
-    <header className={`sc-header${vault.enabled ? " has-vault" : ""}`}>
+    <header className={`sc-header${vault.enabled ? " has-vault" : ""}`} inert={leaving}>
       <div className="sc-header-left">
         <button className="sc-brand" onClick={() => nav.go("stream")} aria-label="Starcast chat">
           <Star size={32} />
@@ -40,10 +41,10 @@ export function TopInstrumentBar({ nav, wallet, orbit, vault }: TopInstrumentBar
       <nav className="sc-header-right" aria-label="Starcast navigation">
         <button
           className="sc-desktop-nav"
-          aria-label={nav.panel === "history" || nav.pinned ? "Collapse chats" : "Open chats"}
-          aria-expanded={nav.panel === "history" || nav.pinned}
+          aria-label={nav.panel === "history" ? "Collapse chats" : "Open chats"}
+          aria-expanded={nav.panel === "history"}
           title="Search chats (⌘ K or Ctrl K)"
-          onClick={() => (nav.pinned ? nav.togglePin?.() : toggle("history"))}
+          onClick={() => toggle("history")}
         >
           <Icon name="chats" size={17} />
           Chats

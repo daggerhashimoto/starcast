@@ -33,6 +33,7 @@ export interface Navigation {
   returnToResults: () => void;
   clearMatch: () => void;
   searchChats: () => void;
+  mobileChat: boolean;
   pinned: boolean;
   togglePin?: () => void;
   settle: () => void;

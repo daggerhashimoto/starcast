@@ -193,12 +193,22 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await button(bar, "This chat cost 0.0010 XLM").waitFor();
   await bar.getByText("OPML Verified", { exact: true }).waitFor();
   await button(page, "Vault · 4.99 XLM").waitFor();
+  const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+  const active = sidebar.locator('[aria-current="true"]');
+  await active.getByText("Vault · 0.0010 XLM", { exact: true }).waitFor();
+  await active.getByText(/Qwen3/).waitFor();
+  await message(page).fill("Keep this vault draft");
+  assert.equal(await sidebar.getByRole("heading", { name: "Drafts" }).count(), 0);
+  await button(sidebar, "Collapse sidebar").click();
+  await button(bar, "Vault · 4.99 XLM").waitFor();
+  await button(bar, "Open sidebar").click();
+  assert.equal(await message(page).inputValue(), "Keep this vault draft");
   assert.equal(await button(page, "Settle").count(), 0);
   assert.equal(await page.getByText(/before you close|settle before/i).count(), 0);
   await fits(page);
   await capture(page, "vault-chat");
 
-  await button(bar, "Start new chat").click();
+  await button(page.locator(".sc-sidebar"), "Start new chat").click();
   await button(page, "Models & pricing").click();
   const pricing = page.getByRole("region", { name: "Models & pricing" });
   await button(pricing, "Vault balance · 4.999 XLM").waitFor();
@@ -219,6 +229,8 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await ask(page, "Switch back.");
   await received(page, 2);
   await button(bar, "This chat cost 0.0035 XLM").waitFor();
+  await active.getByText("Vault · 0.0035 XLM", { exact: true }).waitFor();
+  await sidebar.getByText("Vault · 0.0010 XLM", { exact: true }).waitFor();
   await bar.getByText("Part unverified", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
@@ -546,7 +558,7 @@ test("another chat never pays on a lease that has an open mismatch", async (t) =
   const [suspect] = vault.leases;
   const signed = vault.vouchers.filter((v) => v.lease_id === suspect.lease_id).length;
   // A later honest voucher on this lease would let the provider claim without a dispute.
-  await button(page.locator(".sc-chat-bar"), "Start new chat").click();
+  await button(page.locator(".sc-sidebar"), "Start new chat").click();
   await ask(page, "An honest reply");
   await received(page);
   assert.equal(vault.leases.length, 2);

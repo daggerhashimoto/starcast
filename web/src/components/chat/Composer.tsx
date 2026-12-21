@@ -112,8 +112,20 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     // Reflow long drafts when the sidebar changes width. Resizing the
     // textarea during a parent resize delivery triggers a loop in WebKit.
     let width = field.clientWidth,
+      height = field.clientHeight,
       frame = 0;
     const resize = new ResizeObserver(() => {
+      // A keyboard can shorten the field without changing the text or width.
+      // Keep an end caret in view without moving a selection in an earlier line.
+      if (
+        !home &&
+        field.clientHeight < height &&
+        field === document.activeElement &&
+        field.selectionStart === field.value.length
+      ) {
+        field.scrollTop = field.scrollHeight;
+      }
+      height = field.clientHeight;
       if (width === field.clientWidth) return;
       width = field.clientWidth;
       cancelAnimationFrame(frame);
@@ -124,7 +136,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       cancelAnimationFrame(frame);
       resize.disconnect();
     };
-  }, [visibleDraft, input]);
+  }, [visibleDraft, input, home]);
   useLayoutEffect(() => {
     if (
       previousBusy.current &&
@@ -160,6 +172,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   }
   const needsFunds = chat.remaining < chat.price;
   const { retry, syncPending } = chat.current;
+  const compactSend = !home && (chat.busy || (!needsReview && !chat.guarded && !retry));
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const disabled =
     chat.busy ||
@@ -501,7 +514,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 onClick={() => nav.show("settings")}
               >
                 <Icon name="tune" size={17} />
-                {!home && <span className="sc-desktop-only">Settings</span>}
+                {!home && <span>Settings</span>}
               </button>
             </div>
             {chat.streamId ? (
@@ -511,7 +524,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             ) : (
               <button
-                className={"sc-primary sc-send" + (needsReview && !home ? " sc-branch-send" : "")}
+                className={`sc-primary sc-send${compactSend ? " sc-send-icon" : needsReview && !home ? " sc-branch-send" : ""}`}
                 disabled={disabled}
                 onClick={submit}
                 title={
@@ -525,12 +538,20 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 {chat.busy ? (
                   <>
                     <Icon className="sc-spin" name="loading" size={16} />
-                    Working…
+                    <span className={compactSend ? "sr-only" : undefined}>Working…</span>
                   </>
                 ) : (
                   <>
-                    {chat.guarded ? "Review" : needsReview ? "Review cost" : retry ? "Retry" : "Send"}
-                    <Icon name="send" size={16} />
+                    <span className={compactSend ? "sr-only" : undefined}>
+                      {chat.guarded
+                        ? "Review"
+                        : needsReview
+                          ? "Review cost"
+                          : retry
+                            ? "Retry"
+                            : "Send"}
+                    </span>
+                    <Icon name="send" size={compactSend ? 21 : 16} />
                   </>
                 )}
               </button>
@@ -570,8 +591,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         ) : (
           <button title="The GPU host can read your messages" onClick={() => nav.show("privacy")}>
             <Icon name="guard" size={16} />
-            <span className="sc-desktop-only">Privacy and data</span>
-            <span className="sc-phone-only">Privacy</span>
+            <span>Privacy and data</span>
             <Icon name="down" size={12} className="sc-next" />
           </button>
         )}

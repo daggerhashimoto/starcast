@@ -1,4 +1,5 @@
-.sc-header .sc-vault-pill {
+:is(.sc-header, .sc-chat-bar) .sc-vault-pill {
+  flex-shrink: 0;
   height: 39px;
   padding: 0 13px;
   gap: 8px;
@@ -11,7 +12,7 @@
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.sc-header .sc-vault-pill.is-warning {
+:is(.sc-header, .sc-chat-bar) .sc-vault-pill.is-warning {
   color: var(--warm);
   border-color: #fabb7944;
 }
@@ -80,7 +81,7 @@
   color: var(--mint);
 }
 @media (max-width: 900px) {
-  .sc-header .sc-vault-pill {
+  :is(.sc-header, .sc-chat-bar) .sc-vault-pill {
     height: 32px;
     min-height: 32px;
     margin-right: 4px;
@@ -94,7 +95,7 @@
   }
 }
 @media (max-width: 420px) {
-  .sc-header .sc-vault-pill .sc-icon {
+  :is(.sc-header, .sc-chat-bar) .sc-vault-pill .sc-icon {
     display: none;
   }
   .sc-tier {

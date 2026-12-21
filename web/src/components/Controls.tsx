@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { stellarExpertTxUrl, truncateId } from "../config/contracts";
-import { Icon, type IconName } from "./Icon";
+import { Icon, Star, type IconName } from "./Icon";
 import { useBackLayer } from "./chat/useBackLayer";
 
 // In a wide conversation the inspector shares the viewport with the chat.
@@ -37,7 +37,7 @@ export function DismissButton({ onClick, ...props }: ButtonHTMLAttributes<HTMLBu
 // Remember only its placement and dimensions, never the actual form contents.
 interface SheetFrame {
   id: string;
-  layout: "bottom" | "center" | "side" | "inline";
+  layout: "bottom" | "center" | "side" | "inline" | "drawer";
   width: number;
   height: number;
 }
@@ -59,6 +59,7 @@ export function Sheet({
   onClose,
   icon,
   compact = false,
+  drawer = false,
   className = "",
   backLabel,
   retiring = false,
@@ -69,12 +70,13 @@ export function Sheet({
   onClose: () => void;
   icon?: IconName;
   compact?: boolean;
+  drawer?: boolean;
   className?: string;
   backLabel?: string;
   retiring?: boolean;
   nested?: boolean;
 }) {
-  const inline = useContext(InlinePanels) && !compact;
+  const inline = useContext(InlinePanels) && !compact && !drawer;
   const id = useId();
   const ref = useRef<HTMLDialogElement>(null);
   const dragStart = useRef<number | null>(null);
@@ -82,13 +84,17 @@ export function Sheet({
   const rebound = useRef<Animation | null>(null);
   useLayoutEffect(() => {
     const el = ref.current!;
-    const layout = inline
-      ? "inline"
-      : matchMedia("(max-width:900px)").matches
-        ? "bottom"
-        : compact
-          ? "center"
-          : "side";
+    const sidePanel = !compact && el.closest(".is-chat");
+    const bottom = matchMedia(sidePanel ? "(width < 700px)" : "(max-width: 900px)").matches;
+    const layout = drawer
+      ? "drawer"
+      : inline
+        ? "inline"
+        : bottom
+          ? "bottom"
+          : compact
+            ? "center"
+            : "side";
     const from = outgoing?.id !== id ? outgoing : undefined;
     const replace = from && !inline && from.layout === layout;
     if (from && !inline) el.classList.add("is-replacing");
@@ -123,7 +129,7 @@ export function Sheet({
       el.inert = false;
       el.classList.remove("is-closing");
     };
-  }, [inline, compact, id]);
+  }, [inline, compact, drawer, id]);
 
   function dismiss() {
     const el = ref.current;
@@ -196,7 +202,7 @@ export function Sheet({
       aria-labelledby={id}
       data-retiring={retiring || undefined}
       inert={retiring}
-      className={`sc-sheet ${compact ? "sc-modal" : inline ? "is-inline" : ""} ${className}`}
+      className={`sc-sheet ${drawer ? "sc-drawer" : compact ? "sc-modal" : inline ? "is-inline" : ""} ${className}`}
       onCancel={(e) => {
         e.preventDefault();
         dismiss();
@@ -238,6 +244,7 @@ export function Sheet({
         />
         <header>
           <h2 id={id} tabIndex={-1}>
+            {drawer && <Star size={24} />}
             {icon && <Icon name={icon} size={21} />}
             {title}
           </h2>
@@ -253,7 +260,7 @@ export function Sheet({
             aria-label="Close panel"
             onClick={dismiss}
           >
-            <Icon name="close" />
+            <Icon name={drawer ? "sidebar" : "close"} />
           </button>
         </header>
         <CloseSheet.Provider value={dismiss}>

@@ -20,6 +20,12 @@ import {
   waitForSheetMotion,
 } from "./helpers.mjs";
 
+async function inspectChannel(page) {
+  await page.locator(".sc-channel-key").click();
+  await dialog(page).getByRole("heading", { name: "Orbit", exact: true }).waitFor();
+  await button(dialog(page), "Inspect channel").click();
+}
+
 const answer = [
   "A Stellar payment channel lets you **pay for a whole conversation with one deposit**. You don’t need to approve a transaction for every token.",
   "1. **Open** a channel with 2 test XLM.\n2. **Stream** the answer. Your wallet signs vouchers as tokens arrive.\n3. **Settle** when you’re done. The provider gets paid and the rest returns to you.",
@@ -877,18 +883,7 @@ test("first send starts at the draft bounds, recovers from failure and ends with
   assert.equal(server.state.streams.length, 2);
 });
 
-test("the first send survives a mid-transition rotation without a duplicate composer", async (t) => {
-  const page = await visit(t, 390, 844);
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  await review(page, "A rotating phone");
-  await waitForSheetMotion(page);
-  await button(dialog(page), "Change deposit").tap();
-  await dialog(page).getByText("Change deposit", { exact: true }).waitFor();
-  await waitForSheetMotion(page);
-  await button(dialog(page), "5 XLM").tap();
-  await button(dialog(page), "Apply deposit").tap();
-  await dialog(page).getByText("5 test XLM deposit").waitFor();
-  await waitForSheetMotion(page);
+async function approveAtDraftBounds(page) {
   const animation = await dialog(page).evaluate(async (el) => {
     const begin = document.querySelector(".sc-home .sc-glass").getBoundingClientRect();
     el.querySelector(".sc-primary").click();
@@ -905,6 +900,163 @@ test("the first send survives a mid-transition rotation without a duplicate comp
     animation.from.every((v, i) => Math.abs(v - animation.to[i]) < 3),
     JSON.stringify(animation),
   );
+}
+
+test("first send docks the chat beside the sidebar while the channel opens", async (t) => {
+  const page = await visit(t);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+  assert.equal(await sidebar.count(), 0);
+  await review(page, "How do Stellar payment channels work?");
+  await waitForSheetMotion(page);
+  const opening = Promise.withResolvers();
+  await page.route(
+    "**/api/mpp/stream",
+    async (route) => {
+      await opening.promise;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  try {
+    await approveAtDraftBounds(page);
+    await page.locator(".sc-home").waitFor({ state: "detached" });
+    await sidebar.getByRole("heading", { name: "Opening channel" }).waitFor();
+    assert.equal(await sidebar.getByText("Drafts").count(), 0);
+    assert.equal(await page.locator(".sc-composer").count(), 1);
+    const side = await sidebar.boundingBox();
+    const glass = await page.locator(".sc-chat-foot .sc-glass").boundingBox();
+    const column = await page.locator(".sc-thread-content").boundingBox();
+    assert.equal(glass.x, column.x);
+    assert.equal(glass.width, column.width);
+    assert.ok(Math.abs(glass.x * 2 + glass.width - side.width - page.viewportSize().width) < 2);
+  } finally {
+    opening.resolve();
+  }
+  await received(page);
+  await sidebar.getByRole("heading", { name: "Open channels" }).waitFor();
+  await sidebar.locator('[aria-current="true"]').getByText("Stellar payment channels").waitFor();
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal((await ledger(page)).opens, 1);
+  await fits(page);
+});
+
+test("the welcome screen opens the same left drawer on desktop and phone without leaving Orbit", async (t) => {
+  const page = await visit(t);
+  const draft = "Walk me through the two models";
+  await input(page).fill(draft);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await button(page, width === 1440 ? "Open chats" : "Open chats and navigation").click();
+    const drawer = page.getByRole("dialog", { name: "Starcast", exact: true });
+    await waitForSheetMotion(page);
+    const bounds = await drawer.boundingBox();
+    assert.equal(bounds.x, 0);
+    assert.equal(bounds.y, 0);
+    assert.equal(bounds.height, 844);
+    assert.ok(bounds.width < width);
+    await drawer.getByRole("searchbox").waitFor();
+    await drawer.getByText(draft, { exact: true }).waitFor();
+    await fits(page);
+    await button(drawer, "Close panel").click();
+    await drawer.waitFor({ state: "hidden" });
+    assert.equal(await input(page).inputValue(), draft);
+    assert.equal(await page.locator(".sc-home").count(), 1);
+  }
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("sidebar preference survives reload and the phone drawer keeps the active draft", async (t) => {
+  const page = await visit(t);
+  server.state.reply = "Any unused balance goes back to the wallet.";
+  await send(page, "How do Stellar payment channels work?");
+  await received(page);
+  const draft = "What if I only use 500 tokens?";
+  await input(page).fill(draft);
+  await button(page, "Collapse sidebar").click();
+  await button(page, "Open sidebar").waitFor();
+  assert.equal(await page.getByRole("searchbox").count(), 0);
+  await page.reload();
+  await received(page);
+  await button(page, "Open sidebar").waitFor();
+  assert.equal(await input(page).inputValue(), draft);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const toggle = button(page, "Open chats and navigation");
+  await toggle.click();
+  const drawer = page.getByRole("dialog", { name: "Starcast", exact: true });
+  const bounds = await drawer.boundingBox();
+  assert.equal(bounds.x, 0);
+  assert.equal(bounds.y, 0);
+  assert.equal(bounds.height, 844);
+  assert.ok(bounds.width < 390);
+  const search = drawer.getByRole("searchbox");
+  await search.fill("unused balance");
+  await drawer.getByText("In a reply").waitFor();
+  await search.press("Escape");
+  assert.equal(await search.inputValue(), "");
+  await fits(page);
+  await page.keyboard.press("Escape");
+  await drawer.waitFor({ state: "hidden" });
+  assert.ok(await toggle.evaluate((el) => el === document.activeElement));
+  assert.equal(await input(page).inputValue(), draft);
+  await page.locator(".sc-chat-foot .sc-channel-key").click();
+  await button(dialog(page), "Review settlement").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await button(page, "Open sidebar").click();
+  await button(page, "Collapse sidebar").waitFor();
+  await page.locator(".sc-receipt").click();
+  assert.ok(await dialog(page).evaluate((el) => !el.matches(":modal")));
+  await fits(page);
+  assert.equal(await input(page).inputValue(), draft);
+  assert.equal(server.state.streams.length, 1);
+  assert.equal(server.state.challenges.length, 1);
+});
+
+test("the phone keyboard leaves space for the thread and the end of a long draft", async (t) => {
+  const page = await visit(t, 320, 568);
+  server.state.reply = "A long answer. ".repeat(90);
+  await send(page, "Write a long reply.");
+  await received(page);
+  const draft = "A line of the draft.\n".repeat(30) + "End";
+  await input(page).fill(draft);
+  await input(page).press("Control+End");
+  await page.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const viewport = window.visualViewport;
+    Object.defineProperties(viewport, {
+      height: { value: 310, configurable: true },
+      offsetTop: { value: 24, configurable: true },
+    });
+    viewport.dispatchEvent(new Event("resize"));
+  });
+  await page.waitForFunction(() => {
+    const field = document.querySelector(".sc-chat-foot textarea");
+    return field.clientHeight < 80 && field.scrollHeight - field.clientHeight - field.scrollTop < 2;
+  });
+  const thread = await page.locator(".sc-thread").boundingBox();
+  const sendButton = await page.locator(".sc-chat-foot .sc-send").boundingBox();
+  assert.ok(thread.height > 60);
+  assert.ok(sendButton.y + sendButton.height <= 334);
+  assert.equal(await input(page).inputValue(), draft);
+});
+
+test("the first send survives a mid-transition rotation without a duplicate composer", async (t) => {
+  const page = await visit(t, 390, 844);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await review(page, "A rotating phone");
+  await waitForSheetMotion(page);
+  await button(dialog(page), "Change deposit").tap();
+  await dialog(page).getByText("Change deposit", { exact: true }).waitFor();
+  await waitForSheetMotion(page);
+  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "Apply deposit").tap();
+  await dialog(page).getByText("5 test XLM deposit").waitFor();
+  await waitForSheetMotion(page);
+  await approveAtDraftBounds(page);
   await page.setViewportSize({ width: 844, height: 390 });
   await received(page);
   await page.locator(".sc-home").waitFor({ state: "detached" });
@@ -1411,16 +1563,35 @@ test("keyboard commands filter actions, open reviews and never spend on selectio
   assert.equal(server.state.streams.length, 1);
   assert.equal(server.state.challenges.length, 1);
   await page.keyboard.press("Control+k");
+  const sidebar = page.locator(".sc-sidebar");
+  assert.ok(await sidebar.getByRole("searchbox").evaluate((el) => document.activeElement === el));
+  await button(page, "Collapse sidebar").click();
+  await sidebar.waitFor({ state: "hidden" });
+  await page.keyboard.press("Control+Shift+k");
+  await picker.fill("pin sidebar");
+  await picker.press("Enter");
+  await dialog(page).waitFor({ state: "hidden" });
+  await sidebar.waitFor();
+  await page.keyboard.press("Control+Shift+k");
+  await picker.fill("Search chats");
+  await picker.press("Enter");
+  await dialog(page).waitFor({ state: "hidden" });
+  await sidebar.locator("input[type=search]:focus").waitFor();
+  assert.equal(await page.getByRole("searchbox").count(), 1);
+  await button(page, "Collapse sidebar").click();
+  await sidebar.waitFor({ state: "hidden" });
+  await page.keyboard.press("Control+k");
   await button(dialog(page), "Pin sidebar").click();
-  await page.locator(".sc-sidebar").waitFor();
+  await sidebar.waitFor();
   await page.setViewportSize({ width: 1081, height: 715 });
   await fits(page);
   await page.locator(".sc-receipt").click();
-  await page.locator(".sc-sidebar").waitFor({ state: "hidden" });
+  assert.ok(await dialog(page).evaluate((el) => el.matches(":modal")));
+  assert.ok(await sidebar.isVisible());
   await fits(page);
   await button(dialog(page), "Close panel").click();
   await button(page, "Collapse sidebar").click();
-  await page.locator(".sc-sidebar").waitFor({ state: "hidden" });
+  await sidebar.waitFor({ state: "hidden" });
 });
 
 test("mobile search jumps to the matching answer and Back returns to the same results", async (t) => {
@@ -1455,7 +1626,8 @@ test("mobile search jumps to the matching answer and Back returns to the same re
   await page.waitForFunction(
     () => Math.abs(document.querySelector(".sc-thread").scrollTop - 138) < 2,
   );
-  await button(page, "Orbit menu").click();
+  await button(page, "Open chats and navigation").click();
+  await button(dialog(page), "Orbit menu").click();
   await button(dialog(page), "Benchmarks").click();
   await button(dialog(page), "See benchmarks").click();
   await button(page, "Chat").waitFor();
@@ -1662,7 +1834,7 @@ test("saved conversations carry text into a fresh tab only after settlement", as
   await after.goto(page.url());
   await button(after, "Open chats").click();
   await dialog(after).getByText("Explain Stellar settlement.").click();
-  await after.getByText("Saved conversation").waitFor();
+  await after.getByRole("log").getByText("Saved conversation").waitFor();
   await after.locator(".sc-context .sc-prose").getByText("Test answer").waitFor();
   assert.equal(await after.locator(".sc-receipt").count(), 0);
   assert.equal((await ledger(after)).opens, 0);
@@ -1680,7 +1852,7 @@ test("saved conversations carry text into a fresh tab only after settlement", as
   await button(dialog(page), "Close panel").click();
   await page.reload();
   await page.locator(".sc-receipt").waitFor();
-  await button(page.locator(".sc-header"), "Activity").click();
+  await button(page.locator(".sc-sidebar"), "Activity").click();
   await dialog(page).getByText("No activity yet").waitFor();
 });
 
@@ -1853,9 +2025,9 @@ test("switching models mid-channel offers New chat and Branch thread without mut
   await received(page);
   await page.locator("article[aria-label='Turn 1'] .sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
 
-  await button(page.locator(".sc-header"), "Open chats").click();
-  await dialog(page).getByText("Qwen3 30B", { exact: true }).waitFor();
-  await dialog(page).getByText("Qwen3 14B", { exact: true }).waitFor();
+  const history = page.getByRole("complementary", { name: "Conversation history" });
+  await history.getByText("Qwen3 30B", { exact: true }).waitFor();
+  await history.getByText("Qwen3 14B", { exact: true }).waitFor();
   await fits(page);
 });
 
@@ -2208,7 +2380,7 @@ test("v2 voucher negotiation verifies 184B Ed25519 signatures and rejects mismat
   assert.ok(server.state.verifiedV2Vouchers >= 1, "Expected cryptographic v2 voucher verification");
   assert.equal(server.state.vouchers.at(-1).voucher_version, 2);
 
-  await page.locator(".sc-channel-key").click();
+  await inspectChannel(page);
   await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
   await dialog(page).getByText("OpmlVerified", { exact: true }).waitFor();
   await button(dialog(page), "Signed vouchers").click();
@@ -2253,7 +2425,7 @@ test("Tier B unilateral_relay_v2 opens via open_relay_channel, settles via initi
   assert.equal((await ledger(page)).jobs, 0);
   assert.ok(server.state.verifiedV2Vouchers >= 1);
 
-  await page.locator(".sc-channel-key").click();
+  await inspectChannel(page);
   await dialog(page).getByText("UnverifiedRelay", { exact: true }).waitFor();
   await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
   await button(dialog(page), "Close panel").click();
@@ -2321,7 +2493,7 @@ test("real external provider mode verifies challenge.provider_address and routes
   assert.equal(l.opens, 1);
   assert.equal(l.lastOpenProvider, externalProviderAddr);
 
-  await page.locator(".sc-channel-key").click();
+  await inspectChannel(page);
   await dialog(page).getByText(/External · G/).waitFor();
   await button(dialog(page), "Close panel").click();
 
