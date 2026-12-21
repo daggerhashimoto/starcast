@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ReplyReceipt, Vouchers } from "./ReceiptPanels";
+import { VaultDispute, VaultDrawer, VaultReceipt } from "./VaultPanels";
 import { DepositSheet } from "./FirstMessage";
 import { providerRate } from "../../lib/mpp";
 import { replyCap } from "../../lib/mppChat";
@@ -361,125 +362,125 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
           aria-label="Choose model"
           onKeyDown={handleRadioGroupKeyDown}
         >
-          {showRelayCatalog
-            ? chat.relayModels.map((spec) => {
-                const desc = describeRelayModel(spec, chat.info!);
-                const isSelected = spec.id === chat.selectedRelayModel;
-                const isBound = Boolean(channel && isSelected);
-                const isPending = pendingRelay?.id === spec.id;
-                const specPrice =
-                  spec.price_per_token_stroops &&
-                  Number.isSafeInteger(spec.price_per_token_stroops) &&
-                  spec.price_per_token_stroops > 0
-                    ? BigInt(spec.price_per_token_stroops)
-                    : chat.price > 0n
-                      ? chat.price
-                      : null;
-                return (
-                  <button
-                    key={spec.id}
-                    type="button"
-                    role="radio"
-                    className="sc-model-option"
-                    aria-checked={isSelected}
-                    data-pending={isPending ? "true" : undefined}
-                    disabled={chat.busy}
-                    onClick={() => handleRelayClick(spec)}
+          {showRelayCatalog &&
+            chat.relayModels.map((spec) => {
+              const desc = describeRelayModel(spec, chat.info!);
+              const isSelected = spec.id === chat.selectedRelayModel;
+              const isBound = Boolean(channel && isSelected);
+              const isPending = pendingRelay?.id === spec.id;
+              const specPrice =
+                spec.price_per_token_stroops &&
+                Number.isSafeInteger(spec.price_per_token_stroops) &&
+                spec.price_per_token_stroops > 0
+                  ? BigInt(spec.price_per_token_stroops)
+                  : chat.price > 0n
+                    ? chat.price
+                    : null;
+              return (
+                <button
+                  key={spec.id}
+                  type="button"
+                  role="radio"
+                  className="sc-model-option"
+                  aria-checked={isSelected}
+                  data-pending={isPending ? "true" : undefined}
+                  disabled={chat.busy}
+                  onClick={() => handleRelayClick(spec)}
+                >
+                  <span className="sc-model-main">
+                    <span className="sc-model-title">
+                      <strong>{desc.name}</strong>
+                      <span className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}>
+                        {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
+                      </span>
+                    </span>
+                    <span className="sc-model-meta">
+                      {desc.summary}
+                      {desc.maxContextTokens
+                        ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
+                        : ""}
+                    </span>
+                  </span>
+                  <span className="sc-model-state">
+                    <span className="sc-model-status is-ready">
+                      <i className="sc-led" />
+                      {specPrice ? `${xlm(specPrice)} XLM` : "Ready"}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          {(showRelayCatalog ? chat.otherProviders : chat.modelOptions).map((option) => {
+            const isPending = pendingOption?.slot === option.slot;
+            return (
+              <button
+                key={option.slot}
+                type="button"
+                role="radio"
+                className="sc-model-option"
+                aria-checked={option.selected}
+                data-pending={isPending ? "true" : undefined}
+                disabled={chat.busy}
+                onClick={() => handleOptionClick(option)}
+              >
+                <span className="sc-model-main">
+                  <span className="sc-model-title">
+                    <strong>{option.descriptor.name}</strong>
+                    <span
+                      className={
+                        option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
+                      }
+                    >
+                      {option.boundToChannel
+                        ? `Channel · Slot #${option.slot}`
+                        : `Slot #${option.slot}`}
+                    </span>
+                  </span>
+                  <span className="sc-model-meta">
+                    {option.descriptor.summary}
+                    {option.descriptor.numLayers > 0
+                      ? ` · ${option.descriptor.numLayers}L`
+                      : ""}
+                  </span>
+                </span>
+                <span className="sc-model-state">
+                  <span
+                    className={
+                      option.status === "ready"
+                        ? "sc-model-status is-ready"
+                        : option.status === "mismatch"
+                          ? "sc-model-status is-warn"
+                          : option.status === "offline"
+                            ? "sc-model-status is-off"
+                            : "sc-model-status"
+                    }
                   >
-                    <span className="sc-model-main">
-                      <span className="sc-model-title">
-                        <strong>{desc.name}</strong>
-                        <span className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}>
-                          {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
-                        </span>
-                      </span>
-                      <span className="sc-model-meta">
-                        {desc.summary}
-                        {desc.maxContextTokens
-                          ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
-                          : ""}
-                      </span>
-                    </span>
-                    <span className="sc-model-state">
-                      <span className="sc-model-status is-ready">
-                        <i className="sc-led" />
-                        {specPrice ? `${xlm(specPrice)} XLM` : "Ready"}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })
-            : chat.modelOptions.map((option) => {
-                const isPending = pendingOption?.slot === option.slot;
-                return (
-                  <button
-                    key={option.slot}
-                    type="button"
-                    role="radio"
-                    className="sc-model-option"
-                    aria-checked={option.selected}
-                    data-pending={isPending ? "true" : undefined}
-                    disabled={chat.busy}
-                    onClick={() => handleOptionClick(option)}
-                  >
-                    <span className="sc-model-main">
-                      <span className="sc-model-title">
-                        <strong>{option.descriptor.name}</strong>
-                        <span
-                          className={
-                            option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
-                          }
-                        >
-                          {option.boundToChannel
-                            ? `Channel · Slot #${option.slot}`
-                            : `Slot #${option.slot}`}
-                        </span>
-                      </span>
-                      <span className="sc-model-meta">
-                        {option.descriptor.summary}
-                        {option.descriptor.numLayers > 0
-                          ? ` · ${option.descriptor.numLayers}L`
-                          : ""}
-                      </span>
-                    </span>
-                    <span className="sc-model-state">
-                      <span
-                        className={
-                          option.status === "ready"
-                            ? "sc-model-status is-ready"
-                            : option.status === "mismatch"
-                              ? "sc-model-status is-warn"
-                              : option.status === "offline"
-                                ? "sc-model-status is-off"
-                                : "sc-model-status"
-                        }
-                      >
-                        <i
-                          className={
-                            option.status === "ready"
-                              ? "sc-led"
-                              : option.status === "mismatch"
-                                ? "sc-led is-warn"
-                                : "sc-led is-off"
-                          }
-                        />
-                        {option.status === "ready"
-                          ? option.priceStroops
-                            ? `${xlm(option.priceStroops)} XLM`
-                            : "Ready"
-                          : option.status === "checking"
-                            ? "Checking…"
-                            : option.status === "mismatch" && option.endpointInfo
-                              ? `Slot #${option.endpointInfo.model_slot} live`
-                              : "Offline"}
-                      </span>
-                      {option.hasCustomEndpoint && (
-                        <small className="sc-model-endpoint-tag">Custom URL</small>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
+                    <i
+                      className={
+                        option.status === "ready"
+                          ? "sc-led"
+                          : option.status === "mismatch"
+                            ? "sc-led is-warn"
+                            : "sc-led is-off"
+                      }
+                    />
+                    {option.status === "ready"
+                      ? option.priceStroops
+                        ? `${xlm(option.priceStroops)} XLM`
+                        : "Ready"
+                      : option.status === "checking"
+                        ? "Checking…"
+                        : option.status === "mismatch" && option.endpointInfo
+                          ? `Slot #${option.endpointInfo.model_slot} live`
+                          : "Offline"}
+                  </span>
+                  {option.hasCustomEndpoint && (
+                    <small className="sc-model-endpoint-tag">Custom URL</small>
+                  )}
+                </span>
+              </button>
+            );
+          })}
         </div>
         {channel && pendingOption && (
           <div className="sc-model-handoff" role="region" aria-label="Switch model for new chat">
@@ -940,8 +941,10 @@ function Settings({ chat, nav, panel }: Props) {
                 </p>
               ) : (
                 <Notice warning>
-                  Test mismatch on the next reply only. A successful dispute will close the entire
-                  channel.
+                  Test mismatch on the next reply only. A successful dispute will{" "}
+                  {chat.fromVault
+                    ? "cancel payment for every reply on the same lease."
+                    : "close the entire channel."}
                 </Notice>
               )}
             </>
@@ -1168,6 +1171,9 @@ function HistoryPreference({ chat }: { chat: ChatController }) {
 export function ChatPanels(props: Props) {
   const { chat, nav, panel, wallet } = props;
   const close = () => nav.show(null);
+  const paid = nav.receiptStream
+    ? chat.current.turns.find((t) => t.streamId === nav.receiptStream)
+    : [...chat.current.turns].reverse().find((t) => t.payment && t.receipt);
   switch (panel) {
     case "commands":
       return <Commands chat={chat} nav={nav} />;
@@ -1189,8 +1195,12 @@ export function ChatPanels(props: Props) {
           <Model {...props} />
         </Sheet>
       );
+    case "vault":
+      return <VaultDrawer chat={chat} nav={nav} wallet={wallet} />;
     case "channel":
-      return !chat.current.channel ? (
+      return chat.fromVault ? (
+        <VaultDrawer chat={chat} nav={nav} wallet={wallet} />
+      ) : !chat.current.channel ? (
         <DepositSheet chat={chat} onClose={close} />
       ) : (
         <Sheet title="Payment channel" icon="channel" onClose={close}>
@@ -1198,8 +1208,10 @@ export function ChatPanels(props: Props) {
         </Sheet>
       );
     case "vouchers":
+      if (paid?.payment) return <VaultReceipt chat={chat} nav={nav} turn={paid} />;
       return <Vouchers key={nav.receiptStream} chat={chat} nav={nav} />;
     case "receipt":
+      if (paid?.payment) return <VaultReceipt chat={chat} nav={nav} turn={paid} />;
       return <ReplyReceipt key={nav.receiptStream} chat={chat} nav={nav} />;
     case "privacy":
       return (
@@ -1216,8 +1228,12 @@ export function ChatPanels(props: Props) {
           <Notice>
             {chat.storage.unavailable
               ? "Recovery is unavailable. "
-              : "A reload restores saved drafts and channels in this tab. "}
-            Finish any payment before reloading and settle before closing the tab.
+              : chat.fromVault
+                ? "A reload restores your vault, and the drafts and chats in this tab. "
+                : "A reload restores saved drafts and channels in this tab. "}
+            {chat.fromVault && !chat.unsettled
+              ? "Finish any payment before reloading."
+              : "Finish any payment before reloading and settle before closing the tab."}
           </Notice>
           <DismissButton className="sc-button">Got it</DismissButton>
         </Sheet>
@@ -1225,6 +1241,7 @@ export function ChatPanels(props: Props) {
     case "topup":
       return <TopUp {...props} />;
     case "settle": {
+      if (!chat.current.channel) return <VaultDispute chat={chat} nav={nav} />;
       const targetReceipt = chat.tampered ?? chat.lastReceipt;
       const maxVerifiedTokens = chat.current.vouchers.reduce(
         (m, v) => (v.verifiedByServer ? Math.max(m, v.cumulativeTokens) : m),

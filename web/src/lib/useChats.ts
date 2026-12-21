@@ -3,6 +3,8 @@ import type { Keypair } from "@stellar/stellar-sdk";
 import {
   formatStroopsToXlm as xlm,
   isExternalProviderMode,
+  isValidContractId,
+  isValidPublicKey,
   type UrlConfigOverrides,
 } from "../config/contracts";
 import {
@@ -20,6 +22,7 @@ import {
   ContextLengthError,
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
+  getNetworkIdHex,
   providerRate,
   scanPromptForSecrets,
   stopMppStream,
@@ -42,11 +45,16 @@ import {
   invokeMppEmergencyRefund,
   invokeMppTopUp,
   invokeMppVerifyVoucherReadonly,
+  probeOpmlJudgeConfig,
 } from "./stellar";
 import { createSessionSigner } from "./wallet";
 import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
 import { useChatRecovery } from "./useChatRecovery";
+import { useVault } from "./useVault";
+import { needsNewLease, streamVaultTurn } from "./vaultChat";
+import { disputeLeaseReply } from "./vaultDispute";
 import type {
+  ChannelTier,
   ContractConfig,
   MppChatMessage,
   MppInfoResponse,
@@ -101,6 +109,7 @@ interface ChatOptions {
 }
 
 const TOP_UP = 20_000_000n;
+export const FIRST_VAULT_DEPOSIT = "5";
 const initialSettings = { maxTokens: 512, cadence: 8, fraud: false, layer: 29, row: 412 };
 
 export interface Conversation {
@@ -123,7 +132,8 @@ export interface Conversation {
   draft: string;
   retry: boolean;
   syncPending: boolean;
-  quote?: { provider: string; change: PriceChange; reviewed: boolean };
+  /** `advertised` is the rate the provider listed when it asked for a different one. */
+  quote?: { provider: string; change: PriceChange; reviewed: boolean; advertised?: bigint };
   error: string;
 }
 
@@ -149,6 +159,37 @@ function blank(id: number): Conversation {
     syncPending: false,
     error: "",
   };
+}
+
+/** What this chat has cost so far, across every model it used. */
+export function chatCost(chat: Conversation) {
+  return chat.turns.reduce(
+    (sum, t) => sum + BigInt(t.tokens) * (t.payment?.price ?? chat.channel?.price ?? 0n),
+    0n,
+  );
+}
+
+export const paidFromVault = (chat: Conversation) =>
+  !chat.channel && chat.turns.some((t) => t.payment);
+
+/** The address and tier a vault lease would pay, or nothing if this gateway can't take one. */
+function vaultHost(
+  config: ContractConfig,
+  info: MppInfoResponse | null,
+): { provider: string; tier: ChannelTier } | undefined {
+  const provider = info?.provider_address?.trim();
+  if (
+    !info?.supports_vault ||
+    !config.mppVaultId ||
+    info.vault_contract_id !== config.mppVaultId ||
+    !provider ||
+    !(isValidPublicKey(provider) || isValidContractId(provider)) ||
+    (isExternalProviderMode(config) && provider !== config.providerAddress.trim()) ||
+    (info.network_id_hex &&
+      info.network_id_hex.trim().toLowerCase() !== getNetworkIdHex(config.networkPassphrase))
+  )
+    return undefined;
+  return { provider, tier: isUnverifiedRelay(info) ? "UnverifiedRelay" : "OpmlVerified" };
 }
 
 export function channelBalance(chat: Conversation) {
@@ -255,6 +296,20 @@ export function useChats(props: ChatOptions) {
   const streamAbortRef = useRef<AbortController | null>(null);
   const unsettled = chats.filter((c) => c.channel && !isChatClosed(c)).length;
   const closed = isChatClosed(chat);
+  const vault = useVault({
+    config: props.config,
+    wallet,
+    store: storage.vaults,
+    storageReady: storage.ready,
+    lock: locked,
+    getSignerOrAutoFund,
+    getVoucherKeypair,
+    onLogTx,
+    onBalanceRefresh,
+  });
+  const [vaultDeposit, setVaultDeposit] = useState(FIRST_VAULT_DEPOSIT);
+  // A link can change where payments go. Ask once per page load, even with a funded vault.
+  const [trusted, setTrusted] = useState(!props.urlOverrides.hasUntrustedOverride);
   const selectedSlot = channel ? channel.model.modelSlot : props.config.opmlModelSlot;
   const activeWorkerUrl = channel
     ? normalizeWorkerUrl(channel.config.opmlWorkerUrl)
@@ -399,7 +454,10 @@ export function useChats(props: ChatOptions) {
         Number.isInteger(epInfo?.model_slot) && (epInfo?.model_slot ?? 0) > 0
           ? epInfo!.model_slot
           : null;
-      const liveInfo = epInfo?.ready && (epSlot === null || epSlot === slot) ? epInfo : null;
+      // A vault can pay a relay from any slot. A channel is bound to the slot it was opened for.
+      const anySlot = vault.mode === "vault" && isUnverifiedRelay(epInfo);
+      const liveInfo =
+        epInfo?.ready && (anySlot || epSlot === null || epSlot === slot) ? epInfo : null;
       const liveRate = providerRate(liveInfo);
       const loading = ep ? ep.loading : mppProbe.infoLoading;
       const status: ModelOption["status"] =
@@ -438,9 +496,38 @@ export function useChats(props: ChatOptions) {
         boundToChannel,
       };
     });
-  }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot]);
+  }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot, vault.mode]);
 
-  const deposit = channel?.deposit ?? parseDeposit(depositInput);
+  // One vault pays every provider, so a chat on a relay can move back to a Tier A model.
+  const otherProviders =
+    !channel && isRelay && vault.mode === "vault" ? modelOptions.filter((o) => !o.selected) : [];
+
+  const checking =
+    !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
+  const host = useMemo(() => vaultHost(config, info), [config, info]);
+  const vaultChat = paidFromVault(chat);
+  const vaultUsable =
+    vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
+  const fromVault =
+    !channel &&
+    (vaultChat || (vaultUsable && (info ? !!host && host.provider !== wallet.address : true)));
+  const vaultNotice =
+    !vaultChat || checking || !info
+      ? ""
+      : vault.mode === "channel"
+        ? "Your vault pays for this chat. Turn vault payments back on, or start a new chat."
+        : vault.status === "Exiting"
+          ? "Your vault is closing, so it can’t pay for new messages. Start a new chat to use a payment channel."
+          : vault.funded && !vault.canSign
+            ? "This browser no longer holds the signing key for your vault. Start a new chat to use a payment channel."
+            : !host
+              ? "This provider doesn’t accept vault payments. Choose another model, or start a new chat to use a payment channel."
+              : "";
+  const deposit = fromVault
+    ? vault.ready
+      ? vault.balance
+      : parseDeposit(vaultDeposit)
+    : (channel?.deposit ?? parseDeposit(depositInput));
   const relayAdvertised =
     isRelay &&
     selectedRelaySpec?.price_per_token_stroops &&
@@ -450,9 +537,10 @@ export function useChats(props: ChatOptions) {
       : 0n;
   const advertised = relayAdvertised > 0n ? relayAdvertised : providerRate(info);
   const quoteKey = `${config.opmlWorkerUrl}#${selectedSlot}${selectedRelayModel ? `#${selectedRelayModel}` : ""}`;
-  const quote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
-  const checking =
-    !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
+  const lastQuote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
+  // A vault chat has no fixed rate, so a newly listed rate replaces an accepted quote.
+  const quote =
+    fromVault && lastQuote?.reviewed && lastQuote.advertised !== advertised ? undefined : lastQuote;
   const quoted = advertised ? (quote?.change.current ?? advertised) : 0n;
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !slotMismatch && !price;
@@ -470,11 +558,17 @@ export function useChats(props: ChatOptions) {
     [turns],
   );
   const total = turns.reduce((n, t) => n + t.tokens, 0);
-  const spent = BigInt(total) * price;
-  const remaining = deposit - spent;
-  const tampered = turns.find((t) => t.receipt?.bait_and_switch_tampered)?.receipt;
+  const spent = fromVault ? chatCost(chat) : BigInt(total) * price;
+  const remaining = fromVault ? deposit : deposit - spent;
+  const tampered = turns.find(
+    (t) => t.receipt?.bait_and_switch_tampered && !t.dispute?.result,
+  )?.receipt;
   const canSettle = Boolean(tampered || lastReceipt);
-  const open = !!channel && !settlement && !chat.expiredRefund && !chat.recovery;
+  const open = channel
+    ? !settlement && !chat.expiredRefund && !chat.recovery
+    : vaultChat && !vaultNotice;
+  // Only a funded vault may pay without another confirmation.
+  const needsReview = !channel && !(fromVault && vault.ready && trusted);
   const gatewayCap =
     info?.max_new_tokens_cap &&
     Number.isInteger(info.max_new_tokens_cap) &&
@@ -542,7 +636,9 @@ export function useChats(props: ChatOptions) {
     !storage.blocked &&
     !chat.recovery &&
     !busy &&
+    !vault.busy &&
     !wallet.busy &&
+    (!fromVault || (vault.loaded && !vaultNotice)) &&
     !settlement &&
     !chat.expiredRefund &&
     !chat.syncPending &&
@@ -565,8 +661,14 @@ export function useChats(props: ChatOptions) {
 
   const canSend = available && !guarded && !!draft.trim();
   const canRepeat =
-    available && !!lastTurn?.receipt && !!lastTurn.answer && !settings.fraud && !inHistory;
-  const warnOnExit = busy || unsettled > 0;
+    available &&
+    !needsReview &&
+    !!lastTurn?.receipt &&
+    !!lastTurn.answer &&
+    !settings.fraud &&
+    !inHistory;
+  const warnOnExit =
+    busy || !!vault.busy || unsettled > 0 || (storage.unavailable && vault.funded);
   useEffect(() => {
     if (!warnOnExit) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -584,6 +686,14 @@ export function useChats(props: ChatOptions) {
       ),
     );
   }
+  const modelId = isRelay ? selectedRelayModel : activeModel.modelId;
+  const agreedPrice = useMemo(() => {
+    for (const c of chats)
+      for (const { payment } of [...c.turns].reverse())
+        if (payment?.workerUrl === config.opmlWorkerUrl && payment.model.modelId === modelId)
+          return payment.price;
+    return undefined;
+  }, [chats, config.opmlWorkerUrl, modelId]);
   function edit(draft: string) {
     setOverride(false);
     patch({ draft, error: "", retry: false, contextExceeded: false });
@@ -627,7 +737,9 @@ export function useChats(props: ChatOptions) {
     const id = nextId.current++;
     setOverride(false);
     setChats((prev) => {
-      const empty = prev.find((c) => !c.channel && !c.context.length && !c.draft.trim() && !c.name);
+      const empty = prev.find(
+        (c) => !c.channel && !c.turns.length && !c.context.length && !c.draft.trim() && !c.name,
+      );
       if (!empty) return [blank(id), ...prev];
       return [empty, ...prev.filter((c) => c.id !== empty.id)];
     });
@@ -696,7 +808,12 @@ export function useChats(props: ChatOptions) {
       contract,
       method,
       summary,
-      contractId: contract === "opml-judge" ? config.opmlJudgeId : config.mppChannelId,
+      contractId:
+        contract === "opml-judge"
+          ? config.opmlJudgeId
+          : contract === "mpp-vault"
+            ? (config.mppVaultId ?? "")
+            : config.mppChannelId,
       status: meta.mode === "simulate" ? "SIMULATED" : "SUCCESS",
     };
     onLogTx(entry);
@@ -713,7 +830,8 @@ export function useChats(props: ChatOptions) {
       return true;
     } catch (e) {
       if (e instanceof PriceChange) {
-        patch({ quote: { provider: quoteKey, change: e, reviewed: false } });
+        patch({ quote: { provider: quoteKey, change: e, reviewed: false, advertised } });
+        if (fromVault) props.onReprobeAll();
         return false;
       }
       if (e instanceof ContextLengthError) {
@@ -744,10 +862,17 @@ export function useChats(props: ChatOptions) {
     // A follow-up can never implicitly authorize a new deposit.
     if (
       action
-        ? !canRepeat || !channel || !lastTurn
-        : !canSend || (!channel && approvedPrice !== price)
+        ? !canRepeat || !(channel || vaultChat) || !lastTurn
+        : !canSend || (needsReview && approvedPrice !== price)
     )
       return;
+    // A vault has no fixed rate per chat. Never accept a higher one without asking.
+    const accepted = lastQuote?.reviewed ? lastQuote.change.current : agreedPrice;
+    if (fromVault && !needsReview && accepted && price > accepted) {
+      const change = new PriceChange(accepted, price);
+      patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
+      return;
+    }
     const prompt =
       action === "regenerate"
         ? lastTurn!.prompt
@@ -764,6 +889,7 @@ export function useChats(props: ChatOptions) {
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
+      if (fromVault) return replyFromVault(outgoing, action);
       let active = channel;
       if (!active) {
         active = await openChatChannel({
@@ -852,6 +978,111 @@ export function useChats(props: ChatOptions) {
         if (streamAbortRef.current === abortController) streamAbortRef.current = null;
         await queue.drain();
       }
+    });
+  }
+
+  async function vaultModel(): Promise<OpmlModelConfig> {
+    if (isRelay)
+      return {
+        modelSlot: info!.model_slot,
+        modelId: selectedRelayModel ?? info!.model_id,
+        modelWeightsRootHex: info!.weights_root,
+        numLayers: 0,
+        dModel: 0,
+        quantScheme: 0,
+        minStakeStroops: 100_000_000n,
+        minStakeXlm: "10.0000",
+      };
+    const model =
+      opmlProbe.slotModels?.[selectedSlot] ??
+      (await probeOpmlJudgeConfig(config, wallet.address, selectedSlot));
+    if (
+      model.modelSlot !== info!.model_slot ||
+      model.modelWeightsRootHex.toLowerCase() !== info!.weights_root.toLowerCase() ||
+      model.numLayers < 1 ||
+      model.dModel < 1 ||
+      model.quantScheme !== 1
+    )
+      throw new Error("Provider weights or dimensions differ from the on-chain model.");
+    return model;
+  }
+
+  /** Funds the vault if this is its first message. After that it needs no wallet or transaction. */
+  async function replyFromVault(outgoing: MppChatMessage[], action?: ChatTurn["action"]) {
+    if (!host || !info) throw new Error("This provider doesn’t accept vault payments.");
+    const model = await vaultModel();
+    if (!vault.ready) await vault.openVault(deposit, setStatus);
+    setTrusted(true);
+    setStatus(isRelay ? "Waiting for relay…" : "Waiting for the GPU…");
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+    let started = false;
+    const attempt = async () =>
+      streamVaultTurn({
+        handle: await vault.ensureHostLease(host.provider, host.tier, config.opmlWorkerUrl, {
+          price,
+          tokens: settings.maxTokens,
+        }),
+        config,
+        model,
+        modelLabel: activeModel.name,
+        relayModelId: isRelay ? selectedRelayModel : undefined,
+        price,
+        settings,
+        messages: outgoing,
+        signal: abortController.signal,
+        status: setStatus,
+        update(turn) {
+          if (!started) {
+            started = true;
+            setPending(undefined);
+            if (!action) edit("");
+            activeStream.current = turn.streamId;
+            setStreamId(turn.streamId);
+            change({ fraud: false });
+          }
+          if (turn.receipt) {
+            activeStream.current = "";
+            setStreamId("");
+          }
+          patch({ turns: [...turns, { ...turn, action }] });
+        },
+      });
+    try {
+      await attempt().catch((error) => {
+        if (started || !needsNewLease(error)) throw error;
+        return attempt();
+      });
+    } catch (error) {
+      if (!started && !action) patch({ retry: true });
+      throw error;
+    } finally {
+      if (streamAbortRef.current === abortController) streamAbortRef.current = null;
+    }
+  }
+
+  function disputeReply(receipt: MppStreamReceiptEvent) {
+    const turn = turns.find((t) => t.streamId === receipt.stream_id);
+    if (!turn?.payment || turn.dispute?.result) return;
+    return run(async () => {
+      const signer = await getSignerOrAutoFund(setStatus);
+      await disputeLeaseReply({
+        config,
+        turn,
+        buyer: signer,
+        worker:
+          props.providerKeypair && provider.address === turn.payment!.provider
+            ? provider
+            : undefined,
+        save: (dispute) =>
+          patch((c) => ({
+            turns: c.turns.map((t) => (t.streamId === turn.streamId ? { ...t, dispute } : t)),
+          })),
+        status: setStatus,
+        log,
+      });
+      await vault.refresh().catch(() => undefined);
+      onBalanceRefresh();
     });
   }
 
@@ -1034,8 +1265,16 @@ export function useChats(props: ChatOptions) {
     });
   }
 
-  const externalProvider = channel ? Boolean(channel.externalProvider) : isExternalProviderMode(config);
-  const payoutAddress = channel?.provider.address ?? (externalProvider ? config.providerAddress : provider.address);
+  const vaultPayout = fromVault ? host?.provider : undefined;
+  const externalProvider = channel
+    ? Boolean(channel.externalProvider)
+    : vaultPayout
+      ? vaultPayout !== provider.address
+      : isExternalProviderMode(config);
+  const payoutAddress =
+    channel?.provider.address ??
+    vaultPayout ??
+    (externalProvider ? config.providerAddress : provider.address);
 
   return {
     current: chat,
@@ -1044,15 +1283,27 @@ export function useChats(props: ChatOptions) {
     urlOverrides: props.urlOverrides,
     externalProvider,
     payoutAddress,
-    clearActivity: () =>
+    clearActivity: () => {
+      vault.clearTransactions();
       setChats((prev) =>
         prev.map((c) =>
           c.transactions.length ? { ...c, activityStart: c.transactions.length } : c,
         ),
-      ),
+      );
+    },
     recheck: () => patch({ recovery: "check" }),
     chats,
     unsettled,
+    vault,
+    /** A vault lease pays for the next message, instead of a channel for this chat alone. */
+    fromVault,
+    vaultChat,
+    vaultHost: host,
+    vaultNotice,
+    needsReview,
+    /** False until the user approves settings that came from a link. */
+    trusted,
+    trustOverrides: () => setTrusted(true),
     selectChat,
     newChat,
     branch,
@@ -1069,6 +1320,7 @@ export function useChats(props: ChatOptions) {
     maxTokensCap,
     slotMismatch,
     modelOptions,
+    otherProviders,
     selectModel,
     selectRelayModel,
     setModelEndpoint,
@@ -1104,8 +1356,8 @@ export function useChats(props: ChatOptions) {
     setOverride,
     edit,
     change,
-    busy,
-    status,
+    busy: busy || !!vault.busy,
+    status: status || vault.busy,
     pendingPrompt: pending?.prompt ?? "",
     pendingAction: pending?.action,
     streamId,
@@ -1117,7 +1369,10 @@ export function useChats(props: ChatOptions) {
     emergencyRefund,
     verify,
     settle,
-    setDeposit: (depositInput: string) => patch({ depositInput }),
+    disputeReply,
+    depositInput: fromVault ? vaultDeposit : depositInput,
+    setDeposit: (value: string) =>
+      fromVault ? setVaultDeposit(value) : patch({ depositInput: value }),
     clearError: () => patch({ error: "", contextExceeded: false }),
   };
 }

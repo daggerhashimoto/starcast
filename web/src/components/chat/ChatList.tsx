@@ -1,5 +1,11 @@
 import { useMemo, useState } from "react";
-import { channelBalance, chatTitle, type ChatController } from "../../lib/useChats";
+import {
+  channelBalance,
+  chatCost,
+  chatTitle,
+  paidFromVault,
+  type ChatController,
+} from "../../lib/useChats";
 import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import { PanelLink } from "../Controls";
@@ -173,7 +179,9 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                             <span>
                               {c.channel
                                 ? `#${c.channel.channelId} · ${open ? (c.settlement ? "Closing" : xlm(channelBalance(c)) + " XLM left") : c.expiredRefund ? "Refunded" : "Settled"}`
-                                : c.draft
+                                : paidFromVault(c)
+                                  ? `Vault · ${xlm(chatCost(c))} XLM`
+                                  : c.draft
                                   ? "Draft"
                                   : c.context.length
                                     ? c.source
@@ -191,6 +199,9 @@ export function ChatList({ chat, nav }: { chat: ChatController; nav: Navigation 
                                   }).shortName
                                 }
                               </span>
+                            )}
+                            {paidFromVault(c) && (
+                              <span className="sc-chat-model">{c.turns.at(-1)?.modelLabel}</span>
                             )}
                           </small>
                         </button>

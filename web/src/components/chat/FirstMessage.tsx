@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import {
+  amount,
   formatHostLabel,
   formatStroopsToXlm as xlm,
   hasNonDefaultContracts,
@@ -8,12 +9,11 @@ import {
 import { parseDeposit, replyCap } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
-import { DismissButton, Fact, Notice, Sheet } from "../Controls";
+import { DismissButton, Fact, Sheet } from "../Controls";
 import { Icon } from "../Icon";
+import { KeyNotice, OverrideCheck, TierBadge, VaultAmount } from "./VaultPanels";
 
-export function amount(value: bigint) {
-  return xlm(value).replace(/\.?0+$/, "");
-}
+export { amount };
 
 interface ReviewProps {
   chat: ChatController;
@@ -95,8 +95,9 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
   return (
     <Sheet title="The token rate changed" compact onClose={onClose}>
       <p>
-        The provider quoted a new rate. Nothing was deposited. Review the new maximum before
-        sending.
+        {chat.needsReview
+          ? "The provider quoted a new rate. Nothing was deposited. Review the new maximum before sending."
+          : "The provider quoted a new rate. Your vault wasn’t charged, and your message wasn’t sent."}
       </p>
       <dl>
         <Fact label="Model">
@@ -115,7 +116,7 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
       <div className="sc-actions">
         <DismissButton className="sc-text-action">Cancel</DismissButton>
         <button className="sc-primary" onClick={onReview}>
-          Review cost
+          {chat.needsReview ? "Review cost" : "Accept new rate"}
           <Icon name="send" size={16} />
         </button>
       </div>
@@ -156,13 +157,129 @@ function MessagePreview({ text }: { text: string }) {
   );
 }
 
+interface FirstMessageProps extends ReviewProps {
+  confirm: () => void;
+  retiring: boolean;
+  onSwitchModel?: () => void;
+}
+
+/** Funds the vault with the first message. With a funded vault, only a custom link needs a check. */
+export function VaultReview({
+  chat,
+  onClose,
+  confirm,
+  retiring,
+  onSwitchModel,
+}: FirstMessageProps) {
+  const { vault, price, deposit } = chat;
+  const [trusted, setTrusted] = useState(false);
+  const { settings, draft } = chat.current;
+  const cap = replyCap(settings.maxTokens, price, deposit);
+  const custom = chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
+  return (
+    <Sheet
+      retiring={retiring}
+      className="sc-review"
+      title={vault.ready ? "Check this provider" : "Fund your vault"}
+      backLabel="Edit message"
+      compact
+      onClose={onClose}
+    >
+      <MessagePreview text={chat.findings.length ? "Sensitive message hidden" : draft.trim()} />
+      {!vault.ready && (
+        <>
+          <h3 className="sc-heading">
+            Fund your Starcast Vault once to chat across all models
+          </h3>
+          <VaultAmount value={chat.depositInput} onChange={chat.setDeposit} />
+        </>
+      )}
+      <dl aria-live="polite">
+        <Fact label="Model">
+          {chat.activeModel.name}{" "}
+          {onSwitchModel && (
+            <button type="button" className="sc-text-action sc-mint" onClick={onSwitchModel}>
+              Switch
+            </button>
+          )}
+        </Fact>
+        <Fact label="Verification">
+          <TierBadge tier={chat.isRelay ? "UnverifiedRelay" : "OpmlVerified"} />
+        </Fact>
+        <Fact label="Price per token">{chat.rateLabel}</Fact>
+        <Fact label="Maximum for this reply">
+          <span className="sc-mint">{cap ? `${xlm(cap)} XLM` : "—"}</span>
+        </Fact>
+        <Fact label="Payout">
+          <code title={chat.payoutAddress}>{truncateId(chat.payoutAddress)}</code>
+        </Fact>
+      </dl>
+      {cap === 0n && price > 0n && (
+        <p className="sc-small sc-gold" role="alert">
+          Add enough to cover at least one token.
+        </p>
+      )}
+      <KeyNotice vault={vault} />
+      {custom && <OverrideCheck chat={chat} checked={trusted} onChange={setTrusted} />}
+      <div className="sc-notes">
+        {chat.isRelay && (
+          <div className="sc-gold">
+            <Icon name="attention" size={17} />
+            <span>
+              <strong>UNVERIFIED_RELAY (Tier B):</strong> This relay commits to hashes only, so you
+              can’t dispute its replies.
+            </span>
+          </div>
+        )}
+        <div>
+          <Icon name="guard" size={17} />
+          <span>The provider can read the full conversation.</span>
+        </div>
+        {!vault.ready && (
+          <div>
+            <Icon name="returned" size={17} />
+            <span>
+              {chat.storage.unavailable ? (
+                <strong>Keep this tab open until you withdraw. Browser storage is off.</strong>
+              ) : (
+                "Later messages need no approval. Withdraw what you don’t use at any time."
+              )}
+            </span>
+          </div>
+        )}
+        {settings.fraud && !chat.isRelay && (
+          <div className="sc-gold">
+            <Icon name="dispute" size={17} />
+            Dispute test enabled for this reply.
+          </div>
+        )}
+      </div>
+      <div className="sc-actions">
+        <span className="sc-desktop-only sc-row sc-small">
+          <i className="sc-led" />
+          Stellar Testnet
+        </span>
+        <DismissButton className="sc-phone-only sc-text-action">Back</DismissButton>
+        <button
+          className="sc-primary"
+          disabled={!chat.canSend || (custom && !trusted)}
+          onClick={confirm}
+        >
+          {vault.ready ? "Send" : `Fund ${amount(deposit)} XLM & send`}
+          <Icon name="send" size={16} />
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
 export function FirstMessage({
   chat,
   onClose,
   confirm,
   retiring,
   onSwitchModel,
-}: ReviewProps & { confirm: () => void; retiring: boolean; onSwitchModel?: () => void }) {
+}: FirstMessageProps) {
   const [change, setChange] = useState(false);
   const [ackOverride, setAckOverride] = useState(false);
   const { settings, draft } = chat.current;
@@ -171,8 +288,8 @@ export function FirstMessage({
   const cap = replyCap(settings.maxTokens, price, chat.deposit);
   const tokens = price ? Number(cap / price) : 0;
   const hostLabel = formatHostLabel(chat.activeWorkerUrl);
-  const customContracts = hasNonDefaultContracts(chat.config);
-  const needsOverrideAck = chat.urlOverrides.hasUntrustedOverride || customContracts;
+  const needsOverrideAck =
+    chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
   const isUnilateralRelayV2 =
     chat.isRelay &&
     (chat.info?.settlement_mode === "unilateral_relay_v2" ||
@@ -259,28 +376,7 @@ export function FirstMessage({
         )}
       </section>
       {needsOverrideAck && (
-        <Notice warning>
-          <p>
-            <strong>Custom endpoint or contract override active.</strong> Verify before depositing:
-            host <code>{hostLabel}</code>
-            {customContracts && (
-              <>
-                {" "}
-                · channel <code>{truncateId(chat.config.mppChannelId)}</code> · judge{" "}
-                <code>{truncateId(chat.config.opmlJudgeId)}</code>
-              </>
-            )}
-            .
-          </p>
-          <label className="sc-row sc-small">
-            <input
-              type="checkbox"
-              checked={ackOverride}
-              onChange={(e) => setAckOverride(e.target.checked)}
-            />
-            <span>I trust this custom provider and contract configuration</span>
-          </label>
-        </Notice>
+        <OverrideCheck chat={chat} checked={ackOverride} onChange={setAckOverride} />
       )}
       <div className="sc-notes">
         {chat.isRelay && (

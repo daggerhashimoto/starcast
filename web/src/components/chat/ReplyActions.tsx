@@ -97,7 +97,7 @@ export function ReplyActions({
               {chat.current.draft.trim() && " Your draft stays in the composer."}
             </p>
             <dl>
-              <Fact label="Channel balance">{xlm(chat.remaining)} XLM</Fact>
+              <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{xlm(chat.remaining)} XLM</Fact>
               <Fact label="Available for this reply">{String(cap / chat.price)} tokens</Fact>
               <Fact label="Maximum extra cost">
                 <span className="sc-mint">{xlm(cap)} XLM</span>
