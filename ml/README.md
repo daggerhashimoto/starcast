@@ -93,7 +93,7 @@ In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk
 | `VAULT_PROVIDER_SIGNER_SECRET_HEX` | Key that signs lease releases. For a `G...` provider it must be that account's key. Without it, a live gateway cannot release leases early. |
 | `VAULT_COORDINATOR_TOKEN` | Lets the Coordinator request releases. |
 
-The token, challenge window, and claim grace settings above apply to gateways too. `VAULT_VERIFY_ONCHAIN=1` turns on chain checks in mock mode. It cannot turn them off in live mode.
+The token, challenge window, and claim grace settings above apply to gateways too. Live gateways and Coordinators always check vaults on-chain, even with `MPP_VERIFY_ONCHAIN=0`. In mock mode, `VAULT_VERIFY_ONCHAIN=1` turns the check on.
 
 ### Limits to plan for
 

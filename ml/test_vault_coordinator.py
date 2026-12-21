@@ -1063,6 +1063,57 @@ def run_gateway_lease_scenario(gateway: Any, tier: str) -> None:
     gateway.VAULT_LEASES.clear()
 
 
+def run_gateway_live_scenario(gateway: Any, tier: str) -> None:
+    """Exercise vault mode with `mock_mode=False`. The caller fakes the upstream model, 12 tokens per turn."""
+    gateway.VAULT_LEASES.clear()
+    gate, ledger = gateway.vault_gate, 5 * MOCK_LEDGER  # far from the mock ledger, so a fallback to it shows
+    chain = FakeChain(make_vault(), ledger)
+    gate.verifier.clear_cache()
+    # `MPP_VERIFY_ONCHAIN=0` turns off channel checks. Vault checks must stay on.
+    env = {**GATEWAY_ENV, "VAULT_CONTRACT_ID": CONTRACT, "MPP_VERIFY_ONCHAIN": "0", "MPP_ALLOW_UNSTRICT_VOUCHERS": "0"}
+    with clean_env(**env), patch.object(gateway.runtime, "mock_mode", False), patch.object(
+        gate.verifier, "fetch_fn", chain
+    ), serve(gateway.app) as url:
+        info = httpx.get(f"{url}/api/mpp/info").json()
+        price = info["price_per_token_stroops"]
+        assert info["supports_vault"] is True and info["lease_signer_pk_hex"] == PKS["router"]
+        for missing in ("VAULT_CONTRACT_ID", "VAULT_LEASE_SIGNER_PK_HEX"):
+            with patch.dict(os.environ, {missing: ""}):
+                assert httpx.get(f"{url}/api/mpp/info").json()["supports_vault"] is False
+                buyer = LeaseBuyer(url, lease_ticket(tier, 1, 100 * price, expiry_ledger=ledger + 300))
+                status, body = buyer.stream(price=price, max_tokens=12)
+                assert (status, body["error_code"]) == (503, "vault_not_configured"), body
+
+        mock_era = LeaseBuyer(url, lease_ticket(tier, 1, 100 * price, expiry_ledger=MOCK_LEDGER + 300))
+        status, body = mock_era.stream(price=price, max_tokens=12)
+        assert (status, body["error_code"]) == (400, "vault_lease_expired"), body
+
+        # A release signed by the wrong key is worthless, so nothing may be frozen for it.
+        buyer = LeaseBuyer(url, lease_ticket(tier, 1, 100 * price, expiry_ledger=ledger + 300))
+        for secret in ("", SEEDS["router"].hex(), "not-a-key"):
+            with patch.dict(os.environ, {"VAULT_PROVIDER_SIGNER_SECRET_HEX": secret}):
+                assert "not-a-key" not in expect_error(buyer.release(), 503, "vault_not_configured")["detail"]
+        turn = buyer.chat(price=price, max_tokens=12, strict_vouchers=False)
+        assert turn["meta"][0]["strict_vouchers"] is True
+        assert turn["receipt"][0]["cumulative_amount_stroops"] == 12 * price
+        assert turn["receipt"][0]["trace_root"] != ZERO32
+
+        releases: List[Dict[str, Any]] = []
+
+        def release_early(name: str, data: Dict[str, Any]) -> None:
+            if name == "token" and data["turn_tokens"] == 3:
+                releases.append(buyer.release().json())
+
+        status, events = buyer.stream(price=price, max_tokens=12, on_event=release_early)
+        assert status == 200, events
+        receipt = [data for name, data in events if name == "receipt"][0]
+        assert verify_release_signature(releases[0]), releases
+        assert receipt["cumulative_amount_stroops"] == releases[0]["final_amount_stroops"]
+        assert 15 * price <= receipt["cumulative_amount_stroops"] <= 20 * price and receipt["stopped"] is True
+    gate.verifier.clear_cache()
+    gateway.VAULT_LEASES.clear()
+
+
 def test_prepare_withdraw_online_host() -> None:
     """The Coordinator collects a release from a running gateway and frees the unused headroom."""
     import bedrock_relay_server as gateway

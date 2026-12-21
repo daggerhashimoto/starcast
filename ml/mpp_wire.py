@@ -1839,8 +1839,10 @@ class VaultLeaseGate:
         self.provider_address = provider_address
         self.model_slot = model_slot
         self.mock_mode = mock_mode
-        # `VAULT_VERIFY_ONCHAIN` can turn the check on for a mock gateway, never off for a live one.
-        self.verify_onchain = lambda: verify_onchain() or env_flag("VAULT_VERIFY_ONCHAIN") is True
+        # A live gateway always checks the chain: without it, expiry would be judged by the mock ledger.
+        self.verify_onchain = (
+            lambda: not mock_mode() or verify_onchain() or env_flag("VAULT_VERIFY_ONCHAIN") is True
+        )
         self.verifier = SorobanVaultVerifier(cache_ttl_sec=15.0)
         self.leases: BoundedRegistry[Tuple[int, int, str], VaultLeaseSession] = BoundedRegistry(
             max_entries=max_leases,

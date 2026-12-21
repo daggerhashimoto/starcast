@@ -44,7 +44,7 @@ from fastapi.testclient import TestClient
 
 import colab_qwen30b_vllm_server as srv
 from poseidon2_bn254 import p2_leaf, verify_merkle_proof
-from test_vault_coordinator import run_gateway_lease_scenario
+from test_vault_coordinator import run_gateway_lease_scenario, run_gateway_live_scenario
 
 
 def _ed_encode_point(pt: Tuple[int, int, int, int]) -> bytes:
@@ -1970,6 +1970,62 @@ def test_vault_rolling_lease_across_chats(_client: TestClient) -> None:
     run_gateway_lease_scenario(srv, srv.MPP_CHANNEL_TIER)
 
 
+def test_vault_live_mode(_client: TestClient) -> None:
+    """Vault mode through the real vLLM streaming branch, with only the vLLM process and model weights faked."""
+
+    class FakeStream:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_lines(self):
+            for i in range(12):
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": f" t{i}"}, "finish_reason": None}]})
+            yield "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            yield "data: [DONE]"
+
+    class FakeAsyncClient(FakeStream):
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def stream(self, method: str, url: str, json: Dict[str, Any]):
+            return FakeStream()
+
+    capture, prove = srv.runtime.capture_real_48l_activations, srv.runtime.build_48l_poseidon2_trace
+
+    async def cpu_capture(*args: Any, **kwargs: Any) -> Any:
+        with patch.object(srv.runtime, "mock_mode", True):
+            return await capture(*args, **kwargs)
+
+    def cpu_prove(*args: Any, **kwargs: Any) -> Any:
+        with patch.object(srv.runtime, "mock_mode", True):
+            return prove(*args, **kwargs)
+
+    with patch.object(srv.runtime, "capture_real_48l_activations", cpu_capture), patch.object(
+        srv.runtime, "build_48l_poseidon2_trace", cpu_prove
+    ), patch.object(srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)):
+        run_gateway_live_scenario(srv, srv.MPP_CHANNEL_TIER)
+
+
+def test_vault_dispute_bundle(client: TestClient) -> None:
+    """A Tier A turn paid from a vault lease can be disputed like any other."""
+    import test_vault_coordinator as tv
+
+    with tv.clean_env(**tv.GATEWAY_ENV), tv.serve(srv.app) as url:
+        buyer = tv.LeaseBuyer(url, tv.lease_ticket(srv.MPP_CHANNEL_TIER, 77, 100_000))
+        receipt = buyer.chat(price=1000, max_tokens=8, simulate_fraud=True, fraud_delta_q10=500)["receipt"][0]
+    bundle = client.post("/api/mpp/dispute-bundle", json={"stream_id": receipt["stream_id"]})
+    assert bundle.status_code == 200, bundle.text
+    assert bundle.json()["worker_trace_root"] == receipt["trace_root"]
+    assert bundle.json()["latest_voucher"]["is_final_settlement_voucher"] is True
+    assert_worker_layer_proofs(bundle.json(), srv.runtime.num_layers)
+
+
 def main() -> int:
     tests = [
         ("voucher_preimage_and_ed25519", lambda _c: test_voucher_preimage_and_ed25519()),
@@ -1990,6 +2046,8 @@ def main() -> int:
         ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
         ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
+        ("vault_live_mode", test_vault_live_mode),
+        ("vault_dispute_bundle", test_vault_dispute_bundle),
     ]
     with TestClient(srv.app) as client:
         for name, fn in tests:

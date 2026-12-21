@@ -47,7 +47,7 @@ import bedrock_catalog as cat
 import bedrock_relay_server as brs
 import colab_qwen30b_vllm_server as qwen_srv
 import mpp_wire as wire
-from test_vault_coordinator import run_gateway_lease_scenario
+from test_vault_coordinator import run_gateway_lease_scenario, run_gateway_live_scenario
 
 
 # ---------------------------------------------------------------------------
@@ -1641,6 +1641,16 @@ def test_vault_rolling_lease_across_chats(_client: TestClient) -> None:
     run_gateway_lease_scenario(brs, brs.MPP_CHANNEL_TIER)
 
 
+def test_vault_live_mode(_client: TestClient) -> None:
+    """Vault mode through the real ConverseStream branch, with only the Bedrock client faked."""
+    fake_client = _FakeBedrockClient()
+    fake_client.next_events = [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": f" chunk{i}"}}} for i in range(12)
+    ] + [{"messageStop": {"stopReason": "end_turn"}}]
+    with patch.object(brs.runtime, "bedrock_client", fake_client):
+        run_gateway_live_scenario(brs, brs.MPP_CHANNEL_TIER)
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -1661,6 +1671,7 @@ def main() -> int:
         ("Voucher integrity, 413 cap, on-chain admission & error sanitization", test_voucher_integrity_413_onchain_and_error_sanitization),
         ("Wave 2 v2 vouchers, domain separation & Tier B settlement", test_v2_voucher_domain_separation_and_tier_b_settlement),
         ("Vault rolling lease across chats, vouchers & release", test_vault_rolling_lease_across_chats),
+        ("Vault lease on the live ConverseStream path", test_vault_live_mode),
     ]
 
     passed = 0
