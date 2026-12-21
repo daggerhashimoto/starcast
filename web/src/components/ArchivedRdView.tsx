@@ -64,7 +64,7 @@ const ARCHIVED_META: Record<
     code: "V4 PROTOTYPE",
     title: "DeepSeek-32B OpML + AI Escrow Arbiter",
     proved:
-      "First 32B reasoning fraud-proof slashing on Soroban via Protocol 25 native BN254 Poseidon2 (36.94M CPU) atomically blocking a 50 USDC bribed escrow payout (EscrowFraudBlocked).",
+      "First 32B reasoning fraud-proof slashing on Soroban via Protocol 25 native BN254 Poseidon2 (36.94M CPU) atomically blocking a 50 XLM bribed escrow payout (EscrowFraudBlocked).",
     whyDeprecated:
       "Real freelance disputes rely on messy, subjective off-chain context (Figma, Slack, repos) that is trivial to cherry-pick or prompt-inject. Superseded by Path A (MPP Pay-Per-Token Streaming), where opml-judge v2 directly protects AI buyers.",
   },
