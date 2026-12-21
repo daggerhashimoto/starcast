@@ -8,6 +8,7 @@
  *   - `contracts/opml-judge` v2 (`get_model`, `submit_inference`, `open_dispute`,
  *     `worker_commit_mid`, `challenger_select_half`, `resolve_single_row_fraud`, `get_job`,
  *     `get_challenger_rewards`)
+ *   - `contracts/mpp-vault` through `StellarVaultClient` (unified multi-host payment vault)
  *   - Native XLM SAC (`balance`)
  */
 
@@ -97,6 +98,64 @@ const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
   26: "TraceAlreadySlashed",
   27: "ZeroTraceNotAllowed",
   28: "ArithmeticOverflow",
+};
+
+export const VAULT_ERROR_NAMES: Readonly<Record<number, string>> = {
+  1: "NotInitialized",
+  2: "InvalidConfig",
+  3: "InvalidSignerKey",
+  4: "InvalidDeposit",
+  5: "InvalidWindow",
+  6: "VaultNotFound",
+  7: "InvalidVaultStatus",
+  8: "ClaimNotFound",
+  9: "ClaimAlreadyExists",
+  10: "InvalidClaimStatus",
+  11: "InvalidVoucherSeq",
+  12: "InvalidClaimAmount",
+  13: "AmountExceedsLeaseCap",
+  14: "AmountExceedsAvailable",
+  15: "InvalidLeaseTier",
+  16: "InvalidLeaseTerms",
+  17: "LeaseExceedsMaxTtl",
+  18: "LeaseExpired",
+  19: "LeaseExceedsExitWindow",
+  20: "LeaseNotExpired",
+  21: "InvalidRouterSigner",
+  22: "SelfLeaseNotAllowed",
+  23: "ZeroCommitmentNotAllowed",
+  24: "JobNotFound",
+  25: "JobWorkerMismatch",
+  26: "JobModelMismatch",
+  27: "JobTraceMismatch",
+  28: "JobResponseMismatch",
+  29: "JobAlreadySlashed",
+  30: "JobAlreadyFinalized",
+  31: "JobAlreadyUsed",
+  32: "TraceAlreadySlashed",
+  33: "JudgeWindowTooShort",
+  34: "ChallengeWindowActive",
+  35: "DisputeInProgress",
+  36: "ClaimNotStalled",
+  37: "InvalidWithdrawNonce",
+  38: "InvalidWithdrawAmount",
+  39: "WithdrawTicketExpired",
+  40: "ExitNotUnlocked",
+  41: "PendingClaimsExist",
+  42: "PayoutRefused",
+  43: "ExternalCallFailed",
+  44: "InvalidContractAddress",
+  45: "ArithmeticOverflow",
+  46: "SolvencyViolation",
+};
+
+type ContractLabel = "mpp-stream-channel" | "opml-judge" | "mpp-vault" | "token";
+
+const CONTRACT_ERROR_NAMES: Record<ContractLabel, Readonly<Record<number, string>>> = {
+  "mpp-stream-channel": CHANNEL_ERROR_NAMES,
+  "opml-judge": OPML_JUDGE_ERROR_NAMES,
+  "mpp-vault": VAULT_ERROR_NAMES,
+  token: {},
 };
 
 export type ChannelStatusName =
@@ -507,19 +566,13 @@ function parseFraudVerdict(raw: unknown): OpmlFraudVerdictRecord {
 
 function decodeContractError(
   rawError: string,
-  contractLabel: "mpp-stream-channel" | "opml-judge" | "token",
+  contractLabel: ContractLabel,
   txHash?: string | null,
   outcome: SorobanCallOutcome = "rejected",
 ): SorobanCallError {
   const match = rawError.match(/Error\(Contract,\s*#(\d+)\)/i);
   const code = match ? Number.parseInt(match[1], 10) : null;
-  const table =
-    contractLabel === "mpp-stream-channel"
-      ? CHANNEL_ERROR_NAMES
-      : contractLabel === "opml-judge"
-        ? OPML_JUDGE_ERROR_NAMES
-        : {};
-  const codeName = code !== null ? (table[code] ?? `ContractError#${code}`) : null;
+  const codeName = code !== null ? (CONTRACT_ERROR_NAMES[contractLabel][code] ?? `ContractError#${code}`) : null;
   const msg = codeName
     ? `${contractLabel} reverted with ${codeName} (Error #${code}): ${rawError}`
     : `${contractLabel} call failed: ${rawError}`;
@@ -599,8 +652,8 @@ export class StellarMppClient {
     this.server = new rpc.Server(this.config.rpcUrl);
   }
 
-  private async simulateCall<T>(params: {
-    contractLabel: "mpp-stream-channel" | "opml-judge" | "token";
+  protected async simulateCall<T>(params: {
+    contractLabel: ContractLabel;
     contractId: string;
     method: string;
     args: xdr.ScVal[];
@@ -634,8 +687,8 @@ export class StellarMppClient {
     return params.parser(nativeVal);
   }
 
-  private async executeCall<T>(params: {
-    contractLabel: "mpp-stream-channel" | "opml-judge" | "token";
+  protected async executeCall<T>(params: {
+    contractLabel: ContractLabel;
     contractId: string;
     method: string;
     args: xdr.ScVal[];
@@ -1419,5 +1472,430 @@ export class StellarMppClient {
       signer: params.signer,
       parser: parseFraudVerdict,
     });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// `contracts/mpp-vault` (Unified Multi-Host Payment Vault)
+// ---------------------------------------------------------------------------
+
+const VAULT_STATUS_NAMES = ["Active", "Exiting", "Closed"] as const;
+const LEASE_CLAIM_STATUS_NAMES = ["ClosingPending", "SettledHonest", "VoidedFraudRefund"] as const;
+
+export type VaultStatusName = (typeof VAULT_STATUS_NAMES)[number];
+export type LeaseClaimStatusName = (typeof LEASE_CLAIM_STATUS_NAMES)[number];
+
+export interface VaultAccountRecord {
+  vaultId: bigint;
+  client: string;
+  clientEd25519PkHex: string;
+  token: string;
+  status: VaultStatusName;
+  /** Funds not held by a pending claim. Off-chain leases may still have a call on part of it. */
+  availableBalance: bigint;
+  totalDeposited: bigint;
+  totalPending: bigint;
+  totalSettled: bigint;
+  totalWithdrawn: bigint;
+  pendingClaimCount: number;
+  withdrawNonce: bigint;
+  challengeWindowLedgers: number;
+  /** First ledger at which `finalize_exit` can pay out; 0 until an exit is requested. */
+  exitUnlockLedger: number;
+  openedAtMs: bigint;
+}
+
+export interface LeaseClaimRecord {
+  vaultId: bigint;
+  provider: string;
+  leaseId: bigint;
+  tier: ChannelTierName;
+  modelSlot: number;
+  capStroops: bigint;
+  leaseExpiryLedger: number;
+  claimedAmount: bigint;
+  voucherSeq: bigint;
+  opmlJobId: bigint;
+  closeInitiatedLedger: number;
+  status: LeaseClaimStatusName;
+}
+
+export interface VaultConfigRecord {
+  admin: string;
+  opmlJudge: string;
+  leaseSignerPkHex: string;
+  prevLeaseSignerPkHex: string;
+  /** Last ledger at which the previous Router key still signs valid tickets. */
+  prevSignerValidUntil: number;
+  maxLeaseTtlLedgers: number;
+  claimGraceLedgers: number;
+  protocolFeeBps: number;
+  treasury: string;
+}
+
+/** A Router lease ticket and the buyer voucher that spends it, as the claim entrypoints take them. */
+export interface LeaseVoucherParams {
+  vaultId: bigint;
+  provider: string;
+  leaseId: bigint;
+  modelSlot: number;
+  capStroops: bigint;
+  leaseExpiryLedger: number;
+  routerSignerPkHex: string;
+  routerSigHex: string;
+  voucherSeq: bigint;
+  cumulativeAmountStroops: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+  clientSigHex: string;
+}
+
+/** Unlike the channel parsers, an unknown discriminant throws: guessing "Active" could spend funds. */
+function parseVaultEnum<T extends string>(raw: unknown, names: readonly T[], label: string): T {
+  const name = typeof raw === "number" || typeof raw === "bigint" ? names[Number(raw)] : undefined;
+  if (name === undefined) {
+    throw new Error(`mpp-vault returned an unknown ${label}: ${String(raw)}`);
+  }
+  return name;
+}
+
+function parseVaultAccount(raw: unknown): VaultAccountRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    vaultId: toBigInt(o.vault_id),
+    client: String(o.client ?? ""),
+    clientEd25519PkHex: bytesToHex(toUint8Array(o.client_ed25519_pk)),
+    token: String(o.token ?? ""),
+    status: parseVaultEnum(o.status, VAULT_STATUS_NAMES, "vault status"),
+    availableBalance: toBigInt(o.available_balance),
+    totalDeposited: toBigInt(o.total_deposited),
+    totalPending: toBigInt(o.total_pending),
+    totalSettled: toBigInt(o.total_settled),
+    totalWithdrawn: toBigInt(o.total_withdrawn),
+    pendingClaimCount: toNumber(o.pending_claim_count),
+    withdrawNonce: toBigInt(o.withdraw_nonce),
+    challengeWindowLedgers: toNumber(o.challenge_window_ledgers),
+    exitUnlockLedger: toNumber(o.exit_unlock_ledger),
+    openedAtMs: toBigInt(o.opened_at_ms),
+  };
+}
+
+function parseLeaseClaim(raw: unknown): LeaseClaimRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    vaultId: toBigInt(o.vault_id),
+    provider: String(o.provider ?? ""),
+    leaseId: toBigInt(o.lease_id),
+    tier: parseVaultEnum(o.tier, ["OpmlVerified", "UnverifiedRelay"], "lease tier"),
+    modelSlot: toNumber(o.model_slot),
+    capStroops: toBigInt(o.cap_stroops),
+    leaseExpiryLedger: toNumber(o.lease_expiry_ledger),
+    claimedAmount: toBigInt(o.claimed_amount),
+    voucherSeq: toBigInt(o.voucher_seq),
+    opmlJobId: toBigInt(o.opml_job_id),
+    closeInitiatedLedger: toNumber(o.close_initiated_ledger),
+    status: parseVaultEnum(o.status, LEASE_CLAIM_STATUS_NAMES, "lease claim status"),
+  };
+}
+
+function parseVaultConfig(raw: unknown): VaultConfigRecord {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  return {
+    admin: String(o.admin ?? ""),
+    opmlJudge: String(o.opml_judge ?? ""),
+    leaseSignerPkHex: bytesToHex(toUint8Array(o.lease_signer_pk)),
+    prevLeaseSignerPkHex: bytesToHex(toUint8Array(o.prev_lease_signer_pk)),
+    prevSignerValidUntil: toNumber(o.prev_signer_valid_until),
+    maxLeaseTtlLedgers: toNumber(o.max_lease_ttl_ledgers),
+    claimGraceLedgers: toNumber(o.claim_grace_ledgers),
+    protocolFeeBps: toNumber(o.protocol_fee_bps),
+    treasury: String(o.treasury ?? ""),
+  };
+}
+
+/**
+ * Arguments shared by every entrypoint that takes a lease and its voucher. The two `initiate_*`
+ * claims fix the tier by name, so only the others pass `tier` (after `lease_id`).
+ */
+function leaseVoucherArgs(p: LeaseVoucherParams, tier?: ChannelTierName): xdr.ScVal[] {
+  return [
+    u64ScVal(p.vaultId),
+    addressScVal(p.provider),
+    u64ScVal(p.leaseId),
+    ...(tier !== undefined ? [u32ScVal(tier === "UnverifiedRelay" ? 1 : 0)] : []),
+    u32ScVal(p.modelSlot),
+    i128ScVal(p.capStroops),
+    u32ScVal(p.leaseExpiryLedger),
+    bytesHexScVal(p.routerSignerPkHex, 32, "router_signer_pk"),
+    bytesHexScVal(p.routerSigHex, 64, "router_sig"),
+    u64ScVal(p.voucherSeq),
+    i128ScVal(p.cumulativeAmountStroops),
+    bytesHexScVal(p.traceRootHex, 32, "trace_root"),
+    bytesHexScVal(p.responseHashHex, 32, "response_hash"),
+    bytesHexScVal(p.clientSigHex, 64, "client_sig"),
+  ];
+}
+
+type SubmittedCallback = (txHash: string, meta?: SubmittedTxInfo) => void;
+
+/** `StellarMppClient` plus every `contracts/mpp-vault` entrypoint a buyer or provider calls. */
+export class StellarVaultClient extends StellarMppClient {
+  constructor(overrides: Partial<StellarNetworkConfig> = {}) {
+    super(overrides);
+    if (!StrKey.isValidContract(this.config.vaultContractId)) {
+      throw new Error(
+        this.config.vaultContractId
+          ? `Invalid mpp-vault contract ID "${this.config.vaultContractId}": expected a C... address.`
+          : "No mpp-vault contract is configured. Pass --vault-contract C... (or set VAULT_CONTRACT_ID) with the contract you trust.",
+      );
+    }
+  }
+
+  private vaultRead<T>(
+    method: string,
+    args: xdr.ScVal[],
+    parser: (nativeVal: unknown) => T,
+  ): Promise<T> {
+    return this.simulateCall({
+      contractLabel: "mpp-vault",
+      contractId: this.config.vaultContractId,
+      method,
+      args,
+      parser,
+    });
+  }
+
+  private vaultWrite<T>(params: {
+    method: string;
+    args: xdr.ScVal[];
+    signer: Keypair;
+    additionalSigners?: Keypair[];
+    onSubmitted?: SubmittedCallback;
+    parser: (nativeVal: unknown) => T;
+  }): Promise<TxResult<T>> {
+    return this.executeCall({
+      contractLabel: "mpp-vault",
+      contractId: this.config.vaultContractId,
+      ...params,
+    });
+  }
+
+  async openVault(params: {
+    clientSigner: Keypair;
+    depositStroops: bigint;
+    challengeWindowLedgers: number;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<bigint>> {
+    return this.vaultWrite({
+      method: "open_vault",
+      args: [
+        addressScVal(params.clientSigner.publicKey()),
+        bytesHexScVal(bytesToHex(params.clientSigner.rawPublicKey()), 32, "client_ed25519_pk"),
+        addressScVal(this.config.nativeXlmSacId),
+        i128ScVal(params.depositStroops),
+        u32ScVal(params.challengeWindowLedgers),
+      ],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: (v) => toBigInt(v),
+    });
+  }
+
+  async topUpVault(params: {
+    clientSigner: Keypair;
+    vaultId: bigint;
+    extraDepositStroops: bigint;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<VaultAccountRecord>> {
+    return this.vaultWrite({
+      method: "top_up_vault",
+      args: [u64ScVal(params.vaultId), i128ScVal(params.extraDepositStroops)],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: parseVaultAccount,
+    });
+  }
+
+  async getVault(vaultId: bigint): Promise<VaultAccountRecord> {
+    return this.vaultRead("get_vault", [u64ScVal(vaultId)], parseVaultAccount);
+  }
+
+  async getVaultCount(): Promise<bigint> {
+    return this.vaultRead("get_vault_count", [], toBigInt);
+  }
+
+  async getLeaseClaim(vaultId: bigint, provider: string, leaseId: bigint): Promise<LeaseClaimRecord> {
+    return this.vaultRead(
+      "get_lease_claim",
+      [u64ScVal(vaultId), addressScVal(provider), u64ScVal(leaseId)],
+      parseLeaseClaim,
+    );
+  }
+
+  async getConfig(): Promise<VaultConfigRecord> {
+    return this.vaultRead("get_config", [], parseVaultConfig);
+  }
+
+  async verifyLeaseVoucherReadonly(
+    params: LeaseVoucherParams & { tier: ChannelTierName },
+  ): Promise<boolean> {
+    return this.vaultRead(
+      "verify_lease_voucher_readonly",
+      leaseVoucherArgs(params, params.tier),
+      (v) => v === true,
+    );
+  }
+
+  /** Settle now with both signatures. `executeCall` re-simulates after the provider's auth entry. */
+  async cooperativeLeaseSettle(
+    params: LeaseVoucherParams & {
+      tier: ChannelTierName;
+      clientSigner: Keypair;
+      providerSigner: Keypair;
+      onSubmitted?: SubmittedCallback;
+    },
+  ): Promise<TxResult<LeaseClaimRecord>> {
+    return this.vaultWrite({
+      method: "cooperative_lease_settle",
+      args: leaseVoucherArgs(params, params.tier),
+      signer: params.clientSigner,
+      additionalSigners: [params.providerSigner],
+      onSubmitted: params.onSubmitted,
+      parser: parseLeaseClaim,
+    });
+  }
+
+  /** Tier A provider claim, tied to the `opml-judge` job that backs the reply. */
+  async initiateOpmlLeaseClaim(
+    params: LeaseVoucherParams & {
+      opmlJobId: bigint;
+      providerSigner: Keypair;
+      onSubmitted?: SubmittedCallback;
+    },
+  ): Promise<TxResult<LeaseClaimRecord>> {
+    return this.vaultWrite({
+      method: "initiate_opml_lease_claim",
+      args: [...leaseVoucherArgs(params), u64ScVal(params.opmlJobId)],
+      signer: params.providerSigner,
+      onSubmitted: params.onSubmitted,
+      parser: parseLeaseClaim,
+    });
+  }
+
+  /** Tier B provider claim: no fraud proofs, only the buyer's voucher and the challenge window. */
+  async initiateRelayLeaseClaim(
+    params: LeaseVoucherParams & { providerSigner: Keypair; onSubmitted?: SubmittedCallback },
+  ): Promise<TxResult<LeaseClaimRecord>> {
+    return this.vaultWrite({
+      method: "initiate_relay_lease_claim",
+      args: leaseVoucherArgs(params),
+      signer: params.providerSigner,
+      onSubmitted: params.onSubmitted,
+      parser: parseLeaseClaim,
+    });
+  }
+
+  /** Pay out a claim whose challenge window has passed. Anyone may submit it. */
+  async settleLeaseClaim(params: {
+    signer: Keypair;
+    vaultId: bigint;
+    provider: string;
+    leaseId: bigint;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<LeaseClaimRecord>> {
+    return this.leaseClaimWrite("settle_lease_claim", params);
+  }
+
+  /** Take back the funds behind a claim that nobody could settle. */
+  async reclaimStalledClaim(params: {
+    signer: Keypair;
+    vaultId: bigint;
+    provider: string;
+    leaseId: bigint;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<LeaseClaimRecord>> {
+    return this.leaseClaimWrite("reclaim_stalled_claim", params);
+  }
+
+  private leaseClaimWrite(
+    method: "settle_lease_claim" | "reclaim_stalled_claim",
+    params: {
+      signer: Keypair;
+      vaultId: bigint;
+      provider: string;
+      leaseId: bigint;
+      onSubmitted?: SubmittedCallback;
+    },
+  ): Promise<TxResult<LeaseClaimRecord>> {
+    return this.vaultWrite({
+      method,
+      args: [u64ScVal(params.vaultId), addressScVal(params.provider), u64ScVal(params.leaseId)],
+      signer: params.signer,
+      onSubmitted: params.onSubmitted,
+      parser: parseLeaseClaim,
+    });
+  }
+
+  /** Withdraw at once with a Router ticket. `router_signer_pk` goes immediately before `router_sig`. */
+  async withdrawInstant(params: {
+    clientSigner: Keypair;
+    vaultId: bigint;
+    amountStroops: bigint;
+    withdrawNonce: bigint;
+    maxWithdrawAmountStroops: bigint;
+    expiryLedger: number;
+    routerSignerPkHex: string;
+    routerSigHex: string;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<VaultAccountRecord>> {
+    return this.vaultWrite({
+      method: "withdraw_instant",
+      args: [
+        u64ScVal(params.vaultId),
+        i128ScVal(params.amountStroops),
+        u64ScVal(params.withdrawNonce),
+        i128ScVal(params.maxWithdrawAmountStroops),
+        u32ScVal(params.expiryLedger),
+        bytesHexScVal(params.routerSignerPkHex, 32, "router_signer_pk"),
+        bytesHexScVal(params.routerSigHex, 64, "router_sig"),
+      ],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: parseVaultAccount,
+    });
+  }
+
+  /** Start the exit that needs no Coordinator. It cannot be undone. */
+  async requestExit(params: {
+    clientSigner: Keypair;
+    vaultId: bigint;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<VaultAccountRecord>> {
+    return this.vaultWrite({
+      method: "request_exit",
+      args: [u64ScVal(params.vaultId)],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: parseVaultAccount,
+    });
+  }
+
+  /** Pay the remaining balance back to the vault's client. Anyone may submit it. */
+  async finalizeExit(params: {
+    signer: Keypair;
+    vaultId: bigint;
+    onSubmitted?: SubmittedCallback;
+  }): Promise<TxResult<VaultAccountRecord>> {
+    return this.vaultWrite({
+      method: "finalize_exit",
+      args: [u64ScVal(params.vaultId)],
+      signer: params.signer,
+      onSubmitted: params.onSubmitted,
+      parser: parseVaultAccount,
+    });
+  }
+
+  async lookupOpenVaultTx(txHash: string): Promise<TxLookupResult<bigint>> {
+    return this.lookupTransaction(txHash, (v) => toBigInt(v));
   }
 }

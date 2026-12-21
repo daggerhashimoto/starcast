@@ -25,6 +25,9 @@ export const TESTNET_DEFAULTS = {
   nativeXlmSacId:
     process.env.NATIVE_XLM_SAC_ID?.trim() ||
     "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+  /** `mpp-vault` contract. Nothing is deployed on Testnet yet, so there is no built-in ID to trust. */
+  vaultContractId: process.env.VAULT_CONTRACT_ID?.trim() || "",
+  vaultCoordinatorUrl: process.env.VAULT_COORDINATOR_URL?.trim() || "",
   defaultProviderAddress:
     process.env.MPP_PROVIDER_ADDRESS?.trim() ||
     "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
@@ -52,6 +55,8 @@ export interface StellarNetworkConfig {
   mppChannelId: string;
   opmlJudgeV2Id: string;
   nativeXlmSacId: string;
+  /** Empty until `--vault-contract` or `VAULT_CONTRACT_ID` names one. */
+  vaultContractId: string;
 }
 
 export function createNetworkConfig(
@@ -65,6 +70,7 @@ export function createNetworkConfig(
     mppChannelId: overrides.mppChannelId?.trim() || TESTNET_DEFAULTS.mppChannelId,
     opmlJudgeV2Id: overrides.opmlJudgeV2Id?.trim() || TESTNET_DEFAULTS.opmlJudgeV2Id,
     nativeXlmSacId: overrides.nativeXlmSacId?.trim() || TESTNET_DEFAULTS.nativeXlmSacId,
+    vaultContractId: overrides.vaultContractId?.trim() || TESTNET_DEFAULTS.vaultContractId,
   };
 }
 
