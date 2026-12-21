@@ -1001,6 +1001,9 @@ function parseOpmlDisputeState(raw: unknown): OpmlDisputeState {
     pendingMidIdx: toNumber(obj?.pending_mid_idx),
     pendingMidHashHex: bytesToHex(toUint8Array(obj?.pending_mid_hash)),
     resolved: Boolean(obj?.resolved),
+    ...(obj?.turn_deadline_ledger !== undefined
+      ? { turnDeadlineLedger: toNumber(obj.turn_deadline_ledger) }
+      : {}),
   };
 }
 
@@ -1088,11 +1091,12 @@ export async function invokeOpmlOpenDispute(params: {
   return { dispute: res.value, meta: res.meta };
 }
 
-/** OpML Judge v2: worker_commit_mid(job_id, mid_layer_hash) -> DisputeState */
+/** OpML Judge v2: worker_commit_mid(job_id, mid_layer_hash[, mid_layer_proof]) -> DisputeState */
 export async function invokeOpmlWorkerCommitMid(params: {
   config: ContractConfig;
   jobId: bigint;
   midLayerHashHex: string;
+  midLayerProof?: string[];
   signer: WalletSigner;
 }): Promise<{ dispute: OpmlDisputeState; meta: ExecutionMeta }> {
   const res = await executeCall({
@@ -1100,7 +1104,11 @@ export async function invokeOpmlWorkerCommitMid(params: {
     contract: "opml-judge",
     contractId: params.config.opmlJudgeId,
     method: "worker_commit_mid",
-    args: [u64ScVal(params.jobId), bytesHexScVal(params.midLayerHashHex)],
+    args: [
+      u64ScVal(params.jobId),
+      bytesHexScVal(params.midLayerHashHex),
+      ...(params.midLayerProof ? [vecBytesHexScVal(params.midLayerProof)] : []),
+    ],
     signer: params.signer,
     parser: parseOpmlDisputeState,
   });

@@ -392,6 +392,8 @@ export interface MppDisputeBundle {
   layer_hashes: string[];
   worker_layer_hashes: string[];
   honest_layer_hashes: string[];
+  /** Merkle proof of each worker layer hash against `worker_trace_root`. Older gateways omit it. */
+  worker_layer_proofs?: string[][];
   tampered: boolean;
   tampered_layer: number | null;
   tampered_row: number | null;
@@ -554,6 +556,8 @@ export interface OpmlDisputeState {
   pendingMidIdx: number;
   pendingMidHashHex: string;
   resolved: boolean;
+  /** Set by judges that verify midpoints; the older deployed judge has no turn deadline. */
+  turnDeadlineLedger?: number;
 }
 
 export interface OpmlFraudVerdict {

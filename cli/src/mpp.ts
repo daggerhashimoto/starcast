@@ -405,6 +405,8 @@ export interface MppDisputeBundle {
   layer_hashes: string[];
   worker_layer_hashes: string[];
   honest_layer_hashes: string[];
+  /** Merkle proof of each worker layer hash against `worker_trace_root`. Older gateways omit it. */
+  worker_layer_proofs?: string[][];
   tampered: boolean;
   tampered_layer: number | null;
   tampered_row: number | null;
@@ -619,6 +621,17 @@ export async function stopMppStream(providerUrl: string, streamId: string): Prom
     const text = await resp.text();
     throw new Error(`POST /api/mpp/stream/${streamId}/stop failed (HTTP ${resp.status}): ${text.slice(0, 300)}`);
   }
+}
+
+/** Proof that `worker_commit_mid` needs for layer `mid`, on judges that verify midpoints. */
+export function requireMidLayerProof(bundle: MppDisputeBundle, mid: number): string[] {
+  const proof = bundle.worker_layer_proofs?.[mid];
+  if (!proof?.length) {
+    throw new Error(
+      `Dispute bundle has no Merkle proof for layer ${mid}, which this opml-judge requires. Update the provider gateway and retry.`,
+    );
+  }
+  return proof;
 }
 
 /** Fetch the 48-layer BN254 Poseidon2 + INT8 single-row dispute bundle for a completed stream. */

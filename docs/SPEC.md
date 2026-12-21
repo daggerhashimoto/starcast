@@ -134,7 +134,7 @@ Empty/padding leaves in sparse Poseidon2 trees use the canonical empty-payload l
 | `/api/mpp/channel/topup` | `POST` | Synchronizes an increased channel deposit after an on-chain `top_up` transaction. |
 | `/api/mpp/channel/{channel_id}` | `GET` | Returns token accounting and the latest voucher when the request is signed with the channel's client key. Unsigned requests only learn whether the channel exists. |
 | `/api/mpp/stream/{stream_id}/stop` | `POST` | Stops upstream token generation cleanly while emitting a partial receipt for delivered tokens. |
-| `/api/mpp/dispute-bundle` (preferred) / `/api/mpp/dispute-bundle/{stream_id}` (legacy) | `POST` / `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. Prefer `POST` with JSON `{"stream_id": "..."}` so `stream_id` is not logged in proxy/tunnel URLs. |
+| `/api/mpp/dispute-bundle` (preferred) / `/api/mpp/dispute-bundle/{stream_id}` (legacy) | `POST` / `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. `worker_layer_proofs[i]` is the proof of `worker_layer_hashes[i]` against `worker_trace_root`, passed as `mid_layer_proof` when bisection lands on layer `i`. Clients send it only when the dispute state has `turn_deadline_ledger`, because the older deployed judge takes no proof. Prefer `POST` with JSON `{"stream_id": "..."}` so `stream_id` is not logged in proxy/tunnel URLs. |
 
 ### Canonical `response_hash` for tool-call turns (`STARCAST_RESP_V2`)
 
