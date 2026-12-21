@@ -1,0 +1,183 @@
+import { useState } from "react";
+import type { TxLogEntry } from "../types/soroban";
+import type { Conversation } from "../lib/useChats";
+import { formatStroopsToXlm as xlm } from "../config/contracts";
+import { CopyButton, Fact, Sheet, TxLink } from "./Controls";
+import { Icon, type IconName } from "./Icon";
+
+const events: Record<string, [string, IconName]> = {
+  open_channel: ["Opened the channel", "channel"],
+  top_up: ["Topped up", "plus"],
+  verify_voucher_readonly: ["Checked signature", "validSignature"],
+  submit_inference: ["Submitted inference", "proof"],
+  initiate_close: ["Started closing", "channel"],
+  finalize_honest: ["Finalized result", "check"],
+  open_dispute: ["Opened a dispute", "dispute"],
+  worker_commit_mid: ["Submitted midpoint", "bisection"],
+  challenger_select_half: ["Narrowed the range", "bisection"],
+  resolve_single_row_fraud: ["Checked disputed row", "disputedRow"],
+  settle_channel: ["Settled the channel", "returned"],
+};
+
+function Transaction({ tx }: { tx: TxLogEntry }) {
+  const [title, icon] = events[tx.method] ?? [tx.method.replaceAll("_", " "), "ledger"];
+  const readOnly = tx.status === "SIMULATED";
+  const confirmed = tx.status === "SUCCESS";
+  const label = tx.signatureCheck ? `Checked voucher #${tx.signatureCheck.voucherSeq}` : title;
+  return (
+    <li>
+      <details>
+        <summary>
+          <Icon name={tx.signatureCheck?.valid === false ? "attention" : icon} size={18} />
+          <span>
+            <strong>{label}</strong>
+            <small>{tx.summary}</small>
+          </span>
+          <span className={confirmed ? "sc-mint" : readOnly ? "sc-muted" : "sc-gold"}>
+            {confirmed ? "Confirmed" : readOnly ? "Simulation" : "Reverted"}
+            <Icon name="down" size={13} />
+          </span>
+        </summary>
+        <dl>
+          <Fact label="Time">
+            <time dateTime={tx.timestampIso}>{new Date(tx.timestampIso).toLocaleString()}</time>
+          </Fact>
+          {tx.jobId != null && <Fact label="Job">#{String(tx.jobId)}</Fact>}
+          <Fact label="Contract">{tx.contract}</Fact>
+          <Fact label="Method">{tx.method}</Fact>
+          {tx.ledger != null && <Fact label="Ledger">{tx.ledger.toLocaleString()}</Fact>}
+          {tx.feeStroops && (
+            <Fact label={readOnly ? "Fee estimate" : "Fee"}>{tx.feeStroops} stroops</Fact>
+          )}
+        </dl>
+        {tx.txHash && (
+          <div className="sc-stack">
+            <code>{tx.txHash}</code>
+            <div className="sc-split">
+              <CopyButton label="Copy hash" showLabel value={tx.txHash} />
+              <TxLink hash={tx.txHash} label="Stellar Expert" />
+            </div>
+          </div>
+        )}
+      </details>
+    </li>
+  );
+}
+
+function ActivityGroup({
+  channelId,
+  entries,
+  chat,
+}: {
+  channelId?: bigint;
+  entries: TxLogEntry[];
+  chat?: Conversation;
+}) {
+  const result = chat?.settlement?.result;
+  const paid = result?.status === "SettledHonest" ? result.claimedAmountStroops : 0n;
+  return (
+    <section className="sc-activity-group">
+      <h3>{channelId != null ? "Channel #" + channelId : "Other activity"}</h3>
+      {result ? (
+        <p>Settled · {xlm(result.depositStroops - paid)} XLM returned</p>
+      ) : (
+        chat && (
+          <p>
+            {chat.settlement ? "Closing" : "Open"} · {xlm(chat.channel!.deposit)} XLM deposited
+          </p>
+        )
+      )}
+      <ol className="sc-activity">
+        {entries.map((tx) => (
+          <Transaction key={tx.id} tx={tx} />
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+export function TxLogDrawer({
+  entries,
+  chats,
+  onClose,
+  onClear,
+  onRecord,
+}: {
+  entries: TxLogEntry[];
+  chats: Conversation[];
+  onClose: () => void;
+  onClear: () => void;
+  onRecord: () => void;
+}) {
+  const [confirm, setConfirm] = useState(false);
+  const groups = new Map<bigint | undefined, TxLogEntry[]>();
+  for (const tx of entries) {
+    const list = groups.get(tx.channelId) ?? [];
+    list.push(tx);
+    groups.set(tx.channelId, list);
+  }
+  return (
+    <Sheet title="Activity" icon="ledger" onClose={onClose}>
+      <div className="sc-split">
+        <span className="sc-row sc-small">
+          <Icon name="chats" size={16} />
+          This tab · Testnet
+        </span>
+        {!!entries.length && !confirm && (
+          <button className="sc-text-action" onClick={() => setConfirm(true)}>
+            Clear log
+          </button>
+        )}
+      </div>
+      {confirm && (
+        <div className="sc-stack">
+          <p>
+            Clear the activity list in this tab? Your channels and Stellar transactions stay
+            unchanged.
+          </p>
+          <div className="sc-split">
+            <button className="sc-text-action" onClick={() => setConfirm(false)}>
+              Cancel
+            </button>
+            <button
+              className="sc-button sc-danger"
+              onClick={() => {
+                onClear();
+                setConfirm(false);
+              }}
+            >
+              Confirm clear
+            </button>
+          </div>
+        </div>
+      )}
+      {entries.length ? (
+        <>
+          {[...groups].map(([channelId, list]) => (
+            <ActivityGroup
+              key={String(channelId)}
+              channelId={channelId}
+              entries={list}
+              chat={
+                channelId == null
+                  ? undefined
+                  : chats.find((c) => c.channel?.channelId === channelId)
+              }
+            />
+          ))}
+          <p className="sc-small">Open a transaction to see the ledger, fee and full hash.</p>
+        </>
+      ) : (
+        <div className="sc-stack">
+          <Icon name="ledger" size={34} />
+          <h3>No activity yet</h3>
+          <p>Opening a channel, checking a voucher or settling a chat will add a record here.</p>
+        </div>
+      )}
+      <button className="sc-button" onClick={onRecord}>
+        <Icon name="proof" />
+        View a recorded dispute <Icon name="send" size={16} />
+      </button>
+    </Sheet>
+  );
+}

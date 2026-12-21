@@ -4,9 +4,11 @@
 **/*.rs.bk
 *.wasm
 
-# Node / CLI
+# Node / CLI / web app
 node_modules/
 cli/dist/
+web/dist/
+web/.vite/
 
 # Python / ML
 ml/.venv/

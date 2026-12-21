@@ -1,0 +1,57 @@
+# Starcast
+
+Starcast lets you chat with Qwen3 without a subscription. Set a budget in free test XLM, pay for the tokens in each reply and settle the chat to recover the unused balance.
+
+## Run locally
+
+Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the URL Vite prints.
+
+New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the header and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
+
+**Models** and the chat picker share the same selection. The catalog includes Qwen3 30B-A3B and Huihui’s Qwen3 14B Abliterated. If a model shows **Needs provider**, the configured gateway serves a different model. In **Models → Provider settings**, select the model, choose **Edit URL** and save its gateway URL. A chat with an open channel keeps its original model.
+
+If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
+
+Choose **Review cost** to see the most the first reply can cost at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused XLM back.
+
+Confirming **Lock … XLM & send** requests an unpaid challenge and checks the contracts, model and price. Starcast can then fund the session wallet with Friendbot and open a channel. If the rate changes, review it again before opening the channel.
+
+The GPU provider sees the conversation. Keep private keys and sensitive information out of prompts. The local warning can miss secrets.
+
+## Use in code
+
+Open **Models → Provider settings → Use in code** to copy a [Starcast CLI](../cli/README.md) command with the current budget and reply limit. The command leaves out your provider URL and chat history. It opens a separate Testnet channel at the rate quoted by the [gateway](../ml/README.md) you choose.
+
+Run `npm ci` and `npm run build` in `cli/`. In bash or zsh, set `SC_PROVIDER` to the gateway base URL and `SC_PROMPT` to a new message in the same shell. Run the copied command from the repository root. The shell stops before starting the CLI if either value is empty.
+
+## Chat
+
+- On the homepage, **Chat**, **Pricing**, **Models**, **How it works**, **Privacy** and **FAQ** replace one another in place. Use **1–6** or the arrow keys on the Orbit arc. **Escape** returns to your draft. In a conversation or report, open **Orbit** beside the Starcast logo for channel tools and recorded examples.
+- **Pricing** estimates one reply using the selected model’s quote and your budget. If the quote is unavailable, the calculator labels a recorded Qwen3 30B example. Changing the example length never changes the reply limit or sends a message.
+- On the home screen, press **/** to focus the message box. **Prompts** inserts an example you can edit before sending.
+- Press **Enter** to review the first message or send a follow-up, and **Shift+Enter** for a new line. Reusing a prompt offers **Insert** or **Replace** when a draft exists.
+- Press **⌘/Ctrl K** to search titles, drafts and replies. Select an excerpt to see the passage in context. **Search results** takes you back to the query. Use **Pin sidebar** to keep history beside a desktop conversation.
+- Press **⌘/Ctrl Shift K** to filter commands, use the arrow keys to move through them and press **Enter** to choose one. **⌘/Ctrl Shift O** starts a new chat. On a phone, find **Commands** in the chat list. Use Back or swipe down from a sheet’s handle to dismiss it.
+- **Regenerate** and **Continue response** show the maximum extra cost before requesting another paid reply. Both preserve an unfinished draft. Receipts stay attached to each reply. Subsequent prompts use the latest version of a regenerated answer.
+- **Branch from here** copies the conversation through that reply. The first send in the branch reviews a separate deposit and shares the copied context with the selected provider. The original channel stays in your chats. On phones, open **Reply actions** beside the receipt.
+- **Wrap lines** toggles line wrapping in a code block. On phones it starts enabled. Expand long snippets or use **Copy code** to copy the entire block.
+- Open the receipt below a reply to see its cost, trace and cumulative voucher. **Check signature** is available for the latest eligible voucher.
+- Use **Chat settings** to adjust the reply limit and signing cadence. **Dispute test** requests a deliberately altered trace for the next reply.
+- Use **Settle** to review the provider payment and expected return. Starting a new chat leaves the previous channel open. If a confirmed top-up is still waiting for the provider, use **Sync balance** to retry that check.
+- When the remaining balance cannot buy another token, choose **Review top-up** to continue or **Settle** to close a channel with a valid receipt. The completed summary shows what went to the provider and what returned to the wallet. Network fees are separate.
+
+## Recovery and privacy
+
+**Settle before closing the tab.** Starcast checkpoints drafts, signed vouchers, receipts and settlement progress in the current tab. Wait for an active payment or reply to finish before reloading. A reload can restore only the most recent saved checkpoint. Starcast checks the original wallet, channel and ledger state before enabling payments again. It never automatically sends a prompt, opens a deposit or resumes settlement. Use **View settlement** and **Resume settlement** to continue a paused close.
+
+The encrypted tab snapshot lives in session storage. Its encryption key lives in IndexedDB. Wallet signing keys stay in the existing wallet storage. Web Locks keep duplicated tabs from reusing a live voucher sequence. If this browser blocks recovery, keep the tab open and finish the channel in the same session.
+
+**Privacy → Data settings → Save history on this device** is off by default. Turning it on stores drafts and settled conversation text in this browser for later visits. A saved conversation needs a new deposit review to continue. Anyone using this browser profile can read saved chats. Turning the option off erases the device library. Chats already loaded in open tabs stay available there. Starcast omits detected sensitive text when saving, but the detector cannot guarantee complete redaction.
+
+## Verify
+
+Run `npm run build` for TypeScript and production bundling. For the UI tests, install the matching browser once with `npx playwright install chromium`, then run `npm run test:ui`. After setup, `make check-web` at the repository root runs both steps.
+
+For WebKit, run `npx playwright install webkit` followed by `STARCAST_BROWSER=webkit npm run test:ui`. Chromium also checks clipboard contents.
+
+The tests start a separate server on loopback. They use scripted replies and a simulated ledger that survives a page reload in the same test. External browser requests are blocked. The tests exercise stream parsing, voucher signing, recovery, navigation, motion, chat controls and settlement. They do not verify GPU inference or submit Stellar transactions.

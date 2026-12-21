@@ -1,0 +1,1810 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { chromium, webkit } from "playwright";
+import { launchTestServer, SLOT_4_MODEL } from "./gateway.mjs";
+
+const engine = process.env.STARCAST_BROWSER === "webkit" ? webkit : chromium;
+let server, browser;
+before(async () => {
+  server = await launchTestServer();
+  browser = await engine.launch();
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+const button = (scope, name) => scope.getByRole("button", { name, exact: true });
+const input = (p) => p.getByRole("textbox", { name: "Message Qwen3" });
+const dialog = (p) => p.getByRole("dialog");
+const capture = async (page, name) => {
+  if (!process.env.STARCAST_CAPTURE_DIR) return;
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({
+    path:
+      process.env.STARCAST_CAPTURE_DIR +
+      "/crisp-" +
+      name +
+      "-" +
+      page.viewportSize().width +
+      ".png",
+  });
+};
+async function visit(t, width = 1440, height = 900) {
+  server.reset();
+  const context = await browser.newContext({
+    viewport: { width, height },
+    deviceScaleFactor: process.env.STARCAST_CAPTURE_DIR ? 2 : 1,
+    isMobile: width < 760,
+    hasTouch: width < 760,
+    reducedMotion: "reduce",
+    permissions: engine === chromium ? ["clipboard-read", "clipboard-write"] : [],
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  const errors = [],
+    external = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (e) => {
+    if (e.type() === "error" && !e.text().includes("Failed to load resource"))
+      errors.push(e.text().slice(0, 200));
+  });
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === server.origin) return route.continue();
+    external.push(url.origin);
+    return route.abort();
+  });
+  t.after(async () => {
+    if (!t.passed)
+      console.log("Last screen:", (await page.locator("body").innerText()).slice(-880), errors);
+    await context.close();
+    assert.deepEqual(errors, []);
+    assert.deepEqual(external, []);
+  });
+  await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
+  await input(page).waitFor();
+  await page.getByTitle(/XLM \/ token/).waitFor();
+  return page;
+}
+// When testing movement, avoid aiming at a control while the preceding
+// sheet is still sliding underneath the pointer.
+async function waitForSheetMotion(page) {
+  await dialog(page).evaluate(async (el) => {
+    await Promise.allSettled(el.getAnimations().map((animation) => animation.finished));
+    // WebKit can still hit the backdrop until the final sheet position has painted.
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+}
+async function approve(page) {
+  await dialog(page)
+    .getByRole("button", { name: /^Lock .* XLM & send$/ })
+    .click();
+}
+async function send(page, prompt) {
+  const first = await page.locator(".sc-home").isVisible();
+  await input(page).fill(prompt);
+  await input(page).press("Enter");
+  if (first) await approve(page);
+}
+async function received(page, turn = 1) {
+  await page
+    .locator(".sc-receipt")
+    .nth(turn - 1)
+    .waitFor();
+  await page.locator('.sc-live[aria-busy="false"]').waitFor();
+  await page
+    .locator(".sc-prose")
+    .nth(turn - 1)
+    .waitFor();
+}
+async function fits(page) {
+  const overflow = await page.evaluate(() =>
+    [
+      ...document.querySelectorAll(
+        ".sc-header,.sc-live,.sc-chat-bar,.sc-thread,.sc-entry-tools,.sc-options,.sc-deposit,.sc-deposit>span,.sc-user,.sc-prose,.sc-chat-foot,.sc-terms,.sc-sheet-body,.sc-sheet-inner,.sc-cli code,.sc-trace,.sc-report-grid",
+      ),
+    ]
+      .filter((el) => el.scrollWidth > el.clientWidth + 2)
+      .map((el) => el.className),
+  );
+  assert.deepEqual(overflow, []);
+}
+const answer = [
+  "A Stellar payment channel lets you **pay for a whole conversation with one deposit**. You don’t need to approve a transaction for every token.",
+  "1. **Open** a channel with 2 test XLM.\n2. **Stream** the answer. Your wallet signs vouchers as tokens arrive.\n3. **Settle** when you’re done. The provider gets paid and the rest returns to you.",
+  "At 0.0001 XLM per token, a 500-token reply costs **0.05 XLM**. You’d have 1.95 XLM left for follow-ups.",
+].join("\n\n");
+
+test("opens once, renders the stream, keeps context and settles the channel", async (t) => {
+  const page = await visit(t);
+  const gateway = server.state;
+  gateway.reply = answer;
+  gateway.delay = 7;
+  await button(page, "Starter prompts").click();
+  await button(dialog(page), "Explain payment channels").click();
+  const prompt = await input(page).inputValue();
+  await input(page).press("Enter");
+  assert.equal(gateway.challenges.length, 0);
+  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await approve(page);
+  await button(page, "Stop").waitFor();
+  await received(page);
+  assert.equal(gateway.challenges[0].prompt, "MPP channel discovery");
+  assert.equal(await page.locator(".sc-prose li").count(), 3);
+  await fits(page);
+  await capture(page, "thread");
+  assert.ok(gateway.vouchers.length > 4);
+  for (const [i, v] of gateway.vouchers.entries()) {
+    assert.equal(v.voucher_seq, i + 1);
+    assert.match(v.client_sig_hex, /^[0-9a-f]{128}$/);
+  }
+  const first = gateway.vouchers.at(-1);
+  assert.notEqual(first.trace_root_hex, "0".repeat(64));
+  if (engine === chromium) {
+    await button(page, "Copy answer").click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), answer);
+  }
+  await page.locator(".sc-receipt").click();
+  await dialog(page).getByRole("img", { name: "48 model layers", exact: true }).waitFor();
+  await button(dialog(page), "Check signature").click();
+  await dialog(page).getByText("Signature valid").waitFor();
+  await button(dialog(page), "Hashes and vouchers").click();
+  await dialog(page).getByText("Signature valid").waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Top up").click();
+  await button(dialog(page), "Confirm top-up").click();
+  await page.locator(".sc-chat-bar .sc-button:enabled").waitFor();
+  assert.equal(gateway.toppedUp[0].new_deposit_stroops, 40000000);
+  gateway.reply = "Here is an example.\n\n```js\nconst cost = 500 * 0.0001;\n```";
+  await send(page, "Show me the math in JavaScript.");
+  await received(page, 2);
+  assert.equal(gateway.challenges.length, 1);
+  assert.deepEqual(gateway.streams[1].messages, [
+    { role: "user", content: prompt },
+    { role: "assistant", content: answer },
+    { role: "user", content: "Show me the math in JavaScript." },
+  ]);
+  assert.equal(gateway.streams[1].expected_prior_channel_tokens, first.cumulative_tokens);
+  assert.equal(gateway.streams[1].deposit_stroops, 40000000);
+  assert.equal(
+    (await page.locator(".sc-code pre").textContent()).trim(),
+    "const cost = 500 * 0.0001;",
+  );
+  if (engine === chromium) {
+    await button(page, "Copy code").click();
+    assert.equal(
+      await page.evaluate(() => navigator.clipboard.readText()),
+      "const cost = 500 * 0.0001;",
+    );
+  }
+  await capture(page, "followup");
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  assert.equal(await page.locator("[data-layer]").count(), 48);
+  await page.getByRole("img", { name: "48 model layers", exact: true }).waitFor();
+  await button(page, "Chat").click();
+  await page.getByText("This channel has settled.").waitFor();
+  assert.equal(await input(page).count(), 0);
+});
+test("a missing answer renderer still lets the user read, verify and settle a reply", async (t) => {
+  const page = await visit(t);
+  const renderer = "**/src/components/chat/Answer.tsx*";
+  await page.route(renderer, (route) => route.abort());
+  server.state.reply = "One **payment**.\nKeep <em>this</em> literal.";
+  await send(page, "How does settlement work?");
+  await page.locator(".sc-receipt").waitFor();
+  await page.locator('.sc-live[aria-busy="false"]').waitFor();
+  assert.equal(await page.locator(".sc-plain").textContent(), server.state.reply);
+  await page.locator(".sc-receipt").click();
+  await button(dialog(page), "Check signature").click();
+  await dialog(page).getByText("Signature valid").waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  assert.equal(server.state.streams.length, 1);
+});
+
+test("phone layout, keyboard, drafts, chat search, rename and switching", async (t) => {
+  const page = await visit(t, 390, 844);
+  const gateway = server.state;
+  gateway.reply = answer;
+  await input(page).fill("How do Stellar payment channels work?");
+  await input(page).press("Shift+Enter");
+  assert.equal(gateway.streams.length, 0);
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  await fits(page);
+  await capture(page, "thread");
+  await input(page).fill("Can I keep using the same deposit?");
+  await button(page, "Open chats and navigation").click();
+  await button(dialog(page), "Chat actions").click();
+  await button(dialog(page), "Rename chat").click();
+  await dialog(page).getByLabel("Conversation title").fill("Stellar channels");
+  await button(dialog(page), "Save name").click();
+  await button(dialog(page), "Chat actions").click();
+  assert.equal(await button(dialog(page), "Delete chat").count(), 0);
+  await button(dialog(page), "New chat").click();
+  assert.equal(await input(page).inputValue(), "");
+  await input(page).fill("Separate conversation");
+  await button(page, "Open chats and navigation").click();
+  await dialog(page).getByLabel("Search chats").fill("stellar");
+  await dialog(page)
+    .getByRole("button", { name: /Stellar channels/ })
+    .click();
+  assert.equal(await input(page).inputValue(), "Can I keep using the same deposit?");
+  assert.equal(gateway.streams.length, 1);
+  await button(page, "Wallet menu").click();
+  await dialog(page).getByText("Wallet changes locked").waitFor();
+  assert.equal(await button(dialog(page), "New session key").count(), 0);
+  assert.ok(await button(dialog(page), "Freighter").isDisabled());
+  await button(dialog(page), "Close panel").click();
+  await page.locator(".sc-user-bubble").tap();
+  await button(page, "Edit as a new message").click();
+  await button(dialog(page), "Replace draft").click();
+  await button(page, "Undo").click();
+  assert.equal(await input(page).inputValue(), "Can I keep using the same deposit?");
+  await page.locator(".sc-user-bubble").tap();
+  await button(page, "Edit as a new message").click();
+  await button(dialog(page), "Replace draft").click();
+  assert.equal(await input(page).inputValue(), "How do Stellar payment channels work?");
+  for (const [width, height] of [
+    [320, 660],
+    [360, 700],
+    [430, 932],
+    [768, 1024],
+    [1024, 768],
+    [1366, 768],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+  }
+  assert.equal(
+    await page.evaluate(
+      () =>
+        JSON.stringify(localStorage).includes("Stellar channels") ||
+        JSON.stringify(localStorage).includes("payment channels work"),
+    ),
+    false,
+  );
+});
+
+test("stop keeps the partial receipt and the next message uses its exact total", async (t) => {
+  const page = await visit(t, 390, 844);
+  server.state.reply = "One more sentence. ".repeat(60);
+  server.state.delay = 35;
+  await send(page, "Write a long answer.");
+  await page.locator(".sc-prose").waitFor();
+  await fits(page);
+  await button(page, "Stop").click();
+  await page.getByText("Stopped", { exact: true }).waitFor();
+  await received(page);
+  const prev = server.state.vouchers.at(-1);
+  assert.ok(prev.cumulative_tokens > 0 && prev.cumulative_tokens < 180);
+  assert.notEqual(prev.trace_root_hex, "0".repeat(64));
+  server.state.reply = "Continuing.";
+  await send(page, "What comes next?");
+  await received(page, 2);
+  assert.equal(server.state.streams[1].expected_prior_channel_tokens, prev.cumulative_tokens);
+});
+
+test("dispute UI uses the selected layer and row, then displays the full refund", async (t) => {
+  const page = await visit(t, 390, 844);
+  await button(page, "Chat settings").click();
+  await dialog(page).getByLabel("Reply limit").fill("144");
+  await dialog(page)
+    .getByRole("button", { name: /Dispute test/ })
+    .click();
+  await button(dialog(page), "Mismatch next turn").click();
+  await dialog(page).getByLabel("Layer (0–47)").fill("6");
+  await dialog(page).getByLabel("Row (0–2047)").fill("123");
+  await button(dialog(page), "Apply settings").click();
+  await send(page, "Test the trace");
+  await received(page);
+  assert.equal(server.state.streams[0].max_new_tokens, 144);
+  await page.locator(".sc-receipt").click();
+  await dialog(page)
+    .getByRole("img", { name: /layer 6 highlighted/ })
+    .waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Dispute").click();
+  await button(dialog(page), "Prove mismatch").click();
+  await page.getByText("Full deposit returned", { exact: true }).waitFor();
+  await page.getByText("6 / 123", { exact: true }).waitFor();
+  await page.getByRole("img", { name: /layer 6 highlighted/ }).waitFor();
+  await fits(page);
+  await button(page, "New chat").click();
+  await button(page, "Open chats and navigation").click();
+  await dialog(page).getByText("#81 · Settled", { exact: true }).waitFor();
+});
+
+test("blocks sensitive text and mismatched pricing before signing, with draft recovery", async (t) => {
+  const page = await visit(t);
+  const secret = "S" + "A".repeat(55);
+  await input(page).fill(secret);
+  await input(page).press("Enter");
+  await dialog(page).getByText("Review sensitive text").waitFor();
+  assert.ok(!(await dialog(page).innerText()).includes(secret.slice(0, 6)));
+  assert.equal(server.state.challenges.length, 0);
+  await dialog(page).getByText("Other options").click();
+  await button(dialog(page), "Allow sensitive text for this message").click();
+  await button(page, "Review cost").waitFor();
+  await input(page).fill(secret + " changed");
+  await page.getByText(/Possible sensitive data/).waitFor();
+  await input(page).press("Enter");
+  await button(dialog(page), "Remove and review").click();
+  assert.equal(await input(page).inputValue(), "[removed] changed");
+  server.state.price = 1500;
+  await send(page, "Review this rate");
+  await dialog(page).getByText("The token rate changed").waitFor();
+  await dialog(page).getByText("0.0768 XLM").waitFor();
+  assert.equal(await input(page).inputValue(), "Review this rate");
+  assert.equal(server.state.streams.length, 0);
+  assert.equal(server.state.vouchers.length, 0);
+  await button(dialog(page), "Review cost").click();
+  await dialog(page).getByText("0.00015 XLM").waitFor();
+  assert.equal(server.state.challenges.length, 1);
+  server.state.wrongHash = true;
+  await approve(page);
+  await page.getByText(/Final voucher withheld/).waitFor();
+  assert.equal(server.state.vouchers.length, 0);
+  assert.ok(await button(page, "Settle").isDisabled());
+  await button(page, "Reuse prompt").click();
+  assert.equal(await input(page).inputValue(), "Review this rate");
+});
+
+test("answer markdown is inert and a long answer stays inside the transcript", async (t) => {
+  const page = await visit(t, 320, 682);
+  server.state.reply = [
+    "![Tracking pixel](https://external.invalid/pixel) [blocked](javascript:alert%281%29) <script>alert(1)</script>",
+    "[Valid](https://stellar.org)",
+    "| A | B | C | D | E |\n|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 |",
+    "```txt\n" + "a".repeat(180) + "\n```",
+    "Paragraph.\n\n".repeat(45),
+  ].join("\n\n");
+  await send(page, "Review formatting.");
+  await received(page);
+  assert.equal(await page.locator(".sc-prose img,.sc-prose script").count(), 0);
+  assert.equal(await page.locator(".sc-prose a").count(), 1);
+  assert.equal(await page.locator(".sc-prose table").count(), 1);
+  await fits(page);
+  await page.locator(".sc-thread").evaluate((el) => (el.scrollTop = 0));
+  await button(page, "Jump to latest").click();
+  assert.ok(
+    await page
+      .locator(".sc-thread")
+      .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2),
+  );
+});
+
+test("the home Orbit replaces one section at a time without resetting the scene or draft", async (t) => {
+  const page = await visit(t, 390, 844);
+  const url = page.url();
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  const sections = ["Chat", "Pricing", "Models", "How it works", "Privacy", "FAQ"];
+  assert.deepEqual(await orbit.getByRole("button").allTextContents(), sections);
+  await page.getByRole("heading", { name: "AI without a subscription" }).waitFor();
+  await button(page, "Draft an email").tap();
+  const draft = await input(page).inputValue();
+  assert.match(draft, /reschedule tomorrow/);
+  const editor = await input(page).elementHandle();
+  const stars = await page.locator(".sc-stardust").elementHandle();
+  const arc = await orbit.boundingBox();
+  for (const name of sections.slice(1)) {
+    const point = button(orbit, name);
+    await point.tap();
+    const pane = page.getByRole("region", { name, exact: true });
+    await pane.getByRole("heading").waitFor();
+    assert.equal(await point.getAttribute("aria-pressed"), "true");
+    assert.equal(await point.getAttribute("aria-controls"), await pane.getAttribute("id"));
+    assert.equal(await page.locator(".sc-home-pane:not([inert])").count(), 1);
+    assert.equal(await input(page).count(), 0);
+    assert.equal(await dialog(page).count(), 0);
+    assert.equal(page.url(), url);
+    assert.deepEqual(await orbit.boundingBox(), arc);
+    assert.ok(await stars.evaluate((el) => el === document.querySelector(".sc-stardust")));
+    await fits(page);
+  }
+  const first = button(page, "Do I need a card or a wallet?");
+  const dispute = button(page, "Can I dispute a charge?");
+  assert.equal(await first.getAttribute("aria-expanded"), "true");
+  await dispute.tap();
+  assert.equal(await first.getAttribute("aria-expanded"), "false");
+  await page.getByText(/A proven mismatch/).waitFor();
+  await button(orbit, "Chat").tap();
+  assert.ok(await editor.evaluate((el) => el === document.querySelector(".sc-home textarea")));
+  assert.equal(await input(page).inputValue(), draft);
+  await button(page, "Who can read this?").tap();
+  await page.getByRole("heading", { name: "Who can read my chat?" }).waitFor();
+  await page.goBack();
+  await input(page).waitFor();
+  assert.equal(await input(page).inputValue(), draft);
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
+test("a provider warning leaves the phone Orbit and privacy link independently tappable", async (t) => {
+  const page = await visit(t, 388, 744);
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  await button(orbit, "Models").tap();
+  await page.getByRole("button", { name: /^Qwen3 14B/ }).tap();
+  await button(page, "Use Qwen3 14B").tap();
+  await page
+    .getByRole("alert")
+    .getByText(/Change providers to use Qwen3 14B/)
+    .waitFor();
+  await button(orbit, "FAQ").tap();
+  await button(page, "Can I dispute a charge?").waitFor();
+  await button(orbit, "Chat").tap();
+  await button(page, "Who can read this?").tap();
+  await page.getByRole("heading", { name: "Who can read my chat?" }).waitFor();
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("Pricing uses the selected model’s quote, caps whole tokens and preserves the budget", async (t) => {
+  const page = await visit(t);
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  const models = page.getByRole("group", { name: "Model for your next chat" });
+  const cost = page.getByLabel("Example reply cost");
+  const unused = page.getByLabel("Example unused budget");
+  const slider = page.getByRole("slider", { name: "Example reply length in tokens" });
+  await input(page).fill("A draft for either model");
+  await button(page, "Free test XLM. No card needed.").click();
+  assert.ok(
+    await page
+      .getByRole("region", { name: "Pricing" })
+      .evaluate((el) => el === document.activeElement),
+  );
+  assert.equal(await cost.innerText(), "0.0053");
+  assert.equal(await unused.innerText(), "1.9947 XLM");
+  await slider.press("End");
+  assert.equal(await cost.innerText(), "0.0512");
+  await slider.press("Home");
+  assert.equal(await cost.innerText(), "0.0001");
+  await slider.press("ArrowRight");
+  await button(orbit, "Models").click();
+  const smaller = models.getByRole("button", { name: /^Qwen3 14B/ });
+  await smaller.click();
+  assert.equal(await smaller.getAttribute("aria-pressed"), "true");
+  await button(page, "See pricing").click();
+  await page.getByText(/No quote for Qwen3 14B.*recorded Qwen3 30B rate/).waitFor();
+  assert.equal(await cost.innerText(), "0.0002");
+  await button(orbit, "Models").click();
+  await button(page, "Provider settings").click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Custom URL").waitFor();
+  await button(dialog(page), "Done").click();
+  await button(page, "See pricing").click();
+  await page.getByText("0.00015 test XLM per token").waitFor();
+  assert.equal(await cost.innerText(), "0.0003");
+  assert.equal(await unused.innerText(), "1.9997 XLM");
+  await button(page, "Returned from 2 XLM").click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await button(dialog(page), "Apply deposit").click();
+  assert.equal(await cost.innerText(), "0.00015");
+  assert.equal(await unused.innerText(), "0.0001 XLM");
+  assert.ok(await slider.isDisabled());
+  await button(orbit, "Models").click();
+  await button(page, "Use Qwen3 14B").click();
+  assert.equal(await input(page).inputValue(), "A draft for either model");
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("0.00025 test XLM deposit").waitFor();
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
+test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay separate from activity", async (t) => {
+  const page = await visit(t);
+  await page.keyboard.press("2");
+  await page.getByRole("heading", { name: "What will I pay?" }).waitFor();
+  await page.keyboard.press("End");
+  await page.getByRole("heading", { name: "Common questions" }).waitFor();
+  await page.keyboard.press("Home");
+  await input(page).waitFor();
+  await page.keyboard.press("ArrowRight");
+  await page.getByRole("slider", { name: "Example reply length in tokens" }).focus();
+  await page.keyboard.press("Escape");
+  await input(page).waitFor();
+  assert.ok(await input(page).evaluate((el) => el === document.activeElement));
+  await button(page, "Open chats").click();
+  await button(dialog(page), "Benchmarks").click();
+  for (const tab of ["Contracts", "Historical", "Streaming"]) {
+    await button(page, tab).click();
+    assert.equal(await button(page, tab).getAttribute("aria-pressed"), "true");
+  }
+  await button(page, "View dispute receipt").click();
+  await page.getByText("Recorded example").waitFor();
+  assert.equal(await page.locator("[data-layer]").count(), 48);
+  assert.equal(await page.locator(".sc-trail a").count(), 3);
+  await button(page.locator(".sc-header"), "Activity").click();
+  await dialog(page).getByText("No activity yet").waitFor();
+  await page.keyboard.press("Escape");
+  await button(page.locator(".sc-trail"), "Back to chat").click();
+  await input(page).waitFor();
+  assert.equal(server.state.streams.length, 0);
+});
+test("offline drafts survive a recorded run, retry and provider change without a deposit", async (t) => {
+  const page = await visit(t, 320, 680);
+  const unavailable = server.origin + "/offline";
+  await page.route(unavailable + "/**", (route) => route.abort());
+  await button(page, "Stellar Testnet").click();
+  await dialog(page).getByLabel("Provider for new chats").fill(unavailable);
+  await button(dialog(page), "Save and check").click();
+  await dialog(page)
+    .getByText(/Saved. Some connections/)
+    .waitFor();
+  await button(dialog(page), "Done").click();
+  await page.locator(".sc-model-trigger").getByText("Offline", { exact: true }).waitFor();
+  await fits(page);
+  const prompt = "Keep this message.";
+  await input(page).fill(prompt);
+  await input(page).press("Enter");
+  await page.getByRole("alert").waitFor();
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await button(page.getByRole("alert"), "View recorded run").tap();
+  await page.getByText("Recorded run", { exact: true }).waitFor();
+  await page.getByText("Payment breakdown", { exact: true }).waitFor();
+  await button(page, "Chat").tap();
+  assert.equal(await input(page).inputValue(), prompt);
+  await button(page.getByRole("alert"), "Retry connection").tap();
+  await page.getByText("Provider unavailable").waitFor();
+  assert.equal(await input(page).inputValue(), prompt);
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal(server.state.streams.length, 0);
+  await button(page.getByRole("alert"), "Change provider").click();
+  await dialog(page)
+    .getByLabel("Provider for new chats")
+    .fill(server.origin + "/");
+  await button(dialog(page), "Save and check").click();
+  await dialog(page)
+    .getByText(/Saved. All three/)
+    .waitFor();
+  await button(dialog(page), "Done").click();
+  await input(page).press("Enter");
+  await approve(page);
+  await received(page);
+  assert.equal(server.state.streams[0].messages[0].content, prompt);
+  assert.equal(server.state.challenges.length, 1);
+});
+
+test("a provider without a valid quote stays unavailable until retry restores pricing", async (t) => {
+  const page = await visit(t);
+  await input(page).fill("Keep this draft while pricing is unavailable.");
+  await page.route("**/api/mpp/info", (route) =>
+    route.fulfill({ json: { ready: true, price_per_token_stroops: 0 } }),
+  );
+  await button(page, "Stellar Testnet").click();
+  await button(dialog(page), "Save and check").click();
+  await dialog(page)
+    .getByText(/Saved. Some connections/)
+    .waitFor();
+  await button(dialog(page), "Done").click();
+  await button(page, "Rate unavailable").click();
+  await dialog(page)
+    .getByText(/didn’t quote a valid token rate/)
+    .waitFor();
+  await button(dialog(page), "Close panel").click();
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await page.unroute("**/api/mpp/info");
+  await button(page, "Retry connection").click();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("0.0512 XLM").waitFor();
+  await dialog(page).getByText("Keep this draft while pricing is unavailable.").waitFor();
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
+test("desktop shortcuts search inside replies and navigate without losing the draft", async (t) => {
+  const page = await visit(t);
+  await page.keyboard.press("4");
+  await page.getByRole("heading", { name: "One budget per chat" }).waitFor();
+  await button(page, "Starcast chat").click();
+  await page.keyboard.press("/");
+  assert.equal(await input(page).evaluate((el) => el === document.activeElement), true);
+  server.state.reply = "A unique response about test vouchers.";
+  await send(page, "What is the proof?");
+  await received(page);
+  await page.keyboard.press("Control+k");
+  const search = page.getByRole("searchbox");
+  assert.equal(await search.evaluate((el) => el === document.activeElement), true);
+  await search.fill("absent string");
+  await page.getByText("No matching chats.").waitFor();
+  await search.fill("unique response");
+  await page.locator(".sc-conversation-name").click();
+  await input(page).fill("My follow-up draft.");
+  await page.keyboard.press("Control+Shift+o");
+  await page.locator(".sc-home").waitFor();
+  await page.keyboard.press("Control+k");
+  await dialog(page).getByRole("searchbox").fill("unique response");
+  await dialog(page)
+    .getByRole("button", { name: /What is the proof/ })
+    .click();
+  assert.equal(await input(page).inputValue(), "My follow-up draft.");
+});
+
+test("reader can scroll back during a stream, navigate away and return to a single open channel", async (t) => {
+  const page = await visit(t, 1024, 678);
+  server.state.reply = "Read this paragraph.\n\n".repeat(145);
+  server.state.delay = 6;
+  await send(page, "Write something longer.");
+  await page.waitForFunction(() => document.querySelector(".sc-thread")?.scrollTop > 120);
+  await page.locator(".sc-thread").evaluate((el) => (el.scrollTop = 0));
+  await button(page, "Jump to latest").waitFor();
+  const tokens = await page.locator(".sc-token-count").innerText();
+  await page.waitForFunction(
+    (previous) => document.querySelector(".sc-token-count")?.innerText !== previous,
+    tokens,
+  );
+  assert.ok(await page.locator(".sc-thread").evaluate((el) => el.scrollTop < 5));
+  await button(page, "Orbit menu").click();
+  await button(dialog(page), "Benchmarks").click();
+  await button(dialog(page), "See benchmarks").click();
+  await button(page, "Chat").click();
+  await received(page);
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal(server.state.streams.length, 1);
+  assert.equal(await page.locator(".sc-thread article").count(), 1);
+  await fits(page);
+});
+
+test("Use in code copies the budget and reply limit without the draft or provider URL", async (t) => {
+  const page = await visit(t, 390, 844);
+  const draft = "A draft for the browser only";
+  await input(page).fill(draft);
+  await button(page, "2 XLM budget").tap();
+  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "Apply deposit").tap();
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByLabel("Reply limit").fill("73");
+  await button(dialog(page), "Apply settings").tap();
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  await button(orbit, "Models").tap();
+  await button(page, "Provider settings").tap();
+  await dialog(page).getByText("Use in code", { exact: true }).tap();
+  const command = `node cli/dist/index.js stream \\
+  --provider "\${SC_PROVIDER:?}" \\
+  --budget 5 --max-tokens 73 \\
+  --prompt "\${SC_PROMPT:?}"`;
+  assert.equal(await dialog(page).locator("code").innerText(), command);
+  if (engine === chromium) {
+    await button(dialog(page), "Copy command").tap();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
+  }
+  await fits(page);
+  await button(dialog(page), "Close panel").tap();
+  await button(orbit, "Chat").tap();
+  assert.equal(await input(page).inputValue(), draft);
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal((await ledger(page)).opens, 0);
+});
+
+test("the model lens leaves the underlying page visible around its edges", async (t) => {
+  const page = await visit(t, 973, 923);
+  await page.keyboard.press("Control+Shift+k");
+  await page.getByRole("option", { name: "Orbit menu", exact: true }).click();
+  await button(dialog(page), "Model").click();
+  const art = page.locator(".sc-orbit-art");
+  await art.locator("image").evaluate((image) => image.decode());
+  const { x, y, width, height } = await art.boundingBox();
+  // Compare against the actual backdrop instead of assuming it is a solid color.
+  async function showsBackdrop(offset) {
+    const clip = { x: Math.round(x + offset), y: Math.round(y + height / 2), width: 6, height: 6 };
+    const visible = await page.screenshot({ clip });
+    const bare = await page.screenshot({ clip, style: ".sc-orbit-art { visibility: hidden }" });
+    return visible.equals(bare);
+  }
+  assert.equal(await showsBackdrop(3), true);
+  assert.equal(await showsBackdrop(width / 2), false);
+});
+
+test("short and long starter prompts share icon and text columns", async (t) => {
+  const page = await visit(t);
+  await button(page, "Starter prompts").click();
+  const list = dialog(page).locator(".sc-prompt-list");
+  await list.waitFor();
+  for (const selector of ["svg", "strong"]) {
+    const positions = await list
+      .locator(selector)
+      .evaluateAll((items) => items.map((el) => el.getBoundingClientRect().left));
+    assert.equal(new Set(positions).size, 1);
+  }
+});
+
+test("the starfield follows system motion preferences and rests during cost review", async (t) => {
+  const page = await visit(t, 973, 923);
+  const moving = () =>
+    page.locator(".sc-stardust").evaluate(async (canvas) => {
+      const before = canvas.toDataURL();
+      for (let frame = 0; frame < 8; frame++) await new Promise(requestAnimationFrame);
+      return before !== canvas.toDataURL();
+    });
+
+  assert.equal(await moving(), false);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  assert.equal(await page.getByRole("button", { name: /^(pause|resume) motion$/i }).count(), 0);
+  assert.ok(await moving());
+  await review(page);
+  await waitForSheetMotion(page);
+  assert.equal(await moving(), false);
+  await page.keyboard.press("Escape");
+  await page.locator("dialog[open]").waitFor({ state: "detached" });
+  assert.ok(await moving());
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForFunction(() => !document.querySelector(".sc-glint").getAnimations().length);
+  assert.equal(await moving(), false);
+});
+
+test("Orbit follows the active channel and preserves the draft and current conversation", async (t) => {
+  const page = await visit(t);
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  assert.equal(await orbit.getByRole("button").count(), 6);
+  const question = "How do I change the deposit?";
+  await input(page).fill(question);
+  await button(orbit, "Chat").press("ArrowRight");
+  assert.ok(await button(orbit, "Pricing").evaluate((el) => el === document.activeElement));
+  await button(page, "Returned from 2 XLM").click();
+  await button(dialog(page), "5 XLM").click();
+  await button(dialog(page), "Apply deposit").click();
+  await button(page, "Returned from 5 XLM").waitFor();
+  await page.getByText("4.9947 XLM", { exact: true }).waitFor();
+  await button(page, "Back to chat").click();
+  assert.equal(await input(page).inputValue(), question);
+  assert.equal(server.state.challenges.length, 0);
+  await input(page).press("Enter");
+  await approve(page);
+  await received(page);
+  assert.equal(server.state.streams[0].deposit_stroops, 50000000);
+  await input(page).fill("Follow-up draft");
+  await button(page, "Orbit menu").click();
+  await dialog(page).getByText("Channel #81", { exact: true }).waitFor();
+  await button(orbit, "Vouchers").click();
+  await dialog(page).getByRole("heading", { name: "1 voucher" }).waitFor();
+  await button(dialog(page), "View vouchers").click();
+  await button(dialog(page), "Check signature").waitFor();
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Orbit menu").click();
+  await page.keyboard.press("Escape");
+  await dialog(page).waitFor({ state: "detached" });
+  assert.equal(await input(page).inputValue(), "Follow-up draft");
+  assert.equal(server.state.streams.length, 1);
+});
+
+test("compact Orbit keeps the send button in reach and opens only one panel at a time", async (t) => {
+  const page = await visit(t, 320, 568);
+  await input(page).fill("How do Stellar payment channels work?");
+  await page.evaluate(() => document.fonts.ready);
+  const sendBox = await button(page, "Review cost").boundingBox();
+  assert.ok(sendBox.y + sendBox.height <= page.viewportSize().height);
+  const nav = page.getByRole("navigation", { name: "Explore Starcast" });
+  for (const point of await nav.getByRole("button").all()) {
+    await point.tap({ trial: true });
+  }
+  await button(nav, "Pricing").tap();
+  assert.equal(await dialog(page).count(), 0);
+  await button(page, "Returned from 2 XLM").tap();
+  await dialog(page).getByLabel("Deposit in test XLM").waitFor();
+  assert.equal(await page.locator("dialog[open]").count(), 1);
+  await button(dialog(page), "Apply deposit").tap();
+  assert.equal(await dialog(page).count(), 0);
+  await button(page, "Back to chat").tap();
+  assert.equal(await input(page).inputValue(), "How do Stellar payment channels work?");
+  await button(page, "Open chats and navigation").tap();
+  await button(dialog(page), "Commands").tap();
+  await page.getByRole("option", { name: "Example settlement" }).tap();
+  await page.getByText("Recorded example").waitFor();
+  await button(page, "Orbit menu").tap();
+  assert.equal(await button(dialog(page), "Proof").getAttribute("aria-pressed"), "true");
+  await button(dialog(page), "Chat").tap();
+  assert.equal(await input(page).inputValue(), "How do Stellar payment channels work?");
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("first send starts at the draft bounds, recovers from failure and ends with one composer", async (t) => {
+  const page = await visit(t, 390, 844);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const question = "Explain payment channels\nand vouchers on Stellar.";
+  await input(page).fill(question);
+  await page.route("**/api/mpp/stream", (route) => route.abort(), { times: 1 });
+  await input(page).press("Enter");
+  await approve(page);
+  await page.getByRole("alert").waitFor();
+  assert.equal(await input(page).inputValue(), question);
+  assert.equal(await page.locator(".is-leaving,.sc-live").count(), 0);
+  await button(page, "Dismiss error").click();
+  const start = await page.locator(".sc-home-entry .sc-glass").boundingBox();
+  // Observe the first frame before the next paint, independent of network speed.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      const box = document.querySelector(".sc-chat-foot .sc-glass");
+      if (!box) return;
+      observer.disconnect();
+      const { x, y, width, height } = box.getBoundingClientRect();
+      window.firstFrame = { x, y, width, height, inert: document.querySelector(".sc-home")?.inert };
+    });
+    observer.observe(document.querySelector(".sc-main"), { childList: true, subtree: true });
+  });
+  await input(page).press("Enter");
+  await approve(page);
+  await received(page);
+  const first = await page.evaluate(() => window.firstFrame);
+  assert.ok(first.inert);
+  for (const key of ["x", "y", "width", "height"])
+    assert.ok(Math.abs(start[key] - first[key]) < 2, key + " changed on send");
+  await page.locator(".sc-home").waitFor({ state: "detached" });
+  assert.equal(await page.locator(".sc-composer").count(), 1);
+  await send(page, "Tell me more.");
+  await received(page, 2);
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal(server.state.streams.length, 2);
+});
+
+test("the first send survives a mid-transition rotation without a duplicate composer", async (t) => {
+  const page = await visit(t, 390, 844);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await review(page, "A rotating phone");
+  await waitForSheetMotion(page);
+  await button(dialog(page), "Change deposit").tap();
+  await dialog(page).getByText("Change deposit", { exact: true }).waitFor();
+  await waitForSheetMotion(page);
+  await button(dialog(page), "5 XLM").tap();
+  await button(dialog(page), "Apply deposit").tap();
+  await dialog(page).getByText("5 test XLM deposit").waitFor();
+  await waitForSheetMotion(page);
+  const animation = await dialog(page).evaluate(async (el) => {
+    const begin = document.querySelector(".sc-home .sc-glass").getBoundingClientRect();
+    el.querySelector(".sc-primary").click();
+    await new Promise(requestAnimationFrame);
+    const dock = document.querySelector(".sc-live .sc-glass").getBoundingClientRect();
+    return {
+      from: [begin.x, begin.y, begin.width, begin.height],
+      to: [dock.x, dock.y, dock.width, dock.height],
+      outgoing: document.querySelector(".sc-home")?.inert,
+    };
+  });
+  assert.ok(animation.outgoing);
+  assert.ok(
+    animation.from.every((v, i) => Math.abs(v - animation.to[i]) < 3),
+    JSON.stringify(animation),
+  );
+  await page.setViewportSize({ width: 844, height: 390 });
+  await received(page);
+  await page.locator(".sc-home").waitFor({ state: "detached" });
+  assert.equal(await page.locator(".sc-composer").count(), 1);
+  assert.equal(await page.locator("dialog[open]").count(), 0);
+  await input(page).fill("Continue after rotation");
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await input(page).inputValue(), "Continue after rotation");
+  assert.equal((await ledger(page)).opens, 1);
+  assert.equal(server.state.streams[0].deposit_stroops, 50000000);
+  await fits(page);
+});
+
+test("a phone sheet tracks the handle, springs back on short drags and closes on a swipe", async (t) => {
+  const page = await visit(t, 390, 844);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const trigger = button(page, "Chat settings");
+  await trigger.press("Enter");
+  const handle = dialog(page).locator(".sc-handle");
+  await handle.waitFor();
+  await waitForSheetMotion(page);
+  const start = await handle.boundingBox();
+  const x = start.x + start.width / 2,
+    y = start.y + 7;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 28, { steps: 4 });
+  const moved = await handle.boundingBox();
+  assert.ok(Math.abs(moved.y - start.y - 28) < 2);
+  await page.mouse.up();
+  await waitForSheetMotion(page);
+  assert.ok(Math.abs((await handle.boundingBox()).y - start.y) < 2);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 110, { steps: 6 });
+  await page.mouse.up();
+  await dialog(page).waitFor({ state: "detached" });
+  assert.ok(await trigger.evaluate((el) => el === document.activeElement));
+  assert.equal(server.state.challenges.length, 0);
+});
+
+const ledger = (page) => page.evaluate(async () => (await import("/tests/ledger.mjs")).testLedger);
+const review = async (page, text = "My first question") => {
+  await input(page).fill(text);
+  await button(page, "Review cost").click();
+  await dialog(page).getByRole("heading", { name: "Review cost" }).waitFor();
+};
+
+test("the developer starter shows the reply maximum before the shared budget", async (t) => {
+  const page = await visit(t);
+  await button(page, "Starter prompts").click();
+  await button(dialog(page), "Write a unit test").click();
+  assert.match(await input(page).inputValue(), /CSV export job/);
+  await input(page).press("End");
+  await input(page).pressSequentially(" Use Python.");
+  await button(page, "Review cost").click();
+  await dialog(page)
+    .getByText(/Use Python/)
+    .waitFor();
+  const cap = dialog(page).getByText("0.0512 XLM", { exact: true });
+  const deposit = dialog(page).getByText("2 test XLM deposit", { exact: true });
+  assert.ok((await cap.boundingBox()).y < (await deposit.boundingBox()).y);
+  await dialog(page).getByText("512 tokens × 0.0001 XLM · Network fees extra").waitFor();
+  await button(dialog(page), "Edit message").click();
+  assert.match(await input(page).inputValue(), /Use Python/);
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("the budget stays legible on narrow desktops and small phones", async (t) => {
+  const page = await visit(t);
+  const budget = page.locator(".sc-deposit");
+  await page.evaluate(() => document.fonts.ready);
+  assert.equal(await budget.innerText(), "2 XLM budget");
+  for (const width of [1191, 901, 390, 320]) {
+    await page.setViewportSize({ width, height: width <= 390 ? 568 : 720 });
+    await fits(page);
+  }
+  assert.equal(await budget.innerText(), "2 XLM");
+  await budget.click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await button(dialog(page), "Apply deposit").click();
+  assert.equal(await budget.innerText(), "0.00025 XLM");
+  await fits(page);
+  await review(page);
+  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await button(dialog(page), "Lock 0.00025 XLM & send").click({ trial: true });
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("a staged deposit and reply limit can be canceled, and the review uses whole tokens only", async (t) => {
+  const page = await visit(t, 390, 844);
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByLabel("Reply limit").fill("2049");
+  assert.ok(await button(dialog(page), "Apply settings").isDisabled());
+  await dialog(page).getByLabel("Reply limit").fill("128");
+  await dialog(page)
+    .getByText(/Up to 0.0128 XLM/)
+    .waitFor();
+  await button(dialog(page), "Cancel").tap();
+  await review(page);
+  await dialog(page).getByText("512 tokens").waitFor();
+  await button(dialog(page), "Change deposit").tap();
+  await button(dialog(page), "5 XLM").tap();
+  await page.keyboard.press("Escape");
+  await dialog(page).getByText("2 test XLM deposit").waitFor();
+  await button(dialog(page), "Back").tap();
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(await input(page).inputValue(), "My first question");
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByLabel("Reply limit").fill("128");
+  await button(dialog(page), "16 tokens").tap();
+  await button(dialog(page), "Apply settings").tap();
+  await button(page, "Review cost").tap();
+  await dialog(page).getByText("128 tokens").waitFor();
+  await button(dialog(page), "Change deposit").tap();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00000001");
+  assert.ok(await button(dialog(page), "Apply deposit").isDisabled());
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.00025");
+  await button(dialog(page), "Apply deposit").tap();
+  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  await dialog(page).getByText("This deposit covers 2 of 128 tokens.").waitFor();
+  assert.equal(server.state.challenges.length, 0);
+  server.state.reply = "One two three four";
+  await approve(page);
+  await received(page);
+  await page.getByText("Balance below one token").waitFor();
+  assert.equal(server.state.streams[0].max_new_tokens, 128);
+  assert.equal(server.state.streams[0].voucher_cadence_tokens, 16);
+  assert.equal(server.state.vouchers.at(-1).cumulative_tokens, 2);
+  assert.equal(await button(page, "Send").count(), 0);
+  assert.equal(await button(page, "Settle").count(), 1);
+  await button(page, "Review top-up").tap();
+  await button(dialog(page), "Cancel").tap();
+  assert.equal((await ledger(page)).topUps, 0);
+  await fits(page);
+});
+
+test("a failed provider sync retries the confirmed deposit without a duplicate top-up", async (t) => {
+  const page = await visit(t);
+  await send(page, "Open a channel");
+  await received(page);
+  await page.route("**/api/mpp/channel/topup", (route) => route.abort(), { times: 1 });
+  await button(page, "Top up").click();
+  await button(dialog(page), "Confirm top-up").click();
+  await dialog(page).getByRole("alert").waitFor();
+  await dialog(page).getByText("2 XLM added on Stellar").waitFor();
+  assert.equal((await ledger(page)).topUps, 1);
+  await page.keyboard.press("Escape");
+  await input(page).fill("Draft while syncing");
+  assert.ok(await button(page, "Send").isDisabled());
+  await button(page.locator(".sc-chat-bar"), "Sync balance").click();
+  assert.equal(await button(dialog(page), "Confirm top-up").count(), 0);
+  await button(dialog(page), "Sync balance").click();
+  await dialog(page).waitFor({ state: "detached" });
+  assert.equal((await ledger(page)).topUps, 1);
+  assert.equal(server.state.toppedUp.at(-1).new_deposit_stroops, 40000000);
+  await input(page).press("Enter");
+  await received(page, 2);
+  assert.equal(server.state.streams[1].deposit_stroops, 40000000);
+  assert.equal(server.state.challenges.length, 1);
+});
+
+test("an interrupted first reply retries on the same channel and keeps the prompt", async (t) => {
+  const page = await visit(t, 390, 844);
+  let interrupt = true;
+  await page.route("**/api/mpp/stream", (route) => {
+    if (interrupt && route.request().postDataJSON()?.channel_id != null) {
+      interrupt = false;
+      return route.abort();
+    }
+    return route.continue();
+  });
+  await send(page, "Try this question");
+  await page.getByText("Channel open. Reply interrupted.").waitFor();
+  assert.equal((await ledger(page)).opens, 1);
+  assert.equal(await input(page).inputValue(), "Try this question");
+  await button(page, "Retry").tap();
+  await received(page);
+  assert.equal((await ledger(page)).opens, 1);
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal(server.state.streams[0].channel_id, 81);
+});
+
+test("paused settlement resumes after the last confirmed step and records the return", async (t) => {
+  const page = await visit(t, 390, 844);
+  await send(page, "A short answer");
+  await received(page);
+  await page.evaluate(async () => {
+    (await import("/tests/ledger.mjs")).testLedger.failFinalizeOnce = true;
+  });
+  await button(page, "Settle").tap();
+  await button(dialog(page), "Settle channel").tap();
+  await page.getByText("2 of 4 steps confirmed").waitFor();
+  await page.getByText("Settlement paused").waitFor();
+  await page.getByText("Test network interruption", { exact: false }).waitFor();
+  await page.reload();
+  await button(page, "View settlement").tap();
+  await page.getByText("2 of 4 steps confirmed").waitFor();
+  await button(page, "Resume settlement").tap();
+  await page.getByText("Balance returned").waitFor();
+  const stats = await ledger(page);
+  assert.equal(stats.closes, 1);
+  assert.equal(stats.jobs, 1);
+  await button(page, "Transactions").tap();
+  await page.getByText("Closing voucher").waitFor();
+  await fits(page);
+  await button(page, "Open chats and navigation").click();
+  await button(dialog(page), "Activity").click();
+  await dialog(page)
+    .getByText(/Settled · 1.9998 XLM returned/)
+    .waitFor();
+  await dialog(page).getByText("Reply 1 · 2 tokens").waitFor();
+  await dialog(page).getByText("Settled the channel").click();
+  await dialog(page).getByText("100 stroops", { exact: true }).first().waitFor();
+  await button(dialog(page), "Clear log").click();
+  await button(dialog(page), "Cancel").click();
+  assert.equal(await dialog(page).locator("li").count(), 5);
+});
+
+test("receipt costs are per reply and only the latest signature can be checked", async (t) => {
+  const page = await visit(t);
+  await send(page, "First");
+  await received(page);
+  server.state.reply = "Three more tokens";
+  await send(page, "Second");
+  await received(page, 2);
+  await input(page).fill("Unsent draft");
+  await page
+    .locator(".sc-answer-tools")
+    .first()
+    .getByRole("button", { name: "Hashes and vouchers" })
+    .click();
+  await button(dialog(page), "Reply 1").waitFor();
+  await dialog(page)
+    .getByText(/last one covers 0.0002 XLM/)
+    .waitFor();
+  await button(dialog(page), "See all 2 channel vouchers").click();
+  await dialog(page).getByText("2 signatures").waitFor();
+  await page.locator(".sc-receipt").first().click();
+  assert.ok(await dialog(page).evaluate((node) => !node.matches(":modal")));
+  await dialog(page).getByText("0.0002 XLM", { exact: true }).waitFor();
+  assert.equal(await button(dialog(page), "Check signature").count(), 0);
+  await page.locator(".sc-receipt").last().click();
+  await dialog(page).getByText("0.0003 XLM", { exact: true }).waitFor();
+  await button(dialog(page), "Check signature").click();
+  await dialog(page).getByText("Signature valid").waitFor();
+  await button(dialog(page), "Hashes and vouchers").click();
+  await dialog(page)
+    .getByText(/last one covers 0.0005 XLM/)
+    .waitFor();
+  await dialog(page)
+    .getByText(/This reply cost 0.0003 XLM/)
+    .waitFor();
+  const hashes = button(dialog(page), "View hashes");
+  assert.equal(await hashes.getAttribute("aria-expanded"), "false");
+  await hashes.click();
+  await button(dialog(page), "Copy response hash").waitFor();
+  assert.equal(await hashes.getAttribute("aria-expanded"), "true");
+  await hashes.click();
+  await button(dialog(page), "Copy response hash").waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("dialog:modal").waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await input(page).inputValue(), "Unsent draft");
+  await button(page, "Open chats and navigation").click();
+  await button(dialog(page), "Activity").click();
+  await dialog(page).getByText("Simulation", { exact: true }).waitFor();
+  assert.equal(await dialog(page).locator("li").count(), 2);
+});
+
+test("insertion keeps text on either side of the cursor, Undo restores the draft", async (t) => {
+  const page = await visit(t);
+  await send(page, "Earlier prompt");
+  await received(page);
+  await input(page).fill("First line\nLast line");
+  await input(page).evaluate((text) => text.setSelectionRange(11, 11));
+  await page.locator(".sc-user").hover();
+  await button(page, "Edit as a new message").click();
+  await button(dialog(page), "Insert in draft").click();
+  assert.equal(await input(page).inputValue(), "First line\nEarlier prompt\nLast line");
+  await button(page, "Undo").click();
+  assert.equal(await input(page).inputValue(), "First line\nLast line");
+  await button(page, "Start new chat").click();
+  await button(page, "Resume chat").click();
+  assert.equal(await input(page).inputValue(), "First line\nLast line");
+});
+
+test("secret removal covers repeated matches and clears ambiguous private key blocks", async (t) => {
+  const page = await visit(t);
+  const secret = "S" + "Z".repeat(55);
+  for (const [raw, cleaned] of [
+    [`Keep ${secret} or ${secret} and a@example.org`, "Keep [removed] or [removed] and [removed]"],
+    ["-----BEGIN PRIVATE KEY-----\nprivate key body", ""],
+    ["a recovery phrase follows below", ""],
+  ]) {
+    await input(page).fill(raw);
+    await input(page).press("Enter");
+    await dialog(page).getByText("Review sensitive text").waitFor();
+    assert.ok(!(await dialog(page).innerText()).includes("private key body"));
+    await button(dialog(page), cleaned ? "Remove and review" : "Clear draft").click();
+    assert.equal(await input(page).inputValue(), cleaned);
+  }
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal(server.state.challenges.length, 0);
+});
+
+test("empty drafts, affordable limits and the zero-return settlement on a small phone", async (t) => {
+  const page = await visit(t, 360, 640);
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await input(page).fill("  ");
+  assert.ok(await button(page, "Review cost").isDisabled());
+  await review(page, "My long first message. ".repeat(16));
+  await button(dialog(page), "Show full message").click();
+  await button(dialog(page), "Show less").click();
+  await button(dialog(page), "Change deposit").click();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.01");
+  await button(dialog(page), "Apply deposit").click();
+  await dialog(page).getByText("100 tokens", { exact: true }).waitFor();
+  server.state.reply = "An answer about channels. ".repeat(50);
+  await approve(page);
+  await received(page);
+  assert.equal(await button(page, "Settle").count(), 1);
+  assert.ok((await page.locator(".sc-thread").boundingBox()).height > 370);
+  assert.equal(await input(page).count(), 0);
+  await fits(page);
+  await button(page, "Settle").tap();
+  await button(dialog(page), "Settle channel").tap();
+  await page.getByText("Channel settled", { exact: true }).waitFor();
+  await page.getByRole("heading", { name: "0.0100 XLM paid" }).waitFor();
+  await fits(page);
+});
+
+test("reload recovers the draft and exact signing sequence without opening another channel", async (t) => {
+  const page = await visit(t);
+  await send(page, "Remember the channel");
+  await received(page);
+  const before = server.state.vouchers.at(-1);
+  const snapshot = await page.evaluate(() => sessionStorage.getItem("starcast.tab.v1"));
+  await input(page).fill("I was writing this");
+  await page.waitForFunction(
+    (previous) => sessionStorage.getItem("starcast.tab.v1") !== previous,
+    snapshot,
+  );
+  const raw = await page.evaluate(() => JSON.stringify(sessionStorage));
+  assert.doesNotMatch(raw, /I was writing this|Remember the channel|Test answer/);
+  await page.reload();
+  await input(page).waitFor();
+  assert.equal(await input(page).inputValue(), "I was writing this");
+  assert.equal((await ledger(page)).opens, 1);
+  assert.equal(server.state.streams.length, 1);
+  await input(page).press("Enter");
+  await received(page, 2);
+  assert.equal(server.state.vouchers.at(-1).voucher_seq, before.voucher_seq + 1);
+  assert.equal(server.state.streams.at(-1).expected_prior_channel_tokens, before.cumulative_tokens);
+  assert.equal(server.state.challenges.length, 1);
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+});
+
+async function openDataSettings(page) {
+  await button(page, "Who can read this?").click();
+  await button(page, "Data settings").click();
+}
+
+test("local history is optional, excludes detected secrets and can be erased", async (t) => {
+  const page = await visit(t);
+  const preference = page.getByRole("switch", { name: "Save history on this device" });
+  await openDataSettings(page);
+  assert.equal(await preference.getAttribute("aria-checked"), "false");
+  await preference.click();
+  await page.locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
+  await input(page).fill("Persist my notes");
+  await page.keyboard.press("Control+Shift+o");
+  await input(page).fill("S" + "A".repeat(55));
+  await page.getByText(/Possible sensitive data/).waitFor();
+  const next = await page.context().newPage();
+  next.setDefaultTimeout(4500);
+  try {
+    await next.goto(page.url());
+    await button(next, "Open chats").click();
+    await dialog(next).getByText("Persist my notes").waitFor();
+    assert.equal(await dialog(next).getByText("Private conversation").count(), 0);
+    await button(dialog(next), "Close panel").click();
+    await openDataSettings(next);
+    await next.getByRole("switch").click();
+    await button(next, "Erase and turn off").click();
+    await next.locator('[role="switch"][aria-checked="false"]').waitFor();
+    await openDataSettings(page);
+    await page.locator('[role="switch"][aria-checked="false"]').waitFor();
+    await button(dialog(page), "Got it").click();
+    await button(page, "Back to chat").click();
+    await next.reload();
+    await button(next, "Open chats").click();
+    await dialog(next).getByText("Kept in this tab").waitFor();
+    const clean = await page.context().newPage();
+    await clean.goto(page.url());
+    await button(clean, "Open chats").click();
+    await dialog(clean).getByText("Kept in this tab").waitFor();
+    assert.equal(await dialog(clean).getByText("Persist my notes").count(), 0);
+    await clean.close();
+  } finally {
+    await next.close();
+  }
+  await page.reload();
+  await input(page).waitFor();
+  assert.equal(await input(page).inputValue(), "");
+});
+
+test("regeneration and continuation preview costs and preserve drafts and signed history", async (t) => {
+  const page = await visit(t);
+  server.state.reply = "First reply";
+  await send(page, "Where is the channel?");
+  await received(page);
+  await input(page).fill("Still composing");
+  await button(page, "Regenerate").click();
+  await dialog(page).getByText("0.0512 XLM").waitFor();
+  assert.equal(server.state.streams.length, 1);
+  server.state.reply = "New version";
+  await button(dialog(page), "Regenerate reply").click();
+  await received(page, 2);
+  assert.equal(server.state.streams[1].messages.length, 1);
+  assert.equal(await input(page).inputValue(), "Still composing");
+  await button(page, "Continue response").click();
+  await button(dialog(page), "Continue reply").click();
+  await received(page, 3);
+  assert.equal(server.state.streams[2].messages.length, 3);
+  assert.equal(server.state.streams[2].messages[1].content, "New version");
+  assert.equal(server.state.streams[2].expected_prior_channel_tokens, 4);
+  await page.getByText("New version of reply 1").waitFor();
+  await page.getByText("Continued from reply 2").waitFor();
+  assert.equal(await page.locator(".sc-user-bubble").count(), 1);
+  assert.equal(await page.locator(".sc-receipt").count(), 3);
+  assert.equal(await input(page).inputValue(), "Still composing");
+  assert.equal((await ledger(page)).opens, 1);
+});
+
+test("branching copies only the selected context and requires a separate deposit", async (t) => {
+  const page = await visit(t, 390, 844);
+  await send(page, "First message");
+  await received(page);
+  await send(page, "Second question");
+  await received(page, 2);
+  await button(page, "Reply actions").first().tap();
+  await button(dialog(page), "Branch from here").tap();
+  await page.getByText(/Branched from/).waitFor();
+  assert.equal((await ledger(page)).opens, 1);
+  await review(page, "My branch");
+  await dialog(page)
+    .getByText(/separate channel/)
+    .waitFor();
+  await approve(page);
+  await received(page);
+  const request = server.state.streams.at(-1);
+  assert.equal(request.messages.length, 3);
+  assert.equal(request.messages[0].content, "First message");
+  assert.equal(request.messages[2].content, "My branch");
+  assert.equal(request.expected_prior_channel_tokens, 0);
+  assert.equal((await ledger(page)).opens, 2);
+  await fits(page);
+});
+
+test("keyboard commands filter actions, open reviews and never spend on selection", async (t) => {
+  const page = await visit(t);
+  await send(page, "Give me a short introduction.");
+  await received(page);
+  await page.keyboard.press("Control+Shift+k");
+  const picker = page.getByRole("combobox", { name: "Find an action" });
+  const start = await picker.boundingBox();
+  await picker.fill("review");
+  assert.equal((await picker.boundingBox()).y, start.y);
+  await picker.press("ArrowDown");
+  await page.getByRole("option", { selected: true, name: "Review settlement" }).waitFor();
+  await picker.press("Enter");
+  await button(dialog(page), "Settle channel").waitFor();
+  await page.goBack();
+  await dialog(page).waitFor({ state: "hidden" });
+  await input(page).waitFor();
+  assert.equal(server.state.streams.length, 1);
+  assert.equal(server.state.challenges.length, 1);
+  await page.keyboard.press("Control+k");
+  await button(dialog(page), "Pin sidebar").click();
+  await page.locator(".sc-sidebar").waitFor();
+  await page.setViewportSize({ width: 1081, height: 715 });
+  await fits(page);
+  await page.locator(".sc-receipt").click();
+  await page.locator(".sc-sidebar").waitFor({ state: "hidden" });
+  await fits(page);
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Collapse sidebar").click();
+  await page.locator(".sc-sidebar").waitFor({ state: "hidden" });
+});
+
+test("mobile search jumps to the matching answer and Back returns to the same results", async (t) => {
+  const page = await visit(t, 360, 640);
+  server.state.reply =
+    "Read the **exact phrase** about vouchers.\n\n" + "More details here.\n\n".repeat(35);
+  await send(page, "How does the channel work?");
+  await received(page);
+  await page.waitForFunction(() => document.querySelector(".sc-thread").scrollTop > 120);
+  await page.keyboard.press("Control+k");
+  await dialog(page).getByLabel("Search chats").fill("exact phrase");
+  await dialog(page).getByText("In a reply").waitFor();
+  await dialog(page).getByText("Reply 1", { exact: true }).waitFor();
+  assert.doesNotMatch(await dialog(page).locator(".sc-excerpt").innerText(), /\*\*/);
+  await dialog(page).locator(".sc-excerpt mark").click();
+  await page.getByText("Search results").waitFor();
+  await page.waitForFunction(() => document.querySelector(".sc-thread").scrollTop < 40);
+  assert.ok(
+    await page.evaluate(
+      () => CSS.highlights?.has("starcast-match") || !!document.querySelector(".sc-match-block"),
+    ),
+  );
+  await fits(page);
+  await page.goBack();
+  await dialog(page).locator(".sc-excerpt mark").waitFor();
+  assert.equal(await dialog(page).getByLabel("Search chats").inputValue(), "exact phrase");
+  await page.goBack();
+  await dialog(page).waitFor({ state: "hidden" });
+  await page.locator(".sc-thread").evaluate((el) => {
+    el.scrollTop = 138;
+  });
+  await page.waitForFunction(
+    () => Math.abs(document.querySelector(".sc-thread").scrollTop - 138) < 2,
+  );
+  await button(page, "Orbit menu").click();
+  await button(dialog(page), "Benchmarks").click();
+  await button(dialog(page), "See benchmarks").click();
+  await button(page, "Chat").waitFor();
+  await page.goBack();
+  await page.waitForFunction(
+    () => Math.abs(document.querySelector(".sc-thread")?.scrollTop - 138) < 2,
+  );
+  await fits(page);
+});
+
+test("Soroban code keeps literal markup, toggles wrapping and copies every line", async (t) => {
+  const page = await visit(t, 320, 568);
+  const source = [
+    "fn set_name() {",
+    "  let tag = \"<img src='https://example.invalid/icon'>\";",
+    ...Array.from({ length: 18 }, (_, i) => "  // line " + i),
+    "}",
+  ].join("\n");
+  server.state.reply = "```rust\n" + source + "\n```";
+  await send(page, "Show me the Rust.");
+  await received(page);
+  const pre = page.locator(".sc-code pre");
+  await pre.locator(".hljs-keyword").first().waitFor();
+  await page.waitForFunction(() => {
+    const thread = document.querySelector(".sc-thread");
+    return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 2;
+  });
+  assert.equal(await pre.textContent(), source);
+  await page.keyboard.press("Control+k");
+  await dialog(page).getByLabel("Search chats").fill("line 17");
+  await dialog(page).locator(".sc-excerpt mark").tap();
+  await page.waitForFunction(() => {
+    const line = [...document.querySelectorAll(".hljs-comment")].find(
+      (el) => el.textContent === "// line 17",
+    );
+    const rect = line?.getBoundingClientRect();
+    if (!rect) return false;
+    return [line.closest("pre"), line.closest(".sc-thread")].every((el) => {
+      const box = el.getBoundingClientRect();
+      return rect.top >= box.top && rect.bottom <= box.bottom;
+    });
+  });
+  await button(page, "Dismiss search").tap();
+  assert.equal(await pre.locator("img").count(), 0);
+  assert.equal(await button(page, "Wrap lines").getAttribute("aria-pressed"), "true");
+  assert.ok(await pre.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+  await button(page, "Wrap lines").click();
+  assert.ok(await pre.evaluate((el) => el.scrollWidth > el.clientWidth));
+  await button(page, "Wrap lines").click();
+  assert.ok(await pre.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+  await button(page, "Show all 21 lines").click();
+  assert.ok(await pre.evaluate((el) => el.scrollHeight <= el.clientHeight + 1));
+  await fits(page);
+  if (engine === chromium) {
+    await button(page, "Copy code").click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), source);
+  }
+});
+
+test("a duplicated tab cannot reuse an open channel or a voucher sequence", async (t) => {
+  const page = await visit(t);
+  await send(page, "Keep this channel in its original tab.");
+  await received(page);
+  const copied = await page.evaluate(() => Object.entries(sessionStorage));
+  const duplicate = await page.context().newPage();
+  duplicate.setDefaultTimeout(4500);
+  try {
+    await duplicate.addInitScript((entries) => {
+      for (const [key, value] of entries) sessionStorage.setItem(key, value);
+    }, copied);
+    await duplicate.goto(page.url());
+    await duplicate.getByText(/copy of another tab/).waitFor();
+    await input(duplicate).waitFor();
+    assert.equal(await duplicate.locator(".sc-channel-key").count(), 0);
+    assert.equal(server.state.streams.length, 1);
+    await input(duplicate).fill("Separate chat");
+    await input(duplicate).press("Enter");
+    await dialog(duplicate).getByText("Review cost").waitFor();
+    assert.equal(server.state.challenges.length, 1);
+    await send(page, "Continue.");
+    await received(page, 2);
+    assert.equal((await ledger(page)).opens, 1);
+  } finally {
+    await duplicate.close();
+  }
+});
+
+test("recovery checks wallet identity and pauses when ledger details no longer match", async (t) => {
+  const page = await visit(t, 390, 844);
+  await send(page, "Check my channel.");
+  await received(page);
+  const original = await page.evaluate(() => {
+    const original = sessionStorage.getItem("test-ledger");
+    const altered = JSON.parse(original);
+    altered.channels[0][1].depositStroops.big = "30000000";
+    sessionStorage.setItem("test-ledger", JSON.stringify(altered));
+    return original;
+  });
+  await page.reload();
+  await button(page, "Check again").waitFor();
+  assert.equal(await input(page).count(), 0);
+  await button(page, "Check again").tap();
+  await page.getByText(/Payments are paused/).waitFor();
+  await fits(page);
+  await page.evaluate((original) => {
+    sessionStorage.setItem("test-ledger", original);
+    localStorage.removeItem("bitsoroban_testnet_session_secret_v1");
+  }, original);
+  await page.reload();
+  await dialog(page).getByText("Recovery paused").waitFor();
+  await dialog(page)
+    .getByText(/different wallet/)
+    .waitFor();
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal(server.state.streams.length, 1);
+  assert.equal((await ledger(page)).closes, 0);
+  await fits(page);
+});
+
+test("unavailable storage keeps a usable in-memory composer and explains the limit", async (t) => {
+  const page = await visit(t, 360, 640);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "indexedDB", {
+      get() {
+        throw new Error("Disabled");
+      },
+    });
+  });
+  await page.reload();
+  await page.getByText(/Tab recovery unavailable/).waitFor();
+  await button(page, "Dismiss").click();
+  await input(page).fill("In memory only");
+  await openDataSettings(page);
+  await dialog(page)
+    .getByText(/Storage unavailable/)
+    .waitFor();
+  assert.equal(await dialog(page).getByRole("switch").count(), 0);
+  await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
+  assert.equal(await input(page).inputValue(), "In memory only");
+  await fits(page);
+});
+
+test("Orbit carries the active icon and the live ribbon resolves into the same receipt", async (t) => {
+  const page = await visit(t, 390, 844);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const orbit = page.getByRole("navigation", { name: "Explore Starcast" });
+  await button(orbit, "Models").tap();
+  await page.locator(".sc-flight:popover-open").waitFor();
+  await page.locator(".sc-flight:popover-open").waitFor({ state: "hidden" });
+  assert.equal(await dialog(page).count(), 0);
+  await button(orbit, "Chat").tap();
+  server.state.reply = "Tokens arrive in order as the response builds. ".repeat(7);
+  server.state.delay = 27;
+  await input(page).fill("Stream a paragraph.");
+  await input(page).press("Enter");
+  await waitForSheetMotion(page);
+  await approve(page);
+  await page.locator(".sc-token-count .sc-ribbon").waitFor();
+  await page.locator(".sc-word").first().waitFor();
+  await page.evaluate(() => {
+    window.liveMeter = document.querySelector(".sc-token-count .sc-ribbon");
+  });
+  await page.waitForFunction(
+    () => document.querySelector(".sc-token-count .sc-ribbon path").getAnimations().length > 0,
+  );
+  await received(page);
+  assert.ok(
+    await page.evaluate(
+      () => window.liveMeter === document.querySelector(".sc-receipt .sc-ribbon"),
+    ),
+  );
+  assert.equal(await page.locator(".sc-word").count(), 0);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await button(page, "Start new chat").tap();
+  await button(orbit, "Models").tap();
+  await page.getByRole("heading", { name: "Pick a model" }).waitFor();
+  assert.equal(await page.locator(".sc-flight:popover-open").count(), 0);
+  await fits(page);
+});
+
+test("saved conversations carry text into a fresh tab only after settlement", async (t) => {
+  const page = await visit(t);
+  await openDataSettings(page);
+  await dialog(page).getByRole("switch").click();
+  await page.locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(page), "Got it").click();
+  await button(page, "Back to chat").click();
+  await send(page, "Explain Stellar settlement.");
+  await received(page);
+  const before = await page.context().newPage();
+  before.setDefaultTimeout(4800);
+  await before.goto(page.url());
+  await button(before, "Open chats").click();
+  await dialog(before).getByText("Local history on").waitFor();
+  assert.equal(await dialog(before).getByText("Explain Stellar settlement.").count(), 0);
+  await before.close();
+
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Balance returned", { exact: true }).waitFor();
+  const after = await page.context().newPage();
+  after.setDefaultTimeout(4800);
+  await after.goto(page.url());
+  await button(after, "Open chats").click();
+  await dialog(after).getByText("Explain Stellar settlement.").click();
+  await after.getByText("Saved conversation").waitFor();
+  await after.locator(".sc-context .sc-prose").getByText("Test answer").waitFor();
+  assert.equal(await after.locator(".sc-receipt").count(), 0);
+  assert.equal((await ledger(after)).opens, 0);
+  await review(after, "Explain it again.");
+  await dialog(after)
+    .getByText(/separate channel/)
+    .waitFor();
+  assert.equal(server.state.challenges.length, 1);
+  assert.equal(server.state.streams.length, 1);
+  await after.close();
+  await button(page.locator(".sc-header"), "Activity").click();
+  await button(dialog(page), "Clear log").click();
+  await button(dialog(page), "Confirm clear").click();
+  await dialog(page).getByText("No activity yet").waitFor();
+  await button(dialog(page), "Close panel").click();
+  await page.reload();
+  await page.locator(".sc-receipt").waitFor();
+  await button(page.locator(".sc-header"), "Activity").click();
+  await dialog(page).getByText("No activity yet").waitFor();
+});
+
+test("connection previews do not apply to the current chat or save without confirmation", async (t) => {
+  const page = await visit(t);
+  await send(page, "Keep the original connection");
+  await received(page);
+  await button(page, "Stellar Testnet").click();
+  await button(dialog(page), "Preview defaults").click();
+  await button(dialog(page), "Cancel").click();
+  await button(page, "Stellar Testnet").click();
+  const provider = dialog(page).getByLabel("Provider for new chats");
+  assert.equal(await provider.inputValue(), server.origin);
+  await provider.fill(server.origin + "/different");
+  await button(dialog(page), "Check saved connections").click();
+  assert.equal(await provider.inputValue(), server.origin + "/different");
+  await button(dialog(page), "Save and check").click();
+  await dialog(page)
+    .getByText(/Saved. Some connections/)
+    .waitFor();
+  await button(dialog(page), "Done").click();
+  await send(page, "Still connected");
+  await received(page, 2);
+  assert.equal(server.state.challenges.length, 1);
+  await button(page, "Start new chat").click();
+  await page.getByText("Provider unavailable").waitFor();
+});
+
+test("model picker dropdown detects slot mismatch, recovers in one click, and supports per-model endpoints", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await page.locator(".sc-model-trigger").getByText("Qwen3 30B").waitFor();
+
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  assert.equal(await dialog(page).count(), 0);
+  const slot3Item = menu.getByRole("menuitemradio", { name: /Qwen3 30B-A3B/ });
+  const slot4Item = menu.getByRole("menuitemradio", { name: /Qwen3 14B Abliterated/ });
+  assert.equal(await slot3Item.getAttribute("aria-checked"), "true");
+  assert.equal(await slot4Item.getAttribute("aria-checked"), "false");
+
+  await slot4Item.click();
+  await menu.waitFor({ state: "hidden" });
+  await input(page).fill("Keep draft across slot recovery.");
+  await page.getByRole("alert").getByText("This provider offers Qwen3 30B").waitFor();
+  assert.equal(await button(page, "Review cost").isDisabled(), true);
+
+  await button(page.getByRole("alert"), "Use Qwen3 30B").click();
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  assert.equal(await input(page).inputValue(), "Keep draft across slot recovery.");
+  assert.equal(await button(page, "Review cost").isDisabled(), false);
+
+  await page.locator(".sc-model-trigger").click();
+  await menu.getByRole("menuitem", { name: /Model details & endpoints/ }).click();
+  await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Verified on-chain").waitFor();
+  await dialog(page).getByText("Custom URL").waitFor();
+  await button(dialog(page), "Done").click();
+
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await page.getByTitle(/0\.00015 XLM \/ token/).waitFor();
+  await button(page, "Review cost").click();
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await approve(page);
+  await received(page);
+
+  await page.locator(".sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
+  await page.locator(".sc-receipt").click();
+  await dialog(page).getByText("Qwen3 14B · Slot #4").waitFor();
+  assert.equal(await dialog(page).locator("[data-layer]").count(), 40);
+  await button(dialog(page), "Close panel").click();
+
+  await button(page, "Chat settings").click();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
+  await dialog(page).getByRole("button", { name: "Mismatch next turn" }).click();
+  await dialog(page).getByLabel("Layer (0–39)").waitFor();
+  await dialog(page).getByLabel("Row (0–5119)").waitFor();
+  await fits(page);
+});
+
+test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute cleanly", async (t) => {
+  server.reset();
+  server.state.model = { ...SLOT_4_MODEL };
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    return url.origin === server.origin ? route.continue() : route.abort();
+  });
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, []);
+  });
+  await page.goto(server.origin + "/?worker=" + encodeURIComponent(server.origin));
+  await input(page).waitFor();
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+  await page.getByTitle(/0\.0001 XLM \/ token/).waitFor();
+  await page.locator(".sc-model-trigger").tap();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await fits(page);
+  await page.locator(".sc-model-trigger").tap();
+  await menu.waitFor({ state: "hidden" });
+
+  await button(page, "Chat settings").tap();
+  await dialog(page).getByRole("button", { name: /Dispute test/ }).tap();
+  await button(dialog(page), "Mismatch next turn").tap();
+  await dialog(page).getByLabel("Layer (0–39)").fill("35");
+  await dialog(page).getByLabel("Row (0–5119)").fill("4200");
+  await button(dialog(page), "Apply settings").tap();
+  await send(page, "Verify Slot 4 dispute");
+  await received(page);
+  await page.getByText(/Test mismatch at layer 35, row 4200/).waitFor();
+  await button(page, "Dispute").tap();
+  await button(dialog(page), "Prove mismatch").tap();
+  await page.getByText("Full deposit returned", { exact: true }).waitFor();
+  await page.getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  assert.equal(await page.locator("[data-layer]").count(), 40);
+  await fits(page);
+});
+
+test("switching models mid-channel offers New chat and Branch thread without mutating the open channel", async (t) => {
+  const page = await visit(t, 1440, 900);
+  await send(page, "First turn on Slot 3");
+  await received(page);
+
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.waitFor();
+  await menu.getByRole("menuitem", { name: /Model details & endpoints/ }).click();
+  await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
+  await button(dialog(page), "Edit URL").click();
+  await dialog(page)
+    .getByLabel("Provider URL for Slot #4")
+    .fill(server.origin + "/slot4");
+  await button(dialog(page), "Save URL").click();
+  await dialog(page).getByText("Verified on-chain").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  await page.locator(".sc-model-trigger").click();
+  await menu.waitFor();
+  await menu.getByRole("menuitemradio", { name: /Qwen3 14B Abliterated/ }).click();
+  await menu.getByRole("region", { name: "Switch model for new chat" }).waitFor();
+  assert.equal(
+    await menu.getByRole("menuitemradio", { name: /Qwen3 30B-A3B/ }).getAttribute("aria-checked"),
+    "true",
+  );
+
+  await button(menu, "Branch thread").click();
+  await page.getByText(/Branched from/).waitFor();
+  await page.locator(".sc-context .sc-assistant").getByText("Qwen3 30B-A3B").waitFor();
+  await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
+
+  await review(page, "Second turn on Slot 4");
+  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await approve(page);
+  await received(page);
+  await page.locator("article[aria-label='Turn 1'] .sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
+
+  await button(page.locator(".sc-header"), "Open chats").click();
+  await dialog(page).getByText("Qwen3 30B", { exact: true }).waitFor();
+  await dialog(page).getByText("Qwen3 14B", { exact: true }).waitFor();
+  await fits(page);
+});

@@ -1,0 +1,234 @@
+import { useState } from "react";
+import { DEFAULT_CONTRACT_CONFIG as defaults, stellarLabContractUrl } from "../config/contracts";
+import { providerRate } from "../lib/mpp";
+import type { ContractConfig, MppProbeState, OpmlProbeState } from "../types/soroban";
+import { DismissButton, Fact, Notice, Sheet } from "./Controls";
+import { Icon } from "./Icon";
+
+interface Props {
+  config: ContractConfig;
+  onClose: () => void;
+  onSave: (next: ContractConfig) => void;
+  onReprobe: () => void;
+  mpp: MppProbeState;
+  opml: OpmlProbeState;
+  locked: boolean;
+  busy: boolean;
+}
+
+type Field = Exclude<
+  keyof ContractConfig,
+  "networkPassphrase" | "friendbotUrl" | "deepseekWeightsRoot" | "modelEndpoints"
+>;
+export function ContractConfigDrawer({
+  config,
+  onClose,
+  onSave,
+  onReprobe,
+  mpp,
+  opml,
+  locked,
+  busy,
+}: Props) {
+  const [draft, setDraft] = useState(config);
+  const [problem, setProblem] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const dirty = (Object.keys(draft) as (keyof ContractConfig)[]).some((k) => {
+    if (k === "modelEndpoints") {
+      return (
+        JSON.stringify(draft.modelEndpoints ?? {}) !== JSON.stringify(config.modelEndpoints ?? {})
+      );
+    }
+    return config[k] !== draft[k];
+  });
+  const loading = mpp.infoLoading || mpp.channelLoading || opml.judgeLoading;
+  const available = providerRate(mpp.mppInfo) > 0n;
+  const connected = available && mpp.factoryConfig && opml.judgeConfig;
+  function field(key: Field, title: string, kind: "text" | "url" | "number" | "contract" = "text") {
+    const id = "cfg-" + key;
+    return (
+      <div className="sc-field">
+        <div className="sc-split">
+          <label htmlFor={id}>{title}</label>
+          {kind === "contract" && (
+            <a
+              className="sc-link"
+              href={stellarLabContractUrl(String(draft[key]))}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Stellar Lab
+              <Icon name="launch" size={12} />
+            </a>
+          )}
+        </div>
+        <input
+          id={id}
+          type={kind === "contract" ? "text" : kind}
+          spellCheck={false}
+          min={kind === "number" ? 1 : undefined}
+          placeholder={String(defaults[key])}
+          value={draft[key]}
+          onChange={(e) => {
+            setDraft({ ...draft, [key]: e.target.value });
+            setProblem("");
+            setSaved(false);
+            setPreview(false);
+          }}
+        />
+      </div>
+    );
+  }
+  function save(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    const next = { ...draft };
+    for (const key of Object.keys(next) as (keyof ContractConfig)[]) {
+      if (key === "modelEndpoints") continue;
+      const value = String(next[key] ?? "").trim();
+      if (
+        key === "opmlModelSlot" ||
+        key === "bitguardCartridgeId" ||
+        key === "tinystoryCartridgeId"
+      )
+        next[key] = Number(value) || defaults[key];
+      else next[key] = value || defaults[key];
+    }
+    next.opmlWorkerUrl = next.opmlWorkerUrl.replace(/\/+$/, "");
+    if ([next.opmlWorkerUrl, next.rpcUrl].some((value) => !/^https?:\/\//i.test(value))) {
+      setProblem("Enter an HTTP or HTTPS URL.");
+      return;
+    }
+    setProblem("");
+    setPreview(false);
+    setDraft(next);
+    setSaved(true);
+    onSave(next);
+    e.currentTarget.closest(".sc-sheet-body")?.scrollTo({ top: 0, behavior: "instant" });
+  }
+  return (
+    <Sheet title="Provider and contracts" icon="network" className="sc-config" onClose={onClose}>
+      <form onSubmit={save} className="sc-connections">
+        {locked && (
+          <Notice>
+            Changes apply to new channels. Open channels keep their original provider and contracts.
+          </Notice>
+        )}
+        <section className="sc-probes">
+          <h3>Saved connections</h3>
+          <dl>
+            <Fact label="Model gateway">
+              {mpp.infoLoading
+                ? "Checking…"
+                : !available
+                  ? "Unavailable"
+                  : (mpp.mppInfo?.mock_mode ? "Test fixture" : "Ready") +
+                    (mpp.mppInfo?.model_slot ? ` · Slot #${mpp.mppInfo.model_slot}` : "")}
+            </Fact>
+            <Fact label="Payment channel">
+              {mpp.channelLoading ? "Checking…" : mpp.factoryConfig ? "Connected" : "Unavailable"}
+            </Fact>
+            <Fact label="Model registry">
+              {opml.judgeLoading ? "Checking…" : opml.judgeConfig ? "Connected" : "Unavailable"}
+            </Fact>
+          </dl>
+          <button
+            className="sc-text-action sc-mint"
+            type="button"
+            disabled={loading}
+            onClick={onReprobe}
+          >
+            <Icon name="refresh" size={15} className={loading ? "sc-spin" : ""} />
+            Check saved connections
+          </button>
+          {saved && (
+            <p
+              role="status"
+              className={loading || connected ? "sc-small sc-mint" : "sc-small sc-gold"}
+            >
+              {loading
+                ? "Saved. Checking connections…"
+                : connected
+                  ? "Saved. All three connections are ready."
+                  : "Saved. Some connections are unavailable."}
+            </p>
+          )}
+        </section>
+        {field("opmlWorkerUrl", "Provider for new chats", "url")}
+        {mpp.infoError && (
+          <Notice warning>
+            Couldn’t reach the current provider. Enter the gateway base URL without{" "}
+            <code>/api/mpp</code>.
+          </Notice>
+        )}
+        {field("rpcUrl", "Stellar Testnet RPC", "url")}
+        <details className="sc-disclosure" open={!!problem}>
+          <summary>
+            Contracts and model registry
+            <Icon name="down" size={15} />
+          </summary>
+          {field("mppChannelId", "Payment channel contract", "contract")}
+          {field("opmlJudgeId", "OpML judge contract", "contract")}
+          {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
+          {field("opmlModelSlot", "Model slot", "number")}
+          <p className="sc-small">
+            Use the model picker to switch registered slots (such as Slot #3 for Qwen3 30B-A3B or
+            Slot #4 for Qwen3 14B Abliterated) or set per-model provider URLs.
+          </p>
+          <div className="sc-field">
+            <span>Network passphrase</span>
+            <code>{draft.networkPassphrase}</code>
+          </div>
+        </details>
+        <details className="sc-disclosure">
+          <summary>
+            Archived R&amp;D contracts
+            <Icon name="down" size={15} />
+          </summary>
+          {field("engineId", "Inference engine", "contract")}
+          {field("vaultId", "Guarded vault", "contract")}
+          {field("aiArbiterId", "AI arbiter", "contract")}
+          {field("bitguardCartridgeId", "BitGuard cartridge", "number")}
+          {field("tinystoryCartridgeId", "TinyStory cartridge", "number")}
+        </details>
+        {problem && (
+          <div className="sc-error" role="alert">
+            {problem}
+          </div>
+        )}
+        <button
+          type="button"
+          className="sc-text-action sc-mint"
+          disabled={busy}
+          onClick={() => {
+            setDraft({ ...defaults });
+            setProblem("");
+            setPreview(true);
+            setSaved(false);
+          }}
+        >
+          Preview defaults <Icon name="send" size={14} />
+        </button>
+        {preview && (
+          <p className="sc-small" role="status">
+            Default values are in the form. Save to apply them.
+          </p>
+        )}
+        <div className="sc-actions">
+          <DismissButton className="sc-text-action">
+            {saved && !dirty ? "Done" : "Cancel"}
+          </DismissButton>
+          <button
+            className="sc-primary"
+            disabled={busy || (saved && !dirty && loading)}
+            type="submit"
+          >
+            Save and check
+            <Icon name="check" size={15} />
+          </button>
+        </div>
+      </form>
+    </Sheet>
+  );
+}

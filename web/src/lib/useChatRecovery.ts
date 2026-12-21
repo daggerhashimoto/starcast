@@ -1,0 +1,104 @@
+import { useEffect, useRef, useState } from "react";
+import { hasSnapshot, openChatStore } from "./chatStorage";
+import type { Conversation } from "./useChats";
+
+type ChatStore = Awaited<ReturnType<typeof openChatStore>>;
+
+export function useChatRecovery(chats: Conversation[], hydrate: (store: ChatStore) => void) {
+  const store = useRef<ChatStore | undefined>(undefined);
+  const initial = useRef(hydrate);
+  const [ready, setReady] = useState(false);
+  const [remember, setRemember] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [unavailable, setUnavailable] = useState(false);
+  const [blocked, setBlocked] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function open() {
+      try {
+        const db = await openChatStore(() => setRemember(false));
+        if (cancelled) return db.close();
+        store.current = db;
+        initial.current(db);
+        setRemember(db.remember);
+        if (db.duplicate)
+          setNotice("This is a copy of another tab. Continue open channels in the original tab.");
+      } catch (error) {
+        if (cancelled) return;
+        store.current?.close();
+        store.current = undefined;
+        setUnavailable(true);
+        setBlocked(hasSnapshot());
+        setNotice(
+          error instanceof Error && error.message === "The original wallet is unavailable."
+            ? "The saved channel belongs to a different wallet. Restore the original wallet before retrying."
+            : hasSnapshot()
+              ? "Couldn’t reopen this tab’s saved chats. Your saved copy is unchanged."
+              : "Tab recovery unavailable. Keep this page open until you settle.",
+        );
+      } finally {
+        if (!cancelled) setReady(true);
+      }
+    }
+    queueMicrotask(() => {
+      if (!cancelled) void open();
+    });
+    return () => {
+      cancelled = true;
+      store.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const db = store.current;
+    if (!db || !ready) return;
+    // Don't encrypt the entire transcript for every streamed token.
+    // Checkpoint each signed update, the receipt, and every draft edit.
+    const current = chats[0],
+      turn = current.turns.at(-1);
+    if (
+      turn &&
+      !turn.receipt &&
+      turn.tokens % current.settings.cadence !== 0 &&
+      !current.error &&
+      !current.draft &&
+      !current.recovery
+    )
+      return;
+    void db.save(chats).then(
+      () => setUnavailable(false),
+      () => {
+        setUnavailable(true);
+        setNotice("Couldn’t save the latest changes. Keep this tab open until you settle.");
+      },
+    );
+  }, [chats, ready, remember]);
+
+  async function setHistory(enabled: boolean) {
+    if (saving || !store.current) return;
+    setSaving(true);
+    try {
+      await store.current.persist(enabled);
+      setRemember(enabled);
+    } catch {
+      setNotice("Couldn’t change local history. Check your browser’s storage settings.");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return {
+    ready,
+    remember,
+    saving,
+    setHistory,
+    unavailable,
+    blocked,
+    notice,
+    dismiss: () => {
+      setBlocked(false);
+      setNotice("");
+    },
+  };
+}

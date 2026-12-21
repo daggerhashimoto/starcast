@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
+    <title>Starcast — AI without a subscription</title>
+    <meta
+      name="description"
+      content="Choose a Qwen3 model, set a budget and pay as you go. Try Starcast with free test XLM on Stellar Testnet and get unused credits back when you settle."
+    />
+    <meta name="theme-color" content="#040606" />
+    <link rel="preload" href="/starcast/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="icon" type="image/svg+xml" href="/starcast/star.svg" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      window.global = window.global || window;
+      window.process = window.process || {
+        env: {},
+        browser: true,
+        versions: {},
+        nextTick: function (fn) {
+          var args = Array.prototype.slice.call(arguments, 1);
+          queueMicrotask(function () {
+            fn.apply(null, args);
+          });
+        },
+      };
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
