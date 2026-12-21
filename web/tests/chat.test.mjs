@@ -2714,6 +2714,40 @@ test("system prompt defaults to Starcast identity, supports custom instructions,
   await fits(page);
 });
 
+test("relay model, effort and budget stay usable beside the sidebar and on phones", async (t) => {
+  const relay = "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+  const page = await visitUrl(t, relay, 390, 844);
+  const effort = page.locator(".sc-effort-trigger");
+  await effort.tap();
+  await page.getByRole("menuitemradio", { name: /^Medium/ }).tap();
+  await page.evaluate(() => document.fonts.ready);
+
+  async function checkControls(width) {
+    await page.setViewportSize({ width, height: width < 700 ? 740 : 800 });
+    await fits(page);
+    const model = page.locator(".sc-model-name");
+    assert.ok((await model.boundingBox()).width >= 44, `model name collapsed at ${width}px`);
+    for (const control of [page.locator(".sc-model-trigger"), effort]) {
+      assert.ok(
+        await control.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+        `control clipped at ${width}px`,
+      );
+      await control.tap({ trial: true });
+    }
+  }
+
+  for (const width of [901, 1024, 360, 320]) await checkControls(width);
+  await page.locator(".sc-deposit").tap();
+  await dialog(page).getByLabel("Deposit in test XLM").fill("0.0012345");
+  await button(dialog(page), "Apply deposit").tap();
+  for (const width of [320, 390, 901]) await checkControls(width);
+  await page.getByRole("textbox", { name: /^Message / }).fill("Check the relay layout");
+  await button(page, "Review cost").tap();
+  await approve(page);
+  await received(page);
+  for (const width of [700, 390, 320]) await checkControls(width);
+});
+
 test("reasoning effort switch appears for capable relay models, defaults to auto, and forwards selected effort", async (t) => {
   // Hidden on non-reasoning Tier A models.
   const tierAPage = await visit(t);
