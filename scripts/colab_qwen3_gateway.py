@@ -308,6 +308,8 @@ def resolve_gateway_runtime_settings(args: argparse.Namespace) -> Tuple[Dict[str
         "vault_prev_lease_signer_pk": _pick("vault_prev_lease_signer_pk", "VAULT_PREV_LEASE_SIGNER_PK_HEX", "", ""),
         "vault_judge_window": _pick("vault_judge_window", "VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS", "judge_challenge_window_ledgers", ""),
         "cors_origins": _pick("cors_origins", "MPP_CORS_ALLOW_ORIGINS", "cors_origins", ""),
+        # The payment token the deployment uses; older manifests without it get the gateway's USDC default.
+        "allowed_tokens": _pick("allowed_tokens", "MPP_ALLOWED_TOKENS", "token_contract_id", ""),
     }
 
     secrets_map: Dict[str, str] = {}
@@ -768,6 +770,7 @@ def _build_boot_script(
     vault_prev_lease_signer_pk: str = "",
     vault_judge_window: str = "",
     cors_origins: str = "",
+    allowed_tokens: str = "",
     has_vault_secrets: bool = False,
 ) -> str:
     return f"""
@@ -884,6 +887,8 @@ if {vault_judge_window!r}:
     env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
 if {cors_origins!r}:
     env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+if {allowed_tokens!r}:
+    env["MPP_ALLOWED_TOKENS"] = {allowed_tokens!r}
 
 gw_env = env.copy()
 if os.path.exists(VAULT_SEC_PATH):
@@ -1051,6 +1056,7 @@ def _build_supervisor_cycle_script(
     vault_prev_lease_signer_pk: str = "",
     vault_judge_window: str = "",
     cors_origins: str = "",
+    allowed_tokens: str = "",
 ) -> str:
     return f"""
 import json, os, re, signal, subprocess, time, urllib.request
@@ -1100,6 +1106,8 @@ if {vault_judge_window!r}:
     env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
 if {cors_origins!r}:
     env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+if {allowed_tokens!r}:
+    env["MPP_ALLOWED_TOKENS"] = {allowed_tokens!r}
 
 gw_env = env.copy()
 if os.path.exists(VAULT_SEC_PATH):
@@ -1254,6 +1262,7 @@ def _build_reload_gateway_script(
     vault_prev_lease_signer_pk: str = "",
     vault_judge_window: str = "",
     cors_origins: str = "",
+    allowed_tokens: str = "",
     has_vault_secrets: bool = False,
 ) -> str:
     return f"""
@@ -1329,6 +1338,8 @@ if {vault_judge_window!r}:
     gw_env["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] = {vault_judge_window!r}
 if {cors_origins!r}:
     gw_env["MPP_CORS_ALLOW_ORIGINS"] = {cors_origins!r}
+if {allowed_tokens!r}:
+    gw_env["MPP_ALLOWED_TOKENS"] = {allowed_tokens!r}
 if os.path.exists(VAULT_SEC_PATH):
     gw_env.update(json.loads(open(VAULT_SEC_PATH, encoding="utf-8").read()))
 
@@ -1425,6 +1436,7 @@ def _run_supervisor_loop(colab_bin: str, args: argparse.Namespace) -> int:
         vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
         vault_judge_window=rt_cfg["vault_judge_window"],
         cors_origins=rt_cfg["cors_origins"],
+        allowed_tokens=rt_cfg["allowed_tokens"],
     )
     print(
         f"[supervisor] Supervising session `{args.session}` "
@@ -1565,6 +1577,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
             vault_judge_window=rt_cfg["vault_judge_window"],
             cors_origins=rt_cfg["cors_origins"],
+            allowed_tokens=rt_cfg["allowed_tokens"],
             has_vault_secrets=bool(vault_secrets),
         ),
         timeout=0,
@@ -1631,6 +1644,7 @@ def cmd_reload_gateway(args: argparse.Namespace) -> int:
             vault_prev_lease_signer_pk=rt_cfg["vault_prev_lease_signer_pk"],
             vault_judge_window=rt_cfg["vault_judge_window"],
             cors_origins=rt_cfg["cors_origins"],
+            allowed_tokens=rt_cfg["allowed_tokens"],
             has_vault_secrets=bool(vault_secrets),
         ),
         timeout=120,

@@ -39,6 +39,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             "cors_origins": "http://127.0.0.1:5175",
             "rpc_url": "https://soroban-testnet.stellar.org",
             "network_passphrase": "Test SDF Network ; September 2015",
+            "token_contract_id": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
         }
         dep_file = td_path / "deployment.json"
         dep_file.write_text(json.dumps(dep), encoding="utf-8")
@@ -56,6 +57,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
                 "MPP_CHANNEL_CONTRACT_ID",
                 "OPML_JUDGE_V2_ID",
                 "MPP_PRICE_PER_TOKEN_STROOPS",
+                "MPP_ALLOWED_TOKENS",
             ):
                 os.environ.pop(k, None)
 
@@ -72,6 +74,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert rt_cfg["channel_contract_id"] == dep["mpp_channel_id"]
             assert rt_cfg["opml_judge_id"] == dep["opml_judge_id"]
             assert rt_cfg["price_stroops"] == "10"  # $1.00 per 1M tokens in USDC
+            assert rt_cfg["allowed_tokens"] == dep["token_contract_id"]
             assert secrets_map["VAULT_PROVIDER_SIGNER_SECRET_HEX"] == sentinel_prov
             assert secrets_map["VAULT_COORDINATOR_TOKEN"] == sentinel_tok
 
@@ -91,6 +94,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             vault_lease_signer_pk=rt_cfg["vault_lease_signer_pk"],
             vault_judge_window=rt_cfg["vault_judge_window"],
             cors_origins=rt_cfg["cors_origins"],
+            allowed_tokens=rt_cfg["allowed_tokens"],
         )
         boot_src = gw._build_boot_script(
             tool_call_parser="hermes", use_named_tunnel=True, has_vault_secrets=True, **common_kwargs,
@@ -107,6 +111,7 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert sentinel_tok not in src, f"Coordinator token leaked into {label} script!"
             assert "VAULT_CONTRACT_ID" in src
             assert "gw_env" in src
+            assert f'["MPP_ALLOWED_TOKENS"] = {dep["token_contract_id"]!r}' in src, f"{label} drops the payment token"
 
         # Least privilege: vLLM receives `env`, uvicorn receives `gw_env`
         assert "vllm_cmd, cwd=\"/content\", env=env" in boot_src

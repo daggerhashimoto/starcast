@@ -77,7 +77,7 @@ In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk
 | `VAULT_TRUSTED_PROVIDERS` | none | Hosts whose releases free headroom early: `G...`, or `C...=<public key hex>`. |
 | `VAULT_PROVIDER_URLS` | none | `ADDRESS=https://...` for trusted hosts to call during a withdrawal. |
 | `VAULT_COORDINATOR_TOKEN` | none | Bearer token for those calls. Set the same value on the gateways. |
-| `VAULT_ALLOWED_TOKENS` | XLM contract | Token contracts a vault may hold. |
+| `MPP_ALLOWED_TOKENS` (older name `VAULT_ALLOWED_TOKENS`) | Testnet USDC contract | Comma-separated token contracts a channel or vault may hold; the first is advertised as `token_contract_id`. The gateways read it too. |
 | `VAULT_MAX_CHALLENGE_WINDOW_LEDGERS` | `17280` | Longest vault challenge window hosts will wait out. |
 | `STARCAST_VAULT_COORDINATOR_DB` | `~/.starcast/vault-coordinator.db` | SQLite file. Mock mode uses a temporary one. |
 | `VAULT_CORS_ALLOW_ORIGINS` | localhost | Browser origins allowed to call the Coordinator. |
