@@ -306,6 +306,39 @@
   outline: 1px solid var(--mint);
   outline-offset: -1px;
 }
+.sc-sheet-textarea {
+  width: 100%;
+  min-height: 92px;
+  padding: 10px 13px;
+  background: #070e0c;
+  border: 1px solid #35413e;
+  border-radius: 7px;
+  font: 400 13.5px/1.55 var(--sans);
+  color: var(--main);
+  resize: vertical;
+}
+.sc-sheet-textarea::placeholder {
+  color: var(--muted);
+}
+.sc-sheet-textarea:focus-visible {
+  outline: 1px solid var(--mint);
+  outline-offset: -1px;
+  border-color: var(--mint);
+}
+.sc-prompt-preview pre {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: #070e0c;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: 400 12px/1.55 var(--mono);
+  color: var(--secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
 .sc-control,
 .sc-choices,
 .sc-search {

@@ -6,6 +6,7 @@ import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
 import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
 import { ModelDropdown } from "./ModelDropdown";
+import { EffortDropdown } from "./EffortDropdown";
 import type { DraftActions } from "./useDraftActions";
 import type { Navigation } from "./navigation";
 
@@ -534,6 +535,12 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                     </span>
                     <Icon name="down" size={13} />
                   </button>
+                  <i className="sc-divider" />
+                </>
+              )}
+              {chat.supportsEffort && (
+                <>
+                  <EffortDropdown chat={chat} />
                   <i className="sc-divider" />
                 </>
               )}

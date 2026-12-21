@@ -251,7 +251,10 @@ export function ModelDropdown({
             ) : chat.checking ? (
               "Checking"
             ) : chat.isRelay ? (
-              "UNVERIFIED_RELAY"
+              <>
+                <span className="sc-desktop-only">UNVERIFIED_RELAY</span>
+                <span className="sc-phone-only">Relay</span>
+              </>
             ) : /abliterat/i.test(chat.activeModel.badge) ? (
               <>
                 <span className="sc-desktop-only">Abliterated</span>

@@ -36,7 +36,7 @@ node dist/index.js stream \
 # Stream via a Tier B Amazon Bedrock multi-model relay (`UNVERIFIED_RELAY`)
 node dist/index.js stream \
   --provider http://127.0.0.1:8090 \
-  --model deepseek-v3.2 \
+  --model claude-sonnet-4-6 \
   --budget 2 \
   --max-tokens 128 \
   --prompt "Summarize Stellar Protocol 30 MPP channels."
