@@ -1,23 +1,16 @@
+import type { Account as StellarAccount, Keypair, rpc as StellarRpc, xdr as StellarXdr } from "@stellar/stellar-sdk";
 import {
-  Account,
-  Address,
-  BASE_FEE,
-  Contract,
-  ScInt,
-  TransactionBuilder,
-  nativeToScVal,
-  rpc,
-  scValToNative,
-  xdr,
-} from "@stellar/stellar-sdk";
-import {
+  DEFAULT_NETWORK_PASSPHRASE,
   TESTNET_DEPLOYER_ADDRESS,
   formatStroopsToXlm,
 } from "../config/contracts";
+import { loadStellarSdk, type StellarSdkModule } from "./stellarSdk";
+import { sha256Bytes } from "./strkey";
 import {
   SorobanContractError,
   type BitGuardClassId,
   type CartridgeInfo,
+  type ChannelTier,
   type ClassificationResult,
   type ContractConfig,
   type EscrowRecord,
@@ -120,6 +113,14 @@ const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
   20: "ChallengeWindowActive",
   21: "DisputeInProgress",
   22: "ChannelNotExpired",
+  23: "SelfChannelNotAllowed",
+  24: "ZeroCommitmentNotAllowed",
+  25: "JobAlreadyFinalized",
+  26: "JobAlreadyUsed",
+  27: "ChannelExpired",
+  28: "TraceAlreadySlashed",
+  29: "InvalidChannelTier",
+  30: "InvalidContractAddress",
 };
 
 export function quantSchemeLabel(scheme: number): string {
@@ -131,73 +132,8 @@ export function quantSchemeLabel(scheme: number): string {
 
 /** Compute SHA-256 hex digest of UTF-8 text (matches Python hashlib.sha256). */
 export async function sha256Hex(text: string): Promise<string> {
-  const data = textEncoder.encode(text);
-  if (typeof crypto !== "undefined" && crypto.subtle) {
-    const digest = await crypto.subtle.digest("SHA-256", data);
-    return bytesToHex(new Uint8Array(digest));
-  }
-  // Minimal pure-JS SHA-256 fallback for non-secure HTTP contexts
-  const K = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ];
-  const H = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-    0x1f83d9ab, 0x5be0cd19,
-  ];
-  const bitLen = data.length * 8;
-  const paddedLen = (((data.length + 9 + 63) >> 6) << 6);
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = H;
-    for (let i = 0; i < 64; i++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const temp2 = (S0 + maj) >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + temp1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (temp1 + temp2) >>> 0;
-    }
-    H[0] = (H[0] + a) >>> 0;
-    H[1] = (H[1] + b) >>> 0;
-    H[2] = (H[2] + c) >>> 0;
-    H[3] = (H[3] + d) >>> 0;
-    H[4] = (H[4] + e) >>> 0;
-    H[5] = (H[5] + f) >>> 0;
-    H[6] = (H[6] + g) >>> 0;
-    H[7] = (H[7] + h) >>> 0;
-  }
-  return H.map((v) => v.toString(16).padStart(8, "0")).join("");
+  const digest = await sha256Bytes(textEncoder.encode(text));
+  return bytesToHex(digest);
 }
 
 export function hexToBytes(hex: string): Uint8Array {
@@ -216,42 +152,76 @@ export function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
-export function utf8BytesScVal(text: string): xdr.ScVal {
-  return nativeToScVal(textEncoder.encode(text), { type: "bytes" });
+type LazyScArg =
+  | { kind: "utf8"; value: string }
+  | { kind: "hex"; value: string }
+  | { kind: "vecHex"; value: string[] }
+  | { kind: "u32"; value: number }
+  | { kind: "i32"; value: number }
+  | { kind: "bool"; value: boolean }
+  | { kind: "u64"; value: bigint | number }
+  | { kind: "i128"; value: bigint | number | string }
+  | { kind: "addr"; value: string };
+
+function encodeLazyScArg(sdk: StellarSdkModule, arg: LazyScArg): StellarXdr.ScVal {
+  switch (arg.kind) {
+    case "utf8":
+      return sdk.nativeToScVal(textEncoder.encode(arg.value), { type: "bytes" });
+    case "hex":
+      return sdk.nativeToScVal(hexToBytes(arg.value), { type: "bytes" });
+    case "vecHex":
+      return sdk.xdr.ScVal.scvVec(
+        arg.value.map((hex) => sdk.nativeToScVal(hexToBytes(hex), { type: "bytes" })),
+      );
+    case "u32":
+      return sdk.nativeToScVal(arg.value >>> 0, { type: "u32" });
+    case "i32":
+      return sdk.nativeToScVal(arg.value | 0, { type: "i32" });
+    case "bool":
+      return sdk.nativeToScVal(Boolean(arg.value), { type: "bool" });
+    case "u64":
+      return new sdk.ScInt(BigInt(arg.value)).toU64();
+    case "i128":
+      return new sdk.ScInt(BigInt(arg.value)).toI128();
+    case "addr":
+      return new sdk.Address(arg.value).toScVal();
+  }
 }
 
-export function bytesHexScVal(hex: string): xdr.ScVal {
-  return nativeToScVal(hexToBytes(hex), { type: "bytes" });
+export function utf8BytesScVal(text: string): LazyScArg {
+  return { kind: "utf8", value: text };
 }
 
-export function vecBytesHexScVal(hexes: string[]): xdr.ScVal {
-  return xdr.ScVal.scvVec(
-    hexes.map((hex) => nativeToScVal(hexToBytes(hex), { type: "bytes" })),
-  );
+export function bytesHexScVal(hex: string): LazyScArg {
+  return { kind: "hex", value: hex };
 }
 
-export function u32ScVal(value: number): xdr.ScVal {
-  return nativeToScVal(value >>> 0, { type: "u32" });
+export function vecBytesHexScVal(hexes: string[]): LazyScArg {
+  return { kind: "vecHex", value: hexes };
 }
 
-export function i32ScVal(value: number): xdr.ScVal {
-  return nativeToScVal(value | 0, { type: "i32" });
+export function u32ScVal(value: number): LazyScArg {
+  return { kind: "u32", value };
 }
 
-export function boolScVal(value: boolean): xdr.ScVal {
-  return nativeToScVal(Boolean(value), { type: "bool" });
+export function i32ScVal(value: number): LazyScArg {
+  return { kind: "i32", value };
 }
 
-export function u64ScVal(value: bigint | number): xdr.ScVal {
-  return new ScInt(BigInt(value)).toU64();
+export function boolScVal(value: boolean): LazyScArg {
+  return { kind: "bool", value };
 }
 
-export function i128ScVal(value: bigint | number | string): xdr.ScVal {
-  return new ScInt(BigInt(value)).toI128();
+export function u64ScVal(value: bigint | number): LazyScArg {
+  return { kind: "u64", value };
 }
 
-export function addressScVal(address: string): xdr.ScVal {
-  return new Address(address).toScVal();
+export function i128ScVal(value: bigint | number | string): LazyScArg {
+  return { kind: "i128", value };
+}
+
+export function addressScVal(address: string): LazyScArg {
+  return { kind: "addr", value: address };
 }
 
 function toUint8Array(value: unknown): Uint8Array {
@@ -383,10 +353,25 @@ function parseContractError(
       "JobTraceMismatch (Error #17): The bound opml-judge job's Poseidon2 trace_root does not match the signed MPP voucher.";
   } else if (contract === "mpp-stream-channel" && code === 20) {
     friendly =
-      "ChallengeWindowActive (Error #20): Challenge window is still open while opml-judge job is Pending. Finalize or slash the job before settling.";
+      "ChallengeWindowActive (Error #20): Challenge window is still open. Wait for challenge_window_ledgers to elapse (or finalize opml-judge / use cooperative close) before settling.";
   } else if (contract === "mpp-stream-channel" && code === 21) {
     friendly =
-      "DisputeInProgress (Error #21): Channel funds are frozen while 6-round Poseidon2 bisection is active on opml-judge.";
+      "DisputeInProgress (Error #21): Channel funds are frozen while Poseidon2 bisection is active on opml-judge.";
+  } else if (contract === "mpp-stream-channel" && code === 22) {
+    friendly =
+      "ChannelNotExpired (Error #22): This channel has not reached its expiry ledger yet. Wait until expiry or settle normally with a receipt.";
+  } else if (contract === "mpp-stream-channel" && code === 23) {
+    friendly =
+      "SelfChannelNotAllowed (Error #23): Client and provider addresses must be distinct.";
+  } else if (contract === "mpp-stream-channel" && code === 27) {
+    friendly =
+      "ChannelExpired (Error #27): This channel has passed its expiry ledger; claim an emergency refund instead.";
+  } else if (contract === "mpp-stream-channel" && code === 29) {
+    friendly =
+      "InvalidChannelTier (Error #29): Settlement method does not match this channel's tier (OpmlVerified uses initiate_close; UnverifiedRelay uses initiate_relay_close).";
+  } else if (contract === "mpp-stream-channel" && code === 30) {
+    friendly =
+      "InvalidContractAddress (Error #30): Executing channel contract address failed v2 domain-separation validation.";
   } else if (codeName) {
     friendly = `${codeName} (Error #${code}): ${rawError}`;
   } else if (isMethodMissing) {
@@ -413,53 +398,57 @@ function parseContractError(
   });
 }
 
-function createServer(config: ContractConfig): rpc.Server {
-  return new rpc.Server(config.rpcUrl);
-}
-
 async function simulateCall<T>(params: {
   config: ContractConfig;
   contract: SorobanContractName;
   contractId: string;
   method: string;
-  args: xdr.ScVal[];
+  args: LazyScArg[];
   sourceAddress?: string | null;
   parser: (nativeVal: unknown) => T;
 }): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
-  const server = createServer(params.config);
-  const contract = new Contract(params.contractId);
-  const simAccount = new Account(
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: params.contract,
+    });
+  }
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(params.config.rpcUrl);
+  const contract = new sdk.Contract(params.contractId);
+  const simAccount = new sdk.Account(
     params.sourceAddress || TESTNET_DEPLOYER_ADDRESS,
     "0",
   );
+  const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
 
-  const tx = new TransactionBuilder(simAccount, {
-    fee: BASE_FEE,
+  const tx = new sdk.TransactionBuilder(simAccount, {
+    fee: sdk.BASE_FEE,
     networkPassphrase: params.config.networkPassphrase,
   })
-    .addOperation(contract.call(params.method, ...params.args))
+    .addOperation(contract.call(params.method, ...scArgs))
     .setTimeout(30)
     .build();
 
   const sim = await server.simulateTransaction(tx);
   const elapsedMs = Math.round(performance.now() - started);
 
-  if (rpc.Api.isSimulationError(sim)) {
+  if (sdk.rpc.Api.isSimulationError(sim)) {
     throw parseContractError(sim.error, params.contract);
   }
 
-  if (!rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
+  if (!sdk.rpc.Api.isSimulationSuccess(sim) || !sim.result?.retval) {
     throw new SorobanContractError({
       message: `Simulation succeeded without a return value for ${params.method}.`,
       contract: params.contract,
     });
   }
 
-  const native = scValToNative(sim.result.retval);
+  const native = sdk.scValToNative(sim.result.retval);
   const minFee = sim.minResourceFee ?? null;
   const estTotalStroops = minFee
-    ? (BigInt(minFee) + BigInt(BASE_FEE)).toString()
+    ? (BigInt(minFee) + BigInt(sdk.BASE_FEE)).toString()
     : null;
 
   return {
@@ -482,15 +471,22 @@ async function executeCall<T>(params: {
   contract: SorobanContractName;
   contractId: string;
   method: string;
-  args: xdr.ScVal[];
+  args: LazyScArg[];
   signer: WalletSigner;
   parser: (nativeVal: unknown) => T;
 }): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
-  const server = createServer(params.config);
-  const contract = new Contract(params.contractId);
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: params.contract,
+    });
+  }
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(params.config.rpcUrl);
+  const contract = new sdk.Contract(params.contractId);
 
-  let sourceAccount: Account;
+  let sourceAccount: StellarAccount;
   try {
     sourceAccount = await server.getAccount(params.signer.address);
   } catch {
@@ -501,25 +497,26 @@ async function executeCall<T>(params: {
     });
   }
 
-  const rawTx = new TransactionBuilder(sourceAccount, {
-    fee: BASE_FEE,
+  const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
+  const rawTx = new sdk.TransactionBuilder(sourceAccount, {
+    fee: sdk.BASE_FEE,
     networkPassphrase: params.config.networkPassphrase,
   })
-    .addOperation(contract.call(params.method, ...params.args))
+    .addOperation(contract.call(params.method, ...scArgs))
     .setTimeout(60)
     .build();
 
   const sim = await server.simulateTransaction(rawTx);
-  if (rpc.Api.isSimulationError(sim)) {
+  if (sdk.rpc.Api.isSimulationError(sim)) {
     throw parseContractError(sim.error, params.contract);
   }
 
-  const preparedTx = rpc.assembleTransaction(rawTx, sim).build();
+  const preparedTx = sdk.rpc.assembleTransaction(rawTx, sim).build();
   const signedXdr = await params.signer.signTransactionXdr(
     preparedTx.toXDR(),
     params.config.networkPassphrase,
   );
-  const signedTx = TransactionBuilder.fromXDR(
+  const signedTx = sdk.TransactionBuilder.fromXDR(
     signedXdr,
     params.config.networkPassphrase,
   );
@@ -538,14 +535,14 @@ async function executeCall<T>(params: {
   }
 
   const txHash = sendRes.hash;
-  let finalRes: rpc.Api.GetTransactionResponse = await server.getTransaction(
+  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(
     txHash,
   );
 
   for (
     let attempt = 0;
-    attempt < 38 &&
-    finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+    attempt < 60 &&
+    finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
     attempt++
   ) {
     await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -554,7 +551,7 @@ async function executeCall<T>(params: {
 
   const elapsedMs = Math.round(performance.now() - started);
 
-  if (finalRes.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+  if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND) {
     throw new SorobanContractError({
       message: `Transaction ${txHash.slice(0, 12)}... is still pending confirmation on Stellar Testnet.`,
       contract: params.contract,
@@ -562,7 +559,7 @@ async function executeCall<T>(params: {
     });
   }
 
-  if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+  if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.FAILED) {
     let feeText = "";
     try {
       feeText = ` (fee charged: ${finalRes.resultXdr.feeCharged.toString()} stroops)`;
@@ -595,7 +592,7 @@ async function executeCall<T>(params: {
     });
   }
 
-  const native = scValToNative(retVal);
+  const native = sdk.scValToNative(retVal);
 
   return {
     value: params.parser(native),
@@ -1474,6 +1471,17 @@ function parseMppChannelStatus(raw: unknown): MppChannelStatus {
   return "Open";
 }
 
+function parseMppChannelTier(raw: unknown): ChannelTier {
+  if (typeof raw === "number" || typeof raw === "bigint") {
+    return Number(raw) === 1 ? "UnverifiedRelay" : "OpmlVerified";
+  }
+  const str = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
+  if (str === "UnverifiedRelay" || str === "unverified_relay" || str === "1") {
+    return "UnverifiedRelay";
+  }
+  return "OpmlVerified";
+}
+
 function parseMppChannelFactoryConfig(raw: unknown): MppChannelFactoryConfig {
   const obj = raw as Record<string, unknown>;
   return {
@@ -1493,6 +1501,7 @@ function parseMppStreamChannel(raw: unknown): MppStreamChannelRecord {
     provider: String(obj?.provider ?? ""),
     token: String(obj?.token ?? ""),
     modelSlot: toNumber(obj?.model_slot),
+    tier: parseMppChannelTier(obj?.tier),
     depositStroops,
     depositXlm: formatStroopsToXlm(depositStroops),
     pricePerTokenStroops: toBigInt(obj?.price_per_token ?? 0),
@@ -1565,6 +1574,42 @@ export async function invokeMppOpenChannel(params: {
       u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
       i128ScVal(params.depositStroops),
       i128ScVal(params.pricePerTokenStroops),
+      u32ScVal(params.challengeWindowLedgers ?? 20),
+      u32ScVal(params.ttlLedgers ?? 1000),
+    ],
+    signer: params.signer,
+    parser: (nativeVal) => toBigInt(nativeVal),
+  });
+  return { channelId: res.value, meta: res.meta };
+}
+
+/** mpp-stream-channel: open_relay_channel(client, pk, provider, token, deposit, price, model_slot, window, ttl) -> u64 */
+export async function invokeMppOpenRelayChannel(params: {
+  config: ContractConfig;
+  client: string;
+  clientEd25519PkHex: string;
+  provider: string;
+  token?: string;
+  modelSlot?: number;
+  depositStroops: bigint;
+  pricePerTokenStroops: bigint;
+  challengeWindowLedgers?: number;
+  ttlLedgers?: number;
+  signer: WalletSigner;
+}): Promise<{ channelId: bigint; meta: ExecutionMeta }> {
+  const res = await executeCall({
+    config: params.config,
+    contract: "mpp-stream-channel",
+    contractId: params.config.mppChannelId,
+    method: "open_relay_channel",
+    args: [
+      addressScVal(params.client),
+      bytesHexScVal(params.clientEd25519PkHex),
+      addressScVal(params.provider),
+      addressScVal(params.token ?? params.config.nativeXlmSacId),
+      i128ScVal(params.depositStroops),
+      i128ScVal(params.pricePerTokenStroops),
+      u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
       u32ScVal(params.challengeWindowLedgers ?? 20),
       u32ScVal(params.ttlLedgers ?? 1000),
     ],
@@ -1659,6 +1704,215 @@ export async function invokeMppInitiateClose(params: {
   return { channel: res.value, meta: res.meta };
 }
 
+/** mpp-stream-channel: initiate_relay_close(channel_id, seq, tokens, amount, trace_root, response_hash, client_sig) -> StreamChannel */
+export async function invokeMppInitiateRelayClose(params: {
+  config: ContractConfig;
+  channelId: bigint;
+  voucherSeq: bigint | number;
+  cumulativeTokens: bigint | number;
+  cumulativeAmountStroops: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+  clientSigHex: string;
+  signer: WalletSigner;
+}): Promise<{ channel: MppStreamChannelRecord; meta: ExecutionMeta }> {
+  const res = await executeCall({
+    config: params.config,
+    contract: "mpp-stream-channel",
+    contractId: params.config.mppChannelId,
+    method: "initiate_relay_close",
+    args: [
+      u64ScVal(params.channelId),
+      u64ScVal(params.voucherSeq),
+      u64ScVal(params.cumulativeTokens),
+      i128ScVal(params.cumulativeAmountStroops),
+      bytesHexScVal(params.traceRootHex),
+      bytesHexScVal(params.responseHashHex),
+      bytesHexScVal(params.clientSigHex),
+    ],
+    signer: params.signer,
+    parser: parseMppStreamChannel,
+  });
+  return { channel: res.value, meta: res.meta };
+}
+
+/** mpp-stream-channel: cooperative_close(channel_id, seq, tokens, amount, trace_root, response_hash, client_sig) -> StreamChannel */
+export async function invokeMppCooperativeClose(params: {
+  config: ContractConfig;
+  channelId: bigint;
+  voucherSeq: bigint | number;
+  cumulativeTokens: bigint | number;
+  cumulativeAmountStroops: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+  clientSigHex: string;
+  signer: WalletSigner;
+  coSignerKeypair?: Keypair;
+}): Promise<{ channel: MppStreamChannelRecord; meta: ExecutionMeta }> {
+  const started = performance.now();
+  if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+    throw new SorobanContractError({
+      message: "Refusing to submit on-chain transaction outside Stellar Testnet.",
+      contract: "mpp-stream-channel",
+    });
+  }
+  if (!params.coSignerKeypair || params.coSignerKeypair.publicKey() === params.signer.address) {
+    const res = await executeCall({
+      config: params.config,
+      contract: "mpp-stream-channel",
+      contractId: params.config.mppChannelId,
+      method: "cooperative_close",
+      args: [
+        u64ScVal(params.channelId),
+        u64ScVal(params.voucherSeq),
+        u64ScVal(params.cumulativeTokens),
+        i128ScVal(params.cumulativeAmountStroops),
+        bytesHexScVal(params.traceRootHex),
+        bytesHexScVal(params.responseHashHex),
+        bytesHexScVal(params.clientSigHex),
+      ],
+      signer: params.signer,
+      parser: parseMppStreamChannel,
+    });
+    return { channel: res.value, meta: res.meta };
+  }
+  // Dual-party Soroban invocation: simulate, authorize non-source co-signer auth entries, then assemble & submit.
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(params.config.rpcUrl);
+  const contract = new sdk.Contract(params.config.mppChannelId);
+  const sourceAccount = await server.getAccount(params.signer.address);
+  const scArgs = [
+    u64ScVal(params.channelId),
+    u64ScVal(params.voucherSeq),
+    u64ScVal(params.cumulativeTokens),
+    i128ScVal(params.cumulativeAmountStroops),
+    bytesHexScVal(params.traceRootHex),
+    bytesHexScVal(params.responseHashHex),
+    bytesHexScVal(params.clientSigHex),
+  ].map((arg) => encodeLazyScArg(sdk, arg));
+
+  const rawTx = new sdk.TransactionBuilder(sourceAccount, {
+    fee: sdk.BASE_FEE,
+    networkPassphrase: params.config.networkPassphrase,
+  })
+    .addOperation(contract.call("cooperative_close", ...scArgs))
+    .setTimeout(60)
+    .build();
+
+  let simToAssemble = await server.simulateTransaction(rawTx);
+  if (sdk.rpc.Api.isSimulationError(simToAssemble)) {
+    throw parseContractError(simToAssemble.error, "mpp-stream-channel");
+  }
+  if (!sdk.rpc.Api.isSimulationSuccess(simToAssemble)) {
+    throw new SorobanContractError({
+      message:
+        "mpp-stream-channel::cooperative_close simulation did not succeed (may require ledger restoration).",
+      contract: "mpp-stream-channel",
+    });
+  }
+
+  let txToAssemble = rawTx;
+  const latestLedger = simToAssemble.latestLedger ?? 0;
+  const authEntries = simToAssemble.result?.auth ?? [];
+  const coSignerAddr = params.coSignerKeypair.publicKey();
+  const coSignerKp = params.coSignerKeypair;
+  let signedAnyExtra = false;
+  const signedAuth = await Promise.all(
+    authEntries.map(async (entry) => {
+      const info = sdk.inspectAuthEntry(entry);
+      if (info.address !== coSignerAddr) return entry;
+      signedAnyExtra = true;
+      return sdk.authorizeEntry(
+        entry,
+        coSignerKp,
+        latestLedger + 100,
+        params.config.networkPassphrase,
+      );
+    }),
+  );
+
+  if (signedAnyExtra) {
+    const invoke = rawTx.operations[0];
+    if (!invoke || invoke.type !== "invokeHostFunction") {
+      throw new SorobanContractError({
+        message: "Expected invokeHostFunction operation for dual-party cooperative_close.",
+        contract: "mpp-stream-channel",
+      });
+    }
+    // Rebuild with fresh Account sequence and signed auth entries, then re-simulate
+    // so Soroban resource fee & footprint include the co-signer signature XDR bytes.
+    const freshAccount = await server.getAccount(params.signer.address);
+    txToAssemble = new sdk.TransactionBuilder(freshAccount, {
+      fee: sdk.BASE_FEE,
+      networkPassphrase: params.config.networkPassphrase,
+    })
+      .addOperation(
+        sdk.Operation.invokeHostFunction({
+          source: invoke.source,
+          func: invoke.func,
+          auth: signedAuth,
+        }),
+      )
+      .setTimeout(60)
+      .build();
+
+    const sim2 = await server.simulateTransaction(txToAssemble);
+    if (sdk.rpc.Api.isSimulationError(sim2)) {
+      throw parseContractError(sim2.error, "mpp-stream-channel");
+    }
+    if (!sdk.rpc.Api.isSimulationSuccess(sim2)) {
+      throw new SorobanContractError({
+        message:
+          "mpp-stream-channel::cooperative_close re-simulation did not succeed (may require ledger restoration).",
+        contract: "mpp-stream-channel",
+      });
+    }
+    simToAssemble = sim2;
+  }
+
+  const preparedTx = sdk.rpc.assembleTransaction(txToAssemble, simToAssemble).build();
+  const signedXdr = await params.signer.signTransactionXdr(
+    preparedTx.toXDR(),
+    params.config.networkPassphrase,
+  );
+  const signedTx = sdk.TransactionBuilder.fromXDR(signedXdr, params.config.networkPassphrase);
+  const sendRes = await server.sendTransaction(signedTx);
+  if (sendRes.status === "ERROR") {
+    throw parseContractError("Cooperative close rejected by Soroban RPC.", "mpp-stream-channel", sendRes.hash);
+  }
+  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(sendRes.hash);
+  for (
+    let attempt = 0;
+    attempt < 60 && finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
+    attempt++
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    finalRes = await server.getTransaction(sendRes.hash);
+  }
+  const elapsedMs = Math.round(performance.now() - started);
+  if (finalRes.status !== sdk.rpc.Api.GetTransactionStatus.SUCCESS || !finalRes.returnValue) {
+    throw parseContractError(
+      `Cooperative close failed on-chain (status: ${finalRes.status}).`,
+      "mpp-stream-channel",
+      sendRes.hash,
+    );
+  }
+  const feeCharged = finalRes.resultXdr.feeCharged.toString();
+  return {
+    channel: parseMppStreamChannel(sdk.scValToNative(finalRes.returnValue)),
+    meta: {
+      mode: "onchain",
+      txHash: sendRes.hash,
+      ledger: finalRes.ledger ?? null,
+      feeStroops: feeCharged,
+      feeXlm: formatStroopsToXlm(feeCharged),
+      minResourceFeeStroops: simToAssemble.minResourceFee ?? null,
+      elapsedMs,
+      timestampIso: new Date().toISOString(),
+    },
+  };
+}
+
 /** mpp-stream-channel: settle_channel(channel_id) -> StreamChannel (permissionless!) */
 export async function invokeMppSettleChannel(params: {
   config: ContractConfig;
@@ -1712,3 +1966,5 @@ export async function invokeMppGetChannel(params: {
   });
   return { channel: res.value, meta: res.meta };
 }
+
+export const readMppChannel = invokeMppGetChannel;

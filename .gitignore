@@ -19,8 +19,9 @@ ml/models/
 ml/data/
 ml/artifacts/
 
-# Private internal strategy notes (never committed)
+# Private internal strategy & Bedrock notes (never committed)
 strategy/
+bedrock/
 
 # Local Stellar keys / env / secrets
 .env

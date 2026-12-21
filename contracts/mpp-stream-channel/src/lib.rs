@@ -4,7 +4,7 @@
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype, token,
-    Address, Bytes, BytesN, Env,
+    xdr::ToXdr, Address, Bytes, BytesN, Env,
 };
 
 /// Extend persistent storage when remaining TTL falls below ~5.8 days (at ~5s/ledger).
@@ -12,11 +12,20 @@ const PERSISTENT_TTL_THRESHOLD: u32 = 100_000;
 /// Target persistent TTL (~30 days at ~5s/ledger, clamped to network `max_ttl`).
 const PERSISTENT_TTL_EXTEND_TO: u32 = 518_400;
 
-/// Fixed 16-byte wire domain separator for Starcast MPP off-chain cumulative vouchers
-/// (kept as `BTSR_MPP_VOUCH_1` for binary compatibility with deployed Stellar Testnet contracts).
-pub const VOUCHER_DOMAIN_TAG: &[u8; 16] = b"BTSR_MPP_VOUCH_1";
-/// Fixed 120-byte big-endian voucher preimage length.
-pub const VOUCHER_PREIMAGE_LEN: usize = 120;
+/// Fixed 16-byte wire domain separator for Starcast MPP v2 off-chain cumulative vouchers.
+///
+/// The v2 preimage is 184 bytes and binds both `env.ledger().network_id()` (32 bytes =
+/// `SHA-256(network_passphrase)`) and the executing channel contract's raw 32-byte contract hash,
+/// preventing cross-network and cross-contract voucher replay when users reuse Ed25519 keys.
+pub const VOUCHER_DOMAIN_TAG: &[u8; 16] = b"BTSR_MPP_VOUCH_2";
+/// Fixed 184-byte big-endian v2 voucher preimage length.
+pub const VOUCHER_PREIMAGE_LEN: usize = 184;
+
+/// Exact 8-byte XDR prefix for `ScVal::Address(ScAddress::Contract(Hash(32B)))`:
+/// `SCV_ADDRESS (18)` || `SC_ADDRESS_TYPE_CONTRACT (1)`.
+const SCVAL_CONTRACT_ADDR_XDR_PREFIX: [u8; 8] = [0, 0, 0, 18, 0, 0, 0, 1];
+/// Exact XDR byte length of `ScVal::Address(ScAddress::Contract(Hash(32B)))`.
+const SCVAL_CONTRACT_ADDR_XDR_LEN: usize = 40;
 
 /// Mirror of `opml_judge::ModelConfig` for zero-bloat cross-contract invocation.
 #[contracttype]
@@ -57,10 +66,29 @@ pub struct InferenceJob {
     pub created_ledger: u32,
 }
 
+/// Mirror of `opml_judge::DisputeState` for zero-bloat cross-contract invocation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeState {
+    pub job_id: u64,
+    pub challenger: Address,
+    pub lo: u32,
+    pub hi: u32,
+    pub round: u32,
+    pub awaiting_challenger: bool,
+    pub pending_mid_idx: u32,
+    pub pending_mid_hash: BytesN<32>,
+    pub resolved: bool,
+    pub turn_deadline_ledger: u32,
+    pub challenger_bond: i128,
+}
+
 #[contractclient(name = "OpmlJudgeClient")]
 pub trait OpmlJudgeInterface {
     fn get_model(env: Env, model_slot: u32) -> ModelConfig;
     fn get_job(env: Env, job_id: u64) -> InferenceJob;
+    fn get_dispute(env: Env, job_id: u64) -> DisputeState;
+    fn is_trace_slashed(env: Env, model_slot: u32, trace_root: BytesN<32>) -> bool;
 }
 
 #[contracterror]
@@ -89,6 +117,24 @@ pub enum ChannelError {
     ChallengeWindowActive = 20,
     DisputeInProgress = 21,
     ChannelNotExpired = 22,
+    SelfChannelNotAllowed = 23,
+    ZeroCommitmentNotAllowed = 24,
+    JobAlreadyFinalized = 25,
+    JobAlreadyUsed = 26,
+    ChannelExpired = 27,
+    TraceAlreadySlashed = 28,
+    InvalidChannelTier = 29,
+    InvalidContractAddress = 30,
+}
+
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ChannelTier {
+    /// Tier A: OPML-verified inference settled via `initiate_close` + `opml-judge`.
+    OpmlVerified = 0,
+    /// Tier B: Unverified relay (e.g. Bedrock / external LLM relay) settled via `initiate_relay_close`.
+    UnverifiedRelay = 1,
 }
 
 #[contracttype]
@@ -123,6 +169,7 @@ pub struct StreamChannel {
     pub provider: Address,
     pub token: Address,
     pub model_slot: u32,
+    pub tier: ChannelTier,
     pub deposit: i128,
     pub price_per_token: i128,
     pub challenge_window_ledgers: u32,
@@ -147,6 +194,7 @@ pub struct ChannelOpened {
     pub provider: Address,
     pub token: Address,
     pub model_slot: u32,
+    pub tier: ChannelTier,
     pub deposit: i128,
     pub price_per_token: i128,
     pub challenge_window_ledgers: u32,
@@ -218,18 +266,45 @@ enum DataKey {
     Config,
     ChannelCount,
     Channel(u64),
+    UsedJob(u64),
 }
 
-/// Build the exact 120-byte big-endian off-chain MPP voucher preimage:
-/// - `[0..16]`:   `b"BTSR_MPP_VOUCH_1"`
-/// - `[16..24]`:  `channel_id` (`u64` BE)
-/// - `[24..32]`:  `voucher_seq` (`u64` BE)
-/// - `[32..40]`:  `cumulative_tokens` (`u64` BE)
-/// - `[40..56]`:  `cumulative_amount` (`i128` BE)
-/// - `[56..88]`:  `trace_root` (`BytesN<32>`)
-/// - `[88..120]`: `response_hash` (`BytesN<32>`)
-pub fn build_voucher_preimage(
+/// Extract the raw 32-byte contract hash from a Soroban contract `Address` via its XDR encoding,
+/// strictly asserting the exact 40-byte `ScVal::Address(ScAddress::Contract(Hash(32B)))` layout.
+pub fn extract_contract_id_32(
     env: &Env,
+    contract_addr: &Address,
+) -> Result<[u8; 32], ChannelError> {
+    let xdr = contract_addr.to_xdr(env);
+    if xdr.len() as usize != SCVAL_CONTRACT_ADDR_XDR_LEN {
+        return Err(ChannelError::InvalidContractAddress);
+    }
+    let mut raw = [0u8; SCVAL_CONTRACT_ADDR_XDR_LEN];
+    xdr.copy_into_slice(&mut raw);
+    if raw[0..8] != SCVAL_CONTRACT_ADDR_XDR_PREFIX {
+        return Err(ChannelError::InvalidContractAddress);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw[8..40]);
+    Ok(out)
+}
+
+/// Build the exact 184-byte big-endian off-chain MPP v2 voucher preimage with explicit
+/// `network_id` and `channel_contract_id_32` domain bindings:
+/// - `[0..16]`:    `b"BTSR_MPP_VOUCH_2"` (16B ASCII)
+/// - `[16..48]`:   `network_id` (32B = `SHA-256(network_passphrase)`)
+/// - `[48..80]`:   `channel_contract_id_32` (32B raw contract hash)
+/// - `[80..88]`:   `channel_id` (`u64` BE)
+/// - `[88..96]`:   `voucher_seq` (`u64` BE)
+/// - `[96..104]`:  `cumulative_tokens` (`u64` BE)
+/// - `[104..120]`: `cumulative_amount` (`i128` BE)
+/// - `[120..152]`: `trace_root` (`BytesN<32>`)
+/// - `[152..184]`: `response_hash` (`BytesN<32>`)
+#[allow(clippy::too_many_arguments)]
+pub fn build_voucher_preimage_with_domain(
+    env: &Env,
+    network_id: &[u8; 32],
+    channel_contract_id_32: &[u8; 32],
     channel_id: u64,
     voucher_seq: u64,
     cumulative_tokens: u64,
@@ -239,28 +314,61 @@ pub fn build_voucher_preimage(
 ) -> Bytes {
     let mut buf = [0u8; VOUCHER_PREIMAGE_LEN];
     buf[0..16].copy_from_slice(VOUCHER_DOMAIN_TAG);
-    buf[16..24].copy_from_slice(&channel_id.to_be_bytes());
-    buf[24..32].copy_from_slice(&voucher_seq.to_be_bytes());
-    buf[32..40].copy_from_slice(&cumulative_tokens.to_be_bytes());
-    buf[40..56].copy_from_slice(&cumulative_amount.to_be_bytes());
-    buf[56..88].copy_from_slice(&trace_root.to_array());
-    buf[88..120].copy_from_slice(&response_hash.to_array());
+    buf[16..48].copy_from_slice(network_id);
+    buf[48..80].copy_from_slice(channel_contract_id_32);
+    buf[80..88].copy_from_slice(&channel_id.to_be_bytes());
+    buf[88..96].copy_from_slice(&voucher_seq.to_be_bytes());
+    buf[96..104].copy_from_slice(&cumulative_tokens.to_be_bytes());
+    buf[104..120].copy_from_slice(&cumulative_amount.to_be_bytes());
+    buf[120..152].copy_from_slice(&trace_root.to_array());
+    buf[152..184].copy_from_slice(&response_hash.to_array());
     Bytes::from_slice(env, &buf)
 }
 
-fn ttl_bounds(env: &Env) -> (u32, u32) {
+/// Build the exact 184-byte big-endian off-chain MPP v2 voucher preimage bound to the current
+/// ledger's `network_id` and executing contract's 32-byte contract hash.
+pub fn build_voucher_preimage(
+    env: &Env,
+    channel_id: u64,
+    voucher_seq: u64,
+    cumulative_tokens: u64,
+    cumulative_amount: i128,
+    trace_root: &BytesN<32>,
+    response_hash: &BytesN<32>,
+) -> Result<Bytes, ChannelError> {
+    let network_id = env.ledger().network_id().to_array();
+    let contract_id_32 = extract_contract_id_32(env, &env.current_contract_address())?;
+    Ok(build_voucher_preimage_with_domain(
+        env,
+        &network_id,
+        &contract_id_32,
+        channel_id,
+        voucher_seq,
+        cumulative_tokens,
+        cumulative_amount,
+        trace_root,
+        response_hash,
+    ))
+}
+
+fn ttl_bounds_with_min(env: &Env, min_ttl: u32) -> (u32, u32) {
     let max_ttl = env.storage().max_ttl();
-    let extend_to = if PERSISTENT_TTL_EXTEND_TO < max_ttl {
-        PERSISTENT_TTL_EXTEND_TO
+    let desired = if min_ttl > PERSISTENT_TTL_EXTEND_TO {
+        min_ttl
     } else {
-        max_ttl
+        PERSISTENT_TTL_EXTEND_TO
     };
+    let extend_to = if desired < max_ttl { desired } else { max_ttl };
     let threshold = if PERSISTENT_TTL_THRESHOLD < extend_to {
         PERSISTENT_TTL_THRESHOLD
     } else {
         extend_to / 2
     };
     (threshold, extend_to)
+}
+
+fn ttl_bounds(env: &Env) -> (u32, u32) {
+    ttl_bounds_with_min(env, PERSISTENT_TTL_EXTEND_TO)
 }
 
 fn bump_instance(env: &Env) {
@@ -273,6 +381,33 @@ fn bump_persistent(env: &Env, key: &DataKey) {
     env.storage()
         .persistent()
         .extend_ttl(key, threshold, extend_to);
+}
+
+fn bump_persistent_min(env: &Env, key: &DataKey, min_ttl: u32) {
+    let (threshold, extend_to) = ttl_bounds_with_min(env, min_ttl);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
+fn receive_exact_tokens(
+    env: &Env,
+    token_addr: &Address,
+    from: &Address,
+    amount: i128,
+) -> Result<(), ChannelError> {
+    let contract_addr = env.current_contract_address();
+    let token_client = token::TokenClient::new(env, token_addr);
+    let bal_before = token_client.balance(&contract_addr);
+    token_client.transfer(from, &contract_addr, &amount);
+    let bal_after = token_client.balance(&contract_addr);
+    let received = bal_after
+        .checked_sub(bal_before)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+    if received != amount {
+        return Err(ChannelError::InvalidDeposit);
+    }
+    Ok(())
 }
 
 /// Convert the current Soroban ledger timestamp to milliseconds.
@@ -306,8 +441,14 @@ fn validate_voucher_bounds(
     voucher_seq: u64,
     cumulative_tokens: u64,
     cumulative_amount: i128,
+    allow_same_seq: bool,
 ) -> Result<(), ChannelError> {
-    if voucher_seq == 0 || voucher_seq <= channel.voucher_seq {
+    let seq_invalid = if allow_same_seq {
+        voucher_seq == 0 || voucher_seq < channel.voucher_seq
+    } else {
+        voucher_seq == 0 || voucher_seq <= channel.voucher_seq
+    };
+    if seq_invalid {
         return Err(ChannelError::InvalidVoucherSeq);
     }
     if cumulative_amount < 0 {
@@ -325,25 +466,147 @@ fn validate_voucher_bounds(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_channel_record(
+    env: &Env,
+    client: Address,
+    client_ed25519_pk: BytesN<32>,
+    provider: Address,
+    token: Address,
+    model_slot: u32,
+    tier: ChannelTier,
+    deposit: i128,
+    price_per_token: i128,
+    challenge_window_ledgers: u32,
+    ttl_ledgers: u32,
+) -> Result<u64, ChannelError> {
+    let expiry_ledger = env
+        .ledger()
+        .sequence()
+        .checked_add(ttl_ledgers)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+    let opened_at_ms = ledger_timestamp_ms(env)?;
+
+    let channel_id: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ChannelCount)
+        .unwrap_or(0u64)
+        .checked_add(1)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+
+    // Lock buyer deposit inside this contract via SAC and verify exact received balance delta.
+    receive_exact_tokens(env, &token, &client, deposit)?;
+
+    let channel = StreamChannel {
+        channel_id,
+        client: client.clone(),
+        client_ed25519_pk,
+        provider: provider.clone(),
+        token: token.clone(),
+        model_slot,
+        tier,
+        deposit,
+        price_per_token,
+        challenge_window_ledgers,
+        expiry_ledger,
+        opened_at_ms,
+        status: ChannelStatus::Open,
+        claimed_tokens: 0,
+        claimed_amount: 0,
+        voucher_seq: 0,
+        opml_job_id: 0,
+        close_initiated_ledger: 0,
+        closed_at_ms: 0,
+    };
+
+    let key = DataKey::Channel(channel_id);
+    env.storage()
+        .instance()
+        .set(&DataKey::ChannelCount, &channel_id);
+    env.storage().persistent().set(&key, &channel);
+    bump_instance(env);
+    bump_persistent_min(env, &key, ttl_ledgers);
+
+    ChannelOpened {
+        channel_id,
+        client,
+        provider,
+        token,
+        model_slot,
+        tier,
+        deposit,
+        price_per_token,
+        challenge_window_ledgers,
+        expiry_ledger,
+        opened_at_ms,
+    }
+    .publish(env);
+
+    Ok(channel_id)
+}
+
+fn settle_channel_honest_internal(
+    env: &Env,
+    key: &DataKey,
+    channel: &mut StreamChannel,
+    cooperative: bool,
+) -> Result<(), ChannelError> {
+    let provider_payout = channel.claimed_amount;
+    let client_refund = channel
+        .deposit
+        .checked_sub(provider_payout)
+        .ok_or(ChannelError::ArithmeticOverflow)?;
+    let closed_at_ms = ledger_timestamp_ms(env)?;
+
+    // Effects before external token interactions.
+    channel.status = ChannelStatus::SettledHonest;
+    channel.closed_at_ms = closed_at_ms;
+    env.storage().persistent().set(key, channel);
+    bump_instance(env);
+    bump_persistent(env, key);
+
+    let contract_addr = env.current_contract_address();
+    let token_client = token::TokenClient::new(env, &channel.token);
+    if provider_payout > 0 {
+        token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
+    }
+    if client_refund > 0 {
+        token_client.transfer(&contract_addr, &channel.client, &client_refund);
+    }
+
+    ChannelSettledHonest {
+        channel_id: channel.channel_id,
+        client: channel.client.clone(),
+        provider: channel.provider.clone(),
+        opml_job_id: channel.opml_job_id,
+        claimed_tokens: channel.claimed_tokens,
+        provider_payout,
+        client_refund,
+        cooperative,
+        closed_at_ms,
+    }
+    .publish(env);
+
+    Ok(())
+}
+
 #[contract]
 pub struct MppStreamChannel;
 
 #[contractimpl]
 impl MppStreamChannel {
-    /// Initialize the MPP streaming channel factory with an `admin` and `opml-judge` address.
-    pub fn init(env: Env, admin: Address, opml_judge: Address) -> Result<(), ChannelError> {
-        if env.storage().instance().has(&DataKey::Config) {
-            return Err(ChannelError::AlreadyInitialized);
-        }
+    /// Atomically initialize the MPP streaming channel factory at deployment time
+    /// (eliminates post-deploy `init()` front-running) with an `admin` and `opml-judge` address.
+    pub fn __constructor(env: Env, admin: Address, opml_judge: Address) {
         let cfg = ChannelFactoryConfig { admin, opml_judge };
         env.storage().instance().set(&DataKey::Config, &cfg);
         env.storage().instance().set(&DataKey::ChannelCount, &0u64);
         bump_instance(&env);
-        Ok(())
     }
 
-    /// Open a one-way pay-per-token MPP payment channel backed by a Stellar Asset Contract deposit
-    /// and bound to a registered `opml-judge` model slot.
+    /// Open a Tier A (`OpmlVerified`) pay-per-token MPP payment channel backed by a Stellar Asset
+    /// Contract deposit and bound to a registered `opml-judge` model slot.
     #[allow(clippy::too_many_arguments)]
     pub fn open_channel(
         env: Env,
@@ -360,6 +623,9 @@ impl MppStreamChannel {
         let cfg = load_config(&env)?;
         client.require_auth();
 
+        if client == provider {
+            return Err(ChannelError::SelfChannelNotAllowed);
+        }
         if deposit <= 0 {
             return Err(ChannelError::InvalidDeposit);
         }
@@ -377,73 +643,69 @@ impl MppStreamChannel {
             .map_err(|_| ChannelError::InvalidModelSlot)?
             .map_err(|_| ChannelError::InvalidModelSlot)?;
 
-        let expiry_ledger = env
-            .ledger()
-            .sequence()
-            .checked_add(ttl_ledgers)
-            .ok_or(ChannelError::ArithmeticOverflow)?;
-        let opened_at_ms = ledger_timestamp_ms(&env)?;
-
-        let channel_id: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ChannelCount)
-            .unwrap_or(0u64)
-            .checked_add(1)
-            .ok_or(ChannelError::ArithmeticOverflow)?;
-
-        // Lock buyer deposit inside this contract via the Stellar Asset Contract.
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &token);
-        token_client.transfer(&client, &contract_addr, &deposit);
-
-        let channel = StreamChannel {
-            channel_id,
-            client: client.clone(),
-            client_ed25519_pk,
-            provider: provider.clone(),
-            token: token.clone(),
-            model_slot,
-            deposit,
-            price_per_token,
-            challenge_window_ledgers,
-            expiry_ledger,
-            opened_at_ms,
-            status: ChannelStatus::Open,
-            claimed_tokens: 0,
-            claimed_amount: 0,
-            voucher_seq: 0,
-            opml_job_id: 0,
-            close_initiated_ledger: 0,
-            closed_at_ms: 0,
-        };
-
-        let key = DataKey::Channel(channel_id);
-        env.storage()
-            .instance()
-            .set(&DataKey::ChannelCount, &channel_id);
-        env.storage().persistent().set(&key, &channel);
-        bump_instance(&env);
-        bump_persistent(&env, &key);
-
-        ChannelOpened {
-            channel_id,
+        open_channel_record(
+            &env,
             client,
+            client_ed25519_pk,
             provider,
             token,
             model_slot,
+            ChannelTier::OpmlVerified,
             deposit,
             price_per_token,
             challenge_window_ledgers,
-            expiry_ledger,
-            opened_at_ms,
-        }
-        .publish(&env);
-
-        Ok(channel_id)
+            ttl_ledgers,
+        )
     }
 
-    /// Add extra deposit to an open streaming channel without closing it.
+    /// Open a Tier B (`UnverifiedRelay`) pay-per-token MPP payment channel backed by a Stellar
+    /// Asset Contract deposit for external LLM relays (e.g., AWS Bedrock) without requiring an
+    /// `opml-judge` anchored model slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_relay_channel(
+        env: Env,
+        client: Address,
+        client_ed25519_pk: BytesN<32>,
+        provider: Address,
+        token: Address,
+        deposit: i128,
+        price_per_token: i128,
+        model_slot: u32,
+        challenge_window_ledgers: u32,
+        ttl_ledgers: u32,
+    ) -> Result<u64, ChannelError> {
+        let _cfg = load_config(&env)?;
+        client.require_auth();
+
+        if client == provider {
+            return Err(ChannelError::SelfChannelNotAllowed);
+        }
+        if deposit <= 0 {
+            return Err(ChannelError::InvalidDeposit);
+        }
+        if price_per_token <= 0 {
+            return Err(ChannelError::InvalidPrice);
+        }
+        if challenge_window_ledgers == 0 || ttl_ledgers == 0 {
+            return Err(ChannelError::InvalidWindow);
+        }
+
+        open_channel_record(
+            &env,
+            client,
+            client_ed25519_pk,
+            provider,
+            token,
+            model_slot,
+            ChannelTier::UnverifiedRelay,
+            deposit,
+            price_per_token,
+            challenge_window_ledgers,
+            ttl_ledgers,
+        )
+    }
+
+    /// Add extra deposit to an open, non-expired streaming channel without closing it.
     pub fn top_up(env: Env, channel_id: u64, extra_deposit: i128) -> Result<(), ChannelError> {
         let _cfg = load_config(&env)?;
         if extra_deposit <= 0 {
@@ -455,6 +717,9 @@ impl MppStreamChannel {
         if channel.status != ChannelStatus::Open {
             return Err(ChannelError::InvalidChannelStatus);
         }
+        if env.ledger().sequence() >= channel.expiry_ledger {
+            return Err(ChannelError::ChannelExpired);
+        }
         channel.client.require_auth();
 
         let new_deposit = channel
@@ -462,9 +727,7 @@ impl MppStreamChannel {
             .checked_add(extra_deposit)
             .ok_or(ChannelError::ArithmeticOverflow)?;
 
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &channel.token);
-        token_client.transfer(&channel.client, &contract_addr, &extra_deposit);
+        receive_exact_tokens(&env, &channel.token, &channel.client, extra_deposit)?;
 
         channel.deposit = new_deposit;
         env.storage().persistent().set(&key, &channel);
@@ -503,8 +766,14 @@ impl MppStreamChannel {
         if channel.status != ChannelStatus::Open {
             return Ok(false);
         }
-        if validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)
-            .is_err()
+        if validate_voucher_bounds(
+            &channel,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            false,
+        )
+        .is_err()
         {
             return Ok(false);
         }
@@ -517,7 +786,7 @@ impl MppStreamChannel {
             cumulative_amount,
             &trace_root,
             &response_hash,
-        );
+        )?;
         env.crypto()
             .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
 
@@ -525,8 +794,10 @@ impl MppStreamChannel {
     }
 
     /// Fast-path instant settlement when both `client` and `provider` authorize the final voucher.
-    /// Pays exact `cumulative_amount` to `provider` and immediately refunds `deposit - cumulative_amount`
-    /// to `client`.
+    /// Allowed on both `Open` and `ClosingPending` channels (for both `OpmlVerified` and
+    /// `UnverifiedRelay` tiers) so buyer and provider can cooperatively settle without waiting out
+    /// the unilateral challenge window. Pays exact `cumulative_amount` to `provider` and
+    /// immediately refunds `deposit - cumulative_amount` to `client`.
     #[allow(clippy::too_many_arguments)]
     pub fn cooperative_close(
         env: Env,
@@ -541,14 +812,22 @@ impl MppStreamChannel {
         let _cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
         let mut channel = load_channel(&env, channel_id)?;
-        if channel.status != ChannelStatus::Open {
-            return Err(ChannelError::InvalidChannelStatus);
-        }
+        let allow_same_seq = match channel.status {
+            ChannelStatus::Open => false,
+            ChannelStatus::ClosingPending => true,
+            _ => return Err(ChannelError::InvalidChannelStatus),
+        };
 
         channel.client.require_auth();
         channel.provider.require_auth();
 
-        validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)?;
+        validate_voucher_bounds(
+            &channel,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            allow_same_seq,
+        )?;
 
         let preimage = build_voucher_preimage(
             &env,
@@ -558,55 +837,21 @@ impl MppStreamChannel {
             cumulative_amount,
             &trace_root,
             &response_hash,
-        );
+        )?;
         env.crypto()
             .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
 
-        let provider_payout = cumulative_amount;
-        let client_refund = channel
-            .deposit
-            .checked_sub(provider_payout)
-            .ok_or(ChannelError::ArithmeticOverflow)?;
-        let closed_at_ms = ledger_timestamp_ms(&env)?;
-
-        // Effects before external token interactions.
-        channel.status = ChannelStatus::SettledHonest;
         channel.claimed_tokens = cumulative_tokens;
         channel.claimed_amount = cumulative_amount;
         channel.voucher_seq = voucher_seq;
-        channel.opml_job_id = 0;
-        channel.closed_at_ms = closed_at_ms;
-        env.storage().persistent().set(&key, &channel);
-        bump_instance(&env);
-        bump_persistent(&env, &key);
-
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &channel.token);
-        if provider_payout > 0 {
-            token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
-        }
-        if client_refund > 0 {
-            token_client.transfer(&contract_addr, &channel.client, &client_refund);
-        }
-
-        ChannelSettledHonest {
-            channel_id,
-            client: channel.client.clone(),
-            provider: channel.provider.clone(),
-            opml_job_id: 0,
-            claimed_tokens: cumulative_tokens,
-            provider_payout,
-            client_refund,
-            cooperative: true,
-            closed_at_ms,
-        }
-        .publish(&env);
+        settle_channel_honest_internal(&env, &key, &mut channel, true)?;
 
         Ok(channel)
     }
 
-    /// Unilateral close initiated by `provider` with the client's final signed Ed25519 voucher
-    /// and a matching `opml-judge` inference commitment (`opml_job_id`).
+    /// Unilateral close for Tier A (`OpmlVerified`) channels, initiated by `provider` with the
+    /// client's final signed v2 Ed25519 voucher and a matching, unused, non-slashed, non-finalized
+    /// `opml-judge` inference commitment (`opml_job_id`).
     #[allow(clippy::too_many_arguments)]
     pub fn initiate_close(
         env: Env,
@@ -622,12 +867,30 @@ impl MppStreamChannel {
         let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
         let mut channel = load_channel(&env, channel_id)?;
+        if channel.tier != ChannelTier::OpmlVerified {
+            return Err(ChannelError::InvalidChannelTier);
+        }
         if channel.status != ChannelStatus::Open {
             return Err(ChannelError::InvalidChannelStatus);
         }
+        if env.ledger().sequence() >= channel.expiry_ledger {
+            return Err(ChannelError::ChannelExpired);
+        }
         channel.provider.require_auth();
 
-        validate_voucher_bounds(&channel, voucher_seq, cumulative_tokens, cumulative_amount)?;
+        // Interim mid-stream vouchers use all-zero commitments and cannot unilaterally settle.
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+        if trace_root == zero32 || response_hash == zero32 {
+            return Err(ChannelError::ZeroCommitmentNotAllowed);
+        }
+
+        validate_voucher_bounds(
+            &channel,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            false,
+        )?;
 
         let preimage = build_voucher_preimage(
             &env,
@@ -637,9 +900,15 @@ impl MppStreamChannel {
             cumulative_amount,
             &trace_root,
             &response_hash,
-        );
+        )?;
         env.crypto()
             .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_sig);
+
+        // Enforce strict 1:1 `opml_job_id -> channel_id` binding (no multi-channel job reuse).
+        let used_job_key = DataKey::UsedJob(opml_job_id);
+        if env.storage().persistent().has(&used_job_key) {
+            return Err(ChannelError::JobAlreadyUsed);
+        }
 
         let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
         let job = judge
@@ -662,6 +931,12 @@ impl MppStreamChannel {
         if job.status == JobStatus::Slashed {
             return Err(ChannelError::JobAlreadySlashed);
         }
+        if job.status == JobStatus::Finalized {
+            return Err(ChannelError::JobAlreadyFinalized);
+        }
+        if let Ok(Ok(true)) = judge.try_is_trace_slashed(&channel.model_slot, &trace_root) {
+            return Err(ChannelError::TraceAlreadySlashed);
+        }
 
         let close_initiated_ledger = env.ledger().sequence();
         // Ensure unlock ledger calculation cannot overflow during `settle_channel`.
@@ -676,8 +951,10 @@ impl MppStreamChannel {
         channel.opml_job_id = opml_job_id;
         channel.close_initiated_ledger = close_initiated_ledger;
 
+        env.storage().persistent().set(&used_job_key, &channel_id);
         env.storage().persistent().set(&key, &channel);
         bump_instance(&env);
+        bump_persistent(&env, &used_job_key);
         bump_persistent(&env, &key);
 
         ChannelCloseInitiated {
@@ -696,12 +973,105 @@ impl MppStreamChannel {
         Ok(channel)
     }
 
-    /// Permissionless settlement of a `ClosingPending` channel bound to `opml-judge`:
+    /// Unilateral close for Tier B (`UnverifiedRelay`) channels, initiated by `provider` with the
+    /// client's final signed v2 Ed25519 voucher and a non-zero `response_hash` (no `opml-judge`
+    /// job required). Strictly rejects `OpmlVerified` channels with `InvalidChannelTier`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initiate_relay_close(
+        env: Env,
+        channel_id: u64,
+        voucher_seq: u64,
+        cumulative_tokens: u64,
+        cumulative_amount: i128,
+        trace_root: BytesN<32>,
+        response_hash: BytesN<32>,
+        client_ed25519_sig: BytesN<64>,
+    ) -> Result<StreamChannel, ChannelError> {
+        let _cfg = load_config(&env)?;
+        let key = DataKey::Channel(channel_id);
+        let mut channel = load_channel(&env, channel_id)?;
+        if channel.tier != ChannelTier::UnverifiedRelay {
+            return Err(ChannelError::InvalidChannelTier);
+        }
+        if channel.status != ChannelStatus::Open {
+            return Err(ChannelError::InvalidChannelStatus);
+        }
+        if env.ledger().sequence() >= channel.expiry_ledger {
+            return Err(ChannelError::ChannelExpired);
+        }
+        channel.provider.require_auth();
+
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+        if response_hash == zero32 {
+            return Err(ChannelError::ZeroCommitmentNotAllowed);
+        }
+
+        validate_voucher_bounds(
+            &channel,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            false,
+        )?;
+
+        let preimage = build_voucher_preimage(
+            &env,
+            channel_id,
+            voucher_seq,
+            cumulative_tokens,
+            cumulative_amount,
+            &trace_root,
+            &response_hash,
+        )?;
+        env.crypto()
+            .ed25519_verify(&channel.client_ed25519_pk, &preimage, &client_ed25519_sig);
+
+        let close_initiated_ledger = env.ledger().sequence();
+        // Ensure unlock ledger calculation cannot overflow during `settle_channel`.
+        close_initiated_ledger
+            .checked_add(channel.challenge_window_ledgers)
+            .ok_or(ChannelError::ArithmeticOverflow)?;
+
+        channel.status = ChannelStatus::ClosingPending;
+        channel.claimed_tokens = cumulative_tokens;
+        channel.claimed_amount = cumulative_amount;
+        channel.voucher_seq = voucher_seq;
+        channel.opml_job_id = 0;
+        channel.close_initiated_ledger = close_initiated_ledger;
+
+        env.storage().persistent().set(&key, &channel);
+        bump_instance(&env);
+        bump_persistent(&env, &key);
+
+        ChannelCloseInitiated {
+            channel_id,
+            provider: channel.provider.clone(),
+            opml_job_id: 0,
+            voucher_seq,
+            claimed_tokens: cumulative_tokens,
+            claimed_amount: cumulative_amount,
+            trace_root,
+            response_hash,
+            close_initiated_ledger,
+        }
+        .publish(&env);
+
+        Ok(channel)
+    }
+
+    /// Permissionless settlement of a `ClosingPending` channel:
     ///
-    /// - `JobStatus::Slashed` => `VoidedFraudRefund` (`0` to provider, `100%` of deposit refunded to client).
-    /// - `JobStatus::Disputed` => `Err(ChannelError::DisputeInProgress)`.
-    /// - `JobStatus::Finalized`, or `JobStatus::Pending` once `sequence >= close_initiated_ledger + challenge_window_ledgers`
-    ///   => `SettledHonest` (`claimed_amount` to provider, `deposit - claimed_amount` refunded to client).
+    /// - **Tier B (`UnverifiedRelay`)**: enforces `sequence >= close_initiated_ledger +
+    ///   challenge_window_ledgers` and settles directly to `SettledHonest` without invoking
+    ///   `opml-judge`.
+    /// - **Tier A (`OpmlVerified`)**: reads `opml_judge::get_job(channel.opml_job_id)` and
+    ///   `is_trace_slashed`:
+    ///   - `JobStatus::Slashed` (or `is_trace_slashed == true`) => `VoidedFraudRefund` (`0` to
+    ///     provider, `100%` of deposit refunded to client).
+    ///   - `JobStatus::Disputed` => `Err(ChannelError::DisputeInProgress)`.
+    ///   - `JobStatus::Pending` or `JobStatus::Finalized` => ALWAYS enforces
+    ///     `sequence >= close_initiated_ledger + challenge_window_ledgers` (never skips the
+    ///     channel's challenge window on `Finalized`) before transitioning to `SettledHonest`.
     pub fn settle_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
         let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
@@ -710,107 +1080,149 @@ impl MppStreamChannel {
             return Err(ChannelError::InvalidChannelStatus);
         }
 
+        if channel.tier == ChannelTier::UnverifiedRelay {
+            let unlock_ledger = channel
+                .close_initiated_ledger
+                .checked_add(channel.challenge_window_ledgers)
+                .ok_or(ChannelError::ArithmeticOverflow)?;
+            if env.ledger().sequence() < unlock_ledger {
+                return Err(ChannelError::ChallengeWindowActive);
+            }
+            settle_channel_honest_internal(&env, &key, &mut channel, false)?;
+            return Ok(channel);
+        }
+
         let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
         let job = judge
             .try_get_job(&channel.opml_job_id)
             .map_err(|_| ChannelError::JobNotFound)?
             .map_err(|_| ChannelError::JobNotFound)?;
 
-        let contract_addr = env.current_contract_address();
-        let token_client = token::TokenClient::new(&env, &channel.token);
+        let trace_slashed = matches!(
+            judge.try_is_trace_slashed(&channel.model_slot, &job.trace_root),
+            Ok(Ok(true))
+        );
+
+        if job.status == JobStatus::Slashed || trace_slashed {
+            let closed_at_ms = ledger_timestamp_ms(&env)?;
+            let refunded_deposit = channel.deposit;
+
+            channel.status = ChannelStatus::VoidedFraudRefund;
+            channel.closed_at_ms = closed_at_ms;
+            env.storage().persistent().set(&key, &channel);
+            bump_instance(&env);
+            bump_persistent(&env, &key);
+
+            if refunded_deposit > 0 {
+                let contract_addr = env.current_contract_address();
+                let token_client = token::TokenClient::new(&env, &channel.token);
+                token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
+            }
+
+            ChannelFraudRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                opml_job_id: channel.opml_job_id,
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
+
+            return Ok(channel);
+        }
 
         match job.status {
             JobStatus::Disputed => return Err(ChannelError::DisputeInProgress),
-            JobStatus::Slashed => {
-                let closed_at_ms = ledger_timestamp_ms(&env)?;
-                let refunded_deposit = channel.deposit;
-
-                channel.status = ChannelStatus::VoidedFraudRefund;
-                channel.closed_at_ms = closed_at_ms;
-                env.storage().persistent().set(&key, &channel);
-                bump_instance(&env);
-                bump_persistent(&env, &key);
-
-                if refunded_deposit > 0 {
-                    token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
-                }
-
-                ChannelFraudRefunded {
-                    channel_id,
-                    client: channel.client.clone(),
-                    provider: channel.provider.clone(),
-                    opml_job_id: channel.opml_job_id,
-                    refunded_deposit,
-                    closed_at_ms,
-                }
-                .publish(&env);
-            }
+            JobStatus::Slashed => unreachable!(),
             JobStatus::Pending | JobStatus::Finalized => {
-                if job.status == JobStatus::Pending {
-                    let unlock_ledger = channel
-                        .close_initiated_ledger
-                        .checked_add(channel.challenge_window_ledgers)
-                        .ok_or(ChannelError::ArithmeticOverflow)?;
-                    if env.ledger().sequence() < unlock_ledger {
-                        return Err(ChannelError::ChallengeWindowActive);
-                    }
-                }
-
-                let provider_payout = channel.claimed_amount;
-                let client_refund = channel
-                    .deposit
-                    .checked_sub(provider_payout)
+                // ALWAYS enforce the channel's own challenge window (never skip on JobStatus::Finalized).
+                let unlock_ledger = channel
+                    .close_initiated_ledger
+                    .checked_add(channel.challenge_window_ledgers)
                     .ok_or(ChannelError::ArithmeticOverflow)?;
-                let closed_at_ms = ledger_timestamp_ms(&env)?;
-
-                channel.status = ChannelStatus::SettledHonest;
-                channel.closed_at_ms = closed_at_ms;
-                env.storage().persistent().set(&key, &channel);
-                bump_instance(&env);
-                bump_persistent(&env, &key);
-
-                if provider_payout > 0 {
-                    token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
+                if env.ledger().sequence() < unlock_ledger {
+                    return Err(ChannelError::ChallengeWindowActive);
                 }
-                if client_refund > 0 {
-                    token_client.transfer(&contract_addr, &channel.client, &client_refund);
-                }
-
-                ChannelSettledHonest {
-                    channel_id,
-                    client: channel.client.clone(),
-                    provider: channel.provider.clone(),
-                    opml_job_id: channel.opml_job_id,
-                    claimed_tokens: channel.claimed_tokens,
-                    provider_payout,
-                    client_refund,
-                    cooperative: false,
-                    closed_at_ms,
-                }
-                .publish(&env);
+                settle_channel_honest_internal(&env, &key, &mut channel, false)?;
             }
         }
 
         Ok(channel)
     }
 
-    /// Permissionless buyer recovery when a channel remains `Open` at or past `expiry_ledger`.
-    /// Refunds 100% of locked `deposit` to `client`.
+    /// Permissionless buyer recovery when:
+    /// - a channel (either tier) remains `Open` at or past `expiry_ledger` (`ExpiredRefunded`), OR
+    /// - a Tier A (`OpmlVerified`) `ClosingPending` channel is stuck past both `expiry_ledger` and
+    ///   `close_initiated_ledger + challenge_window_ledgers` because its `opml-judge` job/dispute
+    ///   is missing, slashed, or the worker missed its bisection turn deadline (`VoidedFraudRefund`
+    ///   or `ExpiredRefunded`).
+    ///
+    /// Honest settleable `ClosingPending` channels (including all Tier B `UnverifiedRelay`
+    /// `ClosingPending` channels) must use permissionless `settle_channel` so earned provider
+    /// payouts cannot be hijacked via `emergency_refund`.
     pub fn emergency_refund(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
-        let _cfg = load_config(&env)?;
+        let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
         let mut channel = load_channel(&env, channel_id)?;
-        if channel.status != ChannelStatus::Open {
-            return Err(ChannelError::InvalidChannelStatus);
-        }
-        if env.ledger().sequence() < channel.expiry_ledger {
-            return Err(ChannelError::ChannelNotExpired);
-        }
+        let now = env.ledger().sequence();
+
+        let (target_status, emit_fraud) = match channel.status {
+            ChannelStatus::Open => {
+                if now < channel.expiry_ledger {
+                    return Err(ChannelError::ChannelNotExpired);
+                }
+                (ChannelStatus::ExpiredRefunded, false)
+            }
+            ChannelStatus::ClosingPending => {
+                let unlock_ledger = channel
+                    .close_initiated_ledger
+                    .checked_add(channel.challenge_window_ledgers)
+                    .ok_or(ChannelError::ArithmeticOverflow)?;
+                if now < channel.expiry_ledger || now < unlock_ledger {
+                    return Err(ChannelError::ChannelNotExpired);
+                }
+                if channel.tier == ChannelTier::UnverifiedRelay {
+                    return Err(ChannelError::InvalidChannelStatus);
+                }
+                let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
+                match judge.try_get_job(&channel.opml_job_id) {
+                    Err(_) | Ok(Err(_)) => (ChannelStatus::ExpiredRefunded, false),
+                    Ok(Ok(job)) => match job.status {
+                        JobStatus::Slashed => (ChannelStatus::VoidedFraudRefund, true),
+                        JobStatus::Disputed => match judge.try_get_dispute(&channel.opml_job_id) {
+                            Err(_) | Ok(Err(_)) => (ChannelStatus::ExpiredRefunded, false),
+                            Ok(Ok(dispute)) => {
+                                let worker_stalled = dispute.lo < dispute.hi
+                                    && !dispute.awaiting_challenger
+                                    && now > dispute.turn_deadline_ledger;
+                                if worker_stalled {
+                                    (ChannelStatus::VoidedFraudRefund, true)
+                                } else {
+                                    return Err(ChannelError::DisputeInProgress);
+                                }
+                            }
+                        },
+                        JobStatus::Pending | JobStatus::Finalized => {
+                            if matches!(
+                                judge.try_is_trace_slashed(&channel.model_slot, &job.trace_root),
+                                Ok(Ok(true))
+                            ) {
+                                (ChannelStatus::VoidedFraudRefund, true)
+                            } else {
+                                return Err(ChannelError::InvalidChannelStatus);
+                            }
+                        }
+                    },
+                }
+            }
+            _ => return Err(ChannelError::InvalidChannelStatus),
+        };
 
         let closed_at_ms = ledger_timestamp_ms(&env)?;
         let refunded_deposit = channel.deposit;
 
-        channel.status = ChannelStatus::ExpiredRefunded;
+        channel.status = target_status;
         channel.closed_at_ms = closed_at_ms;
         env.storage().persistent().set(&key, &channel);
         bump_instance(&env);
@@ -822,14 +1234,26 @@ impl MppStreamChannel {
             token_client.transfer(&contract_addr, &channel.client, &refunded_deposit);
         }
 
-        ChannelExpiredRefunded {
-            channel_id,
-            client: channel.client.clone(),
-            provider: channel.provider.clone(),
-            refunded_deposit,
-            closed_at_ms,
+        if emit_fraud {
+            ChannelFraudRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                opml_job_id: channel.opml_job_id,
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
+        } else {
+            ChannelExpiredRefunded {
+                channel_id,
+                client: channel.client.clone(),
+                provider: channel.provider.clone(),
+                refunded_deposit,
+                closed_at_ms,
+            }
+            .publish(&env);
         }
-        .publish(&env);
 
         Ok(channel)
     }
@@ -976,6 +1400,7 @@ mod test {
         model_weights_root: BytesN<32>,
         honest_layer_hashes: AllocVec<BytesN<32>>,
         worker_layer_hashes: AllocVec<BytesN<32>>,
+        worker_trace_proofs: AllocVec<Vec<BytesN<32>>>,
         worker_trace_root: BytesN<32>,
         target_layer: u32,
         target_row: u32,
@@ -1103,6 +1528,10 @@ mod test {
             worker_layers.push(hw);
         }
         let trace_tree = SparseP2Tree::new(env, &ctx, TRACE_DEPTH, &trace_entries);
+        let mut worker_trace_proofs = AllocVec::with_capacity(DEEPSEEK_LAYERS as usize);
+        for l in 0..DEEPSEEK_LAYERS {
+            worker_trace_proofs.push(trace_tree.proof(env, l));
+        }
 
         let qx_u8: AllocVec<u8> = target_qx.iter().map(|&x| x as u8).collect();
         let w_u8: AllocVec<u8> = target_w.iter().map(|&x| x as u8).collect();
@@ -1111,6 +1540,7 @@ mod test {
             model_weights_root: w_tree.root(),
             honest_layer_hashes: honest_layers,
             worker_layer_hashes: worker_layers,
+            worker_trace_proofs,
             worker_trace_root: trace_tree.root(),
             target_layer,
             target_row,
@@ -1133,9 +1563,19 @@ mod test {
         (sk, pk)
     }
 
+    fn hex_lower(bytes: &[u8]) -> std::string::String {
+        let mut s = std::string::String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{:02x}", b);
+        }
+        s
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn sign_voucher(
         env: &Env,
+        ch_contract_id: &Address,
         sk: &SigningKey,
         channel_id: u64,
         voucher_seq: u64,
@@ -1144,8 +1584,13 @@ mod test {
         trace_root: &BytesN<32>,
         response_hash: &BytesN<32>,
     ) -> BytesN<64> {
-        let preimage = build_voucher_preimage(
+        let network_id = env.ledger().network_id().to_array();
+        let contract_id_32 = extract_contract_id_32(env, ch_contract_id)
+            .expect("valid contract address for voucher signing");
+        let preimage = build_voucher_preimage_with_domain(
             env,
+            &network_id,
+            &contract_id_32,
             channel_id,
             voucher_seq,
             cumulative_tokens,
@@ -1171,6 +1616,10 @@ mod test {
         (addr, token_client, asset_client)
     }
 
+    const JUDGE_CHALLENGE_WINDOW: u32 = 20;
+    const JUDGE_ROUND_TIMEOUT: u32 = 50;
+    const JUDGE_CHALLENGER_BOND: i128 = 10_0000000; // 10 XLM
+
     fn setup_env_with_judge_and_channel<'a>(
         env: &'a Env,
         weights_root: &BytesN<32>,
@@ -1187,10 +1636,19 @@ mod test {
     ) {
         let admin = Address::generate(env);
         let token_admin = Address::generate(env);
+        let (token_id, token_client, asset_client) = setup_sac(env, &token_admin);
 
-        let judge_id = env.register(OpmlJudge, ());
+        let judge_id = env.register(
+            OpmlJudge,
+            (
+                admin.clone(),
+                token_id.clone(),
+                JUDGE_CHALLENGE_WINDOW,
+                JUDGE_ROUND_TIMEOUT,
+                JUDGE_CHALLENGER_BOND,
+            ),
+        );
         let judge = RealOpmlJudgeClient::new(env, &judge_id);
-        judge.init(&admin);
         judge.register_model(
             &DEEPSEEK_MODEL_SLOT,
             &Bytes::from_slice(env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
@@ -1201,11 +1659,9 @@ mod test {
             &min_stake,
         );
 
-        let channel_id = env.register(MppStreamChannel, ());
+        let channel_id = env.register(MppStreamChannel, (admin.clone(), judge_id.clone()));
         let channel = MppStreamChannelClient::new(env, &channel_id);
-        channel.init(&admin, &judge_id);
 
-        let (token_id, token_client, asset_client) = setup_sac(env, &token_admin);
         (
             judge_id,
             judge,
@@ -1219,23 +1675,71 @@ mod test {
     }
 
     #[test]
-    fn voucher_preimage_exact_120_byte_big_endian_layout() {
+    fn voucher_preimage_exact_184_byte_v2_layout_and_testnet_vector() {
         let env = Env::default();
+        let testnet_passphrase = Bytes::from_slice(&env, b"Test SDF Network ; September 2015");
+        let testnet_network_id = env.crypto().sha256(&testnet_passphrase).to_array();
+        let testnet_contract = Address::from_string(&soroban_sdk::String::from_str(
+            &env,
+            "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+        ));
+        let contract_id_32 =
+            extract_contract_id_32(&env, &testnet_contract).expect("extract 32B contract hash");
+
+        // Reject non-contract account addresses (`ScAddress::Account`)
+        let account_addr = Address::from_string(&soroban_sdk::String::from_str(
+            &env,
+            "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+        ));
+        assert_eq!(
+            extract_contract_id_32(&env, &account_addr),
+            Err(ChannelError::InvalidContractAddress)
+        );
+
         let trace = BytesN::from_array(&env, &[0xAAu8; 32]);
         let resp = BytesN::from_array(&env, &[0x55u8; 32]);
 
-        let preimage = build_voucher_preimage(&env, 7, 42, 128, 25_600_000, &trace, &resp);
-        assert_eq!(preimage.len(), 120);
-        let mut raw = [0u8; 120];
+        let preimage = build_voucher_preimage_with_domain(
+            &env,
+            &testnet_network_id,
+            &contract_id_32,
+            7,
+            42,
+            128,
+            25_600_000,
+            &trace,
+            &resp,
+        );
+        assert_eq!(preimage.len(), 184);
+        let mut raw = [0u8; 184];
         preimage.copy_into_slice(&mut raw);
 
-        assert_eq!(&raw[0..16], b"BTSR_MPP_VOUCH_1");
-        assert_eq!(&raw[16..24], &7u64.to_be_bytes());
-        assert_eq!(&raw[24..32], &42u64.to_be_bytes());
-        assert_eq!(&raw[32..40], &128u64.to_be_bytes());
-        assert_eq!(&raw[40..56], &25_600_000i128.to_be_bytes());
-        assert_eq!(&raw[56..88], &[0xAAu8; 32]);
-        assert_eq!(&raw[88..120], &[0x55u8; 32]);
+        assert_eq!(&raw[0..16], b"BTSR_MPP_VOUCH_2");
+        assert_eq!(&raw[16..48], &testnet_network_id);
+        assert_eq!(&raw[48..80], &contract_id_32);
+        assert_eq!(&raw[80..88], &7u64.to_be_bytes());
+        assert_eq!(&raw[88..96], &42u64.to_be_bytes());
+        assert_eq!(&raw[96..104], &128u64.to_be_bytes());
+        assert_eq!(&raw[104..120], &25_600_000i128.to_be_bytes());
+        assert_eq!(&raw[120..152], &[0xAAu8; 32]);
+        assert_eq!(&raw[152..184], &[0x55u8; 32]);
+
+        // Verify ChannelTier XDR serialization (`ScVal::U32(0)` and `ScVal::U32(1)`)
+        let tier_a_xdr = ChannelTier::OpmlVerified.to_xdr(&env);
+        let tier_b_xdr = ChannelTier::UnverifiedRelay.to_xdr(&env);
+        let mut tier_a_raw = [0u8; 8];
+        let mut tier_b_raw = [0u8; 8];
+        assert_eq!(tier_a_xdr.len(), 8);
+        assert_eq!(tier_b_xdr.len(), 8);
+        tier_a_xdr.copy_into_slice(&mut tier_a_raw);
+        tier_b_xdr.copy_into_slice(&mut tier_b_raw);
+        // SCV_U32 = 3 (0x00000003), value = 0 or 1
+        assert_eq!(tier_a_raw, [0, 0, 0, 3, 0, 0, 0, 0]);
+        assert_eq!(tier_b_raw, [0, 0, 0, 3, 0, 0, 0, 1]);
+
+        std::println!("TESTNET_NETWORK_ID_HEX={}", hex_lower(&testnet_network_id));
+        std::println!("TESTNET_CONTRACT_ID_32_HEX={}", hex_lower(&contract_id_32));
+        std::println!("V2_PREIMAGE_184_HEX={}", hex_lower(&raw));
     }
 
     #[test]
@@ -1253,10 +1757,6 @@ mod test {
         assert_eq!(cfg.admin, admin);
         assert_eq!(cfg.opml_judge, judge_id);
         assert_eq!(ch_client.get_channel_count(), 0);
-        assert_eq!(
-            ch_client.try_init(&admin, &judge_id),
-            Err(Ok(ChannelError::AlreadyInitialized))
-        );
 
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
@@ -1322,6 +1822,7 @@ mod test {
         let amount_final: i128 = (tokens_final as i128) * price_per_token; // 36,000,000 stroops (3.6 XLM)
         let sig1 = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             channel_id,
             1,
@@ -1332,6 +1833,7 @@ mod test {
         );
         let sig2 = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             channel_id,
             2,
@@ -1463,7 +1965,9 @@ mod test {
         let deposit: i128 = 50_0000000;
         let price_per_token: i128 = 100_000;
         let challenge_window: u32 = 30;
+        let worker_stake: i128 = 200_0000000;
         asset.mint(&buyer, &(deposit * 2));
+        asset.mint(&provider, &(worker_stake * 2));
 
         // Channel 1: Pending job -> blocked during challenge window, settles cleanly at unlock_ledger
         let ch1 = ch_client.open_channel(
@@ -1488,13 +1992,14 @@ mod test {
             &prompt_hash,
             &response_hash,
             &trace_root,
-            &200_0000000,
+            &worker_stake,
         );
 
         let tokens: u64 = 120;
         let claimed_amount: i128 = (tokens as i128) * price_per_token; // 12,000,000 stroops
         let sig = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             ch1,
             5,
@@ -1537,7 +2042,8 @@ mod test {
         let settled1 = ch_client.settle_channel(&ch1);
         assert_eq!(settled1.status, ChannelStatus::SettledHonest);
         assert_eq!(settled1.closed_at_ms, 1_766_100_150_000);
-        assert_eq!(token.balance(&provider), claimed_amount);
+        // Provider still has worker_stake locked in judge + earned claimed_amount
+        assert_eq!(token.balance(&provider), worker_stake + claimed_amount);
         assert_eq!(token.balance(&buyer), (deposit * 2) - claimed_amount);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
@@ -1547,7 +2053,9 @@ mod test {
             Err(Ok(ChannelError::InvalidChannelStatus))
         );
 
-        // Channel 2: opml_judge::finalize_honest allows immediate settlement before challenge window expires
+        // Channel 2: Even when `opml_judge::finalize_honest` finalizes the job earlier than
+        // `channel.challenge_window_ledgers`, `settle_channel` MUST STILL enforce the channel's
+        // own challenge window (NEVER skip on `JobStatus::Finalized`).
         let ch2 = ch_client.open_channel(
             &buyer,
             &buyer_pk,
@@ -1556,7 +2064,7 @@ mod test {
             &DEEPSEEK_MODEL_SLOT,
             &deposit,
             &price_per_token,
-            &challenge_window,
+            &challenge_window, // 30 ledgers > JUDGE_CHALLENGE_WINDOW (20)
             &1_000,
         );
         let job2_id = judge.submit_inference(
@@ -1565,10 +2073,11 @@ mod test {
             &prompt_hash,
             &response_hash,
             &trace_root,
-            &200_0000000,
+            &worker_stake,
         );
         let sig2 = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             ch2,
             1,
@@ -1576,6 +2085,20 @@ mod test {
             50 * price_per_token,
             &trace_root,
             &response_hash,
+        );
+        // Reusing job1_id on ch2 must be rejected (1:1 job -> channel binding!)
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch2,
+                &1,
+                &50,
+                &(50 * price_per_token),
+                &trace_root,
+                &response_hash,
+                &sig2,
+                &job1_id,
+            ),
+            Err(Ok(ChannelError::JobAlreadyUsed))
         );
         ch_client.initiate_close(
             &ch2,
@@ -1587,10 +2110,22 @@ mod test {
             &sig2,
             &job2_id,
         );
+        // At ledger 530 + 20 = 550, opml_judge::finalize_honest succeeds (returns worker_stake)...
+        env.ledger().set_sequence_number(550);
         judge.finalize_honest(&job2_id);
+        // ...but ch2's own challenge_window (30 ledgers -> unlock at 560) STILL blocks early settle!
+        assert_eq!(
+            ch_client.try_settle_channel(&ch2),
+            Err(Ok(ChannelError::ChallengeWindowActive))
+        );
+        // At ledger 560, ch2 settles cleanly!
+        env.ledger().set_sequence_number(560);
         let settled2 = ch_client.settle_channel(&ch2);
         assert_eq!(settled2.status, ChannelStatus::SettledHonest);
-        assert_eq!(token.balance(&provider), claimed_amount + 50 * price_per_token);
+        assert_eq!(
+            token.balance(&provider),
+            worker_stake + claimed_amount + 50 * price_per_token
+        );
         assert_eq!(token.balance(&ch_contract_id), 0);
     }
 
@@ -1618,6 +2153,7 @@ mod test {
         let deposit: i128 = 50_0000000; // 50 XLM channel budget
         let price_per_token: i128 = 1_000_000; // 0.1 XLM / token
         asset.mint(&buyer, &buyer_initial);
+        asset.mint(&cheating_provider, &provider_bond);
 
         // 1. Buyer opens MPP channel for DeepSeek-R1-32B (Slot 2)
         let channel_id = ch_client.open_channel(
@@ -1658,6 +2194,7 @@ mod test {
         let claimed_amount: i128 = 25_0000000;
         let sig = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             channel_id,
             12,
@@ -1684,25 +2221,26 @@ mod test {
         let mut d = judge.open_dispute(&buyer, &job_id);
         assert_eq!((d.lo, d.hi), (0, 63));
 
-        // Even if the challenge window elapses while disputed, provider CANNOT withdraw!
-        env.ledger().set_sequence_number(1_500);
+        // Even if the channel challenge window (25 ledgers) elapses while disputed, provider CANNOT withdraw!
+        env.ledger().set_sequence_number(1_030);
         assert_eq!(
             ch_client.try_settle_channel(&channel_id),
             Err(Ok(ChannelError::DisputeInProgress))
         );
 
-        // 5. Full 6-round bisection [0..63] -> Layer 41
+        // 5. Full 6-round bisection [0..63] -> Layer 41 (with exact Merkle mid proofs)
         while d.lo < d.hi {
             let mid = (d.lo + d.hi) / 2;
             let mid_h = fx.worker_layer_hashes[mid as usize].clone();
-            let d_mid = judge.worker_commit_mid(&job_id, &mid_h);
+            let mid_pf = fx.worker_trace_proofs[mid as usize].clone();
+            let d_mid = judge.worker_commit_mid(&job_id, &mid_h, &mid_pf);
             assert!(d_mid.awaiting_challenger);
             let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
             d = judge.challenger_select_half(&job_id, &agrees);
         }
         assert_eq!((d.lo, d.hi, d.round), (fx.target_layer, fx.target_layer, 6));
 
-        // 6. Protocol 25 native Poseidon2 BN254 single-row INT8 fraud proof slashes provider bond!
+        // 6. Protocol 25 native Poseidon2 BN254 single-row INT8 fraud proof slashes real SAC provider bond!
         let verdict = judge.resolve_single_row_fraud(
             &job_id,
             &fx.target_layer,
@@ -1739,7 +2277,8 @@ mod test {
         assert_eq!(voided.status, ChannelStatus::VoidedFraudRefund);
         assert_eq!(voided.closed_at_ms, 1_766_200_300_000);
         assert_eq!(token.balance(&cheating_provider), 0);
-        assert_eq!(token.balance(&buyer), buyer_initial);
+        // Buyer recovered 100% of channel deposit + challenger bond + entire slashed provider bond!
+        assert_eq!(token.balance(&buyer), buyer_initial + provider_bond);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
         // Re-settling is impossible
@@ -1755,11 +2294,6 @@ mod test {
         env.mock_all_auths();
         env.ledger().set_sequence_number(2_000);
         env.ledger().set_timestamp(1_766_300_000);
-
-        // Check uninitialized contract rejects calls
-        let uninit_id = env.register(MppStreamChannel, ());
-        let uninit = MppStreamChannelClient::new(&env, &uninit_id);
-        assert_eq!(uninit.try_get_config(), Err(Ok(ChannelError::NotInitialized)));
 
         let weights_root = BytesN::from_array(&env, &[0x44u8; 32]);
         let (_judge_id, judge, ch_contract_id, ch_client, admin, token_id, token, asset) =
@@ -1783,6 +2317,24 @@ mod test {
         let (wrong_sk, _wrong_pk) = keypair_from_seed(&env, [0x6Bu8; 32]);
 
         asset.mint(&buyer, &500_0000000);
+        asset.mint(&provider, &500_0000000);
+        asset.mint(&other_worker, &500_0000000);
+
+        // Self-channel (client == provider) rejected!
+        assert_eq!(
+            ch_client.try_open_channel(
+                &buyer,
+                &buyer_pk,
+                &buyer,
+                &token_id,
+                &DEEPSEEK_MODEL_SLOT,
+                &10_0000000,
+                &100_000,
+                &20,
+                &100,
+            ),
+            Err(Ok(ChannelError::SelfChannelNotAllowed))
+        );
 
         // Invalid open_channel parameters
         assert_eq!(
@@ -1920,10 +2472,30 @@ mod test {
             &150_0000000,
         );
 
-        let valid_sig = sign_voucher(&env, &buyer_sk, ch1, 1, 10, 10 * price, &trace_r, &resp_h);
+        let valid_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
 
         // Bad Ed25519 signature (wrong key) aborts host verification
-        let wrong_key_sig = sign_voucher(&env, &wrong_sk, ch1, 1, 10, 10 * price, &trace_r, &resp_h);
+        let wrong_key_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &wrong_sk,
+            ch1,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
         assert!(ch_client
             .try_verify_voucher_readonly(
                 &ch1,
@@ -1965,8 +2537,17 @@ mod test {
             .is_err());
 
         // Overspend errors
-        let over_deposit_sig =
-            sign_voucher(&env, &buyer_sk, ch1, 1, 500, deposit + 1, &trace_r, &resp_h);
+        let over_deposit_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            500,
+            deposit + 1,
+            &trace_r,
+            &resp_h,
+        );
         assert_eq!(
             ch_client.try_initiate_close(
                 &ch1,
@@ -1981,8 +2562,17 @@ mod test {
             Err(Ok(ChannelError::AmountExceedsDeposit))
         );
 
-        let over_token_limit_sig =
-            sign_voucher(&env, &buyer_sk, ch1, 1, 5, 6 * price, &trace_r, &resp_h);
+        let over_token_limit_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            5,
+            6 * price,
+            &trace_r,
+            &resp_h,
+        );
         assert_eq!(
             ch_client.try_initiate_close(
                 &ch1,
@@ -1997,7 +2587,17 @@ mod test {
             Err(Ok(ChannelError::AmountExceedsTokenLimit))
         );
 
-        let neg_amt_sig = sign_voucher(&env, &buyer_sk, ch1, 1, 5, -1, &trace_r, &resp_h);
+        let neg_amt_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            5,
+            -1,
+            &trace_r,
+            &resp_h,
+        );
         assert_eq!(
             ch_client.try_initiate_close(
                 &ch1,
@@ -2055,6 +2655,7 @@ mod test {
 
         let mismatch_trace_sig = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             ch1,
             1,
@@ -2079,6 +2680,7 @@ mod test {
 
         let mismatch_resp_sig = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             ch1,
             1,
@@ -2164,7 +2766,17 @@ mod test {
             &20,
             &100,
         );
-        let sig_zero = sign_voucher(&env, &buyer_sk, ch2, 1, 0, 0, &trace_r, &resp_h);
+        let sig_zero = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch2,
+            1,
+            0,
+            0,
+            &trace_r,
+            &resp_h,
+        );
         let closed_zero = ch_client.cooperative_close(
             &ch2,
             &1,
@@ -2192,13 +2804,14 @@ mod test {
         env.cost_estimate().disable_resource_limits();
 
         let fx = build_deepseek32b_fixture(&env, 41, 2048, 88);
-        let (_judge_id, judge, _ch_contract_id, ch_client, _admin, token_id, _token, asset) =
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, _token, asset) =
             setup_env_with_judge_and_channel(&env, &fx.model_weights_root, 100_0000000);
 
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
         let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x7Eu8; 32]);
-        asset.mint(&buyer, &50_0000000);
+        asset.mint(&buyer, &60_0000000);
+        asset.mint(&provider, &200_0000000);
 
         let ch_id = ch_client.open_channel(
             &buyer,
@@ -2228,7 +2841,8 @@ mod test {
         while d.lo < d.hi {
             let mid = (d.lo + d.hi) / 2;
             let mid_h = fx.worker_layer_hashes[mid as usize].clone();
-            judge.worker_commit_mid(&job_id, &mid_h);
+            let mid_pf = fx.worker_trace_proofs[mid as usize].clone();
+            judge.worker_commit_mid(&job_id, &mid_h, &mid_pf);
             let agrees = mid_h == fx.honest_layer_hashes[mid as usize];
             d = judge.challenger_select_half(&job_id, &agrees);
         }
@@ -2250,6 +2864,7 @@ mod test {
 
         let sig = sign_voucher(
             &env,
+            &ch_contract_id,
             &buyer_sk,
             ch_id,
             1,
@@ -2270,6 +2885,236 @@ mod test {
                 &job_id,
             ),
             Err(Ok(ChannelError::JobAlreadySlashed))
+        );
+    }
+
+    #[test]
+    fn flow_d3_security_hardening_guards_and_stalled_dispute_recovery() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.cost_estimate().disable_resource_limits();
+        env.ledger().set_sequence_number(3_000);
+        env.ledger().set_timestamp(1_766_500_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x22u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x33u8; 32]);
+        let deposit: i128 = 30_0000000;
+        let price: i128 = 1_000_000;
+        asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &500_0000000);
+
+        let ch1 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &40, // expires at 3040
+        );
+
+        let prompt_h = BytesN::from_array(&env, &[0x11u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x22u8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x23u8; 32]);
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+
+        // 1. Interim zero-hash vouchers MUST be rejected by `initiate_close`
+        let zero_sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            5,
+            5 * price,
+            &zero32,
+            &zero32,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &(5 * price),
+                &zero32,
+                &zero32,
+                &zero_sig,
+                &1,
+            ),
+            Err(Ok(ChannelError::ZeroCommitmentNotAllowed))
+        );
+
+        // 2. Already-Finalized job MUST be rejected by `initiate_close`
+        let job_pre_fin = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        env.ledger().set_sequence_number(3_020);
+        judge.finalize_honest(&job_pre_fin);
+        let sig_fin = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch1,
+            1,
+            5,
+            5 * price,
+            &trace_r,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch1,
+                &1,
+                &5,
+                &(5 * price),
+                &trace_r,
+                &resp_h,
+                &sig_fin,
+                &job_pre_fin,
+            ),
+            Err(Ok(ChannelError::JobAlreadyFinalized))
+        );
+
+        // 3. Stalled worker dispute on ClosingPending channel -> recoverable via `emergency_refund`
+        //    once past expiry, unlock, and worker turn deadline!
+        let job_stall = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        ch_client.initiate_close(
+            &ch1,
+            &1,
+            &5,
+            &(5 * price),
+            &trace_r,
+            &resp_h,
+            &sig_fin,
+            &job_stall,
+        ); // close_initiated = 3020, unlock = 3040, expiry = 3040
+        judge.open_dispute(&buyer, &job_stall); // turn_deadline = 3020 + 50 = 3070
+
+        // Still within worker turn deadline (3070) -> emergency_refund blocked with DisputeInProgress
+        env.ledger().set_sequence_number(3_070);
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch1),
+            Err(Ok(ChannelError::DisputeInProgress))
+        );
+        // Past worker turn deadline (3071) -> emergency_refund refunds 100% of deposit!
+        env.ledger().set_sequence_number(3_071);
+        let buyer_bal_before = token.balance(&buyer);
+        let recovered = ch_client.emergency_refund(&ch1);
+        assert_eq!(recovered.status, ChannelStatus::VoidedFraudRefund);
+        assert_eq!(token.balance(&buyer), buyer_bal_before + deposit);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
+        // 4. Honest Pending ClosingPending channel past expiry CANNOT be stolen via emergency_refund;
+        //    also expired Open channel rejects top_up & initiate_close (`ChannelExpired`).
+        let ch2 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &25, // expires at 3096
+        );
+        let job_honest = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        let sig2 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch2,
+            1,
+            8,
+            8 * price,
+            &trace_r,
+            &resp_h,
+        );
+        ch_client.initiate_close(
+            &ch2,
+            &1,
+            &8,
+            &(8 * price),
+            &trace_r,
+            &resp_h,
+            &sig2,
+            &job_honest,
+        );
+        // Past expiry + unlock (3097): emergency_refund refuses to steal honest provider's payout!
+        env.ledger().set_sequence_number(3_097);
+        assert_eq!(
+            ch_client.try_emergency_refund(&ch2),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+        // Honest settle_channel works normally
+        let settled2 = ch_client.settle_channel(&ch2);
+        assert_eq!(settled2.status, ChannelStatus::SettledHonest);
+
+        // Open channel past expiry rejects top_up and initiate_close
+        let ch3 = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &10, // expires at 3107
+        );
+        env.ledger().set_sequence_number(3_107);
+        assert_eq!(
+            ch_client.try_top_up(&ch3, &5_0000000),
+            Err(Ok(ChannelError::ChannelExpired))
+        );
+        let sig3 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch3,
+            1,
+            1,
+            price,
+            &trace_r,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &ch3,
+                &1,
+                &1,
+                &price,
+                &trace_r,
+                &resp_h,
+                &sig3,
+                &job_honest,
+            ),
+            Err(Ok(ChannelError::ChannelExpired))
         );
     }
 
@@ -2298,19 +3143,29 @@ mod test {
         env.ledger().set_sequence_number(100);
         env.ledger().set_timestamp(1_766_400_000);
 
-        let judge_id = env.register(judge_wasm.as_slice(), ());
-        let judge = RealOpmlJudgeClient::new(&env, &judge_id);
-        let ch_contract_id = env.register(channel_wasm.as_slice(), ());
-        let ch_client = MppStreamChannelClient::new(&env, &ch_contract_id);
-
         let admin = Address::generate(&env);
         let token_admin = Address::generate(&env);
         let buyer = Address::generate(&env);
         let provider = Address::generate(&env);
         let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0xABu8; 32]);
+        let (token_id, token, asset) = setup_sac(&env, &token_admin);
+
+        let judge_id = env.register(
+            judge_wasm.as_slice(),
+            (
+                admin.clone(),
+                token_id.clone(),
+                JUDGE_CHALLENGE_WINDOW,
+                JUDGE_ROUND_TIMEOUT,
+                JUDGE_CHALLENGER_BOND,
+            ),
+        );
+        let judge = RealOpmlJudgeClient::new(&env, &judge_id);
+        let ch_contract_id =
+            env.register(channel_wasm.as_slice(), (admin.clone(), judge_id.clone()));
+        let ch_client = MppStreamChannelClient::new(&env, &ch_contract_id);
 
         let weights_root = BytesN::from_array(&env, &[0xCCu8; 32]);
-        judge.init(&admin);
         judge.register_model(
             &DEEPSEEK_MODEL_SLOT,
             &Bytes::from_slice(&env, b"deepseek-ai/DeepSeek-R1-Distill-Qwen-32B"),
@@ -2320,10 +3175,9 @@ mod test {
             &weights_root,
             &100_0000000,
         );
-        ch_client.init(&admin, &judge_id);
 
-        let (token_id, token, asset) = setup_sac(&env, &token_admin);
         asset.mint(&buyer, &200_0000000);
+        asset.mint(&provider, &200_0000000);
 
         let deposit: i128 = 50_0000000;
         let price: i128 = 200_000;
@@ -2356,7 +3210,17 @@ mod test {
             &200_0000000,
         );
 
-        let sig = sign_voucher(&env, &buyer_sk, ch_id, 1, 100, 100 * price, &trace_r, &resp_h);
+        let sig = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch_id,
+            1,
+            100,
+            100 * price,
+            &trace_r,
+            &resp_h,
+        );
 
         // 2. Measure `verify_voucher_readonly` (120-byte BE preimage + Ed25519 verify)
         env.cost_estimate().budget().reset_unlimited();
@@ -2411,7 +3275,17 @@ mod test {
             &20,
             &500,
         );
-        let sig2 = sign_voucher(&env, &buyer_sk, ch2, 1, 75, 75 * price, &trace_r, &resp_h);
+        let sig2 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch2,
+            1,
+            75,
+            75 * price,
+            &trace_r,
+            &resp_h,
+        );
         env.cost_estimate().budget().reset_unlimited();
         ch_client.top_up(&ch2, &10_0000000);
         let top_up_cpu = env.cost_estimate().budget().cpu_instruction_cost();
@@ -2444,6 +3318,57 @@ mod test {
         assert_eq!(exp.status, ChannelStatus::ExpiredRefunded);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
+        // 7. Measure Tier B `open_relay_channel`, `initiate_relay_close`, and Tier B `settle_channel`
+        env.cost_estimate().budget().reset_unlimited();
+        let ch4 = ch_client.open_relay_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &deposit,
+            &price,
+            &999,
+            &20,
+            &500,
+        );
+        let open_relay_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let open_relay_mem = env.cost_estimate().budget().memory_bytes_cost();
+
+        let zero_trace = BytesN::from_array(&env, &[0u8; 32]);
+        let sig4 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch4,
+            1,
+            60,
+            60 * price,
+            &zero_trace,
+            &resp_h,
+        );
+        env.cost_estimate().budget().reset_unlimited();
+        let relay_closing = ch_client.initiate_relay_close(
+            &ch4,
+            &1,
+            &60,
+            &(60 * price),
+            &zero_trace,
+            &resp_h,
+            &sig4,
+        );
+        let init_relay_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let init_relay_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(relay_closing.status, ChannelStatus::ClosingPending);
+        assert_eq!(relay_closing.tier, ChannelTier::UnverifiedRelay);
+
+        env.ledger().set_sequence_number(env.ledger().sequence() + 20);
+        env.cost_estimate().budget().reset_unlimited();
+        let relay_settled = ch_client.settle_channel(&ch4);
+        let settle_relay_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let settle_relay_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(relay_settled.status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&ch_contract_id), 0);
+
         std::println!(
             "=== REAL SOROBAN WASMI METERING: mpp_stream_channel.wasm ({} B) + opml_judge.wasm ({} B) ===",
             channel_wasm.len(),
@@ -2454,6 +3379,12 @@ mod test {
             open_cpu,
             (open_cpu as f64 / 100_000_000.0) * 100.0,
             open_mem
+        );
+        std::println!(
+            "[WASMI] open_relay_channel      | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            open_relay_cpu,
+            (open_relay_cpu as f64 / 100_000_000.0) * 100.0,
+            open_relay_mem
         );
         std::println!(
             "[WASMI] top_up                  | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
@@ -2474,10 +3405,22 @@ mod test {
             initiate_mem
         );
         std::println!(
-            "[WASMI] settle_channel          | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            "[WASMI] initiate_relay_close    | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            init_relay_cpu,
+            (init_relay_cpu as f64 / 100_000_000.0) * 100.0,
+            init_relay_mem
+        );
+        std::println!(
+            "[WASMI] settle_channel (Tier A) | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
             settle_cpu,
             (settle_cpu as f64 / 100_000_000.0) * 100.0,
             settle_mem
+        );
+        std::println!(
+            "[WASMI] settle_channel (Tier B) | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            settle_relay_cpu,
+            (settle_relay_cpu as f64 / 100_000_000.0) * 100.0,
+            settle_relay_mem
         );
         std::println!(
             "[WASMI] cooperative_close       | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
@@ -2493,11 +3436,504 @@ mod test {
         );
 
         assert!(open_cpu < 100_000_000);
+        assert!(open_relay_cpu < 100_000_000);
         assert!(top_up_cpu < 100_000_000);
         assert!(verify_cpu < 100_000_000);
         assert!(initiate_cpu < 100_000_000);
+        assert!(init_relay_cpu < 100_000_000);
         assert!(settle_cpu < 100_000_000);
+        assert!(settle_relay_cpu < 100_000_000);
         assert!(coop_cpu < 100_000_000);
         assert!(refund_cpu < 100_000_000);
+    }
+
+    #[test]
+    fn flow_f_v2_cross_contract_and_cross_network_voucher_replay_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(500);
+        env.ledger().set_timestamp(1_766_600_000);
+
+        // Set explicit Network A (Stellar Testnet network_id)
+        let net_a = env
+            .crypto()
+            .sha256(&Bytes::from_slice(&env, b"Test SDF Network ; September 2015"))
+            .to_array();
+        let net_b = env
+            .crypto()
+            .sha256(&Bytes::from_slice(
+                &env,
+                b"Public Global Stellar Network ; September 2015",
+            ))
+            .to_array();
+        env.ledger().set_network_id(net_a);
+
+        let weights_root = BytesN::from_array(&env, &[0x55u8; 32]);
+        let (judge_id, _judge, ch_contract_a, client_a, admin, token_id, _token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        // Deploy a second independent channel contract instance (Contract B) on the same network
+        let ch_contract_b = env.register(MppStreamChannel, (admin.clone(), judge_id.clone()));
+        let client_b = MppStreamChannelClient::new(&env, &ch_contract_b);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0xD1u8; 32]);
+        asset.mint(&buyer, &200_0000000);
+
+        let deposit: i128 = 20_0000000;
+        let price: i128 = 100_000;
+        let ch_a = client_a.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &500,
+        );
+        let ch_b = client_b.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &500,
+        );
+        assert_eq!(ch_a, 1);
+        assert_eq!(ch_b, 1); // Same channel_id = 1, same keypair, different contract!
+
+        let trace_r = BytesN::from_array(&env, &[0xAAu8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0xBBu8; 32]);
+
+        // Verify `build_voucher_preimage` inside contract context matches explicit domain helper
+        let in_ctx = env.as_contract(&ch_contract_a, || {
+            build_voucher_preimage(&env, ch_a, 1, 10, 10 * price, &trace_r, &resp_h).unwrap()
+        });
+        let contract_a_32 = extract_contract_id_32(&env, &ch_contract_a).unwrap();
+        let explicit = build_voucher_preimage_with_domain(
+            &env,
+            &net_a,
+            &contract_a_32,
+            ch_a,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
+        assert_eq!(in_ctx, explicit);
+
+        // Voucher signed for (Network A, Contract A, channel_id=1)
+        let sig_for_a = sign_voucher(
+            &env,
+            &ch_contract_a,
+            &buyer_sk,
+            1,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
+
+        // 1. Valid on (Network A, Contract A)
+        assert!(client_a.verify_voucher_readonly(
+            &1,
+            &1,
+            &10,
+            &(10 * price),
+            &trace_r,
+            &resp_h,
+            &sig_for_a,
+        ));
+
+        // 2. Cross-contract replay on (Network A, Contract B) MUST FAIL!
+        assert!(client_b
+            .try_verify_voucher_readonly(&1, &1, &10, &(10 * price), &trace_r, &resp_h, &sig_for_a)
+            .is_err());
+        assert!(client_b
+            .try_cooperative_close(&1, &1, &10, &(10 * price), &trace_r, &resp_h, &sig_for_a)
+            .is_err());
+
+        // 3. Cross-network replay on (Network B, Contract A) MUST FAIL!
+        env.ledger().set_network_id(net_b);
+        assert!(client_a
+            .try_verify_voucher_readonly(&1, &1, &10, &(10 * price), &trace_r, &resp_h, &sig_for_a)
+            .is_err());
+        assert!(client_a
+            .try_cooperative_close(&1, &1, &10, &(10 * price), &trace_r, &resp_h, &sig_for_a)
+            .is_err());
+
+        // Re-signing under Network B succeeds on (Network B, Contract A)
+        let sig_for_a_net_b = sign_voucher(
+            &env,
+            &ch_contract_a,
+            &buyer_sk,
+            1,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
+        assert!(client_a.verify_voucher_readonly(
+            &1,
+            &1,
+            &10,
+            &(10 * price),
+            &trace_r,
+            &resp_h,
+            &sig_for_a_net_b,
+        ));
+    }
+
+    #[test]
+    fn flow_g_tier_b_unverified_relay_and_cooperative_close_on_closing_pending() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(4_000);
+        env.ledger().set_timestamp(1_766_700_000);
+
+        let weights_root = BytesN::from_array(&env, &[0x66u8; 32]);
+        let (_judge_id, judge, ch_contract_id, ch_client, _admin, token_id, token, asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+
+        let buyer = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0xE2u8; 32]);
+        asset.mint(&buyer, &300_0000000);
+        asset.mint(&provider, &300_0000000);
+
+        let deposit: i128 = 30_0000000;
+        let price: i128 = 500_000;
+        let zero32 = BytesN::from_array(&env, &[0u8; 32]);
+        let prompt_h = BytesN::from_array(&env, &[0x31u8; 32]);
+        let resp_h = BytesN::from_array(&env, &[0x32u8; 32]);
+        let trace_r = BytesN::from_array(&env, &[0x33u8; 32]);
+
+        // 1. Tier B `open_relay_channel` succeeds even for unregistered `model_slot = 777`
+        //    and enforces self-channel / deposit / price / window checks.
+        assert_eq!(
+            ch_client.try_open_relay_channel(
+                &buyer, &buyer_pk, &buyer, &token_id, &deposit, &price, &777, &20, &100,
+            ),
+            Err(Ok(ChannelError::SelfChannelNotAllowed))
+        );
+        assert_eq!(
+            ch_client.try_open_relay_channel(
+                &buyer, &buyer_pk, &provider, &token_id, &0, &price, &777, &20, &100,
+            ),
+            Err(Ok(ChannelError::InvalidDeposit))
+        );
+        assert_eq!(
+            ch_client.try_open_relay_channel(
+                &buyer, &buyer_pk, &provider, &token_id, &deposit, &0, &777, &20, &100,
+            ),
+            Err(Ok(ChannelError::InvalidPrice))
+        );
+        assert_eq!(
+            ch_client.try_open_relay_channel(
+                &buyer, &buyer_pk, &provider, &token_id, &deposit, &price, &777, &0, &100,
+            ),
+            Err(Ok(ChannelError::InvalidWindow))
+        );
+
+        let relay_ch = ch_client.open_relay_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &deposit,
+            &price,
+            &777,
+            &20,
+            &50, // expiry = 4050
+        );
+        let relay_rec = ch_client.get_channel(&relay_ch);
+        assert_eq!(relay_rec.tier, ChannelTier::UnverifiedRelay);
+        assert_eq!(relay_rec.model_slot, 777);
+        assert_eq!(relay_rec.status, ChannelStatus::Open);
+
+        // Open a Tier A channel to verify strict cross-tier rejection
+        let opml_ch = ch_client.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &deposit,
+            &price,
+            &20,
+            &100, // expiry = 4100
+        );
+        assert_eq!(ch_client.get_channel(&opml_ch).tier, ChannelTier::OpmlVerified);
+
+        // 2. Strict tier cross-guards:
+        //    - `initiate_close` rejects Tier B (`UnverifiedRelay`) with `InvalidChannelTier`
+        //    - `initiate_relay_close` rejects Tier A (`OpmlVerified`) with `InvalidChannelTier`
+        let sig_relay = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            relay_ch,
+            1,
+            10,
+            10 * price,
+            &zero32,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_close(
+                &relay_ch,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &sig_relay,
+                &1,
+            ),
+            Err(Ok(ChannelError::InvalidChannelTier))
+        );
+
+        let sig_opml = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            opml_ch,
+            1,
+            10,
+            10 * price,
+            &trace_r,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_initiate_relay_close(
+                &opml_ch,
+                &1,
+                &10,
+                &(10 * price),
+                &trace_r,
+                &resp_h,
+                &sig_opml,
+            ),
+            Err(Ok(ChannelError::InvalidChannelTier))
+        );
+
+        // 3. `initiate_relay_close` rejects all-zero `response_hash`
+        let sig_zero_resp = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            relay_ch,
+            1,
+            10,
+            10 * price,
+            &zero32,
+            &zero32,
+        );
+        assert_eq!(
+            ch_client.try_initiate_relay_close(
+                &relay_ch,
+                &1,
+                &10,
+                &(10 * price),
+                &zero32,
+                &zero32,
+                &sig_zero_resp,
+            ),
+            Err(Ok(ChannelError::ZeroCommitmentNotAllowed))
+        );
+
+        // 4. `initiate_relay_close` succeeds on Tier B with all-zero `trace_root` & non-zero `response_hash`
+        let relay_pending = ch_client.initiate_relay_close(
+            &relay_ch,
+            &1,
+            &10,
+            &(10 * price),
+            &zero32,
+            &resp_h,
+            &sig_relay,
+        );
+        assert_eq!(relay_pending.status, ChannelStatus::ClosingPending);
+        assert_eq!(relay_pending.opml_job_id, 0);
+        assert_eq!(relay_pending.close_initiated_ledger, 4_000);
+
+        // Blocked before unlock_ledger (4020)
+        env.ledger().set_sequence_number(4_019);
+        assert_eq!(
+            ch_client.try_settle_channel(&relay_ch),
+            Err(Ok(ChannelError::ChallengeWindowActive))
+        );
+        assert_eq!(
+            ch_client.try_emergency_refund(&relay_ch),
+            Err(Ok(ChannelError::ChannelNotExpired))
+        );
+
+        // Even past BOTH expiry (4050) and unlock (4020), `emergency_refund` MUST NOT hijack an
+        // honest settleable Tier B payout!
+        env.ledger().set_sequence_number(4_055);
+        assert_eq!(
+            ch_client.try_emergency_refund(&relay_ch),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+
+        // Permissionless `settle_channel` settles Tier B directly without calling `opml-judge`!
+        let provider_before = token.balance(&provider);
+        let buyer_before = token.balance(&buyer);
+        let relay_settled = ch_client.settle_channel(&relay_ch);
+        assert_eq!(relay_settled.status, ChannelStatus::SettledHonest);
+        assert_eq!(relay_settled.opml_job_id, 0);
+        assert_eq!(token.balance(&provider), provider_before + 10 * price);
+        assert_eq!(token.balance(&buyer), buyer_before + (deposit - 10 * price));
+
+        // 5. `cooperative_close` succeeds on `ClosingPending` (Tier B) with SAME voucher_seq (early settle!)
+        let relay_ch2 = ch_client.open_relay_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &deposit,
+            &price,
+            &778,
+            &20,
+            &100,
+        );
+        let sig_r2_seq3 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            relay_ch2,
+            3,
+            12,
+            12 * price,
+            &zero32,
+            &resp_h,
+        );
+        ch_client.initiate_relay_close(
+            &relay_ch2,
+            &3,
+            &12,
+            &(12 * price),
+            &zero32,
+            &resp_h,
+            &sig_r2_seq3,
+        );
+        // Stale seq 2 (< 3) rejected even on cooperative_close
+        let sig_r2_seq2 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            relay_ch2,
+            2,
+            8,
+            8 * price,
+            &zero32,
+            &resp_h,
+        );
+        assert_eq!(
+            ch_client.try_cooperative_close(
+                &relay_ch2,
+                &2,
+                &8,
+                &(8 * price),
+                &zero32,
+                &resp_h,
+                &sig_r2_seq2,
+            ),
+            Err(Ok(ChannelError::InvalidVoucherSeq))
+        );
+        // Same seq 3 settles immediately during the challenge window!
+        let p_before = token.balance(&provider);
+        let b_before = token.balance(&buyer);
+        let coop_relay = ch_client.cooperative_close(
+            &relay_ch2,
+            &3,
+            &12,
+            &(12 * price),
+            &zero32,
+            &resp_h,
+            &sig_r2_seq3,
+        );
+        assert_eq!(coop_relay.status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&provider), p_before + 12 * price);
+        assert_eq!(token.balance(&buyer), b_before + (deposit - 12 * price));
+        assert_eq!(
+            ch_client.try_settle_channel(&relay_ch2),
+            Err(Ok(ChannelError::InvalidChannelStatus))
+        );
+
+        // 6. `cooperative_close` also succeeds on `ClosingPending` (Tier A) with a HIGHER voucher_seq!
+        let job_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt_h,
+            &resp_h,
+            &trace_r,
+            &150_0000000,
+        );
+        ch_client.initiate_close(
+            &opml_ch,
+            &1,
+            &10,
+            &(10 * price),
+            &trace_r,
+            &resp_h,
+            &sig_opml,
+            &job_id,
+        );
+        let sig_opml_seq2 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            opml_ch,
+            2,
+            15,
+            15 * price,
+            &trace_r,
+            &resp_h,
+        );
+        let p_before2 = token.balance(&provider);
+        let b_before2 = token.balance(&buyer);
+        let coop_opml = ch_client.cooperative_close(
+            &opml_ch,
+            &2,
+            &15,
+            &(15 * price),
+            &trace_r,
+            &resp_h,
+            &sig_opml_seq2,
+        );
+        assert_eq!(coop_opml.status, ChannelStatus::SettledHonest);
+        assert_eq!(coop_opml.voucher_seq, 2);
+        assert_eq!(coop_opml.claimed_tokens, 15);
+        assert_eq!(coop_opml.opml_job_id, job_id);
+        assert_eq!(token.balance(&provider), p_before2 + 15 * price);
+        assert_eq!(token.balance(&buyer), b_before2 + (deposit - 15 * price));
+
+        // 7. Expired `Open` Tier B relay channel still recovers 100% via `emergency_refund`!
+        let relay_exp = ch_client.open_relay_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &deposit,
+            &price,
+            &779,
+            &20,
+            &10,
+        );
+        env.ledger().set_sequence_number(env.ledger().sequence() + 10);
+        let b_before3 = token.balance(&buyer);
+        let refunded = ch_client.emergency_refund(&relay_exp);
+        assert_eq!(refunded.status, ChannelStatus::ExpiredRefunded);
+        assert_eq!(token.balance(&buyer), b_before3 + deposit);
+        assert_eq!(token.balance(&ch_contract_id), 0);
     }
 }

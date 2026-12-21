@@ -1,13 +1,7 @@
-import { Keypair, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
-import {
-  getAddress as freighterGetAddress,
-  getNetwork as freighterGetNetwork,
-  isConnected as freighterIsConnected,
-  requestAccess as freighterRequestAccess,
-  signTransaction as freighterSignTransaction,
-} from "@stellar/freighter-api";
-import { formatBalanceXlm } from "../config/contracts";
+import type { Keypair } from "@stellar/stellar-sdk";
+import { DEFAULT_NETWORK_PASSPHRASE, formatBalanceXlm } from "../config/contracts";
 import type { ContractConfig, WalletSigner } from "../types/soroban";
+import { loadFreighterApi, loadStellarSdk } from "./stellarSdk";
 
 const SESSION_SECRET_STORAGE_KEY = "bitsoroban_testnet_session_secret_v1";
 const PROVIDER_DEMO_SECRET_STORAGE_KEY =
@@ -15,111 +9,242 @@ const PROVIDER_DEMO_SECRET_STORAGE_KEY =
 const VARIAL_VOUCHER_SECRET_STORAGE_KEY =
   "bitsoroban_varial_voucher_session_secret_v1";
 
-export function getOrCreateSessionKeypair(): Keypair {
-  try {
-    const existing = window.localStorage.getItem(SESSION_SECRET_STORAGE_KEY);
-    if (existing) {
-      return Keypair.fromSecret(existing);
-    }
-  } catch {
-    // Regenerate cleanly if invalid or inaccessible
-  }
+const KEY_DB_NAME = "starcast.keys";
+const KEY_STORE_NAME = "keys";
+const WRAP_KEY_ID = "wrap";
+const ENC_PREFIX = "enc.v1.";
 
-  const kp = Keypair.random();
-  try {
-    window.localStorage.setItem(SESSION_SECRET_STORAGE_KEY, kp.secret());
-  } catch {
-    // Memory-only fallback
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+let memorySessionKeypair: Keypair | null = null;
+let memoryProviderKeypair: Keypair | null = null;
+let memoryVarialVoucherKeypair: Keypair | null = null;
+
+function bytesToBase64(data: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < data.length; i += 16384) {
+    out += String.fromCharCode(...data.subarray(i, i + 16384));
   }
-  return kp;
+  return btoa(out);
 }
 
-export function regenerateSessionKeypair(): Keypair {
-  const kp = Keypair.random();
-  try {
-    window.localStorage.setItem(SESSION_SECRET_STORAGE_KEY, kp.secret());
-  } catch {
-    // Ignore
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function idbRequest<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getOrCreateWrapKey(): Promise<CryptoKey> {
+  if (typeof indexedDB === "undefined" || !globalThis.crypto?.subtle) {
+    throw new Error("Encrypted browser key storage unavailable.");
   }
+  const open = indexedDB.open(KEY_DB_NAME, 1);
+  open.onupgradeneeded = () => {
+    if (!open.result.objectStoreNames.contains(KEY_STORE_NAME)) {
+      open.result.createObjectStore(KEY_STORE_NAME);
+    }
+  };
+  const db = await idbRequest(open);
+  try {
+    const candidate = await crypto.subtle.generateKey(
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+    const store = db.transaction(KEY_STORE_NAME, "readwrite").objectStore(KEY_STORE_NAME);
+    const existing = await idbRequest<CryptoKey | undefined>(store.get(WRAP_KEY_ID));
+    if (existing) return existing;
+    await idbRequest(store.add(candidate, WRAP_KEY_ID));
+    return candidate;
+  } finally {
+    db.close();
+  }
+}
+
+async function sealSecret(secret: string, scope: string, wrapKey: CryptoKey): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: textEncoder.encode(scope) },
+    wrapKey,
+    textEncoder.encode(secret),
+  );
+  return `${ENC_PREFIX}${bytesToBase64(iv)}.${bytesToBase64(new Uint8Array(cipher))}`;
+}
+
+async function unsealSecret(blob: string, scope: string, wrapKey: CryptoKey): Promise<string> {
+  if (!blob.startsWith(ENC_PREFIX)) {
+    throw new Error("Not an encrypted key payload");
+  }
+  const body = blob.slice(ENC_PREFIX.length);
+  const dot = body.indexOf(".");
+  if (dot <= 0) throw new Error("Malformed encrypted key payload");
+  const iv = base64ToBytes(body.slice(0, dot));
+  const data = base64ToBytes(body.slice(dot + 1));
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv, additionalData: textEncoder.encode(scope) },
+    wrapKey,
+    data,
+  );
+  return textDecoder.decode(plain);
+}
+
+async function loadOrCreateEncryptedKeypair(storageKey: string): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
+  let raw: string | null = null;
+  try {
+    raw = window.localStorage.getItem(storageKey);
+  } catch {
+    raw = null;
+  }
+
+  let wrapKey: CryptoKey | null = null;
+  try {
+    wrapKey = await getOrCreateWrapKey();
+  } catch {
+    wrapKey = null;
+  }
+
+  if (raw && wrapKey) {
+    if (raw.startsWith(ENC_PREFIX)) {
+      try {
+        const secret = await unsealSecret(raw, storageKey, wrapKey);
+        return Keypair.fromSecret(secret);
+      } catch {
+        // Key/ciphertext mismatch or corruption — rotate cleanly below.
+      }
+    } else {
+      // One-time migration from legacy plaintext S... seed -> encrypted ciphertext.
+      try {
+        const migrated = Keypair.fromSecret(raw);
+        const sealed = await sealSecret(migrated.secret(), storageKey, wrapKey);
+        try {
+          window.localStorage.setItem(storageKey, sealed);
+        } catch {
+          // Ignore storage quota errors
+        }
+        return migrated;
+      } catch {
+        // Invalid legacy value — regenerate below.
+      }
+    }
+  }
+
+  const fresh = Keypair.random();
+  if (wrapKey) {
+    try {
+      const sealed = await sealSecret(fresh.secret(), storageKey, wrapKey);
+      window.localStorage.setItem(storageKey, sealed);
+    } catch {
+      // Memory-only fallback; never write raw secrets to Web Storage.
+    }
+  }
+  return fresh;
+}
+
+async function rotateEncryptedKeypair(storageKey: string): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
+  const fresh = Keypair.random();
+  try {
+    const wrapKey = await getOrCreateWrapKey();
+    const sealed = await sealSecret(fresh.secret(), storageKey, wrapKey);
+    window.localStorage.setItem(storageKey, sealed);
+  } catch {
+    try {
+      window.localStorage.removeItem(storageKey);
+    } catch {
+      // Ignore
+    }
+  }
+  return fresh;
+}
+
+/**
+ * Initializes the browser session and demo provider keypairs using a non-extractable
+ * WebCrypto AES-GCM wrapping key in IndexedDB (never storing raw `S...` seeds in Web Storage).
+ * Also purges any legacy plaintext Freighter voucher secret from `sessionStorage`.
+ */
+export async function initBrowserKeypairs(): Promise<{
+  session: Keypair;
+  provider: Keypair;
+  voucher: Keypair;
+}> {
+  try {
+    window.sessionStorage.removeItem(VARIAL_VOUCHER_SECRET_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage modes
+  }
+  const [{ Keypair }, [session, provider]] = await Promise.all([
+    loadStellarSdk(),
+    Promise.all([
+      loadOrCreateEncryptedKeypair(SESSION_SECRET_STORAGE_KEY),
+      loadOrCreateEncryptedKeypair(PROVIDER_DEMO_SECRET_STORAGE_KEY),
+    ]),
+  ]);
+  memorySessionKeypair = session;
+  memoryProviderKeypair = provider;
+  if (!memoryVarialVoucherKeypair) {
+    memoryVarialVoucherKeypair = Keypair.random();
+  }
+  const voucher = memoryVarialVoucherKeypair;
+  return { session, provider, voucher };
+}
+
+export function getOrCreateSessionKeypair(): Keypair {
+  if (!memorySessionKeypair) {
+    throw new Error("Session keypair requested before initBrowserKeypairs() completed.");
+  }
+  return memorySessionKeypair;
+}
+
+export async function rotateSessionKeypair(): Promise<Keypair> {
+  const kp = await rotateEncryptedKeypair(SESSION_SECRET_STORAGE_KEY);
+  memorySessionKeypair = kp;
   return kp;
 }
 
 /**
  * Ephemeral Ed25519 Voucher Keypair bound as `client_ed25519_pk` when a user connects via
- * Varial (Freighter). Lets Varial users authorize `open_channel` ONCE and then stream 100+
- * tokens with zero-popup, zero-gas off-chain Ed25519 vouchers.
+ * Varial (Freighter). Held strictly in JS memory (never written to sessionStorage/localStorage)
+ * so XSS/tab-duplication cannot exfiltrate or clone Freighter voucher signing material.
  */
 export function getOrCreateVarialVoucherKeypair(): Keypair {
-  try {
-    const existing = window.sessionStorage.getItem(
-      VARIAL_VOUCHER_SECRET_STORAGE_KEY,
-    );
-    if (existing) {
-      return Keypair.fromSecret(existing);
-    }
-  } catch {
-    // Regenerate cleanly
+  if (!memoryVarialVoucherKeypair) {
+    throw new Error("Voucher keypair requested before initBrowserKeypairs() completed.");
   }
-
-  const kp = Keypair.random();
-  try {
-    window.sessionStorage.setItem(
-      VARIAL_VOUCHER_SECRET_STORAGE_KEY,
-      kp.secret(),
-    );
-  } catch {
-    // Memory-only fallback
-  }
-  return kp;
+  return memoryVarialVoucherKeypair;
 }
 
-export function regenerateVarialVoucherKeypair(): Keypair {
-  const kp = Keypair.random();
-  try {
-    window.sessionStorage.setItem(
-      VARIAL_VOUCHER_SECRET_STORAGE_KEY,
-      kp.secret(),
-    );
-  } catch {
-    // Ignore
-  }
-  return kp;
+export async function regenerateVarialVoucherKeypair(): Promise<Keypair> {
+  const { Keypair } = await loadStellarSdk();
+  memoryVarialVoucherKeypair = Keypair.random();
+  return memoryVarialVoucherKeypair;
 }
 
 /**
  * Ephemeral Testnet Provider Demo Keypair (funded automatically via Friendbot).
  * Enables live end-to-end execution of `open_channel` (buyer), `submit_inference` +
- * `initiate_close` (provider), 6-round Poseidon2 bisection, and `settle_channel`
+ * `initiate_close` (provider), 5/6-round Poseidon2 bisection, and `settle_channel`
  * directly from the browser with zero server-held private keys.
  */
 export function getOrCreateProviderDemoKeypair(): Keypair {
-  try {
-    const existing = window.localStorage.getItem(
-      PROVIDER_DEMO_SECRET_STORAGE_KEY,
-    );
-    if (existing) {
-      return Keypair.fromSecret(existing);
-    }
-  } catch {
-    // Regenerate cleanly
+  if (!memoryProviderKeypair) {
+    throw new Error("Provider demo keypair requested before initBrowserKeypairs() completed.");
   }
-
-  const kp = Keypair.random();
-  try {
-    window.localStorage.setItem(PROVIDER_DEMO_SECRET_STORAGE_KEY, kp.secret());
-  } catch {
-    // Memory-only fallback
-  }
-  return kp;
+  return memoryProviderKeypair;
 }
 
-export function regenerateProviderDemoKeypair(): Keypair {
-  const kp = Keypair.random();
-  try {
-    window.localStorage.setItem(PROVIDER_DEMO_SECRET_STORAGE_KEY, kp.secret());
-  } catch {
-    // Ignore
-  }
+export async function regenerateProviderDemoKeypair(): Promise<Keypair> {
+  const kp = await rotateEncryptedKeypair(PROVIDER_DEMO_SECRET_STORAGE_KEY);
+  memoryProviderKeypair = kp;
   return kp;
 }
 
@@ -133,6 +258,7 @@ export async function fetchAccountBalance(
   address: string,
   rpcUrl: string,
 ): Promise<BalanceQueryResult> {
+  const { rpc } = await loadStellarSdk();
   const server = new rpc.Server(rpcUrl);
   try {
     const entry = await server.getAccountEntry(address);
@@ -192,6 +318,10 @@ export function createSessionSigner(keypair: Keypair): WalletSigner {
     mode: "session",
     address: keypair.publicKey(),
     signTransactionXdr: async (txXdr: string, networkPassphrase: string) => {
+      if (networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
+        throw new Error("Refusing to sign with browser session key outside Stellar Testnet.");
+      }
+      const { TransactionBuilder } = await loadStellarSdk();
       const tx = TransactionBuilder.fromXDR(txXdr, networkPassphrase);
       tx.sign(keypair);
       return tx.toXDR();
@@ -199,9 +329,35 @@ export function createSessionSigner(keypair: Keypair): WalletSigner {
   };
 }
 
+export async function verifyFreighterStatus(
+  expectedAddress: string,
+  expectedPassphrase: string,
+): Promise<{
+  connected: boolean;
+  addressMatch: boolean;
+  networkMatch: boolean;
+  network: string | null;
+}> {
+  const connected = await detectFreighter();
+  if (!connected) {
+    return { connected: false, addressMatch: false, networkMatch: false, network: null };
+  }
+  try {
+    const freighter = await loadFreighterApi();
+    const [addrRes, net] = await Promise.all([freighter.getAddress(), freighter.getNetwork()]);
+    const network = net.network || null;
+    const networkMatch = net.networkPassphrase === expectedPassphrase;
+    const addressMatch = Boolean(addrRes.address && addrRes.address === expectedAddress);
+    return { connected: true, addressMatch, networkMatch, network };
+  } catch {
+    return { connected: true, addressMatch: false, networkMatch: false, network: null };
+  }
+}
+
 export async function detectFreighter(): Promise<boolean> {
   try {
-    const res = await freighterIsConnected();
+    const freighter = await loadFreighterApi();
+    const res = await freighter.isConnected();
     return Boolean(res?.isConnected && !res?.error);
   } catch {
     return false;
@@ -220,7 +376,8 @@ export async function connectFreighter(expectedPassphrase: string): Promise<{
     );
   }
 
-  const access = await freighterRequestAccess();
+  const freighter = await loadFreighterApi();
+  const access = await freighter.requestAccess();
   if (access.error) {
     const msg =
       typeof access.error === "string"
@@ -231,18 +388,16 @@ export async function connectFreighter(expectedPassphrase: string): Promise<{
 
   let address = access.address;
   if (!address) {
-    const addrRes = await freighterGetAddress();
+    const addrRes = await freighter.getAddress();
     address = addrRes.address;
   }
   if (!address) {
     throw new Error("Varial (Freighter) did not return a Stellar account address.");
   }
 
-  const net = await freighterGetNetwork();
+  const net = await freighter.getNetwork();
   const network = net.network || "UNKNOWN";
-  const networkMatch =
-    net.networkPassphrase === expectedPassphrase ||
-    network.toUpperCase() === "TESTNET";
+  const networkMatch = net.networkPassphrase === expectedPassphrase;
 
   return { address, network, networkMatch };
 }
@@ -252,7 +407,8 @@ export function createFreighterSigner(address: string): WalletSigner {
     mode: "freighter",
     address,
     signTransactionXdr: async (txXdr: string, networkPassphrase: string) => {
-      const res = await freighterSignTransaction(txXdr, {
+      const freighter = await loadFreighterApi();
+      const res = await freighter.signTransaction(txXdr, {
         networkPassphrase,
         address,
       });

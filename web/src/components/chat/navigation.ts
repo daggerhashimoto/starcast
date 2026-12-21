@@ -35,4 +35,5 @@ export interface Navigation {
   pinned: boolean;
   togglePin?: () => void;
   settle: () => void;
+  cooperativeSettle: () => void;
 }

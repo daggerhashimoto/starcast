@@ -7,16 +7,20 @@ import { Icon, type IconName } from "./Icon";
 
 const events: Record<string, [string, IconName]> = {
   open_channel: ["Opened the channel", "channel"],
+  open_relay_channel: ["Opened Tier B relay channel", "channel"],
   top_up: ["Topped up", "plus"],
   verify_voucher_readonly: ["Checked signature", "validSignature"],
   submit_inference: ["Submitted inference", "proof"],
   initiate_close: ["Started closing", "channel"],
+  initiate_relay_close: ["Started Tier B relay close", "channel"],
+  cooperative_close: ["Cooperatively closed channel", "returned"],
   finalize_honest: ["Finalized result", "check"],
   open_dispute: ["Opened a dispute", "dispute"],
   worker_commit_mid: ["Submitted midpoint", "bisection"],
   challenger_select_half: ["Narrowed the range", "bisection"],
   resolve_single_row_fraud: ["Checked disputed row", "disputedRow"],
   settle_channel: ["Settled the channel", "returned"],
+  emergency_refund: ["Claimed emergency refund", "returned"],
 };
 
 function Transaction({ tx }: { tx: TxLogEntry }) {
@@ -74,11 +78,14 @@ function ActivityGroup({
   chat?: Conversation;
 }) {
   const result = chat?.settlement?.result;
+  const expiredRefund = chat?.expiredRefund?.result;
   const paid = result?.status === "SettledHonest" ? result.claimedAmountStroops : 0n;
   return (
     <section className="sc-activity-group">
       <h3>{channelId != null ? "Channel #" + channelId : "Other activity"}</h3>
-      {result ? (
+      {expiredRefund ? (
+        <p>Refunded · {xlm(expiredRefund.depositStroops)} XLM returned</p>
+      ) : result ? (
         <p>Settled · {xlm(result.depositStroops - paid)} XLM returned</p>
       ) : (
         chat && (

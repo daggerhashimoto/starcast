@@ -30,9 +30,12 @@ Proves both flows live on Stellar Testnet:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -83,14 +86,29 @@ class NodeEd25519Signer:
 MPP_CHANNEL_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
 NATIVE_XLM_SAC_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
-DEFAULT_WORKER_URL = "https://birmingham-language-barriers-formats.trycloudflare.com"
+DEFAULT_WORKER_URL = os.environ.get("MPP_PROVIDER_URL", "https://starcast-gateway.0ai.run")
 MODEL_SLOT = 3
 FRAUD_LAYER = 29
 IDENTITY = os.environ.get("STELLAR_IDENTITY", "bitsoroban-deployer")
-NETWORK = "testnet"
-OWNER = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
+NETWORK = os.environ.get("STELLAR_NETWORK", "testnet")
+OWNER = os.environ.get(
+    "STELLAR_OWNER_ADDRESS", "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
+)
+DEFAULT_CLIENT = os.environ.get("STELLAR_CLIENT_ADDRESS", OWNER)
+DEFAULT_PROVIDER = os.environ.get("STELLAR_PROVIDER_ADDRESS", OWNER)
 PRICE_PER_TOKEN = 1000  # 1,000 stroops = 0.0001 XLM/token
 DEPOSIT_STROOPS = 20_000_000  # 2.0 XLM
+
+
+NETWORK_PASSPHRASE = os.environ.get(
+    "STELLAR_NETWORK_PASSPHRASE", "Test SDF Network ; September 2015"
+)
+
+
+def _decode_contract_id_32(contract_id: str) -> bytes:
+    raw = base64.b32decode(contract_id.strip().upper())
+    assert len(raw) == 35 and raw[0] == (2 << 3), f"Invalid Soroban contract ID: {contract_id}"
+    return raw[1:33]
 
 
 def build_voucher_preimage(
@@ -100,16 +118,27 @@ def build_voucher_preimage(
     cumulative_amount: int,
     trace_root_hex: str,
     response_hash_hex: str,
+    *,
+    voucher_version: int = 1,
+    network_id_bytes: bytes | None = None,
+    channel_contract_id: str = MPP_CHANNEL_ID,
 ) -> bytes:
-    return (
-        b"BTSR_MPP_VOUCH_1"
-        + channel_id.to_bytes(8, "big", signed=False)
+    tail = (
+        channel_id.to_bytes(8, "big", signed=False)
         + voucher_seq.to_bytes(8, "big", signed=False)
         + cumulative_tokens.to_bytes(8, "big", signed=False)
         + cumulative_amount.to_bytes(16, "big", signed=True)
         + bytes.fromhex(trace_root_hex)
         + bytes.fromhex(response_hash_hex)
     )
+    if voucher_version == 2:
+        net_id = (
+            network_id_bytes
+            if network_id_bytes is not None
+            else hashlib.sha256(NETWORK_PASSPHRASE.encode("utf-8")).digest()
+        )
+        return b"BTSR_MPP_VOUCH_2" + net_id + _decode_contract_id_32(channel_contract_id) + tail
+    return b"BTSR_MPP_VOUCH_1" + tail
 
 
 def sign_voucher(
@@ -120,6 +149,10 @@ def sign_voucher(
     cumulative_amount: int,
     trace_root_hex: str,
     response_hash_hex: str,
+    *,
+    voucher_version: int = 1,
+    network_id_bytes: bytes | None = None,
+    channel_contract_id: str = MPP_CHANNEL_ID,
 ) -> str:
     preimage = build_voucher_preimage(
         channel_id,
@@ -128,14 +161,19 @@ def sign_voucher(
         cumulative_amount,
         trace_root_hex,
         response_hash_hex,
+        voucher_version=voucher_version,
+        network_id_bytes=network_id_bytes,
+        channel_contract_id=channel_contract_id,
     )
-    assert len(preimage) == 120
+    assert len(preimage) == (184 if voucher_version == 2 else 120)
     return signer.sign_hex(preimage)
 
 
 def invoke(contract_id: str, fn_args: list[str], cost: bool = False) -> str:
     env = os.environ.copy()
-    env["PATH"] = f"/Users/cd0x23/.cargo/bin:{env.get('PATH', '')}"
+    cargo_bin = pathlib.Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir():
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
     cmd = [
         "stellar",
         "contract",
@@ -158,7 +196,7 @@ def invoke(contract_id: str, fn_args: list[str], cost: bool = False) -> str:
             if any(
                 tok in line
                 for tok in (
-                    "🔗",
+                    "https://stellar.expert",
                     "Fee Charged:",
                     "Non-Refundable Charged:",
                     "Event:",
@@ -201,6 +239,10 @@ def stream_mpp_inference(
     prompt: str,
     max_new_tokens: int,
     simulate_fraud: bool,
+    *,
+    voucher_version: int = 1,
+    network_id_bytes: bytes | None = None,
+    channel_contract_id: str = MPP_CHANNEL_ID,
 ) -> tuple[dict, dict]:
     """Stream SSE tokens from Colab L4 Qwen3-30B-A3B, signing off-chain Ed25519 vouchers mid-stream."""
     req = urllib.request.Request(
@@ -218,7 +260,7 @@ def stream_mpp_inference(
                 "fraud_row": 412,
                 "fraud_delta_q10": 500,
                 "voucher_cadence_tokens": 8,
-                "strict_vouchers": False,
+                "strict_vouchers": True,
             }
         ).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
@@ -230,6 +272,7 @@ def stream_mpp_inference(
     vouchers_acked = 0
     receipt = None
     event_name = None
+    streamed_chunks: list[str] = []
     zero32 = "00" * 32
 
     print("  [SSE] Streaming live Qwen3-30B-A3B tokens:")
@@ -249,15 +292,30 @@ def stream_mpp_inference(
                 payload = json.loads(line.split(":", 1)[1].strip())
                 if event_name == "meta":
                     stream_id = payload["stream_id"]
+                elif event_name == "error":
+                    raise RuntimeError(f"Gateway SSE error: {payload}")
                 elif event_name == "token":
-                    tok = payload["token_text"].replace("\n", " ")
+                    raw_tok = payload.get("token_text", "")
+                    streamed_chunks.append(raw_tok)
+                    tok = raw_tok.replace("\n", " ")
                     sys.stdout.write(tok)
                     sys.stdout.flush()
                     if payload.get("needs_voucher") and stream_id:
                         voucher_seq += 1
                         ctok = int(payload["cumulative_tokens"])
                         camt = int(payload["cumulative_amount_stroops"])
-                        sig_hex = sign_voucher(sk, channel_id, voucher_seq, ctok, camt, zero32, zero32)
+                        sig_hex = sign_voucher(
+                            sk,
+                            channel_id,
+                            voucher_seq,
+                            ctok,
+                            camt,
+                            zero32,
+                            zero32,
+                            voucher_version=voucher_version,
+                            network_id_bytes=network_id_bytes,
+                            channel_contract_id=channel_contract_id,
+                        )
                         st, _, ack = post_json(
                             f"{worker_url}/api/mpp/voucher",
                             {
@@ -279,13 +337,31 @@ def stream_mpp_inference(
     print("\n")
     assert receipt is not None, "Stream ended without receipt event!"
 
+    # Verify streamed text hash against receipt before signing the final voucher
+    observed_text = "".join(streamed_chunks).strip()
+    observed_hash = hashlib.sha256(observed_text.encode("utf-8")).hexdigest()
+    assert observed_hash == receipt["response_hash"], (
+        f"Response hash mismatch: observed={observed_hash} != receipt={receipt['response_hash']}"
+    )
+
     # Sign the FINAL settlement voucher binding (trace_root, response_hash)
     voucher_seq += 1
     total_tokens = int(receipt["tokens_streamed"])
     total_amount = int(receipt["cumulative_amount_stroops"])
     trace_root = receipt["trace_root"]
     response_hash = receipt["response_hash"]
-    final_sig = sign_voucher(sk, channel_id, voucher_seq, total_tokens, total_amount, trace_root, response_hash)
+    final_sig = sign_voucher(
+        sk,
+        channel_id,
+        voucher_seq,
+        total_tokens,
+        total_amount,
+        trace_root,
+        response_hash,
+        voucher_version=voucher_version,
+        network_id_bytes=network_id_bytes,
+        channel_contract_id=channel_contract_id,
+    )
     st, _, ack = post_json(
         f"{worker_url}/api/mpp/voucher",
         {
@@ -320,8 +396,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", default=DEFAULT_WORKER_URL)
     parser.add_argument("--max-tokens", type=int, default=160)
+    parser.add_argument("--client", default=DEFAULT_CLIENT)
+    parser.add_argument("--provider", default=DEFAULT_PROVIDER)
     args = parser.parse_args()
     worker_url = args.worker.rstrip("/")
+    client_addr = args.client
+    provider_addr = args.provider
 
     # Ephemeral Ed25519 voucher keypair for the buyer
     sk = NodeEd25519Signer()
@@ -330,8 +410,15 @@ def main() -> int:
     print("=== 0. Verifying Live MPP Provider Info & Real HTTP 402 Payment Required ===")
     with urllib.request.urlopen(f"{worker_url}/api/mpp/info", timeout=30) as resp:
         info = json.loads(resp.read().decode("utf-8"))
+    voucher_version = int(info.get("voucher_version") or 1)
+    network_id_bytes = (
+        bytes.fromhex(info["network_id_hex"])
+        if info.get("network_id_hex")
+        else hashlib.sha256(NETWORK_PASSPHRASE.encode("utf-8")).digest()
+    )
+    channel_contract_id = info.get("channel_contract_id") or MPP_CHANNEL_ID
     print(f"  Model        : {info['model_id']} (slot={info['model_slot']}, {info['num_layers']}L, d={info['d_model']})")
-    print(f"  Weights Root : {info['weights_root']}")
+    print(f"  Weights Root : {info['weights_root']} | voucher_version=v{voucher_version}")
     print(f"  Privacy Tier : {info['privacy_tier']} | Ed25519={info['ed25519_backend']} | GPU={info['gpu_name']}")
 
     status402, hdrs402, body402 = post_json(
@@ -349,9 +436,9 @@ def main() -> int:
         MPP_CHANNEL_ID,
         [
             "open_channel",
-            "--client", OWNER,
+            "--client", client_addr,
             "--client_ed25519_pk", pk_hex,
-            "--provider", OWNER,
+            "--provider", provider_addr,
             "--token", NATIVE_XLM_SAC_ID,
             "--model_slot", str(MODEL_SLOT),
             "--deposit", str(DEPOSIT_STROOPS),
@@ -372,6 +459,9 @@ def main() -> int:
         prompt="In two crisp sentences, explain how Stellar payment channels eliminate per-token gas fees.",
         max_new_tokens=args.max_tokens,
         simulate_fraud=False,
+        voucher_version=voucher_version,
+        network_id_bytes=network_id_bytes,
+        channel_contract_id=channel_contract_id,
     )
 
     settled1 = json.loads(
@@ -393,7 +483,7 @@ def main() -> int:
     assert settled1["status"] in (2, "SettledHonest"), f"Unexpected status: {settled1}"
     refund1 = DEPOSIT_STROOPS - v1["cumulative_amount"]
     print(
-        f"  ✅ FLOW 1 PASSED: Channel #{ch1_id} SettledHonest! "
+        f"  [PASS] FLOW 1 PASSED: Channel #{ch1_id} SettledHonest! "
         f"Provider paid {v1['cumulative_amount']} stroops ({v1['cumulative_tokens']} tokens); "
         f"Buyer auto-refunded {refund1} stroops ({refund1/1e7:.6f} XLM) in 1 tx!"
     )
@@ -406,9 +496,9 @@ def main() -> int:
         MPP_CHANNEL_ID,
         [
             "open_channel",
-            "--client", OWNER,
+            "--client", client_addr,
             "--client_ed25519_pk", pk_hex,
-            "--provider", OWNER,
+            "--provider", provider_addr,
             "--token", NATIVE_XLM_SAC_ID,
             "--model_slot", str(MODEL_SLOT),
             "--deposit", str(DEPOSIT_STROOPS),
@@ -428,6 +518,9 @@ def main() -> int:
         prompt="Give a concise 2-sentence explanation of why Soroban bans floating-point WASM opcodes.",
         max_new_tokens=args.max_tokens,
         simulate_fraud=True,
+        voucher_version=voucher_version,
+        network_id_bytes=network_id_bytes,
+        channel_contract_id=channel_contract_id,
     )
 
     with urllib.request.urlopen(f"{worker_url}/api/mpp/dispute-bundle/{receipt2['stream_id']}", timeout=60) as resp:
@@ -441,7 +534,7 @@ def main() -> int:
         JUDGE_V2_ID,
         [
             "submit_inference",
-            "--worker", OWNER,
+            "--worker", provider_addr,
             "--model_slot", str(MODEL_SLOT),
             "--prompt_hash", bundle["prompt_hash"],
             "--response_hash", bundle["response_hash"],
@@ -474,7 +567,7 @@ def main() -> int:
     print(f"  -> Provider called initiate_close on Channel #{ch2_id} (now ClosingPending, bound to Job #{job_id})")
 
     # Buyer opens dispute & runs 5-round interactive bisection over all 48 layers
-    dispute = json.loads(invoke(JUDGE_V2_ID, ["open_dispute", "--challenger", OWNER, "--job_id", str(job_id)]))
+    dispute = json.loads(invoke(JUDGE_V2_ID, ["open_dispute", "--challenger", client_addr, "--job_id", str(job_id)]))
     honest_layers = bundle["honest_layer_hashes"]
     worker_layers = bundle["worker_layer_hashes"]
     while dispute["lo"] < dispute["hi"]:
@@ -519,13 +612,13 @@ def main() -> int:
             )
         )
     assert verdict["fraud_proven"] is True
-    print(f"  🔥 Protocol 25 Poseidon2 SLASHED provider 10.0 XLM bond (computed={verdict['computed_y_q10']} != claimed={verdict['claimed_y_q10']})")
+    print(f"  [SLASHED] Protocol 25 Poseidon2 SLASHED provider 10.0 XLM bond (computed={verdict['computed_y_q10']} != claimed={verdict['claimed_y_q10']})")
 
     # Permissionless settle_channel reads JobStatus::Slashed -> voids voucher & refunds 100% of 2.0 XLM!
     settled2 = json.loads(invoke(MPP_CHANNEL_ID, ["settle_channel", "--channel_id", str(ch2_id)], cost=True))
     assert settled2["status"] in (3, "VoidedFraudRefund"), f"Unexpected status: {settled2}"
     print(
-        f"  🛡️ FLOW 2 PASSED: Channel #{ch2_id} VoidedFraudRefund! "
+        f"  [PASS] FLOW 2 PASSED: Channel #{ch2_id} VoidedFraudRefund! "
         f"Cheating provider paid 0 stroops (+ 10.0 XLM bond slashed); Buyer refunded 100% ({DEPOSIT_STROOPS} stroops = 2.0 XLM)!"
     )
     return 0

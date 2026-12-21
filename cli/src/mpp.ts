@@ -4,14 +4,56 @@
  */
 
 import type { Keypair } from "@stellar/stellar-sdk";
-import { normalizeBaseUrl } from "./config.js";
+import { validateProviderBaseUrl } from "./config.js";
 import type { OpmlFraudProofPayload } from "./stellar.js";
-import { signChannelStatusHeaders } from "./voucher.js";
+import { signChannelStatusHeaders, signChannelTopUpHeaders } from "./voucher.js";
 
 /** Limit for short provider calls: they share one queue, so a silent provider must not hold it. */
 const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 /** Longest silence allowed inside a stream (covers strict voucher waits and trace generation). */
 const STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+const warnedInsecureOrigins = new Set<string>();
+
+function resolveProviderBaseUrl(providerUrl: string): string {
+  const { baseUrl, insecureRemoteHttp } = validateProviderBaseUrl(providerUrl);
+  if (insecureRemoteHttp) {
+    const origin = new URL(baseUrl).origin;
+    if (!warnedInsecureOrigins.has(origin)) {
+      warnedInsecureOrigins.add(origin);
+      process.stderr.write(
+        `[warning] Provider ${origin} uses plaintext HTTP over a non-loopback host; prompts, tool outputs, and signed headers are exposed in transit. Prefer https://.\n`,
+      );
+    }
+  }
+  return baseUrl;
+}
+
+async function fetchProviderNoRedirect(url: string, init: RequestInit): Promise<Response> {
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, redirect: "error" });
+  } catch (err) {
+    const causeMsg =
+      err instanceof Error && err.cause instanceof Error
+        ? err.cause.message
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    if (/redirect/i.test(causeMsg)) {
+      throw new Error(
+        `Provider attempted an HTTP redirect for ${url}; redirects are refused to prevent credential/prompt forwarding.`,
+      );
+    }
+    throw err;
+  }
+  if (resp.status >= 300 && resp.status < 400) {
+    throw new Error(
+      `Provider responded with HTTP ${resp.status} redirect for ${url}; redirects are refused to prevent credential/prompt forwarding.`,
+    );
+  }
+  return resp;
+}
 
 /** The provider answered the stream request with an HTTP error instead of starting a stream. */
 export class MppStreamRejectedError extends Error {
@@ -32,11 +74,52 @@ export class MppStreamRejectedError extends Error {
   }
 }
 
+export interface MppAdvertisedModel {
+  id: string;
+  alias?: string;
+  bedrock_model_id?: string;
+  provider?: string;
+  access_type?: string;
+  region?: string;
+  max_context_tokens?: number;
+  max_output_tokens?: number;
+  supports_tools?: boolean;
+  supports_prompt_caching?: boolean;
+  cache_min_tokens?: number | null;
+  price_per_token_stroops?: number;
+  model_price_per_token_stroops?: number;
+  input_price_per_token_stroops?: number;
+  output_price_per_token_stroops?: number;
+  verification_mode?: string;
+  requires_anthropic_use_case?: boolean;
+}
+
+export interface MppBedrockUsage {
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_read_input_tokens?: number;
+  cache_write_input_tokens?: number;
+  reasoning_chunks?: number;
+  redacted_reasoning_blocks?: number;
+}
+
 export interface MppProviderInfo {
   protocol: string;
   protocol_version: number;
+  voucher_version?: number;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: string;
+  settlement_mode?: string;
   privacy_tier: string;
   privacy_note: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  bedrock_region?: string;
+  bedrock_model_id?: string;
+  prompt_caching_enabled?: boolean;
+  models?: MppAdvertisedModel[];
   provider_address: string;
   channel_contract_id: string;
   opml_judge_id: string;
@@ -60,12 +143,21 @@ export interface MppProviderInfo {
 
 export interface MppChallengePayload {
   protocol: string;
+  voucher_version?: number;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: string;
+  settlement_mode?: string;
   channel_contract_id: string;
   opml_judge_id: string;
   provider_address: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
   weights_root: string;
+  privacy_tier?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
@@ -143,6 +235,7 @@ export interface MppPriorVoucherPayload {
 }
 
 export interface MppStreamParams {
+  model?: string;
   prompt?: string;
   messages?: MppChatMessage[];
   tools?: MppToolDefinition[];
@@ -178,6 +271,10 @@ export interface MppMetaEvent {
   protocol: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
   weights_root: string;
   price_per_token_stroops: number;
   deposit_stroops: number;
@@ -225,6 +322,14 @@ export interface MppReceiptEvent {
   finish_reason?: string;
   tool_calls?: MppToolCall[];
   model_slot: number;
+  model_id?: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  privacy_tier?: string;
+  bedrock_stop_reason?: string | null;
+  bedrock_usage?: MppBedrockUsage;
   weights_root: string;
   prompt_hash: string;
   response_hash: string;
@@ -330,8 +435,8 @@ export interface MppStreamHandlers {
 }
 
 export async function fetchMppInfo(providerUrl: string): Promise<MppProviderInfo> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/info`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/info`, {
     method: "GET",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -352,25 +457,41 @@ export async function probeMpp402(
   prompt: string,
   maxNewTokens: number,
   voucherCadenceTokens: number,
+  model?: string,
 ): Promise<Mpp402ProbeResult> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/stream`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const probeBody: Record<string, unknown> = {
+    prompt,
+    max_new_tokens: maxNewTokens,
+    voucher_cadence_tokens: voucherCadenceTokens,
+  };
+  if (model !== undefined && model.trim().length > 0) {
+    probeBody.model = model.trim();
+  }
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
-    body: JSON.stringify({
-      prompt,
-      max_new_tokens: maxNewTokens,
-      voucher_cadence_tokens: voucherCadenceTokens,
-    }),
+    body: JSON.stringify(probeBody),
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
   });
 
   const wwwAuthenticate = resp.headers.get("www-authenticate") || "";
   const rawBody = await resp.text();
   if (resp.status !== 402) {
+    let rejection: { error_code?: unknown; detail?: unknown } = {};
+    try {
+      rejection = JSON.parse(rawBody) as typeof rejection;
+    } catch {
+      // Plain text error body
+    }
+    if (rejection?.error_code === "context_length_exceeded" && typeof rejection.detail === "string") {
+      throw new MppStreamRejectedError(resp.status, rejection.detail, {
+        errorCode: "context_length_exceeded",
+      });
+    }
     throw new Error(
       `Expected HTTP 402 Payment Required from ${base}/api/mpp/stream probe, got HTTP ${resp.status}: ${rawBody.slice(0, 300)}`,
     );
@@ -391,16 +512,20 @@ export async function probeMpp402(
 export async function postMppVoucher(
   providerUrl: string,
   payload: MppVoucherPostPayload,
+  signal?: AbortSignal,
 ): Promise<MppVoucherPostResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/voucher`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/voucher`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.any([
+      AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+      ...(signal ? [signal] : []),
+    ]),
   });
   const text = await resp.text();
   if (!resp.ok) {
@@ -430,8 +555,8 @@ export async function fetchMppChannelStatus(
   channelId: number | bigint,
   signer: Keypair,
 ): Promise<MppChannelStatusResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/channel/${Number(channelId)}`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/channel/${Number(channelId)}`, {
     method: "GET",
     headers: { Accept: "application/json", ...signChannelStatusHeaders(signer, channelId) },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -455,13 +580,18 @@ export async function topUpMppChannel(
   channelId: number,
   newDepositStroops: number,
   clientEd25519PkHex: string,
+  signer?: Keypair,
 ): Promise<MppTopUpResponse> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/channel/topup`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const authHeaders = signer
+    ? signChannelTopUpHeaders(signer, channelId, newDepositStroops)
+    : {};
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/channel/topup`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
+      ...authHeaders,
     },
     body: JSON.stringify({
       channel_id: channelId,
@@ -479,8 +609,8 @@ export async function topUpMppChannel(
 
 /** Request graceful upstream stop for an active stream while preserving its partial receipt. */
 export async function stopMppStream(providerUrl: string, streamId: string): Promise<void> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/stream/${encodeURIComponent(streamId)}/stop`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream/${encodeURIComponent(streamId)}/stop`, {
     method: "POST",
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
@@ -496,8 +626,8 @@ export async function fetchMppDisputeBundle(
   providerUrl: string,
   streamId: string,
 ): Promise<MppDisputeBundle> {
-  const base = normalizeBaseUrl(providerUrl);
-  const resp = await fetch(`${base}/api/mpp/dispute-bundle`, {
+  const base = resolveProviderBaseUrl(providerUrl);
+  const resp = await fetchProviderNoRedirect(`${base}/api/mpp/dispute-bundle`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -529,7 +659,7 @@ export async function streamMppInference(
   streamError: MppErrorEvent | null;
   headerStreamId: string | null;
 }> {
-  const base = normalizeBaseUrl(providerUrl);
+  const base = resolveProviderBaseUrl(providerUrl);
   const body: Record<string, unknown> = {
     channel_id: params.channelId,
     client_ed25519_pk_hex: params.clientEd25519PkHex,
@@ -540,6 +670,9 @@ export async function streamMppInference(
     voucher_cadence_tokens: params.voucherCadenceTokens,
     strict_vouchers: params.strictVouchers,
   };
+  if (params.model !== undefined && params.model.trim().length > 0) {
+    body.model = params.model.trim();
+  }
   if (params.messages && params.messages.length > 0) {
     body.messages = params.messages;
   } else if (params.prompt !== undefined) {
@@ -575,7 +708,7 @@ export async function streamMppInference(
 
   let resp: Response;
   try {
-    resp = await fetch(`${base}/api/mpp/stream`, {
+    resp = await fetchProviderNoRedirect(`${base}/api/mpp/stream`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

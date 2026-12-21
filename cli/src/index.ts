@@ -2,7 +2,7 @@
 /**
  * `starcast` — Verifiable Pay-Per-Token AI Streaming CLI
  * over Stellar Protocol 30 ("Bell") MPP Payment Channels + Protocol 25 ("X-Ray")
- * native BN254 Poseidon2 OpML Fraud Proofs (`docs/SPEC_V5_MPP_STREAMING.md`).
+ * native BN254 Poseidon2 OpML Fraud Proofs (`docs/SPEC.md`).
  */
 
 import { Keypair } from "@stellar/stellar-sdk";
@@ -21,23 +21,31 @@ import {
   postMppVoucher,
   probeMpp402,
   streamMppInference,
+  type MppProviderInfo,
   type MppReceiptEvent,
 } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
-import { PROXY_TTL_LEDGERS } from "./session.js";
+import { PROXY_TTL_LEDGERS, isUnverifiedRelayProvider } from "./session.js";
 import {
+  SorobanCallError,
   StellarMppClient,
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
+import { StreamTurnValidator } from "./stream_validator.js";
 import {
   VOUCHER_DOMAIN_TAG,
   VOUCHER_PREIMAGE_LEN,
+  VOUCHER_V2_DOMAIN_TAG,
+  VOUCHER_V2_PREIMAGE_LEN,
   ZERO_HASH_32_HEX,
   buildVoucherPreimage,
+  buildVoucherPreimageV2,
   bytesToHex,
   keypairRawPublicKeyHex,
+  networkIdHexFromPassphrase,
+  resolveVoucherVersion,
   sha256Hex,
   signVoucher,
   verifyVoucher,
@@ -98,6 +106,8 @@ const BOOLEAN_FLAGS = new Set([
   "eager-open",
   "new-channel",
   "allow-sensitive",
+  "allow-client-privacy-override",
+  "allow-unauthenticated-topup",
   "no-color",
   "version",
   "v",
@@ -192,25 +202,33 @@ ${c.bold("COMMANDS")}
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
   channel         Inspect a live MPP payment channel on Stellar Testnet
   refund          Get an expired channel's deposit back, or finish a close already under way
-  check-voucher   Run self-test verifying 120-byte BTSR_MPP_VOUCH_1 preimage & Ed25519 parity
+  check-voucher   Run self-test verifying v1 (120B) & v2 (184B) voucher preimages & Ed25519 parity
 
 ${c.bold("PROXY OPTIONS")}
   --host <addr>             Bind address for local proxy (default: 127.0.0.1)
   --port <n>                Listen port for local proxy (default: 8080)
+  --model <id>              Default model alias for multi-model relays (sets opening channel price)
+  --legacy-v1-contract      Force legacy v1 open_channel instead of v2 open_relay_channel on Tier B
   --eager-open              Open the on-chain MPP channel at startup instead of on first request
   --resume-open-tx <hash>   Resume a previously submitted open_channel transaction hash (64 hex)
   --resume-channel <id>     Resume this channel (by default a matching open channel is reused)
   --new-channel             Always fund a new channel
   --ttl-ledgers <n>         Channel lifetime in ~5s ledgers (default: ${PROXY_TTL_LEDGERS}, about 24h)
   --stream-timeout <s>      Give up on a provider that is silent for this long (default: 90)
-  --api-key <key>           Require this key from clients; needed when --host is not loopback
-  --allow-origin <urls>     Comma-separated web origins that may call the proxy
+  --api-key <key>                 Require this key from clients; needed when --host is not loopback
+  --cors-origin <urls>            Comma-separated web origins allowed to call the proxy (alias: --allow-origin)
+  --allow-client-privacy-override Allow X-Starcast-Allow-Sensitive header to override Secret/PII Guard
+  --allow-unauthenticated-topup   Allow POST /v1/mpp/topup without --api-key on loopback
+  --max-topup-xlm <xlm>           Max XLM per POST /v1/mpp/topup call (default: ${TESTNET_DEFAULTS.defaultMaxTopUpXlm})
+  --max-price <stroops>           Refuse providers advertising a higher price per token in stroops
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
+  --model <id>              Target model alias or Bedrock model ID (for multi-model relays)
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
   --budget <xlm>            Max XLM locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetXlm})
-  --max-tokens <n>          Maximum tokens to generate, 1..4096 (default: ${TESTNET_DEFAULTS.defaultMaxTokens})
+  --max-price <stroops>     Refuse providers advertising a higher price per token in stroops
+  --max-tokens <n>          Maximum tokens to generate, 1..16384 (clamped to model cap; default: ${TESTNET_DEFAULTS.defaultMaxTokens})
   --cadence <n>             Tokens per off-chain Ed25519 voucher (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
   --strict-vouchers         Require server-side pause until each cumulative voucher verifies
   --simulate-fraud          Inject bait-and-switch fault, run 5-round P25 Poseidon2 bisection,
@@ -222,6 +240,8 @@ ${c.bold("STREAM OPTIONS")}
                             the proxy saves and reuses that wallet)
   --provider-wallet <S...>  Provider secret key (enables instant cooperative_close / initiate_close)
   --provider-address <G...> Override provider Stellar address for open_channel
+  --legacy-v1-contract      Force legacy v1 open_channel instead of v2 open_relay_channel on Tier B
+  --unilateral-relay        Settle Tier B channel via initiate_relay_close + settle_channel (requires --provider-wallet)
   --allow-sensitive         Override client-side Secret/PII Guard warning on Open Tier host
   --no-onchain              Skip Friendbot & Soroban txs (local HTTP 402 + SSE + Ed25519 test mode)
 
@@ -274,6 +294,16 @@ function buildStellarClient(flags: Map<string, string | boolean>): StellarMppCli
   });
 }
 
+function parseOptionalMaxPrice(flags: Map<string, string | boolean>): bigint | undefined {
+  const raw = getStringFlag(flags, "max-price");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed) || BigInt(trimmed) <= 0n) {
+    throw new Error(`Invalid --max-price value "${raw}": expected a positive integer number of stroops.`);
+  }
+  return BigInt(trimmed);
+}
+
 // ---------------------------------------------------------------------------
 // Command: `info`
 // ---------------------------------------------------------------------------
@@ -286,32 +316,71 @@ async function cmdInfo(flags: Map<string, string | boolean>): Promise<number> {
   section("Provider Discovery (/api/mpp/info)");
   const info = await fetchMppInfo(providerUrl);
 
-  const channelContract = info.channel_contract_id || stellar.config.mppChannelId;
-  const judgeContract = info.opml_judge_id || stellar.config.opmlJudgeV2Id;
+  const advertisedChannelContract = info.channel_contract_id || "";
+  const advertisedJudgeContract = info.opml_judge_id || "";
+  const channelContract = stellar.config.mppChannelId;
+  const judgeContract = stellar.config.opmlJudgeV2Id;
 
+  const unverifiedRelay = isUnverifiedRelayProvider(info);
   log(`Provider URL      : ${c.bold(providerUrl)}`);
   log(`Protocol          : ${info.protocol} (Stellar Protocol ${info.protocol_version})`);
-  log(`Ready / Mode      : ${info.ready ? c.green("READY") : c.yellow("LOADING")} | ${info.mock_mode ? c.yellow("MOCK_MODE") : c.green("LIVE_GPU")} (${info.gpu_name})`);
+  log(`Ready / Mode      : ${info.ready ? c.green("READY") : c.yellow("LOADING")} | ${info.mock_mode ? c.yellow("MOCK_MODE") : c.green("LIVE")} (${info.gpu_name})`);
+  log(`Verification Mode : ${unverifiedRelay ? c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)") : c.green("OPML_POSEIDON2 (Tier A)")}`);
+  log(`Voucher Wire      : v${info.voucher_version ?? 1} (${(info.voucher_version ?? 1) === 2 ? "184B BTSR_MPP_VOUCH_2 domain-separated" : "120B BTSR_MPP_VOUCH_1 legacy"})${info.settlement_mode ? ` | Settlement: ${info.settlement_mode}` : ""}`);
+  if (info.bedrock_region) {
+    log(`Bedrock Region    : ${info.bedrock_region}`);
+  }
   log(`Provider Address  : ${info.provider_address}`);
   log(`Model Slot #${info.model_slot}     : ${c.bold(info.model_id)} (${info.num_layers} layers, d=${info.d_model}, ${quantSchemeName(info.quant_scheme)})`);
-  log(`Weights Root (P2) : ${c.cyan(info.weights_root)}`);
+  log(`Weights Root      : ${c.cyan(info.weights_root)}`);
   log(`Price / Token     : ${info.price_per_token_stroops} stroops (${formatStroopsToXlm(info.price_per_token_stroops)} XLM) | Cadence: every ${info.voucher_cadence_tokens} tokens`);
   log(`Ed25519 Backend   : ${info.ed25519_backend}`);
   log(`Privacy Tier      : ${c.yellow(info.privacy_tier)} — ${info.privacy_note}`);
-  log(`MPP Channel ID    : ${channelContract}`);
-  log(`  Explorer        : ${contractExplorerUrl(channelContract)}`);
-  log(`OpML Judge v2 ID  : ${judgeContract}`);
-  log(`  Explorer        : ${contractExplorerUrl(judgeContract)}`);
+  if (info.models && info.models.length > 0) {
+    log(`Advertised Models : ${info.models.length} allowlisted models`);
+    for (const m of info.models) {
+      const ctx = m.max_context_tokens ? `${Math.round(m.max_context_tokens / 1000)}k ctx` : "";
+      const access = m.access_type ?? "";
+      const priceLabel =
+        typeof m.price_per_token_stroops === "number"
+          ? `${m.price_per_token_stroops} stroops/tok`
+          : "";
+      log(`  - ${c.bold(m.id)} -> ${m.bedrock_model_id ?? m.id} [${[access, ctx, priceLabel].filter(Boolean).join(", ")}]`);
+    }
+  }
+  log(`MPP Channel ID    : ${advertisedChannelContract || channelContract}`);
+  log(`  Explorer        : ${contractExplorerUrl(advertisedChannelContract || channelContract)}`);
+  log(`OpML Judge v2 ID  : ${advertisedJudgeContract || judgeContract}`);
+  log(`  Explorer        : ${contractExplorerUrl(advertisedJudgeContract || judgeContract)}`);
 
   if (!noOnchain) {
+    const mismatches: string[] = [];
+    if (advertisedChannelContract && advertisedChannelContract !== channelContract) {
+      mismatches.push(
+        `channel contract mismatch (provider=${advertisedChannelContract}, trusted=${channelContract}; pass --channel-contract if trusted)`,
+      );
+    }
+    if (advertisedJudgeContract && advertisedJudgeContract !== judgeContract) {
+      mismatches.push(
+        `opml-judge contract mismatch (provider=${advertisedJudgeContract}, trusted=${judgeContract}; pass --judge-contract if trusted)`,
+      );
+    }
+    if (mismatches.length > 0) {
+      log(c.red(`CONTRACT MISMATCH: ${mismatches.join("; ")}`));
+      return 1;
+    }
+
+    if (unverifiedRelay) {
+      section("Tier B Relay Notice");
+      log(
+        c.yellow(
+          "Provider advertises UNVERIFIED_RELAY (Tier B): opml-judge v2 weight verification and fraud-proof slashing are skipped.",
+        ),
+      );
+      return 0;
+    }
     section("On-Chain opml-judge v2 Registration Check (Stellar Testnet)");
-    const verifyClient = new StellarMppClient({
-      rpcUrl: stellar.config.rpcUrl,
-      mppChannelId: channelContract,
-      opmlJudgeV2Id: judgeContract,
-      nativeXlmSacId: stellar.config.nativeXlmSacId,
-    });
-    const onchain = await verifyClient.getOpmlModel(info.model_slot);
+    const onchain = await stellar.getOpmlModel(info.model_slot);
     const rootMatch =
       onchain.modelWeightsRootHex.toLowerCase() === info.weights_root.toLowerCase();
     const dimsMatch =
@@ -358,7 +427,7 @@ async function cmdChannel(flags: Map<string, string | boolean>, positionals: str
 
   section(`MPP Stream Channel #${channelId} (Stellar Testnet)`);
   const ch = await stellar.getChannel(channelId);
-  log(`Status            : ${c.bold(ch.status)}`);
+  log(`Status            : ${c.bold(ch.status)} | Tier: ${ch.tier ?? "OpmlVerified"}`);
   log(`Client            : ${ch.client}`);
   log(`Client Ed25519 PK : ${ch.clientEd25519PkHex}`);
   log(`Provider          : ${ch.provider}`);
@@ -425,7 +494,7 @@ async function cmdRefund(flags: Map<string, string | boolean>, positionals: stri
 // ---------------------------------------------------------------------------
 
 function cmdCheckVoucher(): number {
-  section("Starcast MPP 120-Byte Voucher Parity Self-Test");
+  section("Starcast MPP v1 (120B) & v2 (184B) Voucher Parity Self-Test");
   // Deterministic 32-byte test seed
   const seed = Buffer.from(
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -475,15 +544,71 @@ function cmdCheckVoucher(): number {
   const forgedSigOk = verifyVoucher(kp, fields, forgedSig);
 
   if (!validByKp || !validByHexPk || !validByStrKey || tamperedAmountOk || forgedSigOk) {
-    throw new Error("Voucher cryptographic self-test failed!");
+    throw new Error("v1 voucher cryptographic self-test failed!");
   }
 
-  log(`Domain Tag        : ${domainAscii} (${VOUCHER_PREIMAGE_LEN} bytes exact)`);
+  // Exact v2 (184B BTSR_MPP_VOUCH_2) cross-language Soroban Testnet test vector
+  const testnetNetId = networkIdHexFromPassphrase(TESTNET_DEFAULTS.networkPassphrase);
+  const expectedTestnetNetId =
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472";
+  if (testnetNetId !== expectedTestnetNetId) {
+    throw new Error(`Testnet network_id mismatch: ${testnetNetId} != ${expectedTestnetNetId}`);
+  }
+  const vectorContractId = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
+  const v2Preimage = buildVoucherPreimageV2(
+    testnetNetId,
+    vectorContractId,
+    7n,
+    42n,
+    128n,
+    25_600_000n,
+    "aa".repeat(32),
+    "55".repeat(32),
+  );
+  const expectedV2Hex =
+    "425453525f4d50505f564f5543485f32" +
+    "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472" +
+    "a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77" +
+    "0000000000000007000000000000002a00000000000000800000000000000000000000000186a000" +
+    "aa".repeat(32) +
+    "55".repeat(32);
+  if (v2Preimage.length !== VOUCHER_V2_PREIMAGE_LEN || bytesToHex(v2Preimage) !== expectedV2Hex) {
+    throw new Error(`v2 184-byte Testnet parity vector mismatch: got ${bytesToHex(v2Preimage)}`);
+  }
+
+  const v2Fields = {
+    ...fields,
+    voucherVersion: 2 as const,
+    networkPassphrase: TESTNET_DEFAULTS.networkPassphrase,
+    channelContractId: vectorContractId,
+  };
+  const signedV2 = signVoucher(kp, v2Fields);
+  const v2Valid = verifyVoucher(kp, v2Fields, signedV2.signature);
+  const v2WrongNetOk = verifyVoucher(
+    kp,
+    { ...v2Fields, networkPassphrase: "Public Global Stellar Network ; September 2015" },
+    signedV2.signature,
+  );
+  const v2WrongContractOk = verifyVoucher(
+    kp,
+    { ...v2Fields, channelContractId: TESTNET_DEFAULTS.opmlJudgeV2Id },
+    signedV2.signature,
+  );
+  const v2AsV1Ok = verifyVoucher(kp, fields, signedV2.signature);
+  if (!v2Valid || v2WrongNetOk || v2WrongContractOk || v2AsV1Ok) {
+    throw new Error("v2 domain-separated voucher self-test failed!");
+  }
+
+  log(`v1 Domain Tag     : ${domainAscii} (${VOUCHER_PREIMAGE_LEN} bytes exact)`);
+  log(`v2 Domain Tag     : ${VOUCHER_V2_DOMAIN_TAG} (${VOUCHER_V2_PREIMAGE_LEN} bytes exact, network+contract bound)`);
+  log(`Testnet Net ID    : ${testnetNetId}`);
   log(`Stellar Public    : ${kp.publicKey()}`);
   log(`Raw Ed25519 PK    : ${signed.clientEd25519PkHex}`);
-  log(`Preimage (120B)   : ${signed.preimageHex}`);
-  log(`Signature (64B)   : ${signed.signatureHex}`);
+  log(`v1 Preimage (120B): ${signed.preimageHex}`);
+  log(`v2 Preimage (184B): ${signedV2.preimageHex}`);
+  log(`v2 Signature (64B): ${signedV2.signatureHex}`);
   log(c.green("PASS: 120-byte big-endian layout, Keypair.sign/verify, and tamper rejection verified!"));
+  log(c.green("PASS: 184-byte BTSR_MPP_VOUCH_2 exact Soroban parity & cross-network/contract rejection verified!"));
   return 0;
 }
 
@@ -493,6 +618,7 @@ function cmdCheckVoucher(): number {
 
 async function cmdStream(flags: Map<string, string | boolean>): Promise<number> {
   const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const requestedModel = getStringFlag(flags, "model");
   let prompt = getStringFlag(flags, "prompt");
   if (prompt === "-") {
     prompt = await readStdin();
@@ -502,12 +628,15 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   }
 
   const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const maxPriceStroops = parseOptionalMaxPrice(flags);
   const maxTokens = Math.trunc(getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens));
   const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
   const strictVouchers = getBoolFlag(flags, "strict-vouchers");
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
   const noOnchain = getBoolFlag(flags, "no-onchain");
+  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
+  const unilateralRelay = getBoolFlag(flags, "unilateral-relay");
   const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
   const providerWalletSecret =
     getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
@@ -522,8 +651,8 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     ? Math.trunc(getNumberFlag(flags, "fraud-delta", 500))
     : undefined;
 
-  if (maxTokens < 1 || maxTokens > 4096) {
-    throw new Error("--max-tokens must be between 1 and 4096.");
+  if (maxTokens < 1 || maxTokens > 16384) {
+    throw new Error("--max-tokens must be between 1 and 16384.");
   }
   if (cadence < 1 || cadence > 128) {
     throw new Error("--cadence must be between 1 and 128.");
@@ -558,13 +687,22 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // -------------------------------------------------------------------------
   section("Step 2 — HTTP 402 MPP Payment Required Discovery");
   let effectiveMaxTokens = maxTokens;
+  let discoveredInfo: MppProviderInfo | null = null;
   try {
     const info = await fetchMppInfo(providerUrl);
+    discoveredInfo = info;
+    const matchedModel = requestedModel
+      ? info.models?.find(
+          (m) =>
+            m.id === requestedModel ||
+            m.alias === requestedModel ||
+            m.bedrock_model_id === requestedModel,
+        )
+      : undefined;
+    const rawCap = matchedModel?.max_output_tokens ?? info.max_new_tokens_cap;
     const advertisedCap =
-      typeof info.max_new_tokens_cap === "number" &&
-      Number.isInteger(info.max_new_tokens_cap) &&
-      info.max_new_tokens_cap >= 1
-        ? Math.min(info.max_new_tokens_cap, 16384)
+      typeof rawCap === "number" && Number.isInteger(rawCap) && rawCap >= 1
+        ? Math.min(rawCap, 16384)
         : 2048;
     if (effectiveMaxTokens > advertisedCap) {
       log(
@@ -577,30 +715,89 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   } catch {
     // Best-effort discovery; proceed with requested maxTokens if /api/mpp/info is unavailable.
   }
-  const probe = await probeMpp402(providerUrl, prompt, effectiveMaxTokens, cadence);
+  const probe = await probeMpp402(providerUrl, prompt, effectiveMaxTokens, cadence, requestedModel);
   const ch = probe.challenge;
+  const isUnverifiedRelay =
+    ch.privacy_tier === "UNVERIFIED_RELAY" ||
+    ch.verification_mode === "unverified_relay" ||
+    ch.supports_opml_dispute === false;
+  if (simulateFraud && isUnverifiedRelay) {
+    throw new Error(
+      "Cannot use --simulate-fraud against a Tier B UNVERIFIED_RELAY provider (no opml-judge fraud proofs).",
+    );
+  }
+  if (
+    discoveredInfo?.voucher_version !== undefined &&
+    ch.voucher_version !== undefined &&
+    discoveredInfo.voucher_version !== ch.voucher_version
+  ) {
+    throw new Error(
+      `Provider describes two different voucher versions: /api/mpp/info says v${discoveredInfo.voucher_version}, its 402 challenge says v${ch.voucher_version}.`,
+    );
+  }
+  const stellar = buildStellarClient(flags);
+  const voucherVersion = resolveVoucherVersion({
+    advertisedVersion: ch.voucher_version ?? discoveredInfo?.voucher_version,
+    advertisedNetworkIdHex: ch.network_id_hex ?? discoveredInfo?.network_id_hex,
+    configuredNetworkPassphrase: stellar.config.networkPassphrase,
+  });
+  const usesRelayChannelContract =
+    isUnverifiedRelay &&
+    !legacyV1Contract &&
+    (ch.settlement_mode === "unilateral_relay_v2" ||
+      discoveredInfo?.settlement_mode === "unilateral_relay_v2" ||
+      ch.channel_tier === "unverified_relay" ||
+      discoveredInfo?.channel_tier === "unverified_relay");
 
   log(`${c.yellow(`HTTP ${probe.status} Payment Required`)} (${probe.error})`);
   log(`WWW-Authenticate  : ${c.cyan(probe.wwwAuthenticate)}`);
-  log(`Model Slot #${ch.model_slot}     : ${ch.model_id}`);
-  log(`Weights Root (P2) : ${shortHex(ch.weights_root, 16, 12)}`);
+  log(`Model Slot #${ch.model_slot}     : ${ch.model_id}${ch.bedrock_model_id ? ` (${ch.bedrock_model_id})` : ""}`);
+  if (isUnverifiedRelay) {
+    log(`Verification Mode : ${c.yellow("UNVERIFIED_RELAY (Tier B — no opml-judge fraud proofs)")}`);
+  }
+  log(
+    `Voucher Wire      : v${voucherVersion} (${voucherVersion === 2 ? "184B BTSR_MPP_VOUCH_2 domain-separated" : "120B BTSR_MPP_VOUCH_1 legacy"})${usesRelayChannelContract ? " | Tier: UnverifiedRelay (open_relay_channel)" : ""}`,
+  );
+  log(`Weights Root      : ${shortHex(ch.weights_root, 16, 12)}`);
   log(
     `Price / Token     : ${ch.price_per_token_stroops} stroops (${formatStroopsToXlm(ch.price_per_token_stroops)} XLM) | Suggested deposit: ${formatStroopsToXlm(ch.suggested_deposit_stroops)} XLM`,
   );
 
   const pricePerTokenStroops = BigInt(ch.price_per_token_stroops);
+  if (pricePerTokenStroops <= 0n) {
+    throw new Error(`Provider advertised invalid price_per_token_stroops (${ch.price_per_token_stroops}).`);
+  }
+  if (maxPriceStroops !== undefined && pricePerTokenStroops > maxPriceStroops) {
+    throw new Error(
+      `Provider price ${pricePerTokenStroops} stroops/token exceeds --max-price limit (${maxPriceStroops} stroops/token). Nothing was deposited.`,
+    );
+  }
   if (depositStroops < pricePerTokenStroops) {
     throw new Error(
       `Budget ${budgetXlm} XLM (${depositStroops} stroops) is below 1 token price (${pricePerTokenStroops} stroops).`,
     );
   }
 
-  const stellar = new StellarMppClient({
-    rpcUrl: getStringFlag(flags, "rpc-url"),
-    mppChannelId: getStringFlag(flags, "channel-contract") || ch.channel_contract_id || undefined,
-    opmlJudgeV2Id: getStringFlag(flags, "judge-contract") || ch.opml_judge_id || undefined,
-    nativeXlmSacId: getStringFlag(flags, "token-contract"),
-  });
+  if (!noOnchain) {
+    for (const [flag, configured, advertised] of [
+      ["--channel-contract", stellar.config.mppChannelId, ch.channel_contract_id],
+      ["--judge-contract", stellar.config.opmlJudgeV2Id, ch.opml_judge_id],
+    ]) {
+      if (advertised && advertised !== configured) {
+        throw new Error(
+          `Provider settles through contract ${advertised}, but this CLI is configured for ${configured}. Nothing was deposited. Pass ${flag} ${advertised} if you trust that contract.`,
+        );
+      }
+    }
+    if (!isUnverifiedRelay) {
+      const onchainModel = await stellar.getOpmlModel(ch.model_slot);
+      if (onchainModel.modelWeightsRootHex.toLowerCase() !== ch.weights_root.toLowerCase()) {
+        throw new Error(
+          `Provider weights_root mismatch for Model Slot #${ch.model_slot}: provider=${ch.weights_root} vs on-chain=${onchainModel.modelWeightsRootHex}. Nothing was deposited.`,
+        );
+      }
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Step 3 — Wallet Setup & On-Chain MPP Payment Channel Open
@@ -643,7 +840,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       log(`Provider Wallet   : ${providerAddress} (from --provider-wallet)`);
     } else if (simulateFraud && !providerAddressOverride) {
       // Auto-fund an ephemeral simulated rogue provider account so `--simulate-fraud` can
-      // execute the FULL end-to-end attack (`initiate_close` -> 6-round bisection -> slash -> 100% refund)
+      // execute the FULL end-to-end attack (`initiate_close` -> bisection -> slash -> 100% refund)
       // autonomously on Stellar Testnet with a single CLI invocation!
       providerKeypair = Keypair.random();
       await fundWithFriendbot(providerKeypair.publicKey(), stellar.config.friendbotUrl);
@@ -664,15 +861,18 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     }
 
     log(
-      `Locking ${formatStroopsToXlm(depositStroops)} XLM (${depositStroops} stroops) into mpp-stream-channel (${stellar.config.mppChannelId})...`,
+      `Locking ${formatStroopsToXlm(depositStroops)} XLM (${depositStroops} stroops) into mpp-stream-channel (${stellar.config.mppChannelId}) via ${usesRelayChannelContract ? "open_relay_channel (Tier B)" : "open_channel"}...`,
     );
-    const opened = await stellar.openChannel({
+    const openParams = {
       clientSigner: clientKeypair,
       providerAddress,
       modelSlot: ch.model_slot,
       depositStroops,
       pricePerTokenStroops,
-    });
+    };
+    const opened = usesRelayChannelContract
+      ? await stellar.openRelayChannel(openParams)
+      : await stellar.openChannel(openParams);
     channelId = opened.channelId;
     log(
       `${c.green(`Channel #${channelId} OPENED`)} (ledger ${opened.ledger ?? "?"}) | tx: ${txExplorerUrl(opened.txHash)}`,
@@ -687,7 +887,6 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   );
 
   let streamId = "";
-  let accumulatedText = "";
   let voucherSeq = 0;
   let midStreamVouchersAcked = 0;
   let lastWasThink = false;
@@ -728,73 +927,122 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     return voucherChain;
   };
 
+  const signStreamVoucher = (
+    seq: bigint,
+    cumulativeTokens: bigint,
+    cumulativeAmount: bigint,
+    traceRootHex: string,
+    responseHashHex: string,
+  ): SignedVoucher =>
+    signVoucher(clientKeypair, {
+      channelId,
+      voucherSeq: seq,
+      cumulativeTokens,
+      cumulativeAmount,
+      traceRootHex,
+      responseHashHex,
+      voucherVersion,
+      networkPassphrase: stellar.config.networkPassphrase,
+      channelContractId: stellar.config.mppChannelId,
+    });
+
   let finalReceipt: MppReceiptEvent | null = null;
+  const validator = new StreamTurnValidator({
+    priorTokens: 0n,
+    maxNewTokens: effectiveMaxTokens,
+    pricePerTokenStroops,
+    depositStroops,
+    modelSlot: ch.model_slot,
+    weightsRoot: ch.weights_root,
+    isUnverifiedRelay,
+  });
+  let streamIntegrityError: Error | null = null;
+  const streamAbort = new AbortController();
 
-  const streamOutcome = await streamMppInference(
-    providerUrl,
-    {
-      prompt,
-      channelId: Number(channelId),
-      clientEd25519PkHex: keypairRawPublicKeyHex(clientKeypair),
-      depositStroops: Number(depositStroops),
-      pricePerTokenStroops: Number(pricePerTokenStroops),
-      maxNewTokens: effectiveMaxTokens,
-      simulateFraud,
-      fraudLayer,
-      fraudRow,
-      fraudDeltaQ10: fraudDelta,
-      voucherCadenceTokens: cadence,
-      strictVouchers,
-    },
-    {
-      onMeta(evt) {
-        streamId = evt.stream_id;
-        log(
-          `Stream Started    : stream_id=${c.bold(evt.stream_id)} | channel=#${evt.channel_id} | max_tokens=${evt.max_new_tokens} | cadence=${evt.voucher_cadence_tokens}`,
-        );
-        log("");
+  let streamOutcome: Awaited<ReturnType<typeof streamMppInference>> | null = null;
+  try {
+    streamOutcome = await streamMppInference(
+      providerUrl,
+      {
+        model: requestedModel,
+        prompt,
+        channelId: Number(channelId),
+        clientEd25519PkHex: keypairRawPublicKeyHex(clientKeypair),
+        depositStroops: Number(depositStroops),
+        pricePerTokenStroops: Number(pricePerTokenStroops),
+        maxNewTokens: effectiveMaxTokens,
+        simulateFraud,
+        fraudLayer,
+        fraudRow,
+        fraudDeltaQ10: fraudDelta,
+        voucherCadenceTokens: cadence,
+        strictVouchers,
+        signal: streamAbort.signal,
       },
-      onToken(evt) {
-        streamId = streamId || evt.stream_id;
-        accumulatedText += evt.token_text;
+      {
+        onMeta(evt) {
+          streamId = evt.stream_id;
+          log(
+            `Stream Started    : stream_id=${c.bold(evt.stream_id)} | channel=#${evt.channel_id} | max_tokens=${evt.max_new_tokens} | cadence=${evt.voucher_cadence_tokens}`,
+          );
+          log("");
+        },
+        onToken(evt) {
+          if (streamIntegrityError) return;
+          streamId = streamId || evt.stream_id;
 
-        if (!printedAnyToken && evt.in_think) {
-          process.stdout.write(c.think("[thinking] "));
-          lastWasThink = true;
-        } else if (printedAnyToken && lastWasThink && !evt.in_think) {
-          process.stdout.write("\n\n");
-          lastWasThink = false;
-        } else if (printedAnyToken && !lastWasThink && evt.in_think) {
-          process.stdout.write(c.think("\n[thinking] "));
-          lastWasThink = true;
-        }
+          let validated;
+          try {
+            validated = validator.validateToken(evt);
+          } catch (err) {
+            streamIntegrityError = err instanceof Error ? err : new Error(String(err));
+            streamAbort.abort();
+            return;
+          }
 
-        process.stdout.write(evt.in_think ? c.think(evt.token_text) : evt.token_text);
-        printedAnyToken = true;
+          if (validated.textPiece) {
+            if (!printedAnyToken && evt.in_think) {
+              process.stdout.write(c.think("[thinking] "));
+              lastWasThink = true;
+            } else if (printedAnyToken && lastWasThink && !evt.in_think) {
+              process.stdout.write("\n\n");
+              lastWasThink = false;
+            } else if (printedAnyToken && !lastWasThink && evt.in_think) {
+              process.stdout.write(c.think("\n[thinking] "));
+              lastWasThink = true;
+            }
 
-        if (evt.needs_voucher) {
-          voucherSeq += 1;
-          const interimRespHash = sha256Hex(accumulatedText);
-          const signed = signVoucher(clientKeypair, {
-            channelId,
-            voucherSeq: BigInt(voucherSeq),
-            cumulativeTokens: BigInt(evt.cumulative_tokens),
-            cumulativeAmount: BigInt(evt.cumulative_amount_stroops),
-            traceRootHex: ZERO_HASH_32_HEX,
-            responseHashHex: interimRespHash,
-          });
-          lastSignedVoucher = signed;
-          void enqueueVoucherPost(streamId, signed, "interim");
-        }
+            process.stdout.write(evt.in_think ? c.think(validated.textPiece) : validated.textPiece);
+            printedAnyToken = true;
+          }
+
+          if (evt.needs_voucher) {
+            voucherSeq += 1;
+            const signed = signStreamVoucher(
+              BigInt(voucherSeq),
+              validated.expectedCumTokens,
+              validated.expectedCumAmount,
+              ZERO_HASH_32_HEX,
+              ZERO_HASH_32_HEX,
+            );
+            lastSignedVoucher = signed;
+            void enqueueVoucherPost(streamId, signed, "interim");
+          }
+        },
+        onReceipt(evt) {
+          finalReceipt = evt;
+        },
+        onError(evt) {
+          log(c.red(`\n[stream error] ${evt.error}: ${evt.detail}`));
+        },
       },
-      onReceipt(evt) {
-        finalReceipt = evt;
-      },
-      onError(evt) {
-        log(c.red(`\n[stream error] ${evt.error}: ${evt.detail}`));
-      },
-    },
-  );
+    );
+  } catch (err) {
+    if (streamIntegrityError) {
+      throw streamIntegrityError;
+    }
+    throw err;
+  }
 
   if (printedAnyToken) {
     process.stdout.write("\n");
@@ -802,32 +1050,40 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
   // Drain any in-flight mid-stream vouchers before signing the final settlement voucher
   await voucherChain;
+  if (streamIntegrityError) {
+    throw streamIntegrityError;
+  }
   if (voucherError) {
     throw voucherError;
   }
-  if (streamOutcome.streamError) {
+  if (streamOutcome?.streamError) {
     throw new Error(
       `MPP stream terminated with error (${streamOutcome.streamError.error}): ${streamOutcome.streamError.detail}`,
     );
   }
-  const receipt: MppReceiptEvent | null = finalReceipt ?? streamOutcome.receipt;
+  const receipt: MppReceiptEvent | null = finalReceipt ?? streamOutcome?.receipt ?? null;
   if (!receipt) {
     throw new Error("Stream ended without a final Poseidon2 receipt event.");
   }
+
+  // Strictly validate final receipt fields against observed tokens, price, deposit, and canonical hash
+  // BEFORE signing the final settlement voucher.
+  const validatedReceipt = validator.validateReceipt(receipt, streamId || receipt.stream_id);
+  const expectedFinalTokens = validatedReceipt.expectedCumTokens;
+  const expectedFinalAmount = validatedReceipt.expectedCumAmount;
 
   // -------------------------------------------------------------------------
   // Step 5 — Final Settlement Voucher Binding (trace_root, response_hash)
   // -------------------------------------------------------------------------
   section("Step 5 — Final Settlement Voucher & Inference Receipt");
   voucherSeq += 1;
-  const finalVoucher = signVoucher(clientKeypair, {
-    channelId,
-    voucherSeq: BigInt(voucherSeq),
-    cumulativeTokens: BigInt(receipt.tokens_streamed),
-    cumulativeAmount: BigInt(receipt.cumulative_amount_stroops),
-    traceRootHex: receipt.trace_root,
-    responseHashHex: receipt.response_hash,
-  });
+  const finalVoucher = signStreamVoucher(
+    BigInt(voucherSeq),
+    expectedFinalTokens,
+    expectedFinalAmount,
+    receipt.trace_root,
+    receipt.response_hash,
+  );
   lastSignedVoucher = finalVoucher;
 
   const finalAck = await postMppVoucher(providerUrl, {
@@ -848,6 +1104,17 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const unspentStroops = depositStroops - BigInt(receipt.cumulative_amount_stroops);
   log(`Stream ID         : ${receipt.stream_id}`);
   log(`Channel ID        : #${channelId}`);
+  if (receipt.model_id) {
+    log(`Model             : ${receipt.model_id}${receipt.bedrock_model_id ? ` (${receipt.bedrock_model_id})` : ""}`);
+  }
+  if (receipt.bedrock_usage) {
+    const bu = receipt.bedrock_usage;
+    const cacheInfo =
+      (bu.cache_read_input_tokens ?? 0) > 0 || (bu.cache_write_input_tokens ?? 0) > 0
+        ? ` | cache_read=${bu.cache_read_input_tokens ?? 0}, cache_write=${bu.cache_write_input_tokens ?? 0}`
+        : "";
+    log(`Bedrock Usage     : in=${bu.input_tokens}, out=${bu.output_tokens}, total=${bu.total_tokens}${cacheInfo}`);
+  }
   log(`Tokens Streamed   : ${c.bold(String(receipt.tokens_streamed))} tokens`);
   log(
     `Total Cost        : ${c.bold(String(receipt.cumulative_amount_stroops))} stroops (${formatStroopsToXlm(receipt.cumulative_amount_stroops)} XLM) | Refundable unspent: ${formatStroopsToXlm(unspentStroops)} XLM`,
@@ -864,22 +1131,59 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // Honest settlement / readonly verification when NOT simulating fraud
   if (!simulateFraud && !noOnchain) {
     if (providerKeypair) {
-      section("Honest Fast-Path Settlement (cooperative_close)");
-      const closed = await stellar.cooperativeClose({
-        channelId,
-        voucherSeq: finalVoucher.voucherSeq,
-        cumulativeTokens: finalVoucher.cumulativeTokens,
-        cumulativeAmountStroops: finalVoucher.cumulativeAmount,
-        traceRootHex: finalVoucher.traceRootHex,
-        responseHashHex: finalVoucher.responseHashHex,
-        clientSigHex: finalVoucher.signatureHex,
-        clientSigner: clientKeypair,
-        providerSigner: providerKeypair,
-      });
-      log(
-        `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatStroopsToXlm(closed.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(closed.value.deposit - closed.value.claimedAmount)} XLM`,
-      );
-      log(`  tx              : ${txExplorerUrl(closed.txHash)}`);
+      if (unilateralRelay && usesRelayChannelContract) {
+        section("Tier B Unilateral Settlement (initiate_relay_close -> settle_channel)");
+        const initiated = await stellar.initiateRelayClose({
+          channelId,
+          voucherSeq: finalVoucher.voucherSeq,
+          cumulativeTokens: finalVoucher.cumulativeTokens,
+          cumulativeAmountStroops: finalVoucher.cumulativeAmount,
+          traceRootHex: finalVoucher.traceRootHex,
+          responseHashHex: finalVoucher.responseHashHex,
+          clientSigHex: finalVoucher.signatureHex,
+          providerSigner: providerKeypair,
+        });
+        log(
+          `${c.yellow(`Channel #${channelId} ${initiated.value.status}`)} | initiate_relay_close tx: ${txExplorerUrl(initiated.txHash)}`,
+        );
+        try {
+          const settled = await stellar.settleChannel(channelId, providerKeypair);
+          log(
+            `${c.green(`Channel #${channelId} ${settled.value.status}`)} | Provider paid: ${formatStroopsToXlm(settled.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(settled.value.deposit - settled.value.claimedAmount)} XLM`,
+          );
+          log(`  tx              : ${txExplorerUrl(settled.txHash)}`);
+        } catch (err) {
+          if (
+            err instanceof SorobanCallError &&
+            (err.code === 20 || err.codeName === "ChallengeWindowActive")
+          ) {
+            log(
+              c.dim(
+                `Challenge window active (${initiated.value.challengeWindowLedgers} ledgers). Finish settlement later with \`starcast refund --id ${channelId}\`.`,
+              ),
+            );
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        section("Honest Fast-Path Settlement (cooperative_close)");
+        const closed = await stellar.cooperativeClose({
+          channelId,
+          voucherSeq: finalVoucher.voucherSeq,
+          cumulativeTokens: finalVoucher.cumulativeTokens,
+          cumulativeAmountStroops: finalVoucher.cumulativeAmount,
+          traceRootHex: finalVoucher.traceRootHex,
+          responseHashHex: finalVoucher.responseHashHex,
+          clientSigHex: finalVoucher.signatureHex,
+          clientSigner: clientKeypair,
+          providerSigner: providerKeypair,
+        });
+        log(
+          `${c.green(`Channel #${channelId} ${closed.value.status}`)} | Provider paid: ${formatStroopsToXlm(closed.value.claimedAmount)} XLM | Client refunded: ${formatStroopsToXlm(closed.value.deposit - closed.value.claimedAmount)} XLM`,
+        );
+        log(`  tx              : ${txExplorerUrl(closed.txHash)}`);
+      }
     } else {
       const okReadonly = await stellar.verifyVoucherReadonly({
         channelId,
@@ -904,12 +1208,15 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   }
 
   // -------------------------------------------------------------------------
-  // Step 6 — Bait-and-Switch Fraud Detection, 6-Round Protocol 25 Bisection,
+  // Step 6 — Bait-and-Switch Fraud Detection, Protocol 25 Bisection,
   //          Slashing & 100% Channel Refund (--simulate-fraud)
   // -------------------------------------------------------------------------
   if (simulateFraud) {
-    section("Step 6 — Bait-and-Switch Fraud Proof, 6-Round P25 Poseidon2 Bisection & 100% Refund");
     const bundle = await fetchMppDisputeBundle(providerUrl, receipt.stream_id);
+    const expectedRounds = Math.max(1, Math.ceil(Math.log2(Math.max(2, bundle.num_layers))));
+    section(
+      `Step 6 — Bait-and-Switch Fraud Proof, ${expectedRounds}-Round P25 Poseidon2 Bisection & 100% Refund`,
+    );
     const fp = bundle.fraud_proof;
 
     let firstDivergence: number | null = null;
@@ -943,7 +1250,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     );
 
     if (noOnchain) {
-      // Simulate the exact 6-round bisection locally without touching Testnet
+      // Simulate the interactive bisection locally without touching Testnet
       let lo = 0;
       let hi = bundle.num_layers - 1;
       let round = 0;
@@ -977,7 +1284,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     if (bundle.weights_root.toLowerCase() !== modelCfg.modelWeightsRootHex.toLowerCase()) {
       log(
         c.yellow(
-          `WARNING: Provider weights_root (${shortHex(bundle.weights_root)}) differs from on-chain opml-judge Slot #${receipt.model_slot} root (${shortHex(modelCfg.modelWeightsRootHex)}). On-chain resolve_single_row_fraud requires the real GPU provider matching Slot #2.`,
+          `WARNING: Provider weights_root (${shortHex(bundle.weights_root)}) differs from on-chain opml-judge Slot #${receipt.model_slot} root (${shortHex(modelCfg.modelWeightsRootHex)}). On-chain resolve_single_row_fraud requires the real GPU provider matching Slot #${receipt.model_slot}.`,
         ),
       );
     }
@@ -1043,8 +1350,10 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       `  -> Dispute OPEN [${dispute.lo}..${dispute.hi}] | tx: ${txExplorerUrl(openedDispute.txHash)}`,
     );
 
-    // 6d. 6-round interactive binary search over 64 transformer layers
-    log(`\n[6.4] Interactive 6-Round Bisection over ${bundle.num_layers} Transformer Layers...`);
+    // 6d. Interactive binary search over transformer layers
+    log(
+      `\n[6.4] Interactive ${expectedRounds}-Round Bisection over ${bundle.num_layers} Transformer Layers...`,
+    );
     while (dispute.lo < dispute.hi) {
       const lo = dispute.lo;
       const hi = dispute.hi;
@@ -1065,7 +1374,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       });
       dispute = selectRes.value;
       log(
-        `  Round ${dispute.round}/6: [${String(lo).padStart(2, "0")}..${String(hi).padStart(2, "0")}] mid=${String(mid).padStart(2, "0")} | ${agrees ? c.green("AGREE  ") : c.red("DIVERGE")} -> [${String(dispute.lo).padStart(2, "0")}..${String(dispute.hi).padStart(2, "0")}]`,
+        `  Round ${dispute.round}/${expectedRounds}: [${String(lo).padStart(2, "0")}..${String(hi).padStart(2, "0")}] mid=${String(mid).padStart(2, "0")} | ${agrees ? c.green("AGREE  ") : c.red("DIVERGE")} -> [${String(dispute.lo).padStart(2, "0")}..${String(dispute.hi).padStart(2, "0")}]`,
       );
       log(`    worker_commit_mid      : ${txExplorerUrl(commitRes.txHash)}`);
       log(`    challenger_select_half : ${txExplorerUrl(selectRes.txHash)}`);
@@ -1077,9 +1386,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       );
     }
 
-    // 6e. Native Protocol 25 Poseidon2 + 5,120-weight INT8 single-row fraud resolution!
+    // 6e. Native Protocol 25 Poseidon2 + INT8 single-row fraud resolution!
     log(
-      `\n[6.5] opml-judge::resolve_single_row_fraud (Layer L${fp.layer_idx} Row R${fp.row_idx}, 5,120 INT8 weights + 3 BN254 Poseidon2 Merkle proofs)...`,
+      `\n[6.5] opml-judge::resolve_single_row_fraud (Layer L${fp.layer_idx} Row R${fp.row_idx}, ${bundle.d_model} INT8 weights + 3 BN254 Poseidon2 Merkle proofs)...`,
     );
     const verdictRes = await stellar.resolveSingleRowFraud({
       jobId: opmlJobId,
@@ -1130,9 +1439,16 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
 async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const providerUrl = getStringFlag(flags, "provider") || TESTNET_DEFAULTS.defaultProviderUrl;
+  const defaultModel = getStringFlag(flags, "model");
+  const legacyV1Contract = getBoolFlag(flags, "legacy-v1-contract");
   const host = getStringFlag(flags, "host") || "127.0.0.1";
   const port = Math.trunc(getNumberFlag(flags, "port", 8080));
   const budgetXlm = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetXlm);
+  const maxPriceStroops = parseOptionalMaxPrice(flags);
+  const maxTopUpXlm = getNumberFlag(flags, "max-topup-xlm", TESTNET_DEFAULTS.defaultMaxTopUpXlm);
+  if (xlmToStroops(maxTopUpXlm) <= 0n) {
+    throw new Error("--max-topup-xlm must be > 0 XLM.");
+  }
   const maxTokensDefault = Math.trunc(
     getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens),
   );
@@ -1140,6 +1456,8 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const strictVouchers = getBoolFlag(flags, "strict-vouchers");
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
+  const allowClientPrivacyOverride = getBoolFlag(flags, "allow-client-privacy-override");
+  const allowUnauthenticatedTopUp = getBoolFlag(flags, "allow-unauthenticated-topup");
   const noOnchain = getBoolFlag(flags, "no-onchain");
   const eagerOpen = getBoolFlag(flags, "eager-open");
   const resumeOpenTxHashRaw = getStringFlag(flags, "resume-open-tx");
@@ -1165,10 +1483,18 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     throw new Error("--stream-timeout must be between 1 and 3600 seconds.");
   }
   const apiKey = getStringFlag(flags, "api-key") || process.env.STARCAST_PROXY_API_KEY || undefined;
-  const allowedOrigins = getStringFlag(flags, "allow-origin")
-    ?.split(",")
-    .map((o) => o.trim().replace(/\/$/, ""))
-    .filter(Boolean);
+  const rawAllowedOrigins = [
+    getStringFlag(flags, "cors-origin"),
+    getStringFlag(flags, "allow-origin"),
+  ]
+    .filter((v): v is string => Boolean(v))
+    .join(",");
+  const allowedOrigins = rawAllowedOrigins
+    ? rawAllowedOrigins
+        .split(",")
+        .map((o) => o.trim().replace(/\/$/, ""))
+        .filter(Boolean)
+    : undefined;
   const walletSecret = getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET;
   const providerWalletSecret =
     getStringFlag(flags, "provider-wallet") || process.env.STARCAST_PROVIDER_WALLET_SECRET;
@@ -1186,16 +1512,19 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   if (port < 0 || port > 65535) {
     throw new Error("--port must be between 0 and 65535.");
   }
-  if (maxTokensDefault < 1 || maxTokensDefault > 4096) {
-    throw new Error("--max-tokens must be between 1 and 4096.");
+  if (maxTokensDefault < 1 || maxTokensDefault > 16384) {
+    throw new Error("--max-tokens must be between 1 and 16384.");
   }
 
   section("Starcast OpenAI-Compatible MPP Proxy");
   const running = await startStarcastProxy({
     providerUrl,
+    defaultModel,
+    legacyV1Contract,
     host,
     port,
     budgetXlm,
+    maxPricePerTokenStroops: maxPriceStroops,
     maxTokensDefault,
     cadence,
     strictVouchers,
@@ -1204,6 +1533,9 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
     fraudRow,
     fraudDelta,
     allowSensitive,
+    allowClientPrivacyOverride,
+    allowUnauthenticatedTopUp,
+    maxTopUpXlm,
     noOnchain,
     eagerOpen,
     resumeOpenTxHash,
@@ -1228,7 +1560,19 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const snap = running.session.getStatusSnapshot();
   log(`${c.green(c.bold("PROXY READY"))}        : ${running.baseUrl}/v1`);
   log(`Model Slot #${snap.model_slot}     : ${snap.model_id}`);
-  log(`Weights Root (P2) : ${shortHex(snap.weights_root, 16, 12)}`);
+  log(`Verification Mode : ${snap.supports_opml_dispute ? c.green(snap.verification_mode) : c.yellow(`${snap.verification_mode} (Tier B — no opml-judge fraud proofs)`)}`);
+  log(
+    `Voucher / Tier    : v${snap.voucher_version} (${snap.voucher_version === 2 ? "184B BTSR_MPP_VOUCH_2" : "120B BTSR_MPP_VOUCH_1"}) | tier=${snap.channel_tier} | settlement=${snap.settlement_mode}`,
+  );
+  if (snap.bedrock_region) {
+    log(`Bedrock Region    : ${snap.bedrock_region}`);
+  }
+  if (snap.advertised_models && snap.advertised_models.length > 0) {
+    const preview = snap.advertised_models.slice(0, 6).join(", ");
+    const extra = snap.advertised_models.length > 6 ? `, +${snap.advertised_models.length - 6} more` : "";
+    log(`Advertised Models : ${snap.advertised_models.length} (${preview}${extra})`);
+  }
+  log(`Weights Root      : ${shortHex(snap.weights_root, 16, 12)}`);
   log(`Channel Budget    : ${snap.deposit_xlm} XLM (${snap.price_per_token_stroops} stroops/tok)`);
   log(
     `Channel State     : ${snap.channel_id !== null ? `#${snap.channel_id} (OPEN)` : "lazy (resumes or opens a channel on the first completion)"}`,

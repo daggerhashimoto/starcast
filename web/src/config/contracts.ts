@@ -1,3 +1,4 @@
+import { isValidContractIdStrKey, isValidPublicKeyStrKey } from "../lib/strkey";
 import type { ContractConfig } from "../types/soroban";
 import { findCatalogModel, normalizeWorkerUrl } from "./models";
 
@@ -61,138 +62,264 @@ function isNonEmptyString(val: unknown): val is string {
   return typeof val === "string" && val.trim().length > 0;
 }
 
+export function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]" || lower === "::1";
+}
+
+/** Allow `https://` for any host, or `http://` strictly for local loopback hosts. */
+export function isValidEndpointUrl(raw: unknown): raw is string {
+  if (!isNonEmptyString(raw)) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === "https:") return Boolean(parsed.hostname);
+    if (parsed.protocol === "http:") return isLoopbackHost(parsed.hostname);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidContractId(raw: unknown): raw is string {
+  return isValidContractIdStrKey(raw);
+}
+
+export function isValidPublicKey(raw: unknown): raw is string {
+  return isValidPublicKeyStrKey(raw);
+}
+
+/**
+ * Returns true when channels must pay a real external provider address (verifying
+ * `challenge.provider_address === config.providerAddress`) rather than routing to
+ * the browser's 1-click Testnet demo provider signer.
+ */
+export function isExternalProviderMode(config: ContractConfig): boolean {
+  if (config.providerMode === "external") return true;
+  if (config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) return true;
+  if (
+    config.providerMode !== "demo" &&
+    config.providerAddress !== DEFAULT_PROVIDER_ADDRESS
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function sanitizeModelEndpoints(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (!/^\d+$/.test(key) || !isNonEmptyString(val)) continue;
-    const cleaned = normalizeWorkerUrl(val);
-    if (/^https?:\/\//i.test(cleaned)) out[key] = cleaned;
+    if (!/^\d+$/.test(key) || !isValidEndpointUrl(val)) continue;
+    out[key] = normalizeWorkerUrl(val);
   }
   return Object.keys(out).length ? out : undefined;
 }
 
 export function hasExplicitModelSlotParam(): boolean {
+  if (typeof window === "undefined") return false;
   const params = new URLSearchParams(window.location.search);
   const raw = params.get("modelSlot");
   const parsed = raw ? Number.parseInt(raw, 10) : NaN;
   return Number.isInteger(parsed) && parsed > 0;
 }
 
-export function loadContractConfig(): ContractConfig {
-  let stored: Partial<ContractConfig> = {};
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      stored = JSON.parse(raw) as Partial<ContractConfig>;
+export interface UrlConfigOverrides {
+  fields: Partial<ContractConfig>;
+  keys: (keyof ContractConfig)[];
+  hasUntrustedOverride: boolean;
+}
+
+/**
+ * Strictly validates URL query-parameter overrides and keeps them separate from
+ * persisted `localStorage` config so crafted links can never poison stored settings.
+ */
+export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
+  const query =
+    search !== undefined
+      ? search
+      : typeof window !== "undefined"
+        ? window.location.search
+        : "";
+  const params = new URLSearchParams(query);
+  const fields: Partial<ContractConfig> = {};
+  const keys: (keyof ContractConfig)[] = [];
+  const add = <K extends keyof ContractConfig>(key: K, value: ContractConfig[K]) => {
+    fields[key] = value;
+    keys.push(key);
+  };
+
+  const urlChannel = params.get("channel") ?? params.get("mppChannel");
+  if (isValidContractId(urlChannel)) add("mppChannelId", urlChannel.trim());
+
+  const urlSac = params.get("sac") ?? params.get("token");
+  if (isValidContractId(urlSac)) add("nativeXlmSacId", urlSac.trim());
+
+  const urlProvider = params.get("provider");
+  if (isValidPublicKey(urlProvider)) {
+    add("providerAddress", urlProvider.trim());
+    if (urlProvider.trim() !== DEFAULT_PROVIDER_ADDRESS) {
+      add("providerMode", "external");
     }
-  } catch {
-    stored = {};
   }
 
-  const params = new URLSearchParams(window.location.search);
-  const urlChannel = params.get("channel") ?? params.get("mppChannel");
-  const urlSac = params.get("sac") ?? params.get("token");
-  const urlProvider = params.get("provider");
-  const urlEngine = params.get("engine");
-  const urlVault = params.get("vault");
-  const urlJudge = params.get("judge");
-  const urlArbiter = params.get("arbiter");
-  const urlWorker = params.get("worker");
-  const urlModelSlot = params.get("modelSlot");
-  const urlRpc = params.get("rpc");
-  const urlBitguard = params.get("bitguardId");
-  const urlTinystory = params.get("tinystoryId");
+  const urlProviderMode = params.get("providerMode")?.trim().toLowerCase();
+  if (urlProviderMode === "external" || urlProviderMode === "demo") {
+    add("providerMode", urlProviderMode);
+  }
 
+  const urlEngine = params.get("engine");
+  if (isValidContractId(urlEngine)) add("engineId", urlEngine.trim());
+
+  const urlVault = params.get("vault");
+  if (isValidContractId(urlVault)) add("vaultId", urlVault.trim());
+
+  const urlJudge = params.get("judge");
+  if (isValidContractId(urlJudge)) add("opmlJudgeId", urlJudge.trim());
+
+  const urlArbiter = params.get("arbiter");
+  if (isValidContractId(urlArbiter)) add("aiArbiterId", urlArbiter.trim());
+
+  const urlWorker = params.get("worker");
+  if (isValidEndpointUrl(urlWorker)) add("opmlWorkerUrl", normalizeWorkerUrl(urlWorker));
+
+  const urlRpc = params.get("rpc");
+  if (isValidEndpointUrl(urlRpc)) add("rpcUrl", normalizeWorkerUrl(urlRpc));
+
+  const urlModelSlot = params.get("modelSlot");
   const parsedModelSlot = urlModelSlot ? Number.parseInt(urlModelSlot, 10) : NaN;
+  if (Number.isInteger(parsedModelSlot) && parsedModelSlot > 0) {
+    add("opmlModelSlot", parsedModelSlot);
+  }
+
+  const urlBitguard = params.get("bitguardId");
   const parsedBitguard = urlBitguard ? Number.parseInt(urlBitguard, 10) : NaN;
+  if (Number.isInteger(parsedBitguard) && parsedBitguard > 0) {
+    add("bitguardCartridgeId", parsedBitguard);
+  }
+
+  const urlTinystory = params.get("tinystoryId");
   const parsedTinystory = urlTinystory ? Number.parseInt(urlTinystory, 10) : NaN;
+  if (Number.isInteger(parsedTinystory) && parsedTinystory > 0) {
+    add("tinystoryCartridgeId", parsedTinystory);
+  }
+
+  let nonLoopbackWorkerOverride = false;
+  if (fields.opmlWorkerUrl && fields.opmlWorkerUrl !== DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl) {
+    try {
+      nonLoopbackWorkerOverride = !isLoopbackHost(new URL(fields.opmlWorkerUrl).hostname);
+    } catch {
+      nonLoopbackWorkerOverride = true;
+    }
+  }
+
+  const hasUntrustedOverride =
+    nonLoopbackWorkerOverride ||
+    (fields.rpcUrl !== undefined && fields.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl) ||
+    (fields.mppChannelId !== undefined &&
+      fields.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId) ||
+    (fields.opmlJudgeId !== undefined &&
+      fields.opmlJudgeId !== DEFAULT_CONTRACT_CONFIG.opmlJudgeId) ||
+    (fields.nativeXlmSacId !== undefined &&
+      fields.nativeXlmSacId !== DEFAULT_CONTRACT_CONFIG.nativeXlmSacId) ||
+    (fields.providerAddress !== undefined &&
+      fields.providerAddress !== DEFAULT_CONTRACT_CONFIG.providerAddress);
+
+  return { fields, keys, hasUntrustedOverride };
+}
+
+export function loadStoredContractConfig(): ContractConfig {
+  let stored: Partial<ContractConfig> = {};
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        stored = JSON.parse(raw) as Partial<ContractConfig>;
+      }
+    } catch {
+      stored = {};
+    }
+  }
 
   const resolvedSlot =
-    Number.isInteger(parsedModelSlot) && parsedModelSlot > 0
-      ? parsedModelSlot
-      : typeof stored.opmlModelSlot === "number" && stored.opmlModelSlot > 0
-        ? stored.opmlModelSlot
-        : DEFAULT_CONTRACT_CONFIG.opmlModelSlot;
+    typeof stored.opmlModelSlot === "number" &&
+    Number.isInteger(stored.opmlModelSlot) &&
+    stored.opmlModelSlot > 0
+      ? stored.opmlModelSlot
+      : DEFAULT_CONTRACT_CONFIG.opmlModelSlot;
   const modelEndpoints = sanitizeModelEndpoints(stored.modelEndpoints);
   const presetForSlot = findCatalogModel(resolvedSlot);
   const fallbackRoot = presetForSlot?.weightsRoot ?? DEFAULT_CONTRACT_CONFIG.deepseekWeightsRoot;
 
   return {
-    rpcUrl: isNonEmptyString(urlRpc)
-      ? urlRpc.trim()
-      : isNonEmptyString(stored.rpcUrl)
-        ? stored.rpcUrl.trim()
-        : DEFAULT_CONTRACT_CONFIG.rpcUrl,
+    rpcUrl: isValidEndpointUrl(stored.rpcUrl)
+      ? normalizeWorkerUrl(stored.rpcUrl)
+      : DEFAULT_CONTRACT_CONFIG.rpcUrl,
     networkPassphrase: isNonEmptyString(stored.networkPassphrase)
       ? stored.networkPassphrase.trim()
       : DEFAULT_CONTRACT_CONFIG.networkPassphrase,
-    friendbotUrl: isNonEmptyString(stored.friendbotUrl)
-      ? stored.friendbotUrl.trim()
+    friendbotUrl: isValidEndpointUrl(stored.friendbotUrl)
+      ? normalizeWorkerUrl(stored.friendbotUrl)
       : DEFAULT_CONTRACT_CONFIG.friendbotUrl,
-    mppChannelId: isNonEmptyString(urlChannel)
-      ? urlChannel.trim()
-      : isNonEmptyString(stored.mppChannelId)
-        ? stored.mppChannelId.trim()
-        : DEFAULT_CONTRACT_CONFIG.mppChannelId,
-    nativeXlmSacId: isNonEmptyString(urlSac)
-      ? urlSac.trim()
-      : isNonEmptyString(stored.nativeXlmSacId)
-        ? stored.nativeXlmSacId.trim()
-        : DEFAULT_CONTRACT_CONFIG.nativeXlmSacId,
-    providerAddress: isNonEmptyString(urlProvider)
-      ? urlProvider.trim()
-      : isNonEmptyString(stored.providerAddress)
-        ? stored.providerAddress.trim()
-        : DEFAULT_CONTRACT_CONFIG.providerAddress,
-    deepseekWeightsRoot:
-      Number.isInteger(parsedModelSlot) && parsedModelSlot > 0
-        ? fallbackRoot
-        : isNonEmptyString(stored.deepseekWeightsRoot)
-          ? stored.deepseekWeightsRoot.trim()
-          : fallbackRoot,
-    engineId: isNonEmptyString(urlEngine)
-      ? urlEngine.trim()
-      : isNonEmptyString(stored.engineId)
-        ? stored.engineId.trim()
-        : DEFAULT_CONTRACT_CONFIG.engineId,
-    vaultId: isNonEmptyString(urlVault)
-      ? urlVault.trim()
-      : isNonEmptyString(stored.vaultId)
-        ? stored.vaultId.trim()
-        : DEFAULT_CONTRACT_CONFIG.vaultId,
-    opmlJudgeId: isNonEmptyString(urlJudge)
-      ? urlJudge.trim()
-      : isNonEmptyString(stored.opmlJudgeId)
-        ? stored.opmlJudgeId.trim()
-        : DEFAULT_CONTRACT_CONFIG.opmlJudgeId,
-    aiArbiterId: isNonEmptyString(urlArbiter)
-      ? urlArbiter.trim()
-      : isNonEmptyString(stored.aiArbiterId)
-        ? stored.aiArbiterId.trim()
-        : DEFAULT_CONTRACT_CONFIG.aiArbiterId,
-    opmlWorkerUrl: isNonEmptyString(urlWorker)
-      ? normalizeWorkerUrl(urlWorker)
-      : isNonEmptyString(stored.opmlWorkerUrl)
-        ? normalizeWorkerUrl(stored.opmlWorkerUrl)
-        : DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl,
+    mppChannelId: isValidContractId(stored.mppChannelId)
+      ? stored.mppChannelId.trim()
+      : DEFAULT_CONTRACT_CONFIG.mppChannelId,
+    nativeXlmSacId: isValidContractId(stored.nativeXlmSacId)
+      ? stored.nativeXlmSacId.trim()
+      : DEFAULT_CONTRACT_CONFIG.nativeXlmSacId,
+    providerAddress: isValidPublicKey(stored.providerAddress)
+      ? stored.providerAddress.trim()
+      : DEFAULT_CONTRACT_CONFIG.providerAddress,
+    ...(stored.providerMode === "external" || stored.providerMode === "demo"
+      ? { providerMode: stored.providerMode }
+      : {}),
+    deepseekWeightsRoot: isNonEmptyString(stored.deepseekWeightsRoot)
+      ? stored.deepseekWeightsRoot.trim()
+      : fallbackRoot,
+    engineId: isValidContractId(stored.engineId)
+      ? stored.engineId.trim()
+      : DEFAULT_CONTRACT_CONFIG.engineId,
+    vaultId: isValidContractId(stored.vaultId)
+      ? stored.vaultId.trim()
+      : DEFAULT_CONTRACT_CONFIG.vaultId,
+    opmlJudgeId: isValidContractId(stored.opmlJudgeId)
+      ? stored.opmlJudgeId.trim()
+      : DEFAULT_CONTRACT_CONFIG.opmlJudgeId,
+    aiArbiterId: isValidContractId(stored.aiArbiterId)
+      ? stored.aiArbiterId.trim()
+      : DEFAULT_CONTRACT_CONFIG.aiArbiterId,
+    opmlWorkerUrl: isValidEndpointUrl(stored.opmlWorkerUrl)
+      ? normalizeWorkerUrl(stored.opmlWorkerUrl)
+      : DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl,
     opmlModelSlot: resolvedSlot,
     ...(modelEndpoints ? { modelEndpoints } : {}),
+    ...(isNonEmptyString(stored.selectedRelayModel)
+      ? { selectedRelayModel: stored.selectedRelayModel.trim() }
+      : {}),
     bitguardCartridgeId:
-      Number.isInteger(parsedBitguard) && parsedBitguard > 0
-        ? parsedBitguard
-        : typeof stored.bitguardCartridgeId === "number" &&
-            stored.bitguardCartridgeId > 0
-          ? stored.bitguardCartridgeId
-          : DEFAULT_CONTRACT_CONFIG.bitguardCartridgeId,
+      typeof stored.bitguardCartridgeId === "number" &&
+      Number.isInteger(stored.bitguardCartridgeId) &&
+      stored.bitguardCartridgeId > 0
+        ? stored.bitguardCartridgeId
+        : DEFAULT_CONTRACT_CONFIG.bitguardCartridgeId,
     tinystoryCartridgeId:
-      Number.isInteger(parsedTinystory) && parsedTinystory > 0
-        ? parsedTinystory
-        : typeof stored.tinystoryCartridgeId === "number" &&
-            stored.tinystoryCartridgeId > 0
-          ? stored.tinystoryCartridgeId
-          : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
+      typeof stored.tinystoryCartridgeId === "number" &&
+      Number.isInteger(stored.tinystoryCartridgeId) &&
+      stored.tinystoryCartridgeId > 0
+        ? stored.tinystoryCartridgeId
+        : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
   };
+}
+
+export function loadContractConfig(): ContractConfig {
+  const base = loadStoredContractConfig();
+  const { fields } = parseUrlConfigOverrides();
+  const merged: ContractConfig = { ...base, ...fields };
+  if (fields.opmlModelSlot !== undefined) {
+    const presetForSlot = findCatalogModel(fields.opmlModelSlot);
+    merged.deepseekWeightsRoot =
+      presetForSlot?.weightsRoot ?? DEFAULT_CONTRACT_CONFIG.deepseekWeightsRoot;
+  }
+  return merged;
 }
 
 export function saveContractConfig(config: ContractConfig): void {
@@ -201,6 +328,22 @@ export function saveContractConfig(config: ContractConfig): void {
   } catch {
     // Ignore storage quota errors in restricted browsing modes.
   }
+}
+
+/**
+ * Persist ONLY specific user-edited fields into `localStorage`, leaving any
+ * active URL query-parameter overrides strictly memory-only.
+ */
+export function saveContractConfigPatch(patch: Partial<ContractConfig>): void {
+  const stored = loadStoredContractConfig();
+  const next: ContractConfig = { ...stored, ...patch };
+  if (patch.modelEndpoints === undefined && "modelEndpoints" in patch) {
+    delete next.modelEndpoints;
+  }
+  if (patch.selectedRelayModel === undefined && "selectedRelayModel" in patch) {
+    delete next.selectedRelayModel;
+  }
+  saveContractConfig(next);
 }
 
 export function resetContractConfig(): ContractConfig {
@@ -212,16 +355,33 @@ export function resetContractConfig(): ContractConfig {
   return { ...DEFAULT_CONTRACT_CONFIG };
 }
 
+export function hasNonDefaultContracts(config: ContractConfig): boolean {
+  return (
+    config.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId ||
+    config.opmlJudgeId !== DEFAULT_CONTRACT_CONFIG.opmlJudgeId ||
+    config.nativeXlmSacId !== DEFAULT_CONTRACT_CONFIG.nativeXlmSacId ||
+    config.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl
+  );
+}
+
+export function formatHostLabel(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 export function stellarExpertTxUrl(txHash: string): string {
-  return `https://stellar.expert/explorer/testnet/tx/${txHash}`;
+  return `https://stellar.expert/explorer/testnet/tx/${encodeURIComponent(txHash)}`;
 }
 
 export function stellarLabContractUrl(contractId: string): string {
-  return `https://lab.stellar.org/r/testnet/contract/${contractId}`;
+  return `https://lab.stellar.org/r/testnet/contract/${encodeURIComponent(contractId)}`;
 }
 
 export function stellarExpertAccountUrl(address: string): string {
-  return `https://stellar.expert/explorer/testnet/account/${address}`;
+  return `https://stellar.expert/explorer/testnet/account/${encodeURIComponent(address)}`;
 }
 
 export function truncateId(id: string, head = 6, tail = 6): string {

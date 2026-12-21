@@ -9,12 +9,54 @@ Class and method names remain stable for compatibility with live GPU workers.
 
 from __future__ import annotations
 
+import os
+import pathlib
+import re
 import time
 from typing import Any, Dict, List
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:  # pragma: no cover - CPU-only local unit tests
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+_SAFE_NPZ_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.npz$")
+
+
+def _acts_dir() -> pathlib.Path:
+    base = pathlib.Path(os.environ.get("STARCAST_ACTS_DIR", "/tmp/starcast_vllm_acts"))
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base.resolve()
+
+
+def _resolve_safe_out_path(out_path: str) -> pathlib.Path:
+    """Confine activation output writes strictly inside the 0700 `STARCAST_ACTS_DIR`."""
+    if not isinstance(out_path, str) or not out_path.strip():
+        raise ValueError("out_path must be a non-empty string")
+    raw = pathlib.Path(out_path)
+    name = raw.name
+    if not _SAFE_NPZ_BASENAME_RE.match(name) or ".." in raw.parts:
+        raise ValueError(f"Invalid activation filename: {out_path!r}")
+    acts_root = _acts_dir()
+    if raw.is_absolute() or len(raw.parts) > 1:
+        resolved = raw.resolve()
+        if resolved.parent != acts_root:
+            raise ValueError(
+                f"out_path must reside inside {acts_root} (got {resolved.parent})"
+            )
+    else:
+        resolved = (acts_root / name).resolve()
+        if resolved.parent != acts_root:
+            raise ValueError("Resolved out_path escaped activation directory")
+    return resolved
 
 
 class BitSorobanHookExtension:
@@ -38,6 +80,10 @@ class BitSorobanHookExtension:
         live GPU `q_proj[:d_model]` output for cosine-similarity verification.
         """
         t0 = time.monotonic()
+        if torch is None or F is None:
+            raise RuntimeError("PyTorch is required to run bitsoroban_trace_48l on a vLLM worker")
+        safe_out = _resolve_safe_out_path(out_path)
+
         model = self.model_runner.model
         inner = getattr(model, "model", model)
         layers = inner.layers
@@ -122,11 +168,15 @@ class BitSorobanHookExtension:
                 _run_layers()
 
         arr = np.stack(captured_x, axis=0).astype(np.float32)
-        np.savez(
-            out_path,
-            x_layers=arr,
-            gpu_q0_sample=gpu_q0_sample if gpu_q0_sample is not None else np.zeros((arr.shape[1],), dtype=np.float32),
+        q0_arr = (
+            gpu_q0_sample
+            if gpu_q0_sample is not None
+            else np.zeros((arr.shape[1],), dtype=np.float32)
         )
+        # Write exclusively into the 0700 directory with 0600 file permissions.
+        with open(safe_out, "wb") as f:
+            os.chmod(safe_out, 0o600)
+            np.savez(f, x_layers=arr, gpu_q0_sample=q0_arr)
         return {
             "ok": True,
             "num_layers": len(captured_x),

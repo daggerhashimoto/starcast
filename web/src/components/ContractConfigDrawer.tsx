@@ -1,5 +1,13 @@
 import { useState } from "react";
-import { DEFAULT_CONTRACT_CONFIG as defaults, stellarLabContractUrl } from "../config/contracts";
+import {
+  DEFAULT_CONTRACT_CONFIG as defaults,
+  isExternalProviderMode,
+  isValidContractId,
+  isValidEndpointUrl,
+  isValidPublicKey,
+  stellarLabContractUrl,
+  type UrlConfigOverrides,
+} from "../config/contracts";
 import { providerRate } from "../lib/mpp";
 import type { ContractConfig, MppProbeState, OpmlProbeState } from "../types/soroban";
 import { DismissButton, Fact, Notice, Sheet } from "./Controls";
@@ -7,6 +15,7 @@ import { Icon } from "./Icon";
 
 interface Props {
   config: ContractConfig;
+  urlOverrides?: UrlConfigOverrides;
   onClose: () => void;
   onSave: (next: ContractConfig) => void;
   onReprobe: () => void;
@@ -18,10 +27,16 @@ interface Props {
 
 type Field = Exclude<
   keyof ContractConfig,
-  "networkPassphrase" | "friendbotUrl" | "deepseekWeightsRoot" | "modelEndpoints"
+  | "networkPassphrase"
+  | "friendbotUrl"
+  | "deepseekWeightsRoot"
+  | "modelEndpoints"
+  | "selectedRelayModel"
+  | "providerMode"
 >;
 export function ContractConfigDrawer({
   config,
+  urlOverrides,
   onClose,
   onSave,
   onReprobe,
@@ -85,7 +100,9 @@ export function ContractConfigDrawer({
     if (busy) return;
     const next = { ...draft };
     for (const key of Object.keys(next) as (keyof ContractConfig)[]) {
-      if (key === "modelEndpoints") continue;
+      if (key === "modelEndpoints" || key === "selectedRelayModel" || key === "providerMode") {
+        continue;
+      }
       const value = String(next[key] ?? "").trim();
       if (
         key === "opmlModelSlot" ||
@@ -96,9 +113,27 @@ export function ContractConfigDrawer({
       else next[key] = value || defaults[key];
     }
     next.opmlWorkerUrl = next.opmlWorkerUrl.replace(/\/+$/, "");
-    if ([next.opmlWorkerUrl, next.rpcUrl].some((value) => !/^https?:\/\//i.test(value))) {
-      setProblem("Enter an HTTP or HTTPS URL.");
+    if ([next.opmlWorkerUrl, next.rpcUrl].some((value) => !isValidEndpointUrl(value))) {
+      setProblem("Enter an HTTPS URL (or http://localhost for local testing).");
       return;
+    }
+    if (!isValidPublicKey(next.providerAddress)) {
+      setProblem("Invalid Stellar provider address. Expected a valid G... Ed25519 public key.");
+      return;
+    }
+    const contractKeys = [
+      "mppChannelId",
+      "opmlJudgeId",
+      "nativeXlmSacId",
+      "engineId",
+      "vaultId",
+      "aiArbiterId",
+    ] as const;
+    for (const key of contractKeys) {
+      if (!isValidContractId(next[key])) {
+        setProblem(`Invalid Stellar contract ID for ${key}. Expected a valid C... StrKey.`);
+        return;
+      }
     }
     setProblem("");
     setPreview(false);
@@ -110,6 +145,13 @@ export function ContractConfigDrawer({
   return (
     <Sheet title="Provider and contracts" icon="network" className="sc-config" onClose={onClose}>
       <form onSubmit={save} className="sc-connections">
+        {urlOverrides && urlOverrides.keys.length > 0 && (
+          <Notice warning={urlOverrides.hasUntrustedOverride}>
+            URL query parameters are overriding{" "}
+            {urlOverrides.keys.join(", ")} for this page session. They are not saved to
+            browser storage unless you explicitly save below.
+          </Notice>
+        )}
         {locked && (
           <Notice>
             Changes apply to new channels. Open channels keep their original provider and contracts.
@@ -172,6 +214,37 @@ export function ContractConfigDrawer({
           {field("opmlJudgeId", "OpML judge contract", "contract")}
           {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
           {field("opmlModelSlot", "Model slot", "number")}
+          <div className="sc-field">
+            <span>Provider payout mode</span>
+            <div className="sc-choices">
+              <button
+                type="button"
+                aria-pressed={!isExternalProviderMode(draft)}
+                onClick={() => {
+                  setDraft({ ...draft, providerMode: "demo" });
+                  setSaved(false);
+                }}
+              >
+                Demo Testnet signer
+              </button>
+              <button
+                type="button"
+                aria-pressed={isExternalProviderMode(draft)}
+                onClick={() => {
+                  setDraft({ ...draft, providerMode: "external" });
+                  setSaved(false);
+                }}
+              >
+                External provider
+              </button>
+            </div>
+            <p className="sc-small">
+              {isExternalProviderMode(draft)
+                ? "External mode verifies the gateway’s advertised provider_address against the Stellar G... address below and routes funds directly to that provider."
+                : "Demo Testnet mode uses a browser-funded ephemeral provider keypair so you can run full open/dispute/settle flows in 1 click without a hot wallet."}
+            </p>
+          </div>
+          {field("providerAddress", "External provider address (G…)", "text")}
           <p className="sc-small">
             Use the model picker to switch registered slots (such as Slot #3 for Qwen3 30B-A3B or
             Slot #4 for Qwen3 14B Abliterated) or set per-model provider URLs.

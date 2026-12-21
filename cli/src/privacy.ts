@@ -1,5 +1,5 @@
 /**
- * Client-Side Secret & PII Guard for Open Tier GPU Hosts (`SPEC_V5_MPP_STREAMING.md` §6).
+ * Client-Side Secret & PII Guard for Open Tier GPU Hosts & Tier B Relays (`docs/SPEC.md`).
  *
  * On-chain prompts never touch Stellar (only 32-byte hashes do), but on Open Tier
  * commodity GPUs (Colab L4, RTX 4090, etc.) the GPU host observes plaintext prompts in VRAM.
@@ -128,33 +128,58 @@ const RULES: PatternRule[] = [
   {
     kind: "Email Address (PII)",
     severity: "MEDIUM",
-    regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    // 64 is the longest valid local part. Unbounded, this is quadratic on long base64url blobs.
+    regex: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
     reason: "Personal email address detected.",
   },
 ];
+
+const JSON_ESCAPES: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+
+/**
+ * The text as written, then with each layer of JSON string escaping removed. Tool arguments, tool
+ * schemas and many tool results are JSON, where the `n` of an escaped newline touches the next
+ * word and hides a secret from the `\b` in the rules. Unescaping instead of `JSON.parse` also covers
+ * truncated arguments and JSON inside other text.
+ */
+function unescapedLayers(text: string): string[] {
+  const layers = [text];
+  for (let depth = 0; depth < 4; depth += 1) {
+    const next = layers[depth].replace(
+      /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g,
+      (_match, hex: string | undefined, ch: string) =>
+        hex ? String.fromCharCode(parseInt(hex, 16)) : (JSON_ESCAPES[ch] ?? ch),
+    );
+    if (next === layers[depth]) break;
+    layers.push(next);
+  }
+  return layers;
+}
 
 /** Scan a prompt locally for leaked secrets or sensitive PII prior to Open Tier transmission. */
 export function scanPromptForSecrets(prompt: string): PrivacyScanResult {
   const findings: PrivacyFinding[] = [];
   const seen = new Set<string>();
 
-  for (const rule of RULES) {
-    rule.regex.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = rule.regex.exec(prompt)) !== null) {
-      const raw = m[0];
-      if (rule.validate && !rule.validate(raw)) {
-        continue;
+  for (const text of unescapedLayers(prompt)) {
+    for (const rule of RULES) {
+      rule.regex.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = rule.regex.exec(text)) !== null) {
+        const raw = m[0];
+        if (rule.validate && !rule.validate(raw)) {
+          continue;
+        }
+        const dedupeKey = `${rule.kind}:${raw}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        findings.push({
+          kind: rule.kind,
+          severity: rule.severity,
+          preview: redactSecret(raw),
+          reason: rule.reason,
+        });
       }
-      const dedupeKey = `${rule.kind}:${raw}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      findings.push({
-        kind: rule.kind,
-        severity: rule.severity,
-        preview: redactSecret(raw),
-        reason: rule.reason,
-      });
     }
   }
 
@@ -166,11 +191,21 @@ export function scanPromptForSecrets(prompt: string): PrivacyScanResult {
 }
 
 /** Format a clear terminal privacy warning with redacted previews. */
-export function formatPrivacyWarning(scan: PrivacyScanResult): string {
+export function formatPrivacyWarning(
+  scan: PrivacyScanResult,
+  privacyTier: string = "OPEN_TIER",
+): string {
+  const isRelay = privacyTier === "UNVERIFIED_RELAY";
   const lines: string[] = [];
-  lines.push("PRIVACY GUARD WARNING [OPEN_TIER GPU HOST]");
   lines.push(
-    "  On-chain: hashes only (zero prompts touch Stellar). Host VRAM: plaintext on commodity GPU.",
+    isRelay
+      ? "PRIVACY GUARD WARNING [UNVERIFIED_RELAY HOST]"
+      : "PRIVACY GUARD WARNING [OPEN_TIER GPU HOST]",
+  );
+  lines.push(
+    isRelay
+      ? "  On-chain: hashes only (zero prompts touch Stellar). Relay: plaintext prompts are forwarded to an external API provider."
+      : "  On-chain: hashes only (zero prompts touch Stellar). Host VRAM: plaintext on commodity GPU.",
   );
   lines.push(`  Detected ${scan.findings.length} potentially sensitive item(s) in your prompt:`);
   for (const finding of scan.findings) {
@@ -178,7 +213,9 @@ export function formatPrivacyWarning(scan: PrivacyScanResult): string {
     lines.push(`      ${finding.reason}`);
   }
   lines.push(
-    "  Remove secrets before sending to an untrusted Open Tier host, or pass --allow-sensitive to override.",
+    isRelay
+      ? "  Remove secrets before sending to an external relay host, or pass --allow-sensitive to override."
+      : "  Remove secrets before sending to an untrusted Open Tier host, or pass --allow-sensitive to override.",
   );
   return lines.join("\n");
 }

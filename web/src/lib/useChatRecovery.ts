@@ -4,9 +4,14 @@ import type { Conversation } from "./useChats";
 
 type ChatStore = Awaited<ReturnType<typeof openChatStore>>;
 
-export function useChatRecovery(chats: Conversation[], hydrate: (store: ChatStore) => void) {
+export function useChatRecovery(
+  chats: Conversation[],
+  hydrate: (store: ChatStore) => void,
+  walletsReady = true,
+) {
   const store = useRef<ChatStore | undefined>(undefined);
   const initial = useRef(hydrate);
+  initial.current = hydrate;
   const [ready, setReady] = useState(false);
   const [remember, setRemember] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -15,6 +20,7 @@ export function useChatRecovery(chats: Conversation[], hydrate: (store: ChatStor
   const [blocked, setBlocked] = useState(false);
 
   useEffect(() => {
+    if (!walletsReady) return;
     let cancelled = false;
     async function open() {
       try {
@@ -49,7 +55,7 @@ export function useChatRecovery(chats: Conversation[], hydrate: (store: ChatStor
       cancelled = true;
       store.current?.close();
     };
-  }, []);
+  }, [walletsReady]);
 
   useEffect(() => {
     const db = store.current;

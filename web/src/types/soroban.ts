@@ -26,6 +26,7 @@ export interface ContractConfig {
   mppChannelId: string;
   nativeXlmSacId: string;
   providerAddress: string;
+  providerMode?: "demo" | "external";
   deepseekWeightsRoot: string;
   engineId: string;
   vaultId: string;
@@ -34,6 +35,7 @@ export interface ContractConfig {
   opmlWorkerUrl: string;
   opmlModelSlot: number;
   modelEndpoints?: Record<string, string>;
+  selectedRelayModel?: string;
   bitguardCartridgeId: number;
   tinystoryCartridgeId: number;
 }
@@ -136,6 +138,8 @@ export type MppChannelStatus =
   | "VoidedFraudRefund"
   | "ExpiredRefunded";
 
+export type ChannelTier = "OpmlVerified" | "UnverifiedRelay";
+
 export interface MppChannelFactoryConfig {
   admin: string;
   opmlJudge: string;
@@ -148,6 +152,7 @@ export interface MppStreamChannelRecord {
   provider: string;
   token: string;
   modelSlot: number;
+  tier?: ChannelTier;
   depositStroops: bigint;
   depositXlm: string;
   pricePerTokenStroops: bigint;
@@ -164,11 +169,38 @@ export interface MppStreamChannelRecord {
   closedAtMs: bigint;
 }
 
+export interface MppRelayModelInfo {
+  id: string;
+  alias?: string;
+  bedrock_model_id?: string;
+  provider?: string;
+  access_type?: string;
+  region?: string;
+  max_context_tokens?: number;
+  max_output_tokens?: number;
+  supports_tools?: boolean;
+  supports_prompt_caching?: boolean;
+  price_per_token_stroops?: number;
+  verification_mode?: string;
+  requires_anthropic_use_case?: boolean;
+}
+
 export interface MppInfoResponse {
   protocol: string;
   protocol_version: number;
   privacy_tier: string;
   privacy_note: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  voucher_version?: 1 | 2;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: "opml_verified" | "unverified_relay";
+  settlement_mode?: string;
+  bedrock_region?: string;
+  bedrock_model_id?: string;
+  prompt_caching_enabled?: boolean;
+  models?: MppRelayModelInfo[];
   provider_address: string;
   channel_contract_id: string;
   opml_judge_id: string;
@@ -180,6 +212,9 @@ export interface MppInfoResponse {
   weights_root: string;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
+  max_new_tokens_cap?: number;
+  max_model_len?: number;
+  supports_tools?: boolean;
   gpu_name: string;
   device: string;
   ready: boolean;
@@ -194,10 +229,30 @@ export interface Mpp402Challenge {
   provider_address: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
   weights_root: string;
+  privacy_tier?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  voucher_version?: 1 | 2;
+  network_passphrase?: string;
+  network_id_hex?: string;
+  channel_tier?: "opml_verified" | "unverified_relay";
+  settlement_mode?: string;
   price_per_token_stroops: number;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
+}
+
+export interface MppPriorVoucherPayload {
+  voucher_seq: number;
+  cumulative_tokens: number;
+  cumulative_amount_stroops: number;
+  trace_root_hex: string;
+  response_hash_hex: string;
+  client_sig_hex: string;
+  voucher_version?: 1 | 2;
 }
 
 export interface Mpp402ProbeResult {
@@ -216,6 +271,7 @@ export interface MppSignedVoucher {
   traceRootHex: string;
   responseHashHex: string;
   clientSigHex: string;
+  voucherVersion?: 1 | 2;
   isFinal: boolean;
   verifiedByServer: boolean;
   verifiedOnChainReadonly?: boolean | null;
@@ -243,7 +299,12 @@ export interface MppStreamMetaEvent {
   protocol: string;
   model_slot: number;
   model_id: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
   weights_root: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  prompt_tokens?: number;
   price_per_token_stroops: number;
   deposit_stroops: number;
   voucher_cadence_tokens: number;
@@ -279,6 +340,13 @@ export interface MppStreamReceiptEvent {
   stream_id: string;
   channel_id: number;
   model_slot: number;
+  model_id?: string;
+  bedrock_model_id?: string;
+  bedrock_region?: string;
+  verification_mode?: string;
+  supports_opml_dispute?: boolean;
+  privacy_tier?: string;
+  finish_reason?: string;
   weights_root: string;
   prompt_hash: string;
   response_hash: string;
@@ -340,6 +408,7 @@ export interface EndpointProbeResult {
   loading: boolean;
   checked: boolean;
   info: MppInfoResponse | null;
+  v1Models?: MppRelayModelInfo[];
   error: string | null;
 }
 

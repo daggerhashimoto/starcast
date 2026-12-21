@@ -1,6 +1,6 @@
 # Starcast protocol specification
 
-This document specifies the Soroban contracts, the 120-byte off-chain voucher format, the HTTP 402 and SSE wire protocol, and the Protocol 25 BN254 Poseidon2 fraud-proof layout.
+This document specifies the Soroban contracts, the v2 184-byte network- and contract-domain-separated off-chain voucher format (`BTSR_MPP_VOUCH_2`), Tier A (`OpmlVerified`) vs. Tier B (`UnverifiedRelay`) channel settlement, the HTTP 402 and SSE wire protocol, and the Protocol 25 BN254 Poseidon2 fraud-proof layout.
 
 ## Target network and SDK versions
 
@@ -13,59 +13,83 @@ This document specifies the Soroban contracts, the 120-byte off-chain voucher fo
 
 ## Payment channel contract (`contracts/mpp-stream-channel`)
 
-### Channel states
+### Channel tiers and states
 
 ```rust
 #[repr(u32)]
+pub enum ChannelTier {
+    OpmlVerified = 0,     // Tier A: OPML-verified inference settled via initiate_close + opml-judge
+    UnverifiedRelay = 1,  // Tier B: Unverified external LLM relay (e.g. Bedrock) via initiate_relay_close
+}
+
+#[repr(u32)]
 pub enum ChannelStatus {
     Open = 0,               // Active channel; buyer streams tokens and signs off-chain vouchers
-    ClosingPending = 1,     // Provider submitted final voucher and bound opml_job_id
+    ClosingPending = 1,     // Provider submitted final voucher (with opml_job_id for Tier A, 0 for Tier B)
     SettledHonest = 2,      // Cooperative close or challenge window passed; provider paid
     VoidedFraudRefund = 3,  // opml-judge proved fraud; 0 paid to provider, 100% refunded to client
-    ExpiredRefunded = 4,    // Channel passed expiry_ledger while Open; 100% refunded to client
+    ExpiredRefunded = 4,    // Channel passed expiry_ledger while Open (or missing Tier A judge record); 100% refunded
 }
 ```
 
 ### Channel record
 
-Each channel stores `channel_id`, `client`, `client_ed25519_pk: BytesN<32>`, `provider`, `token`, `model_slot`, `deposit`, `price_per_token`, `challenge_window_ledgers`, `expiry_ledger`, `opened_at_ms`, `status`, `claimed_tokens`, `claimed_amount`, `voucher_seq`, `opml_job_id`, `close_initiated_ledger`, and `closed_at_ms`.
+Each `StreamChannel` record stores 19 fields (serialized in Soroban XDR as `ScVal::Map` sorted lexicographically by symbol key; `status` and `tier` encode as `ScVal::U32`): `channel_id`, `client`, `client_ed25519_pk: BytesN<32>`, `provider`, `token`, `model_slot`, `tier: ChannelTier`, `deposit`, `price_per_token`, `challenge_window_ledgers`, `expiry_ledger`, `opened_at_ms`, `status`, `claimed_tokens`, `claimed_amount`, `voucher_seq`, `opml_job_id`, `close_initiated_ledger`, and `closed_at_ms`.
 
 Timestamps store `env.ledger().timestamp() * 1000` to match `soroban-sdk 30.0.0`. Off-chain SSE frames meter millisecond latency and tokens per second directly.
 
 ### Entrypoints
 
-1. `init(admin, opml_judge)` binds the channel contract to `opml-judge` v2.
-2. `open_channel(client, client_ed25519_pk, provider, token, model_slot, deposit, price_per_token, challenge_window_ledgers, ttl_ledgers) -> u64` checks that `model_slot` exists in `opml-judge`, transfers `deposit` via SAC, and emits `ChannelOpened`.
-3. `top_up(channel_id, extra_deposit)` lets the client add XLM or USDC to an open channel mid-conversation without closing it.
-4. `verify_voucher_readonly(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig)` checks the 120-byte voucher preimage, Ed25519 signature, and channel deposit bounds in read-only simulation at zero gas.
-5. `cooperative_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig)` requires authorization from both client and provider, verifies the voucher, pays `cumulative_amount` to the provider, refunds `deposit - cumulative_amount` to the client, and emits `ChannelSettledHonest`.
-6. `initiate_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig, opml_job_id)` requires provider authorization, verifies the client's Ed25519 signature, checks that `opml_judge::get_job(opml_job_id)` matches `(provider, model_slot, trace_root, response_hash)` and is not slashed, and moves the channel to `ClosingPending`.
-7. `settle_channel(channel_id) -> ChannelStatus` is permissionless. It reads `opml_judge::get_job(channel.opml_job_id)`:
-   - If `JobStatus::Slashed`, it transitions to `VoidedFraudRefund`, pays 0 to the provider, refunds 100% of `deposit` to the client, and emits `ChannelFraudRefunded`.
-   - If `JobStatus::Disputed`, it reverts with `DisputeInProgress` so funds stay frozen during bisection.
-   - If `JobStatus::Finalized`, or if `JobStatus::Pending` and `challenge_window_ledgers` have elapsed, it transitions to `SettledHonest`, pays `claimed_amount` to the provider, and refunds `deposit - claimed_amount` to the client.
-8. `emergency_refund(channel_id)` refunds 100% of `deposit` to the client if the channel is still `Open` at or after `expiry_ledger`.
+1. `__constructor(admin, opml_judge)` atomically binds the channel contract to `opml-judge` at deployment time (eliminating post-deploy `init()` front-running).
+2. `open_channel(client, client_ed25519_pk, provider, token, model_slot, deposit, price_per_token, challenge_window_ledgers, ttl_ledgers) -> u64` creates a **Tier A (`ChannelTier::OpmlVerified`)** channel. It rejects `client == provider`, checks that `model_slot` exists in `opml-judge`, transfers `deposit` via SAC with exact balance-delta verification (blocking fee-on-transfer insolvency), extends persistent TTL to cover `ttl_ledgers` (clamped to network `max_ttl`), and emits `ChannelOpened` (including `tier`).
+3. `open_relay_channel(client, client_ed25519_pk, provider, token, deposit, price_per_token, model_slot, challenge_window_ledgers, ttl_ledgers) -> u64` creates a **Tier B (`ChannelTier::UnverifiedRelay`)** channel for external relays (e.g., AWS Bedrock) without requiring an anchored `opml-judge` model slot. Note the argument order (`deposit`, `price_per_token`, `model_slot`). Enforces `client.require_auth()`, `client != provider`, positive deposit/price/windows, exact SAC balance-delta verification, persistent TTL extension, and emits `ChannelOpened`.
+4. `top_up(channel_id, extra_deposit)` lets the client add XLM or USDC to an open, non-expired (`sequence < expiry_ledger`) channel mid-conversation without closing it, verifying exact SAC balance delta.
+5. `verify_voucher_readonly(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig)` checks the 184-byte v2 voucher preimage (`BTSR_MPP_VOUCH_2`), channel status/deposit bounds, and Ed25519 signature in read-only simulation at zero gas. Returns `Ok(false)` on non-`Open` status or bounds failure; note that an invalid Ed25519 signature aborts/traps the Soroban host (`env.crypto().ed25519_verify`) rather than returning `Ok(false)`.
+6. `cooperative_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig)` is accepted on **both `Open` and `ClosingPending`** channels (both tiers) so buyer and provider can settle early without waiting out the challenge window. It requires authorization from both client and provider, enforces `voucher_seq > channel.voucher_seq` on `Open` and `voucher_seq >= channel.voucher_seq` (and `!= 0`) on `ClosingPending`, verifies the v2 voucher signature, pays `cumulative_amount` to the provider, refunds `deposit - cumulative_amount` to the client, and emits `ChannelSettledHonest` (`cooperative: true`).
+7. `initiate_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_sig, opml_job_id)` is restricted strictly to **Tier A (`OpmlVerified`)** channels (rejects `UnverifiedRelay` with `InvalidChannelTier = 29`). It requires provider authorization while `sequence < expiry_ledger`, rejects all-zero `trace_root` or `response_hash`, verifies the client's 184-byte v2 Ed25519 signature, enforces 1:1 `opml_job_id -> channel_id` binding (`UsedJob`), checks that `opml_judge::get_job(opml_job_id)` matches `(provider, model_slot, trace_root, response_hash)` and is neither `Slashed` nor already `Finalized` (and `is_trace_slashed == false`), and moves the channel to `ClosingPending`.
+8. `initiate_relay_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_ed25519_sig)` is restricted strictly to **Tier B (`UnverifiedRelay`)** channels (rejects `OpmlVerified` with `InvalidChannelTier = 29`). It requires `provider.require_auth()` while `sequence < expiry_ledger`, rejects all-zero `response_hash` (while permitting all-zero `trace_root` since Tier B relays produce no OPML trace), verifies voucher bounds and the 184-byte v2 Ed25519 signature, sets `status = ClosingPending`, `opml_job_id = 0`, `close_initiated_ledger = now` (checked against `challenge_window_ledgers` overflow), and emits `ChannelCloseInitiated`.
+9. `settle_channel(channel_id) -> StreamChannel` is permissionless and enforces `sequence >= close_initiated_ledger + challenge_window_ledgers` for **both** tiers:
+   - **Tier B (`UnverifiedRelay`)**: once the challenge window has elapsed, transitions directly to `SettledHonest` without calling `opml-judge`, pays `claimed_amount` to the provider, and refunds `deposit - claimed_amount` to the client.
+   - **Tier A (`OpmlVerified`)**: reads `opml_judge::get_job(channel.opml_job_id)` and `is_trace_slashed`:
+     - If `JobStatus::Slashed` (or `is_trace_slashed == true`), transitions to `VoidedFraudRefund`, pays 0 to the provider, refunds 100% of `deposit` to the client, and emits `ChannelFraudRefunded`.
+     - If `JobStatus::Disputed`, reverts with `DisputeInProgress` so funds stay frozen during bisection.
+     - If `JobStatus::Pending` or `JobStatus::Finalized`, **always** enforces `sequence >= close_initiated_ledger + challenge_window_ledgers` (never skipping the channel's challenge window on `JobStatus::Finalized`), then transitions to `SettledHonest`.
+10. `emergency_refund(channel_id)` is permissionless and refunds 100% of `deposit` to the client if the channel (either tier) is still `Open` at or after `expiry_ledger` (`ExpiredRefunded`), or if a Tier A `ClosingPending` channel is stuck past both `expiry_ledger` and `close_initiated_ledger + challenge_window_ledgers` due to a missing/archived judge record, slashed job, or stalled worker past `dispute.turn_deadline_ledger` (`VoidedFraudRefund` / `ExpiredRefunded`). Honest settleable `ClosingPending` channels — including all Tier B `UnverifiedRelay` `ClosingPending` channels — reject `emergency_refund` with `InvalidChannelStatus` and must use permissionless `settle_channel`.
 
-## Off-chain 120-byte Ed25519 voucher format
+## Off-chain 184-byte v2 Ed25519 voucher format (`BTSR_MPP_VOUCH_2`)
 
-Every voucher signed by `client_ed25519_pk` uses big-endian fixed-width binary concatenation verified on-chain via `env.crypto().ed25519_verify`:
+Every v2 voucher signed by `client_ed25519_pk` uses big-endian fixed-width binary concatenation verified on-chain via `env.crypto().ed25519_verify`, binding both the Stellar network ID and the executing channel contract's raw 32-byte hash to prevent cross-network (`Testnet` vs. `Mainnet`) and cross-contract replay:
 
 ```text
-Offset   Length   Field               Encoding
-0..16    16 B     domain_tag          ASCII "BTSR_MPP_VOUCH_1" (fixed for Testnet compatibility)
-16..24    8 B     channel_id          u64 big-endian
-24..32    8 B     voucher_seq         u64 big-endian (strictly monotonic: 1, 2, 3, ...)
-32..40    8 B     cumulative_tokens   u64 big-endian (total tokens across all turns in channel)
-40..56   16 B     cumulative_amount   i128 big-endian (<= deposit and <= cumulative_tokens * price)
-56..88   32 B     trace_root          BN254 Poseidon2 commitment of the verified turn
-88..120  32 B     response_hash       SHA-256 of the streamed UTF-8 response
+Offset    Length   Field                    Encoding
+0..16     16 B     domain_tag               ASCII "BTSR_MPP_VOUCH_2"
+16..48    32 B     network_id               env.ledger().network_id() == SHA-256(network_passphrase)
+48..80    32 B     channel_contract_id_32   32B raw contract hash (StrKey.decodeContract / XDR ScVal::Address[8..40])
+80..88     8 B     channel_id               u64 big-endian
+88..96     8 B     voucher_seq              u64 big-endian (strictly monotonic on Open: 1, 2, 3, ...)
+96..104    8 B     cumulative_tokens        u64 big-endian (total tokens across all turns in channel)
+104..120  16 B     cumulative_amount        i128 big-endian (<= deposit and <= cumulative_tokens * price)
+120..152  32 B     trace_root               BN254 Poseidon2 commitment (or 32 zero bytes for Tier B / interim vouchers)
+152..184  32 B     response_hash            SHA-256 of the streamed UTF-8 response (or STARCAST_RESP_V2)
 ```
 
-Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_hash`. After each turn finishes, the client signs a turn-final cumulative voucher binding that turn's `trace_root` and `response_hash`. In a multi-turn chat, `cumulative_tokens` and `voucher_seq` keep increasing across turns, while each turn preserves its own Poseidon2 trace so a buyer can dispute any earlier tampered turn.
+On-chain, `channel_contract_id_32` is extracted from `env.current_contract_address().to_xdr(&env)` after asserting the exact 40-byte `ScVal::Address(ScAddress::Contract)` prefix `[0, 0, 0, 18, 0, 0, 0, 1]` (otherwise failing closed with `InvalidContractAddress = 30`).
+
+Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_hash` (accepted only for off-chain streaming liveness; rejected by `initiate_close` and `initiate_relay_close`). After each turn finishes, the client signs a turn-final cumulative voucher binding that turn's non-zero `response_hash` (and non-zero `trace_root` on Tier A).
+
+- **Canonical Testnet v2 test vector:**
+  - `network_passphrase`: `"Test SDF Network ; September 2015"` -> `network_id = cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472`
+  - `channel_contract`: `CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH` -> `channel_contract_id_32 = a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b77`
+  - Inputs `(channel_id=7, voucher_seq=42, cumulative_tokens=128, cumulative_amount=25600000, trace_root=0xaa*32, response_hash=0x55*32)` produce exact 184-byte hex:
+    `425453525f4d50505f564f5543485f32cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472a7809101bc78cf174cc9905fe27ffeb0bd61fc3f19a0a0d34a9720550b1b5b770000000000000007000000000000002a00000000000000800000000000000000000000000186a000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5555555555555555555555555555555555555555555555555555555555555555`
+- **Multi-turn scope note:** `StreamChannel` binds one `opml_job_id` corresponding to the latest settled Tier A turn's `(trace_root, response_hash)`. Buyers should verify each turn's Poseidon2 trace (or dispute any tampered turn before signing a subsequent turn's cumulative voucher) until a cumulative multi-turn commitment accumulator is deployed.
 
 ## Protocol 25 BN254 Poseidon2 fraud judge (`contracts/opml-judge`)
 
-`opml-judge` v2 uses Stellar Protocol 25's native BN254 `poseidon2_permutation` host function (`t = 3`, `d = 5`, 8 full rounds, 56 partial rounds) and the zero-float pure-integer kernels in `crates/starcast-math`.
+`opml-judge` uses Stellar Protocol 25's native BN254 `poseidon2_permutation` host function (`t = 3`, `d = 5`, 8 full rounds, 56 partial rounds) and the zero-float pure-integer kernels in `crates/starcast-math` (checked `i128 -> i32` conversion with zero silent truncation, canonical zero padding checks, `#![forbid(unsafe_code)]` on WASM).
+
+- **Atomic constructor & real SAC staking:** `__constructor(admin, stake_token, challenge_window_ledgers, round_timeout_ledgers, challenger_bond)` configures the immutable SAC bond token, minimum `finalize_honest` challenge window, per-turn bisection timeout, and anti-griefing challenger bond. `submit_inference` escrows real `stake` tokens from `worker` (`worker.require_auth()`), `open_dispute` escrows `challenger_bond` from `challenger` (`challenger.require_auth()`, rejecting `challenger == worker`), `finalize_honest` enforces `sequence >= job.created_ledger + challenge_window_ledgers` before returning `worker`'s stake, and slashing transfers `job.stake + challenger_bond` directly to `challenger`.
+- **Immutable model slots & slashed-trace deduplication:** `register_model` (`admin.require_auth()`) rejects overwriting an existing `model_slot` so in-flight jobs and channels cannot be retroactively invalidated. Slashed `(model_slot, trace_root)` pairs are recorded in `SlashedTrace` and rejected on re-submission (`is_trace_slashed`).
 
 ### Model Slot #3 (`Qwen/Qwen3-30B-A3B-Instruct-2507`)
 
@@ -77,33 +101,40 @@ Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_has
 
 ### Merkle leaf preimages and depths
 
-- Weight row leaf (depth 17, 98,304 rows padded with 32-byte zero leaves to `2^17 = 131,072`):
+Empty/padding leaves in sparse Poseidon2 trees use the canonical empty-payload leaf hash `p2_leaf(b"") = 02a8d438a602afd0b988cb70a66615d71f39540f58a727c2815c3bbccee4acbb` (matching `ml/poseidon2_bn254.py` and Soroban test vectors). On-chain verification (`verify_p2_merkle_proof_u256`) strictly enforces `siblings.len() == expected_merkle_depth(leaf_count)` and rejects non-canonical scalars `>= BN254_P` cleanly as `false`.
+
+- Weight row leaf (depth 17, 98,304 rows padded with `p2_leaf(b"")` to `2^17 = 131,072`):
   `p2_leaf(u16_le(layer) || u16_le(row) || u16_le(2048) || u8(1) || i32_le(eff_scale_q31) || weight_row_2048_bytes)`
 - Input activation hash:
   `p2_leaf(u16_le(layer) || i32_le(input_max_abs_q10) || input_qx_2048_bytes)`
 - Output row leaf (depth 11, `2^11 = 2,048` exact power of two):
   `p2_leaf(u16_le(row) || i32_le(y_q10))`
-- Trace layer leaf (depth 6, 48 layers padded with 32-byte zero leaves to `2^6 = 64`):
+- Trace layer leaf (depth 6, 48 layers padded with `p2_leaf(b"")` to `2^6 = 64`):
   `p2_leaf(u16_le(layer) || input_hash_32B || output_rows_root_32B)`
 
-### Interactive bisection and single-row check
+### Interactive bisection, timeouts, and single-row check
 
-1. A challenger calls `open_dispute(challenger, job_id)`. The dispute range starts at `[0..47]`.
-2. For 5 rounds (`ceil(log2(48))` max 6), the worker commits `worker_commit_mid(job_id, mid_hash)` and the challenger picks the disagreeing half via `challenger_select_half(job_id, agrees_with_mid)`.
-3. Once `lo == hi`, the challenger calls `resolve_single_row_fraud` with the quantized input vector, weight row, and all three Merkle proofs.
-4. `opml-judge` verifies all three Poseidon2 proofs and runs `starcast_math::int8_linear_single_row`. If `computed_y_q10 != claimed_y_q10`, the contract marks the job `Slashed` and awards the worker's 10 XLM stake to the challenger.
+1. A challenger (`challenger != job.worker`, `challenger.require_auth()`) calls `open_dispute(challenger, job_id)`, locking `challenger_bond`. The dispute range starts at `[0..47]` with `turn_deadline_ledger = sequence + round_timeout_ledgers`.
+2. Over 5–6 rounds (`ceil(log2(48)) = 6`, 16 layers converge in 5 rounds and 32 layers in 6 rounds), the worker (`job.worker.require_auth()`) commits `worker_commit_mid(job_id, mid_hash, mid_layer_proof)` — verified on-chain against `job.trace_root` at exact depth `ceil(log2(num_layers))` — and the challenger (`challenger.require_auth()`) picks the disagreeing half via `challenger_select_half(job_id, agrees_with_mid)`.
+3. Once `lo == hi`, the challenger (`challenger.require_auth()`) calls `resolve_single_row_fraud` with the quantized input vector, weight row, and all three exact-depth Merkle proofs.
+4. `opml-judge` verifies all three Poseidon2 proofs and runs `starcast_math::int8_linear_single_row` (or ternary/INT4 kernel).
+   - If `computed_y_q10 != claimed_y_q10`, the contract marks the job `Slashed`, records `(model_slot, trace_root)` in `SlashedTrace`, and transfers `job.stake + challenger_bond` via SAC to the challenger.
+   - If `computed_y_q10 == claimed_y_q10`, the contract forfeits `challenger_bond` to the worker and returns the job to `Pending` (never early-finalizing, preventing Sybil self-dispute exoneration).
+5. If either party misses `turn_deadline_ledger`, anyone may call permissionless `claim_timeout(job_id)`: worker default slashes `job.stake` and pays `job.stake + challenger_bond` to the challenger; challenger default forfeits `challenger_bond` to the worker and returns the job to `Pending`.
+
+> **Verifier scope note:** Single-row verification proves exact integer matmul correctness `W_L[row] · x_L == y_L[row]` for the committed per-layer inputs and outputs; full end-to-end prompt-to-response and cross-layer attention/MLP continuity remain off-chain / future-work extensions beyond Soroban's single-tx WASM budget.
 
 ## HTTP 402 and SSE gateway (`ml/colab_qwen30b_vllm_server.py`)
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/api/mpp/info` | `GET` | Returns provider address, contract IDs, Slot #3 metadata, `weights_root`, token price, voucher cadence, `max_new_tokens_cap`, `max_model_len`, `supports_tools`, and `privacy_tier`. |
-| `/api/mpp/stream` | `POST` | Without `channel_id` and `client_ed25519_pk_hex`, returns `HTTP 402 Payment Required` with `WWW-Authenticate: MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"`. With a funded channel, streams SSE events (`meta`, `token` carrying `token_text` and/or `tool_call_delta`, `voucher_ack`, `receipt` carrying canonical `tool_calls` and `prompt_tokens`). Accepts single `prompt` or structured OpenAI `messages[]`, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, and `stop`. Returns HTTP `400` (`context_length_exceeded`) when prompt tokens exceed the model window headroom. |
-| `/api/mpp/voucher` | `POST` | Verifies the client's 120-byte Ed25519 cumulative voucher off-chain at zero gas and enforces monotonic `voucher_seq`, `cumulative_tokens`, and deposit bounds. |
+| `/api/mpp/info` | `GET` | Returns provider address, contract IDs, Slot #3 metadata, `weights_root`, token price, voucher cadence, `max_new_tokens_cap`, `max_model_len`, `supports_tools` (true once the model server has accepted a tool request; always true in mock mode), and `privacy_tier`. |
+| `/api/mpp/stream` | `POST` | Without `channel_id` and `client_ed25519_pk_hex`, returns `HTTP 402 Payment Required` with `WWW-Authenticate: MPP method="stellar-channel", model_slot="3", price_per_token_stroops="1000"`. With a funded channel, streams SSE events (`meta`, `token` carrying `token_text` and/or `tool_call_delta`, `voucher_ack`, `receipt` carrying canonical `tool_calls` and `prompt_tokens`). Accepts single `prompt` or structured OpenAI `messages[]`, `tools`, `tool_choice`, `parallel_tool_calls`, `temperature`, `top_p`, and `stop`. Returns HTTP `400` (`context_length_exceeded`) when prompt tokens exceed the model window headroom, also to unpaid requests so no deposit is locked for a prompt that cannot be served. Returns HTTP `400` (`tools_unsupported`) when the model server cannot serve tool calls. |
+| `/api/mpp/voucher` | `POST` | Verifies the client's 184-byte v2 (`BTSR_MPP_VOUCH_2`) Ed25519 cumulative voucher off-chain at zero gas and enforces monotonic `voucher_seq`, `cumulative_tokens`, exact price math, and deposit bounds. |
 | `/api/mpp/channel/topup` | `POST` | Synchronizes an increased channel deposit after an on-chain `top_up` transaction. |
 | `/api/mpp/channel/{channel_id}` | `GET` | Returns token accounting and the latest voucher when the request is signed with the channel's client key. Unsigned requests only learn whether the channel exists. |
 | `/api/mpp/stream/{stream_id}/stop` | `POST` | Stops upstream token generation cleanly while emitting a partial receipt for delivered tokens. |
-| `/api/mpp/dispute-bundle/{stream_id}` | `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. |
+| `/api/mpp/dispute-bundle` (preferred) / `/api/mpp/dispute-bundle/{stream_id}` (legacy) | `POST` / `GET` | Exports the 48-layer Poseidon2 trace and single-row Merkle proofs needed to run on-chain bisection and `resolve_single_row_fraud`. Prefer `POST` with JSON `{"stream_id": "..."}` so `stream_id` is not logged in proxy/tunnel URLs. |
 
 ### Canonical `response_hash` for tool-call turns (`STARCAST_RESP_V2`)
 

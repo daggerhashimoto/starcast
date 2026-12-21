@@ -17,12 +17,20 @@
 
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import { formatStroopsToXlm, txExplorerUrl } from "./config.js";
-import type {
-  MppChatMessage,
-  MppToolCall,
-  MppToolChoice,
-  MppToolDefinition,
+import {
+  TESTNET_DEFAULTS,
+  formatStroopsToXlm,
+  isStrictLoopbackHost,
+  txExplorerUrl,
+  xlmToStroops,
+} from "./config.js";
+import {
+  MppStreamRejectedError,
+  type MppBedrockUsage,
+  type MppChatMessage,
+  type MppToolCall,
+  type MppToolChoice,
+  type MppToolDefinition,
 } from "./mpp.js";
 import {
   ChannelBudgetError,
@@ -42,8 +50,14 @@ export interface ProxyServerOptions extends SessionInitOptions {
   port?: number;
   /** Require `Authorization: Bearer <apiKey>` on every request. */
   apiKey?: string;
-  /** Web origins allowed to call the proxy besides loopback ones. */
+  /** Web origins explicitly allowed to call the proxy. */
   allowedOrigins?: string[];
+  /** Allow clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive`. */
+  allowClientPrivacyOverride?: boolean;
+  /** Allow `POST /v1/mpp/topup` without `--api-key` on loopback (disabled by default to protect wallet funds). */
+  allowUnauthenticatedTopUp?: boolean;
+  /** Maximum XLM permitted in a single `POST /v1/mpp/topup` request (default: 10 XLM). */
+  maxTopUpXlm?: number;
 }
 
 /** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */
@@ -102,13 +116,16 @@ interface OpenAiChatCompletionRequest {
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+  return isStrictLoopbackHost(hostname);
 }
 
 function isLoopbackUrl(url: string): boolean {
   try {
-    return isLoopbackHostname(new URL(url).hostname);
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      isLoopbackHostname(parsed.hostname)
+    );
   } catch {
     return false;
   }
@@ -119,14 +136,21 @@ function bearerMatches(header: string | undefined, apiKey: string): boolean {
   return crypto.timingSafeEqual(digest(header ?? ""), digest(`Bearer ${apiKey}`));
 }
 
-function setCorsHeaders(res: ServerResponse, origin: string): void {
+function setCorsHeaders(
+  res: ServerResponse,
+  origin: string,
+  allowClientPrivacyOverride: boolean,
+): void {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Starcast-Simulate-Fraud, X-Starcast-Allow-Sensitive",
-  );
+  const allowHeaders = [
+    "Content-Type",
+    "Authorization",
+    "X-Starcast-Simulate-Fraud",
+    ...(allowClientPrivacyOverride ? ["X-Starcast-Allow-Sensitive"] : []),
+  ].join(", ");
+  res.setHeader("Access-Control-Allow-Headers", allowHeaders);
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -199,7 +223,7 @@ async function readJsonBody(
   const contentLength = Number(req.headers["content-length"]);
   const declaredTooLarge = Number.isFinite(contentLength) && contentLength > maxBytes;
   if (Number.isFinite(contentLength) && contentLength > hardCutBytes) {
-    req.resume();
+    req.pause();
     throw new PayloadTooLargeError(maxBytes, true);
   }
   return new Promise((resolve, reject) => {
@@ -213,7 +237,7 @@ async function readJsonBody(
       if (total > hardCutBytes) {
         settled = true;
         chunks.length = 0;
-        req.resume();
+        req.pause();
         reject(new PayloadTooLargeError(maxBytes, true));
         return;
       }
@@ -225,6 +249,11 @@ async function readJsonBody(
       if (!tooLarge) {
         chunks.push(chunk);
       }
+    });
+    req.on("aborted", () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Request aborted before body completed."));
     });
     req.on("end", () => {
       if (settled) return;
@@ -530,6 +559,24 @@ function sendTurnError(res: ServerResponse, err: unknown): void {
       ...(err.promptTokens !== undefined ? { prompt_tokens: err.promptTokens } : {}),
       ...(err.maxModelLen !== undefined ? { max_model_len: err.maxModelLen } : {}),
     });
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "rate_limit_exceeded") {
+    sendOpenAiError(res, 429, message, "rate_limit_error", "rate_limit_exceeded");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "unknown_model") {
+    sendOpenAiError(res, 400, message, "invalid_request_error", "model_not_found");
+  } else if (
+    err instanceof MppStreamRejectedError &&
+    (err.errorCode === "unverified_relay" ||
+      err.errorCode === "invalid_request" ||
+      err.errorCode === "price_exceeds_max" ||
+      err.errorCode === "model_price_exceeds_channel")
+  ) {
+    sendOpenAiError(res, 400, message, "invalid_request_error", err.errorCode);
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "model_access_denied") {
+    sendOpenAiError(res, 403, message, "permission_error", "model_access_denied");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "upstream_unavailable") {
+    sendOpenAiError(res, 503, message, "server_error", "upstream_unavailable");
+  } else if (err instanceof MppStreamRejectedError && err.errorCode === "tools_unsupported") {
+    sendOpenAiError(res, 400, message, "invalid_request_error", "tools_unsupported");
   } else if (err instanceof PrivacyGuardError) {
     sendOpenAiError(res, 400, err.warningText, "privacy_guard_blocked", "secret_detected", {
       findings: err.scan.findings.map((f) => ({ kind: f.kind, severity: f.severity })),
@@ -559,6 +606,28 @@ function estimatePromptTokens(messages: MppChatMessage[], tools?: MppToolDefinit
   return Math.max(1, Math.ceil(chars / 4));
 }
 
+function buildOpenAiUsage(
+  promptTokens: number,
+  completionTokens: number,
+  bedrockUsage?: MppBedrockUsage,
+): Record<string, unknown> {
+  const usage: Record<string, unknown> = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  };
+  if (
+    bedrockUsage &&
+    typeof bedrockUsage.cache_read_input_tokens === "number" &&
+    bedrockUsage.cache_read_input_tokens > 0
+  ) {
+    usage.prompt_tokens_details = {
+      cached_tokens: bedrockUsage.cache_read_input_tokens,
+    };
+  }
+  return usage;
+}
+
 export interface RunningStarcastProxy {
   server: http.Server;
   session: MppChannelSession;
@@ -575,13 +644,34 @@ export async function startStarcastProxy(
   const requestedPort = opts.port ?? 8080;
   const log = opts.logger ?? ((line: string) => process.stderr.write(`${line}\n`));
   const { apiKey } = opts;
+  const allowClientPrivacyOverride = opts.allowClientPrivacyOverride === true;
+  const allowUnauthenticatedTopUp = opts.allowUnauthenticatedTopUp === true;
+  const maxTopUpXlm = opts.maxTopUpXlm ?? TESTNET_DEFAULTS.defaultMaxTopUpXlm;
+  const maxTopUpStroops = xlmToStroops(maxTopUpXlm);
+  if (maxTopUpStroops <= 0n) {
+    throw new Error("--max-topup-xlm must be greater than 0 XLM.");
+  }
   if (!apiKey && !isLoopbackHostname(host)) {
     throw new Error(
       `Listening on ${host} lets other machines spend your channel deposit. Set --api-key (or STARCAST_PROXY_API_KEY), or use --host 127.0.0.1.`,
     );
   }
+  let boundPort = requestedPort;
+  const isOwnOrigin = (origin: string): boolean => {
+    if (boundPort <= 0) return false;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "http:") return false;
+      const originPort = parsed.port ? Number(parsed.port) : 80;
+      return originPort === boundPort && isLoopbackHostname(parsed.hostname);
+    } catch {
+      return false;
+    }
+  };
   const originAllowed = (origin: string) =>
-    isLoopbackUrl(origin) || Boolean(opts.allowedOrigins?.includes(origin));
+    Boolean(opts.allowedOrigins?.includes(origin)) ||
+    isOwnOrigin(origin) ||
+    (Boolean(apiKey) && isLoopbackUrl(origin));
 
   // Never open an on-chain channel until the HTTP listener has successfully bound its port.
   // Otherwise a busy port (EADDRINUSE) would leave a freshly funded deposit locked on-chain.
@@ -605,13 +695,13 @@ export async function startStarcastProxy(
         sendOpenAiError(
           res,
           403,
-          `Requests from ${origin} are not allowed. Start the proxy with --allow-origin ${origin} to allow them.`,
+          `Requests from ${origin} are not allowed. Start the proxy with --cors-origin ${origin} (or --api-key) to allow them.`,
           "permission_error",
           "origin_not_allowed",
         );
         return;
       }
-      setCorsHeaders(res, origin);
+      setCorsHeaders(res, origin, allowClientPrivacyOverride);
     }
     if (!apiKey && !isLoopbackUrl(`http://${req.headers.host}`)) {
       sendOpenAiError(
@@ -652,6 +742,49 @@ export async function startStarcastProxy(
 
     if (method === "GET" && (urlPath === "/v1/models" || urlPath === "/models")) {
       const now = Math.floor(Date.now() / 1000);
+      const advertised = session.providerInfo.models;
+      if (advertised && advertised.length > 0) {
+        sendJson(res, 200, {
+          object: "list",
+          data: [
+            ...advertised.map((m) => ({
+              id: m.id,
+              object: "model",
+              created: now,
+              owned_by: m.provider
+                ? `starcast-bedrock-${m.provider.toLowerCase().replace(/\s+/g, "-")}`
+                : "starcast-stellar-mpp",
+              starcast: {
+                model_slot: session.modelSlot,
+                weights_root: session.weightsRoot,
+                verification_mode: m.verification_mode ?? session.verificationMode,
+                privacy_tier: session.providerInfo.privacy_tier,
+                supports_opml_dispute: !session.isUnverifiedRelay,
+                ...(m.bedrock_model_id ? { bedrock_model_id: m.bedrock_model_id } : {}),
+                ...(m.region || session.providerInfo.bedrock_region
+                  ? { bedrock_region: m.region ?? session.providerInfo.bedrock_region }
+                  : {}),
+                ...(m.access_type ? { access_type: m.access_type } : {}),
+                ...(m.max_context_tokens ? { max_context_tokens: m.max_context_tokens } : {}),
+                ...(m.max_output_tokens ? { max_output_tokens: m.max_output_tokens } : {}),
+                ...(m.supports_prompt_caching !== undefined
+                  ? { supports_prompt_caching: m.supports_prompt_caching }
+                  : {}),
+                price_per_token_stroops: m.price_per_token_stroops ?? Number(session.pricePerTokenStroops),
+                channel_contract_id: session.stellar.config.mppChannelId,
+                opml_judge_id: session.stellar.config.opmlJudgeV2Id,
+              },
+            })),
+            {
+              id: "starcast",
+              object: "model",
+              created: now,
+              owned_by: "starcast-stellar-mpp",
+            },
+          ],
+        });
+        return;
+      }
       sendJson(res, 200, {
         object: "list",
         data: [
@@ -680,6 +813,16 @@ export async function startStarcastProxy(
     }
 
     if (method === "POST" && urlPath === "/v1/mpp/topup") {
+      if (!apiKey && !allowUnauthenticatedTopUp) {
+        sendOpenAiError(
+          res,
+          403,
+          "POST /v1/mpp/topup can spend XLM directly from your wallet. Start the proxy with --api-key or --allow-unauthenticated-topup to enable it.",
+          "permission_error",
+          "topup_requires_auth",
+        );
+        return;
+      }
       try {
         const body = (await readJsonBody(req)) as {
           extra_xlm?: number | string;
@@ -700,6 +843,19 @@ export async function startStarcastProxy(
             "missing_extra_xlm",
           );
           return;
+        }
+        if (!syncOnly && body.extra_xlm !== undefined) {
+          const requestedStroops = xlmToStroops(body.extra_xlm);
+          if (requestedStroops > maxTopUpStroops) {
+            sendOpenAiError(
+              res,
+              400,
+              `Requested top-up (${formatStroopsToXlm(requestedStroops)} XLM) exceeds configured --max-topup-xlm cap (${formatStroopsToXlm(maxTopUpStroops)} XLM).`,
+              "invalid_request_error",
+              "topup_limit_exceeded",
+            );
+            return;
+          }
         }
         const topup = await session.topUp(body.extra_xlm, { syncOnly, operationId });
         sendJson(res, 200, {
@@ -761,6 +917,7 @@ export async function startStarcastProxy(
           turn_index: result.turnIndex,
           stream_id: result.streamId,
           dry_run: result.dryRun,
+          awaiting_provider_commit: Boolean(result.awaitingProviderCommit),
           converged_layer: result.convergedLayer,
           rounds: result.rounds,
           job_id: result.jobId !== undefined ? Number(result.jobId) : null,
@@ -816,8 +973,14 @@ export async function startStarcastProxy(
 
     if (method === "POST" && urlPath === "/v1/mpp/close") {
       try {
-        const body = (await readJsonBody(req)) as { accept_tampered?: boolean };
-        const closed = await session.close({ acceptTampered: body.accept_tampered === true });
+        const body = (await readJsonBody(req)) as {
+          accept_tampered?: boolean;
+          unilateral_relay?: boolean;
+        };
+        const closed = await session.close({
+          acceptTampered: body.accept_tampered === true,
+          unilateralRelay: body.unilateral_relay === true,
+        });
         sendJson(res, 200, {
           ok: true,
           already_closed: closed.alreadyClosed,
@@ -886,21 +1049,33 @@ export async function startStarcastProxy(
       let messages: MppChatMessage[];
       let options: ParsedChatOptions;
       let maxTokens: number;
+      let requestedModel: string | undefined;
       try {
         parsed = (await readJsonBody(req)) as OpenAiChatCompletionRequest;
         options = parseAndValidateOptions(parsed);
         messages = normalizeOpenAiMessages(parsed.messages);
+        const isMultiModelProvider = Boolean(
+          session.providerInfo.models && session.providerInfo.models.length > 0,
+        );
+        requestedModel =
+          isMultiModelProvider &&
+          typeof parsed.model === "string" &&
+          parsed.model.trim().length > 0 &&
+          parsed.model.trim().toLowerCase() !== "starcast"
+            ? parsed.model.trim()
+            : undefined;
+        const modelMaxCap = session.getModelMaxOutputTokens(requestedModel);
         const maxCompletionTokens = parseMaxTokens(
           parsed.max_completion_tokens,
           "max_completion_tokens",
-          session.maxNewTokensCap,
+          modelMaxCap,
         );
         const maxTokensField = parseMaxTokens(
           parsed.max_tokens,
           "max_tokens",
-          session.maxNewTokensCap,
+          modelMaxCap,
         );
-        maxTokens = maxCompletionTokens ?? maxTokensField ?? session.defaultMaxTokens;
+        maxTokens = maxCompletionTokens ?? maxTokensField ?? Math.min(session.defaultMaxTokens, modelMaxCap);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
           sendPayloadTooLarge(req, res, err);
@@ -923,11 +1098,14 @@ export async function startStarcastProxy(
         headerFraud === "1" || headerFraud === "true" ? true : undefined;
       const headerAllowSensitive = String(req.headers["x-starcast-allow-sensitive"] || "").toLowerCase();
       const allowSensitive =
-        headerAllowSensitive === "1" || headerAllowSensitive === "true" ? true : undefined;
+        allowClientPrivacyOverride &&
+        (headerAllowSensitive === "1" || headerAllowSensitive === "true")
+          ? true
+          : undefined;
 
       const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
       const created = Math.floor(Date.now() / 1000);
-      const responseModel = session.modelId;
+      let responseModel = requestedModel ?? session.modelId;
       const estimatedPromptTokens = estimatePromptTokens(messages, options.tools);
 
       const abortController = new AbortController();
@@ -940,6 +1118,7 @@ export async function startStarcastProxy(
       if (!isStream) {
         try {
           const turnRes = await session.runTurn({
+            model: requestedModel,
             messages,
             tools: options.tools,
             toolChoice: options.toolChoice,
@@ -952,6 +1131,7 @@ export async function startStarcastProxy(
             allowSensitive,
             signal: abortController.signal,
           });
+          responseModel = turnRes.modelId || responseModel;
           const completionTokens = turnRes.turn.turnTokens;
           const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
           if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -961,7 +1141,7 @@ export async function startStarcastProxy(
             return;
           }
           log(
-            `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+            `[proxy] turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
@@ -981,15 +1161,17 @@ export async function startStarcastProxy(
                 finish_reason: turnRes.turn.finishReason,
               },
             ],
-            usage: {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            },
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
             starcast: {
               channel_id: Number(session.channelId),
               stream_id: turnRes.turn.streamId,
               turn_index: turnRes.turn.turnIndex,
+              model_id: responseModel,
+              verification_mode: session.verificationMode,
+              ...(turnRes.receipt.bedrock_model_id
+                ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
+                : {}),
+              ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
               voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
               cumulative_tokens: turnRes.turn.cumulativeTokens,
               spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
@@ -1048,6 +1230,7 @@ export async function startStarcastProxy(
       try {
         const turnRes = await session.runTurn(
           {
+            model: requestedModel,
             messages,
             tools: options.tools,
             toolChoice: options.toolChoice,
@@ -1061,6 +1244,11 @@ export async function startStarcastProxy(
             signal: abortController.signal,
           },
           {
+            onMeta: (m) => {
+              if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
+                responseModel = m.model_id.trim();
+              }
+            },
             onToken: (tok) => {
               if (session.channelId !== null) {
                 startSseIfNeeded(session.channelId, tok.stream_id);
@@ -1101,6 +1289,7 @@ export async function startStarcastProxy(
           },
         );
 
+        responseModel = turnRes.modelId || responseModel;
         const completionTokens = turnRes.turn.turnTokens;
         const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
         if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -1117,13 +1306,19 @@ export async function startStarcastProxy(
           startSseIfNeeded(session.channelId, turnRes.turn.streamId);
         }
         log(
-          `[proxy] stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
+          `[proxy] stream turn #${turnRes.turn.turnIndex} ch=#${session.channelId} model=${responseModel} +${completionTokens} tok (total ${turnRes.turn.cumulativeTokens} tok, ${formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops)} XLM spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
         );
 
         const starcastMeta = {
           channel_id: Number(session.channelId),
           stream_id: turnRes.turn.streamId,
           turn_index: turnRes.turn.turnIndex,
+          model_id: responseModel,
+          verification_mode: session.verificationMode,
+          ...(turnRes.receipt.bedrock_model_id
+            ? { bedrock_model_id: turnRes.receipt.bedrock_model_id }
+            : {}),
+          ...(turnRes.bedrockUsage ? { bedrock_usage: turnRes.bedrockUsage } : {}),
           voucher_seq: Number(turnRes.turn.finalVoucher.voucherSeq),
           cumulative_tokens: turnRes.turn.cumulativeTokens,
           spent_xlm: formatStroopsToXlm(turnRes.turn.cumulativeAmountStroops),
@@ -1157,11 +1352,7 @@ export async function startStarcastProxy(
             created,
             model: responseModel,
             choices: [],
-            usage: {
-              prompt_tokens: promptTokens,
-              completion_tokens: completionTokens,
-              total_tokens: promptTokens + completionTokens,
-            },
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
             starcast: starcastMeta,
           });
         }
@@ -1210,6 +1401,9 @@ export async function startStarcastProxy(
       }
     });
   });
+  server.headersTimeout = 30_000;
+  server.requestTimeout = 300_000;
+  server.keepAliveTimeout = 60_000;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1224,6 +1418,10 @@ export async function startStarcastProxy(
     throw err;
   }
 
+  const addr = server.address();
+  const actualPort = addr && typeof addr !== "string" ? addr.port : requestedPort;
+  boundPort = actualPort;
+
   if (opts.eagerOpen) {
     try {
       await session.ensureOpen();
@@ -1237,8 +1435,6 @@ export async function startStarcastProxy(
   }
   ready = true;
 
-  const addr = server.address();
-  const actualPort = addr && typeof addr !== "string" ? addr.port : requestedPort;
   const baseUrl = `http://${host}:${actualPort}`;
 
   let shuttingDown = false;

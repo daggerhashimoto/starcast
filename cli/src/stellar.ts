@@ -57,6 +57,14 @@ const CHANNEL_ERROR_NAMES: Record<number, string> = {
   20: "ChallengeWindowActive",
   21: "DisputeInProgress",
   22: "ChannelNotExpired",
+  23: "SelfChannelNotAllowed",
+  24: "ZeroCommitmentNotAllowed",
+  25: "JobAlreadyFinalized",
+  26: "JobAlreadyUsed",
+  27: "ChannelExpired",
+  28: "TraceAlreadySlashed",
+  29: "InvalidChannelTier",
+  30: "InvalidContractAddress",
 };
 
 const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
@@ -79,6 +87,15 @@ const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
   17: "InvalidMathInput",
   18: "ModelNotFound",
   19: "UnsupportedQuantScheme",
+  20: "ModelSlotAlreadyRegistered",
+  21: "ChallengeWindowActive",
+  22: "SelfDisputeNotAllowed",
+  23: "InvalidMidProof",
+  24: "TurnDeadlineNotExpired",
+  25: "TurnDeadlineExpired",
+  26: "TraceAlreadySlashed",
+  27: "ZeroTraceNotAllowed",
+  28: "ArithmeticOverflow",
 };
 
 export type ChannelStatusName =
@@ -87,6 +104,8 @@ export type ChannelStatusName =
   | "SettledHonest"
   | "VoidedFraudRefund"
   | "ExpiredRefunded";
+
+export type ChannelTierName = "OpmlVerified" | "UnverifiedRelay";
 
 export type OpmlJobStatusName = "Pending" | "Disputed" | "Finalized" | "Slashed";
 
@@ -103,6 +122,7 @@ export interface StreamChannelRecord {
   expiryLedger: number;
   openedAtMs: bigint;
   status: ChannelStatusName;
+  tier?: ChannelTierName;
   claimedTokens: bigint;
   claimedAmount: bigint;
   voucherSeq: bigint;
@@ -143,6 +163,8 @@ export interface OpmlDisputeStateRecord {
   pendingMidIdx: number;
   pendingMidHashHex: string;
   resolved: boolean;
+  turnDeadlineLedger?: number;
+  challengerBond?: bigint;
 }
 
 export interface OpmlFraudVerdictRecord {
@@ -386,6 +408,17 @@ function parseJobStatus(raw: unknown): OpmlJobStatusName {
   return "Pending";
 }
 
+function parseChannelTier(raw: unknown): ChannelTierName {
+  if (typeof raw === "number" || typeof raw === "bigint") {
+    return Number(raw) === 1 ? "UnverifiedRelay" : "OpmlVerified";
+  }
+  const s = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
+  if (s === "UnverifiedRelay" || s === "unverified_relay" || s === "1") {
+    return "UnverifiedRelay";
+  }
+  return "OpmlVerified";
+}
+
 function parseStreamChannel(raw: unknown): StreamChannelRecord {
   const o = (raw ?? {}) as Record<string, unknown>;
   return {
@@ -401,6 +434,7 @@ function parseStreamChannel(raw: unknown): StreamChannelRecord {
     expiryLedger: toNumber(o.expiry_ledger),
     openedAtMs: toBigInt(o.opened_at_ms ?? 0),
     status: parseChannelStatus(o.status),
+    tier: parseChannelTier(o.tier),
     claimedTokens: toBigInt(o.claimed_tokens ?? 0),
     claimedAmount: toBigInt(o.claimed_amount ?? 0),
     voucherSeq: toBigInt(o.voucher_seq ?? 0),
@@ -450,6 +484,10 @@ function parseDisputeState(raw: unknown): OpmlDisputeStateRecord {
     pendingMidIdx: toNumber(o.pending_mid_idx),
     pendingMidHashHex: bytesToHex(toUint8Array(o.pending_mid_hash)),
     resolved: Boolean(o.resolved),
+    ...(o.turn_deadline_ledger !== undefined
+      ? { turnDeadlineLedger: toNumber(o.turn_deadline_ledger) }
+      : {}),
+    ...(o.challenger_bond !== undefined ? { challengerBond: toBigInt(o.challenger_bond) } : {}),
   };
 }
 
@@ -504,7 +542,11 @@ export async function fundWithFriendbot(
   friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
 ): Promise<{ alreadyFunded: boolean }> {
   const url = `${friendbotUrl.replace(/\/+$/, "")}/?addr=${encodeURIComponent(publicKey)}`;
-  const resp = await fetch(url, { method: "GET" });
+  const resp = await fetch(url, {
+    method: "GET",
+    redirect: "error",
+    signal: AbortSignal.timeout(15_000),
+  });
   if (resp.ok) {
     return { alreadyFunded: false };
   }
@@ -699,6 +741,12 @@ export class StellarMppClient {
         const sim2 = await this.server.simulateTransaction(txToAssemble);
         if (rpc.Api.isSimulationError(sim2)) {
           throw decodeContractError(sim2.error, params.contractLabel);
+        }
+        if (!rpc.Api.isSimulationSuccess(sim2)) {
+          throw new SorobanCallError({
+            message: `${params.contractLabel}::${params.method} re-simulation did not succeed (may require ledger restoration).`,
+            contractLabel: params.contractLabel,
+          });
         }
         sim = sim2;
       }
@@ -963,6 +1011,45 @@ export class StellarMppClient {
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
   }
 
+  /**
+   * Open a Tier B (`ChannelTier::UnverifiedRelay`) channel via `open_relay_channel`.
+   * Exact v2 ABI arg order: `(client, client_ed25519_pk, provider, token, deposit, price_per_token, model_slot, challenge_window_ledgers, ttl_ledgers) -> u64`.
+   */
+  async openRelayChannel(params: {
+    clientSigner: Keypair;
+    providerAddress: string;
+    tokenContractId?: string;
+    modelSlot?: number;
+    depositStroops: bigint;
+    pricePerTokenStroops: bigint;
+    challengeWindowLedgers?: number;
+    ttlLedgers?: number;
+    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+  }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
+    const clientPub = params.clientSigner.publicKey();
+    const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
+    const res = await this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "open_relay_channel",
+      args: [
+        addressScVal(clientPub),
+        bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
+        addressScVal(params.providerAddress),
+        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        i128ScVal(params.depositStroops),
+        i128ScVal(params.pricePerTokenStroops),
+        u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
+        u32ScVal(params.challengeWindowLedgers ?? TESTNET_DEFAULTS.defaultChallengeWindowLedgers),
+        u32ScVal(params.ttlLedgers ?? TESTNET_DEFAULTS.defaultTtlLedgers),
+      ],
+      signer: params.clientSigner,
+      onSubmitted: params.onSubmitted,
+      parser: (v) => toBigInt(v),
+    });
+    return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
+  }
+
   async topUp(params: {
     clientSigner: Keypair;
     channelId: bigint | number;
@@ -1087,6 +1174,38 @@ export class StellarMppClient {
         bytesHexScVal(params.responseHashHex, 32, "response_hash"),
         bytesHexScVal(params.clientSigHex, 64, "client_sig"),
         u64ScVal(params.opmlJobId),
+      ],
+      signer: params.providerSigner,
+      parser: parseStreamChannel,
+    });
+  }
+
+  /**
+   * Unilateral provider close for Tier B (`ChannelTier::UnverifiedRelay`) channels via
+   * `initiate_relay_close(channel_id, voucher_seq, cumulative_tokens, cumulative_amount, trace_root, response_hash, client_ed25519_sig)`.
+   */
+  async initiateRelayClose(params: {
+    channelId: bigint | number;
+    voucherSeq: bigint | number;
+    cumulativeTokens: bigint | number;
+    cumulativeAmountStroops: bigint | number;
+    traceRootHex: string;
+    responseHashHex: string;
+    clientSigHex: string;
+    providerSigner: Keypair;
+  }): Promise<TxResult<StreamChannelRecord>> {
+    return this.executeCall({
+      contractLabel: "mpp-stream-channel",
+      contractId: this.config.mppChannelId,
+      method: "initiate_relay_close",
+      args: [
+        u64ScVal(params.channelId),
+        u64ScVal(params.voucherSeq),
+        u64ScVal(params.cumulativeTokens),
+        i128ScVal(params.cumulativeAmountStroops),
+        bytesHexScVal(params.traceRootHex, 32, "trace_root"),
+        bytesHexScVal(params.responseHashHex, 32, "response_hash"),
+        bytesHexScVal(params.clientSigHex, 64, "client_ed25519_sig"),
       ],
       signer: params.providerSigner,
       parser: parseStreamChannel,
@@ -1222,18 +1341,38 @@ export class StellarMppClient {
   async workerCommitMid(params: {
     jobId: bigint | number;
     midLayerHashHex: string;
+    midLayerProof?: string[];
     signer: Keypair;
   }): Promise<TxResult<OpmlDisputeStateRecord>> {
+    const args: xdr.ScVal[] = [
+      u64ScVal(params.jobId),
+      bytesHexScVal(params.midLayerHashHex, 32, "mid_layer_hash"),
+    ];
+    if (params.midLayerProof !== undefined) {
+      args.push(vecBytes32HexScVal(params.midLayerProof, "mid_layer_proof"));
+    }
     return this.executeCall({
       contractLabel: "opml-judge",
       contractId: this.config.opmlJudgeV2Id,
       method: "worker_commit_mid",
-      args: [
-        u64ScVal(params.jobId),
-        bytesHexScVal(params.midLayerHashHex, 32, "mid_layer_hash"),
-      ],
+      args,
       signer: params.signer,
       parser: parseDisputeState,
+    });
+  }
+
+  /** Permissionlessly claim a bisection turn-deadline timeout on v2 `opml-judge`. */
+  async claimTimeout(params: {
+    jobId: bigint | number;
+    signer: Keypair;
+  }): Promise<TxResult<OpmlJobRecord>> {
+    return this.executeCall({
+      contractLabel: "opml-judge",
+      contractId: this.config.opmlJudgeV2Id,
+      method: "claim_timeout",
+      args: [u64ScVal(params.jobId)],
+      signer: params.signer,
+      parser: parseOpmlJob,
     });
   }
 

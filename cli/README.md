@@ -9,7 +9,7 @@ npm install
 npm test
 ```
 
-`npm test` verifies 120-byte `BTSR_MPP_VOUCH_1` preimage parity between Node and Python, tests the client-side Secret and PII Guard, and runs an end-to-end HTTP 402, SSE streaming, Ed25519 voucher, and bait-and-switch dispute test against `ml/colab_qwen30b_vllm_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`).
+`npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`).
 
 ## Commands
 
@@ -17,7 +17,7 @@ npm test
 # Check provider status and compare weights_root against opml-judge v2 on Stellar Testnet
 node dist/index.js info
 
-# Verify 120-byte voucher preimage and Ed25519 signatures locally
+# Verify v1 (120B) & v2 (184B) voucher preimages and Ed25519 signatures locally
 node dist/index.js check-voucher
 
 # Stream an honest prompt over a funded Testnet MPP channel (auto-funded via Friendbot if no --wallet)
@@ -32,6 +32,14 @@ node dist/index.js stream \
   --max-tokens 96 \
   --simulate-fraud \
   --prompt "Audit a Soroban transfer function missing require_auth()."
+
+# Stream via a Tier B Amazon Bedrock multi-model relay (`UNVERIFIED_RELAY`)
+node dist/index.js stream \
+  --provider http://127.0.0.1:8090 \
+  --model deepseek-v3.2 \
+  --budget 2 \
+  --max-tokens 128 \
+  --prompt "Summarize Stellar Protocol 30 MPP channels."
 
 # Inspect an existing channel on Stellar Testnet
 node dist/index.js channel --id 10
@@ -85,10 +93,17 @@ Drop this `opencode.json` into your project directory (or `~/.config/opencode/op
 
 ### Who can use the proxy
 
-Every request can spend the channel deposit. The proxy listens on `127.0.0.1` and refuses requests from other websites.
+Every request can spend the channel deposit, and `POST /v1/mpp/topup` can spend XLM directly from the wallet. The proxy listens on `127.0.0.1` and refuses cross-origin requests from other websites (including arbitrary `localhost:*` ports and `*.localhost` subdomains) by default.
 
-- `--allow-origin https://app.example` lets a web page on that origin call it. Pages on `localhost` are always allowed.
-- `--api-key <key>` makes clients send `Authorization: Bearer <key>`. It is required when `--host` is not a loopback address.
+- `--cors-origin https://app.example` (alias: `--allow-origin`) explicitly allows a web origin to call the proxy. Exact same-origin requests are always allowed; with `--api-key`, strict loopback origins (`localhost`, `127.0.0.1`, `::1`, no `*.localhost`) are also allowed once authenticated.
+- `--api-key <key>` makes clients send `Authorization: Bearer <key>`. It is required when `--host` is not a loopback address, and enables `POST /v1/mpp/topup`.
+- `--allow-unauthenticated-topup` explicitly enables `POST /v1/mpp/topup` without `--api-key` on loopback; `--max-topup-xlm <xlm>` caps each top-up request (default `10` XLM).
+- `--max-price <stroops>` refuses providers advertising a higher per-token price before locking any deposit.
+- `--allow-client-privacy-override` explicitly permits clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive: true` (blocked by default).
+
+### Tier B Amazon Bedrock multi-model relays (`UNVERIFIED_RELAY`)
+
+When pointed at `ml/bedrock_relay_server.py`, `starcast info`, `starcast stream --model <alias>`, and `starcast proxy --model <alias>` automatically discover the allowlisted Bedrock catalog (`GET /v1/models`), negotiate `voucher_version` (`2` 184B `BTSR_MPP_VOUCH_2` vs legacy `1` 120B `BTSR_MPP_VOUCH_1`), open `ChannelTier::UnverifiedRelay` channels via `open_relay_channel` (pass `--legacy-v1-contract` only for legacy v1 contracts), route per-request `model` fields over a single MPP channel, enforce per-model `max_output_tokens`, `price_per_token_stroops`, and `supports_tools`, support unilateral settlement via `--unilateral-relay` / `POST /v1/mpp/close {"unilateral_relay": true}` (`initiate_relay_close` -> `settle_channel`), surface `usage.prompt_tokens_details.cached_tokens`, skip `opml-judge` weight checks, and refuse `--simulate-fraud` and `POST /v1/mpp/dispute` cleanly.
 
 ### Wallets and secrets
 
@@ -109,9 +124,9 @@ Management endpoints on the same local port:
 - `GET /v1/models` returns the registered model slot and its anchored Poseidon2 weights root.
 - `GET /v1/mpp/status` returns the live channel ID, lifecycle and settlement state, usage and settled XLM totals, remaining XLM, voucher sequence, and recorded turn trace roots.
 - `POST /v1/mpp/topup` adds XLM (`{"extra_xlm": 2}`) on-chain, reads back the confirmed channel deposit, and syncs the gateway (or carries the updated balance into Turn 1 before the first turn). Pass `{"sync_only": true}` to retry only gateway synchronization after a confirmed on-chain top-up. After a failed top-up, repeating the same amount retries it and a different amount adds a new one; send your own `operation_id` to tell the two apart when the amounts match.
-- `POST /v1/mpp/dispute` checks for an actual Poseidon2 trace discrepancy on the latest tampered turn (or `{"turn_index": N}`), returns a no-discrepancy result with zero contract calls if all 48 layer hashes match, and otherwise runs 5-round bisection and fraud resolution. Without `--provider-wallet` it only checks locally and answers `"disputed": false, "dry_run": true`. It cannot contest a close that the provider started on-chain.
+- `POST /v1/mpp/dispute` checks for an actual Poseidon2 trace discrepancy on the latest tampered turn (or `{"turn_index": N}`), returns a no-discrepancy result with zero contract calls if all layer hashes match, and otherwise runs interactive bisection and fraud resolution. When a provider has already initiated a `ClosingPending` close with an on-chain `opml_job_id`, the buyer can execute live `open_dispute`, `challenger_select_half`, `claim_timeout`, `resolve_single_row_fraud`, and `settle_channel` steps without `--provider-wallet` (returning `"awaiting_provider_commit": true` while waiting for the provider's `worker_commit_mid`). When the channel is still `Open` and `--provider-wallet` is omitted, it checks locally and answers `"disputed": false, "dry_run": true`.
 - `POST /v1/mpp/reconcile` retries settling an interrupted reply and reports both token counts. `{"accept_tokens": N}` sets the channel's total to the amount you agree to pay, which cannot be less than what was already signed for. If the gateway counts a different total, the channel takes no more chats and can only be closed; `close_only_reason` in the status says why.
-- `POST /v1/mpp/close` waits for any active turn to finish, blocks new turns, and runs `cooperative_close` when `--provider-wallet` is configured or reports `pending_provider_close` with `expiry_ledger` recovery details otherwise. With `--provider-wallet`, it refuses to pay for a turn flagged as tampered unless you send `{"accept_tampered": true}`; `Ctrl+C` never pays for one.
+- `POST /v1/mpp/close` waits for any active turn to finish, blocks new turns, and runs `cooperative_close` when `--provider-wallet` is configured (or unilateral `initiate_relay_close` + `settle_channel` on Tier B when `{"unilateral_relay": true}` is passed), or reports `pending_provider_close` with `expiry_ledger` recovery details otherwise. With `--provider-wallet`, it refuses to pay for a turn flagged as tampered unless you send `{"accept_tampered": true}`; `Ctrl+C` never pays for one.
 
 ## Privacy guard
 

@@ -1,37 +1,60 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Keypair } from "@stellar/stellar-sdk";
-import { formatStroopsToXlm as xlm } from "../config/contracts";
+import {
+  formatStroopsToXlm as xlm,
+  isExternalProviderMode,
+  type UrlConfigOverrides,
+} from "../config/contracts";
 import {
   MODEL_CATALOG,
   describeGatewayInfo,
   describeModel,
   describeOnChainModel,
+  describeRelayModel,
+  isUnverifiedRelay,
   normalizeWorkerUrl,
   resolveModelWorkerUrl,
   type ModelDescriptor,
 } from "../config/models";
-import { providerRate, scanPromptForSecrets, stopMppStream, syncMppTopUp } from "./mpp";
 import {
+  ContextLengthError,
+  ZERO_HASH_32_HEX,
+  getKeypairEd25519PkHex,
+  providerRate,
+  scanPromptForSecrets,
+  stopMppStream,
+  syncMppTopUp,
+} from "./mpp";
+import {
+  balances,
   openChatChannel,
   parseDeposit,
   PriceChange,
   streamTurn,
   voucherQueue,
+  type Balances,
   type ChatChannel,
   type ChatTurn,
   type TurnSettings,
 } from "./mppChat";
 import { disputeEvidence, settleChat, type Settlement, type LogTx } from "./mppSettlement";
-import { invokeMppTopUp, invokeMppVerifyVoucherReadonly } from "./stellar";
-import { createSessionSigner, getOrCreateProviderDemoKeypair } from "./wallet";
+import {
+  invokeMppEmergencyRefund,
+  invokeMppTopUp,
+  invokeMppVerifyVoucherReadonly,
+} from "./stellar";
+import { createSessionSigner } from "./wallet";
 import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
 import { useChatRecovery } from "./useChatRecovery";
 import type {
   ContractConfig,
   MppChatMessage,
   MppInfoResponse,
+  MppPriorVoucherPayload,
   MppProbeState,
+  MppRelayModelInfo,
   MppSignedVoucher,
+  MppStreamChannelRecord,
   MppStreamReceiptEvent,
   OpmlModelConfig,
   OpmlProbeState,
@@ -58,14 +81,18 @@ export interface ModelOption {
 
 interface ChatOptions {
   config: ContractConfig;
+  urlOverrides: UrlConfigOverrides;
+  walletsReady: boolean;
+  providerKeypair: Keypair | null;
   wallet: WalletState;
   mppProbe: MppProbeState;
   opmlProbe: OpmlProbeState;
   onSelectModel: (slot: number) => void;
+  onSelectRelayModel: (modelId: string) => void;
   onSetModelEndpoint: (slot: number, url: string) => void;
   getSignerOrAutoFund: (onStatus?: (msg: string) => void) => Promise<WalletSigner>;
   getVoucherKeypair: () => { keypair: Keypair; label: string };
-  recoveryKeys: Omit<RecoveryWallets, "provider">;
+  recoveryKeys: Omit<RecoveryWallets, "provider"> | null;
   onRestore: (buyer: WalletSigner | undefined, entries: TxLogEntry[]) => void;
   onBalanceRefresh: () => void;
   onLogTx: (entry: TxLogEntry) => void;
@@ -89,6 +116,8 @@ export interface Conversation {
   transactions: TxLogEntry[];
   activityStart?: number;
   settlement: Settlement | null;
+  expiredRefund?: { result: MppStreamChannelRecord; after?: Balances };
+  contextExceeded?: boolean;
   depositInput: string;
   settings: TurnSettings;
   draft: string;
@@ -96,6 +125,10 @@ export interface Conversation {
   syncPending: boolean;
   quote?: { provider: string; change: PriceChange; reviewed: boolean };
   error: string;
+}
+
+function isChatClosed(chat: Conversation): boolean {
+  return Boolean(chat.settlement?.result || chat.expiredRefund);
 }
 
 function blank(id: number): Conversation {
@@ -168,29 +201,47 @@ export function useChats(props: ChatOptions) {
     mppProbe,
     opmlProbe,
     onSelectModel,
+    onSelectRelayModel,
     onSetModelEndpoint,
     onLogTx,
     onBalanceRefresh,
     getSignerOrAutoFund,
     getVoucherKeypair,
   } = props;
-  const [provider] = useState(() => createSessionSigner(getOrCreateProviderDemoKeypair()));
+  const provider = useMemo<WalletSigner>(
+    () =>
+      props.providerKeypair
+        ? createSessionSigner(props.providerKeypair)
+        : {
+            mode: "session",
+            address: props.config.providerAddress,
+            signTransactionXdr: async () => {
+              throw new Error("Session provider wallet is still initializing.");
+            },
+          },
+    [props.providerKeypair, props.config.providerAddress],
+  );
   // The first entry is the selected chat. Each stream retains its own running totals.
   const [chats, setChats] = useState<Conversation[]>(() => [blank(1)]);
   const nextId = useRef(2);
   const readingPositions = useRef(new Map<string, number>());
-  const storage = useChatRecovery(chats, (store) => {
-    const restored = store.restore({ ...props.recoveryKeys, provider }, blank);
-    nextId.current = restored.length + 1;
-    setChats(restored);
-    props.onRestore(
-      restored.find((c) => c.recovery)?.channel?.buyer,
-      restored
-        .flatMap((c) => c.transactions.slice(c.activityStart ?? 0))
-        .sort((a, b) => b.timestampIso.localeCompare(a.timestampIso))
-        .slice(0, 120),
-    );
-  });
+  const storage = useChatRecovery(
+    chats,
+    (store) => {
+      if (!props.recoveryKeys) return;
+      const restored = store.restore({ ...props.recoveryKeys, provider }, blank);
+      nextId.current = restored.length + 1;
+      setChats(restored);
+      props.onRestore(
+        restored.find((c) => c.recovery)?.channel?.buyer,
+        restored
+          .flatMap((c) => c.transactions.slice(c.activityStart ?? 0))
+          .sort((a, b) => b.timestampIso.localeCompare(a.timestampIso))
+          .slice(0, 120),
+      );
+    },
+    props.walletsReady,
+  );
   const chat = chats[0];
   const { channel, depositInput, settings, draft, turns, vouchers, settlement } = chat;
   const [override, setOverride] = useState(false);
@@ -201,8 +252,9 @@ export function useChats(props: ChatOptions) {
   const [pending, setPending] = useState<Pick<ChatTurn, "prompt" | "action">>();
   const locked = useRef(false);
   const activeStream = useRef("");
-  const unsettled = chats.filter((c) => c.channel && !c.settlement?.result).length;
-  const closed = !!settlement?.result;
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const unsettled = chats.filter((c) => c.channel && !isChatClosed(c)).length;
+  const closed = isChatClosed(chat);
   const selectedSlot = channel ? channel.model.modelSlot : props.config.opmlModelSlot;
   const activeWorkerUrl = channel
     ? normalizeWorkerUrl(channel.config.opmlWorkerUrl)
@@ -223,28 +275,94 @@ export function useChats(props: ChatOptions) {
           checked: mppProbe.infoChecked,
           info: mppProbe.mppInfo,
           error: mppProbe.infoError,
+          v1Models: undefined,
         }
       : undefined);
   const endpointInfo = activeEndpointProbe?.info ?? null;
+  const endpointIsRelay = isUnverifiedRelay(endpointInfo);
+  const isRelay = channel ? Boolean(channel.unverifiedRelay) : endpointIsRelay;
   const endpointSlot =
     Number.isInteger(endpointInfo?.model_slot) && (endpointInfo?.model_slot ?? 0) > 0
       ? endpointInfo!.model_slot
       : null;
   const endpointMatchesSlot =
-    !!endpointInfo?.ready && (endpointSlot === null || endpointSlot === selectedSlot);
+    !!endpointInfo?.ready &&
+    (endpointIsRelay || endpointSlot === null || endpointSlot === selectedSlot);
   const info = endpointMatchesSlot ? endpointInfo : null;
   const slotMismatch =
-    !closed && endpointInfo?.ready && endpointSlot !== null && endpointSlot !== selectedSlot
+    !closed &&
+    !isRelay &&
+    endpointInfo?.ready &&
+    endpointSlot !== null &&
+    endpointSlot !== selectedSlot
       ? describeGatewayInfo(endpointInfo)
       : null;
 
+  const relayModels = useMemo<MppRelayModelInfo[]>(() => {
+    if (!isRelay) return [];
+    const fromV1 = activeEndpointProbe?.v1Models ?? [];
+    const fromInfo = endpointInfo?.models ?? [];
+    if (fromV1.length > 0) return fromV1;
+    if (fromInfo.length > 0) return fromInfo;
+    if (endpointInfo?.model_id) {
+      return [
+        {
+          id: endpointInfo.model_id,
+          alias: endpointInfo.model_id,
+          bedrock_model_id: endpointInfo.bedrock_model_id,
+          region: endpointInfo.bedrock_region,
+          price_per_token_stroops: endpointInfo.price_per_token_stroops,
+          max_context_tokens: endpointInfo.max_model_len,
+          max_output_tokens: endpointInfo.max_new_tokens_cap,
+        },
+      ];
+    }
+    return [];
+  }, [isRelay, activeEndpointProbe?.v1Models, endpointInfo]);
+
+  const selectedRelayModel = useMemo<string | undefined>(() => {
+    if (!isRelay) return undefined;
+    if (channel) return channel.relayModelId ?? channel.model.modelId;
+    const requested = props.config.selectedRelayModel?.trim();
+    if (requested) {
+      const match = relayModels.find((m) => m.id === requested || m.alias === requested);
+      if (match) return match.id;
+    }
+    if (endpointInfo?.model_id) {
+      const match = relayModels.find(
+        (m) => m.id === endpointInfo.model_id || m.alias === endpointInfo.model_id,
+      );
+      if (match) return match.id;
+      return endpointInfo.model_id;
+    }
+    return relayModels[0]?.id;
+  }, [isRelay, channel, props.config.selectedRelayModel, relayModels, endpointInfo?.model_id]);
+
+  const selectedRelaySpec = useMemo(
+    () =>
+      selectedRelayModel
+        ? relayModels.find((m) => m.id === selectedRelayModel || m.alias === selectedRelayModel)
+        : undefined,
+    [relayModels, selectedRelayModel],
+  );
+
   const activeModel = useMemo<ModelDescriptor>(() => {
-    if (channel) return describeOnChainModel(channel.model);
+    if (channel) {
+      return describeOnChainModel(channel.model, {
+        unverifiedRelay: channel.unverifiedRelay,
+        bedrockModelId: channel.bedrockModelId,
+        region: channel.bedrockRegion,
+      });
+    }
+    if (isRelay && info) {
+      if (selectedRelaySpec) return describeRelayModel(selectedRelaySpec, info);
+      return describeGatewayInfo(info);
+    }
     if (info && endpointSlot !== null) return describeGatewayInfo(info);
     const onChain = opmlProbe.slotModels?.[selectedSlot];
     if (onChain) return describeOnChainModel(onChain);
     return describeModel({ slot: selectedSlot });
-  }, [channel, info, endpointSlot, opmlProbe.slotModels, selectedSlot]);
+  }, [channel, isRelay, info, selectedRelaySpec, endpointSlot, opmlProbe.slotModels, selectedSlot]);
 
   const modelOptions = useMemo<ModelOption[]>(() => {
     const slotOrder: number[] = [];
@@ -293,7 +411,11 @@ export function useChats(props: ChatOptions) {
               ? "mismatch"
               : "offline";
       const descriptor = boundToChannel
-        ? describeOnChainModel(channel!.model)
+        ? describeOnChainModel(channel!.model, {
+            unverifiedRelay: channel!.unverifiedRelay,
+            bedrockModelId: channel!.bedrockModelId,
+            region: channel!.bedrockRegion,
+          })
         : liveInfo && epSlot !== null
           ? describeGatewayInfo(liveInfo)
           : onChain
@@ -319,8 +441,15 @@ export function useChats(props: ChatOptions) {
   }, [channel, props.config, mppProbe, opmlProbe.slotModels, selectedSlot]);
 
   const deposit = channel?.deposit ?? parseDeposit(depositInput);
-  const advertised = providerRate(info);
-  const quoteKey = `${config.opmlWorkerUrl}#${selectedSlot}`;
+  const relayAdvertised =
+    isRelay &&
+    selectedRelaySpec?.price_per_token_stroops &&
+    Number.isSafeInteger(selectedRelaySpec.price_per_token_stroops) &&
+    selectedRelaySpec.price_per_token_stroops > 0
+      ? BigInt(selectedRelaySpec.price_per_token_stroops)
+      : 0n;
+  const advertised = relayAdvertised > 0n ? relayAdvertised : providerRate(info);
+  const quoteKey = `${config.opmlWorkerUrl}#${selectedSlot}${selectedRelayModel ? `#${selectedRelayModel}` : ""}`;
   const quote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
   const checking =
     !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
@@ -336,11 +465,29 @@ export function useChats(props: ChatOptions) {
         : "Unavailable";
   const latest = vouchers.at(-1);
   const lastTurn = turns.at(-1);
+  const lastReceipt = useMemo(
+    () => [...turns].reverse().find((t) => !!t.receipt)?.receipt,
+    [turns],
+  );
   const total = turns.reduce((n, t) => n + t.tokens, 0);
   const spent = BigInt(total) * price;
   const remaining = deposit - spent;
   const tampered = turns.find((t) => t.receipt?.bait_and_switch_tampered)?.receipt;
-  const open = !!channel && !settlement && !chat.recovery;
+  const canSettle = Boolean(tampered || lastReceipt);
+  const open = !!channel && !settlement && !chat.expiredRefund && !chat.recovery;
+  const gatewayCap =
+    info?.max_new_tokens_cap &&
+    Number.isInteger(info.max_new_tokens_cap) &&
+    info.max_new_tokens_cap > 0
+      ? info.max_new_tokens_cap
+      : 2048;
+  const relayOutputCap =
+    selectedRelaySpec?.max_output_tokens &&
+    Number.isInteger(selectedRelaySpec.max_output_tokens) &&
+    selectedRelaySpec.max_output_tokens > 0
+      ? selectedRelaySpec.max_output_tokens
+      : undefined;
+  const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
     for (const turn of transcript(chat)) {
@@ -371,15 +518,25 @@ export function useChats(props: ChatOptions) {
   const maxLayers = Math.max(1, activeModel.numLayers);
   const maxDim = Math.max(1, activeModel.dModel);
   useEffect(() => {
+    if (isRelay && settings.fraud) {
+      patch((c) => ({ settings: { ...c.settings, fraud: false } }));
+    }
+  }, [isRelay, settings.fraud]);
+  useEffect(() => {
     if (channel) return;
     const clampedLayer = Math.min(settings.layer, maxLayers - 1);
     const clampedRow = Math.min(settings.row, maxDim - 1);
-    if (clampedLayer !== settings.layer || clampedRow !== settings.row) {
+    const clampedMax = settings.maxTokens > maxTokensCap ? maxTokensCap : settings.maxTokens;
+    if (
+      clampedLayer !== settings.layer ||
+      clampedRow !== settings.row ||
+      clampedMax !== settings.maxTokens
+    ) {
       patch((c) => ({
-        settings: { ...c.settings, layer: clampedLayer, row: clampedRow },
+        settings: { ...c.settings, layer: clampedLayer, row: clampedRow, maxTokens: clampedMax },
       }));
     }
-  }, [channel, maxLayers, maxDim, settings.layer, settings.row]);
+  }, [channel, maxLayers, maxDim, maxTokensCap, settings.layer, settings.row, settings.maxTokens]);
   const available =
     storage.ready &&
     !storage.blocked &&
@@ -387,6 +544,7 @@ export function useChats(props: ChatOptions) {
     !busy &&
     !wallet.busy &&
     !settlement &&
+    !chat.expiredRefund &&
     !chat.syncPending &&
     (!quote || quote.reviewed) &&
     !offline &&
@@ -395,9 +553,10 @@ export function useChats(props: ChatOptions) {
     remaining >= price &&
     Number.isInteger(settings.maxTokens) &&
     settings.maxTokens >= 1 &&
-    settings.maxTokens <= 2048 &&
+    settings.maxTokens <= maxTokensCap &&
     (!settings.fraud ||
-      (Number.isInteger(settings.layer) &&
+      (!isRelay &&
+        Number.isInteger(settings.layer) &&
         settings.layer >= 0 &&
         settings.layer < maxLayers &&
         Number.isInteger(settings.row) &&
@@ -427,7 +586,7 @@ export function useChats(props: ChatOptions) {
   }
   function edit(draft: string) {
     setOverride(false);
-    patch({ draft, error: "", retry: false });
+    patch({ draft, error: "", retry: false, contextExceeded: false });
   }
   useEffect(() => {
     if (chat.recovery !== "check" || !channel) return;
@@ -500,9 +659,23 @@ export function useChats(props: ChatOptions) {
     onSelectModel(slot);
     if (turns.length > 0) branch(turns.length);
   }
+  function selectRelayModel(modelId: string) {
+    if (locked.current) return;
+    onSelectRelayModel(modelId);
+  }
+  function newChatWithRelayModel(modelId: string) {
+    if (locked.current) return;
+    onSelectRelayModel(modelId);
+    newChat();
+  }
+  function branchWithRelayModel(modelId: string) {
+    if (locked.current) return;
+    onSelectRelayModel(modelId);
+    if (turns.length > 0) branch(turns.length);
+  }
   function removeChat(id: number) {
     const removed = chats.find((c) => c.id === id);
-    if (locked.current || !removed || (removed.channel && !removed.settlement?.result)) return;
+    if (locked.current || !removed || (removed.channel && !isChatClosed(removed))) return;
     readingPositions.current.delete(removed.uid);
     setOverride(false);
     const rest = chats.filter((c) => c.id !== id);
@@ -534,13 +707,17 @@ export function useChats(props: ChatOptions) {
     if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
-    patch({ error: "" });
+    patch({ error: "", contextExceeded: false });
     try {
       await action();
       return true;
     } catch (e) {
       if (e instanceof PriceChange) {
         patch({ quote: { provider: quoteKey, change: e, reviewed: false } });
+        return false;
+      }
+      if (e instanceof ContextLengthError) {
+        patch({ contextExceeded: true, error: e.message });
         return false;
       }
       const message = e instanceof Error ? e.message : String(e);
@@ -554,6 +731,7 @@ export function useChats(props: ChatOptions) {
     } finally {
       locked.current = false;
       activeStream.current = "";
+      streamAbortRef.current = null;
       setBusy(false);
       setStatus("");
       setStreamId("");
@@ -584,7 +762,7 @@ export function useChats(props: ChatOptions) {
       : messages;
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
-      patch({ retry: false });
+      patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
       let active = channel;
       if (!active) {
@@ -593,19 +771,53 @@ export function useChats(props: ChatOptions) {
           deposit,
           expectedPrice: price,
           maxTokens: settings.maxTokens,
+          selectedModel: isRelay ? selectedRelayModel : undefined,
+          bedrockRegion: isRelay ? (selectedRelaySpec?.region ?? endpointInfo?.bedrock_region) : undefined,
           provider,
           key: getVoucherKeypair().keypair,
           getSignerOrAutoFund,
           status: setStatus,
         });
         patch({ channel: active });
-        log("mpp-stream-channel", "open_channel", active.opening, `${xlm(deposit)} XLM deposited`, {
-          channelId: active.channelId,
-        });
+        log(
+          "mpp-stream-channel",
+          active.channelTier === "UnverifiedRelay" ? "open_relay_channel" : "open_channel",
+          active.opening,
+          `${xlm(deposit)} XLM deposited${active.channelTier === "UnverifiedRelay" ? " · UnverifiedRelay" : ""}`,
+          {
+            channelId: active.channelId,
+          },
+        );
         onBalanceRefresh();
       }
-      setStatus("Waiting for the GPU…");
+      setStatus(active.unverifiedRelay ? "Waiting for relay…" : "Waiting for the GPU…");
       const queue = voucherQueue(active, vouchers.length, noteVoucher);
+      const latestFinalVoucher =
+        total > 0
+          ? [...vouchers]
+              .reverse()
+              .find(
+                (v) =>
+                  v.verifiedByServer &&
+                  v.isFinal &&
+                  v.cumulativeTokens > 0 &&
+                  v.traceRootHex !== ZERO_HASH_32_HEX &&
+                  v.responseHashHex !== ZERO_HASH_32_HEX,
+              )
+          : undefined;
+      const priorVoucher: MppPriorVoucherPayload | undefined = latestFinalVoucher
+        ? {
+            voucher_seq: latestFinalVoucher.voucherSeq,
+            cumulative_tokens: latestFinalVoucher.cumulativeTokens,
+            cumulative_amount_stroops: Number(latestFinalVoucher.cumulativeAmountStroops),
+            trace_root_hex: latestFinalVoucher.traceRootHex,
+            response_hash_hex: latestFinalVoucher.responseHashHex,
+            client_sig_hex: latestFinalVoucher.clientSigHex,
+            ...(latestFinalVoucher.voucherVersion === 2 ? { voucher_version: 2 as const } : {}),
+          }
+        : undefined;
+      const abortController = new AbortController();
+      streamAbortRef.current = abortController;
       let started = false;
       try {
         await streamTurn({
@@ -613,6 +825,8 @@ export function useChats(props: ChatOptions) {
           settings,
           messages: outgoing,
           prior: total,
+          priorVoucher,
+          signal: abortController.signal,
           queue,
           status: setStatus,
           update(turn) {
@@ -635,19 +849,25 @@ export function useChats(props: ChatOptions) {
         if (!started && !action) patch({ retry: true });
         throw error;
       } finally {
+        if (streamAbortRef.current === abortController) streamAbortRef.current = null;
         await queue.drain();
       }
     });
   }
 
   async function stop() {
-    if (!streamId || stopping) return;
+    if (!streamId) return;
+    if (stopping) {
+      streamAbortRef.current?.abort();
+      return;
+    }
     setStopping(true);
     try {
       await stopMppStream(config.opmlWorkerUrl, streamId);
     } catch (e) {
       // A late stop response must not replace a completed turn or affect the next one.
       if (activeStream.current !== streamId) return;
+      streamAbortRef.current?.abort();
       setStopping(false);
       patch({ error: String(e) });
     }
@@ -655,13 +875,46 @@ export function useChats(props: ChatOptions) {
 
   async function confirmBalance(active: ChatChannel) {
     setStatus("Syncing the provider balance…");
-    const sync = await syncMppTopUp(config.opmlWorkerUrl, active.channelId, active.deposit);
+    const sync = await syncMppTopUp(
+      config.opmlWorkerUrl,
+      active.channelId,
+      active.deposit,
+      getKeypairEd25519PkHex(active.key),
+    );
+    if (sync === null) {
+      // Gateway has no active in-memory record for this channel yet (e.g. after restart
+      // or before Turn 1); the next stream request sends the updated deposit_stroops.
+      patch({ syncPending: false });
+      return;
+    }
     if (
       !Number.isSafeInteger(sync.remaining_stroops) ||
       BigInt(sync.remaining_stroops) !== active.deposit - spent
     )
       throw new Error("The provider balance still differs from Stellar.");
     patch({ syncPending: false });
+  }
+
+  function emergencyRefund() {
+    if (!channel || !open) return;
+    return run(async () => {
+      setStatus("Claiming emergency refund on Stellar Testnet…");
+      const { channel: record, meta } = await invokeMppEmergencyRefund({
+        config,
+        channelId: channel.channelId,
+        signer: channel.buyer,
+      });
+      log(
+        "mpp-stream-channel",
+        "emergency_refund",
+        meta,
+        `${xlm(record.depositStroops)} XLM refunded`,
+      );
+      const after = await balances(config, channel.buyer, channel.provider);
+      patch({ expiredRefund: { result: record, after }, syncPending: false });
+      onBalanceRefresh();
+      props.onReprobeAll();
+    });
   }
 
   function syncBalance() {
@@ -716,7 +969,7 @@ export function useChats(props: ChatOptions) {
     });
   }
 
-  function settle(receipt: MppStreamReceiptEvent) {
+  function settle(receipt: MppStreamReceiptEvent, options?: { cooperative?: boolean }) {
     if (!channel || closed || (tampered && !receipt.bait_and_switch_tampered)) return;
     void run(async () => {
       let start = settlement;
@@ -725,36 +978,72 @@ export function useChats(props: ChatOptions) {
         const bundle = receipt.bait_and_switch_tampered
           ? await disputeEvidence(channel, receipt)
           : undefined;
-        let voucher = latest;
-        if (
-          !voucher?.verifiedByServer ||
-          !voucher.isFinal ||
-          voucher.streamId !== receipt.stream_id ||
-          voucher.cumulativeTokens !== total ||
-          voucher.traceRootHex !== receipt.trace_root ||
-          voucher.responseHashHex !== receipt.response_hash
-        ) {
-          // Commit the full conversation cost to the selected (possibly earlier) trace.
-          voucher = await voucherQueue(channel, vouchers.length, noteVoucher).enqueue(
-            receipt.stream_id,
-            total,
-            receipt,
+        const maxVerifiedTokens = vouchers.reduce(
+          (m, v) => (v.verifiedByServer ? Math.max(m, v.cumulativeTokens) : m),
+          0,
+        );
+        const settlementTokens = Math.max(receipt.channel_cumulative_tokens, maxVerifiedTokens);
+        let voucher = [...vouchers]
+          .reverse()
+          .find(
+            (v) =>
+              v.verifiedByServer &&
+              v.isFinal &&
+              v.streamId === receipt.stream_id &&
+              v.cumulativeTokens === settlementTokens &&
+              v.traceRootHex === receipt.trace_root &&
+              v.responseHashHex === receipt.response_hash,
           );
+        if (!voucher) {
+          const fallbackVoucher = [...vouchers]
+            .reverse()
+            .find(
+              (v) =>
+                v.verifiedByServer &&
+                v.isFinal &&
+                v.streamId === receipt.stream_id &&
+                v.cumulativeTokens >= receipt.channel_cumulative_tokens &&
+                v.traceRootHex === receipt.trace_root &&
+                v.responseHashHex === receipt.response_hash,
+            );
+          try {
+            // Commit the full signed conversation cost to the selected (possibly earlier) trace.
+            voucher = await voucherQueue(channel, vouchers.length, noteVoucher).enqueue(
+              receipt.stream_id,
+              settlementTokens,
+              receipt,
+            );
+          } catch (err) {
+            if (fallbackVoucher) {
+              voucher = fallbackVoucher;
+            } else {
+              throw err;
+            }
+          }
         }
         start = { receipt, voucher, bundle, history: [], rounds: [] };
         setSettlement(start);
         props.onSettlement();
       }
-      await settleChat(channel, start, setSettlement, setStatus, log);
+      await settleChat(channel, start, setSettlement, setStatus, log, {
+        cooperative: options?.cooperative,
+        providerKeypair: props.providerKeypair,
+      });
       onBalanceRefresh();
       props.onReprobeAll();
     });
   }
 
+  const externalProvider = channel ? Boolean(channel.externalProvider) : isExternalProviderMode(config);
+  const payoutAddress = channel?.provider.address ?? (externalProvider ? config.providerAddress : provider.address);
+
   return {
     current: chat,
     readingPositions,
     storage,
+    urlOverrides: props.urlOverrides,
+    externalProvider,
+    payoutAddress,
     clearActivity: () =>
       setChats((prev) =>
         prev.map((c) =>
@@ -774,12 +1063,19 @@ export function useChats(props: ChatOptions) {
     selectedSlot,
     activeWorkerUrl,
     activeModel,
+    isRelay,
+    relayModels,
+    selectedRelayModel,
+    maxTokensCap,
     slotMismatch,
     modelOptions,
     selectModel,
+    selectRelayModel,
     setModelEndpoint,
     newChatWithModel,
     branchWithModel,
+    newChatWithRelayModel,
+    branchWithRelayModel,
     info,
     price,
     rateLabel,
@@ -789,7 +1085,9 @@ export function useChats(props: ChatOptions) {
     remaining,
     latest,
     lastTurn,
+    lastReceipt,
     tampered,
+    canSettle,
     closed,
     open,
     canSend,
@@ -816,10 +1114,11 @@ export function useChats(props: ChatOptions) {
     stop,
     topUp,
     syncBalance,
+    emergencyRefund,
     verify,
     settle,
     setDeposit: (depositInput: string) => patch({ depositInput }),
-    clearError: () => patch({ error: "" }),
+    clearError: () => patch({ error: "", contextExceeded: false }),
   };
 }
 export type ChatController = ReturnType<typeof useChats>;

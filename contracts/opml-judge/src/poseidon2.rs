@@ -433,6 +433,28 @@ pub fn bytes32_to_u256(env: &Env, b: &[u8; 32]) -> U256 {
     U256::from_parts(env, hi_hi, hi_lo, lo_hi, lo_lo)
 }
 
+/// Canonical BN254 `Fr` scalar field modulus `p` in big-endian bytes:
+/// `21888242871839275222246405745257275088548364400416034343698204186575808495617`.
+pub const BN254_P_BE: [u8; 32] = [
+    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+];
+
+/// Return `true` iff a 32-byte big-endian integer is strictly less than the BN254 `Fr` modulus `p`.
+#[inline]
+pub fn is_canonical_bn254_scalar(b: &[u8; 32]) -> bool {
+    *b < BN254_P_BE
+}
+
+/// Exact binary Merkle tree depth for `leaf_count >= 1` leaves (`ceil(log2(leaf_count))`, minimum `1`).
+#[inline]
+pub const fn expected_merkle_depth(leaf_count: u32) -> u32 {
+    if leaf_count <= 1 {
+        return 1;
+    }
+    32 - (leaf_count - 1).leading_zeros()
+}
+
 /// Convert a Soroban host `U256` to canonical 32-byte big-endian `BytesN<32>`.
 #[inline]
 pub fn u256_to_bytes32(u: &U256) -> BytesN<32> {
@@ -565,13 +587,13 @@ pub fn p2_leaf_slice_with_ctx(env: &Env, ctx: &Poseidon2Context, payload: &[u8])
     u256_to_bytes32(&p2_leaf_u256(env, ctx, &Bytes::from_slice(env, payload)))
 }
 
-/// Standalone `p2_node(env, left, right)` per `SPEC_V4_FRONTIER.md` Section 1.2.
+/// Standalone `p2_node(env, left, right)` per `docs/SPEC.md`.
 pub fn p2_node(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
     let ctx = Poseidon2Context::new(env);
     p2_node_with_ctx(env, &ctx, left, right)
 }
 
-/// Standalone `p2_leaf(env, payload)` per `SPEC_V4_FRONTIER.md` Section 1.2.
+/// Standalone `p2_leaf(env, payload)` per `docs/SPEC.md`.
 pub fn p2_leaf(env: &Env, payload: &Bytes) -> BytesN<32> {
     let ctx = Poseidon2Context::new(env);
     p2_leaf_with_ctx(env, &ctx, payload)
@@ -579,7 +601,10 @@ pub fn p2_leaf(env: &Env, payload: &Bytes) -> BytesN<32> {
 
 /// Verify a Protocol 25 Poseidon2 binary Merkle inclusion proof keeping intermediate hashes as `U256`.
 ///
-/// Direction bit: `(idx & 1) == 0 ? p2_node(cur, sib) : p2_node(sib, cur)`.
+/// Enforces:
+/// - `siblings.len() == expected_depth` (prevents subtree truncation / dual-leaf equivocation)
+/// - `root` and every sibling scalar are strictly `< BN254_P` (returns `false` instead of trapping)
+/// - Direction bit: `(idx & 1) == 0 ? p2_node(cur, sib) : p2_node(sib, cur)`.
 pub fn verify_p2_merkle_proof_u256(
     env: &Env,
     ctx: &Poseidon2Context,
@@ -587,12 +612,24 @@ pub fn verify_p2_merkle_proof_u256(
     leaf: U256,
     index: u32,
     siblings: &Vec<BytesN<32>>,
+    expected_depth: u32,
 ) -> bool {
+    if siblings.len() != expected_depth {
+        return false;
+    }
+    if !is_canonical_bn254_scalar(&root.to_array()) {
+        return false;
+    }
+
     let mut cur = leaf;
     let mut idx = index;
 
     for sib in siblings.iter() {
-        let sib_u = U256::from_be_bytes(env, &sib.to_bytes());
+        let sib_arr = sib.to_array();
+        if !is_canonical_bn254_scalar(&sib_arr) {
+            return false;
+        }
+        let sib_u = bytes32_to_u256(env, &sib_arr);
         cur = if (idx & 1) == 0 {
             p2_node_u256(env, ctx, cur, sib_u)
         } else {

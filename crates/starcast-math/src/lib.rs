@@ -28,6 +28,7 @@ pub enum MathError {
     InvalidConfig,
     InvalidWeightsLength,
     InvalidTritByte,
+    Overflow,
 }
 
 /// Compile-time lookup table unpacking 1 base-3 packed byte into 5 ternary weights in `{-1, 0, +1}`.
@@ -50,34 +51,72 @@ pub const TRIT_LUT: [[i8; 5]; 243] = {
     lut
 };
 
-/// Rounding arithmetic right shift `(x + (1 << (shift - 1))) >> shift` (`shift >= 1`).
+/// Rounding arithmetic right shift `(x + (1 << (shift - 1))) >> shift` (`1 <= shift < 63`).
+///
+/// Uses `i128` intermediate arithmetic so values near `i64::MAX` never wrap negative.
 #[inline(always)]
 pub const fn rshift_round(x: i64, shift: u32) -> i64 {
-    debug_assert!(shift >= 1 && shift < 63);
-    x.wrapping_add(1i64 << (shift - 1)) >> shift
+    assert!(shift >= 1 && shift < 63, "shift must be in 1..63");
+    (((x as i128) + (1i128 << (shift - 1))) >> shift) as i64
 }
 
-/// Pack 5 ternary weights in `{-1, 0, +1}` into a single byte `[0..=242]`.
+/// Checked helper packing 5 ternary weights in `{-1, 0, +1}` into a single byte `[0..=242]`.
 #[inline(always)]
-pub const fn pack_5_trits(w: [i8; 5]) -> u8 {
+pub const fn try_pack_5_trits(w: [i8; 5]) -> Result<u8, MathError> {
+    if w[0] < -1
+        || w[0] > 1
+        || w[1] < -1
+        || w[1] > 1
+        || w[2] < -1
+        || w[2] > 1
+        || w[3] < -1
+        || w[3] > 1
+        || w[4] < -1
+        || w[4] > 1
+    {
+        return Err(MathError::InvalidConfig);
+    }
     let t0 = (w[0] + 1) as u8;
     let t1 = (w[1] + 1) as u8;
     let t2 = (w[2] + 1) as u8;
     let t3 = (w[3] + 1) as u8;
     let t4 = (w[4] + 1) as u8;
-    t0 + 3 * t1 + 9 * t2 + 27 * t3 + 81 * t4
+    Ok(t0 + 3 * t1 + 9 * t2 + 27 * t3 + 81 * t4)
+}
+
+/// Pack 5 ternary weights in `{-1, 0, +1}` into a single byte `[0..=242]`.
+///
+/// Panics in both debug and release builds if any trit is outside `-1..=1`.
+#[inline(always)]
+pub const fn pack_5_trits(w: [i8; 5]) -> u8 {
+    match try_pack_5_trits(w) {
+        Ok(b) => b,
+        Err(_) => panic!("trit weight out of range [-1, +1]"),
+    }
+}
+
+/// Checked helper unpacking a base-3 byte (`0..=242`) into 5 ternary weights in `{-1, 0, +1}`.
+#[inline(always)]
+pub const fn try_unpack_5_trits(byte: u8) -> Result<[i8; 5], MathError> {
+    if byte >= 243 {
+        return Err(MathError::InvalidTritByte);
+    }
+    Ok(TRIT_LUT[byte as usize])
 }
 
 /// Unpack a base-3 byte (`0..=242`) into 5 ternary weights in `{-1, 0, +1}`.
+///
+/// Panics in both debug and release builds if `byte >= 243`.
 #[inline(always)]
-pub fn unpack_5_trits(byte: u8) -> [i8; 5] {
+pub const fn unpack_5_trits(byte: u8) -> [i8; 5] {
+    assert!(byte < 243, "packed trit byte must be < 243");
     TRIT_LUT[byte as usize]
 }
 
 /// Number of packed bytes required for one row of `d_in` ternary weights: `ceil(d_in / 5)`.
 #[inline(always)]
 pub const fn row_bytes(d_in: usize) -> usize {
-    (d_in + 4) / 5
+    d_in.div_ceil(5)
 }
 
 /// Number of packed bytes required for one row of `d_in` INT4 weights (2 nibbles/byte): `ceil(d_in / 2)`.
@@ -86,28 +125,62 @@ pub const fn int4_row_bytes(d_in: usize) -> usize {
     d_in.div_ceil(2)
 }
 
+/// Checked helper packing 2 signed INT4 weights in `[-7, +7]` into a single byte
+/// (`lo` in low nibble, `hi` in high nibble).
+#[inline(always)]
+pub const fn try_pack_2_int4(lo: i8, hi: i8) -> Result<u8, MathError> {
+    if lo < -7 || lo > 7 || hi < -7 || hi > 7 {
+        return Err(MathError::InvalidConfig);
+    }
+    Ok(((lo + 7) as u8) | (((hi + 7) as u8) << 4))
+}
+
 /// Pack 2 signed INT4 weights in `[-7, +7]` into a single byte (`lo` in low nibble, `hi` in high nibble).
+///
+/// Panics in both debug and release builds if either nibble is outside `-7..=7`.
 #[inline(always)]
 pub const fn pack_2_int4(lo: i8, hi: i8) -> u8 {
-    debug_assert!(lo >= -7 && lo <= 7);
-    debug_assert!(hi >= -7 && hi <= 7);
-    ((lo + 7) as u8) | (((hi + 7) as u8) << 4)
+    match try_pack_2_int4(lo, hi) {
+        Ok(b) => b,
+        Err(_) => panic!("int4 weight out of range [-7, +7]"),
+    }
+}
+
+/// Checked rounding shift of a Q-scaled `i128` product down to `i32` without silent truncation.
+#[inline(always)]
+fn finalize_scaled_i32(
+    acc: i64,
+    input_max_abs_q10: i32,
+    eff_scale: i32,
+    shift: u32,
+) -> Result<i32, MathError> {
+    let prod = (acc as i128)
+        .checked_mul(input_max_abs_q10 as i128)
+        .and_then(|v| v.checked_mul(eff_scale as i128))
+        .ok_or(MathError::Overflow)?;
+    let rounded = prod
+        .checked_add(1i128 << (shift - 1))
+        .ok_or(MathError::Overflow)?;
+    let shifted = rounded >> shift;
+    i32::try_from(shifted).map_err(|_| MathError::Overflow)
 }
 
 /// Single-row 1.58-bit ternary linear verifier (`QUANT_TERNARY_158 = 0`).
 ///
 /// Validates:
-/// - `input_max_abs_q10 >= 0`
-/// - `packed_row.len() == ceil(input_qx.len() / 5)`
+/// - `input_max_abs_q10 >= 0` and `eff_scale_q24 >= 0` (`MathError::InvalidConfig`)
+/// - `packed_row.len() == ceil(input_qx.len() / 5)` (`MathError::InvalidWeightsLength`)
 /// - every packed byte `< 243` (`MathError::InvalidTritByte`)
+/// - canonical zero padding trits when `input_qx.len() % 5 != 0` (`MathError::InvalidConfig`)
 /// - every `qx` in `-127..=127` (`MathError::InvalidConfig`)
+/// - final scaled output fits in `i32` (`MathError::Overflow`)
 pub fn bitlinear_single_row(
     packed_row: &[u8],
     input_qx: &[i8],
     input_max_abs_q10: i32,
     eff_scale_q24: i32,
 ) -> Result<i32, MathError> {
-    if input_max_abs_q10 < 0 {
+    if input_max_abs_q10 < 0 || eff_scale_q24 < 0 {
         return Err(MathError::InvalidConfig);
     }
 
@@ -119,11 +192,10 @@ pub fn bitlinear_single_row(
 
     let full_bytes = d_in / 5;
     let (full_packed, rem_packed) = packed_row.split_at(full_bytes);
-    let full_chunks = input_qx.chunks_exact(5);
-    let rem_qx = full_chunks.remainder();
+    let (full_chunks, rem_qx) = input_qx.as_chunks::<5>();
 
-    let mut acc: i32 = 0;
-    for (&b, q5) in full_packed.iter().zip(full_chunks) {
+    let mut acc: i64 = 0;
+    for (&b, q5) in full_packed.iter().zip(full_chunks.iter()) {
         if b >= 243 {
             return Err(MathError::InvalidTritByte);
         }
@@ -136,12 +208,12 @@ pub fn bitlinear_single_row(
             return Err(MathError::InvalidConfig);
         }
         let t = TRIT_LUT[b as usize];
-        acc = acc
-            .wrapping_add((t[0] as i32).wrapping_mul(q0 as i32))
-            .wrapping_add((t[1] as i32).wrapping_mul(q1 as i32))
-            .wrapping_add((t[2] as i32).wrapping_mul(q2 as i32))
-            .wrapping_add((t[3] as i32).wrapping_mul(q3 as i32))
-            .wrapping_add((t[4] as i32).wrapping_mul(q4 as i32));
+        let s = (t[0] as i32) * (q0 as i32)
+            + (t[1] as i32) * (q1 as i32)
+            + (t[2] as i32) * (q2 as i32)
+            + (t[3] as i32) * (q3 as i32)
+            + (t[4] as i32) * (q4 as i32);
+        acc = acc.checked_add(s as i64).ok_or(MathError::Overflow)?;
     }
 
     if !rem_qx.is_empty() {
@@ -150,17 +222,21 @@ pub fn bitlinear_single_row(
             return Err(MathError::InvalidTritByte);
         }
         let t = TRIT_LUT[b as usize];
+        for &pad in &t[rem_qx.len()..] {
+            if pad != 0 {
+                return Err(MathError::InvalidConfig);
+            }
+        }
         for (k, &q) in rem_qx.iter().enumerate() {
             if q == i8::MIN {
                 return Err(MathError::InvalidConfig);
             }
-            acc = acc.wrapping_add((t[k] as i32).wrapping_mul(q as i32));
+            let term = (t[k] as i64) * (q as i64);
+            acc = acc.checked_add(term).ok_or(MathError::Overflow)?;
         }
     }
 
-    let prod: i128 = (acc as i128) * (input_max_abs_q10 as i128) * (eff_scale_q24 as i128);
-    let y_q10 = ((prod + (1i128 << (SCALE_SHIFT - 1))) >> SCALE_SHIFT) as i32;
-    Ok(y_q10)
+    finalize_scaled_i32(acc, input_max_abs_q10, eff_scale_q24, SCALE_SHIFT)
 }
 
 /// Single-row symmetric INT8 linear verifier (`QUANT_INT8 = 1`).
@@ -169,16 +245,17 @@ pub fn bitlinear_single_row(
 /// and Model Slot #2 (`DeepSeek-R1-Distill-Qwen-32B`, `d_model = 5120`).
 ///
 /// Validates:
-/// - `input_max_abs_q10 >= 0` (`MathError::InvalidConfig`)
+/// - `input_max_abs_q10 >= 0` and `eff_scale_q31 >= 0` (`MathError::InvalidConfig`)
 /// - `weight_row.len() == input_qx.len()` (`MathError::InvalidWeightsLength`)
 /// - every weight and activation lies in `-127..=127` (rejects `i8::MIN == -128`)
+/// - final scaled output fits in `i32` (`MathError::Overflow`)
 pub fn int8_linear_single_row(
     weight_row: &[i8],
     input_qx: &[i8],
     input_max_abs_q10: i32,
     eff_scale_q31: i32,
 ) -> Result<i32, MathError> {
-    if input_max_abs_q10 < 0 {
+    if input_max_abs_q10 < 0 || eff_scale_q31 < 0 {
         return Err(MathError::InvalidConfig);
     }
     if weight_row.len() != input_qx.len() {
@@ -186,12 +263,10 @@ pub fn int8_linear_single_row(
     }
 
     let mut acc: i64 = 0;
-    let w_chunks = weight_row.chunks_exact(4);
-    let q_chunks = input_qx.chunks_exact(4);
-    let w_rem = w_chunks.remainder();
-    let q_rem = q_chunks.remainder();
+    let (w_chunks, w_rem) = weight_row.as_chunks::<4>();
+    let (q_chunks, q_rem) = input_qx.as_chunks::<4>();
 
-    for (wc, qc) in w_chunks.zip(q_chunks) {
+    for (wc, qc) in w_chunks.iter().zip(q_chunks.iter()) {
         let w0 = wc[0];
         let w1 = wc[1];
         let w2 = wc[2];
@@ -211,36 +286,35 @@ pub fn int8_linear_single_row(
         {
             return Err(MathError::InvalidConfig);
         }
-        let s = (w0 as i32)
-            .wrapping_mul(q0 as i32)
-            .wrapping_add((w1 as i32).wrapping_mul(q1 as i32))
-            .wrapping_add((w2 as i32).wrapping_mul(q2 as i32))
-            .wrapping_add((w3 as i32).wrapping_mul(q3 as i32));
-        acc = acc.wrapping_add(s as i64);
+        let s = (w0 as i32) * (q0 as i32)
+            + (w1 as i32) * (q1 as i32)
+            + (w2 as i32) * (q2 as i32)
+            + (w3 as i32) * (q3 as i32);
+        acc = acc.checked_add(s as i64).ok_or(MathError::Overflow)?;
     }
 
     for (&w, &q) in w_rem.iter().zip(q_rem.iter()) {
         if w == i8::MIN || q == i8::MIN {
             return Err(MathError::InvalidConfig);
         }
-        acc = acc.wrapping_add(((w as i32).wrapping_mul(q as i32)) as i64);
+        let term = (w as i64) * (q as i64);
+        acc = acc.checked_add(term).ok_or(MathError::Overflow)?;
     }
 
-    let prod: i128 = (acc as i128) * (input_max_abs_q10 as i128) * (eff_scale_q31 as i128);
-    let y_q10 = ((prod + (1i128 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31) as i32;
-    Ok(y_q10)
+    finalize_scaled_i32(acc, input_max_abs_q10, eff_scale_q31, SCALE_SHIFT_Q31)
 }
 
 /// Single-row symmetric INT4 linear verifier (`QUANT_INT4 = 2`).
 ///
 /// Packs 2 signed nibbles per byte (`lo = (b & 0x0F) - 7`, `hi = (b >> 4) - 7`, in `[-7, +7]`).
+/// Validates canonical zero high-nibble padding (`hi_nib == 7`, weight `0`) when `input_qx.len()` is odd.
 pub fn int4_linear_single_row(
     packed_weight_row: &[u8],
     input_qx: &[i8],
     input_max_abs_q10: i32,
     eff_scale_q31: i32,
 ) -> Result<i32, MathError> {
-    if input_max_abs_q10 < 0 {
+    if input_max_abs_q10 < 0 || eff_scale_q31 < 0 {
         return Err(MathError::InvalidConfig);
     }
 
@@ -252,11 +326,10 @@ pub fn int4_linear_single_row(
 
     let full_bytes = d_in / 2;
     let (full_packed, rem_packed) = packed_weight_row.split_at(full_bytes);
-    let full_chunks = input_qx.chunks_exact(2);
-    let rem_qx = full_chunks.remainder();
+    let (full_chunks, rem_qx) = input_qx.as_chunks::<2>();
 
     let mut acc: i64 = 0;
-    for (&b, q2) in full_packed.iter().zip(full_chunks) {
+    for (&b, q2) in full_packed.iter().zip(full_chunks.iter()) {
         let lo_nib = b & 0x0F;
         let hi_nib = b >> 4;
         if lo_nib > 14 || hi_nib > 14 {
@@ -269,17 +342,15 @@ pub fn int4_linear_single_row(
         }
         let w0 = (lo_nib as i8) - 7;
         let w1 = (hi_nib as i8) - 7;
-        let s = (w0 as i32)
-            .wrapping_mul(q0 as i32)
-            .wrapping_add((w1 as i32).wrapping_mul(q1 as i32));
-        acc = acc.wrapping_add(s as i64);
+        let s = (w0 as i32) * (q0 as i32) + (w1 as i32) * (q1 as i32);
+        acc = acc.checked_add(s as i64).ok_or(MathError::Overflow)?;
     }
 
     if !rem_qx.is_empty() {
         let b = rem_packed[0];
         let lo_nib = b & 0x0F;
         let hi_nib = b >> 4;
-        if lo_nib > 14 || hi_nib > 14 {
+        if lo_nib > 14 || hi_nib != 7 {
             return Err(MathError::InvalidConfig);
         }
         let q0 = rem_qx[0];
@@ -287,42 +358,66 @@ pub fn int4_linear_single_row(
             return Err(MathError::InvalidConfig);
         }
         let w0 = (lo_nib as i8) - 7;
-        acc = acc.wrapping_add(((w0 as i32).wrapping_mul(q0 as i32)) as i64);
+        let term = (w0 as i64) * (q0 as i64);
+        acc = acc.checked_add(term).ok_or(MathError::Overflow)?;
     }
 
-    let prod: i128 = (acc as i128) * (input_max_abs_q10 as i128) * (eff_scale_q31 as i128);
-    let y_q10 = ((prod + (1i128 << (SCALE_SHIFT_Q31 - 1))) >> SCALE_SHIFT_Q31) as i32;
-    Ok(y_q10)
+    finalize_scaled_i32(acc, input_max_abs_q10, eff_scale_q31, SCALE_SHIFT_Q31)
 }
 
 #[cfg(test)]
 mod tests {
     extern crate alloc;
-    use alloc::vec;
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn trit_pack_unpack_roundtrip() {
         for b in 0u8..243 {
             let t = unpack_5_trits(b);
             assert_eq!(pack_5_trits(t), b);
+            assert_eq!(try_unpack_5_trits(b), Ok(t));
+            assert_eq!(try_pack_5_trits(t), Ok(b));
         }
+        assert_eq!(try_unpack_5_trits(243), Err(MathError::InvalidTritByte));
+        assert_eq!(try_pack_5_trits([2, 0, 0, 0, 0]), Err(MathError::InvalidConfig));
+        assert_eq!(try_pack_5_trits([0, 0, -2, 0, 0]), Err(MathError::InvalidConfig));
+        assert_eq!(try_pack_2_int4(8, 0), Err(MathError::InvalidConfig));
+        assert_eq!(try_pack_2_int4(0, -8), Err(MathError::InvalidConfig));
+        assert_eq!(try_pack_2_int4(-7, 7), Ok(0xE0));
+    }
+
+    #[test]
+    fn rshift_round_no_i64_max_wrap() {
+        assert_eq!(rshift_round(i64::MAX, 1), 1i64 << 62);
+        assert_eq!(rshift_round(i64::MIN, 1), -(1i64 << 62));
+        assert_eq!(rshift_round(3, 1), 2);
+        assert_eq!(rshift_round(-3, 1), -1);
     }
 
     #[test]
     fn int8_single_row_qwen30b_dim_2048() {
-        let w: alloc::vec::Vec<i8> = (0..2048).map(|i| (((i * 17) % 253) as i32 - 126) as i8).collect();
-        let qx: alloc::vec::Vec<i8> = (0..2048).map(|i| (((i * 31) % 253) as i32 - 126) as i8).collect();
+        let w: alloc::vec::Vec<i8> = (0i32..2048)
+            .map(|i| (((i * 17) % 253) - 126) as i8)
+            .collect();
+        let qx: alloc::vec::Vec<i8> = (0i32..2048)
+            .map(|i| (((i * 31) % 253) - 126) as i8)
+            .collect();
         let max_abs = 2048;
         let eff_scale = 1_048_576;
         let y = int8_linear_single_row(&w, &qx, max_abs, eff_scale).unwrap();
-        let dot: i128 = w.iter().zip(qx.iter()).map(|(&a, &b)| (a as i128) * (b as i128)).sum();
-        let expected = ((dot * (max_abs as i128) * (eff_scale as i128) + (1i128 << 30)) >> 31) as i32;
+        let dot: i128 = w
+            .iter()
+            .zip(qx.iter())
+            .map(|(&a, &b)| (a as i128) * (b as i128))
+            .sum();
+        let expected =
+            ((dot * (max_abs as i128) * (eff_scale as i128) + (1i128 << 30)) >> 31) as i32;
         assert_eq!(y, expected);
     }
 
     #[test]
-    fn int8_rejects_i8_min_and_bad_len() {
+    fn int8_rejects_i8_min_bad_len_negative_scale_and_overflow() {
         assert_eq!(
             int8_linear_single_row(&[i8::MIN, 1], &[1, 1], 1024, 1024),
             Err(MathError::InvalidConfig)
@@ -335,10 +430,21 @@ mod tests {
             int8_linear_single_row(&[1], &[1], -1, 1024),
             Err(MathError::InvalidConfig)
         );
+        assert_eq!(
+            int8_linear_single_row(&[1], &[1], 1024, -1),
+            Err(MathError::InvalidConfig)
+        );
+        // Overflow past i32::MAX must return Overflow instead of silently wrapping
+        let big_w = vec![127i8; 2048];
+        let big_q = vec![127i8; 2048];
+        assert_eq!(
+            int8_linear_single_row(&big_w, &big_q, 100_000_000, 1_048_576),
+            Err(MathError::Overflow)
+        );
     }
 
     #[test]
-    fn int4_single_row_odd_and_even() {
+    fn int4_single_row_odd_even_padding_and_overflow() {
         let packed = vec![pack_2_int4(-7, 7), pack_2_int4(3, 0)];
         let qx = vec![10i8, -20, 5];
         let y = int4_linear_single_row(&packed, &qx, 1024, 1 << 21).unwrap();
@@ -349,10 +455,26 @@ mod tests {
             int4_linear_single_row(&[0xFF], &[1, 1], 1024, 1024),
             Err(MathError::InvalidConfig)
         );
+        // Non-canonical non-zero high nibble on odd d_in rejected
+        let bad_pad = vec![pack_2_int4(-7, 7), pack_2_int4(3, 1)];
+        assert_eq!(
+            int4_linear_single_row(&bad_pad, &qx, 1024, 1 << 21),
+            Err(MathError::InvalidConfig)
+        );
+        assert_eq!(
+            int4_linear_single_row(&packed, &qx, 1024, -5),
+            Err(MathError::InvalidConfig)
+        );
+        let big_p = vec![pack_2_int4(7, 7); 1024];
+        let big_q = vec![127i8; 2048];
+        assert_eq!(
+            int4_linear_single_row(&big_p, &big_q, i32::MAX, 1 << 25),
+            Err(MathError::Overflow)
+        );
     }
 
     #[test]
-    fn ternary_single_row_exact_and_errors() {
+    fn ternary_single_row_exact_padding_and_overflow() {
         let packed = vec![pack_5_trits([1, -1, 0, 1, -1]), pack_5_trits([1, 0, 0, 0, 0])];
         let qx = vec![100i8, 50, 127, -25, 10, 40];
         let y = bitlinear_single_row(&packed, &qx, 1024, 1 << 14).unwrap();
@@ -362,6 +484,22 @@ mod tests {
         assert_eq!(
             bitlinear_single_row(&[243], &[1, 1, 1, 1, 1], 1024, 1024),
             Err(MathError::InvalidTritByte)
+        );
+        // Non-canonical non-zero trailing padding trit rejected
+        let bad_pad = vec![pack_5_trits([1, -1, 0, 1, -1]), pack_5_trits([1, 1, 0, 0, 0])];
+        assert_eq!(
+            bitlinear_single_row(&bad_pad, &qx, 1024, 1 << 14),
+            Err(MathError::InvalidConfig)
+        );
+        assert_eq!(
+            bitlinear_single_row(&packed, &qx, 1024, -1),
+            Err(MathError::InvalidConfig)
+        );
+        let big_p = vec![pack_5_trits([1, 1, 1, 1, 1]); 400];
+        let big_q = vec![127i8; 2000];
+        assert_eq!(
+            bitlinear_single_row(&big_p, &big_q, i32::MAX, 1 << 20),
+            Err(MathError::Overflow)
         );
     }
 }

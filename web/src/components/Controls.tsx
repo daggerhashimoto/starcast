@@ -169,6 +169,9 @@ export function Sheet({
     if (retiring) dismiss();
   }, [retiring]);
 
+  const dismissRef = useRef(dismiss);
+  dismissRef.current = dismiss;
+
   // A non-modal dialog doesn't get a native cancel event. Let the rest of
   // the transcript stay keyboard-accessible while its details are open.
   useEffect(() => {
@@ -180,12 +183,12 @@ export function Sheet({
         !document.querySelector("dialog:modal")
       ) {
         event.preventDefault();
-        dismiss();
+        dismissRef.current();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [inline]);
 
   return (
     <dialog

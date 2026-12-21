@@ -7,10 +7,16 @@ import json
 import secrets
 import struct
 import sys
+import time
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from mpp_wire import (
+    DEFAULT_NETWORK_PASSPHRASE,
+    build_voucher_preimage_for_version,
+    network_id_from_passphrase,
+)
 from poseidon2_bn254 import p2_leaf, p2_node, verify_merkle_proof
 
 ROOT = "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87"
@@ -72,12 +78,29 @@ def run(client):
     messages, receipts = [], []
     total = seq = 0
 
+    voucher_version = int(info.get("voucher_version") or 1)
+    channel_contract_id = info.get("channel_contract_id") or ""
+    network_id_bytes = (
+        bytes.fromhex(info["network_id_hex"])
+        if info.get("network_id_hex")
+        else network_id_from_passphrase(info.get("network_passphrase") or DEFAULT_NETWORK_PASSPHRASE)
+    )
+
     def voucher(stream, root="00"*32, response="00"*32):
         nonlocal seq
         seq += 1
-        message = (b"BTSR_MPP_VOUCH_1" + struct.pack(">QQQ", channel, seq, total)
-                   + (total * price).to_bytes(16, "big") + bytes.fromhex(root + response))
-        assert len(message) == 120
+        message = build_voucher_preimage_for_version(
+            voucher_version=voucher_version,
+            channel_id=channel,
+            voucher_seq=seq,
+            cumulative_tokens=total,
+            cumulative_amount=total * price,
+            trace_root_bytes=bytes.fromhex(root),
+            response_hash_bytes=bytes.fromhex(response),
+            network_id_bytes=network_id_bytes,
+            channel_contract_id=channel_contract_id,
+        )
+        assert len(message) == (184 if voucher_version == 2 else 120)
         data = dict(stream_id=stream, channel_id=channel, voucher_seq=seq, cumulative_tokens=total,
                     cumulative_amount_stroops=total*price, trace_root_hex=root,
                     response_hash_hex=response, client_sig_hex=key.sign(message).hex())
@@ -141,14 +164,34 @@ def run(client):
         messages.append({"role": "assistant", "content": text.strip()})
         if i == 2:
             deposit += 20_000_000
-            sync = client.post("channel/topup", json={"channel_id": channel, "new_deposit_stroops": deposit})
+            topup_ts = int(time.time())
+            topup_preimage = (
+                b"BTSR_MPP_TOPUP01"
+                + struct.pack(">QQ", channel, topup_ts)
+                + deposit.to_bytes(16, "big", signed=True)
+            )
+            sync = client.post(
+                "channel/topup",
+                json={
+                    "channel_id": channel,
+                    "new_deposit_stroops": deposit,
+                    "client_ed25519_pk_hex": params["client_ed25519_pk_hex"],
+                },
+                headers={
+                    "x-mpp-client-pk": params["client_ed25519_pk_hex"],
+                    "x-mpp-timestamp": str(topup_ts),
+                    "x-mpp-signature": key.sign(topup_preimage).hex(),
+                },
+            )
             result = sync.raise_for_status().json()
             assert result["ok"] and result["deposit_stroops"] == deposit and result["channel_id"] == channel
             assert result["remaining_stroops"] == deposit-total*price and result["remaining_tokens"] == deposit//price-total
             print("Top-up", result)
             assert client.post("voucher", json={**final, "stream_id": receipts[0]["stream_id"]}).status_code == 400
-            assert client.post("stream", json={**payload, "client_ed25519_pk_hex": "00"*32}).status_code == 400
-            print("Cross-turn replay and key mismatch rejected")
+            # Channels are keyed by (channel_id, pk); another key cannot hijack the owner's channel
+            # and fails expected_prior_channel_tokens (!= 0) with HTTP 409.
+            assert client.post("stream", json={**payload, "client_ed25519_pk_hex": "00"*32}).status_code == 409
+            print("Cross-turn replay and per-key isolation verified")
     for receipt in receipts:
         bundle = client.get("dispute-bundle/" + receipt["stream_id"]).raise_for_status().json()
         verify_bundle(bundle, receipt)

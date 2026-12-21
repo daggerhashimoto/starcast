@@ -1,11 +1,13 @@
 /**
- * Bit-exact 120-byte big-endian Ed25519 off-chain MPP voucher preimage & signing.
+ * Bit-exact big-endian Ed25519 off-chain MPP voucher preimages & signing:
+ *   - v1 (`BTSR_MPP_VOUCH_1`, 120 bytes): legacy deployed Testnet contracts/gateways
+ *   - v2 (`BTSR_MPP_VOUCH_2`, 184 bytes): network + contract domain-separated preimage
  *
  * Matches:
  *   - Soroban contract `contracts/mpp-stream-channel/src/lib.rs::build_voucher_preimage`
- *   - Python provider `ml/colab_qwen30b_vllm_server.py::build_voucher_preimage` & `ed25519_verify_voucher`
+ *   - Python provider `ml/mpp_wire.py::build_voucher_preimage` & `build_voucher_preimage_v2`
  *
- * Layout (120 bytes):
+ * v1 Layout (120 bytes):
  *   [0..16]    domain_tag          = b"BTSR_MPP_VOUCH_1" (16 bytes ASCII)
  *   [16..24]   channel_id          = u64 BE
  *   [24..32]   voucher_seq         = u64 BE
@@ -13,6 +15,17 @@
  *   [40..56]   cumulative_amount   = i128 BE (two's complement signed)
  *   [56..88]   trace_root          = BytesN<32>
  *   [88..120]  response_hash       = BytesN<32>
+ *
+ * v2 Layout (184 bytes):
+ *   [0..16]    domain_tag          = b"BTSR_MPP_VOUCH_2" (16 bytes ASCII)
+ *   [16..48]   network_id          = sha256(network_passphrase) (32 bytes)
+ *   [48..80]   channel_contract_id = raw 32-byte contract hash (StrKey.decodeContract)
+ *   [80..88]   channel_id          = u64 BE
+ *   [88..96]   voucher_seq         = u64 BE
+ *   [96..104]  cumulative_tokens   = u64 BE
+ *   [104..120] cumulative_amount   = i128 BE (two's complement signed)
+ *   [120..152] trace_root          = BytesN<32>
+ *   [152..184] response_hash       = BytesN<32>
  */
 
 import { createHash } from "node:crypto";
@@ -20,6 +33,9 @@ import { Keypair, StrKey } from "@stellar/stellar-sdk";
 
 export const VOUCHER_DOMAIN_TAG = "BTSR_MPP_VOUCH_1";
 export const VOUCHER_PREIMAGE_LEN = 120;
+export const VOUCHER_V2_DOMAIN_TAG = "BTSR_MPP_VOUCH_2";
+export const VOUCHER_V2_PREIMAGE_LEN = 184;
+export type VoucherVersion = 1 | 2;
 export const ZERO_HASH_32_HEX = "00".repeat(32);
 /** Non-UTF-8 prefix (`0xff ... 0x00`) prevents any UTF-8 plain text from colliding with tool-call hashes. */
 export const RESPONSE_V2_DOMAIN_TAG = Buffer.concat([
@@ -83,9 +99,18 @@ export interface VoucherFields {
   cumulativeAmount: bigint | number;
   traceRootHex: string;
   responseHashHex: string;
+  /** Voucher wire version (`1` = 120B `BTSR_MPP_VOUCH_1`, `2` = 184B `BTSR_MPP_VOUCH_2`). Defaults to `1`. */
+  voucherVersion?: VoucherVersion;
+  /** Required for `voucherVersion === 2` unless `networkIdHex` is provided. */
+  networkPassphrase?: string;
+  /** Optional explicit 32-byte lowercase hex `sha256(networkPassphrase)` for `voucherVersion === 2`. */
+  networkIdHex?: string;
+  /** Required for `voucherVersion === 2`: Stellar `C...` StrKey (or 32-byte hex) of `mpp-stream-channel`. */
+  channelContractId?: string;
 }
 
 export interface SignedVoucher {
+  voucherVersion: VoucherVersion;
   channelId: bigint;
   voucherSeq: bigint;
   cumulativeTokens: bigint;
@@ -121,6 +146,78 @@ export function sha256Hex(textOrBytes: string | Uint8Array): string {
   return createHash("sha256").update(textOrBytes).digest("hex");
 }
 
+/** Return the 32-byte Stellar network ID (`sha256(networkPassphrase)`) as lowercase 64-char hex. */
+export function networkIdHexFromPassphrase(networkPassphrase: string): string {
+  const trimmed = networkPassphrase.trim();
+  if (!trimmed) {
+    throw new Error("networkPassphrase must be a non-empty string");
+  }
+  return sha256Hex(Buffer.from(trimmed, "utf8"));
+}
+
+/** Decode a Stellar `C...` contract StrKey (or 32-byte hex/bytes) into its raw 32-byte contract hash. */
+export function decodeContractIdBytes(channelContractId: string | Uint8Array): Uint8Array {
+  if (channelContractId instanceof Uint8Array) {
+    if (channelContractId.length !== 32) {
+      throw new Error(
+        `channelContractId bytes must be exactly 32 bytes, got ${channelContractId.length}`,
+      );
+    }
+    return new Uint8Array(channelContractId);
+  }
+  const trimmed = channelContractId.trim();
+  if (StrKey.isValidContract(trimmed)) {
+    const raw = StrKey.decodeContract(trimmed);
+    if (raw.length !== 32) {
+      throw new Error(`Decoded contract ID must be 32 bytes, got ${raw.length}`);
+    }
+    return new Uint8Array(raw);
+  }
+  if (/^(?:0x)?[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return hexToBytes(trimmed, 32, "channelContractId");
+  }
+  throw new Error(
+    `Invalid Stellar contract ID "${channelContractId}": expected a valid C... StrKey or 32-byte hex hash`,
+  );
+}
+
+/**
+ * Negotiate voucher version (`1` or `2`) from gateway `/api/mpp/info` or `402` challenge metadata
+ * and verify any advertised `network_id_hex` against the configured Stellar `networkPassphrase`.
+ * Legacy gateways that omit `voucher_version` default to `1`.
+ */
+export function resolveVoucherVersion(params: {
+  advertisedVersion?: unknown;
+  advertisedNetworkIdHex?: unknown;
+  configuredNetworkPassphrase: string;
+}): VoucherVersion {
+  const expectedNetIdHex = networkIdHexFromPassphrase(params.configuredNetworkPassphrase);
+  if (
+    params.advertisedNetworkIdHex !== undefined &&
+    params.advertisedNetworkIdHex !== null &&
+    String(params.advertisedNetworkIdHex).trim() !== ""
+  ) {
+    const advHex = bytesToHex(
+      hexToBytes(String(params.advertisedNetworkIdHex), 32, "network_id_hex"),
+    );
+    if (advHex !== expectedNetIdHex) {
+      throw new Error(
+        `Provider network_id_hex (${advHex}) does not match configured Stellar network "${params.configuredNetworkPassphrase}" (${expectedNetIdHex}); refusing to sign cross-network vouchers.`,
+      );
+    }
+  }
+  const raw = params.advertisedVersion;
+  if (raw === undefined || raw === null) {
+    return 1;
+  }
+  if (raw === 1 || raw === 2) {
+    return raw;
+  }
+  throw new Error(
+    `Unsupported provider voucher_version (${String(raw)}); expected 1 or 2.`,
+  );
+}
+
 function toBigIntChecked(value: bigint | number, name: string): bigint {
   if (typeof value === "bigint") return value;
   if (!Number.isSafeInteger(value)) {
@@ -152,7 +249,7 @@ function writeI128BE(buf: Uint8Array, offset: number, raw: bigint | number, name
 
 /**
  * Construct the exact 120-byte `BTSR_MPP_VOUCH_1` preimage verified by
- * Soroban `env.crypto().ed25519_verify` and Python `ed25519_verify_voucher`.
+ * legacy v1 Soroban `mpp-stream-channel` and Python `ed25519_verify_voucher`.
  */
 export function buildVoucherPreimage(
   channelId: bigint | number,
@@ -182,19 +279,113 @@ export function buildVoucherPreimage(
   return out;
 }
 
-/** Return the raw 32-byte Ed25519 public key as lowercase 64-char hex. */
-export function keypairRawPublicKeyHex(keypair: Keypair): string {
-  return bytesToHex(keypair.rawPublicKey());
+/**
+ * Construct the exact 184-byte network- and contract-domain-separated `BTSR_MPP_VOUCH_2` preimage
+ * verified by v2 Soroban `mpp-stream-channel` and Python `build_voucher_preimage_v2`.
+ */
+export function buildVoucherPreimageV2(
+  networkIdHexOrBytes: string | Uint8Array,
+  channelContractId: string | Uint8Array,
+  channelId: bigint | number,
+  voucherSeq: bigint | number,
+  cumulativeTokens: bigint | number,
+  cumulativeAmount: bigint | number,
+  traceRootHex: string,
+  responseHashHex: string,
+): Uint8Array {
+  const networkIdBytes =
+    networkIdHexOrBytes instanceof Uint8Array
+      ? (() => {
+          if (networkIdHexOrBytes.length !== 32) {
+            throw new Error(
+              `networkIdBytes must be exactly 32 bytes, got ${networkIdHexOrBytes.length}`,
+            );
+          }
+          return networkIdHexOrBytes;
+        })()
+      : hexToBytes(networkIdHexOrBytes, 32, "networkIdHex");
+  const contractIdBytes = decodeContractIdBytes(channelContractId);
+  const traceRootBytes = hexToBytes(traceRootHex, 32, "traceRootHex");
+  const responseHashBytes = hexToBytes(responseHashHex, 32, "responseHashHex");
+
+  const out = new Uint8Array(VOUCHER_V2_PREIMAGE_LEN);
+  const tagBytes = Buffer.from(VOUCHER_V2_DOMAIN_TAG, "ascii");
+  if (tagBytes.length !== 16) {
+    throw new Error("VOUCHER_V2_DOMAIN_TAG must be 16 ASCII bytes");
+  }
+
+  out.set(tagBytes, 0);
+  out.set(networkIdBytes, 16);
+  out.set(contractIdBytes, 48);
+  writeU64BE(out, 80, channelId, "channelId");
+  writeU64BE(out, 88, voucherSeq, "voucherSeq");
+  writeU64BE(out, 96, cumulativeTokens, "cumulativeTokens");
+  writeI128BE(out, 104, cumulativeAmount, "cumulativeAmount");
+  out.set(traceRootBytes, 120);
+  out.set(responseHashBytes, 152);
+
+  return out;
 }
 
-/** Sign a 120-byte cumulative MPP voucher directly with `@stellar/stellar-sdk` `Keypair.sign`. */
-export function signVoucher(keypair: Keypair, fields: VoucherFields): SignedVoucher {
+function buildPreimageForFields(fields: VoucherFields): {
+  voucherVersion: VoucherVersion;
+  preimage: Uint8Array;
+  channelId: bigint;
+  voucherSeq: bigint;
+  cumulativeTokens: bigint;
+  cumulativeAmount: bigint;
+  traceRootHex: string;
+  responseHashHex: string;
+} {
+  const voucherVersion: VoucherVersion = fields.voucherVersion ?? 1;
   const channelId = toBigIntChecked(fields.channelId, "channelId");
   const voucherSeq = toBigIntChecked(fields.voucherSeq, "voucherSeq");
   const cumulativeTokens = toBigIntChecked(fields.cumulativeTokens, "cumulativeTokens");
   const cumulativeAmount = toBigIntChecked(fields.cumulativeAmount, "cumulativeAmount");
   const traceRootHex = bytesToHex(hexToBytes(fields.traceRootHex, 32, "traceRootHex"));
   const responseHashHex = bytesToHex(hexToBytes(fields.responseHashHex, 32, "responseHashHex"));
+
+  if (voucherVersion === 2) {
+    const netIdHex =
+      fields.networkIdHex?.trim() ||
+      (fields.networkPassphrase
+        ? networkIdHexFromPassphrase(fields.networkPassphrase)
+        : "");
+    if (!netIdHex) {
+      throw new Error(
+        "voucherVersion 2 requires networkPassphrase or networkIdHex for domain separation.",
+      );
+    }
+    if (!fields.channelContractId?.trim()) {
+      throw new Error(
+        "voucherVersion 2 requires channelContractId for contract domain separation.",
+      );
+    }
+    const preimage = buildVoucherPreimageV2(
+      netIdHex,
+      fields.channelContractId,
+      channelId,
+      voucherSeq,
+      cumulativeTokens,
+      cumulativeAmount,
+      traceRootHex,
+      responseHashHex,
+    );
+    return {
+      voucherVersion,
+      preimage,
+      channelId,
+      voucherSeq,
+      cumulativeTokens,
+      cumulativeAmount,
+      traceRootHex,
+      responseHashHex,
+    };
+  }
+
+  if (voucherVersion !== 1) {
+    throw new Error(`Unsupported voucherVersion: ${String(voucherVersion)}`);
+  }
 
   const preimage = buildVoucherPreimage(
     channelId,
@@ -204,20 +395,41 @@ export function signVoucher(keypair: Keypair, fields: VoucherFields): SignedVouc
     traceRootHex,
     responseHashHex,
   );
-  const signature = new Uint8Array(keypair.sign(Buffer.from(preimage)));
-  if (signature.length !== 64) {
-    throw new Error(`Expected 64-byte Ed25519 signature, got ${signature.length}`);
-  }
-
   return {
+    voucherVersion,
+    preimage,
     channelId,
     voucherSeq,
     cumulativeTokens,
     cumulativeAmount,
     traceRootHex,
     responseHashHex,
-    preimage,
-    preimageHex: bytesToHex(preimage),
+  };
+}
+
+/** Return the raw 32-byte Ed25519 public key as lowercase 64-char hex. */
+export function keypairRawPublicKeyHex(keypair: Keypair): string {
+  return bytesToHex(keypair.rawPublicKey());
+}
+
+/** Sign a cumulative MPP voucher (v1 120B or v2 184B) with `@stellar/stellar-sdk` `Keypair.sign`. */
+export function signVoucher(keypair: Keypair, fields: VoucherFields): SignedVoucher {
+  const built = buildPreimageForFields(fields);
+  const signature = new Uint8Array(keypair.sign(Buffer.from(built.preimage)));
+  if (signature.length !== 64) {
+    throw new Error(`Expected 64-byte Ed25519 signature, got ${signature.length}`);
+  }
+
+  return {
+    voucherVersion: built.voucherVersion,
+    channelId: built.channelId,
+    voucherSeq: built.voucherSeq,
+    cumulativeTokens: built.cumulativeTokens,
+    cumulativeAmount: built.cumulativeAmount,
+    traceRootHex: built.traceRootHex,
+    responseHashHex: built.responseHashHex,
+    preimage: built.preimage,
+    preimageHex: bytesToHex(built.preimage),
     signature,
     signatureHex: bytesToHex(signature),
     clientEd25519PkHex: keypairRawPublicKeyHex(keypair),
@@ -225,7 +437,7 @@ export function signVoucher(keypair: Keypair, fields: VoucherFields): SignedVouc
 }
 
 /**
- * Verify a 64-byte Ed25519 signature over the 120-byte `BTSR_MPP_VOUCH_1` preimage.
+ * Verify a 64-byte Ed25519 signature over a v1 (120B) or v2 (184B) voucher preimage.
  * Accepts a `Keypair`, raw 32-byte `Uint8Array`, 64-char hex public key, or Stellar `G...` StrKey.
  */
 export function verifyVoucher(
@@ -234,14 +446,7 @@ export function verifyVoucher(
   signatureOrHex: Uint8Array | string,
 ): boolean {
   try {
-    const preimage = buildVoucherPreimage(
-      fields.channelId,
-      fields.voucherSeq,
-      fields.cumulativeTokens,
-      fields.cumulativeAmount,
-      fields.traceRootHex,
-      fields.responseHashHex,
-    );
+    const { preimage } = buildPreimageForFields(fields);
     const sigBytes =
       typeof signatureOrHex === "string"
         ? hexToBytes(signatureOrHex, 64, "signature")
@@ -274,6 +479,8 @@ export function verifyVoucher(
 
 /** Domain tag for signed `GET /api/mpp/channel/{id}` requests (never valid as a voucher). */
 const STATUS_DOMAIN_TAG = "BTSR_MPP_STATUS1";
+/** Domain tag for signed `POST /api/mpp/channel/topup` sync requests (`ml/mpp_wire.py`). */
+const TOPUP_DOMAIN_TAG = "BTSR_MPP_TOPUP01";
 
 /** Prove control of the channel key so the gateway returns that channel's private accounting. */
 export function signChannelStatusHeaders(
@@ -289,5 +496,24 @@ export function signChannelStatusHeaders(
     "X-Mpp-Client-Pk": keypairRawPublicKeyHex(keypair),
     "X-Mpp-Timestamp": String(signedAt),
     "X-Mpp-Signature": Buffer.from(keypair.sign(preimage)).toString("hex"),
+  };
+}
+
+/** Prove control of the channel key for `POST /api/mpp/channel/topup` sync requests (48B `BTSR_MPP_TOPUP01`). */
+export function signChannelTopUpHeaders(
+  keypair: Keypair,
+  channelId: bigint | number,
+  newDepositStroops: bigint | number,
+): Record<string, string> {
+  const signedAt = Math.floor(Date.now() / 1000);
+  const preimage = new Uint8Array(48);
+  preimage.set(Buffer.from(TOPUP_DOMAIN_TAG, "ascii"), 0);
+  writeU64BE(preimage, 16, channelId, "channelId");
+  writeU64BE(preimage, 24, signedAt, "signedAt");
+  writeI128BE(preimage, 32, newDepositStroops, "newDepositStroops");
+  return {
+    "X-Mpp-Client-Pk": keypairRawPublicKeyHex(keypair),
+    "X-Mpp-Timestamp": String(signedAt),
+    "X-Mpp-Signature": Buffer.from(keypair.sign(Buffer.from(preimage))).toString("hex"),
   };
 }

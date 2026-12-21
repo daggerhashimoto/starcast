@@ -60,7 +60,10 @@ type SavedChannel = Omit<ChatChannel, "key" | "buyer" | "provider"> & {
   provider: string;
   voucherKey: string;
 };
-type Snapshot = Omit<Conversation, "channel" | "quote" | "error" | "recovery"> & {
+type Snapshot = Omit<
+  Conversation,
+  "channel" | "quote" | "error" | "recovery" | "contextExceeded"
+> & {
   channel: SavedChannel | null;
 };
 type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source">;
@@ -83,19 +86,31 @@ function bindChannel(saved: SavedChannel, wallets: RecoveryWallets, closed: bool
   const { mode, voucherKey, buyer, provider, ...facts } = saved;
   const key = mode === "session" ? wallets.session : wallets.extension;
   const signer = mode === "session" ? createSessionSigner(key) : createFreighterSigner(buyer);
+  const providerMatches = facts.externalProvider ? true : wallets.provider.address === provider;
   if (
     !closed &&
     (signer.address !== buyer ||
-      wallets.provider.address !== provider ||
+      !providerMatches ||
       key.publicKey() !== voucherKey ||
       facts.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE)
   ) {
     throw new Error("The original wallet is unavailable.");
   }
+  const boundProvider: WalletSigner = facts.externalProvider
+    ? {
+        mode: "session",
+        address: provider,
+        signTransactionXdr: async () => {
+          throw new Error(
+            "External provider payouts are settled by the provider gateway. The browser cannot sign on behalf of an external provider.",
+          );
+        },
+      }
+    : { ...wallets.provider, address: provider };
   return {
     ...facts,
     buyer: { ...signer, address: buyer },
-    provider: { ...wallets.provider, address: provider },
+    provider: boundProvider,
     key,
   };
 }
@@ -109,6 +124,8 @@ export async function checkRecoveredChannel(
     sourceAddress: channel.buyer.address,
     config: channel.config,
   });
+  const isRelayTier =
+    channel.channelTier === "UnverifiedRelay" || record?.tier === "UnverifiedRelay";
   if (
     !record ||
     record.channelId !== channel.channelId ||
@@ -122,11 +139,17 @@ export async function checkRecoveredChannel(
     record.status === "ExpiredRefunded" ||
     (record.status === "Open"
       ? settlement?.closing
-      : !settlement?.jobId ||
-        record.opmlJobId !== settlement.jobId ||
-        record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
-        record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
-        record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops)
+      : isRelayTier
+        ? !settlement ||
+          record.opmlJobId !== 0n ||
+          record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
+          record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
+          record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops
+        : !settlement?.jobId ||
+          record.opmlJobId !== settlement.jobId ||
+          record.voucherSeq !== BigInt(settlement.voucher.voucherSeq) ||
+          record.claimedTokens !== BigInt(settlement.voucher.cumulativeTokens) ||
+          record.claimedAmountStroops !== settlement.voucher.cumulativeAmountStroops)
   ) {
     throw new Error(
       "Channel details have changed. Check the original wallet and Stellar connection.",
@@ -169,6 +192,7 @@ function snapshot(chat: Conversation): Snapshot {
     activityStart: chat.activityStart,
     vouchers: chat.vouchers,
     settlement: settlement && { ...settlement, receipt: receipt(settlement.receipt) },
+    expiredRefund: chat.expiredRefund,
     retry: chat.retry,
     syncPending: chat.syncPending,
     settings: { ...settings, fraud: false },
@@ -178,7 +202,7 @@ function snapshot(chat: Conversation): Snapshot {
 function libraryItem(chat: Snapshot): LibraryItem | undefined {
   // Cross-session history holds prose only. Never expose another tab's
   // channel, settlement or signed authorizations to a second conversation.
-  if (chat.channel && !chat.settlement?.result) return;
+  if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return;
   const { uid, name, draft, source } = chat;
   const context = [...chat.context];
   for (const { prompt, answer, action, modelSlot, modelLabel } of chat.turns) {
@@ -284,7 +308,12 @@ async function load(db: IDBDatabase, onErase: () => void) {
   const stored = sessionStorage.getItem(sessionKey);
   let tab: Snapshot[] = [];
   if (stored) {
-    const [nonce, text] = stored.split(".");
+    const dot = stored.indexOf(".");
+    if (dot <= 0 || dot >= stored.length - 1 || stored.indexOf(".", dot + 1) !== -1) {
+      throw new Error("Malformed encrypted tab snapshot.");
+    }
+    const nonce = stored.slice(0, dot);
+    const text = stored.slice(dot + 1);
     tab = await decrypt<Snapshot[]>({ iv: bytes(nonce), data: bytes(text).buffer }, sessionKey);
   }
   const known = new Set(tab.map((c) => c.uid));
@@ -292,17 +321,24 @@ async function load(db: IDBDatabase, onErase: () => void) {
   const [ids, rows] = remember
     ? await Promise.all([request(history.getAllKeys()), request<Sealed[]>(history.getAll())])
     : [[], []];
-  const saved = await Promise.all(rows.map((row, i) => decrypt<LibraryItem>(row, String(ids[i]))));
+  const historyResults = await Promise.allSettled(
+    rows.map((row, i) => decrypt<LibraryItem>(row, String(ids[i]))),
+  );
+  const saved: LibraryItem[] = [];
+  for (const res of historyResults) {
+    if (res.status === "fulfilled" && res.value) saved.push(res.value);
+  }
 
   function restore(wallets: RecoveryWallets, blank: (id: number) => Conversation) {
     const chats: Conversation[] = tab.map((c, i) => {
-      const channel = c.channel && bindChannel(c.channel, wallets, !!c.settlement?.result);
+      const isClosed = Boolean(c.settlement?.result || c.expiredRefund);
+      const channel = c.channel && bindChannel(c.channel, wallets, isClosed);
       return {
         ...c,
         id: i + 1,
         channel,
         error: "",
-        recovery: channel && !c.settlement?.result ? "check" : undefined,
+        recovery: channel && !isClosed ? "check" : undefined,
       };
     });
     if (!chats.length) chats.push(blank(1));

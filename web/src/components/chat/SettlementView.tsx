@@ -40,6 +40,9 @@ const recorded = {
 };
 const labels: Record<string, string> = {
   open_channel: "Open channel",
+  open_relay_channel: "Open relay channel",
+  initiate_relay_close: "Start relay close",
+  cooperative_close: "Cooperative close",
   resolve_single_row_fraud: "Prove mismatch",
   settle_channel: "Settle",
   finalize_honest: "Finalize inference",
@@ -89,15 +92,31 @@ export function SettlementView({
     : chat.current.transactions.filter((tx) => !!tx.txHash);
 
   const paused = !done && !chat.busy;
-  const steps = [
-    "Submit inference",
-    "Start close",
-    dispute ? "Resolve dispute" : "Finalize result",
-    "Settle channel",
-  ];
+  const isUnverifiedRelayTier =
+    !example && (channel?.channelTier === "UnverifiedRelay" || result?.tier === "UnverifiedRelay");
+  const steps = isUnverifiedRelayTier
+    ? ["Start relay close", "Settle channel"]
+    : [
+        "Submit inference",
+        "Start close",
+        dispute ? "Resolve dispute" : "Finalize result",
+        "Settle channel",
+      ];
   const finalized =
     state?.verdict?.fraudProven || transactions.some((t) => t.method === "finalize_honest");
-  const confirmed = finalized ? 3 : state?.closing ? 2 : state?.jobId != null ? 1 : 0;
+  const confirmed = isUnverifiedRelayTier
+    ? done
+      ? 2
+      : state?.closing
+        ? 1
+        : 0
+    : finalized
+      ? 3
+      : state?.closing
+        ? 2
+        : state?.jobId != null
+          ? 1
+          : 0;
   const share = done && deposit > 0n ? Number(paid) / Number(deposit) : 0;
   const back = example ? nav.recordFrom : "stream";
   return (
@@ -265,18 +284,26 @@ export function SettlementView({
             <div className="sc-split">
               <h2 className="sc-row">
                 <Icon name={dispute ? "disputedRow" : "proof"} size={20} />
-                {dispute ? "Dispute result" : "Model trace"}
+                {dispute
+                  ? "Dispute result"
+                  : channel?.unverifiedRelay
+                    ? "Relay commitment"
+                    : "Model trace"}
               </h2>
               <span className="sc-small">
                 {example
                   ? "Qwen3 30B-A3B"
                   : channel
-                    ? `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
+                    ? channel.unverifiedRelay
+                      ? `${describeOnChainModel(channel.model, { unverifiedRelay: true, bedrockModelId: channel.bedrockModelId, region: channel.bedrockRegion }).name} · UNVERIFIED_RELAY`
+                      : `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
                     : "Qwen3"}
               </span>
             </div>
             <div className="sc-trace-data">
-              <LayerTrace layer={layer} count={channel?.model.numLayers ?? 48} />
+              {!channel?.unverifiedRelay && (
+                <LayerTrace layer={layer} count={channel?.model.numLayers || 48} />
+              )}
               <dl>
                 {dispute ? (
                   <>
@@ -297,8 +324,18 @@ export function SettlementView({
                 ) : (
                   <>
                     <Fact label="Reply">{state?.receipt.turn_index}</Fact>
-                    <Fact label="Final voucher">#{state?.voucher.voucherSeq}</Fact>
-                    <Fact label="Layer hashes">{state?.receipt.layer_hashes.length}</Fact>
+                    <Fact label="Final voucher">
+                      #{state?.voucher.voucherSeq}
+                      {state?.voucher.voucherVersion === 2 ? " · v2 (184B)" : ""}
+                    </Fact>
+                    <Fact label="Channel tier">
+                      {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
+                    </Fact>
+                    <Fact label={channel?.unverifiedRelay ? "Verification" : "Layer hashes"}>
+                      {channel?.unverifiedRelay
+                        ? "Tier B SHA-256 (UNVERIFIED_RELAY)"
+                        : state?.receipt.layer_hashes.length}
+                    </Fact>
                   </>
                 )}
               </dl>
@@ -420,7 +457,16 @@ export function SettlementView({
                 <Fact label="Closing voucher">
                   #{state.voucher.voucherSeq} · {state.voucher.cumulativeTokens} tokens
                 </Fact>
-                <Fact label="Job">{state.jobId != null ? "#" + state.jobId : "Pending"}</Fact>
+                <Fact label="Channel tier">
+                  {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
+                </Fact>
+                <Fact label="Job">
+                  {isUnverifiedRelayTier
+                    ? "None (UnverifiedRelay)"
+                    : state.jobId != null
+                      ? "#" + state.jobId
+                      : "Pending"}
+                </Fact>
                 <Fact label="Trace root">
                   {state.receipt.trace_root}
                   <CopyButton value={state.receipt.trace_root} label="Copy trace root" />

@@ -30,13 +30,14 @@ export const TESTNET_DEFAULTS = {
     "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
   defaultProviderUrl:
     process.env.MPP_PROVIDER_URL?.trim() ||
-    "https://birmingham-language-barriers-formats.trycloudflare.com",
+    "https://starcast-gateway.0ai.run",
   defaultModelSlot: 3,
   defaultWeightsRoot:
     "1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87",
   defaultChallengeWindowLedgers: 60,
   defaultTtlLedgers: 720,
   defaultBudgetXlm: 2,
+  defaultMaxTopUpXlm: 10,
   defaultMaxTokens: 512,
   defaultVoucherCadence: 8,
   defaultPricePerTokenStroops: 1000n,
@@ -106,6 +107,28 @@ export function contractExplorerUrl(contractId: string): string {
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+export function isStrictLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+export function validateProviderBaseUrl(url: string): { baseUrl: string; insecureRemoteHttp: boolean } {
+  const baseUrl = normalizeBaseUrl(url);
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid provider URL "${url}": expected an http:// or https:// URL.`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(
+      `Unsupported provider URL scheme "${parsed.protocol}": only https:// (or loopback http://) is allowed.`,
+    );
+  }
+  const insecureRemoteHttp = parsed.protocol === "http:" && !isStrictLoopbackHost(parsed.hostname);
+  return { baseUrl, insecureRemoteHttp };
 }
 
 export function shortHex(hex: string, head = 12, tail = 8): string {

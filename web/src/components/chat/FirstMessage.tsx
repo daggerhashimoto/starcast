@@ -1,9 +1,14 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import {
+  formatHostLabel,
+  formatStroopsToXlm as xlm,
+  hasNonDefaultContracts,
+  truncateId,
+} from "../../config/contracts";
 import { parseDeposit, replyCap } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
-import { DismissButton, Fact, Sheet } from "../Controls";
+import { DismissButton, Fact, Notice, Sheet } from "../Controls";
 import { Icon } from "../Icon";
 
 export function amount(value: bigint) {
@@ -159,11 +164,20 @@ export function FirstMessage({
   onSwitchModel,
 }: ReviewProps & { confirm: () => void; retiring: boolean; onSwitchModel?: () => void }) {
   const [change, setChange] = useState(false);
+  const [ackOverride, setAckOverride] = useState(false);
   const { settings, draft } = chat.current;
   const price = chat.price;
   const lock = amount(chat.deposit);
   const cap = replyCap(settings.maxTokens, price, chat.deposit);
   const tokens = price ? Number(cap / price) : 0;
+  const hostLabel = formatHostLabel(chat.activeWorkerUrl);
+  const customContracts = hasNonDefaultContracts(chat.config);
+  const needsOverrideAck = chat.urlOverrides.hasUntrustedOverride || customContracts;
+  const isUnilateralRelayV2 =
+    chat.isRelay &&
+    (chat.info?.settlement_mode === "unilateral_relay_v2" ||
+      chat.info?.channel_tier === "unverified_relay");
+  const isV2Voucher = chat.info?.voucher_version === 2;
   if (change) return <DepositSheet nested chat={chat} onClose={() => setChange(false)} />;
   return (
     <Sheet
@@ -199,7 +213,9 @@ export function FirstMessage({
       <section className="sc-chat-budget">
         <div className="sc-split sc-review-model">
           <span className="sc-small">
-            {chat.activeModel.name} · Slot #{chat.activeModel.slot}
+            {chat.isRelay
+              ? `${chat.activeModel.name} · UNVERIFIED_RELAY`
+              : `${chat.activeModel.name} · Slot #${chat.activeModel.slot}`}
           </span>
           {onSwitchModel && (
             <button
@@ -222,7 +238,15 @@ export function FirstMessage({
             <Icon name="down" size={13} />
           </button>
         </div>
-        <p>This deposit is shared across replies. Settle to get unused XLM back.</p>
+        <p>
+          Provider host: <code>{hostLabel}</code>. Payout:{" "}
+          <strong>
+            {chat.externalProvider ? "External provider" : "Demo Testnet signer"}
+          </strong>{" "}
+          (<code>{truncateId(chat.payoutAddress)}</code>).
+          {isV2Voucher ? " Vouchers: v2 (184B domain-separated)." : ""} This deposit is shared
+          across replies. Settle to get unused XLM back.
+        </p>
         {tokens > 0 && tokens < settings.maxTokens && (
           <p className="sc-caption">
             This deposit covers {tokens} of {settings.maxTokens} tokens.
@@ -234,7 +258,43 @@ export function FirstMessage({
           </p>
         )}
       </section>
+      {needsOverrideAck && (
+        <Notice warning>
+          <p>
+            <strong>Custom endpoint or contract override active.</strong> Verify before depositing:
+            host <code>{hostLabel}</code>
+            {customContracts && (
+              <>
+                {" "}
+                · channel <code>{truncateId(chat.config.mppChannelId)}</code> · judge{" "}
+                <code>{truncateId(chat.config.opmlJudgeId)}</code>
+              </>
+            )}
+            .
+          </p>
+          <label className="sc-row sc-small">
+            <input
+              type="checkbox"
+              checked={ackOverride}
+              onChange={(e) => setAckOverride(e.target.checked)}
+            />
+            <span>I trust this custom provider and contract configuration</span>
+          </label>
+        </Notice>
+      )}
       <div className="sc-notes">
+        {chat.isRelay && (
+          <div className="sc-gold">
+            <Icon name="attention" size={17} />
+            <span>
+              <strong>UNVERIFIED_RELAY (Tier B):</strong> Closed-weight relay with SHA-256
+              commitments only. OPML fraud disputes are unavailable on this provider.
+              {isUnilateralRelayV2
+                ? " Opens an UnverifiedRelay channel (open_relay_channel) with unilateral relay settlement."
+                : ""}
+            </span>
+          </div>
+        )}
         <div>
           <Icon name="guard" size={17} />
           <span>The GPU host can read the full conversation.</span>
@@ -251,7 +311,7 @@ export function FirstMessage({
             )}
           </span>
         </div>
-        {settings.fraud && (
+        {settings.fraud && !chat.isRelay && (
           <div className="sc-gold">
             <Icon name="dispute" size={17} />
             Dispute test enabled for this reply.
@@ -264,7 +324,11 @@ export function FirstMessage({
           Stellar Testnet
         </span>
         <DismissButton className="sc-phone-only sc-text-action">Back</DismissButton>
-        <button className="sc-primary" disabled={!chat.canSend} onClick={confirm}>
+        <button
+          className="sc-primary"
+          disabled={!chat.canSend || (needsOverrideAck && !ackOverride)}
+          onClick={confirm}
+        >
           Lock {lock} XLM &amp; send
           <Icon name="send" size={16} />
         </button>
