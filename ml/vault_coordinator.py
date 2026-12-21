@@ -736,7 +736,12 @@ class LeaseCoordinator:
                 raise ValueError("provider URL resolves to a non-public address")
         pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
         # Uncompressed only, so the size cap below bounds what is parsed.
-        headers = {"Host": parts.netloc, "Content-Type": "application/json", "Accept-Encoding": "identity"}
+        headers = {
+            "Host": parts.netloc,
+            "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": "starcast-vault-coordinator/1.0",
+        }
         if self.config.gateway_token:
             headers["Authorization"] = f"Bearer {self.config.gateway_token}"
         async with httpx.AsyncClient(

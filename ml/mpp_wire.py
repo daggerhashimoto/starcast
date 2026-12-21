@@ -1013,7 +1013,11 @@ def _get_ledger_entries(keys_b64: Sequence[str], rpc_url: Optional[str], timeout
     req = urllib.request.Request(
         url,
         data=req_body,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "starcast-mpp/1.0",
+        },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
