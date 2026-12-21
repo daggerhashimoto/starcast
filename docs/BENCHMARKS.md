@@ -8,25 +8,27 @@ Audited via `python3 scripts/audit_wasm_no_floats.py` against Stellar's 128 KiB 
 
 | Contract binary | Optimized size | Limit | Functions | WASM ops | Float types | Float opcodes |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mpp_stream_channel.wasm` (v2) | 29,270 B (28.6 KiB) | 128 KiB | 69 | 7,690 | 0 | 0 |
+| `mpp_stream_channel.wasm` (v2) | 31,908 B (31.2 KiB) | 128 KiB | 73 | 8,231 | 0 | 0 |
 | `opml_judge.wasm` (hardened) | 37,389 B (36.5 KiB) | 128 KiB | 91 | 9,905 | 0 | 0 |
 
 ## 2. Soroban `wasmi` CPU and RAM metering
 
-Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the native XLM SAC inside Soroban's real metered WASM host. These numbers were measured before the move to USDC; payments now go through the USDC SAC and have not been re-measured. Every payment-channel entrypoint stays under 3.2% of Stellar's 100M per-transaction CPU cap.
+Measured with `mpp_stream_channel.wasm` (v2 `BTSR_MPP_VOUCH_2` + `ChannelTier`), `opml_judge.wasm`, and the Stellar asset contract (SAC) of a test asset inside Soroban's real metered WASM host, by `cargo test -p mpp-stream-channel flow_e -- --nocapture`. Buyer and provider are contract addresses there, so reading and writing a classic account's USDC trustline has not been measured. Every payment-channel entrypoint stays under 3.2% of Stellar's 100M per-transaction CPU cap.
 
 | Entrypoint | Operations executed | WASM CPU | % of 100M cap | RAM |
 | :--- | :--- | ---: | ---: | ---: |
-| `open_channel` | Tier A: cross-contract `get_model` and `get_config`, SAC `transfer`, and balance-delta check | 2,019,397 | 2.02% | 2.52 MiB |
-| `open_relay_channel` | Tier B: SAC `transfer` and balance-delta check (no `opml-judge` lookup) | 955,570 | 0.96% | 1.26 MiB |
-| `top_up` | SAC `transfer` and balance-delta check | 978,890 | 0.98% | 1.26 MiB |
-| `verify_voucher_readonly` | 184 B v2 preimage (`network_id` + contract ID) and native `ed25519_verify` | 1,308,116 | 1.31% | 1.19 MiB |
-| `initiate_close` | Tier A: v2 `ed25519_verify`, `UsedJob` 1:1 guard, `get_job`, `is_trace_slashed`, and `get_config` | 3,177,465 | 3.18% | 2.67 MiB |
-| `initiate_relay_close` | Tier B: v2 `ed25519_verify` and window lock (no `opml-judge` lookup) | 1,507,627 | 1.51% | 1.22 MiB |
-| `settle_channel` (Tier A) | Cross-contract `get_job`, `is_trace_slashed`, window check, and two SAC transfers | 2,142,606 | 2.14% | 2.52 MiB |
-| `settle_channel` (Tier B) | Challenge window check and two SAC transfers (no `opml-judge` lookup) | 1,047,320 | 1.05% | 1.26 MiB |
-| `cooperative_close` | Dual auth (`Open` or `ClosingPending`), v2 `ed25519_verify`, and two SAC transfers | 1,861,936 | 1.86% | 1.27 MiB |
-| `emergency_refund` | Full SAC deposit refund after expiry | 854,428 | 0.85% | 1.23 MiB |
+| `open_channel` | Tier A: cross-contract `get_model` and `get_config`, SAC `transfer`, and balance-delta check | 2,036,392 | 2.04% | 2.53 MiB |
+| `open_relay_channel` | Tier B: SAC `transfer` and balance-delta check (no `opml-judge` lookup) | 972,325 | 0.97% | 1.27 MiB |
+| `top_up` | SAC `transfer` and balance-delta check | 994,645 | 0.99% | 1.26 MiB |
+| `verify_voucher_readonly` | 184 B v2 preimage (`network_id` + contract ID) and native `ed25519_verify` | 1,322,235 | 1.32% | 1.19 MiB |
+| `initiate_close` | Tier A: v2 `ed25519_verify`, `UsedJob` 1:1 guard, `get_job`, `is_trace_slashed`, and `get_config` | 3,196,728 | 3.20% | 2.67 MiB |
+| `initiate_relay_close` | Tier B: v2 `ed25519_verify` and window lock (no `opml-judge` lookup) | 1,523,402 | 1.52% | 1.22 MiB |
+| `settle_channel` (Tier A) | Cross-contract `get_job`, `is_trace_slashed`, window check, and two SAC transfers | 2,165,907 | 2.17% | 2.53 MiB |
+| `settle_channel` (Tier B) | Challenge window check and two SAC transfers (no `opml-judge` lookup) | 1,070,477 | 1.07% | 1.27 MiB |
+| `cooperative_close` | Dual auth (`Open` or `ClosingPending`), v2 `ed25519_verify`, and two SAC transfers | 1,885,113 | 1.89% | 1.28 MiB |
+| `settle_channel` (Tier B, client refused) | One SAC transfer, one refused SAC transfer recorded as an unpaid payout | 1,086,613 | 1.09% | 1.28 MiB |
+| `claim_unpaid_payout` | Record removal and one SAC transfer | 769,043 | 0.77% | 1.23 MiB |
+| `emergency_refund` | Full SAC deposit refund after expiry | 870,167 | 0.87% | 1.24 MiB |
 
 For comparison, a single-row BN254 Poseidon2 verification on `opml_judge.wasm` for a larger 5,120-dim INT8 model (Slot #2, exact depth 19 + 6 + 13 proofs + real SAC bond slashing) metered at `37,456,798` CPU (`37.46%` of cap, `1.93 MiB` RAM). Slot #3 (`Qwen3-30B-A3B`, `d=2048`, depth 17 + 6 + 11) checks 2.5x fewer weights and 4 fewer Poseidon2 permutations per dispute.
 
