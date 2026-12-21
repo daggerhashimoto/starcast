@@ -46,10 +46,12 @@ CATALOG_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_CATALOG_V1\x00"
 
 BACKEND_BEDROCK = "bedrock"
 BACKEND_OPENAI_COMPAT = "openai_compat"
+BACKEND_OPENAI_RESPONSES = "openai_responses"
 BACKEND_ANTHROPIC = "anthropic"
 VALID_BACKENDS: Tuple[str, ...] = (
     BACKEND_BEDROCK,
     BACKEND_OPENAI_COMPAT,
+    BACKEND_OPENAI_RESPONSES,
     BACKEND_ANTHROPIC,
 )
 
@@ -516,7 +518,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=2.00,
             output_usd_per_1m=10.00,
             cache_read_usd_per_1m=0.10,
-            backend=BACKEND_OPENAI_COMPAT,
+            backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
@@ -534,7 +536,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=8.00,
             output_usd_per_1m=40.00,
             cache_read_usd_per_1m=0.40,
-            backend=BACKEND_OPENAI_COMPAT,
+            backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
@@ -552,7 +554,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=0.10,
             output_usd_per_1m=0.50,
             cache_read_usd_per_1m=0.01,
-            backend=BACKEND_OPENAI_COMPAT,
+            backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
             api_key_env="OPENAI_API_KEY",
@@ -669,7 +671,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             bedrock_model_id="deepseek-flash",
             provider="DeepSeek",
             access_type="direct_api",
-            max_context_tokens=1_000_000,
+            max_context_tokens=1_048_576,
             max_output_tokens=16_384,
             supports_prompt_caching=True,
             input_usd_per_1m=0.14,
@@ -685,7 +687,7 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             bedrock_model_id="deepseek-v4-pro",
             provider="DeepSeek",
             access_type="direct_api",
-            max_context_tokens=1_000_000,
+            max_context_tokens=1_048_576,
             max_output_tokens=32_768,
             supports_prompt_caching=True,
             input_usd_per_1m=0.435,
@@ -902,13 +904,19 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
     default_provider_id = (
         "bedrock"
         if backend == BACKEND_BEDROCK
-        else ("anthropic" if backend == BACKEND_ANTHROPIC else provider.lower().replace(" ", "_"))
+        else (
+            "anthropic"
+            if backend == BACKEND_ANTHROPIC
+            else ("openai" if backend == BACKEND_OPENAI_RESPONSES else provider.lower().replace(" ", "_"))
+        )
     )
     upstream_provider_id = str(raw.get("upstream_provider_id") or default_provider_id).strip().lower()
     upstream_base_url_raw = raw.get("upstream_base_url")
     upstream_base_url = str(upstream_base_url_raw).strip() if upstream_base_url_raw else None
     if backend == BACKEND_ANTHROPIC and not upstream_base_url:
         upstream_base_url = DEFAULT_ANTHROPIC_BASE_URL
+    if backend == BACKEND_OPENAI_RESPONSES and not upstream_base_url:
+        upstream_base_url = DEFAULT_OPENAI_BASE_URL
     if backend == BACKEND_OPENAI_COMPAT and not upstream_base_url:
         raise ValueError(f"Model '{alias}' with backend 'openai_compat' requires 'upstream_base_url'")
     api_key_env_raw = raw.get("api_key_env")

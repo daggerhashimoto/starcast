@@ -8,7 +8,7 @@ FastAPI streaming gateways for:
 
 - `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
 - `bedrock_relay_server.py` (and launcher alias `tier_b_relay_server.py`): Tier B (`UNVERIFIED_RELAY`) multi-provider MPP & Unified Vault gateway supporting direct lab APIs, custom OpenAI-compatible servers, and Amazon Bedrock ConverseStream.
-- `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAICompatUpstream` and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
+- `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
 - `bedrock_catalog.py`: Curated allowlist and FX/margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.

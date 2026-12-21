@@ -36,6 +36,7 @@ import httpx
 from bedrock_catalog import (
     BACKEND_ANTHROPIC,
     BACKEND_OPENAI_COMPAT,
+    BACKEND_OPENAI_RESPONSES,
     BedrockModelSpec,
 )
 from mpp_wire import sanitize_public_error
@@ -646,6 +647,383 @@ async def stream_openai_compat_events(
 
 
 # ---------------------------------------------------------------------------
+# OpenAI Responses API (`/v1/responses`) Upstream Adapter
+# ---------------------------------------------------------------------------
+
+
+def translate_openai_responses_payload(
+    *,
+    spec: BedrockModelSpec,
+    messages: List[Dict[str, Any]],
+    max_tokens: int,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: Any = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    stop: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Translate OpenAI chat messages/tools into an OpenAI `/v1/responses` streaming payload.
+
+    Required for frontier OpenAI GPT-6 models (`gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6-luna`)
+    because `/v1/chat/completions` rejects function tools whenever reasoning is enabled.
+    Sets `store: False` so relayed user prompts are not persisted on OpenAI's response store,
+    and sets `strict: False` on function tools so standard OpenAI schemas with optional fields work.
+    """
+    _ = stop  # Responses API does not accept legacy Chat Completions `stop` sequences
+    if not spec.upstream_base_url:
+        raise UpstreamTranslationError(
+            f"Model '{spec.alias}' has no configured upstream_base_url."
+        )
+    if tools and not spec.supports_tools and tool_choice != "none":
+        raise UpstreamTranslationError(
+            f"Model '{spec.alias}' ({spec.upstream_model_id}) does not support tool calling."
+        )
+
+    instructions_parts: List[str] = []
+    input_items: List[Dict[str, Any]] = []
+    seen_non_system = False
+
+    for idx, raw in enumerate(messages):
+        role = str(raw.get("role") or "user").strip().lower()
+        text = _content_to_plain_text(raw.get("content"))
+
+        if role in ("system", "developer"):
+            if text.strip():
+                if not seen_non_system:
+                    instructions_parts.append(text)
+                else:
+                    input_items.append({"role": "developer", "content": text})
+            continue
+
+        seen_non_system = True
+        if role == "tool":
+            call_id = str(raw.get("tool_call_id") or "").strip()
+            if not call_id:
+                raise UpstreamTranslationError(
+                    f"Message {idx} with role='tool' is missing required 'tool_call_id'."
+                )
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": text,
+                }
+            )
+            continue
+
+        if role == "assistant":
+            if text:
+                input_items.append({"role": "assistant", "content": text})
+            raw_tcs = raw.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for tc_idx, tc in enumerate(raw_tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    args = fn.get("arguments", "{}")
+                    if not isinstance(args, str):
+                        args = json.dumps(args, ensure_ascii=False)
+                    input_items.append(
+                        {
+                            "type": "function_call",
+                            "call_id": str(tc.get("id") or f"call_hist_{idx}_{tc_idx}"),
+                            "name": str(fn.get("name") or "tool"),
+                            "arguments": args or "{}",
+                        }
+                    )
+            continue
+
+        input_items.append({"role": "user", "content": text})
+
+    if not input_items:
+        raise UpstreamTranslationError("At least one non-system message is required.")
+
+    # OpenAI Responses API enforces max_output_tokens >= 16; relay `iter_deltas` still caps at client budget.
+    capped_max = max(16, min(int(max_tokens), spec.max_output_tokens))
+    payload: Dict[str, Any] = {
+        "model": spec.upstream_model_id,
+        "input": input_items,
+        "max_output_tokens": capped_max,
+        "stream": True,
+        "store": False,
+    }
+    if instructions_parts:
+        payload["instructions"] = "\n\n".join(instructions_parts)
+
+    if spec.supports_custom_sampling:
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if top_p is not None and (temperature is None or spec.supports_both_temp_and_top_p):
+            payload["top_p"] = float(top_p)
+
+    if tools:
+        resp_tools: List[Dict[str, Any]] = []
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            schema = fn.get("parameters")
+            if not isinstance(schema, dict):
+                schema = {"type": "object", "properties": {}}
+            elif "type" not in schema:
+                schema = {"type": "object", **schema}
+            entry: Dict[str, Any] = {
+                "type": "function",
+                "name": name,
+                "parameters": schema,
+                "strict": False,
+            }
+            desc = fn.get("description")
+            if isinstance(desc, str) and desc.strip():
+                entry["description"] = desc.strip()
+            resp_tools.append(entry)
+
+        if resp_tools:
+            payload["tools"] = resp_tools
+            if isinstance(tool_choice, str) and tool_choice in ("auto", "none", "required"):
+                payload["tool_choice"] = tool_choice
+            elif isinstance(tool_choice, dict):
+                fn_choice = tool_choice.get("function")
+                if isinstance(fn_choice, dict) and fn_choice.get("name"):
+                    payload["tool_choice"] = {
+                        "type": "function",
+                        "name": str(fn_choice["name"]).strip(),
+                    }
+
+    return payload
+
+
+async def stream_openai_responses_events(
+    *,
+    client: httpx.AsyncClient,
+    spec: BedrockModelSpec,
+    payload: Dict[str, Any],
+    stream_id: str,
+    cancel_event: threading.Event,
+) -> AsyncIterator[UpstreamStreamEvent]:
+    """Stream SSE events from OpenAI's `/v1/responses` endpoint."""
+    try:
+        base_url = validate_upstream_base_url(spec.upstream_base_url or "")
+    except UpstreamConfigError as exc:
+        raise UpstreamRequestError("invalid_upstream_config", str(exc)) from exc
+
+    api_key = resolve_upstream_api_key(spec)
+    headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": RELAY_USER_AGENT,
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    url = f"{base_url}/responses"
+    current_event_name: Optional[str] = None
+    data_lines: List[str] = []
+    started_item_ids: Dict[str, bool] = {}
+
+    def _parse_event(event_name: Optional[str], raw_data: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if not raw_data or raw_data == "[DONE]":
+            return None
+        try:
+            obj = json.loads(raw_data)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        ev_type = str(obj.get("type") or event_name or "").strip()
+        return ev_type, obj
+
+    def _events_for_parsed(
+        ev_type: str, obj: Dict[str, Any]
+    ) -> Tuple[List[UpstreamStreamEvent], bool]:
+        out: List[UpstreamStreamEvent] = []
+        if ev_type in ("error", "response.failed"):
+            resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else obj
+            err_msg = _extract_error_message_from_body(json.dumps(resp_obj))
+            raise UpstreamRequestError(
+                "stream_failed",
+                sanitize_upstream_error(
+                    err_msg,
+                    secret=api_key,
+                    fallback=f"Upstream provider '{spec.provider}' response failed.",
+                ),
+            )
+
+        if ev_type == "response.output_text.delta":
+            delta = obj.get("delta")
+            if isinstance(delta, str) and delta:
+                out.append(UpstreamStreamEvent(kind="text", text=delta))
+
+        elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            delta = obj.get("delta")
+            if isinstance(delta, str) and delta:
+                out.append(UpstreamStreamEvent(kind="reasoning", text=delta))
+
+        elif ev_type == "response.output_item.added":
+            item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+            if item.get("type") == "function_call":
+                item_id = str(item.get("id") or f"fc_{obj.get('output_index', 0)}")
+                if item_id not in started_item_ids:
+                    started_item_ids[item_id] = True
+                    call_id = (
+                        str(item.get("call_id") or "").strip()
+                        or f"call_{stream_id}_{len(started_item_ids) - 1}"
+                    )
+                    name = str(item.get("name") or "").strip() or "tool"
+                    init_args = item.get("arguments")
+                    out.append(
+                        UpstreamStreamEvent(
+                            kind="tool_start",
+                            block_key=item_id,
+                            tool_id=call_id,
+                            tool_name=name,
+                            arguments_delta=init_args if isinstance(init_args, str) else "",
+                        )
+                    )
+
+        elif ev_type == "response.function_call_arguments.delta":
+            item_id = str(obj.get("item_id") or f"fc_{obj.get('output_index', 0)}")
+            delta = obj.get("delta")
+            if isinstance(delta, str) and delta:
+                out.append(
+                    UpstreamStreamEvent(
+                        kind="tool_args",
+                        block_key=item_id,
+                        arguments_delta=delta,
+                    )
+                )
+
+        elif ev_type == "response.function_call_arguments.done":
+            item_id = str(obj.get("item_id") or f"fc_{obj.get('output_index', 0)}")
+            out.append(UpstreamStreamEvent(kind="tool_stop", block_key=item_id))
+
+        elif ev_type == "response.output_item.done":
+            item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+            if item.get("type") == "function_call":
+                item_id = str(item.get("id") or f"fc_{obj.get('output_index', 0)}")
+                out.append(UpstreamStreamEvent(kind="tool_stop", block_key=item_id))
+
+        elif ev_type in ("response.completed", "response.incomplete"):
+            resp_obj = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+            usage = resp_obj.get("usage") if isinstance(resp_obj.get("usage"), dict) else {}
+            if usage:
+                in_details = (
+                    usage.get("input_tokens_details")
+                    if isinstance(usage.get("input_tokens_details"), dict)
+                    else {}
+                )
+                out.append(
+                    UpstreamStreamEvent(
+                        kind="usage",
+                        input_tokens=(
+                            int(usage["input_tokens"])
+                            if usage.get("input_tokens") is not None
+                            else None
+                        ),
+                        output_tokens=(
+                            int(usage["output_tokens"])
+                            if usage.get("output_tokens") is not None
+                            else None
+                        ),
+                        total_tokens=(
+                            int(usage["total_tokens"])
+                            if usage.get("total_tokens") is not None
+                            else None
+                        ),
+                        cache_read_input_tokens=int(in_details.get("cached_tokens") or 0),
+                        cache_write_input_tokens=int(in_details.get("cache_write_tokens") or 0),
+                    )
+                )
+            status = str(resp_obj.get("status") or ("incomplete" if ev_type == "response.incomplete" else "completed"))
+            inc = resp_obj.get("incomplete_details") if isinstance(resp_obj.get("incomplete_details"), dict) else {}
+            inc_reason = str(inc.get("reason") or "")
+            output_items = resp_obj.get("output") if isinstance(resp_obj.get("output"), list) else []
+            has_fn = any(isinstance(it, dict) and it.get("type") == "function_call" for it in output_items)
+            if status == "incomplete" and inc_reason == "max_output_tokens":
+                fin = "length"
+                raw_sr = inc_reason
+            elif status == "incomplete" and inc_reason == "content_filter":
+                fin = "content_filter"
+                raw_sr = inc_reason
+            elif has_fn:
+                fin = "tool_calls"
+                raw_sr = "tool_calls"
+            else:
+                fin = "stop"
+                raw_sr = inc_reason or status
+            out.append(UpstreamStreamEvent(kind="stop", raw_stop_reason=raw_sr, finish_reason=fin))
+            return out, True
+
+        return out, False
+
+    try:
+        async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            if resp.status_code >= 300:
+                body_bytes = await resp.aread()
+                body_text = body_bytes.decode("utf-8", errors="replace")
+                raise classify_upstream_http_error(
+                    resp.status_code, body_text, spec, secret=api_key
+                )
+
+            async for raw_line in resp.aiter_lines():
+                if cancel_event.is_set():
+                    break
+                line = raw_line.rstrip("\r")
+                if line == "":
+                    parsed = _parse_event(current_event_name, "\n".join(data_lines))
+                    current_event_name = None
+                    data_lines = []
+                    if parsed is None:
+                        continue
+                    ev_list, should_stop = _events_for_parsed(parsed[0], parsed[1])
+                    for ev in ev_list:
+                        yield ev
+                    if should_stop:
+                        break
+                    continue
+
+                if line.startswith("event:"):
+                    current_event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
+
+            if data_lines and not cancel_event.is_set():
+                parsed = _parse_event(current_event_name, "\n".join(data_lines))
+                if parsed is not None:
+                    ev_list, _ = _events_for_parsed(parsed[0], parsed[1])
+                    for ev in ev_list:
+                        yield ev
+
+    except UpstreamRequestError:
+        raise
+    except httpx.TimeoutException as exc:
+        print(
+            f"[starcast-relay] Timeout provider={spec.upstream_provider_id} "
+            f"model={spec.upstream_model_id}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise UpstreamRequestError(
+            "upstream_unavailable",
+            f"Upstream provider '{spec.provider}' timed out. Please retry.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        print(
+            f"[starcast-relay] Transport error provider={spec.upstream_provider_id} "
+            f"model={spec.upstream_model_id}: {sanitize_upstream_error(str(exc), secret=api_key)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise UpstreamRequestError(
+            "upstream_unavailable",
+            f"Upstream provider '{spec.provider}' network transport error. Please retry.",
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
 # Anthropic Direct Messages API Upstream Adapter
 # ---------------------------------------------------------------------------
 
@@ -1118,6 +1496,17 @@ def prepare_direct_upstream_payload(
             top_p=top_p,
             stop=stop,
         )
+    if spec.backend == BACKEND_OPENAI_RESPONSES:
+        return translate_openai_responses_payload(
+            spec=spec,
+            messages=messages,
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+        )
     if spec.backend == BACKEND_ANTHROPIC:
         return translate_openai_to_anthropic_messages(
             spec=spec,
@@ -1144,6 +1533,16 @@ async def iter_direct_upstream_events(
     """Dispatch streaming SSE consumption to the adapter matching `spec.backend`."""
     if spec.backend == BACKEND_OPENAI_COMPAT:
         async for ev in stream_openai_compat_events(
+            client=client,
+            spec=spec,
+            payload=payload,
+            stream_id=stream_id,
+            cancel_event=cancel_event,
+        ):
+            yield ev
+        return
+    if spec.backend == BACKEND_OPENAI_RESPONSES:
+        async for ev in stream_openai_responses_events(
             client=client,
             spec=spec,
             payload=payload,

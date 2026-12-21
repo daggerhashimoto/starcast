@@ -285,6 +285,147 @@ def _start_stub_upstream_server() -> Tuple[ThreadingHTTPServer, str, _UpstreamRe
                 self._write_sse("data: [DONE]\n\n")
                 return
 
+            if self.path == "/v1/responses":
+                model = str(body.get("model") or "")
+                tools = body.get("tools") or []
+                self._begin_sse()
+                if tools:
+                    evs = [
+                        (
+                            "response.output_item.added",
+                            {
+                                "type": "response.output_item.added",
+                                "output_index": 0,
+                                "item": {
+                                    "type": "function_call",
+                                    "id": "fc_weather_1",
+                                    "call_id": "call_weather_1",
+                                    "name": "get_weather",
+                                    "arguments": "",
+                                },
+                            },
+                        ),
+                        (
+                            "response.function_call_arguments.delta",
+                            {
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": "fc_weather_1",
+                                "output_index": 0,
+                                "delta": '{"city":',
+                            },
+                        ),
+                        (
+                            "response.function_call_arguments.delta",
+                            {
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": "fc_weather_1",
+                                "output_index": 0,
+                                "delta": '"Istanbul"}',
+                            },
+                        ),
+                        (
+                            "response.function_call_arguments.done",
+                            {
+                                "type": "response.function_call_arguments.done",
+                                "item_id": "fc_weather_1",
+                                "output_index": 0,
+                                "arguments": '{"city":"Istanbul"}',
+                            },
+                        ),
+                        (
+                            "response.output_item.added",
+                            {
+                                "type": "response.output_item.added",
+                                "output_index": 1,
+                                "item": {
+                                    "type": "function_call",
+                                    "id": "fc_time_2",
+                                    "call_id": "call_time_2",
+                                    "name": "get_time",
+                                    "arguments": "",
+                                },
+                            },
+                        ),
+                        (
+                            "response.output_item.done",
+                            {
+                                "type": "response.output_item.done",
+                                "output_index": 1,
+                                "item": {
+                                    "type": "function_call",
+                                    "id": "fc_time_2",
+                                    "call_id": "call_time_2",
+                                    "name": "get_time",
+                                    "arguments": "",
+                                },
+                            },
+                        ),
+                        (
+                            "response.completed",
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "status": "completed",
+                                    "output": [
+                                        {"type": "function_call", "id": "fc_weather_1"},
+                                        {"type": "function_call", "id": "fc_time_2"},
+                                    ],
+                                    "usage": {
+                                        "input_tokens": 35,
+                                        "output_tokens": 5,
+                                        "total_tokens": 40,
+                                        "input_tokens_details": {"cached_tokens": 12},
+                                    },
+                                },
+                            },
+                        ),
+                    ]
+                else:
+                    evs = [
+                        (
+                            "response.reasoning_summary_text.delta",
+                            {
+                                "type": "response.reasoning_summary_text.delta",
+                                "delta": "Checking greeting.",
+                            },
+                        ),
+                        (
+                            "response.output_text.delta",
+                            {"type": "response.output_text.delta", "delta": f"[{model}]"},
+                        ),
+                        (
+                            "response.output_text.delta",
+                            {"type": "response.output_text.delta", "delta": " Hello"},
+                        ),
+                        (
+                            "response.output_text.delta",
+                            {"type": "response.output_text.delta", "delta": " frontier"},
+                        ),
+                        (
+                            "response.output_text.delta",
+                            {"type": "response.output_text.delta", "delta": " world."},
+                        ),
+                        (
+                            "response.completed",
+                            {
+                                "type": "response.completed",
+                                "response": {
+                                    "status": "completed",
+                                    "output": [{"type": "message"}],
+                                    "usage": {
+                                        "input_tokens": 18,
+                                        "output_tokens": 5,
+                                        "total_tokens": 23,
+                                        "input_tokens_details": {"cached_tokens": 8},
+                                    },
+                                },
+                            },
+                        ),
+                    ]
+                for ev_name, payload in evs:
+                    self._write_sse(f"event: {ev_name}\ndata: {json.dumps(payload)}\n\n")
+                return
+
             if self.path == "/v1/messages":
                 tools = body.get("tools") or []
                 self._begin_sse()
@@ -511,7 +652,7 @@ def test_catalog_auto_discovery_hybrid_custom_and_json_security() -> None:
         c_hybrid = cat.load_catalog_from_env()
         assert len(c_hybrid.models) == 30
         assert c_hybrid.has_bedrock_models and c_hybrid.has_direct_models
-        assert set(c_hybrid.backends) == {"openai_compat", "anthropic", "bedrock"}
+        assert set(c_hybrid.backends) == {"openai_responses", "openai_compat", "anthropic", "bedrock"}
 
     # 4. `STARCAST_DIRECT_PROVIDERS=none` suppresses ambient shell keys.
     with patch.dict(os.environ, {**direct_env, "STARCAST_DIRECT_PROVIDERS": "none"}, clear=True):
@@ -564,9 +705,63 @@ def test_catalog_auto_discovery_hybrid_custom_and_json_security() -> None:
 
 
 def test_payload_translations() -> None:
-    # OpenAI GPT-6: uses max_completion_tokens, keeps developer role, omits temperature/top_p.
+    # OpenAI GPT-6 (`/v1/responses`): uses instructions, input, max_output_tokens, store=False, strict=False tools, omits sampling.
     gpt_spec = cat.DIRECT_PROVIDER_CATALOGS["openai"][1]  # gpt-6.3-astra
-    gpt_payload = up.translate_openai_compat_payload(
+    assert gpt_spec.backend == cat.BACKEND_OPENAI_RESPONSES
+    gpt_resp_payload = up.translate_openai_responses_payload(
+        spec=gpt_spec,
+        messages=[
+            {"role": "developer", "content": "Be concise."},
+            {"role": "user", "content": "Call weather."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city":"Istanbul"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "14C"},
+        ],
+        max_tokens=256,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Weather lookup",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        temperature=0.7,
+        top_p=0.9,
+    )
+    assert gpt_resp_payload["max_output_tokens"] == 256
+    assert gpt_resp_payload["store"] is False
+    assert gpt_resp_payload["instructions"] == "Be concise."
+    assert "temperature" not in gpt_resp_payload
+    assert "top_p" not in gpt_resp_payload
+    assert gpt_resp_payload["tools"][0] == {
+        "type": "function",
+        "name": "get_weather",
+        "description": "Weather lookup",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        "strict": False,
+    }
+    assert gpt_resp_payload["tool_choice"] == {"type": "function", "name": "get_weather"}
+    assert [it.get("type") or it.get("role") for it in gpt_resp_payload["input"]] == [
+        "user",
+        "function_call",
+        "function_call_output",
+    ]
+
+    # OpenAI-compat with uses_max_completion_tokens=True: uses max_completion_tokens, omits temp/top_p.
+    gpt_compat_payload = up.translate_openai_compat_payload(
         spec=gpt_spec,
         messages=[
             {"role": "developer", "content": "Be concise."},
@@ -577,13 +772,13 @@ def test_payload_translations() -> None:
         top_p=0.9,
         stop="STOP",
     )
-    assert gpt_payload["max_completion_tokens"] == 256
-    assert "max_tokens" not in gpt_payload
-    assert "temperature" not in gpt_payload
-    assert "top_p" not in gpt_payload
-    assert gpt_payload["messages"][0]["role"] == "developer"
-    assert gpt_payload["stream_options"] == {"include_usage": True}
-    assert gpt_payload["stop"] == ["STOP"]
+    assert gpt_compat_payload["max_completion_tokens"] == 256
+    assert "max_tokens" not in gpt_compat_payload
+    assert "temperature" not in gpt_compat_payload
+    assert "top_p" not in gpt_compat_payload
+    assert gpt_compat_payload["messages"][0]["role"] == "developer"
+    assert gpt_compat_payload["stream_options"] == {"include_usage": True}
+    assert gpt_compat_payload["stop"] == ["STOP"]
 
     # DeepSeek: maps developer -> system, sends max_tokens + temperature/top_p.
     ds_spec = cat.DIRECT_PROVIDER_CATALOGS["deepseek"][0]  # deepseek-flash
@@ -814,7 +1009,7 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
                 for secret_val in (secret_openai, secret_anthropic, secret_deepseek, base_url):
                     assert secret_val not in combined_public, f"Leaked {secret_val!r} in public payload!"
                 assert health["device"] == "direct-api"
-                assert info["backends"] == ["openai_compat", "anthropic"]
+                assert info["backends"] == ["openai_responses", "anthropic", "openai_compat"]
                 assert info["upstream_providers"] == ["openai", "anthropic", "deepseek"]
                 assert challenge_402.json()["mpp_challenge"]["backend"] == "anthropic"
 
@@ -879,8 +1074,10 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
                 assert tcs[1]["function"] == {"name": "get_time", "arguments": "{}"}
                 assert rec_oai["response_hash"] == wire.compute_canonical_response_hash(rec_oai["full_text"], tcs)
                 last_oai_req = recorder.last()
-                assert "max_completion_tokens" in last_oai_req["body"]
-                assert "max_tokens" not in last_oai_req["body"]
+                assert last_oai_req["path"] == "/v1/responses"
+                assert last_oai_req["body"]["store"] is False
+                assert "max_output_tokens" in last_oai_req["body"]
+                assert last_oai_req["body"]["tools"][0]["strict"] is False
                 assert "temperature" not in last_oai_req["body"]
 
                 # 4. Anthropic Messages API: 2026-10-21 Bearer auth, thinking + text + tool_use + zero-arg tool!
