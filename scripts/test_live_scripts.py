@@ -127,7 +127,89 @@ def test_deploy_testnet_stack_helpers() -> None:
 
     with patch.dict(os.environ, {"CARGO_TARGET_DIR": "/tmp/custom-target"}):
         assert dep._resolve_wasm_dir(None) == pathlib.Path("/tmp/custom-target/wasm32v1-none/release").resolve()
+
+    # Payments, stakes and bonds are in Testnet USDC; 1 USDC bond and stake, as 1 XLM was before.
+    assert args.sac_id == "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"
+    assert args.usdc_asset == "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+    assert args.challenger_bond == 10_000_000 and args.min_stake == 10_000_000
+    assert (args.buyer_usdc, args.provider_usdc, args.max_xlm_per_usdc) == (50, 10, 5)
     print("[PASS] test_deploy_testnet_stack_helpers")
+
+
+def test_deploy_usdc_wallet_setup() -> None:
+    """One classic tx: changeTrust first, then an XLM -> USDC path payment to the account itself."""
+    dep = _load("deploy_testnet_stack")
+    addr = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
+    asset = dep.DEFAULT_USDC_ASSET
+
+    new_tx, add_op = dep.usdc_setup_commands(addr, asset=asset, buy_stroops=500_000_000, send_max_stroops=2_500_000_000)
+    assert new_tx[:3] == ["tx", "new", "change-trust"] and add_op[:4] == ["tx", "op", "add", "path-payment-strict-receive"]
+    flag = lambda cmd, name: cmd[cmd.index(name) + 1]  # noqa: E731
+    assert flag(new_tx, "--line") == asset and flag(new_tx, "--inclusion-fee") == "200" and "--build-only" in new_tx
+    assert flag(add_op, "--send-asset") == "native" and flag(add_op, "--dest-asset") == asset
+    assert flag(add_op, "--destination") == flag(add_op, "--source-account") == addr
+    assert (flag(add_op, "--dest-amount"), flag(add_op, "--send-max")) == ("500000000", "2500000000")
+    (only,) = dep.usdc_setup_commands(addr, asset=asset, buy_stroops=0, send_max_stroops=0)
+    assert only[:3] == ["tx", "new", "change-trust"] and flag(only, "--inclusion-fee") == "100"
+
+    secret = "S" + "B" * 55
+    calls = []
+    balances = []
+
+    def fake_run(args, *, retries=5, stdin=None, env=None):
+        calls.append((args, stdin, env))
+        if args[:2] == ["contract", "invoke"]:
+            bal = balances.pop(0)
+            if bal is None:
+                raise RuntimeError("stellar contract invoke failed:\nHostError: Error(Contract, #13)")
+            return f'"{bal}"'
+        return f"xdr-{len(calls)}"
+
+    with patch.object(dep, "_stellar_run", fake_run):
+        balances[:] = [None, 50 * dep.UNITS_PER_USDC]
+        assert dep.ensure_usdc("buyer", addr, secret, token_id=dep.DEFAULT_SAC_ID, asset=asset,
+                               target_stroops=50 * dep.UNITS_PER_USDC, max_xlm_per_usdc=5) == 50 * dep.UNITS_PER_USDC
+        steps = [c[0][:3] for c in calls]
+        assert steps == [
+            ["contract", "invoke", "--id"],
+            ["tx", "new", "change-trust"],
+            ["tx", "op", "add"],
+            ["tx", "sign", "--network"],
+            ["tx", "send", "--network"],
+            ["contract", "invoke", "--id"],
+        ], steps
+        assert all(secret not in " ".join(c[0]) for c in calls), "secret leaked into argv"
+        sign_env = calls[3][2]
+        assert sign_env and sign_env["STELLAR_SIGN_WITH_KEY"] == secret
+        assert all(c[2] is None for i, c in enumerate(calls) if i != 3), "only signing sees the secret"
+        add_op = calls[2][0]
+        assert flag(add_op, "--dest-amount") == str(50 * dep.UNITS_PER_USDC)
+        assert flag(add_op, "--send-max") == str(250 * dep.UNITS_PER_USDC)
+
+        # Enough USDC already: no transaction at all.
+        calls.clear()
+        balances[:] = [60 * dep.UNITS_PER_USDC]
+        dep.ensure_usdc("buyer", addr, secret, token_id=dep.DEFAULT_SAC_ID, asset=asset,
+                        target_stroops=50 * dep.UNITS_PER_USDC, max_xlm_per_usdc=5)
+        assert len(calls) == 1
+
+        # Trustline only (a payee): one operation, no path payment.
+        calls.clear()
+        balances[:] = [None, 0]
+        dep.ensure_usdc("tier_b", addr, secret, token_id=dep.DEFAULT_SAC_ID, asset=asset,
+                        target_stroops=0, max_xlm_per_usdc=5)
+        assert [c[0][:3] for c in calls][1:5] == [["tx", "new", "change-trust"], ["tx", "sign", "--network"],
+                                                    ["tx", "send", "--network"], ["contract", "invoke", "--id"]]
+
+        # A send that leaves the balance short fails loudly.
+        balances[:] = [None, None]
+        try:
+            dep.ensure_usdc("buyer", addr, secret, token_id=dep.DEFAULT_SAC_ID, asset=asset,
+                            target_stroops=dep.UNITS_PER_USDC, max_xlm_per_usdc=5)
+            raise AssertionError("Expected a short USDC balance to fail")
+        except RuntimeError as exc:
+            assert "USDC setup for buyer" in str(exc)
+    print("[PASS] test_deploy_usdc_wallet_setup")
 
 
 def test_e2e_live_testnet_phases_and_daemon_cleanup() -> None:
@@ -166,6 +248,7 @@ def test_e2e_live_testnet_phases_and_daemon_cleanup() -> None:
 def main() -> int:
     test_colab_gateway_vault_staging_and_scripts()
     test_deploy_testnet_stack_helpers()
+    test_deploy_usdc_wallet_setup()
     test_e2e_live_testnet_phases_and_daemon_cleanup()
     print("\nALL OFFLINE LIVE-SCRIPT TESTS PASSED!")
     return 0

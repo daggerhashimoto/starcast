@@ -6,7 +6,10 @@ Deploys:
   2. `mpp_stream_channel.wasm` wired to the new `opml_judge`
   3. `mpp_vault.wasm` wired to the new `opml_judge` and a fresh Router Ed25519 keypair
 
-Generates and Friendbot-funds distinct Testnet buyer and Tier B provider accounts, then stores:
+Payments, Tier A stakes and challenger bonds are in Circle's Testnet USDC; XLM only pays fees and
+reserves. Generates and Friendbot-funds distinct Testnet buyer and Tier B provider accounts, gives
+every account a USDC trustline, buys the USDC each role needs from the Testnet XLM/USDC pool (one
+classic `changeTrust` + `pathPaymentStrictReceive` transaction), then stores:
   - `<state-dir>/deployment.json` (non-secret contract IDs, public keys, config)
   - `<state-dir>/secrets.json` (mode 0600 inside mode 0700 dir; never printed or committed)
   - `<state-dir>/provider_secret.txt` (mode 0600; exported from `--identity` for provider auth/release)
@@ -28,7 +31,11 @@ from typing import Any, Dict, List, Optional
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_STATE_DIR = pathlib.Path.home() / ".starcast" / "live-e2e"
-DEFAULT_SAC_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+DEFAULT_SAC_ID = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"  # Testnet USDC token contract (SAC)
+DEFAULT_USDC_ASSET = "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"  # Circle Testnet issuer
+UNITS_PER_USDC = 10_000_000  # USDC has 7 decimals, like XLM
+BASE_FEE_PER_OP = 100  # stroops of XLM; a classic transaction's fee must cover every operation
+TRUSTLINE_MISSING = "Error(Contract, #13)"  # SAC error when a classic account has no trustline
 DEFAULT_RPC_URL = "https://soroban-testnet.stellar.org"
 DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
 DEFAULT_FRIENDBOT_URL = "https://friendbot.stellar.org"
@@ -118,14 +125,16 @@ def _fund_friendbot(address: str, friendbot_url: str = DEFAULT_FRIENDBOT_URL) ->
             time.sleep(2.0 * (attempt + 1))
 
 
-def _stellar_run(args: List[str], *, retries: int = 5) -> str:
+def _stellar_run(
+    args: List[str], *, retries: int = 5, stdin: Optional[str] = None, env: Optional[Dict[str, str]] = None
+) -> str:
     stellar_bin = shutil.which("stellar")
     if not stellar_bin:
         raise SystemExit("Error: `stellar` CLI not found in PATH.")
     cmd = [stellar_bin, *args]
     last_err = ""
     for attempt in range(retries):
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, input=stdin, env=env)
         if proc.returncode == 0:
             return proc.stdout.strip()
         last_err = f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
@@ -136,6 +145,89 @@ def _stellar_run(args: List[str], *, retries: int = 5) -> str:
             continue
         break
     raise RuntimeError(f"stellar {' '.join(args[:3])} failed:\n{last_err}")
+
+
+def usdc_setup_commands(address: str, *, asset: str, buy_stroops: int, send_max_stroops: int) -> List[List[str]]:
+    """`stellar` commands that build one classic transaction: `changeTrust`, then (if `buy_stroops`)
+    `pathPaymentStrictReceive` from XLM to exactly `buy_stroops` of USDC paid to the account itself.
+
+    The trustline must come first: the path payment's destination needs it. `tx op add` does not
+    raise the fee set by `tx new`, so the fee is set for every operation up front.
+    """
+    ops = 2 if buy_stroops > 0 else 1
+    net = ["--network", "testnet"]
+    cmds = [[
+        "tx", "new", "change-trust", "--source-account", address, "--line", asset,
+        "--inclusion-fee", str(BASE_FEE_PER_OP * ops), "--build-only", *net,
+    ]]
+    if buy_stroops > 0:
+        cmds.append([
+            "tx", "op", "add", "path-payment-strict-receive", "--source-account", address,
+            "--send-asset", "native", "--send-max", str(send_max_stroops),
+            "--destination", address, "--dest-asset", asset, "--dest-amount", str(buy_stroops), *net,
+        ])
+    return cmds
+
+
+def _usdc_balance(token_id: str, address: str) -> Optional[int]:
+    """USDC balance via a simulated SAC `balance` call, or None when the account has no trustline."""
+    try:
+        out = _stellar_run([
+            "contract", "invoke", "--id", token_id, "--source-account", address, "--network", "testnet",
+            "--send=no", "--", "balance", "--id", address,
+        ])
+    except RuntimeError as exc:
+        if TRUSTLINE_MISSING in str(exc):
+            return None
+        raise
+    return int(json.loads(out))
+
+
+def ensure_usdc(
+    label: str,
+    address: str,
+    signer: str,
+    *,
+    token_id: str,
+    asset: str,
+    target_stroops: int,
+    max_xlm_per_usdc: int,
+) -> int:
+    """Give `address` a USDC trustline and at least `target_stroops` of USDC. Safe to re-run.
+
+    `signer` is a `stellar` identity name or secret key. It reaches the CLI only through the
+    `STELLAR_SIGN_WITH_KEY` environment variable, never argv.
+    """
+    balance = _usdc_balance(token_id, address)
+    if balance is not None and balance >= target_stroops:
+        print(f"[usdc] {label} already holds {balance / UNITS_PER_USDC:.7f} USDC (needs {target_stroops / UNITS_PER_USDC:.7f})", flush=True)
+        return balance
+    buy = max(0, target_stroops - (balance or 0))
+    # Testnet XLM is free; a loose cap keeps deploys from failing when the pool price moves.
+    send_max = buy * max_xlm_per_usdc
+    what = f" + buying {buy / UNITS_PER_USDC:.7f} USDC (max {send_max / UNITS_PER_USDC:.7f} XLM)" if buy else " only"
+    print(f"[usdc] {label}: USDC trustline{what}", flush=True)
+
+    cmds = usdc_setup_commands(address, asset=asset, buy_stroops=buy, send_max_stroops=send_max)
+    xdr = _stellar_run(cmds[0])
+    for cmd in cmds[1:]:
+        xdr = _stellar_run(cmd, stdin=xdr)
+    sign_env = {**os.environ, "STELLAR_SIGN_WITH_KEY": signer}
+    signed = _stellar_run(["tx", "sign", "--network", "testnet"], retries=1, stdin=xdr, env=sign_env)
+    send_err: Optional[Exception] = None
+    try:
+        # Only the send is retried, with the same signed envelope, so it can apply at most once.
+        _stellar_run(["tx", "send", "--network", "testnet"], stdin=signed)
+    except RuntimeError as exc:
+        send_err = exc
+    balance = _usdc_balance(token_id, address)
+    if balance is None or balance < target_stroops:
+        raise RuntimeError(
+            f"USDC setup for {label} ({address}) left balance {balance} < {target_stroops}"
+            + (f":\n{send_err}" if send_err else "")
+        )
+    print(f"[usdc] {label} now holds {balance / UNITS_PER_USDC:.7f} USDC", flush=True)
+    return balance
 
 
 def _resolve_wasm_dir(explicit: Optional[str]) -> pathlib.Path:
@@ -167,12 +259,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slot", type=int, default=3, choices=sorted(SLOT_SPECS.keys()), help="OPML model slot to register (default: 3)")
     p.add_argument("--judge-window", type=int, default=240, help="opml_judge challenge_window_ledgers (default: 240)")
     p.add_argument("--round-timeout", type=int, default=60, help="opml_judge round_timeout_ledgers (default: 60)")
-    p.add_argument("--challenger-bond", type=int, default=10_000_000, help="opml_judge challenger_bond stroops (default: 10000000 = 1 XLM)")
-    p.add_argument("--min-stake", type=int, default=10_000_000, help="Model slot min_stake stroops (default: 10000000 = 1 XLM)")
+    p.add_argument("--challenger-bond", type=int, default=10_000_000, help="opml_judge challenger_bond in 1e-7 USDC (default: 10000000 = 1 USDC)")
+    p.add_argument("--min-stake", type=int, default=10_000_000, help="Model slot min_stake in 1e-7 USDC (default: 10000000 = 1 USDC)")
     p.add_argument("--max-lease-ttl", type=int, default=360, help="mpp_vault max_lease_ttl_ledgers (default: 360)")
     p.add_argument("--claim-grace", type=int, default=60, help="mpp_vault claim_grace_ledgers (default: 60)")
     p.add_argument("--fee-bps", type=int, default=100, help="mpp_vault protocol_fee_bps (default: 100 = 1%%)")
-    p.add_argument("--sac-id", default=DEFAULT_SAC_ID, help="Native XLM SAC contract ID")
+    p.add_argument("--sac-id", default=DEFAULT_SAC_ID, help="USDC token contract (SAC) for payments, stakes and bonds")
+    p.add_argument("--usdc-asset", default=DEFAULT_USDC_ASSET, help="Classic asset behind --sac-id, as CODE:ISSUER (trustlines)")
+    p.add_argument("--buyer-usdc", type=int, default=50, help="Whole USDC the buyer (deposits + challenger bonds) should hold (default: 50)")
+    p.add_argument("--provider-usdc", type=int, default=10, help="Whole USDC the --identity provider should hold for Tier A stakes (default: 10)")
+    p.add_argument("--max-xlm-per-usdc", type=int, default=5, help="sendMax cap when buying USDC from the XLM pool (default: 5 XLM per USDC)")
     p.add_argument("--rpc-url", default=DEFAULT_RPC_URL, help="Soroban Testnet RPC URL")
     p.add_argument("--network-passphrase", default=DEFAULT_NETWORK_PASSPHRASE, help="Stellar network passphrase")
     p.add_argument("--cors-origins", default=DEFAULT_CORS_ORIGINS, help="Default CORS origins saved into deployment.json")
@@ -222,8 +318,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     for label in ("buyer", "tier_b"):
         addr = sec[label]["public"]
-        print(f"[friendbot] Ensuring {label} is funded on Testnet: {addr}", flush=True)
+        print(f"[friendbot] Ensuring {label} is funded with Testnet XLM (fees, reserves): {addr}", flush=True)
         _fund_friendbot(addr)
+
+    derived_sac = _stellar_run(["contract", "id", "asset", "--asset", args.usdc_asset, "--network", "testnet"])
+    if derived_sac != args.sac_id:
+        raise SystemExit(f"Error: --usdc-asset {args.usdc_asset} has token contract {derived_sac}, not --sac-id {args.sac_id}.")
+    usdc = dict(token_id=args.sac_id, asset=args.usdc_asset, max_xlm_per_usdc=args.max_xlm_per_usdc)
+    # Admin = treasury (receives vault fees) = Tier A provider (stakes, receives payouts).
+    ensure_usdc("provider", admin_addr, args.identity, target_stroops=args.provider_usdc * UNITS_PER_USDC, **usdc)
+    # The buyer funds channels and vaults and is the challenger in the live E2E (posts bonds).
+    ensure_usdc("buyer", sec["buyer"]["public"], sec["buyer"]["secret"], target_stroops=args.buyer_usdc * UNITS_PER_USDC, **usdc)
+    # Tier B only receives payouts.
+    ensure_usdc("tier_b", sec["tier_b"]["public"], sec["tier_b"]["secret"], target_stroops=0, **usdc)
 
     router_pk = sec["router"]["pk_hex"]
     slot_spec = SLOT_SPECS[args.slot]
@@ -303,7 +410,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         "rpc_url": args.rpc_url,
         "provider_stellar_identity": args.identity,
         "admin_provider_address": admin_addr,
-        "sac_id": args.sac_id,
+        "sac_id": args.sac_id,  # payment, stake and bond token (USDC); key name kept for existing readers
+        "token_contract_id": args.sac_id,
+        "asset_code": args.usdc_asset.split(":", 1)[0],
+        "usdc_asset": args.usdc_asset,
         "opml_judge_id": judge_id,
         "mpp_channel_id": channel_id,
         "mpp_vault_id": vault_id,
