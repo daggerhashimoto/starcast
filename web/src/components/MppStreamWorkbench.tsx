@@ -5,6 +5,7 @@ import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
+import ThinkingBlock from "./chat/ThinkingBlock";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
 import { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
@@ -213,6 +214,13 @@ function Conversation({
                 <p dir="auto">{turn.prompt}</p>
               </div>
               <Assistant modelLabel={turn.modelLabel ?? chat.activeModel.shortName} />
+              {turn.thinking && (
+                <ThinkingBlock
+                  text={turn.thinking}
+                  hasAnswer={Boolean(turn.answer)}
+                  durationMs={turn.thinkingMs}
+                />
+              )}
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
@@ -266,10 +274,27 @@ function Conversation({
                   working={streaming}
                   modelLabel={turn.modelLabel ?? chat.activeModel.shortName}
                 />
+                {turn.thinking && (
+                  <ThinkingBlock
+                    text={turn.thinking}
+                    streaming={streaming}
+                    active={Boolean(turn.isThinking)}
+                    hasAnswer={Boolean(turn.answer)}
+                    durationMs={turn.thinkingMs}
+                  />
+                )}
                 {turn.answer ? (
                   <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                     <Answer text={turn.answer} streaming={streaming} />
                   </Suspense>
+                ) : turn.thinking ? (
+                  !streaming && (
+                    <p className="sc-muted">
+                      {turn.receipt
+                        ? "Reached token limit while thinking. Increase max tokens or continue to finish the answer."
+                        : "Connection interrupted while thinking."}
+                    </p>
+                  )
                 ) : (
                   <p className="sc-muted">
                     {streaming
@@ -285,7 +310,7 @@ function Conversation({
                       <TurnMeter turn={turn} chat={chat} nav={nav} />
                       {turn.receipt && (
                         <>
-                          <CopyButton value={turn.answer} label="Copy answer" />
+                          <CopyButton value={turn.answer || turn.thinking || ""} label="Copy answer" />
                           <ReplyActions chat={chat} nav={nav} turn={turn} index={i} />
                         </>
                       )}

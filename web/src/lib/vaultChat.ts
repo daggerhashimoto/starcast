@@ -15,6 +15,7 @@ import {
 import { PriceChange, type ChatTurn, type TurnSettings } from "./mppChat";
 import { bytesToHex, sha256Hex } from "./stellar";
 import type { LeaseHandle, VaultVoucher } from "./useVault";
+import { StreamTextAccumulator } from "./thinking";
 import { buildVaultVoucherPreimage, leaseWire, type LeaseTicket } from "./vault";
 
 /** Lease problems that a new lease fixes. The gateway reports them before it bills a token. */
@@ -122,10 +123,13 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   const limit = BigInt(settings.maxTokens) < affordable ? settings.maxTokens : Number(affordable);
   if (limit < 1) throw new Error("This lease can’t cover another token.");
   const queue = leaseVouchers(handle, workerUrl, model.modelSlot);
+  const acc = new StreamTextAccumulator();
   const turn: ChatTurn = {
     prompt: messages[messages.length - 1].content,
     streamId: "",
     answer: "",
+    thinking: "",
+    isThinking: false,
     tokens: 0,
     rate: 0,
     modelSlot: model.modelSlot,
@@ -207,7 +211,12 @@ export async function streamVaultTurn(params: VaultTurnParams) {
           amount > lease.cap
         )
           throw new Error("Unexpected token counter or price. Voucher signing stopped.");
-        turn.answer += frame.token_text;
+        acc.push(frame.token_text, frame.in_think, frame.elapsed_ms);
+        const view = acc.snapshot();
+        turn.thinking = view.thinking;
+        turn.answer = view.answer;
+        turn.isThinking = view.isThinking;
+        turn.thinkingMs = view.thinkingMs;
         turn.tokens++;
         turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
         update({ ...turn });
@@ -235,19 +244,26 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       receipt.layer_hashes.length !== (relay ? 0 : model.numLayers) ||
       !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
       receipt.trace_root === ZERO_HASH_32_HEX ||
-      receipt.full_text !== turn.answer.trim() ||
+      receipt.full_text !== acc.fullText.trim() ||
       receipt.response_hash !== (await sha256Hex(receipt.full_text))
     )
       throw new Error("Incomplete or inconsistent turn receipt. Final voucher withheld.");
-    update({ ...turn, receipt, answer: receipt.full_text, rate: receipt.tok_per_sec });
+    const finalOut = acc.finalize(receipt);
+    const finalizedTurn: ChatTurn = {
+      ...turn,
+      receipt,
+      thinking: finalOut.thinking || undefined,
+      thinkingMs: finalOut.thinkingMs,
+      isThinking: false,
+      answer: finalOut.answer,
+      rate: receipt.tok_per_sec,
+    };
+    update(finalizedTurn);
     if (amount === 0n) return; // Nothing was billed on this lease, so there is nothing to sign.
     status("Confirming the reply voucher…");
     const voucher = await queue.enqueue(turn.streamId, amount, receipt);
     update({
-      ...turn,
-      receipt,
-      answer: receipt.full_text,
-      rate: receipt.tok_per_sec,
+      ...finalizedTurn,
       payment: { ...turn.payment!, lease: ticket, voucher },
     });
     // A later honest voucher would let the provider claim around this mismatch.

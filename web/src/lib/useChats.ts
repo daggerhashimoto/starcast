@@ -116,7 +116,7 @@ export interface Conversation {
   id: number;
   uid: string;
   name: string;
-  context: Pick<ChatTurn, "prompt" | "answer" | "modelSlot" | "modelLabel">[];
+  context: Pick<ChatTurn, "prompt" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel">[];
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
@@ -229,6 +229,8 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
     context.push({
       prompt: turn.prompt,
       answer: turn.answer,
+      ...(turn.thinking ? { thinking: turn.thinking } : {}),
+      ...(turn.thinkingMs !== undefined ? { thinkingMs: turn.thinkingMs } : {}),
       ...(turn.modelSlot !== undefined ? { modelSlot: turn.modelSlot } : {}),
       ...(turn.modelLabel ? { modelLabel: turn.modelLabel } : {}),
     });

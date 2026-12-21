@@ -180,6 +180,8 @@ function snapshot(chat: Conversation): Snapshot {
     context: context.map((t) => ({
       prompt: clean(t.prompt),
       answer: clean(t.answer),
+      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+      ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
       ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
       ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
     })),
@@ -187,6 +189,8 @@ function snapshot(chat: Conversation): Snapshot {
       ...t,
       prompt: clean(t.prompt),
       answer: clean(t.answer),
+      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+      isThinking: false,
       receipt: t.receipt && receipt(t.receipt),
     })),
     transactions: chat.transactions,
@@ -206,11 +210,13 @@ function libraryItem(chat: Snapshot): LibraryItem | undefined {
   if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return;
   const { uid, name, draft, source } = chat;
   const context = [...chat.context];
-  for (const { prompt, answer, action, modelSlot, modelLabel } of chat.turns) {
+  for (const { prompt, answer, thinking, thinkingMs, action, modelSlot, modelLabel } of chat.turns) {
     if (action === "regenerate" && context.at(-1)?.prompt === prompt) context.pop();
     context.push({
       prompt,
       answer,
+      ...(thinking ? { thinking } : {}),
+      ...(thinkingMs !== undefined ? { thinkingMs } : {}),
       ...(modelSlot !== undefined ? { modelSlot } : {}),
       ...(modelLabel ? { modelLabel } : {}),
     });

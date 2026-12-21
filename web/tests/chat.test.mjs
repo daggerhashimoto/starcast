@@ -2245,3 +2245,43 @@ test("real external provider mode verifies challenge.provider_address and routes
   await page.getByText(/must be closed by provider/).waitFor();
   await fits(page);
 });
+
+test("thinking blocks collapse away from answers, expand on toggle, and stay out of follow-up history", async (t) => {
+  const page = await visit(t);
+  server.state.thinking = "Step one verify the constraints carefully. Step two draft a concise reply.";
+  server.state.reply = "Here is the crisp final answer.";
+
+  await input(page).fill("Explain chain-of-thought separation");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+
+  // Answer renders cleanly in prose without raw reasoning text mixed in.
+  const prose = page.locator(".sc-prose").first();
+  await prose.getByText("Here is the crisp final answer.").waitFor();
+  assert.ok(!(await prose.textContent())?.includes("Step one verify"));
+
+  // Reasoning block starts collapsed once the answer finishes, then expands on click.
+  const toggle = page.locator(".sc-think-toggle").first();
+  await toggle.waitFor();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+  assert.match((await toggle.textContent()) ?? "", /Thought for|Reasoning/);
+
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  await page.locator(".sc-think-body").getByText(/Step one verify the constraints/).waitFor();
+
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+
+  // Follow-up turn sends ONLY the final answer in assistant history (never raw thinking).
+  server.state.thinking = "";
+  server.state.reply = "Second turn reply.";
+  await input(page).fill("Follow-up check");
+  await button(page, "Send").click();
+  await page.locator(".sc-prose").nth(1).getByText("Second turn reply.").waitFor();
+  const secondMsgs = server.state.streams.at(-1).messages;
+  const prevAssistant = secondMsgs.find((m) => m.role === "assistant");
+  assert.equal(prevAssistant?.content, "Here is the crisp final answer.");
+  await fits(page);
+});
