@@ -6,7 +6,7 @@ Verifiable Pay-Per-Token AI Streaming over Stellar MPP Payment Channels
 Proves both flows live on Stellar Testnet:
   Flow 1 - Honest Pay-Per-Token Streaming:
     1. Unpaid probe -> real HTTP 402 Payment Required + MPP challenge header
-    2. Open 1-way MPP Channel (2.0 XLM deposit, 1000 stroops/token) on Testnet
+    2. Open 1-way MPP Channel (2.0 USDC deposit, 1000 units of 1e-7 USDC/token) on Testnet
     3. Stream real Qwen3-30B-A3B-Instruct-2507 SSE tokens, signing off-chain
        cumulative Ed25519 vouchers every 8 tokens (0 gas per token)
     4. Sign final settlement voucher binding (trace_root, response_hash)
@@ -14,17 +14,17 @@ Proves both flows live on Stellar Testnet:
        to provider + automatic unspent refund to buyer in 1 tx
 
   Flow 2 - Model Bait-and-Switch Fraud Proof & 100% Channel Refund:
-    1. Open Channel #2 (2.0 XLM deposit) on Testnet
+    1. Open Channel #2 (2.0 USDC deposit) on Testnet
     2. Stream live Qwen3-30B-A3B with `simulate_fraud=True` (tampered L29 R412)
        signing cumulative off-chain Ed25519 vouchers mid-stream
     3. Provider submits tampered 48-layer Poseidon2 trace to `opml-judge` v2
-       (10.0 XLM bond) & attempts cash-out via `mpp-stream-channel::initiate_close`
+       (10.0 USDC bond) & attempts cash-out via `mpp-stream-channel::initiate_close`
     4. Buyer opens dispute -> 5-round interactive bisection ([00..47] -> [29..29])
        -> native Protocol 25 Poseidon2 + 2,048-weight INT8 `resolve_single_row_fraud`
-       slashes provider's 10.0 XLM bond
+       slashes provider's 10.0 USDC bond
     5. Permissionless `mpp-stream-channel::settle_channel` reads `JobStatus::Slashed`,
        emits `ChannelFraudRefunded` (`VoidedFraudRefund`), pays 0 to provider, and
-       refunds 100% of buyer's 2.0 XLM deposit.
+       refunds 100% of buyer's 2.0 USDC deposit.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ class NodeEd25519Signer:
 
 MPP_CHANNEL_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
-NATIVE_XLM_SAC_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+USDC_TOKEN_ID = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"  # Testnet USDC SAC
 DEFAULT_WORKER_URL = os.environ.get("MPP_PROVIDER_URL", "https://starcast-gateway.0ai.run")
 MODEL_SLOT = 3
 FRAUD_LAYER = 29
@@ -96,8 +96,8 @@ OWNER = os.environ.get(
 )
 DEFAULT_CLIENT = os.environ.get("STELLAR_CLIENT_ADDRESS", OWNER)
 DEFAULT_PROVIDER = os.environ.get("STELLAR_PROVIDER_ADDRESS", OWNER)
-PRICE_PER_TOKEN = 1000  # 1,000 stroops = 0.0001 XLM/token
-DEPOSIT_STROOPS = 20_000_000  # 2.0 XLM
+PRICE_PER_TOKEN = 1000  # 1,000 units = 0.0001 USDC/token
+DEPOSIT_STROOPS = 20_000_000  # 2.0 USDC
 
 
 NETWORK_PASSPHRASE = os.environ.get(
@@ -386,7 +386,7 @@ def stream_mpp_inference(
         "mid_stream_vouchers_signed": vouchers_acked,
     }
     print(
-        f"  [MPP] Tokens={total_tokens} | Cost={total_amount} stroops ({total_amount/1e7:.6f} XLM) | "
+        f"  [MPP] Tokens={total_tokens} | Cost={total_amount} stroops ({total_amount/1e7:.6f} USDC) | "
         f"Mid-stream Ed25519 vouchers={vouchers_acked} (0 gas!) | tok/s={receipt['tok_per_sec']}"
     )
     return receipt, final_voucher
@@ -439,7 +439,7 @@ def main() -> int:
             "--client", client_addr,
             "--client_ed25519_pk", pk_hex,
             "--provider", provider_addr,
-            "--token", NATIVE_XLM_SAC_ID,
+            "--token", USDC_TOKEN_ID,
             "--model_slot", str(MODEL_SLOT),
             "--deposit", str(DEPOSIT_STROOPS),
             "--price_per_token", str(PRICE_PER_TOKEN),
@@ -449,7 +449,7 @@ def main() -> int:
         cost=True,
     )
     ch1_id = int(json.loads(ch1_out))
-    print(f"  -> Opened MPP Channel #{ch1_id} (2.0 XLM deposit, 1000 stroops/token)")
+    print(f"  -> Opened MPP Channel #{ch1_id} (2.0 USDC deposit, 1000 units/token)")
 
     receipt1, v1 = stream_mpp_inference(
         worker_url,
@@ -485,7 +485,7 @@ def main() -> int:
     print(
         f"  [PASS] FLOW 1 PASSED: Channel #{ch1_id} SettledHonest! "
         f"Provider paid {v1['cumulative_amount']} stroops ({v1['cumulative_tokens']} tokens); "
-        f"Buyer auto-refunded {refund1} stroops ({refund1/1e7:.6f} XLM) in 1 tx!"
+        f"Buyer auto-refunded {refund1} stroops ({refund1/1e7:.6f} USDC) in 1 tx!"
     )
 
     # =========================================================================
@@ -499,7 +499,7 @@ def main() -> int:
             "--client", client_addr,
             "--client_ed25519_pk", pk_hex,
             "--provider", provider_addr,
-            "--token", NATIVE_XLM_SAC_ID,
+            "--token", USDC_TOKEN_ID,
             "--model_slot", str(MODEL_SLOT),
             "--deposit", str(DEPOSIT_STROOPS),
             "--price_per_token", str(PRICE_PER_TOKEN),
@@ -508,7 +508,7 @@ def main() -> int:
         ],
     )
     ch2_id = int(json.loads(ch2_out))
-    print(f"  -> Opened MPP Channel #{ch2_id} (2.0 XLM deposit)")
+    print(f"  -> Opened MPP Channel #{ch2_id} (2.0 USDC deposit)")
 
     receipt2, v2 = stream_mpp_inference(
         worker_url,
@@ -531,7 +531,7 @@ def main() -> int:
     assert bundle["tampered"] is True
     print(f"  -> Dispute bundle fetched: tampered L{fp['layer_idx']} R{fp['row_idx']} (claimed={fp['claimed_y_q10']} vs computed={fp['computed_y_q10']})")
 
-    # Provider registers tampered 48-layer trace on opml-judge v2 (10.0 XLM bond)
+    # Provider registers tampered 48-layer trace on opml-judge v2 (10.0 USDC bond)
     job_out = invoke(
         JUDGE_V2_ID,
         [
@@ -545,7 +545,7 @@ def main() -> int:
         ],
     )
     job_id = int(json.loads(job_out))
-    print(f"  -> Provider submitted tampered trace to opml-judge v2 as Job #{job_id} (10.0 XLM bond)")
+    print(f"  -> Provider submitted tampered trace to opml-judge v2 as Job #{job_id} (10.0 USDC bond)")
 
     # Provider attempts to cash out the buyer's signed off-chain voucher via initiate_close
     closing2 = json.loads(
@@ -618,14 +618,14 @@ def main() -> int:
             )
         )
     assert verdict["fraud_proven"] is True
-    print(f"  [SLASHED] Protocol 25 Poseidon2 SLASHED provider 10.0 XLM bond (computed={verdict['computed_y_q10']} != claimed={verdict['claimed_y_q10']})")
+    print(f"  [SLASHED] Protocol 25 Poseidon2 SLASHED provider 10.0 USDC bond (computed={verdict['computed_y_q10']} != claimed={verdict['claimed_y_q10']})")
 
-    # Permissionless settle_channel reads JobStatus::Slashed -> voids voucher & refunds 100% of 2.0 XLM!
+    # Permissionless settle_channel reads JobStatus::Slashed -> voids voucher & refunds 100% of 2.0 USDC!
     settled2 = json.loads(invoke(MPP_CHANNEL_ID, ["settle_channel", "--channel_id", str(ch2_id)], cost=True))
     assert settled2["status"] in (3, "VoidedFraudRefund"), f"Unexpected status: {settled2}"
     print(
         f"  [PASS] FLOW 2 PASSED: Channel #{ch2_id} VoidedFraudRefund! "
-        f"Cheating provider paid 0 stroops (+ 10.0 XLM bond slashed); Buyer refunded 100% ({DEPOSIT_STROOPS} stroops = 2.0 XLM)!"
+        f"Cheating provider paid 0 stroops (+ 10.0 USDC bond slashed); Buyer refunded 100% ({DEPOSIT_STROOPS} stroops = 2.0 USDC)!"
     )
     return 0
 
