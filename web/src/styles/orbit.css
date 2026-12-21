@@ -398,9 +398,10 @@
       0 1px 5px #000,
       0 2px 10px #000;
   }
-  .sc-how-label {
+  .sc-wrap-label {
     white-space: normal;
-    width: 4em;
+    width: 4.65em;
+    text-wrap: balance;
   }
   .sc-orbit .sc-point[aria-pressed="true"] .sc-orb {
     box-shadow:

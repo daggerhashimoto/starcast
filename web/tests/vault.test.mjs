@@ -155,6 +155,29 @@ test("vault preimages, signatures and error codes match the contract's shared ve
   );
 });
 
+test("Models & pricing compares relay and Qwen quotes without funding the vault", async (t) => {
+  const page = await openVaultApp(t);
+  const before = await chain(page);
+  await button(page, "Models & pricing").click();
+  const pane = page.getByRole("region", { name: "Models & pricing" });
+  const qwen = pane.getByRole("button", { name: /^Qwen3 30B/ });
+  const relay = pane.getByRole("group").getByRole("button", { name: /sonnet/i });
+  await qwen.getByText("$25.00").waitFor();
+  await relay.getByText("$62.50").waitFor();
+  await button(pane, "Vault deposit · 5 XLM").waitFor();
+  await qwen.getByText("50,000 output tokens").waitFor();
+  await relay.getByText("20,000 output tokens").waitFor();
+  await relay.click();
+  await pane.getByText(/Unverified relay/i).waitFor();
+  assert.equal(await relay.getAttribute("aria-pressed"), "true");
+  await qwen.getByText("$25.00").waitFor();
+  await relay.getByText("$62.50").waitFor();
+  await button(pane, "Vault deposit · 5 XLM").click();
+  await dialog(page).getByLabel("Vault deposit in test XLM").waitFor();
+  assert.deepEqual(await chain(page), before);
+  assert.equal(server.state.challenges.length, 0);
+});
+
 test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat model switch", async (t) => {
   const page = await openVaultApp(t);
   const { vault } = server.state;
@@ -176,6 +199,12 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await capture(page, "vault-chat");
 
   await button(bar, "Start new chat").click();
+  await button(page, "Models & pricing").click();
+  const pricing = page.getByRole("region", { name: "Models & pricing" });
+  await button(pricing, "Vault balance · 4.999 XLM").waitFor();
+  await pricing.getByText("49,990 output tokens").waitFor();
+  await pricing.getByText("19,996 output tokens").waitFor();
+  await button(pricing, "Use Qwen3 30B").click();
   await pickModel(page, /Sonnet|Slot #4/i);
   await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
   await ask(page, "And on a relay?");

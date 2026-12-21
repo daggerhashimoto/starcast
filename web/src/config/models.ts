@@ -29,6 +29,8 @@ export interface ModelPreset {
   badge: string;
   compactBadge: string;
   summary: string;
+  listPriceStroops: number;
+  supportsPromptCaching: boolean;
   numLayers: number;
   dModel: number;
   quantScheme: number;
@@ -50,6 +52,8 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     badge: "30B MoE",
     compactBadge: "30B",
     summary: "30.5B MoE · Standard instruct",
+    listPriceStroops: 1_000,
+    supportsPromptCaching: true,
     numLayers: 48,
     dModel: 2048,
     quantScheme: 1,
@@ -64,6 +68,8 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     badge: "14B Abliterated",
     compactBadge: "14B",
     summary: "14B dense · Abliterated v2",
+    listPriceStroops: 1_000,
+    supportsPromptCaching: false,
     numLayers: 40,
     dModel: 5120,
     quantScheme: 1,
