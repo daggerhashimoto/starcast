@@ -28,6 +28,7 @@ import type {
   OpmlFraudVerdict,
   TxLogEntry,
 } from "../types/soroban";
+import { SorobanContractError } from "../types/soroban";
 
 export interface Settlement {
   receipt: MppStreamReceiptEvent;
@@ -56,6 +57,7 @@ export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamRe
     throw new Error("OPML disputes are unavailable on Tier B unverified relays.");
   }
   const b = await fetchMppDisputeBundle(channel.config.opmlWorkerUrl, receipt.stream_id);
+  const traceDepth = Math.max(1, Math.ceil(Math.log2(channel.model.numLayers)));
   if (
     !b.tampered ||
     b.stream_id !== receipt.stream_id ||
@@ -67,6 +69,9 @@ export async function disputeEvidence(channel: ChatChannel, receipt: MppStreamRe
     b.response_hash !== receipt.response_hash ||
     b.worker_layer_hashes.length !== channel.model.numLayers ||
     b.honest_layer_hashes.length !== channel.model.numLayers ||
+    (b.worker_layer_proofs !== undefined &&
+      (b.worker_layer_proofs.length !== channel.model.numLayers ||
+        b.worker_layer_proofs.some((proof) => proof.length !== traceDepth))) ||
     b.fraud_proof.layer_idx !== receipt.tampered_layer ||
     b.fraud_proof.row_idx !== receipt.tampered_row ||
     b.worker_layer_hashes.some(
@@ -227,6 +232,12 @@ export async function settleChat(
       ...voucher,
       opmlJobId: jobId,
       signer: provider,
+    }).catch((err) => {
+      // The channel can never accept this job again: it is finalized (25) or its window is too
+      // short (31). Forget it so the next attempt submits a fresh one.
+      if (err instanceof SorobanContractError && (err.code === 25 || err.code === 31))
+        save({ jobId: undefined });
+      throw err;
     });
     record = closing.channel;
     log(mpp, "initiate_close", closing.meta, `Voucher #${voucher.voucherSeq}`, { jobId });
@@ -299,10 +310,18 @@ export async function settleChat(
       const mid = Math.floor((d.lo + d.hi) / 2);
       status(`Round ${d.round + 1} · comparing layer ${mid} on Stellar Testnet…`);
       if (!d.awaitingChallenger) {
+        // Only judges with turn deadlines take a midpoint proof; the older one rejects the argument.
+        const needsProof = d.turnDeadlineLedger !== undefined;
+        const midLayerProof = needsProof ? bundle.worker_layer_proofs?.[mid] : undefined;
+        if (needsProof && !midLayerProof)
+          throw new Error(
+            `The provider sent no Merkle proof for layer ${mid}, which this judge requires.`,
+          );
         const committed = await invokeOpmlWorkerCommitMid({
           config,
           jobId,
           midLayerHashHex: bundle.worker_layer_hashes[mid],
+          midLayerProof,
           signer: provider,
         });
         d = committed.dispute;

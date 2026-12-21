@@ -18,7 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Account, Keypair, SorobanDataBuilder, nativeToScVal, rpc, scValToNative } from "@stellar/stellar-sdk";
 import { TESTNET_DEFAULTS, createNetworkConfig, formatStroopsToXlm, xlmToStroops } from "./config.js";
-import { fetchMppChannelStatus, fetchMppDisputeBundle, fetchMppInfo, probeMpp402 } from "./mpp.js";
+import { fetchMppChannelStatus, fetchMppDisputeBundle, fetchMppInfo, probeMpp402, requireMidLayerProof } from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy } from "./proxy.js";
 import {
@@ -2506,6 +2506,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
     async function runDisputeRecoveryCase(
       step: DisputeStepName,
       closeDuring: boolean,
+      judgeVerifiesMid = true,
     ): Promise<void> {
       const clientKp = Keypair.random();
       const providerKp = Keypair.random();
@@ -2554,7 +2555,10 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         pendingMidIdx: 0,
         pendingMidHashHex: ZERO_HASH_32_HEX,
         resolved: false,
+        ...(judgeVerifiesMid ? { turnDeadlineLedger: 1_000 } : {}),
       };
+      let midCommits = 0;
+      let gatewayProofs: string[][] = [];
 
       const st = proxy.session.stellar as unknown as Record<string, unknown>;
       st.executeCall = async ({ method }: { method: string }) => {
@@ -2612,12 +2616,17 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         phase = "Disputed";
         return { value: { ...bisection } };
       });
-      wrapStep("workerCommitMid", () => {
+      wrapStep("workerCommitMid", (args: { midLayerProof?: string[] }) => {
         if (bisection.resolved) throw new Error("DisputeAlreadyResolved");
         if (bisection.lo >= bisection.hi) throw new Error("BisectionAlreadyConverged");
         if (bisection.awaitingChallenger) throw new Error("InvalidTurn");
         bisection.awaitingChallenger = true;
         bisection.pendingMidIdx = Math.floor((bisection.lo + bisection.hi) / 2);
+        assert.deepEqual(
+          args.midLayerProof,
+          judgeVerifiesMid ? gatewayProofs[bisection.pendingMidIdx] : undefined,
+        );
+        midCommits += 1;
         return { value: { ...bisection } };
       });
       wrapStep("challengerSelectHalf", (args: { agreesWithMid: boolean }) => {
@@ -2659,6 +2668,13 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
           simulateFraud: true,
         });
         assert.equal(turnRes.turn.tampered, true);
+        const bundle = await fetchMppDisputeBundle(baseUrl, turnRes.turn.streamId);
+        gatewayProofs = bundle.worker_layer_proofs ?? [];
+        assert.equal(gatewayProofs.length, 48);
+        assert.throws(
+          () => requireMidLayerProof({ ...bundle, worker_layer_proofs: undefined }, 23),
+          /no Merkle proof for layer 23/,
+        );
 
         const first = await post("mpp/dispute", { turn_index: 1 });
         assert.equal(first.status, 400, `step=${step}: expected initial injected failure`);
@@ -2684,6 +2700,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         const retry = await post("mpp/dispute", { turn_index: 1 });
         assert.equal(retry.status, 200, `step=${step} (closeDuring=${closeDuring}) retry failed: ${JSON.stringify(retry.body)}`);
         assert.equal(jobs, 1, `step=${step}: must submit exactly 1 staked job`);
+        assert.ok(midCommits >= 5, `step=${step}: bisection must commit every midpoint`);
         assert.equal(channel.status, "VoidedFraudRefund", `step=${step}: must finish with VoidedFraudRefund`);
         assert.equal(retry.body.settled_status, "VoidedFraudRefund");
         assert.equal(proxy.session.getStatusSnapshot().settled_refund_xlm, "2");
@@ -2705,6 +2722,8 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
       await runDisputeRecoveryCase(step, false);
     }
     await runDisputeRecoveryCase("workerCommitMid", true);
+    // The judge deployed before midpoint proofs takes two arguments and must not receive a third.
+    await runDisputeRecoveryCase("workerCommitMid", false, false);
 
     // 9c. Losing an interim voucher HTTP ack when SSE voucher_ack + receipt arrive (Finding #4)
     {
@@ -3389,7 +3408,9 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
     await runTransportProbe("submit_inference", "poll", "close");
 
     // 10b. Early dispute failure (initiateClose fails BEFORE changing channel) + intervening close (Finding #4)
-    {
+    //      A job the contract calls too old (#31) or finalized (#25) is replaced; any other failure keeps it.
+    for (const staleCode of [null, 25, 31]) {
+      const lines: string[] = [];
       StellarMppClient.prototype.openChannel = async () => ({
         channelId: BigInt(Math.floor(Math.random() * 1_000_000_000) + 1),
         txHash: "sim-open-10b",
@@ -3403,7 +3424,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: Keypair.random().secret(),
-        logger: () => {},
+        logger: (l) => lines.push(l),
       });
       const id = await proxy.session.ensureOpen();
       const channel: StreamChannelRecord = {
@@ -3438,7 +3459,15 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
       st.submitInference = async () => ({ jobId: BigInt(++jobs), txHash: "sim-sub", ledger: 101 });
       st.initiateClose = async (arg: { opmlJobId: bigint }) => {
         initAttempts += 1;
-        if (initAttempts === 1) throw new Error("simulated failure before initiateClose");
+        if (initAttempts === 1) {
+          if (staleCode === null) throw new Error("simulated failure before initiateClose");
+          throw new SorobanCallError({
+            message: `stale job (Error #${staleCode})`,
+            contractLabel: "mpp-stream-channel",
+            code: staleCode,
+            outcome: "rejected",
+          });
+        }
         channel.status = "ClosingPending";
         channel.opmlJobId = arg.opmlJobId;
         return { txHash: "sim-ic", ledger: 102, value: { ...channel } };
@@ -3501,7 +3530,9 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
 
         const retry = await post("mpp/dispute", { turn_index: 1 });
         assert.equal(retry.status, 200);
-        assert.equal(jobs, 1);
+        assert.equal(jobs, staleCode === null ? 1 : 2);
+        assert.equal(lines.some((l) => l.includes("cannot close with OpML job #1;")), staleCode !== null);
+        assert.equal(channel.opmlJobId, BigInt(jobs));
         assert.equal(retry.body.settled_status, "VoidedFraudRefund");
       } finally {
         await proxy.shutdown();

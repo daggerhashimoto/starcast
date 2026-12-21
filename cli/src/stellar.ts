@@ -65,6 +65,7 @@ const CHANNEL_ERROR_NAMES: Record<number, string> = {
   28: "TraceAlreadySlashed",
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
+  31: "JobWindowTooShort",
 };
 
 const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {

@@ -129,6 +129,22 @@ def signed_status(
     )
 
 
+def assert_worker_layer_proofs(bundle: dict, num_layers: int) -> None:
+    """Every layer needs a proof `worker_commit_mid` accepts, since any layer can be a midpoint."""
+    proofs = bundle["worker_layer_proofs"]
+    assert len(proofs) == len(bundle["worker_layer_hashes"]) == num_layers
+    for i, (leaf, proof) in enumerate(zip(bundle["worker_layer_hashes"], proofs)):
+        assert len(proof) == 6
+        assert verify_merkle_proof(
+            bytes.fromhex(bundle["worker_trace_root"]),
+            bytes.fromhex(leaf),
+            i,
+            [bytes.fromhex(h) for h in proof],
+        ), f"layer {i} proof does not match worker_trace_root"
+    fp = bundle["fraud_proof"]
+    assert proofs[fp["layer_idx"]] == fp["trace_layer_proof"]
+
+
 def parse_sse_events(
     resp: Any,
     on_event: Optional[Callable[[str, Dict[str, Any]], None]] = None,
@@ -458,6 +474,7 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
         else:
             hi = mid
     assert lo == 29 and rounds <= 6
+    assert_worker_layer_proofs(bundle, 48)
 
     fp = bundle["fraud_proof"]
     assert len(fp["weight_proof"]) == 17
@@ -1818,6 +1835,19 @@ def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestCl
         assert exc.status_code == 400 and "tier" in exc.detail.lower()
 
 
+def test_live_trace_tree_proofs_match_mock_tree(_: TestClient) -> None:
+    """The GPU path builds its trace tree with other functions than the mock path tested above."""
+    for num_layers in (48, 40):
+        leaves = [p2_leaf(struct.pack("<H", i)) for i in range(num_layers)]
+        # No pool: a trace tree is far below the size where hashing is spread over processes.
+        levels, empties = srv.build_parallel_merkle_levels(leaves, 6, None)
+        root = levels[6][0]
+        assert root == srv._SparseZeroPoseidonTree(dict(enumerate(leaves)), 6, empties).root
+        for i, leaf in enumerate(leaves):
+            proof = srv.get_proof_from_levels(levels, 6, empties, i)
+            assert len(proof) == 6 and verify_merkle_proof(root, leaf, i, proof)
+
+
 def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
     """Verify Slot #4 (40L x d=5120, non-power-of-2 depth 18/6/13) Poseidon2 proofs and Colab supervisor config."""
     import importlib.util
@@ -1880,6 +1910,7 @@ def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
         assert rec["model_slot"] == 4
         bundle = client.get(f"/api/mpp/dispute-bundle/{rec['stream_id']}").json()
         assert bundle["num_layers"] == 40 and bundle["d_model"] == 5120
+        assert_worker_layer_proofs(bundle, 40)
         fp = bundle["fraud_proof"]
         assert len(fp["weight_proof"]) == 18
         assert len(fp["trace_layer_proof"]) == 6
@@ -1950,6 +1981,7 @@ def main() -> int:
         ("body_size_limit_bounded_registry_cors_and_sanitization", test_body_size_limit_bounded_registry_cors_and_sanitization),
         ("q31_no_int64_overflow_and_bs_vllm_ext_path_confinement", test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement),
         ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
+        ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
     ]
     with TestClient(srv.app) as client:

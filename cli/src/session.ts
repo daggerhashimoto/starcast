@@ -29,6 +29,7 @@ import {
   fetchMppInfo,
   postMppVoucher,
   probeMpp402,
+  requireMidLayerProof,
   stopMppStream,
   streamMppInference,
   topUpMppChannel,
@@ -58,6 +59,7 @@ import {
   listAdoptablePendingOpens,
   listChannelCheckpoints,
   setAsidePendingOpen,
+  type BisectionState,
   type SavedWallet,
   loadChannelCheckpoint,
   recordOwnedPendingOpen,
@@ -261,6 +263,16 @@ function isDefinitiveTxFailure(err: unknown): boolean {
   );
 }
 
+/** `initiate_close` can never accept this job again: it is finalized (25) or its window is too short (31). */
+function isStaleJobError(err: unknown): boolean {
+  return (
+    err instanceof SorobanCallError &&
+    isDefinitiveTxFailure(err) &&
+    err.contractLabel === "mpp-stream-channel" &&
+    (err.code === 25 || err.code === 31)
+  );
+}
+
 function extractTxHashFromError(err: unknown): string | null {
   if (err instanceof SorobanCallError) {
     if (err.outcome === "rejected" || err.outcome === "failed") {
@@ -328,7 +340,7 @@ export interface ActiveDisputeState {
   jobId: bigint | null;
   closeInitiated: boolean;
   disputeOpened: boolean;
-  bisectionState: { lo: number; hi: number; round: number; awaitChallenger: boolean } | null;
+  bisectionState: BisectionState | null;
   slashed: boolean;
   slashTxHash?: string;
   verdict?: OpmlFraudVerdictRecord;
@@ -4606,6 +4618,7 @@ export class MppChannelSession {
               hi: onChainDispute.hi,
               round: onChainDispute.round,
               awaitChallenger: Boolean(onChainDispute.awaitingChallenger),
+              needsMidProof: onChainDispute.turnDeadlineLedger !== undefined,
             };
             lastKnownTurnDeadline = onChainDispute.turnDeadlineLedger;
             if (onChainDispute.resolved) {
@@ -4636,17 +4649,34 @@ export class MppChannelSession {
         });
         this.voucherSeq = disputeSeq;
 
-        await this.stellar.initiateClose({
-          providerSigner: this.providerKeypair!,
-          channelId: this.channelId,
-          voucherSeq: disputeSeq,
-          cumulativeTokens: disputeTokens,
-          cumulativeAmountStroops: disputeAmount,
-          traceRootHex: target.traceRoot,
-          responseHashHex: target.responseHash,
-          clientSigHex: disputeVoucher.signatureHex,
-          opmlJobId: jobId,
-        });
+        try {
+          await this.stellar.initiateClose({
+            providerSigner: this.providerKeypair!,
+            channelId: this.channelId,
+            voucherSeq: disputeSeq,
+            cumulativeTokens: disputeTokens,
+            cumulativeAmountStroops: disputeAmount,
+            traceRootHex: target.traceRoot,
+            responseHashHex: target.responseHash,
+            clientSigHex: disputeVoucher.signatureHex,
+            opmlJobId: jobId,
+          });
+        } catch (err) {
+          if (isStaleJobError(err)) {
+            // Keep the dispute, but let the next attempt submit a fresh job.
+            state.jobId = null;
+            state.submitViaRpc = false;
+            state.disputeOpened = false;
+            state.bisectionState = null;
+            state.slashed = false;
+            this.persistChannelCheckpointBestEffort();
+            this.log(
+              `Channel #${this.channelId} cannot close with OpML job #${jobId}; the next dispute attempt submits a new one. ` +
+                `Its stake returns to the provider once opml-judge finalize_honest is called for job #${jobId}.`,
+            );
+          }
+          throw err;
+        }
 
         state.closeInitiated = true;
         this.lifecycle = "disputing";
@@ -4668,6 +4698,7 @@ export class MppChannelSession {
           hi: dispute.hi,
           round: dispute.round,
           awaitChallenger: Boolean(dispute.awaitingChallenger),
+          needsMidProof: dispute.turnDeadlineLedger !== undefined,
         };
         lastKnownTurnDeadline = dispute.turnDeadlineLedger;
         this.persistChannelCheckpointBestEffort();
@@ -4683,6 +4714,9 @@ export class MppChannelSession {
             await this.stellar.workerCommitMid({
               jobId,
               midLayerHashHex: workerMid,
+              midLayerProof: state.bisectionState.needsMidProof
+                ? requireMidLayerProof(bundle, mid)
+                : undefined,
               signer: this.providerKeypair,
             });
             state.bisectionState.awaitChallenger = true;
@@ -4699,6 +4733,7 @@ export class MppChannelSession {
                 hi: latestDispute.hi,
                 round: latestDispute.round,
                 awaitChallenger: Boolean(latestDispute.awaitingChallenger),
+                needsMidProof: latestDispute.turnDeadlineLedger !== undefined,
               };
               lastKnownTurnDeadline = latestDispute.turnDeadlineLedger;
               if (latestDispute.resolved) {
@@ -4768,6 +4803,7 @@ export class MppChannelSession {
               ? nextDispute.round
               : state.bisectionState.round + 1,
           awaitChallenger: Boolean(nextDispute.awaitingChallenger),
+          needsMidProof: state.bisectionState.needsMidProof,
         };
         lastKnownTurnDeadline = nextDispute.turnDeadlineLedger;
         this.persistChannelCheckpointBestEffort();
