@@ -7,10 +7,10 @@ This document specifies the Soroban contracts, the v2 184-byte network- and cont
 - Network: Stellar Protocol 30 ("Bell") and Protocol 25 ("X-Ray", `CAP-0075` BN254 Poseidon2)
 - Tooling: `stellar-cli 30.0.1`, `soroban-sdk 30.0.0`, `@stellar/stellar-sdk 17.4.0`, Node 22.12 or later
 - Deployed Testnet contracts:
-  - `mpp-stream-channel`: `CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH`
-  - `opml-judge` v2: `CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2`
-  - Native XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-  - These deployed contracts predate the move to USDC and were run with the native XLM token. Fresh deployments (`make deploy-testnet`) use USDC.
+  - `mpp-stream-channel`: `CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ`
+  - `opml-judge`: `CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD`
+  - `mpp-vault`: `CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN`
+  - USDC SAC: `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`
 
 ## Payment token
 
@@ -116,7 +116,7 @@ Interim mid-stream vouchers use 32 zero bytes for `trace_root` and `response_has
 - `num_layers`: 48
 - `d_model`: 2,048 (`q_proj[:2048]`, Attention Heads 0..15)
 - `quant_scheme`: `1` (`QUANT_INT8`, symmetric `[-127, +127]`, `eff_scale_q31` right-shift 31)
-- `min_stake`: `100,000,000` units of the judge's stake token (`10.0 XLM` on the deployed v2 judge, which predates USDC; `make deploy-testnet` registers `--min-stake`, default `10,000,000` = 1 USDC)
+- `min_stake`: `10,000,000` units of the judge's stake token (1 USDC, the `make deploy-testnet` default for `--min-stake`)
 - `model_weights_root`: `1682f28031affc5223544a1627f00a52323d7a25a7294fa3fc8614f394560b87`
 
 ### Merkle leaf preimages and depths

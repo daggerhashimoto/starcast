@@ -398,6 +398,37 @@ test("a chat saved before the move to USDC still recovers and settles in its own
   assert.equal(ledger.classicTxs.length, before.classicTxs.length);
 });
 
+test("settings saved before the move to USDC use the new built-in contracts, keeping custom ones", async (t) => {
+  const page = await visit(t);
+  const load = (saved) =>
+    page.evaluate(async (value) => {
+      const c = await import("/src/config/contracts.ts");
+      localStorage.setItem(c.STORAGE_KEY, JSON.stringify(value));
+      const { mppChannelId, opmlJudgeId, opmlWorkerUrl } = c.loadStoredContractConfig();
+      return {
+        mppChannelId,
+        opmlJudgeId,
+        opmlWorkerUrl,
+        asksFirst: c.hasNonDefaultContracts(c.loadStoredContractConfig()),
+        defaults: [c.DEFAULT_MPP_CHANNEL_ID, c.DEFAULT_OPML_JUDGE_ID],
+      };
+    }, saved);
+  const before = {
+    mppChannelId: "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+    opmlJudgeId: "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+    opmlWorkerUrl: "https://host.example",
+  };
+  const moved = await load(before);
+  assert.deepEqual([moved.mppChannelId, moved.opmlJudgeId], moved.defaults);
+  assert.ok(!moved.defaults.includes(before.mppChannelId) && !moved.defaults.includes(before.opmlJudgeId));
+  assert.equal(moved.opmlWorkerUrl, "https://host.example");
+  assert.equal(moved.asksFirst, false);
+
+  const custom = await load({ ...before, mppChannelId: XLM_TOKEN });
+  assert.equal(custom.mppChannelId, XLM_TOKEN);
+  assert.equal(custom.asksFirst, true);
+});
+
 test("amounts are named by their own token, raw when its decimals are unknown", async (t) => {
   const page = await visit(t);
   const labels = await page.evaluate(

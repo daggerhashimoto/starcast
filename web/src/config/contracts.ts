@@ -9,10 +9,10 @@ export const DEFAULT_FRIENDBOT_URL = "https://friendbot.stellar.org";
 /**
  * Default deployed Stellar Testnet contract IDs (Protocol 30 "Bell" + Protocol 25 "X-Ray").
  * Override live via URL query params (?channel=C...&worker=https://...&judge=C...&token=C...&modelSlot=2) or the Settings drawer.
- * The deployed contracts predate the move to USDC; see AGENTS.md.
+ * They pay, stake and settle in USDC; see AGENTS.md.
  */
 export const DEFAULT_MPP_CHANNEL_ID =
-  "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
+  "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ";
 /**
  * Payments, stakes and bonds are in Circle's Testnet USDC. XLM only pays network fees and reserves.
  * The contract ID must be the Stellar Asset Contract of `DEFAULT_ASSET_CODE:DEFAULT_ASSET_ISSUER`.
@@ -24,7 +24,7 @@ export const DEFAULT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NA
 /** The native XLM contract. Channels opened before the move to USDC hold this token. */
 export const XLM_TOKEN_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 export const DEFAULT_OPML_JUDGE_ID =
-  "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2";
+  "CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD";
 export const DEFAULT_DEEPSEEK_MODEL_SLOT = 3;
 export const DEFAULT_OPML_MODEL_SLOT = DEFAULT_DEEPSEEK_MODEL_SLOT;
 export const DEFAULT_DEEPSEEK_WEIGHTS_ROOT =
@@ -68,6 +68,19 @@ export const DEFAULT_CONTRACT_CONFIG: ContractConfig = {
 };
 
 export const STORAGE_KEY = "bitsoroban_contract_config_v6";
+
+/**
+ * Built-in contracts from before the move to USDC. Saving any one setting saves them all, so a
+ * browser can still hold these without anyone having chosen them. They fall back to the defaults.
+ */
+const RETIRED_CONTRACT_IDS: readonly string[] = [
+  "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+  "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+];
+
+function isCurrentContractId(raw: unknown): raw is string {
+  return isValidContractId(raw) && !RETIRED_CONTRACT_IDS.includes(raw.trim());
+}
 
 function isNonEmptyString(val: unknown): val is string {
   return typeof val === "string" && val.trim().length > 0;
@@ -290,7 +303,7 @@ export function loadStoredContractConfig(): ContractConfig {
     friendbotUrl: isValidEndpointUrl(stored.friendbotUrl)
       ? normalizeWorkerUrl(stored.friendbotUrl)
       : DEFAULT_CONTRACT_CONFIG.friendbotUrl,
-    mppChannelId: isValidContractId(stored.mppChannelId)
+    mppChannelId: isCurrentContractId(stored.mppChannelId)
       ? stored.mppChannelId.trim()
       : DEFAULT_CONTRACT_CONFIG.mppChannelId,
     // Settings saved before the move to USDC stored `nativeXlmSacId`; it is ignored.
@@ -318,7 +331,7 @@ export function loadStoredContractConfig(): ContractConfig {
     vaultId: isValidContractId(stored.vaultId)
       ? stored.vaultId.trim()
       : DEFAULT_CONTRACT_CONFIG.vaultId,
-    opmlJudgeId: isValidContractId(stored.opmlJudgeId)
+    opmlJudgeId: isCurrentContractId(stored.opmlJudgeId)
       ? stored.opmlJudgeId.trim()
       : DEFAULT_CONTRACT_CONFIG.opmlJudgeId,
     aiArbiterId: isValidContractId(stored.aiArbiterId)

@@ -26,15 +26,16 @@ This file defines repository layout, protocol and security invariants, offline v
 
 ## 2. Deployed Testnet vs. current source boundary
 
-Do not confuse already-deployed public Testnet contract instances with the current contract source in `contracts/`:
+The public Testnet contracts were deployed from the current source in `contracts/` on 2026-12-22 and pay in USDC. Contracts deployed before that are retired:
 
-- **Public Testnet IDs (legacy v1/v2 deployed):**
-  - `mpp-stream-channel`: `CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH` (runs v1 120-byte `BTSR_MPP_VOUCH_1`, no `tier` field on `StreamChannel`)
-  - `opml-judge` v2: `CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2` (anchored Slot #3 `Qwen3-30B-A3B` and Slot #4 `Huihui-Qwen3-14B`)
-  - Native XLM SAC: `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
-  - These deployed contracts predate the move to USDC: they were deployed and run with the native XLM token. Current clients pay only in USDC (see §3A), so they refuse hosts that still charge in XLM.
+- **Public Testnet IDs (built-in defaults):**
+  - `mpp-stream-channel`: `CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ`
+  - `opml-judge`: `CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD` (anchored Slot #3 `Qwen3-30B-A3B` and Slot #4 `Huihui-Qwen3-14B`)
+  - `mpp-vault`: `CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN` (not a built-in default: no public Vault Coordinator is hosted)
+  - Payment token (USDC SAC): `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`
+- **Retired Testnet IDs (native XLM, v1 vouchers):** channel `CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH` and judge `CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2`. Current clients pay only in USDC (see §3A) and refuse hosts that still charge in XLM. The web app replaces these two IDs in saved settings. They remain in test vectors as fixed inputs; do not change them there.
 - **Current contract source (`contracts/`):** Uses atomic `__constructor` on all three contracts, enforces 184-byte `BTSR_MPP_VOUCH_2`, adds `ChannelTier` (`open_relay_channel` and `initiate_relay_close`), real SAC staking in `opml-judge`, `worker_commit_mid(..., mid_layer_proof)`, `claim_timeout`, and the `mpp-vault` contract.
-- **Backward compatibility:** ML gateways default to `MPP_VOUCHER_VERSION=2` and support `MPP_VOUCHER_VERSION=1` for live v1 deployments. CLI, Web, and scripts auto-negotiate `voucher_version` (`1` vs `2`) from `/api/mpp/info` and `402` challenges and default missing XDR `tier` fields to `OpmlVerified`. Preserve this negotiation until v2 contracts replace the default public Testnet addresses.
+- **Backward compatibility:** ML gateways default to `MPP_VOUCHER_VERSION=2` and support `MPP_VOUCHER_VERSION=1` for live v1 deployments. CLI, Web, and scripts auto-negotiate `voucher_version` (`1` vs `2`) from `/api/mpp/info` and `402` challenges and default missing XDR `tier` fields to `OpmlVerified`. The public defaults are v2 since 2026-12-22; keep the negotiation so chats opened on the retired v1 contracts can still settle.
 - **Ephemeral live E2E deployments:** `make deploy-testnet` deploys fresh `opml-judge`, `mpp-stream-channel`, and `mpp-vault` instances and writes their IDs to `~/.starcast/live-e2e/deployment.json` (outside git). Never hardcode ephemeral test contract IDs into committed defaults.
 
 ---

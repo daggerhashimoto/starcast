@@ -18,10 +18,10 @@ export const TESTNET_DEFAULTS = {
     "Test SDF Network ; September 2015",
   mppChannelId:
     process.env.MPP_CHANNEL_CONTRACT_ID?.trim() ||
-    "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+    "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ",
   opmlJudgeV2Id:
     process.env.OPML_JUDGE_V2_ID?.trim() ||
-    "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+    "CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD",
   /** Stellar Asset Contract of the token every deposit, price, stake and bond is paid in. */
   tokenContractId:
     process.env.STARCAST_TOKEN_CONTRACT_ID?.trim() ||
@@ -31,7 +31,7 @@ export const TESTNET_DEFAULTS = {
   assetIssuer:
     process.env.STARCAST_ASSET_ISSUER?.trim() ||
     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-  /** `mpp-vault` contract. Nothing is deployed on Testnet yet, so there is no built-in ID to trust. */
+  /** `mpp-vault` contract. No public Vault Coordinator is hosted yet, so there is no built-in ID to trust. */
   vaultContractId: process.env.VAULT_CONTRACT_ID?.trim() || "",
   vaultCoordinatorUrl: process.env.VAULT_COORDINATOR_URL?.trim() || "",
   defaultProviderAddress:

@@ -43,7 +43,7 @@ Model: `stelterlab/Qwen3-30B-A3B-Instruct-2507-AWQ` (30.5B total parameters, 3.3
 
 ## 4. Live Stellar Testnet transactions
 
-These transactions were recorded before the move to USDC, on contracts that used the native XLM token, so deposits, payouts, bonds and slashes below are in XLM. Network fees are paid in XLM either way. No live run in USDC is recorded here yet.
+These transactions were recorded before the move to USDC, on contracts that used the native XLM token, so deposits, payouts, bonds and slashes below are in XLM. Network fees are paid in XLM either way. These contracts were replaced on 2026-12-22; the README lists the current USDC contracts and their live runs.
 
 ### Contract deployments and Slot #3 registration
 
