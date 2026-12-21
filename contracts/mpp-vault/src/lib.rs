@@ -1119,9 +1119,9 @@ fn void_claim(
 fn require_challenge_window_elapsed(
     env: &Env,
     vault: &VaultAccount,
-    claim: &LeaseClaim,
+    window_start: u32,
 ) -> Result<(), VaultError> {
-    let unlock_ledger = add_ledgers(claim.close_initiated_ledger, vault.challenge_window_ledgers)?;
+    let unlock_ledger = add_ledgers(window_start, vault.challenge_window_ledgers)?;
     if env.ledger().sequence() < unlock_ledger {
         return Err(VaultError::ChallengeWindowActive);
     }
@@ -1368,11 +1368,15 @@ impl MppVault {
         {
             return Ok(false);
         }
-        // A vault window longer than the judge's makes every Tier A claim fail, even for a job
-        // submitted this ledger. Tell the host before it serves tokens it can never bill.
+        // Require half-window slack for Tier A (matching `mpp-stream-channel`) so a host has real
+        // ledger headroom between `submit_inference` and `initiate_opml_lease_claim` before
+        // `JudgeWindowTooShort`, and never serves Tier A tokens it cannot reliably bill.
         if tier == LeaseTier::OpmlVerified {
             let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
-            if check_dispute_window(&env, &judge, &vault, env.ledger().sequence()).is_err() {
+            let judge_window = judge.get_config().challenge_window_ledgers;
+            if vault.challenge_window_ledgers > judge_window / 2
+                || check_dispute_window(&env, &judge, &vault, env.ledger().sequence()).is_err()
+            {
                 return Ok(false);
             }
         }
@@ -1598,6 +1602,7 @@ impl MppVault {
         let vault = load_vault(&env, vault_id)?;
         let claim = load_pending_claim(&env, vault_id, &provider, lease_id)?;
 
+        let mut window_start = claim.close_initiated_ledger;
         if claim.tier == LeaseTier::OpmlVerified {
             let judge = OpmlJudgeClient::new(&env, &cfg.opml_judge);
             let job = fetch_job(&judge, claim.opml_job_id)?.ok_or(VaultError::JobNotFound)?;
@@ -1609,9 +1614,13 @@ impl MppVault {
             if job.status == JobStatus::Disputed {
                 return Err(VaultError::DisputeInProgress);
             }
+            // A failed dispute resets `job.created_ledger`, so count from the later of
+            // `close_initiated_ledger` and `job.created_ledger` — ensuring one full,
+            // uninterrupted challenge window in which the buyer could have disputed.
+            window_start = window_start.max(job.created_ledger);
         }
         // Never skipped on `JobStatus::Finalized`: only a proven slash resolves early.
-        require_challenge_window_elapsed(&env, &vault, &claim)?;
+        require_challenge_window_elapsed(&env, &vault, window_start)?;
 
         let mut settled_vault = vault.clone();
         let mut settled_claim = claim.clone();
@@ -1642,7 +1651,7 @@ impl MppVault {
         if claim.tier != LeaseTier::OpmlVerified {
             return Err(VaultError::InvalidLeaseTier);
         }
-        require_challenge_window_elapsed(&env, &vault, &claim)?;
+        require_challenge_window_elapsed(&env, &vault, claim.close_initiated_ledger)?;
         let now = env.ledger().sequence();
         if now <= add_ledgers(claim.lease_expiry_ledger, cfg.claim_grace_ledgers)? {
             return Err(VaultError::LeaseNotExpired);
@@ -1851,7 +1860,7 @@ mod test {
     const MAX_TTL: u32 = 360;
     const GRACE: u32 = 60;
     const VAULT_WINDOW: u32 = 60;
-    const JUDGE_WINDOW: u32 = 100;
+    const JUDGE_WINDOW: u32 = 120;
     const ROUND_TIMEOUT: u32 = 50;
     const JOB_STAKE: i128 = 100 * XLM;
     const MODEL_SLOT: u32 = 3;
@@ -3050,8 +3059,9 @@ mod test {
         h.assert_solvent();
     }
 
-    /// A vault window longer than the judge's can never satisfy the dispute-window guard, so hosts
-    /// must learn that before serving Tier A tokens.
+    /// A vault window exceeding half the judge's leaves insufficient slack between
+    /// `submit_inference` and `initiate_opml_lease_claim` (and above the full judge window can
+    /// never claim at all), so `verify_lease_voucher_readonly` warns Tier A hosts before serving.
     #[test]
     fn readonly_check_flags_vaults_whose_window_outlasts_the_judge() {
         let h = Harness::new(0);
@@ -3060,20 +3070,119 @@ mod test {
                 .open_vault(&h.buyer, &h.buyer_pk, &h.token_id, &(5 * XLM), &window)
         };
         let host = h.host();
-        let (fits, too_long) = (open(JUDGE_WINDOW), open(JUDGE_WINDOW + 1));
-        let ok = h.signed(fits, &host, 1, LeaseTier::OpmlVerified, XLM);
+        let (half_ok, over_half, too_long) = (
+            open(JUDGE_WINDOW / 2),
+            open(JUDGE_WINDOW / 2 + 1),
+            open(JUDGE_WINDOW + 1),
+        );
+        let ok = h.signed(half_ok, &host, 1, LeaseTier::OpmlVerified, XLM);
         assert_eq!(h.verify(&ok), Ok(true));
         h.opml(&ok, h.submit_job(&ok)).unwrap();
 
-        let bad = h.signed(too_long, &host, 2, LeaseTier::OpmlVerified, XLM);
+        // Over half the judge window: readonly refuses Tier A so hosts won't serve without slack,
+        // while a same-ledger claim still obeys `check_dispute_window` until `JUDGE_WINDOW`.
+        let tight = h.signed(over_half, &host, 2, LeaseTier::OpmlVerified, XLM);
+        assert_eq!(h.verify(&tight), Ok(false));
+
+        let bad = h.signed(too_long, &host, 3, LeaseTier::OpmlVerified, XLM);
         assert_eq!(h.verify(&bad), Ok(false));
         assert_eq!(
             h.opml(&bad, h.submit_job(&bad)),
             fails_with(VaultError::JudgeWindowTooShort)
         );
         // Tier B does not depend on the judge.
-        let relay = h.signed(too_long, &host, 3, LeaseTier::UnverifiedRelay, XLM);
+        let relay = h.signed(too_long, &host, 4, LeaseTier::UnverifiedRelay, XLM);
         assert_eq!(h.verify(&relay), Ok(true));
+    }
+
+    /// A colluding challenger opening and stalling disputes cannot starve the buyer out of the
+    /// vault's challenge window: each failed dispute resets `job.created_ledger`, and
+    /// `settle_lease_claim` waits a full `vault.challenge_window_ledgers` from that reset.
+    #[test]
+    fn failed_dispute_restarts_the_buyers_challenge_window() {
+        let h = Harness::new(0);
+        let two_layer_slot: u32 = 99;
+        h.judge.register_model(
+            &two_layer_slot,
+            &Bytes::from_slice(&h.env, b"test-two-layer"),
+            &2,
+            &64,
+            &1,
+            &hash(&h.env, 0x09),
+            &JOB_STAKE,
+        );
+        let leaf0 = hash(&h.env, 0x01);
+        let leaf1 = hash(&h.env, 0x02);
+        let trace_root = opml_judge::poseidon2::p2_node(&h.env, &leaf0, &leaf1);
+        let proof0 = Vec::from_array(&h.env, [leaf1]);
+
+        let vault_id = h.open(5 * XLM);
+        let provider = h.host();
+        let friend = Address::generate(&h.env);
+        h.asset.mint(&friend, &(100 * XLM));
+
+        let make_claim = |lease_id: u64| {
+            let mut s = h.signed(vault_id, &provider, lease_id, LeaseTier::OpmlVerified, XLM);
+            s.voucher.model_slot = two_layer_slot;
+            s.voucher.trace_root = trace_root.clone();
+            let s = h.resign(&s);
+            let job = h.submit_job(&s);
+            h.opml(&s, job).unwrap();
+            (s, job)
+        };
+        let stall = |job: u64| {
+            let d = h.judge.open_dispute(&friend, &job);
+            assert_eq!((d.lo, d.hi), (0, 1));
+            let d = h.judge.worker_commit_mid(&job, &leaf0, &proof0);
+            assert!(h.judge.try_open_dispute(&h.buyer, &job).is_err());
+            h.env
+                .ledger()
+                .set_sequence_number(d.turn_deadline_ledger + 1);
+            assert_eq!(h.judge.claim_timeout(&job).status, RealJobStatus::Pending);
+            h.now()
+        };
+
+        // Case 1: One stalled friendly dispute pushes settlement out by a full VAULT_WINDOW.
+        let (s1, job1) = make_claim(1);
+        let close1 = h.now();
+        let restarted1 = stall(job1);
+        assert!(restarted1 > close1 + ROUND_TIMEOUT);
+        h.env
+            .ledger()
+            .set_sequence_number(restarted1 + VAULT_WINDOW - 1);
+        assert_eq!(h.settle(&s1), fails_with(VaultError::ChallengeWindowActive));
+        assert!(h.judge.try_finalize_honest(&job1).is_err());
+        h.advance(1);
+        assert_eq!(
+            h.settle(&s1).unwrap().status,
+            LeaseClaimStatus::SettledHonest
+        );
+
+        // Case 2: Two consecutive friendly stalls outlast both original windows, yet the real
+        // buyer can still dispute, slash the provider, and recover its vault funds immediately.
+        let (s2, job2) = make_claim(2);
+        let submitted2 = h.now();
+        stall(job2);
+        assert_eq!(h.settle(&s2), fails_with(VaultError::ChallengeWindowActive));
+        let restarted2 = stall(job2);
+        assert!(restarted2 > submitted2 + VAULT_WINDOW);
+        h.env
+            .ledger()
+            .set_sequence_number(restarted2 + VAULT_WINDOW - 1);
+        assert_eq!(h.settle(&s2), fails_with(VaultError::ChallengeWindowActive));
+        assert!(h.judge.try_finalize_honest(&job2).is_err());
+
+        let d = h.judge.open_dispute(&h.buyer, &job2);
+        h.env
+            .ledger()
+            .set_sequence_number(d.turn_deadline_ledger + 1);
+        assert_eq!(h.judge.claim_timeout(&job2).status, RealJobStatus::Slashed);
+        assert_eq!(
+            h.settle(&s2).unwrap().status,
+            LeaseClaimStatus::VoidedFraudRefund
+        );
+        assert_eq!(h.vault.get_vault(&vault_id).available_balance, 4 * XLM);
+        h.assert_solvent();
     }
 
     #[test]

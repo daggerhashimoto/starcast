@@ -501,10 +501,12 @@ def test_vault_spend_rules() -> None:
         expect_error(request_lease(client, 2), 400, "vault_token_not_allowed")
         register(client, 3, XLM, challenge_window_ledgers=20_000)
         expect_error(request_lease(client, 3), 400, "challenge_window_too_long")
-        # Tier A must also fit inside the judge's window. Tier B has no judge.
-        register(client, 4, XLM, challenge_window_ledgers=101)
+        # Tier A must leave half-window slack against the judge (matching mpp-vault::verify_lease_voucher_readonly). Tier B has no judge.
+        register(client, 4, XLM, challenge_window_ledgers=51)
         expect_error(request_lease(client, 4, tier=OPML), 400, "challenge_window_too_long")
         assert request_lease(client, 4, tier=RELAY).status_code == 200
+        register(client, 6, XLM, challenge_window_ledgers=50)
+        assert request_lease(client, 6, tier=OPML).status_code == 200
         register(client, 5, XLM, client=KEYED_PROVIDER)
         expect_error(request_lease(client, 5), 400, "self_lease_not_allowed")
 
@@ -697,7 +699,7 @@ def test_live_mode_fails_closed() -> None:
         assert mode == 0o600, oct(mode)
         with expect_vault_error(503, "vault_not_configured"):  # the judge window is unknown
             coordinator.issue_lease(lease_request(tier=OPML), PKS["client"])
-        with patch.dict(os.environ, {"VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS": "120"}):
+        with patch.dict(os.environ, {"VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS": "240"}):
             assert coordinator.issue_lease(lease_request(tier=OPML), PKS["client"])["tier_u32"] == 0
         with patch.object(vc.app.state, "coordinator", coordinator, create=True):
             response = TestClient(vc.app).post(

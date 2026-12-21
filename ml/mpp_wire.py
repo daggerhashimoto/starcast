@@ -1674,7 +1674,7 @@ def check_vault_spendable(vault: OnChainVaultRecord, *, client_pk_hex: str, prov
     )
     judge_window = configured_judge_window()
     if tier == CHANNEL_TIER_OPML_VERIFIED and judge_window is not None:
-        max_window = min(max_window, judge_window)
+        max_window = min(max_window, judge_window // 2)
     if vault.challenge_window_ledgers > max_window:
         raise VaultError(
             400,
