@@ -175,7 +175,7 @@ def _provider_urls(allow_private: bool) -> Dict[str, str]:
     for address, url in _env_entries("VAULT_PROVIDER_URLS"):
         parts = urlsplit(url)
         schemes = ("https", "http") if allow_private else ("https",)
-        if parts.scheme not in schemes or not parts.hostname or parts.username or parts.query or parts.fragment:
+        if parts.scheme not in schemes or not parts.hostname or "@" in parts.netloc or parts.query or parts.fragment:
             raise ValueError(f"VAULT_PROVIDER_URLS: entry for {address} must be a plain {'/'.join(schemes)} URL")
         urls[address] = url.rstrip("/")
     return urls
@@ -731,10 +731,12 @@ class LeaseCoordinator:
         addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
         for address in addresses:
             address = getattr(address, "ipv4_mapped", None) or address
-            if not self.config.allow_private_urls and (not address.is_global or address.is_multicast):
+            public = address.is_global and not address.is_multicast and not address.is_reserved
+            if not public and not self.config.allow_private_urls:
                 raise ValueError("provider URL resolves to a non-public address")
         pinned = f"[{addresses[0]}]" if addresses[0].version == 6 else str(addresses[0])
-        headers = {"Host": parts.netloc, "Content-Type": "application/json"}
+        # Uncompressed only, so the size cap below bounds what is parsed.
+        headers = {"Host": parts.netloc, "Content-Type": "application/json", "Accept-Encoding": "identity"}
         if self.config.gateway_token:
             headers["Authorization"] = f"Bearer {self.config.gateway_token}"
         async with httpx.AsyncClient(
@@ -749,6 +751,8 @@ class LeaseCoordinator:
             ) as response:
                 if response.status_code != 200:
                     raise ValueError(f"gateway returned HTTP {response.status_code}")
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise ValueError("gateway ignored the requested identity encoding")
                 body = b""
                 async for chunk in response.aiter_raw():
                     body += chunk

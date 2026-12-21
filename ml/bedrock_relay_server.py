@@ -2002,6 +2002,8 @@ async def mpp_stream(req: MppStreamRequest):
                                 break
                             if delay_ms > 0:
                                 await asyncio.sleep(delay_ms / 1000.0)
+                            if lease_session is not None and lease_session.frozen:
+                                break
                             emitted += 1
                             yield mock_tok, None, False
                         bedrock_stop_reason = "end_turn" if mock_finish == "stop" else "max_tokens"

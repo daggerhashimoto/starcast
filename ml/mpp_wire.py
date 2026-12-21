@@ -18,6 +18,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1588,6 +1589,8 @@ def fetch_vault_snapshot(
             claims[(claim.provider, claim.lease_id)] = claim
     if vault is None:
         return None
+    if any(record.vault_id != vault_id for record in (vault, *claims.values())):
+        raise ValueError("RPC returned an entry of another vault")
     return VaultSnapshot(vault=vault, latest_ledger=int(result["latestLedger"]), claims=claims)
 
 
@@ -1601,15 +1604,19 @@ class SorobanVaultVerifier:
         self.fetch_fn: VaultFetchFn = fetch_fn or fetch_vault_snapshot
         self.cache_ttl_sec = cache_ttl_sec
         self._cache: BoundedRegistry[Any, Tuple[float, VaultSnapshot]] = BoundedRegistry(max_entries=1024)
+        # Gateways call this from worker threads, and `BoundedRegistry` is not thread-safe.
+        self._cache_lock = threading.Lock()
 
     def clear_cache(self) -> None:
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()
 
     def get_snapshot(
         self, *, vault_id: int, contract_id: str, lease_keys: Sequence[LeaseKey] = ()
     ) -> VaultSnapshot:
         cache_key = (contract_id, vault_id, tuple(lease_keys))
-        cached = self._cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._cache.get(cache_key)
         if cached is not None and time.monotonic() - cached[0] < self.cache_ttl_sec:
             return cached[1]
         try:
@@ -1622,7 +1629,8 @@ class SorobanVaultVerifier:
         if snapshot is None:
             raise VaultError(404, "vault_not_found", f"Vault #{vault_id} was not found on-chain.")
         if self.cache_ttl_sec > 0:
-            self._cache[cache_key] = (time.monotonic(), snapshot)
+            with self._cache_lock:
+                self._cache[cache_key] = (time.monotonic(), snapshot)
         return snapshot
 
 
@@ -1714,8 +1722,8 @@ class MppVoucherRequest(BaseModel):
         if self.is_vault:
             if self.lease_id is None or self.channel_id is not None:
                 raise ValueError("a vault voucher needs vault_id and lease_id, and no channel_id")
-        elif self.channel_id is None or self.cumulative_tokens is None:
-            raise ValueError("a channel voucher needs channel_id and cumulative_tokens")
+        elif self.channel_id is None or self.cumulative_tokens is None or self.lease_id is not None:
+            raise ValueError("a channel voucher needs channel_id and cumulative_tokens, and no lease_id")
         return self
 
 
@@ -1959,7 +1967,10 @@ class VaultLeaseGate:
         prior_voucher: Optional[MppPriorVoucherPayload] = None,
     ) -> VaultLeaseSession:
         """Return the lease's rolling session, without storing a new one. Call `begin_turn` next."""
-        if any(s.frozen for s in self._sessions(lease.vault_id, lease.lease_id)):
+        existing = self._sessions(lease.vault_id, lease.lease_id)
+        if any(s.client_ed25519_pk_hex != client_pk.hex() for s in existing):
+            raise VaultError(403, "client_key_mismatch", "This lease belongs to another client key.")
+        if any(s.frozen for s in existing):
             raise VaultError(409, "lease_released", "This lease was released. Request a new one.")
         session = self.leases.get((lease.vault_id, lease.lease_id, client_pk.hex()))
         if session is None:

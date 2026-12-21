@@ -9,16 +9,22 @@ from the compiled contract. Ledger XDR is checked against output of `@stellar/st
 from __future__ import annotations
 
 import contextlib
+import datetime
+import gzip
+import http.server
 import json
 import os
 import pathlib
 import socket
+import ssl
 import stat
 import sys
 import tempfile
 import threading
 import time
 import traceback
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
@@ -32,6 +38,9 @@ if str(ML_DIR) not in sys.path:
 
 import httpx
 import uvicorn
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 import mpp_wire as wire
@@ -373,6 +382,51 @@ def test_ledger_xdr_and_verifier() -> None:
             wire.SorobanVaultVerifier(fetch_fn=fetch).get_snapshot(vault_id=42, contract_id=CONTRACT)
 
 
+    # An RPC that answers about another vault is broken, not a source of balances.
+    with patch.object(wire, "_get_ledger_entries", rpc), expect_vault_error(503, "vault_rpc_unavailable"):
+        wire.SorobanVaultVerifier().get_snapshot(vault_id=43, contract_id=CONTRACT)
+
+
+def test_verifier_cache_is_thread_safe() -> None:
+    """Gateways read the shared cache from worker threads, while other threads evict entries."""
+
+    class YieldingStore(OrderedDict):  # type: ignore[type-arg]
+        def get(self, *args: Any) -> Any:
+            item = super().get(*args)
+            time.sleep(0)  # lets another thread evict the entry that was just found
+            return item
+
+    def fetch(vault_id: int, _contract: str, _keys: Any) -> wire.VaultSnapshot:
+        return wire.VaultSnapshot(make_vault(vault_id), 5000)
+
+    verifier = wire.SorobanVaultVerifier(fetch_fn=fetch, cache_ttl_sec=15.0)
+    verifier._cache.max_entries = 4
+    verifier._cache._store = YieldingStore()
+
+    def hammer(offset: int) -> None:
+        for i in range(1000):
+            vault_id = (offset * 7 + i) % 9
+            assert verifier.get_snapshot(vault_id=vault_id, contract_id=CONTRACT).vault.vault_id == vault_id
+            if i % 100 == 0:
+                verifier.clear_cache()
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(hammer, range(8)))
+    assert len(verifier._cache) <= 4
+
+    # A slow RPC call for one vault must not hold up the others.
+    both_fetching = threading.Barrier(2)
+
+    def slow_fetch(*args: Any) -> wire.VaultSnapshot:
+        both_fetching.wait(timeout=5)
+        return fetch(*args)
+
+    verifier.fetch_fn = slow_fetch
+    verifier.clear_cache()
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda i: verifier.get_snapshot(vault_id=i, contract_id=CONTRACT), (1, 2)))
+
+
 # ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
@@ -631,6 +685,7 @@ def test_live_mode_fails_closed() -> None:
     rejects("needs a pinned key", **live, VAULT_TRUSTED_PROVIDERS=CONTRACT_PROVIDER)
     rejects("must be a plain https URL", **live, VAULT_PROVIDER_URLS=f"{KEYED_PROVIDER}=http://10.0.0.1")
     rejects("must be a plain https URL", **live, VAULT_PROVIDER_URLS=f"{KEYED_PROVIDER}=https://user:pw@host.example")
+    rejects("must be a plain https URL", **live, VAULT_PROVIDER_URLS=f"{KEYED_PROVIDER}=https://:pw@host.example")
 
     chain = FakeChain(make_vault())
     # `VAULT_VERIFY_ONCHAIN=0` cannot turn a live Coordinator into one that signs without chain data.
@@ -717,7 +772,7 @@ def test_release_calls_are_ssrf_guarded() -> None:
             dialled.append("client")
             raise AssertionError("must not connect")
 
-        for resolved in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "224.0.0.1"):
+        for resolved in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "fd00::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "224.0.0.1"):
             # One private answer among public ones is enough to refuse.
             answers = [(0, 0, 0, "", ("93.184.216.34", 443)), (0, 0, 0, "", (resolved, 443))]
 
@@ -735,6 +790,112 @@ def test_release_calls_are_ssrf_guarded() -> None:
                 except ValueError as exc:
                     assert "non-public" in str(exc)
         assert dialled == []
+
+
+@contextlib.contextmanager
+def tls_host(name: str, reply: Callable[[str], Tuple[bytes, Dict[str, str]]]) -> Iterator[Tuple[int, ssl.SSLContext, List[Any]]]:
+    """Serve HTTPS on loopback as `name`. Yields its port, a client context that trusts it, and what it saw."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    certificate_pem = certificate.public_bytes(serialization.Encoding.PEM)
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    seen: List[Any] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(("host", self.headers["Host"]))
+            body, headers = reply(self.headers.get("Accept-Encoding") or "")
+            self.send_response(200)
+            for header, value in {**headers, "Content-Length": str(len(body))}.items():
+                self.send_header(header, value)
+            self.end_headers()
+            with contextlib.suppress(OSError):  # the client hangs up on replies it refuses
+                self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory() as folder:
+        pem = pathlib.Path(folder, "host.pem")
+        pem.write_bytes(key_pem + certificate_pem)
+        context.load_cert_chain(pem)
+    context.sni_callback = lambda _socket, server_name, _context: seen.append(("sni", server_name))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *_args: None  # type: ignore[method-assign]
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], ssl.create_default_context(cadata=certificate_pem.decode()), seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_release_call_over_https_with_compressing_proxy() -> None:
+    """Hosts sit behind proxies such as Cloudflare Tunnel, which gzip JSON for clients that offer it."""
+    import asyncio
+
+    release = signed_release(42, 7, 1_000)
+    plain = json.dumps(release).encode()
+    behaviour = {"mode": "negotiate"}
+
+    def reply(accept_encoding: str) -> Tuple[bytes, Dict[str, str]]:
+        if behaviour["mode"] == "oversize":
+            return b" " * (vc.RELEASE_MAX_RESPONSE_BYTES + 1), {}
+        if behaviour["mode"] == "always gzip" or "gzip" in accept_encoding:
+            return gzip.compress(plain), {"Content-Encoding": "gzip"}
+        return plain, {}
+
+    with live_coordinator(FakeChain(make_vault()), VAULT_ALLOW_PRIVATE_PROVIDER_URLS="1") as coordinator, tls_host(
+        "host.example", reply
+    ) as (port, trust, seen), patch.object(vc, "RELEASE_TIMEOUT_SEC", 5.0):
+        coordinator._ssl_context = trust
+
+        def call(host: str = "host.example") -> bytes:
+            async def run() -> bytes:
+                async def lookup(*_args: Any, **_kwargs: Any) -> Any:
+                    return [(0, 0, 0, "", ("127.0.0.1", port))]
+
+                with patch.object(asyncio.get_running_loop(), "getaddrinfo", lookup):
+                    return await coordinator._call_gateway(f"https://{host}:{port}/api/mpp/lease/release", {})
+
+            return asyncio.run(run())
+
+        assert vc.LeaseReleaseRequest.model_validate_json(call()).model_dump() == release
+        # The connection goes to the checked address, but still names and verifies the real host.
+        assert seen == [("sni", "host.example"), ("host", f"host.example:{port}")]
+
+        for mode, match in (("always gzip", "encoding"), ("oversize", "too large")):
+            behaviour["mode"] = mode
+            try:
+                call()
+                raise AssertionError(f"accepted a reply in mode {mode!r}")
+            except ValueError as exc:
+                assert match in str(exc), exc
+        behaviour["mode"] = "negotiate"
+        try:
+            call("other.example")
+            raise AssertionError("accepted a certificate for another host")
+        except httpx.ConnectError as exc:
+            assert "CERTIFICATE_VERIFY_FAILED" in str(exc)
 
 
 # ---------------------------------------------------------------------------
@@ -939,6 +1100,9 @@ def run_gateway_lease_scenario(gateway: Any, tier: str) -> None:
         old_stream = first["receipt"][0]["stream_id"]
         expect_error(buyer.voucher(old_stream, 16 * price), 400, "vault_voucher_invalid")
         assert buyer.http.post("/api/mpp/voucher", json={"stream_id": stream_id}).status_code == 422
+        assert buyer.voucher(stream_id, paid, *final, channel_id=7).status_code == 422
+        mixed = buyer.voucher(stream_id, paid, *final, vault_id=None, channel_id=7, cumulative_tokens=24)
+        assert mixed.status_code == 422, mixed.text
 
         def refuse(status: int, code: str, ticket: Optional[Dict[str, Any]] = None, **fields: Any) -> None:
             payload = {"price": price, "max_tokens": 4, **fields}
@@ -946,6 +1110,10 @@ def run_gateway_lease_scenario(gateway: Any, tier: str) -> None:
                 payload["vault_lease"] = ticket
             got_status, body = buyer.stream(**payload)
             assert (got_status, body.get("error_code", body.get("error"))) == (status, code), (got_status, body)
+
+        # A lease belongs to one vault key. A second key must not get its own count against the same cap.
+        refuse(403, "client_key_mismatch", client_ed25519_pk_hex=PKS["router"])
+        assert list(gateway.VAULT_LEASES) == [(42, 1, PKS["client"])]
 
         # A restarted gateway resumes from the buyer's last final voucher.
         record = gateway.VAULT_LEASES[(42, 1, PKS["client"])].latest_settlement_voucher
@@ -1004,6 +1172,9 @@ def run_gateway_lease_scenario(gateway: Any, tier: str) -> None:
         assert 3 * price <= release["final_amount_stroops"] <= 8 * price
         assert receipt["cumulative_amount_stroops"] == release["final_amount_stroops"] and receipt["stopped"] is True
         assert len([1 for name, _ in events if name == "token"]) == receipt["turn_tokens"]
+        if tier == RELAY:
+            # Any stopped turn may report 0 here, in channel mode too, but never more than was delivered.
+            assert receipt["bedrock_usage"]["output_tokens"] <= receipt["turn_tokens"]
         settle = live.voucher(receipt["stream_id"], receipt["cumulative_amount_stroops"], receipt["trace_root"], receipt["response_hash"])
         assert settle.status_code == 200, settle.text
         assert live.release(with_ticket=False).json() == release
