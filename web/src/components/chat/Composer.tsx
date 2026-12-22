@@ -4,10 +4,12 @@ import { DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
 import { priceLabel } from "../../config/labels";
 import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
+import { replyCap } from "../../lib/mppChat";
 import { Sheet } from "../Controls";
 import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
 import { ModelDropdown } from "./ModelDropdown";
 import { EffortDropdown } from "./EffortDropdown";
+import { sendLight } from "./ribbonLight";
 import type { DraftActions } from "./useDraftActions";
 import type { Navigation } from "./navigation";
 
@@ -192,6 +194,17 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     else send();
   }
   const needsFunds = chat.remaining < chat.price;
+  // Answer "what will this cost?" while the message is being written.
+  const most = draft.trim() ? replyCap(settings.maxTokens, chat.price, chat.remaining) : 0n;
+  const mostLabel = most > 0n && (
+    <span className="is-cost">
+      At most{" "}
+      <b>
+        {chat.money.amount(most)} {chat.money.unit}
+      </b>
+      <span> for this reply</span>
+    </span>
+  );
   const { retry, syncPending } = chat.current;
   const compactSend = !home && (chat.busy || (!needsReview && !chat.guarded && !retry));
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
@@ -491,7 +504,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                       : "Opening your chat…"
                     : "Ask a follow-up…"
               }
-              onChange={(e) => editor.edit(e.target.value)}
+              onChange={(e) => {
+                if (home) sendLight(0.45);
+                editor.edit(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
                   e.preventDefault();
@@ -508,18 +524,11 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               >
                 <Icon name="prompts" size={16} />
                 <span>Prompts</span>
-                <Icon name="down" size={13} />
               </button>
             )}
           </div>
-          <div className="sc-entry-tools sc-split">
-            <div
-              className={
-                home && !fromVault && digits.length > 4
-                  ? "sc-options has-precise-budget"
-                  : "sc-options"
-              }
-            >
+          <div className="sc-entry-tools">
+            <div className="sc-options">
               <ModelDropdown
                 chat={chat}
                 nav={nav}
@@ -527,40 +536,31 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 offline={offline || retrying}
                 compactIcon={wideBudget}
               />
-              <i className="sc-divider" />
               {home && !fromVault && (
-                <>
-                  <button
-                    title={`Change chat budget · ${budget} deposit`}
-                    aria-label={`${budget} budget`}
-                    className="sc-deposit"
-                    onClick={() => nav.show("channel")}
-                  >
-                    {!wideBudget && <Icon name="credits" size={17} />}
-                    <span>
-                      {budget}
-                      {digits.length <= 2 && <span className="sc-budget-label"> budget</span>}
-                    </span>
-                    <Icon name="down" size={13} />
-                  </button>
-                  <i className="sc-divider" />
-                </>
+                <button
+                  title={`Change chat budget · ${budget} deposit`}
+                  aria-label={`${budget} budget`}
+                  className="sc-deposit"
+                  onClick={() => nav.show("channel")}
+                >
+                  <Icon name="credits" size={17} />
+                  <span>
+                    {budget}
+                    {digits.length <= 2 && <span className="sc-budget-label"> budget</span>}
+                  </span>
+                  <Icon name="down" size={13} />
+                </button>
               )}
-              {chat.supportsEffort && (
-                <>
-                  <EffortDropdown chat={chat} />
-                  <i className="sc-divider" />
-                </>
-              )}
-              <button
-                aria-label="Chat settings"
-                title="Tokens, vouchers and dispute test"
-                onClick={() => nav.show("settings")}
-              >
-                <Icon name="tune" size={17} />
-                {!home && <span>Settings</span>}
-              </button>
+              {chat.supportsEffort && <EffortDropdown chat={chat} />}
             </div>
+            <button
+              className="sc-tune"
+              aria-label="Chat settings"
+              title="Reply limit and dispute test"
+              onClick={() => nav.show("settings")}
+            >
+              <Icon name="tune" size={18} />
+            </button>
             {chat.streamId ? (
               <button className="sc-button sc-stop" onClick={chat.stop}>
                 <Icon name="stop" size={16} />
@@ -614,8 +614,8 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             title={chat.price ? `${chat.rateLabel} / token · Models & pricing` : "Models & pricing"}
             onClick={() => onExplore("models")}
           >
-            <Icon name={unavailable ? "price" : "spark"} size={16} />
-            {unavailable ? "View pricing" : "Free test USDC. No card needed."}
+            <Icon name={unavailable || most ? "price" : "spark"} size={16} />
+            {unavailable ? "View pricing" : mostLabel || "Free test USDC. No card needed."}
           </button>
         ) : (
           <button
@@ -624,7 +624,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           >
             <Icon name="price" size={16} />
             {chat.price
-              ? priceLabel(chat.price, chat.money)
+              ? mostLabel || priceLabel(chat.price, chat.money)
               : chat.checking
                 ? "Checking rate…"
                 : chat.slotMismatch

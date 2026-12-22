@@ -18,6 +18,7 @@ import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSectio
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
 import { shortUsdc } from "./VaultPanels";
+import { sendLight } from "./ribbonLight";
 import "../../styles/orbit.css";
 
 interface Point<Id extends string> {
@@ -437,6 +438,7 @@ export function Orbit({
     // pane hand it to the new section or to the draft.
     if (focus && id === "chat" && selected === "chat") focusDraft();
     focusAfterSwap.current = focus && id !== selected;
+    if (id !== selected) sendLight(1);
     setSelected(id);
   }
 

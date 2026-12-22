@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type CSSProperties } from "react";
 import { PROOF } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
@@ -22,6 +22,17 @@ interface SectionProps {
   select: (id: HomeSection) => void;
 }
 
+/** The balance at each step, drawn as light: all of it, partly spent, and what goes back. */
+function Balance({ step }: { step: "full" | "spent" | "back" }) {
+  return (
+    <span className={`sc-balance is-${step}`} aria-hidden="true">
+      {Array.from({ length: 30 }, (_, i) => (
+        <i key={i} style={{ "--i": i } as CSSProperties} />
+      ))}
+    </span>
+  );
+}
+
 function HowItWorks({ chat }: { chat: ChatController }) {
   if (chat.fromVault)
     return (
@@ -34,18 +45,21 @@ function HowItWorks({ chat }: { chat: ChatController }) {
           <li>
             <strong>Fund it once</strong>
             <p>Your first message sets aside one balance. You can use free test credits.</p>
+            <Balance step="full" />
           </li>
           <li>
             <strong>Chat with any model</strong>
             <p>
               Later messages send right away, with no approval. Each chat shows what it has cost.
             </p>
+            <Balance step="spent" />
           </li>
           <li>
             <strong>Withdraw the rest</strong>
             <p>
               Open <b>Vault</b> to add credits or return what you haven’t used to your wallet.
             </p>
+            <Balance step="back" />
           </li>
         </ol>
       </>
@@ -62,6 +76,7 @@ function HowItWorks({ chat }: { chat: ChatController }) {
           <p>
             Pick a model and write your first message. You can try Starcast with free test credits.
           </p>
+          <Balance step="full" />
         </li>
         <li>
           <strong>Review the cost</strong>
@@ -69,6 +84,7 @@ function HowItWorks({ chat }: { chat: ChatController }) {
             Set aside a budget for the whole chat. You’ll see the most the first reply can cost
             before you send.
           </p>
+          <Balance step="spent" />
         </li>
         <li>
           <strong>Get the rest back</strong>
@@ -76,6 +92,7 @@ function HowItWorks({ chat }: { chat: ChatController }) {
             Each reply shows what you spent. Choose <b>Settle</b> before closing the tab to return
             unused credits to your wallet.
           </p>
+          <Balance step="back" />
         </li>
       </ol>
     </>
