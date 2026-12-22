@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import poseidon2_bn254 as p2
 from mpp_wire import (
+    DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_VOUCHER_CADENCE_TOKENS,
     BoundedRegistry,
     CHANNEL_TIER_OPML_VERIFIED,
@@ -1313,7 +1314,7 @@ class MppStreamRequest(MppPaymentFields):
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
     expected_prior_channel_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
     price_per_token_stroops: Optional[int] = Field(default=None, ge=1, lt=2**127)
-    max_new_tokens: int = Field(default=512, ge=1)
+    max_new_tokens: int = Field(default_factory=lambda: min(DEFAULT_MAX_NEW_TOKENS, _max_new_tokens_cap()), ge=1)
     simulate_fraud: bool = False
     fraud_layer: int = Field(default=29, ge=0, le=1024)
     fraud_row: int = Field(default=412, ge=0, le=65536)

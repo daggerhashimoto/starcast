@@ -367,6 +367,21 @@ test("an offline provider holds back only its own lease, with a countdown", asyn
   assert.equal([...vault.vaults.values()][0].available, 0);
 });
 
+test("a reply never starts on a lease that could expire before a long reply ends", async (t) => {
+  const page = await openVaultApp(t);
+  const { vault } = server.state;
+  await fundWithFirstMessage(page);
+  await advance(page, 200);
+  await ask(page, "Plenty of time left");
+  await received(page, 2);
+  assert.equal(vault.leases.length, 1);
+  await advance(page, 60); // under 10 minutes left
+  await button(await openDrawer(page), "Close panel").click(); // reads the ledger again
+  await ask(page, "Now a long story");
+  await received(page, 3);
+  assert.equal(vault.leases.length, 2);
+});
+
 test("a release from a provider the Coordinator doesn't trust still shows what is held, and until when", async (t) => {
   const page = await openVaultApp(t);
   const { vault } = server.state;

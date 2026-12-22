@@ -690,6 +690,9 @@ def test_tool_calling_context_and_canonical_hash(client: TestClient) -> None:
     info = client.get("/api/mpp/info").json()
     assert info["supports_tools"] is True
     assert info["max_new_tokens_cap"] == 4096
+    assert srv.MppStreamRequest(prompt="hi").max_new_tokens == 4096
+    with patch.dict(os.environ, {"MPP_MAX_NEW_TOKENS_CAP": "300"}):
+        assert srv.MppStreamRequest(prompt="hi").max_new_tokens == 300
     assert info["max_model_len"] == 65536
 
     # Canonical response_hash domain separation: plain UTF-8 text cannot collide with \xffSTARCAST_RESP_V2\x00
