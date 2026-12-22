@@ -45,12 +45,16 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from bedrock_catalog import (
+    BACKEND_OPENAI_RESPONSES,
     BedrockModelCatalog,
     BedrockModelSpec,
     DEFAULT_BEDROCK_REGION,
     UnknownBedrockModelError,
+    ceil_div,
     configured_margin_multiplier,
     load_catalog_from_env,
+    rates_for_prompt,
+    usage_cost_stroops,
 )
 from relay_upstreams import (
     UpstreamRequestError,
@@ -122,6 +126,7 @@ TRACE_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_TRACE_V1\x00"
 # Each model's `max_output_tokens` is the limit that usually applies; this one bounds them all.
 MAX_NEW_TOKENS_CAP = 128_000
 MIN_COMPLETION_HEADROOM = 64
+FINAL_CHARGE_GRACE_SEC = 10.0  # parallel chats may still have their final vouchers in flight
 DEFAULT_MODEL_SLOT = 3
 DEFAULT_BEDROCK_MAX_WORKERS = 32
 _BEDROCK_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -287,6 +292,17 @@ def _price_per_token_stroops(spec: Optional[BedrockModelSpec] = None) -> int:
     if _dynamic_pricing_enabled() and spec is not None:
         return spec.output_price_per_token_stroops(margin_multiplier=configured_margin_multiplier())
     return DEFAULT_FLAT_PRICE_PER_TOKEN_STROOPS
+
+
+def _final_charge_mode() -> str:
+    """Whether replies end with a charge for input and hidden thinking: off, optional or required."""
+    mode = os.environ.get("MPP_FINAL_CHARGE", "").strip().lower() or "off"
+    if mode not in ("off", "optional", "required"):
+        raise ValueError(f"MPP_FINAL_CHARGE must be off, optional or required, not {mode!r}")
+    # A flat price already says what a token costs, so there is no provider cost left to pass on.
+    if _explicit_flat_price_override() is not None or not _dynamic_pricing_enabled():
+        return "off"
+    return mode
 
 
 def _voucher_cadence_tokens() -> int:
@@ -781,7 +797,7 @@ class BedrockRelayRuntime:
             f"providers={','.join(self.catalog.upstream_providers)} | "
             f"region={self.region} | slot={self.model_slot} | models={len(self.catalog.models)} | "
             f"default={self.catalog.default_spec.alias} ({self.catalog.default_spec.bedrock_model_id}) | "
-            f"mock={self.mock_mode} | ed25519={ED25519_BACKEND}",
+            f"final_charge={_final_charge_mode()} | mock={self.mock_mode} | ed25519={ED25519_BACKEND}",
             flush=True,
         )
 
@@ -937,16 +953,38 @@ class MppStreamState:
     pending_voucher_acks: List[Dict[str, Any]] = field(default_factory=list)
     latest_voucher: Optional[Dict[str, Any]] = None
     receipt: Optional[Dict[str, Any]] = None
+    final_charge_units: int = 0  # offered on the receipt and not paid yet
 
 
 MPP_CHANNELS: BoundedRegistry[Tuple[int, str], MppChannelSession] = BoundedRegistry(
     max_entries=int(os.environ.get("MPP_MAX_CHANNELS", str(DEFAULT_MAX_CHANNELS)) or DEFAULT_MAX_CHANNELS),
     can_evict=lambda _k, ch: ch.active_stream_id is None,
 )
+# Client key -> replies whose final charge it still owes. Kept until paid, so it has no time limit.
+UNPAID_FINAL_CHARGES: BoundedRegistry[str, List[MppStreamState]] = BoundedRegistry(
+    max_entries=10_000, ttl_sec=math.inf
+)
+
+
+def _can_forget_stream(stream_id: str, state: MppStreamState) -> bool:
+    # A key that owes a final charge is refused until it pays, and it needs the reply's receipt for that.
+    owes = state.final_charge_units and state.channel.client_ed25519_pk_hex in UNPAID_FINAL_CHARGES
+    return state.channel.active_stream_id != stream_id and not owes
+
+
 MPP_STREAMS: BoundedRegistry[str, MppStreamState] = BoundedRegistry(
     max_entries=int(os.environ.get("MPP_MAX_STREAMS", str(DEFAULT_MAX_STREAMS)) or DEFAULT_MAX_STREAMS),
-    can_evict=lambda sid, st: st.channel.active_stream_id != sid,
+    can_evict=_can_forget_stream,
 )
+
+
+def _unpaid_final_charge(client_pk_hex: str) -> Optional[MppStreamState]:
+    unpaid = [s for s in UNPAID_FINAL_CHARGES.get(client_pk_hex, []) if s.final_charge_units]
+    if unpaid:
+        UNPAID_FINAL_CHARGES[client_pk_hex] = unpaid
+        return unpaid[0]
+    UNPAID_FINAL_CHARGES.pop(client_pk_hex, None)
+    return None
 
 
 def _get_stream(stream_id: str) -> MppStreamState:
@@ -968,6 +1006,7 @@ def _compute_relay_trace_root(
     response_hash: str,
     turn_tokens: int,
     bedrock_usage: Dict[str, Any],
+    final_charge: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Compute a deterministic non-zero 32-byte commitment for a Tier B relay turn."""
     body = json.dumps(
@@ -979,6 +1018,7 @@ def _compute_relay_trace_root(
             "response_hash": response_hash,
             "turn_tokens": turn_tokens,
             "bedrock_usage": bedrock_usage,
+            **({} if final_charge is None else {"final_charge": final_charge}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -1067,6 +1107,7 @@ class MppStreamRequest(MppPaymentFields):
     fraud_delta_q10: int = 0
     voucher_cadence_tokens: int = Field(default=DEFAULT_VOUCHER_CADENCE_TOKENS, ge=1, le=128)
     strict_vouchers: bool = False
+    usage_rates: Optional[Dict[str, Any]] = None  # the published rates the client agrees to pay
     system_prompt: Optional[str] = None
 
 
@@ -1313,6 +1354,7 @@ def _build_402_response(
     cadence_tokens: int,
     max_new_tokens: int,
     error_code: str = "payment_required",
+    **extra: Any,
 ) -> JSONResponse:
     margin = configured_margin_multiplier()
     voucher_version, network_passphrase, net_id, contract_id, _ = _voucher_domain_context()
@@ -1328,6 +1370,7 @@ def _build_402_response(
         content={
             "error": error_code,
             "error_code": error_code,
+            **extra,
             "mpp_challenge": {
                 "protocol": MPP_PROTOCOL_NAME,
                 "voucher_version": voucher_version,
@@ -1358,6 +1401,8 @@ def _build_402_response(
                     "output_price_per_token_stroops": spec.output_price_per_token_stroops(margin),
                     "margin_multiplier": margin,
                 },
+                "final_charge": _final_charge_mode(),
+                "usage_rates": spec.usage_rates(margin),
                 "voucher_cadence_tokens": cadence_tokens,
                 "suggested_deposit_stroops": suggested_deposit,
             },
@@ -1442,6 +1487,7 @@ def mpp_info() -> Dict[str, Any]:
         "weights_root": catalog.weights_root,
         "price_per_token_stroops": default_price,
         "margin_multiplier": margin,
+        "final_charge": _final_charge_mode(),
         "voucher_cadence_tokens": _voucher_cadence_tokens(),
         "max_new_tokens_cap": _max_new_tokens_cap(),
         "max_model_len": default_spec.max_context_tokens,
@@ -1503,6 +1549,7 @@ def list_v1_models() -> Dict[str, Any]:
                     "output_price_per_token_stroops": entry["output_price_per_token_stroops"],
                     "input_usd_per_1m": entry["input_usd_per_1m"],
                     "output_usd_per_1m": entry["output_usd_per_1m"],
+                    "usage_rates": entry["usage_rates"],
                 },
             }
         )
@@ -1666,6 +1713,89 @@ async def mpp_lease_release(req: VaultLeaseReleaseRequest, request: Request) -> 
     return release
 
 
+def _prior_voucher_pays(req: MppStreamRequest, unpaid: MppStreamState) -> bool:
+    """Try the final voucher sent along with a new request, in case its own request got lost."""
+    prior, receipt = req.prior_voucher, unpaid.receipt
+    if prior is None or prior.cumulative_amount_stroops != receipt["cumulative_amount_stroops"]:
+        return False
+    lease = req.vault_lease
+    try:
+        _accept_voucher(
+            unpaid,
+            MppVoucherRequest(
+                **prior.model_dump(),
+                stream_id=receipt["stream_id"],
+                channel_id=req.channel_id,
+                vault_id=lease.vault_id if lease else None,
+                lease_id=lease.lease_id if lease else None,
+            ),
+        )
+    except (HTTPException, VaultError, ValueError):
+        return False
+    return True
+
+
+async def _await_final_charge(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
+    """The reply this key still owes a final charge for, after giving a voucher in flight time to land."""
+    unpaid = _unpaid_final_charge(client_pk_hex)
+    if unpaid is not None and _prior_voucher_pays(req, unpaid):
+        unpaid = _unpaid_final_charge(client_pk_hex)
+    deadline = time.monotonic() + FINAL_CHARGE_GRACE_SEC
+    while unpaid is not None and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+        unpaid = _unpaid_final_charge(client_pk_hex)
+    return unpaid
+
+
+def _input_reserve(
+    usage_rates: Dict[str, Any], messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]
+) -> Tuple[int, int]:
+    """What to set aside for the input, and the output rate that goes with a prompt of that size."""
+    sent = json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
+    reserve_tokens = ceil_div(len(sent.encode("utf-8")), 3)
+    rates, _ = rates_for_prompt(usage_rates, reserve_tokens)
+    input_rate = max(rates["input_stroops_per_1m"], rates["cache_write_stroops_per_1m"])
+    return ceil_div(reserve_tokens * input_rate, 1_000_000), rates["output_stroops_per_1m"]
+
+
+def _final_charge(
+    spec: BedrockModelSpec,
+    usage_rates: Dict[str, Any],
+    usage: Dict[str, Any],
+    *,
+    price: int,
+    streamed_units: int,
+    max_new_tokens: int,
+    affordable_units: int,
+) -> Dict[str, Any]:
+    """Full cost of a finished reply minus what was paid while it streamed, in whole price units."""
+    uncached, cache_read, cache_write = spec.split_input_tokens(
+        usage["input_tokens"], usage["cache_read_input_tokens"], usage["cache_write_input_tokens"]
+    )
+    output = min(max(0, usage["output_tokens"]), max_new_tokens)
+    # OpenAI streams a summary, never the thinking itself. Others stream all of it or none.
+    thinking_is_hidden = spec.backend == BACKEND_OPENAI_RESPONSES or not usage["reasoning_chunks"]
+    billed = {
+        "input_tokens": uncached,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+    }
+    cost = usage_cost_stroops(usage_rates, **billed)
+    units = max(0, min(ceil_div(cost - streamed_units * price, price), affordable_units))
+    return {
+        "units": units,
+        "amount_stroops": units * price,
+        "cost_stroops": cost,
+        "usage": {
+            **billed,
+            "hidden_thinking_tokens": min(usage["reasoning_tokens"], output) if thinking_is_hidden else 0,
+        },
+        "usage_rates": usage_rates,
+        "long_prompt_applied": rates_for_prompt(usage_rates, uncached + cache_read + cache_write)[1],
+    }
+
+
 @app.post("/api/mpp/stream")
 async def mpp_stream(req: MppStreamRequest):
     if not runtime.ready:
@@ -1782,6 +1912,47 @@ async def mpp_stream(req: MppStreamRequest):
 
     pk = _parse_hex_or_400(req.client_ed25519_pk_hex, 32, "client_ed25519_pk_hex")
 
+    final_charge_mode = _final_charge_mode()
+    usage_rates = spec.usage_rates(configured_margin_multiplier())
+    if final_charge_mode == "required" and req.usage_rates is None:
+        return _build_402_response(
+            catalog,
+            spec,
+            price,
+            cadence,
+            req.max_new_tokens,
+            "app_update_required",
+            detail="This relay also charges for input and thinking. Update your Starcast app to use it.",
+        )
+    charges_usage = final_charge_mode != "off" and req.usage_rates is not None
+    if charges_usage and req.usage_rates != usage_rates:
+        return _build_402_response(
+            catalog,
+            spec,
+            price,
+            cadence,
+            req.max_new_tokens,
+            "usage_rates_changed",
+            detail=f"The rates for {spec.alias} changed. Read them again before you continue.",
+        )
+
+    async def refuse_while_unpaid() -> Optional[JSONResponse]:
+        unpaid = await _await_final_charge(req, pk.hex())
+        if unpaid is None:
+            return None
+        amount = unpaid.final_charge_units * unpaid.price_per_token_stroops
+        return _build_402_response(
+            catalog,
+            spec,
+            price,
+            cadence,
+            req.max_new_tokens,
+            "final_charge_unpaid",
+            detail=f"An earlier reply still owes {amount / 10_000_000:.7f} USDC for its input and thinking.",
+            unpaid_stream_id=unpaid.receipt["stream_id"],
+            unpaid_amount_stroops=amount,
+        )
+
     lease_session: Optional[VaultLeaseSession] = None
     if req.vault_lease is not None:
         if price < server_price_floor:
@@ -1792,6 +1963,8 @@ async def mpp_stream(req: MppStreamRequest):
             )
         vault_gate.check_ticket(req.vault_lease)
         ledger = await asyncio.to_thread(vault_gate.check_lease_onchain, req.vault_lease, pk.hex())
+        if (refusal := await refuse_while_unpaid()) is not None:
+            return refusal
         # No await from here until the turn is registered, so two turns cannot share a lease.
         channel = lease_session = vault_gate.admit(
             req.vault_lease,
@@ -1825,6 +1998,8 @@ async def mpp_stream(req: MppStreamRequest):
                         catalog, spec, server_price_floor, cadence, req.max_new_tokens, "payment_required"
                     )
                 raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        if (refusal := await refuse_while_unpaid()) is not None:
+            return refusal
 
         channel = MPP_CHANNELS.get((req.channel_id, pk.hex()))
         is_new_channel = channel is None
@@ -1931,9 +2106,25 @@ async def mpp_stream(req: MppStreamRequest):
                 catalog, spec, price, cadence, req.max_new_tokens, "insufficient_deposit"
             )
 
+    affordable_tokens = remaining_after_candidate // price
+    if charges_usage:
+        input_reserve, output_rate = _input_reserve(usage_rates, messages, tools)
+        affordable_tokens = (remaining_after_candidate - input_reserve) * 1_000_000 // max(
+            price * 1_000_000, output_rate
+        )
+        if affordable_tokens < 1:
+            return _build_402_response(
+                catalog,
+                spec,
+                price,
+                cadence,
+                req.max_new_tokens,
+                "insufficient_deposit" if lease_session is None else "lease_exhausted",
+            )
+
     effective_max_tokens = min(
         req.max_new_tokens,
-        remaining_after_candidate // price,
+        affordable_tokens,
         max_tokens_cap,
         spec.max_output_tokens,
         headroom,
@@ -2077,6 +2268,7 @@ async def mpp_stream(req: MppStreamRequest):
                 "max_new_tokens": effective_max_tokens,
                 "privacy_tier": MPP_PRIVACY_TIER,
                 "simulate_fraud": False,
+                **({"usage_rates": usage_rates} if charges_usage else {}),
             },
         )
 
@@ -2086,16 +2278,18 @@ async def mpp_stream(req: MppStreamRequest):
             "total_tokens": est_prompt_tokens,
             "cache_read_input_tokens": 0,
             "cache_write_input_tokens": 0,
+            "reasoning_tokens": 0,
             "reasoning_chunks": 0,
             "redacted_reasoning_blocks": 0,
         }
         bedrock_stop_reason: Optional[str] = None
         upstream_finish_reason: Optional[str] = None
         stream_error_tuple: Optional[Tuple[str, str]] = None
+        provider_finished = False  # by itself: neither stopped by the buyer nor cut at the limit
 
         try:
             async def iter_deltas() -> AsyncIterator[Tuple[str, Optional[Dict[str, Any]], bool]]:
-                nonlocal bedrock_stop_reason, upstream_finish_reason, stream_error_tuple
+                nonlocal bedrock_stop_reason, upstream_finish_reason, stream_error_tuple, provider_finished
                 emitted = 0
 
                 if runtime.mock_mode:
@@ -2146,8 +2340,13 @@ async def mpp_stream(req: MppStreamRequest):
                         bedrock_stop_reason = "end_turn" if mock_finish == "stop" else "max_tokens"
                         upstream_finish_reason = "stop" if state.stop_requested else mock_finish
 
-                    bedrock_usage["output_tokens"] = emitted
-                    bedrock_usage["total_tokens"] = est_prompt_tokens + emitted
+                    thinking = max(0, int(os.environ.get("MPP_MOCK_HIDDEN_THINKING_TOKENS", "0") or "0"))
+                    bedrock_usage["reasoning_tokens"] = thinking
+                    bedrock_usage["output_tokens"] = emitted + thinking
+                    bedrock_usage["total_tokens"] = est_prompt_tokens + emitted + thinking
+                    provider_finished = not state.stop_requested
+                    if charges_usage:
+                        bedrock_usage["metadata_usage_received"] = True
                     if _prompt_caching_enabled() and spec.supports_prompt_caching:
                         bedrock_usage["cache_read_input_tokens"] = max(0, est_prompt_tokens // 2)
                     return
@@ -2167,16 +2366,26 @@ async def mpp_stream(req: MppStreamRequest):
                             stream_id=stream_id,
                             cancel_event=state.cancel_event,
                         ):
-                            if state.stop_requested or hit_limit_direct:
+                            if emitted >= effective_max_tokens and (
+                                uev.kind == "tool_start"
+                                or (uev.kind in ("reasoning", "text") and uev.text)
+                                or (
+                                    uev.kind == "tool_args"
+                                    and uev.arguments_delta
+                                    and uev.block_key in block_to_tool_idx_direct
+                                )
+                            ):
+                                upstream_finish_reason = "length"
+                                hit_limit_direct = True
+                            if state.stop_requested or (hit_limit_direct and not charges_usage):
                                 state.cancel_event.set()
                                 break
+                            # The provider stops at the same limit. When its usage prices the reply,
+                            # read on for that and drop the rest.
+                            if hit_limit_direct and uev.kind != "usage":
+                                continue
 
                             if uev.kind == "reasoning" and uev.text:
-                                if emitted >= effective_max_tokens:
-                                    upstream_finish_reason = "length"
-                                    hit_limit_direct = True
-                                    state.cancel_event.set()
-                                    break
                                 bedrock_usage["reasoning_chunks"] += 1
                                 emitted += 1
                                 yield uev.text, None, True
@@ -2185,20 +2394,10 @@ async def mpp_stream(req: MppStreamRequest):
                                 bedrock_usage["redacted_reasoning_blocks"] += 1
 
                             elif uev.kind == "text" and uev.text:
-                                if emitted >= effective_max_tokens:
-                                    upstream_finish_reason = "length"
-                                    hit_limit_direct = True
-                                    state.cancel_event.set()
-                                    break
                                 emitted += 1
                                 yield uev.text, None, False
 
                             elif uev.kind == "tool_start":
-                                if emitted >= effective_max_tokens:
-                                    upstream_finish_reason = "length"
-                                    hit_limit_direct = True
-                                    state.cancel_event.set()
-                                    break
                                 tc_idx = next_tool_idx_direct
                                 next_tool_idx_direct += 1
                                 block_to_tool_idx_direct[uev.block_key] = tc_idx
@@ -2221,11 +2420,6 @@ async def mpp_stream(req: MppStreamRequest):
                             elif uev.kind == "tool_args" and uev.arguments_delta:
                                 tc_idx = block_to_tool_idx_direct.get(uev.block_key)
                                 if tc_idx is not None and tc_idx in emitted_tools:
-                                    if emitted >= effective_max_tokens:
-                                        upstream_finish_reason = "length"
-                                        hit_limit_direct = True
-                                        state.cancel_event.set()
-                                        break
                                     tool_has_args_direct[tc_idx] = True
                                     emitted_tools[tc_idx]["function"]["arguments"] += (
                                         uev.arguments_delta
@@ -2250,8 +2444,9 @@ async def mpp_stream(req: MppStreamRequest):
                                     else:
                                         upstream_finish_reason = "length"
                                         hit_limit_direct = True
-                                        state.cancel_event.set()
-                                        break
+                                        if not charges_usage:
+                                            state.cancel_event.set()
+                                            break
 
                             elif uev.kind == "stop":
                                 if uev.raw_stop_reason:
@@ -2278,8 +2473,11 @@ async def mpp_stream(req: MppStreamRequest):
                                     bedrock_usage["cache_write_input_tokens"] = (
                                         uev.cache_write_input_tokens
                                     )
+                                if uev.reasoning_tokens is not None:
+                                    bedrock_usage["reasoning_tokens"] = uev.reasoning_tokens
                                 bedrock_usage["metadata_usage_received"] = True
 
+                        provider_finished = not state.stop_requested
                         # Emit `{}` for any zero-argument tool call that ended without an explicit tool_stop.
                         if not state.stop_requested and not hit_limit_direct:
                             for tc_idx in sorted(emitted_tools.keys()):
@@ -2463,6 +2661,7 @@ async def mpp_stream(req: MppStreamRequest):
                     stream_error_tuple = _classify_bedrock_exception(exc, spec, runtime.region)
                     return
 
+                provider_finished = not (state.stop_requested or hit_limit)
                 if bedrock_usage["output_tokens"] == 0 and emitted > 0:
                     bedrock_usage["output_tokens"] = emitted
                     bedrock_usage["total_tokens"] = bedrock_usage["input_tokens"] + emitted
@@ -2558,6 +2757,30 @@ async def mpp_stream(req: MppStreamRequest):
             bedrock_usage["estimated_cost_stroops"] = estimated_cost_stroops
             bedrock_usage.setdefault("metadata_usage_received", False)
 
+            total = prior + seq
+            spent = prior_amount + seq * price
+            final_charge: Optional[Dict[str, Any]] = None
+            released = lease_session is not None and lease_session.frozen
+            if charges_usage and provider_finished and bedrock_usage["metadata_usage_received"] and not released:
+                final_charge = _final_charge(
+                    spec,
+                    usage_rates,
+                    bedrock_usage,
+                    price=price,
+                    streamed_units=seq,
+                    max_new_tokens=effective_max_tokens,
+                    affordable_units=(channel.deposit_stroops - spent) // price,
+                )
+                final_charge["streamed_cumulative_tokens"] = total
+                final_charge["streamed_cumulative_amount_stroops"] = spent
+                state.final_charge_units = final_charge["units"]
+                total += final_charge["units"]
+                spent += final_charge["amount_stroops"]
+                if lease_session is not None:
+                    lease_session.offered_amount = final_charge["amount_stroops"]
+                if state.final_charge_units:
+                    UNPAID_FINAL_CHARGES[pk.hex()] = [*UNPAID_FINAL_CHARGES.get(pk.hex(), []), state]
+
             response_hash = compute_canonical_response_hash(full_text, tool_calls_list)
             trace_root = _compute_relay_trace_root(
                 region=runtime.region if spec.is_bedrock else "direct",
@@ -2567,13 +2790,12 @@ async def mpp_stream(req: MppStreamRequest):
                 response_hash=response_hash,
                 turn_tokens=seq,
                 bedrock_usage=bedrock_usage,
+                final_charge=final_charge,
             )
 
             for frame in drain_acks():
                 yield frame
 
-            total = prior + seq
-            spent = prior_amount + seq * price
             if lease_session is None:
                 payer_totals = {
                     "channel_cumulative_tokens": total,
@@ -2608,7 +2830,7 @@ async def mpp_stream(req: MppStreamRequest):
                 **turn,
                 "prompt_tokens": reported_prompt_tokens,
                 "turn_tokens": seq,
-                "turn_amount_stroops": seq * price,
+                "turn_amount_stroops": spent - prior_amount,
                 "tokens_streamed": total,
                 **payer_totals,
                 "cumulative_amount_stroops": spent,
@@ -2648,9 +2870,11 @@ async def mpp_stream(req: MppStreamRequest):
                         )
                     ),
                     "estimated_cost_stroops": estimated_cost_stroops,
-                    "billed_stroops": seq * price,
+                    "billed_stroops": spent - prior_amount,
                 },
             }
+            if final_charge is not None:
+                receipt_payload["final_charge"] = final_charge
             if tool_calls_list:
                 receipt_payload["tool_calls"] = tool_calls_list
             state.receipt = receipt_payload
@@ -2674,6 +2898,19 @@ async def mpp_stream(req: MppStreamRequest):
             finally:
                 state.cancel_event.set()
                 channel.active_stream_id = None
+                if charges_usage and "final_charge" not in (state.receipt or {}):
+                    input_cost = spec.estimate_turn_cost_stroops(
+                        input_tokens=est_prompt_tokens,
+                        output_tokens=0,
+                        margin_multiplier=1.0,
+                    )
+                    print(
+                        f"[starcast-bedrock] sid={stream_id} ended early after {state.tokens_streamed} pieces: "
+                        f"{spec.alias} may still bill about ${input_cost / 10_000_000:.4f} for its input, "
+                        "plus any thinking. The buyer paid only for what arrived.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     return TurnResponse(
         _with_keepalive(event_generator(), _sse_keepalive_sec()),
@@ -2687,9 +2924,21 @@ async def mpp_stream(req: MppStreamRequest):
     )
 
 
+@app.post("/api/mpp/receipt")
+async def mpp_receipt(req: MppDisputeBundleRequest) -> Dict[str, Any]:
+    """The receipt of a finished reply, for a client whose connection dropped before it arrived."""
+    state = _get_stream(req.stream_id)
+    if state.receipt is None:
+        raise HTTPException(404, "No receipt for this stream")
+    return state.receipt
+
+
 @app.post("/api/mpp/voucher")
 async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
-    state = _get_stream(req.stream_id)
+    return _accept_voucher(_get_stream(req.stream_id), req)
+
+
+def _accept_voucher(state: MppStreamState, req: MppVoucherRequest) -> Dict[str, Any]:
     if req.is_vault:
         return {"ok": True, **vault_gate.accept_voucher(state, req)}
     channel = state.channel
@@ -2708,7 +2957,9 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     response_hash_bytes = _parse_hex_or_400(req.response_hash_hex, 32, "response_hash_hex")
     sig_bytes = _parse_hex_or_400(req.client_sig_hex, 64, "client_sig_hex")
 
-    if req.cumulative_tokens > channel.cumulative_tokens_delivered:
+    is_final = (trace_root_bytes != _ZERO_HASH_32) or (response_hash_bytes != _ZERO_HASH_32)
+    offered_tokens = state.final_charge_units if is_final else 0
+    if req.cumulative_tokens > channel.cumulative_tokens_delivered + offered_tokens:
         raise HTTPException(400, "Voucher exceeds delivered tokens")
     if req.cumulative_amount_stroops > channel.deposit_stroops:
         raise HTTPException(
@@ -2721,7 +2972,6 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
             detail="cumulative_amount_stroops must equal cumulative_tokens * price_per_token_stroops",
         )
 
-    is_final = (trace_root_bytes != _ZERO_HASH_32) or (response_hash_bytes != _ZERO_HASH_32)
     if is_final:
         if state.receipt is None:
             raise HTTPException(
@@ -2743,7 +2993,10 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
                 status_code=400,
                 detail="Final voucher response_hash_hex does not match turn receipt",
             )
-        if req.cumulative_tokens != int(state.receipt.get("channel_cumulative_tokens", -1)):
+        # With a final charge the client may decline it and pay only for what was streamed.
+        full_tokens = int(state.receipt.get("channel_cumulative_tokens", -1))
+        declined_tokens = (state.receipt.get("final_charge") or {}).get("streamed_cumulative_tokens")
+        if req.cumulative_tokens not in (full_tokens, declined_tokens):
             raise HTTPException(
                 status_code=400,
                 detail="Final voucher cumulative_tokens does not match turn receipt",
@@ -2791,6 +3044,9 @@ async def mpp_voucher(req: MppVoucherRequest) -> Dict[str, Any]:
     ):
         raise HTTPException(400, "Cumulative tokens/amount must be non-decreasing")
 
+    if is_final and req.cumulative_tokens == full_tokens:
+        channel.cumulative_tokens_delivered += state.final_charge_units
+        state.final_charge_units = 0
     channel.last_voucher_seq = req.voucher_seq
     channel.last_voucher_tokens = req.cumulative_tokens
     channel.last_voucher_amount = req.cumulative_amount_stroops

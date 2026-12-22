@@ -93,6 +93,41 @@ def usd_per_1m_to_stroops_per_token(
     return max(1, int(units.to_integral_value(rounding=ROUND_CEILING)))
 
 
+def _stroops_per_1m(usd_per_1m: float, multiplier: float, margin: float) -> int:
+    units = Decimal(str(usd_per_1m)) * Decimal(str(multiplier)) * Decimal(str(margin)) * Decimal(UNITS_PER_USD)
+    return int(units.to_integral_value(rounding=ROUND_CEILING))
+
+
+def ceil_div(numerator: int, denominator: int) -> int:
+    return -(-numerator // denominator)
+
+
+def rates_for_prompt(usage_rates: Dict[str, Any], prompt_tokens: int) -> Tuple[Dict[str, Any], bool]:
+    """The rates that apply to the whole request, and whether they are the long-prompt ones."""
+    long_prompt = usage_rates["long_prompt"]
+    is_long = long_prompt is not None and prompt_tokens > long_prompt["over_tokens"]
+    return (long_prompt if is_long else usage_rates), is_long
+
+
+def usage_cost_stroops(
+    usage_rates: Dict[str, Any],
+    *,
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    output_tokens: int,
+) -> int:
+    """Cost of one reply in USDC units (docs/SPEC.md, "Final charge"). The input counts must not overlap."""
+    rates, _ = rates_for_prompt(usage_rates, input_tokens + cache_read_tokens + cache_write_tokens)
+    return ceil_div(
+        input_tokens * rates["input_stroops_per_1m"]
+        + cache_read_tokens * rates["cache_read_stroops_per_1m"]
+        + cache_write_tokens * rates["cache_write_stroops_per_1m"]
+        + output_tokens * rates["output_stroops_per_1m"],
+        1_000_000,
+    )
+
+
 class UnknownBedrockModelError(ValueError):
     """Raised when a requested model is not present in the gateway allowlist."""
 
@@ -189,22 +224,42 @@ class BedrockModelSpec:
         margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
     ) -> int:
         """Compute the total USDC units (1e-7 USD) for one turn from the usage its provider reported."""
-        margin = margin_multiplier if (math.isfinite(margin_multiplier) and margin_multiplier >= 1.0) else DEFAULT_MARGIN_MULTIPLIER
         in_tok, cr_tok, cw_tok = self.split_input_tokens(input_tokens, cache_read_tokens, cache_write_tokens)
-        input_usd_millionths = (
-            Decimal(in_tok) * Decimal(str(self.input_usd_per_1m))
-            + Decimal(cr_tok) * Decimal(str(self.effective_cache_read_usd_per_1m))
-            + Decimal(cw_tok) * Decimal(str(self.effective_cache_write_usd_per_1m))
+        return usage_cost_stroops(
+            self.usage_rates(margin_multiplier),
+            input_tokens=in_tok,
+            cache_read_tokens=cr_tok,
+            cache_write_tokens=cw_tok,
+            output_tokens=max(0, int(output_tokens)),
         )
-        output_usd_millionths = Decimal(max(0, int(output_tokens))) * Decimal(str(self.output_usd_per_1m))
-        if self.is_long_prompt(in_tok + cr_tok + cw_tok):
-            input_usd_millionths *= Decimal(str(self.long_prompt_input_multiplier))
-            output_usd_millionths *= Decimal(str(self.long_prompt_output_multiplier))
-        total_usd_millionths = input_usd_millionths + output_usd_millionths
-        if total_usd_millionths <= 0:
-            return 0
-        units = total_usd_millionths * Decimal(str(margin)) * Decimal(UNITS_PER_USD) / Decimal(1_000_000)
-        return max(1, int(units.to_integral_value(rounding=ROUND_CEILING)))
+
+    def usage_rates(self, margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER) -> Dict[str, Any]:
+        """USDC units per million tokens, margin included. Integers, so every client computes the same bill."""
+        margin = margin_multiplier if (math.isfinite(margin_multiplier) and margin_multiplier >= 1.0) else DEFAULT_MARGIN_MULTIPLIER
+
+        def tier(input_multiplier: float, output_multiplier: float) -> Dict[str, int]:
+            return {
+                "input_stroops_per_1m": _stroops_per_1m(self.input_usd_per_1m, input_multiplier, margin),
+                "cache_read_stroops_per_1m": _stroops_per_1m(
+                    self.effective_cache_read_usd_per_1m, input_multiplier, margin
+                ),
+                "cache_write_stroops_per_1m": _stroops_per_1m(
+                    self.effective_cache_write_usd_per_1m, input_multiplier, margin
+                ),
+                "output_stroops_per_1m": _stroops_per_1m(self.output_usd_per_1m, output_multiplier, margin),
+            }
+
+        return {
+            **tier(1.0, 1.0),
+            "long_prompt": (
+                {
+                    "over_tokens": self.long_prompt_over_tokens,
+                    **tier(self.long_prompt_input_multiplier, self.long_prompt_output_multiplier),
+                }
+                if self.long_prompt_over_tokens is not None
+                else None
+            ),
+        }
 
     def to_public_dict(
         self,
@@ -243,6 +298,7 @@ class BedrockModelSpec:
             "output_usd_per_1m": self.output_usd_per_1m,
             "cache_read_usd_per_1m": self.effective_cache_read_usd_per_1m if self.supports_prompt_caching else None,
             "cache_write_usd_per_1m": self.effective_cache_write_usd_per_1m if self.supports_prompt_caching else None,
+            "usage_rates": self.usage_rates(margin_multiplier),
             "long_prompt": (
                 {
                     "over_tokens": self.long_prompt_over_tokens,
