@@ -20,6 +20,7 @@ import type {
   MppStreamReceiptEvent,
   MppStreamTokenEvent,
   MppVoucherAckEvent,
+  UsageRates,
 } from "../types/soroban";
 
 export class ContextLengthError extends Error {
@@ -92,6 +93,8 @@ export class StreamRejected extends Error {
     readonly status: number,
     readonly code: string,
     readonly challenge?: Partial<Mpp402Challenge>,
+    /** With `final_charge_unpaid`: what is owed, and for which reply if the host said. */
+    readonly unpaid?: { streamId?: string; amount?: number },
   ) {
     super(message);
     this.name = "StreamRejected";
@@ -358,6 +361,24 @@ export function signMppVoucher(
     preimageHex: bytesToHex(preimage),
     clientSigHex: bytesToHex(sig),
     voucherVersion: version,
+  };
+}
+
+/**
+ * Headers that prove the channel's voucher key. A relay takes a channel request that agrees to a
+ * final charge only with them, because channel ids and client keys are public.
+ */
+export function signChannelStatusHeaders(key: Keypair, channelId: bigint): Record<string, string> {
+  const signedAt = Math.floor(Date.now() / 1000);
+  const preimage = new Uint8Array(32);
+  preimage.set(asciiEncoder.encode("BTSR_MPP_STATUS1"));
+  const numbers = new DataView(preimage.buffer);
+  numbers.setBigUint64(16, channelId);
+  numbers.setBigUint64(24, BigInt(signedAt));
+  return {
+    "x-mpp-client-pk": getKeypairEd25519PkHex(key),
+    "x-mpp-timestamp": String(signedAt),
+    "x-mpp-signature": bytesToHex(key.sign(preimage)),
   };
 }
 
@@ -647,6 +668,7 @@ export async function fetchRelayModels(
           supports_reasoning_effort?: boolean;
           price_per_token_stroops?: number;
           verification_mode?: string;
+          usage_rates?: unknown;
         };
       }>;
     };
@@ -669,6 +691,7 @@ export async function fetchRelayModels(
         supports_reasoning_effort: sc?.supports_reasoning_effort,
         price_per_token_stroops: sc?.price_per_token_stroops,
         verification_mode: sc?.verification_mode,
+        usage_rates: sc?.usage_rates,
       });
     }
     return out;
@@ -906,6 +929,10 @@ export interface StreamMppInferenceParams {
   fraudRow: number;
   fraudDeltaQ10: number;
   reasoningEffort?: "low" | "medium" | "high" | "max";
+  /** Agrees to a relay's final charge at these rates. */
+  usageRates?: UsageRates;
+  /** A channel's voucher key, which signs a request that agrees to a charge. */
+  channelKey?: Keypair;
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
@@ -941,6 +968,31 @@ function parseSseFrame(rawFrame: string): { event: string; data: string } | null
   return { event: eventName, data: dataLines.join("\n") };
 }
 
+/** The receipt of a finished reply, or null when the host has none to give. */
+export async function fetchMppReceipt(
+  workerUrl: string,
+  streamId: string,
+  timeoutMs = 8_000,
+): Promise<MppStreamReceiptEvent | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${cleanBaseUrl(workerUrl)}/api/mpp/receipt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stream_id: streamId }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const receipt = (await res.json()) as MppStreamReceiptEvent | null;
+    return receipt?.stream_id === streamId ? receipt : null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 /**
  * Streams live Qwen3 SSE tokens over `POST /api/mpp/stream`,
  * handling arbitrary chunk boundaries cleanly via `ReadableStream`.
@@ -950,6 +1002,7 @@ export async function streamMppInference(
 ): Promise<{
   meta: MppStreamMetaEvent | null;
   receipt: MppStreamReceiptEvent | null;
+  fetched: boolean;
 }> {
   const base = cleanBaseUrl(params.workerUrl);
   const idleMs = params.idleTimeoutMs ?? 90_000;
@@ -979,6 +1032,9 @@ export async function streamMppInference(
       headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
+        ...(params.usageRates && !params.vault && params.channelKey
+          ? signChannelStatusHeaders(params.channelKey, params.channelId!)
+          : {}),
       },
       body: JSON.stringify({
         ...(params.model ? { model: params.model } : {}),
@@ -1006,6 +1062,7 @@ export async function streamMppInference(
         fraud_row: params.fraudRow,
         fraud_delta_q10: params.fraudDeltaQ10,
         ...(params.reasoningEffort ? { reasoning_effort: params.reasoningEffort } : {}),
+        ...(params.usageRates ? { usage_rates: params.usageRates } : {}),
       }),
       signal: controller.signal,
     });
@@ -1029,6 +1086,7 @@ export async function streamMppInference(
     let promptTokens: number | undefined;
     let maxModelLen: number | undefined;
     let challenge: Partial<Mpp402Challenge> | undefined;
+    let unpaid: { streamId?: string; amount?: number } | undefined;
     try {
       const json = (await res.json()) as {
         detail?: string;
@@ -1037,7 +1095,10 @@ export async function streamMppInference(
         prompt_tokens?: number;
         max_model_len?: number;
         mpp_challenge?: Partial<Mpp402Challenge>;
+        unpaid_stream_id?: string;
+        unpaid_amount_stroops?: number;
       };
+      unpaid = { streamId: json.unpaid_stream_id, amount: json.unpaid_amount_stroops };
       challenge = json.mpp_challenge;
       detail = json.detail ?? json.error ?? detail;
       errorCode = json.error_code ?? json.error;
@@ -1055,6 +1116,7 @@ export async function streamMppInference(
       res.status,
       errorCode ?? "",
       challenge,
+      unpaid,
     );
   }
 
@@ -1069,6 +1131,20 @@ export async function streamMppInference(
   let buffer = "";
   let finalMeta: MppStreamMetaEvent | null = null;
   let finalReceipt: MppStreamReceiptEvent | null = null;
+  // Set when the stream itself failed, never when one of the caller's checks did.
+  let broken = false;
+  let trailing = false;
+  // The receipt came from asking for it, so it may count pieces that never arrived.
+  let fetched = false;
+  // A charge is due only with its receipt, so ask once for one that got lost.
+  const lostReceipt = async () => {
+    const streamId = finalMeta?.stream_id;
+    if (!params.usageRates || !streamId || params.signal?.aborted) return null;
+    const receipt = finalReceipt ?? (await fetchMppReceipt(base, streamId));
+    if (params.signal?.aborted) return null;
+    fetched = !finalReceipt && !!receipt;
+    return receipt;
+  };
 
   const dispatchFrame = (rawFrame: string) => {
     const parsed = parseSseFrame(rawFrame);
@@ -1077,6 +1153,7 @@ export async function streamMppInference(
     try {
       payload = JSON.parse(parsed.data);
     } catch {
+      broken ||= trailing;
       throw new Error("Malformed MPP stream frame.");
     }
 
@@ -1102,6 +1179,7 @@ export async function streamMppInference(
       if (errObj.error === "context_length_exceeded") {
         throw new ContextLengthError(detail);
       }
+      broken = true;
       throw new Error(detail);
     }
   };
@@ -1109,7 +1187,10 @@ export async function streamMppInference(
   try {
     while (true) {
       resetIdle();
-      const { value, done } = await reader.read();
+      const { value, done } = await reader.read().catch((error: unknown) => {
+        broken = true;
+        throw error;
+      });
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
@@ -1128,10 +1209,13 @@ export async function streamMppInference(
     // Flush any remaining decoded bytes and trailing frame
     buffer += decoder.decode();
     if (buffer.trim().length > 0) {
+      trailing = true;
       dispatchFrame(buffer);
     }
   } catch (error) {
     await reader.cancel().catch(() => undefined);
+    const receipt = broken ? await lostReceipt() : null;
+    if (receipt) return { meta: finalMeta, receipt, fetched };
     if (timedOut) {
       throw new Error("The stream stalled waiting for tokens. Retry or settle the channel.");
     }
@@ -1145,5 +1229,6 @@ export async function streamMppInference(
     reader.releaseLock();
   }
 
-  return { meta: finalMeta, receipt: finalReceipt };
+  const receipt = finalReceipt ?? (await lostReceipt());
+  return { meta: finalMeta, receipt, fetched };
 }

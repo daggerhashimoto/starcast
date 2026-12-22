@@ -3,7 +3,19 @@ import type {
   MppChatMessage,
   MppStreamReceiptEvent,
   OpmlModelConfig,
+  UsageRates,
 } from "../types/soroban";
+import {
+  declinedReceipt,
+  fairCount,
+  judgeFinalCharge,
+  MISCOUNT,
+  replyRoom,
+  sameRates,
+  sentBytes,
+  stopPaying,
+  type OwnNumbers,
+} from "./finalCharge";
 import {
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
@@ -56,7 +68,12 @@ export async function signVaultVoucher(
 
 function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number) {
   let pending = Promise.resolve();
-  function enqueue(streamId: string, amount: bigint, receipt?: MppStreamReceiptEvent) {
+  function enqueue(
+    streamId: string,
+    amount: bigint,
+    receipt?: MppStreamReceiptEvent,
+    paysCharge?: boolean,
+  ) {
     const signed = signVaultVoucher(handle, {
       streamId,
       modelSlot,
@@ -66,6 +83,8 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
     });
     const delivery = pending.then(async () => {
       const voucher = await signed;
+      // The provider takes no more requests until this arrives, so the next one hands it over again.
+      if (paysCharge) handle.save({ final: voucher, unsentCharge: true });
       const { vaultId, leaseId } = handle.current();
       const ack = await postMppVoucher(workerUrl, {
         stream_id: streamId,
@@ -88,7 +107,8 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
         ack.is_final_settlement_voucher !== !!receipt
       )
         throw new Error("Gateway returned a mismatched voucher acknowledgement.");
-      if (receipt) handle.save({ final: voucher, renew: !!ack.lease_renew_suggested });
+      if (receipt)
+        handle.save({ final: voucher, renew: !!ack.lease_renew_suggested, unsentCharge: false });
       return voucher;
     });
     // A later cumulative voucher supersedes a failed interim delivery.
@@ -101,6 +121,21 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
   return { enqueue, drain: () => pending };
 }
 
+/** Signs for a reply that broke off earlier, on the lease that paid for it. */
+export function payLeaseReply(
+  handle: LeaseHandle,
+  workerUrl: string,
+  modelSlot: number,
+  reply: { streamId: string; total: bigint; receipt: MppStreamReceiptEvent; units: number },
+) {
+  return leaseVouchers(handle, workerUrl, modelSlot).enqueue(
+    reply.streamId,
+    reply.total,
+    reply.receipt,
+    reply.units > 0,
+  );
+}
+
 interface VaultTurnParams {
   handle: LeaseHandle;
   config: ContractConfig;
@@ -111,6 +146,8 @@ interface VaultTurnParams {
   price: bigint;
   settings: TurnSettings;
   messages: MppChatMessage[];
+  /** Agrees to a relay's final charge. Already checked against `price`. */
+  usageRates?: UsageRates;
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
   status: (message: string) => void;
@@ -125,9 +162,18 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   const relay = tier === "UnverifiedRelay";
   const prior = lease.spent;
   const fraud = !relay && settings.fraud;
-  const affordable = (lease.cap - prior) / price;
+  const rates = relay ? params.usageRates : undefined;
+  const bytes = sentBytes(messages);
+  const affordable = rates
+    ? replyRoom(rates, bytes, lease.cap - prior, price)
+    : (lease.cap - prior) / price;
   const limit = BigInt(settings.maxTokens) < affordable ? settings.maxTokens : Number(affordable);
-  if (limit < 1) throw new Error("This lease can’t cover another token.");
+  if (limit < 1)
+    throw new Error(
+      rates
+        ? "This lease can’t cover the input and another token."
+        : "This lease can’t cover another token.",
+    );
   const queue = leaseVouchers(handle, workerUrl, model.modelSlot);
   const acc = new StreamTextAccumulator();
   const turn: ChatTurn = {
@@ -153,8 +199,13 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   };
   const amountAfter = (tokens: number) => prior + BigInt(tokens) * price;
   let opened = false;
+  // Set from `meta`: the rates the host took on, and the reply limit it set.
+  let agreed: UsageRates | undefined;
+  let replyLimit = limit;
+  // A final charge has been signed for.
+  let owed = false;
   try {
-    const { meta, receipt } = await streamMppInference({
+    const { meta, receipt, fetched } = await streamMppInference({
       workerUrl,
       messages,
       model: params.relayModelId,
@@ -186,6 +237,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         relay && settings.reasoningEffort && settings.reasoningEffort !== "auto"
           ? settings.reasoningEffort
           : undefined,
+      usageRates: rates,
       signal: params.signal,
       onMeta(m) {
         opened = true;
@@ -206,7 +258,28 @@ export async function streamVaultTurn(params: VaultTurnParams) {
           m.max_new_tokens > limit
         )
           throw new Error("Gateway returned inconsistent lease metadata. No voucher signed.");
+        if (rates && m.usage_rates != null) {
+          if (!sameRates(m.usage_rates, rates))
+            throw new Error("Gateway changed the usage rates. No voucher signed.");
+          agreed = rates;
+        }
+        if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
         turn.streamId = m.stream_id;
+        // Written down now: should the reply break off, its charge is checked against this.
+        if (agreed)
+          turn.open = {
+            streamId: m.stream_id,
+            rates: agreed,
+            price,
+            bytes,
+            maxNewTokens: replyLimit,
+            priorAmount: prior,
+            limit: lease.cap,
+            vaultContractId: handle.domain.vaultContractId,
+            modelSlot: m.model_slot,
+            weightsRoot: m.weights_root,
+            text: "",
+          };
         turn.cadence = m.voucher_cadence_tokens;
         update({ ...turn });
         status(`Streaming · signing every ${turn.cadence} tokens`);
@@ -223,6 +296,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         )
           throw new Error("Unexpected token counter or price. Voucher signing stopped.");
         acc.push(frame.token_text, frame.in_think, frame.elapsed_ms);
+        if (turn.open) turn.open = { ...turn.open, text: acc.fullText };
         const view = acc.snapshot();
         turn.thinking = view.thinking;
         turn.answer = view.answer;
@@ -236,16 +310,29 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         } else handle.meter(amount);
       },
     });
-    const amount = amountAfter(turn.tokens);
+    const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
+    if (fetched && meta && receipt && !fairCount(receipt, arrived)) {
+      handle.retire();
+      stopPaying(MISCOUNT, workerUrl, provider);
+      throw new Error(`${MISCOUNT} Nothing was signed for it.`);
+    }
+    // A fetched receipt may count pieces that never arrived. Kept only once all of it checks out.
+    const tokens = fetched && receipt ? receipt.turn_tokens : turn.tokens;
+    const amount = amountAfter(tokens);
+    // With a final charge, the receipt's totals are judged below instead. One of no units asks
+    // for nothing: the pieces that arrived already covered the cost.
+    const charged = receipt?.final_charge != null && !(rates && receipt.final_charge.units === 0);
     if (
       !meta ||
       !receipt ||
       receipt.stream_id !== turn.streamId ||
       receipt.vault_id !== Number(vaultId) ||
       receipt.lease_id !== Number(leaseId) ||
-      receipt.turn_tokens !== turn.tokens ||
-      BigInt(receipt.turn_amount_stroops) !== BigInt(turn.tokens) * price ||
-      BigInt(receipt.cumulative_amount_stroops) !== amount ||
+      receipt.turn_tokens !== tokens ||
+      amount > lease.cap ||
+      (!charged &&
+        (BigInt(receipt.turn_amount_stroops) !== BigInt(tokens) * price ||
+          BigInt(receipt.cumulative_amount_stroops) !== amount)) ||
       Boolean(receipt.bait_and_switch_tampered) !== fraud ||
       (fraud &&
         (receipt.tampered_layer !== settings.layer || receipt.tampered_row !== settings.row)) ||
@@ -255,14 +342,35 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       receipt.layer_hashes.length !== (relay ? 0 : model.numLayers) ||
       !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
       receipt.trace_root === ZERO_HASH_32_HEX ||
-      receipt.full_text !== acc.fullText.trim() ||
+      (!fetched && receipt.full_text !== acc.fullText.trim()) ||
       receipt.response_hash !== (await sha256Hex(receipt.full_text))
     )
       throw new Error("Incomplete or inconsistent turn receipt. Final voucher withheld.");
+    turn.tokens = tokens;
+    const own: OwnNumbers = {
+      relay,
+      rates: agreed,
+      price,
+      bytes,
+      maxNewTokens: replyLimit,
+      streamed: turn.tokens,
+      priorAmount: prior,
+      limit: lease.cap,
+    };
+    const verdict = charged ? judgeFinalCharge(receipt, own) : undefined;
+    const units = verdict?.pay ? verdict.units : 0;
+    const declined = verdict && !verdict.pay ? verdict.reason : undefined;
+    if (declined) {
+      handle.retire();
+      stopPaying(declined, workerUrl, provider);
+    }
+    const kept = declined ? declinedReceipt(receipt, own) : receipt;
+    const total = amount + BigInt(units) * price;
     const finalOut = acc.finalize(receipt);
     const finalizedTurn: ChatTurn = {
       ...turn,
-      receipt,
+      ...(verdict ? { charge: { units, declined } } : {}),
+      receipt: kept,
       thinking: finalOut.thinking || undefined,
       thinkingMs: finalOut.thinkingMs,
       isThinking: false,
@@ -270,18 +378,24 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       rate: receipt.tok_per_sec,
     };
     update(finalizedTurn);
-    if (amount === 0n) return; // Nothing was billed on this lease, so there is nothing to sign.
+    if (total === 0n) {
+      update({ ...finalizedTurn, open: undefined });
+      return; // Nothing is payable on this lease, so there is nothing to sign.
+    }
     status("Confirming the reply voucher…");
-    const voucher = await queue.enqueue(turn.streamId, amount, receipt);
+    owed = units > 0;
+    const voucher = await queue.enqueue(turn.streamId, total, kept, owed);
     update({
       ...finalizedTurn,
+      open: undefined,
       payment: { ...turn.payment!, lease: ticket, voucher },
     });
     // A later honest voucher would let the provider claim around this mismatch.
     if (fraud) handle.retire();
   } catch (error) {
     // Once a turn has opened, the provider's total for this lease may differ from ours.
-    if (opened || rejectsLease(error)) handle.retire();
+    // A signed charge keeps the lease: only a request on it can deliver that voucher again.
+    if (!owed && (opened || rejectsLease(error))) handle.retire();
     if (error instanceof StreamRejected && !needsNewLease(error)) {
       const quoted =
         error.challenge?.price_per_token_stroops ??

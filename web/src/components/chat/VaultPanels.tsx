@@ -13,6 +13,7 @@ import type { LeaseRow, VaultController } from "../../lib/useVault";
 import type { ChannelTier, WalletState } from "../../types/soroban";
 import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet } from "../Controls";
 import { Icon } from "../Icon";
+import { FinalChargeBill } from "./FinalChargeBill";
 import { LayerTrace } from "./LayerTrace";
 import type { Navigation } from "./navigation";
 import "../../styles/vault.css";
@@ -585,10 +586,13 @@ export function VaultReceipt({
           {usdc(receipt.turn_amount_stroops)} <small>USDC</small>
         </h3>
         <p>
-          {turn.tokens} tokens at {usdc(payment.price)} USDC each{receipt.stopped ? " · Stopped" : ""}{" "}
-          · {model}
+          {turn.charge?.units
+            ? `${turn.tokens} streamed tokens plus a final charge`
+            : `${turn.tokens} tokens at ${usdc(payment.price)} USDC each`}
+          {receipt.stopped ? " · Stopped" : ""} · <span className="sc-whole">{model}</span>
         </p>
       </div>
+      <FinalChargeBill turn={turn} price={payment.price} unit="USDC" meter={usdc} />
       <section className="sc-track">
         <div className="sc-split">
           <strong>{relay ? "Relay commitment" : "Model trace"}</strong>

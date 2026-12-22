@@ -308,7 +308,9 @@ function Conversation({
                     {streaming
                       ? "Waiting for the first token…"
                       : turn.receipt
-                        ? "No text delivered."
+                        ? turn.charge?.units
+                          ? "No visible text. The receipt lists what the provider billed."
+                          : "No text delivered."
                         : "Connection interrupted."}
                   </p>
                 )}
@@ -326,6 +328,15 @@ function Conversation({
                       )}
                       <TurnMeter turn={turn} chat={chat} nav={nav} />
                     </div>
+                    {turn.charge?.declined && (
+                      <div className="sc-tamper sc-declined" role="alert">
+                        <Icon name="attention" size={18} />
+                        <span>
+                          Final charge not paid. {turn.charge.declined} Starcast won’t pay this host
+                          again in this tab.
+                        </span>
+                      </div>
+                    )}
                     {turn.receipt?.bait_and_switch_tampered && (
                       <div className="sc-tamper">
                         <Icon name="disputedRow" size={18} />

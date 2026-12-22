@@ -5,6 +5,7 @@ import type { ChatController } from "../../lib/useChats";
 import type { MppSignedVoucher } from "../../types/soroban";
 import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
 import { Icon } from "../Icon";
+import { FinalChargeBill } from "./FinalChargeBill";
 import { LayerTrace } from "./LayerTrace";
 import type { Navigation } from "./navigation";
 
@@ -54,8 +55,9 @@ function Hash({ label, value }: { label: string; value: string }) {
 
 export function ReplyReceipt({ chat, nav }: Props) {
   const { turns, vouchers, channel } = chat.current;
-  const r = turns.find((t) => t.streamId === nav.receiptStream)?.receipt;
-  if (!r || !channel) return null;
+  const turn = turns.find((t) => t.streamId === nav.receiptStream);
+  const r = turn?.receipt;
+  if (!turn || !r || !channel) return null;
   const final = vouchers
     .slice()
     .reverse()
@@ -85,9 +87,13 @@ export function ReplyReceipt({ chat, nav }: Props) {
           {chat.money.meter(r.turn_amount_stroops)} <small>{chat.money.unit}</small>
         </h3>
         <p>
-          {r.turn_tokens} tokens at {chat.money.meter(chat.price)} {chat.money.unit} each{r.stopped ? " · Stopped" : ""}
+          {turn.charge?.units
+            ? `${r.turn_tokens} streamed tokens plus a final charge`
+            : `${r.turn_tokens} tokens at ${chat.money.meter(chat.price)} ${chat.money.unit} each`}
+          {r.stopped ? " · Stopped" : ""}
         </p>
       </div>
+      <FinalChargeBill turn={turn} price={channel.price} unit={chat.money.unit} meter={chat.money.meter} />
       <section className="sc-track">
         {isRelay ? (
           <>

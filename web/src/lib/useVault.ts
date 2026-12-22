@@ -75,6 +75,8 @@ export interface VaultLease extends LeaseTicket {
   /** Newest reply voucher that the provider accepted. */
   final?: VaultVoucher;
   renew?: boolean;
+  /** `final` pays a charge and was not acknowledged: the next request has to carry it. */
+  unsentCharge?: boolean;
   /** No new reply may use this lease. */
   retired?: boolean;
   /** The Coordinator has already freed the unspent part. */
@@ -570,6 +572,20 @@ export function useVault(options: Options) {
     };
   }
 
+  /** The lease that paid for an earlier reply, to settle that reply. Only the tab that took it may. */
+  function replyLease(
+    paidBy: { vaultId: bigint; leaseId: bigint; provider: string },
+    contractId: string | undefined,
+  ): LeaseHandle | undefined {
+    const { vaultId, leaseId, provider } = paidBy;
+    const r = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (!r || r.vaultId !== vaultId || r.contractId !== contractId) return;
+    const lease = leasesOf(r).find(
+      (l) => l.tab === tab.current && l.provider === provider && l.leaseId === leaseId,
+    );
+    return lease && handle(r, requireKey(r), lease);
+  }
+
   /**
    * Returns a lease that can pay this provider. Reuses the current one below 80% use,
    * and otherwise asks the Coordinator for the next. Never opens a wallet or sends a transaction.
@@ -578,7 +594,8 @@ export function useVault(options: Options) {
     provider: string,
     tier: ChannelTier,
     providerUrl: string,
-    reply: { price: bigint; tokens: number },
+    /** `reserve` is what a relay sets aside for the input when it can add a final charge. */
+    reply: { price: bigint; tokens: number; reserve?: bigint },
   ): Promise<LeaseHandle> {
     const r = current();
     const key = requireKey(r);
@@ -605,17 +622,26 @@ export function useVault(options: Options) {
       )
       .at(-1);
     const left = usable ? usable.cap - usable.spent : 0n;
+    const reserve = reply.reserve ?? 0n;
+    const oneToken = reserve + reply.price;
     if (
       usable &&
-      !usable.renew &&
-      usable.spent * 100n < usable.cap * 80n &&
-      left >= least(BigInt(reply.tokens) * reply.price, usable.cap / 2n)
+      (usable.unsentCharge
+        ? left >= oneToken
+        : !usable.renew &&
+          usable.spent * 100n < usable.cap * 80n &&
+          left >= least(reserve + BigInt(reply.tokens) * reply.price, reserve + usable.cap / 2n))
     )
       return handle(r, key, usable);
 
     try {
       const { trust, info } = await connect({ vaultId: r.vaultId });
-      let cap = info.defaultLeaseStroops;
+      const largest = info.maxLeaseStroops ?? info.defaultLeaseStroops;
+      let cap = reserve ? least(info.defaultLeaseStroops + reserve, largest) : info.defaultLeaseStroops;
+      if (reserve && cap < oneToken)
+        throw new Error(
+          "This conversation is too long for one vault lease. Start a new chat or choose a cheaper model.",
+        );
       let freedIdle = false;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -657,13 +683,13 @@ export function useVault(options: Options) {
             if ((await Promise.all(idle.map((l) => release(l)))).some(Boolean)) continue;
           }
           const rest = integer(error.body.available_headroom_stroops ?? 0, "available balance");
-          if (rest < reply.price || rest >= cap) throw error;
+          if (rest < oneToken || rest >= cap) throw error;
           cap = rest;
         }
       }
     } catch (error) {
       // The rest of the old lease still pays for a shorter reply.
-      if (usable && left >= reply.price) return handle(r, key, usable);
+      if (usable && left >= oneToken) return handle(r, key, usable);
       if (!(error instanceof VaultServiceError)) connection.current = undefined;
       throw error;
     }
@@ -852,6 +878,7 @@ export function useVault(options: Options) {
     openVault,
     topUpVault,
     ensureHostLease,
+    replyLease,
     withdrawVault,
     requestVaultExit,
     finalizeVaultExit,

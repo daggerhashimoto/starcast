@@ -637,6 +637,60 @@
   justify-content: center;
   min-height: 43px;
 }
+/* A model name moves to the next line whole instead of breaking at its spaces. */
+.sc-whole {
+  display: inline-block;
+}
+/* A long sentence: it wraps beside its icon, not under it. */
+.sc-tamper.sc-declined {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+.sc-declined svg {
+  flex: none;
+}
+.sc-bill {
+  border-top: 1px solid var(--line);
+  padding: 24px 0;
+}
+.sc-bill dl {
+  margin-top: 8px;
+}
+.sc-bill dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+  padding-block: 9px;
+  border-bottom: 1px solid var(--line);
+}
+.sc-bill dl > div:last-child {
+  border: 0;
+}
+.sc-bill dt {
+  min-width: 0;
+  font-size: 13.5px;
+}
+.sc-bill dd {
+  flex: none;
+  text-align: right;
+  font: 400 13px/1.45 var(--mono);
+}
+.sc-bill small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.sc-bill p {
+  font-size: 13.5px;
+  color: var(--secondary);
+  margin-top: 12px;
+  line-height: 1.54;
+}
+.sc-bill .sc-bill-total {
+  font-weight: 620;
+}
 .sc-reply .sc-panel-link {
   font-size: 13.5px;
   color: #bdcac7;
@@ -732,11 +786,12 @@
 .is-chat .sc-reply .sc-ticket {
   margin: 1.5em 0 1.68em;
 }
-.is-chat .sc-reply :is(.sc-track, .sc-verify) {
+.is-chat .sc-reply :is(.sc-track, .sc-verify, .sc-bill) {
   padding-block: 1.68em;
 }
 .is-chat .sc-reply .sc-track p,
-.is-chat .sc-reply .sc-verify p {
+.is-chat .sc-reply .sc-verify p,
+.is-chat .sc-reply .sc-bill p {
   font-size: 0.98em;
 }
 .is-chat .sc-reply .sc-verify .sc-button {
@@ -1424,7 +1479,8 @@
     margin: 13px 0 22px;
   }
   .sc-track,
-  .sc-verify {
+  .sc-verify,
+  .sc-bill {
     padding: 19px 0;
   }
   .sc-track p,

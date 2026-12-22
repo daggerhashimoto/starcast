@@ -425,7 +425,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             </div>
           </div>
-        ) : retry && channel ? (
+        ) : retry && channel && !chat.current.chargeError ? (
           <div className="sc-recovery" role="alert">
             <strong>
               <Icon name="attention" size={16} />
@@ -441,7 +441,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             </button>
           </div>
         ) : (
-          !missing && <ChatError chat={chat} nav={nav} />
+          (!missing || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
         )}
         {!!chat.findings.length && (
           <button
