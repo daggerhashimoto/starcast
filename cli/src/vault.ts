@@ -72,6 +72,7 @@ import {
   openClientWallet,
   preTokenRejection,
   providerMaxNewTokens,
+  refusedOutright,
   toolsUnsupportedError,
   type RecordedTurn,
   type SessionTurnCallbacks,
@@ -1639,7 +1640,27 @@ export class MppVaultSession {
     req.signal?.addEventListener("abort", onAbort, { once: true });
     this.cancelTurns.add(onAbort);
 
+    const openCharge = (streamId: string, replyLimit: number): OpenCharge | null =>
+      usageRates
+        ? {
+            streamId,
+            usageRates,
+            sentBytes,
+            pricePerTokenStroops: String(price),
+            replyLimit,
+            priorTokens: String(priorTokens),
+            priorAmountStroops: String(priorAmount),
+          }
+        : null;
+    // Saved now, as the relay may finish a reply of which nothing arrives here. One that is already
+    // open stays: the relay may be about to ask for it.
+    const unnamed = this.leasesOf(host).some((l) => l.openCharge) ? null : openCharge("", maxNewTokens);
+
     try {
+      if (unnamed) {
+        lease.openCharge = unnamed;
+        this.persist();
+      }
       const { receipt, streamError, recovered } = await streamWithReceiptRecovery(
         host.url,
         {
@@ -1676,15 +1697,7 @@ export class MppVaultSession {
             // A relay starts no reply to a key that owes it, so nothing saved for it is owed now.
             this.forgetCharges(host);
             if (usageRates) {
-              lease.openCharge = {
-                streamId: meta.stream_id,
-                usageRates,
-                sentBytes,
-                pricePerTokenStroops: String(price),
-                replyLimit: Math.min(meta.max_new_tokens ?? maxNewTokens, maxNewTokens),
-                priorTokens: String(priorTokens),
-                priorAmountStroops: String(priorAmount),
-              };
+              lease.openCharge = openCharge(meta.stream_id, Math.min(meta.max_new_tokens ?? maxNewTokens, maxNewTokens));
               lease.arrived = validator;
               this.persistBestEffort();
             }
@@ -1785,6 +1798,7 @@ export class MppVaultSession {
       clearTimeout(voucherDrain);
 
       const cause = state.integrityError ?? err;
+      if (unnamed && lease.openCharge === unnamed && refusedOutright(cause)) this.forgetCharge(lease);
       if (cause instanceof VoucherIntegrityError) {
         // What this reply owes is not to be trusted later either.
         this.forgetCharge(lease);
@@ -1910,16 +1924,40 @@ export class MppVaultSession {
     return this.leasesOf(host).find((l) => l.openCharge)?.openCharge?.streamId;
   }
 
+  /** Leaving the vault: pay what relays are still owed, or they would refuse this wallet's next vault. */
+  private async payOwedCharges(): Promise<void> {
+    for (const lease of [...this.activeLeases.values(), ...this.retiredLeases]) {
+      const streamId = lease.openCharge?.streamId;
+      if (!streamId) continue;
+      try {
+        const host =
+          this.hosts.find((h) => h.url === lease.providerUrl) ??
+          (await connectHost(lease.providerUrl, this.stellar, this.opts, this.log));
+        await this.payOwedCharge(host, streamId);
+      } catch (err) {
+        this.log(`[charge] ${lease.providerUrl} may still be owed for reply ${streamId}: ${errorMessage(err)}`);
+      }
+    }
+  }
+
   /**
    * A relay refuses a key that owes a final charge, as after a stop or a lost last piece. Fetch that
-   * reply's receipt, check it against what was saved when the reply began, and pay it. False if
-   * there is nothing here to check or no charge; throws when only the streamed part may be paid, or
-   * nothing at all.
+   * reply's receipt, check it against what was saved for the reply, and pay it. False if there is
+   * nothing here to check or no charge; throws when only the streamed part may be paid, or nothing
+   * at all.
    */
   private async payOwedCharge(host: VaultHost, streamId: string): Promise<boolean> {
-    const lease = this.leasesOf(host).find((l) => l.openCharge?.streamId === streamId);
-    const open = lease?.openCharge;
-    if (!lease || !open) return false;
+    const leases = this.leasesOf(host);
+    const lease =
+      leases.find((l) => l.openCharge?.streamId === streamId) ?? leases.find((l) => l.openCharge?.streamId === "");
+    if (!lease?.openCharge) return false;
+    const open = (lease.openCharge = { ...lease.openCharge, streamId });
+    if (open.signed) {
+      await postMppVoucher(host.url, this.voucherPayload(lease, streamId, lease.finalVoucher!));
+      this.log(`[charge] Sent the voucher for reply ${streamId} to ${host.url} again.`);
+      this.forgetCharge(lease);
+      return true;
+    }
     const receipt = await fetchMppReceipt(host.url, streamId);
     if (!receipt?.final_charge) return false;
     const validator =
@@ -1992,7 +2030,10 @@ export class MppVaultSession {
     });
     const voucher = { ...unsigned, signatureHex: signVaultPreimage(this.clientKeypair, preimage) };
     lease.voucherSeq = voucher.voucherSeq;
-    if (commitment) lease.finalVoucher = voucher;
+    if (commitment) {
+      lease.finalVoucher = voucher;
+      if (lease.openCharge) lease.openCharge = { ...lease.openCharge, signed: true };
+    }
     this.recordSpend(lease, cumulativeTokens, cumulativeAmountStroops);
     this.persist();
     return voucher;
@@ -2151,6 +2192,7 @@ export class MppVaultSession {
     const account = await this.refreshVault();
     if (account.status === "Exiting") return { unlockLedger: account.exitUnlockLedger, txHash: null };
     const { vaultId } = this.assertActive();
+    await this.payOwedCharges();
     const { value, txHash } = await this.stellar.requestExit({ clientSigner: this.clientKeypair, vaultId });
     this.vaultAccount = value;
     return { unlockLedger: value.exitUnlockLedger, txHash };
@@ -2180,6 +2222,7 @@ export class MppVaultSession {
         await this.settleOpenClaims(account.vaultId);
         account = await this.refreshVault();
       }
+      await this.payOwedCharges();
       const { value, txHash } = await this.stellar.finalizeExit({
         signer: this.clientKeypair,
         vaultId: account.vaultId,

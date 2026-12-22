@@ -694,6 +694,32 @@ def test_stopped_reply_pays_for_what_arrived() -> None:
         assert charged_reply(buyer)["final_charge"]["units"] > 0
 
 
+def test_stop_before_a_tool_call_without_arguments() -> None:
+    """The provider is done, but the relay still owes the buyer the `{}` it adds. A stop then means no charge."""
+    events = [
+        UpstreamStreamEvent(kind="tool_start", block_key=0, tool_id="call_1", tool_name="now", arguments_delta=""),
+        UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="tool_calls"),
+        usage(20, 80, reasoning_tokens=70),
+    ]
+    tool = {"type": "function", "function": {"name": "now", "parameters": {"type": "object", "properties": {}}}}
+    real = brs.format_sse
+
+    def format_sse(event: str, data: Dict[str, Any]) -> str:
+        if stopping and event == "token" and data["seq"] == 1:
+            brs._request_stop(brs.MPP_STREAMS[data["stream_id"]])
+        return real(event, data)
+
+    with relay(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1") as url:
+        for n, stopping in enumerate((True, False), start=1):
+            buyer = ChannelBuyer(url, 900 + n, 100 + n)
+            with provider(*events), patch.object(brs, "format_sse", format_sse):
+                receipt = buyer.chat(
+                    model=SOL, usage_rates=rates(), max_new_tokens=200, price_per_token_stroops=price(), tools=[tool]
+                )
+            assert receipt["stopped"] is stopping, receipt
+            assert ("final_charge" in receipt) is not stopping, receipt
+
+
 TESTS = [
     test_shared_vectors,
     test_every_model_has_rates_that_clients_accept,
@@ -713,6 +739,7 @@ TESTS = [
     test_provider_usage,
     test_thinking_outside_completion_tokens,
     test_stopped_reply_pays_for_what_arrived,
+    test_stop_before_a_tool_call_without_arguments,
 ]
 
 
