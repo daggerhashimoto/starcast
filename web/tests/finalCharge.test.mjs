@@ -1142,6 +1142,7 @@ test("a closed tab's lease is taken as it now stands, not as it was first read",
   });
   await ask(page, "Waiting");
   await until(async () => (await askedLeases(next)).length, "the saved request");
+  const [{ leaseId }] = await askedLeases(next);
   // The relay tells the second tab that this reply is owed, and is slow to say which lease it was.
   const key = server.state.streams[0].client_ed25519_pk_hex;
   server.state.owing.set(key, { stream_id: "fixture-2", full: 9 * FULL, amount: FULL });
@@ -1162,7 +1163,10 @@ test("a closed tab's lease is taken as it now stands, not as it was first read",
   go();
   await settled(2);
   await until(
-    async () => !(await saved(next)).vault.some((row) => row.openCharge || row.asked),
+    async () =>
+      !(await saved(next)).vault.some(
+        (row) => row.leaseId?.$integer === leaseId.$integer && (row.openCharge || row.asked),
+      ),
     "the first tab's last save",
   );
   await page.close();

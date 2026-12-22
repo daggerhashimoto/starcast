@@ -15236,6 +15236,8 @@ async function startRelayTap(target: string) {
     keep: null as number | null,
     /** Let the relay finish the next reply, and lose all of it: not even `meta` arrives. */
     swallow: false,
+    /** Send the next request to the relay twice, and pass on only the second answer. */
+    resend: false,
     noReceiptLookup: false,
     /** Change receipts that are fetched afterwards. */
     lookup: null as ((receipt: any) => void) | null,
@@ -15272,11 +15274,14 @@ async function startRelayTap(target: string) {
       Object.entries(req.headers).filter(([k]) => /^(content-type|accept|authorization|x-.*)$/.test(k)),
     ) as Record<string, string>;
     record.headers = headers;
-    const upstream = await fetch(`${target}${record.path}`, {
-      method: req.method,
-      headers,
-      ...(raw ? { body: raw } : {}),
-    });
+    const forward = () =>
+      fetch(`${target}${record.path}`, { method: req.method, headers, ...(raw ? { body: raw } : {}) });
+    if (paid && state.resend) {
+      state.resend = false;
+      const frame = (await (await forward()).text()).split("\n\n").find((f) => f.startsWith("event: receipt"))!;
+      receipts.push(JSON.parse(frame.slice(frame.indexOf("data: ") + 6)));
+    }
+    const upstream = await forward();
     record.status = upstream.status;
     const type = upstream.headers.get("content-type") ?? "";
     if (!type.startsWith("text/event-stream")) {
@@ -16281,8 +16286,23 @@ async function testChargeOwedForLostReply(): Promise<void> {
     const lost = tap.receipts.at(-1);
     assert.ok((await turn()).finalCharge?.pay);
     assert.deepEqual(tap.streams().map((r) => r.status), [200, 200, 402, 200]);
-    const paid = tap.finalVouchers().find((v) => v.body.stream_id === lost.stream_id)!;
-    assert.deepEqual([paid.body.cumulative_amount_stroops, paid.status], [lost.cumulative_amount_stroops, 200]);
+    const paidInFull = (reply: any) => {
+      const paid = tap.finalVouchers().find((v) => v.body.stream_id === reply.stream_id)!;
+      assert.deepEqual([paid.body.cumulative_amount_stroops, paid.status], [reply.cumulative_amount_stroops, 200]);
+    };
+    paidInFull(lost);
+    // Something on the way sends the request twice, and only the answer to the second copy arrives.
+    tap.state.resend = true;
+    assert.ok((await turn()).finalCharge?.pay);
+    assert.deepEqual(tap.streams().map((r) => r.status).slice(4), [402, 200]);
+    paidInFull(tap.receipts.at(-2));
+    // Without a receipt at first, it is paid with the next request.
+    tap.state.resend = tap.state.noReceiptLookup = true;
+    await assert.rejects(turn(), /cannot be paid/);
+    const waiting = tap.receipts.at(-1);
+    tap.state.noReceiptLookup = false;
+    assert.ok((await turn()).finalCharge?.pay);
+    paidInFull(waiting);
   };
   await withChargingRelay({}, async (tap) => {
     const { session } = await openCharged(tap);
