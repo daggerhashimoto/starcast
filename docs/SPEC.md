@@ -225,7 +225,7 @@ A relay adds the charge only when the provider finished the reply by itself, wit
 
 Thinking that was already streamed is part of both `cost` and `turn_tokens`, so it is not charged twice.
 
-The receipt keeps `turn_tokens` as the streamed units. `turn_amount_stroops` and every cumulative total include the charge. It is itemised in `final_charge`, which the relay's `trace_root` covers:
+The receipt keeps `turn_tokens` as the streamed units. `turn_amount_stroops` and every cumulative total, `tokens_streamed` among them, include the charge. It is itemised in `final_charge`, which the relay's `trace_root` covers:
 
 ```json
 {
@@ -247,7 +247,7 @@ The three input counts never overlap, and `output_tokens` is the count after the
 The client recomputes the charge from its own numbers and pays it only if all of these hold:
 
 1. It sent `usage_rates` to a relay, and `final_charge.usage_rates` equals them.
-2. `input_tokens + cache_read_tokens + cache_write_tokens` is at most the UTF-8 bytes of the messages and tools it sent, plus 1,024.
+2. `input_tokens + cache_read_tokens + cache_write_tokens` is at most the UTF-8 bytes of the messages and tools it sent, as compact JSON, plus 1,024.
 3. `output_tokens` is at most the `max_new_tokens` it asked for, and `hidden_thinking_tokens` is at most `output_tokens`.
 4. `long_prompt_applied` and `cost_stroops` match its own calculation, `units` is at most its own result, and `amount_stroops == units * P`.
 5. The streamed totals match what it counted, the receipt's totals are those plus the charge, and the full total fits the lease or deposit.
@@ -263,7 +263,7 @@ The charge is offered, not delivered. The relay's delivered total (channel statu
 For a receipt with a charge, the relay accepts a final voucher bound to its `trace_root` and `response_hash` for either total:
 
 - **Full total:** the reply is paid.
-- **Streamed total:** the buyer declined. The voucher settles like any other. The client still shows the reply and stops using that host.
+- **Streamed total:** the buyer declined. The voucher settles like any other. The client still shows the reply and stops using that host. On a fresh lease with nothing streamed that total is zero, which no vault voucher can carry, so the client declines by signing nothing.
 
 ### Unpaid charges
 
