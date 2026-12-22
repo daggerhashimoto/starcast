@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { MppDisputeBundle } from "./mpp.js";
 import type { SubmittedTxInfo } from "./stellar.js";
+import type { OpenCharge } from "./stream_validator.js";
 
 /**
  * Durable cross-process state store for Starcast MPP channel sessions:
@@ -197,6 +198,8 @@ export interface PersistedChannelCheckpoint {
   closeOnlyReason?: string | null;
   /** Highest channel total in any voucher we signed, interim ones included. */
   highestSignedTokens?: string;
+  /** A reply whose final charge may still be owed. */
+  openCharge?: OpenCharge | null;
   updatedAtMs: number;
 }
 
@@ -1550,6 +1553,8 @@ export interface PersistedVaultLease {
   retired: boolean;
   /** The Coordinator already returned its unused part to the vault. */
   freed: boolean;
+  /** A reply on this lease whose final charge may still be owed. */
+  openCharge?: OpenCharge | null;
 }
 
 export interface PersistedVaultCheckpoint {
