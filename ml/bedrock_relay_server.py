@@ -30,6 +30,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -135,6 +136,7 @@ FINAL_CHARGE_GRACE_SEC = 10.0  # parallel chats may still have their final vouch
 BROKEN_CONNECTION_GRACE_SEC = 1.0  # a client can ask again before the relay sees that its connection broke
 USAGE_WAIT_SEC = 10.0  # how long a provider may go on past the reply limit before its usage is given up
 HTTP_SLOT_WAIT_SEC = 10.0  # as long as the HTTP client waits for a free connection
+ANSWER_WITHIN_SEC = 40.0  # clients give up on an answer after 45 seconds
 DEFAULT_MODEL_SLOT = 3
 DEFAULT_BEDROCK_MAX_WORKERS = 32
 _BEDROCK_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -167,7 +169,7 @@ def _stop_wait_sec() -> float:
     raw = os.environ.get("MPP_STOP_WAIT_SEC", "30").strip()
     try:
         val = float(raw)
-        return val if val > 0 else 30.0
+        return min(val, ANSWER_WITHIN_SEC) if 0 <= val < math.inf else 30.0
     except ValueError:
         return 30.0
 
@@ -181,6 +183,16 @@ def _sse_keepalive_sec() -> float:
         return 15.0
 
 
+def _log_reply_error(done: "asyncio.Future[str]") -> None:
+    """Log what broke a reply, as its reader may be gone. The message can hold their text, so it stays out."""
+    error = None if done.cancelled() else done.exception()
+    # A client can hang up just as the frames end. asyncio would log that end as a lost error.
+    if error is None or isinstance(error, StopAsyncIteration):
+        return
+    stack = "".join(traceback.format_tb(error.__traceback__))
+    print(f"[starcast-bedrock] A reply broke with {type(error).__name__}\n{stack}", file=sys.stderr, flush=True)
+
+
 async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float) -> AsyncIterator[str]:
     """Send an SSE comment whenever `frames` is silent for `interval_sec`.
 
@@ -192,8 +204,7 @@ async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float
     try:
         while True:
             pending = asyncio.ensure_future(frames.__anext__())
-            # A client can hang up just as the frames end. asyncio would log that end as a lost error.
-            pending.add_done_callback(lambda done: done.cancelled() or done.exception())
+            pending.add_done_callback(_log_reply_error)
             while not (await asyncio.wait({pending}, timeout=interval_sec))[0]:
                 yield ": keepalive\n\n"
             try:
@@ -976,6 +987,7 @@ class MppStreamState:
     pending_voucher_acks: List[Dict[str, Any]] = field(default_factory=list)
     latest_voucher: Optional[Dict[str, Any]] = None
     receipt: Optional[Dict[str, Any]] = None
+    charges_usage: bool = False  # its buyer agreed to a final charge
     final_charge_units: int = 0  # offered on the receipt and not paid yet
     # Set while a reply that ends with a charge is being read. It ends the reply for the buyer only.
     leave: Optional[Callable[[], None]] = None
@@ -1798,26 +1810,48 @@ def _prior_voucher_pays(req: MppStreamRequest, unpaid: MppStreamState) -> bool:
     return True
 
 
-async def _await_final_charge(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
-    """The reply this key still owes a final charge for, after giving a voucher in flight time to land."""
+def _running_reply(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
+    """The reply that occupies the lease or channel of this request."""
     if req.vault_lease is not None:
         payer = vault_gate.leases.get((req.vault_lease.vault_id, req.vault_lease.lease_id, client_pk_hex))
     else:
         payer = MPP_CHANNELS.get((req.channel_id, client_pk_hex))
-    running = MPP_STREAMS.get(payer.active_stream_id) if payer is not None and payer.active_stream_id else None
-    deadline = time.monotonic() + BROKEN_CONNECTION_GRACE_SEC
-    while running is not None and running.leave is not None and not running.left and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-    if closing := CLOSING_REPLIES.get(client_pk_hex):
-        await asyncio.wait(set(closing))
-    unpaid = _unpaid_final_charge(client_pk_hex)
-    if unpaid is not None and _prior_voucher_pays(req, unpaid):
+    return MPP_STREAMS.get(payer.active_stream_id) if payer is not None and payer.active_stream_id else None
+
+
+async def _await_final_charge(
+    req: MppStreamRequest, client_pk_hex: str, answer_by: float
+) -> Optional[MppStreamState]:
+    """The reply this key still owes a final charge for, after giving a voucher in flight time to land."""
+    waited = True
+    while waited:  # another copy of this request can have been let in meanwhile
+        waited = False
+        deadline = min(answer_by, time.monotonic() + BROKEN_CONNECTION_GRACE_SEC)
+        while (
+            (running := _running_reply(req, client_pk_hex)) is not None
+            and running.charges_usage
+            and not running.left
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        billing: Set["asyncio.Task[None]"] = set()
+        if closing := CLOSING_REPLIES.get(client_pk_hex):
+            waited = True
+            _, billing = await asyncio.wait(set(closing), timeout=max(0.0, answer_by - time.monotonic()))
         unpaid = _unpaid_final_charge(client_pk_hex)
-    deadline = time.monotonic() + FINAL_CHARGE_GRACE_SEC
-    while unpaid is not None and not unpaid.reader_gone and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-        unpaid = _unpaid_final_charge(client_pk_hex)
-    return unpaid
+        if unpaid is not None and _prior_voucher_pays(req, unpaid):
+            unpaid = _unpaid_final_charge(client_pk_hex)
+        deadline = min(answer_by, time.monotonic() + FINAL_CHARGE_GRACE_SEC)
+        while unpaid is not None and not unpaid.reader_gone and time.monotonic() < deadline:
+            waited = True
+            await asyncio.sleep(0.05)
+            unpaid = _unpaid_final_charge(client_pk_hex)
+        if unpaid is not None:
+            return unpaid
+        if billing:
+            # Not `lease_busy`: this lease can be free, and clients would give it up.
+            raise VaultError(409, "final_charge_pending", "An earlier reply is still being billed. Ask again shortly.")
+    return None
 
 
 def add_tool_call_delta(calls: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
@@ -1902,6 +1936,7 @@ def _final_charge(
 
 @app.post("/api/mpp/stream")
 async def mpp_stream(req: MppStreamRequest, request: Request):
+    answer_by = time.monotonic() + ANSWER_WITHIN_SEC
     if not runtime.ready:
         raise HTTPException(503, "Starcast Bedrock relay is still starting")
     catalog = runtime.require_catalog()
@@ -2046,7 +2081,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     knows_key = charges_usage or req.vault_lease is not None
 
     async def refuse_while_unpaid() -> Optional[JSONResponse]:
-        unpaid = await _await_final_charge(req, pk.hex())
+        unpaid = await _await_final_charge(req, pk.hex(), answer_by)
         if unpaid is None:
             return None
         amount = unpaid.final_charge_units * unpaid.price_per_token_stroops
@@ -2322,7 +2357,9 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     channel.turn_count += 1
     channel.stream_ids.append(stream_id)
     channel.active_stream_id = stream_id
-    state = MppStreamState(channel, channel.channel_id, channel.turn_count, prior, prior_amount, price)
+    state = MppStreamState(
+        channel, channel.channel_id, channel.turn_count, prior, prior_amount, price, charges_usage=charges_usage
+    )
     MPP_STREAMS[stream_id] = state
 
     turn = {
@@ -2400,6 +2437,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
         last_piece = False
         # Read from the provider and not sent. The buyer doesn't get these once they have left.
         waiting: Deque[Tuple[str, Optional[Dict[str, Any]], bool]] = collections.deque()
+        past_limit: List[Tuple[str, Dict[str, Any], bool]] = []  # counts only if the buyer left early
         arrived, taken = asyncio.Event(), asyncio.Event()
         reading: Optional["asyncio.Task[None]"] = None
 
@@ -2443,8 +2481,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                     bytes_sent=sent_bytes[False] + (0 if skip_thinking else sent_bytes[True]),
                     bytes_unsent=sum(
                         _visible_bytes(tok, tc_delta)
-                        for tok, tc_delta, in_think in waiting
-                        if not (skip_thinking and in_think)
+                        for tok, tc_delta, in_think in (*waiting, *past_limit)
+                        if state.left and not (skip_thinking and in_think)
                     ),
                     price=price,
                     streamed_units=seq,
@@ -2674,6 +2712,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             # The provider stops at the same limit. When its usage prices the reply,
                             # read on for that and drop the rest.
                             if hit_limit_direct and uev.kind != "usage":
+                                call = {"function": {"name": uev.tool_name, "arguments": uev.arguments_delta}}
+                                past_limit.append((uev.text, call, uev.kind == "reasoning"))
                                 continue
 
                             if uev.kind == "reasoning" and uev.text:
@@ -3192,12 +3232,13 @@ async def mpp_receipt(req: MppDisputeBundleRequest) -> Dict[str, Any]:
     Asking says that the client has lost the reply, even if the relay hasn't seen the connection break.
     """
     state = _get_stream(req.stream_id)
-    if state.leave is not None:
-        state.leave()
+    if state.leave is not None and not state.left:
+        _request_stop(state)
     if state.closing is not None:
         await asyncio.wait({state.closing})
     if state.receipt is None:
         raise HTTPException(404, "No receipt for this stream")
+    state.reader_gone = False  # the client can pay now, so a voucher can be on its way
     return state.receipt
 
 

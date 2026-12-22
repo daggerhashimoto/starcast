@@ -504,7 +504,7 @@ def test_only_the_key_holder_can_owe() -> None:
 
 def test_the_last_piece_settles_it() -> None:
     """Once the last piece is out, no move by the buyer makes the charge go away."""
-    with relay(MPP_VOUCHER_TIMEOUT_SEC="0.2") as url:
+    with relay(MPP_VOUCHER_TIMEOUT_SEC="2") as url:
         for n, move in enumerate(("stop", "withhold", "disconnect", "release"), start=1):
             brs.UNPAID_FINAL_CHARGES.clear()
             buyer, seen, released = lease(url, n), [], {}
@@ -541,7 +541,7 @@ def test_the_last_piece_settles_it() -> None:
 
 def test_leaving_after_the_relay_finished() -> None:
     """The relay runs ahead of the reader, so a buyer can leave pieces unread and still owe the charge."""
-    with relay(MPP_VOUCHER_TIMEOUT_SEC="0.2") as url:
+    with relay(MPP_VOUCHER_TIMEOUT_SEC="2") as url:
         buyer, seen = lease(url, 1), []
 
         def on_event(name: str, data: Dict[str, Any]) -> None:
@@ -814,11 +814,11 @@ def test_a_provider_that_takes_too_long_is_cut_off() -> None:
 
 def test_leaving_without_agreeing_to_a_charge() -> None:
     """Nothing changes for a buyer who pays for streamed pieces only."""
-    with relay(MPP_MOCK_TOKEN_DELAY_MS="30") as url:
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="300") as url:
         started = time.monotonic()
         receipt = leave_early(url, lease(url, 1), "stop", usage_rates=None)["receipt"]
         assert receipt["stopped"] is True and "final_charge" not in receipt
-        assert time.monotonic() - started < 1.5  # 60 pieces take 1.8 s: the provider was cut off
+        assert time.monotonic() - started < 5  # the whole reply takes 6.6 s: the provider was cut off
 
 
 def test_unsent_text_is_not_billed() -> None:
@@ -934,6 +934,45 @@ def test_a_whole_tool_call_in_one_piece() -> None:
             assert receipt["final_charge"]["usage"]["output_tokens"] == 500 * 900 // 1_000, receipt["final_charge"]
 
 
+def ending_on(go: threading.Event, *end: UpstreamStreamEvent) -> Any:
+    """A provider that sends two pieces, and the end only once `go` is set."""
+
+    async def stream(**_kwargs: Any) -> Any:
+        deadline = time.monotonic() + 30  # a reply let in by mistake has to end, or its test would hang
+        for event in text("a", "b"):
+            yield event
+        while not go.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        for event in end:
+            yield event
+
+    return patch.object(brs, "iter_direct_upstream_events", stream)
+
+
+def test_text_past_the_limit_after_leaving() -> None:
+    """The provider can write more than the limit. No buyer gets that part, so it lowers the share of one who left."""
+    done = UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop")
+    call = UpstreamStreamEvent(
+        kind="tool_start", block_key=0, tool_id="call_1", tool_name="save", arguments_delta="{}"
+    )
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    with relay(**live) as url:
+        # The buyer got 3 of 16 bytes. A streamed summary of hidden thinking is no part of them.
+        rest = [*text("e", "fghij"), *text("Plan.", kind="reasoning"), call, done, usage(1_000, 16)]
+        with leaving(text(*"abcd"), rest):
+            receipt = ChannelBuyer(url, 942, 142).leave(3, "stop", max_new_tokens=5)["receipt"]
+            assert receipt["full_text"] == "abc" and receipt["final_charge"]["usage"]["output_tokens"] == 3, receipt
+        # Even a tiny share takes nothing back of what was paid while it streamed.
+        with leaving(text(*"abcd"), [*text("e", "x" * 1_000), done, usage(0, 16)]):
+            receipt = ChannelBuyer(url, 943, 143).leave(3, "stop", max_new_tokens=5)["receipt"]
+            assert receipt["final_charge"]["usage"]["output_tokens"] == receipt["final_charge"]["units"] == 0, receipt
+            assert receipt["cumulative_amount_stroops"] == 3 * price()
+        # A buyer who stays got all that the limit allows, and pays for that much.
+        with provider(*text(*"abcde", "x" * 1_000), done, usage(0, 16)):
+            receipt = ChannelBuyer(url, 944, 144).chat(max_new_tokens=5)
+            assert receipt["final_charge"]["usage"]["output_tokens"] == 5, receipt
+
+
 def wait_for(done: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 5
     while not done():
@@ -1000,37 +1039,38 @@ def test_nothing_is_sent_for_a_buyer_who_left() -> None:
 
 def test_room_for_other_buyers() -> None:
     """The relay reads on for a few replies at a time. It cuts off the rest at once, and those owe nothing."""
-    with relay(MPP_MOCK_TOKEN_DELAY_MS="20") as url, patch.object(brs, "MAX_CLOSING_PER_KEY", 2), patch.object(brs, "MAX_CLOSING", 3):
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    end = [UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop"), usage(100, 2)]
+    go = threading.Event()
 
-        def leave_together(numbers: List[int], seed_byte: int) -> List[Any]:
-            """Leave parallel replies of one key at the same moment, and return what the relay kept of them."""
-            ready = threading.Barrier(len(numbers))
-            streams: List[Any] = []
-
-            def reply(n: int) -> None:
+    def leave_together(numbers: List[int], seed_byte: int) -> List[Any]:
+        """Leave parallel replies of one key once all of them run, and return what the relay keeps of them."""
+        streams: List[Any] = []
+        with contextlib.ExitStack() as connections:
+            for n in numbers:
                 buyer = ChannelBuyer(url, n, seed_byte)
-                name = ""
-                with buyer.http.stream("POST", "/api/mpp/stream", json=buyer.body(), headers=buyer.key_headers()) as answer:
-                    for line in answer.iter_lines():
-                        if line.startswith("event:"):
-                            name = line[len("event:"):].strip()
-                        elif line.startswith("data:") and name == "token":
-                            streams.append(brs.MPP_STREAMS[json.loads(line[len("data:"):])["stream_id"]])
-                            ready.wait(5)
-                            return
+                answer = connections.enter_context(
+                    buyer.http.stream("POST", "/api/mpp/stream", json=buyer.body(), headers=buyer.key_headers())
+                )
+                streams.append(brs.MPP_STREAMS[answer.headers["x-mpp-stream-id"]])
+            wait_for(lambda: all(state.tokens_streamed for state in streams))
+        wait_for(lambda: all(state.closing for state in streams))
+        return streams
 
-            threads = [threading.Thread(target=reply, args=(n,)) for n in numbers]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            wait_for(lambda: all(state.left for state in streams))
-            return streams
-
-        mine, theirs = leave_together([970, 971, 972], 170), leave_together([973, 974], 171)
+    with (
+        relay(**live) as url,
+        ending_on(go, *end),
+        patch.object(brs, "MAX_CLOSING_PER_KEY", 2),
+        patch.object(brs, "MAX_CLOSING", 3),
+    ):
+        mine = leave_together([970, 971, 972], 170)
+        wait_for(lambda: sum(state.closing.done() for state in mine) == 1)  # past the limit per key
+        theirs = leave_together([973, 974], 171)
+        wait_for(lambda: sum(state.closing.done() for state in theirs) == 1)  # past the limit of three in all
+        go.set()
         wait_for(lambda: all(state.closing.done() for state in mine + theirs))
-        assert sum(state.receipt is not None for state in mine) == 2  # the limit per key
-        assert sum(state.receipt is not None for state in theirs) == 1  # and three in all
+        assert sum(state.receipt is not None for state in mine) == 2
+        assert sum(state.receipt is not None for state in theirs) == 1
 
 
 def test_the_next_request_after_a_stop() -> None:
@@ -1064,15 +1104,16 @@ def test_asking_again_while_the_first_copy_runs() -> None:
             brs, "BROKEN_CONNECTION_GRACE_SEC", 5.0 if breaks else 0.1
         ):
             answers: List[Tuple[int, Dict[str, Any]]] = []
+            buyer = lease(url, 1) if vault else ChannelBuyer(url, 90, 90)
 
             def ask_again() -> None:
                 while not any(state.tokens_streamed > 1 for state in list(brs.MPP_STREAMS.values())):
                     time.sleep(0.01)
                 if vault:
                     body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
-                    answers.append(lease(url, 1).stream(**body))
+                    answers.append(buyer.stream(**body))
                 else:
-                    reply = ChannelBuyer(url, 90, 90).chat()
+                    reply = buyer.chat()
                     answers.append((reply.status_code, reply.json()))
 
             asking = threading.Thread(target=ask_again)
@@ -1089,6 +1130,143 @@ def test_asking_again_while_the_first_copy_runs() -> None:
                 assert body["unpaid_stream_id"] in dict(brs.MPP_STREAMS.items())
             else:
                 assert status == 409 and body.get("error_code") == ("lease_busy" if vault else None), (vault, status, body)
+
+
+@contextlib.contextmanager
+def arrivals() -> Iterator[List[str]]:
+    """The keys of all requests that got as far as waiting for an earlier reply."""
+    arrived: List[str] = []
+    wait = brs._await_final_charge
+
+    async def noted(req: Any, client_pk_hex: str, *rest: Any) -> Any:
+        arrived.append(client_pk_hex)
+        return await wait(req, client_pk_hex, *rest)
+
+    with patch.object(brs, "_await_final_charge", noted):
+        yield arrived
+
+
+def test_both_copies_wait_for_an_earlier_reply() -> None:
+    """The copy that is let in first can be the one whose connection broke. The other then has to find that out."""
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    end = [UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop"), usage(100, 2)]
+    for owes in (True, False):  # the earlier reply waits to be paid, or it is still being read and ends without a charge
+        go = threading.Event()
+        let_in: List[str] = []
+        refusals: List[Tuple[int, Dict[str, Any]]] = []
+
+        def ask() -> None:
+            buyer = ChannelBuyer(url, 981, 180)
+            with buyer.http.stream("POST", "/api/mpp/stream", json=buyer.body(), headers=buyer.key_headers()) as answer:
+                if answer.status_code != 200:
+                    refusals.append((answer.status_code, json.loads(answer.read())))
+                    return
+                let_in.append(answer.headers["x-mpp-stream-id"])
+                wait_for(lambda: brs.MPP_STREAMS[let_in[0]].tokens_streamed)
+                time.sleep(0.3)  # the other copy looks before this connection breaks
+
+        with (
+            relay(**live) as url,
+            arrivals() as arrived,
+            patch.object(brs, "FINAL_CHARGE_GRACE_SEC", 10.0),
+            patch.object(brs, "BROKEN_CONNECTION_GRACE_SEC", 5.0),
+        ):
+            first = ChannelBuyer(url, 980, 180)
+            with provider(*text("a"), *end) if owes else ending_on(go):
+                receipt = first.chat() if owes else first.leave(1, "drop")
+            wait_for(lambda: brs.UNPAID_FINAL_CHARGES if owes else brs.CLOSING_REPLIES)
+            with leaving(text("a", "b"), end):
+                copies = [threading.Thread(target=ask) for _ in range(2)]
+                for copy in copies:
+                    copy.start()
+                wait_for(lambda: len(arrived) == 3)
+                go.set()
+                if owes:
+                    total = receipt["channel_cumulative_tokens"]
+                    paid = first.voucher(receipt["stream_id"], total, receipt["trace_root"], receipt["response_hash"])
+                    assert paid.status_code == 200, paid.text
+                for copy in copies:
+                    copy.join()
+            assert [(status, body.get("unpaid_stream_id")) for status, body in refusals] == [(402, let_in[0])], refusals
+
+
+def test_a_broken_connection_is_refused_at_once() -> None:
+    """Nobody has the receipt yet, so no voucher for it can be on its way."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url, patch.object(brs, "FINAL_CHARGE_GRACE_SEC", 60.0):
+        stream_id = leave_early(url, lease(url, 1), "disconnect")["meta"]["stream_id"]
+        wait_for(lambda: brs.MPP_STREAMS[stream_id].left)
+        # The client gives up after 20 seconds.
+        assert refused(lease(url, 2), "final_charge_unpaid")["unpaid_stream_id"] == stream_id
+
+
+def test_a_fetched_receipt_gets_time_to_be_paid() -> None:
+    """Once the client has it, a voucher can be on its way, so a parallel chat waits for that."""
+    with (
+        relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url,
+        arrivals() as arrived,
+        patch.object(brs, "FINAL_CHARGE_GRACE_SEC", 10.0),
+    ):
+        buyer, answers = lease(url, 1), []
+        stream_id = leave_early(url, buyer, "disconnect")["meta"]["stream_id"]
+        wait_for(lambda: brs.MPP_STREAMS[stream_id].reader_gone)
+        receipt = fetch_receipt(buyer, stream_id).json()
+
+        def chat() -> None:
+            answers.append(lease(url, 2).stream(price=price(), max_tokens=3, model=SOL))
+
+        parallel = threading.Thread(target=chat)
+        parallel.start()
+        wait_for(lambda: len(arrived) == 2)
+        assert pay_final(buyer, receipt).status_code == 200
+        parallel.join()
+        assert answers[0][0] == 200, answers
+
+
+def test_asking_again_without_a_charge() -> None:
+    """Such a reply is not billed when its connection breaks, so there is nothing to wait for."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url, patch.object(brs, "BROKEN_CONNECTION_GRACE_SEC", 60.0):
+        buyer, answers = lease(url, 1), []
+
+        def ask_again(name: str, _data: Dict[str, Any]) -> None:
+            if name == "token":
+                # The first copy can't end meanwhile, as it needs a voucher for its eighth piece.
+                body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
+                answers.append(tvc.LeaseBuyer(url, buyer.ticket).stream(**body))
+                raise ConnectionAbortedError
+
+        with contextlib.suppress(ConnectionAbortedError):
+            buyer.stream(price=price(), max_tokens=60, model=SOL, on_event=ask_again)
+        status, body = answers[0]
+        assert status == 409 and body["error_code"] == "lease_busy", (status, body)
+
+
+def test_every_request_is_answered_in_time() -> None:
+    """Clients give up after 45 seconds. Before that they get to know what is true by then."""
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    end = [UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop"), usage(100, 2)]
+    go = threading.Event()
+    with ending_on(go, *end), relay(**live) as url, patch.object(brs, "FINAL_CHARGE_GRACE_SEC", 60.0):
+        buyer = ChannelBuyer(url, 982, 182)
+        stream_id = buyer.leave(1, "drop")["meta"]["stream_id"]
+        state = brs.MPP_STREAMS[stream_id]
+        wait_for(lambda: state.closing)
+        with patch.object(brs, "ANSWER_WITHIN_SEC", 0.2):  # only now, as the relay also reads on no longer than that
+            for asking in (buyer, ChannelBuyer(url, 983, 182)):
+                refusal = asking.chat()
+                assert (refusal.status_code, refusal.json()["error_code"]) == (409, "final_charge_pending"), refusal.text
+                assert not state.closing.done()
+            go.set()
+            assert buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).status_code == 200
+            refusal = buyer.chat()
+            assert (refusal.status_code, refusal.json()["error_code"]) == (402, "final_charge_unpaid"), refusal.text
+
+
+def test_how_long_the_relay_reads_on() -> None:
+    """No longer than a client waits for its answer. Anything but a number of 0 or more means the default."""
+    wanted = {"": 30, "soon": 30, "-1": 30, "nan": 30, "inf": 30, "0": 0, "12.5": 12.5, "40": 40, "41": 40}
+    for raw, seconds in wanted.items():
+        with tvc.clean_env(MPP_STOP_WAIT_SEC=raw):
+            assert brs._stop_wait_sec() == seconds, raw
 
 
 def test_asking_for_the_receipt_ends_a_running_reply() -> None:
@@ -1118,6 +1296,22 @@ def test_asking_for_the_receipt_ends_a_running_reply() -> None:
 
         _status, events = plain.stream(price=price(), max_tokens=60, model=SOL, on_event=ask)
         assert dict(events)["receipt"]["turn_tokens"] > 10
+
+
+def test_asking_for_the_receipt_of_a_reply_that_is_cut_off() -> None:
+    """There is no charge then, but the buyer gets the receipt all the same, as after a stop."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="40", MPP_STOP_WAIT_SEC="0.1") as url:
+        buyer, bills = lease(url, 1), []
+
+        def on_event(name: str, data: Dict[str, Any]) -> None:
+            if name == "token" and data["seq"] == 3:
+                bills.append(fetch_receipt(tvc.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
+
+        _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
+        assert bills[0].status_code == 200, bills[0].text
+        receipt = bills[0].json()
+        assert receipt["stopped"] is True and "final_charge" not in receipt
+        assert receipt == dict(events)["receipt"]
 
 
 def test_a_release_as_the_first_reply_starts() -> None:
@@ -1249,12 +1443,20 @@ TESTS = [
     test_unsent_text_is_not_billed,
     test_leaving_real_providers,
     test_a_whole_tool_call_in_one_piece,
+    test_text_past_the_limit_after_leaving,
     test_leaving_a_bedrock_reply,
     test_nothing_is_sent_for_a_buyer_who_left,
     test_room_for_other_buyers,
     test_the_next_request_after_a_stop,
     test_asking_again_while_the_first_copy_runs,
+    test_both_copies_wait_for_an_earlier_reply,
+    test_a_broken_connection_is_refused_at_once,
+    test_a_fetched_receipt_gets_time_to_be_paid,
+    test_asking_again_without_a_charge,
+    test_every_request_is_answered_in_time,
+    test_how_long_the_relay_reads_on,
     test_asking_for_the_receipt_ends_a_running_reply,
+    test_asking_for_the_receipt_of_a_reply_that_is_cut_off,
     test_a_release_as_the_first_reply_starts,
     test_a_relay_that_breaks_a_reply_adds_nothing,
     test_stop_before_a_tool_call_without_arguments,

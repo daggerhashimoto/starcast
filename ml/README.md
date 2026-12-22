@@ -78,7 +78,7 @@ Optional environment variables:
 - `STARCAST_BEDROCK_PROMPT_CACHING=1`: opt-in prompt caching (`cachePoint` on Bedrock, `cache_control` on Anthropic)
 - `STARCAST_ALLOW_LOCAL_UPSTREAMS=1`: opt-in to allow `127.0.0.1`/`localhost`/LAN custom OpenAI-compatible endpoints (cloud metadata hosts like `169.254.169.254` remain unconditionally blocked)
 - `MPP_FINAL_CHARGE`: whether replies end with a charge for input and hidden thinking. `off` (default), `optional` (only apps that agree to it pay it), or `required` (older apps are asked to update). Needs per-model prices, so a flat `MPP_PRICE_PER_TOKEN_STROOPS` keeps it off. See `docs/SPEC.md`.
-- `MPP_STOP_WAIT_SEC`: how long to read on for the provider's usage after a buyer stops or drops a reply that ends with a charge (default `30`). They owe the charge if the provider ends in that time. A longer wait covers longer replies, but you pay the provider for the text the buyer never gets.
+- `MPP_STOP_WAIT_SEC`: how long to read on for the provider's usage after a buyer stops or drops a reply that ends with a charge (default `30`, at most `40`, as apps give up on an answer after 45; anything but a number of 0 or more means the default). They owe the charge if the provider ends in that time. A longer wait covers longer replies, but you pay the provider for the text the buyer never gets.
 - `ANTHROPIC_API_VERSION`: Anthropic Messages API version header (default `2026-10-21`; set `2023-06-01` for legacy `x-api-key` + sampling params)
 
 ## Accept unified vault payments

@@ -972,7 +972,8 @@ function parseSseFrame(rawFrame: string): { event: string; data: string } | null
 
 /**
  * How long a relay may take over the final cost of a reply its buyer left. It reads on from the
- * provider for up to 30 seconds (`MPP_STOP_WAIT_SEC`) and says nothing about the reply before that.
+ * provider for 30 seconds, or up to 40 if its host set that (`MPP_STOP_WAIT_SEC`), and says nothing
+ * about the reply before that.
  */
 export const FINAL_COST_WAIT_MS = 45_000;
 

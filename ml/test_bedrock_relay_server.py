@@ -20,7 +20,9 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -1770,6 +1772,18 @@ def test_reply_cap_and_sse_keepalive() -> None:
         await asyncio.sleep(0.01)
         assert closed == [True]
 
+        async def breaking(text: str):
+            try:
+                yield "meta"
+                await asyncio.sleep(60)
+            finally:
+                raise RuntimeError(text)
+
+        leaving = brs._with_keepalive(breaking("Dear Kim"), 0.01)
+        assert [await leaving.__anext__(), await leaving.__anext__()] == ["meta", ": keepalive\n\n"]
+        await leaving.aclose()
+        await asyncio.sleep(0.01)
+
         async def failing():
             yield "meta"
             raise RuntimeError("upstream broke")
@@ -1783,7 +1797,12 @@ def test_reply_cap_and_sse_keepalive() -> None:
         else:
             raise AssertionError("errors must reach the caller")
 
-    asyncio.run(scenario())
+    with contextlib.redirect_stderr(io.StringIO()) as log:
+        asyncio.run(scenario())
+    # Both errors are logged, the normal ends aren't, and what an error says stays out.
+    logged = log.getvalue().split("[starcast-bedrock] ")[1:]
+    assert ["RuntimeError" in entry for entry in logged] == [True, True], log.getvalue()
+    assert "in breaking" in logged[0] and "in failing" in logged[1] and "Kim" not in logged[0], logged
 
 
 # ---------------------------------------------------------------------------
