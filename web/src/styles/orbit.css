@@ -375,6 +375,20 @@
     min-height: 44px;
   }
 }
+@media (min-width: 1800px) and (min-height: 1000px) {
+  .sc-orbit .sc-orb {
+    width: clamp(64px, 3.3vw, 84px);
+    height: clamp(64px, 3.3vw, 84px);
+  }
+  .sc-orbit .sc-orb svg {
+    width: 44%;
+    height: 44%;
+  }
+  .sc-orbit .sc-orbit-label {
+    right: calc(100% + 22px);
+    font-size: clamp(18px, 0.96vw, 24px);
+  }
+}
 @media (min-width: 901px) and (max-width: 1250px) {
   .sc-orbit {
     left: auto;

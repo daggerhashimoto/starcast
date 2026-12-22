@@ -108,9 +108,31 @@
     font-size: var(--t-5);
   }
 }
+@media (min-width: 2000px) and (min-height: 1100px) {
+  .sc-app .is-home .sc-writing textarea {
+    font-size: 23px;
+  }
+  .is-home .sc-writing {
+    min-height: 92px;
+  }
+  .is-home .sc-entry {
+    padding: 28px 24px 22px 27px;
+  }
+  .is-home :is(.sc-options button, .sc-send, .sc-tune) {
+    min-height: 46px;
+    font-size: var(--t-5);
+  }
+  .is-home :is(.sc-prompts, .sc-terms),
+  .sc-starters .sc-text-action {
+    font-size: var(--t-4);
+  }
+}
 @media (max-height: 740px) and (min-width: 901px) {
   .sc-home {
-    padding-block: 25px 46px;
+    padding-block: 18px 66px;
+  }
+  .is-home .sc-writing {
+    min-height: 44px;
   }
   .sc-copy h1 {
     font-size: 54px;
