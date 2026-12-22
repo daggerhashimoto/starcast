@@ -493,11 +493,12 @@ def test_the_last_piece_settles_it() -> None:
                 if name != "token":
                     return
                 seen.append(data)
-                state = brs.MPP_STREAMS[data["stream_id"]]
-                if state.receipt is None:
+                if data["seq"] < 16:
                     if data["needs_voucher"]:
                         assert buyer.voucher(data["stream_id"], data["cumulative_amount_stroops"]).status_code == 200
-                elif move == "stop":
+                    return
+                assert brs.MPP_STREAMS[data["stream_id"]].receipt is not None, "the last piece came first"
+                if move == "stop":
                     buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop")
                 elif move == "disconnect":
                     raise ConnectionAbortedError
