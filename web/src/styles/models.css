@@ -16,90 +16,144 @@
   padding-bottom: 22px;
   gap: 16px;
 }
-.sc-model-details {
-  border-top: 1px solid var(--line);
-  padding-top: 15px;
+/* What it is, what it costs, and what happens if a reply is wrong */
+.sc-model-lead > div {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.sc-model-heading-row {
-  display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 18px;
 }
-.sc-model-details > .sc-split > .sc-kicker {
-  white-space: nowrap;
-  flex-shrink: 0;
-  align-self: flex-start;
-  padding-top: 2px;
+.sc-model-modal .sc-model-lead h3 {
+  color: var(--main);
+  font-size: var(--t-8);
+  font-weight: 560;
+  line-height: 1.25;
+  letter-spacing: -0.04em;
 }
-.sc-model-badge {
-  font: 400 var(--t-1)/1.25 var(--mono);
+.sc-model-modal .sc-model-price {
+  color: var(--main);
+  font-size: var(--t-8);
+  font-weight: 540;
+  line-height: 1.25;
+  letter-spacing: -0.045em;
+}
+.sc-model-price small {
   color: var(--secondary);
-  padding: 2px 7px;
-  border-radius: 4px;
-  border: 1px solid #ffffff1a;
-  background: #ffffff08;
-  white-space: nowrap;
+  font-size: var(--t-3);
+  font-weight: 400;
+  letter-spacing: -0.01em;
 }
-.sc-model-badge.is-verified {
-  color: var(--mint);
-  border-color: #98f7d545;
-  background: #98f7d512;
+.sc-model-modal .sc-model-price.is-off {
+  color: var(--secondary);
+  font-size: var(--t-5);
 }
-.sc-model-id {
-  color: var(--muted);
-  font-size: var(--t-2);
-  margin-top: -4px;
+.sc-model-modal .sc-model-lead > p {
+  margin-top: 8px;
+  color: var(--secondary);
+  font-size: var(--t-4);
+  line-height: 1.5;
 }
-.sc-model-specs {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 18px;
-  padding-top: 4px;
+.sc-model-lead > p strong {
+  font-weight: 530;
 }
-.sc-model-spec {
+.sc-model-lead > p strong:not(.sc-mint) {
+  color: var(--main);
+}
+
+/* The list to switch from */
+.sc-model-switch {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.sc-model-switch.is-long .sc-model-rows {
+  --sticky: #0a100f;
+  height: clamp(220px, 100svh - 560px, 340px);
+  margin-top: 8px;
+  border-radius: 8px;
+  background: #0a100f;
+  padding-bottom: 18px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
+}
+.sc-model-modal .sc-model-locked {
+  margin-top: 10px;
+  color: var(--secondary);
+  font-size: var(--t-3);
+  line-height: 1.5;
+}
+
+/* Everything a developer may need, out of the way until then */
+.sc-model-modal .sc-disclosure {
+  padding: 14px 0 0;
+  border-block: 1px solid var(--line);
+  border-bottom: 0;
+}
+.sc-model-modal .sc-disclosure > summary {
+  min-height: 28px;
+  color: var(--main);
+  font-size: var(--t-4);
+  font-weight: 500;
+}
+.sc-model-code p {
+  line-height: 1.5;
+}
+.sc-model-modal .sc-model-code code {
+  padding: 13px 14px;
+  border-left: 2px solid #48635a;
+  background: #060b0a;
+  color: #cfe3dc;
+  white-space: pre-wrap;
+}
+.sc-model-url {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  gap: 4px;
 }
-.sc-model-spec dt {
-  font-size: var(--t-1);
-  color: var(--muted);
-}
-.sc-model-spec dd {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font: 400 var(--t-2)/1.35 var(--mono);
+.sc-model-url > .sc-mono {
   color: var(--main);
+  font-size: var(--t-3);
   overflow-wrap: anywhere;
 }
-.sc-model-spec dd .sc-icon-button {
-  width: 24px;
-  height: 24px;
+.sc-model-facts > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 20px;
+  min-height: 38px;
+  padding-block: 5px;
+  border-top: 1px solid #ffffff0f;
 }
-.sc-model-spec dd .sc-link {
-  font-size: var(--t-2);
-}
-.sc-model-url-field {
-  border-top: 1px solid var(--line);
-  padding-top: 14px;
-  gap: 6px;
-}
-.sc-model-url-value {
+.sc-model-facts dt {
+  flex-shrink: 0;
   color: var(--secondary);
-  font-size: var(--t-2);
+}
+.sc-model-facts dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0 6px;
+  min-width: 0;
+  color: var(--main);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.sc-model-facts dd.sc-mint {
+  color: var(--mint);
+}
+.sc-model-facts :is(.sc-mono, .sc-link) {
+  font-size: var(--t-3);
+}
+.sc-model-facts .sc-icon-button {
+  width: 32px;
+  height: 32px;
 }
 .sc-model-footer {
   border-top: 1px solid var(--line);
   padding-top: 14px;
-  margin-top: 2px;
 }
 .sc-model-footer .sc-row {
   gap: 16px;
@@ -109,120 +163,8 @@
   align-self: center;
 }
 .sc-model-footer .sc-button {
-  min-height: 38px;
-  padding: 0 18px;
-}
-@media (max-width: 520px) {
-  .sc-model-specs {
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-}
-.sc-model-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-}
-.sc-model-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.sc-model-option {
-  width: 100%;
-  min-height: 60px;
-  padding: 11px 13px;
-  border-radius: 9px;
-  border: 1px solid #2b3834;
-  background: #0b1211;
-  color: var(--main);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  text-align: left;
-}
-.sc-model-option:enabled:hover {
-  background: #111c19;
-  border-color: #466158;
-}
-.sc-model-option[aria-checked="true"] {
-  background: linear-gradient(155deg, #1b312a, #12211d);
-  border-color: #6ea8948a;
-  box-shadow: inset 0 1px #d1ffef14;
-}
-.sc-model-option[data-pending="true"] {
-  background: #12221e;
-  border-color: var(--mint);
-}
-.sc-model-main {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1;
-}
-.sc-model-title {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-}
-.sc-model-title strong {
-  font-size: var(--t-4);
-  line-height: 1.3;
-  letter-spacing: -0.02em;
-  color: var(--main);
-}
-.sc-model-option[aria-checked="true"] .sc-model-title strong {
-  color: #e4fff5;
-}
-.sc-model-chip {
-  font: 400 var(--t-1)/1.25 var(--mono);
-  color: #a6b7b2;
-  padding: 2px 6px;
-  border-radius: 4px;
-  border: 1px solid #ffffff1c;
-  background: #ffffff08;
-  white-space: nowrap;
-}
-.sc-model-chip.is-bound {
-  color: var(--mint);
-  border-color: #98f7d548;
-  background: #98f7d512;
-}
-.sc-model-meta {
-  font-size: var(--t-2);
-  line-height: 1.38;
-  color: var(--secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.sc-model-state {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-  flex-shrink: 0;
-  text-align: right;
-}
-.sc-model-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font: 400 var(--t-2)/1.3 var(--mono);
-  color: var(--secondary);
-  white-space: nowrap;
-}
-.sc-model-status.is-ready {
-  color: var(--mint);
-}
-.sc-model-status.is-warn {
-  color: var(--warm);
-}
-.sc-model-status.is-off {
-  color: var(--muted);
+  min-height: 40px;
+  padding: 0 20px;
 }
 .sc-led.is-warn {
   background: var(--warm);
@@ -231,37 +173,6 @@
 .sc-led.is-off {
   background: #677672;
   box-shadow: none;
-}
-.sc-model-endpoint-tag {
-  font: 400 var(--t-1)/1.2 var(--mono);
-  color: #94a9a2;
-}
-.sc-model-handoff {
-  border-left: 2px solid var(--mint);
-  padding: 5px 0 5px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.sc-model-handoff strong {
-  font-size: var(--t-4);
-  color: var(--main);
-}
-.sc-model-handoff p {
-  font-size: var(--t-3);
-  line-height: 1.48;
-  color: var(--secondary);
-}
-.sc-model-handoff .sc-row {
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
-}
-.sc-model-handoff :is(.sc-primary, .sc-button) {
-  min-height: 38px;
-  padding: 0 13px;
-  font-size: var(--t-3);
-  gap: 8px;
 }
 .sc-model-mismatch-box {
   display: flex;
@@ -284,7 +195,7 @@
   flex-wrap: wrap;
   gap: 10px;
 }
-.sc-sheet-body :is(.sc-model-mismatch-box, .sc-model-handoff, .sc-model-endpoint) .sc-row > .sc-text-action {
+.sc-sheet-body :is(.sc-model-mismatch-box, .sc-menu-handoff, .sc-model-endpoint) .sc-row > .sc-text-action {
   align-self: center;
 }
 .sc-review-model {
@@ -296,4 +207,14 @@
   margin-left: 6px;
   min-height: 26px;
   font-size: var(--t-2);
+}
+@media (max-width: 900px) {
+  .sc-model-facts .sc-icon-button {
+    width: 44px;
+    height: 44px;
+    margin-block: -5px;
+  }
+  .sc-model-modal :is(.sc-disclosure > summary, .sc-text-action, .sc-button) {
+    min-height: 44px;
+  }
 }

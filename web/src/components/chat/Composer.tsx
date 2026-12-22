@@ -111,7 +111,6 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   // Layout depends on the length of the number alone, without its unit.
   const digits = chat.money.amount(chat.deposit);
   const budget = `${digits} ${chat.money.unit}`;
-  const wideBudget = home && !fromVault && digits.length > 9;
   const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
   const visibleDraft = sendingDraft ? "" : draft;
   useLayoutEffect(() => {
@@ -534,7 +533,6 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 nav={nav}
                 home={home}
                 offline={offline || retrying}
-                compactIcon={wideBudget}
               />
               {home && !fromVault && (
                 <button

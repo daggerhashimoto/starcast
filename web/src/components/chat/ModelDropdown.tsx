@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { describeRelayModel } from "../../config/models";
-import { PROOF, priceLabel } from "../../config/labels";
-import type { ChatController, ModelOption } from "../../lib/useChats";
-import type { MppRelayModelInfo } from "../../types/soroban";
+import type { ChatController } from "../../lib/useChats";
 import { Icon } from "../Icon";
+import { pickModel, switchModel, useModelChoices, type ModelChoice } from "./modelChoices";
+import { listKeys, ModelGroups, ModelSearch, useModelFilter, useReveal } from "./ModelList";
 import type { Navigation } from "./navigation";
 
 interface ModelDropdownProps {
@@ -12,16 +11,6 @@ interface ModelDropdownProps {
   nav: Navigation;
   home?: boolean;
   offline?: boolean;
-  compactIcon?: boolean;
-}
-
-interface Placement {
-  left: number;
-  width: number;
-  maxHeight: number;
-  openUp: boolean;
-  top?: number;
-  bottom?: number;
 }
 
 export function ModelDropdown({
@@ -29,82 +18,16 @@ export function ModelDropdown({
   nav,
   home = false,
   offline,
-  compactIcon = false,
 }: ModelDropdownProps) {
   const [open, setOpen] = useState(false);
-  const [pendingSlot, setPendingSlot] = useState<number | null>(null);
-  const [pendingRelayId, setPendingRelayId] = useState<string | null>(null);
-  const [placement, setPlacement] = useState<Placement | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const prevPanelRef = useRef(nav.panel);
   const menuId = useId();
 
-  const { channel } = chat.current;
-  const showRelayCatalog = chat.isRelay && chat.relayModels.length > 0 && !!chat.info;
-  const pendingOption =
-    !showRelayCatalog && pendingSlot !== null
-      ? (chat.modelOptions.find((m) => m.slot === pendingSlot) ?? null)
-      : null;
-  const pendingRelay =
-    showRelayCatalog && pendingRelayId !== null
-      ? (chat.relayModels.find((m) => m.id === pendingRelayId) ?? null)
-      : null;
-
   const close = useCallback((returnFocus = false) => {
     setOpen(false);
-    setPendingSlot(null);
-    setPendingRelayId(null);
     if (returnFocus) triggerRef.current?.focus({ preventScroll: true });
   }, []);
-
-  const updatePlacement = useCallback(() => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vv = window.visualViewport;
-    const vh = vv?.height ?? window.innerHeight;
-    const vTop = vv?.offsetTop ?? 0;
-    const width = Math.min(404, vw - 24);
-    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
-    const spaceBelow = vTop + vh - rect.bottom;
-    const spaceAbove = rect.top - vTop;
-    const openUp = !home
-      ? spaceAbove >= 190 || spaceAbove >= spaceBelow
-      : spaceBelow < 270 && spaceAbove > spaceBelow;
-    if (openUp) {
-      setPlacement({
-        left,
-        width,
-        openUp: true,
-        bottom: Math.max(12, window.innerHeight - rect.top + 8),
-        maxHeight: Math.max(170, spaceAbove - 20),
-      });
-    } else {
-      setPlacement({
-        left,
-        width,
-        openUp: false,
-        top: Math.max(12, rect.bottom + 8),
-        maxHeight: Math.max(170, spaceBelow - 20),
-      });
-    }
-  }, [home]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    updatePlacement();
-    const onResizeOrScroll = () => updatePlacement();
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
-    window.visualViewport?.addEventListener("resize", onResizeOrScroll);
-    return () => {
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
-      window.visualViewport?.removeEventListener("resize", onResizeOrScroll);
-    };
-  }, [open, updatePlacement]);
 
   useEffect(() => {
     const prevPanel = prevPanelRef.current;
@@ -114,97 +37,6 @@ export function ModelDropdown({
       close(false);
     }
   }, [open, nav.panel, chat.busy, close]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
-      close(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        close(true);
-      }
-    };
-    const onFocusIn = (e: FocusEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
-      close(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("focusin", onFocusIn, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("focusin", onFocusIn, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [open, close]);
-
-  useEffect(() => {
-    if (!open) return;
-    const frame = requestAnimationFrame(() => {
-      const selected = menuRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitemradio"][aria-checked="true"]',
-      );
-      selected?.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [open]);
-
-  function handleOptionSelect(option: ModelOption) {
-    if (chat.busy) return;
-    if (!channel) {
-      chat.selectModel(option.slot);
-      close(true);
-      return;
-    }
-    if (option.boundToChannel) {
-      close(true);
-      return;
-    }
-    setPendingSlot((prev) => (prev === option.slot ? null : option.slot));
-  }
-
-  function handleRelaySelect(model: MppRelayModelInfo) {
-    if (chat.busy) return;
-    if (!channel) {
-      chat.selectRelayModel(model.id);
-      close(true);
-      return;
-    }
-    if (model.id === chat.selectedRelayModel) {
-      close(true);
-      return;
-    }
-    setPendingRelayId((prev) => (prev === model.id ? null : model.id));
-  }
-
-  function handleMenuKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>(
-        '[role="menuitemradio"]:not(:disabled), [role="menuitem"]:not(:disabled), .sc-dropdown-handoff button:not(:disabled)',
-      ) ?? [],
-    );
-    if (!items.length) return;
-    e.preventDefault();
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (e.key === "Home") {
-      items[0].focus();
-    } else if (e.key === "End") {
-      items[items.length - 1].focus();
-    } else {
-      const delta = e.key === "ArrowDown" ? 1 : -1;
-      const next = index < 0 ? 0 : (index + delta + items.length) % items.length;
-      items[next].focus();
-    }
-  }
 
   return (
     <>
@@ -227,16 +59,9 @@ export function ModelDropdown({
           // the menu before the trigger's click and opens it again.
           if (open) event.preventDefault();
         }}
-        onClick={() => {
-          if (open) close(false);
-          else {
-            setPendingSlot(null);
-            setPendingRelayId(null);
-            setOpen(true);
-          }
-        }}
+        onClick={() => (open ? close(false) : setOpen(true))}
       >
-        {!compactIcon && <Icon name="model" size={19} />}
+        <Icon name="model" size={19} />
         <span className="sc-model-name">{chat.activeModel.shortName}</span>
         {(chat.slotMismatch || offline || chat.isRelay || (!home && chat.checking)) && (
           <small
@@ -257,258 +82,260 @@ export function ModelDropdown({
       </button>
 
       {open &&
-        placement &&
         createPortal(
-          <div
-            ref={menuRef}
+          <ModelMenu
             id={menuId}
-            role="menu"
-            aria-label="Choose model"
-            className={`sc-model-dropdown${placement.openUp ? " is-up" : " is-down"}`}
-            style={{
-              left: placement.left + "px",
-              width: placement.width + "px",
-              maxHeight: placement.maxHeight + "px",
-              ...(placement.openUp
-                ? { bottom: placement.bottom + "px" }
-                : { top: placement.top + "px" }),
-            }}
-            onKeyDown={handleMenuKeyDown}
-          >
-            <div className="sc-dropdown-models">
-              {showRelayCatalog &&
-                chat.relayModels.map((spec) => {
-                  const desc = describeRelayModel(spec, chat.info!);
-                  const isSelected = spec.id === chat.selectedRelayModel;
-                  const isBound = Boolean(channel && isSelected);
-                  const isPending = pendingRelay?.id === spec.id;
-                  const priceStroops =
-                    spec.price_per_token_stroops &&
-                    Number.isSafeInteger(spec.price_per_token_stroops) &&
-                    spec.price_per_token_stroops > 0
-                      ? BigInt(spec.price_per_token_stroops)
-                      : chat.price > 0n && chat.money.isPayment
-                        ? chat.price
-                        : null;
-                  return (
-                    <button
-                      key={spec.id}
-                      type="button"
-                      role="menuitemradio"
-                      className="sc-dropdown-item"
-                      aria-checked={isSelected}
-                      data-pending={isPending ? "true" : undefined}
-                      disabled={chat.busy}
-                      onClick={() => handleRelaySelect(spec)}
-                    >
-                      <span className="sc-dropdown-check" aria-hidden="true">
-                        {isSelected && <Icon name="check" size={14} />}
-                      </span>
-                      <span className="sc-dropdown-main">
-                        <span className="sc-dropdown-title">
-                          <strong>{desc.name}</strong>
-                          <span
-                            className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}
-                          >
-                            {isBound ? "This chat" : PROOF.UnverifiedRelay.label}
-                          </span>
-                        </span>
-                        <span className="sc-dropdown-meta">
-                          {desc.summary}
-                          {desc.maxContextTokens
-                            ? ` · ${Math.round(desc.maxContextTokens / 1000)}k context`
-                            : ""}
-                        </span>
-                      </span>
-                      <span className="sc-dropdown-state">
-                        <span className="sc-model-status is-ready">
-                          <i className="sc-led" />
-                          {priceStroops ? priceLabel(priceStroops) : "Ready"}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-              {(showRelayCatalog ? chat.otherProviders : chat.modelOptions).map((option) => {
-                const isPending = pendingOption?.slot === option.slot;
-                return (
-                  <button
-                    key={option.slot}
-                    type="button"
-                    role="menuitemradio"
-                    className="sc-dropdown-item"
-                    aria-checked={option.selected}
-                    data-pending={isPending ? "true" : undefined}
-                    disabled={chat.busy}
-                    onClick={() => handleOptionSelect(option)}
-                  >
-                    <span className="sc-dropdown-check" aria-hidden="true">
-                      {option.selected && <Icon name="check" size={14} />}
-                    </span>
-                    <span className="sc-dropdown-main">
-                      <span className="sc-dropdown-title">
-                        <strong>{option.descriptor.name}</strong>
-                        <span
-                          className={
-                            option.boundToChannel ? "sc-model-chip is-bound" : "sc-model-chip"
-                          }
-                        >
-                          {option.boundToChannel
-                            ? "This chat"
-                            : PROOF[option.descriptor.supportsOpmlDispute ? "OpmlVerified" : "UnverifiedRelay"].label}
-                        </span>
-                      </span>
-                      <span className="sc-dropdown-meta">
-                        {option.descriptor.summary}
-                      </span>
-                    </span>
-                    <span className="sc-dropdown-state">
-                      <span
-                        className={
-                          option.status === "ready"
-                            ? "sc-model-status is-ready"
-                            : option.status === "mismatch"
-                              ? "sc-model-status is-warn"
-                              : option.status === "offline"
-                                ? "sc-model-status is-off"
-                                : "sc-model-status"
-                        }
-                      >
-                        <i
-                          className={
-                            option.status === "ready"
-                              ? "sc-led"
-                              : option.status === "mismatch"
-                                ? "sc-led is-warn"
-                                : "sc-led is-off"
-                          }
-                        />
-                        {option.status === "ready"
-                          ? option.priceStroops
-                            ? priceLabel(option.priceStroops, option.money)
-                            : "Ready"
-                          : option.status === "checking"
-                            ? "Checking…"
-                            : option.status === "mismatch" && option.endpointInfo
-                              ? "Needs provider"
-                              : "Offline"}
-                      </span>
-                      {option.hasCustomEndpoint && (
-                        <small className="sc-model-endpoint-tag">Custom URL</small>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {channel && pendingOption && (
-              <div
-                className="sc-dropdown-handoff"
-                role="region"
-                aria-label="Switch model for new chat"
-              >
-                <p>
-                  Channel #{String(channel.channelId)} is locked to {chat.activeModel.shortName}.
-                  Open a new channel with <strong>{pendingOption.descriptor.shortName}</strong>?
-                </p>
-                <div className="sc-row">
-                  <button
-                    type="button"
-                    className="sc-primary"
-                    disabled={chat.busy}
-                    onClick={() => {
-                      chat.newChatWithModel(pendingOption.slot);
-                      close(false);
-                      nav.go("stream");
-                    }}
-                  >
-                    New chat
-                    <Icon name="compose" size={14} />
-                  </button>
-                  {chat.current.turns.length > 0 && (
-                    <button
-                      type="button"
-                      className="sc-button"
-                      disabled={chat.busy}
-                      onClick={() => {
-                        chat.branchWithModel(pendingOption.slot);
-                        close(false);
-                        nav.go("stream");
-                      }}
-                    >
-                      Branch thread
-                      <Icon name="branch" size={14} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {channel && pendingRelay && chat.info && (
-              <div
-                className="sc-dropdown-handoff"
-                role="region"
-                aria-label="Switch model for new chat"
-              >
-                <p>
-                  Channel #{String(channel.channelId)} is locked to {chat.activeModel.shortName}.
-                  Open a new channel with{" "}
-                  <strong>{describeRelayModel(pendingRelay, chat.info).shortName}</strong>?
-                </p>
-                <div className="sc-row">
-                  <button
-                    type="button"
-                    className="sc-primary"
-                    disabled={chat.busy}
-                    onClick={() => {
-                      chat.newChatWithRelayModel(pendingRelay.id);
-                      close(false);
-                      nav.go("stream");
-                    }}
-                  >
-                    New chat
-                    <Icon name="compose" size={14} />
-                  </button>
-                  {chat.current.turns.length > 0 && (
-                    <button
-                      type="button"
-                      className="sc-button"
-                      disabled={chat.busy}
-                      onClick={() => {
-                        chat.branchWithRelayModel(pendingRelay.id);
-                        close(false);
-                        nav.go("stream");
-                      }}
-                    >
-                      Branch thread
-                      <Icon name="branch" size={14} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="sc-dropdown-foot">
-              <button
-                type="button"
-                role="menuitem"
-                className="sc-dropdown-action"
-                onClick={() => {
-                  close(false);
-                  nav.show("model");
-                }}
-              >
-                <Icon name="tune" size={14} />
-                <span>Model details &amp; endpoints</span>
-                <Icon name="down" size={12} className="sc-next" />
-              </button>
-            </div>
-          </div>,
+            chat={chat}
+            nav={nav}
+            home={home}
+            trigger={triggerRef}
+            close={close}
+          />,
           triggerRef.current?.closest(".sc-main") ??
             triggerRef.current?.closest(".sc-app") ??
             document.body,
         )}
     </>
+  );
+}
+
+interface Placement {
+  up: boolean;
+  style: React.CSSProperties;
+}
+
+const GAP = 8;
+const EDGE = 12;
+/** A long list keeps one height, so the search field stays put while the results change. */
+const LONG_MENU = 500;
+
+function place(el: HTMLElement, home: boolean, long: boolean): Placement {
+  const rect = el.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vv = window.visualViewport;
+  const vh = vv?.height ?? window.innerHeight;
+  const vTop = vv?.offsetTop ?? 0;
+  if (long && vw < 700) {
+    // On phones a long list rises from the bottom edge, in reach of a thumb and above the keyboard.
+    return {
+      up: true,
+      style: {
+        left: EDGE,
+        width: vw - EDGE * 2,
+        bottom: Math.max(EDGE, window.innerHeight - vTop - vh + EDGE),
+        height: Math.min(640, vh - 2 * EDGE),
+      },
+    };
+  }
+  const width = Math.min(long ? 468 : 404, vw - EDGE * 2);
+  const left = Math.max(EDGE, Math.min(rect.left, vw - width - EDGE));
+  const below = vTop + vh - rect.bottom;
+  const above = rect.top - vTop;
+  const up = long
+    ? above > below
+    : home
+      ? below < 270 && above > below
+      : above >= 190 || above >= below;
+  const room = Math.max(170, (up ? above : below) - 20);
+  return {
+    up,
+    style: {
+      left,
+      width,
+      ...(up
+        ? { bottom: Math.max(EDGE, window.innerHeight - rect.top + GAP) }
+        : { top: Math.max(EDGE, rect.bottom + GAP) }),
+      ...(long ? { height: Math.min(LONG_MENU, room) } : { maxHeight: room }),
+    },
+  };
+}
+
+function ModelMenu({
+  id,
+  chat,
+  nav,
+  home,
+  trigger,
+  close,
+}: {
+  id: string;
+  chat: ChatController;
+  nav: Navigation;
+  home: boolean;
+  trigger: React.RefObject<HTMLButtonElement | null>;
+  close: (returnFocus?: boolean) => void;
+}) {
+  const choices = useModelChoices(chat);
+  const filter = useModelFilter(choices);
+  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const [placement, setPlacement] = useState<Placement | null>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const { channel } = chat.current;
+  const long = filter.searchable;
+  const pending = channel ? choices.find((choice) => choice.key === pendingKey) : undefined;
+
+  useLayoutEffect(() => {
+    const update = () => {
+      if (trigger.current) setPlacement(place(trigger.current, home, long));
+    };
+    const onScroll = (e: Event) => {
+      // Scrolling the list itself moves nothing else.
+      if (!menu.current?.contains(e.target as Node)) update();
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", onScroll, true);
+    window.visualViewport?.addEventListener("resize", update);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", onScroll, true);
+      window.visualViewport?.removeEventListener("resize", update);
+    };
+  }, [trigger, home, long]);
+
+  // Escape clears a search first. The listener reads the latest query.
+  const escape = useRef(() => {});
+  escape.current = () => {
+    if (long && filter.query) {
+      filter.setQuery("");
+      search.current?.focus();
+    } else close(true);
+  };
+  useEffect(() => {
+    const inside = (target: EventTarget | null) =>
+      menu.current?.contains(target as Node | null) ||
+      trigger.current?.contains(target as Node | null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target && !inside(e.target)) close(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      escape.current();
+    };
+    const onFocusIn = (e: FocusEvent) => {
+      if (e.target && !inside(e.target)) close(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [trigger, close]);
+
+  const placed = !!placement;
+  useReveal(list, filter, `${placed} ${pendingKey}`);
+
+  // Put the cursor where people will want it: in the search field when there is a keyboard, on the
+  // current model when a touch would raise one.
+  useLayoutEffect(() => {
+    if (!placed) return;
+    const row = list.current?.querySelector<HTMLElement>('[aria-checked="true"]');
+    const frame = requestAnimationFrame(() => {
+      const typing = long && matchMedia("(pointer: fine)").matches;
+      (typing ? search.current : row)?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [placed, long]);
+
+  const latest = useRef({ chat, close });
+  latest.current = { chat, close };
+  const pick = useCallback((choice: ModelChoice) => {
+    const { chat, close } = latest.current;
+    if (chat.busy) return;
+    if (!chat.current.channel) {
+      pickModel(chat, choice);
+      close(true);
+    } else if (choice.selected) close(true);
+    else setPendingKey((prev) => (prev === choice.key ? null : choice.key));
+  }, []);
+
+  function startWith(choice: ModelChoice, branch: boolean) {
+    switchModel(chat, choice, branch);
+    close(false);
+    nav.go("stream");
+  }
+
+  if (!placement) return null;
+  return (
+    <div
+      ref={menu}
+      className={`sc-model-dropdown sc-model-menu${placement.up ? " is-up" : " is-down"}${long ? " is-long" : ""}`}
+      style={placement.style}
+      onKeyDown={(e) => {
+        // The menu sits at the end of the page, so Tab would leave the page from its last control.
+        const stops = menu.current?.querySelectorAll('input, button:not(:disabled, [tabindex="-1"])');
+        if (e.key === "Tab" && e.target === stops?.[e.shiftKey ? 0 : stops.length - 1]) {
+          e.preventDefault();
+          close(true);
+        } else
+          listKeys(e, menu.current, long ? search.current : null, {
+            also: ", .sc-menu-action, .sc-menu-handoff button:not(:disabled)",
+          });
+      }}
+    >
+      {long && <ModelSearch filter={filter} input={search} onEnter={pick} />}
+      <div id={id} role="menu" aria-label="Choose model" className="sc-menu-body">
+        <div ref={list} className="sc-menu-list">
+          <ModelGroups
+            filter={filter}
+            role="menuitemradio"
+            dense={long}
+            pendingKey={pending?.key}
+            disabled={chat.busy}
+            onPick={pick}
+          />
+        </div>
+        {channel && pending && (
+          <div className="sc-menu-handoff" role="region" aria-label="Switch model for new chat">
+            <p>
+              This chat’s deposit is locked to {chat.activeModel.shortName}. Start another chat with{" "}
+              <strong>{pending.model.shortName}</strong>?
+            </p>
+            <div className="sc-row">
+              <button
+                type="button"
+                className="sc-primary"
+                disabled={chat.busy}
+                onClick={() => startWith(pending, false)}
+              >
+                New chat
+                <Icon name="compose" size={15} />
+              </button>
+              {chat.current.turns.length > 0 && (
+                <button
+                  type="button"
+                  className="sc-button"
+                  disabled={chat.busy}
+                  onClick={() => startWith(pending, true)}
+                >
+                  Branch thread
+                  <Icon name="branch" size={15} />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        <button
+          type="button"
+          role="menuitem"
+          className="sc-menu-action"
+          onClick={() => {
+            close(false);
+            nav.show("model");
+          }}
+        >
+          <Icon name="tune" size={16} />
+          <span>Model details &amp; endpoints</span>
+          <Icon name="down" size={13} className="sc-next" />
+        </button>
+      </div>
+    </div>
   );
 }
