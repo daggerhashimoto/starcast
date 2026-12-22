@@ -12,6 +12,7 @@ import {
 } from "./finalCharge";
 import { fetchMppReceipt, ZERO_HASH_32_HEX } from "./mpp";
 import { sha256Hex } from "./stellar";
+import type { LeaseHandle, VaultLease } from "./useVault";
 
 /** Written down when a reply agrees to a charge, and dropped once its final voucher is accepted. */
 export interface OpenReply {
@@ -34,6 +35,24 @@ export interface OpenReply {
   weightsRoot: string;
   /** The text that has arrived. */
   text: string;
+  /** The total of a final voucher signed for it, accepted or not. */
+  signed?: bigint;
+  /** A later request got no answer either, so the relay may have run that one instead. */
+  crowded?: boolean;
+}
+
+/** An `OpenReply` as saved on a vault lease: numbers only, so any tab of this browser can use them. */
+export type LeaseCharge = Omit<OpenReply, "text">;
+
+export const savedCharge = (lease: VaultLease, streamId: string) =>
+  [lease.openCharge, lease.asked].find((c) => c?.streamId === streamId);
+
+/** Changes what is saved about one reply. With no change, drops it. */
+export function saveCharge(handle: LeaseHandle, streamId: string, change?: Partial<LeaseCharge>) {
+  const { openCharge, asked } = handle.current();
+  if (openCharge?.streamId === streamId)
+    handle.save({ openCharge: change && { ...openCharge, ...change } });
+  if (asked?.streamId === streamId) handle.save({ asked: change && { ...asked, ...change } });
 }
 
 export type CheckedReply =

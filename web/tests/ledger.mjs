@@ -18,6 +18,7 @@ export const testLedger = saved.counters ?? {
   refunds: 0,
   lastOpenProvider: null,
   failFinalizeOnce: false,
+  failExitOnce: false,
   staleJobOnce: false,
   channelNotExpired: false,
 };
@@ -568,6 +569,10 @@ export async function invokeVaultWithdrawInstant(p) {
 export async function invokeVaultRequestExit({ vaultId, signer }) {
   const vault = vaults.get(vaultId);
   contractCheck(vault.status === "Active" && signer.address === vault.client, "InvalidVaultStatus");
+  if (testLedger.failExitOnce) {
+    testLedger.failExitOnce = false;
+    throw new Error("Test network interruption");
+  }
   vault.status = "Exiting";
   vault.exitUnlockLedger = now() + TTL + GRACE;
   return committed({ vault });

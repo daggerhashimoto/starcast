@@ -19,6 +19,7 @@ import {
 import {
   ZERO_HASH_32_HEX,
   getKeypairEd25519PkHex,
+  ContextLengthError,
   postMppVoucher,
   probeMpp402Challenge,
   StreamRejected,
@@ -32,6 +33,7 @@ import {
   type TurnSettings,
 } from "./mppChat";
 import { bytesToHex, sha256Hex } from "./stellar";
+import { saveCharge } from "./unpaid";
 import type { LeaseHandle, VaultVoucher } from "./useVault";
 import { StreamTextAccumulator } from "./thinking";
 import { buildVaultVoucherPreimage, leaseWire, type LeaseTicket } from "./vault";
@@ -74,6 +76,8 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
     receipt?: MppStreamReceiptEvent,
     paysCharge?: boolean,
   ) {
+    // Noted before it is sent: arrived or not, this reply is never signed for another total.
+    if (receipt) saveCharge(handle, streamId, { signed: amount });
     const signed = signVaultVoucher(handle, {
       streamId,
       modelSlot,
@@ -107,13 +111,10 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
         ack.is_final_settlement_voucher !== !!receipt
       )
         throw new Error("Gateway returned a mismatched voucher acknowledgement.");
-      if (receipt)
-        handle.save({
-          final: voucher,
-          renew: !!ack.lease_renew_suggested,
-          unsentCharge: false,
-          openCharge: undefined,
-        });
+      if (receipt) {
+        handle.save({ final: voucher, renew: !!ack.lease_renew_suggested, unsentCharge: false });
+        saveCharge(handle, streamId);
+      }
       return voucher;
     });
     // A later cumulative voucher supersedes a failed interim delivery.
@@ -153,6 +154,8 @@ interface VaultTurnParams {
   messages: MppChatMessage[];
   /** Agrees to a relay's final charge. Already checked against `price`. */
   usageRates?: UsageRates;
+  /** The relay refused this message over an earlier reply, which has been settled since. */
+  settled?: boolean;
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
   status: (message: string) => void;
@@ -209,6 +212,23 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   let replyLimit = limit;
   // A final charge has been signed for.
   let owed = false;
+  // What a charge is checked against, saved on the lease, which outlives this tab. No text.
+  const numbersFor = (streamId: string, maxNewTokens: number, agreedRates: UsageRates) => ({
+    streamId,
+    rates: agreedRates,
+    price,
+    bytes,
+    maxNewTokens,
+    priorAmount: prior,
+    limit: lease.cap,
+    vaultContractId: handle.domain.vaultContractId,
+    modelSlot: model.modelSlot,
+    weightsRoot: model.modelWeightsRootHex,
+  });
+  // Saved before the request goes out: the relay may charge for a reply whose response never
+  // arrives. An older request still waiting keeps its place, since the relay asks about that first.
+  const asking = !!rates && (params.settled || !lease.asked);
+  if (asking) await handle.save({ asked: numbersFor("", limit, rates) });
   try {
     const { meta, receipt, fetched } = await streamMppInference({
       workerUrl,
@@ -271,21 +291,10 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
         turn.streamId = m.stream_id;
         // Written down now: should the reply break off, its charge is checked against this.
-        const numbers = agreed && {
-          streamId: m.stream_id,
-          rates: agreed,
-          price,
-          bytes,
-          maxNewTokens: replyLimit,
-          priorAmount: prior,
-          limit: lease.cap,
-          vaultContractId: handle.domain.vaultContractId,
-          modelSlot: m.model_slot,
-          weightsRoot: m.weights_root,
-        };
+        const numbers = agreed && numbersFor(m.stream_id, replyLimit, agreed);
         if (numbers) turn.open = { ...numbers, text: "" };
-        // The lease outlives this tab, so it gets the numbers and none of the text.
-        handle.save({ openCharge: numbers });
+        // A relay starts no reply for a key that owes it, so this replaces what was saved before.
+        handle.save({ openCharge: numbers, asked: undefined });
         turn.cadence = m.voucher_cadence_tokens;
         update({ ...turn });
         status(`Streaming · signing every ${turn.cadence} tokens`);
@@ -319,7 +328,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
     if (fetched && meta && receipt && !fairCount(receipt, arrived)) {
       handle.retire();
-      handle.save({ openCharge: undefined });
+      saveCharge(handle, turn.streamId);
       stopPaying(MISCOUNT, workerUrl, provider);
       throw new Error(`${MISCOUNT} Nothing was signed for it.`);
     }
@@ -369,12 +378,14 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     const declined = verdict && !verdict.pay ? verdict.reason : undefined;
     if (declined) {
       handle.retire();
-      handle.save({ openCharge: undefined });
+      saveCharge(handle, turn.streamId);
       stopPaying(declined, workerUrl, provider);
     }
     const kept = declined ? declinedReceipt(receipt, own) : receipt;
     const total = amount + BigInt(units) * price;
     const finalOut = acc.finalize(receipt);
+    // On the reply too: a later reply on this lease takes over the lease's record.
+    if (turn.open) turn.open = { ...turn.open, signed: total };
     const finalizedTurn: ChatTurn = {
       ...turn,
       ...(verdict ? { charge: { units, declined } } : {}),
@@ -387,7 +398,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     };
     update(finalizedTurn);
     if (total === 0n) {
-      handle.save({ openCharge: undefined });
+      saveCharge(handle, turn.streamId);
       update({ ...finalizedTurn, open: undefined });
       return; // Nothing is payable on this lease, so there is nothing to sign.
     }
@@ -402,6 +413,16 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     // A later honest voucher would let the provider claim around this mismatch.
     if (fraud) handle.retire();
   } catch (error) {
+    // A browser may send a request again by itself when its connection drops. The second copy is
+    // then refused over the reply that the first one got, so these numbers are still needed.
+    const unpaid = error instanceof StreamRejected && error.code === "final_charge_unpaid";
+    // Refused outright, or started on terms this app won't take: nothing here to pay for.
+    const refused =
+      !unpaid && (error instanceof StreamRejected || error instanceof ContextLengthError);
+    const waiting = handle.current().asked;
+    if (asking && !turn.streamId && (opened || refused)) handle.save({ asked: undefined });
+    else if (!asking && rates && !opened && !refused && !unpaid && waiting)
+      handle.save({ asked: { ...waiting, crowded: true } });
     // Once a turn has opened, the provider's total for this lease may differ from ours.
     // A signed charge keeps the lease: only a request on it can deliver that voucher again.
     if (!owed && (opened || rejectsLease(error))) handle.retire();

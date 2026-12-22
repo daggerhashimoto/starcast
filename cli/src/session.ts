@@ -175,6 +175,9 @@ export function neverConnected(err: unknown): boolean {
 
 /** The provider answered no, or never got the request: it started no reply, so it is owed nothing. */
 export function refusedOutright(err: unknown): boolean {
+  // Something on the way may have sent the request twice. The second copy is then refused over the
+  // reply that the first one got, so what was saved for it is still needed.
+  if (err instanceof MppStreamRejectedError && err.errorCode === "final_charge_unpaid") return false;
   return neverConnected(err) || (err instanceof MppStreamRejectedError && err.status < 500);
 }
 
@@ -3358,11 +3361,13 @@ export class MppChannelSession {
     const saved = this.openCharge;
     if (!saved || (saved.streamId && saved.streamId !== streamId)) return false;
     if (this.channelId === null || this.pendingFinalVoucherCandidate) return false;
-    const open = (this.openCharge = { ...saved, streamId });
     // Not if a later turn was cut off: this receipt says nothing about what that one delivered.
-    if (this.inFlightTurn && this.inFlightTurn.priorCumulativeTokens !== open.priorTokens) return false;
+    if (this.inFlightTurn && this.inFlightTurn.priorCumulativeTokens !== saved.priorTokens) return false;
     const receipt = await fetchMppReceipt(this.providerUrl, streamId);
     if (!receipt?.final_charge) return false;
+    // Nothing had named that request's reply, so this may be one that ran on another channel.
+    if (!saved.streamId && receipt.channel_id !== Number(this.channelId)) return false;
+    const open = (this.openCharge = { ...saved, streamId });
     const validator =
       this.arrived ??
       validatorForOpenCharge(open, {
@@ -3440,7 +3445,7 @@ export class MppChannelSession {
     if (!charge.pay) {
       throw new Error(`Signed only for what was streamed in reply ${streamId}; ${this.providerUrl} is not paid again in this session: ${this.paymentBlockReason}`);
     }
-    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} still owed.`);
+    this.log(`[charge] Paid for reply ${streamId}, which still owed its final charge: ${formatUsdcUnits(charge.turnAmountStroops)} USDC for the whole reply.`);
     return true;
   }
 

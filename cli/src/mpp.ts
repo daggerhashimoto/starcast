@@ -477,6 +477,8 @@ export interface MppVoucherAckEvent extends MppLeaseHeadroom {
 export interface MppReceiptEvent extends MppLeaseHeadroom {
   stream_id: string;
   channel_id: number | null;
+  /** Set when a vault lease pays for the stream. */
+  lease_id?: number;
   turn_index?: number;
   prior_channel_tokens?: number;
   prompt_tokens?: number;

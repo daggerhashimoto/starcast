@@ -1951,8 +1951,8 @@ export class MppVaultSession {
     const lease =
       leases.find((l) => l.openCharge?.streamId === streamId) ?? leases.find((l) => l.openCharge?.streamId === "");
     if (!lease?.openCharge) return false;
-    const open = (lease.openCharge = { ...lease.openCharge, streamId });
-    if (open.signed) {
+    const saved = lease.openCharge;
+    if (saved.signed) {
       await postMppVoucher(host.url, this.voucherPayload(lease, streamId, lease.finalVoucher!));
       this.log(`[charge] Sent the voucher for reply ${streamId} to ${host.url} again.`);
       this.forgetCharge(lease);
@@ -1960,6 +1960,9 @@ export class MppVaultSession {
     }
     const receipt = await fetchMppReceipt(host.url, streamId);
     if (!receipt?.final_charge) return false;
+    // Nothing had named that request's reply, so this may be one that another lease paid for.
+    if (!saved.streamId && receipt.lease_id !== Number(lease.leaseId)) return false;
+    const open = (lease.openCharge = { ...saved, streamId });
     const validator =
       lease.arrived ??
       validatorForOpenCharge(open, {
@@ -1988,7 +1991,7 @@ export class MppVaultSession {
       this.stopPaying(host, lease, charge.reason);
       throw new VaultError("vault_host_blocked", `${host.url} is not paid again in this session: ${host.blockedReason}`);
     }
-    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} on ${host.url} still owed.`);
+    this.log(`[charge] Paid for reply ${streamId} on ${host.url}, which still owed its final charge: ${formatUsdcUnits(charge.turnAmountStroops)} USDC for the whole reply.`);
     return true;
   }
 
