@@ -752,10 +752,11 @@ def fetch_receipt(buyer: tvc.LeaseBuyer, stream_id: str) -> httpx.Response:
 
 def test_leaving_early_still_pays() -> None:
     """However the buyer leaves, input and thinking are owed, and text they never got is not."""
+    sizes = [len(piece.encode()) for piece in brs._mock_stream_tokens(SPECS[SOL], 200)[0]]
     with relay(MPP_MOCK_TOKEN_DELAY_MS="10", MPP_VOUCHER_TIMEOUT_SEC="0.1") as url:
         for n, move in enumerate(("stop", "disconnect", "withhold", "release"), start=1):
             buyer = lease(url, n)
-            left = leave_early(url, buyer, move)
+            left = leave_early(url, buyer, move, max_tokens=200)
             stream_id = left["meta"]["stream_id"]
             receipt = fetch_receipt(buyer, stream_id).json()
             assert ("receipt" in left) is (move in ("stop", "release")), move
@@ -763,10 +764,11 @@ def test_leaving_early_still_pays() -> None:
                 assert left["receipt"]["final_charge"] == receipt["final_charge"]
             charge, sent = receipt["final_charge"], receipt["turn_tokens"]
             assert receipt["stopped"] is True and receipt["finish_reason"] == "stop", move
-            assert 3 <= sent < 30 and sent >= len(left["seen"]), (move, sent)
+            assert 3 <= sent < len(sizes) and sent >= len(left["seen"]), (move, sent)
             assert charge["usage"]["hidden_thinking_tokens"] == 50, move
-            # The mock's pieces are one token each, so what is billed is exactly what was sent.
-            assert charge["usage"]["output_tokens"] == 50 + sent, (move, charge["usage"], sent)
+            # Every piece of the mock is one token, and the bytes sent say how many of them to bill.
+            visible = len(sizes) * sum(sizes[:sent]) // sum(sizes)
+            assert charge["usage"]["output_tokens"] == 50 + visible, (move, charge["usage"], sent)
             assert charge["units"] > 50 and charge["streamed_cumulative_tokens"] == sent, move
             assert refused(lease(url, 100 + n), "final_charge_unpaid")["unpaid_stream_id"] == stream_id, move
             assert pay_final(buyer, receipt).status_code == 200, move
@@ -1089,6 +1091,35 @@ def test_asking_again_while_the_first_copy_runs() -> None:
                 assert status == 409 and body.get("error_code") == ("lease_busy" if vault else None), (vault, status, body)
 
 
+def test_asking_for_the_receipt_ends_a_running_reply() -> None:
+    """A tunnel can hide a broken connection from the relay. The buyer's question for the bill shows it."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="40") as url:
+        buyer, bills = lease(url, 1), []
+
+        def on_event(name: str, data: Dict[str, Any]) -> None:
+            if name == "token" and data["seq"] == 3:
+                bills.append(fetch_receipt(tvc.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
+
+        _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
+        assert bills[0].status_code == 200, bills[0].text
+        receipt = bills[0].json()
+        assert receipt["stopped"] is True and receipt["final_charge"]["units"] > 50 and receipt["turn_tokens"] < 10
+        assert dict(events)["receipt"]["cumulative_amount_stroops"] == receipt["cumulative_amount_stroops"]
+        assert pay_final(buyer, receipt).status_code == 200
+
+        # Without a charge nothing hangs on when the reader left, so the reply goes on.
+        plain = lease(url, 2)
+
+        def ask(name: str, data: Dict[str, Any]) -> None:
+            if name == "token" and data["seq"] == 3:
+                assert fetch_receipt(plain, data["stream_id"]).status_code == 404
+            if name == "token" and data["needs_voucher"]:
+                assert plain.voucher(data["stream_id"], data["cumulative_amount_stroops"]).status_code == 200
+
+        _status, events = plain.stream(price=price(), max_tokens=60, model=SOL, on_event=ask)
+        assert dict(events)["receipt"]["turn_tokens"] > 10
+
+
 def test_a_release_as_the_first_reply_starts() -> None:
     """The relay looks up a lease it hasn't seen before it releases it, and a reply can start in the meantime."""
     with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url:
@@ -1223,6 +1254,7 @@ TESTS = [
     test_room_for_other_buyers,
     test_the_next_request_after_a_stop,
     test_asking_again_while_the_first_copy_runs,
+    test_asking_for_the_receipt_ends_a_running_reply,
     test_a_release_as_the_first_reply_starts,
     test_a_relay_that_breaks_a_reply_adds_nothing,
     test_stop_before_a_tool_call_without_arguments,

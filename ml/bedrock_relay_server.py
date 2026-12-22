@@ -3187,8 +3187,13 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
 
 @app.post("/api/mpp/receipt")
 async def mpp_receipt(req: MppDisputeBundleRequest) -> Dict[str, Any]:
-    """The receipt of a finished reply, for a client whose connection dropped before it arrived."""
+    """The receipt of a reply, for a client whose connection dropped before it arrived.
+
+    Asking says that the client has lost the reply, even if the relay hasn't seen the connection break.
+    """
     state = _get_stream(req.stream_id)
+    if state.leave is not None:
+        state.leave()
     if state.closing is not None:
         await asyncio.wait({state.closing})
     if state.receipt is None:
