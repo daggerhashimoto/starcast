@@ -210,6 +210,10 @@ export async function launchTestServer() {
       // Replies with a charge, the keys that owe one, and the final voucher each charge got.
       charges: new Map(),
       owing: new Map(),
+      // Charges a finished reply again from `usage` as it now stands.
+      rebills: new Map(),
+      // Gives the next replies this stream id, as only a dishonest relay would.
+      reuse: undefined,
       settled: [],
     });
   };
@@ -600,7 +604,7 @@ export async function launchTestServer() {
     }
     state.streams.push(p);
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
-    const stream_id = "fixture-" + state.streams.length;
+    const stream_id = state.reuse ?? "fixture-" + state.streams.length;
     const prior = lease ? 0 : p.expected_prior_channel_tokens;
     const meta = {
       ...effectiveModel,
@@ -729,15 +733,22 @@ export async function launchTestServer() {
     const cheats = state.cheat === "verified" ? !isRelay : state.cheat === "unasked" && isRelay;
     // Only a reply the provider finished by itself is charged.
     if (cheats || (chargesUsage && !receipt.stopped)) {
-      addCharge(receipt, {
-        p,
-        lease,
-        rates: (chargesUsage ? relaySpec.usage_rates : null) ?? relaySpec?.usage_rates ?? USAGE_RATES,
-        price,
-        limit: maxTokens,
-        streamed: turn_tokens,
-        prior,
-      });
+      // The lease's totals as this reply left them, whatever has run on it since.
+      const billed = lease && { spent: lease.lease.spent, tokens: lease.lease.tokens };
+      const charge = () =>
+        addCharge(receipt, {
+          p,
+          lease,
+          billed,
+          rates:
+            (chargesUsage ? relaySpec.usage_rates : null) ?? relaySpec?.usage_rates ?? USAGE_RATES,
+          price,
+          limit: maxTokens,
+          streamed: turn_tokens,
+          prior,
+        });
+      charge();
+      state.rebills.set(stream_id, charge);
     }
     state.receipts.set(stream_id, receipt);
     if (lease) lease.lease.busy = false;
@@ -755,9 +766,9 @@ export async function launchTestServer() {
   }
 
   /** Puts a final charge on a finished reply, honest unless `state.cheat` says how not to be. */
-  function addCharge(receipt, { p, lease, rates, price, limit, streamed, prior }) {
+  function addCharge(receipt, { p, lease, billed, rates, price, limit, streamed, prior }) {
     const total = prior + streamed;
-    const streamedAmount = lease ? lease.lease.spent : total * price;
+    const streamedAmount = lease ? billed.spent : total * price;
     const hidden = state.usage.hidden_thinking_tokens;
     const output = Math.min(streamed + hidden, limit);
     const usage = {
@@ -783,7 +794,7 @@ export async function launchTestServer() {
     const amount = units * price;
     const more = state.cheat === "totals" ? 25 * price : 0;
     const full = streamedAmount + amount + more;
-    const tokens = (lease ? lease.lease.tokens : total) + units;
+    const tokens = (lease ? billed.tokens : total) + units;
     Object.assign(receipt, {
       turn_amount_stroops: streamed * price + amount + more,
       cumulative_amount_stroops: full,
@@ -799,7 +810,7 @@ export async function launchTestServer() {
         units,
         amount_stroops: amount,
         cost_stroops: honest.cost,
-        streamed_cumulative_tokens: lease ? lease.lease.tokens : total,
+        streamed_cumulative_tokens: lease ? billed.tokens : total,
         streamed_cumulative_amount_stroops: streamedAmount,
         usage,
         usage_rates: used,
