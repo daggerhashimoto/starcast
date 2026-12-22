@@ -1242,6 +1242,14 @@ const review = async (page, text = "My first question") => {
   await dialog(page).getByRole("heading", { name: "Review cost" }).waitFor();
 };
 
+test("the review shows who runs a provider you chose and who gets paid, before any deposit", async (t) => {
+  const page = await visit(t);
+  await review(page);
+  await dialog(page).getByText(new URL(server.origin).host, { exact: true }).waitFor();
+  await dialog(page).getByText("Demo Testnet signer", { exact: true }).waitFor();
+  assert.equal((await ledger(page)).opens, 0);
+});
+
 test("the developer starter shows the reply maximum before the shared budget", async (t) => {
   const page = await visit(t);
   await button(page, "Starter prompts").click();

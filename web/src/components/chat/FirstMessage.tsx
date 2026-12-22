@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   amount,
+  DEFAULT_OPML_WORKER_URL,
   formatHostLabel,
   formatUsdcMeter as usdc,
   hasNonDefaultContracts,
@@ -168,6 +169,9 @@ interface FirstMessageProps extends ReviewProps {
   onSwitchModel?: () => void;
 }
 
+/** Any provider but the built-in one is the user's own choice, so who runs it and who gets paid stay in view. */
+const ownProvider = (chat: ChatController) => chat.activeWorkerUrl !== DEFAULT_OPML_WORKER_URL;
+
 /** What to know before sending. Warnings come first and stay above the button. */
 function ReviewNotes({ chat, children }: { chat: ChatController; children?: ReactNode }) {
   return (
@@ -277,7 +281,7 @@ export function VaultReview({
           </div>
         )}
       </ReviewNotes>
-      <TechnicalDetails open={custom}>
+      <TechnicalDetails open={custom || ownProvider(chat)}>
         <Fact label="Price">{price ? priceLabel(price, chat.money) : chat.rateLabel}</Fact>
         <Fact label="Provider host">
           <code>{formatHostLabel(chat.activeWorkerUrl)}</code>
@@ -426,7 +430,7 @@ export function FirstMessage({
           </span>
         </div>
       </ReviewNotes>
-      <TechnicalDetails open={needsOverrideAck}>
+      <TechnicalDetails open={needsOverrideAck || chat.externalProvider || ownProvider(chat)}>
         <Fact label="Provider host">
           <code>{hostLabel}</code>
         </Fact>

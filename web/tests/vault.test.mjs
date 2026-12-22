@@ -58,6 +58,8 @@ async function fundWithFirstMessage(page, text = "Hello") {
   await dialog(page)
     .getByText("Fund your Starcast Vault once to chat across all models")
     .waitFor();
+  // A provider the user chose: who runs it is in view before any deposit.
+  await dialog(page).getByText(new URL(server.origin).host, { exact: true }).waitFor();
   await button(dialog(page), "Fund 5 USDC & send").click();
   await received(page);
 }
