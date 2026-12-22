@@ -207,7 +207,11 @@ export function VaultReview({
         </Fact>
         <Fact label="Price per token">{chat.rateLabel}</Fact>
         {chat.usageRates && (
-          <Fact label="Input">{formatUsdcUnits(chat.usageRates.input_stroops_per_1m)} USDC per 1M tokens</Fact>
+          <Fact label="Input">
+            {formatUsdcUnits(chat.usageRates.input_stroops_per_1m)} USDC per 1M tokens
+            {chat.usageRates.cache_write_stroops_per_1m > chat.usageRates.input_stroops_per_1m &&
+              `, ${formatUsdcUnits(chat.usageRates.cache_write_stroops_per_1m)} if cached for later`}
+          </Fact>
         )}
         <Fact label="Maximum for this reply">
           <span className="sc-mint">{cap ? `${usdc(cap)} USDC` : "—"}</span>
