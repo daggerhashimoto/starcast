@@ -601,6 +601,14 @@
 .sc-rate-card[aria-pressed="true"] .sc-rate-details > span:first-child {
   justify-self: end;
 }
+/* Three prices don't fit side by side on a phone. */
+@media (max-width: 480px) {
+  .sc-rate-card[aria-pressed="true"] .sc-rate-details > span:first-child {
+    grid-area: 6 / 1 / auto / -1;
+    justify-self: start;
+    margin-top: 2px;
+  }
+}
 .sc-rate-card .sc-rate-missing {
   grid-area: 3 / 1 / auto / -1;
   margin-top: 8px;

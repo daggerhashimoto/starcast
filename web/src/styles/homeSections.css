@@ -47,7 +47,7 @@
 }
 .sc-rate-footer .sc-primary {
   flex: none;
-  max-width: 60%;
+  max-width: 80%;
 }
 @media (min-width: 901px) {
   .sc-rate-footer {

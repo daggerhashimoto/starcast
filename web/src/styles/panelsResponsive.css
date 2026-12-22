@@ -72,6 +72,16 @@
   .sc-modal .sc-actions .sc-primary {
     min-width: min(220px, 63%);
   }
+  /* Three buttons need two rows. */
+  .sc-sheet .sc-actions:has(> .sc-button + .sc-primary) {
+    flex-wrap: wrap;
+  }
+  .sc-sheet .sc-actions > .sc-button:has(+ .sc-primary) {
+    flex: 1;
+  }
+  .sc-sheet .sc-actions > .sc-button + .sc-primary {
+    flex: 1 0 100%;
+  }
   .sc-review .sc-sheet-inner > header,
   .sc-model-modal .sc-sheet-inner > header {
     padding-top: 0;
