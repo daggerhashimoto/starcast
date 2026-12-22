@@ -836,7 +836,6 @@ function Settings({ chat, nav, panel }: Props) {
   const maxRow = Math.max(0, chat.activeModel.dModel - 1);
   const maxTokensCap = chat.maxTokensCap;
   const [limit, setLimit] = useState(String(settings.maxTokens));
-  const [cadence, setCadence] = useState(settings.cadence);
   const [fraud, setFraud] = useState(chat.isRelay ? false : settings.fraud);
   const [layer, setLayer] = useState(String(Math.min(settings.layer, maxLayer)));
   const [row, setRow] = useState(String(Math.min(settings.row, maxRow)));
@@ -869,7 +868,6 @@ function Settings({ chat, nav, panel }: Props) {
     if (invalid || !editable) return;
     chat.change({
       maxTokens: Number(limit),
-      cadence,
       fraud: effectiveFraud,
       systemPromptMode: promptMode,
       customSystemPrompt: promptMode === "custom" ? customPrompt : settings.customSystemPrompt,
@@ -987,25 +985,6 @@ function Settings({ chat, nav, panel }: Props) {
                   ? `Up to ${chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))} ${chat.money.unit} at this token limit. `
                   : "Cost available when the provider connects. ")}
               Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
-            </p>
-          </div>
-          <div className="sc-stack">
-            <strong>Sign a voucher every</strong>
-            <div className="sc-choices">
-              {[8, 16, 32].map((n) => (
-                <button
-                  key={n}
-                  disabled={!editable}
-                  aria-pressed={cadence === n}
-                  onClick={() => setCadence(n)}
-                >
-                  {n} tokens
-                </button>
-              ))}
-            </div>
-            <p className="sc-small">
-              Each signature records the running total. Signing more often leaves fewer tokens
-              between updates.
             </p>
           </div>
           <div className="sc-stack">

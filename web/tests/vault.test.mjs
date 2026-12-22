@@ -186,6 +186,7 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   const page = await openVaultApp(t);
   const { vault } = server.state;
   server.state.reply = "One two three four five six seven eight nine ten.";
+  server.state.cadence = 8; // shorter than the 32 the app asks for
   assert.equal(await pill(page).innerText(), "Fund Vault");
   await capture(page, "vault-home");
   await fundWithFirstMessage(page, "Which layer is verified?");
@@ -296,7 +297,7 @@ test("a lease renews silently at 80% use, and the old one is released", async (t
   assert.equal(second.final, undefined);
   assert.deepEqual(
     vault.vouchers.filter((v) => v.lease_id === second.lease_id).map((v) => v.voucher_seq),
-    [1, 2, 3, 4],
+    [1, 2],
   );
   await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC · OPML Verified").waitFor();
 });

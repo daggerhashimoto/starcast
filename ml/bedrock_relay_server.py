@@ -61,6 +61,7 @@ from relay_upstreams import (
     sanitize_upstream_error,
 )
 from mpp_wire import (
+    DEFAULT_VOUCHER_CADENCE_TOKENS,
     BoundedRegistry,
     CHANNEL_TIER_UNVERIFIED_RELAY,
     DEFAULT_MAX_CHANNELS,
@@ -289,7 +290,7 @@ def _price_per_token_stroops(spec: Optional[BedrockModelSpec] = None) -> int:
 
 
 def _voucher_cadence_tokens() -> int:
-    return max(1, int(os.environ.get("MPP_VOUCHER_CADENCE_TOKENS", "8") or "8"))
+    return max(1, int(os.environ.get("MPP_VOUCHER_CADENCE_TOKENS", "").strip() or DEFAULT_VOUCHER_CADENCE_TOKENS))
 
 
 def _effective_strict_vouchers(client_requested: bool) -> bool:
@@ -1064,7 +1065,7 @@ class MppStreamRequest(MppPaymentFields):
     fraud_layer: int = 0
     fraud_row: int = 0
     fraud_delta_q10: int = 0
-    voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
+    voucher_cadence_tokens: int = Field(default=DEFAULT_VOUCHER_CADENCE_TOKENS, ge=1, le=128)
     strict_vouchers: bool = False
     system_prompt: Optional[str] = None
 

@@ -245,7 +245,8 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     assert info["num_layers"] == 48
     assert info["d_model"] == 2048
     assert info["ready"] is True and info["mock_mode"] is True
-    assert info["price_per_token_stroops"] == 10  # default 10 units of 1e-7 USDC = $1.00 per 1M tokens
+    assert info["price_per_token_stroops"] == 1  # default 1 unit of 1e-7 USDC = $0.10 per 1M tokens
+    assert info["voucher_cadence_tokens"] == 32
     with patch.dict(os.environ, {"MPP_PRICE_PER_TOKEN_STROOPS": "25"}):
         assert client.get("/api/mpp/info").json()["price_per_token_stroops"] == 25
 
@@ -600,7 +601,8 @@ def test_channel_status_price_and_ownership(client: TestClient) -> None:
 
     # Buyers cannot set a price below the provider's.
     channel_id = 704
-    assert open_stream(owner_pk, price_per_token_stroops=1).status_code == 400
+    with patch.dict(os.environ, {"MPP_PRICE_PER_TOKEN_STROOPS": "10"}):
+        assert open_stream(owner_pk, price_per_token_stroops=9).status_code == 400
     assert signed_status(client, owner_seed, owner_pk, channel_id).json()["exists"] is False
 
 
@@ -1118,7 +1120,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         payload = {
             "channel_id": ch_id,
             "client_ed25519_pk_hex": "cd" * 32,
-            "deposit_stroops": 80,
+            "deposit_stroops": 8,
             "max_new_tokens": 4,
             "messages": [{"role": "user", "content": "Race test"}],
         }
@@ -1139,7 +1141,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         ch = srv.MPP_CHANNELS[(921, "cd" * 32)]
         assert ch.cumulative_tokens_delivered == 4
 
-        # Round 2: existing channel with 4 tokens remaining in deposit (80 units / 10 units per token)
+        # Round 2: existing channel with 4 tokens remaining in deposit (8 units at 1 unit per token)
         codes2 = asyncio.run(race_streams(921))
         assert codes2.count(200) == 1, f"Existing-channel race admitted != 1 stream: {codes2}"
         assert codes2.count(409) == 3, f"Existing-channel race did not reject 3 contenders with 409: {codes2}"
@@ -1477,7 +1479,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
         srv.runtime, "capture_real_48l_activations", cpu_capture
     ), patch.object(
         srv, "httpx", SimpleNamespace(AsyncClient=FakeAsyncClient, Timeout=lambda *a, **kw: None)
-    ), patch.dict(os.environ, {"MPP_VOUCHER_TIMEOUT_SEC": "0.2"}):
+    ), patch.dict(os.environ, {"MPP_VOUCHER_TIMEOUT_SEC": "0.2", "MPP_VOUCHER_CADENCE_TOKENS": "8"}):
         try:
             srv.runtime.mock_mode = False
 
@@ -1510,7 +1512,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                 assert r_err.status_code == code
 
             # Verified Open on-chain channel: client requests strict_vouchers=False & cadence=1000,
-            # but live gateway MUST force strict_vouchers=True, clamp cadence to 8, and use on-chain deposit!
+            # but live gateway MUST force strict_vouchers=True, clamp cadence to its own 8, and use on-chain deposit!
             fake_verifier.error = None
             fake_verifier.record = wire.OnChainChannelRecord(
                 channel_id=961,
@@ -1534,7 +1536,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                     "client_ed25519_pk_hex": pk.hex(),
                     "deposit_stroops": 99_999_999,  # ignored; on-chain 20_000 used
                     "max_new_tokens": 12,
-                    "voucher_cadence_tokens": 64,  # clamped to server default 8
+                    "voucher_cadence_tokens": 64,  # clamped to the server's 8
                     "strict_vouchers": False,  # forced True in live mode
                 },
             ) as resp:
@@ -2047,7 +2049,9 @@ def test_slot4_multimodel_gateway_and_supervisor(client: TestClient) -> None:
 
 
 def test_vault_rolling_lease_across_chats(_client: TestClient) -> None:
-    run_gateway_lease_scenario(srv, srv.MPP_CHANNEL_TIER)
+    # Above the default of 1, so the scenario can also offer less than the price.
+    with patch.dict(os.environ, {"MPP_PRICE_PER_TOKEN_STROOPS": "10"}):
+        run_gateway_lease_scenario(srv, srv.MPP_CHANNEL_TIER)
 
 
 def test_vault_live_mode(_client: TestClient) -> None:

@@ -8,7 +8,7 @@ Proves both flows live on Stellar Testnet:
     1. Unpaid probe -> real HTTP 402 Payment Required + MPP challenge header
     2. Open 1-way MPP Channel (2.0 USDC deposit, 1000 units of 1e-7 USDC/token) on Testnet
     3. Stream real Qwen3-30B-A3B-Instruct-2507 SSE tokens, signing off-chain
-       cumulative Ed25519 vouchers every 8 tokens (0 gas per token)
+       cumulative Ed25519 vouchers every 32 tokens (0 gas per token)
     4. Sign final settlement voucher binding (trace_root, response_hash)
     5. Execute `cooperative_close` on Stellar Testnet -> exact per-token payout
        to provider + automatic unspent refund to buyer in 1 tx
@@ -259,7 +259,7 @@ def stream_mpp_inference(
                 "fraud_layer": FRAUD_LAYER,
                 "fraud_row": 412,
                 "fraud_delta_q10": 500,
-                "voucher_cadence_tokens": 8,
+                "voucher_cadence_tokens": 32,
                 "strict_vouchers": True,
             }
         ).encode("utf-8"),

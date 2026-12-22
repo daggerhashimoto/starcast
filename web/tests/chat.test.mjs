@@ -55,7 +55,10 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   assert.equal(await page.locator(".sc-prose li").count(), 3);
   await fits(page);
   await capture(page, "thread");
-  assert.ok(gateway.vouchers.length > 4);
+  // One voucher every 32 tokens while the reply streams, then the final one.
+  const during = gateway.vouchers.slice(0, -1).map((v) => v.cumulative_tokens);
+  assert.deepEqual(during.slice(0, 2), [32, 64]);
+  assert.ok(during.every((tokens) => tokens % 32 === 0));
   for (const [i, v] of gateway.vouchers.entries()) {
     assert.equal(v.voucher_seq, i + 1);
     assert.match(v.client_sig_hex, /^[0-9a-f]{128}$/);
@@ -1259,6 +1262,29 @@ test("the developer starter shows the reply maximum before the shared budget", a
   assert.equal(server.state.challenges.length, 0);
 });
 
+test("vouchers follow a gateway that wants them more often than the app asks", async (t) => {
+  const page = await visit(t);
+  Object.assign(server.state, { cadence: 2, reply: "One two three four five" });
+  await send(page, "Count to five");
+  await received(page);
+  assert.equal(server.state.streams[0].voucher_cadence_tokens, 32);
+  assert.deepEqual(server.state.vouchers.map((v) => v.cumulative_tokens), [2, 4, 5]);
+  await button(page, "Orbit menu").click();
+  await dialog(page).getByRole("navigation").getByRole("button", { name: "Vouchers" }).click();
+  await dialog(page).getByText("Every 2 tokens").first().waitFor();
+});
+
+test("the lowest token price shows a real cost, not zero", async (t) => {
+  const page = await visit(t, 390, 844, () => {
+    server.state.price = 1;
+    server.state.model.price_per_token_stroops = 1;
+  });
+  await review(page);
+  await dialog(page).getByText("0.0000512 USDC", { exact: true }).waitFor();
+  await dialog(page).getByText(/512 tokens × 0\.0000001 USDC/).waitFor();
+  await fits(page);
+});
+
 test("the budget stays legible on narrow desktops and small phones", async (t) => {
   const page = await visit(t);
   const budget = page.locator(".sc-deposit");
@@ -1302,7 +1328,6 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   assert.equal(await input(page).inputValue(), "My first question");
   await button(page, "Chat settings").tap();
   await dialog(page).getByLabel("Reply limit").fill("128");
-  await button(dialog(page), "16 tokens").tap();
   await button(dialog(page), "Apply settings").tap();
   await button(page, "Review cost").tap();
   await dialog(page).getByText("128 tokens").waitFor();
@@ -1319,7 +1344,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   await received(page);
   await page.getByText("Balance below one token").waitFor();
   assert.equal(server.state.streams[0].max_new_tokens, 128);
-  assert.equal(server.state.streams[0].voucher_cadence_tokens, 16);
+  assert.equal(server.state.streams[0].voucher_cadence_tokens, 32);
   assert.equal(server.state.vouchers.at(-1).cumulative_tokens, 2);
   assert.equal(await button(page, "Send").count(), 0);
   assert.equal(await button(page, "Settle").count(), 1);

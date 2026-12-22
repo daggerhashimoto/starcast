@@ -123,7 +123,7 @@ interface ChatOptions {
 
 export const TOP_UP = 20_000_000n;
 export const FIRST_VAULT_DEPOSIT = "5";
-const initialSettings = { maxTokens: 512, cadence: 8, fraud: false, layer: 29, row: 412 };
+const initialSettings = { maxTokens: 512, fraud: false, layer: 29, row: 412 };
 
 export interface Conversation {
   id: number;

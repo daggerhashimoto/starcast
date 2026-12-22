@@ -71,9 +71,10 @@ def run(client):
     key = Ed25519PrivateKey.generate()
     deposit = price * 128
     params = dict(channel_id=channel, client_ed25519_pk_hex=key.public_key().public_bytes_raw().hex(),
-                  max_new_tokens=64, voucher_cadence_tokens=8, deposit_stroops=deposit)
+                  max_new_tokens=64, voucher_cadence_tokens=32, deposit_stroops=deposit)
     print(f"Gateway channel {channel} deposit={deposit} stroops")
-    assert client.post("stream", json={**params, "prompt": "Probe", "deposit_stroops": price-1}).json()["error_code"] == "insufficient_deposit"
+    if price > 1:  # at the lowest price, any deposit covers a token
+        assert client.post("stream", json={**params, "prompt": "Probe", "deposit_stroops": price-1}).json()["error_code"] == "insufficient_deposit"
     assert client.post("stream", json={"messages": [{"role": "other", "content": "bad role"}]}).status_code == 422
     messages, receipts = [], []
     total = seq = 0

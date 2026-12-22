@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import poseidon2_bn254 as p2
 from mpp_wire import (
+    DEFAULT_VOUCHER_CADENCE_TOKENS,
     BoundedRegistry,
     CHANNEL_TIER_OPML_VERIFIED,
     DEFAULT_MAX_CHANNELS,
@@ -1207,7 +1208,7 @@ def _opml_judge_id() -> str:
     return os.environ.get("OPML_JUDGE_V2_ID", DEFAULT_OPML_JUDGE_V2_ID).strip() or DEFAULT_OPML_JUDGE_V2_ID
 
 
-DEFAULT_PRICE_PER_TOKEN_STROOPS = 10  # 10 units of 1e-7 USDC per token = $1.00 per 1M tokens
+DEFAULT_PRICE_PER_TOKEN_STROOPS = 1  # the lowest price: 1e-7 USDC per token = $0.10 per 1M tokens
 
 
 def _price_per_token_stroops() -> int:
@@ -1216,7 +1217,7 @@ def _price_per_token_stroops() -> int:
 
 
 def _voucher_cadence_tokens() -> int:
-    return max(1, int(os.environ.get("MPP_VOUCHER_CADENCE_TOKENS", "8") or "8"))
+    return max(1, int(os.environ.get("MPP_VOUCHER_CADENCE_TOKENS", "").strip() or DEFAULT_VOUCHER_CADENCE_TOKENS))
 
 
 def _effective_strict_vouchers(client_requested: bool) -> bool:
@@ -1317,7 +1318,7 @@ class MppStreamRequest(MppPaymentFields):
     fraud_layer: int = Field(default=29, ge=0, le=1024)
     fraud_row: int = Field(default=412, ge=0, le=65536)
     fraud_delta_q10: int = 500
-    voucher_cadence_tokens: int = Field(default=8, ge=1, le=128)
+    voucher_cadence_tokens: int = Field(default=DEFAULT_VOUCHER_CADENCE_TOKENS, ge=1, le=128)
     strict_vouchers: bool = False
     system_prompt: Optional[str] = None
 

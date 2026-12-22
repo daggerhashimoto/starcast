@@ -95,6 +95,8 @@ export async function launchTestServer() {
       reply: "Test answer",
       thinking: "",
       delay: 0,
+      // Most tokens the host sends before it needs a voucher, when that is fewer than the app asks for.
+      cadence: Infinity,
       dropAfter: undefined,
       zeroTrace: false,
       wrongHash: false,
@@ -427,7 +429,7 @@ export async function launchTestServer() {
           }),
       price_per_token_stroops: p.price_per_token_stroops,
       simulate_fraud: isRelay ? false : p.simulate_fraud,
-      voucher_cadence_tokens: p.voucher_cadence_tokens,
+      voucher_cadence_tokens: Math.min(p.voucher_cadence_tokens, state.cadence),
       max_new_tokens: p.max_new_tokens,
     };
     const emit = (event, data) =>

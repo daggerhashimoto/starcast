@@ -12,7 +12,13 @@ import {
   StreamRejected,
   streamMppInference,
 } from "./mpp";
-import { PriceChange, type ChatTurn, type TurnSettings } from "./mppChat";
+import {
+  acceptsCadence,
+  PriceChange,
+  VOUCHER_CADENCE,
+  type ChatTurn,
+  type TurnSettings,
+} from "./mppChat";
 import { bytesToHex, sha256Hex } from "./stellar";
 import type { LeaseHandle, VaultVoucher } from "./useVault";
 import { StreamTextAccumulator } from "./thinking";
@@ -171,7 +177,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
       clientEd25519PkHex: getKeypairEd25519PkHex(handle.key),
       pricePerTokenStroops: price,
       maxNewTokens: limit,
-      voucherCadenceTokens: settings.cadence,
+      voucherCadenceTokens: VOUCHER_CADENCE,
       simulateFraud: fraud,
       fraudLayer: settings.layer,
       fraudRow: settings.row,
@@ -194,15 +200,16 @@ export async function streamVaultTurn(params: VaultTurnParams) {
           m.prior_lease_amount_stroops !== Number(prior) ||
           m.model_slot !== model.modelSlot ||
           m.weights_root.toLowerCase() !== model.modelWeightsRootHex.toLowerCase() ||
-          m.voucher_cadence_tokens !== settings.cadence ||
+          !acceptsCadence(m.voucher_cadence_tokens) ||
           Boolean(m.simulate_fraud) !== fraud ||
           !m.stream_id ||
           m.max_new_tokens > limit
         )
           throw new Error("Gateway returned inconsistent lease metadata. No voucher signed.");
         turn.streamId = m.stream_id;
+        turn.cadence = m.voucher_cadence_tokens;
         update({ ...turn });
-        status(`Streaming · signing every ${settings.cadence} tokens`);
+        status(`Streaming · signing every ${turn.cadence} tokens`);
       },
       onToken(frame) {
         const amount = amountAfter(turn.tokens + 1);
@@ -224,7 +231,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         turn.tokens++;
         turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
         update({ ...turn });
-        if (turn.tokens % settings.cadence === 0) {
+        if (turn.tokens % turn.cadence! === 0) {
           queue.enqueue(turn.streamId, amount).catch(() => undefined);
         } else handle.meter(amount);
       },

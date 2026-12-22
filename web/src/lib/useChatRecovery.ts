@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { hasSnapshot, openChatStore, type VaultStore } from "./chatStorage";
+import { VOUCHER_CADENCE } from "./mppChat";
 import type { Conversation } from "./useChats";
 
 type ChatStore = Awaited<ReturnType<typeof openChatStore>>;
@@ -69,7 +70,7 @@ export function useChatRecovery(
     if (
       turn &&
       !turn.receipt &&
-      turn.tokens % current.settings.cadence !== 0 &&
+      turn.tokens % (turn.cadence ?? VOUCHER_CADENCE) !== 0 &&
       !current.error &&
       !current.draft &&
       !current.recovery

@@ -99,15 +99,27 @@ export interface ChatTurn {
   thinkingMs?: number;
   isThinking?: boolean;
   tokens: number;
+  /** Tokens per voucher in this reply, as its gateway set it. */
+  cadence?: number;
   rate: number;
   modelSlot?: number;
   modelLabel?: string;
   receipt?: MppStreamReceiptEvent;
 }
 
+/** Tokens per voucher this app asks for. A gateway pauses for each voucher, so a shorter interval is slower. */
+export const VOUCHER_CADENCE = 32;
+
+/**
+ * A gateway may ask for vouchers more often than we did, never less: it stops the reply until each
+ * one arrives, so we have to sign at its interval.
+ */
+export function acceptsCadence(tokens: number): boolean {
+  return Number.isInteger(tokens) && tokens >= 1 && tokens <= VOUCHER_CADENCE;
+}
+
 export interface TurnSettings {
   maxTokens: number;
-  cadence: number;
   fraud: boolean;
   layer: number;
   row: number;
@@ -558,7 +570,7 @@ export async function streamTurn({
     depositStroops: deposit,
     pricePerTokenStroops: price,
     maxNewTokens: settings.maxTokens,
-    voucherCadenceTokens: settings.cadence,
+    voucherCadenceTokens: VOUCHER_CADENCE,
     simulateFraud: effectiveFraud,
     fraudLayer: settings.layer,
     fraudRow: settings.row,
@@ -578,15 +590,16 @@ export async function streamTurn({
         m.deposit_stroops !== Number(deposit) ||
         m.model_slot !== channel.model.modelSlot ||
         m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase() ||
-        m.voucher_cadence_tokens !== settings.cadence ||
+        !acceptsCadence(m.voucher_cadence_tokens) ||
         Boolean(m.simulate_fraud) !== effectiveFraud ||
         !m.stream_id ||
         m.max_new_tokens > settings.maxTokens
       )
         throw new Error("Gateway returned inconsistent channel metadata. No voucher signed.");
       turn.streamId = m.stream_id;
+      turn.cadence = m.voucher_cadence_tokens;
       update({ ...turn });
-      status(`Streaming turn #${m.turn_index} · signing every ${settings.cadence} tokens`);
+      status(`Streaming turn #${m.turn_index} · signing every ${turn.cadence} tokens`);
     },
     onToken(frame) {
       const total = prior + turn.tokens + 1;
@@ -609,7 +622,7 @@ export async function streamTurn({
       turn.tokens++;
       turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
       update({ ...turn });
-      if (turn.tokens % settings.cadence === 0) void queue.enqueue(turn.streamId, total);
+      if (turn.tokens % turn.cadence! === 0) void queue.enqueue(turn.streamId, total);
     },
   });
   const total = prior + turn.tokens;
