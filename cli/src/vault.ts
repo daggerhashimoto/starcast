@@ -32,13 +32,19 @@ import {
   fetchProviderNoRedirect,
   postMppVoucher,
   resolveProviderBaseUrl,
+  fetchMppReceipt,
+  missedTokenEvents,
+  sentInputBytes,
   stopMppStream,
-  streamMppInference,
+  streamWithReceiptRecovery,
+  unpayableChargeError,
   type MppAdvertisedModel,
   type MppLeaseTier,
   type MppProviderInfo,
   type MppReceiptEvent,
+  type MppUsageRates,
   type MppVaultLeaseTicket,
+  type MppVoucherPostPayload,
 } from "./mpp.js";
 import {
   claimLiveChannel,
@@ -57,6 +63,7 @@ import {
   FAILED_STREAM_VOUCHER_DRAIN_MS,
   advertisedToolSupport,
   assertPromptIsPrivate,
+  describeUsageRates,
   errorMessage,
   findAdvertisedModel,
   isUnverifiedRelayProvider,
@@ -72,13 +79,27 @@ import {
   type SessionTurnResult,
 } from "./session.js";
 import {
+  StreamTurnValidator,
+  VoucherIntegrityError,
+  affordableReplyTokens,
+  agreeUsageRates,
+  checkOwedReceipt,
+  isOpenCharge,
+  validatorForOpenCharge,
+  inputReserve,
+  replyBudget,
+  voucherTotals,
+  type OpenCharge,
+  type ValidatedReceiptResult,
+  type InputReserve,
+} from "./stream_validator.js";
+import {
   SorobanCallError,
   StellarVaultClient,
   type SubmittedTxInfo,
   type VaultAccountRecord,
   type VaultConfigRecord,
 } from "./stellar.js";
-import { StreamTurnValidator, VoucherIntegrityError } from "./stream_validator.js";
 import {
   ZERO_HASH_32_HEX,
   buildVaultLeasePreimage,
@@ -440,9 +461,10 @@ async function signedVaultRequest(
 /** One gateway that is paid from the vault. `url` is its key: two gateways may share a provider. */
 export interface VaultHost {
   readonly url: string;
-  readonly info: MppProviderInfo;
+  /** Its models, prices and final charge are read again when the host says they changed. */
+  info: MppProviderInfo;
   readonly tier: VaultLeaseTier;
-  readonly pricePerTokenStroops: bigint;
+  pricePerTokenStroops: bigint;
   readonly maxNewTokens: number;
   /** Set once the host broke the payment rules. It is not paid again in this session. */
   blockedReason: string | null;
@@ -476,6 +498,10 @@ export interface ActiveLeaseState {
   finalVoucher: VaultVoucher | null;
   freed: boolean;
   renewSuggested: boolean;
+  /** A reply on this lease whose final charge may still be owed, saved to check it later. */
+  openCharge?: OpenCharge | null;
+  /** What arrived of that reply. Not saved: replies are not written to disk. */
+  arrived?: StreamTurnValidator;
 }
 
 export interface VaultSessionOptions {
@@ -567,11 +593,12 @@ function serializeLease(lease: ActiveLeaseState, retired: boolean): PersistedVau
     },
     retired,
     freed: lease.freed,
+    ...(lease.openCharge ? { openCharge: lease.openCharge } : {}),
   };
 }
 
 function deserializeLease(saved: PersistedVaultLease): ActiveLeaseState {
-  const { retired: _retired, finalVoucher: v, ...rest } = saved;
+  const { retired: _retired, finalVoucher: v, openCharge, ...rest } = saved;
   return {
     ...rest,
     leaseId: BigInt(saved.leaseId),
@@ -586,6 +613,7 @@ function deserializeLease(saved: PersistedVaultLease): ActiveLeaseState {
       cumulativeAmountStroops: BigInt(v.cumulativeAmountStroops),
     },
     renewSuggested: false,
+    openCharge: isOpenCharge(openCharge) ? openCharge : null,
   };
 }
 
@@ -637,6 +665,10 @@ export class MppVaultSession {
   private readonly lanes = new Map<string, Promise<void>>();
   private readonly cancelTurns = new Set<() => void>();
   private readonly background = new Set<Promise<void>>();
+  /** Hosts whose final charge was left out, so each is logged once. */
+  private readonly chargeWarnings = new Set<string>();
+  /** Per host, a signed voucher for a final charge that the host may not have received. */
+  private readonly unconfirmedCharges = new Map<string, MppVoucherPostPayload>();
 
   private constructor(params: {
     opts: VaultSessionOptions;
@@ -796,7 +828,8 @@ export class MppVaultSession {
 
   private persist(): void {
     const ledger = this.ledgerSample?.sequence ?? 0;
-    this.retiredLeases = this.retiredLeases.filter((l) => ledger < l.unlockLedger);
+    // A relay takes an owed voucher at any time, so a lease that may owe one stays.
+    this.retiredLeases = this.retiredLeases.filter((l) => ledger < l.unlockLedger || l.openCharge);
     saveVaultCheckpoint({
       version: 1,
       ownerKey: this.ownerKey,
@@ -1103,19 +1136,21 @@ export class MppVaultSession {
    * host suggests it, or it is about to expire. If renewing fails, a lease that can still pay is
    * used up first.
    */
-  private async leaseFor(host: VaultHost, price: bigint, maxTokens: number): Promise<ActiveLeaseState> {
+  private async leaseFor(host: VaultHost, reserve: InputReserve, maxTokens: number): Promise<ActiveLeaseState> {
     const now = await this.currentLedger();
-    const turnCost = price * BigInt(maxTokens);
+    const turnCost = replyBudget(reserve, maxTokens);
+    // The least a lease must hold: the input set aside and one token.
+    const leastCost = replyBudget(reserve, 1);
     const current = this.activeLeases.get(host.url);
-    if (!current) return this.requestLease(host, await this.leaseCap(turnCost, price), price, now);
+    if (!current) return this.requestLease(host, await this.leaseCap(turnCost, leastCost), leastCost, now);
 
     const remaining = current.capStroops - current.spentStroops;
-    const canPay = remaining >= price && current.expiryLedger - now > LEASE_EXPIRY_MARGIN_LEDGERS;
+    const canPay = remaining >= leastCost && current.expiryLedger - now > LEASE_EXPIRY_MARGIN_LEDGERS;
     const runningLow = current.renewSuggested || remaining * 5n < current.capStroops;
     if (canPay && !runningLow && remaining >= turnCost) return current;
     try {
       // A smaller lease than what is left here would be a step back.
-      const minimumCap = canPay ? remaining + 1n : price;
+      const minimumCap = canPay ? remaining + 1n : leastCost;
       const capStroops = await this.leaseCap(turnCost, minimumCap);
       if (canPay && capStroops < minimumCap) return current;
       // Where even the largest lease cannot hold this reply at full length, swapping gains little.
@@ -1451,38 +1486,114 @@ export class MppVaultSession {
         throw toolsUnsupportedError(advertised?.id);
       }
     }
-    const price = modelPricePerTokenStroops(advertised, host.pricePerTokenStroops);
-    assertPriceAllowed(price, route.modelId, this.opts.maxPricePerTokenStroops);
+    let terms = this.turnTerms(host, advertised, route.modelId);
+    const sentBytes = sentInputBytes(req);
 
     await this.ensureOpen();
-    for (let retried = false; ; retried = true) {
-      const lease = await this.leaseFor(host, price, maxTokens);
+    await this.repostCharge(host);
+    let replaced = false;
+    let repriced = false;
+    const paidOwed = new Set<string>();
+    for (;;) {
+      const reserve = inputReserve(terms.price, terms.usageRates, sentBytes);
+      const lease = await this.leaseFor(host, reserve, maxTokens);
       try {
-        return await this.streamOnLease(route, lease, price, maxTokens, req, callbacks);
+        return await this.streamOnLease(route, lease, { ...terms, reserve, sentBytes }, maxTokens, req, callbacks);
       } catch (err) {
-        if (!(err instanceof MppStreamRejectedError) || !REPLACE_LEASE_CODES.has(err.errorCode ?? "")) {
-          throw err;
+        if (!(err instanceof MppStreamRejectedError)) throw err;
+        const code = err.errorCode ?? "";
+        // So that the next request can agree to it.
+        if (code === "app_update_required") await this.refreshTerms(host).catch(() => undefined);
+        // Refused before this request touched the lease, so the lease is kept.
+        if (code === "final_charge_unpaid") {
+          const streamId = err.unpaidStreamId ?? this.lastOpenCharge(host);
+          if (!streamId || paidOwed.has(streamId)) throw err;
+          paidOwed.add(streamId);
+          if (await this.payOwedCharge(host, streamId)) continue;
+          throw unpayableChargeError(
+            err,
+            "Nothing here can check that reply, so it cannot be paid: use another provider or wallet.",
+          );
         }
+        if (code === "usage_rates_changed" && !repriced) {
+          repriced = true;
+          await this.refreshTerms(host);
+          const fresh = findAdvertisedModel(host.info, route.model ?? host.info.model_id);
+          terms = this.turnTerms(host, fresh, route.modelId);
+          this.log(`[charge] ${host.url} changed its rates (${describeUsageRates(terms.usageRates)}). Trying once more.`);
+          continue;
+        }
+        if (!REPLACE_LEASE_CODES.has(code)) throw err;
         this.retireLease(lease);
-        if (retried) throw err;
-        this.log(`[vault] ${host.url} did not take lease #${lease.leaseId} (${err.errorCode}). Trying a new one.`);
+        if (replaced) throw err;
+        replaced = true;
+        this.log(`[vault] ${host.url} did not take lease #${lease.leaseId} (${code}). Trying a new one.`);
       }
     }
+  }
+
+  /** What one reply of a model costs on a host, as advertised now. Throws if it must not be paid. */
+  private turnTerms(
+    host: VaultHost,
+    advertised: MppAdvertisedModel | undefined,
+    modelId: string,
+  ): { price: bigint; usageRates?: MppUsageRates } {
+    const price = modelPricePerTokenStroops(advertised, host.pricePerTokenStroops);
+    assertPriceAllowed(price, modelId, this.opts.maxPricePerTokenStroops);
+    const usageRates = agreeUsageRates({
+      url: host.url,
+      isRelay: host.tier === 1,
+      mode: host.info.final_charge,
+      usageRates: advertised?.usage_rates,
+      price,
+      warned: this.chargeWarnings,
+      log: this.log,
+    });
+    return { price, usageRates };
+  }
+
+  /** Read a host's prices and final charge again. What identifies it stays as checked. */
+  private async refreshTerms(host: VaultHost): Promise<void> {
+    const fresh = await fetchMppInfo(host.url);
+    const price = fresh.price_per_token_stroops;
+    host.info = {
+      ...host.info,
+      models: fresh.models,
+      final_charge: fresh.final_charge,
+      price_per_token_stroops: price,
+    };
+    if (Number.isSafeInteger(price) && price >= 1) host.pricePerTokenStroops = BigInt(price);
+  }
+
+  /** A relay refuses new replies until a final charge is paid, so one it may have missed goes again. */
+  private async repostCharge(host: VaultHost): Promise<void> {
+    const payload = this.unconfirmedCharges.get(host.url);
+    if (!payload) return;
+    try {
+      await postMppVoucher(host.url, payload);
+    } catch (err) {
+      // Still out of reach: try again before the next turn. A refusal will not change.
+      if (!(err instanceof MppVoucherRejectedError) || err.status >= 500) return;
+    }
+    this.unconfirmedCharges.delete(host.url);
   }
 
   private async streamOnLease(
     route: VaultRoute,
     lease: ActiveLeaseState,
-    price: bigint,
+    terms: { price: bigint; usageRates?: MppUsageRates; reserve: InputReserve; sentBytes: number },
     maxTokens: number,
     req: SessionTurnRequest,
     callbacks: SessionTurnCallbacks,
   ): Promise<VaultTurnResult> {
     const { host } = route;
+    const { price, usageRates, sentBytes } = terms;
     const priorTokens = lease.cumulativeTokens;
     const priorAmount = lease.spentStroops;
-    const affordable = (lease.capStroops - priorAmount) / price;
-    const maxNewTokens = affordable < BigInt(maxTokens) ? Number(affordable) : maxTokens;
+    const maxNewTokens = Math.min(
+      maxTokens,
+      affordableReplyTokens(terms.reserve, lease.capStroops - priorAmount),
+    );
     const validator = new StreamTurnValidator({
       priorTokens,
       priorAmountStroops: priorAmount,
@@ -1492,11 +1603,17 @@ export class MppVaultSession {
       modelSlot: host.info.model_slot,
       weightsRoot: host.info.weights_root,
       isUnverifiedRelay: host.tier === 1,
+      ...(usageRates ? { finalCharge: { usageRates, sentBytes } } : {}),
     });
 
     let modelId = route.modelId;
     let promptTokens: number | undefined;
-    const state: { streamId: string | null; aborted: boolean; integrityError: VoucherIntegrityError | null } = {
+    const state: {
+      streamId: string | null;
+      replyLimit?: number;
+      aborted: boolean;
+      integrityError: VoucherIntegrityError | null;
+    } = {
       streamId: null,
       aborted: false,
       integrityError: null,
@@ -1523,7 +1640,7 @@ export class MppVaultSession {
     this.cancelTurns.add(onAbort);
 
     try {
-      const { receipt, streamError } = await streamMppInference(
+      const { receipt, streamError, recovered } = await streamWithReceiptRecovery(
         host.url,
         {
           model: route.model,
@@ -1548,12 +1665,29 @@ export class MppVaultSession {
           simulateFraud: false,
           voucherCadenceTokens: this.opts.cadence ?? TESTNET_DEFAULTS.defaultVoucherCadence,
           strictVouchers: Boolean(this.opts.strictVouchers),
+          usageRates,
           signal: upstreamAbort.signal,
           idleTimeoutMs: this.opts.streamIdleTimeoutMs,
         },
         {
           onMeta: (meta) => {
             state.streamId = meta.stream_id;
+            state.replyLimit = meta.max_new_tokens;
+            // A relay starts no reply to a key that owes it, so nothing saved for it is owed now.
+            this.forgetCharges(host);
+            if (usageRates) {
+              lease.openCharge = {
+                streamId: meta.stream_id,
+                usageRates,
+                sentBytes,
+                pricePerTokenStroops: String(price),
+                replyLimit: Math.min(meta.max_new_tokens ?? maxNewTokens, maxNewTokens),
+                priorTokens: String(priorTokens),
+                priorAmountStroops: String(priorAmount),
+              };
+              lease.arrived = validator;
+              this.persistBestEffort();
+            }
             if (typeof meta.model_id === "string" && meta.model_id.trim()) modelId = meta.model_id.trim();
             if (Number.isInteger(meta.prompt_tokens) && meta.prompt_tokens! > 0) {
               promptTokens = meta.prompt_tokens;
@@ -1596,6 +1730,10 @@ export class MppVaultSession {
             if (!state.aborted) callbacks.onVoucherAck?.(ack);
           },
         },
+        () =>
+          state.streamId && !state.aborted && !state.integrityError
+            ? { streamId: state.streamId, turnTokens: validator.observedTurnTokens }
+            : null,
       );
       await voucherQueue;
       if (state.integrityError) throw state.integrityError;
@@ -1608,7 +1746,11 @@ export class MppVaultSession {
       }
       if (!receipt) throw new Error("Stream ended without a final receipt.");
 
-      const settled = await this.settleTurn(host, lease, validator, receipt, state);
+      const settled = await this.settleTurn(host, lease, validator, receipt, { ...state, recovered });
+      if (settled.rest && !state.aborted) {
+        for (const token of missedTokenEvents(settled.rest, receipt)) callbacks.onToken?.(token);
+      }
+      if (settled.finalCharge?.pay === false) this.stopPaying(host, lease, settled.finalCharge.reason);
       this.turnCount += 1;
       if (typeof receipt.model_id === "string" && receipt.model_id.trim()) modelId = receipt.model_id.trim();
       if (Number.isInteger(receipt.prompt_tokens) && receipt.prompt_tokens! > 0) {
@@ -1619,7 +1761,7 @@ export class MppVaultSession {
           turnIndex: this.turnCount,
           streamId: receipt.stream_id,
           turnTokens: validator.observedTurnTokens,
-          amountStroops: settled.expectedCumAmount - priorAmount,
+          amountStroops: voucherTotals(settled).cumAmount - priorAmount,
           traceRoot: receipt.trace_root,
           responseHash: receipt.response_hash,
           tokPerSec: receipt.tok_per_sec,
@@ -1630,6 +1772,7 @@ export class MppVaultSession {
         receipt,
         modelId,
         ...(receipt.bedrock_usage ? { bedrockUsage: receipt.bedrock_usage } : {}),
+        ...(settled.finalCharge ? { finalCharge: settled.finalCharge } : {}),
         fullText: settled.fullText,
         toolCalls: settled.reconstructedToolCalls,
         promptTokens,
@@ -1643,6 +1786,8 @@ export class MppVaultSession {
 
       const cause = state.integrityError ?? err;
       if (cause instanceof VoucherIntegrityError) {
+        // What this reply owes is not to be trusted later either.
+        this.forgetCharge(lease);
         host.blockedReason = cause.message;
         this.retireLease(lease);
         throw cause;
@@ -1650,7 +1795,8 @@ export class MppVaultSession {
       // Count what arrived as spent. If the gateway counted more, it refuses the next turn with
       // `lease_total_mismatch`, and a new lease settles the disagreement.
       const observed = BigInt(validator.observedTurnTokens);
-      if (observed > 0n) {
+      // Never below what a voucher was already signed for.
+      if (observed > 0n && priorTokens + observed > lease.cumulativeTokens) {
         this.recordSpend(lease, priorTokens + observed, priorAmount + observed * price);
         this.persistBestEffort();
       }
@@ -1672,23 +1818,53 @@ export class MppVaultSession {
     }
   }
 
-  /** Check the receipt, then sign and send the voucher that pays for the whole reply. */
+  /** The reply is delivered and its streamed part paid. A host with a bad final charge gets no more. */
+  private stopPaying(host: VaultHost, lease: ActiveLeaseState, reason: string): void {
+    host.blockedReason = `its final charge was declined: ${reason}.`;
+    this.log(
+      `[charge] Declined the final charge of ${host.url}: ${reason}. Paid for what was streamed; this host is not used again in this session.`,
+    );
+    this.retireLease(lease);
+  }
+
+  /** Check the receipt, then sign and send the voucher that pays for the reply. */
   private async settleTurn(
     host: VaultHost,
     lease: ActiveLeaseState,
     validator: StreamTurnValidator,
     receipt: MppReceiptEvent,
-    state: { streamId: string | null; aborted: boolean },
+    state: { streamId: string | null; replyLimit?: number; aborted: boolean; recovered?: boolean },
   ) {
     if (receipt.bait_and_switch_tampered) {
       throw new VoucherIntegrityError("The receipt reports a tampered reply; refusing to pay for it.");
     }
-    const settled = validator.validateReceipt(receipt, state.streamId, { clientAborted: state.aborted });
+    const opts = { clientAborted: state.aborted, replyLimit: state.replyLimit };
+    // Only a receipt fetched afterwards may count pieces that never arrived.
+    const settled = state.recovered
+      ? validator.validateRecovered(receipt, state.streamId, opts)
+      : { ...validator.validateReceipt(receipt, state.streamId, opts), rest: null };
     if (receipt.lease_renew_suggested === true) lease.renewSuggested = true;
-    // Gateways refuse a voucher for zero, and there is nothing to pay on an untouched lease.
-    if (settled.expectedCumAmount === 0n) return settled;
+    // The relay starts no reply while a charge is unpaid, so an earlier one has reached it by now.
+    this.unconfirmedCharges.delete(host.url);
+    await this.payReply(host, lease, receipt, settled);
+    return settled;
+  }
 
-    const voucher = this.signVoucher(lease, settled.expectedCumTokens, settled.expectedCumAmount, {
+  /** Sign and send the voucher that pays for a checked reply. */
+  private async payReply(
+    host: VaultHost,
+    lease: ActiveLeaseState,
+    receipt: MppReceiptEvent,
+    settled: ValidatedReceiptResult,
+  ): Promise<void> {
+    // Only a charge that passed every check, and has not arrived, is worth remembering.
+    const owed = settled.finalCharge?.pay === true && settled.finalCharge.amountStroops > 0n;
+    if (!owed) this.forgetCharge(lease);
+    const due = voucherTotals(settled);
+    // Gateways refuse a voucher for zero, and there is nothing to pay on an untouched lease.
+    if (due.cumAmount === 0n) return;
+
+    const voucher = this.signVoucher(lease, due.cumTokens, due.cumAmount, {
       traceRootHex: receipt.trace_root.toLowerCase(),
       responseHashHex: receipt.response_hash.toLowerCase(),
     });
@@ -1699,6 +1875,7 @@ export class MppVaultSession {
       try {
         const ack = await postMppVoucher(host.url, payload);
         if (ack.lease_renew_suggested === true) lease.renewSuggested = true;
+        if (owed) this.forgetCharge(lease);
         break;
       } catch (err) {
         const refused = err instanceof MppVoucherRejectedError && err.status < 500;
@@ -1706,11 +1883,75 @@ export class MppVaultSession {
         if (refused && attempt === 1) lease.renewSuggested = true;
         if (refused || attempt === 2) {
           this.log(`[vault] ${host.url} has not confirmed voucher #${voucher.voucherSeq}: ${errorMessage(err)}`);
+          if (!refused && owed) this.unconfirmedCharges.set(host.url, payload);
           break;
         }
       }
     }
-    return settled;
+  }
+
+  private forgetCharge(lease: ActiveLeaseState): void {
+    lease.arrived = undefined;
+    if (!lease.openCharge) return;
+    lease.openCharge = null;
+    this.persistBestEffort();
+  }
+
+  private forgetCharges(host: VaultHost): void {
+    for (const lease of this.leasesOf(host)) this.forgetCharge(lease);
+  }
+
+  private leasesOf(host: VaultHost): ActiveLeaseState[] {
+    const provider = host.info.provider_address;
+    return [...this.activeLeases.values(), ...this.retiredLeases].filter((l) => l.provider === provider);
+  }
+
+  private lastOpenCharge(host: VaultHost): string | undefined {
+    return this.leasesOf(host).find((l) => l.openCharge)?.openCharge?.streamId;
+  }
+
+  /**
+   * A relay refuses a key that owes a final charge, as after a stop or a lost last piece. Fetch that
+   * reply's receipt, check it against what was saved when the reply began, and pay it. False if
+   * there is nothing here to check or no charge; throws when only the streamed part may be paid, or
+   * nothing at all.
+   */
+  private async payOwedCharge(host: VaultHost, streamId: string): Promise<boolean> {
+    const lease = this.leasesOf(host).find((l) => l.openCharge?.streamId === streamId);
+    const open = lease?.openCharge;
+    if (!lease || !open) return false;
+    const receipt = await fetchMppReceipt(host.url, streamId);
+    if (!receipt?.final_charge) return false;
+    const validator =
+      lease.arrived ??
+      validatorForOpenCharge(open, {
+        depositStroops: lease.capStroops,
+        modelSlot: lease.modelSlot,
+        weightsRoot: host.info.weights_root,
+        isUnverifiedRelay: host.tier === 1,
+      });
+    const checked = checkOwedReceipt(validator, receipt, open);
+    // A later reply on the lease would mean that this one was settled already.
+    const reason =
+      typeof checked === "string"
+        ? checked
+        : lease.spentStroops > voucherTotals(checked).cumAmount
+          ? "the lease has moved past it"
+          : null;
+    if (typeof checked === "string" || reason) {
+      this.forgetCharge(lease);
+      host.blockedReason = `its receipt for reply ${streamId} cannot be paid: ${reason}`;
+      this.retireLease(lease);
+      throw new VaultError("vault_host_blocked", `Nothing was signed, and ${host.url} is not paid again in this session: ${host.blockedReason}`);
+    }
+    await this.payReply(host, lease, receipt, checked);
+    const charge = checked.finalCharge!;
+    if (!charge.pay) {
+      this.stopPaying(host, lease, charge.reason);
+      throw new VaultError("vault_host_blocked", `${host.url} is not paid again in this session: ${host.blockedReason}`);
+    }
+    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} on ${host.url} still owed.`);
+    return true;
   }
 
   private recordSpend(lease: ActiveLeaseState, tokens: bigint, amount: bigint): void {
