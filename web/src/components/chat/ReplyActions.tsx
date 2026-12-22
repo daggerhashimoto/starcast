@@ -39,7 +39,7 @@ export function ReplyActions({
   }
   actions.push(
     { label: "Branch from here", icon: "branch", run: branch },
-    { label: "Hashes and vouchers", icon: "voucher", run: inspect },
+    { label: "Signed vouchers", icon: "voucher", run: inspect },
   );
   return (
     <>

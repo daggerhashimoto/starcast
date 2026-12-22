@@ -374,7 +374,7 @@ export function ModelPanel({ chat, nav, mppProbe, reprobe, wallet }: PanelProps)
             <div>
               <dt>Registration</dt>
               <dd className={onChainVerified ? "sc-mint" : undefined}>
-                {onChainVerified ? "Verified on-chain" : "Registered on-chain"}
+                {onChainVerified ? "Matches its Stellar registration" : "Registered on Stellar"}
               </dd>
             </div>
           )}

@@ -93,20 +93,20 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
   if (!change) return null;
   const limit = chat.current.settings.maxTokens;
   return (
-    <Sheet title="The token rate changed" compact onClose={onClose}>
+    <Sheet title="The price changed" compact onClose={onClose}>
       <p>
         {chat.needsReview
-          ? "The provider quoted a new rate. Nothing was deposited. Review the new maximum before sending."
-          : "The provider quoted a new rate. Your vault wasn’t charged, and your message wasn’t sent."}
+          ? "The provider quoted a new price. Nothing was deposited. Review the new maximum before sending."
+          : "The provider quoted a new price. Your vault wasn’t charged, and your message wasn’t sent."}
       </p>
       <dl className="sc-change">
         <div>
-          <dt>Previous rate</dt>
+          <dt>Previous price</dt>
           <dd>{priceLabel(change.previous)}</dd>
         </div>
         <Icon name="send" size={17} />
         <div>
-          <dt>New rate</dt>
+          <dt>New price</dt>
           <dd className="is-new sc-gold">{priceLabel(change.current)}</dd>
         </div>
       </dl>
@@ -121,7 +121,7 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
       <div className="sc-actions">
         <DismissButton className="sc-text-action">Cancel</DismissButton>
         <button className="sc-primary" onClick={onReview}>
-          {chat.needsReview ? "Review cost" : "Accept new rate"}
+          {chat.needsReview ? "Review cost" : "Accept new price"}
           <Icon name="send" size={16} />
         </button>
       </div>
@@ -360,7 +360,7 @@ export function FirstMessage({
                   {priceLabel(price, chat.money)} · Network fees extra
                 </>
               ) : (
-                "Waiting for a confirmed rate."
+                "Waiting for a confirmed price."
               )}
             </dd>
           </dl>

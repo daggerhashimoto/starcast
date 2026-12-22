@@ -317,14 +317,14 @@ function Conversation({
                         (!chat.canSettle
                           ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
                           : "You can still settle your earlier replies.")}{" "}
-                      <span>Final voucher withheld.</span>
+                      <span>The final payment wasn’t signed.</span>
                     </p>
                     <div className="sc-row">
                       <button className="sc-text-action" onClick={() => nav.show("channel")}>
                         {turn.payment
                           ? "Vault details"
                           : chat.open && !chat.canSettle
-                            ? "Channel & refund"
+                            ? "Refund options"
                             : "Channel details"}
                         <Icon name="down" className="sc-next" size={12} />
                       </button>
@@ -687,7 +687,7 @@ function Thread({
                     ? "Your vault is empty"
                     : chat.remaining === 0n
                       ? "Deposit used up"
-                      : "Balance below one token"}
+                      : "Not enough left for another reply"}
                 </strong>
                 <p>
                   {chat.current.draft ? "Your draft is saved. " : ""}

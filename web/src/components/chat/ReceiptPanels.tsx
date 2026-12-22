@@ -129,7 +129,7 @@ export function ReplyReceipt({ chat, nav }: Props) {
         </dl>
       </Technical>
       <PanelLink icon="channel" onClick={() => nav.show("vouchers")}>
-        Hashes and vouchers
+        Signed vouchers
       </PanelLink>
     </Sheet>
   );

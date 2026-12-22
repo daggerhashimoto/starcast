@@ -168,7 +168,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
               disabled={!editable || chat.isRelay}
               onClick={() => setFraud(true)}
             >
-              Mismatch next turn
+              Mismatch on next reply
             </button>
           </div>
           {effectiveFraud && (
