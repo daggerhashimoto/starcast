@@ -1245,6 +1245,65 @@ test("a reply whose response was lost before it began is paid before the next me
   assert.deepEqual(await askedLeases(page), []);
 });
 
+/** The relay gets the next request twice, as when a browser sends it again on a new connection. */
+const resend = (page) =>
+  page.route(
+    STREAM(),
+    async (route) => {
+      await route.fetch();
+      await route.continue();
+    },
+    { times: 1 },
+  );
+
+test("a request the browser sent twice pays for the copy whose response was lost", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await resend(page);
+  await ask(page, "Sent twice");
+  await received(page, 2);
+  await settled(3);
+  assert.deepEqual(server.state.refused, ["final_charge_unpaid"]);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request sent twice is paid with the next message if its receipt can't be read at first", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await resend(page);
+  const receipts = `${server.origin}/bedrock/api/mpp/receipt`;
+  await page.route(receipts, (route) => route.abort());
+  await ask(page, "Sent twice");
+  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  await idle(page);
+  await page.unroute(receipts);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(3);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request refused over another reply leaves nothing saved once that reply is settled", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  // Refused over that reply, which the app pays. The second try is refused for another reason.
+  let asks = 0;
+  await page.route(STREAM(), (route) =>
+    ++asks === 2
+      ? route.fulfill({ status: 503, json: { detail: "The relay is busy." } })
+      : route.continue(),
+  );
+  await ask(page, "Again");
+  await page.getByText(/The relay is busy/).waitFor();
+  await idle(page);
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
 test("another tab pays for a response that a closed tab never got", async (t) => {
   const page = await openRelay(t, {});
   await funded(page);

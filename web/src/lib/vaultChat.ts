@@ -154,6 +154,8 @@ interface VaultTurnParams {
   messages: MppChatMessage[];
   /** Agrees to a relay's final charge. Already checked against `price`. */
   usageRates?: UsageRates;
+  /** The relay refused this message over an earlier reply, which has been settled since. */
+  settled?: boolean;
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
   status: (message: string) => void;
@@ -225,7 +227,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   });
   // Saved before the request goes out: the relay may charge for a reply whose response never
   // arrives. An older request still waiting keeps its place, since the relay asks about that first.
-  const asking = !!rates && !lease.asked;
+  const asking = !!rates && (params.settled || !lease.asked);
   if (asking) await handle.save({ asked: numbersFor("", limit, rates) });
   try {
     const { meta, receipt, fetched } = await streamMppInference({
@@ -411,11 +413,15 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     // A later honest voucher would let the provider claim around this mismatch.
     if (fraud) handle.retire();
   } catch (error) {
+    // A browser may send a request again by itself when its connection drops. The second copy is
+    // then refused over the reply that the first one got, so these numbers are still needed.
+    const unpaid = error instanceof StreamRejected && error.code === "final_charge_unpaid";
     // Refused outright, or started on terms this app won't take: nothing here to pay for.
-    const refused = error instanceof StreamRejected || error instanceof ContextLengthError;
+    const refused =
+      !unpaid && (error instanceof StreamRejected || error instanceof ContextLengthError);
     const waiting = handle.current().asked;
     if (asking && !turn.streamId && (opened || refused)) handle.save({ asked: undefined });
-    else if (!asking && rates && !opened && !refused && waiting)
+    else if (!asking && rates && !opened && !refused && !unpaid && waiting)
       handle.save({ asked: { ...waiting, crowded: true } });
     // Once a turn has opened, the provider's total for this lease may differ from ours.
     // A signed charge keeps the lease: only a request on it can deliver that voucher again.

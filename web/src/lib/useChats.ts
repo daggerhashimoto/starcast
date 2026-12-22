@@ -1406,6 +1406,7 @@ export function useChats(props: ChatOptions) {
     let started = false;
     // Settling an earlier reply changes these, so the retry reads them from here.
     let replies = turns;
+    let settled = false;
     const attempt = async () =>
       streamVaultTurn({
         handle: await vault.ensureHostLease(host.provider, host.tier, config.opmlWorkerUrl, {
@@ -1421,6 +1422,7 @@ export function useChats(props: ChatOptions) {
         settings,
         messages: outgoing,
         usageRates: offer.rates,
+        settled,
         signal: abortController.signal,
         status: setStatus,
         update(turn) {
@@ -1448,6 +1450,7 @@ export function useChats(props: ChatOptions) {
       await onALease().catch(async (error) => {
         if (started || !owesCharge(error)) throw error;
         replies = await settleUnpaid(error, replies);
+        settled = true;
         await onALease();
       });
     } catch (error) {
