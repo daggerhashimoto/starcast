@@ -311,6 +311,10 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 - Track cumulative spend per `(vault_id, lease_id, client_ed25519_pk)` across **all** chats/streams served under that lease.
 - Expose `POST /api/mpp/lease/release` so the Lease Coordinator (or client) can request a signed `STARCAST_VLT_RL1` release ticket in `<50ms` when a chat idles or the user clicks Withdraw.
 - When `cumulative_amount >= 80%` of `lease.cap_stroops`, include `lease_renew_suggested: true` in SSE `voucher_ack` / `receipt` frames so the client silently fetches the next `lease_id` before hitting the cap.
+- **Final charge (Tier B only):** a relay may add one itemised charge for input and hidden thinking at the end of a reply. The rules are in `docs/SPEC.md`, "Final charge for relay replies". On a lease:
+  - A `STARCAST_VLT_VC1` voucher for the full total is valid once the receipt offers it, although the lease's delivered spend still stands at the streamed total.
+  - `STARCAST_VLT_RL1` releases sign the delivered spend plus a charge that is offered but neither paid nor declined, so a release cannot free the headroom that its voucher still needs. That voucher stays valid after the release. A charge that was declined before the release cannot be paid afterwards.
+  - Clients ask for leases that cover the input they are about to send as well as the reply.
 
 ---
 
