@@ -378,12 +378,13 @@ export const stopReply = (id: string) => void finish(id, "stopped");
 
 /**
  * Puts down a $1 bond and searches for the first layer the two sides disagree on. One round per
- * `pace` milliseconds. Watch `reply.proof` for progress. Does nothing unless the reply is open.
+ * `pace` milliseconds. Watch `reply.proof` for progress. Does nothing once the time to dispute is up.
  */
 export async function challenge(replyId: string, pace = 750) {
   const reply = state.replies[replyId];
   const trace = traces.get(replyId);
   if (!trace || reply?.proof.state !== "open" || state.wallet < BOND) return;
+  if (Date.now() >= reply.proof.until) return;
   const at = epoch;
   const { budgetId, cost } = reply;
   commit({ wallet: state.wallet - BOND });

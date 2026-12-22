@@ -1,0 +1,939 @@
+.nx-rcpt {
+  --width: 1120px;
+  width: min(var(--width), 100% - 2 * var(--gutter));
+}
+.nx-rcpt.nx-page {
+  padding-top: clamp(18px, 4.2vh, 48px);
+}
+.nx-rcpt-wait {
+  min-height: 70vh;
+}
+
+/* The slab: two halves of glass whose edges only meet when nothing was changed. */
+.nx-rcpt-slab {
+  --seam: var(--mint);
+  position: relative;
+  isolation: isolate;
+}
+.nx-rcpt-slab::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 20% -6% -12%;
+  background: radial-gradient(50% 50% at 50% 50%, #57e0ae2b, transparent);
+  opacity: 0;
+}
+.nx-rcpt-slab.is-shut::before {
+  opacity: 1;
+}
+.nx-rcpt-top,
+.nx-rcpt-base {
+  position: relative;
+}
+.nx-rcpt-top {
+  padding-bottom: var(--depth);
+  z-index: 1;
+}
+.nx-rcpt-base {
+  margin-top: calc(3px - var(--depth));
+  padding-top: var(--depth);
+}
+.is-apart > .nx-rcpt-base {
+  transform: translateY(20px);
+}
+.is-never > .nx-rcpt-base {
+  transform: translate(16px, 22px) rotate(1.15deg);
+}
+.nx-rcpt-glass {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  max-width: none;
+  overflow: visible;
+  pointer-events: none;
+  filter: drop-shadow(0 18px 30px #0006);
+}
+.nx-rcpt-facet {
+  fill: #9ff5d6;
+  opacity: 0.72;
+}
+.nx-rcpt-light {
+  opacity: 0;
+}
+:is(.is-shut, .is-never) .nx-rcpt-light {
+  opacity: 1;
+}
+.is-never .nx-rcpt-facet {
+  fill: var(--negative);
+}
+/* A broken link: the outline of the half that should be here. */
+.is-missing > .nx-rcpt-base {
+  transform: translateY(12px);
+}
+.is-missing > .nx-rcpt-base :is(path, .nx-rcpt-facet) {
+  fill: none;
+}
+.is-missing > .nx-rcpt-base .nx-rcpt-outline {
+  stroke: #ffffff45;
+  stroke-dasharray: 5 6;
+}
+.nx-rcpt-seam {
+  fill: none;
+  stroke: var(--seam);
+  stroke-width: 1.5;
+  opacity: 0;
+}
+.is-shut .nx-rcpt-seam {
+  opacity: 1;
+  filter: drop-shadow(0 0 7px #6ff3c4);
+}
+.is-never {
+  --seam: var(--negative);
+}
+.is-never .nx-rcpt-seam {
+  opacity: 0.95;
+}
+
+.nx-rcpt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 18px 28px 0 34px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-rcpt-head > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--main);
+  font-weight: 540;
+}
+.nx-rcpt-front {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 316px;
+}
+.nx-rcpt-main {
+  container-type: inline-size;
+  padding: 18px 34px 24px;
+}
+.nx-rcpt h1 {
+  font-size: clamp(30px, 2.4vw, 34px);
+  line-height: 1.16;
+  letter-spacing: -0.045em;
+  text-wrap: balance;
+}
+.nx-rcpt-stop {
+  display: inline-block;
+  width: 0.23em;
+  height: 0.18em;
+  margin-left: 0.09em;
+  background: var(--mint);
+  transform: skewX(-17deg);
+}
+.is-bad .nx-rcpt-stop,
+.nx-rcpt-broken .nx-rcpt-stop {
+  background: var(--negative);
+}
+.nx-rcpt-price {
+  margin: 16px 0 14px -0.02em;
+  line-height: 1;
+}
+.nx-rcpt-price .nx-money {
+  font-size: min(138px, 100cqi / (var(--n) * 0.555));
+  letter-spacing: -0.075em;
+}
+.nx-rcpt-digits i {
+  font-style: normal;
+  color: #6f827d;
+}
+.nx-rcpt-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 22px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-rcpt-stub {
+  position: relative;
+  padding: 18px 30px 24px;
+  font-size: 14px;
+  color: var(--secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.nx-rcpt-stub::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  inset-block: 14px 8px;
+  width: 1px;
+  background: repeating-linear-gradient(#ffffff3d 0 4px, transparent 0 9px);
+}
+.nx-rcpt-stub h2 {
+  font-size: 18px;
+  line-height: 1.25;
+  color: var(--main);
+}
+.nx-rcpt-stub p {
+  text-wrap: pretty;
+}
+.nx-rcpt-stub .nx-rcpt-clock {
+  font: 400 42px/1 var(--mono);
+  letter-spacing: -0.075em;
+  word-spacing: -0.34em;
+  color: var(--mint);
+}
+.nx-rcpt-stub .nx-proof-search {
+  min-height: 0;
+}
+.nx-rcpt-stub .nx-proof-path {
+  margin-block: 6px 8px;
+}
+
+/* The number the provider published, struck out above the one it should have been. */
+.nx-rcpt-duel {
+  --size: min(122px, 15vh, 100cqi / (var(--n) * 0.555 + 2));
+  margin: 12px 0 14px;
+}
+.nx-rcpt-duel p {
+  display: flex;
+  align-items: baseline;
+  gap: 26px;
+  font-size: 15px;
+  color: var(--secondary);
+}
+.nx-rcpt-duel :is(s, b) {
+  position: relative;
+  /* Both numbers take the same width, so their digits line up. */
+  min-width: calc(var(--n) * 0.525em);
+  font: 400 var(--size) / 0.99 var(--mono);
+  letter-spacing: -0.075em;
+  text-align: right;
+  white-space: nowrap;
+}
+.nx-rcpt-duel s {
+  text-decoration: none;
+  color: #87918f;
+}
+.nx-rcpt-duel s::after {
+  content: "";
+  position: absolute;
+  left: -0.06em;
+  right: -0.05em;
+  top: 49%;
+  height: 0.075em;
+  background: var(--negative);
+  transform: rotate(-4deg);
+  box-shadow: 0 0 18px #ff8f8159;
+}
+.nx-rcpt-duel b {
+  color: var(--mint);
+}
+.nx-rcpt-duel .is-computed span {
+  color: var(--main);
+}
+.nx-rcpt-back > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding-block: 9px;
+  border-bottom: 1px solid var(--line);
+}
+.nx-rcpt-back > div:last-child {
+  border: 0;
+}
+.nx-rcpt-back dd {
+  color: var(--main);
+  font-size: 15px;
+  text-align: right;
+}
+.nx-rcpt-back .nx-rcpt-digits i {
+  color: inherit;
+}
+.nx-rcpt h1.nx-rcpt-loud {
+  font-size: clamp(38px, 6vw, 76px);
+  line-height: 1.02;
+  letter-spacing: -0.055em;
+  text-wrap: balance;
+}
+.nx-rcpt-why {
+  margin-top: 16px;
+  font-size: 18px;
+  max-width: 48ch;
+  color: var(--negative);
+  text-wrap: pretty;
+}
+.nx-rcpt-broken .nx-rcpt-why {
+  color: var(--secondary);
+  max-width: 60ch;
+}
+.nx-rcpt-broken .nx-rcpt-front {
+  grid-template-columns: minmax(0, 1fr);
+}
+.is-claims {
+  color: var(--muted);
+}
+.nx-rcpt-back.is-claims dd {
+  color: var(--secondary);
+  text-decoration: line-through;
+  text-decoration-color: #ffaca2a6;
+}
+
+.nx-rcpt-checks {
+  padding: 16px 34px 26px;
+}
+.nx-rcpt-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px 14px;
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-rcpt-row h2 {
+  font-size: 17px;
+  color: var(--main);
+}
+.nx-rcpt-row button {
+  margin-left: auto;
+}
+.nx-rcpt-checks ul {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px 28px;
+  margin-top: 14px;
+}
+.nx-rcpt-checks li {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 5px 9px;
+  align-items: center;
+  align-content: start;
+}
+.nx-rcpt-checks h3 {
+  font-size: 14.5px;
+  color: var(--main);
+}
+.nx-rcpt-checks li p {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--secondary);
+  text-wrap: pretty;
+  align-self: start;
+}
+.nx-rcpt-checks .is-waiting p {
+  opacity: 0;
+}
+.nx-rcpt-checks .is-waiting h3 {
+  color: var(--muted);
+}
+.nx-rcpt-checks .is-no :is(h3, p) {
+  color: var(--negative);
+}
+.nx-rcpt-mark path {
+  fill: none;
+  stroke: #06241b;
+  stroke-width: 2;
+}
+.nx-rcpt-mark .nx-rcpt-slat {
+  stroke: none;
+  fill: var(--mint);
+}
+.is-no .nx-rcpt-slat {
+  fill: var(--negative);
+}
+.is-no .nx-rcpt-mark path:not(.nx-rcpt-slat) {
+  stroke: #3a0f0a;
+}
+.is-none .nx-rcpt-slat,
+.is-waiting .nx-rcpt-slat {
+  fill: #ffffff14;
+  stroke: #ffffff4d;
+  stroke-width: 1;
+}
+.is-none .nx-rcpt-mark path:not(.nx-rcpt-slat) {
+  stroke: var(--secondary);
+  stroke-width: 1.6;
+}
+.nx-rcpt-hint {
+  margin: 30px 34px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-rcpt-slab.is-never + .nx-rcpt-hint {
+  margin-top: 52px;
+}
+
+/* Below the slab: the same receipt, read out line by line. */
+.nx-rcpt-section {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px 40px;
+  padding: 44px 34px;
+  border-bottom: 1px solid var(--line);
+}
+.nx-rcpt-section > h2 {
+  font-size: 22px;
+  line-height: 1.25;
+  letter-spacing: -0.04em;
+}
+.nx-rcpt-section > div {
+  display: grid;
+  gap: 16px;
+  font-size: 16px;
+  line-height: 1.6;
+  color: #cbd6d3;
+}
+.nx-rcpt-section p {
+  max-width: 62ch;
+  text-wrap: pretty;
+}
+.nx-rcpt-section .nx-rcpt-quiet {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.nx-rcpt-section .nx-proof-search {
+  --row: 13px;
+  --gap: 5px;
+  min-height: 0;
+}
+.nx-rcpt-section figure {
+  margin-block: 6px;
+}
+.nx-rcpt-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 22px;
+  margin-top: 14px;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-rcpt-key span::before {
+  content: "";
+  display: inline-block;
+  width: 11px;
+  height: 10px;
+  margin-right: 8px;
+  background: var(--mint);
+}
+.nx-rcpt-key .is-different::before {
+  background: var(--warm);
+}
+.nx-rcpt-key .is-wrong::before {
+  background: var(--negative);
+}
+
+.nx-rcpt-bill {
+  width: 100%;
+  font-size: 16px;
+}
+.nx-rcpt-bill :is(th, td) {
+  padding: 13px 0;
+  text-align: left;
+  font-weight: 400;
+  vertical-align: baseline;
+  border-bottom: 1px solid var(--line);
+}
+.nx-rcpt-bill th {
+  color: var(--main);
+}
+.nx-rcpt-bill td {
+  color: var(--secondary);
+  font-size: 14.5px;
+}
+.nx-rcpt-bill td:last-child {
+  text-align: right;
+  font-size: 18px;
+  color: var(--main);
+}
+.nx-rcpt-bill .is-rounding :is(th, td) {
+  color: var(--muted);
+}
+.nx-rcpt-bill tfoot tr:first-child :is(th, td) {
+  border-top: 1px solid #ffffff59;
+}
+.nx-rcpt-bill tfoot th {
+  font-weight: 560;
+}
+.nx-rcpt-bill tfoot tr:first-child td:last-child {
+  font-size: 24px;
+}
+.nx-rcpt-bill .is-refund :is(th, td:last-child, i) {
+  color: var(--mint);
+}
+
+.nx-rcpt-words {
+  display: grid;
+  gap: 8px;
+}
+.nx-rcpt-words figcaption {
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--main);
+}
+.nx-rcpt-words blockquote {
+  margin: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0a0f0e;
+  color: var(--main);
+  font-size: 15.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+  overflow: hidden;
+}
+.nx-rcpt-words .is-cut {
+  max-height: 340px;
+  mask-image: linear-gradient(#000 74%, transparent);
+}
+.nx-rcpt-words button {
+  justify-self: start;
+  color: var(--mint);
+}
+.nx-rcpt-left-out {
+  display: grid;
+  grid-template-columns: 74px 1fr;
+  gap: 18px;
+  align-items: center;
+  font-size: 14.5px;
+  color: var(--secondary);
+}
+/* Lines of text, blacked out. */
+.nx-rcpt-left-out span {
+  height: 34px;
+  transform: skewX(-17deg);
+  background:
+    linear-gradient(#ffffff2e, #ffffff2e) 0 0 / 100% 7px,
+    linear-gradient(#ffffff2e, #ffffff2e) 0 50% / 82% 7px,
+    linear-gradient(#ffffff2e, #ffffff2e) 0 100% / 54% 7px;
+  background-repeat: no-repeat;
+}
+
+.nx-rcpt-sum {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0a0f0e;
+  padding: 18px 20px 8px;
+  font-family: var(--mono);
+  letter-spacing: -0.03em;
+}
+.nx-rcpt-sum > p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  max-width: none;
+  font-size: 15px;
+  color: var(--secondary);
+}
+.nx-rcpt-sum dl {
+  margin-top: 14px;
+}
+.nx-rcpt-sum dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-block: 9px;
+  border-top: 1px solid var(--line);
+}
+.nx-rcpt-sum dt {
+  font: 400 14.5px/1.5 var(--sans);
+  letter-spacing: -0.02em;
+  color: var(--secondary);
+}
+.nx-rcpt-sum dd {
+  font-size: 20px;
+  color: var(--mint);
+}
+.nx-rcpt-sum .is-wrong dd {
+  color: var(--negative);
+}
+.nx-rcpt-sum div:last-child dd {
+  color: var(--main);
+}
+.nx-rcpt-limits {
+  display: grid;
+  gap: 14px;
+}
+.nx-rcpt-limits li {
+  max-width: 62ch;
+  text-wrap: pretty;
+}
+.nx-rcpt-limits b {
+  color: var(--main);
+}
+
+.nx-rcpt-details {
+  padding: 22px 34px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-rcpt-details summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 32px;
+}
+.nx-rcpt-details[open] summary .sc-icon {
+  rotate: 180deg;
+}
+.nx-rcpt-details > p {
+  margin: 14px 0 10px;
+  max-width: 70ch;
+}
+.nx-rcpt-details dl > div {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 4px 20px;
+  align-items: center;
+  min-height: 44px;
+  border-top: 1px solid var(--line);
+  padding-block: 8px;
+}
+.nx-rcpt-details dd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--main);
+}
+.nx-rcpt-invite {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: center;
+  padding: 36px 34px 0;
+  font-size: 15px;
+  color: var(--secondary);
+}
+.nx-rcpt-invite a {
+  font-size: inherit;
+  min-height: 32px;
+}
+.nx-rcpt-gone {
+  padding: 20px 34px 30px;
+  color: var(--secondary);
+}
+.nx-rcpt-gone p {
+  max-width: 60ch;
+  font-size: 16px;
+}
+.nx-rcpt-gone a {
+  margin-top: 14px;
+  color: var(--mint);
+  font-size: 15px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nx-rcpt-base {
+    transition: transform 0.5s cubic-bezier(0.3, 1.35, 0.5, 1);
+  }
+  .is-never > .nx-rcpt-base {
+    transition-timing-function: cubic-bezier(0.2, 1.9, 0.4, 1);
+  }
+:is(.nx-rcpt-seam, .nx-rcpt-light) {
+    transition: opacity 0.6s 0.22s;
+  }
+  .nx-rcpt-slab::before {
+    transition: opacity 1s 0.2s;
+  }
+  .nx-rcpt-checks li p {
+    transition: opacity 0.3s;
+  }
+  .nx-rcpt-checks .is-waiting .nx-rcpt-mark {
+    animation: nx-proof-breathe 0.5s ease-in-out infinite alternate;
+  }
+  .nx-rcpt-duel s::after {
+    transform-origin: left;
+    animation: nx-rcpt-strike 0.45s var(--glide) 0.55s backwards;
+  }
+  .nx-rcpt-duel .is-computed > * {
+    animation: nx-rcpt-land 0.5s var(--ease) 0.9s backwards;
+  }
+}
+@keyframes nx-rcpt-strike {
+  from {
+    transform: rotate(-4deg) scaleX(0);
+  }
+}
+@keyframes nx-rcpt-land {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+
+@media (width < 1000px) {
+  .nx-rcpt-front {
+    grid-template-columns: minmax(0, 1fr) 270px;
+  }
+  .nx-rcpt-section {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline: 4px;
+  }
+  .nx-rcpt-checks ul {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (width < 700px) {
+  .nx-rcpt {
+    --gutter: 14px;
+  }
+  .nx-rcpt.nx-page {
+    padding-top: 10px;
+  }
+  .nx-rcpt-head {
+    padding: 16px 18px 0 22px;
+    font-size: 12.5px;
+  }
+  .nx-rcpt-front {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nx-rcpt-main {
+    padding: 22px 20px 20px;
+  }
+  .nx-rcpt h1 {
+    font-size: 27px;
+  }
+  .nx-rcpt-price {
+    margin-block: 20px 18px;
+  }
+  .nx-rcpt-duel {
+    --size: min(96px, 100cqi / (var(--n) * 0.545));
+    margin-block: 18px 18px;
+    display: grid;
+    gap: 16px;
+  }
+  .nx-rcpt-duel p {
+    display: grid;
+    justify-items: start;
+    gap: 2px;
+  }
+  .nx-rcpt-stub {
+    padding: 20px 20px 22px;
+  }
+  .nx-rcpt-stub::before {
+    inset: 0 20px auto;
+    width: auto;
+    height: 1px;
+    background: repeating-linear-gradient(90deg, #ffffff3d 0 4px, transparent 0 9px);
+  }
+  .is-never > .nx-rcpt-base {
+    transform: translate(5px, 24px) rotate(1.8deg);
+  }
+  .nx-rcpt-checks {
+    padding: 18px 20px 26px;
+  }
+  .nx-rcpt-row {
+    flex-wrap: wrap;
+  }
+  .nx-rcpt-row p {
+    order: 3;
+    width: 100%;
+    min-height: 20px;
+  }
+  .nx-rcpt-checks ul {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .nx-rcpt-checks li p {
+    grid-column: 2;
+    font-size: 13.5px;
+  }
+  .nx-rcpt-hint,
+  .nx-rcpt-invite,
+  .nx-rcpt-details {
+    margin-inline: 0;
+    padding-inline: 6px;
+  }
+  .nx-rcpt-section {
+    padding: 34px 6px;
+    gap: 14px;
+  }
+  .nx-rcpt-section > div {
+    font-size: 15.5px;
+  }
+  .nx-rcpt-section .nx-proof-search {
+    --row: 9px;
+    --gap: 4px;
+  }
+  .nx-rcpt-bill tr {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    column-gap: 12px;
+    padding-block: 11px;
+    border-bottom: 1px solid var(--line);
+  }
+  .nx-rcpt-bill tfoot tr:first-child {
+    border-top: 1px solid #ffffff59;
+  }
+  .nx-rcpt-bill :is(th, td, tfoot tr:first-child th, tfoot tr:first-child td) {
+    padding: 0;
+    border: 0;
+  }
+  .nx-rcpt-bill td:nth-child(2) {
+    grid-area: 2 / 1 / 3 / 3;
+    font-size: 13.5px;
+  }
+  .nx-rcpt-bill td:last-child {
+    font-size: 16px;
+    line-height: 1.3;
+  }
+  .nx-rcpt-left-out span {
+    margin-left: 6px;
+  }
+  .nx-rcpt-details summary,
+  .nx-rcpt-invite a {
+    min-height: 44px;
+  }
+  .nx-rcpt-details dl > div {
+    grid-template-columns: 1fr;
+  }
+  .nx-rcpt-gone {
+    padding: 22px 20px 30px;
+  }
+}
+
+/* The share sheet */
+.nx-rcpt-preview {
+  padding: 2px 0 4px;
+}
+.nx-rcpt-mini {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 14px 12px;
+  align-items: center;
+  padding: 16px 18px 14px 20px;
+}
+.nx-rcpt-mini-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 540;
+  color: var(--main);
+}
+.nx-rcpt-mini .nx-rcpt-digits {
+  font-size: 40px;
+  line-height: 1;
+  letter-spacing: -0.07em;
+}
+.nx-rcpt-mini .nx-proof {
+  justify-self: end;
+}
+.nx-rcpt-mini small {
+  max-width: 100px;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: right;
+  color: var(--secondary);
+  justify-self: end;
+}
+.nx-rcpt-mini-words {
+  display: grid;
+  gap: 8px;
+  padding: 11px 34px 15px 20px;
+  font-size: 13px;
+}
+.nx-rcpt-mini-words > div {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: center;
+  height: 20px;
+}
+.nx-rcpt-mini-words dt {
+  color: var(--secondary);
+}
+.nx-rcpt-mini-words dd {
+  color: var(--main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+}
+.nx-rcpt-mini-words .is-out i {
+  display: block;
+  height: 9px;
+  overflow: hidden;
+  text-indent: -99em;
+  background: #ffffff24;
+  transform: skewX(-17deg);
+}
+.nx-rcpt-mini-words > div:first-child .is-out i {
+  width: 62%;
+}
+.nx-rcpt-switches > button {
+  display: flex;
+  width: 100%;
+  min-height: 52px;
+  justify-content: space-between;
+  font-size: 15px;
+  color: var(--main);
+  border-bottom: 1px solid var(--line);
+}
+.nx-rcpt-switches .sc-switch {
+  display: grid;
+  place-items: center;
+}
+.nx-rcpt-switches > p {
+  display: flex;
+  gap: 9px;
+  margin-top: 13px;
+  /* Two lines either way, so the buttons stay put when a switch changes the words. */
+  min-height: 42px;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.nx-rcpt-switches > p .sc-icon {
+  margin-top: 2px;
+}
+.nx-rcpt-switches > .is-warned {
+  color: var(--warm);
+  --facet: var(--warm);
+}
+.nx-rcpt-send {
+  display: flex;
+  gap: 10px;
+}
+.nx-rcpt-send > * {
+  flex: 1;
+  min-height: 46px;
+}
+.nx-rcpt-send .sc-primary {
+  gap: 10px;
+}
+.nx-rcpt-share .nx-rcpt-lives {
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-rcpt-blocked {
+  display: grid;
+  gap: 9px;
+  font-size: 13.5px;
+  color: var(--warm);
+}
+.nx-rcpt-blocked input {
+  font-family: var(--mono);
+  text-overflow: ellipsis;
+}
+.nx-rcpt-notyet {
+  display: grid;
+  gap: 5px;
+  padding-bottom: 6px;
+}
+@media (width < 700px) {
+  .nx-rcpt-switches > button {
+    min-height: 56px;
+  }
+}
+@media (width < 360px) {
+  .nx-rcpt-send {
+    flex-direction: column;
+  }
+}

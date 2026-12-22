@@ -1,0 +1,461 @@
+.nx-price-dot {
+  display: inline-block;
+  width: 0.23em;
+  height: 0.18em;
+  margin-left: 0.1em;
+  background: var(--mint);
+  transform: skewX(-20deg);
+}
+.nx-price > header {
+  margin-bottom: 30px;
+}
+
+/* The sentence is the calculator. */
+.nx-price-ask {
+  padding: 22px 28px 24px;
+  border: 1px solid var(--card-line);
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse at 0% -20%, #17302a, transparent 52%),
+    linear-gradient(165deg, #121918, #0a0f0f 70%);
+  box-shadow: inset 0 1px #ffffff0a;
+}
+.nx-price-tools {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.nx-price-tools > div,
+.nx-price-order {
+  display: flex;
+  gap: 6px;
+}
+.nx-price :is(.nx-price-tools, .nx-price-order) button {
+  min-height: 34px;
+  padding: 0 13px;
+  border: 1px solid #ffffff1c;
+  border-radius: 7px;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-price :is(.nx-price-tools, .nx-price-order) button[aria-pressed="true"] {
+  color: var(--mint);
+  border-color: #98f7d566;
+  background: #98f7d512;
+}
+.nx-price-unit {
+  gap: 0 !important;
+}
+.nx-price-tools .nx-price-unit button:first-child {
+  border-radius: 7px 0 0 7px;
+}
+.nx-price-tools .nx-price-unit button:last-child {
+  margin-left: -1px;
+  border-radius: 0 7px 7px 0;
+}
+.nx-price-sentence {
+  text-wrap: pretty;
+  font-size: clamp(22px, 2.35vw, 32px);
+  line-height: 1.5;
+  letter-spacing: -0.045em;
+  font-weight: 480;
+}
+.nx-price-also {
+  margin-top: 12px;
+  font-size: 15.5px;
+  line-height: 1.9;
+  color: var(--secondary);
+}
+.nx-price-blank {
+  box-sizing: content-box;
+  padding: 0 0.18em;
+  font: 400 0.94em/1.3 var(--mono);
+  letter-spacing: 0;
+  text-align: center;
+  color: var(--mint);
+  border-bottom: 1.5px solid #98f7d58c;
+  border-radius: 3px 3px 0 0;
+  background: #98f7d50d;
+}
+.nx-price-blank:hover {
+  background: #98f7d51c;
+}
+.nx-price .nx-price-blank:focus-visible {
+  outline: none;
+  border-color: var(--mint);
+  background: #98f7d529;
+  box-shadow: 0 0 0 2px #98f7d5a6;
+  border-radius: 3px;
+}
+.nx-price-answer {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 17px;
+  color: var(--secondary);
+}
+.nx-price-answer b {
+  font: 400 1.02em/1.3 var(--mono);
+  letter-spacing: -0.03em;
+  color: var(--main);
+}
+
+.nx-price-live {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 10px;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-price-live .sc-icon {
+  margin-top: 2px;
+}
+.nx-price-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 28px;
+  margin-top: 26px;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-price-legend {
+  display: flex;
+  gap: 20px;
+}
+.nx-price-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.nx-price-legend i {
+  width: 20px;
+  height: 9px;
+  transform: skewX(-17deg);
+}
+.nx-price-order {
+  display: none;
+}
+
+/* The bars use the same marks as the race. */
+.nx-price {
+  --reading-fill: linear-gradient(#a9bfb8, #5d716b);
+  --hidden-fill: repeating-linear-gradient(107deg, #ffc18b 0 1.5px, #4a3524 1.5px 5px);
+  --words-fill: linear-gradient(#a9ffe2 1px, #6fe3bd 1px, #1d8364);
+}
+.nx-price-legend .is-reading {
+  background: var(--reading-fill);
+}
+.nx-price-legend .is-hidden {
+  background: var(--hidden-fill);
+}
+.nx-price-legend .is-words {
+  background: var(--words-fill);
+}
+.nx-price-bar {
+  position: relative;
+  display: block;
+  flex: 1;
+  height: 12px;
+  overflow: hidden;
+}
+/* Slides in from the left, so the hatching keeps its angle at every length. */
+.nx-price-bar > i {
+  position: absolute;
+  inset: 0;
+  width: max(3px, var(--of) * 100%);
+  background: var(--words-fill);
+  clip-path: polygon(0 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+  transition: width 0.42s var(--ease);
+}
+.nx-price-bar > i::before,
+.nx-price-bar > i::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+}
+.nx-price-bar > i::before {
+  width: var(--thinking);
+  background: var(--hidden-fill);
+}
+.nx-price-bar > i::after {
+  width: var(--reading);
+  background: var(--reading-fill);
+}
+
+.nx-price-table {
+  width: 100%;
+  margin-top: 14px;
+  font-size: 14.5px;
+}
+.nx-price-table thead th {
+  position: sticky;
+  top: var(--header);
+  z-index: 2;
+  padding: 0 0 0 18px;
+  height: 42px;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
+  background: #060909;
+  box-shadow: inset 0 -1px #ffffff2e;
+}
+.nx-price-table :is(th, td):first-child {
+  padding-left: 0;
+}
+.nx-price-table thead button {
+  min-height: 32px;
+  gap: 4px;
+}
+.nx-price-table thead button .sc-icon {
+  opacity: 0;
+  rotate: 180deg;
+}
+.nx-price-table thead button:hover .sc-icon {
+  opacity: 0.6;
+}
+.nx-price-table [aria-sort] button {
+  color: var(--main);
+}
+.nx-price-table [aria-sort] button .sc-icon {
+  opacity: 1;
+  color: var(--mint);
+}
+.nx-price-table [aria-sort="descending"] button .sc-icon {
+  rotate: none;
+}
+.nx-price-table thead .is-number button {
+  flex-direction: row-reverse;
+}
+.nx-price-table tbody :is(th, td) {
+  height: 41px;
+  padding: 0 0 0 18px;
+  border-bottom: 1px solid #ffffff0f;
+  white-space: nowrap;
+}
+.nx-price-table tbody th {
+  text-align: left;
+  font-weight: 500;
+}
+.nx-price-table tbody th small {
+  margin-left: 7px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.nx-price-table .is-number {
+  text-align: right;
+}
+.nx-price-table tbody .is-number {
+  font: 400 13.5px/1.3 var(--mono);
+  letter-spacing: -0.03em;
+  color: var(--secondary);
+}
+.nx-price-table tbody .is-first {
+  color: var(--main);
+}
+.nx-price-table .is-first {
+  padding-left: 30px;
+}
+.nx-price-same {
+  font-family: var(--sans);
+  color: var(--muted);
+}
+.nx-price-dispute {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.nx-price-table .is-checkable :is(th, .nx-price-dispute) {
+  color: var(--mint);
+}
+.nx-price-dispute .sc-icon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin-right: 3px;
+}
+.nx-price-table .is-month {
+  width: 31%;
+  padding-left: 30px;
+}
+.nx-price-table .is-month > span {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.nx-price-table .is-month b {
+  min-width: 82px;
+  text-align: right;
+  font: 400 15px/1.3 var(--mono);
+  letter-spacing: -0.03em;
+}
+.nx-price-table .nx-price-long {
+  text-align: right;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+@media (hover: hover) {
+  .nx-price-table tbody tr:hover {
+    background: #98f7d50a;
+  }
+}
+
+.nx-price-notes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 56px;
+  margin-top: 36px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-price-notes b {
+  color: var(--main);
+}
+.nx-price-notes a {
+  color: var(--mint);
+}
+
+@media (700px <= width < 1100px) {
+  .nx-price-table tbody th small {
+    display: block;
+    margin: 0;
+  }
+  .nx-price-table tbody :is(th, td) {
+    height: 52px;
+    padding-left: 12px;
+  }
+  .nx-price-table thead th {
+    padding-left: 12px;
+    white-space: normal;
+  }
+  .nx-price-table .is-month {
+    width: 24%;
+  }
+}
+@media (width < 700px) {
+  .nx-price > header {
+    margin-bottom: 22px;
+  }
+  .nx-price-ask {
+    margin-inline: -8px;
+    padding: 14px 14px 16px;
+  }
+  .nx-price-tools {
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .nx-price :is(.nx-price-tools, .nx-price-order) button {
+    min-height: 44px;
+  }
+  .nx-price-sentence {
+    font-size: 22px;
+    line-height: 2.1;
+  }
+  .nx-price-also {
+    margin-top: 10px;
+    font-size: 15px;
+    line-height: 3;
+  }
+  /* 44px to touch, without pushing the lines of the sentence apart. */
+  .nx-price-blank {
+    padding-block: 9px;
+    min-width: 1.6em;
+  }
+  .nx-price-also .nx-price-blank {
+    font-size: 16px;
+    padding: 12px 7px;
+  }
+  .nx-price-answer {
+    margin-top: 14px;
+    padding-top: 13px;
+    font-size: 16px;
+  }
+  .nx-price-bar-row {
+    margin-top: 20px;
+    justify-content: space-between;
+  }
+  .nx-price-legend {
+    gap: 14px;
+    font-size: 13px;
+  }
+  .nx-price-per {
+    display: none;
+  }
+  .nx-price-order {
+    display: flex;
+    width: 100%;
+    order: -1;
+  }
+  .nx-price-order button {
+    flex: 1;
+  }
+  .nx-price-list {
+    margin-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .nx-price-list li {
+    border-bottom: 1px solid var(--line);
+  }
+  .nx-price-list summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 14px;
+    align-items: center;
+    gap: 7px 12px;
+    min-height: 68px;
+    padding-block: 10px;
+  }
+  .nx-price-list summary > .sc-icon {
+    color: var(--muted);
+  }
+  .nx-price-list details[open] summary > .sc-icon {
+    rotate: 180deg;
+  }
+  .nx-price-name b {
+    display: block;
+    font-size: 16px;
+  }
+  .nx-price-list small {
+    display: block;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .nx-price-list .is-checkable .nx-price-name b {
+    color: var(--mint);
+  }
+  .nx-price-total {
+    text-align: right;
+  }
+  .nx-price-total b {
+    font: 400 16px/1.4 var(--mono);
+    letter-spacing: -0.03em;
+  }
+  .nx-price-list .nx-price-bar {
+    grid-column: 1 / -1;
+    height: 9px;
+  }
+  .nx-price-list dl {
+    padding: 2px 26px 14px 0;
+  }
+  .nx-price-list dl > div {
+    display: flex;
+    justify-content: space-between;
+    padding-block: 5px;
+    font-size: 14px;
+    color: var(--secondary);
+  }
+  .nx-price-list dd {
+    font: 400 13.5px/1.5 var(--mono);
+    letter-spacing: -0.03em;
+    color: var(--main);
+  }
+  .nx-price-notes {
+    grid-template-columns: 1fr;
+    gap: 14px;
+    margin-top: 28px;
+  }
+}

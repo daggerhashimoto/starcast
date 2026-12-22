@@ -1,0 +1,773 @@
+.nx-race-setup,
+.nx-race-stage {
+  --pipe: 66px;
+  --who: 252px;
+  --sum: 168px;
+}
+.nx-race-dot {
+  display: inline-block;
+  width: 0.23em;
+  height: 0.18em;
+  margin-left: 0.1em;
+  background: var(--mint);
+  transform: skewX(-20deg);
+}
+.nx-race-label {
+  display: block;
+  padding: 0;
+  font-size: 14px;
+  font-weight: 550;
+}
+.nx-race-label small {
+  margin-left: 8px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+/* The question */
+.nx-race-ask {
+  display: grid;
+  grid-template: "label ideas" auto "text text" auto "stock stock" auto / auto 1fr;
+  align-items: center;
+  gap: 10px 20px;
+}
+.nx-race-ask textarea {
+  grid-area: text;
+}
+.nx-race-stock {
+  grid-area: stock;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-race-setup > header {
+  margin-bottom: 28px;
+}
+.nx-race-ask textarea {
+  display: block;
+  width: 100%;
+  padding: 15px 18px;
+  min-height: 58px;
+  resize: none;
+  field-sizing: content;
+  font-size: 19px;
+  line-height: 1.4;
+  letter-spacing: -0.03em;
+  border: 1px solid var(--outline);
+  border-radius: 9px;
+  background: linear-gradient(160deg, #151d1c, #0c1211);
+  box-shadow: inset 0 1px #ffffff08;
+}
+.nx-race-ask textarea::placeholder {
+  color: var(--muted);
+}
+.nx-race-ask textarea:focus-visible {
+  outline: 1px solid var(--mint);
+  outline-offset: 0;
+  border-radius: 9px;
+  border-color: var(--mint);
+}
+.nx-race-ideas {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.nx-race-ideas button {
+  min-height: 34px;
+  padding: 0 13px;
+  border: 1px solid #ffffff1c;
+  border-radius: 7px;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-race-ideas button[aria-pressed="true"] {
+  color: var(--mint);
+  border-color: #98f7d566;
+  background: #98f7d512;
+}
+
+/* The lanes. Setup and race share one row, so starting feels like the same picture coming alive. */
+.nx-race-lineup {
+  margin: 34px 0 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.nx-race-row {
+  display: grid;
+  grid-template-columns: var(--who) minmax(0, 1fr) var(--sum);
+  align-items: center;
+  column-gap: 26px;
+  width: 100%;
+  min-height: 84px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.nx-race-lineup .nx-race-row {
+  grid-template-columns: 22px var(--who) minmax(0, 1fr) var(--sum);
+  column-gap: 0;
+  min-height: 74px;
+  cursor: pointer;
+}
+.nx-race-lineup .nx-race-label {
+  margin-bottom: 6px;
+}
+.nx-race-lineup .nx-race-who {
+  padding-inline: 16px 26px;
+}
+.nx-race-lineup .nx-race-row:has(:disabled) {
+  cursor: not-allowed;
+}
+.nx-race-check {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid #6d827b;
+  border-radius: 5px;
+  background: #0a100f;
+  cursor: inherit;
+}
+.nx-race-check:checked {
+  border-color: var(--mint);
+  background: var(--mint)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%230a211a' stroke-width='2.4'%3E%3Cpath d='m4.5 10.5 4 4 7.5-9'/%3E%3C/svg%3E")
+    center / 100%;
+}
+.nx-race-who {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.nx-race-who b {
+  font-size: 17px;
+  letter-spacing: -0.03em;
+}
+.nx-race-who > span {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.nx-race-who > .is-warm {
+  color: var(--warm);
+}
+.nx-race-who > .is-verdict {
+  font-size: 14.5px;
+  color: var(--main);
+}
+.nx-race-sum {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  text-align: right;
+}
+.nx-race-sum .nx-money {
+  font-size: 20px;
+}
+.nx-race-lineup .nx-race-sum .nx-money {
+  font-size: 16px;
+}
+.nx-race-sum small {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.nx-race-lineup .nx-race-row:not(.is-on) :is(.nx-race-who, .nx-race-stream) {
+  opacity: 0.5;
+}
+.nx-race-lineup .nx-race-row:not(.is-on):hover :is(.nx-race-who, .nx-race-stream) {
+  opacity: 0.8;
+}
+.nx-race-track {
+  position: relative;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.nx-race-lanes .nx-race-track {
+  background: linear-gradient(90deg, #ffffff17 1px, transparent 1px) 0 0 / calc(100% / var(--seconds))
+    100%;
+}
+
+/* Thickness is dollars per second, length is seconds. The look comes from the budget ribbon. */
+.nx-race-stream {
+  --tall: calc(var(--thick) * var(--pipe));
+  position: relative;
+  display: block;
+  width: 100%;
+  height: var(--tall);
+  overflow: hidden;
+}
+.nx-race-stream::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(#98f7d580 1px, #98f7d52e 1px, #98f7d514 calc(100% - 1px), #98f7d54d 0);
+  mask: linear-gradient(90deg, #000, #0004 70%, transparent);
+}
+.nx-race-stream.is-running::before {
+  opacity: 0.55;
+}
+.nx-race-stream.is-over::before {
+  opacity: 0;
+}
+.nx-race-stream > i {
+  position: absolute;
+  inset: 0;
+}
+.nx-race-flow {
+  mask: linear-gradient(90deg, #000, #0006 60%, transparent);
+  overflow: hidden;
+}
+.nx-race-flow::before {
+  content: "";
+  position: absolute;
+  inset: 0 -40px 0 -64px;
+  background: repeating-linear-gradient(90deg, #c4ffe9 0 2px, transparent 2px 24px);
+  opacity: 0.75;
+  animation: nx-race-flow linear infinite;
+  animation-duration: inherit;
+  transform: skewX(-17deg);
+}
+@keyframes nx-race-flow {
+  from {
+    transform: skewX(-17deg);
+  }
+  to {
+    transform: skewX(-17deg) translateX(24px);
+  }
+}
+.nx-race-words,
+.nx-race-hidden {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 0.3 * var(--tall)) 100%, 0 100%);
+}
+.nx-race-words {
+  background: linear-gradient(#e5fff6 1.5px, #79ecc6 1.5px, #2fae86 45%, #11664c);
+}
+.nx-race-hidden {
+  background:
+    linear-gradient(#ffe6cf 1.5px, transparent 1.5px),
+    repeating-linear-gradient(107deg, #ffc18bb8 0 1.5px, transparent 1.5px 8px),
+    linear-gradient(#4a3524, #2b1f16);
+}
+.nx-race-axis {
+  display: grid;
+  grid-template-columns: var(--who) minmax(0, 1fr) var(--sum);
+  column-gap: 26px;
+  height: 32px;
+}
+.nx-race-axis > div {
+  position: relative;
+  grid-column: 2;
+}
+.nx-race-axis span {
+  position: absolute;
+  top: 7px;
+  left: 0;
+  translate: -50% 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.nx-race-axis span:first-child {
+  translate: 0;
+}
+.nx-race-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  margin: 6px 0 0 calc(var(--who) + 26px);
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-race-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.nx-race-legend i {
+  width: 22px;
+  height: 9px;
+  transform: skewX(-17deg);
+}
+.nx-race-legend .is-words {
+  background: linear-gradient(#79ecc6, #1d8364);
+}
+.nx-race-legend .is-hidden {
+  background: repeating-linear-gradient(90deg, #ffc18b 0 1.5px, #4a3524 1.5px 5px);
+}
+.nx-race-how {
+  margin: 12px 0 0 38px;
+  max-width: 120ch;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+
+/* What it can cost, and go */
+.nx-race-go {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 24px;
+  margin-top: 26px;
+}
+.nx-race-budget {
+  display: flex;
+  gap: 10px;
+}
+.nx-race-budget label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 62px;
+  padding: 8px 20px 8px 16px;
+  border: 1px solid #ffffff1c;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.nx-race-budget label.is-on {
+  border-color: #98f7d580;
+  background: #98f7d50f;
+}
+.nx-race-budget label:has(:focus-visible) {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+.nx-race-budget input {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1px solid #6d827b;
+  border-radius: 50%;
+  outline: none;
+}
+.nx-race-budget input:checked {
+  border: 5px solid var(--mint);
+}
+.nx-race-budget label > span {
+  display: flex;
+  flex-direction: column;
+}
+.nx-race-budget .nx-money {
+  font-size: 17px;
+}
+.nx-race-budget small {
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-race-go > .sc-primary {
+  min-height: 54px;
+  padding-inline: 30px;
+  font-size: 16px;
+}
+.nx-race-fine {
+  grid-column: 1 / -1;
+  font-size: 13.5px;
+  color: var(--secondary);
+}
+.nx-race-others {
+  margin-top: 40px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.nx-race-others a {
+  color: var(--mint);
+}
+
+/* The race */
+.nx-race-stage > header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 272px;
+  align-items: start;
+  gap: 24px 56px;
+  min-height: 164px;
+  margin-bottom: 18px;
+}
+.nx-race-stage h1 {
+  max-width: 22ch;
+}
+.nx-race-stage:not(.is-over) h1 {
+  font-size: clamp(24px, 2.4vw, 32px);
+  max-width: 34ch;
+}
+.nx-race-title > .nx-race-asked {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.nx-race-title > p:last-child:not(.nx-race-asked) {
+  margin-top: 12px;
+  max-width: 64ch;
+  font-size: 15px;
+}
+.nx-page > header > .nx-race-control > p {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin: 0 0 9px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-race-control > p .nx-money {
+  font-size: 22px;
+  color: var(--main);
+}
+.nx-race-control > div {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+}
+.nx-race-control > div > button {
+  flex: 1;
+  padding-inline: 10px;
+  gap: 9px;
+  white-space: nowrap;
+}
+.nx-race-lanes {
+  border-top: 1px solid var(--line);
+}
+.nx-race-after {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 32px;
+  margin-top: 22px;
+  font-size: 15px;
+  color: var(--secondary);
+}
+.nx-race-after > p:first-child:not(.nx-race-back) {
+  color: var(--warm);
+}
+.nx-race-back .sc-text-action {
+  font-size: 15px;
+}
+.nx-race-replies {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  margin-top: 26px;
+  border-top: 1px solid var(--line);
+}
+.nx-race-replies > .nx-race-reply {
+  min-height: 330px;
+  padding: 18px 28px 0;
+}
+.nx-race-replies > .nx-race-reply:first-child {
+  padding-left: 0;
+}
+.nx-race-replies > .nx-race-reply:last-child {
+  padding-right: 0;
+}
+.nx-race-replies > .nx-race-reply + .nx-race-reply {
+  border-left: 1px solid var(--line);
+}
+.nx-race-reply-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 30px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-race-reply-head h3 {
+  font-size: 16px;
+  color: var(--main);
+}
+.nx-race-thought {
+  margin-bottom: 18px;
+}
+.nx-race-thought p {
+  margin-top: 9px;
+  font-size: 13.5px;
+  color: var(--warm);
+}
+.nx-race-thought .nx-money {
+  font-size: 13px;
+}
+.nx-race-marks {
+  display: block;
+}
+.nx-race-marks i {
+  display: block;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='13' viewBox='0 0 8 13'%3E%3Cpath d='M1.6 10 4.2 1.5' stroke='%23ffc18b' stroke-width='1.5'/%3E%3C/svg%3E")
+    0 0 / 2.5% 13px;
+}
+.nx-race-empty {
+  font-size: 15px;
+  color: var(--muted);
+}
+.nx-race-details {
+  margin-top: 44px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-race-details summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  min-height: 36px;
+}
+.nx-race-details[open] summary .sc-icon {
+  rotate: 180deg;
+}
+.nx-race-details ul {
+  display: grid;
+  gap: 10px;
+  max-width: 72ch;
+  padding: 8px 0 4px;
+}
+
+/* The reply text. Everything it needs is set here, whatever the chat page has loaded. */
+.nx-race-prose .sc-prose {
+  font-size: 15px;
+  line-height: 1.6;
+  color: #d9e4e1;
+  overflow-wrap: anywhere;
+}
+.nx-race-prose .sc-prose > * {
+  margin: 0 0 12px;
+}
+.nx-race-prose .sc-prose > :last-child {
+  margin-bottom: 0;
+}
+.nx-race-prose .sc-prose strong {
+  color: var(--main);
+}
+.nx-race-prose .sc-prose :not(pre) > code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #ffffff12;
+}
+.nx-race-prose .sc-code {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0a0f0e;
+  overflow: hidden;
+}
+.nx-race-prose .sc-code > .sc-split {
+  padding: 5px 8px 5px 13px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.nx-race-prose .sc-code pre {
+  margin: 0;
+  padding: 12px 13px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.nx-race-prose .sc-code pre code {
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.nx-race-prose .sc-code pre.is-wrapped code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.nx-race-prose .sc-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.nx-race-prose .sc-table-wrap table {
+  width: 100%;
+  font-size: 13.5px;
+}
+.nx-race-prose .sc-table-wrap :is(td, th) {
+  padding: 8px 11px;
+  text-align: left;
+  vertical-align: top;
+  border-top: 1px solid var(--line);
+}
+.nx-race-prose .sc-table-wrap th {
+  border-top: 0;
+  font-weight: 550;
+}
+
+@media (700px <= width < 1000px) {
+  .nx-race-setup,
+  .nx-race-stage {
+    --who: 190px;
+    --sum: 140px;
+  }
+  .nx-race-replies > .nx-race-reply {
+    padding-inline: 12px;
+  }
+  .nx-race-reply-head {
+    gap: 6px;
+  }
+  .nx-race-reply-head h3 {
+    font-size: 15px;
+    white-space: nowrap;
+  }
+}
+
+/* Phone: the lanes are the scoreboard. Tap one to read its reply underneath. */
+@media (width < 700px) {
+  .nx-race-setup,
+  .nx-race-stage {
+    --pipe: 32px;
+  }
+  .nx-race-setup > header {
+    margin-bottom: 22px;
+  }
+  .nx-race-ask textarea {
+    font-size: 17px;
+  }
+  .nx-race-ask {
+    grid-template: "label" auto "text" auto "stock" auto "ideas" auto / 1fr;
+  }
+  .nx-race-ideas {
+    justify-content: flex-start;
+  }
+  .nx-race-ideas button {
+    min-height: 44px;
+  }
+  .nx-race-lineup {
+    margin-top: 26px;
+  }
+  .nx-race-label small {
+    display: block;
+    margin: 2px 0 0;
+  }
+  .nx-race-row {
+    grid-template: "who sum" auto "track track" auto / minmax(0, 1fr) auto;
+    gap: 7px 12px;
+    align-content: center;
+    min-height: 72px;
+    padding-block: 9px;
+  }
+  .nx-race-lineup .nx-race-row {
+    grid-template: "check who sum" auto "check track track" auto / 22px minmax(0, 1fr) auto;
+    gap: 7px 14px;
+  }
+  .nx-race-check {
+    grid-area: check;
+  }
+  .nx-race-who {
+    grid-area: who;
+  }
+  .nx-race-lineup .nx-race-who {
+    padding: 0;
+  }
+  .nx-race-sum {
+    grid-area: sum;
+  }
+  .nx-race-sum .nx-money {
+    font-size: 17px;
+    line-height: 1.4;
+  }
+  .nx-race-track {
+    grid-area: track;
+    min-height: 12px;
+  }
+  .nx-race-who > :is(span, .is-verdict) {
+    font-size: 13px;
+  }
+  .nx-race-how {
+    margin-left: 0;
+  }
+  .nx-race-go {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .nx-race-budget label {
+    flex: 1;
+    align-items: flex-start;
+    padding: 12px;
+    gap: 9px;
+  }
+  .nx-race-budget input {
+    margin-top: 4px;
+  }
+  .nx-race-budget small {
+    line-height: 1.35;
+  }
+  .nx-race-others {
+    margin-top: 28px;
+  }
+  .nx-race-stage {
+    padding-top: 14px;
+  }
+  .nx-race-stage > header {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+    min-height: 0;
+  }
+  .nx-race-stage:not(.is-over) h1 {
+    font-size: 21px;
+  }
+  .nx-race-title > .nx-race-asked {
+    margin-bottom: 4px;
+    font-size: 13px;
+  }
+  /* The header already shows this budget draining, so while it runs only the button stays. */
+  .nx-race-control > .nx-meter,
+  .nx-race-stage:not(.is-over) .nx-race-control > p {
+    display: none;
+  }
+  .nx-race-control > div {
+    margin-top: 0;
+  }
+  .nx-race-control > div > button {
+    min-height: 46px;
+  }
+  .nx-race-stage:not(.is-over) > header {
+    flex-direction: row;
+    justify-content: space-between;
+  }
+  .nx-race-lanes .nx-race-row {
+    padding-inline: 12px;
+    width: calc(100% + 24px);
+    margin-inline: -12px;
+    border-radius: 0;
+  }
+  .nx-race-lanes .nx-race-row[aria-selected="true"] {
+    background: linear-gradient(90deg, #98f7d514, #98f7d506);
+    box-shadow: inset 2px 0 var(--mint);
+  }
+  .nx-race-axis {
+    display: block;
+  }
+  .nx-race-legend {
+    margin: 0;
+    gap: 4px 16px;
+    font-size: 12.5px;
+  }
+  .nx-race-after {
+    margin-top: 18px;
+  }
+  .nx-race-stage > .nx-race-reply {
+    margin-top: 12px;
+    padding-top: 8px;
+    min-height: 260px;
+    border-top: 1px solid var(--line);
+  }
+  .nx-race-details summary {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nx-race-flow::before {
+    animation: none !important;
+  }
+}

@@ -9,11 +9,37 @@
   display: flex;
   flex-direction: column;
 }
+/* The frame. Repeated class names, because thread.css also sets the header height on .is-chat and
+   can load after this file. */
+.nx.nx.nx.nx {
+  --header: 76px;
+  /* The line under the header turns up at its right end: how far, and over what distance. */
+  --lift: 46px;
+  --bend: 200px;
+  /* Height of the phone tab bar. Zero where there isn't one. */
+  --tabs: 0px;
+}
+@media (width <= 900px) {
+  .nx.nx.nx.nx {
+    --header: 66px;
+    --lift: 30px;
+    --bend: 100px;
+  }
+}
+@media (width < 700px) {
+  .nx.nx.nx.nx {
+    --header: 58px;
+    --lift: 24px;
+    --bend: 76px;
+    --tabs: calc(64px + env(safe-area-inset-bottom));
+  }
+}
 .nx-main {
   flex: 1;
   position: relative;
   display: flex;
   flex-direction: column;
+  padding-bottom: var(--tabs);
 }
 .nx-page {
   width: min(var(--wide), 100% - 2 * var(--gutter));
@@ -49,6 +75,10 @@
   letter-spacing: -0.03em;
   white-space: nowrap;
 }
+/* The digits that tick. */
+.nx-money-fine {
+  opacity: 0.52;
+}
 .nx-meter {
   display: block;
   height: 6px;
@@ -62,7 +92,10 @@
   width: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, #4fbf9b, var(--mint));
+  /* The bright edge of the ribbon. */
+  box-shadow: inset 0 1px #ffffff59;
   transform-origin: left;
+  transition: transform 0.12s linear;
 }
 .nx-meter.is-low > i {
   background: linear-gradient(90deg, #c47a3f, var(--warm));

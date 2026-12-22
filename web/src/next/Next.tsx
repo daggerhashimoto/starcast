@@ -5,13 +5,21 @@ import "./next.css";
 import { useRoute, type Route } from "./route";
 import { Shell } from "./shell/Shell";
 
+const load = {
+  home: () => import("./home/HomeView"),
+  budgets: () => import("./budgets/BudgetsView"),
+  race: () => import("./race/RaceView"),
+  pricing: () => import("./pricing/PricingView"),
+  chat: () => import("./chat/ChatView"),
+  receipt: () => import("./receipt/ReceiptView"),
+};
 const views = {
-  home: lazy(() => import("./home/HomeView")),
-  budgets: lazy(() => import("./budgets/BudgetsView")),
-  race: lazy(() => import("./race/RaceView")),
-  pricing: lazy(() => import("./pricing/PricingView")),
-  chat: lazy(() => import("./chat/ChatView")),
-  receipt: lazy(() => import("./receipt/ReceiptView")),
+  home: lazy(load.home),
+  budgets: lazy(load.budgets),
+  race: lazy(load.race),
+  pricing: lazy(load.pricing),
+  chat: lazy(load.chat),
+  receipt: lazy(load.receipt),
 };
 const titles: Record<Route["name"], string> = {
   home: "Starcast",
@@ -28,6 +36,11 @@ export default function Next() {
     document.title = route.name === "home" ? "Starcast" : `${titles[route.name]} · Starcast`;
     scrollTo(0, 0);
   }, [route]);
+  // Fetch the other pages once this one has settled, so moving between them never shows a gap.
+  useEffect(() => {
+    const timer = setTimeout(() => Object.values(load).forEach((get) => void get()), 900);
+    return () => clearTimeout(timer);
+  }, []);
   const View = views[route.name];
   return (
     <Shell route={route}>

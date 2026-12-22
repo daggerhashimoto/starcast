@@ -1,11 +1,268 @@
-.nx-header {
+.nx-shell-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
-  gap: 24px;
-  padding: 0 var(--gutter);
   height: var(--header);
+  padding: 0 var(--gutter) 6px;
+  font-size: 14px;
 }
-.nx-header nav {
+/* Clear at the top of a page, solid once something scrolls underneath. */
+.nx-shell-back {
+  position: absolute;
+  inset: 0;
+  background: #060909;
+  opacity: 0;
+  transition: opacity 0.18s;
+}
+.is-scrolled > .nx-shell-back {
+  opacity: 1;
+}
+@media (width >= 700px) {
+  .nx.has-demo > .nx-shell-header:not(.is-scrolled) > .nx-ribbon {
+    display: none;
+  }
+}
+@media (width < 700px) {
+  .nx.has-demo > .nx-ribbon {
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity 0.3s,
+      visibility 0s 0.3s;
+  }
+}
+.nx-shell-header > :is(a, nav, button) {
+  position: relative;
+}
+.nx-shell-header .nx-shell-skip {
+  position: absolute;
+  left: var(--gutter);
+  z-index: 2;
+  padding: 9px 14px;
+  border-radius: 7px;
+  background: var(--mint);
+  color: #0a211a;
+}
+.nx-shell-skip:not(:focus-visible) {
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+.nx-main:focus {
+  outline: none;
+}
+.nx-shell-brand {
+  gap: 9px;
+  min-height: 44px;
+  font-size: 23px;
+  line-height: 1;
+  letter-spacing: -0.053em;
+  font-weight: 570;
+}
+.nx-shell-nav {
   display: flex;
+  gap: 4px;
+  margin-left: clamp(18px, 3vw, 44px);
+}
+.nx-shell-nav a {
+  position: relative;
+  min-height: 40px;
+  padding: 0 12px;
+  color: var(--secondary);
+}
+.nx-shell-nav a[aria-current] {
+  color: var(--main);
+}
+/* The page you are on ends in the full stop from the headline. */
+.nx-shell-nav a[aria-current] span::after {
+  content: "";
+  position: absolute;
+  width: 6px;
+  height: 4px;
+  margin: 12px 0 0 2px;
+  background: var(--mint);
+  transform: skewX(-24deg);
+}
+
+.nx-shell-header .nx-shell-live {
+  gap: 5px;
+  min-height: 44px;
+  margin: 0 28px 0 auto;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-shell-left {
+  gap: 10px;
+  min-height: 44px;
+  min-width: 0;
+}
+.nx-shell-name {
+  color: var(--secondary);
+  max-width: 17ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  animation: nx-shell-appear 0.3s ease-out;
+}
+.nx-shell-left .nx-money {
+  font-size: 15px;
+}
+.nx-shell-left.is-low .nx-money {
+  color: var(--warm);
+}
+/* Dashed, like something drawn in pencil. */
+.nx-shell-sim {
+  min-height: 32px;
+  margin-left: 22px;
+  padding: 0 11px;
+  border: 1px dashed #ffffff42;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.nx-shell-sim::before {
+  content: "";
+  position: absolute;
+  inset: -7px 0;
+}
+@media (hover: hover) {
+  .nx-shell-nav a:hover,
+  .nx-shell-header .nx-shell-live:hover,
+  .nx-shell-left:hover .nx-shell-name,
+  .nx-shell-sim:hover {
+    color: var(--mint);
+  }
+  .nx-shell-sim:hover {
+    border-color: #98f7d580;
+  }
+}
+
+/* A new page is readable from its first frame. Opacity only: a transform here would move
+   anything a page has fixed to the screen. */
+.nx-main > * {
+  animation: nx-shell-appear 0.22s ease-out;
+}
+@keyframes nx-shell-appear {
+  from {
+    opacity: 0.25;
+  }
+}
+
+.nx-shell-tabs {
+  display: none;
+}
+
+.nx-shell-about dl {
+  display: grid;
   gap: 20px;
+}
+.nx-shell-about dt {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--main);
+}
+.nx-shell-about dl > div:last-child dt {
+  color: var(--mint);
+}
+.nx-shell-about dd {
+  margin-top: 6px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+
+.nx-shell-about :is(p, dd) {
+  text-wrap: pretty;
+}
+.nx-shell-about p a {
+  display: inline;
+  color: var(--mint);
+  text-decoration: underline;
+  text-decoration-color: #98f7d566;
+  text-underline-offset: 3px;
+}
+.nx-shell-restart {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-shell-restart button {
+  flex: none;
+  min-height: 44px;
+}
+
+@media (width < 1000px) {
+  .nx-shell-header .nx-shell-live {
+    display: none;
+  }
+  .nx-shell-left {
+    margin-left: auto;
+  }
+}
+@media (width < 700px) {
+  .nx-shell-header {
+    padding-bottom: 5px;
+  }
+  .nx-shell-nav {
+    display: none;
+  }
+  .nx-shell-brand {
+    font-size: 19px;
+    gap: 6px;
+  }
+  .nx-shell-brand .sc-star {
+    width: 25px;
+  }
+  .nx-shell-left {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 1px;
+  }
+  .nx-shell-name {
+    max-width: 16ch;
+    font-size: 11px;
+    line-height: 1.25;
+  }
+  .nx-shell-left .nx-money {
+    font-size: 14px;
+    line-height: 1.25;
+  }
+  .nx-shell-sim {
+    margin-left: 14px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+  .nx-shell-tabs {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 20;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    height: var(--tabs);
+    padding: 0 6px env(safe-area-inset-bottom);
+    background: #070b0a;
+    border-top: 1px solid var(--line);
+  }
+  .nx-shell-tabs a {
+    flex-direction: column;
+    gap: 5px;
+    height: 64px;
+    font-size: 11.5px;
+    letter-spacing: -0.01em;
+    color: var(--muted);
+  }
+  .nx-shell-tabs a[aria-current] {
+    color: var(--mint);
+  }
+}
+@media (width < 350px) {
+  .nx-shell-brand span {
+    display: none;
+  }
 }

@@ -1,0 +1,1109 @@
+.nx-home {
+  --cut: 17px;
+  width: min(var(--wide), 100% - 2 * var(--gutter));
+  margin: 0 auto;
+}
+.nx-home :is(h1, h2):focus-visible {
+  outline: none;
+}
+.nx-home .nx-home-fine {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+/* The stage. Words and one button on the left, the evidence on the right, the layers underneath. */
+.nx-home-hero {
+  display: grid;
+  grid-template:
+    "copy window" auto
+    "do window" 1fr
+    "machine machine" auto / minmax(0, 5fr) minmax(0, 7fr);
+  column-gap: clamp(32px, 5vw, 84px);
+  min-height: calc(var(--screen) - var(--header));
+  padding-block: clamp(18px, 3.4vh, 40px) 28px;
+  scroll-margin-top: var(--header);
+}
+.nx-home-hero.is-idle {
+  grid-template:
+    "copy" auto
+    "do" 1fr
+    "machine" auto / 100%;
+  padding-top: clamp(28px, 11vh, 118px);
+}
+.nx-home-copy {
+  grid-area: copy;
+}
+.nx-home-do {
+  grid-area: do;
+}
+.nx-home-window {
+  grid-area: window;
+  z-index: 1;
+}
+.nx-home-machine {
+  grid-area: machine;
+}
+
+.nx-home h1:not(.sr-only) {
+  font-size: clamp(42px, 5.3vw, 78px);
+  line-height: 1.035;
+  letter-spacing: -0.06em;
+  font-weight: 555;
+  max-width: 9em;
+}
+.nx-home-act h2 > span {
+  display: block;
+}
+.nx-home-last {
+  white-space: nowrap;
+}
+.nx-home-stop {
+  display: inline-block;
+  width: 0.16em;
+  height: 0.16em;
+  margin-left: 0.13em;
+  transform: skew(-25deg);
+  background: var(--mint);
+}
+.nx-home-copy p {
+  margin-top: 18px;
+  max-width: 31em;
+  font-size: 17px;
+  line-height: 1.54;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-home-act h2 {
+  font-size: clamp(31px, 3.7vw, 54px);
+  line-height: 1.06;
+  letter-spacing: -0.055em;
+  font-weight: 555;
+  text-wrap: balance;
+}
+.is-caught .nx-home-stop {
+  background: var(--warm);
+}
+.nx-home-steps {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: clamp(16px, 3.4vh, 36px);
+}
+.nx-home-steps p {
+  display: flex;
+  gap: 5px;
+  margin: 0;
+}
+.nx-home-steps i {
+  width: 22px;
+  height: 7px;
+  transform: skew(-25deg);
+  background: #ffffff1f;
+  transition: background 0.4s;
+}
+.nx-home-steps i.is-on {
+  background: var(--mint);
+}
+.nx-home-count b {
+  display: block;
+  font: 400 clamp(96px, 12.4vw, 178px) / 0.86 var(--mono);
+  letter-spacing: -0.07em;
+  margin: 0.05em 0 0.06em -0.05em;
+  color: var(--mint);
+}
+
+.nx-home-do {
+  padding-top: clamp(18px, 3vh, 28px);
+}
+.nx-home-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.nx-home .sc-primary,
+.nx-home .nx-home-hero .sc-button {
+  min-height: 50px;
+  padding-inline: 22px;
+  font-size: 15px;
+}
+.nx-home a.sc-primary:hover {
+  filter: brightness(1.04);
+}
+.nx-home-do > .nx-home-fine {
+  margin-top: 14px;
+  max-width: 34em;
+}
+.nx-home-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+  margin-top: 16px;
+}
+.nx-home-links button {
+  min-height: 34px;
+}
+.nx-home-broke {
+  display: grid;
+  justify-items: start;
+  gap: 14px;
+}
+.nx-home-links + .nx-home-broke {
+  margin-top: 24px;
+}
+.nx-home-broke p:first-child {
+  color: var(--warm);
+}
+
+/* The evidence window: the cut-corner glass from the live app's message box. */
+.nx-home-window {
+  --shape: polygon(
+    0 var(--cut),
+    var(--cut) 0,
+    100% 0,
+    100% calc(100% - var(--cut)),
+    calc(100% - var(--cut)) 100%,
+    0 100%
+  );
+  position: relative;
+  align-self: start;
+  min-width: 0;
+  padding: 1px;
+  clip-path: var(--shape);
+  background: linear-gradient(
+    132deg,
+    #faffffcb,
+    #96e1cb38 12%,
+    #87979066 48%,
+    #96fde155 77%,
+    #cae4dbc4
+  );
+}
+.nx-home-window::after {
+  content: "";
+  position: absolute;
+  right: -13px;
+  bottom: 7px;
+  width: 52px;
+  height: 4px;
+  transform: rotate(-45deg);
+  background: linear-gradient(90deg, #b6edda55, #d5ffefed, #5188796b);
+  opacity: 0.8;
+}
+.nx-home-window > div {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  min-height: clamp(380px, 51vh, 456px);
+  clip-path: var(--shape);
+  background:
+    radial-gradient(ellipse at 93% 130%, #94edce14, transparent 52%),
+    linear-gradient(145deg, #161c1b, #0d1211 67%, #0e1513);
+}
+.nx-home-window :is(header, footer) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 26px;
+  min-height: 48px;
+  font-size: 13px;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+.nx-home-window header {
+  border-bottom: 1px solid var(--line);
+}
+.nx-home-window header b {
+  margin-left: 12px;
+  font-weight: 400;
+  color: var(--mint);
+}
+.nx-home-window footer {
+  margin-right: 14px;
+  border-top: 1px solid var(--line);
+}
+.nx-home-window footer b {
+  font-weight: 400;
+  font-size: 15px;
+  color: var(--main);
+}
+.nx-home-evidence {
+  display: grid;
+  align-content: center;
+  padding: 20px 26px;
+}
+.nx-home-evidence:has(.nx-home-reply) {
+  align-content: start;
+}
+.nx-home-reply {
+  font-size: 15.5px;
+  line-height: 1.56;
+}
+.nx-home-reply p + p {
+  margin-top: 0.72em;
+}
+.nx-home-asked {
+  margin-bottom: 14px;
+  color: var(--muted);
+}
+.nx-home-reply .is-writing p:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 0.5em;
+  height: 0.92em;
+  margin-left: 0.18em;
+  vertical-align: -0.1em;
+  transform: skew(-12deg);
+  background: var(--mint);
+}
+
+/* The search so far. The rows stack into the funnel it really is. */
+.nx-home-funnel {
+  display: grid;
+  gap: 5px;
+}
+.nx-home-funnel li {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 68px;
+  align-items: center;
+  gap: 14px;
+  height: 40px;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-home-funnel i {
+  position: relative;
+  height: 100%;
+}
+.nx-home-funnel :is(u, s) {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.nx-home-funnel i::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 var(--was);
+  width: var(--wide);
+  background: #ffffff0b;
+}
+.nx-home-funnel i {
+  --was: 0;
+}
+.nx-home-funnel u {
+  min-width: 6px;
+  background: linear-gradient(#98f7d566, #98f7d521);
+  border-inline: 1px solid #98f7d5aa;
+}
+.nx-home-funnel s {
+  width: 3px;
+  translate: -50% 0;
+  background: var(--main);
+}
+.nx-home-funnel em {
+  font-style: normal;
+  text-align: right;
+  color: var(--mint);
+}
+.nx-home-funnel .is-different em {
+  color: var(--warm);
+}
+.nx-home-funnel .is-different s {
+  background: var(--warm);
+}
+
+/* The sum. */
+.nx-home-tape dl > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  font: 400 16px/1.95 var(--mono);
+  letter-spacing: -0.03em;
+}
+.nx-home-tape dt {
+  color: var(--secondary);
+}
+.nx-home-tape dl:first-child > div {
+  opacity: 0;
+}
+.nx-home-tape dl:first-child > .is-in {
+  opacity: 1;
+}
+.nx-home-tape .nx-home-verdict {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--outline);
+}
+.nx-home-tape .nx-home-verdict > div {
+  font-size: clamp(27px, 3vw, 40px);
+  line-height: 1.32;
+  letter-spacing: -0.06em;
+}
+.nx-home-tape .nx-home-verdict dt {
+  font: 400 16px/1.3 var(--sans);
+  letter-spacing: -0.02em;
+}
+.nx-home-tape .nx-home-verdict dd {
+  color: var(--mint);
+}
+.nx-home-tape .is-claim {
+  opacity: 0;
+}
+.nx-home-tape .is-claim.is-in {
+  opacity: 1;
+}
+.nx-home-tape .nx-home-verdict .is-claim dd {
+  color: var(--negative);
+}
+.nx-home-tape del {
+  position: relative;
+  display: inline-block;
+  text-decoration: none;
+}
+.nx-home-tape del::after {
+  content: "";
+  position: absolute;
+  inset: calc(50% - 1px) -7px auto;
+  height: 3px;
+  rotate: -8deg;
+  background: var(--negative);
+}
+
+/* The money. */
+.nx-home-bars p {
+  display: flex;
+  justify-content: space-between;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-home-bars b {
+  font: 400 15px/1.5 var(--mono);
+  color: var(--main);
+}
+.nx-home-bars > div {
+  display: flex;
+  gap: 3px;
+  height: 38px;
+  margin: 6px 0 14px;
+  background: #ffffff09;
+  transform: skew(-14deg);
+}
+.nx-home-bars i {
+  width: calc(50% - 4px);
+  background: linear-gradient(#5d7a71, #3c534c);
+}
+.nx-home-bars .is-hair {
+  width: 2px;
+  background: var(--main);
+}
+.nx-home-bars .is-back i:not(.is-hair) {
+  background: linear-gradient(#a9fbdc, #63c8a5);
+}
+.nx-home-bars .is-back i.is-theirs:not(.is-hair) {
+  background: linear-gradient(#ffe1bd, #ef9d55);
+}
+.nx-home-bars .is-gone {
+  background: none;
+  border: 1px dashed #ffaca255;
+}
+.nx-home-money dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding-block: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 14.5px;
+}
+.nx-home-money dt {
+  color: var(--secondary);
+}
+.nx-home-money dd {
+  font-family: var(--mono);
+  letter-spacing: -0.03em;
+}
+.nx-home-money .is-theirs :is(dt, dd) {
+  color: var(--warm);
+}
+.nx-home-money .nx-home-fine {
+  margin-top: 10px;
+}
+
+/* The layers. */
+.nx-home-machine {
+  align-self: end;
+  width: min(100%, 700px);
+}
+.nx-home-machine .nx-home-fine {
+  margin-top: 6px;
+}
+:is(.is-search, .is-result, .is-money) .nx-home-machine .nx-home-fine {
+  visibility: hidden;
+}
+.nx-home-stack {
+  --w: 132px;
+  --h: clamp(112px, 19vh, 172px);
+  --deep: 7px;
+  position: relative;
+  height: calc(var(--h) + 84px);
+  margin-inline: -30px;
+  container-type: inline-size;
+}
+.nx-home-stack::before {
+  content: "";
+  position: absolute;
+  inset: auto 0 -14px;
+  height: 84px;
+  background: radial-gradient(closest-side, #5deeb229, transparent);
+}
+.nx-home-plates {
+  position: absolute;
+  inset: 0;
+  perspective: 1900px;
+  perspective-origin: 62% -150%;
+  mask-image: linear-gradient(90deg, transparent, #000 5%, #000 95%, transparent);
+}
+.nx-home-plate {
+  --lit: linear-gradient(
+    #e2fff6,
+    #8fdec4 9%,
+    #3c695e 25%,
+    #a5edd5 37%,
+    #4a9780 46%,
+    #1a3a33 70%,
+    #44705f 91%,
+    #a9ecd5
+  );
+  position: absolute;
+  bottom: 18px;
+  left: calc(var(--w) / -2);
+  width: var(--w);
+  height: var(--h);
+  transform-style: preserve-3d;
+  transform: translate3d(calc(var(--x) * 1cqw), var(--y, 0px), 0) rotateY(var(--turn))
+    scale(var(--size));
+  transform-origin: 50% 100%;
+  border: 1px solid #a5f8d659;
+  background: linear-gradient(172deg, #8ceccb47, #24433aa3 26%, #0e1a17d1 62%, #35695a85);
+  color: var(--main);
+}
+.nx-home-plate :is(i, u) {
+  position: absolute;
+  top: -1px;
+  left: -1px;
+}
+.nx-home-plate i {
+  bottom: -1px;
+  width: var(--deep);
+  transform: rotateY(90deg);
+  transform-origin: 0 50%;
+  background: var(--lit);
+}
+.nx-home-plate u {
+  right: -1px;
+  height: var(--deep);
+  transform: rotateX(-90deg);
+  transform-origin: 50% 0;
+  background: linear-gradient(90deg, #e9fff8, #7fe0c0b3);
+}
+.nx-home-plate::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(200deg, #d9fff2, #7cf0ca66 60%, transparent);
+  opacity: 0;
+}
+.nx-home-plate.is-out {
+  opacity: 0;
+}
+.nx-home-plate.is-probe {
+  --y: -20px;
+  border-color: #eafff8;
+  background: linear-gradient(172deg, #c3ffeac9, #5aa58dcc 34%, #1f3d34e6 80%, #86dcbfa6);
+}
+.nx-home-plate.is-bad {
+  --lit: linear-gradient(#fffaf0, #ffcd81 14%, #d9752d 44%, #8f4513 76%, #ffd9a6);
+  border-color: #ffdda8a6;
+  background: linear-gradient(172deg, #ffc68fe6, #cf6a26e6 34%, #6e330de6 74%, #d98343d9);
+}
+.nx-home-plate.is-bad u {
+  background: linear-gradient(90deg, #fff6e6, #ffb067);
+}
+.nx-home-plate.is-raised {
+  --y: -34px;
+}
+/* The face is ruled like the rows it stands for, and the wrong one is lit. */
+.nx-home-plate s {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(#ffe6c826 0 1px, transparent 1px 5px);
+}
+.nx-home-plate s::after {
+  content: "";
+  position: absolute;
+  inset: calc(var(--row) * 100%) -1px auto;
+  height: 3px;
+  translate: 0 -50%;
+  background: #fff;
+  box-shadow: 0 0 14px 2px #ffe0b8;
+}
+.nx-home-plate span {
+  position: absolute;
+  left: 13px;
+  bottom: 9px;
+  display: grid;
+  font: 400 11.5px/1.4 var(--mono);
+  letter-spacing: -0.02em;
+  color: #ffffffa6;
+}
+.nx-home-plate b {
+  font: 550 14px/1.4 var(--sans);
+  letter-spacing: -0.03em;
+  color: #fff;
+}
+/* From the wrong row up to the sum in the window. */
+.nx-home-wire {
+  position: absolute;
+  left: calc(50cqw + var(--w) * 0.63);
+  right: 11%;
+  top: -300px;
+  bottom: calc(18px + var(--h) * var(--size) * (1 - var(--row)));
+  border: solid #ffd9ab;
+  border-width: 0 1px 1px 0;
+}
+.nx-home-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 60px;
+  margin-left: -30px;
+  text-align: center;
+  transform: translateX(calc(var(--x) * 1cqw));
+  font: 400 14px/1.4 var(--mono);
+  color: var(--main);
+}
+
+/* Below the fold. */
+.nx-home-more {
+  display: grid;
+  gap: clamp(88px, 13vh, 150px);
+  padding-block: clamp(72px, 12vh, 130px) 110px;
+}
+.nx-home-more h2 {
+  font-size: clamp(31px, 3.7vw, 54px);
+  line-height: 1.06;
+  letter-spacing: -0.055em;
+  font-weight: 555;
+  text-wrap: balance;
+}
+.nx-home-more p {
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+
+.nx-home-limits > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: clamp(32px, 6vw, 96px);
+  margin-top: clamp(32px, 6vh, 60px);
+}
+.nx-home-limits figure {
+  display: grid;
+  grid-template-rows: 1fr auto auto;
+  gap: 20px;
+}
+.nx-home-limits blockquote {
+  align-self: end;
+  font-size: clamp(21px, 2vw, 28px);
+  line-height: 1.25;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+.nx-home-strip {
+  display: flex;
+  gap: 2px;
+  height: 34px;
+  padding-inline: 6px;
+}
+.nx-home-strip i {
+  flex: 1;
+  transform: skew(-14deg);
+  background: linear-gradient(#98f7d5b0, #98f7d53d);
+}
+.nx-home-strip .is-wrong {
+  background: var(--warm);
+  scale: 1 1.5;
+}
+.nx-home-limits figcaption {
+  font-size: 15px;
+  color: var(--secondary);
+  max-width: 27em;
+}
+.nx-home-limits figcaption b {
+  color: var(--main);
+}
+.nx-home-limits > p {
+  max-width: 46em;
+  margin-top: clamp(32px, 5vh, 48px);
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+  font-size: 15.5px;
+}
+
+.nx-home-wall {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: clamp(32px, 5vw, 84px);
+  align-items: center;
+}
+.nx-home-wall h2 + p {
+  margin: 18px 0 26px;
+  font-size: 16.5px;
+}
+.nx-home-wall .nx-home-buttons {
+  gap: 12px 24px;
+}
+.nx-home-terminal {
+  min-width: 0;
+  border: 1px solid var(--card-line);
+  border-radius: var(--radius);
+  background: #080c0c;
+  overflow: hidden;
+}
+.nx-home-task {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+}
+.nx-home-terminal pre {
+  height: 272px;
+  padding: 18px 20px;
+  overflow: auto;
+  font: 400 13.5px/1.62 var(--mono);
+  letter-spacing: -0.02em;
+  white-space: pre-wrap;
+  color: #d5e2de;
+}
+.nx-home-terminal pre i {
+  display: inline-block;
+  width: 0.5em;
+  height: 1.1em;
+  vertical-align: -0.2em;
+  background: var(--mint);
+}
+.is-hit .nx-home-terminal pre i {
+  width: 3px;
+  margin-left: 2px;
+  height: 1.5em;
+  vertical-align: -0.35em;
+  background: var(--warm);
+}
+.nx-home-gauge {
+  height: 6px;
+  margin-inline: 20px;
+  border-right: 3px solid var(--warm);
+  background: #ffffff14;
+}
+.nx-home-gauge i {
+  display: block;
+  height: 100%;
+  transform-origin: left;
+  background: linear-gradient(90deg, #4fbf9b, var(--mint));
+}
+.nx-home-spent {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 16px;
+  padding: 12px 20px 16px;
+  font-size: 13.5px;
+}
+.nx-home-spent b {
+  font-weight: 400;
+}
+.is-hit .nx-home-spent span {
+  color: var(--warm);
+}
+
+.nx-home-second :is(header, footer) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 40px;
+}
+.nx-home-second ul {
+  margin-block: clamp(24px, 5vh, 44px) 26px;
+}
+.nx-home-second li {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr) 96px 140px;
+  align-items: center;
+  gap: 20px;
+  height: 66px;
+  border-top: 1px solid var(--line);
+}
+.nx-home-second li > span {
+  font-size: 16.5px;
+}
+.nx-home-second li > i {
+  height: 26px;
+  margin-inline: 4px;
+  transform: skew(-14deg);
+  background: linear-gradient(90deg, #98f7d5, #5fc4a2);
+  mask-image: linear-gradient(90deg, #000 62%, transparent 62%);
+  mask-size: calc(100% / var(--of)) 100%;
+}
+.nx-home-second li > b {
+  font: 400 14px/1.4 var(--mono);
+  text-align: right;
+}
+.nx-home-second small {
+  font-size: 13px;
+  color: var(--muted);
+  text-align: right;
+}
+.nx-home-second footer p {
+  max-width: 44em;
+  font-size: 14.5px;
+}
+.nx-home-second .sc-button {
+  flex: none;
+}
+
+.nx-home-real > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: clamp(32px, 6vw, 96px);
+  margin-top: clamp(28px, 5vh, 48px);
+}
+.nx-home-real h3 {
+  padding-bottom: 12px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.nx-home-real .is-live h3 {
+  color: var(--mint);
+}
+.nx-home-real li {
+  padding-block: 15px;
+  border-top: 1px solid var(--line);
+  font-size: 15.5px;
+  color: var(--main);
+  text-wrap: pretty;
+}
+.nx-home-real a {
+  min-height: 44px;
+}
+
+@media (width < 860px) {
+  .nx-home-hero,
+  .nx-home-hero.is-idle {
+    display: flex;
+    flex-direction: column;
+    padding-block: 14px 20px;
+  }
+  .nx-home-hero.is-idle {
+    padding-top: clamp(20px, 6vh, 56px);
+  }
+  .nx-home-window {
+    order: 1;
+    align-self: stretch;
+    margin-top: 18px;
+  }
+  .nx-home-do {
+    order: 2;
+    padding-top: 18px;
+  }
+  /* The ribbon needs the bottom of the screen, so the layers only come out for the search. */
+  .nx-home-hero:not(.is-search) .nx-home-machine,
+  .nx-home-machine .nx-home-fine {
+    display: none;
+  }
+  .is-idle .nx-home-do {
+    padding-top: 24px;
+  }
+  .nx-home-count {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+  }
+  .nx-home-count b {
+    font-size: 84px;
+  }
+  .nx-home-copy p {
+    margin-top: 12px;
+    font-size: 15.5px;
+    line-height: 1.5;
+  }
+  .nx-home-steps {
+    margin-bottom: 10px;
+  }
+  .nx-home-steps button {
+    min-height: 44px;
+  }
+  .nx-home-links button,
+  .nx-home-more :is(.sc-text-action, .sc-button) {
+    min-height: 44px;
+  }
+  .nx-home-window > div {
+    min-height: 0;
+  }
+  .nx-home-window :is(header, footer) {
+    padding-inline: 16px;
+    min-height: 42px;
+  }
+  .nx-home-evidence {
+    padding: 14px 16px;
+  }
+  .nx-home-reply {
+    font-size: 14.5px;
+    line-height: 1.5;
+  }
+  .nx-home-funnel li {
+    grid-template-columns: 58px minmax(0, 1fr) 56px;
+    gap: 10px;
+    height: 24px;
+    font-size: 13px;
+  }
+  .nx-home-bars > div {
+    height: 26px;
+    margin-bottom: 10px;
+  }
+  .nx-home-money dl > div {
+    padding-block: 5px;
+  }
+  .is-search .nx-home-window {
+    margin-top: 0;
+  }
+  .nx-home-stack {
+    --w: 90px;
+    --h: 94px;
+    --deep: 4px;
+    height: calc(var(--h) + 62px);
+    margin-inline: calc(var(--gutter) * -1);
+  }
+  .nx-home-limits > div,
+  .nx-home-wall,
+  .nx-home-real > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nx-home-second :is(header, footer) {
+    flex-wrap: wrap;
+  }
+  .nx-home-second li {
+    grid-template-columns: 1fr auto;
+    gap: 6px 12px;
+    height: auto;
+    padding-block: 14px;
+  }
+  .nx-home-second li > i {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .nx-home-second small {
+    display: none;
+  }
+}
+
+@media (700px <= width < 860px) {
+  .nx-home h1:not(.sr-only) {
+    font-size: 66px;
+  }
+  .nx-home-act h2 {
+    font-size: 44px;
+  }
+}
+@media (width < 700px) {
+  .nx-home-hero {
+    min-height: calc(var(--screen) - var(--header) - 64px);
+  }
+  /* The demo covers the ribbon here, so dim it. The header still counts the budget down. */
+  .nx-home-hero:not(.is-idle) {
+    position: relative;
+    isolation: isolate;
+  }
+  .nx-home-hero:not(.is-idle)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0 calc(var(--gutter) * -1);
+    background: #050909eb;
+  }
+  .nx-home-hero .nx-home-buttons > * {
+    flex: 1 1 100%;
+  }
+  .nx-home-hero .sc-primary {
+    width: 100%;
+  }
+}
+/* Short laptops: keep the sum clear of the ribbon's label. */
+@media (width >= 860px) and (height < 800px) {
+  .nx-home-tape dl > div {
+    line-height: 1.65;
+  }
+  .nx-home-tape .nx-home-verdict > div {
+    font-size: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nx-home-act h2 > span,
+  .nx-home-act p,
+  .nx-home-do,
+  .nx-home-evidence {
+    animation: nx-home-in 0.5s var(--glide) both;
+  }
+  .nx-home-do {
+    animation-delay: 0.12s;
+  }
+  .nx-home-count b {
+    animation: nx-home-tick 0.42s var(--glide) both;
+  }
+  .nx-home-window {
+    animation: nx-home-open 0.7s var(--glide) both;
+  }
+  .nx-home-window footer b {
+    animation: nx-home-paid 1.4s both;
+  }
+  .nx-home-do .nx-home-late {
+    animation: nx-home-late 0.5s 2s var(--glide) both;
+  }
+  .nx-home-plate {
+    transition:
+      transform 0.62s var(--glide),
+      opacity 0.4s,
+      background-color 0.3s,
+      border-color 0.3s;
+  }
+  .nx-home-probe {
+    animation: nx-home-show 0.3s 0.3s both;
+  }
+  .nx-home-wire {
+    animation: nx-home-show 0.5s 0.55s both;
+  }
+  .is-live .nx-home-plate::after {
+    animation: nx-home-pass 1.15s calc(var(--i) * 21ms) linear infinite both;
+  }
+  .is-live .nx-home-plate :is(i, u) {
+    animation: nx-home-glow 1.15s calc(var(--i) * 21ms) linear infinite both;
+  }
+  .nx-home-funnel li[class] > * {
+    animation: nx-home-in 0.4s var(--glide) both;
+  }
+  .nx-home-tape dl:first-child > div,
+  .nx-home-tape .is-claim {
+    transition: opacity 0.2s;
+  }
+  .nx-home-tape .is-claim.is-in {
+    animation: nx-home-slam 0.5s var(--ease) both;
+  }
+  .nx-home-tape del::after {
+    scale: 0 1;
+  }
+  .nx-home-tape .is-in del::after {
+    animation: nx-home-strike 0.34s 0.5s var(--ease) both;
+  }
+  .nx-home-bars i {
+    animation: nx-home-pay 0.55s 0.15s var(--glide) both;
+  }
+  .nx-home-bars .is-back i:nth-child(1) {
+    animation-delay: 0.6s;
+  }
+  .nx-home-bars .is-back i:nth-child(2) {
+    animation-delay: 0.75s;
+  }
+  .nx-home-bars .is-back i:nth-child(3) {
+    animation-delay: 1.15s;
+  }
+  .nx-home-second ul:not(.is-playing) li > i {
+    clip-path: inset(0 100% 0 0);
+  }
+  .nx-home-second .is-playing li > i {
+    animation: nx-home-write 1s 0.25s linear both;
+  }
+}
+.nx-home-second li > i {
+  clip-path: inset(0 calc(100% - 100% * var(--share) + 2px) 0 0);
+}
+@keyframes nx-home-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+@keyframes nx-home-late {
+  from {
+    visibility: hidden;
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+@keyframes nx-home-show {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes nx-home-tick {
+  from {
+    opacity: 0;
+    transform: translateY(-0.18em);
+  }
+}
+@keyframes nx-home-open {
+  from {
+    opacity: 0;
+    transform: translateX(34px);
+  }
+}
+@keyframes nx-home-paid {
+  0% {
+    color: var(--mint);
+  }
+}
+@keyframes nx-home-pass {
+  0% {
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.75;
+  }
+  34%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes nx-home-glow {
+  0%,
+  45%,
+  100% {
+    opacity: 0.4;
+  }
+  10% {
+    opacity: 1;
+  }
+}
+@keyframes nx-home-slam {
+  from {
+    opacity: 0;
+    transform: scale(1.35);
+  }
+}
+@keyframes nx-home-strike {
+  to {
+    scale: 1 1;
+  }
+}
+@keyframes nx-home-pay {
+  from {
+    opacity: 0;
+    transform: translateX(60px);
+  }
+}
+@keyframes nx-home-write {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+}
