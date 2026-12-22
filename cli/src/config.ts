@@ -56,7 +56,7 @@ export const TESTNET_DEFAULTS = {
   defaultTtlLedgers: 720,
   defaultBudgetUsdc: 2,
   defaultMaxTopUpUsdc: 10,
-  defaultMaxTokens: 512,
+  defaultMaxTokens: 4096,
   defaultVoucherCadence: MIN_VOUCHER_CADENCE,
   /** USDC a wallet the CLI creates buys with its Friendbot XLM. */
   walletUsdcTarget: 50,

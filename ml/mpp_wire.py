@@ -60,6 +60,8 @@ DEFAULT_PAYMENT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH
 # Tokens a gateway sends before it waits for the buyer's next voucher. Each wait costs a network
 # round trip: at 8, a reply an L4 writes at 91 tokens/s reached the buyer at about 26.
 DEFAULT_VOUCHER_CADENCE_TOKENS = 32
+# Longest reply when the buyer names no limit. A host or model with a lower limit still wins.
+DEFAULT_MAX_NEW_TOKENS = 4096
 
 
 def configured_allowed_tokens() -> List[str]:

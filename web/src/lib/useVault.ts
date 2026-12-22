@@ -48,8 +48,8 @@ import {
   type VaultTrust,
 } from "./vault";
 
-// Never start a reply on a lease that could expire while it streams.
-const EXPIRY_MARGIN = 24;
+// Never start a reply on a lease that could expire while it streams: about 10 minutes, as in the CLI.
+const EXPIRY_MARGIN = 120;
 
 export interface VaultVoucher {
   streamId: string;

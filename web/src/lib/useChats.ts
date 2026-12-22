@@ -123,7 +123,7 @@ interface ChatOptions {
 
 export const TOP_UP = 20_000_000n;
 export const FIRST_VAULT_DEPOSIT = "5";
-const initialSettings = { maxTokens: 512, fraud: false, layer: 29, row: 412 };
+const initialSettings = { maxTokens: 4096, fraud: false, layer: 29, row: 412 };
 
 export interface Conversation {
   id: number;
@@ -332,7 +332,7 @@ export function useChats(props: ChatOptions) {
     props.walletsReady,
   );
   const chat = chats[0];
-  const { channel, depositInput, settings, draft, turns, vouchers, settlement } = chat;
+  const { channel, depositInput, settings: chosen, draft, turns, vouchers, settlement } = chat;
   const [override, setOverride] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
@@ -655,6 +655,8 @@ export function useChats(props: ChatOptions) {
       ? selectedRelaySpec.max_output_tokens
       : undefined;
   const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  // Keep what was chosen: this host's cap may still be loading, and the next host's may be higher.
+  const settings = { ...chosen, maxTokens: Math.min(chosen.maxTokens, maxTokensCap) };
   const systemPrompt = useMemo(
     () =>
       resolveSystemPrompt(settings.systemPromptMode, settings.customSystemPrompt, {
@@ -711,17 +713,10 @@ export function useChats(props: ChatOptions) {
     if (channel) return;
     const clampedLayer = Math.min(settings.layer, maxLayers - 1);
     const clampedRow = Math.min(settings.row, maxDim - 1);
-    const clampedMax = settings.maxTokens > maxTokensCap ? maxTokensCap : settings.maxTokens;
-    if (
-      clampedLayer !== settings.layer ||
-      clampedRow !== settings.row ||
-      clampedMax !== settings.maxTokens
-    ) {
-      patch((c) => ({
-        settings: { ...c.settings, layer: clampedLayer, row: clampedRow, maxTokens: clampedMax },
-      }));
+    if (clampedLayer !== settings.layer || clampedRow !== settings.row) {
+      patch((c) => ({ settings: { ...c.settings, layer: clampedLayer, row: clampedRow } }));
     }
-  }, [channel, maxLayers, maxDim, maxTokensCap, settings.layer, settings.row, settings.maxTokens]);
+  }, [channel, maxLayers, maxDim, settings.layer, settings.row]);
   const available =
     storage.ready &&
     !storage.blocked &&
@@ -740,7 +735,6 @@ export function useChats(props: ChatOptions) {
     remaining >= price &&
     Number.isInteger(settings.maxTokens) &&
     settings.maxTokens >= 1 &&
-    settings.maxTokens <= maxTokensCap &&
     (!settings.fraud ||
       (!isRelay &&
         Number.isInteger(settings.layer) &&
@@ -840,7 +834,7 @@ export function useChats(props: ChatOptions) {
     const next = blank(nextId.current++);
     next.context = transcript(chat, through);
     next.source = chatTitle(chat);
-    next.settings = { ...settings, fraud: false };
+    next.settings = { ...chosen, fraud: false };
     setOverride(false);
     setChats((prev) => [next, ...prev]);
   }
@@ -1401,7 +1395,7 @@ export function useChats(props: ChatOptions) {
     (externalProvider ? config.providerAddress : provider.address);
 
   return {
-    current: chat,
+    current: { ...chat, settings },
     readingPositions,
     storage,
     urlOverrides: props.urlOverrides,
