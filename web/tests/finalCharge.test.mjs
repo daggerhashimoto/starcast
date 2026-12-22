@@ -420,6 +420,23 @@ test("channel: a required charge is paid, and the channel total includes it", as
   assert.equal(claimed, String(2 * FULL));
 });
 
+for (const [name, vault] of [
+  ["vault", true],
+  ["channel", false],
+])
+  test(`${name}: a receipt opened beside the chat leaves its title room`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await start(page, "How many primes are there between 100 and 160? Think it through.", { vault });
+    await receipt(page).click();
+    await page.getByRole("heading", { name: "Reply receipt" }).waitFor();
+    for (const width of [1280, 1366, 1440, 1536]) {
+      await page.setViewportSize({ width, height: 900 });
+      const title = page.locator(".sc-thread-title span");
+      await until(async () => (await title.boundingBox())?.width >= 180, `a readable title at ${width}px`);
+      await fits(page);
+    }
+  });
+
 /** The streamed total is all that was signed, the reply stays, and the host gets nothing more. */
 async function declined(page, why, { vault = true, streamed = STREAMED } = {}) {
   await settled(1);

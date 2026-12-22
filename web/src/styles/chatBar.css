@@ -142,8 +142,15 @@
   color: var(--secondary);
   font-size: var(--t-3);
 }
-@container conversation (width < 680px) {
+/* The title keeps its room. What was spent is also in the payment details. */
+@container conversation (width < 900px) {
   .sc-bar-spent {
+    display: none;
+  }
+}
+/* The button still says it aloud, and the vault panel it opens shows it. */
+@container conversation (width < 780px) {
+  .sc-chat-bar .sc-channel-key .sc-tier {
     display: none;
   }
 }
