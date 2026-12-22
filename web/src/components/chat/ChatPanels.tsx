@@ -980,9 +980,11 @@ function Settings({ chat, nav, panel }: Props) {
             </label>
             <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
               {validLimit &&
-                (chat.price
-                  ? `Up to ${chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)} ${chat.money.unit} at this token limit. `
-                  : "Cost available when the provider connects. ")}
+                (!chat.price
+                  ? "Cost available when the provider connects. "
+                  : // Measuring reads the whole conversation, so not on every token of a reply.
+                    !chat.busy &&
+                    `Up to ${chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)} ${chat.money.unit} at this token limit. `)}
               Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
             </p>
           </div>
