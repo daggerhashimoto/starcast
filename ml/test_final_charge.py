@@ -28,6 +28,7 @@ import mpp_wire as wire
 import test_vault_coordinator as tvc
 from relay_upstreams import UpstreamStreamEvent, stream_openai_compat_events
 from test_bedrock_relay_server import (
+    _FakeBedrockClient,
     ed25519_keypair_from_seed,
     ed25519_sign,
     sign_mpp_voucher,
@@ -408,8 +409,8 @@ class ChannelBuyer:
         preimage = wire.MPP_STATUS_DOMAIN_TAG + struct.pack(">QQ", self.channel_id, now)
         return {"x-mpp-timestamp": str(now), "x-mpp-signature": ed25519_sign(seed or self.seed, preimage).hex()}
 
-    def chat(self, headers: Optional[Dict[str, str]] = None, **fields: Any) -> Any:
-        body = {
+    def body(self, **fields: Any) -> Dict[str, Any]:
+        return {
             "model": SOL,
             "messages": MESSAGES,
             "channel_id": self.channel_id,
@@ -420,8 +421,27 @@ class ChannelBuyer:
             "usage_rates": rates(),
             **fields,
         }
+
+    def leave(self, after: int, how: str, **fields: Any) -> Dict[str, Any]:
+        """Stop or drop a reply once `after` pieces are here. The last event of each kind."""
+        events: Dict[str, Any] = {}
+        name = ""
+        with self.http.stream("POST", "/api/mpp/stream", json=self.body(**fields), headers=self.key_headers()) as reply:
+            assert reply.status_code == 200, reply.read()
+            for line in reply.iter_lines():
+                if line.startswith("event:"):
+                    name = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    events[name] = json.loads(line[len("data:"):])
+                    if name == "token" and events[name]["seq"] == after:
+                        if how == "drop":
+                            break
+                        self.http.post(f"/api/mpp/stream/{events[name]['stream_id']}/stop")
+        return events
+
+    def chat(self, headers: Optional[Dict[str, str]] = None, **fields: Any) -> Any:
         headers = self.key_headers() if headers is None else headers
-        reply = self.http.post("/api/mpp/stream", json=body, headers=headers)
+        reply = self.http.post("/api/mpp/stream", json=self.body(**fields), headers=headers)
         if reply.status_code != 200:
             return reply
         frames = [f for f in reply.text.split("\n\n") if f.startswith("event: receipt")]
@@ -678,24 +698,246 @@ def test_thinking_outside_completion_tokens() -> None:
     assert output_tokens(completion=119, total=151) == 119  # OpenAI and DeepSeek include it
 
 
-def test_stopped_reply_pays_for_what_arrived() -> None:
-    with relay(MPP_MOCK_TOKEN_DELAY_MS="30") as url:
+def leave_early(url: str, buyer: tvc.LeaseBuyer, move: str, after: int = 3, **fields: Any) -> Dict[str, Any]:
+    """Leave a reply after so many pieces and return what the buyer got, with the receipt if there is one."""
+    seen: List[Dict[str, Any]] = []
+    out: Dict[str, Any] = {"seen": seen}
+
+    def on_event(name: str, data: Dict[str, Any]) -> None:
+        if name in ("meta", "receipt", "error"):
+            out[name] = data
+        if name != "token":
+            return
+        seen.append(data)
+        if data["needs_voucher"] and move != "withhold":
+            assert buyer.voucher(data["stream_id"], data["cumulative_amount_stroops"]).status_code == 200
+        if data["seq"] != after:
+            return
+        if move == "stop":
+            assert buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop").status_code == 200
+        elif move == "disconnect":
+            raise ConnectionAbortedError
+        elif move == "release":
+            tvc.expect_error(buyer.release(), 409, "lease_busy")
+
+    body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates(), **fields}
+    with contextlib.suppress(ConnectionAbortedError):
+        status, _events = buyer.stream(on_event=on_event, **body)
+        assert status == 200
+    return out
+
+
+def fetch_receipt(buyer: tvc.LeaseBuyer, stream_id: str) -> httpx.Response:
+    return buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id})
+
+
+def test_leaving_early_still_pays() -> None:
+    """However the buyer leaves, input and thinking are owed, and text they never got is not."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="10", MPP_VOUCHER_TIMEOUT_SEC="0.1") as url:
+        for n, move in enumerate(("stop", "disconnect", "withhold", "release"), start=1):
+            buyer = lease(url, n)
+            left = leave_early(url, buyer, move)
+            stream_id = left["meta"]["stream_id"]
+            receipt = fetch_receipt(buyer, stream_id).json()
+            assert ("receipt" in left) is (move in ("stop", "release")), move
+            if "receipt" in left:
+                assert left["receipt"]["final_charge"] == receipt["final_charge"]
+            charge, sent = receipt["final_charge"], receipt["turn_tokens"]
+            assert receipt["stopped"] is True and receipt["finish_reason"] == "stop", move
+            assert 3 <= sent < 30 and sent >= len(left["seen"]), (move, sent)
+            assert charge["usage"]["hidden_thinking_tokens"] == 50, move
+            # The mock's pieces are one token each, so what is billed is exactly what was sent.
+            assert charge["usage"]["output_tokens"] == 50 + sent, (move, charge["usage"], sent)
+            assert charge["units"] > 50 and charge["streamed_cumulative_tokens"] == sent, move
+            assert refused(lease(url, 100 + n), "final_charge_unpaid")["unpaid_stream_id"] == stream_id, move
+            assert pay_final(buyer, receipt).status_code == 200, move
+            assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+            assert buyer.release().json()["final_amount_stroops"] == receipt["cumulative_amount_stroops"]
+        assert not brs.CLOSING_REPLIES
+        assert charged_reply(lease(url, 50))["final_charge"]["units"] > 0
+
+
+def test_leaving_twice_changes_nothing() -> None:
+    """A stopped reader who then drops the connection owes the same, once."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url:
         buyer = lease(url, 1)
 
-        def stop(name: str, data: Dict[str, Any]) -> None:
-            if name == "token" and data["turn_tokens"] == 3:
-                buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop")
+        def on_event(name: str, data: Dict[str, Any]) -> None:
+            if name == "token" and data["seq"] == 3:
+                for _ in range(2):
+                    buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop")
+                raise ConnectionAbortedError
 
-        status, events = buyer.stream(price=price(), max_tokens=200, model=SOL, usage_rates=rates(), on_event=stop)
-        receipt = next(data for name, data in events if name == "receipt")
-        assert status == 200 and receipt["stopped"] is True and "final_charge" not in receipt
+        with contextlib.suppress(ConnectionAbortedError):
+            buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
+        # The next request waits until the reply is priced, then names it.
+        stream_id = refused(lease(url, 2), "final_charge_unpaid")["unpaid_stream_id"]
+        assert len(brs.UNPAID_FINAL_CHARGES[tvc.PKS["client"]]) == 1
+        assert pay_final(buyer, fetch_receipt(buyer, stream_id).json()).status_code == 200
+        assert charged_reply(buyer)["final_charge"]["units"] > 0  # the lease goes on from there
+
+
+def test_a_provider_that_takes_too_long_is_cut_off() -> None:
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="30", MPP_STOP_WAIT_SEC="0.2") as url:
+        stopped = lease(url, 1)
+        receipt = leave_early(url, stopped, "stop")["receipt"]
+        assert receipt["stopped"] is True and "final_charge" not in receipt
         assert receipt["cumulative_amount_stroops"] == receipt["turn_tokens"] * price()
-        assert pay_final(buyer, receipt).status_code == 200
-        assert charged_reply(buyer)["final_charge"]["units"] > 0
+        assert pay_final(stopped, receipt).status_code == 200
+
+        dropped = lease(url, 2)
+        stream_id = leave_early(url, dropped, "disconnect")["meta"]["stream_id"]
+        assert fetch_receipt(dropped, stream_id).status_code == 404
+        assert charged_reply(lease(url, 3), max_tokens=10)["final_charge"]["units"] > 0
+
+
+def test_leaving_without_agreeing_to_a_charge() -> None:
+    """Nothing changes for a buyer who pays for streamed pieces only."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="30") as url:
+        started = time.monotonic()
+        receipt = leave_early(url, lease(url, 1), "stop", usage_rates=None)["receipt"]
+        assert receipt["stopped"] is True and "final_charge" not in receipt
+        assert time.monotonic() - started < 1.5  # 60 pieces take 1.8 s: the provider was cut off
+
+
+def test_unsent_text_is_not_billed() -> None:
+    """The share of the output that came after the buyer left is taken out, hidden thinking is not."""
+
+    def billed(alias: str, sent: int, unsent: int, reasoning_chunks: int, reasoning: int) -> Dict[str, Any]:
+        reported = {
+            "input_tokens": 100, "cache_read_input_tokens": 0, "cache_write_input_tokens": 0,
+            "output_tokens": 1_000, "reasoning_tokens": reasoning, "reasoning_chunks": reasoning_chunks,
+        }
+        return brs._final_charge(
+            SPECS[alias], rates(alias), reported, price=price(alias), streamed_units=sent, max_new_tokens=4_096,
+            affordable_units=10**9, pieces_sent=sent, pieces_unsent=unsent,
+        )["usage"]
+
+    # 600 hidden tokens, and 400 visible ones of which the buyer got 3 pieces in 8.
+    assert billed(SOL, 3, 5, 0, 600)["output_tokens"] == 600 + 150
+    assert billed(SOL, 0, 5, 0, 600) == {**billed(SOL, 0, 5, 0, 600), "output_tokens": 600, "hidden_thinking_tokens": 600}
+    assert billed(SOL, 7, 0, 0, 600)["output_tokens"] == 1_000
+    # DeepSeek streams its thinking, so all of the output counts by the piece.
+    assert billed(FLASH, 1, 3, 40, 600) == {**billed(FLASH, 1, 3, 40, 600), "output_tokens": 250, "hidden_thinking_tokens": 0}
+
+
+def leaving(before: List[UpstreamStreamEvent], after: List[Any]) -> Any:
+    """A provider that sends the rest only once the buyer has left, and hangs if there is no rest."""
+
+    async def stream(cancel_event: threading.Event, stream_id: str, **_kwargs: Any) -> Any:
+        for event in before:
+            yield event
+        while not brs.MPP_STREAMS[stream_id].left:
+            await asyncio.sleep(0.005)
+        if not after:
+            await asyncio.sleep(60)
+        for event in after:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+
+    return patch.object(brs, "iter_direct_upstream_events", stream)
+
+
+def test_leaving_real_providers() -> None:
+    done = UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop")
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1", MPP_STOP_WAIT_SEC="0.5")
+    ids = iter(range(900, 1000))
+
+    def buyer() -> ChannelBuyer:
+        n = next(ids)
+        return ChannelBuyer(url, n, n - 800)
+
+    with relay(**live) as url:
+        # A streamed summary of hidden thinking is no visible output: 2 of 4 text pieces were sent.
+        start = [*text("Plan.", "Then", kind="reasoning"), *text("a", "b", "c")]
+        rest = [*text("d"), done, usage(100, 60, reasoning_tokens=40)]
+        expected = {
+            "input_tokens": 100, "cache_read_tokens": 0, "cache_write_tokens": 0,
+            "output_tokens": 40 + 10, "hidden_thinking_tokens": 40,
+        }
+        with leaving(start, rest):
+            stopped = buyer()
+            receipt = stopped.leave(4, "stop")["receipt"]
+            assert (receipt["full_text"], receipt["stopped"], receipt["turn_tokens"]) == ("Plan.Thenab", True, 4)
+            assert receipt["final_charge"]["usage"] == expected
+            assert stopped.voucher(
+                receipt["stream_id"], receipt["channel_cumulative_tokens"], receipt["trace_root"], receipt["response_hash"]
+            ).status_code == 200
+
+            # A dropped connection is found out by the next request, and only its key is refused.
+            dropped = buyer()
+            stream_id = dropped.leave(4, "drop")["meta"]["stream_id"]
+            refusal = dropped.chat()
+            assert refusal.status_code == 402 and refusal.json()["unpaid_stream_id"] == stream_id, refusal.json()
+            receipt = dropped.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).json()
+            assert receipt["final_charge"]["usage"] == expected and receipt["stopped"] is True
+            assert dropped.voucher(
+                stream_id, receipt["channel_cumulative_tokens"], receipt["trace_root"], receipt["response_hash"]
+            ).status_code == 200
+        with provider(*text("Hi"), done, usage(10, 1)):
+            assert dropped.chat()["final_charge"]["usage"]["input_tokens"] == 10  # the channel goes on from there
+
+        # A provider that fails after the buyer left is no reason to bill. A stopped buyer still gets a receipt.
+        for rest in ([RuntimeError("upstream broke")], [done], [usage(100, 60)], []):
+            with leaving(text("a", "b"), rest):
+                started = time.monotonic()
+                left = buyer().leave(1, "stop")
+                assert left["receipt"]["full_text"] == "a" and "final_charge" not in left["receipt"], (rest, left)
+                gone = buyer()
+                stream_id = gone.leave(1, "drop")["meta"]["stream_id"]
+                assert gone.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).status_code == 404
+                assert brs._unpaid_final_charge(gone.pk.hex()) is None
+                assert time.monotonic() - started < 4  # a silent provider is cut off too
+
+
+def test_leaving_a_bedrock_reply() -> None:
+    """Bedrock has a reading loop of its own, and reports its usage after the stop event."""
+    haiku = "claude-haiku-4-5"
+    env = dict(
+        MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1", STARCAST_BEDROCK_ENABLED="1",
+    )
+    client = _FakeBedrockClient()
+    client.delay_sec = 0.02
+    client.next_events = [
+        *({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": f" word{i}"}}} for i in range(20)),
+        {"messageStop": {"stopReason": "end_turn"}},
+        {"metadata": {"usage": {"inputTokens": 500, "outputTokens": 40, "totalTokens": 540}}},
+    ]
+    with relay(**env) as url, patch.object(brs.runtime, "bedrock_client", client):
+        spec = brs.runtime.catalog.resolve(haiku)
+        fields = {
+            "model": haiku, "usage_rates": json.loads(json.dumps(spec.usage_rates(1.1))),
+            "price_per_token_stroops": spec.output_price_per_token_stroops(1.1),
+        }
+        for n, how in enumerate(("stop", "drop")):
+            buyer = ChannelBuyer(url, 910 + n, 110 + n)
+            stream_id = buyer.leave(3, how, **fields)["meta"]["stream_id"]
+            receipt = buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).json()
+            sent, usage_ = receipt["turn_tokens"], receipt["final_charge"]["usage"]
+            assert 3 <= sent < 20 and usage_["input_tokens"] == 500, receipt
+            assert usage_["output_tokens"] == 40 * sent // 20, (sent, usage_)
+
+
+def test_a_relay_that_breaks_a_reply_adds_nothing() -> None:
+    real = brs.format_sse
+
+    def format_sse(event: str, data: Dict[str, Any]) -> str:
+        if event == "token" and data["seq"] == 3:
+            raise RuntimeError("the relay broke")
+        return real(event, data)
+
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="5") as url:
+        buyer = lease(url, 1)
+        with patch.object(brs, "format_sse", format_sse):
+            _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates())
+        assert events[-1][0] == "error" and events[-1][1]["error"] == "stream_failed", events[-1]
+        assert fetch_receipt(buyer, events[0][1]["stream_id"]).status_code == 404
+        assert charged_reply(buyer)["final_charge"]["units"] > 0  # neither owed nor busy
 
 
 def test_stop_before_a_tool_call_without_arguments() -> None:
-    """The provider is done, but the relay still owes the buyer the `{}` it adds. A stop then means no charge."""
+    """The provider is done, but the relay still owes the buyer the `{}` it adds. A stop then changes nothing."""
     events = [
         UpstreamStreamEvent(kind="tool_start", block_key=0, tool_id="call_1", tool_name="now", arguments_delta=""),
         UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="tool_calls"),
@@ -717,7 +959,8 @@ def test_stop_before_a_tool_call_without_arguments() -> None:
                     model=SOL, usage_rates=rates(), max_new_tokens=200, price_per_token_stroops=price(), tools=[tool]
                 )
             assert receipt["stopped"] is stopping, receipt
-            assert ("final_charge" in receipt) is not stopping, receipt
+            assert receipt["final_charge"]["usage"]["hidden_thinking_tokens"] == 70
+            assert receipt["final_charge"]["usage"]["output_tokens"] == (75 if stopping else 80), receipt
 
 
 TESTS = [
@@ -738,7 +981,14 @@ TESTS = [
     test_leaving_after_the_relay_finished,
     test_provider_usage,
     test_thinking_outside_completion_tokens,
-    test_stopped_reply_pays_for_what_arrived,
+    test_leaving_early_still_pays,
+    test_leaving_twice_changes_nothing,
+    test_a_provider_that_takes_too_long_is_cut_off,
+    test_leaving_without_agreeing_to_a_charge,
+    test_unsent_text_is_not_billed,
+    test_leaving_real_providers,
+    test_leaving_a_bedrock_reply,
+    test_a_relay_that_breaks_a_reply_adds_nothing,
     test_stop_before_a_tool_call_without_arguments,
 ]
 
