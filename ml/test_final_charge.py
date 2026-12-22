@@ -1055,6 +1055,40 @@ def test_the_next_request_after_a_stop() -> None:
             assert answers[0][0] == 200, answers
 
 
+def test_asking_again_while_the_first_copy_runs() -> None:
+    """A client whose connection broke asks again at once, often before the relay has seen the break."""
+    for vault, breaks in ((True, True), (True, False), (False, True), (False, False)):
+        with relay(MPP_MOCK_TOKEN_DELAY_MS="40") as url, patch.object(
+            brs, "BROKEN_CONNECTION_GRACE_SEC", 5.0 if breaks else 0.1
+        ):
+            answers: List[Tuple[int, Dict[str, Any]]] = []
+
+            def ask_again() -> None:
+                while not any(state.tokens_streamed > 1 for state in list(brs.MPP_STREAMS.values())):
+                    time.sleep(0.01)
+                if vault:
+                    body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
+                    answers.append(lease(url, 1).stream(**body))
+                else:
+                    reply = ChannelBuyer(url, 90, 90).chat()
+                    answers.append((reply.status_code, reply.json()))
+
+            asking = threading.Thread(target=ask_again)
+            asking.start()
+            after = 8 if breaks else 1_000
+            if vault:
+                leave_early(url, lease(url, 1), "disconnect", after)
+            else:
+                ChannelBuyer(url, 90, 90).leave(after, "drop")
+            asking.join()
+            status, body = answers[0]
+            if breaks:
+                assert (status, body.get("error_code")) == (402, "final_charge_unpaid"), (vault, status, body)
+                assert body["unpaid_stream_id"] in dict(brs.MPP_STREAMS.items())
+            else:
+                assert status == 409 and body.get("error_code") == ("lease_busy" if vault else None), (vault, status, body)
+
+
 def test_a_release_as_the_first_reply_starts() -> None:
     """The relay looks up a lease it hasn't seen before it releases it, and a reply can start in the meantime."""
     with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url:
@@ -1188,6 +1222,7 @@ TESTS = [
     test_nothing_is_sent_for_a_buyer_who_left,
     test_room_for_other_buyers,
     test_the_next_request_after_a_stop,
+    test_asking_again_while_the_first_copy_runs,
     test_a_release_as_the_first_reply_starts,
     test_a_relay_that_breaks_a_reply_adds_nothing,
     test_stop_before_a_tool_call_without_arguments,

@@ -132,6 +132,7 @@ TRACE_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_TRACE_V1\x00"
 MAX_NEW_TOKENS_CAP = 128_000
 MIN_COMPLETION_HEADROOM = 64
 FINAL_CHARGE_GRACE_SEC = 10.0  # parallel chats may still have their final vouchers in flight
+BROKEN_CONNECTION_GRACE_SEC = 1.0  # a client can ask again before the relay sees that its connection broke
 USAGE_WAIT_SEC = 10.0  # how long a provider may go on past the reply limit before its usage is given up
 HTTP_SLOT_WAIT_SEC = 10.0  # as long as the HTTP client waits for a free connection
 DEFAULT_MODEL_SLOT = 3
@@ -191,6 +192,8 @@ async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float
     try:
         while True:
             pending = asyncio.ensure_future(frames.__anext__())
+            # A client can hang up just as the frames end. asyncio would log that end as a lost error.
+            pending.add_done_callback(lambda done: done.cancelled() or done.exception())
             while not (await asyncio.wait({pending}, timeout=interval_sec))[0]:
                 yield ": keepalive\n\n"
             try:
@@ -1797,6 +1800,14 @@ def _prior_voucher_pays(req: MppStreamRequest, unpaid: MppStreamState) -> bool:
 
 async def _await_final_charge(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
     """The reply this key still owes a final charge for, after giving a voucher in flight time to land."""
+    if req.vault_lease is not None:
+        payer = vault_gate.leases.get((req.vault_lease.vault_id, req.vault_lease.lease_id, client_pk_hex))
+    else:
+        payer = MPP_CHANNELS.get((req.channel_id, client_pk_hex))
+    running = MPP_STREAMS.get(payer.active_stream_id) if payer is not None and payer.active_stream_id else None
+    deadline = time.monotonic() + BROKEN_CONNECTION_GRACE_SEC
+    while running is not None and running.leave is not None and not running.left and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
     if closing := CLOSING_REPLIES.get(client_pk_hex):
         await asyncio.wait(set(closing))
     unpaid = _unpaid_final_charge(client_pk_hex)
