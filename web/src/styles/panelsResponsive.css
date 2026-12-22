@@ -87,12 +87,6 @@
   .sc-quote {
     font-size: var(--t-3);
   }
-  .sc-cap {
-    margin-top: 24px;
-  }
-  .sc-cap .sc-mint {
-    font-size: var(--t-8);
-  }
   .sc-review .sc-actions {
     padding-left: 6px;
     margin-top: 20px;
@@ -106,18 +100,6 @@
   }
   .sc-ticket {
     margin: 13px 0 22px;
-  }
-  .sc-track,
-  .sc-verify {
-    padding: 19px 0;
-  }
-  .sc-track p,
-  .sc-verify p {
-    margin-top: 10px;
-  }
-  .sc-verify .sc-button {
-    margin-top: 15px;
-    min-height: 45px;
   }
   .sc-sheet input:not([type="checkbox"]) {
     font-size: var(--t-5);
@@ -168,10 +150,6 @@
     gap: 6px;
   }
 }
-.sc-long-deposit .sc-chat-budget .sc-split {
-  flex-wrap: wrap;
-  gap: 5px 12px;
-}
 @media (max-width: 440px) {
   .sc-long-deposit .sc-actions .sc-primary {
     padding-inline: 9px;
@@ -192,27 +170,11 @@
     padding: 10px 12px;
     max-height: 14dvh;
   }
-  .sc-review .sc-cap {
-    margin-top: 15px;
-  }
-  .sc-chat-budget {
-    margin-top: 12px;
-    padding-top: 14px;
-  }
-  .sc-review .sc-notes {
-    padding-block: 12px;
-    gap: 8px;
-    margin-top: 12px;
-  }
   .sc-review .sc-actions {
     margin-top: 13px;
   }
 }
 @media (max-height: 620px), (max-width: 350px) {
-  .sc-review .sc-cap {
-    margin-top: 16px;
-  }
-  .sc-review .sc-notes > div,
   .sc-review .sc-context-info {
     font-size: var(--t-3);
     line-height: 1.4;
@@ -272,13 +234,6 @@
   }
   .is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-body {
     padding-bottom: calc(var(--rail) + 5px + env(safe-area-inset-bottom));
-  }
-  .is-chat .sc-reply .sc-track p,
-  .is-chat .sc-reply .sc-verify p {
-    margin-top: 1.1em;
-  }
-  .is-chat .sc-reply .sc-track .sc-trace {
-    margin-top: 10px;
   }
 }
 @keyframes sc-panel-in {

@@ -198,16 +198,6 @@
 .sc-sheet-body :is(.sc-model-mismatch-box, .sc-menu-handoff, .sc-model-endpoint) .sc-row > .sc-text-action {
   align-self: center;
 }
-.sc-review-model {
-  margin-bottom: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-.sc-inline-switch {
-  margin-left: 6px;
-  min-height: 26px;
-  font-size: var(--t-2);
-}
 @media (max-width: 900px) {
   .sc-model-facts .sc-icon-button {
     width: 44px;

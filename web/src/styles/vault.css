@@ -1,93 +1,425 @@
+/* One stroke of the brand's ribbon. A bright stroke is yours to use, a dim one is held for a
+   provider, a grey one is spent, and an unlit one is empty. Only opacity ever changes. */
+.sc-stroke {
+  position: relative;
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  transform: skewX(-16deg);
+}
+.sc-stroke::before,
+.sc-stroke::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 1px;
+}
+.sc-stroke::before {
+  background: linear-gradient(0deg, #74857f, #c3d2cd);
+  opacity: 0.16;
+}
+.sc-stroke::after {
+  background: linear-gradient(0deg, #3f9a7c, #92f6d2 62%, #effff8);
+  opacity: 0;
+}
+.sc-stroke[data-level="free"]::after {
+  opacity: 1;
+}
+.sc-stroke[data-level="held"]::after {
+  opacity: 0.36;
+}
+.sc-stroke[data-level="spent"]::before {
+  opacity: 0.72;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-stroke::before,
+  .sc-stroke::after {
+    transition: opacity 0.15s linear;
+  }
+}
+.sc-reservoir {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  gap: 3px;
+  height: 30px;
+  /* Room for the slant of the first and last stroke. */
+  padding-inline: 5px;
+}
+.sc-reservoir::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -26px -8px;
+  background: radial-gradient(ellipse 46% 50% at 36% 50%, #59e9b726, transparent);
+  pointer-events: none;
+}
+
+/* The amount that leads a money screen. */
+.sc-sum {
+  container-type: inline-size;
+}
+.sc-sheet .sc-sum h3 {
+  font-size: min(54px, 100cqi / (var(--len) * 0.545 + 0.4));
+  font-weight: 490;
+  line-height: 1.12;
+  letter-spacing: -0.055em;
+  white-space: nowrap;
+}
+.sc-sum h3 small {
+  font-size: 0.44em;
+  font-weight: 440;
+  letter-spacing: -0.035em;
+  color: var(--secondary);
+}
+.sc-sheet .sc-sum > p {
+  min-height: 23px;
+  margin-top: 5px;
+  font-size: var(--t-4);
+  line-height: 1.5;
+  text-wrap: balance;
+}
+.sc-sheet .sc-sum > .sc-gold {
+  color: var(--warm);
+}
+.sc-sheet .sc-sum > .sc-success {
+  color: var(--mint);
+}
+.sc-sum > .sc-row {
+  align-items: flex-start;
+}
+.sc-sum > .sc-row > .sc-icon {
+  margin-top: 3px;
+}
+
+/* The vault. */
+.sc-purse {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 17px;
+}
+.sc-sheet .sc-key .sc-fact {
+  min-height: 29px;
+  padding-block: 3px;
+  border: 0;
+}
+.sc-sheet .sc-key .sc-fact dd {
+  flex: none;
+  white-space: nowrap;
+  color: var(--main);
+}
+/* The stroke is written after the label, but read as its key. */
+.sc-key .sc-fact {
+  position: relative;
+  padding-left: 19px;
+}
+.sc-key .sc-stroke {
+  position: absolute;
+  left: 2px;
+  top: 8px;
+  width: 4px;
+  height: 13px;
+}
+.sc-sheet .sc-purse ~ .sc-stack {
+  gap: 16px;
+}
+.sc-moves {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+.sc-moves > details {
+  grid-column: 1 / -1;
+}
+.sc-move {
+  --edge: linear-gradient(132deg, #dff5ec73, #87979047 34%, #87979040 66%, #b9f3dd66);
+  position: relative;
+  display: grid;
+  align-content: space-between;
+  gap: 9px;
+  min-width: 0;
+  min-height: 84px;
+  padding: 12px 14px 13px;
+  clip-path: polygon(0 11px, 11px 0, 100% 0, 100% calc(100% - 11px), calc(100% - 11px) 100%, 0 100%);
+  background: var(--edge);
+  text-align: left;
+}
+.sc-move::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 1px;
+  clip-path: inherit;
+  background: linear-gradient(150deg, #1b2523, #0f1615 78%);
+}
+.sc-move {
+  isolation: isolate;
+}
+.sc-move strong {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--t-4);
+  letter-spacing: -0.02em;
+  color: var(--main);
+}
+.sc-move strong .sc-icon {
+  color: var(--mint);
+}
+.sc-move strong small {
+  font-size: var(--t-2);
+  font-weight: 430;
+  color: var(--secondary);
+}
+button.sc-move {
+  justify-content: stretch;
+}
+button.sc-move > span {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  font-size: var(--t-4);
+  letter-spacing: -0.025em;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+button.sc-move:enabled:hover {
+  --edge: linear-gradient(132deg, #effff8, #96e1cb8c 34%, #87979080 66%, #b9f3dd);
+}
+button.sc-move:enabled:active {
+  scale: 0.985;
+}
+.sc-move:focus-visible {
+  outline: 0;
+  --edge: var(--mint);
+}
+.sc-move:focus-visible::before {
+  inset: 2px;
+}
+.sc-move > div {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+.sc-move > div button {
+  position: relative;
+  min-height: 32px;
+  border-radius: 6px;
+  background: #ffffff0f;
+  color: #e3eeea;
+  font-size: var(--t-4);
+  font-weight: 500;
+  letter-spacing: -0.03em;
+}
+.sc-move > div button:enabled:hover {
+  background: #98f7d526;
+  color: var(--mint);
+}
+/* When the balance runs low, adding funds is what matters. */
+.sc-move.is-wanted {
+  --edge: linear-gradient(132deg, #effff8, #96e1cb8c 34%, #87979080 66%, #b9f3dd);
+}
+.sc-move.is-wanted::before {
+  background: linear-gradient(150deg, #26483d, #13211d 82%);
+}
+.sc-move.is-wanted > div button {
+  background: #98f7d52b;
+  color: #ccfbe9;
+  font-weight: 560;
+}
+.sc-reserved {
+  display: grid;
+  gap: 5px;
+}
+.sc-sheet .sc-reserved > p {
+  font-size: var(--t-3);
+  text-wrap: pretty;
+}
+.sc-leases {
+  display: grid;
+  margin-top: 5px;
+}
+.sc-leases li {
+  display: grid;
+  gap: 2px;
+  padding: 11px 0;
+  border-top: 1px solid var(--line);
+  font-size: var(--t-3);
+  color: var(--secondary);
+}
+.sc-leases strong {
+  font-size: var(--t-4);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--main);
+}
+.sc-leases .sc-split {
+  flex-wrap: wrap;
+  gap: 1px 10px;
+}
+.sc-sheet .sc-hatch {
+  border-top: 1px solid var(--line);
+}
+.sc-sheet .sc-sheet-body .sc-hatch > summary {
+  min-height: 53px;
+  color: #d3dddb;
+  font-size: var(--t-4);
+}
+.sc-sheet .sc-hatch[open] {
+  padding-bottom: 20px;
+}
+.sc-sheet .sc-sheet-body .sc-hatch[open] > summary + * {
+  margin-top: 0;
+}
+.sc-hatch > :is(.sc-button, .sc-primary) {
+  width: 100%;
+}
+.sc-hatch small {
+  font-size: var(--t-2);
+  color: var(--secondary);
+}
+.sc-sheet .sc-hatch .sc-fact dd {
+  display: block;
+  font: 450 var(--t-4)/1.4 var(--sans);
+}
+.sc-sheet .sc-purse ~ .sc-hatch {
+  border: 0;
+}
+
+/* Where the money goes is not the default. This has to be read before anything is sent. */
+.sc-override {
+  padding: 14px 16px 9px;
+  border: 1px solid #fabb7952;
+  border-radius: 8px;
+  background: #ffb86b0d;
+}
+.sc-sheet .sc-override p {
+  font-size: var(--t-3);
+  line-height: 1.55;
+}
+.sc-sheet .sc-override strong {
+  color: var(--warm);
+}
+.sc-sheet .sc-override label {
+  min-height: 44px;
+  gap: 11px;
+  color: var(--main);
+  cursor: pointer;
+}
+.sc-override input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--mint);
+}
+.sc-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(max-content, 1fr);
+  gap: 10px;
+}
+.sc-pair .sc-primary {
+  gap: 10px;
+  padding-inline: 12px;
+  white-space: nowrap;
+}
+.sc-sheet .sc-sum > .sc-said {
+  font-size: var(--t-5);
+  font-weight: 480;
+  color: var(--main);
+}
+.sc-sheet .sc-sheet-body > .sc-fees {
+  font-size: var(--t-3);
+}
+
+/* The balance that is always in sight. */
 :is(.sc-header, .sc-chat-bar) .sc-vault-pill {
   flex-shrink: 0;
   height: 39px;
-  padding: 0 13px;
-  gap: 8px;
-  border: 1px solid #2b443a;
-  border-radius: 20px;
-  background: linear-gradient(147deg, #1a2826, #101817);
-  box-shadow: inset 0 1px #ffffff08;
-  color: #c3ebdf;
-  font-weight: 450;
+  padding: 0 14px;
+  gap: 10px;
+  border: 1px solid #ffffff1f;
+  border-radius: 7px;
+  background: linear-gradient(150deg, #1a2422, #0e1413);
+  box-shadow: inset 0 1px #ffffff0a;
+  color: var(--main);
+  font-size: var(--t-3);
+  font-weight: 480;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+:is(.sc-header, .sc-chat-bar) .sc-vault-pill:is([aria-expanded="true"], :enabled:hover) {
+  border-color: #79d8b765;
 }
 :is(.sc-header, .sc-chat-bar) .sc-vault-pill.is-warning {
   color: var(--warm);
   border-color: #fabb7944;
 }
-.sc-vault-balance h3 {
-  font-size: 46px;
-  font-weight: 490;
-  line-height: 1.18;
-  letter-spacing: -0.06em;
-  overflow-wrap: anywhere;
-}
-.sc-vault-balance h3 small {
-  font-size: 0.52em;
-  letter-spacing: -0.04em;
+.sc-vault-pill .sc-vault-word {
   color: var(--secondary);
-  font-weight: 440;
 }
-.sc-vault-bar {
+.sc-vault-pill.is-warning .sc-vault-word {
+  color: inherit;
+}
+.sc-vault-level {
   display: flex;
-  gap: 3px;
-  height: 6px;
-  margin: 12px 0 10px;
-  border-radius: 3px;
-  overflow: hidden;
-  background: #ffffff12;
+  gap: 2px;
+  width: 17px;
+  height: 13px;
 }
-.sc-vault-bar i {
-  flex: 0 1 0;
-  background: var(--mint);
-  transition: flex-grow 0.4s var(--ease);
-}
-.sc-vault-bar i.is-leased {
-  background: var(--warm);
-}
-.sc-review .sc-heading {
-  margin-block: 22px 14px;
-}
-.sc-leases {
-  display: grid;
-}
-.sc-leases li {
-  display: grid;
-  gap: 3px;
-  padding: 11px 0;
-  border-bottom: 1px solid var(--line);
-  font-size: var(--t-3);
-}
-.sc-leases li:last-child {
-  border: 0;
-}
-.sc-leases .sc-split > span:first-child {
-  font-family: var(--mono);
-  letter-spacing: -0.02em;
-}
+
+/* What a reply's receipt lets you do. A quiet fact, unless it can't be disputed. */
 .sc-tier {
+  --mark: #7bc7ad;
   flex-shrink: 0;
-  padding: 2px 8px;
-  border: 1px solid #fabb7944;
-  border-radius: 10px;
-  color: var(--warm);
-  font: 400 var(--t-1)/1.5 var(--mono);
-  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--secondary);
+  font: 440 var(--t-2)/1.5 var(--sans);
+  letter-spacing: -0.012em;
   white-space: nowrap;
 }
-.sc-tier.is-verified {
-  border-color: #79d8b765;
-  color: var(--mint);
+.sc-tier::before {
+  content: "";
+  width: 4px;
+  height: 11px;
+  border-radius: 1px;
+  transform: skewX(-16deg);
+  background: var(--mark);
+}
+.sc-tier.is-mixed {
+  --mark: linear-gradient(0deg, var(--warm) 50%, #7bc7ad 50%);
+}
+.sc-tier:not(.is-verified, .is-mixed) {
+  --mark: var(--warm);
+  color: #f3cfae;
+}
+.sc-channel-key .sc-tier {
+  margin-left: 7px;
+}
+@media (pointer: coarse), (max-width: 900px) {
+  .sc-sheet .sc-sheet-body .sc-moves > details > summary {
+    min-height: 44px;
+  }
+  .sc-move > div button {
+    min-height: 44px;
+  }
+  button.sc-move > span {
+    min-height: 44px;
+  }
 }
 @media (max-width: 900px) {
   :is(.sc-header, .sc-chat-bar) .sc-vault-pill {
-    height: 32px;
-    min-height: 32px;
+    height: 34px;
+    min-height: 34px;
     margin-right: 4px;
     padding: 0 10px;
-    gap: 6px;
-    font-size: var(--t-2);
+    gap: 8px;
   }
   .sc-vault-word {
     display: none;
@@ -99,10 +431,6 @@
 @media (max-width: 420px) {
   :is(.sc-header, .sc-chat-bar) .sc-vault-pill .sc-icon {
     display: none;
-  }
-  .sc-tier {
-    padding: 1px 6px;
-    font-size: var(--t-1);
   }
 }
 @media (max-width: 500px) {
@@ -131,5 +459,22 @@
   }
   .sc-header.has-vault .sc-vault-pill {
     padding-inline: 7px;
+  }
+  .sc-vault-level {
+    display: none;
+  }
+  .sc-move {
+    padding-inline: 11px;
+  }
+}
+@media (forced-colors: active) {
+  .sc-stroke[data-level="free"]::after {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+  .sc-move,
+  .sc-move > div button {
+    outline: 1px solid ButtonText;
+    outline-offset: -2px;
   }
 }
