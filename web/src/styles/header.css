@@ -1,0 +1,62 @@
+/* The header: brand, two places to go, then your money. Only the vault balance has a plate. */
+@media (min-width: 901px) {
+  .sc-app .sc-header-right {
+    gap: 4px;
+  }
+  .sc-app .sc-header :is(button.sc-desktop-nav, .sc-network, .sc-wallet) {
+    height: 39px;
+    padding-inline: 12px;
+    border-radius: 7px;
+    color: #d3dedb;
+    font-size: var(--t-4);
+    font-weight: 440;
+  }
+  .sc-app .sc-header .sc-network {
+    color: var(--secondary);
+    font-size: var(--t-3);
+  }
+  .sc-app .sc-header .sc-divider {
+    margin-inline: 12px;
+  }
+  .sc-app .sc-header .sc-vault-pill {
+    margin-inline: 8px 6px;
+  }
+  .sc-app .sc-header.has-vault .sc-wallet {
+    border-color: transparent;
+    background: none;
+    box-shadow: none;
+  }
+  .sc-app .sc-header .sc-wallet > .sc-icon:last-child {
+    color: var(--muted);
+  }
+  .sc-app .sc-header :is(button.sc-desktop-nav, .sc-network, .sc-wallet)[aria-expanded="true"] {
+    background: #98f7d50d;
+    color: var(--mint);
+  }
+}
+.sc-app .sc-header .sc-wallet > .sc-icon:first-child {
+  --facet: currentColor;
+}
+@media (hover: hover) and (min-width: 901px) {
+  .sc-app .sc-header :is(button.sc-desktop-nav, .sc-network):enabled:hover,
+  .sc-app .sc-header.has-vault .sc-wallet:enabled:hover {
+    background-color: #9ff9df0e;
+    color: var(--main);
+  }
+}
+/* On a phone the network steps back to a dot and one quiet word. */
+@media (max-width: 900px) {
+  .sc-app .sc-header .sc-network {
+    padding: 0;
+    color: var(--secondary);
+    font-size: var(--t-2);
+  }
+}
+@media (max-width: 355px) {
+  .sc-app .sc-header.has-vault .sc-header-left {
+    gap: 0;
+  }
+  .sc-app .sc-header.has-vault .sc-network {
+    margin-right: 0;
+  }
+}

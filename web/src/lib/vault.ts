@@ -244,6 +244,8 @@ export interface VaultServiceInfo {
   leaseSignerPkHex: string;
   networkIdHex: string;
   defaultLeaseStroops: bigint;
+  /** The most one lease may hold. Missing means the default. */
+  maxLeaseStroops?: bigint;
   /** The token the Coordinator leases in. Null from a Coordinator older than the move to USDC. */
   tokenContractId: string | null;
 }
@@ -258,6 +260,9 @@ export async function fetchVaultInfo(coordinatorUrl: string): Promise<VaultServi
     leaseSignerPkHex: hex(json.lease_signer_pk_hex),
     networkIdHex: hex(json.network_id_hex),
     defaultLeaseStroops: integer(json.default_lease_stroops, "lease size"),
+    ...(json.max_lease_stroops === undefined
+      ? {}
+      : { maxLeaseStroops: integer(json.max_lease_stroops, "lease limit") }),
     tokenContractId:
       typeof json.token_contract_id === "string" && json.token_contract_id.trim()
         ? json.token_contract_id.trim()

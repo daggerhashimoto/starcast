@@ -732,11 +732,27 @@ function estimatePromptTokens(messages: MppChatMessage[], tools?: MppToolDefinit
   return Math.max(1, Math.ceil(chars / 4));
 }
 
+/**
+ * `completion_tokens` is the provider's output count where it reported one, hidden thinking
+ * included, and otherwise the streamed units. A declined charge's counts are not repeated.
+ */
 function buildOpenAiUsage(
   promptTokens: number,
-  completionTokens: number,
-  bedrockUsage?: MppBedrockUsage,
+  streamedTokens: number,
+  bedrockUsage: MppBedrockUsage | undefined,
+  finalCharge: SessionTurnResult["finalCharge"],
 ): Record<string, unknown> {
+  let completionTokens = streamedTokens;
+  if (finalCharge?.pay) {
+    completionTokens = finalCharge.usage.output_tokens;
+  } else if (
+    !finalCharge &&
+    bedrockUsage?.metadata_usage_received === true &&
+    Number.isSafeInteger(bedrockUsage.output_tokens) &&
+    bedrockUsage.output_tokens >= 0
+  ) {
+    completionTokens = bedrockUsage.output_tokens;
+  }
   const usage: Record<string, unknown> = {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
@@ -751,7 +767,20 @@ function buildOpenAiUsage(
       cached_tokens: bedrockUsage.cache_read_input_tokens,
     };
   }
+  if (finalCharge?.pay) {
+    usage.completion_tokens_details = { reasoning_tokens: finalCharge.usage.hidden_thinking_tokens };
+  }
   return usage;
+}
+
+/** One line per reply that paid a final charge, saying what it was for. */
+function logFinalCharge(log: (line: string) => void, turnRes: ProxyTurnResult): void {
+  const charge = turnRes.finalCharge;
+  if (!charge?.pay || charge.amountStroops === 0n) return;
+  const { usage } = charge;
+  log(
+    `[charge] turn #${turnRes.turn.turnIndex}: ${usage.output_tokens - usage.hidden_thinking_tokens} visible output tokens, ${usage.hidden_thinking_tokens} hidden thinking (reported by the provider), ${usage.input_tokens} input, ${usage.cache_read_tokens} cached input, ${usage.cache_write_tokens} stored in the cache, ${formatUsdcUnits(charge.turnAmountStroops)} USDC total.`,
+  );
 }
 
 /** Where one chat request goes. */
@@ -1659,6 +1688,7 @@ async function startProxyServer(
             },
           });
           responseModel = turnRes.modelId || responseModel;
+          logFinalCharge(log, turnRes);
           const completionTokens = turnRes.turn.turnTokens;
           const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
           if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -1690,7 +1720,7 @@ async function startProxyServer(
                 finish_reason: turnRes.turn.finishReason,
               },
             ],
-            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage, turnRes.finalCharge),
             starcast: {
               ...turnMeta(turnRes, responseModel),
               response_hash: turnRes.turn.responseHash,
@@ -1788,6 +1818,7 @@ async function startProxyServer(
         });
 
         responseModel = turnRes.modelId || responseModel;
+        logFinalCharge(log, turnRes);
         const completionTokens = turnRes.turn.turnTokens;
         const promptTokens = turnRes.promptTokens ?? estimatedPromptTokens;
         if (turnRes.abortedByClient || res.writableEnded || res.destroyed) {
@@ -1832,7 +1863,7 @@ async function startProxyServer(
             created,
             model: responseModel,
             choices: [],
-            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage),
+            usage: buildOpenAiUsage(promptTokens, completionTokens, turnRes.bedrockUsage, turnRes.finalCharge),
             starcast: starcastMeta,
           });
         }

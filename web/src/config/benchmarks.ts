@@ -340,22 +340,22 @@ export const MPP_STREAM_PRESETS: MppStreamPreset[] = [
 export const WASM_BINARY_AUDIT = [
   {
     name: "mpp_stream_channel.wasm (P30 Flagship)",
-    sizeBytes: 20_931,
-    sizeKiB: 20.4,
+    sizeBytes: 31_908,
+    sizeKiB: 31.2,
     limitKiB: 128,
-    functions: 52,
-    wasmOps: 5_437,
+    functions: 73,
+    wasmOps: 8_231,
     floatTypes: 0,
     floatOpcodes: 0,
     tier: "Path A Flagship",
   },
   {
     name: "opml_judge.wasm (v2 · P25 Poseidon2)",
-    sizeBytes: 28_435,
-    sizeKiB: 27.8,
+    sizeBytes: 37_389,
+    sizeKiB: 36.5,
     limitKiB: 128,
-    functions: 79,
-    wasmOps: 7_516,
+    functions: 91,
+    wasmOps: 9_905,
     floatTypes: 0,
     floatOpcodes: 0,
     tier: "Path A Flagship",
@@ -395,47 +395,48 @@ export const WASM_BINARY_AUDIT = [
   },
 ];
 
+/** Measured shares of the 100M instruction cap. Keep in step with docs/BENCHMARKS.md. */
 export const MPP_CHANNEL_ENTRYPOINTS = [
   {
     method: "open_channel",
     role: "Buyer locks a USDC deposit via SAC + verifies model_slot on opml-judge",
-    cpuNote: "< 2% of 100M cap",
+    cpuNote: "2.04%",
     gasPerToken: "1 tx / session",
   },
   {
     method: "verify_voucher_readonly",
-    role: "Zero-gas 120-byte BTSR_MPP_VOUCH_1 Ed25519 + channel bounds verification",
-    cpuNote: "< 1% (simulation)",
+    role: "Zero-gas 184-byte BTSR_MPP_VOUCH_2 Ed25519 + channel bounds verification",
+    cpuNote: "1.32% (simulation)",
     gasPerToken: "0 gas / token",
   },
   {
     method: "top_up",
     role: "Extend budget on an open channel without interrupting token stream",
-    cpuNote: "< 1% of 100M cap",
+    cpuNote: "0.99%",
     gasPerToken: "Optional",
   },
   {
     method: "initiate_close",
     role: "Provider submits final Ed25519 voucher + bound opml_job_id",
-    cpuNote: "< 2% of 100M cap",
+    cpuNote: "3.20%",
     gasPerToken: "1 tx / close",
   },
   {
     method: "settle_channel",
     role: "Permissionless settlement: SettledHonest payout OR VoidedFraudRefund 100% refund",
-    cpuNote: "< 2% of 100M cap",
+    cpuNote: "2.17%",
     gasPerToken: "1 tx / settle",
   },
   {
     method: "cooperative_close",
     role: "Fast-path dual-auth instant payout + unspent deposit refund",
-    cpuNote: "< 2% of 100M cap",
+    cpuNote: "1.89%",
     gasPerToken: "1 tx fast-path",
   },
   {
     method: "emergency_refund",
     role: "Permissionless 100% deposit recovery if provider disappears past expiry_ledger",
-    cpuNote: "< 1% of 100M cap",
+    cpuNote: "0.87%",
     gasPerToken: "Timeout safety",
   },
 ];

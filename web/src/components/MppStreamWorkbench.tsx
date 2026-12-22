@@ -20,6 +20,7 @@ import type { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
 import { ReplyActions } from "./chat/ReplyActions";
 import { useSearchJump } from "./chat/search";
+import { steady, TurnMeter } from "./chat/TurnMeter";
 import { chatTier, TierBadge, VaultPill } from "./chat/VaultPanels";
 import type { Navigation } from "./chat/navigation";
 import "./MppStreamWorkbench.css";
@@ -38,72 +39,6 @@ interface ChatProps {
   networkMatch: boolean;
 }
 
-function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; nav: Navigation }) {
-  const { receipt, tokens, payment } = turn;
-  const reply = chat.current.turns.indexOf(turn) + 1;
-  const [wasLive] = useState(!receipt);
-  const mismatch = receipt?.bait_and_switch_tampered;
-  const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
-  return (
-    <button
-      className={receipt ? "sc-receipt" + (wasLive ? " is-signed" : "") : "sc-token-count"}
-      disabled={!receipt}
-      aria-expanded={receipt ? selected : undefined}
-      onClick={() => (selected ? nav.show(null) : nav.inspect(turn.streamId))}
-    >
-      <svg
-        className="sc-ribbon"
-        width="58"
-        height="21"
-        viewBox="0 0 74 21"
-        fill="none"
-        aria-hidden="true"
-      >
-        {Array.from({ length: 16 }, (_, n) => (
-          <path
-            key={n}
-            style={{ animationDelay: n * (receipt ? 12 : -72) + "ms" }}
-            d={`M${1 + n * 4.6} 18.5l3.75-15`}
-            stroke={
-              mismatch &&
-              Math.min(
-                15,
-                Math.floor(
-                  ((receipt.tampered_layer ?? 0) * 16) / Math.max(1, receipt.layer_hashes.length),
-                ),
-              ) === n
-                ? "#ffb885"
-                : "currentColor"
-            }
-            strokeWidth="1.9"
-            opacity={0.49 + (0.51 * (1 + Math.cos((n + 1) * 0.68))) / 2}
-          />
-        ))}
-      </svg>
-      {receipt?.stopped && <strong>Stopped</strong>}
-      <span>
-        {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
-      </span>
-      <span className="sc-turn-cost">
-        {chat.money.meter(
-          receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price),
-        )}{" "}
-        {chat.money.unit}
-      </span>
-      {receipt && (
-        <>
-          <Icon name="down" size={12} className="sc-next" />
-          <span className="sr-only">
-            {payment
-              ? `Reply ${reply} receipt · Vault ${payment.vaultId}`
-              : `Reply ${receipt.turn_index} receipt · Channel ${chat.current.channel?.channelId}`}
-          </span>
-        </>
-      )}
-    </button>
-  );
-}
-
 function Balance({ value, format = usdc }: { value: bigint; format?: (units: bigint) => string }) {
   const digits = format(value);
   return (
@@ -115,15 +50,15 @@ function Balance({ value, format = usdc }: { value: bigint; format?: (units: big
   );
 }
 
+/** Who is answering. A chat can switch models, so every reply carries its model's name. */
 function Assistant({ working = false, modelLabel }: { working?: boolean; modelLabel: string }) {
   return (
     <h2
       className={`sc-assistant${working ? " is-working" : ""}`}
       aria-label={`Starcast · ${modelLabel}`}
-      title={modelLabel}
     >
       <Star size={24} />
-      <span>Starcast</span> <span className="sr-only">{modelLabel}</span>
+      <span>{modelLabel}</span>
     </h2>
   );
 }
@@ -144,6 +79,24 @@ function RepeatNote({
   );
 }
 
+/** Before the first word, or in place of one: what happened, and what to do about it. */
+function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: boolean }) {
+  if (streaming) return turn.thinking ? null : <p className="sc-progress">Waiting for the first word…</p>;
+  return (
+    <p className="sc-no-text">
+      {turn.receipt
+        ? turn.thinking
+          ? "The model used the whole reply limit on thinking. Continue this reply, or raise the limit in Chat settings and ask again."
+          : turn.charge?.units
+            ? "No visible text. The receipt lists what the provider billed."
+            : "The model finished without writing anything. Regenerate the reply, or reword your message."
+        : turn.thinking
+          ? "The reply stopped while the model was still thinking."
+          : "The reply stopped before the first word."}
+    </p>
+  );
+}
+
 function Conversation({
   chat,
   nav,
@@ -159,16 +112,19 @@ function Conversation({
   const content = useRef<HTMLDivElement>(null);
   const follow = useRef(!readingPositions.current.has(uid));
   const lastAutoScroll = useRef(-1);
+  const frame = useRef(0);
   const [showJump, setShowJump] = useState(false);
   const [menu, setMenu] = useState("");
+  function pin(el: HTMLDivElement) {
+    el.scrollTop = el.scrollHeight;
+    lastAutoScroll.current = el.scrollTop;
+    frame.current = el.clientHeight;
+  }
   function jump() {
     readingPositions.current.delete(uid);
     follow.current = true;
     const el = thread.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-      lastAutoScroll.current = el.scrollTop;
-    }
+    if (el) pin(el);
     setShowJump(false);
   }
   useLayoutEffect(() => {
@@ -181,9 +137,7 @@ function Conversation({
     }
     // Follow a live answer until the reader scrolls back to a previous message.
     const observer = new ResizeObserver(() => {
-      if (!follow.current) return;
-      el.scrollTop = el.scrollHeight;
-      lastAutoScroll.current = el.scrollTop;
+      if (follow.current) pin(el);
     });
     observer.observe(body);
     observer.observe(el);
@@ -208,8 +162,11 @@ function Conversation({
           // A scroll event from the previous token can arrive after the next
           // paragraph has grown. It isn't a request to stop following.
           if (follow.current && Math.abs(el.scrollTop - lastAutoScroll.current) < 1) return;
+          // Nor is the jump when the footer grows. The observer pins the end again next.
+          if (follow.current && frame.current !== el.clientHeight) return;
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 68;
           lastAutoScroll.current = -1;
+          frame.current = el.clientHeight;
           if (follow.current) readingPositions.current.delete(uid);
           else readingPositions.current.set(uid, el.scrollTop);
           setShowJump(!follow.current);
@@ -242,11 +199,13 @@ function Conversation({
           )}
           {turns.map((turn, i) => {
             const streaming = chat.streamId === turn.streamId;
+            const { receipt, payment } = turn;
+            const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
             return (
               <article
                 key={turn.streamId}
                 aria-label={`Turn ${i + 1}`}
-                className={streaming ? "is-streaming" : undefined}
+                className={streaming ? "is-streaming" : i === turns.length - 1 ? "is-latest" : ""}
               >
                 {turn.action ? (
                   <RepeatNote action={turn.action} previous={i} />
@@ -295,27 +254,25 @@ function Conversation({
                   <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                     <Answer text={turn.answer} streaming={streaming} />
                   </Suspense>
-                ) : turn.thinking ? (
-                  !streaming && (
-                    <p className="sc-muted">
-                      {turn.receipt
-                        ? "Reached token limit while thinking. Increase max tokens or continue to finish the answer."
-                        : "Connection interrupted while thinking."}
-                    </p>
-                  )
                 ) : (
-                  <p className="sc-muted">
-                    {streaming
-                      ? "Waiting for the first token…"
-                      : turn.receipt
-                        ? "No text delivered."
-                        : "Connection interrupted."}
-                  </p>
+                  <ReplyWithoutText turn={turn} streaming={streaming} />
                 )}
                 {turn.receipt || streaming ? (
                   <>
                     <div className="sc-answer-tools">
-                      {turn.receipt && (
+                      <TurnMeter
+                        turn={turn}
+                        price={payment?.price ?? chat.price}
+                        money={chat.money}
+                        selected={selected}
+                        label={
+                          payment
+                            ? `Reply ${i + 1} receipt · Vault ${payment.vaultId}`
+                            : `Reply ${receipt?.turn_index} receipt · Channel ${chat.current.channel?.channelId}`
+                        }
+                        onToggle={() => (selected ? nav.show(null) : nav.inspect(turn.streamId))}
+                      />
+                      {receipt && (
                         <div className="sc-reply-buttons">
                           <CopyButton
                             value={turn.answer || turn.thinking || ""}
@@ -324,19 +281,36 @@ function Conversation({
                           <ReplyActions chat={chat} nav={nav} turn={turn} index={i} />
                         </div>
                       )}
-                      <TurnMeter turn={turn} chat={chat} nav={nav} />
                     </div>
-                    {turn.receipt?.bait_and_switch_tampered && (
-                      <div className="sc-tamper">
-                        <Icon name="disputedRow" size={18} />
+                    {turn.charge?.declined && (
+                      <div className="sc-tamper sc-declined" role="alert">
+                        <Icon name="attention" size={18} />
                         <span>
-                          {turn.dispute?.result
-                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} USDC is back in your vault.`
-                            : `Test mismatch at layer ${turn.receipt.tampered_layer}, row ${turn.receipt.tampered_row}.`}
+                          <strong>Final charge not paid</strong>
+                          <small>
+                            {turn.charge.declined} Starcast won’t pay this host again in this tab.
+                          </small>
                         </span>
+                      </div>
+                    )}
+                    {turn.receipt?.bait_and_switch_tampered && (
+                      <div className={`sc-tamper${turn.dispute?.result ? " is-proven" : ""}`}>
+                        <Icon name={turn.dispute?.result ? "returned" : "disputedRow"} size={18} />
+                        {turn.dispute?.result ? (
+                          <span>
+                            {`Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} USDC is back in your vault.`}
+                          </span>
+                        ) : (
+                          <span>
+                            <strong>This receipt doesn’t match the model’s calculation</strong>
+                            <small>
+                              {`Test mismatch at layer ${turn.receipt.tampered_layer}, row ${turn.receipt.tampered_row}.`}
+                            </small>
+                          </span>
+                        )}
                         {(turn.payment ? !turn.dispute?.result : chat.open) && (
                           <button
-                            className="sc-text-action"
+                            className="sc-button"
                             disabled={chat.busy || !chat.canSettle}
                             onClick={() => nav.show("settle")}
                           >
@@ -349,25 +323,25 @@ function Conversation({
                 ) : (
                   <div className="sc-recovery" role="alert">
                     <strong>
-                      <Icon name="attention" size={16} />
-                      Final voucher withheld
+                      <Icon name="attention" size={17} />
+                      This reply ended without a matching receipt
                     </strong>
                     <p>
-                      We couldn’t match the receipt to this answer. {turn.tokens} tokens metered.{" "}
-                      {turn.payment &&
-                        "Your vault pays at most what you signed for, and your next message uses a new lease."}
+                      {turn.tokens} {turn.tokens === 1 ? "token" : "tokens"} metered.{" "}
+                      {turn.payment && "Your vault pays at most what you signed for."}
                       {chat.current.channel &&
                         chat.open &&
                         (!chat.canSettle
                           ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
-                          : "You can still settle earlier verified replies.")}
+                          : "You can still settle your earlier replies.")}{" "}
+                      <span>The final payment wasn’t signed.</span>
                     </p>
                     <div className="sc-row">
                       <button className="sc-text-action" onClick={() => nav.show("channel")}>
                         {turn.payment
                           ? "Vault details"
                           : chat.open && !chat.canSettle
-                            ? "Channel & refund"
+                            ? "Refund options"
                             : "Channel details"}
                         <Icon name="down" className="sc-next" size={12} />
                       </button>
@@ -396,11 +370,8 @@ function Conversation({
                   <p dir="auto">{chat.pendingPrompt}</p>
                 </div>
               )}
-              <Assistant working modelLabel={chat.activeModel.shortName} />
-              <div className="sc-progress">
-                <Icon name="loading" className="sc-spin" size={16} />
-                {chat.status || "Connecting…"}
-              </div>
+              <Assistant working modelLabel={chat.activeModel.name} />
+              <div className="sc-progress">{chat.status || "Connecting…"}</div>
             </article>
           )}
         </div>
@@ -420,7 +391,7 @@ function Conversation({
   );
 }
 
-/** What this chat has cost, and whether its replies can be disputed. */
+/** What this chat has cost, and whether its replies can be disputed. The pill says what is left. */
 function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   const cost = chatCost(chat.current);
   const tier =
@@ -433,10 +404,10 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
       aria-expanded={nav.panel === "vault"}
       onClick={() => nav.show("vault")}
     >
-      <Icon name="credits" size={18} />
       <span className="sr-only">This chat cost {usdc(cost)} USDC · </span>
       <span className="sc-bar-meter" aria-hidden="true">
-        <Balance value={cost} /> USDC
+        <Balance value={cost} format={(units) => steady(usdc(units), chat.price)} /> USDC{" "}
+        <span className="sc-bar-words">spent</span>
       </span>
       <TierBadge tier={tier} />
     </button>
@@ -452,6 +423,7 @@ function ChannelActions({
   const hasReceipt = chat.canSettle;
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const settling = !!settlement && !chat.closed;
+  const spent = `${chat.money.meter(chatCost(chat.current))} ${chat.money.unit}`;
   const channelPanel =
     chat.open && hasReceipt && !missing && !depleted && !chat.current.syncPending
       ? "orbit"
@@ -460,7 +432,11 @@ function ChannelActions({
     <>
       <button
         className="sc-channel-key"
-        title={channel ? `Channel #${channel.channelId} · Payment details` : undefined}
+        title={
+          channel
+            ? `This chat cost ${spent} · Channel #${channel.channelId} · Payment details`
+            : undefined
+        }
         aria-label={
           chat.open && !missing && !chat.current.syncPending
             ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
@@ -470,7 +446,6 @@ function ChannelActions({
         onClick={() => nav.show(nav.panel === channelPanel ? null : channelPanel)}
         disabled={!channel && !!chat.pendingPrompt}
       >
-        <Icon name="channel" size={18} />
         {channel ? (
           <>
             <span className="sr-only">Channel #{String(channel.channelId)}</span>
@@ -492,9 +467,10 @@ function ChannelActions({
               ) : chat.current.syncPending ? (
                 "Sync pending"
               ) : missing ? (
-                `${chat.total} tokens metered`
+                `${spent} metered`
               ) : (
                 <>
+                  <span className="sc-bar-spent">{spent} spent</span>
                   <Balance value={chat.remaining} format={chat.money.meter} /> {chat.money.unit} left
                 </>
               )}
@@ -525,13 +501,13 @@ function ChannelActions({
           !depleted &&
           !chat.current.recovery &&
           (settlement ? (
-            <button className="sc-button" onClick={() => nav.go("settlement")}>
+            <button className="sc-button sc-settle" onClick={() => nav.go("settlement")}>
               <Icon name="proof" size={16} />
               {chat.closed ? "Receipt" : "Settlement"}
             </button>
           ) : (
             <button
-              className={`sc-button${chat.tampered ? " sc-danger" : ""}`}
+              className={`sc-button sc-settle${chat.tampered ? " sc-danger" : ""}`}
               disabled={!hasReceipt || chat.busy}
               title={!hasReceipt ? "Complete a turn to obtain a receipt" : undefined}
               onClick={() => nav.show("settle")}
@@ -558,6 +534,8 @@ function Thread({
   const depleted =
     chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
   const title = chatTitle(chat.current);
+  // The receipt line shows this moment. A line of text here would push the thread as it lands.
+  const signingReceipt = !!chat.lastTurn?.receipt && /^Confirming /.test(chat.status);
   const paymentActions = (
     <div className="sc-channel-actions">
       {nav.mobileChat && (
@@ -590,7 +568,7 @@ function Thread({
   return (
     <section className="sc-live" aria-busy={chat.busy}>
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
-      <header className="sc-chat-bar">
+      <header className={`sc-chat-bar${chat.fromVault ? "" : " is-channel"}`}>
         <div className="sc-chat-heading">
           {!nav.pinned && (
             <button
@@ -627,8 +605,9 @@ function Thread({
             </button>
           )}
         </div>
+        {!nav.mobileChat && !chat.fromVault && vaultPill}
         {!nav.mobileChat && paymentActions}
-        {!nav.mobileChat && vaultPill}
+        {!nav.mobileChat && chat.fromVault && vaultPill}
       </header>
       {nav.match && nav.match.index >= 0 && (
         <div className="sc-result-back sc-split">
@@ -644,7 +623,11 @@ function Thread({
       <Conversation chat={chat} nav={nav} editor={editor} />
       <div className="sc-chat-foot" ref={footer}>
         <div
-          className={chat.busy && !chat.streamId && !chat.pendingPrompt ? "sc-status" : "sr-only"}
+          className={
+            chat.busy && !chat.streamId && !chat.pendingPrompt && !signingReceipt
+              ? "sc-status"
+              : "sr-only"
+          }
           role="status"
         >
           {chat.busy ? (
@@ -682,8 +665,11 @@ function Thread({
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
             <p>
-              This channel expired and was refunded ({chat.money.meter(expiredRefund.result.depositStroops)}{" "}
-              {chat.money.unit}).
+              <strong>
+                This channel expired and was refunded (
+                {chat.money.meter(expiredRefund.result.depositStroops)} {chat.money.unit}).
+              </strong>{" "}
+              Start a new chat to keep going.
             </p>
             <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
               New chat
@@ -693,7 +679,12 @@ function Thread({
         ) : settlement ? (
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
-            <p>{chat.closed ? "This channel has settled." : "Your channel is closing."}</p>
+            <p>
+              <strong>{chat.closed ? "This channel has settled." : "Your channel is closing."}</strong>{" "}
+              {chat.closed
+                ? "Start a new chat to keep going."
+                : "You can follow each step in the settlement."}
+            </p>
             <button
               className="sc-primary"
               disabled={chat.busy}
@@ -713,7 +704,7 @@ function Thread({
                     ? "Your vault is empty"
                     : chat.remaining === 0n
                       ? "Deposit used up"
-                      : "Balance below one token"}
+                      : "Not enough left for another reply"}
                 </strong>
                 <p>
                   {chat.current.draft ? "Your draft is saved. " : ""}

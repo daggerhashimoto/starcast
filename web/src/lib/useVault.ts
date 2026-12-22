@@ -13,9 +13,10 @@ import type {
   WalletSigner,
   WalletState,
 } from "../types/soroban";
-import type { VaultStore } from "./chatStorage";
+import { tabIsOpen, type VaultStore } from "./chatStorage";
 import { assertHostPaymentToken, getKeypairEd25519PkHex } from "./mpp";
 import { ensureSpendable, PaymentBalanceError } from "./payment";
+import { savedCharge, type LeaseCharge } from "./unpaid";
 import {
   findOpenedVault,
   ForgottenTransaction,
@@ -75,11 +76,20 @@ export interface VaultLease extends LeaseTicket {
   /** Newest reply voucher that the provider accepted. */
   final?: VaultVoucher;
   renew?: boolean;
+  /** `final` pays a charge and was not acknowledged: the next request has to carry it. */
+  unsentCharge?: boolean;
   /** No new reply may use this lease. */
   retired?: boolean;
   /** The Coordinator has already freed the unspent part. */
   released?: boolean;
   claim?: VaultLeaseClaimRecord;
+  /** The reply on this lease, until its final voucher is accepted or it is declined. */
+  openCharge?: LeaseCharge;
+  /**
+   * The same for a request that got no answer, which the relay may still have run and charged. Its
+   * `streamId` is empty until a relay names it.
+   */
+  asked?: LeaseCharge;
 }
 
 /** Saved before a deposit is sent, and kept until its outcome is known. One per wallet and vault contract. */
@@ -107,7 +117,8 @@ export interface LeaseHandle {
   current(): VaultLease;
   /** Updates the running cost on screen. */
   meter(spent: bigint): void;
-  save(changes: Partial<VaultLease>): void;
+  /** Resolves once this browser has stored it. */
+  save(changes: Partial<VaultLease>): Promise<void> | undefined;
   /** No later reply may use this lease. */
   retire(): void;
 }
@@ -137,7 +148,20 @@ interface Options {
   onLogTx: (entry: TxLogEntry) => void;
   onBalanceRefresh: () => void;
   onGetTestUsdc: (neededUnits: bigint, status: (msg: string) => void) => Promise<void>;
+  /**
+   * Pays what one saved reply still owes, and signs nothing once `stopped`. False when that may
+   * remain owed.
+   */
+  settleOwed: (
+    streamId: string,
+    workerUrl: string,
+    provider: string,
+    stopped: () => boolean,
+  ) => Promise<boolean>;
 }
+
+/** The longest an exit waits for relays that are still owed. */
+const EXIT_SETTLE_MS = 5_000;
 
 const leaseKey = (l: Pick<VaultLease, "contractId" | "vaultId" | "provider" | "leaseId">) =>
   `lease:${l.contractId}:${l.vaultId}:${l.provider}:${l.leaseId}`;
@@ -181,7 +205,7 @@ export function useVault(options: Options) {
     setData(latest.current);
   }
   function persist(key: string, value: VaultRecord | VaultLease | null) {
-    void store?.put(key, value).catch(() =>
+    return store?.put(key, value).catch(() =>
       setAction((prev) => ({
         ...prev,
         error: "Couldn’t save the vault in this browser. Keep this tab open.",
@@ -194,14 +218,17 @@ export function useVault(options: Options) {
     persist(key, next);
   }
   function patchLease(key: string, changes: Partial<VaultLease>, save = true) {
+    let stored: Promise<void> | undefined;
     commit({
       leases: latest.current.leases.map((lease) => {
         if (leaseKey(lease) !== key) return lease;
         const next = { ...lease, ...changes };
-        if (save) persist(key, next);
+        // Another tab's row is only read here: this copy of it may be old.
+        if (save && lease.tab === tab.current) stored = persist(key, next);
         return next;
       }),
     });
+    return stored;
   }
 
   /** Picks up what other tabs of this browser saved since this one loaded. */
@@ -570,6 +597,79 @@ export function useVault(options: Options) {
     };
   }
 
+  /** The lease that paid for an earlier reply, to settle that reply. Only the tab that took it may. */
+  function replyLease(
+    paidBy: { vaultId: bigint; leaseId: bigint; provider: string },
+    contractId: string | undefined,
+  ): LeaseHandle | undefined {
+    const { vaultId, leaseId, provider } = paidBy;
+    const r = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (!r || r.vaultId !== vaultId || r.contractId !== contractId) return;
+    const lease = leasesOf(r).find(
+      (l) => l.tab === tab.current && l.provider === provider && l.leaseId === leaseId,
+    );
+    return lease && handle(r, requireKey(r), lease);
+  }
+
+  /**
+   * The lease whose reply `streamId` still waits for its final voucher, if this tab may sign on it:
+   * the tab that took it, or any tab once that one has closed. A tab holds a lock under its name for
+   * as long as it is open, so a free name means nothing else can be signing. An open tab's lease is
+   * left alone, idle or not, since it wouldn't see what was signed here.
+   *
+   * `leaseNamed` is for a reply nothing here knows, whose response was lost before its id arrived:
+   * it says which lease the relay charged, to find the numbers saved before the request.
+   */
+  async function claimReply(
+    streamId: string,
+    workerUrl: string,
+    leaseNamed?: () => Promise<number | undefined>,
+  ) {
+    const r = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (!r || !navigator.locks) return;
+    // One claim at a time, so that two tabs can't both take a closed tab's lease.
+    return navigator.locks.request("starcast.vault.claim", async () => {
+      // The saved row, not this tab's copy, says which tab has the lease now.
+      const load = async () => (store ? (await store.load()).leases : latest.current.leases);
+      const here = (await load()).filter(
+        (l) =>
+          l.contractId === r.contractId &&
+          l.vaultId === r.vaultId &&
+          normalizeWorkerUrl(l.workerUrl) === workerUrl,
+      );
+      let saved = here.find((l) => savedCharge(l, streamId));
+      let unanswered = false;
+      if (!saved && leaseNamed && here.some((l) => l.asked?.streamId === "")) {
+        const named = await leaseNamed();
+        saved = here.find((l) => l.asked?.streamId === "" && Number(l.leaseId) === named);
+        unanswered = !!saved;
+      }
+      if (!saved) return;
+      const name = leaseKey(saved);
+      const keep = (next: VaultLease) =>
+        commit({ leases: [...latest.current.leases.filter((l) => leaseKey(l) !== name), next] });
+      let lease = latest.current.leases.find((l) => leaseKey(l) === name) ?? saved;
+      const foreign = saved.tab !== tab.current;
+      if (foreign) {
+        // This tab may have loaded the row before an open tab took it.
+        if (await tabIsOpen(saved.tab)) return keep(saved);
+        requireKey(r); // A tab that can't sign must not take the lease.
+        // Read again: that tab may have paid and then closed while this one waited.
+        const now = (await load()).find((l) => leaseKey(l) === name);
+        if (!now || now.tab !== saved.tab) return;
+        lease = { ...now, tab: tab.current, retired: true };
+      }
+      if (unanswered && lease.asked?.streamId === "")
+        lease = { ...lease, asked: { ...lease.asked, streamId } };
+      const open = savedCharge(lease, streamId);
+      if (!open) return;
+      // Saved before anything is signed, so that the next tab to look sees an open owner.
+      if (foreign || unanswered) await store?.put(name, lease);
+      keep(lease);
+      return { lease: handle(r, requireKey(r), lease), open };
+    });
+  }
+
   /**
    * Returns a lease that can pay this provider. Reuses the current one below 80% use,
    * and otherwise asks the Coordinator for the next. Never opens a wallet or sends a transaction.
@@ -578,7 +678,8 @@ export function useVault(options: Options) {
     provider: string,
     tier: ChannelTier,
     providerUrl: string,
-    reply: { price: bigint; tokens: number },
+    /** `reserve` is what a relay sets aside for the input when it can add a final charge. */
+    reply: { price: bigint; tokens: number; reserve?: bigint },
   ): Promise<LeaseHandle> {
     const r = current();
     const key = requireKey(r);
@@ -605,17 +706,26 @@ export function useVault(options: Options) {
       )
       .at(-1);
     const left = usable ? usable.cap - usable.spent : 0n;
+    const reserve = reply.reserve ?? 0n;
+    const oneToken = reserve + reply.price;
     if (
       usable &&
-      !usable.renew &&
-      usable.spent * 100n < usable.cap * 80n &&
-      left >= least(BigInt(reply.tokens) * reply.price, usable.cap / 2n)
+      (usable.unsentCharge
+        ? left >= oneToken
+        : !usable.renew &&
+          usable.spent * 100n < usable.cap * 80n &&
+          left >= least(reserve + BigInt(reply.tokens) * reply.price, reserve + usable.cap / 2n))
     )
       return handle(r, key, usable);
 
     try {
       const { trust, info } = await connect({ vaultId: r.vaultId });
-      let cap = info.defaultLeaseStroops;
+      const largest = info.maxLeaseStroops ?? info.defaultLeaseStroops;
+      let cap = reserve ? least(info.defaultLeaseStroops + reserve, largest) : info.defaultLeaseStroops;
+      if (reserve && cap < oneToken)
+        throw new Error(
+          "This conversation is too long for one vault lease. Start a new chat or choose a cheaper model.",
+        );
       let freedIdle = false;
       for (let attempt = 0; ; attempt++) {
         try {
@@ -657,13 +767,13 @@ export function useVault(options: Options) {
             if ((await Promise.all(idle.map((l) => release(l)))).some(Boolean)) continue;
           }
           const rest = integer(error.body.available_headroom_stroops ?? 0, "available balance");
-          if (rest < reply.price || rest >= cap) throw error;
+          if (rest < oneToken || rest >= cap) throw error;
           cap = rest;
         }
       }
     } catch (error) {
       // The rest of the old lease still pays for a shorter reply.
-      if (usable && left >= reply.price) return handle(r, key, usable);
+      if (usable && left >= oneToken) return handle(r, key, usable);
       if (!(error instanceof VaultServiceError)) connection.current = undefined;
       throw error;
     }
@@ -705,13 +815,53 @@ export function useVault(options: Options) {
     return payout;
   }
 
+  /** Pays, as far as this tab may, what relays are still owed. False when something may remain. */
+  async function settleBeforeExit() {
+    let late = false;
+    const settle = async () => {
+      await reload();
+      // Each relay's in turn, so that one caught overcharging is paid no more. Relays don't wait
+      // for each other.
+      const relays = new Map<string, Promise<boolean>>();
+      for (const l of leasesOf(current()))
+        for (const c of [l.openCharge, l.asked]) {
+          if (!c) continue;
+          const url = normalizeWorkerUrl(l.workerUrl);
+          const next = async (paid: boolean) =>
+            // A request that got no answer has no id to ask about, and may be owed.
+            !!c.streamId &&
+            (await options
+              .settleOwed(c.streamId, url, l.provider, () => late)
+              .catch(() => false)) &&
+            paid;
+          relays.set(url, (relays.get(url) ?? Promise.resolve(true)).then(next));
+        }
+      return (await Promise.all(relays.values())).every(Boolean);
+    };
+    // The way out comes first: a relay that hangs or refuses is only noted.
+    return Promise.race([
+      settle().catch(() => false),
+      new Promise<boolean>((resolve) =>
+        window.setTimeout(() => {
+          late = true;
+          resolve(false);
+        }, EXIT_SETTLE_MS),
+      ),
+    ]);
+  }
+
   /** Needs only the wallet and Stellar. Works when the Coordinator is gone. */
-  async function requestVaultExit() {
+  async function requestVaultExit(status: (message: string) => void = () => {}) {
     const { vaultId } = current();
+    // A relay refuses a key that owes it, for the next vault too, and only this one's leases can pay.
+    status("Checking for unpaid replies…");
+    const settled = await settleBeforeExit();
+    status("Starting the exit countdown…");
     const signer = await options.getSignerOrAutoFund();
     const { vault, meta } = await invokeVaultRequestExit({ config, vaultId, signer });
     for (const l of leasesOf(current())) patchLease(leaseKey(l), { retired: true });
-    confirmed("request_exit", vault, meta, "Exit countdown started");
+    const owing = settled ? "" : " · A relay may still be owed for an earlier reply";
+    confirmed("request_exit", vault, meta, "Exit countdown started" + owing);
   }
 
   async function finalizeVaultExit() {
@@ -852,6 +1002,8 @@ export function useVault(options: Options) {
     openVault,
     topUpVault,
     ensureHostLease,
+    replyLease,
+    claimReply,
     withdrawVault,
     requestVaultExit,
     finalizeVaultExit,

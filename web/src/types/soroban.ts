@@ -233,6 +233,39 @@ export interface MppStreamChannelRecord {
 
 export type ReasoningEffort = "auto" | "low" | "medium" | "high" | "max";
 
+/** A relay's rates per million tokens, in units of 0.0000001 USDC, margin included. */
+export interface UsageRateTier {
+  input_stroops_per_1m: number;
+  cache_read_stroops_per_1m: number;
+  cache_write_stroops_per_1m: number;
+  output_stroops_per_1m: number;
+}
+
+export interface UsageRates extends UsageRateTier {
+  /** Replaces all four rates for a request whose total input is over `over_tokens`. */
+  long_prompt: (UsageRateTier & { over_tokens: number }) | null;
+}
+
+export interface FinalChargeUsage {
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  hidden_thinking_tokens: number;
+}
+
+/** The one extra amount a relay offers at the end of a reply (docs/SPEC.md). */
+export interface FinalCharge {
+  units: number;
+  amount_stroops: number;
+  cost_stroops: number;
+  streamed_cumulative_tokens: number;
+  streamed_cumulative_amount_stroops: number;
+  usage: FinalChargeUsage;
+  usage_rates: UsageRates;
+  long_prompt_applied: boolean;
+}
+
 export interface MppRelayModelInfo {
   id: string;
   alias?: string;
@@ -248,6 +281,8 @@ export interface MppRelayModelInfo {
   price_per_token_stroops?: number;
   verification_mode?: string;
   requires_anthropic_use_case?: boolean;
+  /** As the relay sent it. `parseUsageRates` decides whether it can be used. */
+  usage_rates?: unknown;
 }
 
 export interface MppInfoResponse {
@@ -262,6 +297,8 @@ export interface MppInfoResponse {
   network_id_hex?: string;
   channel_tier?: "opml_verified" | "unverified_relay";
   settlement_mode?: string;
+  /** `off` (default), `optional` or `required`. */
+  final_charge?: string;
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
@@ -359,6 +396,8 @@ export interface MppSignedVoucher {
   voucherVersion?: 1 | 2;
   isFinal: boolean;
   verifiedByServer: boolean;
+  /** Includes a final charge, so the next request hands it over even without an acknowledgement. */
+  paysCharge?: boolean;
   verifiedOnChainReadonly?: boolean | null;
   signedAtMs: number;
 }
@@ -397,6 +436,8 @@ export interface MppStreamMetaEvent extends VaultFrameFields {
   max_new_tokens: number;
   privacy_tier: string;
   simulate_fraud: boolean;
+  /** Repeats the rates the request agreed to. */
+  usage_rates?: unknown;
 }
 
 export interface MppStreamTokenEvent {
@@ -455,6 +496,8 @@ export interface MppStreamReceiptEvent extends VaultFrameFields {
   full_text: string;
   think_text: string;
   answer_text: string;
+  /** Unchecked until `judgeFinalCharge` has passed it. */
+  final_charge?: FinalCharge | null;
 }
 
 export interface MppDisputeBundle {

@@ -33,13 +33,30 @@ import {
   providerRate,
   scanPromptForSecrets,
   stopMppStream,
+  StreamRejected,
+  fetchMppReceipt,
   syncMppTopUp,
 } from "./mpp";
 import {
+  ChargeError,
+  chargeOffer,
+  chargeRejection,
+  leaseNeed,
+  mostFor,
+  refusedHost,
+  replyRoom,
+  sentBytes,
+  stopPaying,
+} from "./finalCharge";
+import { checkOpenReply, saveCharge, savedCharge } from "./unpaid";
+import { StreamTextAccumulator } from "./thinking";
+import {
   balances,
+  billedTokens,
   openChatChannel,
   parseDeposit,
   PriceChange,
+  replyCap,
   refusesChannel,
   streamTurn,
   voucherQueue,
@@ -60,7 +77,7 @@ import { createSessionSigner } from "./wallet";
 import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
 import { useChatRecovery } from "./useChatRecovery";
 import { useVault } from "./useVault";
-import { needsNewLease, streamVaultTurn } from "./vaultChat";
+import { needsNewLease, payLeaseReply, streamVaultTurn } from "./vaultChat";
 import { disputeLeaseReply } from "./vaultDispute";
 import type {
   ChannelTier,
@@ -144,6 +161,8 @@ export interface Conversation {
   settings: TurnSettings;
   draft: string;
   retry: boolean;
+  /** The error is about a charge, which no other notice explains. */
+  chargeError?: boolean;
   syncPending: boolean;
   /** `advertised` is the rate the provider listed when it asked for a different one. */
   quote?: { provider: string; change: PriceChange; reviewed: boolean; advertised?: bigint };
@@ -192,7 +211,7 @@ function blank(id: number): Conversation {
 /** What this chat has cost so far, across every model it used. */
 export function chatCost(chat: Conversation) {
   return chat.turns.reduce(
-    (sum, t) => sum + BigInt(t.tokens) * (t.payment?.price ?? chat.channel?.price ?? 0n),
+    (sum, t) => sum + BigInt(billedTokens(t)) * (t.payment?.price ?? chat.channel?.price ?? 0n),
     0n,
   );
 }
@@ -223,7 +242,7 @@ function vaultHost(
 export function channelBalance(chat: Conversation) {
   const { channel, turns } = chat;
   if (!channel) return 0n;
-  return channel.deposit - BigInt(turns.reduce((n, t) => n + t.tokens, 0)) * channel.price;
+  return channel.deposit - BigInt(turns.reduce((n, t) => n + billedTokens(t), 0)) * channel.price;
 }
 
 /** The token a chat's amounts are in: its channel's, or the payment token without a channel. */
@@ -355,6 +374,7 @@ export function useChats(props: ChatOptions) {
     onLogTx,
     onBalanceRefresh,
     onGetTestUsdc: props.onGetTestUsdc,
+    settleOwed,
   });
   const [vaultDeposit, setVaultDeposit] = useState(FIRST_VAULT_DEPOSIT);
   // A link can change where payments go. Ask once per page load, even with a funded vault.
@@ -630,7 +650,7 @@ export function useChats(props: ChatOptions) {
     () => [...turns].reverse().find((t) => !!t.receipt)?.receipt,
     [turns],
   );
-  const total = turns.reduce((n, t) => n + t.tokens, 0);
+  const total = turns.reduce((n, t) => n + billedTokens(t), 0);
   const spent = fromVault ? chatCost(chat) : BigInt(total) * price;
   const remaining = fromVault ? deposit : deposit - spent;
   const tampered = turns.find(
@@ -801,12 +821,16 @@ export function useChats(props: ChatOptions) {
   function change(fields: Partial<TurnSettings>) {
     patch((c) => ({ settings: { ...c.settings, ...fields } }));
   }
+  const withVoucher = (vouchers: MppSignedVoucher[], v: MppSignedVoucher) => {
+    const next = vouchers.slice();
+    next[v.voucherSeq - 1] = v;
+    return next;
+  };
+  function patchChat(id: number, changes: (c: Conversation) => Partial<Conversation>) {
+    setChats((prev) => prev.map((c) => (c.id === id ? { ...c, ...changes(c) } : c)));
+  }
   function noteVoucher(v: MppSignedVoucher) {
-    patch((c) => {
-      const vouchers = c.vouchers.slice();
-      vouchers[v.voucherSeq - 1] = v;
-      return { vouchers };
-    });
+    patch((c) => ({ vouchers: withVoucher(c.vouchers, v) }));
   }
   function setSettlement(settlement: Settlement) {
     patch({ settlement });
@@ -909,7 +933,7 @@ export function useChats(props: ChatOptions) {
     if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
-    patch({ error: "", contextExceeded: false, fundsNeeded: undefined });
+    patch({ error: "", chargeError: false, contextExceeded: false, fundsNeeded: undefined });
     try {
       await action();
       return true;
@@ -927,8 +951,16 @@ export function useChats(props: ChatOptions) {
         patch({ contextExceeded: true, error: e.message });
         return false;
       }
+      const refused = e instanceof StreamRejected ? chargeRejection(e.code) : undefined;
+      if (refused) {
+        patch({ error: refused, chargeError: true });
+        // The next message reads the host's rates afresh.
+        props.onReprobeAll();
+        return false;
+      }
       const message = e instanceof Error ? e.message : String(e);
       patch({
+        chargeError: e instanceof ChargeError,
         error:
           message === "Failed to fetch" || message === "Load failed"
             ? "Connection failed. Check the provider and Stellar RPC in Settings, then retry."
@@ -947,6 +979,248 @@ export function useChats(props: ChatOptions) {
     }
   }
 
+  /**
+   * Pays, or declines, the earlier reply a relay says still owes its final charge, checked against
+   * what was written down about it. Returns this chat's replies as they now stand. Throws when the
+   * message can't be sent again.
+   */
+  async function settleUnpaid(
+    refusal: StreamRejected,
+    here: ChatTurn[],
+    hereQueue?: ReturnType<typeof voucherQueue>,
+    workerUrl = normalizeWorkerUrl(config.opmlWorkerUrl),
+    stopped?: () => boolean,
+  ) {
+    const { streamId: unpaid, amount } = refusal.unpaid ?? {};
+    const owes = `This relay says an earlier reply still owes ${
+      Number.isSafeInteger(amount) ? `${usdc(BigInt(amount!))} USDC` : "a final charge"
+    }`;
+    const nothing = "Nothing was signed. Choose another provider.";
+    if (!unpaid) throw new ChargeError(`${owes}, but didn’t say for which reply. ${nothing}`);
+    const lost = new ChargeError(
+      `${owes}, but this tab doesn’t have what it needs to check that reply. Nothing was signed. If you sent it from another open tab, send a message there, or choose another provider.`,
+    );
+    // The key is shared, so the reply may belong to another chat.
+    const owner = chats.find((c) =>
+      (c.id === chat.id ? here : c.turns).some((t) => t.open?.streamId === unpaid),
+    );
+    const replies = (owner?.id === chat.id ? here : owner?.turns) ?? [];
+    const turn = replies.find((t) => t.open?.streamId === unpaid);
+    const payment = turn?.payment;
+    if (turn) {
+      const paidFrom = payment?.workerUrl ?? owner!.channel?.config.opmlWorkerUrl ?? "";
+      if (normalizeWorkerUrl(paidFrom) !== workerUrl) throw lost;
+    }
+    const channel = turn && !payment ? owner!.channel : undefined;
+    // A vault reply is also written down on its lease. That is all there is once the tab that asked
+    // for it has closed, or has reloaded without saving a sensitive reply.
+    // A reply that no chat or lease knows may be one whose response was lost before its id arrived.
+    const unknown = !chats.some((c) => c.turns.some((t) => t.streamId === unpaid));
+    const saved = channel
+      ? undefined
+      : await vault.claimReply(
+          unpaid,
+          workerUrl,
+          unknown
+            ? async () => (await fetchMppReceipt(workerUrl, unpaid))?.lease_id
+            : undefined,
+        );
+    const open = turn?.open ?? (saved && { ...saved.open, text: "" });
+    const lease =
+      saved?.lease ?? (payment && vault.replyLease(payment, turn!.open!.vaultContractId));
+    if (!open || (!lease && !channel)) throw lost;
+    const paidBy = lease?.current();
+    // A host that reuses an id must not get one lease's numbers signed on another.
+    if (
+      payment &&
+      paidBy &&
+      (paidBy.contractId !== turn!.open!.vaultContractId ||
+        paidBy.vaultId !== payment.vaultId ||
+        paidBy.provider !== payment.provider ||
+        paidBy.leaseId !== payment.leaseId)
+    )
+      throw lost;
+    const provider = payment?.provider ?? paidBy?.provider;
+    // The total of a final voucher already signed for this reply, accepted or not. `final` is the
+    // one that paid a charge, which leases saved by earlier builds hold without `signed`.
+    const final = paidBy?.final?.streamId === unpaid ? paidBy.final : undefined;
+    const fixed =
+      turn?.open?.signed ??
+      (paidBy && savedCharge(paidBy, unpaid)?.signed) ??
+      final?.cumulativeAmount;
+    // With no text here, what arrived is only known from what was signed. A final voucher also
+    // counts the charge, so it says nothing about the pieces.
+    const arrived =
+      turn?.tokens ??
+      (fixed !== undefined ? 0 : Number((paidBy!.spent - open.priorAmount) / open.price));
+
+    setStatus("Settling an earlier reply…");
+    const checked = await checkOpenReply(
+      workerUrl,
+      open,
+      arrived,
+      paidBy
+        ? { vaultId: Number(paidBy.vaultId), leaseId: Number(paidBy.leaseId) }
+        : { channelId: Number(channel!.channelId) },
+    );
+    if (stopped?.()) throw lost;
+    // These numbers may not be that reply's, so failing them accuses no one.
+    if (open.crowded && (checked.ok ? checked.declined : checked.block)) throw lost;
+    if (!checked.ok) {
+      if (checked.block) {
+        lease?.retire();
+        if (lease) saveCharge(lease, unpaid);
+        stopPaying(checked.reason, workerUrl, provider);
+      }
+      throw new ChargeError(`${owes}. ${checked.reason} Nothing was signed.`);
+    }
+    const { receipt, tokens, units, declined, total } = checked;
+    // Vouchers only ever go up. One already signed for more means this record is out of date.
+    const signed = lease
+      ? lease.current().spent
+      : owner!.vouchers.reduce(
+          (most, v) => (v && v.cumulativeAmountStroops > most ? v.cumulativeAmountStroops : most),
+          0n,
+        );
+    // A final voucher already signed for this reply fixes its total, whether or not it arrived.
+    const changed = lease
+      ? fixed !== undefined && total !== fixed
+      : owner!.vouchers.some(
+          (v) => v?.isFinal && v.streamId === unpaid && v.cumulativeAmountStroops !== total,
+        );
+    if (changed)
+      throw new ChargeError(
+        `${owes}. Its receipt for that reply has changed since it was signed. Nothing was signed.`,
+      );
+    if (signed > total) throw lost;
+    if (declined) {
+      lease?.retire();
+      if (lease) saveCharge(lease, unpaid);
+      stopPaying(declined, workerUrl, provider);
+      // Without the text, even the piece count is only the host's word, and this host overcharged.
+      if (!turn) throw new ChargeError(`${owes}. ${declined} Nothing was signed.`);
+    }
+    let voucher;
+    if (lease) {
+      if (total > 0n)
+        voucher = await payLeaseReply(lease, workerUrl, open.modelSlot, {
+          streamId: unpaid,
+          total,
+          receipt,
+          units,
+        });
+      else saveCharge(lease, unpaid);
+    } else {
+      const queue =
+        (owner!.id === chat.id && hereQueue) ||
+        voucherQueue(channel!, owner!.vouchers.length, (v) =>
+          patchChat(owner!.id, (c) => ({ vouchers: withVoucher(c.vouchers, v) })),
+        );
+      await queue.enqueue(unpaid, open.priorTokens! + tokens + units, receipt, units > 0);
+    }
+    // The text of a reply nobody here wrote down stays unsaved: there is no chat to add it to.
+    if (!owner || !turn) return here;
+    const reply = new StreamTextAccumulator().finalize(receipt);
+    const ticket = lease?.current();
+    const settled: ChatTurn = {
+      ...turn,
+      open: undefined,
+      tokens,
+      receipt,
+      charge: declined ? { units: 0, declined } : units ? { units } : undefined,
+      answer: reply.answer,
+      thinking: reply.thinking || undefined,
+      isThinking: false,
+      rate: receipt.tok_per_sec,
+      payment: payment && {
+        ...payment,
+        lease: ticket && {
+          provider: ticket.provider,
+          leaseId: ticket.leaseId,
+          tier: ticket.tier,
+          cap: ticket.cap,
+          expiryLedger: ticket.expiryLedger,
+          routerPkHex: ticket.routerPkHex,
+          routerSigHex: ticket.routerSigHex,
+        },
+        voucher: voucher ?? payment.voucher,
+      },
+    };
+    const settle = (turns: ChatTurn[]) => turns.map((t) => (t.streamId === unpaid ? settled : t));
+    // The reply's error goes with it: the composer would show it again once a receipt is there.
+    patchChat(owner.id, (c) => ({ turns: settle(c.turns), error: "", chargeError: false }));
+    if (declined) throw new ChargeError(refusedHost(workerUrl) ?? declined);
+    return owner.id === chat.id ? settle(here) : here;
+  }
+
+  /** For the way out of the vault: pays a saved charge without waiting for its relay to ask. */
+  async function settleOwed(
+    streamId: string,
+    workerUrl: string,
+    provider: string,
+    stopped: () => boolean,
+  ) {
+    // No relay has claimed a debt here, so only a receipt that carries a charge shows one.
+    const receipt = await fetchMppReceipt(workerUrl, streamId);
+    if (!receipt) return false;
+    if (!receipt.final_charge?.units) return true;
+    if (refusedHost(workerUrl, provider)) return false;
+    const refusal = new StreamRejected("", 402, "final_charge_unpaid", undefined, { streamId });
+    try {
+      await settleUnpaid(refusal, turns, undefined, workerUrl, stopped);
+      return true;
+    } finally {
+      setStatus("");
+    }
+  }
+
+  const owesCharge = (error: unknown): error is StreamRejected =>
+    error instanceof StreamRejected && error.code === "final_charge_unpaid";
+
+  /** What a reply agrees to when its relay can charge for input and hidden thinking. */
+  function finalChargeOffer(relayTurn: boolean, rate = price) {
+    if (!relayTurn) return {};
+    const published =
+      selectedRelaySpec?.usage_rates ??
+      endpointInfo?.models?.find(
+        (m) => m.id === selectedRelayModel || m.alias === selectedRelayModel,
+      )?.usage_rates;
+    return chargeOffer(info?.final_charge, published, rate);
+  }
+
+  function nextMessage(action?: ChatTurn["action"]) {
+    const prompt =
+      action === "regenerate"
+        ? lastTurn!.prompt
+        : action === "continue"
+          ? continuePrompt
+          : draft.trim();
+    const outgoing = action
+      ? [
+          ...messages.slice(0, action === "regenerate" ? -3 : -1),
+          { role: "user" as const, content: prompt },
+        ]
+      : messages;
+    return { prompt, outgoing };
+  }
+
+  /** The longest next reply that fits in `available`, and the most it can cost with its input. */
+  function replyLimits(
+    maxTokens: number,
+    available: bigint,
+    { rate = price, action }: { rate?: bigint; action?: ChatTurn["action"] } = {},
+  ) {
+    const cost = replyCap(maxTokens, rate, available);
+    const { rates } = finalChargeOffer(isRelay, rate);
+    if (!cost || !rates) return { tokens: cost ? cost / rate : 0n, cost };
+    const bytes = sentBytes(nextMessage(action).outgoing);
+    const room = replyRoom(rates, bytes, available, rate);
+    const tokens = room < BigInt(maxTokens) ? room : BigInt(maxTokens);
+    if (!tokens) return { tokens, cost: 0n };
+    const most = mostFor(rates, bytes, tokens, rate);
+    return { tokens, cost: most < available ? most : available };
+  }
+
   function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
     // A follow-up can never implicitly authorize a new deposit.
     if (
@@ -962,23 +1236,22 @@ export function useChats(props: ChatOptions) {
       patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
       return;
     }
-    const prompt =
-      action === "regenerate"
-        ? lastTurn!.prompt
-        : action === "continue"
-          ? continuePrompt
-          : draft.trim();
-    const outgoing = action
-      ? [
-          ...messages.slice(0, action === "regenerate" ? -3 : -1),
-          { role: "user" as const, content: prompt },
-        ]
-      : messages;
+    const { prompt, outgoing } = nextMessage(action);
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
+      const declinedHost = refusedHost(
+        normalizeWorkerUrl(config.opmlWorkerUrl),
+        fromVault ? host?.provider : undefined,
+      );
+      if (declinedHost) throw new ChargeError(declinedHost);
       if (fromVault) return replyFromVault(outgoing, action);
+      const offer = finalChargeOffer(
+        channel ? channel.channelTier === "UnverifiedRelay" : isRelay,
+      );
+      // Said before any deposit: the host would refuse the message.
+      if (offer.refuse) throw new ChargeError(offer.refuse);
       let active = channel;
       if (!active) {
         active = await openChatChannel({
@@ -1007,42 +1280,49 @@ export function useChats(props: ChatOptions) {
         );
         onBalanceRefresh();
       }
-      setStatus(active.unverifiedRelay ? "Waiting for relay…" : "Waiting for the GPU…");
-      const queue = voucherQueue(active, vouchers.length, noteVoucher);
-      const latestFinalVoucher =
-        total > 0
-          ? [...vouchers]
-              .reverse()
-              .find(
-                (v) =>
-                  v.verifiedByServer &&
-                  v.isFinal &&
-                  v.cumulativeTokens > 0 &&
-                  v.traceRootHex !== ZERO_HASH_32_HEX &&
-                  v.responseHashHex !== ZERO_HASH_32_HEX,
-              )
-          : undefined;
-      const priorVoucher: MppPriorVoucherPayload | undefined = latestFinalVoucher
-        ? {
-            voucher_seq: latestFinalVoucher.voucherSeq,
-            cumulative_tokens: latestFinalVoucher.cumulativeTokens,
-            cumulative_amount_stroops: Number(latestFinalVoucher.cumulativeAmountStroops),
-            trace_root_hex: latestFinalVoucher.traceRootHex,
-            response_hash_hex: latestFinalVoucher.responseHashHex,
-            client_sig_hex: latestFinalVoucher.clientSigHex,
-            ...(latestFinalVoucher.voucherVersion === 2 ? { voucher_version: 2 as const } : {}),
-          }
-        : undefined;
+      // Settling an earlier reply changes both, so the retry reads them from here.
+      let replies = turns;
+      let signedVouchers = vouchers;
+      const queue = voucherQueue(active, vouchers.length, (v) => {
+        signedVouchers = withVoucher(signedVouchers, v);
+        noteVoucher(v);
+      });
       const abortController = new AbortController();
       streamAbortRef.current = abortController;
       let started = false;
-      try {
-        await streamTurn({
+      const attempt = () => {
+        const prior = replies.reduce((n, t) => n + billedTokens(t), 0);
+        const latestFinalVoucher =
+          prior > 0
+            ? [...signedVouchers]
+                .reverse()
+                .find(
+                  (v) =>
+                    (v.verifiedByServer || v.paysCharge) &&
+                    v.isFinal &&
+                    v.cumulativeTokens > 0 &&
+                    v.traceRootHex !== ZERO_HASH_32_HEX &&
+                    v.responseHashHex !== ZERO_HASH_32_HEX,
+                )
+            : undefined;
+        const priorVoucher: MppPriorVoucherPayload | undefined = latestFinalVoucher
+          ? {
+              voucher_seq: latestFinalVoucher.voucherSeq,
+              cumulative_tokens: latestFinalVoucher.cumulativeTokens,
+              cumulative_amount_stroops: Number(latestFinalVoucher.cumulativeAmountStroops),
+              trace_root_hex: latestFinalVoucher.traceRootHex,
+              response_hash_hex: latestFinalVoucher.responseHashHex,
+              client_sig_hex: latestFinalVoucher.clientSigHex,
+              ...(latestFinalVoucher.voucherVersion === 2 ? { voucher_version: 2 as const } : {}),
+            }
+          : undefined;
+        return streamTurn({
           channel: active,
           settings,
           messages: outgoing,
-          prior: total,
+          prior,
           priorVoucher,
+          usageRates: offer.rates,
           signal: abortController.signal,
           queue,
           status: setStatus,
@@ -1059,8 +1339,15 @@ export function useChats(props: ChatOptions) {
               activeStream.current = "";
               setStreamId("");
             }
-            patch({ turns: [...turns, { ...turn, action }] });
+            patch({ turns: [...replies, { ...turn, action }] });
           },
+        });
+      };
+      try {
+        await attempt().catch(async (error) => {
+          if (started || !owesCharge(error)) throw error;
+          replies = await settleUnpaid(error, replies, queue);
+          await attempt();
         });
       } catch (error) {
         if (!started && !action) patch({ retry: true });
@@ -1107,6 +1394,9 @@ export function useChats(props: ChatOptions) {
       props.config.tokenContractId,
       props.config.assetCode,
     );
+    const offer = finalChargeOffer(host.tier === "UnverifiedRelay");
+    if (offer.refuse) throw new ChargeError(offer.refuse);
+    const need = offer.rates && leaseNeed(offer.rates, sentBytes(outgoing), price);
     const model = await vaultModel();
     if (!vault.ready) await vault.openVault(deposit, setStatus);
     setTrusted(true);
@@ -1114,11 +1404,15 @@ export function useChats(props: ChatOptions) {
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
     let started = false;
+    // Settling an earlier reply changes these, so the retry reads them from here.
+    let replies = turns;
+    let settled = false;
     const attempt = async () =>
       streamVaultTurn({
         handle: await vault.ensureHostLease(host.provider, host.tier, config.opmlWorkerUrl, {
-          price,
+          price: need?.price ?? price,
           tokens: settings.maxTokens,
+          reserve: need?.reserve,
         }),
         config,
         model,
@@ -1127,6 +1421,8 @@ export function useChats(props: ChatOptions) {
         price,
         settings,
         messages: outgoing,
+        usageRates: offer.rates,
+        settled,
         signal: abortController.signal,
         status: setStatus,
         update(turn) {
@@ -1142,13 +1438,20 @@ export function useChats(props: ChatOptions) {
             activeStream.current = "";
             setStreamId("");
           }
-          patch({ turns: [...turns, { ...turn, action }] });
+          patch({ turns: [...replies, { ...turn, action }] });
         },
       });
-    try {
-      await attempt().catch((error) => {
+    const onALease = () =>
+      attempt().catch((error) => {
         if (started || !needsNewLease(error)) throw error;
         return attempt();
+      });
+    try {
+      await onALease().catch(async (error) => {
+        if (started || !owesCharge(error)) throw error;
+        replies = await settleUnpaid(error, replies);
+        settled = true;
+        await onALease();
       });
     } catch (error) {
       if (!started && !action) patch({ retry: true });
@@ -1259,6 +1562,8 @@ export function useChats(props: ChatOptions) {
     )
       return;
     return run(async () => {
+      const declinedHost = refusedHost(normalizeWorkerUrl(channel.config.opmlWorkerUrl));
+      if (declinedHost) throw new ChargeError(declinedHost);
       // `config` is the channel's own here; the payment token to compare with is the app's setting.
       const paying = props.config;
       if (channel.config.tokenContractId !== paying.tokenContractId)
@@ -1479,6 +1784,9 @@ export function useChats(props: ChatOptions) {
     offline,
     refresh: props.onReprobeAll,
     priceChange: quote && !quote.reviewed ? quote.change : undefined,
+    replyLimits,
+    /** What a relay charges for input and hidden thinking, when it does. */
+    usageRates: finalChargeOffer(isRelay).rates,
     acknowledgePrice: () => quote && patch({ quote: { ...quote, reviewed: true } }),
     override,
     setOverride,
@@ -1501,7 +1809,8 @@ export function useChats(props: ChatOptions) {
     depositInput: fromVault ? vaultDeposit : depositInput,
     setDeposit: (value: string) =>
       fromVault ? setVaultDeposit(value) : patch({ depositInput: value }),
-    clearError: () => patch({ error: "", contextExceeded: false, fundsNeeded: undefined }),
+    clearError: () =>
+      patch({ error: "", chargeError: false, contextExceeded: false, fundsNeeded: undefined }),
     /** After a connected wallet came up short: buy what it needs, with the user's approval. */
     getTestUsdc: () => {
       const needed = chat.fundsNeeded;

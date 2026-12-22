@@ -10,8 +10,20 @@ import type {
   MppStreamReceiptEvent,
   OpmlModelConfig,
   ReasoningEffort,
+  UsageRates,
   WalletSigner,
 } from "../types/soroban";
+import {
+  declinedReceipt,
+  fairCount,
+  judgeFinalCharge,
+  MISCOUNT,
+  sameRates,
+  sentBytes,
+  stopPaying,
+  type OwnNumbers,
+} from "./finalCharge";
+import type { OpenReply } from "./unpaid";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatHostLabel,
@@ -105,7 +117,15 @@ export interface ChatTurn {
   modelSlot?: number;
   modelLabel?: string;
   receipt?: MppStreamReceiptEvent;
+  /** A relay's final charge: the units paid on top of `tokens`, or why the app declined it. */
+  charge?: { units: number; declined?: string };
+  /** Kept while the reply agreed to a charge and its final voucher isn't accepted yet. */
+  open?: OpenReply;
 }
+
+/** What the buyer pays for: the tokens that arrived and any final charge. */
+export const billedTokens = (turn: Pick<ChatTurn, "tokens" | "charge">) =>
+  turn.tokens + (turn.charge?.units ?? 0);
 
 /** Tokens per voucher this app asks for. A gateway pauses for each voucher, so a shorter interval is slower. */
 export const VOUCHER_CADENCE = 32;
@@ -454,7 +474,12 @@ export function voucherQueue(
 ) {
   let seq = initialSeq;
   let pending = Promise.resolve();
-  const enqueue = (streamId: string, tokens: number, receipt?: MppStreamReceiptEvent) => {
+  const enqueue = (
+    streamId: string,
+    tokens: number,
+    receipt?: MppStreamReceiptEvent,
+    paysCharge?: boolean,
+  ) => {
     const fields = {
       channelId: channel.channelId,
       voucherSeq: ++seq,
@@ -479,6 +504,7 @@ export function voucherQueue(
       voucherVersion,
       isFinal: !!receipt,
       verifiedByServer: false,
+      ...(paysCharge ? { paysCharge } : {}),
       signedAtMs: Date.now(),
     };
     onChange(voucher);
@@ -522,6 +548,8 @@ interface StreamParams {
   settings: TurnSettings;
   prior: number;
   priorVoucher?: MppPriorVoucherPayload;
+  /** Agrees to a relay's final charge. Already checked against the channel's price. */
+  usageRates?: UsageRates;
   signal?: AbortSignal;
   messages: MppChatMessage[];
   queue: ReturnType<typeof voucherQueue>;
@@ -535,6 +563,7 @@ export async function streamTurn({
   messages,
   prior,
   priorVoucher,
+  usageRates,
   signal,
   queue,
   update,
@@ -547,6 +576,12 @@ export async function streamTurn({
     bedrockModelId: channel.bedrockModelId,
     region: channel.bedrockRegion,
   });
+  const relay = channel.channelTier === "UnverifiedRelay";
+  const rates = relay ? usageRates : undefined;
+  const bytes = sentBytes(messages);
+  // Set from `meta`: the rates the host took on, and the reply limit it set.
+  let agreed: UsageRates | undefined;
+  let replyLimit = settings.maxTokens;
   const acc = new StreamTextAccumulator();
   const turn: ChatTurn = {
     prompt: messages[messages.length - 1].content,
@@ -559,7 +594,7 @@ export async function streamTurn({
     modelSlot: model.modelSlot,
     modelLabel: turnModel.name,
   };
-  const { meta, receipt } = await streamMppInference({
+  const { meta, receipt, fetched } = await streamMppInference({
     workerUrl: config.opmlWorkerUrl,
     messages,
     channelId,
@@ -581,6 +616,8 @@ export async function streamTurn({
       settings.reasoningEffort !== "auto"
         ? settings.reasoningEffort
         : undefined,
+    usageRates: rates,
+    channelKey: key,
     signal,
     onMeta(m) {
       if (
@@ -596,7 +633,29 @@ export async function streamTurn({
         m.max_new_tokens > settings.maxTokens
       )
         throw new Error("Gateway returned inconsistent channel metadata. No voucher signed.");
+      if (rates && m.usage_rates != null) {
+        if (!sameRates(m.usage_rates, rates))
+          throw new Error("Gateway changed the usage rates. No voucher signed.");
+        agreed = rates;
+      }
+      if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
       turn.streamId = m.stream_id;
+      // Written down now: should the reply break off, its charge is checked against this.
+      if (agreed)
+        turn.open = {
+          streamId: m.stream_id,
+          rates: agreed,
+          price,
+          bytes,
+          maxNewTokens: replyLimit,
+          priorAmount: BigInt(prior) * price,
+          priorTokens: prior,
+          turnIndex: m.turn_index,
+          limit: deposit,
+          modelSlot: m.model_slot,
+          weightsRoot: m.weights_root,
+          text: "",
+        };
       turn.cadence = m.voucher_cadence_tokens;
       update({ ...turn });
       status(`Streaming turn #${m.turn_index} · signing every ${turn.cadence} tokens`);
@@ -614,6 +673,7 @@ export async function streamTurn({
       )
         throw new Error("Unexpected token counter or price. Voucher signing stopped.");
       acc.push(frame.token_text, frame.in_think, frame.elapsed_ms);
+      if (turn.open) turn.open = { ...turn.open, text: acc.fullText };
       const view = acc.snapshot();
       turn.thinking = view.thinking;
       turn.answer = view.answer;
@@ -625,43 +685,81 @@ export async function streamTurn({
       if (turn.tokens % turn.cadence! === 0) void queue.enqueue(turn.streamId, total);
     },
   });
-  const total = prior + turn.tokens;
+  const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
+  if (fetched && meta && receipt && !fairCount(receipt, arrived)) {
+    stopPaying(MISCOUNT, config.opmlWorkerUrl);
+    throw new Error(`${MISCOUNT} Nothing was signed for it.`);
+  }
+  // A fetched receipt may count pieces that never arrived. Kept only once all of it checks out.
+  const tokens = fetched && receipt ? receipt.turn_tokens : turn.tokens;
+  const total = prior + tokens;
   const expectedLayers = channel.unverifiedRelay ? 0 : channel.model.numLayers;
+  // With a final charge, the receipt's totals are judged below instead. One of no units asks
+  // for nothing: the pieces that arrived already covered the cost.
+  const charged = receipt?.final_charge != null && !(rates && receipt.final_charge.units === 0);
   if (
     !meta ||
     !receipt ||
     receipt.stream_id !== turn.streamId ||
     receipt.channel_id !== Number(channelId) ||
     receipt.turn_index !== meta.turn_index ||
-    receipt.turn_tokens !== turn.tokens ||
-    receipt.channel_cumulative_tokens !== total ||
+    receipt.turn_tokens !== tokens ||
+    BigInt(total) * price > deposit ||
     receipt.prior_channel_tokens !== prior ||
-    receipt.tokens_streamed !== total ||
     Boolean(receipt.bait_and_switch_tampered) !== effectiveFraud ||
     (effectiveFraud &&
       (receipt.tampered_layer !== settings.layer || receipt.tampered_row !== settings.row)) ||
-    BigInt(receipt.turn_amount_stroops) !== BigInt(turn.tokens) * price ||
-    BigInt(receipt.cumulative_amount_stroops) !== BigInt(total) * price ||
-    receipt.channel_cumulative_amount_stroops !== receipt.cumulative_amount_stroops ||
+    (!charged &&
+      (receipt.channel_cumulative_tokens !== total ||
+        receipt.tokens_streamed !== total ||
+        BigInt(receipt.turn_amount_stroops) !== BigInt(tokens) * price ||
+        BigInt(receipt.cumulative_amount_stroops) !== BigInt(total) * price ||
+        receipt.channel_cumulative_amount_stroops !== receipt.cumulative_amount_stroops)) ||
     receipt.weights_root.toLowerCase() !== meta.weights_root.toLowerCase() ||
     receipt.model_slot !== meta.model_slot ||
     !Array.isArray(receipt.layer_hashes) ||
     receipt.layer_hashes.length !== expectedLayers ||
     !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
-    receipt.full_text !== acc.fullText.trim() ||
+    (fetched && receipt.trace_root === ZERO_HASH_32_HEX) ||
+    (!fetched && receipt.full_text !== acc.fullText.trim()) ||
     receipt.response_hash !== (await sha256Hex(receipt.full_text))
   )
     throw new Error("Incomplete or inconsistent turn receipt. Final voucher withheld.");
+  turn.tokens = tokens;
+  const own: OwnNumbers = {
+    relay,
+    rates: agreed,
+    price,
+    bytes,
+    maxNewTokens: replyLimit,
+    streamed: turn.tokens,
+    priorAmount: BigInt(prior) * price,
+    priorTokens: prior,
+    limit: deposit,
+  };
+  const verdict = charged ? judgeFinalCharge(receipt, own) : undefined;
+  const units = verdict?.pay ? verdict.units : 0;
+  const declined = verdict && !verdict.pay ? verdict.reason : undefined;
+  if (declined) stopPaying(declined, config.opmlWorkerUrl);
+  // Settlement signs from this receipt, so a declined charge must not stay in its totals.
+  const kept = declined ? declinedReceipt(receipt, own) : receipt;
   const finalOut = acc.finalize(receipt);
-  update({
+  const done: ChatTurn = {
     ...turn,
-    receipt,
+    ...(declined ? { charge: { units: 0, declined } } : {}),
+    receipt: kept,
     thinking: finalOut.thinking || undefined,
     thinkingMs: finalOut.thinkingMs,
     isThinking: false,
     answer: finalOut.answer,
     rate: receipt.tok_per_sec,
-  });
+  };
+  update(done);
   status("Confirming cumulative Ed25519 voucher…");
-  await queue.enqueue(turn.streamId, total, receipt);
+  const delivery = queue.enqueue(turn.streamId, total + units, kept, units > 0);
+  // Counted only once signed: the next turn's prior total must match what the app has signed.
+  const signed: ChatTurn = verdict?.pay ? { ...done, charge: { units } } : done;
+  if (verdict?.pay) update(signed);
+  await delivery;
+  if (signed.open) update({ ...signed, open: undefined });
 }

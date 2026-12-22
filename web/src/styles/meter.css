@@ -1,0 +1,415 @@
+/* The live meter, the receipt it becomes, the reply's actions and the thinking line. */
+.sc-answer-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 18px;
+  min-height: 50px;
+  margin-top: 14px;
+  font-size: var(--t-3);
+  letter-spacing: -0.012em;
+}
+/* The cost stays in view when the reader scrolls back during a reply. */
+.sc-answer-tools:has(.sc-token-count) {
+  position: sticky;
+  z-index: 1;
+  bottom: 12px;
+}
+.sc-thread:has(+ .sc-jump) .sc-answer-tools:has(.sc-token-count)::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -22px -8px -14px;
+  background: linear-gradient(transparent, #070b0a 22px);
+  pointer-events: none;
+}
+.sc-token-count,
+.sc-receipt {
+  position: relative;
+  justify-content: flex-start;
+  min-width: 0;
+  min-height: 44px;
+  text-align: left;
+}
+.sc-token-count {
+  flex: 1;
+  gap: 22px;
+  color: var(--mint);
+}
+.sc-answer-tools .sc-token-count:disabled {
+  opacity: 1;
+  cursor: default;
+  pointer-events: none;
+}
+.sc-token-count .sc-meter-text {
+  display: grid;
+  gap: 1px;
+}
+.sc-turn-cost {
+  display: inline-block;
+  transform-origin: 0 0;
+  white-space: nowrap;
+  color: var(--main);
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+.sc-turn-cost small {
+  font-size: inherit;
+}
+.sc-zeros {
+  color: var(--muted);
+}
+.sc-token-count .sc-turn-cost {
+  font-size: 27px;
+  font-weight: 500;
+  line-height: 30px;
+  letter-spacing: -0.035em;
+}
+.sc-token-count .sc-turn-cost small {
+  font-size: 0.56em;
+  line-height: 1;
+  font-weight: 460;
+  letter-spacing: -0.015em;
+  color: var(--secondary);
+}
+.sc-meter-note {
+  color: var(--secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sc-token-count .sc-meter-sum {
+  display: grid;
+  justify-items: start;
+}
+/* The number alone sets the width, so a longer note never moves the strokes. */
+.sc-token-count .sc-meter-note {
+  width: 0;
+  line-height: 19px;
+}
+/* Light leaves the number and trails off to the right. */
+.sc-answer-tools .sc-ribbon {
+  flex-shrink: 0;
+  transform-origin: 0 0;
+}
+.sc-answer-tools .sc-ribbon path {
+  opacity: 0.55;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.sc-answer-tools .sc-ribbon path.is-lit {
+  opacity: 1;
+}
+.sc-token-count .sc-ribbon {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 536px;
+  height: 28px;
+  margin-top: 1px;
+  align-self: flex-start;
+  mask-image: linear-gradient(90deg, #000 30%, transparent 96%);
+}
+.sc-signing {
+  position: absolute;
+  z-index: -1;
+  left: -26px;
+  top: -30px;
+  width: 260px;
+  height: 76px; /* Taller would add scroll height, and the answer would drop when it goes. */
+  background: radial-gradient(ellipse 50% 50%, #6effca3d, transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+/* The receipt: one plain sentence, signed at the end, that opens. */
+.sc-receipt {
+  gap: 11px;
+  color: var(--secondary);
+  border-radius: 6px;
+}
+.sc-receipt > strong {
+  color: var(--main);
+}
+.sc-receipt .sc-meter-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 11px;
+  min-width: 0;
+}
+.sc-receipt .sc-zeros {
+  color: inherit;
+}
+.sc-receipt .sc-ribbon {
+  width: 52px;
+  height: 13px;
+  color: #86e6c7;
+}
+.sc-receipt .sc-next {
+  color: var(--muted);
+}
+@media (hover: hover) {
+  .sc-receipt:hover :is(.sc-turn-cost, .sc-next) {
+    color: var(--mint);
+  }
+}
+.sc-receipt[aria-expanded="true"] {
+  background: #97f6d80f;
+  box-shadow: 0 0 0 8px #97f6d80f;
+}
+.sc-receipt[aria-expanded="true"] :is(.sc-turn-cost, .sc-next) {
+  color: var(--mint);
+}
+/* What you can do with a reply. Older replies show theirs when you reach for them. */
+.sc-reply-buttons {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  margin-right: -8px;
+  color: var(--muted);
+}
+.sc-reply-buttons .sc-icon-button {
+  width: 36px;
+  height: 36px;
+  color: inherit;
+}
+.sc-reply-buttons .sc-icon {
+  width: 18px;
+  height: 18px;
+  --facet: #9dbbb1;
+}
+.sc-more-actions {
+  display: none;
+}
+@media (hover: hover) and (min-width: 901px) {
+  article:not(.is-latest) .sc-reply-buttons {
+    opacity: 0;
+  }
+  article:is(:hover, :focus-within) .sc-reply-buttons,
+  .sc-answer-tools:has(.sc-receipt[aria-expanded="true"]) .sc-reply-buttons {
+    opacity: 1;
+  }
+  .sc-hint::after {
+    content: attr(aria-label);
+    position: absolute;
+    z-index: 2;
+    bottom: calc(100% + 6px);
+    right: -6px;
+    border: 1px solid #b1ffdd24;
+    border-radius: 7px;
+    padding: 7px 10px;
+    background: #15211f;
+    box-shadow: 0 4px 12px #0005;
+    color: var(--main);
+    font-size: var(--t-2);
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity 0.14s,
+      visibility 0.14s;
+  }
+  .sc-hint:enabled:is(:hover, :focus-visible)::after {
+    opacity: 1;
+    visibility: visible;
+  }
+  .sc-hint:enabled:hover::after {
+    transition-delay: 0.27s;
+  }
+}
+/* A thought is one quiet line that opens. */
+.sc-think {
+  max-width: var(--measure);
+  margin-bottom: 12px;
+}
+.sc-think-toggle {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 32px;
+  color: var(--secondary);
+  font-size: var(--t-4);
+  text-align: left;
+}
+.sc-think-toggle:hover {
+  color: var(--main);
+}
+.sc-think :is(.sc-think-icon, .sc-think-chevron) {
+  color: var(--muted);
+}
+.sc-think.is-active .sc-think-icon {
+  color: var(--mint);
+}
+.sc-think-label {
+  flex-shrink: 0;
+  font-weight: 460;
+}
+.sc-think-now {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--t-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sc-think-toggle[aria-expanded="true"] .sc-think-chevron {
+  transform: rotate(180deg);
+}
+.sc-think-body {
+  position: relative;
+  max-height: 260px;
+  margin: 4px 0 18px 6px;
+  padding: 2px 12px 2px 17px;
+  overflow-y: auto;
+  border-left: 1px solid var(--outline);
+  scrollbar-width: thin;
+}
+.sc-think-body p {
+  color: var(--secondary);
+  font-size: var(--t-4);
+  line-height: 1.62;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-token-count .sc-ribbon g {
+    transition: transform 260ms linear;
+  }
+  .sc-token-count .sc-ribbon path {
+    animation: sc-drawn 1.1s ease-in-out infinite;
+  }
+  .sc-token-count .sc-ribbon path.is-lit {
+    animation: sc-sign 380ms var(--glide) backwards;
+  }
+  .sc-signing {
+    animation: sc-signing 400ms ease-out;
+  }
+  .sc-receipt.is-signed .sc-ribbon path {
+    animation: sc-sign 390ms var(--glide) backwards;
+  }
+  .sc-receipt.is-signed :is(.sc-meter-lead, .sc-meter-note, .sc-next, strong),
+  .sc-answer-tools:has(.sc-receipt.is-signed) .sc-reply-buttons {
+    animation: sc-signature-in 260ms ease 200ms backwards;
+  }
+  .sc-reply-buttons {
+    transition: opacity 0.2s ease;
+  }
+  .sc-think-chevron {
+    transition: transform 0.18s var(--ease);
+  }
+  .sc-think.is-active .sc-think-icon {
+    animation: sc-breathe 1.6s ease-in-out infinite;
+  }
+  .sc-think-body {
+    animation: sc-signature-in 0.2s ease;
+  }
+}
+@keyframes sc-drawn {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+@keyframes sc-sign {
+  from {
+    transform: scaleY(0.6);
+    opacity: 0.4;
+  }
+  40% {
+    transform: scaleY(1.22);
+    opacity: 1;
+  }
+}
+@keyframes sc-signing {
+  from {
+    opacity: 1;
+  }
+}
+@keyframes sc-signature-in {
+  from {
+    opacity: 0;
+  }
+}
+@media (pointer: coarse), (max-width: 900px) {
+  .sc-answer-tools .sc-icon-button:before {
+    min-width: 0;
+  }
+}
+@media (pointer: coarse), (width < 700px) {
+  .sc-answer-tools .sc-icon-button,
+  .sc-think-toggle {
+    min-height: 44px;
+  }
+}
+/* No room for a sentence beside the actions: the amount leads and the rest goes under it. */
+@container conversation (width < 700px) {
+  .sc-meter-lead {
+    display: none;
+  }
+  .sc-receipt {
+    display: grid;
+    grid-template-columns: auto auto 1fr auto;
+    align-content: center;
+    gap: 0;
+  }
+  .sc-receipt .sc-meter-text {
+    display: contents;
+  }
+  .sc-receipt > strong {
+    grid-area: 1 / 1;
+    margin-right: 8px;
+  }
+  .sc-receipt .sc-meter-sum {
+    grid-area: 1 / 2;
+  }
+  .sc-receipt .sc-ribbon {
+    grid-area: 1 / 3;
+    margin-left: 10px;
+  }
+  .sc-receipt .sc-meter-note {
+    grid-area: 2 / 1 / 3 / 4;
+  }
+  .sc-receipt .sc-next {
+    grid-area: 1 / 4 / 3 / 5;
+    margin-left: 10px;
+  }
+  .sc-receipt .sc-turn-cost {
+    font-size: var(--t-4);
+    line-height: 20px;
+  }
+  .sc-receipt .sc-meter-note {
+    line-height: 18px;
+  }
+  .sc-token-count {
+    gap: 16px;
+  }
+}
+@media (width < 700px) {
+  .sc-answer-tools {
+    gap: 0 8px;
+    margin-top: 10px;
+  }
+  .sc-token-count .sc-turn-cost {
+    font-size: 25px;
+  }
+  .sc-reply-buttons .sc-icon-button {
+    width: 40px;
+  }
+  .sc-full-action {
+    display: none;
+  }
+  .sc-more-actions {
+    display: inline-flex;
+  }
+}
+@media (width < 368px) {
+  .sc-receipt .sc-ribbon {
+    display: none;
+  }
+  .sc-regenerate {
+    display: none;
+  }
+}

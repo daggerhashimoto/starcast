@@ -114,6 +114,7 @@ class UpstreamStreamEvent:
     total_tokens: Optional[int] = None
     cache_read_input_tokens: Optional[int] = None
     cache_write_input_tokens: Optional[int] = None
+    reasoning_tokens: Optional[int] = None  # part of output_tokens
 
 
 def _allow_local_upstreams() -> bool:
@@ -582,9 +583,17 @@ async def stream_openai_compat_events(
                     cache_write_raw = pt_details.get("cache_creation_tokens")
                     if cache_write_raw is None:
                         cache_write_raw = usage.get("cache_creation_input_tokens")
+                    ct_details = usage.get("completion_tokens_details")
+                    reasoning_raw = (
+                        ct_details.get("reasoning_tokens") if isinstance(ct_details, dict) else None
+                    )
                     in_tok = usage.get("prompt_tokens")
                     out_tok = usage.get("completion_tokens")
                     tot_tok = usage.get("total_tokens")
+                    # xAI's example leaves thinking out of completion_tokens and counts it only in the total.
+                    if reasoning_raw and None not in (in_tok, out_tok, tot_tok):
+                        if int(tot_tok) == int(in_tok) + int(out_tok) + int(reasoning_raw):
+                            out_tok = int(out_tok) + int(reasoning_raw)
                     yield UpstreamStreamEvent(
                         kind="usage",
                         input_tokens=int(in_tok) if in_tok is not None else None,
@@ -594,6 +603,7 @@ async def stream_openai_compat_events(
                         cache_write_input_tokens=(
                             int(cache_write_raw) if cache_write_raw is not None else 0
                         ),
+                        reasoning_tokens=int(reasoning_raw or 0),
                     )
 
                 choices = chunk.get("choices")
@@ -949,6 +959,11 @@ async def stream_openai_responses_events(
                     if isinstance(usage.get("input_tokens_details"), dict)
                     else {}
                 )
+                out_details = (
+                    usage.get("output_tokens_details")
+                    if isinstance(usage.get("output_tokens_details"), dict)
+                    else {}
+                )
                 out.append(
                     UpstreamStreamEvent(
                         kind="usage",
@@ -969,6 +984,7 @@ async def stream_openai_responses_events(
                         ),
                         cache_read_input_tokens=int(in_details.get("cached_tokens") or 0),
                         cache_write_input_tokens=int(in_details.get("cache_write_tokens") or 0),
+                        reasoning_tokens=int(out_details.get("reasoning_tokens") or 0),
                     )
                 )
             status = str(resp_obj.get("status") or ("incomplete" if ev_type == "response.incomplete" else "completed"))

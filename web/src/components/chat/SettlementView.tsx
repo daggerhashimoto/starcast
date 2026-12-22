@@ -1,17 +1,22 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { tokenMoney, XLM_TOKEN_CONTRACT_ID } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
+import { channelProof, PROOF } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import { CopyButton, Fact, TxLink } from "../Controls";
 import { Icon } from "../Icon";
 import { ChatError } from "./Composer";
+import { DisputeStory, searchFor, type Range } from "./DisputeStory";
 import { LayerTrace } from "./LayerTrace";
+import { MoneyRibbon } from "./MoneyRibbon";
 import type { Navigation } from "./navigation";
+import { countOf, ReplyHashes } from "./ReceiptParts";
 
 // docs/BENCHMARKS.md §10.4, Proof E. This example stays separate from
 // all channel state and never creates an entry in the session activity log.
 const recorded = {
   id: "13",
+  layers: 48,
   deposit: 20000000n,
   paid: 0n,
   rounds: 5,
@@ -47,9 +52,19 @@ const labels: Record<string, string> = {
   settle_channel: "Settle",
   finalize_honest: "Finalize inference",
 };
-function signed(value: number) {
-  return String(value).replace("-", "−");
-}
+/** The recording kept the layer and the number of rounds. The path between them follows from the two. */
+const path = searchFor(recorded.verdict.layerIdx, recorded.layers);
+const recordedRounds: Range[] = path.length === recorded.rounds + 1 ? path : [path[path.length - 1]];
+
+const RECORD = ["Record the reply", "The provider puts the reply’s hashes and a bond on Stellar."];
+const CLAIM = ["Start closing", "The provider claims the total you signed for."];
+const PAY = ["Split the deposit", "The contract pays the provider and returns the rest to you."];
+const FINISH = ["Finalize the record", "Nobody disputes the reply, so the provider gets its bond back."];
+const JUDGE = [
+  "Resolve the dispute",
+  "The contract narrows the model down to one layer and re-does one row of it.",
+];
+const REFUND = ["Return the deposit", "If the mismatch is proven, you get everything back."];
 
 export function SettlementView({
   chat,
@@ -60,9 +75,7 @@ export function SettlementView({
   nav: Navigation;
   example?: boolean;
 }) {
-  const [expanded, setExpanded] = useState<"rounds" | "bond" | "transactions" | null>(null);
-  const toggle = (name: NonNullable<typeof expanded>) =>
-    setExpanded(expanded === name ? null : name);
+  const [expanded, setExpanded] = useState(false);
   const state = example ? null : chat.current.settlement;
   const channel = example ? null : chat.current.channel;
   // The recorded dispute ran before the move to USDC.
@@ -85,10 +98,11 @@ export function SettlementView({
   const layer = verdict?.layerIdx ?? disputedReceipt?.tampered_layer ?? undefined;
   const row = verdict?.rowIdx ?? disputedReceipt?.tampered_row;
   const bounds = !done ? state?.dispute : undefined;
-  const rounds = example
-    ? recorded.rounds
-    : (state?.dispute?.round ??
-      state?.rounds.filter((r) => r.stepType === "challenger_select_half").length);
+  const rounds = example ? recordedRounds : (state?.history ?? []);
+  // Only a verdict names a wrong layer. A provider that never answers loses without one.
+  const proven = !!verdict?.fraudProven;
+  const missedDeadline =
+    refunded && !verdict && chat.current.transactions.some((t) => t.method === "claim_timeout");
   const transactions = example
     ? recorded.transactions
     : chat.current.transactions.filter((tx) => !!tx.txHash);
@@ -97,13 +111,10 @@ export function SettlementView({
   const isUnverifiedRelayTier =
     !example && (channel?.channelTier === "UnverifiedRelay" || result?.tier === "UnverifiedRelay");
   const steps = isUnverifiedRelayTier
-    ? ["Start relay close", "Settle channel"]
-    : [
-        "Submit inference",
-        "Start close",
-        dispute ? "Resolve dispute" : "Finalize result",
-        "Settle channel",
-      ];
+    ? [CLAIM, PAY]
+    : dispute
+      ? [RECORD, CLAIM, JUDGE, REFUND]
+      : [RECORD, CLAIM, FINISH, PAY];
   const finalized =
     state?.verdict?.fraudProven || transactions.some((t) => t.method === "finalize_honest");
   const confirmed = isUnverifiedRelayTier
@@ -119,8 +130,29 @@ export function SettlementView({
         : state?.jobId != null
           ? 1
           : 0;
-  const share = done && deposit > 0n ? Number(paid) / Number(deposit) : 0;
+  // A paid final charge is counted in token units, which are not tokens that anybody read.
+  const charged = !example && chat.current.turns.some((t) => !!t.charge?.units);
+  const share = deposit > 0n ? Number(paid) / Number(deposit) : 0;
+  const layers = example ? recorded.layers : channel?.model.numLayers || 48;
+  const relay = !!channel?.unverifiedRelay;
   const back = example ? nav.recordFrom : "stream";
+  const amount = money.meter(fullySpent ? paid : deposit - paid);
+  const unit = fullySpent ? `${money.unit} paid` : money.unit;
+  const split = (
+    <MoneyRibbon
+      share={share}
+      expected={!done}
+      paid={[
+        done ? "Provider payment" : "Metered cost",
+        `${money.meter(done ? paid : chat.spent)} ${money.unit}`,
+      ]}
+      back={[
+        done ? "Returned to wallet" : dispute ? "Return if proven" : "Expected return",
+        `${money.meter(deposit - paid)} ${money.unit}`,
+      ]}
+      note={`${example ? "The buyer’s" : "Your"} deposit was ${money.meter(deposit)} ${money.unit}. Stellar network fees are separate.`}
+    />
+  );
   return (
     <main className={`sc-page sc-settlement${done ? "" : " is-pending"}`}>
       <div className="sc-split sc-crumbs">
@@ -132,7 +164,7 @@ export function SettlementView({
           {back === "benchmarks" ? "Benchmarks" : back === "activity" ? "Activity" : "Chat"}
         </button>
         <div className="sc-row">
-          <span className="sc-stamp">{example ? "Recorded example" : "This tab"}</span>
+          {example && <span className="sc-stamp">Recorded example</span>}
           <span>
             <span className="sc-desktop-only">Channel </span>#
             {example ? recorded.id : String(channel?.channelId)}
@@ -140,269 +172,213 @@ export function SettlementView({
         </div>
       </div>
       <section className={done ? "sc-outcome is-confirmed" : "sc-outcome"}>
-        <div>
-          <div className={`sc-row sc-result-label ${paused ? "sc-gold" : "sc-mint"}`}>
-            <Icon
-              name={fullySpent ? "check" : done ? "returned" : paused ? "attention" : "loading"}
-              className={done || paused ? "" : "sc-spin"}
-            />
-            {done
-              ? refunded
-                ? "Full deposit returned"
-                : fullySpent
-                  ? "Channel settled"
-                  : "Balance returned"
-              : paused
-                ? "Settlement paused"
-                : dispute
-                  ? "Disputing the result"
-                  : "Closing the channel"}
-          </div>
-          <h1 key={done ? "confirmed" : "pending"}>
-            {done ? (
-              <>
-                {money.meter(fullySpent ? paid : deposit - paid)}{" "}
-                <small>{fullySpent ? `${money.unit} paid` : money.unit}</small>
-              </>
-            ) : paused ? (
-              "Finish closing"
-            ) : (
-              "Settlement"
-            )}
-          </h1>
-          <p role="status">
-            {done
-              ? refunded
-                ? `The contract found a mismatch at layer ${layer}, row ${row}. The provider received no payment.`
-                : fullySpent
-                  ? `Your ${state?.voucher.cumulativeTokens} tokens used the full deposit. There’s no remaining balance to return.`
-                  : `The provider was paid for ${state?.voucher.cumulativeTokens} tokens. The rest of your deposit went back to your wallet.`
-              : paused
-                ? "Keep this tab open. Resume from the last confirmed step when you’re ready."
-                : chat.status}
-          </p>
-        </div>
-        <div className="sc-money">
-          <div className="sc-transfer" aria-hidden="true">
-            {done ? (
-              <>
-                {share > 0 && <i className="sc-payment" style={{ flexGrow: share }} />}
-                {share < 1 && <i className="sc-return" style={{ flexGrow: 1 - share }} />}
-              </>
-            ) : (
-              steps.map((step, i) => (
-                <i
-                  key={step}
-                  className={
-                    i < confirmed ? "is-complete" : !paused && i === confirmed ? "is-current" : ""
-                  }
-                />
-              ))
-            )}
-          </div>
-          <dl>
-            <Fact label="Deposit">{money.meter(deposit)} {money.unit}</Fact>
-            <Fact label={done ? "Provider payment" : "Metered cost"}>
-              {money.meter(done ? paid : chat.spent)} {money.unit}
-            </Fact>
-            <Fact
-              label={done ? "Returned to wallet" : dispute ? "Return if proven" : "Expected return"}
+        <div className="sc-outcome-head">
+          <div>
+            <div className={`sc-row sc-result-label ${paused ? "sc-gold" : "sc-mint"}`}>
+              <Icon
+                name={fullySpent ? "check" : done ? "returned" : paused ? "attention" : "loading"}
+                className={done || paused ? "" : "sc-spin"}
+              />
+              {done
+                ? refunded
+                  ? "Full deposit returned"
+                  : fullySpent
+                    ? "Channel settled"
+                    : "Balance returned"
+                : paused
+                  ? "Settlement paused"
+                  : dispute
+                    ? "Disputing the result"
+                    : "Closing the channel"}
+            </div>
+            <h1
+              key={done ? "confirmed" : "pending"}
+              style={{ "--amount": amount.length, "--unit": unit.length } as CSSProperties}
             >
-              <span className="sc-mint">{money.meter(deposit - paid)} {money.unit}</span>
-            </Fact>
-          </dl>
-          <div className="sc-caption">Stellar network fees are separate.</div>
+              {done ? (
+                <>
+                  {amount} <small>{unit}</small>
+                </>
+              ) : paused ? (
+                "Finish closing"
+              ) : dispute ? (
+                "Claiming your deposit back"
+              ) : (
+                "Settling up"
+              )}
+            </h1>
+            <p role="status">
+              {done
+                ? missedDeadline
+                  ? "The provider missed its deadline to answer, so the contract ruled for you. The provider received no payment."
+                  : refunded
+                    ? `The contract found a mismatch${layer == null || row == null ? "" : ` at layer ${layer}, row ${row}`}. The provider received no payment.`
+                    : fullySpent
+                      ? `Your ${charged ? "replies" : `${state?.voucher.cumulativeTokens} tokens`} used the full deposit. There’s no remaining balance to return.`
+                      : `The provider was paid ${charged ? `${money.meter(paid)} ${money.unit}, final charge included` : `for ${state?.voucher.cumulativeTokens} tokens`}. The rest of your deposit went back to your wallet.`
+                : paused
+                  ? "Keep this tab open. Resume from the last confirmed step when you’re ready."
+                  : chat.status}
+            </p>
+          </div>
           {done && !example && (
-            <div className="sc-settled-actions sc-row">
+            <div className="sc-settled-actions">
+              <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
+                New chat <Icon name="compose" size={16} />
+              </button>
               <button className="sc-button" onClick={() => nav.show("history")}>
                 <Icon name="chats" size={16} /> Find a chat
               </button>
-              <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
-                New chat <Icon name="compose" size={16} />
+            </div>
+          )}
+          {paused && (
+            <div className="sc-settled-actions">
+              <button className="sc-primary" onClick={nav.settle}>
+                Resume settlement <Icon name="send" size={16} />
               </button>
             </div>
           )}
         </div>
+        {done && split}
       </section>
       {!example && <ChatError chat={chat} nav={nav} />}
       {!done && (
         <section className="sc-steps">
           <div className="sc-split">
-            <h2>Settlement progress</h2>
-            <span className="sc-caption">
+            <h2>{paused ? "Where it stopped" : "Keep this tab open"}</h2>
+            <span className="sc-small">
               {confirmed} of {steps.length} steps confirmed
             </span>
           </div>
           <ol>
-            {steps.map((label, i) => (
-              <li key={label} className="sc-row">
-                <Icon
-                  name={
-                    i < confirmed
-                      ? "check"
-                      : i === confirmed
-                        ? paused
-                          ? "refresh"
-                          : "loading"
-                        : "channel"
-                  }
-                  className={
-                    i < confirmed
-                      ? "sc-mint"
-                      : i === confirmed
-                        ? paused
-                          ? "sc-gold"
-                          : "sc-spin"
-                        : ""
-                  }
-                  size={17}
-                />
-                {label}
-                <span className="sc-caption">
-                  {i < confirmed
-                    ? "Confirmed"
-                    : i === confirmed
-                      ? paused
-                        ? "Retry this step"
-                        : "In progress"
-                      : "Waiting"}
-                </span>
-              </li>
-            ))}
+            {steps.map(([label, detail], i) => {
+              const stage = i < confirmed ? "is-done" : i > confirmed ? "" : paused ? "is-paused" : "is-now";
+              return (
+                <li key={label} className={stage} aria-current={i === confirmed ? "step" : undefined}>
+                  <Icon
+                    name={i < confirmed ? "check" : i > confirmed ? "channel" : paused ? "refresh" : "loading"}
+                    className={stage === "is-now" ? "sc-spin" : ""}
+                    size={18}
+                  />
+                  <div>
+                    <strong>{label}</strong>
+                    <p>{detail}</p>
+                  </div>
+                  <span>
+                    {i < confirmed
+                      ? "Confirmed"
+                      : i > confirmed
+                        ? "Waiting"
+                        : paused
+                          ? "Retry this step"
+                          : "In progress"}
+                  </span>
+                </li>
+              );
+            })}
           </ol>
-          {dispute && state?.dispute && (
-            <div className="sc-stack">
-              <LayerTrace bounds={bounds} layer={layer} count={channel?.model.numLayers ?? 48} />
-              <p className="sc-small">
-                Round {rounds} · Active range L{bounds?.lo}–L{bounds?.hi}
+          {dispute && bounds && (
+            <div className="sc-steps-search">
+              <LayerTrace
+                bounds={bounds}
+                layer={bounds.lo === bounds.hi ? layer : undefined}
+                count={layers}
+                hashes={state?.receipt.layer_hashes}
+              />
+              <p>
+                {bounds.lo === bounds.hi
+                  ? `Round ${bounds.round}. Only layer ${bounds.lo} is left.`
+                  : `Round ${bounds.round}. The mismatch is somewhere in layers ${bounds.lo} to ${bounds.hi}.`}
               </p>
             </div>
           )}
         </section>
       )}
+      {!done && split}
       {done && (
         <div className="sc-glass">
           <section className="sc-entry sc-proof">
-            <div className="sc-split">
-              <h2 className="sc-row">
-                <Icon name={dispute ? "disputedRow" : "proof"} size={20} />
+            <div className="sc-split sc-proof-head">
+              <h2>
                 {dispute
-                  ? "Dispute result"
-                  : channel?.unverifiedRelay
-                    ? "Relay commitment"
-                    : "Model trace"}
+                  ? proven
+                    ? "How the mismatch was found"
+                    : "How far the search got"
+                  : relay
+                    ? "What your last receipt holds"
+                    : "The last reply’s trace"}
               </h2>
               <span className="sc-small">
                 {example
                   ? "Qwen3 30B-A3B"
                   : channel
-                    ? channel.unverifiedRelay
-                      ? `${describeOnChainModel(channel.model, { unverifiedRelay: true, bedrockModelId: channel.bedrockModelId, region: channel.bedrockRegion }).name} · UNVERIFIED_RELAY`
-                      : `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
+                    ? describeOnChainModel(channel.model, {
+                        unverifiedRelay: relay,
+                        bedrockModelId: channel.bedrockModelId,
+                        region: channel.bedrockRegion,
+                      }).name
                     : "Qwen3"}
               </span>
             </div>
-            <div className="sc-trace-data">
-              {!channel?.unverifiedRelay && (
-                <LayerTrace layer={layer} count={channel?.model.numLayers || 48} />
-              )}
-              <dl>
-                {dispute ? (
-                  <>
-                    <Fact label="Layer / row">
+            {dispute ? (
+              <>
+                {proven && layer != null && row != null && (
+                  <dl className="sc-found">
+                    <dt>Layer / row</dt>
+                    <dd>
                       {layer} / {row}
-                    </Fact>
-                    {verdict && (
-                      <>
-                        <Fact label="Provider result">
-                          <span className="sc-gold">{signed(verdict.claimedYQ10)}</span>
-                        </Fact>
-                        <Fact label="Contract result">
-                          <span className="sc-mint">{signed(verdict.computedYQ10)}</span>
-                        </Fact>
-                      </>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <Fact label="Reply">{state?.receipt.turn_index}</Fact>
-                    <Fact label="Final voucher">
-                      #{state?.voucher.voucherSeq}
-                      {state?.voucher.voucherVersion === 2 ? " · v2 (184B)" : ""}
-                    </Fact>
-                    <Fact label="Channel tier">
-                      {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
-                    </Fact>
-                    <Fact label={channel?.unverifiedRelay ? "Verification" : "Layer hashes"}>
-                      {channel?.unverifiedRelay
-                        ? "Tier B SHA-256 (UNVERIFIED_RELAY)"
-                        : state?.receipt.layer_hashes.length}
-                    </Fact>
-                  </>
+                    </dd>
+                  </dl>
                 )}
-              </dl>
-            </div>
-            <div className="sc-proof-actions sc-split">
-              {dispute ? (
+                <DisputeStory
+                  rounds={rounds.length ? rounds : [{ lo: 0, hi: layers - 1 }]}
+                  layer={proven ? layer : undefined}
+                  row={proven ? row : undefined}
+                  count={layers}
+                  hashes={state?.receipt.layer_hashes}
+                  verdict={verdict}
+                  money={money}
+                  example={example}
+                />
+                {missedDeadline && (
+                  <p className="sc-story-note">
+                    The provider stopped answering, so the contract never checked a row.
+                  </p>
+                )}
+              </>
+            ) : (
+              state && (
                 <>
-                  <button
-                    className="sc-text-action"
-                    aria-expanded={expanded === "rounds"}
-                    onClick={() => toggle("rounds")}
-                  >
-                    {rounds} dispute rounds
-                    <Icon name="down" className="sc-next" size={13} />
-                  </button>
-                  {verdict?.fraudProven && (
-                    <button
-                      className="sc-text-action"
-                      aria-expanded={expanded === "bond"}
-                      onClick={() => toggle("bond")}
-                    >
-                      Provider bond slashed · {money.amount(verdict.slashedStakeStroops)} {money.unit}
-                      <Icon name="down" className="sc-next" size={13} />
-                    </button>
+                  {relay ? (
+                    <ReplyHashes receipt={state.receipt} />
+                  ) : (
+                    <LayerTrace count={layers} hashes={state.receipt.layer_hashes} inspect />
                   )}
-                </>
-              ) : (
-                state && (
-                  <>
+                  <div className="sc-proof-standing">
+                    <strong>
+                      {relay ? PROOF.UnverifiedRelay.label : "Settled without a dispute"}
+                    </strong>
+                    <p>
+                      {relay
+                        ? PROOF.UnverifiedRelay.detail
+                        : "This channel is closed, so its replies can no longer be challenged. The receipt still holds the hash of every layer."}
+                    </p>
+                  </div>
+                  <div className="sc-proof-actions sc-split">
                     <button
                       className="sc-text-action"
                       onClick={() => nav.inspect(state.receipt.stream_id)}
                     >
-                      Reply receipt
+                      Open the receipt
                       <Icon name="down" className="sc-next" size={13} />
                     </button>
                     <button className="sc-text-action" onClick={() => nav.show("vouchers")}>
                       View hashes
                       <Icon name="down" className="sc-next" size={13} />
                     </button>
-                  </>
-                )
-              )}
-            </div>
-            {expanded === "rounds" && (
-              <div className="sc-proof-extra">
-                <p>
-                  Each round compared a midpoint hash and narrowed the search until only layer{" "}
-                  {layer} remained. The contract checked row {row} there.
-                </p>
-                {state?.rounds.map((r, i) => (
-                  <div className="sc-tx-line" key={i}>
-                    {r.detail}
-                    <TxLink hash={r.txHash} />
                   </div>
-                ))}
-              </div>
-            )}
-            {expanded === "bond" && (
-              <div className="sc-proof-extra">
-                <p>
-                  The provider posted a separate bond for the model result. The judge applied the
-                  penalty to that bond. The {money.amount(deposit)} {money.unit} channel refund is shown above.
-                </p>
-              </div>
+                </>
+              )
             )}
           </section>
         </div>
@@ -418,8 +394,8 @@ export function SettlementView({
             ))}
             <button
               className="sc-text-action sc-phone-only"
-              aria-expanded={expanded === "transactions"}
-              onClick={() => toggle("transactions")}
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
             >
               Transactions
               <Icon name="down" className="sc-next" size={14} />
@@ -428,8 +404,8 @@ export function SettlementView({
         ) : (
           <button
             className="sc-text-action"
-            aria-expanded={expanded === "transactions"}
-            onClick={() => toggle("transactions")}
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
           >
             <Icon name="ledger" className="sc-desktop-only" />
             <span className="sc-desktop-only">Channel details and transactions</span>
@@ -437,34 +413,33 @@ export function SettlementView({
             <Icon name="down" className="sc-next" size={14} />
           </button>
         )}
-        {example ? (
+        {example && (
           <button className="sc-primary" onClick={() => nav.go("stream")}>
             Back to chat
             <Icon name="send" size={16} />
           </button>
-        ) : (
-          !done && (
-            <button className="sc-primary" disabled={chat.busy} onClick={nav.settle}>
-              {chat.busy ? "Settling…" : "Resume settlement"}
-              <Icon name="send" size={16} />
-            </button>
-          )
         )}
       </div>
-      {expanded === "transactions" && (
+      {expanded && (
         <section className="sc-breakdown">
           {state && channel && (
             <>
               <dl>
                 <Fact label="Closing voucher">
-                  #{state.voucher.voucherSeq} · {state.voucher.cumulativeTokens} tokens
+                  #{state.voucher.voucherSeq} ·{" "}
+                  {charged
+                    ? `${money.meter(state.voucher.cumulativeAmountStroops)} ${money.unit}`
+                    : countOf(state.voucher.cumulativeTokens, "token")}
                 </Fact>
-                <Fact label="Channel tier">
-                  {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
+                <Fact label="Last reply">
+                  Reply {state.receipt.turn_index} · {state.receipt.layer_hashes.length} layer hashes
+                </Fact>
+                <Fact label="Replies">
+                  {channel && PROOF[channelProof(channel)].label}
                 </Fact>
                 <Fact label="Job">
                   {isUnverifiedRelayTier
-                    ? "None (UnverifiedRelay)"
+                    ? "None"
                     : state.jobId != null
                       ? "#" + state.jobId
                       : "Pending"}

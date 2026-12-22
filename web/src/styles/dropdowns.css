@@ -1,0 +1,45 @@
+.sc-model-dropdown {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border-radius: 12px;
+  border: 1px solid #384c46;
+  background:
+    radial-gradient(ellipse at 12% -12%, #1d322d, transparent 58%),
+    linear-gradient(155deg, #121b1a, #0b1110);
+  box-shadow:
+    0 20px 58px #000b,
+    inset 0 1px #ffffff12;
+  color: var(--main);
+  padding: 6px;
+}
+.sc-model-dropdown.is-down {
+  transform-origin: top left;
+}
+.sc-model-dropdown.is-up {
+  transform-origin: bottom left;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-model-dropdown.is-down {
+    animation: sc-drop-down 0.17s var(--ease) both;
+  }
+  .sc-model-dropdown.is-up {
+    animation: sc-drop-up 0.17s var(--ease) both;
+  }
+}
+@keyframes sc-drop-down {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+}
+@keyframes sc-drop-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}

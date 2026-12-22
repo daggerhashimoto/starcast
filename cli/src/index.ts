@@ -851,6 +851,12 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
       `Budget ${formatUsdc(depositStroops)} is below the price of one token (${formatPricePerToken(pricePerTokenStroops)}).`,
     );
   }
+  // This one-shot command pays for streamed tokens only.
+  if (ch.final_charge === "required") {
+    throw new Error(
+      "Provider requires a final charge for input and thinking, which `starcast stream` does not pay. Nothing was deposited. Use `starcast proxy`.",
+    );
+  }
 
   let onchainModel: Awaited<ReturnType<StellarMppClient["getOpmlModel"]>> | null = null;
   if (!noOnchain) {
@@ -1169,6 +1175,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const validatedReceipt = validator.validateReceipt(receipt, streamId || receipt.stream_id);
   const expectedFinalTokens = validatedReceipt.expectedCumTokens;
   const expectedFinalAmount = validatedReceipt.expectedCumAmount;
+  if (validatedReceipt.finalCharge?.pay === false) {
+    log(c.yellow(`Declined the provider's final charge: ${validatedReceipt.finalCharge.reason}.`));
+  }
 
   // -------------------------------------------------------------------------
   // Step 5 — Final Settlement Voucher Binding (trace_root, response_hash)
@@ -1199,7 +1208,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
     throw new Error("Final settlement voucher was not accepted as verified final voucher.");
   }
 
-  const unspentStroops = depositStroops - BigInt(receipt.cumulative_amount_stroops);
+  const unspentStroops = depositStroops - expectedFinalAmount;
   log(`Stream ID         : ${receipt.stream_id}`);
   log(`Channel ID        : #${channelId}`);
   if (receipt.model_id) {
@@ -1213,9 +1222,9 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
         : "";
     log(`Bedrock Usage     : in=${bu.input_tokens}, out=${bu.output_tokens}, total=${bu.total_tokens}${cacheInfo}`);
   }
-  log(`Tokens Streamed   : ${c.bold(String(receipt.tokens_streamed))} tokens`);
+  log(`Tokens Streamed   : ${c.bold(String(expectedFinalTokens))} tokens`);
   log(
-    `Total Cost        : ${c.bold(formatUsdc(receipt.cumulative_amount_stroops))} | Refundable unspent: ${formatUsdcUnits(unspentStroops)} USDC`,
+    `Total Cost        : ${c.bold(formatUsdc(expectedFinalAmount))} | Refundable unspent: ${formatUsdcUnits(unspentStroops)} USDC`,
   );
   log(`Throughput        : ${receipt.elapsed_ms} ms (${receipt.tok_per_sec} tok/s)`);
   log(`Vouchers Signed   : ${voucherSeq} total (${midStreamVouchersAcked} interim + 1 final) | ${c.green("0 ledger gas per token")}`);

@@ -52,7 +52,7 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     family: "Qwen3",
     badge: "30B MoE",
     compactBadge: "30B",
-    summary: "30.5B MoE · Standard instruct",
+    summary: "Open weights · 30.5B parameters",
     listPriceStroops: 1,
     supportsPromptCaching: true,
     numLayers: 48,
@@ -68,7 +68,7 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     family: "Qwen3",
     badge: "14B Abliterated",
     compactBadge: "14B",
-    summary: "14B dense · Abliterated v2",
+    summary: "Open weights · 14B parameters · Refusals removed",
     listPriceStroops: 1,
     supportsPromptCaching: false,
     numLayers: 40,
@@ -82,16 +82,38 @@ export function findCatalogModel(slot: number): ModelPreset | undefined {
   return MODEL_CATALOG.find((m) => m.slot === slot);
 }
 
-function cleanRepoName(modelId: string): string {
-  const leaf = (modelId.split("/").pop() ?? modelId).trim();
-  return leaf
+const SPELLING: Record<string, string> = {
+  deepseek: "DeepSeek",
+  glm: "GLM",
+  gpt: "GPT",
+  minimax: "MiniMax",
+  oss: "OSS",
+};
+
+/** A model's name as its maker writes it: `claude-sonnet-4-6` -> `Claude Sonnet 4.6`. */
+export function modelName(modelId: string): string {
+  const leaf = (modelId.split("/").pop() ?? modelId)
+    .trim()
+    .replace(/^(?:[a-z]+\.)+(?=[a-z])/, "")
     .replace(/^Huihui-/i, "")
     .replace(/-Instruct-\d+$/i, "")
     .replace(/-Instruct$/i, "")
     .replace(/-AWQ$/i, "")
-    .replaceAll("-", " ")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/-v\d+:\d+$/i, "")
+    .replace(/-\d{8}$/, "");
+  return leaf
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map(
+      (word) =>
+        SPELLING[word.toLowerCase()] ??
+        (/^(?:\d+(?:\.\d+)?[bm]|[a-z]\d.*)$/i.test(word)
+          ? word.toUpperCase()
+          : word[0].toUpperCase() + word.slice(1)),
+    )
+    .join(" ")
+    .replace(/(?<= )(\d) (?=\d(?: |$))/g, "$1.")
+    .replace(/^(GPT|GLM) /, "$1-");
 }
 
 function inferCompactBadge(modelId: string, slot: number): string {
@@ -140,9 +162,9 @@ export function describeModel(params: {
   const rawId = params.modelId?.trim() || "";
   if (unverifiedRelay) {
     const modelId = rawId || `relay-slot-${params.slot}`;
-    const name = rawId ? cleanRepoName(rawId) : `Relay Model #${params.slot}`;
+    const name = rawId ? modelName(rawId) : "Relay model";
     const family = params.provider?.trim() || name.split(" ")[0] || "Relay";
-    const shortName = name.length <= 20 ? name : `${name.slice(0, 19).trim()}…`;
+    const shortName = name.length <= 22 ? name : `${name.slice(0, 21).trim()}…`;
     const providerLabel = params.provider?.trim();
     const regionLabel = params.region?.trim();
     return {
@@ -151,11 +173,9 @@ export function describeModel(params: {
       name,
       shortName,
       family,
-      badge: "UNVERIFIED_RELAY",
+      badge: "Relay",
       compactBadge: "Relay",
-      summary: [providerLabel, regionLabel, "Tier B · Unverified relay"]
-        .filter(Boolean)
-        .join(" · "),
+      summary: providerLabel ?? "Relay model",
       numLayers: Math.max(0, params.numLayers ?? 0),
       dModel: Math.max(0, params.dModel ?? 0),
       quantScheme: params.quantScheme ?? 0,
@@ -187,7 +207,7 @@ export function describeModel(params: {
     };
   }
   const modelId = rawId || `opml-slot-${params.slot}`;
-  const name = rawId ? cleanRepoName(rawId) : `Model Slot #${params.slot}`;
+  const name = rawId ? modelName(rawId) : `Model ${params.slot}`;
   const compactBadge = inferCompactBadge(modelId, params.slot);
   const family = name.split(" ")[0] || "Model";
   const shortName =
@@ -206,7 +226,7 @@ export function describeModel(params: {
     family,
     badge,
     compactBadge,
-    summary: `Slot #${params.slot} · ${numLayers} layers · d=${dModel}`,
+    summary: `${numLayers} layers`,
     numLayers,
     dModel,
     quantScheme: params.quantScheme ?? 1,

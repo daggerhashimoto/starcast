@@ -18,6 +18,14 @@ export function hasSnapshot() {
   }
 }
 
+const tabLock = (id: string) => "starcast.chat." + id;
+
+/** A tab holds a lock under its own name for as long as it is open. */
+export async function tabIsOpen(id: string) {
+  const { held = [] } = await navigator.locks.query();
+  return held.some((lock) => lock.name === tabLock(id));
+}
+
 // Browsers can copy a tab's sessionStorage into a duplicate window. Only one
 // document may use that tab's voucher sequence, even with the same wallet.
 async function ownTab() {
@@ -25,7 +33,7 @@ async function ownTab() {
   const claim = (id: string) =>
     new Promise<(() => void) | undefined>((resolve, reject) => {
       void navigator.locks
-        .request("starcast.chat." + id, { ifAvailable: true }, (lock) => {
+        .request(tabLock(id), { ifAvailable: true }, (lock) => {
           if (!lock) return resolve(undefined);
           return new Promise<void>((release) => resolve(release));
         })
@@ -192,6 +200,8 @@ function snapshot(chat: Conversation): Snapshot {
       ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
       isThinking: false,
       receipt: t.receipt && receipt(t.receipt),
+      // A later receipt is checked against the text that arrived. Without it, nothing is signed.
+      ...(t.open && protectedText(t.open.text) ? { open: undefined } : {}),
     })),
     transactions: chat.transactions,
     activityStart: chat.activityStart,

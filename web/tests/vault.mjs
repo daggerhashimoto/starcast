@@ -281,6 +281,7 @@ export function vaultFixture({ config, lib }) {
       lease.busy = true;
       const prior = lease.spent;
       const priorTokens = lease.tokens;
+      lease.price = p.price_per_token_stroops;
       return {
         lease,
         limit: Math.floor((lease.cap_stroops - prior) / p.price_per_token_stroops),
@@ -326,13 +327,21 @@ export function vaultFixture({ config, lib }) {
       });
       if (!verify(active(p.vault_id).clientPk, message, p.client_sig_hex))
         throw new Refusal(401, "invalid_voucher_signature");
+      // A final voucher may also pay the final charge the gateway offered with the receipt.
+      const final = p.trace_root_hex !== ZERO_HASH;
+      const full = lease.spent + (final ? (lease.offered ?? 0) : 0);
       if (
         p.voucher_seq <= lease.seq ||
         p.cumulative_amount_stroops <= 0 ||
-        p.cumulative_amount_stroops > lease.spent
+        p.cumulative_amount_stroops > full
       )
         throw new Refusal(400, "vault_voucher_invalid");
       lease.seq = p.voucher_seq;
+      if (p.cumulative_amount_stroops > lease.spent) {
+        lease.tokens += (full - lease.spent) / lease.price;
+        lease.spent = full;
+      }
+      if (final) lease.offered = 0;
       state.vouchers.push(p);
       return {
         ...p,
@@ -348,16 +357,18 @@ export function vaultFixture({ config, lib }) {
       const { key, address } = state.hosts[name];
       authorize(req, path, body, active(p.vault_id).clientPk);
       const lease = await leaseAt(name, p.vault_lease, p.client_ed25519_pk_hex);
+      // An offered charge stays held until its voucher arrives.
+      const kept = lease.spent + (lease.offered ?? 0);
       const message = await lib.buildVaultReleasePreimage(domain(p.vault_id), {
         provider: address,
         leaseId: BigInt(p.lease_id),
-        finalAmount: BigInt(lease.spent),
+        finalAmount: BigInt(kept),
       });
       return {
         vault_id: p.vault_id,
         provider: address,
         lease_id: p.lease_id,
-        final_amount_stroops: lease.spent,
+        final_amount_stroops: kept,
         provider_ed25519_pk_hex: keyHex(key),
         release_sig_hex: sign(key, message),
       };

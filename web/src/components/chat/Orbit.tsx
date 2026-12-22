@@ -6,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { PROOF, priceLabel } from "../../config/labels";
 import { VOUCHER_CADENCE } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
@@ -17,6 +18,7 @@ import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSectio
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
 import { shortUsdc } from "./VaultPanels";
+import { sendLight } from "./ribbonLight";
 import "../../styles/orbit.css";
 
 interface Point<Id extends string> {
@@ -51,21 +53,21 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
   const { vault } = chat;
   const channelName = channel ? "Channel #" + channel.channelId : "Payment channel";
   const interval = `Every ${turns.at(-1)?.cadence ?? VOUCHER_CADENCE} tokens`;
-  const rate = chat.rateLabel;
+  const rate = chat.price ? priceLabel(chat.price, chat.money) : chat.rateLabel;
   const model = chat.activeModel;
   return {
     model: {
-      label: chat.isRelay ? "Relay model · UNVERIFIED_RELAY" : `Language model · Slot #${model.slot}`,
+      label: chat.isRelay ? "Relay model" : "Language model",
       title: model.name,
       text: chat.isRelay
-        ? "Tier B unverified relay with SHA-256 commitments only. OPML fraud disputes are unavailable on this provider."
+        ? PROOF.UnverifiedRelay.detail
         : `Each receipt commits to the model’s ${model.numLayers} layers. You can challenge a mismatch on Stellar.`,
       facts: [
         chat.isRelay
-          ? ["Verification", "UNVERIFIED_RELAY"]
+          ? ["Replies", PROOF.UnverifiedRelay.label]
           : ["Model layers", String(model.numLayers)],
         ["Reply limit", settings.maxTokens + " tokens"],
-        ["Price per token", rate],
+        ["Price", rate],
       ],
       action: "Model and provider",
       go: () => nav.show("model"),
@@ -84,7 +86,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           facts: [
             ["Total deposit", `${chat.money.meter(chat.deposit)} ${chat.money.unit}`],
             ["Metered so far", `${chat.money.meter(chat.spent)} ${chat.money.unit}`],
-            ["Price per token", rate],
+            ["Price", rate],
           ],
           action: "Inspect channel",
           go: () => nav.show("channel"),
@@ -95,9 +97,9 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
             title: vault.ready ? `${shortUsdc(vault.balance)} USDC` : "Fund once",
             text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
             facts: [
-              ["Price per token", rate],
-              ["Active leases", String(vault.activeLeases.length)],
-              ["Gas per message", "0"],
+              ["Price", rate],
+              ["Providers holding funds", String(vault.activeLeases.length)],
+              ["Network fee per message", "None"],
             ],
             action: "Open vault",
             go: () => nav.show("vault"),
@@ -107,12 +109,12 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
             title: amount(chat.deposit) + " test USDC",
             text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
             facts: [
-              ["Price per token", rate],
+              ["Price", rate],
               [
                 "Token capacity",
                 chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
               ],
-              ["Gas per token", "0"],
+              ["Network fee per message", "None"],
             ],
             action: "Set deposit",
             go: () => nav.show("channel"),
@@ -126,7 +128,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       facts: [
         ["Signature", "Ed25519"],
         ["Signing interval", interval],
-        ["Gas per voucher", "0"],
+        ["Network fee per voucher", "None"],
       ],
       action: "View vouchers",
       go: () => nav.show("vouchers"),
@@ -436,6 +438,7 @@ export function Orbit({
     // pane hand it to the new section or to the draft.
     if (focus && id === "chat" && selected === "chat") focusDraft();
     focusAfterSwap.current = focus && id !== selected;
+    if (id !== selected) sendLight(1);
     setSelected(id);
   }
 

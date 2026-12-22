@@ -71,18 +71,58 @@ export class MppStreamRejectedError extends Error {
   readonly errorCode?: string;
   readonly promptTokens?: number;
   readonly maxModelLen?: number;
+  /** With `final_charge_unpaid`: the reply that still owes, if the relay named it. */
+  readonly unpaidStreamId?: string;
 
   constructor(
     readonly status: number,
     message: string,
-    opts?: { errorCode?: string; promptTokens?: number; maxModelLen?: number },
+    opts?: { errorCode?: string; promptTokens?: number; maxModelLen?: number; unpaidStreamId?: string },
   ) {
     super(message);
     this.name = "MppStreamRejectedError";
     this.errorCode = opts?.errorCode;
     this.promptTokens = opts?.promptTokens;
     this.maxModelLen = opts?.maxModelLen;
+    this.unpaidStreamId = opts?.unpaidStreamId;
   }
+}
+
+/** USDC units (0.0000001) per million tokens, margin included. */
+export interface MppTokenRates {
+  input_stroops_per_1m: number;
+  cache_read_stroops_per_1m: number;
+  cache_write_stroops_per_1m: number;
+  output_stroops_per_1m: number;
+}
+
+export interface MppUsageRates extends MppTokenRates {
+  /** Replaces all four rates for a request whose total input is more than `over_tokens`. */
+  long_prompt: (MppTokenRates & { over_tokens: number }) | null;
+}
+
+export type MppFinalChargeMode = "off" | "optional" | "required";
+
+/** The three input counts never overlap. */
+export interface MppFinalChargeUsage {
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  /** The part of `output_tokens` that was not streamed, as the provider reports it. */
+  hidden_thinking_tokens: number;
+}
+
+/** A relay's charge for input and hidden thinking, offered on a receipt (docs/SPEC.md). */
+export interface MppFinalCharge {
+  units: number;
+  amount_stroops: number;
+  cost_stroops: number;
+  streamed_cumulative_tokens: number;
+  streamed_cumulative_amount_stroops: number;
+  usage: MppFinalChargeUsage;
+  usage_rates: MppUsageRates;
+  long_prompt_applied: boolean;
 }
 
 export interface MppAdvertisedModel {
@@ -103,6 +143,7 @@ export interface MppAdvertisedModel {
   output_price_per_token_stroops?: number;
   verification_mode?: string;
   requires_anthropic_use_case?: boolean;
+  usage_rates?: MppUsageRates;
 }
 
 export interface MppBedrockUsage {
@@ -113,6 +154,8 @@ export interface MppBedrockUsage {
   cache_write_input_tokens?: number;
   reasoning_chunks?: number;
   redacted_reasoning_blocks?: number;
+  /** True only when the upstream provider reported these counts. */
+  metadata_usage_received?: boolean;
 }
 
 export interface MppProviderInfo {
@@ -131,6 +174,7 @@ export interface MppProviderInfo {
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
   models?: MppAdvertisedModel[];
+  final_charge?: MppFinalChargeMode;
   provider_address: string;
   channel_contract_id: string;
   opml_judge_id: string;
@@ -181,6 +225,8 @@ export interface MppChallengePayload {
   asset_code?: string;
   voucher_cadence_tokens: number;
   suggested_deposit_stroops: number;
+  final_charge?: MppFinalChargeMode;
+  usage_rates?: MppUsageRates;
 }
 
 export type PaymentTokenErrorCode = "token_mismatch" | "token_missing";
@@ -333,6 +379,8 @@ type MppStreamFunding =
       channelId: number;
       depositStroops: number;
       expectedPriorChannelTokens?: number;
+      /** The channel's key. Agreeing to a final charge on a channel takes its signature. */
+      channelKey?: Keypair;
       vaultLease?: undefined;
     }
   | {
@@ -365,6 +413,8 @@ interface MppStreamCommonParams {
   strictVouchers: boolean;
   systemPrompt?: string;
   priorVoucher?: MppPriorVoucherPayload;
+  /** Agrees to the relay's final charge at exactly these published rates. */
+  usageRates?: MppUsageRates;
   signal?: AbortSignal;
   idleTimeoutMs?: number;
 }
@@ -391,6 +441,7 @@ export interface MppMetaEvent {
   max_new_tokens: number;
   privacy_tier: string;
   simulate_fraud: boolean;
+  usage_rates?: MppUsageRates;
 }
 
 export interface MppTokenEvent {
@@ -426,6 +477,8 @@ export interface MppVoucherAckEvent extends MppLeaseHeadroom {
 export interface MppReceiptEvent extends MppLeaseHeadroom {
   stream_id: string;
   channel_id: number | null;
+  /** Set when a vault lease pays for the stream. */
+  lease_id?: number;
   turn_index?: number;
   prior_channel_tokens?: number;
   prompt_tokens?: number;
@@ -453,6 +506,8 @@ export interface MppReceiptEvent extends MppLeaseHeadroom {
   response_hash: string;
   trace_root: string;
   layer_hashes: string[];
+  /** Offered, not paid: `turn_amount_stroops` and every cumulative total already include it. */
+  final_charge?: MppFinalCharge;
   tokens_streamed: number;
   cumulative_amount_stroops: number;
   elapsed_ms: number;
@@ -568,6 +623,117 @@ export async function fetchMppInfo(providerUrl: string): Promise<MppProviderInfo
     throw new Error(`GET ${base}/api/mpp/info failed (HTTP ${resp.status}): ${text.slice(0, 300)}`);
   }
   return (await resp.json()) as MppProviderInfo;
+}
+
+/**
+ * UTF-8 bytes of the messages and tools that `streamMppInference` sends, counted as a relay counts
+ * them when it sets input aside.
+ */
+export function sentInputBytes(
+  params: Pick<MppStreamCommonParams, "prompt" | "messages" | "tools" | "systemPrompt">,
+): number {
+  const messages: unknown[] = params.messages?.length
+    ? params.messages
+    : [{ role: "user", content: params.prompt ?? "" }];
+  const system = params.systemPrompt ? [{ role: "system", content: params.systemPrompt }] : [];
+  const sent = { messages: [...system, ...messages], tools: params.tools ?? [] };
+  return Buffer.byteLength(JSON.stringify(sent), "utf8");
+}
+
+const RECEIPT_RETRY_DELAY_MS = 500;
+
+/** The receipt of a finished reply, for a stream that broke off before it arrived. Null if none. */
+export async function fetchMppReceipt(
+  providerUrl: string,
+  streamId: string,
+): Promise<MppReceiptEvent | null> {
+  const base = resolveProviderBaseUrl(providerUrl);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const resp = await fetchProviderNoRedirect(`${base}/api/mpp/receipt`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ stream_id: streamId }),
+        signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+      });
+      if (resp.ok) return (await resp.json()) as MppReceiptEvent;
+    } catch {
+      // The provider may only be briefly out of reach.
+    }
+    // The relay may still be finishing the reply.
+    if (attempt === 1) await new Promise((resolve) => setTimeout(resolve, RECEIPT_RETRY_DELAY_MS));
+  }
+  return null;
+}
+
+/** The relay's refusal over an owed charge, plus why this client cannot pay it from here. */
+export function unpayableChargeError(
+  refusal: MppStreamRejectedError,
+  advice: string,
+): MppStreamRejectedError {
+  return new MppStreamRejectedError(refusal.status, `${refusal.message} ${advice}`, {
+    errorCode: refusal.errorCode,
+    unpaidStreamId: refusal.unpaidStreamId,
+  });
+}
+
+/**
+ * `streamMppInference`, plus: a turn that agreed to a final charge and lost its stream before the
+ * receipt asks for it by stream id, so the reply is checked and paid as usual. `lost` returns null
+ * when that must not happen, e.g. after the caller cancelled. A receipt fetched like this is marked
+ * `recovered`: it may count pieces that never arrived, which `StreamTurnValidator.adoptRest` checks.
+ */
+export async function streamWithReceiptRecovery(
+  providerUrl: string,
+  params: MppStreamParams,
+  handlers: MppStreamHandlers,
+  lost: () => { streamId: string; turnTokens: number } | null,
+): Promise<Awaited<ReturnType<typeof streamMppInference>> & { recovered?: boolean }> {
+  let result: Awaited<ReturnType<typeof streamMppInference>> | null = null;
+  let failure: unknown;
+  try {
+    result = await streamMppInference(providerUrl, params, handlers);
+    if (result.receipt || result.streamError) return result;
+  } catch (err) {
+    if (err instanceof MppStreamRejectedError) throw err;
+    failure = err;
+  }
+  const want = params.usageRates ? lost() : null;
+  const receipt = want ? await fetchMppReceipt(providerUrl, want.streamId) : null;
+  if (want && receipt?.stream_id === want.streamId && (receipt.turn_tokens ?? -1) >= want.turnTokens) {
+    const headerStreamId = want.streamId;
+    return { meta: result?.meta ?? null, receipt, streamError: null, headerStreamId, recovered: true };
+  }
+  if (!result) throw failure;
+  return result;
+}
+
+/** Token events for the part of a recovered reply that never arrived, for the caller to show. */
+export function missedTokenEvents(
+  rest: { text: string; toolCalls: MppToolCallDelta[] },
+  receipt: MppReceiptEvent,
+): MppTokenEvent[] {
+  // Thinking comes before the answer, so the receipt's own split says where it ends.
+  const full = receipt.full_text;
+  const thinkEnd = receipt.think_text && full.startsWith(receipt.think_text) ? receipt.think_text.length : 0;
+  const thinking = rest.text.slice(0, Math.max(0, thinkEnd - (full.length - rest.text.length)));
+  const answer = rest.text.slice(thinking.length);
+  const pieces: Array<Pick<MppTokenEvent, "token_text" | "tool_call_delta" | "in_think">> = [
+    ...(thinking ? [{ token_text: thinking, in_think: true }] : []),
+    ...(answer ? [{ token_text: answer, in_think: false }] : []),
+    ...rest.toolCalls.map((delta) => ({ token_text: "", tool_call_delta: delta, in_think: false })),
+  ];
+  const count = receipt.turn_tokens ?? 0;
+  return pieces.map((piece) => ({
+    ...piece,
+    stream_id: receipt.stream_id,
+    seq: count,
+    turn_tokens: count,
+    cumulative_tokens: receipt.tokens_streamed,
+    cumulative_amount_stroops: receipt.cumulative_amount_stroops,
+    elapsed_ms: receipt.elapsed_ms,
+    needs_voucher: false,
+  }));
 }
 
 /**
@@ -778,6 +944,13 @@ export async function fetchMppDisputeBundle(
   return JSON.parse(text) as MppDisputeBundle;
 }
 
+/** Agreeing to a final charge on a channel takes the channel key's signature; a lease ticket is enough. */
+function agreementHeaders(params: MppStreamParams): Record<string, string> {
+  if (params.vaultLease !== undefined || params.usageRates === undefined) return {};
+  if (!params.channelKey) throw new Error("Agreeing to a final charge on a channel needs the channel key.");
+  return signChannelStatusHeaders(params.channelKey, params.channelId);
+}
+
 /**
  * Open a live `text/event-stream` SSE session against `POST /api/mpp/stream` and dispatch
  * `meta`, `token`, `voucher_ack`, `receipt`, and `error` frames incrementally.
@@ -835,6 +1008,7 @@ export async function streamMppInference(
   if (params.fraudDeltaQ10 !== undefined) body.fraud_delta_q10 = params.fraudDeltaQ10;
   if (params.systemPrompt !== undefined) body.system_prompt = params.systemPrompt;
   if (params.priorVoucher !== undefined) body.prior_voucher = params.priorVoucher;
+  if (params.usageRates !== undefined) body.usage_rates = params.usageRates;
 
   const idleTimeoutMs = params.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   const idle = new AbortController();
@@ -854,6 +1028,7 @@ export async function streamMppInference(
       headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
+        ...agreementHeaders(params),
       },
       body: JSON.stringify(body),
       signal: params.signal ? AbortSignal.any([params.signal, idle.signal]) : idle.signal,
@@ -869,6 +1044,8 @@ export async function streamMppInference(
     let promptTokens: number | undefined;
     let maxModelLen: number | undefined;
     let detailMsg: string | undefined;
+    let unpaidNote = "";
+    let unpaidStreamId: string | undefined;
     try {
       const parsed = JSON.parse(errText) as Record<string, unknown>;
       if (typeof parsed.error_code === "string") errorCode = parsed.error_code;
@@ -876,14 +1053,29 @@ export async function streamMppInference(
       if (typeof parsed.prompt_tokens === "number") promptTokens = parsed.prompt_tokens;
       if (typeof parsed.max_model_len === "number") maxModelLen = parsed.max_model_len;
       if (typeof parsed.detail === "string") detailMsg = parsed.detail;
+      if (typeof parsed.unpaid_stream_id === "string") unpaidStreamId = parsed.unpaid_stream_id;
+      if (typeof parsed.unpaid_amount_stroops === "number") {
+        // A relay names the reply only to a request that proves it holds the channel or lease.
+        const stream = unpaidStreamId
+          ? ` for stream ${unpaidStreamId}`
+          : ", for a reply it did not name. Resume the channel that ran it, or use another provider";
+        unpaidNote = ` Unpaid: ${(parsed.unpaid_amount_stroops / 10_000_000).toFixed(7)} USDC${stream}.`;
+      }
     } catch {
       // Plain text error body
     }
-    throw new MppStreamRejectedError(
-      resp.status,
-      detailMsg || `POST ${base}/api/mpp/stream failed (HTTP ${resp.status}): ${errText.slice(0, 400)}`,
-      { errorCode, promptTokens, maxModelLen },
-    );
+    const message =
+      errorCode === "final_charge_unpaid"
+        ? `${base} takes no new requests from this key until an earlier reply's final charge is paid, and nothing was signed for this one.${unpaidNote} The relay says: ${detailMsg ?? errorCode}`
+        : errorCode === "app_update_required"
+          ? `${base} only serves clients that agree to its final charge for input and thinking, and this request did not. Nothing was signed. Send it again; if it still fails, update the Starcast CLI or use another provider.`
+          : detailMsg || `POST ${base}/api/mpp/stream failed (HTTP ${resp.status}): ${errText.slice(0, 400)}`;
+    throw new MppStreamRejectedError(resp.status, message, {
+      errorCode,
+      promptTokens,
+      maxModelLen,
+      unpaidStreamId,
+    });
   }
 
   const headerStreamId = resp.headers.get("x-mpp-stream-id");

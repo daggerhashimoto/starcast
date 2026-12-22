@@ -1,0 +1,308 @@
+{
+  "comment": "Final charge math shared by ml/, cli/ and web/. See docs/SPEC.md, 'Final charge for relay replies'.",
+  "cases": [
+    {
+      "name": "sol_first_request_writes_cache",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 16384,
+      "streamed_units": 75,
+      "reported_output_tokens": 75,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 16091,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 2301,
+        "output_tokens": 75,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 425530,
+        "units_before_cap": 3794,
+        "units": 3794,
+        "amount_stroops": 417340
+      }
+    },
+    {
+      "name": "sol_hidden_thinking",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 16384,
+      "streamed_units": 40,
+      "reported_output_tokens": 3000,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 11,
+        "cache_read_tokens": 14,
+        "cache_write_tokens": 0,
+        "output_tokens": 3000,
+        "hidden_thinking_tokens": 2960
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 330258,
+        "units_before_cap": 2963,
+        "units": 2963,
+        "amount_stroops": 325930
+      }
+    },
+    {
+      "name": "sol_thinking_only_nothing_visible",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 1024,
+      "streamed_units": 0,
+      "reported_output_tokens": 1024,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 3,
+        "cache_read_tokens": 4414,
+        "cache_write_tokens": 0,
+        "output_tokens": 1024,
+        "hidden_thinking_tokens": 1024
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 117562,
+        "units_before_cap": 1069,
+        "units": 1069,
+        "amount_stroops": 117590
+      }
+    },
+    {
+      "name": "sol_long_prompt",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 4096,
+      "streamed_units": 500,
+      "reported_output_tokens": 500,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 280000,
+        "cache_read_tokens": 1000,
+        "cache_write_tokens": 0,
+        "output_tokens": 500,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": true,
+        "cost_stroops": 12404700,
+        "units_before_cap": 112270,
+        "units": 112270,
+        "amount_stroops": 12349700
+      }
+    },
+    {
+      "name": "sol_exactly_at_long_prompt_limit",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 4096,
+      "streamed_units": 500,
+      "reported_output_tokens": 500,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 272000,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 500,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 6039000,
+        "units_before_cap": 54400,
+        "units": 54400,
+        "amount_stroops": 5984000
+      }
+    },
+    {
+      "name": "sol_reported_output_clamped_to_limit",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 5,
+      "streamed_units": 5,
+      "reported_output_tokens": 16,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 20,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 5,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 990,
+        "units_before_cap": 4,
+        "units": 4,
+        "amount_stroops": 440
+      }
+    },
+    {
+      "name": "sol_charge_capped_by_lease",
+      "price_per_token_stroops": 110,
+      "max_new_tokens": 4096,
+      "streamed_units": 10,
+      "reported_output_tokens": 10,
+      "remaining_units_after_stream": 300,
+      "usage_rates": {
+        "input_stroops_per_1m": 22000000,
+        "cache_read_stroops_per_1m": 1100000,
+        "cache_write_stroops_per_1m": 27500000,
+        "output_stroops_per_1m": 110000000,
+        "long_prompt": {
+          "over_tokens": 272000,
+          "input_stroops_per_1m": 44000000,
+          "cache_read_stroops_per_1m": 2200000,
+          "cache_write_stroops_per_1m": 55000000,
+          "output_stroops_per_1m": 165000000
+        }
+      },
+      "usage": {
+        "input_tokens": 50000,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 10,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 1101100,
+        "units_before_cap": 10000,
+        "units": 300,
+        "amount_stroops": 33000
+      }
+    },
+    {
+      "name": "flash_mostly_cached_streamed_thinking",
+      "price_per_token_stroops": 7,
+      "max_new_tokens": 4096,
+      "streamed_units": 121,
+      "reported_output_tokens": 121,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 1650000,
+        "cache_read_stroops_per_1m": 33000,
+        "cache_write_stroops_per_1m": 1650000,
+        "output_stroops_per_1m": 6600000,
+        "long_prompt": null
+      },
+      "usage": {
+        "input_tokens": 200,
+        "cache_read_tokens": 18688,
+        "cache_write_tokens": 0,
+        "output_tokens": 121,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 1746,
+        "units_before_cap": 129,
+        "units": 129,
+        "amount_stroops": 903
+      }
+    },
+    {
+      "name": "flash_streamed_more_than_cost",
+      "price_per_token_stroops": 7,
+      "max_new_tokens": 4096,
+      "streamed_units": 200,
+      "reported_output_tokens": 200,
+      "remaining_units_after_stream": null,
+      "usage_rates": {
+        "input_stroops_per_1m": 1650000,
+        "cache_read_stroops_per_1m": 33000,
+        "cache_write_stroops_per_1m": 1650000,
+        "output_stroops_per_1m": 6600000,
+        "long_prompt": null
+      },
+      "usage": {
+        "input_tokens": 5,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 200,
+        "hidden_thinking_tokens": 0
+      },
+      "expect": {
+        "long_prompt_applied": false,
+        "cost_stroops": 1329,
+        "units_before_cap": 0,
+        "units": 0,
+        "amount_stroops": 0
+      }
+    }
+  ]
+}

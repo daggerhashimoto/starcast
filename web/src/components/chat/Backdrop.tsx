@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { ribbonLight, showRibbon } from "./ribbonLight";
 
 // Coordinates of the bright rim in the original 1672 × 941 glass plate.
 const rim = [
@@ -34,7 +35,11 @@ interface Mote {
   travel: number;
 }
 
-function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
+function stardust(
+  base: HTMLCanvasElement,
+  moving: HTMLCanvasElement,
+  ribbon: ReturnType<typeof ribbonLight>,
+) {
   const still = base.getContext("2d"),
     lights = moving.getContext("2d");
   if (!still || !lights) return;
@@ -46,6 +51,7 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
     paused = false,
     frame = 0,
     last = 0,
+    lastLight = 0,
     time = 0;
   const motes: Mote[] = [];
   function draw() {
@@ -126,6 +132,10 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
     draw();
   }
   function tick(now: number) {
+    if (now - lastLight >= 1000 / 60 - 1) {
+      ribbon.draw(Math.min(now - lastLight, 100) / 1000);
+      lastLight = now;
+    }
     // Sample at 30 fps, allowing for rounding on 60 Hz and 120 Hz displays.
     if (now - last >= 1000 / 30 - 1) {
       time += Math.min(now - last, 100) / 1000;
@@ -143,7 +153,7 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
       !reduce.matches &&
       !document.querySelector("dialog:modal")
     ) {
-      last = performance.now();
+      last = lastLight = performance.now();
       frame = requestAnimationFrame(tick);
     }
   }
@@ -183,15 +193,24 @@ function stardust(base: HTMLCanvasElement, moving: HTMLCanvasElement) {
 export function Backdrop({ suspended = false }: { suspended?: boolean }) {
   const base = useRef<HTMLCanvasElement>(null);
   const moving = useRef<HTMLCanvasElement>(null);
+  const glass = useRef<HTMLCanvasElement>(null);
+  const plate = useRef<HTMLImageElement>(null);
   const dust = useRef<ReturnType<typeof stardust>>(undefined);
   useEffect(() => {
-    dust.current = stardust(base.current!, moving.current!);
-    return () => dust.current?.destroy();
+    const ribbon = ribbonLight(glass.current!, plate.current!);
+    dust.current = stardust(base.current!, moving.current!, ribbon);
+    showRibbon(ribbon);
+    return () => {
+      showRibbon(undefined);
+      dust.current?.destroy();
+      ribbon.destroy();
+    };
   }, []);
   useEffect(() => dust.current?.pause(suspended), [suspended]);
   return (
     <div className="sc-rim" aria-hidden="true">
-      <img src="/starcast/arc.png" alt="" fetchPriority="high" />
+      <img ref={plate} src="/starcast/arc.png" alt="" fetchPriority="high" />
+      <canvas ref={glass} hidden />
       <canvas ref={base} className="sc-grain" />
       <canvas ref={moving} className="sc-stardust" />
       <div className="sc-glint" />

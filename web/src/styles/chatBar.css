@@ -1,0 +1,233 @@
+/* The chat's title, what it has cost, what is left, and the one action that matters now. */
+.sc-chat-bar,
+.sc-chat-heading,
+.sc-channel-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.sc-chat-bar {
+  justify-content: space-between;
+  padding-inline: clamp(14px, 2.05vw, 32px);
+  min-height: var(--bar);
+  gap: clamp(14px, 1.7vw, 26px);
+}
+.sc-chat-heading {
+  gap: 10px;
+  flex: 1;
+}
+.sc-chat-bar button,
+.sc-channel-actions button {
+  position: relative;
+}
+.sc-thread-title {
+  min-width: 0;
+  min-height: 40px;
+  color: var(--main);
+  font-size: var(--t-5);
+  font-weight: 540;
+  letter-spacing: -0.018em;
+}
+.sc-thread-title span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sc-thread-title .sc-icon {
+  color: var(--muted);
+}
+.sc-thread-title:is(:hover, :focus-visible),
+.sc-channel-key[aria-expanded="true"] .sc-bar-meter {
+  color: var(--mint);
+}
+.sc-channel-actions {
+  flex-shrink: 0;
+  gap: clamp(14px, 1.4vw, 22px);
+  color: var(--secondary);
+  font-size: var(--t-3);
+  letter-spacing: -0.012em;
+}
+.sc-channel-key {
+  gap: 8px;
+  min-width: 0;
+  min-height: 40px;
+  color: var(--muted);
+  justify-content: flex-start;
+}
+.sc-bar-meter {
+  color: var(--main);
+  font-weight: 480;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  white-space: nowrap;
+}
+.sc-bar-meter.sc-gold {
+  color: var(--warm);
+}
+.sc-bar-words,
+.sc-bar-spent {
+  color: var(--secondary);
+  font-weight: 420;
+}
+.sc-bar-spent::after,
+.sc-channel-key .sc-tier::before {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 0.72em;
+  margin-inline: 0.72em;
+  background: currentColor;
+  opacity: 0.4;
+  transform: skewX(-17deg);
+}
+/* Whether a chat can be disputed is a fact about it, not a badge to collect. */
+.sc-channel-key .sc-tier,
+.sc-channel-key .sc-tier.is-verified {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  font: inherit;
+  letter-spacing: inherit;
+}
+.sc-channel-key .sc-tier.is-verified {
+  color: var(--secondary);
+}
+.sc-channel-key .sc-tier::before {
+  margin-left: 0;
+}
+.sc-balance {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.sc-channel-actions .sc-row {
+  gap: inherit;
+  flex-shrink: 0;
+}
+.sc-channel-actions .sc-row:empty {
+  display: none;
+}
+.sc-top-up {
+  min-height: 40px;
+  font-size: inherit;
+}
+.sc-channel-actions .sc-settle {
+  min-height: 38px;
+  padding: 0 18px;
+  font-size: var(--t-3);
+  font-weight: 560;
+  color: #c9ffec;
+  border-color: #79d8b780;
+  background: linear-gradient(160deg, #1d3d33, #12261f);
+  --facet: currentColor;
+}
+.sc-channel-actions .sc-settle.sc-danger {
+  color: #2a120d;
+  border-color: #ffd2c9;
+  background: linear-gradient(175deg, #ffd0c6, #ffaca2 60%, #f1968b);
+}
+.sc-channel-actions .sc-settle:disabled {
+  color: var(--secondary);
+  border-color: var(--outline);
+  background: none;
+}
+.sc-chat-bar .sc-vault-pill {
+  font-size: var(--t-3);
+}
+/* This chat pays from its own deposit, so the offer of a vault stays in the background. */
+.sc-chat-bar.is-channel .sc-vault-pill:not(.is-warning) {
+  padding-inline: 4px;
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  color: var(--secondary);
+  font-size: var(--t-3);
+}
+@container conversation (width < 680px) {
+  .sc-bar-spent {
+    display: none;
+  }
+}
+@container conversation (width < 740px) {
+  .sc-channel-actions .sc-top-up {
+    display: none;
+  }
+}
+@container conversation (height <= 500px) {
+  .sc-chat-bar {
+    min-height: 44px;
+  }
+}
+@media (width < 700px) {
+  .sc-chat-bar {
+    padding: 0 calc(var(--gutter) - 10px);
+  }
+  .sc-chat-heading {
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .sc-thread-title {
+    font-size: var(--t-5);
+  }
+  .sc-channel-actions {
+    padding-inline: 2px;
+    gap: 10px;
+    min-height: 44px;
+  }
+  .sc-testnet {
+    min-height: 44px;
+    gap: 10px;
+  }
+  .sc-testnet:not(.sc-gold) {
+    color: var(--muted);
+  }
+  .sc-testnet::after {
+    content: "";
+    height: 14px;
+    width: 1px;
+    background: var(--outline);
+  }
+  .sc-channel-key {
+    min-height: 44px;
+    gap: 7px;
+  }
+  .sc-channel-actions .sc-row {
+    margin-left: auto;
+  }
+  .sc-channel-actions .sc-settle,
+  .sc-channel-actions .sc-settle:disabled {
+    min-height: 44px;
+    padding: 0;
+    gap: 6px;
+    color: var(--mint);
+    background: none;
+    border: 0;
+    box-shadow: none;
+  }
+  .sc-channel-actions .sc-settle:disabled {
+    color: var(--secondary);
+  }
+  .sc-channel-actions .sc-settle.sc-danger {
+    color: var(--negative);
+    background: none;
+  }
+}
+@media (width < 368px) {
+  .sc-thread-title {
+    font-size: var(--t-4);
+    gap: 5px;
+  }
+  .sc-channel-actions {
+    font-size: var(--t-2);
+    letter-spacing: -0.025em;
+    gap: 7px;
+  }
+  .sc-testnet {
+    gap: 7px;
+  }
+  .sc-channel-key {
+    gap: 5px;
+  }
+  .sc-bar-words {
+    display: none;
+  }
+}

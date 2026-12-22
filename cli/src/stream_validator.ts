@@ -4,11 +4,18 @@
  * and `starcast stream` (`index.ts`).
  */
 
-import type {
-  MppReceiptEvent,
-  MppTokenEvent,
-  MppToolCall,
-  MppToolCallDelta,
+import { isDeepStrictEqual } from "node:util";
+
+import {
+  MppStreamRejectedError,
+  type MppFinalCharge,
+  type MppFinalChargeUsage,
+  type MppReceiptEvent,
+  type MppTokenEvent,
+  type MppTokenRates,
+  type MppToolCall,
+  type MppToolCallDelta,
+  type MppUsageRates,
 } from "./mpp.js";
 import { ZERO_HASH_32_HEX, computeCanonicalResponseHash } from "./voucher.js";
 
@@ -62,6 +69,238 @@ export function receiptProblem(
     : `is for stream ${receipt.stream_id}, not ${streamId}`;
 }
 
+// ---------------------------------------------------------------------------
+// Final charge (docs/SPEC.md, "Final charge for relay replies"). All integer arithmetic.
+// ---------------------------------------------------------------------------
+
+const RATE_KEYS = [
+  "input_stroops_per_1m",
+  "cache_read_stroops_per_1m",
+  "cache_write_stroops_per_1m",
+  "output_stroops_per_1m",
+] as const;
+const CHARGE_COUNTS = [
+  "units",
+  "amount_stroops",
+  "cost_stroops",
+  "streamed_cumulative_tokens",
+  "streamed_cumulative_amount_stroops",
+] as const;
+const USAGE_COUNTS = [
+  "input_tokens",
+  "cache_read_tokens",
+  "cache_write_tokens",
+  "output_tokens",
+  "hidden_thinking_tokens",
+] as const;
+const PER_MILLION = 1_000_000n;
+/** How many more input tokens than bytes sent a relay may bill, for what providers add. */
+const INPUT_SLACK_TOKENS = 1_024n;
+/** How far a recovered receipt's piece count may exceed the bytes of its reply. */
+const RECOVERY_SLACK_BYTES = 64;
+
+/** For a non-negative `a`. */
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** Exactly the four rates and `otherKey`: a rate that cannot be read must not be agreed to. */
+function isRateTier(value: unknown, otherKey: string): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const tier = value as Record<string, unknown>;
+  return (
+    Object.keys(tier).length === RATE_KEYS.length + 1 &&
+    otherKey in tier &&
+    RATE_KEYS.every((key) => isCount(tier[key]))
+  );
+}
+
+/** Why these published rates must not be agreed to at `price` per token, or null. */
+export function usageRatesProblem(value: unknown, price: bigint): string | null {
+  if (!isRateTier(value, "long_prompt")) return "its usage_rates are missing or malformed";
+  const rates = value as unknown as MppUsageRates;
+  const long = rates.long_prompt;
+  if (long !== null && !(isRateTier(long, "over_tokens") && isCount(long.over_tokens))) {
+    return "its long-prompt rates are incomplete";
+  }
+  if (BigInt(rates.output_stroops_per_1m) > price * PER_MILLION) {
+    return "its output rate is above the price per token";
+  }
+  for (const tier of long ? [rates, long] : [rates]) {
+    if (RATE_KEYS.some((key) => tier[key] > tier.output_stroops_per_1m)) {
+      return "an input rate is above the output rate";
+    }
+  }
+  if (long && RATE_KEYS.some((key) => BigInt(long[key]) > BigInt(rates[key]) * 10n)) {
+    return "a long-prompt rate is more than 10 times its base rate";
+  }
+  return null;
+}
+
+/**
+ * The rates to send with a turn, or undefined to pay for streamed tokens only. Throws when the relay
+ * insists on a final charge that must not be agreed to.
+ */
+export function agreeUsageRates(offer: {
+  url: string;
+  isRelay: boolean;
+  /** The host's advertised `final_charge`. */
+  mode: unknown;
+  usageRates: unknown;
+  price: bigint;
+  /** Hosts already logged about, so each is mentioned once. */
+  warned: Set<string>;
+  log: (line: string) => void;
+}): MppUsageRates | undefined {
+  if (!offer.isRelay || (offer.mode !== "optional" && offer.mode !== "required")) return undefined;
+  const problem = usageRatesProblem(offer.usageRates, offer.price);
+  if (!problem) return offer.usageRates as MppUsageRates;
+  if (offer.mode === "required") {
+    throw new MppStreamRejectedError(
+      402,
+      `${offer.url} requires a final charge that cannot be agreed to: ${problem}. Nothing was signed. Use another provider.`,
+      { errorCode: "final_charge_unusable" },
+    );
+  }
+  if (!offer.warned.has(offer.url)) {
+    offer.warned.add(offer.url);
+    offer.log(`[charge] Not agreeing to the final charge of ${offer.url}: ${problem}. Paying for streamed tokens only.`);
+  }
+  return undefined;
+}
+
+function ratesFor(
+  usageRates: MppUsageRates,
+  inputTokens: bigint,
+): { rates: MppTokenRates; long: boolean } {
+  const long = usageRates.long_prompt;
+  return long && inputTokens > BigInt(long.over_tokens)
+    ? { rates: long, long: true }
+    : { rates: usageRates, long: false };
+}
+
+/** What to keep free for a request's input, and the most a reply token can then cost. */
+export interface InputReserve {
+  stroops: bigint;
+  /** Millionths of a unit per reply token. */
+  perTokenMillionths: bigint;
+}
+
+/** Without `usageRates` nothing is set aside and a token costs `price`. */
+export function inputReserve(price: bigint, usageRates?: MppUsageRates, sentBytes = 0): InputReserve {
+  const flat = price * PER_MILLION;
+  if (!usageRates) return { stroops: 0n, perTokenMillionths: flat };
+  const tokens = ceilDiv(BigInt(sentBytes), 3n);
+  const { rates } = ratesFor(usageRates, tokens);
+  const inputRate = BigInt(Math.max(rates.input_stroops_per_1m, rates.cache_write_stroops_per_1m));
+  const outputRate = BigInt(rates.output_stroops_per_1m);
+  return {
+    stroops: ceilDiv(tokens * inputRate, PER_MILLION),
+    perTokenMillionths: outputRate > flat ? outputRate : flat,
+  };
+}
+
+/** What must be free for a reply of up to `tokens`, input included. */
+export function replyBudget(reserve: InputReserve, tokens: number): bigint {
+  return reserve.stroops + ceilDiv(BigInt(tokens) * reserve.perTokenMillionths, PER_MILLION);
+}
+
+export function affordableReplyTokens(reserve: InputReserve, remaining: bigint): number {
+  if (remaining <= reserve.stroops) return 0;
+  return Number(((remaining - reserve.stroops) * PER_MILLION) / reserve.perTokenMillionths);
+}
+
+/** The charge the spec allows for this usage. */
+export function computeFinalCharge(input: {
+  usageRates: MppUsageRates;
+  usage: Omit<MppFinalChargeUsage, "hidden_thinking_tokens">;
+  pricePerTokenStroops: bigint;
+  maxNewTokens: number;
+  streamedUnits: number;
+  /** Units the lease or deposit still covers after the streamed part; null if nothing limits it. */
+  remainingUnits: bigint | null;
+}) {
+  const { usage, pricePerTokenStroops: price, remainingUnits } = input;
+  const uncached = BigInt(usage.input_tokens);
+  const cacheRead = BigInt(usage.cache_read_tokens);
+  const cacheWrite = BigInt(usage.cache_write_tokens);
+  const output = BigInt(Math.min(usage.output_tokens, input.maxNewTokens));
+  const { rates, long } = ratesFor(input.usageRates, uncached + cacheRead + cacheWrite);
+  const costStroops = ceilDiv(
+    uncached * BigInt(rates.input_stroops_per_1m) +
+      cacheRead * BigInt(rates.cache_read_stroops_per_1m) +
+      cacheWrite * BigInt(rates.cache_write_stroops_per_1m) +
+      output * BigInt(rates.output_stroops_per_1m),
+    PER_MILLION,
+  );
+  const owed = costStroops - BigInt(input.streamedUnits) * price;
+  const unitsBeforeCap = owed > 0n ? ceilDiv(owed, price) : 0n;
+  const units =
+    remainingUnits !== null && remainingUnits < unitsBeforeCap ? remainingUnits : unitsBeforeCap;
+  return { longPromptApplied: long, costStroops, unitsBeforeCap, units, amountStroops: units * price };
+}
+
+function isWellFormedCharge(value: unknown): value is MppFinalCharge {
+  const charge = value as Record<string, unknown> | null;
+  const usage = charge?.usage as Record<string, unknown> | null | undefined;
+  if (!charge || !usage) return false;
+  return (
+    CHARGE_COUNTS.every((key) => isCount(charge[key])) &&
+    USAGE_COUNTS.every((key) => isCount(usage[key])) &&
+    typeof charge.long_prompt_applied === "boolean"
+  );
+}
+
+function isToolCall(value: unknown): value is MppToolCall {
+  const call = value as Partial<MppToolCall> | null;
+  return (
+    typeof call?.id === "string" &&
+    typeof call.function?.name === "string" &&
+    typeof call.function.arguments === "string"
+  );
+}
+
+/** What checking a reply's final charge later needs. Saved before the request is sent. */
+export interface OpenCharge {
+  /** Empty until the relay names it: this is saved before the request goes out. */
+  streamId: string;
+  usageRates: MppUsageRates;
+  sentBytes: number;
+  pricePerTokenStroops: string;
+  /** `meta.max_new_tokens`. */
+  replyLimit: number;
+  priorTokens: string;
+  priorAmountStroops: string;
+  /** A checked total is signed. No other receipt counts now: only that voucher may go out again. */
+  signed?: boolean;
+}
+
+export function isOpenCharge(value: unknown): value is OpenCharge {
+  const open = value as Partial<OpenCharge> | null | undefined;
+  const decimals = [open?.pricePerTokenStroops, open?.priorTokens, open?.priorAmountStroops];
+  return (
+    typeof open?.streamId === "string" &&
+    isCount(open.sentBytes) &&
+    isCount(open.replyLimit) &&
+    decimals.every((d) => typeof d === "string" && /^\d+$/.test(d)) &&
+    BigInt(open.pricePerTokenStroops!) > 0n &&
+    usageRatesProblem(open.usageRates, BigInt(open.pricePerTokenStroops!)) === null
+  );
+}
+
+export type FinalChargeVerdict =
+  | {
+      pay: true;
+      cumTokens: bigint;
+      cumAmount: bigint;
+      /** The charge alone, and with the streamed part of the turn. */
+      amountStroops: bigint;
+      turnAmountStroops: bigint;
+      usage: MppFinalChargeUsage;
+    }
+  | { pay: false; reason: string };
+
 export interface StreamTurnValidatorOptions {
   priorTokens: bigint;
   /**
@@ -77,6 +316,11 @@ export interface StreamTurnValidatorOptions {
   weightsRoot: string;
   /** True on Tier B UNVERIFIED_RELAY providers (e.g. Amazon Bedrock). */
   isUnverifiedRelay?: boolean;
+  /**
+   * Set when the turn agreed to a relay's final charge: the agreed rates, and the bytes of messages
+   * and tools that were sent. `maxNewTokens` is the reply limit that was asked for.
+   */
+  finalCharge?: { usageRates: MppUsageRates; sentBytes: number };
 }
 
 export interface ValidatedTokenFrame {
@@ -89,12 +333,22 @@ export interface ValidatedTokenFrame {
 }
 
 export interface ValidatedReceiptResult {
+  /** Totals for what was streamed, as counted here. A final charge is never part of them. */
   expectedCumTokens: bigint;
   expectedCumAmount: bigint;
+  /** Set when the receipt carries a final charge. */
+  finalCharge?: FinalChargeVerdict;
   fullText: string;
   reconstructedToolCalls: MppToolCall[];
   finishReason: "stop" | "length" | "tool_calls";
   committedBytes: number;
+}
+
+/** What the final voucher signs: the full total only for a charge that passed every check. */
+export function voucherTotals(result: ValidatedReceiptResult): { cumTokens: bigint; cumAmount: bigint } {
+  return result.finalCharge?.pay
+    ? result.finalCharge
+    : { cumTokens: result.expectedCumTokens, cumAmount: result.expectedCumAmount };
 }
 
 /**
@@ -114,6 +368,8 @@ export class StreamTurnValidator {
   private _recentPayload = "";
   private readonly _streamedChunks: string[] = [];
   private readonly _toolCallsByIndex = new Map<number, MppToolCall>();
+  /** The count of a recovered receipt was taken over, checked by the rules for that. */
+  private _adopted = false;
 
   constructor(opts: StreamTurnValidatorOptions) {
     this.opts = opts;
@@ -370,11 +626,106 @@ export class StreamTurnValidator {
     };
   }
 
+  /**
+   * `validateReceipt` for a receipt that was fetched afterwards, which may count pieces that never
+   * arrived. They are taken over only if the whole receipt then checks out; otherwise nothing
+   * changes here. `rest` is the part of the reply that was missed, if any.
+   */
+  validateRecovered(
+    receipt: MppReceiptEvent,
+    expectedStreamId: string | null,
+    opts: { clientAborted?: boolean; replyLimit?: number } = {},
+  ): ValidatedReceiptResult & { rest: { text: string; toolCalls: MppToolCallDelta[] } | null } {
+    if (!((receipt.turn_tokens ?? 0) > this._observedTurnTokens)) {
+      return { ...this.validateReceipt(receipt, expectedStreamId, opts), rest: null };
+    }
+    const chunks = [...this._streamedChunks];
+    const calls = new Map(this._toolCallsByIndex);
+    const before = [this._observedTurnTokens, this._toolPayloadBytes] as const;
+    try {
+      const rest = this.adoptRest(receipt, opts.replyLimit);
+      if (typeof rest === "string") {
+        throw new VoucherIntegrityError(`The recovered receipt cannot be taken: ${rest}.`);
+      }
+      return { ...this.validateReceipt(receipt, expectedStreamId, opts), rest };
+    } catch (err) {
+      this._streamedChunks.splice(0, this._streamedChunks.length, ...chunks);
+      this._toolCallsByIndex.clear();
+      for (const [index, call] of calls) this._toolCallsByIndex.set(index, call);
+      [this._observedTurnTokens, this._toolPayloadBytes] = before;
+      this._adopted = false;
+      throw err;
+    }
+  }
+
+  /**
+   * Take over the pieces a receipt counts beyond those that arrived, if what did arrive is the
+   * beginning of its reply, and the count fits both the reply limit and the reply's size. Returns
+   * the missed part, or why not.
+   */
+  private adoptRest(
+    receipt: MppReceiptEvent,
+    replyLimit?: number,
+  ): { text: string; toolCalls: MppToolCallDelta[] } | string {
+    const count: unknown = receipt.turn_tokens;
+    const limit = isCount(replyLimit) ? Math.min(replyLimit, this.opts.maxNewTokens) : this.opts.maxNewTokens;
+    if (!isCount(count) || count < this._observedTurnTokens) return "it counts fewer pieces than arrived";
+    if (count > limit) return "it counts more pieces than the reply limit";
+
+    const full: unknown = receipt.full_text;
+    const calls: unknown = receipt.tool_calls ?? [];
+    if (typeof full !== "string" || !Array.isArray(calls) || calls.length > 64 || !calls.every(isToolCall)) {
+      return "it does not carry the reply";
+    }
+    const bytes = (text: string) => Buffer.byteLength(text, "utf8");
+    const toolBytes = calls.reduce((n, c) => n + bytes(c.function.name) + bytes(c.function.arguments), 0);
+    if (count > bytes(full) + toolBytes + RECOVERY_SLACK_BYTES) return "it counts more pieces than its reply holds";
+
+    const raw = this._streamedChunks.join("");
+    const arrived = stripLikeGateway(raw);
+    const begins = Array.from(this._toolCallsByIndex).every(([index, ours]) => {
+      const theirs = calls[index];
+      return (
+        theirs?.id === ours.id &&
+        theirs.function.name.startsWith(ours.function.name) &&
+        theirs.function.arguments.startsWith(ours.function.arguments)
+      );
+    });
+    if (!full.startsWith(arrived) || !begins) return "its reply does not begin with what arrived";
+
+    // Leading whitespace arrived but is not part of the gateway's stripped text.
+    const lead = arrived ? raw.indexOf(arrived) : raw.length;
+    const toolCalls: MppToolCallDelta[] = [];
+    calls.forEach((theirs, index) => {
+      const ours = this._toolCallsByIndex.get(index);
+      const name = theirs.function.name.slice(ours?.function.name.length ?? 0);
+      const args = theirs.function.arguments.slice(ours?.function.arguments.length ?? 0);
+      if (ours && !name && !args) return;
+      toolCalls.push({
+        index,
+        ...(ours ? {} : { id: theirs.id, type: "function" as const }),
+        function: { ...(name ? { name } : {}), arguments: args },
+      });
+      this._toolCallsByIndex.set(index, {
+        id: theirs.id,
+        type: "function",
+        function: { name: theirs.function.name, arguments: theirs.function.arguments },
+      });
+    });
+    const text = full.slice(raw.length - lead);
+    this._streamedChunks.splice(0, this._streamedChunks.length, full);
+    this._toolPayloadBytes = toolBytes;
+    this._observedTurnTokens = count;
+    this._adopted = true;
+    return { text, toolCalls };
+  }
+
   /** Validate the final SSE `receipt` against observed frames BEFORE signing the final voucher. */
   validateReceipt(
     receipt: MppReceiptEvent,
     activeStreamId: string | null,
-    opts: { clientAborted?: boolean } = {},
+    /** `replyLimit` is `meta.max_new_tokens`, where the relay lowered the limit asked for. */
+    opts: { clientAborted?: boolean; replyLimit?: number } = {},
   ): ValidatedReceiptResult {
     const problem = receiptProblem(receipt, activeStreamId);
     if (problem) {
@@ -385,6 +736,8 @@ export class StreamTurnValidator {
 
     const expectedCumTokens = this.opts.priorTokens + BigInt(this._observedTurnTokens);
     const expectedCumAmount = this.expectedCumulativeAmount();
+    // With a final charge the receipt's totals include it, so they are part of checking the charge.
+    const charge: unknown = receipt.final_charge ?? null;
     const cumulativeTokens = receipt.channel_cumulative_tokens ?? receipt.lease_cumulative_tokens;
     const reportedCumTokens = parseNonNegBigInt(
       cumulativeTokens ?? receipt.tokens_streamed,
@@ -411,6 +764,7 @@ export class StreamTurnValidator {
       );
     }
     if (
+      charge === null &&
       cumulativeTokens === undefined &&
       this.opts.priorTokens === 0n &&
       (!Number.isSafeInteger(receipt.tokens_streamed) ||
@@ -420,12 +774,12 @@ export class StreamTurnValidator {
         `Receipt tokens_streamed (${receipt.tokens_streamed}) does not match observed tokens (${expectedCumTokens}); refusing to sign settlement voucher.`,
       );
     }
-    if (reportedCumTokens !== expectedCumTokens) {
+    if (charge === null && reportedCumTokens !== expectedCumTokens) {
       throw new VoucherIntegrityError(
         `Receipt cumulative_tokens (${reportedCumTokens}) does not match expected (${expectedCumTokens}); refusing to sign settlement voucher.`,
       );
     }
-    if (reportedCumAmount !== expectedCumAmount) {
+    if (charge === null && reportedCumAmount !== expectedCumAmount) {
       throw new VoucherIntegrityError(
         `Receipt cumulative_amount_stroops (${reportedCumAmount}) does not match expected (${expectedCumAmount}); refusing to sign settlement voucher.`,
       );
@@ -490,7 +844,8 @@ export class StreamTurnValidator {
       this.opts.isUnverifiedRelay && (this._reasoningPayloadBytes > 0 || redactedReasoningBlocks > 0)
         ? Math.max(committedBytes, this._observedPayloadBytes)
         : committedBytes;
-    if (!this.usesUnitPricedMetering && this._observedTurnTokens > effectiveCommittedBytes + 8) {
+    const unexplained = this._observedTurnTokens > effectiveCommittedBytes + 8;
+    if (!this._adopted && !this.usesUnitPricedMetering && unexplained) {
       throw new VoucherIntegrityError(
         `Provider billed ${this._observedTurnTokens} tokens for only ${committedBytes} committed UTF-8 bytes (excess stripped whitespace); refusing to sign settlement voucher.`,
       );
@@ -527,13 +882,130 @@ export class StreamTurnValidator {
       }
     }
 
+    const replyLimit = isCount(opts.replyLimit)
+      ? Math.min(opts.replyLimit, this.opts.maxNewTokens)
+      : this.opts.maxNewTokens;
     return {
       expectedCumTokens,
       expectedCumAmount,
+      ...(charge === null
+        ? {}
+        : {
+            finalCharge: this.checkFinalCharge(
+              charge,
+              receipt,
+              { tokens: reportedCumTokens, amount: reportedCumAmount },
+              replyLimit,
+            ),
+          }),
       fullText,
       reconstructedToolCalls,
       finishReason,
       committedBytes,
     };
+  }
+
+  /**
+   * The spec's client checks. A problem with the charge is returned, never thrown, so that the
+   * streamed part is still paid for.
+   */
+  private checkFinalCharge(
+    charge: unknown,
+    receipt: MppReceiptEvent,
+    reported: { tokens: bigint; amount: bigint },
+    replyLimit: number,
+  ): FinalChargeVerdict {
+    const decline = (reason: string): FinalChargeVerdict => ({ pay: false, reason });
+    const agreed = this.opts.finalCharge;
+    if (!this.opts.isUnverifiedRelay) return decline("a verified host may not add a final charge");
+    if (!agreed) return decline("this request did not agree to a final charge");
+    if (!isWellFormedCharge(charge)) return decline("it is malformed");
+    // "For a stopped reply the buyer pays for what arrived", whatever the receipt asks.
+    if (receipt.stopped && charge.units > 0) return decline("the reply was stopped");
+    if (!isDeepStrictEqual(charge.usage_rates, agreed.usageRates)) {
+      return decline("it is priced at rates that were not agreed to");
+    }
+    const { usage, units } = charge;
+    const input =
+      BigInt(usage.input_tokens) + BigInt(usage.cache_read_tokens) + BigInt(usage.cache_write_tokens);
+    if (input > BigInt(agreed.sentBytes) + INPUT_SLACK_TOKENS) {
+      return decline("it bills more input tokens than the request could hold");
+    }
+    if (usage.output_tokens > replyLimit) return decline("it bills more output tokens than the reply limit");
+    if (usage.hidden_thinking_tokens > usage.output_tokens) {
+      return decline("it reports more hidden thinking than output");
+    }
+    const price = this.opts.pricePerTokenStroops;
+    const streamedTokens = this.opts.priorTokens + BigInt(this._observedTurnTokens);
+    const streamedAmount = this.expectedCumulativeAmount();
+    if (
+      BigInt(charge.streamed_cumulative_tokens) !== streamedTokens ||
+      BigInt(charge.streamed_cumulative_amount_stroops) !== streamedAmount
+    ) {
+      return decline("its streamed totals differ from what arrived");
+    }
+    const own = computeFinalCharge({
+      usageRates: agreed.usageRates,
+      usage,
+      pricePerTokenStroops: price,
+      maxNewTokens: replyLimit,
+      streamedUnits: this._observedTurnTokens,
+      remainingUnits: (this.opts.depositStroops - streamedAmount) / price,
+    });
+    if (charge.long_prompt_applied !== own.longPromptApplied || BigInt(charge.cost_stroops) !== own.costStroops) {
+      return decline("its cost does not match its token counts");
+    }
+    if (BigInt(units) > own.units) {
+      return decline(`it asks for ${units} units where at most ${own.units} are owed`);
+    }
+    const amountStroops = BigInt(units) * price;
+    if (BigInt(charge.amount_stroops) !== amountStroops) {
+      return decline("its amount is not its units times the price");
+    }
+    const cumTokens = streamedTokens + BigInt(units);
+    const cumAmount = streamedAmount + amountStroops;
+    const turnAmount = BigInt(this._observedTurnTokens) * price + amountStroops;
+    if (
+      reported.tokens !== cumTokens ||
+      reported.amount !== cumAmount ||
+      (receipt.turn_amount_stroops !== undefined && receipt.turn_amount_stroops !== Number(turnAmount))
+    ) {
+      return decline("the receipt's totals are not the streamed totals plus the charge");
+    }
+    return { pay: true, cumTokens, cumAmount, amountStroops, turnAmountStroops: turnAmount, usage };
+  }
+}
+
+/** A validator for a saved reply of which nothing is left here, as after a restart. */
+export function validatorForOpenCharge(
+  open: OpenCharge,
+  host: Pick<StreamTurnValidatorOptions, "depositStroops" | "modelSlot" | "weightsRoot" | "isUnverifiedRelay">,
+): StreamTurnValidator {
+  return new StreamTurnValidator({
+    ...host,
+    priorTokens: BigInt(open.priorTokens),
+    priorAmountStroops: BigInt(open.priorAmountStroops),
+    maxNewTokens: open.replyLimit,
+    pricePerTokenStroops: BigInt(open.pricePerTokenStroops),
+    finalCharge: { usageRates: open.usageRates, sentBytes: open.sentBytes },
+  });
+}
+
+/**
+ * Check the receipt of an owed charge, fetched after its reply ended early here. Returns why it
+ * cannot be taken at all, or the checked result, whose verdict says whether to pay the charge.
+ */
+export function checkOwedReceipt(
+  validator: StreamTurnValidator,
+  receipt: MppReceiptEvent,
+  open: OpenCharge,
+): ValidatedReceiptResult | string {
+  if (receipt.bait_and_switch_tampered) return "it reports a tampered reply";
+  try {
+    const checked = validator.validateRecovered(receipt, open.streamId, { replyLimit: open.replyLimit });
+    return checked.finalCharge ? checked : "it carries no final charge";
+  } catch (err) {
+    if (err instanceof VoucherIntegrityError) return err.message;
+    throw err;
   }
 }

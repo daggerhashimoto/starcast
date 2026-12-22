@@ -6,6 +6,7 @@ import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
 import { Orbit } from "./Orbit";
 import type { Navigation } from "./navigation";
+import { sendLight } from "./ribbonLight";
 import type { Departure } from "./useChatEntrance";
 
 export function Home({
@@ -98,7 +99,10 @@ export function Home({
                     <button
                       className="sc-text-action"
                       key={label}
-                      onClick={() => editor.reuse(prompt)}
+                      onClick={() => {
+                        sendLight(0.9);
+                        editor.reuse(prompt);
+                      }}
                     >
                       <Icon name="send" size={14} />
                       {label}

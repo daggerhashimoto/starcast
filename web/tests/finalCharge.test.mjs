@@ -1,0 +1,1728 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { USAGE_RATES } from "./gateway.mjs";
+import { VAULT_CONTRACT } from "./vault.mjs";
+import { approve, button, capture, dialog, fits, received, server, visit } from "./helpers.mjs";
+
+const message = (page) => page.getByRole("textbox", { name: /^Message / });
+const USAGE = {
+  input_tokens: 200,
+  cache_read_tokens: 40,
+  cache_write_tokens: 0,
+  hidden_thinking_tokens: 500,
+};
+// "Test answer" is 2 units of 2500. The usage costs 1,357,000, so 541 more units are due.
+const STREAMED = 5_000;
+const FULL = 1_357_500;
+
+/** The app on the fixture's relay, paying from a vault or, with `vault: false`, from a channel. */
+async function openRelay(
+  t,
+  {
+    vault = true,
+    mode = "optional",
+    rates = USAGE_RATES,
+    cheat,
+    usage = USAGE,
+    relay = true,
+    width,
+    height,
+    set,
+  } = {},
+) {
+  const page = await visit(t, width, height, async (context) => {
+    server.state.vault.enabled = vault;
+    server.state.bedrockUnilateralV2 = true;
+    server.state.finalCharge = mode;
+    server.state.cheat = cheat;
+    server.state.usage = { ...usage };
+    if (rates) server.state.bedrockModels[0].usage_rates = rates;
+    set?.(server.state);
+    await context.addInitScript(
+      ([key, value]) => {
+        if (!localStorage.getItem(key)) localStorage.setItem(key, value);
+      },
+      [
+        "bitsoroban_contract_config_v6",
+        JSON.stringify({
+          opmlWorkerUrl: server.origin,
+          ...(vault ? { mppVaultId: VAULT_CONTRACT, vaultCoordinatorUrl: server.origin } : {}),
+          modelEndpoints: { 4: `${server.origin}/bedrock` },
+        }),
+      ],
+    );
+    return "";
+  });
+  if (relay) await pickRelay(page);
+  return page;
+}
+
+async function pickRelay(page) {
+  await page.locator(".sc-model-trigger").click();
+  const menu = page.getByRole("menu", { name: "Choose model" });
+  await menu.getByRole("menuitemradio", { name: /Sonnet|Slot #4/i }).click();
+  await menu.waitFor({ state: "hidden" });
+  await page.getByTitle(/0\.00025 USDC \/ token/).waitFor();
+}
+
+async function ask(page, text) {
+  await message(page).fill(text);
+  await message(page).press("Enter");
+}
+/** The first message, which funds the vault or opens the channel. */
+async function start(page, text = "Hello", { vault = true } = {}) {
+  await ask(page, text);
+  if (vault) await button(dialog(page), "Fund 5 USDC & send").click();
+  else await approve(page);
+}
+async function until(check, what) {
+  for (let i = 0; i < 250; i++) {
+    if (await check()) return;
+    await delay(20);
+  }
+  assert.fail(`Timed out waiting for ${what}`);
+}
+const settled = (count) => until(() => server.state.settled.length >= count, "a final voucher");
+const outcomes = () => server.state.settled.map(({ total, amount }) => ({ total, amount }));
+const signed = (vault) =>
+  (vault ? server.state.vault.vouchers : server.state.vouchers).map(
+    (v) => v.cumulative_amount_stroops,
+  );
+const receipt = (page, turn = 1) => page.locator(".sc-receipt").nth(turn - 1);
+const bill = (page) => dialog(page).getByRole("region", { name: "Cost breakdown" });
+
+test("the charge math passes every shared vector", async () => {
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const { cases } = JSON.parse(
+    await readFile(new URL("../../ml/testdata/final-charge-vectors.json", import.meta.url), "utf8"),
+  );
+  assert.ok(cases.length >= 9);
+  for (const c of cases) {
+    const price = BigInt(c.price_per_token_stroops);
+    const rates = lib.parseUsageRates(c.usage_rates);
+    assert.ok(rates, c.name);
+    const own = lib.finalChargeFor({
+      rates,
+      price,
+      usage: { ...c.usage, output_tokens: c.reported_output_tokens },
+      maxNewTokens: c.max_new_tokens,
+      streamedUnits: c.streamed_units,
+      remainingUnits:
+        c.remaining_units_after_stream === null
+          ? undefined
+          : BigInt(c.remaining_units_after_stream),
+    });
+    assert.deepEqual(
+      {
+        long_prompt_applied: own.longPrompt,
+        cost_stroops: Number(own.cost),
+        units: Number(own.units),
+        amount_stroops: Number(own.amount),
+      },
+      (({ units_before_cap: _, ...expected }) => expected)(c.expect),
+      c.name,
+    );
+  }
+});
+
+test("rates must be complete and in proportion, and every claim in a charge is checked", async () => {
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const long = { over_tokens: 1000, ...USAGE_RATES, long_prompt: undefined };
+  delete long.long_prompt;
+  const bad = [
+    undefined,
+    null,
+    [],
+    { ...USAGE_RATES, input_stroops_per_1m: -1 },
+    { ...USAGE_RATES, input_stroops_per_1m: 1.5 },
+    { ...USAGE_RATES, input_stroops_per_1m: "500000000" },
+    { ...USAGE_RATES, output_stroops_per_1m: 2 ** 53 },
+    (({ long_prompt: _, ...rest }) => rest)(USAGE_RATES),
+    { ...USAGE_RATES, long_prompt: {} },
+    { ...USAGE_RATES, long_prompt: (({ over_tokens: _, ...rest }) => rest)(long) },
+  ];
+  for (const rates of bad)
+    assert.equal(lib.parseUsageRates(rates), undefined, JSON.stringify(rates));
+  assert.ok(lib.parseUsageRates({ ...USAGE_RATES, long_prompt: long }));
+
+  const fit = (change, price = 2500n) =>
+    lib.ratesInProportion({ ...USAGE_RATES, ...change }, price);
+  assert.equal(fit({}), true);
+  assert.equal(fit({ output_stroops_per_1m: 2_500_000_001 }), false);
+  assert.equal(fit({ cache_write_stroops_per_1m: 2_500_000_001 }), false);
+  assert.equal(fit({ long_prompt: { ...long, output_stroops_per_1m: 25_000_000_000 } }), true);
+  assert.equal(fit({ long_prompt: { ...long, output_stroops_per_1m: 25_000_000_001 } }), false);
+  assert.equal(fit({ long_prompt: { ...long, input_stroops_per_1m: 2_600_000_000 } }), false);
+
+  // 500 bytes sent: the reply was 2 units, so 1 unit at 2500 covers 13 units of input.
+  const own = {
+    relay: true,
+    rates: USAGE_RATES,
+    price: 2500n,
+    bytes: 500,
+    maxNewTokens: 100,
+    streamed: 2,
+    priorAmount: 10_000n,
+    priorTokens: 4,
+    limit: 100_000_000n,
+  };
+  const charged = (usage, units, change = {}, totals = {}) => {
+    const cost = usage.input_tokens * 500 + usage.output_tokens * 2500;
+    const amount = units * 2500;
+    return {
+      turn_amount_stroops: 5_000 + amount,
+      cumulative_amount_stroops: 15_000 + amount,
+      channel_cumulative_amount_stroops: 15_000 + amount,
+      channel_cumulative_tokens: 6 + units,
+      tokens_streamed: 6 + units,
+      ...totals,
+      final_charge: {
+        units,
+        amount_stroops: amount,
+        cost_stroops: cost,
+        streamed_cumulative_tokens: 6,
+        streamed_cumulative_amount_stroops: 15_000,
+        usage: { cache_read_tokens: 0, cache_write_tokens: 0, hidden_thinking_tokens: 0, ...usage },
+        usage_rates: { ...USAGE_RATES },
+        long_prompt_applied: false,
+        ...change,
+      },
+    };
+  };
+  const usage = { input_tokens: 1524, output_tokens: 2 };
+  // 1524 * 500 + 2 * 2500 = 767,000, less 5,000 streamed: 305 units.
+  assert.deepEqual(lib.judgeFinalCharge(charged(usage, 305), own), { pay: true, units: 305 });
+  assert.deepEqual(lib.judgeFinalCharge(charged(usage, 300), own), { pay: true, units: 300 });
+  const refused = (receipt, change = {}) => {
+    const verdict = lib.judgeFinalCharge(receipt, { ...own, ...change });
+    assert.equal(verdict.pay, false, JSON.stringify(receipt));
+    return verdict.reason;
+  };
+  assert.match(refused(charged(usage, 306)), /more than the reply cost/);
+  assert.match(refused(charged({ ...usage, input_tokens: 1525 }, 305)), /more input/);
+  assert.match(refused(charged({ ...usage, output_tokens: 101 }, 305)), /longer reply/);
+  assert.match(refused(charged({ ...usage, hidden_thinking_tokens: 3 }, 305)), /longer reply/);
+  assert.match(refused(charged(usage, 305, { cost_stroops: 767_001 })), /own calculation/);
+  assert.match(refused(charged(usage, 305, { long_prompt_applied: true })), /own calculation/);
+  assert.match(refused(charged(usage, 305, { amount_stroops: 762_501 })), /more than the reply/);
+  assert.match(refused(charged(usage, 305, { units: 305.5 })), /incomplete/);
+  assert.match(refused(charged(usage, 305, { usage: null })), /incomplete/);
+  for (const key of [
+    "turn_amount_stroops",
+    "cumulative_amount_stroops",
+    "channel_cumulative_amount_stroops",
+    "channel_cumulative_tokens",
+    "tokens_streamed",
+  ]) {
+    assert.match(refused(charged(usage, 305, {}, { [key]: 9_999_999 })), /totals/, key);
+    assert.match(refused(charged(usage, 305, {}, { [key]: "x" })), /totals/, key);
+  }
+  assert.match(refused(charged(usage, 305), { relay: false }), /verified/);
+  assert.match(refused(charged(usage, 305), { rates: undefined }), /never agreed/);
+  // Only what the lease or deposit still covers is payable.
+  assert.deepEqual(lib.judgeFinalCharge(charged(usage, 10), { ...own, limit: 40_000n }), {
+    pay: true,
+    units: 10,
+  });
+  assert.match(refused(charged(usage, 11), { limit: 40_000n }), /more than the reply/);
+
+  const lines = lib.chargeLines({
+    ...charged(usage, 305).final_charge,
+    usage: { ...charged(usage, 305).final_charge.usage, cache_write_tokens: 3 },
+    usage_rates: { ...USAGE_RATES, cache_write_stroops_per_1m: 625_000_001 },
+  });
+  assert.deepEqual(
+    lines.map((l) => [l.label.split(" (")[0], l.tokens, Number(l.amount), l.rounded]),
+    [
+      ["Visible output", 2, 5_000, false],
+      ["Hidden thinking", 0, 0, false],
+      ["Input", 1524, 762_000, false],
+      ["Cached input", 0, 0, false],
+      ["Cache storage", 3, 1_875, true],
+    ],
+  );
+});
+
+test("no charge the app accepts costs more than the maximum it showed", async () => {
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const long = { over_tokens: 1500, ...USAGE_RATES, long_prompt: undefined };
+  delete long.long_prompt;
+  for (const key of Object.keys(USAGE_RATES).filter((k) => k !== "long_prompt")) long[key] *= 2;
+  const price = 2500n;
+  for (const rates of [USAGE_RATES, { ...USAGE_RATES, long_prompt: long }])
+    for (const bytes of [10, 500, 3000])
+      for (const kind of ["input_tokens", "cache_read_tokens", "cache_write_tokens"])
+        for (const streamed of [0, 2, 100]) {
+          // Every check at its limit: as much input as the app allows, and a full-length reply.
+          const usage = {
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+            hidden_thinking_tokens: 0,
+            [kind]: bytes + 1024,
+          };
+          const { units } = lib.finalChargeFor({
+            rates,
+            price,
+            usage,
+            maxNewTokens: 100,
+            streamedUnits: streamed,
+          });
+          const paid = (BigInt(streamed) + units) * price;
+          const most = lib.mostFor(rates, bytes, 100n, price);
+          assert.ok(paid <= most, `${paid} is over ${most} (${kind}, ${bytes}, ${streamed})`);
+        }
+});
+
+test("prices and maximums count the input a relay charges for", async (t) => {
+  const page = await openRelay(t);
+  await message(page).fill("Hello");
+  const before = await page.locator(".is-cost b").innerText();
+  await message(page).press("Enter");
+  await dialog(page).getByText("$50.00 / 1M tokens").first().waitFor();
+  await dialog(page).getByText(/, \$62\.50 if cached for later/).waitFor();
+  const shown = await dialog(page).getByText("This reply costs at most").locator("..").innerText();
+  // The line under the message box and the review promise the same maximum.
+  assert.equal(before, shown.match(/[\d.]+ USDC/)[0]);
+  const maximum = Math.round(Number(shown.match(/([\d.]+) USDC/)[1]) * 1e7);
+  await button(dialog(page), "Fund 5 USDC & send").click();
+  await received(page);
+  await settled(1);
+  const { messages } = server.state.streams[0];
+  const tokens = Buffer.byteLength(JSON.stringify(messages)) + 1024;
+  // The reply limit in Settings. The lease then covered a little less.
+  const cost = tokens * 625 + 2048 * 2500;
+  assert.equal(maximum, Math.ceil(cost / 2500) * 2500);
+
+  await page.getByRole("button", { name: "Regenerate" }).first().click();
+  const extra = dialog(page).getByText("Maximum extra cost").locator("..");
+  assert.ok(Number((await extra.innerText()).match(/([\d.]+) USDC/)[1]) * 1e7 > 2048 * 2500);
+});
+
+for (const [mode, vault, prices, says] of [
+  ["optional", true, ["$50.00", "$250.00", "$5.00"], /Input, at \$50\.00 \/ 1M tokens/],
+  ["optional", false, ["$50.00", "$250.00", "$5.00"], /Input, at \$50\.00 \/ 1M tokens/],
+  ["off", true, ["$0.00", "$250.00", "$0.00"], /You pay for output tokens only/],
+])
+  test(`the prices and the model panel show what a relay charges for input (${mode}, ${vault ? "vault" : "channel"})`, async (t) => {
+    const page = await openRelay(t, { mode, vault });
+    await button(page, "Models & pricing").first().click();
+    const pane = page.getByRole("region", { name: "Models & pricing" });
+    const card = pane.getByRole("button", { pressed: true });
+    await card.getByText("$250").waitFor();
+    assert.deepEqual(await card.locator(".sc-rates b").allInnerTexts(), prices);
+    await button(page, "Chat").first().click();
+    await page.locator(".sc-model-trigger").first().click();
+    await page.getByText("Model details & endpoints").click();
+    const lead = dialog(page).getByRole("region", { name: "Selected model details" });
+    assert.match(await lead.innerText(), says);
+  });
+
+for (const [width, height] of [
+  [1440, 900],
+  [390, 844],
+]) {
+  test(`vault: an honest charge is paid and itemised, and the next reply continues from it (${width}px)`, async (t) => {
+    const page = await openRelay(t, { width, height });
+    await start(page);
+    await received(page);
+    await settled(1);
+    assert.deepEqual(server.state.streams[0].usage_rates, USAGE_RATES);
+    assert.deepEqual(server.state.signed, [false]); // Vault requests need no signed headers.
+    assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+    await receipt(page).getByText("0.13575 USDC").waitFor();
+    await receipt(page).getByText(/2 tokens \+ final charge/).waitFor();
+    // The lease has room for the input on top of the reply, and the reply limit leaves it there.
+    const [lease] = server.state.vault.leases;
+    const { messages, max_new_tokens } = server.state.streams[0];
+    const reserve = Math.ceil(Buffer.byteLength(JSON.stringify(messages)) / 3) * 625;
+    assert.equal(lease.cap_stroops, 5_000_000 + reserve);
+    assert.equal(max_new_tokens, 2000);
+
+    await receipt(page).click();
+    await dialog(page).getByText("2 streamed tokens plus a final charge").waitFor();
+    const text = await bill(page).innerText();
+    for (const part of [
+      "Visible output",
+      "2 tokens at $250.00 / 1M",
+      "Hidden thinking (reported by the provider)",
+      "500 tokens at $250.00 / 1M",
+      "200 tokens at $50.00 / 1M",
+      "Cached input",
+      "40 tokens at $5.00 / 1M",
+      "0.1250 USDC",
+      "Rounding to whole tokens",
+      "Total",
+      "0.13575 USDC",
+    ])
+      assert.ok(text.includes(part), `${part} is missing from:\n${text}`);
+    assert.ok(!text.includes("Cache storage"));
+    await fits(page);
+    await capture(page, "final-charge-paid");
+    await bill(page).getByText("Total").scrollIntoViewIfNeeded();
+    await capture(page, "final-charge-paid-total");
+    await page.keyboard.press("Escape");
+    await dialog(page).waitFor({ state: "hidden" });
+
+    await ask(page, "Again");
+    await received(page, 2);
+    await settled(2);
+    const second = server.state.streams[1];
+    assert.equal(second.vault_lease.lease_id, server.state.streams[0].vault_lease.lease_id);
+    assert.equal(second.expected_prior_lease_amount_stroops, FULL);
+    assert.deepEqual(outcomes()[1], { total: "full", amount: 2 * FULL });
+    assert.equal(server.state.owing.size, 0);
+  });
+}
+
+test("channel: a required charge is paid, and the channel total includes it", async (t) => {
+  const page = await openRelay(t, { vault: false, mode: "required" });
+  await start(page, "Hello", { vault: false });
+  await received(page);
+  await settled(1);
+  assert.deepEqual(server.state.streams[0].usage_rates, USAGE_RATES);
+  // The relay takes a channel's agreement only with the voucher key's signature.
+  assert.deepEqual(server.state.signed, [true]);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+  assert.equal(server.state.vouchers.at(-1).cumulative_tokens, FULL / 2500);
+  await receipt(page).click();
+  assert.match(await bill(page).innerText(), /500 tokens at \$250\.00 \/ 1M[\s\S]*0\.13575 USDC/);
+  await page.keyboard.press("Escape");
+  await dialog(page).waitFor({ state: "hidden" });
+
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  assert.equal(server.state.streams[1].expected_prior_channel_tokens, FULL / 2500);
+  assert.equal(server.state.streams[1].prior_voucher.cumulative_tokens, FULL / 2500);
+  assert.deepEqual(outcomes()[1], { total: "full", amount: 2 * FULL });
+
+  // Closing pays exactly what the dialog says, both final charges included.
+  await button(page, "Settle").click();
+  await dialog(page).getByText(/for every reply, final charges included/).waitFor();
+  await dialog(page).getByText("0.2715 USDC").waitFor();
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const name of ["Cancel", "Cooperative close", "Settle channel"]) {
+    const box = await button(dialog(page), name).boundingBox();
+    assert.ok(box.width > box.height, `${name} is squeezed: ${JSON.stringify(box)}`);
+    assert.ok(box.height < 56, `${name} wraps: ${JSON.stringify(box)}`);
+  }
+  await fits(page);
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText(/The provider was paid 0\.2715 USDC, final charge included\./).waitFor();
+  const claimed = await page.evaluate(async () => {
+    const { readMppChannel } = await import("/tests/ledger.mjs");
+    return String((await readMppChannel({ channelId: 81n })).channel.claimedAmountStroops);
+  });
+  assert.equal(claimed, String(2 * FULL));
+});
+
+/** The streamed total is all that was signed, the reply stays, and the host gets nothing more. */
+async function declined(page, why, { vault = true, streamed = STREAMED } = {}) {
+  await settled(1);
+  await page.locator('.sc-live[aria-busy="false"]').waitFor();
+  assert.deepEqual(outcomes(), [{ total: "streamed", amount: streamed }]);
+  assert.ok(Math.max(...signed(vault)) === streamed, String(signed(vault)));
+  await page.locator(".sc-prose").getByText("Test answer").waitFor();
+  const alert = page.getByRole("alert").filter({ hasText: "Final charge not paid" });
+  assert.match(await alert.innerText(), why);
+  assert.match(await alert.innerText(), /won’t pay this host again/);
+  const sent = signed(vault).length;
+  await ask(page, "Again");
+  await page.getByText(/Starcast declined a charge from this host/).waitFor();
+  assert.equal(server.state.streams.length, 1);
+  assert.equal(signed(vault).length, sent);
+}
+
+for (const [cheat, why] of Object.entries({
+  input: /more input than this app sent/,
+  output: /longer reply than this app asked for/,
+  rates: /other rates than the ones agreed/,
+  units: /more than the reply cost/,
+  totals: /totals don’t add up/,
+  stopped: /charge to a stopped reply/,
+})) {
+  test(`vault: a charge that cheats on ${cheat} is declined`, async (t) => {
+    const page = await openRelay(t, { cheat });
+    await start(page);
+    await declined(page, why);
+    assert.ok(server.state.charges.size, "the fixture offered a charge");
+    await receipt(page).getByText("0.0005 USDC").waitFor();
+    await receipt(page).click();
+    await dialog(page).getByText("Final charge declined").waitFor();
+    assert.equal(await bill(page).count(), 0);
+    if (cheat === "units") {
+      await capture(page, "final-charge-declined");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await fits(page);
+      await capture(page, "final-charge-declined");
+      await page.keyboard.press("Escape");
+      await dialog(page).waitFor({ state: "hidden" });
+      await capture(page, "final-charge-declined-turn");
+    }
+  });
+}
+
+for (const vault of [true, false]) {
+  test(`${vault ? "vault" : "channel"}: a charge of no units pays the streamed total and declines nothing`, async (t) => {
+    // Nothing but the two pieces that arrived, so their price covers the cost exactly.
+    const usage = {
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      hidden_thinking_tokens: 0,
+    };
+    const page = await openRelay(t, { vault, usage });
+    await start(page, "Hello", { vault });
+    await received(page);
+    await page.locator('.sc-live[aria-busy="false"]').waitFor();
+    await until(() => signed(vault).at(-1) === STREAMED, "the final voucher");
+    assert.equal(server.state.charges.size, 0);
+
+    await ask(page, "Again");
+    await received(page, 2);
+    await until(() => signed(vault).at(-1) === 2 * STREAMED, "the second final voucher");
+    const second = server.state.streams[1];
+    if (vault) assert.equal(second.expected_prior_lease_amount_stroops, STREAMED);
+    else assert.equal(second.expected_prior_channel_tokens, STREAMED / 2500);
+    assert.equal(await page.getByRole("alert").count(), 0);
+    await receipt(page).click();
+    await dialog(page).getByRole("heading", { name: "Reply receipt" }).waitFor();
+    assert.equal(await bill(page).count(), 0);
+  });
+}
+
+test("vault: a charge the request never agreed to is declined", async (t) => {
+  const page = await openRelay(t, { mode: "off", cheat: "unasked" });
+  await start(page);
+  await declined(page, /never agreed to/);
+  assert.ok(!("usage_rates" in server.state.streams[0]));
+});
+
+test("vault: a verified host can't add a charge", async (t) => {
+  const page = await openRelay(t, { relay: false, cheat: "verified" });
+  await start(page);
+  await declined(page, /this host is a verified one/, { streamed: 2_000 });
+  assert.ok(!("usage_rates" in server.state.streams[0]));
+});
+
+test("channel: a declined charge is not signed later by settlement either", async (t) => {
+  const page = await openRelay(t, { vault: false, cheat: "units" });
+  await start(page, "Hello", { vault: false });
+  await declined(page, /more than the reply cost/, { vault: false });
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText(/The provider was paid for 2 tokens\./).waitFor();
+  const claimed = await page.evaluate(async () => {
+    const { readMppChannel } = await import("/tests/ledger.mjs");
+    return String((await readMppChannel({ channelId: 81n })).channel.claimedAmountStroops);
+  });
+  assert.equal(claimed, String(STREAMED));
+  assert.equal(Math.max(...signed(false)), STREAMED);
+});
+
+test("other rates in the stream's metadata sign nothing", async (t) => {
+  const page = await openRelay(t, { cheat: "meta" });
+  await start(page);
+  await page.getByText(/Gateway changed the usage rates/).waitFor();
+  assert.equal(server.state.vault.vouchers.length, 0);
+});
+
+for (const [name, options] of Object.entries({
+  "a relay without the feature": { mode: "off", rates: null },
+  "a relay with rates out of proportion": {
+    rates: { ...USAGE_RATES, output_stroops_per_1m: 2_600_000_000 },
+  },
+})) {
+  test(`${name} gets no usage_rates and is paid as before`, async (t) => {
+    const page = await openRelay(t, options);
+    await start(page);
+    await received(page);
+    await until(() => server.state.vault.vouchers.length === 1, "the voucher");
+    await ask(page, "Again");
+    await received(page, 2);
+    await until(() => server.state.vault.vouchers.length === 2, "the second voucher");
+    for (const stream of server.state.streams) assert.ok(!("usage_rates" in stream));
+    assert.deepEqual(server.state.signed, [false, false]);
+    assert.deepEqual(signed(true), [STREAMED, 2 * STREAMED]);
+    await receipt(page).click();
+    await dialog(page).getByText("2 tokens at $250.00 / 1M tokens").waitFor();
+    assert.equal(await bill(page).count(), 0);
+  });
+}
+
+test("a host that requires a charge at unusable rates is refused before any deposit", async (t) => {
+  const page = await openRelay(t, {
+    mode: "required",
+    rates: { ...USAGE_RATES, input_stroops_per_1m: -1 },
+  });
+  await start(page);
+  await page.getByText(/requires a final charge, but its usage rates are missing/).waitFor();
+  assert.equal(server.state.streams.length, 0);
+  assert.equal(
+    await page.evaluate(async () => (await import("/tests/ledger.mjs")).transactions()),
+    0,
+  );
+});
+
+test("a lost receipt is fetched, checked and paid", async (t) => {
+  const page = await openRelay(t, { set: (s) => (s.loseReceipt = true) });
+  await start(page);
+  await received(page);
+  await settled(1);
+  assert.deepEqual(server.state.receiptRequests, ["fixture-1"]);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+});
+
+for (const [name, options, asked] of [
+  ["with no receipt to fetch", { set: (s) => (s.dropAfter = 1) }, ["fixture-1"]],
+  ["without opting in", { mode: "off", set: (s) => (s.loseReceipt = true) }, []],
+]) {
+  test(`a broken stream ${name} ends as before`, async (t) => {
+    const page = await openRelay(t, options);
+    await start(page);
+    await page.getByText("The final payment wasn’t signed.").waitFor();
+    assert.deepEqual(server.state.receiptRequests, asked);
+    assert.equal(server.state.vault.vouchers.length, 0);
+  });
+}
+
+test("a reply with nothing to show still pays its charge", async (t) => {
+  const page = await openRelay(t, { set: (s) => Object.assign(s, { reply: "", thinking: "" }) });
+  await start(page);
+  await page.getByText("No visible text. The receipt lists what the provider billed.").waitFor();
+  await settled(1);
+  // 500 hidden tokens, 200 input and 40 cached cost 1,352,000: 541 units.
+  assert.deepEqual(outcomes(), [{ total: "full", amount: 1_352_500 }]);
+  await receipt(page).click();
+  assert.match(await bill(page).innerText(), /Visible output\s*0 tokens/);
+});
+
+for (const [name, options] of [
+  ["vault", {}],
+  // The charge leaves this lease over 80% used, which would otherwise start a new one.
+  ["a nearly used up vault lease", { usage: { ...USAGE, hidden_thinking_tokens: 1800 } }],
+  ["channel", { vault: false }],
+]) {
+  test(`${name}: a lost final voucher goes again with the next message`, async (t) => {
+    const vault = options.vault ?? true;
+    const full = options.usage ? 4_607_500 : FULL;
+    const page = await openRelay(t, {
+      ...options,
+      set: (s) => options.usage && (s.vault.defaultLease = 5_000_000),
+    });
+    let lost = 0;
+    await page.route(`${server.origin}/bedrock/api/mpp/voucher`, (route) =>
+      !lost && !/"trace_root_hex":"0{64}"/.test(route.request().postData())
+        ? (lost++, route.abort())
+        : route.fallback(),
+    );
+    await start(page, "Hello", { vault });
+    await received(page);
+    await until(() => lost === 1, "the lost voucher");
+    assert.equal(server.state.owing.size, 1);
+
+    await ask(page, "Again");
+    await received(page, 2);
+    await settled(1);
+    const [first, second] = server.state.streams;
+    assert.equal(second.prior_voucher.cumulative_amount_stroops, full);
+    if (vault) {
+      assert.equal(second.vault_lease.lease_id, first.vault_lease.lease_id);
+      assert.equal(second.expected_prior_lease_amount_stroops, full);
+    } else assert.equal(second.expected_prior_channel_tokens, full / 2500);
+    assert.equal(server.state.owing.size, 0);
+    // What is left of the nearly used up lease holds only a short second reply.
+    if (!options.usage) assert.deepEqual(outcomes(), [{ total: "full", amount: 2 * full }]);
+    else assert.equal(outcomes()[0].total, "full");
+  });
+}
+
+// The relay stores the receipt and charge before the last piece, so a reply can break off and still
+// owe. These lose that piece, and as many requests for the receipt as `down`.
+const breaks = (down) => (state) => {
+  state.cutLastPiece = true;
+  state.receiptDown = down;
+  state.cadence = 1; // A voucher for each piece, so later voucher numbers are exercised.
+};
+const prose = (page, turn = 1) => page.locator(".sc-prose").nth(turn - 1);
+const idle = (page) => page.locator('.sc-live[aria-busy="false"]').waitFor();
+/** The piece that arrived is on screen, and the app has given up on the rest. */
+async function brokeOff(page) {
+  await prose(page).getByText("Test").waitFor();
+  await page.getByText("The final payment wasn’t signed.").waitFor();
+  await idle(page);
+  assert.equal(server.state.settled.length, 0);
+  assert.equal(server.state.owing.size, 1);
+}
+/** Nothing was signed above the piece that arrived, and the host gets nothing more. */
+async function unsigned(page, vault, sent) {
+  await idle(page);
+  assert.deepEqual(outcomes(), []);
+  assert.ok(Math.max(0, ...signed(vault)) <= 2_500, String(signed(vault)));
+  assert.equal(server.state.streams.length, sent);
+}
+
+for (const vault of [true, false]) {
+  const kind = vault ? "vault" : "channel";
+  test(`${kind}: a reply that lost its last piece is paid in full and shown whole`, async (t) => {
+    const page = await openRelay(t, { vault, set: breaks(0) });
+    await start(page, "Hello", { vault });
+    await received(page);
+    await settled(1);
+    assert.equal(await prose(page).innerText(), "Test answer");
+    assert.equal(server.state.receiptRequests.length, 1);
+    assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+    await receipt(page).getByText("0.13575 USDC").waitFor();
+    await ask(page, "Again");
+    await received(page, 2);
+    await settled(2);
+    assert.deepEqual(outcomes()[1], { total: "full", amount: 2 * FULL });
+    assert.equal(server.state.refused.length, 0);
+  });
+
+  for (const reload of [false, true]) {
+    const when = reload ? " before a reload" : "";
+    test(`${kind}: a reply that broke off${when} is paid before the next message goes`, async (t) => {
+      const page = await openRelay(t, { vault, set: breaks(1) });
+      await start(page, "Hello", { vault });
+      await brokeOff(page);
+      if (reload) {
+        await page.reload();
+        await prose(page).getByText("Test").waitFor();
+        await page.getByText("$250.00 / 1M tokens").first().waitFor();
+      }
+      await ask(page, "Again");
+      await received(page, 2);
+      await settled(2);
+      assert.equal(server.state.refused.length, 1, "one refusal, then one retry");
+      assert.equal(server.state.streams.length, 2);
+      assert.equal(server.state.owing.size, 0);
+      // The vault's retry runs on a new lease. The channel's counts on from the paid reply.
+      assert.deepEqual(outcomes(), [
+        { total: "full", amount: FULL },
+        { total: "full", amount: vault ? FULL : 2 * FULL },
+      ]);
+      if (!vault) {
+        assert.equal(server.state.streams[1].expected_prior_channel_tokens, FULL / 2500);
+        const numbers = server.state.vouchers.map((v) => v.voucher_seq);
+        assert.deepEqual(
+          numbers,
+          [...new Set(numbers)].sort((a, b) => a - b),
+        );
+      }
+      assert.equal(await prose(page).innerText(), "Test answer");
+      await receipt(page).click();
+      assert.match(
+        await bill(page).innerText(),
+        /500 tokens at \$250\.00 \/ 1M[\s\S]*0\.13575 USDC/,
+      );
+    });
+  }
+
+  test(`${kind}: a debt left by another chat is settled from that chat`, async (t) => {
+    const page = await openRelay(t, { vault, set: breaks(1) });
+    await start(page, "Hello", { vault });
+    await brokeOff(page);
+    await button(page, "Start new chat").click();
+    await ask(page, "Other");
+    if (!vault) await approve(page);
+    await received(page);
+    await settled(2);
+    assert.deepEqual(outcomes(), [
+      { total: "full", amount: FULL },
+      { total: "full", amount: FULL },
+    ]);
+    assert.equal(server.state.streams.length, 2);
+    await page
+      .getByRole("button", { name: /^Hello/ })
+      .first()
+      .click();
+    await prose(page).getByText("Test answer").waitFor();
+    await receipt(page).getByText("0.13575 USDC").waitFor();
+  });
+
+  test(`${kind}: a debt this tab has no record of gets no signature`, async (t) => {
+    const page = await openRelay(t, { vault, ...(vault ? { width: 390, height: 844 } : {}) });
+    await start(page, "Hello", { vault });
+    await received(page);
+    await settled(1);
+    const before = signed(vault).length;
+    server.state.strayDebt = true;
+    await ask(page, "Again");
+    await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+    await idle(page);
+    await fits(page);
+    await capture(page, `final-charge-no-record-${kind}`);
+    assert.equal(signed(vault).length, before);
+    assert.equal(server.state.streams.length, 1);
+  });
+
+  for (const [name, cheat, down] of [
+    ["counts more pieces than its text can hold, asked for at once", { inflate: 500 }, 0],
+    ["counts more pieces than its text can hold, asked for later", { inflate: 500 }, 1],
+    ["shows another reply than the one that started", { rewrite: "Other words" }, 1],
+  ]) {
+    test(`${kind}: a fetched receipt that ${name} is not signed`, async (t) => {
+      const page = await openRelay(t, {
+        vault,
+        set: (s) => Object.assign((breaks(down)(s), s), cheat),
+      });
+      await start(page, "Hello", { vault });
+      await brokeOff(page);
+      if (down) {
+        await ask(page, "Again");
+        await page.getByText(/receipt doesn’t match the reply that arrived/).waitFor();
+        await unsigned(page, vault, 1);
+      }
+      await ask(page, "Once more");
+      await page.getByText(/Starcast declined a charge from this host/).waitFor();
+      await unsigned(page, vault, 1);
+    });
+  }
+
+  test(`${kind}: a fetched receipt with another text's hash is not signed`, async (t) => {
+    const page = await openRelay(t, {
+      vault,
+      set: (s) => (breaks(0)(s), (s.wrongHash = true)),
+    });
+    await start(page, "Hello", { vault });
+    await brokeOff(page);
+    await ask(page, "Again");
+    await page.getByText(/receipt doesn’t match the reply that arrived/).waitFor();
+    await unsigned(page, vault, 1);
+  });
+
+  for (const [when, down] of [
+    ["at once", 0],
+    ["later", 1],
+  ]) {
+    test(`${kind}: a bad charge on a reply fetched ${when} is declined`, async (t) => {
+      const page = await openRelay(t, {
+        vault,
+        set: (s) => (breaks(down)(s), (s.cheat = "input")),
+      });
+      await start(page, "Hello", { vault });
+      if (down) {
+        await brokeOff(page);
+        await ask(page, "Again"); // The relay refuses it until the earlier reply is settled.
+      }
+      await settled(1);
+      await received(page);
+      assert.equal(await prose(page).innerText(), "Test answer");
+      assert.deepEqual(outcomes(), [{ total: "streamed", amount: STREAMED }]);
+      assert.equal(Math.max(...signed(vault)), STREAMED);
+      if (!down) await ask(page, "Again");
+      await page.getByText(/Starcast declined a charge from this host/).waitFor();
+      await idle(page);
+      assert.equal(server.state.streams.length, 1);
+      assert.equal(server.state.settled.length, 1);
+    });
+  }
+}
+
+// A vault outlives the tab that asked, and so does what a reply left owing.
+
+const SECRET = `S${"A".repeat(55)}`;
+const PAID_TWICE = [
+  { total: "full", amount: FULL },
+  { total: "full", amount: FULL },
+];
+
+/** Holds replies one piece short, after the relay has finished and charged. */
+function holdReplies() {
+  let release;
+  server.state.hold = new Promise((resolve) => (release = resolve));
+  return () => {
+    server.state.hold = null;
+    release();
+  };
+}
+
+/** Another tab of the same browser: it shares the vault and the voucher key, but no chats. */
+async function anotherTab(t, page) {
+  const next = await page.context().newPage();
+  next.setDefaultTimeout(6500);
+  const errors = [];
+  next.on("pageerror", (e) => errors.push(e.message));
+  t.after(() => assert.deepEqual(errors, []));
+  await next.goto(`${server.origin}/?`);
+  await message(next).waitFor();
+  await pickRelay(next);
+  return next;
+}
+
+/** What a tab of this browser can read back: local storage, and the vault rows once decrypted. */
+const saved = (page) =>
+  page.evaluate(async () => {
+    const done = (r) =>
+      new Promise((resolve, reject) => {
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+    const db = await done(indexedDB.open("starcast.chat"));
+    const store = () => db.transaction("settings").objectStore("settings");
+    const key = await done(store().get("key"));
+    const range = IDBKeyRange.bound("vault:", "vault:\uffff");
+    const [ids, rows] = await Promise.all([
+      done(store().getAllKeys(range)),
+      done(store().getAll(range)),
+    ]);
+    const vault = await Promise.all(
+      rows.map(async ({ iv, data }, i) => {
+        const additionalData = new TextEncoder().encode(ids[i]);
+        const json = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv, additionalData },
+          key,
+          data,
+        );
+        return JSON.parse(new TextDecoder().decode(json));
+      }),
+    );
+    db.close();
+    return { local: JSON.stringify(Object.entries(localStorage)), vault };
+  });
+const owedLeases = async (page) => (await saved(page)).vault.filter((row) => row.openCharge);
+
+test("a tab closed mid-reply leaves a charge that the next tab pays", async (t) => {
+  const page = await openRelay(t, { set: (s) => (s.cadence = 1) });
+  const release = holdReplies();
+  await start(page);
+  await prose(page).getByText("Test").waitFor();
+  await until(() => server.state.vault.vouchers.length === 1, "the first piece's voucher");
+  assert.equal(server.state.owing.size, 1);
+  const next = await anotherTab(t, page);
+  await page.close();
+  release();
+  await ask(next, "Again");
+  await received(next);
+  await settled(2);
+  assert.equal(server.state.refused.length, 1, "one refusal, then one retry");
+  assert.equal(server.state.streams.length, 2);
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(outcomes(), PAID_TWICE);
+  assert.equal(await prose(next).innerText(), "Test answer");
+  assert.deepEqual(await owedLeases(next), [], "dropped once paid");
+});
+
+test("a tab closed before its final voucher arrived leaves it to the next tab", async (t) => {
+  const page = await openRelay(t, {});
+  await page.route(`${server.origin}/bedrock/api/mpp/voucher`, (route) => route.abort());
+  await start(page);
+  await page.getByText("0.13575 USDC").first().waitFor();
+  await idle(page);
+  assert.equal(server.state.settled.length, 0);
+  const next = await anotherTab(t, page);
+  await page.close();
+  await ask(next, "Again");
+  await received(next);
+  await settled(2);
+  assert.deepEqual(outcomes(), PAID_TWICE);
+});
+
+test("a next tab signs no other total than the final voucher already signed", async (t) => {
+  const page = await openRelay(t, {});
+  await page.route(`${server.origin}/bedrock/api/mpp/voucher`, (route) => route.abort());
+  await start(page);
+  await page.getByText("0.13575 USDC").first().waitFor();
+  await idle(page);
+  const next = await anotherTab(t, page);
+  await page.close();
+  // The relay now serves a longer bill for the same reply, priced correctly from the same rates.
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const receipt = server.state.receipts.get("fixture-1");
+  const charge = receipt.final_charge;
+  const usage = { ...charge.usage, cache_write_tokens: charge.usage.cache_write_tokens + 500 };
+  const price = 2_500n;
+  const own = lib.finalChargeFor({
+    rates: lib.parseUsageRates(charge.usage_rates),
+    price,
+    usage,
+    maxNewTokens: usage.output_tokens,
+    streamedUnits: 2,
+  });
+  const added = Number((own.units - BigInt(charge.units)) * price);
+  assert.ok(added > 0);
+  Object.assign(charge, {
+    usage,
+    cost_stroops: Number(own.cost),
+    units: Number(own.units),
+    amount_stroops: Number(own.units * price),
+  });
+  receipt.turn_amount_stroops += added;
+  receipt.cumulative_amount_stroops += added;
+  const before = signed(true).length;
+  await ask(next, "Again");
+  await next.getByText(/has changed since it was signed/).waitFor();
+  assert.equal(signed(true).length, before);
+  assert.deepEqual(outcomes(), []);
+});
+
+test("a reply too sensitive to save is still paid after a reload", async (t) => {
+  const page = await openRelay(t, {
+    set: (s) => (breaks(1)(s), Object.assign(s, { reply: `${SECRET} done`, thinking: "" })),
+  });
+  await start(page);
+  await page.getByText("The final payment wasn’t signed.").waitFor();
+  await idle(page);
+  await page.reload();
+  await page.getByText("The final payment wasn’t signed.").waitFor();
+  await page.getByText("$250.00 / 1M tokens").first().waitFor();
+  await ask(page, "Again");
+  // The first reply stays as it broke off, so the next reply has the first receipt.
+  await received(page);
+  await settled(2);
+  assert.equal(server.state.refused.length, 1);
+  assert.equal(server.state.streams.length, 2);
+  assert.deepEqual(outcomes(), PAID_TWICE);
+});
+
+for (const [name, lie, says] of [
+  ["counts more pieces than its text can hold", { inflate: 500 }, /doesn’t match the reply/],
+  ["bills more input than was sent", { cheat: "input" }, /billed more input than this app sent/],
+]) {
+  test(`with no text to compare, a receipt that ${name} gets nothing signed`, async (t) => {
+    const page = await openRelay(t, { set: (s) => Object.assign((breaks(1)(s), s), lie) });
+    await start(page);
+    await brokeOff(page);
+    const next = await anotherTab(t, page);
+    await page.close();
+    const before = signed(true).length;
+    await ask(next, "Again");
+    await next.getByText(says).waitFor();
+    await fits(next);
+    assert.equal(signed(true).length, before);
+    assert.deepEqual(outcomes(), []);
+    await ask(next, "Once more");
+    await next.getByText(/Starcast declined a charge from this host/).waitFor();
+    assert.equal(signed(true).length, before);
+    assert.equal(server.state.streams.length, 1);
+    assert.deepEqual(await owedLeases(next), [], "dropped once declined");
+  });
+}
+
+for (const closes of [false, true]) {
+  const then = closes ? "once it closes, pays for it" : "leaves it to finish and pay";
+  test(`a second tab leaves a running reply alone, and ${then}`, async (t) => {
+    const page = await openRelay(t, { set: (s) => (s.cadence = 1) });
+    const release = holdReplies();
+    await start(page);
+    await prose(page).getByText("Test").waitFor();
+    await until(() => server.state.vault.vouchers.length === 1, "the first piece's voucher");
+    const next = await anotherTab(t, page);
+    await ask(next, "Again");
+    await next.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+    assert.equal(server.state.vault.vouchers.length, 1, "nothing signed on the running reply");
+    assert.equal(server.state.receiptRequests.length, 0);
+    assert.equal(server.state.streams.length, 1);
+    if (closes) await page.close();
+    release();
+    if (!closes) {
+      await received(page);
+      await settled(1);
+    }
+    await ask(next, "Once more");
+    await received(next);
+    await settled(2);
+    assert.deepEqual(outcomes(), PAID_TWICE);
+    assert.equal(server.state.streams.length, 2);
+  });
+}
+
+// A final voucher fixes what its reply costs, whether or not the relay took it.
+
+const NO_USAGE = { ...USAGE, input_tokens: 0, cache_read_tokens: 0, hidden_thinking_tokens: 0 };
+
+/** Refuses the first final voucher, as a relay that lost the stream would. */
+async function refuseFinalVoucher(page) {
+  let refused = false;
+  await page.route(`${server.origin}/bedrock/api/mpp/voucher`, (route) => {
+    if (refused || /^0+$/.test(route.request().postDataJSON().trace_root_hex))
+      return route.continue();
+    refused = true;
+    return route.fulfill({ status: 409, json: { detail: "Voucher refused." } });
+  });
+}
+
+for (const vault of [true, false]) {
+  for (const charged of [true, false]) {
+    const kind = vault ? "vault" : "channel";
+    const which = charged ? "its charge" : "a reply without a charge";
+    test(`${kind}: after the voucher for ${which} was refused, a longer bill is not signed`, async (t) => {
+      const page = await openRelay(t, { vault, usage: charged ? USAGE : NO_USAGE });
+      await refuseFinalVoucher(page);
+      await start(page, "Hello", { vault });
+      await idle(page);
+      server.state.usage = { ...USAGE, cache_write_tokens: 500 };
+      server.state.rebills.get("fixture-1")();
+      await ask(page, "Again");
+      await page.getByText(/has changed since it was signed/).waitFor();
+      assert.equal(server.state.streams.length, 1);
+      assert.deepEqual(outcomes(), []);
+      const most = charged ? FULL : STREAMED;
+      assert.ok(
+        signed(vault).every((amount) => amount <= most),
+        String(signed(vault)),
+      );
+    });
+  }
+}
+
+test("a next tab signs no longer bill for a reply without a charge whose voucher was refused", async (t) => {
+  const page = await openRelay(t, { usage: NO_USAGE });
+  await refuseFinalVoucher(page);
+  await start(page);
+  await idle(page);
+  server.state.usage = { ...USAGE, cache_write_tokens: 500 };
+  server.state.rebills.get("fixture-1")();
+  const next = await anotherTab(t, page);
+  await page.close();
+  const before = signed(true);
+  await ask(next, "Again");
+  await next.getByText(/has changed since it was signed/).waitFor();
+  assert.deepEqual(signed(true), before);
+});
+
+test("vault: a reply whose voucher arrived with the next request can't be billed again", async (t) => {
+  const page = await openRelay(t, {});
+  await refuseFinalVoucher(page);
+  await start(page);
+  await idle(page);
+  // This message delivers the first reply's voucher, and its own reply takes over the lease.
+  server.state.usage = NO_USAGE;
+  await ask(page, "Again");
+  await received(page, 2);
+  await idle(page);
+  assert.equal(server.state.streams.length, 2);
+  server.state.usage = { ...USAGE, cache_write_tokens: 500 };
+  server.state.rebills.get("fixture-1")();
+  const before = signed(true);
+  await ask(page, "Once more");
+  await page.getByText(/has changed since it was signed/).waitFor();
+  assert.deepEqual(signed(true), before);
+});
+
+test("a relay that gives a later reply an earlier one's id gets nothing signed for it", async (t) => {
+  const page = await openRelay(t, {});
+  await refuseFinalVoucher(page);
+  await start(page);
+  await idle(page);
+  // The next message delivers that voucher. The first reply stays marked open in the chat.
+  server.state.usage = NO_USAGE;
+  await ask(page, "Again");
+  await received(page, 2);
+  await idle(page);
+  const first = structuredClone(server.state.receipts.get("fixture-1"));
+  // The relay drops the first lease, then answers on a new one under the first reply's id.
+  server.state.vault.leases[0].final = 0;
+  server.state.reuse = "fixture-1";
+  breaks(1)(server.state);
+  // A repeated id also makes React warn about two replies with one key.
+  page.removeAllListeners("console");
+  await ask(page, "Once more");
+  await until(() => server.state.streams.length === 3, "the third reply");
+  await idle(page);
+  const { lease_id } = server.state.vault.leases[1];
+  server.state.receipts.set("fixture-1", { ...first, lease_id });
+  server.state.owing.set(server.state.streams[0].client_ed25519_pk_hex, {
+    stream_id: "fixture-1",
+    full: FULL,
+    amount: FULL,
+  });
+  const posted = [];
+  page.on("request", (r) => r.url().endsWith("/api/mpp/voucher") && posted.push(r));
+  await ask(page, "And again");
+  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  assert.equal(posted.length, 0);
+});
+
+test("a tab that loaded early doesn't write its old copy over another tab's lease", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  const early = await anotherTab(t, page);
+  await early.getByRole("button", { name: /^Vault · / }).click();
+  const drawer = dialog(early);
+  await drawer.getByRole("button", { name: /^Withdraw \d/ }).waitFor();
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  const lease = async () => (await saved(page)).vault.find((row) => row.seq);
+  const paid = await lease();
+  await drawer.getByRole("button", { name: /^Withdraw \d/ }).click();
+  // This tab's copy of the fake chain has no such vault, so the withdrawal stops short. It has
+  // released the leases by then, which is when it would write them.
+  await until(() => server.state.vault.withdrawals.length === 1, "the withdrawal ticket");
+  await delay(500);
+  const after = await lease();
+  assert.deepEqual([after.seq, after.spent], [paid.seq, paid.spent]);
+});
+
+test("a closed tab's lease is taken as it now stands, not as it was first read", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  const next = await anotherTab(t, page);
+  // The first tab's request waits on its way out. Its numbers are saved already.
+  let go;
+  const out = new Promise((resolve) => (go = resolve));
+  await page.route(STREAM(), async (route) => {
+    await out;
+    await route.continue();
+  });
+  await ask(page, "Waiting");
+  await until(async () => (await askedLeases(next)).length, "the saved request");
+  const [{ leaseId }] = await askedLeases(next);
+  // The relay tells the second tab that this reply is owed, and is slow to say which lease it was.
+  const key = server.state.streams[0].client_ed25519_pk_hex;
+  server.state.owing.set(key, { stream_id: "fixture-2", full: 9 * FULL, amount: FULL });
+  let answer;
+  const slow = new Promise((resolve) => (answer = resolve));
+  let asked = 0;
+  await next.route(`${server.origin}/bedrock/api/mpp/receipt`, async (route) => {
+    asked++;
+    await slow;
+    await route.continue();
+  });
+  const posted = [];
+  next.on("request", (r) => r.url().endsWith("/api/mpp/voucher") && posted.push(r));
+  await ask(next, "Again");
+  await until(() => asked, "the receipt request");
+  // Meanwhile the first tab's reply finishes, is paid, and the tab closes.
+  server.state.owing.clear();
+  go();
+  await settled(2);
+  await until(
+    async () =>
+      !(await saved(next)).vault.some(
+        (row) => row.leaseId?.$integer === leaseId.$integer && (row.openCharge || row.asked),
+      ),
+    "the first tab's last save",
+  );
+  await page.close();
+  answer();
+  await next.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  assert.equal(posted.length, 0);
+});
+
+test("a reply this app turned down at its start leaves nothing to pay", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  server.state.cheat = "meta";
+  await ask(page, "Again");
+  await page.getByText(/Gateway changed the usage rates/).waitFor();
+  await idle(page);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request that never arrived doesn't get the next one judged by its numbers", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await page.route(STREAM(), (route) => route.abort(), { times: 1 });
+  await lost(page, "Hi");
+  // The relay runs and charges a far longer one, and its response is lost.
+  server.state.usage = { ...USAGE, input_tokens: 4000 };
+  await loseResponses(page);
+  await lost(page, "A much longer message. ".repeat(170));
+  // Both went out on the lease that already had a reply, so only the first's numbers are saved.
+  assert.equal(
+    server.state.streams[1].vault_lease.lease_id,
+    server.state.streams[0].vault_lease.lease_id,
+  );
+  const before = signed(true);
+  await ask(page, "Again");
+  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  assert.deepEqual(signed(true), before);
+});
+
+// The numbers are saved before the request goes out: its response can be lost after the relay ran it.
+
+const STREAM = () => `${server.origin}/bedrock/api/mpp/stream`;
+const askedLeases = async (page) => (await saved(page)).vault.filter((row) => row.asked);
+
+/** The relay gets the next replies' requests, and nothing of its answers arrives. */
+async function loseResponses(page, count = 1) {
+  await page.route(STREAM(), async (route) => {
+    if (!count || !route.request().postDataJSON().vault_lease) return route.continue();
+    count--;
+    await route.fetch();
+    await route.abort();
+  });
+}
+async function lost(page, text) {
+  await ask(page, text);
+  await page.getByText(/Connection failed/).waitFor();
+}
+/** One reply paid for, so that the vault is funded and the next request is a plain one. */
+async function funded(page) {
+  await start(page);
+  await received(page);
+  await settled(1);
+}
+
+test("a reply whose response was lost before it began is paid before the next message", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await loseResponses(page);
+  await lost(page, "Lost on the way");
+  assert.equal(server.state.owing.size, 1);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(3);
+  assert.equal(server.state.refused.length, 1, "one refusal, then one retry");
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(
+    outcomes().map((o) => o.total),
+    ["full", "full", "full"],
+  );
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+/** The relay gets the next request twice, as when a browser sends it again on a new connection. */
+const resend = (page) =>
+  page.route(
+    STREAM(),
+    async (route) => {
+      await route.fetch();
+      await route.continue();
+    },
+    { times: 1 },
+  );
+
+test("a request the browser sent twice pays for the copy whose response was lost", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await resend(page);
+  await ask(page, "Sent twice");
+  await received(page, 2);
+  await settled(3);
+  assert.deepEqual(server.state.refused, ["final_charge_unpaid"]);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request sent twice is paid with the next message if its receipt can't be read at first", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await resend(page);
+  const receipts = `${server.origin}/bedrock/api/mpp/receipt`;
+  await page.route(receipts, (route) => route.abort());
+  await ask(page, "Sent twice");
+  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  await idle(page);
+  await page.unroute(receipts);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(3);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request refused over another reply leaves nothing saved once that reply is settled", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  // Refused over that reply, which the app pays. The second try is refused for another reason.
+  let asks = 0;
+  await page.route(STREAM(), (route) =>
+    ++asks === 2
+      ? route.fulfill({ status: 503, json: { detail: "The relay is busy." } })
+      : route.continue(),
+  );
+  await ask(page, "Again");
+  await page.getByText(/The relay is busy/).waitFor();
+  await idle(page);
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("another tab pays for a response that a closed tab never got", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await loseResponses(page);
+  await lost(page, "Lost on the way");
+  const next = await anotherTab(t, page);
+  await page.close();
+  await ask(next, "Again");
+  await received(next);
+  await settled(3);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+  assert.equal(server.state.owing.size, 0);
+});
+
+test("the numbers are saved while the request is still out, and hold none of its words", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route(STREAM(), async (route) => {
+    await held;
+    await route.continue();
+  });
+  await ask(page, "Quixotic zeppelin");
+  await page.getByText(/Waiting for relay/).first().waitFor();
+  await until(async () => (await askedLeases(page)).length, "the saved request");
+  const { local, vault } = await saved(page);
+  const { asked } = vault.find((row) => row.asked);
+  assert.equal(asked.streamId, "");
+  assert.equal(server.state.streams.length, 1, "the relay has not seen it yet");
+  assert.doesNotMatch(local + JSON.stringify(vault), /Quixotic|zeppelin/i);
+  release();
+  await received(page, 2);
+  await settled(2);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a request refused with an HTTP error leaves nothing saved", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await page.route(STREAM(), (route) =>
+    route.fulfill({ status: 503, json: { detail: "The relay is busy." } }),
+  );
+  await ask(page, "Again");
+  await page.getByText(/The relay is busy/).waitFor();
+  await idle(page);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("an unanswered request keeps its numbers while the next one gets no answer either", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await loseResponses(page, 2);
+  await lost(page, `A long message that the relay runs. ${"And more of it. ".repeat(20)}`);
+  const [first] = await askedLeases(page);
+  // The relay refuses this one, since the first is owed, and the refusal is lost too.
+  await lost(page, "Short");
+  assert.equal(server.state.refused.length, 1);
+  assert.equal(server.state.streams.length, 2);
+  const [second] = await askedLeases(page);
+  assert.equal(second.asked.bytes, first.asked.bytes);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(3);
+  assert.equal(server.state.settled[1].stream_id, "fixture-2");
+});
+
+test("a lost response on a lease that still carries an unsent voucher is paid too", async (t) => {
+  const page = await openRelay(t, {});
+  await refuseFinalVoucher(page);
+  await start(page);
+  await idle(page);
+  await loseResponses(page);
+  // This request delivers the first reply's voucher, then runs and is charged.
+  await lost(page, "Lost on the way");
+  assert.equal(server.state.owing.size, 1);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  assert.equal(server.state.owing.size, 0);
+  assert.deepEqual(
+    server.state.settled.map((s) => [s.stream_id, s.total]),
+    [
+      ["fixture-2", "full"],
+      ["fixture-3", "full"],
+    ],
+  );
+});
+
+test("a lost response's receipt is checked like any other, and a padded one gets nothing", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await loseResponses(page);
+  server.state.inflate = 500;
+  await lost(page, "Lost on the way");
+  const before = signed(true).length;
+  await ask(page, "Again");
+  await page.getByText(/receipt doesn’t match the reply that arrived/).waitFor();
+  assert.equal(signed(true).length, before);
+  assert.deepEqual(await askedLeases(page), []);
+});
+
+test("a relay that names a reply already paid gets nothing for the unanswered request", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  // The relay never gets this one, so it has no reply to charge for.
+  await page.route(STREAM(), (route) => route.abort(), { times: 1 });
+  await lost(page, "Never sent");
+  const [sent] = server.state.streams;
+  server.state.owing.set(sent.client_ed25519_pk_hex, {
+    stream_id: "fixture-1",
+    full: 9 * FULL,
+    amount: FULL,
+  });
+  const before = signed(true).length;
+  await ask(page, "Again");
+  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
+  assert.equal(signed(true).length, before);
+  assert.equal((await askedLeases(page))[0].asked.streamId, "");
+});
+
+// A relay refuses a key that owes it, so a charge is paid on the way out of the vault if it can be.
+
+const UNPAID = /Exit countdown started · A relay may still be owed for an earlier reply/;
+
+async function requestExit(page) {
+  await page.getByRole("button", { name: /^Vault · / }).click();
+  const drawer = dialog(page);
+  await drawer.getByText("Emergency withdrawal").click();
+  await button(drawer, "Request exit").click();
+  await drawer.getByText(/^in about 35 min/).waitFor({ timeout: 12_000 });
+  return drawer;
+}
+const activity = async (page) => {
+  await button(dialog(page), "Close panel").click();
+  await button(page, "Activity").click();
+  return dialog(page);
+};
+
+test("leaving the vault pays what an earlier reply still owes", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  await requestExit(page);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+  assert.equal(server.state.owing.size, 0);
+  const log = await activity(page);
+  await log.getByText("Exit countdown started").waitFor();
+  assert.doesNotMatch(await log.innerText(), UNPAID);
+});
+
+test("a reply paid on the way out loses its old error, even if the exit then fails", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  await page.evaluate(async () => {
+    (await import("/tests/ledger.mjs")).testLedger.failExitOnce = true;
+  });
+  await page.getByRole("button", { name: /^Vault · / }).click();
+  const drawer = dialog(page);
+  await drawer.getByText("Emergency withdrawal").click();
+  await button(drawer, "Request exit").click();
+  await drawer.getByText(/Test network interruption/).waitFor();
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+  await button(drawer, "Close panel").click();
+  await receipt(page).waitFor();
+  assert.equal(await page.getByText("network error").count(), 0);
+});
+
+for (const [name, path] of [
+  ["gives no receipt", "receipt"],
+  ["never answers the voucher", "voucher"],
+]) {
+  test(`a relay that ${name} doesn't hold up the exit`, async (t) => {
+    const page = await openRelay(t, { set: breaks(1) });
+    await start(page);
+    await brokeOff(page);
+    await page.route(`${server.origin}/bedrock/api/mpp/${path}`, (route) =>
+      path === "receipt" ? route.abort() : new Promise(() => {}),
+    );
+    await requestExit(page);
+    assert.equal(server.state.settled.length, 0);
+    await (await activity(page)).getByText(UNPAID).waitFor();
+  });
+}
+
+test("a settlement that outlasts the exit's time limit signs nothing afterwards", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  let asked = 0;
+  let answer;
+  const slow = new Promise((resolve) => (answer = resolve));
+  // The first answer shows there is a charge. The one it would be signed from comes too late.
+  await page.route(`${server.origin}/bedrock/api/mpp/receipt`, async (route) => {
+    if (++asked > 1) await slow;
+    await route.continue();
+  });
+  const before = signed(true);
+  await requestExit(page);
+  answer();
+  await delay(1000);
+  assert.equal(asked, 2);
+  assert.deepEqual(signed(true), before);
+});
+
+test("on the way out, a relay caught overcharging is paid nothing more", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  // A second reply breaks off too, on another lease. The relay doesn't ask for the first.
+  server.state.owing.clear();
+  breaks(1)(server.state);
+  await ask(page, "Again");
+  await until(() => server.state.streams.length === 2, "the second reply");
+  await idle(page);
+  await until(async () => (await owedLeases(page)).length === 2, "both replies on their leases");
+  server.state.receipts.get("fixture-1").turn_tokens += 500;
+  const before = signed(true);
+  await requestExit(page);
+  assert.deepEqual(signed(true), before);
+  await (await activity(page)).getByText(UNPAID).waitFor();
+});
+
+test("leaving signs nothing for a receipt that doesn't check out", async (t) => {
+  const page = await openRelay(t, { set: (s) => (breaks(1)(s), (s.inflate = 500)) });
+  await start(page);
+  await brokeOff(page);
+  const before = signed(true).length;
+  await requestExit(page);
+  assert.equal(signed(true).length, before);
+  await (await activity(page)).getByText(UNPAID).waitFor();
+});
+
+test("leaving says a relay may be owed for a request that got no answer", async (t) => {
+  const page = await openRelay(t, {});
+  await funded(page);
+  await loseResponses(page);
+  await lost(page, "Lost on the way");
+  const before = signed(true).length;
+  await requestExit(page);
+  assert.equal(signed(true).length, before);
+  await (await activity(page)).getByText(UNPAID).waitFor();
+});
+
+test("leaving signs nothing for a broken-off reply that carries no charge", async (t) => {
+  const page = await openRelay(t, { usage: NO_USAGE, set: breaks(1) });
+  await start(page);
+  await page.getByText("The final payment wasn’t signed.").waitFor();
+  await idle(page);
+  const before = signed(true).length;
+  await requestExit(page);
+  assert.equal(signed(true).length, before);
+  const log = await activity(page);
+  await log.getByText("Exit countdown started").waitFor();
+  assert.doesNotMatch(await log.innerText(), UNPAID);
+});
+
+test("what is saved to settle a reply holds none of its words", async (t) => {
+  const page = await openRelay(t, {
+    set: (s) => Object.assign(s, { cadence: 1, reply: "Marigold lighthouse", thinking: "" }),
+  });
+  holdReplies();
+  await start(page, "Quixotic zeppelin");
+  await prose(page).getByText("Marigold").waitFor();
+  await until(() => server.state.vault.vouchers.length === 1, "the first piece's voucher");
+  const { local, vault } = await saved(page);
+  const lease = vault.find((row) => row.openCharge);
+  assert.equal(lease.openCharge.streamId, "fixture-1");
+  assert.deepEqual(Object.keys(lease.openCharge).sort(), [
+    "bytes",
+    "limit",
+    "maxNewTokens",
+    "modelSlot",
+    "price",
+    "priorAmount",
+    "rates",
+    "streamId",
+    "vaultContractId",
+    "weightsRoot",
+  ]);
+  for (const stored of [local, JSON.stringify(vault)])
+    assert.doesNotMatch(stored, /Quixotic|zeppelin|Marigold|lighthouse/i);
+});
+
+for (const [name, change, says] of [
+  ["of another reply", { stream_id: "fixture-9" }, /didn’t return that reply’s receipt/],
+  ["with no trace root", { trace_root: "0".repeat(64) }, /doesn’t match the reply that arrived/],
+]) {
+  test(`a receipt ${name}, fetched to settle a debt, is not signed`, async (t) => {
+    const page = await openRelay(t, { set: breaks(1) });
+    await start(page);
+    await brokeOff(page);
+    await page.route(`${server.origin}/bedrock/api/mpp/receipt`, async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), ...change } });
+    });
+    await ask(page, "Again");
+    await page.getByText(says).waitFor();
+    await unsigned(page, true, 1);
+  });
+}
+
+test("a relay that still asks after being paid is not asked a third time", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  let requests = 0;
+  await page.route(`${server.origin}/bedrock/api/mpp/stream`, (route) => {
+    requests++;
+    return route.fulfill({
+      status: 402,
+      contentType: "application/json",
+      body: JSON.stringify({ error_code: "final_charge_unpaid", unpaid_stream_id: "fixture-1" }),
+    });
+  });
+  await ask(page, "Again");
+  await page.getByText(/another earlier reply still owes its final charge/).waitFor();
+  await delay(300);
+  assert.equal(requests, 2);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+});
+
+test("a channel request with no agreement is told of a debt without its reply", async (t) => {
+  const rates = { ...USAGE_RATES, output_stroops_per_1m: 1_000_000_000_000 };
+  const page = await openRelay(t, { vault: false, rates, set: (s) => (s.strayDebt = true) });
+  await start(page, "Hello", { vault: false });
+  await page.getByText(/but didn’t say for which reply/).waitFor();
+  await idle(page);
+  assert.deepEqual(server.state.signed, [false]);
+  assert.equal(server.state.vouchers.length, 0);
+  assert.deepEqual(server.state.receiptRequests, []);
+});
+
+test("a fetched receipt may count unseen pieces only as far as its own reply allows", async () => {
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const seen = { text: " Héllo ", tokens: 2, maxNewTokens: 100 };
+  const fair = (turn_tokens, full_text = "Héllo world", change = {}) =>
+    lib.fairCount({ turn_tokens, full_text }, { ...seen, ...change });
+  // "Héllo world" is 12 bytes, so it can hold 76 pieces at most.
+  assert.equal(fair(2), true);
+  assert.equal(fair(76), true);
+  assert.equal(fair(77), false);
+  assert.equal(fair(50, "Héllo world", { maxNewTokens: 50 }), true);
+  assert.equal(fair(50, "Héllo world", { maxNewTokens: 49 }), false);
+  assert.equal(fair(3, "Hello world"), false);
+  assert.equal(fair(1), false);
+  assert.equal(fair(2.5), false);
+});
+
+test("changed rates are read again, and the next message uses them", async (t) => {
+  const page = await openRelay(t);
+  const changed = { ...USAGE_RATES, cache_read_stroops_per_1m: 40_000_000 };
+  server.state.bedrockModels[0].usage_rates = changed;
+  await start(page);
+  await page.getByText(/The relay changed its usage rates/).waitFor();
+  assert.equal(server.state.streams.length, 0);
+  assert.equal(server.state.vault.vouchers.length, 0);
+  await delay(600);
+  await ask(page, "Hello again");
+  await received(page);
+  assert.deepEqual(server.state.streams[0].usage_rates, changed);
+  await settled(1);
+});
+
+for (const [code, says] of [
+  ["final_charge_unpaid", /but didn’t say for which reply/],
+  ["app_update_required", /now requires a final charge/],
+]) {
+  test(`${code} is explained, and nothing is signed or retried`, async (t) => {
+    const page = await openRelay(t);
+    let requests = 0;
+    await page.route(`${server.origin}/bedrock/api/mpp/stream`, (route) => {
+      requests++;
+      return route.fulfill({
+        status: 402,
+        contentType: "application/json",
+        body: JSON.stringify({ error: code, error_code: code, detail: "Fixture refusal" }),
+      });
+    });
+    await start(page);
+    await page.getByText(says).waitFor();
+    await delay(300);
+    assert.equal(requests, 1);
+    assert.equal(server.state.vault.vouchers.length, 0);
+  });
+}
