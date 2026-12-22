@@ -66,7 +66,7 @@ async function pickModel(page, name) {
   const menu = page.getByRole("menu", { name: "Choose model" });
   await menu.getByRole("menuitemradio", { name }).click();
   await menu.waitFor({ state: "hidden" });
-  await page.getByTitle(/USDC \/ token/).or(page.locator(".sc-terms").getByText("/ token")).first().waitFor();
+  await page.getByTitle(/USDC \/ token/).or(page.locator(".sc-terms").getByText("/ 1M tokens")).first().waitFor();
 }
 async function openDrawer(page) {
   await pill(page).click();
@@ -172,7 +172,7 @@ test("Models & pricing compares relay and Qwen quotes without funding the vault"
   await qwen.getByText("50,000 output tokens").waitFor();
   await relay.getByText("20,000 output tokens").waitFor();
   await relay.click();
-  await pane.getByText(/Unverified relay/i).waitFor();
+  await pane.getByText("Can’t be disputed").waitFor();
   assert.equal(await relay.getAttribute("aria-pressed"), "true");
   await qwen.getByText(qwenRate).waitFor();
   await relay.getByText(relayRate).waitFor();
@@ -195,8 +195,8 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   assert.equal(funded.opens, 0);
   assert.equal(server.state.challenges.length, 0);
   const bar = page.locator(".sc-chat-bar");
-  await button(bar, "This chat cost 0.0010 USDC · OPML Verified").waitFor();
-  await bar.getByText("OPML Verified", { exact: true }).waitFor();
+  await button(bar, "This chat cost 0.0010 USDC · Can be disputed").waitFor();
+  await bar.getByText("Can be disputed", { exact: true }).waitFor();
   await button(page, "Vault · 4.99 USDC").waitFor();
   const sidebar = page.getByRole("complementary", { name: "Conversation history" });
   const active = sidebar.locator('[aria-current="true"]');
@@ -220,23 +220,23 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await pricing.getByText("49,990 output tokens").waitFor();
   await pricing.getByText("19,996 output tokens").waitFor();
   await button(pricing, "Use Qwen3 30B").click();
-  await pickModel(page, /Sonnet|Slot #4/i);
-  await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
+  await pickModel(page, /Claude Sonnet/);
+  await page.locator(".sc-model-trigger").getByText("Relay", { exact: true }).waitFor();
   await ask(page, "And on a relay?");
   await received(page);
   assert.equal(await dialog(page).count(), 0);
-  await button(bar, "This chat cost 0.0025 USDC · Unverified Relay").waitFor();
-  await bar.getByText("Unverified Relay", { exact: true }).waitFor();
+  await button(bar, "This chat cost 0.0025 USDC · Can’t be disputed").waitFor();
+  await bar.getByText("Can’t be disputed", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
   // The same chat goes back to a verified model. Its badge stays honest about both.
   await pickModel(page, /Qwen3 30B/);
   await ask(page, "Switch back.");
   await received(page, 2);
-  await button(bar, "This chat cost 0.0035 USDC · Part unverified").waitFor();
+  await button(bar, "This chat cost 0.0035 USDC · Partly disputable").waitFor();
   await active.getByText("Vault · 0.0035 USDC", { exact: true }).waitFor();
   await sidebar.getByText("Vault · 0.0010 USDC", { exact: true }).waitFor();
-  await bar.getByText("Part unverified", { exact: true }).waitFor();
+  await bar.getByText("Partly disputable", { exact: true }).waitFor();
   assert.deepEqual(await chain(page), funded);
 
   const [tierA, tierB] = vault.leases;
@@ -265,9 +265,9 @@ test("one funded vault pays for a Tier A chat, a Tier B chat and a mid-chat mode
   await drawer.getByRole("heading", { name: "4.9955 USDC" }).waitFor();
   const leases = drawer.locator(".sc-leases li");
   assert.equal(await leases.count(), 2);
-  await leases.nth(0).getByText("Tier A OPML").waitFor();
+  await leases.nth(0).getByText("Can be disputed").waitFor();
   await leases.nth(0).getByText("0.0020 / 0.5000 USDC").waitFor();
-  await leases.nth(1).getByText("Tier B Relay").waitFor();
+  await leases.nth(1).getByText("Can’t be disputed").waitFor();
   await leases.nth(1).getByText(/^Expires in about/).waitFor();
   await capture(page, "vault-drawer");
 });
@@ -299,7 +299,7 @@ test("a lease renews silently at 80% use, and the old one is released", async (t
     vault.vouchers.filter((v) => v.lease_id === second.lease_id).map((v) => v.voucher_seq),
     [1, 2],
   );
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC · OPML Verified").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0060 USDC · Can be disputed").waitFor();
 });
 
 test("top-up takes one click, and withdrawal returns everything when all providers are online", async (t) => {
@@ -345,7 +345,7 @@ test("an offline provider holds back only its own lease, with a countdown", asyn
   server.state.reply = "One two three four five six seven eight nine ten.";
   await fundWithFirstMessage(page);
   await button(page, "Start new chat").click();
-  await pickModel(page, /Sonnet|Slot #4/i);
+  await pickModel(page, /Claude Sonnet/);
   await ask(page, "Hello relay");
   await received(page);
   vault.hosts["/bedrock"].offline = true;
@@ -394,7 +394,7 @@ test("a release from a provider the Coordinator doesn't trust still shows what i
   assert.equal(vault.leases[0].final, 10_000); // The provider was online and signed its release.
   await drawer.getByText(/0\.499 USDC is still held for 1 provider.*in about 35 min/).waitFor();
   await drawer
-    .getByRole("img", { name: "0 USDC available, 0.499 USDC in active leases", exact: true })
+    .getByRole("img", { name: "0 USDC available, 0.499 USDC reserved for providers", exact: true })
     .waitFor();
   await button(drawer, "Ask providers again").waitFor();
   assert.equal(await drawer.getByRole("button", { name: /^Withdraw \d/ }).count(), 0);
@@ -416,7 +416,7 @@ test("the drawer shows what the Coordinator holds back, not what this browser as
   vault.leases[0].final = 10_000;
   const drawer = await openDrawer(page);
   await drawer
-    .getByRole("img", { name: "4.999 USDC available, 0 USDC in active leases", exact: true })
+    .getByRole("img", { name: "4.999 USDC available, 0 USDC reserved for providers", exact: true })
     .waitFor();
 });
 
@@ -505,7 +505,7 @@ test("the exit hatch returns the balance without the Coordinator", async (t) => 
   await page.reload();
   await button(page, "Vault · 4.99 USDC").waitFor();
   let drawer = await openDrawer(page);
-  await drawer.getByText(/The Coordinator is offline/).waitFor();
+  await drawer.getByText(/The vault service is offline/).waitFor();
   await button(drawer, "Withdraw 4.9998 USDC").click();
   await drawer.getByText("Couldn’t reach the vault Coordinator.").waitFor();
   await button(drawer, "Request exit").click();
@@ -693,7 +693,7 @@ test("a reload keeps the vault, its lease and voucher numbers, with nothing secr
   await fundWithFirstMessage(page);
   await page.reload();
   await received(page);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 USDC · OPML Verified").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0002 USDC · Can be disputed").waitFor();
   await ask(page, "Still here?");
   await received(page, 2);
   assert.equal(vault.leases.length, 1);
@@ -780,7 +780,7 @@ test("a higher token rate needs one approval and never charges the vault first",
   await received(page, 2);
   await ask(page, "And again");
   await received(page, 3);
-  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 USDC · OPML Verified").waitFor();
+  await button(page.locator(".sc-chat-bar"), "This chat cost 0.0034 USDC · Can be disputed").waitFor();
   assert.deepEqual(
     server.state.streams.map((s) => s.price_per_token_stroops),
     [1000, 1200, 1200],

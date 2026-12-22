@@ -305,7 +305,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(server.state.streams.length, 0);
   assert.equal(server.state.vouchers.length, 0);
   await button(dialog(page), "Review cost").click();
-  await dialog(page).getByText("0.00015 USDC").waitFor();
+  await dialog(page).getByText(/at \$150\.00 \/ 1M tokens/).waitFor();
   assert.equal(server.state.challenges.length, 1);
   server.state.wrongHash = true;
   await approve(page);
@@ -368,8 +368,8 @@ test("the home Orbit replaces one section at a time without resetting the scene 
     assert.ok(await stars.evaluate((el) => el === document.querySelector(".sc-stardust")));
     if (name === "Models & pricing") {
       assert.equal(await button(pane, "Model details").count(), 0);
-      await pane.getByText("30.5B MoE · Standard instruct").waitFor();
-      await pane.getByText("14B dense · Abliterated v2").waitFor();
+      await pane.getByText("Open weights · 30.5B parameters").waitFor();
+      await pane.getByText("Open weights · 14B parameters · Refusals removed").waitFor();
       await pane.getByText("20,000 output tokens").waitFor();
     }
     await fits(page);
@@ -436,7 +436,7 @@ test("Models & pricing compares independent million-token rates without touching
   await button(pane, "Choose provider").click();
   await button(dialog(page), "Edit URL").click();
   await dialog(page)
-    .getByLabel("Provider URL for Slot #4")
+    .getByLabel("Provider URL for Qwen3 14B Abliterated")
     .fill(server.origin + "/slot4");
   await button(dialog(page), "Save URL").click();
   await dialog(page).getByText("Custom URL").waitFor();
@@ -458,7 +458,7 @@ test("Models & pricing compares independent million-token rates without touching
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
   await button(page, "Review cost").click();
   await dialog(page).getByText("0.00025 test USDC deposit").waitFor();
-  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await dialog(page).getByText("Qwen3 14B Abliterated", { exact: true }).waitFor();
   assert.equal(server.state.challenges.length, 0);
   assert.equal((await ledger(page)).opens, 0);
 });
@@ -1255,7 +1255,7 @@ test("the developer starter shows the reply maximum before the shared budget", a
   const cap = dialog(page).getByText("0.2048 USDC", { exact: true });
   const deposit = dialog(page).getByText("2 test USDC deposit", { exact: true });
   assert.ok((await cap.boundingBox()).y < (await deposit.boundingBox()).y);
-  await dialog(page).getByText("2048 tokens × 0.0001 USDC · Network fees extra").waitFor();
+  await dialog(page).getByText("2048 tokens at $100.00 / 1M tokens · Network fees extra").waitFor();
   await button(dialog(page), "Edit message").click();
   assert.match(await input(page).inputValue(), /Use Python/);
   assert.equal((await ledger(page)).opens, 0);
@@ -1311,7 +1311,7 @@ test("the lowest token price shows a real cost, not zero", async (t) => {
   });
   await review(page);
   await dialog(page).getByText("0.0002048 USDC", { exact: true }).waitFor();
-  await dialog(page).getByText(/2048 tokens × 0\.0000001 USDC/).waitFor();
+  await dialog(page).getByText(/2048 tokens at \$0\.10 \/ 1M tokens/).waitFor();
   await fits(page);
 });
 
@@ -1460,7 +1460,7 @@ test("paused settlement resumes after the last confirmed step and records the re
     .waitFor();
   await dialog(page).getByText("Reply 1 · 2 tokens").waitFor();
   await dialog(page).getByText("Settled the channel").click();
-  await dialog(page).getByText("100 stroops", { exact: true }).first().waitFor();
+  await dialog(page).getByText("0.00001 XLM", { exact: true }).first().waitFor();
   await button(dialog(page), "Clear log").click();
   await button(dialog(page), "Cancel").click();
   assert.equal(await dialog(page).locator("li").count(), 5);
@@ -2100,7 +2100,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
   await button(dialog(page), "Edit URL").click();
   await dialog(page)
-    .getByLabel("Provider URL for Slot #4")
+    .getByLabel("Provider URL for Qwen3 14B Abliterated")
     .fill(server.origin + "/slot4");
   await button(dialog(page), "Save URL").click();
   await dialog(page).getByText("Verified on-chain").waitFor();
@@ -2110,13 +2110,13 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
   await page.getByTitle(/0\.00015 USDC \/ token/).waitFor();
   await button(page, "Review cost").click();
-  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await dialog(page).getByText("Qwen3 14B Abliterated", { exact: true }).waitFor();
   await approve(page);
   await received(page);
 
   await page.locator(".sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
   await page.locator(".sc-receipt").click();
-  await dialog(page).getByText("Qwen3 14B · Slot #4").waitFor();
+  await dialog(page).getByText("Qwen3 14B", { exact: true }).waitFor();
   assert.equal(await dialog(page).locator("[data-layer]").count(), 40);
   await button(dialog(page), "Close panel").click();
 
@@ -2172,7 +2172,7 @@ test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute clean
   await button(page, "Dispute").tap();
   await button(dialog(page), "Prove mismatch").tap();
   await page.getByText("Full deposit returned", { exact: true }).waitFor();
-  await page.getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await page.getByText("Qwen3 14B Abliterated", { exact: true }).waitFor();
   assert.equal(await page.locator("[data-layer]").count(), 40);
   await fits(page);
 });
@@ -2189,7 +2189,7 @@ test("switching models mid-channel offers New chat and Branch thread without mut
   await dialog(page).getByRole("radio", { name: /Qwen3 14B Abliterated/ }).click();
   await button(dialog(page), "Edit URL").click();
   await dialog(page)
-    .getByLabel("Provider URL for Slot #4")
+    .getByLabel("Provider URL for Qwen3 14B Abliterated")
     .fill(server.origin + "/slot4");
   await button(dialog(page), "Save URL").click();
   await dialog(page).getByText("Verified on-chain").waitFor();
@@ -2210,7 +2210,7 @@ test("switching models mid-channel offers New chat and Branch thread without mut
   await page.locator(".sc-model-trigger").getByText("Qwen3 14B").waitFor();
 
   await review(page, "Second turn on Slot 4");
-  await dialog(page).getByText("Qwen3 14B Abliterated · Slot #4").waitFor();
+  await dialog(page).getByText("Qwen3 14B Abliterated", { exact: true }).waitFor();
   await approve(page);
   await received(page);
   await page.locator("article[aria-label='Turn 1'] .sc-assistant").getByText("Qwen3 14B Abliterated").waitFor();
@@ -2262,26 +2262,26 @@ test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML 
     "/?worker=" + encodeURIComponent(server.origin + "/bedrock"),
   );
   const msgBox = page.getByRole("textbox", { name: /^Message / });
-  await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
+  await page.locator(".sc-model-trigger").getByText("Relay", { exact: true }).waitFor();
 
   await page.locator(".sc-model-trigger").click();
   const menu = page.getByRole("menu", { name: "Choose model" });
   await menu.waitFor();
-  await menu.getByRole("menuitemradio", { name: /claude sonnet 4 6/i }).waitFor();
-  const deepseekItem = menu.getByRole("menuitemradio", { name: /deepseek r1/i });
+  await menu.getByRole("menuitemradio", { name: /Claude Sonnet 4\.6/ }).waitFor();
+  const deepseekItem = menu.getByRole("menuitemradio", { name: /DeepSeek R1/ });
   await deepseekItem.click();
   await menu.waitFor({ state: "hidden" });
   await page.getByTitle(/0\.00012 USDC \/ token/).waitFor();
 
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
-  await dialog(page).getByText(/OPML fraud disputes are unavailable on Tier B/).waitFor();
+  await dialog(page).getByText(/Replies from this relay can’t be disputed/).waitFor();
   assert.equal(await button(dialog(page), "Mismatch next turn").isDisabled(), true);
   await button(dialog(page), "Cancel").click();
 
   await msgBox.fill("Explain Bedrock Tier B relay");
   await button(page, "Review cost").click();
-  await dialog(page).getByText(/UNVERIFIED_RELAY \(Tier B\)/).waitFor();
+  await dialog(page).getByText(/This relay’s receipts record hashes of your prompt and the reply/).waitFor();
   await approve(page);
   await received(page);
 
@@ -2289,14 +2289,14 @@ test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML 
   assert.equal(server.state.streams[0].model, "deepseek-r1");
 
   await page.locator(".sc-receipt").click();
-  await dialog(page).getByText(/Tier B closed-weight relay/).waitFor();
+  await dialog(page).getByText(/They leave out the model’s calculation/).waitFor();
   assert.equal(await dialog(page).locator("[data-layer]").count(), 0);
   await button(dialog(page), "Close panel").click();
 
   await button(page, "Settle").click();
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
-  await page.getByText("Tier B SHA-256 (UNVERIFIED_RELAY)").waitFor();
+  await page.getByText("Can’t be disputed", { exact: true }).waitFor();
   await fits(page);
 });
 
@@ -2569,7 +2569,6 @@ test("v2 voucher negotiation verifies 184B Ed25519 signatures and rejects mismat
   // Second: valid v2 network_id_hex negotiates v2 184B vouchers verified cryptographically by server.
   server.state.networkIdHexOverride = undefined;
   await button(page, "Review cost").click();
-  await dialog(page).getByText(/v2 \(184B domain-separated\)/).waitFor();
   await approve(page);
   await received(page);
 
@@ -2578,10 +2577,10 @@ test("v2 voucher negotiation verifies 184B Ed25519 signatures and rejects mismat
   assert.equal(server.state.vouchers.at(-1).voucher_version, 2);
 
   await inspectChannel(page);
-  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
-  await dialog(page).getByText("OpmlVerified", { exact: true }).waitFor();
+  await dialog(page).getByText("Version 2", { exact: true }).waitFor();
+  await dialog(page).getByText("Can be disputed", { exact: true }).waitFor();
   await button(dialog(page), "Signed vouchers").click();
-  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
+  await dialog(page).getByText("Version 2", { exact: true }).waitFor();
   await fits(page);
 });
 
@@ -2609,12 +2608,11 @@ test("Tier B unilateral_relay_v2 opens via open_relay_channel, settles via initi
   );
   const msgBox = page.getByRole("textbox", { name: /^Message / });
   await msgBox.waitFor();
-  await page.locator(".sc-model-trigger").getByText("UNVERIFIED_RELAY").waitFor();
+  await page.locator(".sc-model-trigger").getByText("Relay", { exact: true }).waitFor();
 
   await msgBox.fill("Test Tier B unilateral v2 settlement");
   await button(page, "Review cost").click();
-  await dialog(page).getByText(/open_relay_channel/).waitFor();
-  await dialog(page).getByText(/v2 \(184B domain-separated\)/).waitFor();
+  await dialog(page).getByText(/They leave out the model’s calculation/).waitFor();
   await approve(page);
   await received(page);
 
@@ -2623,17 +2621,17 @@ test("Tier B unilateral_relay_v2 opens via open_relay_channel, settles via initi
   assert.ok(server.state.verifiedV2Vouchers >= 1);
 
   await inspectChannel(page);
-  await dialog(page).getByText("UnverifiedRelay", { exact: true }).waitFor();
-  await dialog(page).getByText("v2 · 184B (BTSR_MPP_VOUCH_2)").waitFor();
+  await dialog(page).getByText("Can’t be disputed", { exact: true }).waitFor();
+  await dialog(page).getByText("Version 2", { exact: true }).waitFor();
   await button(dialog(page), "Close panel").click();
 
   // Path 1: Unilateral Tier B relay settlement (initiate_relay_close -> settle_channel, 0 opml-judge calls).
   await button(page, "Settle").click();
-  await dialog(page).getByText("UnverifiedRelay", { exact: true }).waitFor();
-  await dialog(page).getByText(/initiate_relay_close/).waitFor();
+  await dialog(page).getByText("Can’t be disputed", { exact: true }).waitFor();
+  await dialog(page).getByText(/^This ends the chat and pays the provider for \d+ tokens/).waitFor();
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
-  await page.getByText("UnverifiedRelay", { exact: true }).waitFor();
+  await page.getByText("Can’t be disputed", { exact: true }).waitFor();
   assert.equal((await ledger(page)).relayCloses, 1);
   assert.equal((await ledger(page)).jobs, 0);
 
