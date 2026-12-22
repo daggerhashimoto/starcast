@@ -43,14 +43,20 @@ export function costOf(model: Model, usage: Usage): Cost {
 /** About four characters a token, which is close enough for an estimate. */
 export const countTokens = (text: string) => Math.ceil(text.trim().length / 4);
 
+/** Text sent before is cheaper to read again, but only on some models and only once there is enough. */
+export function readAgain(model: Model, tokens: number): Pick<Usage, "input" | "cached"> {
+  const isCached = model.cached !== null && tokens >= (model.cacheMin ?? 0);
+  return isCached ? { input: 0, cached: tokens } : { input: tokens, cached: 0 };
+}
+
 /** What a message can cost before it is sent. `most` is the ceiling if the reply uses its limit. */
 export function estimate(
   model: Model,
   { prompt, context = 0, maxOutput }: { prompt: string; context?: number; maxOutput: number },
 ) {
-  const fresh = countTokens(prompt);
-  const inputTokens = model.cached === null ? fresh + context : fresh;
-  const cachedTokens = model.cached === null ? 0 : context;
+  const again = readAgain(model, context);
+  const inputTokens = countTokens(prompt) + again.input;
+  const cachedTokens = again.cached;
   const usage = { input: inputTokens, cached: cachedTokens, thinking: 0 };
   const reading = costOf(model, { ...usage, output: 0 }).total;
   const most = costOf(model, { ...usage, output: maxOutput }).total;

@@ -1,4 +1,4 @@
-import { costOf, type Model, type Units } from "../sim";
+import { costOf, readAgain, type Model, type Units } from "../sim";
 
 /** Everything is kept in tokens. Words are only how it is shown. */
 export interface Habit {
@@ -51,10 +51,10 @@ export function price(model: Model, habit: Habit): Priced {
   const hidden = model.thinks ? Math.round(habit.hidden) : 0;
   if (write + hidden > model.maxOutput || read + again + write + hidden > model.context)
     return { model, bill: null };
-  // Without a cache price, what you send again costs the same as new text.
+  const earlier = readAgain(model, again);
   const cost = costOf(model, {
-    input: model.cached === null ? read + again : read,
-    cached: model.cached === null ? 0 : again,
+    input: read + earlier.input,
+    cached: earlier.cached,
     thinking: hidden,
     output: write,
   });

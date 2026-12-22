@@ -19,6 +19,7 @@ export const models: Model[] = [
     input: 0,
     output: 1,
     cached: 0,
+    cacheMin: 0,
     context: 24_576,
     maxOutput: 4_096,
     speed: measured["qwen3-30b"],

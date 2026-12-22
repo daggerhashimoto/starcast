@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect } from "react";
 import "../styles/starcast.css";
 import "../styles/sheets.css";
 import "./next.css";
@@ -31,12 +31,14 @@ const titles: Record<Route["name"], string> = {
 };
 
 export default function Next() {
-  const route = useRoute();
+  // Deferred, so the page you are on stays up until the next one can be drawn. Without this React
+  // blanks a lazy page for 300 ms on its first visit, even when its code is already here.
+  const route = useDeferredValue(useRoute());
   useEffect(() => {
     document.title = route.name === "home" ? "Starcast" : `${titles[route.name]} · Starcast`;
     scrollTo(0, 0);
   }, [route]);
-  // Fetch the other pages once this one has settled, so moving between them never shows a gap.
+  // Fetch the other pages once this one has settled, so moving between them is instant.
   useEffect(() => {
     const timer = setTimeout(() => Object.values(load).forEach((get) => void get()), 900);
     return () => clearTimeout(timer);

@@ -151,12 +151,17 @@ export function CostPreview({
             <Row
               swatch="is-again"
               label="Earlier messages, sent again"
-              detail={`${whole(context)} tokens at ${rate(m.cached ?? m.input)}`}
+              detail={`${whole(context)} tokens at ${rate(e.cachedTokens ? (m.cached ?? m.input) : m.input)}`}
               amount={free ? "Free" : usd(again)}
             >
               The model starts from nothing each time, so the whole chat goes with every message.
               {m.cached !== null && m.cached < m.input && (
-                <> {m.name} charges less for that part.</>
+                <>
+                  {" "}
+                  {e.cachedTokens
+                    ? `${m.name} charges less for that part.`
+                    : `${m.name} charges less for that part once it reaches ${whole(m.cacheMin ?? 0)} tokens.`}
+                </>
               )}
               {onFresh && !free && (
                 <button type="button" onClick={onFresh}>

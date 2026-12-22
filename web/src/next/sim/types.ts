@@ -11,6 +11,8 @@ export interface Model {
   input: number;
   output: number;
   cached: number | null;
+  /** The lower cached price starts at this many tokens. null = there isn't one. */
+  cacheMin: number | null;
   context: number;
   maxOutput: number;
   /** Tokens per second from a real run. null = nobody has measured it, so never show a number. */

@@ -1,6 +1,8 @@
 """Write web/src/next/sim/catalog.json from the relay's own model catalog.
 
-Prices are what Starcast charges: the provider's list price times the relay's margin.
+Prices are what Starcast charges: the provider's list price times the relay's margin, rounded up to
+$0.10 per 1M tokens, because the relay bills whole units of $0.0000001 per token. Nothing bills for
+cached text yet, so that price is left exact.
 Run from ml/ with its virtual environment: python ../web/scripts/next_catalog.py
 """
 
@@ -56,9 +58,10 @@ def row(spec):
         "id": item["id"],
         "name": NAMES[item["id"]],
         "maker": item["provider"],
-        "input": charged(item["input_usd_per_1m"]),
-        "output": charged(item["output_usd_per_1m"]),
+        "input": item["input_price_per_token_stroops"] / 10,
+        "output": item["output_price_per_token_stroops"] / 10,
         "cached": charged(item["cache_read_usd_per_1m"]),
+        "cacheMin": item["cache_min_tokens"],
         "context": item["max_context_tokens"],
         "maxOutput": item["max_output_tokens"],
         "thinks": item["supports_reasoning_effort"],
