@@ -134,14 +134,14 @@ def run(client):
                 if event == "meta":
                     assert data["channel_id"] == channel and data["turn_index"] == i
                     assert data["prior_channel_tokens"] == before and data["deposit_stroops"] == deposit
-                    stream = data["stream_id"]
+                    stream, cadence = data["stream_id"], data["voucher_cadence_tokens"]
                 elif event == "token":
                     count += 1
                     total += 1
                     text += data["token_text"]
                     assert data["turn_tokens"] == count and data["cumulative_tokens"] == total
                     assert data["cumulative_amount_stroops"] == total * price
-                    assert data["needs_voucher"] == (count % 8 == 0)
+                    assert data["needs_voucher"] == (count % cadence == 0)
                     if data["needs_voucher"]:
                         voucher(stream)
                 elif event == "receipt":

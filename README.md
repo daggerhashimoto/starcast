@@ -40,7 +40,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
   1. Probes POST /api/mpp/stream -> receives HTTP 402 Payment Required challenge
   2. Calls mpp-stream-channel::open_channel (Tier A) or open_relay_channel (Tier B) on Stellar Testnet
   3. Streams Qwen3-30B-A3B (Slot #3), Qwen3-14B (Slot #4), or Bedrock tokens and OpenAI tool calls via SSE across 1 or more turns (up to 4,096 tok/turn, 64K L4 FP8 KV context)
-  4. Signs 184-byte BTSR_MPP_VOUCH_2 network+contract domain-separated Ed25519 cumulative vouchers every 8 tokens off-chain (0 gas per token; auto-negotiates legacy 120B BTSR_MPP_VOUCH_1 on older gateways)
+  4. Signs 184-byte BTSR_MPP_VOUCH_2 network+contract domain-separated Ed25519 cumulative vouchers every 32 tokens off-chain (0 gas per token; auto-negotiates legacy 120B BTSR_MPP_VOUCH_1 on older gateways)
   5. Can call top_up on-chain to extend the deposit without closing the channel
          |
          +--> Honest session:
