@@ -1,13 +1,22 @@
 import { useState } from "react";
-import { truncateId } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
-import { PROOF, priceLabel } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import type { MppSignedVoucher } from "../../types/soroban";
 import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
 import { Icon } from "../Icon";
-import { LayerTrace } from "./LayerTrace";
 import type { Navigation } from "./navigation";
+import { PaymentSteps } from "./PaymentSteps";
+import {
+  Hash,
+  ReceiptHashes,
+  Signature,
+  Slip,
+  Standing,
+  Technical,
+  Ticket,
+  Trace,
+  TraceLink,
+} from "./ReceiptParts";
 
 interface Props {
   chat: ChatController;
@@ -17,22 +26,31 @@ interface Props {
 function CheckSignature({ chat, voucher }: { chat: ChatController; voucher: MppSignedVoucher }) {
   if (voucher.verifiedOnChainReadonly === true)
     return (
-      <div className="sc-success sc-row" role="status">
-        <Icon name="validSignature" />
-        Signature valid
+      <div className="sc-valid" role="status">
+        <svg viewBox="0 0 74 21" aria-hidden="true">
+          {Array.from({ length: 16 }, (_, n) => (
+            <path
+              key={n}
+              d={`M${1 + n * 4.6} 18.5l3.75-15`}
+              style={{ animationDelay: n * 14 + "ms" }}
+            />
+          ))}
+        </svg>
+        <strong>Signature valid</strong>
+        <Icon name="check" size={18} />
       </div>
     );
   if (chat.latest?.voucherSeq !== voucher.voucherSeq || !chat.open)
     return (
       <p className="sc-small">
-        {voucher.verifiedOnChainReadonly === false ? "Signature invalid. " : ""}Only the latest
-        voucher in an open channel can be checked.
+        {voucher.verifiedOnChainReadonly === false ? "Signature invalid. " : ""}Stellar can check
+        only the latest signature in an open channel.
       </p>
     );
   return (
     <>
       <button className="sc-button" disabled={chat.busy} onClick={chat.verify}>
-        <Icon name="audit" size={17} />
+        <Icon name={chat.busy ? "loading" : "signature"} className={chat.busy ? "sc-spin" : ""} size={17} />
         {chat.busy ? "Working…" : "Check signature"}
       </button>
       {chat.current.error && (
@@ -41,15 +59,6 @@ function CheckSignature({ chat, voucher }: { chat: ChatController; voucher: MppS
         </p>
       )}
     </>
-  );
-}
-
-function Hash({ label, value }: { label: string; value: string }) {
-  return (
-    <Fact label={label}>
-      <span title={value}>{truncateId(value, 7, 7)}</span>
-      <CopyButton label={"Copy " + label.toLowerCase()} value={value} />
-    </Fact>
   );
 }
 
@@ -66,84 +75,59 @@ export function ReplyReceipt({ chat, nav }: Props) {
         v.isFinal &&
         v.cumulativeTokens === r.channel_cumulative_tokens,
     );
-  const modelDesc = describeOnChainModel(channel.model, {
+  const model = describeOnChainModel(channel.model, {
     unverifiedRelay: channel.unverifiedRelay,
     bedrockModelId: channel.bedrockModelId,
     region: channel.bedrockRegion,
   });
-  const isRelay = Boolean(channel.unverifiedRelay || r.layer_hashes.length === 0);
+  const relay = Boolean(channel.unverifiedRelay || r.layer_hashes.length === 0);
   return (
     <Sheet title="Reply receipt" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
-      <div className="sc-split sc-caption">
-        <span>
-          Channel #{String(channel.channelId)} <span className="sc-sep">/</span> Reply{" "}
-          {r.turn_index}
-        </span>
-        <span>{modelDesc.shortName}</span>
-      </div>
-      <div className="sc-ticket">
-        <h3>
-          {chat.money.meter(r.turn_amount_stroops)} <small>{chat.money.unit}</small>
-        </h3>
-        <p>
-          {r.turn_tokens} tokens at {priceLabel(chat.price, chat.money)}{r.stopped ? " · Stopped" : ""}
-        </p>
-      </div>
-      <section className="sc-track">
-        {isRelay ? (
-          <>
-            <div className="sc-split">
-              <strong>Reply hashes</strong>
-              <span className="sc-small">{PROOF.UnverifiedRelay.label}</span>
-            </div>
-            <p>
-              {PROOF.UnverifiedRelay.detail}
-            </p>
-          </>
-        ) : (
-          <>
-            <div className="sc-split">
-              <strong>Model trace</strong>
-              <span className="sc-small">{r.layer_hashes.length} layers</span>
-            </div>
-            <LayerTrace
-              layer={r.bait_and_switch_tampered ? (r.tampered_layer ?? undefined) : undefined}
-              count={r.layer_hashes.length}
-            />
-            <p>
-              The final voucher links the reply to these {r.layer_hashes.length} layer hashes. It
-              records what the provider returned.
-            </p>
-            {r.bait_and_switch_tampered && (
-              <p className="sc-gold sc-row">
-                <Icon name="disputedRow" />
-                Test mismatch at layer {r.tampered_layer}, row {r.tampered_row}.
-              </p>
-            )}
-          </>
-        )}
-      </section>
-      <section className="sc-verify">
-        {final ? (
-          <>
-            <div className="sc-split">
-              <strong className="sc-row">
-                <Icon name="signature" size={17} />
-                Final voucher #{final.voucherSeq}
-              </strong>
-              <span className={final.verifiedByServer ? "sc-mint" : "sc-gold"}>
-                {final.verifiedByServer ? "Acknowledged" : "Unconfirmed"}
-              </span>
-            </div>
-            <p>
-              Check the signature with a read-only Stellar simulation. This won’t judge the answer.
-            </p>
-            <CheckSignature chat={chat} voucher={final} />
-          </>
-        ) : (
+      <Slip>
+        <Ticket
+          receipt={r}
+          model={model.shortName}
+          tokens={r.turn_tokens}
+          price={chat.price}
+          money={chat.money}
+          reply={r.turn_index}
+          signedAt={final?.signedAtMs}
+        />
+        <Trace receipt={r} relay={relay} />
+      </Slip>
+      <Standing relay={relay} />
+      {final ? (
+        <Signature accepted={final.verifiedByServer}>
+          <p>
+            Stellar can check it for free, without a transaction. This won’t judge the answer.
+          </p>
+          <CheckSignature chat={chat} voucher={final} />
+        </Signature>
+      ) : (
+        <section className="sc-signature">
+          <h4>Your signature</h4>
           <p>Waiting for a signed final voucher.</p>
-        )}
-      </section>
+        </section>
+      )}
+      <Technical>
+        {!relay && <TraceLink count={r.layer_hashes.length} />}
+        <dl>
+          <Fact label="Channel">#{String(channel.channelId)}</Fact>
+          {final && (
+            <Fact label={`Final voucher #${final.voucherSeq}`}>
+              {final.verifiedByServer ? "Acknowledged" : "Unconfirmed"}
+            </Fact>
+          )}
+          <Fact label="Model slot">#{r.model_slot}</Fact>
+          <ReceiptHashes
+            receipt={r}
+            traceRoot={final?.traceRootHex ?? r.trace_root}
+            responseHash={final?.responseHashHex ?? r.response_hash}
+            signature={final?.clientSigHex}
+            relay={relay}
+          />
+        </dl>
+      </Technical>
       <PanelLink icon="channel" onClick={() => nav.show("vouchers")}>
         Hashes and vouchers
       </PanelLink>
@@ -260,7 +244,7 @@ export function Vouchers({ chat, nav }: Props) {
   const list = r ? vouchers.filter((v) => v.streamId === r.stream_id) : vouchers;
   const visible = list.slice(more ? 0 : -6).reverse();
   return (
-    <Sheet title="Signed vouchers" icon="voucher" onClose={() => nav.show(null)}>
+    <Sheet title="Signed vouchers" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
       {r && (
         <div className="sc-split sc-caption">
           <button className="sc-text-action sc-mint" onClick={() => nav.inspect(r.stream_id)}>
@@ -272,34 +256,42 @@ export function Vouchers({ chat, nav }: Props) {
       )}
       {list.length ? (
         <>
-          <div className="sc-stack">
-            <h3 className="sc-heading">
+          <PaymentSteps vouchers={list} money={chat.money} from={r?.prior_channel_tokens ?? 0} />
+          <section>
+            <h3>
               {list.length} {list.length === 1 ? "signature" : "signatures"}
             </h3>
             <p>
-              Each voucher includes the previous tokens. The last one covers{" "}
+              Your browser signs a new running total as words arrive. Each one replaces the one
+              before, and the last one covers{" "}
               {chat.money.meter(list.at(-1)!.cumulativeAmountStroops)} {chat.money.unit} in total.
               {r &&
                 r.prior_channel_tokens > 0 &&
                 ` This reply cost ${chat.money.meter(r.turn_amount_stroops)} ${chat.money.unit}.`}
             </p>
-          </div>
-          <div className="sc-vouchers">
-            <div className="sc-voucher-head">
-              <span>Voucher</span>
-              <span>Tokens</span>
-              <span>Total {chat.money.unit}</span>
+          </section>
+          <Technical open>
+            <p>
+              Each voucher carries an Ed25519 signature over a running total. The final one also
+              links the answer to its model trace.
+            </p>
+            <div className="sc-vouchers">
+              <div className="sc-voucher-head">
+                <span>Voucher</span>
+                <span>Tokens</span>
+                <span>Total {chat.money.unit}</span>
+              </div>
+              {visible.map((v, i) => (
+                <Voucher key={v.voucherSeq} chat={chat} v={v} initial={i === 0} />
+              ))}
+              {list.length > 6 && (
+                <button className="sc-text-action sc-mint" onClick={() => setMore(!more)}>
+                  {more ? "Show latest six" : `Show ${list.length - 6} earlier vouchers`}
+                  <Icon name="down" size={13} />
+                </button>
+              )}
             </div>
-            {visible.map((v, i) => (
-              <Voucher key={v.voucherSeq} chat={chat} v={v} initial={i === 0} />
-            ))}
-            {list.length > 6 && (
-              <button className="sc-text-action sc-mint" onClick={() => setMore(!more)}>
-                {more ? "Show latest six" : `Show ${list.length - 6} earlier vouchers`}
-                <Icon name="down" size={13} />
-              </button>
-            )}
-          </div>
+          </Technical>
           {r && vouchers.length > list.length && (
             <button className="sc-text-action sc-mint" onClick={() => nav.show("vouchers")}>
               See all {vouchers.length} channel vouchers
@@ -310,12 +302,12 @@ export function Vouchers({ chat, nav }: Props) {
       ) : (
         <>
           <p>
-            Vouchers appear as tokens arrive. Each Ed25519 signature records a running total. The
-            final one also links the answer to its model trace.
+            Your browser signs a running total as each reply arrives. Those signatures will show up
+            here, and the last one of a reply also links it to its model trace.
           </p>
           <p>
-            Only the latest voucher in an open channel can be checked with a read-only Stellar
-            simulation.
+            Stellar can check the latest signature in an open channel for free, without a
+            transaction.
           </p>
         </>
       )}

@@ -1,22 +1,23 @@
-import { formatUsdcMeter as usdc, truncateId } from "../../config/contracts";
-import { PROOF, priceLabel } from "../../config/labels";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
 import type { ChatTurn } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
-import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
-import { Icon } from "../Icon";
-import { LayerTrace } from "./LayerTrace";
+import { Fact, PanelLink, Sheet } from "../Controls";
 import type { Navigation } from "./navigation";
-import { TierBadge } from "./VaultPanels";
+import {
+  Hash,
+  ReceiptHashes,
+  Signature,
+  Slip,
+  Standing,
+  Technical,
+  Ticket,
+  Trace,
+  TraceLink,
+} from "./ReceiptParts";
 
-function Hash({ label, value }: { label: string; value: string }) {
-  return (
-    <Fact label={label}>
-      <span title={value}>{truncateId(value, 7, 7)}</span>
-      <CopyButton label={"Copy " + label.toLowerCase()} value={value} />
-    </Fact>
-  );
-}
+/** A vault holds only the payment token, so its amounts are always USDC. */
+const money = { isPayment: true, unit: "USDC", meter: usdc, amount: usdc };
 
 export function VaultReceipt({
   chat,
@@ -31,85 +32,46 @@ export function VaultReceipt({
   if (!receipt || !payment) return null;
   const { voucher, tier } = payment;
   const relay = tier === "UnverifiedRelay";
-  const reply = chat.current.turns.indexOf(turn) + 1;
-  const model = turn.modelLabel ?? describeOnChainModel(payment.model).name;
   return (
     <Sheet title="Reply receipt" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
-      <div className="sc-split sc-caption">
-        <span>
-          Vault #{String(payment.vaultId)} <span className="sc-sep">/</span> Reply {reply}
-        </span>
-        <TierBadge tier={tier} />
-      </div>
-      <div className="sc-ticket">
-        <h3>
-          {usdc(receipt.turn_amount_stroops)} <small>USDC</small>
-        </h3>
-        <p>
-          {turn.tokens} tokens at {priceLabel(payment.price)}{receipt.stopped ? " · Stopped" : ""}{" "}
-          · {model}
-        </p>
-      </div>
-      <section className="sc-track">
-        <div className="sc-split">
-          <strong>{relay ? "Reply hashes" : "Model trace"}</strong>
-          <span className="sc-small">
-            {relay ? "No model trace" : `${receipt.layer_hashes.length} layers`}
-          </span>
-        </div>
-        {relay ? (
-          <p>
-            {PROOF.UnverifiedRelay.detail}
-          </p>
-        ) : (
-          <>
-            <LayerTrace
-              layer={
-                receipt.bait_and_switch_tampered ? (receipt.tampered_layer ?? undefined) : undefined
-              }
-              count={receipt.layer_hashes.length}
-            />
-            <p>
-              The final voucher links the reply to these {receipt.layer_hashes.length} layer hashes.
-              It records what the provider returned.
-            </p>
-          </>
-        )}
-      </section>
-      <section className="sc-verify">
+      <Slip>
+        <Ticket
+          receipt={receipt}
+          model={turn.modelLabel ?? describeOnChainModel(payment.model).name}
+          tokens={turn.tokens}
+          price={payment.price}
+          money={money}
+          reply={chat.current.turns.indexOf(turn) + 1}
+        />
+        <Trace receipt={receipt} relay={relay} />
+      </Slip>
+      <Standing relay={relay} />
+      <Signature accepted={!!voucher}>
         {voucher ? (
-          <div className="sc-stack">
-            <div className="sc-split">
-              <strong className="sc-row">
-                <Icon name="signature" size={17} />
-                Final voucher #{voucher.voucherSeq}
-              </strong>
-              <span className="sc-mint">Acknowledged</span>
-            </div>
-            <p>
-              It covers {usdc(voucher.cumulativeAmount)} USDC in total, across every chat with this
-              provider.
-            </p>
-            <details className="sc-disclosure" open={nav.panel === "vouchers"}>
-              <summary>
-                Hashes and signature
-                <Icon name="down" size={15} />
-              </summary>
-              <dl>
-                <Fact label="Lease">#{String(payment.leaseId)}</Fact>
-                <Hash label="Provider" value={payment.provider} />
-                <Hash label="Trace root" value={voucher.traceRootHex} />
-                <Hash label="Response hash" value={voucher.responseHashHex} />
-                <Hash label="Prompt hash" value={receipt.prompt_hash} />
-                <Hash label="Weights root" value={receipt.weights_root} />
-                <Hash label="Signature" value={voucher.clientSigHex} />
-              </dl>
-            </details>
-          </div>
+          <p>
+            Your browser signed a running total as the reply arrived. The last one covers{" "}
+            {usdc(voucher.cumulativeAmount)} USDC in total, across every chat with this provider.
+          </p>
         ) : (
           <p>The provider hasn’t acknowledged a final voucher for this reply.</p>
         )}
-      </section>
+      </Signature>
+      <Technical open={nav.panel === "vouchers"}>
+        {voucher && !relay && <TraceLink count={receipt.layer_hashes.length} />}
+        <dl>
+          <Fact label="Vault">#{String(payment.vaultId)}</Fact>
+          <Fact label="Lease">#{String(payment.leaseId)}</Fact>
+          {voucher && <Fact label={`Final voucher #${voucher.voucherSeq}`}>Acknowledged</Fact>}
+          <Hash label="Provider" value={payment.provider} />
+          <ReceiptHashes
+            receipt={receipt}
+            traceRoot={voucher?.traceRootHex ?? receipt.trace_root}
+            responseHash={voucher?.responseHashHex ?? receipt.response_hash}
+            signature={voucher?.clientSigHex}
+            relay={relay}
+          />
+        </dl>
+      </Technical>
       <PanelLink icon="credits" onClick={() => nav.show("vault")}>
         Starcast Vault
       </PanelLink>

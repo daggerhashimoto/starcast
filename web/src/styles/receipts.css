@@ -1,11 +1,4 @@
-/* Reply receipts and vouchers. */
-.sc-reply .sc-sheet-body {
-  display: block;
-}
-.sc-sep {
-  color: var(--muted);
-  padding: 0 3px;
-}
+/* Reply receipts and signed totals. `.sc-ticket` is shared with the channel panel. */
 .sc-ticket {
   margin: 18px 0 28px;
 }
@@ -35,52 +28,318 @@
 .sc-sheet-body > .sc-ticket:has(progress) {
   margin: 0;
 }
-.sc-track,
-.sc-verify {
-  border-top: 1px solid var(--line);
-  padding: 24px 0;
-}
-.sc-track .sc-trace {
-  margin-top: 6px;
+
+/* The trace: one glass plate per layer. */
+.sc-trace-view {
+  position: relative;
 }
 .sc-layers {
   width: 100%;
-  height: auto;
+  height: var(--trace, 172px);
+}
+.sc-layers path {
+  vector-effect: non-scaling-stroke;
+  stroke-width: 0.7;
+}
+.sc-plate.is-dark {
+  opacity: 0.16;
+}
+.sc-glint {
+  opacity: 0;
+}
+.sc-trace figcaption {
+  font-size: var(--t-2);
+  color: var(--secondary);
+}
+.sc-trace-ends {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+}
+.sc-trace-ends > [hidden] {
+  display: inline;
+  visibility: hidden;
 }
 .sc-layer-index {
   position: absolute;
+  left: clamp(4ch, var(--at), 100% - 4ch);
   translate: -50% 0;
+  white-space: nowrap;
 }
-.sc-trace figcaption {
-  position: relative;
-  font-size: var(--t-1);
-  color: var(--secondary);
-}
-.sc-track p,
-.sc-verify p {
+.sc-readout {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-top: 6px;
   font-size: var(--t-3);
-  color: var(--secondary);
-  margin-top: 14px;
-  line-height: 1.54;
 }
-.sc-verify .sc-split .sc-mint,
-.sc-verify .sc-split .sc-gold {
-  font-size: var(--t-2);
+.sc-readout code {
+  white-space: nowrap;
 }
-.sc-verify .sc-button,
-.sc-verify .sc-success {
+.sc-readout strong {
+  color: var(--main);
+  white-space: nowrap;
+}
+.sc-readout strong.sc-gold {
+  color: var(--warm);
+}
+.sc-readout .sc-icon-button {
+  margin-left: auto;
+}
+.sc-readout .sc-icon-button::before {
+  left: auto;
+  right: 0;
+  transform: translateY(-50%);
+}
+.sc-scrub {
+  position: absolute;
+  inset-block: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.sc-scrub input[type="range"] {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  margin-top: 20px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  opacity: 0;
+  pointer-events: none;
 }
-.sc-verify .sc-success {
-  justify-content: center;
-  min-height: 43px;
+.sc-scrub:has(:focus-visible) {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
-.sc-reply .sc-panel-link {
+
+/* The slip. */
+.sc-slip {
+  --cut: 20px;
+  background: linear-gradient(
+    138deg,
+    #f4fffb,
+    #96e1cb3d 11%,
+    #5b6d6666 46%,
+    #85e4c85e 80%,
+    #c6ecdf
+  );
+}
+.sc-slip > .sc-entry {
+  padding: 22px 20px 12px;
+  border-width: 0;
+  background:
+    radial-gradient(ellipse 90% 60% at 50% 108%, #5fdcb11f, transparent),
+    linear-gradient(152deg, #18211f, #0c1211 62%);
+}
+.sc-reply .sc-slip .sc-ticket {
+  margin: 0;
+}
+.sc-reply .sc-slip .sc-ticket h3 {
+  margin: 4px 0 16px -2px;
+  font-size: clamp(38px, 13.4cqi, 54px);
+  font-weight: 500;
+  line-height: 1.12;
+}
+.sc-reply .sc-slip .sc-ticket p {
+  margin-top: 3px;
+  font-size: var(--t-4);
+  color: var(--secondary);
+}
+.sc-reply .sc-slip .sc-ticket .sc-ticket-model {
+  color: var(--main);
+  font-size: var(--t-5);
+  font-weight: 540;
+}
+.sc-ticket-when {
+  display: flex;
+  flex-wrap: wrap;
+}
+.sc-ticket-when > * + *::before {
+  content: "·";
+  margin-inline: 0.45em;
+}
+.sc-record {
+  position: relative;
+  margin-top: 22px;
+  padding-top: 20px;
+}
+.sc-record::before {
+  position: absolute;
+  content: "";
+  inset: 0 -20px auto;
+  height: 5px;
+  background: repeating-linear-gradient(107deg, #a6f5da5c 0 1.5px, transparent 1.5px 7px);
+}
+.sc-reply h4 {
+  font-size: var(--t-5);
+}
+.sc-record .sc-trace {
+  margin-top: 2px;
+}
+.sc-record > p {
+  margin: 0 0 8px;
   font-size: var(--t-3);
-  color: #bdcac7;
-  min-height: 57px;
 }
+.sc-reply .sc-sheet-body {
+  container-type: inline-size;
+  gap: 24px;
+}
+.sc-reply section > p {
+  margin-top: 6px;
+  color: var(--secondary);
+  font-size: var(--t-4);
+  line-height: 1.52;
+  text-wrap: pretty;
+}
+.sc-signature {
+  border-top: 1px solid var(--line);
+  padding-top: 22px;
+}
+.sc-signature > .sc-split {
+  flex-wrap: wrap;
+}
+.sc-signature > .sc-button {
+  width: 100%;
+  min-height: 46px;
+  margin-top: 16px;
+}
+.sc-valid {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  min-height: 46px;
+  margin-top: 16px;
+  color: var(--mint);
+  background: linear-gradient(100deg, #98f7d51f, #98f7d50a);
+  border: 1px solid #98f7d53d;
+  border-radius: 7px;
+}
+.sc-valid svg:first-child {
+  width: 52px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+}
+.sc-valid strong {
+  font-size: var(--t-4);
+}
+.sc-technical {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.sc-sheet-body .sc-technical > summary {
+  min-height: 44px;
+}
+.sc-technical + .sc-panel-link {
+  margin-top: -16px;
+}
+
+/* A relay's receipt: two hashes, no trace. */
+.sc-reply-hashes {
+  display: grid;
+  gap: 18px;
+  margin: 12px 0 12px;
+}
+.sc-reply-hash > .sc-split {
+  font-size: var(--t-3);
+  color: var(--secondary);
+}
+.sc-reply-hash code {
+  color: var(--main);
+}
+.sc-hash-ribbon {
+  width: 100%;
+  height: 26px;
+  margin-top: 4px;
+  fill: none;
+  stroke: #a9cfc2;
+  stroke-width: 2.4;
+}
+.sc-hash-ribbon path {
+  vector-effect: non-scaling-stroke;
+}
+
+/* The payment growing, one step per signature. */
+.sc-steps-now strong {
+  font-size: var(--t-9);
+  font-weight: 500;
+  letter-spacing: -0.045em;
+}
+.sc-steps-now small {
+  font-size: 0.56em;
+  color: var(--secondary);
+  letter-spacing: -0.03em;
+}
+.sc-steps-view {
+  position: relative;
+  margin: 10px 0 7px;
+  border-bottom: 1px solid #a6ffe130;
+}
+.sc-steps-view svg {
+  width: 100%;
+  height: 132px;
+}
+/* One signature is a payment, not a climb. */
+.sc-steps-view.is-single svg {
+  height: 26px;
+}
+.sc-steps-view path {
+  opacity: 0.62;
+}
+.sc-steps-view .is-now {
+  opacity: 1;
+}
+.sc-steps-view .is-later {
+  opacity: 0.2;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-plate-lift {
+    transition: transform 190ms var(--ease);
+  }
+  .sc-plate {
+    transition: opacity 300ms var(--ease);
+  }
+  .sc-plate-lift:has(> .sc-glint) {
+    animation: sc-plate-in 240ms var(--ease) backwards;
+  }
+  .sc-glint {
+    animation: sc-glint 260ms ease-out;
+  }
+  .sc-valid path {
+    animation: sc-sign 340ms var(--glide) backwards;
+  }
+  .sc-valid :is(strong, .sc-icon) {
+    animation: sc-signature-in 320ms var(--glide) 120ms backwards;
+  }
+  .sc-steps-view path {
+    transform-box: fill-box;
+    transform-origin: bottom;
+    animation: sc-step-in 280ms var(--glide) backwards;
+    transition: opacity 160ms;
+  }
+}
+@keyframes sc-plate-in {
+  from {
+    opacity: 0.12;
+    translate: 0 9px;
+  }
+}
+@keyframes sc-glint {
+  30% {
+    opacity: 0.95;
+  }
+}
+@keyframes sc-step-in {
+  from {
+    transform: scaleY(0);
+  }
+}
+
 .sc-voucher-head,
 .sc-voucher summary {
   display: grid;
@@ -151,40 +410,52 @@
 .sc-orbit-sheet .sc-sheet-body {
   gap: 0;
 }
-.is-chat :is(.sc-reply, .sc-orbit-sheet) {
+.is-chat .sc-orbit-sheet {
   --rail: clamp(19px, 1.96vw, 30px);
   background: radial-gradient(ellipse 95% 85% at -20% -20%, #1c302b, transparent), #0c1211;
   font-size: clamp(13px, 0.98vw, 15px);
   font-weight: 419;
   letter-spacing: -0.013em;
 }
+.is-chat .sc-reply {
+  --rail: 22px;
+  background: radial-gradient(ellipse 95% 85% at -20% -20%, #1c302b, transparent), #0c1211;
+}
 .is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header {
   min-height: var(--bar);
 }
-.is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header h2 {
+.is-chat .sc-orbit-sheet .sc-sheet-inner > header h2 {
   font-size: 1.18em;
-}
-.is-chat .sc-reply .sc-ticket h3 {
-  font-size: 3.2em;
-  font-weight: 530;
-}
-.is-chat .sc-reply .sc-ticket {
-  margin: 1.5em 0 1.68em;
-}
-.is-chat .sc-reply :is(.sc-track, .sc-verify) {
-  padding-block: 1.68em;
-}
-.is-chat .sc-reply .sc-track p,
-.is-chat .sc-reply .sc-verify p {
-  font-size: 0.98em;
-}
-.is-chat .sc-reply .sc-verify .sc-button {
-  margin-top: 1.38em;
-}
-.is-chat .sc-reply .sc-panel-link {
-  min-height: 4.5em;
-  font-size: inherit;
 }
 .is-chat .sc-orbit-sheet .sc-sheet-body {
   padding-top: clamp(11px, 1.3dvh, 15px);
+}
+.is-chat .sc-reply .sc-sheet-body {
+  padding-top: 20px;
+}
+/* A receipt needs more room on a tablet than the other inspectors. */
+@media (700px <= width <= 900px) {
+  .is-chat .sc-sheet.sc-reply:not(.sc-modal, .sc-drawer) {
+    --rail: 20px;
+    --inspector: 392px;
+  }
+}
+@media (width < 700px) {
+  .is-chat .sc-sheet.sc-reply {
+    --rail: 16px;
+    font-size: var(--t-5);
+  }
+  .is-chat .sc-sheet.sc-reply .sc-sheet-body {
+    padding-top: 6px;
+  }
+}
+@media (max-width: 360px) {
+  .sc-slip > .sc-entry {
+    padding-inline: 16px;
+  }
+}
+/* Mono is for hashes, which are the values with a copy button. */
+.sc-technical .sc-fact:not(:has(.sc-icon-button)) dd {
+  font-family: inherit;
+  font-size: var(--t-4);
 }
