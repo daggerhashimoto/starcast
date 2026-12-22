@@ -108,7 +108,12 @@ function leaseVouchers(handle: LeaseHandle, workerUrl: string, modelSlot: number
       )
         throw new Error("Gateway returned a mismatched voucher acknowledgement.");
       if (receipt)
-        handle.save({ final: voucher, renew: !!ack.lease_renew_suggested, unsentCharge: false });
+        handle.save({
+          final: voucher,
+          renew: !!ack.lease_renew_suggested,
+          unsentCharge: false,
+          openCharge: undefined,
+        });
       return voucher;
     });
     // A later cumulative voucher supersedes a failed interim delivery.
@@ -266,20 +271,21 @@ export async function streamVaultTurn(params: VaultTurnParams) {
         if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
         turn.streamId = m.stream_id;
         // Written down now: should the reply break off, its charge is checked against this.
-        if (agreed)
-          turn.open = {
-            streamId: m.stream_id,
-            rates: agreed,
-            price,
-            bytes,
-            maxNewTokens: replyLimit,
-            priorAmount: prior,
-            limit: lease.cap,
-            vaultContractId: handle.domain.vaultContractId,
-            modelSlot: m.model_slot,
-            weightsRoot: m.weights_root,
-            text: "",
-          };
+        const numbers = agreed && {
+          streamId: m.stream_id,
+          rates: agreed,
+          price,
+          bytes,
+          maxNewTokens: replyLimit,
+          priorAmount: prior,
+          limit: lease.cap,
+          vaultContractId: handle.domain.vaultContractId,
+          modelSlot: m.model_slot,
+          weightsRoot: m.weights_root,
+        };
+        if (numbers) turn.open = { ...numbers, text: "" };
+        // The lease outlives this tab, so it gets the numbers and none of the text.
+        handle.save({ openCharge: numbers });
         turn.cadence = m.voucher_cadence_tokens;
         update({ ...turn });
         status(`Streaming · signing every ${turn.cadence} tokens`);
@@ -313,6 +319,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
     if (fetched && meta && receipt && !fairCount(receipt, arrived)) {
       handle.retire();
+      handle.save({ openCharge: undefined });
       stopPaying(MISCOUNT, workerUrl, provider);
       throw new Error(`${MISCOUNT} Nothing was signed for it.`);
     }
@@ -362,6 +369,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     const declined = verdict && !verdict.pay ? verdict.reason : undefined;
     if (declined) {
       handle.retire();
+      handle.save({ openCharge: undefined });
       stopPaying(declined, workerUrl, provider);
     }
     const kept = declined ? declinedReceipt(receipt, own) : receipt;
@@ -379,6 +387,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     };
     update(finalizedTurn);
     if (total === 0n) {
+      handle.save({ openCharge: undefined });
       update({ ...finalizedTurn, open: undefined });
       return; // Nothing is payable on this lease, so there is nothing to sign.
     }

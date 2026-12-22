@@ -1002,29 +1002,43 @@ export function useChats(props: ChatOptions) {
     );
     const replies = (owner?.id === chat.id ? here : owner?.turns) ?? [];
     const turn = replies.find((t) => t.open?.streamId === unpaid);
-    const open = turn?.open;
-    if (!owner || !turn || !open) throw lost;
-    const { payment } = turn;
-    const paidFrom = payment?.workerUrl ?? owner.channel?.config.opmlWorkerUrl ?? "";
+    const payment = turn?.payment;
     const workerUrl = normalizeWorkerUrl(config.opmlWorkerUrl);
-    if (normalizeWorkerUrl(paidFrom) !== workerUrl) throw lost;
-    const lease = payment && vault.replyLease(payment, open.vaultContractId);
-    const channel = payment ? undefined : owner.channel;
-    if (!lease && !channel) throw lost;
+    if (turn) {
+      const paidFrom = payment?.workerUrl ?? owner!.channel?.config.opmlWorkerUrl ?? "";
+      if (normalizeWorkerUrl(paidFrom) !== workerUrl) throw lost;
+    }
+    const channel = turn && !payment ? owner!.channel : undefined;
+    // A vault reply is also written down on its lease. That is all there is once the tab that asked
+    // for it has closed, or has reloaded without saving a sensitive reply.
+    const saved = channel ? undefined : await vault.claimReply(unpaid, workerUrl);
+    const open = turn?.open ?? (saved && { ...saved.open, text: "" });
+    const lease =
+      saved?.lease ?? (payment && vault.replyLease(payment, turn!.open!.vaultContractId));
+    if (!open || (!lease && !channel)) throw lost;
+    const paidBy = lease?.current();
+    const provider = payment?.provider ?? paidBy?.provider;
+    // Signed for this reply already, and never accepted.
+    const final = paidBy?.final?.streamId === unpaid ? paidBy.final : undefined;
+    // With no text here, what arrived is only known from what was signed. A final voucher also
+    // counts the charge, so it says nothing about the pieces.
+    const arrived =
+      turn?.tokens ?? (final ? 0 : Number((paidBy!.spent - open.priorAmount) / open.price));
 
     setStatus("Settling an earlier reply…");
     const checked = await checkOpenReply(
       workerUrl,
       open,
-      turn.tokens,
-      payment
-        ? { vaultId: Number(payment.vaultId), leaseId: Number(payment.leaseId) }
+      arrived,
+      paidBy
+        ? { vaultId: Number(paidBy.vaultId), leaseId: Number(paidBy.leaseId) }
         : { channelId: Number(channel!.channelId) },
     );
     if (!checked.ok) {
       if (checked.block) {
         lease?.retire();
-        stopPaying(checked.reason, workerUrl, payment?.provider);
+        lease?.save({ openCharge: undefined });
+        stopPaying(checked.reason, workerUrl, provider);
       }
       throw new ChargeError(`${owes}. ${checked.reason} Nothing was signed.`);
     }
@@ -1032,14 +1046,21 @@ export function useChats(props: ChatOptions) {
     // Vouchers only ever go up. One already signed for more means this record is out of date.
     const signed = lease
       ? lease.current().spent
-      : owner.vouchers.reduce(
+      : owner!.vouchers.reduce(
           (most, v) => (v && v.cumulativeAmountStroops > most ? v.cumulativeAmountStroops : most),
           0n,
         );
+    if (final && total !== final.cumulativeAmount)
+      throw new ChargeError(
+        `${owes}. Its receipt for that reply has changed since it was signed. Nothing was signed.`,
+      );
     if (signed > total) throw lost;
     if (declined) {
       lease?.retire();
-      stopPaying(declined, workerUrl, payment?.provider);
+      lease?.save({ openCharge: undefined });
+      stopPaying(declined, workerUrl, provider);
+      // Without the text, even the piece count is only the host's word, and this host overcharged.
+      if (!turn) throw new ChargeError(`${owes}. ${declined} Nothing was signed.`);
     }
     let voucher;
     if (lease) {
@@ -1050,14 +1071,17 @@ export function useChats(props: ChatOptions) {
           receipt,
           units,
         });
+      else lease.save({ openCharge: undefined });
     } else {
       const queue =
-        (owner.id === chat.id && hereQueue) ||
-        voucherQueue(channel!, owner.vouchers.length, (v) =>
-          patchChat(owner.id, (c) => ({ vouchers: withVoucher(c.vouchers, v) })),
+        (owner!.id === chat.id && hereQueue) ||
+        voucherQueue(channel!, owner!.vouchers.length, (v) =>
+          patchChat(owner!.id, (c) => ({ vouchers: withVoucher(c.vouchers, v) })),
         );
       await queue.enqueue(unpaid, open.priorTokens! + tokens + units, receipt, units > 0);
     }
+    // The text of a reply nobody here wrote down stays unsaved: there is no chat to add it to.
+    if (!owner || !turn) return here;
     const reply = new StreamTextAccumulator().finalize(receipt);
     const ticket = lease?.current();
     const settled: ChatTurn = {

@@ -13,9 +13,10 @@ import type {
   WalletSigner,
   WalletState,
 } from "../types/soroban";
-import type { VaultStore } from "./chatStorage";
+import { tabIsOpen, type VaultStore } from "./chatStorage";
 import { assertHostPaymentToken, getKeypairEd25519PkHex } from "./mpp";
 import { ensureSpendable, PaymentBalanceError } from "./payment";
+import type { OpenReply } from "./unpaid";
 import {
   findOpenedVault,
   ForgottenTransaction,
@@ -82,6 +83,11 @@ export interface VaultLease extends LeaseTicket {
   /** The Coordinator has already freed the unspent part. */
   released?: boolean;
   claim?: VaultLeaseClaimRecord;
+  /**
+   * What the reply on this lease agreed to, kept until its final voucher is accepted or it is
+   * declined. Numbers only, so that any tab of this browser can check its charge.
+   */
+  openCharge?: Omit<OpenReply, "text">;
 }
 
 /** Saved before a deposit is sent, and kept until its outcome is known. One per wallet and vault contract. */
@@ -587,6 +593,44 @@ export function useVault(options: Options) {
   }
 
   /**
+   * The lease whose reply `streamId` still waits for its final voucher, if this tab may sign on it:
+   * the tab that took it, or any tab once that one has closed. A tab holds a lock under its name for
+   * as long as it is open, so a free name means nothing else can be signing. An open tab's lease is
+   * left alone, idle or not, since it wouldn't see what was signed here.
+   */
+  async function claimReply(streamId: string, workerUrl: string) {
+    const r = latest.current.records.find((r) => recordKey(r) === identity.current);
+    if (!store || !r) return;
+    // One claim at a time, so that two tabs can't both take a closed tab's lease.
+    return navigator.locks.request("starcast.vault.claim", async () => {
+      // The saved row, not this tab's copy, says which tab has the lease now.
+      const saved = (await store.load()).leases.find(
+        (l) =>
+          l.openCharge?.streamId === streamId &&
+          l.contractId === r.contractId &&
+          l.vaultId === r.vaultId &&
+          normalizeWorkerUrl(l.workerUrl) === workerUrl,
+      );
+      if (!saved) return;
+      const name = leaseKey(saved);
+      const keep = (next: VaultLease) =>
+        commit({ leases: [...latest.current.leases.filter((l) => leaseKey(l) !== name), next] });
+      let lease = latest.current.leases.find((l) => leaseKey(l) === name) ?? saved;
+      if (saved.tab !== tab.current) {
+        // This tab may have loaded the row before an open tab took it.
+        if (await tabIsOpen(saved.tab)) return keep(saved);
+        requireKey(r); // A tab that can't sign must not take the lease.
+        lease = { ...saved, tab: tab.current, retired: true };
+        // Saved before anything is signed, so that the next tab to look sees an open owner.
+        await store.put(name, lease);
+      }
+      if (!lease.openCharge) return;
+      keep(lease);
+      return { lease: handle(r, requireKey(r), lease), open: lease.openCharge };
+    });
+  }
+
+  /**
    * Returns a lease that can pay this provider. Reuses the current one below 80% use,
    * and otherwise asks the Coordinator for the next. Never opens a wallet or sends a transaction.
    */
@@ -879,6 +923,7 @@ export function useVault(options: Options) {
     topUpVault,
     ensureHostLease,
     replyLease,
+    claimReply,
     withdrawVault,
     requestVaultExit,
     finalizeVaultExit,
