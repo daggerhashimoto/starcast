@@ -66,7 +66,7 @@ export async function visit(t, width = 1440, height = 900, setup) {
   const query = (await setup?.(context)) ?? "worker=" + encodeURIComponent(server.origin);
   await page.goto(`${server.origin}/?${query}`);
   await input(page).waitFor();
-  await page.getByTitle(/XLM \/ token/).waitFor();
+  await page.getByTitle(/USDC \/ token/).waitFor();
   return page;
 }
 // When testing movement, avoid aiming at a control while the preceding
@@ -80,7 +80,7 @@ export async function waitForSheetMotion(page) {
 }
 export async function approve(page) {
   await dialog(page)
-    .getByRole("button", { name: /^Lock .* XLM & send$/ })
+    .getByRole("button", { name: /^Lock .* USDC & send$/ })
     .click();
 }
 export async function send(page, prompt) {

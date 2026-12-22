@@ -1088,6 +1088,16 @@ def test_soroban_xdr_channel_encoding_and_decoding() -> None:
     assert decoded.expiry_ledger == 888_888
     assert decoded.status == "Open"
     assert decoded.tier == wire.CHANNEL_TIER_OPML_VERIFIED  # legacy v1 entry lacking tier defaults to opml_verified
+    assert decoded.token == token_str
+
+    # A record without `token` cannot be checked against the allowlist, so decoding fails closed.
+    no_token_map = struct.pack(">III", 17, 1, len(entries) - 1) + b"".join(k + v for k, v in entries[:-1])
+    no_token_entry = struct.pack(">I", 6) + struct.pack(">I", 0) + key_xdr[4:] + no_token_map
+    try:
+        wire.decode_stream_channel_xdr(base64.b64encode(no_token_entry).decode("ascii"), latest_ledger=100)
+        raise AssertionError("Expected a StreamChannel without token to be rejected")
+    except ValueError as exc:
+        assert "token" in str(exc)
 
     # Wave 2 StreamChannel with `tier` = ChannelTier::UnverifiedRelay (ScVal::U32(1)) and status = ScVal::U32(0)
     v2_entries = [
@@ -1221,7 +1231,7 @@ def test_bedrock_hardening_nova_cache_prefill_region_and_validation(client: Test
 
 
 # ---------------------------------------------------------------------------
-# Test 9: reasoningContent Streaming & Per-Model FX/Margin Pricing
+# Test 9: reasoningContent Streaming & Per-Model USDC Margin Pricing
 # ---------------------------------------------------------------------------
 
 
@@ -1251,13 +1261,15 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
         },
     ]
 
+    with patch.dict(os.environ, {"MPP_DYNAMIC_PRICING": "0"}):
+        assert client.get("/api/mpp/info").json()["price_per_token_stroops"] == 10  # flat default: $1.00 per 1M tokens
+
     with patch.dict(
         os.environ,
         {
             "MPP_VERIFY_ONCHAIN": "0",
             "MPP_ALLOW_UNSTRICT_VOUCHERS": "1",
             "MPP_DYNAMIC_PRICING": "1",
-            "MPP_XLM_USD_RATE": "0.25",
             "MPP_MARGIN_MULTIPLIER": "1.10",
         },
     ):
@@ -1266,7 +1278,13 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
         models_by_alias = {m["alias"]: m for m in info["models"]}
         opus_price = models_by_alias["claude-opus-4-6"]["output_price_per_token_stroops"]
         micro_price = models_by_alias["nova-micro"]["output_price_per_token_stroops"]
-        assert opus_price == 1210 and micro_price == 7 and opus_price > micro_price
+        # USDC units per token = ceil(usd_per_1m * margin * 10): opus $27.50 -> ceil(302.5) = 303, nova-micro $0.152 -> ceil(1.672) = 2
+        assert opus_price == 303 and micro_price == 2 and opus_price > micro_price
+        assert "xlm_usd_rate" not in info and all("xlm_usd_rate" not in m for m in info["models"])
+        assert (info["token_contract_id"], info["asset_code"]) == (wire.DEFAULT_PAYMENT_TOKEN_ID, "USDC")
+        challenge = client.post("/api/mpp/stream", json={"prompt": "Unpaid"}).json()["mpp_challenge"]
+        assert (challenge["token_contract_id"], challenge["asset_code"]) == (wire.DEFAULT_PAYMENT_TOKEN_ID, "USDC")
+        assert "xlm_usd_rate" not in challenge["model_pricing"]
 
         # Multi-model underpricing prevention: open channel at nova-micro price (10), then try claude-opus-4-6 -> 400!
         with client.stream(
@@ -1309,7 +1327,7 @@ def test_reasoning_content_dynamic_pricing_and_multi_model_floor(client: TestCli
                     "channel_id": 1402,
                     "client_ed25519_pk_hex": pk.hex(),
                     "deposit_stroops": 200_000,
-                    "price_per_token_stroops": 1210,
+                    "price_per_token_stroops": opus_price,
                     "max_new_tokens": 32,
                     "prompt": "Think step by step",
                 },
@@ -1464,6 +1482,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=brs._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=100_000,
                 price_per_token_stroops=1000,
@@ -1515,6 +1534,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=brs._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=150_000,
                 price_per_token_stroops=1000,
@@ -1636,6 +1656,7 @@ def test_v2_voucher_domain_separation_and_tier_b_settlement(client: TestClient) 
         client="GCLIENT",
         client_ed25519_pk_hex=pk.hex(),
         provider=brs._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
         model_slot=3,
         deposit_stroops=50_000,
         price_per_token_stroops=1000,
@@ -1676,6 +1697,22 @@ def test_vault_live_mode(_client: TestClient) -> None:
     ] + [{"messageStop": {"stopReason": "end_turn"}}]
     with patch.object(brs.runtime, "bedrock_client", fake_client):
         run_gateway_live_scenario(brs, brs.MPP_CHANNEL_TIER)
+
+
+def test_usdc_unit_pricing() -> None:
+    """USDC units (1e-7 USD) per token = ceil(usd_per_1m * margin * 10), at least 1, in exact Decimal math."""
+    price = cat.usd_per_1m_to_stroops_per_token
+    assert price(1.0, 1.0) == 10  # $1.00 per 1M tokens
+    assert price(25.0, 1.10) == 275
+    assert price(0.6, 1.10) == 7  # 6.6 rounds up
+    assert price(3.0, 1.10) == 33  # float 3.0 * 1.1 * 1e7 / 1e6 is 33.00000000000001 and would round up to 34
+    assert price(0.035, 1.10) == 1  # 0.385 hits the $0.10 per 1M floor
+    assert price(0.0, 1.10) == 1
+    assert price(1.0, 0.5) == 11  # margins below 1.0 fall back to the 1.10 default
+    spec = cat.BedrockModelCatalog(cat.DEFAULT_EU_NORTH_1_MODELS, region="eu-north-1").resolve("claude-opus-4-6")
+    # 1000 input ($5.50) + 500 output ($27.50) = $0.01925, x 1.10 = $0.021175 = 211_750 units
+    assert spec.estimate_turn_cost_stroops(input_tokens=1000, output_tokens=500, margin_multiplier=1.10) == 211_750
+    assert not hasattr(cat, "configured_xlm_usd_rate")
 
 
 # ---------------------------------------------------------------------------
@@ -1757,13 +1794,14 @@ def main() -> int:
         ("Catalog allowlist, resolution & overrides", test_catalog_resolution_and_overrides),
         ("OpenAI -> Bedrock Converse translation", test_openai_to_bedrock_translation),
         ("Soroban XDR channel key & StreamChannel roundtrip", test_soroban_xdr_channel_encoding_and_decoding),
+        ("USDC unit pricing", test_usdc_unit_pricing),
         ("Reply cap & SSE keepalive", test_reply_cap_and_sse_keepalive),
     ]
     client_tests = [
         ("Tier B endpoints, multi-model channel & strict vouchers", test_tier_b_endpoints_and_multimodel_channel),
         ("Mocked boto3 converse_stream events, cache metrics, stop & errors", test_mocked_boto3_converse_stream_events_and_errors),
         ("Nova caching, Claude prefill, Region hygiene & PR4 parity", test_bedrock_hardening_nova_cache_prefill_region_and_validation),
-        ("reasoningContent streaming, FX/margin pricing & multi-model floor", test_reasoning_content_dynamic_pricing_and_multi_model_floor),
+        ("reasoningContent streaming, USDC margin pricing & multi-model floor", test_reasoning_content_dynamic_pricing_and_multi_model_floor),
         ("Voucher integrity, 413 cap, on-chain admission & error sanitization", test_voucher_integrity_413_onchain_and_error_sanitization),
         ("Wave 2 v2 vouchers, domain separation & Tier B settlement", test_v2_voucher_domain_separation_and_tier_b_settlement),
         ("Vault rolling lease across chats, vouchers & release", test_vault_rolling_lease_across_chats),

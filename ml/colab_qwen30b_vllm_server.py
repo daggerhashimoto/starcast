@@ -25,6 +25,7 @@ import json
 import math
 import os
 import pathlib
+import sqlite3
 import struct
 import sys
 import threading
@@ -93,6 +94,7 @@ from mpp_wire import (
     mock_stream_tool_deltas as _mock_stream_tool_deltas,
     network_id_from_passphrase,
     parse_fixed_hex,
+    payment_token_info_fields,
     sanitize_public_error,
     should_mock_tool_call as _should_mock_tool_call,
     synthesize_mock_tool_args as _synthesize_mock_tool_args,
@@ -1205,8 +1207,12 @@ def _opml_judge_id() -> str:
     return os.environ.get("OPML_JUDGE_V2_ID", DEFAULT_OPML_JUDGE_V2_ID).strip() or DEFAULT_OPML_JUDGE_V2_ID
 
 
+DEFAULT_PRICE_PER_TOKEN_STROOPS = 10  # 10 units of 1e-7 USDC per token = $1.00 per 1M tokens
+
+
 def _price_per_token_stroops() -> int:
-    return max(1, int(os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", "1000") or "1000"))
+    raw = os.environ.get("MPP_PRICE_PER_TOKEN_STROOPS", "").strip()
+    return max(1, int(raw) if raw else DEFAULT_PRICE_PER_TOKEN_STROOPS)
 
 
 def _voucher_cadence_tokens() -> int:
@@ -1278,6 +1284,14 @@ async def _vault_error_response(_request: Request, exc: VaultError) -> JSONRespo
     return JSONResponse(status_code=exc.status_code, content=exc.body())
 
 
+# A host given the Router's signing key also serves the vault Lease Coordinator, on the same address.
+if os.environ.get("VAULT_LEASE_SIGNER_SECRET_HEX", "").strip():
+    import vault_coordinator
+
+    app.include_router(vault_coordinator.app.router)  # brings its routes and its startup
+    app.add_exception_handler(sqlite3.OperationalError, vault_coordinator._database_error_response)
+
+
 class MppStreamRequest(MppPaymentFields):
     prompt: Optional[str] = None
     messages: Optional[List[Dict[str, Any]]] = None
@@ -1342,6 +1356,7 @@ def _build_402_response(price_stroops: int, cadence_tokens: int, max_new_tokens:
                 "network_id_hex": net_id.hex(),
                 "channel_contract_id": contract_id,
                 "opml_judge_id": _opml_judge_id(),
+                **payment_token_info_fields(),
                 **vault_gate.info_fields(),
                 "provider_address": _provider_address(),
                 "model_slot": runtime.model_slot,
@@ -1394,6 +1409,7 @@ def mpp_info() -> Dict[str, Any]:
         "provider_address": _provider_address(),
         "channel_contract_id": contract_id,
         "opml_judge_id": _opml_judge_id(),
+        **payment_token_info_fields(),
         **vault_gate.info_fields(),
         "model_slot": runtime.model_slot,
         "model_id": runtime.display_model_id,

@@ -17,14 +17,17 @@ import crypto from "node:crypto";
 import { StrKey, type Keypair } from "@stellar/stellar-sdk";
 import {
   TESTNET_DEFAULTS,
-  formatStroopsToXlm,
-  xlmToStroops,
+  formatPricePerToken,
+  formatUsdc,
+  formatUsdcUnits,
+  usdcToUnits,
   type StellarNetworkConfig,
 } from "./config.js";
 import {
   MppStreamRejectedError,
   MppVoucherRejectedError,
   PROVIDER_REQUEST_TIMEOUT_MS,
+  assertHostPaymentToken,
   fetchMppInfo,
   fetchProviderNoRedirect,
   postMppVoucher,
@@ -192,11 +195,28 @@ function expectEqual(actual: unknown, expected: unknown, what: string): void {
 // Coordinator HTTP client
 // ---------------------------------------------------------------------------
 
+/** A saved or requested vault holds another token than the one this client pays in. */
+export class ForeignTokenVaultError extends Error {
+  constructor(
+    readonly vaultId: bigint,
+    readonly token: string,
+    readonly configured: string,
+    assetCode: string,
+  ) {
+    super(
+      `Vault #${vaultId} holds token ${token}, not the payment token ${configured} (${assetCode}). Pass --token-contract ${token} to manage it.`,
+    );
+    this.name = "ForeignTokenVaultError";
+  }
+}
+
 export interface VaultCoordinatorInfo {
   vaultContractId: string;
   networkIdHex: string;
   defaultLeaseStroops: bigint;
   maxLeaseStroops: bigint | null;
+  /** Token the Coordinator leases from. Null on Coordinators older than the move to USDC. */
+  tokenContractId: string | null;
 }
 
 export interface VaultLeaseGrant {
@@ -280,6 +300,7 @@ export class VaultCoordinatorClient {
       networkIdHex: readHex(o, "network_id_hex", 32),
       defaultLeaseStroops: readInt(o, "default_lease_stroops"),
       maxLeaseStroops: o.max_lease_stroops === undefined ? null : readInt(o, "max_lease_stroops"),
+      tokenContractId: typeof o.token_contract_id === "string" ? o.token_contract_id : null,
     };
   }
 
@@ -465,7 +486,7 @@ export interface VaultSessionOptions {
   vaultId?: bigint;
   /** Open a new vault even if the wallet already has one. */
   newVault?: boolean;
-  budgetXlm?: number;
+  budgetUsdc?: number;
   challengeWindowLedgers?: number;
   defaultModel?: string;
   maxPricePerTokenStroops?: bigint;
@@ -703,11 +724,19 @@ export class MppVaultSession {
     if (this.opts.newVault) return;
     for (const checkpoint of saved) {
       if (checkpoint.vaultId === null) continue;
-      const account = await this.readOwnVault(BigInt(checkpoint.vaultId));
+      let account: VaultAccountRecord;
+      try {
+        account = await this.readOwnVault(BigInt(checkpoint.vaultId));
+      } catch (err) {
+        // A vault funded before the move to USDC must not block opening a new one.
+        if (!(err instanceof ForeignTokenVaultError)) throw err;
+        this.log(`[vault] Skipping vault #${checkpoint.vaultId}: ${err.message}`);
+        continue;
+      }
       if (account.status === "Active") {
         this.restore(account, checkpoint);
         this.log(
-          `[vault] Reusing vault #${account.vaultId} with ${formatStroopsToXlm(account.availableBalance)} XLM.`,
+          `[vault] Reusing vault #${account.vaultId} with ${formatUsdcUnits(account.availableBalance)} USDC.`,
         );
         return;
       }
@@ -754,8 +783,13 @@ export class MppVaultSession {
         `Vault #${vaultId} belongs to ${account.client}, not to this wallet (${this.clientKeypair.publicKey()}).`,
       );
     }
-    if (account.token !== this.stellar.config.nativeXlmSacId) {
-      throw new Error(`Vault #${vaultId} holds token ${account.token}, not native XLM.`);
+    if (account.token !== this.stellar.config.tokenContractId) {
+      throw new ForeignTokenVaultError(
+        vaultId,
+        account.token,
+        this.stellar.config.tokenContractId,
+        this.stellar.config.assetCode,
+      );
     }
     return account;
   }
@@ -888,24 +922,51 @@ export class MppVaultSession {
       this.savePendingOpen(null);
     }
 
-    const depositStroops = xlmToStroops(this.opts.budgetXlm ?? TESTNET_DEFAULTS.defaultBudgetXlm);
-    if (depositStroops <= 0n) throw new Error("Budget must be greater than 0 XLM.");
+    const depositStroops = usdcToUnits(this.opts.budgetUsdc ?? TESTNET_DEFAULTS.defaultBudgetUsdc);
+    if (depositStroops <= 0n) throw new Error("Budget must be greater than 0 USDC.");
+    await this.checkBeforeDeposit(depositStroops, "Opening the vault");
     try {
       const opened = await this.stellar.openVault({
         clientSigner: this.clientKeypair,
         depositStroops,
         challengeWindowLedgers:
           this.opts.challengeWindowLedgers ?? TESTNET_DEFAULTS.defaultChallengeWindowLedgers,
-        onSubmitted: (_hash, meta) => this.savePendingOpen(meta ?? null),
+        onSubmitted: (_hash, meta, replaces) => {
+          this.assertMayResend(replaces);
+          this.savePendingOpen(meta ?? null);
+        },
+        onResend: (message) => this.log(`[vault] ${message}`),
       });
       this.log(
-        `[vault] Opened vault #${opened.value} with ${formatStroopsToXlm(depositStroops)} XLM (tx ${opened.txHash}).`,
+        `[vault] Opened vault #${opened.value} with ${formatUsdcUnits(depositStroops)} USDC (tx ${opened.txHash}).`,
       );
       return await this.adoptOpened(opened.value);
     } catch (err) {
       if (didNotLand(err)) this.savePendingOpen(null);
       throw err;
     }
+  }
+
+  /**
+   * Before locking more in the vault: the Coordinator (when one is set) must lease from the token
+   * this client pays in, and the wallet must hold `units`. A wallet this CLI saved buys what is
+   * missing with test XLM; a `--wallet` is only checked.
+   */
+  private async checkBeforeDeposit(units: bigint, purpose: string): Promise<void> {
+    if (this.coordinator) {
+      const info = await this.getCoordinatorInfo();
+      assertHostPaymentToken(
+        `Coordinator ${this.coordinator.baseUrl}`,
+        [info.tokenContractId],
+        this.stellar.config.tokenContractId,
+        this.stellar.config.assetCode,
+      );
+    }
+    await this.stellar.ensureSpendable(this.clientKeypair, units, {
+      autoFund: this.savedWallet !== null,
+      purpose,
+      log: this.log,
+    });
   }
 
   private async adoptOpened(vaultId: bigint): Promise<bigint> {
@@ -951,9 +1012,9 @@ export class MppVaultSession {
     );
   }
 
-  async topUp(extraXlm: number | string): Promise<VaultTopUpResult> {
-    const extraStroops = xlmToStroops(extraXlm);
-    if (extraStroops <= 0n) throw new Error("Top-up must be greater than 0 XLM.");
+  async topUp(extraUsdc: number | string): Promise<VaultTopUpResult> {
+    const extraStroops = usdcToUnits(extraUsdc);
+    if (extraStroops <= 0n) throw new Error("Top-up must be greater than 0 USDC.");
     return this.exclusively(async () => {
       const { vaultId } = this.assertActive();
       const pending = this.pendingTopUp;
@@ -973,14 +1034,17 @@ export class MppVaultSession {
           };
         }
       }
+      await this.checkBeforeDeposit(extraStroops, "The vault top-up");
       try {
         const { txHash, value } = await this.stellar.topUpVault({
           clientSigner: this.clientKeypair,
           vaultId,
           extraDepositStroops: extraStroops,
-          onSubmitted: (_hash, meta) => {
+          onSubmitted: (_hash, meta, replaces) => {
+            this.assertMayResend(replaces);
             if (meta) this.savePendingTopUp({ extraStroops, tx: meta });
           },
+          onResend: (message) => this.log(`[vault] ${message}`),
         });
         this.vaultAccount = value;
         this.savePendingTopUp(null);
@@ -990,6 +1054,13 @@ export class MppVaultSession {
         throw err;
       }
     });
+  }
+
+  /** Called before each broadcast. `replaces` names the transaction that the ledger just refused. */
+  private assertMayResend(replaces?: string): void {
+    if (replaces && this.closed) {
+      throw new VaultError("vault_session_closed", "Starcast is shutting down. Nothing was deposited.");
+    }
   }
 
   private savePendingTopUp(pending: { extraStroops: bigint; tx: SubmittedTxInfo } | null): void {
@@ -1051,7 +1122,7 @@ export class MppVaultSession {
       if (canPay && !runningLow && remaining * 2n >= capStroops) return current;
       const fresh = await this.requestLease(host, capStroops, minimumCap, now);
       this.log(
-        `[vault] Renewed the lease on ${host.url}: #${current.leaseId} -> #${fresh.leaseId} (${formatStroopsToXlm(fresh.capStroops)} XLM).`,
+        `[vault] Renewed the lease on ${host.url}: #${current.leaseId} -> #${fresh.leaseId} (${formatUsdcUnits(fresh.capStroops)} USDC).`,
       );
       return fresh;
     } catch (err) {
@@ -1083,7 +1154,7 @@ export class MppVaultSession {
     if (wantedCap < minimumCap) {
       throw new VaultError(
         "vault_lease_too_small",
-        `The Coordinator grants at most ${formatStroopsToXlm(wantedCap)} XLM per lease, but ${host.url} needs ${formatStroopsToXlm(minimumCap)} XLM.`,
+        `The Coordinator grants at most ${formatUsdcUnits(wantedCap)} USDC per lease, but ${host.url} needs ${formatUsdcUnits(minimumCap)} USDC.`,
       );
     }
     const { grant, capStroops } = await this.askForLease(host, wantedCap, minimumCap);
@@ -1150,7 +1221,7 @@ export class MppVaultSession {
       if (available >= minimumCap && available < wantedCap) return ask(available);
       throw new VaultError(
         "vault_budget_exhausted",
-        `Vault #${vaultId} has ${formatStroopsToXlm(available)} XLM free, too little for a new lease on ${host.url}. Top it up, or wait for leases on other hosts to run out.`,
+        `Vault #${vaultId} has ${formatUsdcUnits(available)} USDC free, too little for a new lease on ${host.url}. Top it up, or wait for leases on other hosts to run out.`,
         { available_stroops: Number(available) },
       );
     }
@@ -1711,7 +1782,7 @@ export class MppVaultSession {
   ): Promise<VaultWithdrawResult> {
     const { amountStroops } = opts;
     if (amountStroops !== undefined && amountStroops <= 0n) {
-      throw new Error("Withdrawal must be greater than 0 XLM.");
+      throw new Error("Withdrawal must be greater than 0 USDC.");
     }
     return this.exclusively(async () => {
       const { vaultId } = this.assertActive();
@@ -1899,7 +1970,7 @@ export class MppVaultSession {
   /** What this process knows, without asking anyone. */
   snapshot() {
     const account = this.vaultAccount;
-    const xlm = formatStroopsToXlm;
+    const usdc = formatUsdcUnits;
     return {
       mode: "vault" as const,
       vault_id: account ? Number(account.vaultId) : null,
@@ -1907,7 +1978,7 @@ export class MppVaultSession {
       vault_contract_id: this.stellar.config.vaultContractId,
       client_address: this.clientKeypair.publicKey(),
       coordinator_url: this.coordinator?.baseUrl ?? null,
-      usage_xlm: xlm(this.usageStroops),
+      usage_usdc: usdc(this.usageStroops),
       hosts: this.hosts.map((host) => {
         const lease = this.activeLeases.get(host.url);
         return {
@@ -1922,9 +1993,9 @@ export class MppVaultSession {
           lease: lease
             ? {
                 lease_id: Number(lease.leaseId),
-                cap_xlm: xlm(lease.capStroops),
-                spent_xlm: xlm(lease.spentStroops),
-                remaining_xlm: xlm(lease.capStroops - lease.spentStroops),
+                cap_usdc: usdc(lease.capStroops),
+                spent_usdc: usdc(lease.spentStroops),
+                remaining_usdc: usdc(lease.capStroops - lease.spentStroops),
                 voucher_seq: Number(lease.voucherSeq),
                 expiry_ledger: lease.expiryLedger,
               }
@@ -1938,14 +2009,14 @@ export class MppVaultSession {
   async getStatus() {
     if (!this.vaultAccount) return { ...this.snapshot(), balance: null, coordinator: null };
     const account = await this.refreshVault();
-    const xlm = formatStroopsToXlm;
+    const usdc = formatUsdcUnits;
     let coordinator: Record<string, unknown>;
     try {
       const state = await this.requireCoordinator().getState(account.vaultId);
       coordinator = {
         reachable: true,
-        withdrawable_xlm: xlm(state.withdrawableNow),
-        leased_xlm: xlm(state.activeLeasesTotal),
+        withdrawable_usdc: usdc(state.withdrawableNow),
+        leased_usdc: usdc(state.activeLeasesTotal),
         locked_leases: state.activeLeases.map(lockedLeaseJson),
       };
     } catch (err) {
@@ -1955,11 +2026,11 @@ export class MppVaultSession {
     return {
       ...this.snapshot(),
       balance: {
-        available_xlm: xlm(account.availableBalance),
-        deposited_xlm: xlm(account.totalDeposited),
-        settled_xlm: xlm(account.totalSettled),
-        withdrawn_xlm: xlm(account.totalWithdrawn),
-        pending_claims_xlm: xlm(account.totalPending),
+        available_usdc: usdc(account.availableBalance),
+        deposited_usdc: usdc(account.totalDeposited),
+        settled_usdc: usdc(account.totalSettled),
+        withdrawn_usdc: usdc(account.totalWithdrawn),
+        pending_claims_usdc: usdc(account.totalPending),
         exit_unlock_ledger: account.exitUnlockLedger || null,
       },
       coordinator,
@@ -1988,7 +2059,7 @@ export function lockedLeaseJson(lease: VaultLockedLease) {
     provider_url: lease.providerUrl,
     lease_id: Number(lease.leaseId),
     tier: lease.tier,
-    locked_xlm: formatStroopsToXlm(lease.lockedStroops),
+    locked_usdc: formatUsdcUnits(lease.lockedStroops),
     unlock_ledger: lease.unlockLedger,
   };
 }
@@ -2006,6 +2077,7 @@ function voucherFields(voucher: VaultVoucher) {
 
 /** The transaction certainly had no effect, as opposed to an outcome that was not seen. */
 function didNotLand(err: unknown): boolean {
+  if (err instanceof VaultError) return err.code === "vault_session_closed"; // see assertMayResend
   return err instanceof SorobanCallError && err.outcome !== "unknown";
 }
 
@@ -2013,7 +2085,7 @@ function assertPriceAllowed(price: bigint, model: string, limit: bigint | undefi
   if (limit !== undefined && price > limit) {
     throw new MppStreamRejectedError(
       400,
-      `Model "${model}" price ${price} stroops/token exceeds configured --max-price limit (${limit} stroops/token). Nothing was paid.`,
+      `Model "${model}" price ${formatPricePerToken(price)} exceeds configured --max-price limit (${formatPricePerToken(limit)}). Nothing was paid.`,
       { errorCode: "price_exceeds_max" },
     );
   }
@@ -2048,6 +2120,7 @@ async function connectHost(
   if (!Number.isSafeInteger(info.price_per_token_stroops) || info.price_per_token_stroops < 1) {
     throw new Error(`${url} advertised invalid price_per_token_stroops (${info.price_per_token_stroops}).`);
   }
+  assertHostPaymentToken(url, [info.token_contract_id], config.tokenContractId, config.assetCode);
 
   const tier: VaultLeaseTier = isUnverifiedRelayProvider(info) ? 1 : 0;
   if (tier === 1) {

@@ -1,7 +1,6 @@
 import { useState } from "react";
-import type { TxLogEntry } from "../types/soroban";
-import type { Conversation } from "../lib/useChats";
-import { formatStroopsToXlm as xlm } from "../config/contracts";
+import type { ContractConfig, TxLogEntry } from "../types/soroban";
+import { chatMoney, type Conversation } from "../lib/useChats";
 import { CopyButton, Fact, Sheet, TxLink } from "./Controls";
 import { Icon, type IconName } from "./Icon";
 
@@ -80,11 +79,14 @@ function ActivityGroup({
   title,
   entries,
   chat,
+  config,
 }: {
   title: string;
   entries: TxLogEntry[];
   chat?: Conversation;
+  config: ContractConfig;
 }) {
+  const money = chatMoney(chat?.channel, config);
   const result = chat?.settlement?.result;
   const expiredRefund = chat?.expiredRefund?.result;
   const paid = result?.status === "SettledHonest" ? result.claimedAmountStroops : 0n;
@@ -92,13 +94,13 @@ function ActivityGroup({
     <section className="sc-activity-group">
       <h3>{title}</h3>
       {expiredRefund ? (
-        <p>Refunded · {xlm(expiredRefund.depositStroops)} XLM returned</p>
+        <p>Refunded · {money.meter(expiredRefund.depositStroops)} {money.unit} returned</p>
       ) : result ? (
-        <p>Settled · {xlm(result.depositStroops - paid)} XLM returned</p>
+        <p>Settled · {money.meter(result.depositStroops - paid)} {money.unit} returned</p>
       ) : (
         chat && (
           <p>
-            {chat.settlement ? "Closing" : "Open"} · {xlm(chat.channel!.deposit)} XLM deposited
+            {chat.settlement ? "Closing" : "Open"} · {money.meter(chat.channel!.deposit)} {money.unit} deposited
           </p>
         )
       )}
@@ -114,12 +116,14 @@ function ActivityGroup({
 export function TxLogDrawer({
   entries,
   chats,
+  config,
   onClose,
   onClear,
   onRecord,
 }: {
   entries: TxLogEntry[];
   chats: Conversation[];
+  config: ContractConfig;
   onClose: () => void;
   onClear: () => void;
   onRecord: () => void;
@@ -179,6 +183,7 @@ export function TxLogDrawer({
               key={title}
               title={title}
               entries={list}
+              config={config}
               chat={
                 list[0].channelId == null
                   ? undefined

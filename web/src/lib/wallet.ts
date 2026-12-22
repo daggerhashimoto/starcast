@@ -313,6 +313,76 @@ export async function fundWithFriendbot(
   return fetchAccountBalance(address, config.rpcUrl);
 }
 
+/**
+ * The wallet's payment-token (USDC) balance in units of 1e-7, read from its trustline.
+ * Null when the account has no trustline (or does not exist yet). RPC failures throw.
+ */
+export async function fetchPaymentBalance(
+  address: string,
+  config: ContractConfig,
+): Promise<bigint | null> {
+  const { rpc, xdr, Asset, Keypair } = await loadStellarSdk();
+  const asset = new Asset(config.assetCode, config.assetIssuer);
+  const key = xdr.LedgerKey.trustline(
+    new xdr.LedgerKeyTrustLine({
+      accountId: Keypair.fromPublicKey(address).xdrAccountId(),
+      asset: asset.toTrustLineXDRObject(),
+    }),
+  );
+  const res = await new rpc.Server(config.rpcUrl).getLedgerEntries(key);
+  const entry = res.entries[0];
+  if (!entry) return null;
+  // SDK 17 XDR objects expose fields as properties, not methods.
+  const val = entry.val;
+  if (val.type !== "trustline") throw new Error(`Unexpected ledger entry ${val.type} for a trustline.`);
+  return BigInt(val.trustLine.balance);
+}
+
+/** The account as a transaction source (current sequence number). */
+export async function loadSourceAccount(address: string, config: ContractConfig) {
+  const { rpc } = await loadStellarSdk();
+  return new rpc.Server(config.rpcUrl).getAccount(address);
+}
+
+/** Why a classic transaction failed, e.g. `txFailed: pathPaymentStrictReceiveOverSendmax`. */
+export function describeTransactionResult(result: import("@stellar/stellar-sdk").xdr.TransactionResult): string {
+  const r = result.result;
+  if (r.type !== "txFailed") return r.type;
+  const ops = r.results.map((op) => {
+    if (op.type !== "opInner") return op.type;
+    const tr = op.tr;
+    if (tr.type === "changeTrust") return tr.changeTrustResult.type;
+    if (tr.type === "pathPaymentStrictReceive") return tr.pathPaymentStrictReceiveResult.type;
+    return tr.type;
+  });
+  return `txFailed: ${ops.join(", ")}`;
+}
+
+/** Submit a signed classic transaction and wait for it. Returns its hash. */
+export async function submitClassicTransaction(
+  signedXdr: string,
+  config: ContractConfig,
+  label: string,
+): Promise<string> {
+  const { rpc, TransactionBuilder } = await loadStellarSdk();
+  const server = new rpc.Server(config.rpcUrl);
+  const tx = TransactionBuilder.fromXDR(signedXdr, config.networkPassphrase);
+  const sent = await server.sendTransaction(tx);
+  if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+    const why = sent.errorResult ? describeTransactionResult(sent.errorResult) : sent.status;
+    throw new Error(`${label} was rejected (${why}). Nothing was sent.`);
+  }
+  for (let attempt = 0; attempt < 45; attempt++) {
+    const got = await server.getTransaction(sent.hash);
+    if (got.status === "SUCCESS") return sent.hash;
+    if (got.status === "FAILED") {
+      throw new Error(`${label} failed (${describeTransactionResult(got.resultXdr)}). Tx ${sent.hash}.`);
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`${label} is still pending (tx ${sent.hash}). Refresh your balance before retrying.`);
+}
+
 export function createSessionSigner(keypair: Keypair): WalletSigner {
   return {
     mode: "session",

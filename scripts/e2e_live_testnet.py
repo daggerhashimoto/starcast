@@ -8,17 +8,22 @@ and a freshly deployed Stellar Testnet 3-contract stack (`scripts/deploy_testnet
     gateway  : Live GPU `/api/mpp/info` (`ready`, `supports_tools`, `supports_vault`, `weights_root`) + HTTP 402
     channels : Tier A v2 184B multi-turn + `verify_voucher_readonly` + `cooperative_close`;
                Tier A bait-and-switch 5-round Poseidon2 bisection (`mid_layer_proof`) -> `VoidedFraudRefund`;
-               Tier B `open_relay_channel` + `cooperative_close`
+               Tier B `open_relay_channel` + `cooperative_close`;
+               Tier B settlement for a host without a USDC trustline: the buyer is refunded at once and
+               the host's share waits for `claim_unpaid_payout`
     vault    : CLI `vault open/status/topup`; CLI `proxy --vault` 0-tx multi-chat + real `hermes` tool calling +
                0-tx Tier A <-> Tier B cross-tier switch; exact 80% `lease_renew_suggested` boundary +
                `verify_lease_voucher_readonly` + `cooperative_lease_settle`;
                Tier A Vault 5-round Poseidon2 fraud proof -> immediate `VoidedFraudRefund`;
                CLI `vault withdraw` (live `/api/mpp/lease/release` + Testnet `withdraw_instant`)
-    web      : Real Chromium Playwright browser -> untrusted link-override guard -> "Fund 5 XLM & send"
+    web      : Real Chromium Playwright browser -> untrusted link-override guard -> "Fund 5 USDC & send"
                (Friendbot + Testnet `open_vault` + live GPU reply) -> Vault Pill + Drawer -> 1-click Withdraw
     admin    : Isolated `starcast-admin` live Soroban RPC vault decoding (`source: "live_rpc"`),
                live HTTPS GPU gateway probe, and WASM 0-float audit (skipped if `--admin-repo` absent)
     rotation : Testnet `rotate_lease_signer` + CLI trustless `vault exit` (`request_exit`)
+
+All deposits, stakes, bonds and payouts are in USDC (`deployment.json` `token_contract_id`, kept as
+`sac_id` too); `deploy_testnet_stack.py` gives every account a trustline and its USDC. XLM pays fees.
 
 Local companion daemons (Lease Coordinator, Tier B Relay, Vite Web, isolated Admin) are started on
 ephemeral/configured local ports and ALWAYS torn down cleanly on exit.
@@ -197,6 +202,7 @@ class LiveE2ERunner:
         self.tier_b_addr: str = self.dep["tier_b_address"]
         self.weights_root: str = self.dep["weights_root"]
         self.model_slot: int = int(self.dep.get("model_slot", 3))
+        self.token_id: str = self.dep.get("token_contract_id") or self.dep["sac_id"]
         self.cli_bin = CLI_DIR / "dist" / "index.js"
 
         self.coord_url = ""
@@ -218,12 +224,13 @@ class LiveE2ERunner:
         elif signer == "buyer":
             env["STELLAR_ACCOUNT"] = self.sec["buyer"]["secret"]
             source_flag = []
-        elif signer == "tier_b":
-            env["STELLAR_ACCOUNT"] = self.sec["tier_b"]["secret"]
+        elif signer in ("tier_b", "payout_host"):
+            env["STELLAR_ACCOUNT"] = self.sec[signer]["secret"]
             source_flag = []
         else:
             raise ValueError(f"Unknown signer: {signer}")
 
+        env.setdefault("STELLAR_INCLUSION_FEE", "100000")  # a limit, not the price: outbid others when Testnet is busy
         cmd = ["stellar", "contract", "invoke", "--id", contract_id, *source_flag, "--network", "testnet"]
         if readonly:
             cmd.append("--send=no")
@@ -285,8 +292,8 @@ class LiveE2ERunner:
             break
         raise RuntimeError(f"soroban_multiauth {method} failed:\n{last_err}")
 
-    def xlm_balance(self, addr: str) -> int:
-        return int(self.stellar_invoke(self.dep["sac_id"], ["balance", "--id", addr], readonly=True))
+    def usdc_balance(self, addr: str) -> int:
+        return int(self.stellar_invoke(self.token_id, ["balance", "--id", addr], readonly=True))
 
     def sign_v2_channel_voucher(
         self,
@@ -740,6 +747,7 @@ class LiveE2ERunner:
                 "MPP_CHANNEL_CONTRACT_ID": self.dep["mpp_channel_id"],
                 "OPML_JUDGE_V2_ID": self.dep["opml_judge_id"],
                 "MPP_PROVIDER_ADDRESS": self.tier_b_addr,
+                "MPP_ALLOWED_TOKENS": self.token_id,
                 "MPP_VOUCHER_VERSION": "2",
                 "MPP_NETWORK_PASSPHRASE": self.dep["network_passphrase"],
                 "MPP_SOROBAN_RPC_URL": self.dep["rpc_url"],
@@ -772,6 +780,7 @@ class LiveE2ERunner:
                 "PYTHONPATH": str(ML_DIR),
                 "VAULT_CONTRACT_ID": self.dep["mpp_vault_id"],
                 "OPML_JUDGE_ID": self.dep["opml_judge_id"],
+                "MPP_ALLOWED_TOKENS": self.token_id,
                 "VAULT_LEASE_SIGNER_SECRET_HEX": self.sec["router"]["seed_hex"],
                 "VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS": str(self.dep["judge_challenge_window_ledgers"]),
                 "VAULT_DEFAULT_LEASE_STROOPS": "500000",
@@ -811,23 +820,30 @@ class LiveE2ERunner:
             assert info["vault_contract_id"] == self.dep["mpp_vault_id"]
             assert info["channel_contract_id"] == self.dep["mpp_channel_id"]
             assert info["opml_judge_id"] == self.dep["opml_judge_id"]
+            assert (info["token_contract_id"], info["asset_code"]) == (self.token_id, "USDC")
 
             r402 = client.post(f"{self.tier_a_url}/api/mpp/stream", json={"prompt": "Unpaid probe"})
             assert r402.status_code == 402
             assert "MPP" in r402.headers.get("www-authenticate", "")
-            assert r402.json()["mpp_challenge"]["supports_vault"] is True
+            challenge = r402.json()["mpp_challenge"]
+            assert challenge["supports_vault"] is True
+            assert (challenge["token_contract_id"], challenge["asset_code"]) == (self.token_id, "USDC")
             self.record("gateway_info_and_http_402", {
                 "gpu_name": info["gpu_name"],
                 "model_id": info["model_id"],
                 "max_model_len": info.get("max_model_len"),
                 "supports_tools": True,
                 "supports_vault": True,
+                "token_contract_id": info["token_contract_id"],
+                "price_per_token_stroops": info["price_per_token_stroops"],
             })
 
     def phase_channels(self) -> None:
         import httpx
 
         print("\n================ PHASE: CHANNELS ================", flush=True)
+        # The gateway bills at the channel's on-chain price, so open channels at the price it advertises.
+        ta_price = int(httpx.get(f"{self.tier_a_url}/api/mpp/info", timeout=10.0).json()["price_per_token_stroops"])
         # 1. Tier A multi-turn + verify_voucher_readonly + cooperative_close
         ch1 = int(self.stellar_invoke(
             self.dep["mpp_channel_id"],
@@ -836,10 +852,10 @@ class LiveE2ERunner:
                 "--client", self.buyer_addr,
                 "--client_ed25519_pk", self.buyer_pk_hex,
                 "--provider", self.provider_addr,
-                "--token", self.dep["sac_id"],
+                "--token", self.token_id,
                 "--model_slot", str(self.model_slot),
                 "--deposit", "20000000",
-                "--price_per_token", "1000",
+                "--price_per_token", str(ta_price),
                 "--challenge_window_ledgers", "100",
                 "--ttl_ledgers", "5000",
             ],
@@ -878,7 +894,7 @@ class LiveE2ERunner:
             readonly=True,
         )
         assert ro["result"] is True
-        prov_before = self.xlm_balance(self.provider_addr)
+        prov_before = self.usdc_balance(self.provider_addr)
         coop1 = self.soroban_coop(
             self.dep["mpp_channel_id"],
             "cooperative_close",
@@ -894,7 +910,7 @@ class LiveE2ERunner:
             source="buyer",
             signers=["buyer", "provider"],
         )
-        assert self.xlm_balance(self.provider_addr) - prov_before == v2["cumulative_amount_stroops"]
+        assert self.usdc_balance(self.provider_addr) - prov_before == v2["cumulative_amount_stroops"]
         self.record("channel_tier_a_multiturn_coop_close", {
             "channel_id": ch1,
             "turn2_reply": t2_text.strip()[:60],
@@ -910,10 +926,10 @@ class LiveE2ERunner:
                 "--client", self.buyer_addr,
                 "--client_ed25519_pk", self.buyer_pk_hex,
                 "--provider", self.provider_addr,
-                "--token", self.dep["sac_id"],
+                "--token", self.token_id,
                 "--model_slot", str(self.model_slot),
                 "--deposit", "20000000",
-                "--price_per_token", "1000",
+                "--price_per_token", str(ta_price),
                 "--challenge_window_ledgers", "100",
                 "--ttl_ledgers", "5000",
             ],
@@ -976,7 +992,7 @@ class LiveE2ERunner:
                 "--client", self.buyer_addr,
                 "--client_ed25519_pk", self.buyer_pk_hex,
                 "--provider", self.tier_b_addr,
-                "--token", self.dep["sac_id"],
+                "--token", self.token_id,
                 "--model_slot", str(self.model_slot),
                 "--deposit", "5000000",
                 "--price_per_token", str(tb_price),
@@ -1012,6 +1028,99 @@ class LiveE2ERunner:
             "live_aws_bedrock": self.tier_b_live_aws,
             "paid_stroops": v_tb["cumulative_amount_stroops"],
             "tx_hash": coop_tb["hash"],
+        })
+
+        # 4. Tier B settlement when the host cannot receive USDC
+        self.check_unpaid_payout()
+
+    def settle_after_window(self, channel_id: int, *, attempts: int = 30) -> Any:
+        """`settle_channel`, retried while the challenge window is still running (about 5 s a ledger)."""
+        for attempt in range(attempts):
+            try:
+                return self.stellar_invoke(
+                    self.dep["mpp_channel_id"], ["settle_channel", "--channel_id", str(channel_id)], signer="buyer"
+                )
+            except RuntimeError as exc:
+                if "Error(Contract, #20)" not in str(exc) or attempt + 1 == attempts:  # ChallengeWindowActive
+                    raise
+            time.sleep(5.0)
+
+    def check_unpaid_payout(self) -> None:
+        """A host without a USDC trustline must not hold up the buyer's refund, nor lose its own share."""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import deploy_testnet_stack as deploy
+
+        deposit, price, tokens = 30_000, 10, 1_000  # 0.003 USDC deposit, 0.001 USDC claimed
+        claimed = price * tokens
+        channel = self.dep["mpp_channel_id"]
+
+        # Throwaway account whose key is only held in memory. It gets XLM for fees and no trustline yet.
+        host = deploy._generate_stellar_keypair()
+        self.sec["payout_host"] = host
+        host_addr = host["public"]
+        deploy._fund_friendbot(host_addr)
+        assert deploy._usdc_balance(self.token_id, host_addr) is None, "the throwaway host already has a USDC trustline"
+
+        ch = int(self.stellar_invoke(
+            channel,
+            [
+                "open_relay_channel",
+                "--client", self.buyer_addr,
+                "--client_ed25519_pk", self.buyer_pk_hex,
+                "--provider", host_addr,
+                "--token", self.token_id,
+                "--model_slot", str(self.model_slot),
+                "--deposit", str(deposit),
+                "--price_per_token", str(price),
+                "--challenge_window_ledgers", "5",
+                "--ttl_ledgers", "5000",
+            ],
+            signer="buyer",
+        ))
+        trace_root, response_hash = "00" * 32, "42" * 32
+        self.stellar_invoke(
+            channel,
+            [
+                "initiate_relay_close",
+                "--channel_id", str(ch),
+                "--voucher_seq", "1",
+                "--cumulative_tokens", str(tokens),
+                "--cumulative_amount", str(claimed),
+                "--trace_root", trace_root,
+                "--response_hash", response_hash,
+                "--client_ed25519_sig", self.sign_v2_channel_voucher(ch, 1, tokens, claimed, trace_root, response_hash),
+            ],
+            signer="payout_host",
+        )
+
+        def unpaid(payee: str) -> int:
+            args = ["get_unpaid_payout", "--channel_id", str(ch), "--payee", payee]
+            return int(self.stellar_invoke(channel, args, readonly=True))
+
+        buyer_before = self.usdc_balance(self.buyer_addr)
+        settled = self.settle_after_window(ch)
+        assert settled["status"] in (2, "SettledHonest"), settled
+        refund = self.usdc_balance(self.buyer_addr) - buyer_before
+        assert refund == deposit - claimed, f"buyer got {refund} back, expected {deposit - claimed}"
+        assert (unpaid(host_addr), unpaid(self.buyer_addr)) == (claimed, 0)
+
+        asset = self.dep.get("usdc_asset") or deploy.DEFAULT_USDC_ASSET
+        balance = deploy.ensure_usdc(
+            "payout_host", host_addr, host["secret"],
+            token_id=self.token_id, asset=asset, target_stroops=0, max_xlm_per_usdc=0,
+        )
+        assert balance == 0
+        # Anyone may send the claim. It can only pay the recorded host.
+        paid = int(self.stellar_invoke(
+            channel, ["claim_unpaid_payout", "--channel_id", str(ch), "--payee", host_addr], signer="buyer"
+        ))
+        assert paid == claimed and self.usdc_balance(host_addr) == claimed
+        assert unpaid(host_addr) == 0
+        self.record("channel_tier_b_unpaid_payout_claimed", {
+            "channel_id": ch,
+            "host": host_addr,
+            "buyer_refund_stroops": refund,
+            "claimed_stroops": paid,
         })
 
     def phase_vault(self, daemons: ManagedDaemons, workdir: pathlib.Path) -> None:
@@ -1121,11 +1230,13 @@ class LiveE2ERunner:
         })
 
         # 3. Exact 80% renewal boundary + verify_lease_voucher_readonly + cooperative_lease_settle
+        # Lease caps are sized in tokens at the gateway's price: a 36-token turn crosses 80% of 40 tokens.
+        ta_price = int(httpx.get(f"{self.tier_a_url}/api/mpp/info", timeout=10.0).json()["price_per_token_stroops"])
         small_lease = self.coord_request("POST", "/api/vault/lease", {
             "vault_id": vault_id,
             "provider": self.provider_addr,
             "tier": "opml_verified",
-            "requested_cap_stroops": 40_000,
+            "requested_cap_stroops": 40 * ta_price,
         })
         _, _, s_vouch, s_acks = self.stream_vault_turn(
             self.tier_a_url, small_lease,
@@ -1165,7 +1276,7 @@ class LiveE2ERunner:
             "vault_id": vault_id,
             "provider": self.provider_addr,
             "tier": "opml_verified",
-            "requested_cap_stroops": 100_000,
+            "requested_cap_stroops": 100 * ta_price,
         })
         _, rf_rec, rf_vouch, _ = self.stream_vault_turn(
             self.tier_a_url, fraud_lease,
@@ -1230,7 +1341,7 @@ class LiveE2ERunner:
         })
 
         # 5. Live /api/mpp/lease/release + CLI `vault withdraw` -> Testnet withdraw_instant
-        bal_before = self.xlm_balance(self.buyer_addr)
+        bal_before = self.usdc_balance(self.buyer_addr)
         self.run_cli(["vault", "withdraw", "--vault-id", str(vault_id)], cli_home=cli_home)
         v_wd = self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault", "--vault_id", str(vault_id)], readonly=True)
         assert int(v_wd["withdraw_nonce"]) >= 1 and int(v_wd["total_withdrawn"]) > 0
@@ -1238,7 +1349,7 @@ class LiveE2ERunner:
             "vault_id": vault_id,
             "total_withdrawn_stroops": int(v_wd["total_withdrawn"]),
             "remaining_available_stroops": int(v_wd["available_balance"]),
-            "buyer_net_delta_stroops": self.xlm_balance(self.buyer_addr) - bal_before,
+            "buyer_net_delta_stroops": self.usdc_balance(self.buyer_addr) - bal_before,
         })
 
     def phase_web(self, daemons: ManagedDaemons, workdir: pathlib.Path) -> None:
@@ -1282,7 +1393,7 @@ await composer.press("Enter");
 const dlg = page.getByRole("dialog").first();
 await dlg.getByText(/Fund your Starcast Vault/i).waitFor({ timeout: 20000 });
 await dlg.locator('input[type="checkbox"]').first().check();
-await dlg.getByRole("button", { name: /Fund .* XLM & send/i }).first().click();
+await dlg.getByRole("button", { name: /Fund .* USDC & send/i }).first().click();
 
 await page.getByText(/\b42\b/).first().waitFor({ timeout: 120000 });
 const pill = page.locator(".sc-vault-pill");
@@ -1362,7 +1473,8 @@ process.stdout.write(JSON.stringify({ pillText, wdResult, pageErrors: pageErrors
                     "mppChannelId": self.dep["mpp_channel_id"],
                     "opmlJudgeId": self.dep["opml_judge_id"],
                     "mppVaultId": self.dep["mpp_vault_id"],
-                    "nativeXlmSacId": self.dep["sac_id"],
+                    # starcast-admin still names its token setting after XLM; it now carries the USDC token.
+                    "nativeXlmSacId": self.token_id,
                 },
             )
             assert patch.status_code == 200, patch.text

@@ -1,11 +1,10 @@
-import { amount, DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
+import { amount, DEFAULT_OPML_WORKER_URL, formatUsdcUnits } from "../../config/contracts";
 import { findCatalogModel, isUnverifiedRelay } from "../../config/models";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
 
-// Default from ml/bedrock_catalog.py. Testnet credits have no cash value.
-const referenceUsdPerXlm = 0.25;
+// Rates are in USDC units (1e-7 USDC per token), so a price per 1M tokens needs no conversion.
 const million = 1_000_000n;
 const usd = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -28,7 +27,8 @@ function rateCard(chat: ChatController, option: ModelOption) {
   // A single gateway may be shared by several slots. Never reuse its quote for
   // another model. The selected relay can also have a model-specific price.
   const matched = liveInfo && (relay || liveInfo.model_slot === slot);
-  const price = selected ? chat.price : option.priceStroops;
+  // A channel opened in another token has no USDC price for the next chat.
+  const price = !option.money.isPayment ? null : selected ? chat.price : option.priceStroops;
   const quoted = !loading && matched && price && price > 0n ? price : null;
   // Only the built-in provider has a known list price. It is for display only.
   const listed =
@@ -36,11 +36,6 @@ function rateCard(chat: ChatController, option: ModelOption) {
       ? BigInt(catalog.listPriceStroops)
       : null;
   const rate = quoted ?? listed;
-  const fx = matched ? liveInfo.xlm_usd_rate : undefined;
-  const usdPerXlm =
-    typeof fx === "number" && fx > 0 && Number.isFinite(fx * Number(rate))
-      ? fx
-      : referenceUsdPerXlm;
   const cache = matched
     ? liveInfo.prompt_caching_enabled !== false &&
       (relayModel?.supports_prompt_caching ??
@@ -65,7 +60,6 @@ function rateCard(chat: ChatController, option: ModelOption) {
     rate,
     quoted,
     cache,
-    usdPerXlm,
   };
 }
 
@@ -81,8 +75,8 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
   }
   // The channel and vault meter generated tokens only. Never treat a missing
   // cache capability as a discounted or free cache offer.
-  const xlm = amount(card.rate * million);
-  const output = Number(xlm) * card.usdPerXlm;
+  const perMillion = formatUsdcUnits(card.rate * million);
+  const output = Number(perMillion);
   const tokens = budget / card.rate;
   return (
     <>
@@ -91,7 +85,7 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
           Input<b>{usd.format(0)}</b>
         </span>
         <span>
-          Output<b>{output < 0.00001 ? "<$0.00001" : usd.format(output)}</b>
+          Output<b>{usd.format(output)}</b>
         </span>
         <span>
           Cached input
@@ -108,7 +102,7 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
         </span>
       </span>
       <span className="sc-rate-details">
-        <span>{xlm} XLM / 1M</span>
+        <span>{perMillion} USDC / 1M</span>
         <span>
           {tokens.toLocaleString("en-US")} {tokens === 1n ? "output token" : "output tokens"}
         </span>
@@ -135,8 +129,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
   const active = cards.find((card) => card.selected);
   if (!active) return null;
   const ready = !!active.quoted;
-  const reference = cards.find((card) => card.rate)?.usdPerXlm;
-  const sameFx = cards.every((card) => !card.rate || card.usdPerXlm === reference);
+  const priced = cards.some((card) => card.rate);
   const budgetLabel = chat.fromVault
     ? chat.vault.ready
       ? "Vault balance"
@@ -149,13 +142,13 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
         <span className="sc-kite" />
       </h1>
       <div className="sc-rate-unit">
-        <span>USD per 1M tokens</span>
-        {reference && (
+        <span>USDC per 1M tokens</span>
+        {priced && (
           <button
             className="sc-text-action sc-mint"
             onClick={() => nav.show(chat.fromVault ? "vault" : "channel")}
           >
-            {budgetLabel} · {amount(chat.deposit)} XLM
+            {budgetLabel} · {amount(chat.nextDeposit)} USDC
             <Icon name="down" size={14} />
           </button>
         )}
@@ -188,7 +181,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
             <span className="sc-model-tick">
               <Icon name="check" size={12} />
             </span>
-            <Rates card={card} budget={chat.deposit} />
+            <Rates card={card} budget={chat.nextDeposit} />
           </button>
         ))}
       </div>
@@ -201,14 +194,6 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
           {ready ? `Use ${active.model.shortName}` : "Choose provider"}
           <Icon name="send" size={16} />
         </button>
-        {reference && (
-          <p className="sc-price-note">
-            {sameFx
-              ? `Estimates use ${usd.format(reference)} per XLM.`
-              : "USD estimates vary by provider."}{" "}
-            Testnet credits are free.
-          </p>
-        )}
       </div>
     </>
   );

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeRelayModel } from "../../config/models";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import type { MppRelayModelInfo } from "../../types/soroban";
@@ -301,7 +301,7 @@ export function ModelDropdown({
                     Number.isSafeInteger(spec.price_per_token_stroops) &&
                     spec.price_per_token_stroops > 0
                       ? BigInt(spec.price_per_token_stroops)
-                      : chat.price > 0n
+                      : chat.price > 0n && chat.money.isPayment
                         ? chat.price
                         : null;
                   return (
@@ -337,7 +337,7 @@ export function ModelDropdown({
                       <span className="sc-dropdown-state">
                         <span className="sc-model-status is-ready">
                           <i className="sc-led" />
-                          {priceStroops ? `${xlm(priceStroops)} XLM` : "Ready"}
+                          {priceStroops ? `${usdc(priceStroops)} USDC` : "Ready"}
                         </span>
                       </span>
                     </button>
@@ -402,7 +402,7 @@ export function ModelDropdown({
                         />
                         {option.status === "ready"
                           ? option.priceStroops
-                            ? `${xlm(option.priceStroops)} XLM`
+                            ? `${option.money.meter(option.priceStroops)} ${option.money.unit}`
                             : "Ready"
                           : option.status === "checking"
                             ? "Checking…"

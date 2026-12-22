@@ -59,7 +59,7 @@ CONTRACT_PROVIDER = VECTORS["sample_provider_contract"]
 # The account that the `provider` test key really controls, so its releases verify.
 KEYED_PROVIDER = wire.encode_strkey(wire._STRKEY_VERSION_ED25519, bytes.fromhex(PKS["provider"]))
 ZERO32 = "00" * 32
-XLM = 10_000_000
+USDC = 10_000_000
 MOCK_LEDGER = wire.DEFAULT_MOCK_LEDGER
 OPML, RELAY = wire.CHANNEL_TIER_OPML_VERIFIED, wire.CHANNEL_TIER_UNVERIFIED_RELAY
 
@@ -87,6 +87,7 @@ SDK_VAULT_ENTRY = (
     "AAAAAAAAAATEtAAAAADwAAAA10b3RhbF9zZXR0bGVkAAAAAAAACgAAAAAAAAAAAAAAAAAehIAAAAAPAAAAD3RvdGFsX3dpdGhkcmF3bgAAAAAK"
     "AAAAAAAAAAAAAAAAAAAAAAAAAA8AAAAIdmF1bHRfaWQAAAAFAAAAAAAAACoAAAAPAAAADndpdGhkcmF3X25vbmNlAAAAAAAFAAAAAAAAAAM="
 )
+SDK_VAULT_ENTRY_TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"  # generated before the move to USDC
 SDK_CLAIM_ENTRY = (
     "AAAABgAAAAAAAAABp4CRAbx4zxdMyZBf4n/+sL1h/D8ZoKDTSpcgVQsbW3cAAAAQAAAAAQAAAAQAAAAPAAAACkxlYXNlQ2xhaW0AAAAAAAUAAA"
     "AAAAAAKgAAABIAAAABwuupArC5nstVVuVfxMqGuW8eyfsSY2C3n8lV9+9f+kwAAAAFAAAAAAAAAAcAAAABAAAAEQAAAAEAAAAMAAAADwAAAAtj"
@@ -192,8 +193,9 @@ def verify_withdraw_ticket(ticket: Dict[str, Any]) -> bool:
     )
 
 
-def make_vault(vault_id: int = 42, available: int = 5 * XLM, **fields: Any) -> wire.OnChainVaultRecord:
-    base = wire.decode_vault_account_xdr(SDK_VAULT_ENTRY)
+def make_vault(vault_id: int = 42, available: int = 5 * USDC, **fields: Any) -> wire.OnChainVaultRecord:
+    base = wire.decode_vault_account_xdr(SDK_VAULT_ENTRY)  # the fixture holds the XLM SAC; hosts now take USDC
+    fields.setdefault("token", wire.DEFAULT_PAYMENT_TOKEN_ID)
     return replace(base, vault_id=vault_id, available_balance=available, **fields)
 
 
@@ -234,7 +236,7 @@ def live_coordinator(chain: FakeChain, **env: str) -> Iterator[vc.LeaseCoordinat
         settings = {
             "VAULT_CONTRACT_ID": CONTRACT,
             "VAULT_LEASE_SIGNER_SECRET_HEX": SEEDS["router"].hex(),
-            "VAULT_MAX_LEASE_STROOPS": str(5 * XLM),
+            "VAULT_MAX_LEASE_STROOPS": str(5 * USDC),
             "STARCAST_VAULT_COORDINATOR_DB": f"{folder}/live.db",
             **env,
         }
@@ -242,7 +244,7 @@ def live_coordinator(chain: FakeChain, **env: str) -> Iterator[vc.LeaseCoordinat
             yield vc.LeaseCoordinator(vc.CoordinatorConfig.from_env(), wire.SorobanVaultVerifier(fetch_fn=chain))
 
 
-def lease_request(vault_id: int = 42, cap: int = XLM, provider: str = KEYED_PROVIDER, tier: str = RELAY) -> vc.LeaseRequest:
+def lease_request(vault_id: int = 42, cap: int = USDC, provider: str = KEYED_PROVIDER, tier: str = RELAY) -> vc.LeaseRequest:
     return vc.LeaseRequest(vault_id=vault_id, provider=provider, tier=tier, requested_cap_stroops=cap)
 
 
@@ -342,7 +344,7 @@ def test_ledger_xdr_and_verifier() -> None:
     assert wire.encode_lease_claim_ledger_key_xdr(CONTRACT, 42, CONTRACT_PROVIDER, 7) == SDK_CLAIM_KEY_CONTRACT
 
     vault = wire.decode_vault_account_xdr(SDK_VAULT_ENTRY)
-    assert (vault.vault_id, vault.client, vault.token) == (42, ACCOUNT_PROVIDER, wire.DEFAULT_VAULT_TOKEN_ID)
+    assert (vault.vault_id, vault.client, vault.token) == (42, ACCOUNT_PROVIDER, SDK_VAULT_ENTRY_TOKEN)
     assert (vault.client_ed25519_pk.hex(), vault.status) == (PKS["client"], "Active")
     assert (vault.total_deposited, vault.available_balance, vault.total_pending) == (100_000_000, 93_000_000, 5_000_000)
     assert (vault.withdraw_nonce, vault.challenge_window_ledgers, vault.pending_claim_count) == (3, 120, 1)
@@ -439,8 +441,9 @@ def test_info_auth_and_lease_ticket() -> None:
         assert (info["vault_contract_id"], info["lease_signer_pk_hex"]) == (CONTRACT, PKS["router"])
         assert (info["default_lease_stroops"], info["max_lease_ttl_ledgers"], info["claim_grace_ledgers"]) == (5_000_000, 360, 60)
         assert info["network_id_hex"] == VECTORS["network_id_hex"] and info["prev_lease_signer_pk_hex"] == ""
+        assert (info["token_contract_id"], info["asset_code"]) == (wire.DEFAULT_PAYMENT_TOKEN_ID, "USDC")
 
-        register(client, 42, 5 * XLM)
+        register(client, 42, 5 * USDC)
         lease = request_lease(client, 42, provider_url="https://host.example").json()
         assert wire.verify_vault_lease(
             bytes.fromhex(PKS["router"]),
@@ -492,29 +495,51 @@ def test_info_auth_and_lease_ticket() -> None:
 
 def test_vault_spend_rules() -> None:
     with coordinator_client(VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS="100") as client:
-        register(client, 1, XLM, status="Exiting")
+        register(client, 1, USDC, status="Exiting")
         expect_error(request_lease(client, 1), 409, "vault_not_active")
         expect_error(signed(client, "POST", "/api/vault/prepare-withdraw", {"vault_id": 1}), 409, "vault_not_active")
         assert signed(client, "GET", "/api/vault/1/state").json()["withdrawable_now"] == 0
 
-        register(client, 2, XLM, token=CONTRACT)
+        register(client, 2, USDC, token=CONTRACT)
         expect_error(request_lease(client, 2), 400, "vault_token_not_allowed")
-        register(client, 3, XLM, challenge_window_ledgers=20_000)
+        register(client, 7, USDC, token=SDK_VAULT_ENTRY_TOKEN)  # an XLM vault is no longer accepted
+        expect_error(request_lease(client, 7), 400, "vault_token_not_allowed")
+        register(client, 3, USDC, challenge_window_ledgers=20_000)
         expect_error(request_lease(client, 3), 400, "challenge_window_too_long")
         # Tier A must leave half-window slack against the judge (matching mpp-vault::verify_lease_voucher_readonly). Tier B has no judge.
-        register(client, 4, XLM, challenge_window_ledgers=51)
+        register(client, 4, USDC, challenge_window_ledgers=51)
         expect_error(request_lease(client, 4, tier=OPML), 400, "challenge_window_too_long")
         assert request_lease(client, 4, tier=RELAY).status_code == 200
-        register(client, 6, XLM, challenge_window_ledgers=50)
+        register(client, 6, USDC, challenge_window_ledgers=50)
         assert request_lease(client, 6, tier=OPML).status_code == 200
-        register(client, 5, XLM, client=KEYED_PROVIDER)
+        register(client, 5, USDC, client=KEYED_PROVIDER)
         expect_error(request_lease(client, 5), 400, "self_lease_not_allowed")
 
 
+def test_payment_token_allowlist() -> None:
+    """One allowlist for channels and vaults: MPP_ALLOWED_TOKENS, then VAULT_ALLOWED_TOKENS, then USDC."""
+    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, SDK_VAULT_ENTRY_TOKEN
+    cases = [
+        ({}, [usdc]),
+        ({"VAULT_ALLOWED_TOKENS": xlm}, [xlm]),
+        ({"MPP_ALLOWED_TOKENS": f" {usdc} ,{xlm},", "VAULT_ALLOWED_TOKENS": CONTRACT}, [usdc, xlm]),
+        ({"MPP_ALLOWED_TOKENS": " , ", "VAULT_ALLOWED_TOKENS": ""}, [usdc]),
+    ]
+    for env, expected in cases:
+        cleared = {k: v for k, v in os.environ.items() if k not in ("MPP_ALLOWED_TOKENS", "VAULT_ALLOWED_TOKENS", "MPP_ASSET_CODE")}
+        with patch.dict(os.environ, {**cleared, **env}, clear=True):
+            assert wire.configured_allowed_tokens() == expected, env
+            assert wire.payment_token_info_fields() == {"token_contract_id": expected[0], "asset_code": "USDC"}
+            assert not wire.is_allowed_token("") and not wire.is_allowed_token(None)
+            assert wire.is_allowed_token(expected[-1])
+    with patch.dict(os.environ, {"MPP_ALLOWED_TOKENS": usdc}):
+        assert not wire.is_allowed_token(xlm)
+
+
 def test_concurrent_leases_cannot_double_spend() -> None:
-    """Two 3 XLM requests race for a 5 XLM vault: exactly one wins, every time."""
+    """Two 3 USDC requests race for a 5 USDC vault: exactly one wins, every time."""
     with tempfile.TemporaryDirectory() as folder:
-        env = {"VAULT_MAX_LEASE_STROOPS": str(3 * XLM), "STARCAST_VAULT_COORDINATOR_DB": f"{folder}/race.db"}
+        env = {"VAULT_MAX_LEASE_STROOPS": str(3 * USDC), "STARCAST_VAULT_COORDINATOR_DB": f"{folder}/race.db"}
         with coordinator_client(**env) as client:
             # A second instance on the same file stands in for a second Coordinator process.
             instances = [vc.app.state.coordinator, vc.LeaseCoordinator(vc.CoordinatorConfig.from_env())]
@@ -523,7 +548,7 @@ def test_concurrent_leases_cannot_double_spend() -> None:
 
             def synchronized_snapshot(self: vc.LeaseCoordinator, *args: Any) -> wire.VaultSnapshot:
                 snapshot = original(self, *args)
-                barrier.wait(timeout=10)  # both requests have now read the same 5 XLM balance
+                barrier.wait(timeout=10)  # both requests have now read the same 5 USDC balance
                 return snapshot
 
             sign = vc.sign_vault_lease
@@ -533,12 +558,12 @@ def test_concurrent_leases_cannot_double_spend() -> None:
                 return sign(*args, **kwargs)
 
             for vault_id in range(1, 6):
-                register(client, vault_id, 5 * XLM)
+                register(client, vault_id, 5 * USDC)
                 results: List[Any] = []
 
                 def request(instance: vc.LeaseCoordinator) -> None:
                     try:
-                        results.append(instance.issue_lease(lease_request(vault_id, 3 * XLM), PKS["client"]))
+                        results.append(instance.issue_lease(lease_request(vault_id, 3 * USDC), PKS["client"]))
                     except wire.VaultError as exc:
                         results.append(exc)
 
@@ -553,13 +578,13 @@ def test_concurrent_leases_cannot_double_spend() -> None:
                 refused = [r for r in results if isinstance(r, wire.VaultError)]
                 assert len(results) == 2 and len(refused) == 1, results
                 assert (refused[0].status_code, refused[0].error_code) == (409, "insufficient_vault_balance")
-                assert refused[0].extra["available_headroom_stroops"] == 2 * XLM
+                assert refused[0].extra["available_headroom_stroops"] == 2 * USDC
 
             # The same outcome over HTTP.
-            register(client, 50, 5 * XLM)
-            assert request_lease(client, 50, requested_cap_stroops=3 * XLM).status_code == 200
-            expect_error(request_lease(client, 50, requested_cap_stroops=3 * XLM), 409, "insufficient_vault_balance")
-            assert request_lease(client, 50, requested_cap_stroops=2 * XLM).status_code == 200
+            register(client, 50, 5 * USDC)
+            assert request_lease(client, 50, requested_cap_stroops=3 * USDC).status_code == 200
+            expect_error(request_lease(client, 50, requested_cap_stroops=3 * USDC), 409, "insufficient_vault_balance")
+            assert request_lease(client, 50, requested_cap_stroops=2 * USDC).status_code == 200
 
 
 def test_trusted_and_untrusted_release() -> None:
@@ -626,7 +651,7 @@ def test_leases_unlock_only_after_the_claim_deadline() -> None:
     chain = FakeChain(make_vault())
     with live_coordinator(chain) as coordinator:
         pk = PKS["client"]
-        lease = coordinator.issue_lease(lease_request(cap=5 * XLM), pk)
+        lease = coordinator.issue_lease(lease_request(cap=5 * USDC), pk)
         deadline = lease["expiry_ledger"] + 60  # last ledger the contract accepts a claim in
         chain.ledger = deadline
         with expect_vault_error(409, "insufficient_vault_balance"):
@@ -641,16 +666,16 @@ def test_onchain_claims_are_not_counted_twice() -> None:
     chain = FakeChain(make_vault())
     with live_coordinator(chain) as coordinator:
         pk = PKS["client"]
-        lease = coordinator.issue_lease(lease_request(cap=3 * XLM), pk)
+        lease = coordinator.issue_lease(lease_request(cap=3 * USDC), pk)
         # A pending claim already left available_balance. A cooperative settle can still raise it to the cap.
-        chain.add_claim(make_claim(lease, claimed=XLM))
-        chain.vault = make_vault(available=4 * XLM)
+        chain.add_claim(make_claim(lease, claimed=USDC))
+        chain.vault = make_vault(available=4 * USDC)
         state = coordinator.vault_state(42, pk)
-        assert (state["active_leases_total"], state["withdrawable_now"]) == (2 * XLM, 2 * XLM)
+        assert (state["active_leases_total"], state["withdrawable_now"]) == (2 * USDC, 2 * USDC)
         # Once settled, a lease can never be claimed again.
-        chain.add_claim(make_claim(lease, claimed=XLM, status="SettledHonest"))
+        chain.add_claim(make_claim(lease, claimed=USDC, status="SettledHonest"))
         state = coordinator.vault_state(42, pk)
-        assert (state["active_leases"], state["withdrawable_now"]) == ([], 4 * XLM)
+        assert (state["active_leases"], state["withdrawable_now"]) == ([], 4 * USDC)
 
 
 def test_lagging_rpc_cannot_resurrect_spent_balance() -> None:
@@ -658,7 +683,7 @@ def test_lagging_rpc_cannot_resurrect_spent_balance() -> None:
     with live_coordinator(chain) as coordinator:
         pk = PKS["client"]
         ticket = coordinator._sign_withdraw(vc.PrepareWithdrawRequest(vault_id=42), pk)
-        assert (ticket["max_withdraw_amount"], ticket["withdraw_nonce"]) == (5 * XLM, 3)
+        assert (ticket["max_withdraw_amount"], ticket["withdraw_nonce"]) == (5 * USDC, 3)
         # The withdrawal lands: the nonce moves on and the ticket's reservation is dropped.
         chain.vault, chain.ledger = make_vault(available=0, withdraw_nonce=4), 5010
         assert coordinator.vault_state(42, pk)["pending_withdraw_stroops"] == 0
@@ -727,7 +752,7 @@ def test_prepare_withdraw_offline_host() -> None:
     }
     with coordinator_client(**offline) as client:
         path = "/api/vault/prepare-withdraw"
-        register(client, 42, 2 * XLM, withdraw_nonce=6)
+        register(client, 42, 2 * USDC, withdraw_nonce=6)
         lease = request_lease(client, 42).json()
         started = time.monotonic()
         ticket = signed(client, "POST", path, {"vault_id": 42}).json()
@@ -735,7 +760,7 @@ def test_prepare_withdraw_offline_host() -> None:
         assert (ticket["max_withdraw_amount"], ticket["withdraw_nonce"]) == (15_000_000, 6)
         assert ticket["expiry_ledger"] == ticket["current_ledger"] + 24
         assert verify_withdraw_ticket(ticket)
-        assert not verify_withdraw_ticket({**ticket, "max_withdraw_amount": 2 * XLM})
+        assert not verify_withdraw_ticket({**ticket, "max_withdraw_amount": 2 * USDC})
         assert [(entry["lease_id"], entry["locked_stroops"]) for entry in ticket["locked_leases"]] == [
             (lease["lease_id"], 5_000_000)
         ]
@@ -750,9 +775,9 @@ def test_prepare_withdraw_offline_host() -> None:
             assert request_lease(client, 42).status_code == 200
 
         # A partial withdrawal leaves the rest leasable.
-        register(client, 43, 2 * XLM)
-        partial = signed(client, "POST", path, {"vault_id": 43, "requested_amount_stroops": XLM}).json()
-        assert partial["max_withdraw_amount"] == XLM and partial["locked_leases"] == []
+        register(client, 43, 2 * USDC)
+        partial = signed(client, "POST", path, {"vault_id": 43, "requested_amount_stroops": USDC}).json()
+        assert partial["max_withdraw_amount"] == USDC and partial["locked_leases"] == []
         assert request_lease(client, 43).status_code == 200
 
         # With everything leased there is nothing to sign, and the pause ends at once.
@@ -1297,7 +1322,7 @@ def test_prepare_withdraw_online_host() -> None:
         gateway_env["VAULT_TRUSTED_PROVIDERS"] = KEYED_PROVIDER
         gateway_env["VAULT_PROVIDER_URLS"] = f"{KEYED_PROVIDER}={url}"
         with coordinator_client(**gateway_env) as client:
-            register(client, 42, 2 * XLM)
+            register(client, 42, 2 * USDC)
             used, unused = request_lease(client, 42).json(), request_lease(client, 42).json()
             buyer = LeaseBuyer(url, used)  # the Coordinator's response is passed through as the ticket
             price = httpx.get(f"{url}/api/mpp/info").json()["price_per_token_stroops"]
@@ -1309,7 +1334,7 @@ def test_prepare_withdraw_online_host() -> None:
             vc.app.state.coordinator = vc.LeaseCoordinator(config)
 
             ticket = signed(client, "POST", "/api/vault/prepare-withdraw", {"vault_id": 42}).json()
-            assert ticket["max_withdraw_amount"] == 2 * XLM - spent, ticket
+            assert ticket["max_withdraw_amount"] == 2 * USDC - spent, ticket
             assert ticket["router_signer_pk_hex"] == PKS["client"] and verify_withdraw_ticket(ticket)
             assert [(entry["lease_id"], entry["locked_stroops"], entry["released"]) for entry in ticket["locked_leases"]] == [
                 (used["lease_id"], spent, True)

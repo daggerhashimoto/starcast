@@ -29,6 +29,7 @@ export interface ModelPreset {
   badge: string;
   compactBadge: string;
   summary: string;
+  /** Default Tier A gateway rate in units of 1e-7 USDC per token (10 = $1 per 1M tokens). Display only. */
   listPriceStroops: number;
   supportsPromptCaching: boolean;
   numLayers: number;
@@ -52,7 +53,7 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     badge: "30B MoE",
     compactBadge: "30B",
     summary: "30.5B MoE · Standard instruct",
-    listPriceStroops: 1_000,
+    listPriceStroops: 10,
     supportsPromptCaching: true,
     numLayers: 48,
     dModel: 2048,
@@ -68,7 +69,7 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     badge: "14B Abliterated",
     compactBadge: "14B",
     summary: "14B dense · Abliterated v2",
-    listPriceStroops: 1_000,
+    listPriceStroops: 10,
     supportsPromptCaching: false,
     numLayers: 40,
     dModel: 5120,

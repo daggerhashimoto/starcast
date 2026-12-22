@@ -9,7 +9,7 @@ FastAPI streaming gateways for:
 - `colab_qwen30b_vllm_server.py`: Tier A HTTP 402 and SSE MPP gateway supporting multi-turn chat, channel-scoped cumulative Ed25519 vouchers, mid-chat top-ups, early stop, and 48-layer Poseidon2 dispute bundles.
 - `bedrock_relay_server.py` (and launcher alias `tier_b_relay_server.py`): Tier B (`UNVERIFIED_RELAY`) multi-provider MPP & Unified Vault gateway supporting direct lab APIs, custom OpenAI-compatible servers, and Amazon Bedrock ConverseStream.
 - `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
-- `bedrock_catalog.py`: Curated allowlist and FX/margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
+- `bedrock_catalog.py`: Curated allowlist and USDC margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
@@ -104,7 +104,7 @@ In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk
 | `VAULT_TRUSTED_PROVIDERS` | none | Hosts whose releases free headroom early: `G...`, or `C...=<public key hex>`. |
 | `VAULT_PROVIDER_URLS` | none | `ADDRESS=https://...` for trusted hosts to call during a withdrawal. |
 | `VAULT_COORDINATOR_TOKEN` | none | Bearer token for those calls. Set the same value on the gateways. |
-| `VAULT_ALLOWED_TOKENS` | XLM contract | Token contracts a vault may hold. |
+| `MPP_ALLOWED_TOKENS` (older name `VAULT_ALLOWED_TOKENS`) | Testnet USDC contract | Comma-separated token contracts a channel or vault may hold; the first is advertised as `token_contract_id`. The gateways read it too. |
 | `VAULT_MAX_CHALLENGE_WINDOW_LEDGERS` | `17280` | Longest vault challenge window hosts will wait out. |
 | `STARCAST_VAULT_COORDINATOR_DB` | `~/.starcast/vault-coordinator.db` | SQLite file. Mock mode uses a temporary one. |
 | `VAULT_CORS_ALLOW_ORIGINS` | localhost | Browser origins allowed to call the Coordinator. |
@@ -116,6 +116,7 @@ In mock mode, `POST /api/vault/mock/register` with `{vault_id, client_ed25519_pk
 | Variable | Purpose |
 | :--- | :--- |
 | `VAULT_CONTRACT_ID`, `VAULT_LEASE_SIGNER_PK_HEX` | Turn vault mode on. Until both are set, a live gateway reports `supports_vault: false`. |
+| `VAULT_LEASE_SIGNER_SECRET_HEX` | Tier A gateway only: also serve the Coordinator (`/api/vault/*`) from this process, with the Coordinator settings above. |
 | `VAULT_PREV_LEASE_SIGNER_PK_HEX` | Also accept leases signed before a Router key rotation. |
 | `VAULT_PROVIDER_SIGNER_SECRET_HEX` | Key that signs lease releases. For a `G...` provider it must be that account's key. Without it, a live gateway cannot release leases early. |
 | `VAULT_COORDINATOR_TOKEN` | Lets the Coordinator request releases. |

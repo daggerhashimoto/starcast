@@ -5,13 +5,13 @@ import { DepositSheet } from "./FirstMessage";
 import { providerRate } from "../../lib/mpp";
 import { replyCap } from "../../lib/mppChat";
 import {
-  formatStroopsToXlm as xlm,
+  formatUsdcMeter as usdc,
   isValidEndpointUrl,
   stellarExpertAccountUrl,
   truncateId,
 } from "../../config/contracts";
 import { describeGatewayInfo, describeRelayModel, normalizeWorkerUrl } from "../../config/models";
-import type { ChatController, ModelOption } from "../../lib/useChats";
+import { TOP_UP, type ChatController, type ModelOption } from "../../lib/useChats";
 import type {
   MppProbeState,
   MppRelayModelInfo,
@@ -47,9 +47,9 @@ function Channel({ chat, nav, wallet }: Props) {
       </div>
       <div className="sc-ticket">
         <h3>
-          {xlm(expiredRefund ? channel.deposit : chat.remaining)}{" "}
+          {chat.money.meter(expiredRefund ? channel.deposit : chat.remaining)}{" "}
           <small>
-            XLM {expiredRefund ? "refunded" : chat.closed ? "unspent" : "left"}
+            {chat.money.unit} {expiredRefund ? "refunded" : chat.closed ? "unspent" : "left"}
           </small>
         </h3>
         <progress
@@ -74,13 +74,13 @@ function Channel({ chat, nav, wallet }: Props) {
           {channel.externalProvider ? "External" : "Demo Testnet"} ·{" "}
           {truncateId(channel.provider.address)}
         </Fact>
-        <Fact label="Total deposit">{xlm(chat.deposit)} XLM</Fact>
-        <Fact label="Metered cost">{xlm(chat.spent)} XLM</Fact>
+        <Fact label="Total deposit">{chat.money.meter(chat.deposit)} {chat.money.unit}</Fact>
+        <Fact label="Metered cost">{chat.money.meter(chat.spent)} {chat.money.unit}</Fact>
         <Fact label="Conversation">
           {turns.length} replies · {chat.total} tokens
         </Fact>
         <Fact label="Vouchers signed">{vouchers.length}</Fact>
-        <Fact label="Price per token">{xlm(chat.price)} XLM</Fact>
+        <Fact label="Price per token">{chat.money.meter(chat.price)} {chat.money.unit}</Fact>
         {!chat.closed && (
           <Fact label="Available tokens">
             {(chat.remaining / chat.price).toLocaleString("en-US")}
@@ -142,7 +142,7 @@ function Channel({ chat, nav, wallet }: Props) {
         <div className="sc-stack">
           <Notice>
             <strong>Expired · Full deposit refunded.</strong>{" "}
-            {xlm(expiredRefund.result.depositStroops)} XLM returned to the buyer wallet.
+            {chat.money.meter(expiredRefund.result.depositStroops)} {chat.money.unit} returned to the buyer wallet.
           </Notice>
           <button className="sc-primary" onClick={nav.newChat}>
             New chat <Icon name="compose" size={16} />
@@ -262,15 +262,15 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
     Number.isSafeInteger(inspectedRelaySpec.price_per_token_stroops) &&
     inspectedRelaySpec.price_per_token_stroops > 0
       ? BigInt(inspectedRelaySpec.price_per_token_stroops)
-      : chat.price > 0n
+      : chat.price > 0n && chat.money.isPayment
         ? chat.price
         : null;
   const rateText = isUnverified
     ? relayPriceStroops
-      ? `${xlm(relayPriceStroops)} XLM`
+      ? `${usdc(relayPriceStroops)} USDC`
       : "Unavailable"
     : inspected.priceStroops
-      ? `${xlm(inspected.priceStroops)} XLM`
+      ? `${inspected.money.meter(inspected.priceStroops)} ${inspected.money.unit}`
       : inspected.status === "checking"
         ? "Checking…"
         : mismatchModel
@@ -278,7 +278,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
           : "Unavailable";
   const command = `node cli/dist/index.js stream \\
   --provider "\${SC_PROVIDER:?}" \\
-  --budget ${amount(chat.deposit)} --max-tokens ${chat.current.settings.maxTokens} \\
+  --budget ${amount(chat.nextDeposit)} --max-tokens ${chat.current.settings.maxTokens} \\
   --prompt "\${SC_PROMPT:?}"`;
 
   function handleOptionClick(option: ModelOption) {
@@ -374,7 +374,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
                 Number.isSafeInteger(spec.price_per_token_stroops) &&
                 spec.price_per_token_stroops > 0
                   ? BigInt(spec.price_per_token_stroops)
-                  : chat.price > 0n
+                  : chat.price > 0n && chat.money.isPayment
                     ? chat.price
                     : null;
               return (
@@ -405,7 +405,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
                   <span className="sc-model-state">
                     <span className="sc-model-status is-ready">
                       <i className="sc-led" />
-                      {specPrice ? `${xlm(specPrice)} XLM` : "Ready"}
+                      {specPrice ? `${usdc(specPrice)} USDC` : "Ready"}
                     </span>
                   </span>
                 </button>
@@ -467,7 +467,7 @@ function Model({ chat, nav, mppProbe, reprobe, wallet }: Props) {
                     />
                     {option.status === "ready"
                       ? option.priceStroops
-                        ? `${xlm(option.priceStroops)} XLM`
+                        ? `${option.money.meter(option.priceStroops)} ${option.money.unit}`
                         : "Ready"
                       : option.status === "checking"
                         ? "Checking…"
@@ -984,7 +984,7 @@ function Settings({ chat, nav, panel }: Props) {
             <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
               {validLimit &&
                 (chat.price
-                  ? `Up to ${xlm(replyCap(Number(limit), chat.price, chat.remaining))} XLM at this token limit. `
+                  ? `Up to ${chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))} ${chat.money.unit} at this token limit. `
                   : "Cost available when the provider connects. ")}
               Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
             </p>
@@ -1119,12 +1119,26 @@ function TopUp({ chat, nav, wallet }: Props) {
     .reverse()
     .find((t) => t.method === "top_up");
   if (!channel) return null;
-  const next = chat.deposit + 20000000n;
+  if (!chat.money.isPayment && !syncPending)
+    return (
+      <Sheet compact title="Can’t top up this channel" onClose={close}>
+        <p>
+          Channel #{String(channel.channelId)} was opened in {chat.money.unit}. Starcast now pays
+          in USDC, so you can’t add to it. Settle it to get the unused balance back.
+        </p>
+        <DismissButton className="sc-button">Got it</DismissButton>
+      </Sheet>
+    );
+  const next = chat.deposit + TOP_UP;
   const tooLarge = !syncPending && next > BigInt(Number.MAX_SAFE_INTEGER);
   return (
     <Sheet
       compact
-      title={syncPending ? "2 XLM added on Stellar" : "Add 2 test XLM"}
+      title={
+        syncPending
+          ? `${chat.money.amount(TOP_UP)} ${chat.money.unit} added on Stellar`
+          : "Add 2 test USDC"
+      }
       onClose={close}
     >
       {syncPending ? (
@@ -1133,8 +1147,8 @@ function TopUp({ chat, nav, wallet }: Props) {
             The provider hasn’t confirmed the new balance. Check again using the existing top-up.
           </p>
           <dl>
-            <Fact label="New deposit">{xlm(chat.deposit)} XLM</Fact>
-            <Fact label="Channel balance">{xlm(chat.remaining)} XLM</Fact>
+            <Fact label="New deposit">{chat.money.meter(chat.deposit)} {chat.money.unit}</Fact>
+            <Fact label="Channel balance">{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
             <Fact label="Provider sync">
               <span className="sc-gold">Pending</span>
             </Fact>
@@ -1144,11 +1158,11 @@ function TopUp({ chat, nav, wallet }: Props) {
         <>
           <p>
             Increase the deposit in channel #{String(channel.channelId)} from {amount(chat.deposit)}{" "}
-            to {amount(next)} XLM. The token rate stays the same.
+            to {amount(next)} USDC. The token rate stays the same.
           </p>
           <dl>
-            <Fact label="Available after top-up">{xlm(chat.remaining + 20000000n)} XLM</Fact>
-            <Fact label="Price per token">{xlm(chat.price)} XLM</Fact>
+            <Fact label="Available after top-up">{usdc(chat.remaining + TOP_UP)} USDC</Fact>
+            <Fact label="Price per token">{chat.money.meter(chat.price)} {chat.money.unit}</Fact>
           </dl>
           <p className="sc-small">Stellar network fees are separate.</p>
         </>
@@ -1161,6 +1175,11 @@ function TopUp({ chat, nav, wallet }: Props) {
         <p role="alert" className="sc-small sc-gold">
           {chat.current.error}
         </p>
+      )}
+      {chat.current.fundsNeeded !== undefined && (
+        <button className="sc-button" disabled={chat.busy} onClick={() => void chat.getTestUsdc()}>
+          Get test USDC
+        </button>
       )}
       <div className="sc-actions">
         {syncPending && topUpTx?.txHash ? (
@@ -1337,13 +1356,13 @@ export function ChatPanels(props: Props) {
           </p>
           <dl>
             <Fact label="Channel tier">{channelTier}</Fact>
-            <Fact label="Deposit">{xlm(chat.deposit)} XLM</Fact>
+            <Fact label="Deposit">{chat.money.meter(chat.deposit)} {chat.money.unit}</Fact>
             <Fact label={chat.tampered ? "Metered cost" : "Pay provider"}>
-              {xlm(settleSpent)} XLM
+              {chat.money.meter(settleSpent)} {chat.money.unit}
             </Fact>
             <Fact label={chat.tampered ? "Return if proven" : "Expected return"}>
               <span className="sc-mint">
-                {xlm(chat.tampered ? chat.deposit : settleRemaining)} XLM
+                {chat.money.meter(chat.tampered ? chat.deposit : settleRemaining)} {chat.money.unit}
               </span>
             </Fact>
           </dl>

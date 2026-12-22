@@ -29,8 +29,24 @@ import {
   xdr,
   type Transaction,
 } from "@stellar/stellar-sdk";
-import { TESTNET_DEFAULTS, createNetworkConfig, formatStroopsToXlm, xlmToStroops } from "./config.js";
-import { fetchMppChannelStatus, fetchMppDisputeBundle, fetchMppInfo, probeMpp402, requireMidLayerProof } from "./mpp.js";
+import {
+  TESTNET_DEFAULTS,
+  coordinatorUrlFor,
+  UNITS_PER_USDC,
+  createNetworkConfig,
+  formatPricePerToken,
+  formatUsdc,
+  formatUsdcUnits,
+  usdcToUnits,
+} from "./config.js";
+import {
+  PaymentTokenError,
+  fetchMppChannelStatus,
+  fetchMppDisputeBundle,
+  fetchMppInfo,
+  probeMpp402,
+  requireMidLayerProof,
+} from "./mpp.js";
 import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
 import { startStarcastProxy, startStarcastVaultProxy, type VaultProxyServerOptions } from "./proxy.js";
 import {
@@ -53,8 +69,13 @@ import {
   type SessionTurnRequest,
 } from "./session.js";
 import {
+  MAX_SENDS,
+  PaymentBalanceError,
   SorobanCallError,
   StellarMppClient,
+  failedOutsideFootprint,
+  resendDelayMs,
+  paymentAsset,
   StellarVaultClient,
   VAULT_ERROR_NAMES,
   type StreamChannelRecord,
@@ -90,6 +111,14 @@ import {
 } from "./voucher.js";
 
 const __filename = fileURLToPath(import.meta.url);
+/**
+ * Per-token price for suites whose expected amounts were worked out by hand (for example "3.9996
+ * USDC left"). Those suites set it on their mock gateway explicitly; the end-to-end tests use the
+ * gateway's own default (10 units, $1 per 1M tokens) and derive their amounts from it.
+ */
+const ARITHMETIC_PRICE = 1000;
+/** The real balance read; `main()` replaces it with a stub so no test asks the live Testnet. */
+const realGetPaymentBalance = StellarMppClient.prototype.getPaymentBalance;
 const __dirname = path.dirname(__filename);
 const CLI_DIR =
   path.basename(__dirname) === ".test"
@@ -173,10 +202,10 @@ async function waitForServer(baseUrl: string, timeoutMs = 20_000): Promise<void>
 function testVoucherParityWithPython(): void {
   console.log("[Test 1] 120-byte BTSR_MPP_VOUCH_1 preimage + JS<->Python Ed25519 parity...");
 
-  assert.equal(xlmToStroops(2), 20_000_000n);
-  assert.equal(xlmToStroops("0.0001"), 1000n);
-  assert.equal(formatStroopsToXlm(1000n), "0.0001");
-  assert.equal(formatStroopsToXlm(20_000_000n), "2");
+  assert.equal(usdcToUnits(2), 20_000_000n);
+  assert.equal(usdcToUnits("0.0001"), 1000n);
+  assert.equal(formatUsdcUnits(1000n), "0.0001");
+  assert.equal(formatUsdcUnits(20_000_000n), "2");
 
   const kp1 = Keypair.fromRawEd25519Seed(
     Buffer.from("11".repeat(32), "hex"),
@@ -396,6 +425,310 @@ function testPrivacyGuard(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Test 2b: USDC payment token — host token pin, wallet setup, `--wallet` balance check
+// ---------------------------------------------------------------------------
+
+const LEGACY_XLM_SAC_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
+/** A minimal Tier A gateway: `/api/mpp/info` and the unpaid 402 probe, nothing else. */
+async function startTokenProbeGateway(token: string | undefined) {
+  const challenge = {
+    protocol: "starcast-mpp-v1",
+    channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+    opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
+    provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
+    model_slot: 3,
+    model_id: "Qwen/Qwen3-30B-A3B-Instruct-2507",
+    weights_root: TESTNET_DEFAULTS.defaultWeightsRoot,
+    privacy_tier: "OPEN_TIER",
+    price_per_token_stroops: 10,
+    voucher_cadence_tokens: 8,
+    suggested_deposit_stroops: 20_000_000,
+    ...(token === undefined ? {} : { token_contract_id: token, asset_code: "USDC" }),
+  };
+  return startMockServer((req) => {
+    if (req.path === "/api/mpp/info") {
+      return {
+        json: {
+          ...challenge,
+          protocol_version: 30,
+          privacy_note: "mock",
+          num_layers: 48,
+          d_model: 2048,
+          quant_scheme: 1,
+          max_new_tokens_cap: 4096,
+          gpu_name: "mock",
+          device: "cpu",
+          ready: true,
+          mock_mode: true,
+          ed25519_backend: "mock",
+        },
+      };
+    }
+    if (req.path === "/api/mpp/stream") {
+      return { status: 402, json: { error: "payment_required", mpp_challenge: challenge } };
+    }
+    return { status: 404, json: { detail: "not found" } };
+  });
+}
+
+async function testUsdcPaymentSuite(): Promise<void> {
+  console.log("[Test 2b] USDC payment token: host token pin, one-transaction wallet setup, --wallet balance check...");
+  const proto = StellarMppClient.prototype;
+  const saved = {
+    openChannel: proto.openChannel,
+    openRelayChannel: proto.openRelayChannel,
+    topUp: proto.topUp,
+    getOpmlModel: proto.getOpmlModel,
+    getPaymentBalance: proto.getPaymentBalance,
+  };
+  let opens = 0;
+  let modelReads = 0;
+  proto.openChannel = async () => {
+    opens += 1;
+    throw new Error("open_channel must not be reached");
+  };
+  proto.openRelayChannel = proto.openChannel;
+  let topUps = 0;
+  proto.topUp = async () => {
+    topUps += 1;
+    throw new Error("top_up must not be reached");
+  };
+  proto.getOpmlModel = async (slot: number) => {
+    modelReads += 1;
+    return {
+      modelSlot: slot,
+      modelId: "Qwen3-30B-A3B",
+      numLayers: 48,
+      dModel: 2048,
+      quantScheme: 1,
+      modelWeightsRootHex: TESTNET_DEFAULTS.defaultWeightsRoot,
+      minStake: 100_000_000n,
+    };
+  };
+  const wallet = Keypair.random();
+  try {
+    // 2b-1. Formatting: dollar-friendly amounts and per-1M prices; wire units unchanged.
+    assert.equal(UNITS_PER_USDC, 10_000_000n);
+    assert.equal(formatUsdc(42_000n), "0.0042 USDC");
+    assert.equal(formatPricePerToken(10n), "0.000001 USDC/token ($1 per 1M tokens)");
+    assert.equal(formatPricePerToken(275n), "0.0000275 USDC/token ($27.5 per 1M tokens)");
+    assert.equal(TESTNET_DEFAULTS.tokenContractId, "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA");
+
+    // 2b-2. The configured contract must be the classic asset's SAC on this network.
+    const cfg = createNetworkConfig();
+    assert.equal(paymentAsset(cfg).getCode(), "USDC");
+    assert.throws(() => paymentAsset({ ...cfg, tokenContractId: LEGACY_XLM_SAC_ID }), /is not the contract of USDC:GBBD/);
+
+    // 2b-3. A host charging in another token (here legacy XLM) is refused before any on-chain call.
+    for (const [label, token, pattern] of [
+      ["mismatch", LEGACY_XLM_SAC_ID, /charges in token CDLZ.*but this client pays in CBIELTK6.*Nothing was deposited/],
+      ["missing", undefined, /no token_contract_id.*older Starcast version that charges in XLM/],
+    ] as const) {
+      const gateway = await startTokenProbeGateway(token);
+      try {
+        await assert.rejects(
+          MppChannelSession.init({
+            providerUrl: gateway.url,
+            budgetUsdc: 2,
+            walletSecret: wallet.secret(),
+            eagerOpen: true,
+            logger: () => {},
+          }),
+          (err: unknown) => {
+            assert.ok(err instanceof PaymentTokenError, `${label}: ${String(err)}`);
+            assert.equal(err.code, label === "mismatch" ? "token_mismatch" : "token_missing");
+            assert.match(err.message, pattern);
+            return true;
+          },
+        );
+        // The standalone `starcast stream` command refuses the same way.
+        const cli = await runCli(["stream", "--provider", gateway.url, "--wallet", wallet.secret(), "--prompt", "hi"]);
+        assert.notEqual(cli.code, 0, `${label}: stream must refuse`);
+        assert.match(cli.stderr, pattern);
+        assert.doesNotMatch(cli.stderr, /Locking .* into mpp-stream-channel/);
+      } finally {
+        await gateway.close();
+      }
+    }
+    assert.equal(opens, 0, "no channel may be opened for a host in another token");
+    assert.equal(modelReads, 0, "the token is checked before anything is read on-chain");
+
+    // 2b-4. A `--wallet` without a USDC trustline gets a clear error, and nothing is opened or bought.
+    const gateway = await startTokenProbeGateway(TESTNET_DEFAULTS.tokenContractId);
+    try {
+      proto.getPaymentBalance = async () => null;
+      const session = await MppChannelSession.init({
+        providerUrl: gateway.url,
+        budgetUsdc: 2,
+        walletSecret: wallet.secret(),
+        logger: () => {},
+      });
+      try {
+        await assert.rejects(session.ensureOpen(), (err: unknown) => {
+          assert.ok(err instanceof PaymentBalanceError, String(err));
+          assert.equal(err.code, "trustline_missing");
+          assert.match(err.message, /has no USDC trustline\. Opening the channel needs 2 USDC\./);
+          assert.match(err.message, /GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5/);
+          return true;
+        });
+        proto.getPaymentBalance = async () => 5_000_000n;
+        await assert.rejects(session.ensureOpen(), /holds 0\.5 USDC, but opening the channel needs 2 USDC\. Get at least 1\.5 USDC more/);
+        // The same check runs before a top-up on an open channel.
+        (session as unknown as { channelId: bigint }).channelId = 7n;
+        await assert.rejects(session.topUp(1), /holds 0\.5 USDC, but the top-up needs 1 USDC/);
+      } finally {
+        session.retire();
+      }
+      assert.equal(opens, 0);
+      assert.equal(topUps, 0, "no top-up may be sent from a wallet that cannot pay it");
+    } finally {
+      await gateway.close();
+      proto.getPaymentBalance = saved.getPaymentBalance;
+    }
+
+    // 2b-5. A missing trustline reads as `Error(Contract, #13)`, not as a zero balance.
+    const reader = new StellarMppClient();
+    let simError = "HostError: Error(Contract, #13)";
+    (reader as unknown as { server: unknown }).server = {
+      simulateTransaction: async () => ({ _parsed: true, id: "1", latestLedger: 100, events: [], error: simError }),
+    };
+    assert.equal(await realGetPaymentBalance.call(reader, wallet.publicKey()), null);
+    simError = "HostError: Error(Contract, #10)";
+    await assert.rejects(realGetPaymentBalance.call(reader, wallet.publicKey()), /Error\(Contract, #10\)/);
+
+    // 2b-6. Wallet setup: one transaction, changeTrust then a strict-receive swap to itself, fee for both.
+    const sent: Transaction[] = [];
+    let balance: bigint | null = null;
+    const setup = new StellarMppClient();
+    setup.getPaymentBalance = async () => balance;
+    (setup as unknown as { server: unknown }).server = {
+      getAccount: async (pk: string) => new Account(pk, "41"),
+      sendTransaction: async (tx: Transaction) => {
+        sent.push(tx);
+        const buy = tx.operations.find((op) => op.type === "pathPaymentStrictReceive");
+        balance = (balance ?? 0n) + usdcToUnits(buy && "destAmount" in buy ? buy.destAmount : "0");
+        return { status: "PENDING", hash: Buffer.from(tx.hash()).toString("hex") };
+      },
+      getTransaction: async () => ({ status: rpc.Api.GetTransactionStatus.SUCCESS, ledger: 7 }),
+    };
+    const logs: string[] = [];
+    await setup.ensureSpendable(wallet, 2n * UNITS_PER_USDC, { autoFund: true, purpose: "Opening the channel", log: (l) => logs.push(l) });
+    assert.equal(sent.length, 1, "trustline and swap go in one transaction");
+    const [tx] = sent;
+    assert.deepEqual(tx.operations.map((op) => op.type), ["changeTrust", "pathPaymentStrictReceive"]);
+    assert.equal(tx.fee, "200000", "the fee limit covers both operations and outbids the 100 minimum");
+    assert.equal(tx.source, wallet.publicKey());
+    assert.ok(Keypair.fromPublicKey(wallet.publicKey()).verify(tx.hash(), tx.signatures[0].signature));
+    const [trust, swap] = tx.operations;
+    assert.ok(trust.type === "changeTrust" && "code" in trust.line && trust.line.code === "USDC");
+    assert.ok(swap.type === "pathPaymentStrictReceive");
+    assert.equal(swap.destination, wallet.publicKey(), "swap pays the wallet itself");
+    assert.ok(swap.sendAsset.isNative());
+    assert.equal(swap.destAsset.getCode(), "USDC");
+    assert.equal(swap.destAsset.getIssuer(), TESTNET_DEFAULTS.assetIssuer);
+    assert.equal(swap.destAmount, "50.0000000", "a new wallet buys 50 USDC");
+    assert.equal(swap.sendMax, "250.0000000", "at most 5 XLM per USDC");
+    assert.equal(swap.path.length, 0);
+    assert.match(logs.join("\n"), /Bought 50 USDC with test XLM .*added the USDC trustline/);
+
+    // Re-running on the same wallet sends nothing while it holds enough.
+    await setup.ensureSpendable(wallet, 2n * UNITS_PER_USDC, { autoFund: true, purpose: "Opening the channel" });
+    assert.equal(sent.length, 1, "a funded wallet is left alone");
+    // Short of the amount needed: buy only what is missing, with no second trustline.
+    balance = 1n * UNITS_PER_USDC;
+    await setup.ensureSpendable(wallet, 2n * UNITS_PER_USDC, { autoFund: true, purpose: "Opening the channel" });
+    assert.equal(sent.length, 2);
+    assert.deepEqual(sent[1].operations.map((op) => op.type), ["pathPaymentStrictReceive"]);
+    assert.equal(sent[1].fee, "100000");
+    assert.equal((sent[1].operations[0] as { destAmount: string }).destAmount, "49.0000000");
+    // A wallet the user passed is never swapped for.
+    balance = null;
+    await assert.rejects(
+      setup.ensureSpendable(wallet, 2n * UNITS_PER_USDC, { autoFund: false, purpose: "The top-up" }),
+      (err: unknown) => err instanceof PaymentBalanceError && err.code === "trustline_missing",
+    );
+    assert.equal(sent.length, 2);
+
+    // Stakes and bonds: a judge in another token is refused; a --wallet short of the bond is told so.
+    const judgeCheck = new StellarMppClient();
+    judgeCheck.getJudgeConfig = async () => ({ stakeToken: LEGACY_XLM_SAC_ID, challengerBond: 5n * UNITS_PER_USDC });
+    await assert.rejects(
+      judgeCheck.prepareJudgeDeposit(wallet, null, { autoFund: false }),
+      (err: unknown) => err instanceof PaymentTokenError && /takes stakes and bonds in token CDLZ.*Nothing was staked/.test(err.message),
+    );
+    judgeCheck.getJudgeConfig = async () => ({ stakeToken: TESTNET_DEFAULTS.tokenContractId, challengerBond: 5n * UNITS_PER_USDC });
+    judgeCheck.getPaymentBalance = async () => UNITS_PER_USDC;
+    await assert.rejects(judgeCheck.prepareJudgeDeposit(wallet, null, { autoFund: false }), /holds 1 USDC, but the challenger bond needs 5 USDC/);
+    await assert.rejects(judgeCheck.prepareJudgeDeposit(wallet, 10n * UNITS_PER_USDC, { autoFund: false }), /but the stake needs 10 USDC/);
+
+    // A failed swap is reported with its operation result.
+    const failing = new StellarMppClient();
+    failing.getPaymentBalance = async () => null;
+    (failing as unknown as { server: unknown }).server = {
+      getAccount: async (pk: string) => new Account(pk, "41"),
+      sendTransaction: async (t: Transaction) => ({ status: "PENDING", hash: Buffer.from(t.hash()).toString("hex") }),
+      getTransaction: async () => ({
+        status: rpc.Api.GetTransactionStatus.FAILED,
+        // Round-trip through XDR so the object has the same shape the RPC parser produces.
+        resultXdr: xdr.TransactionResult.fromXdr(new xdr.TransactionResult({
+          feeCharged: 200n,
+          result: xdr.TransactionResultResult.txFailed([
+            xdr.OperationResult.opInner(xdr.OperationResultTr.changeTrust(xdr.ChangeTrustResult.changeTrustSuccess())),
+            xdr.OperationResult.opInner(
+              xdr.OperationResultTr.pathPaymentStrictReceive(xdr.PathPaymentStrictReceiveResult.pathPaymentStrictReceiveOverSendmax()),
+            ),
+          ]),
+          ext: xdr.TransactionResultExt.v0(),
+        }).toXdr("base64"), "base64"),
+      }),
+    };
+    await assert.rejects(
+      failing.ensureSpendable(wallet, 1n, { autoFund: true, purpose: "Opening the channel" }),
+      /failed: txFailed: changeTrustSuccess, pathPaymentStrictReceiveOverSendmax/,
+    );
+  } finally {
+    Object.assign(proto, saved);
+  }
+
+  // 2b-7. Vaults: a host or Coordinator in another token is refused; nothing is opened.
+  await withVaultWorld(async ({ chain, coordinator, open }) => {
+    const xlmHost = await startMockVaultGateway(chain, { tier: 1, price: 10, info: { token_contract_id: LEGACY_XLM_SAC_ID } });
+    try {
+      await assert.rejects(open({ providerUrls: [xlmHost.url] }), /charges in token CDLZ.*Nothing was deposited/);
+    } finally {
+      await xlmHost.close();
+    }
+    // A session reads the Coordinator's settings once, so each case starts a new one.
+    for (const [token, code] of [
+      [LEGACY_XLM_SAC_ID, "token_mismatch"],
+      [null, "token_missing"],
+    ] as const) {
+      coordinator.state.token = token;
+      const session = await open();
+      await assert.rejects(session.ensureOpen(), (err: unknown) => err instanceof PaymentTokenError && err.code === code);
+      session.retire();
+    }
+    coordinator.state.token = TESTNET_DEFAULTS.tokenContractId;
+    const session = await open();
+    const stellar = session.stellar as { getPaymentBalance: StellarMppClient["getPaymentBalance"] };
+    stellar.getPaymentBalance = async () => null;
+    await assert.rejects(session.ensureOpen(), (err: unknown) => err instanceof PaymentBalanceError && /Opening the vault needs 2 USDC/.test(err.message));
+    assert.ok(!chain.txs.includes("open_vault"), "no vault may be opened");
+    // Funded, the vault opens; a later top-up the wallet cannot pay is refused before sending.
+    stellar.getPaymentBalance = async () => 3n * UNITS_PER_USDC;
+    await session.ensureOpen();
+    assert.ok(chain.txs.includes("open_vault"));
+    await assert.rejects(session.topUp(5), /holds 3 USDC, but the vault top-up needs 5 USDC/);
+    assert.ok(!chain.txs.includes("top_up_vault"), "no vault top-up may be sent");
+  });
+
+  console.log(
+    "  PASS: USDC formatting, SAC/asset check, mismatched or missing host/Coordinator token refused before any open, one-transaction trustline + swap setup (fee 200, skipped when funded), and --wallet trustline error verified!",
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Test 3: Live End-to-End HTTP 402 + SSE Streaming + Ed25519 Vouchers
 //         against local `MPP_MOCK_MODE=1` FastAPI server
 // ---------------------------------------------------------------------------
@@ -450,6 +783,10 @@ async function testEndToEndMockServer(): Promise<void> {
     assert.equal(info.mock_mode, true);
     assert.equal(info.model_slot, 3);
     assert.equal(info.privacy_tier, "OPEN_TIER");
+    // Amounts below follow whatever the gateway charges by default.
+    const price = BigInt(info.price_per_token_stroops);
+    assert.ok(price > 0n);
+    assert.equal(info.token_contract_id, TESTNET_DEFAULTS.tokenContractId, "mock gateway must advertise Testnet USDC");
 
     const probe = await probeMpp402(baseUrl, "hello", 32, 8);
     assert.equal(probe.status, 402);
@@ -487,7 +824,11 @@ async function testEndToEndMockServer(): Promise<void> {
     assert.ok(honestRes.stderr.includes("HTTP 402 Payment Required"), "Missing HTTP 402 log");
     assert.ok(honestRes.stderr.includes("Ed25519 verified | 0 gas"), "Missing mid-stream Ed25519 voucher ack");
     assert.ok(honestRes.stderr.includes("Tokens Streamed   : 32 tokens"), "Expected 32 streamed tokens");
-    assert.ok(honestRes.stderr.includes("Total Cost        : 32000 stroops"), "Expected 32000 stroops cost");
+    assert.ok(
+      honestRes.stderr.includes(`Total Cost        : ${formatUsdc(32n * price)}`),
+      `Expected ${formatUsdc(32n * price)} total cost`,
+    );
+    assert.ok(honestRes.stderr.includes(`Price / Token     : ${formatPricePerToken(price)}`), "price must be shown in USDC");
     assert.ok(honestRes.stderr.includes("Tamper Flag       : HONEST"), "Expected HONEST receipt");
     assert.ok(honestRes.stdout.includes("Stellar Protocol 30 MPP"), "Missing streamed token text on stdout");
 
@@ -557,7 +898,7 @@ async function testEndToEndMockServer(): Promise<void> {
       providerUrl: baseUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 2,
+      budgetUsdc: 2,
       maxTokensDefault: 16,
       cadence: 8,
       strictVouchers: true,
@@ -728,16 +1069,16 @@ async function testEndToEndMockServer(): Promise<void> {
       const topupResp = await fetch(`${proxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extra_xlm: 2 }),
+        body: JSON.stringify({ extra_usdc: 2 }),
       });
       assert.equal(topupResp.status, 200);
       const topupJson = (await topupResp.json()) as {
-        deposit_xlm: string;
+        deposit_usdc: string;
         channel_id: number;
         gateway_synced: boolean;
       };
       assert.equal(topupJson.channel_id, channelId);
-      assert.equal(topupJson.deposit_xlm, "4");
+      assert.equal(topupJson.deposit_usdc, "4");
       assert.equal(topupJson.gateway_synced, true);
 
       // 4e. Secret/PII Guard blocks leaked secret with HTTP 400 and never echoes raw key
@@ -807,7 +1148,7 @@ async function testEndToEndMockServer(): Promise<void> {
       assert.equal(closeJson.settled_on_chain, false);
 
       console.log(
-        "  PASS: OpenAI /v1/models, finish_reason length/stop, separate SSE usage chunk, honest no-discrepancy dispute, top-up (2->4 XLM), Secret Guard HTTP 400, L29 dispute, and close all verified!",
+        "  PASS: OpenAI /v1/models, finish_reason length/stop, separate SSE usage chunk, honest no-discrepancy dispute, top-up (2->4 USDC), Secret Guard HTTP 400, L29 dispute, and close all verified!",
       );
     } finally {
       await proxy.shutdown();
@@ -822,7 +1163,7 @@ async function testEndToEndMockServer(): Promise<void> {
       providerUrl: baseUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 2,
+      budgetUsdc: 2,
       maxTokensDefault: 8,
       cadence: 4,
       strictVouchers: true,
@@ -834,11 +1175,11 @@ async function testEndToEndMockServer(): Promise<void> {
       const preResp = await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extra_xlm: 2 }),
+        body: JSON.stringify({ extra_usdc: 2 }),
       });
       assert.equal(preResp.status, 200, "Pre-turn top-up must succeed without HTTP 404 from gateway");
-      const preJson = (await preResp.json()) as { deposit_xlm: string; gateway_synced: boolean };
-      assert.equal(preJson.deposit_xlm, "4");
+      const preJson = (await preResp.json()) as { deposit_usdc: string; gateway_synced: boolean };
+      assert.equal(preJson.deposit_usdc, "4");
       assert.equal(preJson.gateway_synced, false);
 
       const firstChatResp = await fetch(`${preTopUpProxy.baseUrl}/v1/chat/completions`, {
@@ -853,21 +1194,21 @@ async function testEndToEndMockServer(): Promise<void> {
       });
       assert.equal(firstChatResp.status, 200);
       const statusAfterFirst = (await (await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/status`)).json()) as {
-        deposit_xlm: string;
+        deposit_usdc: string;
         cumulative_tokens: number;
       };
-      assert.equal(statusAfterFirst.deposit_xlm, "4");
+      assert.equal(statusAfterFirst.deposit_usdc, "4");
       assert.equal(statusAfterFirst.cumulative_tokens, 8);
 
-      // Second top-up now syncs directly to the gateway -> 6 XLM
+      // Second top-up now syncs directly to the gateway -> 6 USDC
       const postResp = await fetch(`${preTopUpProxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extra_xlm: 2 }),
+        body: JSON.stringify({ extra_usdc: 2 }),
       });
       assert.equal(postResp.status, 200);
-      const postJson = (await postResp.json()) as { deposit_xlm: string; gateway_synced: boolean };
-      assert.equal(postJson.deposit_xlm, "6");
+      const postJson = (await postResp.json()) as { deposit_usdc: string; gateway_synced: boolean };
+      assert.equal(postJson.deposit_usdc, "6");
       assert.equal(postJson.gateway_synced, true);
     } finally {
       await preTopUpProxy.shutdown();
@@ -929,7 +1270,7 @@ async function testEndToEndMockServer(): Promise<void> {
         eagerProc.kill("SIGKILL");
       }
     }
-    console.log("  PASS: Pre-turn top-up (2->4->6 XLM) and CLI `proxy --no-onchain --eager-open` verified!");
+    console.log("  PASS: Pre-turn top-up (2->4->6 USDC) and CLI `proxy --no-onchain --eager-open` verified!");
   } catch (err) {
     console.error("Mock server logs:\n", serverLogs);
     throw err;
@@ -982,7 +1323,7 @@ async function testCancelAndCloseSerialization(): Promise<void> {
       providerUrl: baseUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 2,
+      budgetUsdc: 2,
       maxTokensDefault: 32,
       cadence: 8,
       strictVouchers: true,
@@ -1063,7 +1404,7 @@ async function testCancelAndCloseSerialization(): Promise<void> {
       providerUrl: baseUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 2,
+      budgetUsdc: 2,
       maxTokensDefault: 24,
       cadence: 8,
       strictVouchers: true,
@@ -1162,7 +1503,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       client: signer.publicKey(),
       clientEd25519PkHex: bytesToHex(signer.rawPublicKey()),
       provider: Keypair.random().publicKey(),
-      token: TESTNET_DEFAULTS.nativeXlmSacId,
+      token: TESTNET_DEFAULTS.tokenContractId,
       modelSlot: 3,
       deposit: 40_000_000n,
       pricePerToken: 1000n,
@@ -1236,6 +1577,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
           privacy_note: "test",
           provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
           channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+          token_contract_id: TESTNET_DEFAULTS.tokenContractId,
           opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
           model_slot: 3,
           model_id: "fake/qwen3-test",
@@ -1271,6 +1613,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
             privacy_tier: "OPEN_TIER",
             provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
             channel_contract_id: TESTNET_DEFAULTS.mppChannelId,
+            token_contract_id: TESTNET_DEFAULTS.tokenContractId,
             opml_judge_id: TESTNET_DEFAULTS.opmlJudgeV2Id,
             model_slot: 3,
             model_id: "fake/qwen3-test",
@@ -1549,7 +1892,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       receivedVouchers = [];
       const s = await MppChannelSession.init({
         providerUrl: fakeUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 1,
         cadence: 1,
         noOnchain: true,
@@ -1576,7 +1919,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       receivedVouchers = [];
       const s = await MppChannelSession.init({
         providerUrl: fakeUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 8,
         cadence: 8,
         noOnchain: true,
@@ -1601,7 +1944,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       receivedVouchers = [];
       const s = await MppChannelSession.init({
         providerUrl: fakeUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 16,
         cadence: 8,
         noOnchain: true,
@@ -1698,7 +2041,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       const providerKp = Keypair.random();
       const s = await MppChannelSession.init({
         providerUrl: fakeUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 16,
         cadence: 8,
         noOnchain: true,
@@ -1752,11 +2095,11 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
       const snap = s.getStatusSnapshot();
       assert.equal(snap.settlement_state, "settled_fraud_refund");
       assert.equal(snap.settled_on_chain, true);
-      assert.equal(snap.usage_xlm, "0.0004");
-      assert.equal(snap.spent_xlm, "0");
-      assert.equal(snap.settled_paid_xlm, "0");
-      assert.equal(snap.settled_refund_xlm, "2");
-      assert.equal(snap.remaining_xlm, "2");
+      assert.equal(snap.usage_usdc, "0.0004");
+      assert.equal(snap.spent_usdc, "0");
+      assert.equal(snap.settled_paid_usdc, "0");
+      assert.equal(snap.settled_refund_usdc, "2");
+      assert.equal(snap.remaining_usdc, "2");
 
       const afterClose = await s.close();
       assert.equal(afterClose.alreadyClosed, true);
@@ -1778,7 +2121,7 @@ async function testAccountingSettlementAndVoucherIntegrity(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Test 8: Recovery & Boundary Regression Suite (Second Review Findings #1-#7)
 //         1. Lost final voucher ack on Turn 1 & Turn 2 + unreconcilable close block
-//         2. Stale ledger read after confirmed top_up (sync_only + ordinary retry -> 1 tx, 4 XLM)
+//         2. Stale ledger read after confirmed top_up (sync_only + ordinary retry -> 1 tx, 4 USDC)
 //         3. Partial on-chain dispute blocks new turns/top-ups & resumes original job (1 submission)
 //         4. Transient close failure is retryable, uncertain close checks ledger, sequential already_closed
 //         5. Eager startup on busy port binds first and locks 0 channels
@@ -1811,7 +2154,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       cwd: ML_DIR,
       env: {
         ...process.env,
-        MPP_MOCK_MODE: "1",
+        MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
         MPP_MOCK_TOKEN_DELAY_MS: "1",
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -1834,7 +2177,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: true,
         logger: () => {},
       });
@@ -1908,7 +2251,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: true,
         logger: () => {},
       });
@@ -1920,7 +2263,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
               providerUrl: baseUrl,
               host: "127.0.0.1",
               port: blocker.port,
-              budgetXlm: 2,
+              budgetUsdc: 2,
               eagerOpen: true,
               walletSecret: Keypair.random().secret(),
               providerWalletSecret: Keypair.random().secret(),
@@ -1949,7 +2292,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: clientKp.secret(),
         providerWalletSecret: providerKp?.secret(),
@@ -1962,7 +2305,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
         client: clientKp.publicKey(),
         clientEd25519PkHex: bytesToHex(clientKp.rawPublicKey()),
         provider: providerKp?.publicKey() ?? TESTNET_DEFAULTS.defaultProviderAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -2008,7 +2351,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       }
     }
 
-    // 8c. Stale ledger readback after confirmed top_up: sync_only retry AND ordinary retry -> 1 tx, 4 XLM (Finding #2)
+    // 8c. Stale ledger readback after confirmed top_up: sync_only retry AND ordinary retry -> 1 tx, 4 USDC (Finding #2)
     for (const useSyncOnly of [true, false]) {
       await withSimProxy(true, async ({ proxy, channel, post }) => {
         const c1 = await post("chat/completions", {
@@ -2032,17 +2375,17 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
           deposit: ++readCount === 1 ? 20_000_000n : channel.deposit,
         });
 
-        const t1 = await post("mpp/topup", { extra_xlm: 2 });
+        const t1 = await post("mpp/topup", { extra_usdc: 2 });
         assert.equal(t1.status, 502, "Stale readback must return 502 with confirmed tx_hash");
-        const errObj = t1.body.error as { tx_hash?: string; confirmed_deposit_xlm?: string };
+        const errObj = t1.body.error as { tx_hash?: string; confirmed_deposit_usdc?: string };
         assert.equal(errObj.tx_hash, "sim-topup-1");
         assert.equal(proxy.session.getStatusSnapshot().pending_topup_sync_tx, "sim-topup-1");
 
-        const t2 = await post("mpp/topup", useSyncOnly ? { sync_only: true } : { extra_xlm: 2 });
+        const t2 = await post("mpp/topup", useSyncOnly ? { sync_only: true } : { extra_usdc: 2 });
         assert.equal(t2.status, 200);
         assert.equal(t2.body.retried_sync_only, true);
         assert.equal(t2.body.tx_hash, "sim-topup-1");
-        assert.equal(t2.body.deposit_xlm, "4");
+        assert.equal(t2.body.deposit_usdc, "4");
         assert.equal(topUpCalls, 1, `useSyncOnly=${useSyncOnly}: must NOT double-fund on-chain`);
         assert.equal(channel.deposit, 40_000_000n);
       });
@@ -2193,7 +2536,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       });
       assert.equal(blockedChat.status, 409);
 
-      const blockedTopUp = await post("mpp/topup", { extra_xlm: 2 });
+      const blockedTopUp = await post("mpp/topup", { extra_usdc: 2 });
       assert.equal(blockedTopUp.status, 409);
 
       const retryDisp = await post("mpp/dispute", { turn_index: 1 });
@@ -2254,8 +2597,8 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       assert.equal(second.status, 200);
       assert.equal(second.body.settled_on_chain, true);
       assert.equal(second.body.settlement_state, "settled_honest");
-      assert.equal(second.body.spent_xlm, "0.0004");
-      assert.equal(second.body.refund_xlm, "1.9996");
+      assert.equal(second.body.spent_usdc, "0.0004");
+      assert.equal(second.body.refund_usdc, "1.9996");
       assert.equal(attempts, 1, "Retry must detect confirmed ledger settlement and skip duplicate submission");
     });
 
@@ -2271,8 +2614,8 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       assert.equal(c.status, 200);
       assert.equal(c.body.settled_on_chain, true);
       assert.equal(c.body.settlement_state, "settled_honest");
-      assert.equal(c.body.spent_xlm, "0.0004");
-      assert.equal(c.body.refund_xlm, "1.9996");
+      assert.equal(c.body.spent_usdc, "0.0004");
+      assert.equal(c.body.refund_usdc, "1.9996");
     });
 
     await withSimProxy(false, async ({ channel, post }) => {
@@ -2285,7 +2628,7 @@ async function testRecoveryAndBoundaryEdgeCases(): Promise<void> {
       assert.equal(c.status, 200);
       assert.equal(c.body.settled_on_chain, false);
       assert.equal(c.body.settlement_state, "closing_pending");
-      assert.equal(c.body.refund_xlm, null);
+      assert.equal(c.body.refund_usdc, null);
       assert.ok(String(c.body.note).includes("emergency_refund only applies to Open channels"));
     });
 
@@ -2341,7 +2684,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
       cwd: ML_DIR,
       env: {
         ...process.env,
-        MPP_MOCK_MODE: "1",
+        MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
         MPP_MOCK_TOKEN_DELAY_MS: "1",
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -2374,7 +2717,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         allowUnauthenticatedTopUp: true,
@@ -2426,7 +2769,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
               client: proxy.session.clientKeypair.publicKey(),
               clientEd25519PkHex: proxy.session.clientEd25519PkHex,
               provider: proxy.session.providerAddress,
-              token: TESTNET_DEFAULTS.nativeXlmSacId,
+              token: TESTNET_DEFAULTS.tokenContractId,
               modelSlot: 3,
               deposit: args[5] as bigint,
               pricePerToken: 1000n,
@@ -2484,16 +2827,16 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
             messages: [{ role: "user", content: "Hello" }],
           });
           assert.equal(chat1.status, 200);
-          const firstTopUp = await post("mpp/topup", { extra_xlm: 2 });
+          const firstTopUp = await post("mpp/topup", { extra_usdc: 2 });
           assert.equal(firstTopUp.status, 502, "Lost top_up poll must return 502 with tx_hash");
           const topUpErr = firstTopUp.body.error as { tx_hash?: string };
           assert.ok(topUpErr.tx_hash && topUpErr.tx_hash.length === 64);
           assert.equal(proxy.session.getStatusSnapshot().pending_topup_sync_tx, topUpErr.tx_hash);
 
-          const retryTopUp = await post("mpp/topup", { extra_xlm: 2 });
+          const retryTopUp = await post("mpp/topup", { extra_usdc: 2 });
           assert.equal(retryTopUp.status, 200);
           assert.equal(retryTopUp.body.retried_sync_only, true);
-          assert.equal(retryTopUp.body.deposit_xlm, "4");
+          assert.equal(retryTopUp.body.deposit_usdc, "4");
           const topUpSubmissions = submitted.filter((s) => s.method === "top_up");
           assert.equal(topUpSubmissions.length, 1, "Lost top_up poll retry must sign exactly 1 top_up tx");
           assert.equal(channels.get(proxy.session.channelId!)!.deposit, 40_000_000n);
@@ -2551,7 +2894,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: clientKp.secret(),
         providerWalletSecret: providerKp.secret(),
@@ -2564,7 +2907,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         client: clientKp.publicKey(),
         clientEd25519PkHex: bytesToHex(clientKp.rawPublicKey()),
         provider: providerKp.publicKey(),
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -2730,7 +3073,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
             messages: [{ role: "user", content: "Blocked" }],
           });
           assert.equal(blockedChat.status, 409);
-          const blockedTopUp = await post("mpp/topup", { extra_xlm: 2 });
+          const blockedTopUp = await post("mpp/topup", { extra_usdc: 2 });
           assert.equal(blockedTopUp.status, 409);
         }
 
@@ -2740,8 +3083,8 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         assert.ok(midCommits >= 5, `step=${step}: bisection must commit every midpoint`);
         assert.equal(channel.status, "VoidedFraudRefund", `step=${step}: must finish with VoidedFraudRefund`);
         assert.equal(retry.body.settled_status, "VoidedFraudRefund");
-        assert.equal(proxy.session.getStatusSnapshot().settled_refund_xlm, "2");
-        assert.equal(proxy.session.getStatusSnapshot().settled_paid_xlm, "0");
+        assert.equal(proxy.session.getStatusSnapshot().settled_refund_usdc, "2");
+        assert.equal(proxy.session.getStatusSnapshot().settled_paid_usdc, "0");
       } finally {
         await proxy.shutdown();
       }
@@ -2768,7 +3111,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 10,
         cadence: 8,
         strictVouchers: true,
@@ -2782,7 +3125,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         client: proxy.session.clientKeypair.publicKey(),
         clientEd25519PkHex: proxy.session.clientEd25519PkHex,
         provider: proxy.session.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -2864,7 +3207,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         logger: () => {},
@@ -2875,7 +3218,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         client: proxy.session.clientKeypair.publicKey(),
         clientEd25519PkHex: proxy.session.clientEd25519PkHex,
         provider: proxy.session.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -2931,9 +3274,9 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         // First close while gateway is unreachable: must expose unresolved amount & remain retryable
         const failedClose = await post("mpp/close");
         assert.equal(failedClose.status, 500);
-        const closeErr = failedClose.body.error as { unreconciled_tokens?: number; unreconciled_xlm?: string };
+        const closeErr = failedClose.body.error as { unreconciled_tokens?: number; unreconciled_usdc?: string };
         assert.equal(closeErr.unreconciled_tokens, 4);
-        assert.equal(closeErr.unreconciled_xlm, "0.0004");
+        assert.equal(closeErr.unreconciled_usdc, "0.0004");
 
         // Gateway recovers: retry default close reconciles/redelivers final voucher!
         blockGateway = false;
@@ -2941,8 +3284,8 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         assert.equal(okClose.status, 200);
         assert.equal(okClose.body.settlement_state, "pending_provider_close");
         assert.equal(okClose.body.cumulative_tokens, 4);
-        assert.equal(okClose.body.expected_spent_xlm, "0.0004");
-        assert.equal(okClose.body.expected_refund_xlm, "1.9996");
+        assert.equal(okClose.body.expected_spent_usdc, "0.0004");
+        assert.equal(okClose.body.expected_refund_usdc, "1.9996");
         assert.equal(proxy.session.getStatusSnapshot().unreconciled_voucher_seq, null);
 
         const bundle = await fetchMppDisputeBundle(baseUrl, streamId);
@@ -2957,13 +3300,13 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
       }
     }
 
-    // 9e. Closing after stale top-up readback applies fresh 4 XLM deposit & clears pending sync (Finding #6)
+    // 9e. Closing after stale top-up readback applies fresh 4 USDC deposit & clears pending sync (Finding #6)
     for (const withSigner of [false, true]) {
       const proxy = await startStarcastProxy({
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: withSigner ? Keypair.random().secret() : undefined,
@@ -2976,7 +3319,7 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
         client: proxy.session.clientKeypair.publicKey(),
         clientEd25519PkHex: proxy.session.clientEd25519PkHex,
         provider: proxy.session.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -3022,14 +3365,14 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
           (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hi" }] })).status,
           200,
         );
-        const staleTopUp = await post("mpp/topup", { extra_xlm: 2 });
+        const staleTopUp = await post("mpp/topup", { extra_usdc: 2 });
         assert.equal(staleTopUp.status, 502);
 
         const c = await post("mpp/close");
         assert.equal(c.status, 200);
-        assert.equal(c.body.expected_refund_xlm, "3.9996", `withSigner=${withSigner}: expected refund must reflect fresh 4 XLM deposit`);
+        assert.equal(c.body.expected_refund_usdc, "3.9996", `withSigner=${withSigner}: expected refund must reflect fresh 4 USDC deposit`);
         if (withSigner) {
-          assert.equal(c.body.refund_xlm, "3.9996");
+          assert.equal(c.body.refund_usdc, "3.9996");
         }
         const snap = proxy.session.getStatusSnapshot();
         assert.equal(snap.deposit_stroops, 40_000_000);
@@ -3055,14 +3398,14 @@ async function testTxPollAndFullRecoverySuite(): Promise<void> {
 //   1. Lost HTTP sendTransaction response (socket destroyed pre-reply) on open_channel,
 //      top_up, and submit_inference -> 1 distinct tx hash, zero duplicate charges/jobs!
 //   2. Definitive send rejection (`status: ERROR`) & `FAILED` tx clear pending work,
-//      allow retries, and never advertise false `confirmed_deposit_xlm`!
+//      allow retries, and never advertise false `confirmed_deposit_usdc`!
 //   3. Close while `open_channel` is `NOT_FOUND` stays retryable (never caches `not_opened`),
 //      then recovers the funded channel on retry!
 //   4. Close after `submitInference` (before `initiateClose` reaches `ClosingPending`) refuses
 //      `cooperativeClose`, reports `settlement_state: "closing_pending"` in status too, and
 //      keeps the dispute resumable to `VoidedFraudRefund`!
 //   5. Eager startup poll failure followed by a second `startStarcastProxy` recovers the
-//      original opening tx without opening a second 2 XLM channel!
+//      original opening tx without opening a second 2 USDC channel!
 //   6. External `ClosingPending` / `SettledHonest` after lost final voucher ack reconciles
 //      usage against channel claim even with gateway offline and never posts to settled channel!
 // ---------------------------------------------------------------------------
@@ -3092,7 +3435,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
       cwd: ML_DIR,
       env: {
         ...process.env,
-        MPP_MOCK_MODE: "1",
+        MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
         MPP_MOCK_TOKEN_DELAY_MS: "1",
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -3130,7 +3473,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: method === "submit_inference" ? Keypair.random().secret() : undefined,
@@ -3182,7 +3525,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
             client: s.clientKeypair.publicKey(),
             clientEd25519PkHex: s.clientEd25519PkHex,
             provider: s.providerAddress,
-            token: TESTNET_DEFAULTS.nativeXlmSacId,
+            token: TESTNET_DEFAULTS.tokenContractId,
             modelSlot: 3,
             deposit: args[5] as bigint,
             pricePerToken: 1000n,
@@ -3331,7 +3674,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
       };
       const chat = () =>
         post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] });
-      const topup = () => post("mpp/topup", { extra_xlm: 2 });
+      const topup = () => post("mpp/topup", { extra_usdc: 2 });
       const dispute = () => post("mpp/dispute", { turn_index: 1 });
       const close = () => post("mpp/close");
       const op = method === "open_channel" ? chat : method === "top_up" ? topup : dispute;
@@ -3352,12 +3695,12 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         assert.ok(first.status >= 400);
 
         if (fault === "rejected" || fault === "failed") {
-          // Definitive failure: pending state MUST be cleared and NO false confirmed_deposit_xlm!
+          // Definitive failure: pending state MUST be cleared and NO false confirmed_deposit_usdc!
           const snapAfter = s.getStatusSnapshot();
           assert.equal(snapAfter.pending_open_tx, null);
           assert.equal(snapAfter.pending_topup_sync_tx, null);
-          const errObj = first.body.error as { confirmed_deposit_xlm?: string } | undefined;
-          assert.equal(errObj?.confirmed_deposit_xlm, undefined, "Rejected/failed tx must never advertise confirmed_deposit_xlm");
+          const errObj = first.body.error as { confirmed_deposit_usdc?: string } | undefined;
+          assert.equal(errObj?.confirmed_deposit_usdc, undefined, "Rejected/failed tx must never advertise confirmed_deposit_usdc");
 
           const retry = await op();
           assert.equal(retry.status, 200, `${method}/${fault}: retry after definitive failure must succeed`);
@@ -3378,11 +3721,11 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         if (fault === "send") {
           // Dropped sendTransaction response: retry MUST recover the single original tx!
           if (method === "top_up") {
-            const errObj = first.body.error as { tx_confirmed?: boolean; confirmed_deposit_xlm?: string; expected_deposit_xlm?: string };
+            const errObj = first.body.error as { tx_confirmed?: boolean; confirmed_deposit_usdc?: string; expected_deposit_usdc?: string };
             assert.equal(first.status, 502);
             assert.equal(errObj.tx_confirmed, false);
-            assert.equal(errObj.confirmed_deposit_xlm, undefined);
-            assert.equal(errObj.expected_deposit_xlm, "4");
+            assert.equal(errObj.confirmed_deposit_usdc, undefined);
+            assert.equal(errObj.expected_deposit_usdc, "4");
           }
           const retry = await op();
           assert.equal(retry.status, 200, `${method}/send retry must recover original tx: ${JSON.stringify(retry.body)}`);
@@ -3414,7 +3757,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
           const mid = await close();
           assert.equal(mid.status, 200);
           assert.equal(mid.body.settlement_state, "closing_pending");
-          assert.equal(mid.body.spent_xlm, null);
+          assert.equal(mid.body.spent_usdc, null);
           assert.equal(coopCalls, 0, "Close after submit_inference must NOT run cooperativeClose");
 
           const statusResp = await origFetch(`${proxy.baseUrl}/v1/mpp/status`);
@@ -3457,7 +3800,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: Keypair.random().secret(),
@@ -3469,7 +3812,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         client: proxy.session.clientKeypair.publicKey(),
         clientEd25519PkHex: proxy.session.clientEd25519PkHex,
         provider: proxy.session.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -3558,7 +3901,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         const midClose = await post("mpp/close");
         assert.equal(midClose.status, 200);
         assert.equal(midClose.body.settlement_state, "closing_pending");
-        assert.equal(midClose.body.spent_xlm, null);
+        assert.equal(midClose.body.spent_usdc, null);
         assert.equal(coopCalls, 0);
 
         const stSnap = proxy.session.getStatusSnapshot();
@@ -3623,7 +3966,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
           client: clientKp.publicKey(),
           clientEd25519PkHex: bytesToHex(clientKp.rawPublicKey()),
           provider: TESTNET_DEFAULTS.defaultProviderAddress,
-          token: TESTNET_DEFAULTS.nativeXlmSacId,
+          token: TESTNET_DEFAULTS.tokenContractId,
           modelSlot: 3,
           deposit: 20_000_000n,
           pricePerToken: 1000n,
@@ -3653,7 +3996,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         eagerOpen: true,
         walletSecret: clientKp.secret(),
         logger: () => {},
@@ -3690,7 +4033,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         providerUrl: baseUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         maxTokensDefault: 4,
         walletSecret: Keypair.random().secret(),
         logger: () => {},
@@ -3701,7 +4044,7 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         client: proxy.session.clientKeypair.publicKey(),
         clientEd25519PkHex: proxy.session.clientEd25519PkHex,
         provider: proxy.session.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -3772,12 +4115,12 @@ async function testTransportRejectionAndFinalEdgeCases(): Promise<void> {
         const c = await post("mpp/close");
         assert.equal(c.status, 200);
         assert.equal(c.body.cumulative_tokens, 4, `${stage}: must reconcile 4 tokens against on-chain claim`);
-        assert.equal(c.body.usage_xlm, "0.0004");
-        assert.equal(c.body.expected_spent_xlm, "0.0004");
+        assert.equal(c.body.usage_usdc, "0.0004");
+        assert.equal(c.body.expected_spent_usdc, "0.0004");
         if (stage === "SettledHonest") {
           assert.equal(c.body.settlement_state, "settled_honest");
-          assert.equal(c.body.settled_paid_xlm, "0.0004");
-          assert.equal(c.body.settled_refund_xlm, "1.9996");
+          assert.equal(c.body.settled_paid_usdc, "0.0004");
+          assert.equal(c.body.settled_refund_usdc, "1.9996");
         } else {
           assert.equal(c.body.settlement_state, "closing_pending");
         }
@@ -3826,7 +4169,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
       cwd: ML_DIR,
       env: {
         ...process.env,
-        MPP_MOCK_MODE: "1",
+        MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
         MPP_MOCK_TOKEN_DELAY_MS: "1",
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -3865,7 +4208,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
         providerUrl: baseUrl,
         walletSecret: client.secret(),
         providerWalletSecret: provider.secret(),
-        budgetXlm: 2,
+        budgetUsdc: 2,
         logger: () => {},
       };
       const ledger = new Map<string, bigint>();
@@ -3911,7 +4254,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
               client: client.publicKey(),
               clientEd25519PkHex: "",
               provider: provider.publicKey(),
-              token: TESTNET_DEFAULTS.nativeXlmSacId,
+              token: TESTNET_DEFAULTS.tokenContractId,
               modelSlot: 3,
               deposit: 20_000_000n,
               pricePerToken: 1000n,
@@ -4013,9 +4356,9 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
         const closeB = await post(b.baseUrl, "mpp/close");
         const closeA = await post(a.baseUrl, "mpp/close");
         assert.equal(closeB.body.settlement_state, "settled_honest");
-        assert.equal(closeB.body.settled_paid_xlm, "0.0004");
+        assert.equal(closeB.body.settled_paid_usdc, "0.0004");
         assert.equal(closeA.body.settlement_state, "settled_honest");
-        assert.equal(closeA.body.settled_paid_xlm, "0.0004");
+        assert.equal(closeA.body.settled_paid_usdc, "0.0004");
         assert.equal(closed.length, 2);
         assert.ok(closed.every((c) => c.tokens === 4 && c.amount === 4000));
       } finally {
@@ -4044,7 +4387,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
         providerUrl: baseUrl,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: method === "submit_inference" ? Keypair.random().secret() : undefined,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         allowUnauthenticatedTopUp: true,
         logger: () => {},
       });
@@ -4087,7 +4430,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
             client: s.clientKeypair.publicKey(),
             clientEd25519PkHex: "",
             provider: s.providerAddress,
-            token: TESTNET_DEFAULTS.nativeXlmSacId,
+            token: TESTNET_DEFAULTS.tokenContractId,
             modelSlot: 3,
             deposit: 20_000_000n,
             pricePerToken: 1000n,
@@ -4249,7 +4592,7 @@ async function testFifthReviewOwnershipExpiryAndAccountingSuite(): Promise<void>
         method === "open_channel"
           ? () => post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })
           : method === "top_up"
-            ? () => post("mpp/topup", { extra_xlm: 2 })
+            ? () => post("mpp/topup", { extra_usdc: 2 })
             : () => post("mpp/dispute", { turn_index: 1 });
 
       try {
@@ -4337,6 +4680,21 @@ const dbPath = process.env.PROBE_LEDGER;
 const db = JSON.parse(readFileSync(dbPath, "utf8"));
 const save = () => writeFileSync(dbPath, JSON.stringify(db), { mode: 0o600 });
 process.argv.push("--wallet", process.env.PROBE_WALLET);
+if (process.env.PROBE_TOKEN) {
+  // The operator moved both sides to another token: the gateway advertises it too.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!String(url).startsWith(process.env.PROBE_PROVIDER)) return res;
+    if (!String(url).endsWith("/api/mpp/info") && res.status !== 402) return res;
+    const text = (await res.text()).replaceAll(${JSON.stringify(TESTNET_DEFAULTS.tokenContractId)}, process.env.PROBE_TOKEN);
+    const headers = { "content-type": "application/json" };
+    if (res.headers.get("www-authenticate")) headers["www-authenticate"] = res.headers.get("www-authenticate");
+    return new Response(text, { status: res.status, headers });
+  };
+}
+StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => new Account(pk, String(781 + db.channels.length)),
@@ -4471,7 +4829,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           providerUrl: baseUrl,
           walletSecret: client.secret(),
           eagerOpen: true,
-          budgetXlm: 2,
+          budgetUsdc: 2,
           logger: () => {},
         };
         StellarMppClient.prototype.getOpmlModel = async function () {
@@ -4541,14 +4899,14 @@ StellarMppClient.prototype.getOpmlModel = async function () {
 
           proxy = await startStarcastProxy({
             ...cfg,
-            budgetXlm: nextBudget,
+            budgetUsdc: nextBudget,
             resumeOpenTxHash: originalHash,
           });
           const s = proxy.session.getStatusSnapshot();
           assert.equal(ledger.size, 1);
           assert.equal(s.channel_id, Number(startId));
           assert.ok(reads >= 1, "must read on-chain channel during recovery");
-          assert.equal(s.deposit_xlm, "2", `budget=${nextBudget}: must use actual 2 XLM deposit`);
+          assert.equal(s.deposit_usdc, "2", `budget=${nextBudget}: must use actual 2 USDC deposit`);
           assert.equal(s.remaining_tokens, 20000);
 
           const chatRes = await origFetch(`${proxy.baseUrl}/v1/chat/completions`, {
@@ -4566,11 +4924,11 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           const closeBody = (await (
             await origFetch(`${proxy.baseUrl}/v1/mpp/close`, { method: "POST" })
           ).json()) as Record<string, unknown>;
-          assert.equal(closeBody.usage_xlm, "0.0004");
+          assert.equal(closeBody.usage_usdc, "0.0004");
           assert.equal(
-            closeBody.expected_refund_xlm,
+            closeBody.expected_refund_usdc,
             "1.9996",
-            `budget=${nextBudget}: expected refund must reflect actual 2 XLM deposit`,
+            `budget=${nextBudget}: expected refund must reflect actual 2 USDC deposit`,
           );
         } finally {
           await proxy?.shutdown();
@@ -4589,7 +4947,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
         providerUrl: baseUrl,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: Keypair.random().secret(),
-        budgetXlm: 2,
+        budgetUsdc: 2,
         logger: () => {},
       });
       const s = proxy.session;
@@ -4641,7 +4999,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
               client: s.clientKeypair.publicKey(),
               clientEd25519PkHex: "",
               provider: s.providerAddress,
-              token: TESTNET_DEFAULTS.nativeXlmSacId,
+              token: TESTNET_DEFAULTS.tokenContractId,
               modelSlot: 3,
               deposit: 20_000_000n,
               pricePerToken: 1000n,
@@ -4776,7 +5134,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           port: 0,
           providerUrl: baseUrl,
           walletSecret: Keypair.random().secret(),
-          budgetXlm: 2,
+          budgetUsdc: 2,
           allowUnauthenticatedTopUp: true,
           logger: () => {},
         });
@@ -4787,7 +5145,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
           client: s.clientKeypair.publicKey(),
           clientEd25519PkHex: "",
           provider: s.providerAddress,
-          token: TESTNET_DEFAULTS.nativeXlmSacId,
+          token: TESTNET_DEFAULTS.tokenContractId,
           modelSlot: 3,
           deposit: 20_000_000n,
           pricePerToken: 1000n,
@@ -4840,28 +5198,28 @@ StellarMppClient.prototype.getOpmlModel = async function () {
             (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).http,
             200,
           );
-          const top = await post("mpp/topup", { extra_xlm: 2 });
+          const top = await post("mpp/topup", { extra_usdc: 2 });
           assert.equal(top.http, 502);
           const topErr = top.body.error as Record<string, unknown>;
           assert.equal(topErr.tx_confirmed, true);
-          assert.equal(topErr.confirmed_deposit_xlm, "4");
+          assert.equal(topErr.confirmed_deposit_usdc, "4");
 
           const firstClose = await post("mpp/close");
           assert.equal(firstClose.http, 200);
           assert.equal(firstClose.body.settlement_state, "pending_provider_close");
-          assert.equal(firstClose.body.usage_xlm, "0.0004");
+          assert.equal(firstClose.body.usage_usdc, "0.0004");
           assert.equal(
-            firstClose.body.expected_refund_xlm,
+            firstClose.body.expected_refund_usdc,
             "3.9996",
-            `${fault}: confirmed 4 XLM deposit must be carried into expected refund`,
+            `${fault}: confirmed 4 USDC deposit must be carried into expected refund`,
           );
 
           const secondClose = await post("mpp/close");
           assert.equal(secondClose.http, 200);
-          assert.equal(secondClose.body.expected_refund_xlm, "3.9996");
+          assert.equal(secondClose.body.expected_refund_usdc, "3.9996");
           const snap = s.getStatusSnapshot();
           assert.equal(snap.closed, true);
-          assert.equal(snap.deposit_xlm, "4");
+          assert.equal(snap.deposit_usdc, "4");
           assert.equal(
             snap.pending_topup_sync_tx,
             null,
@@ -4914,7 +5272,7 @@ async function testSixthReviewDurabilityLeasesIdentityAndRefreshSuite(): Promise
       cwd: ML_DIR,
       env: {
         ...process.env,
-        MPP_MOCK_MODE: "1",
+        MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
         MPP_MOCK_TOKEN_DELAY_MS: "1",
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -4967,6 +5325,21 @@ const toRecord = (c) => ({
   pricePerToken: BigInt(c.price), deposit: BigInt(c.budget * 1e7), expiryLedger: 800,
   claimedAmount: BigInt(c.amount), claimedTokens: BigInt(c.tokens), voucherSeq: BigInt(c.seq), opmlJobId: 0n, token: c.token
 });
+if (process.env.PROBE_TOKEN) {
+  // The operator moved both sides to another token: the gateway advertises it too.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!String(url).startsWith(process.env.PROBE_PROVIDER)) return res;
+    if (!String(url).endsWith("/api/mpp/info") && res.status !== 402) return res;
+    const text = (await res.text()).replaceAll(${JSON.stringify(TESTNET_DEFAULTS.tokenContractId)}, process.env.PROBE_TOKEN);
+    const headers = { "content-type": "application/json" };
+    if (res.headers.get("www-authenticate")) headers["www-authenticate"] = res.headers.get("www-authenticate");
+    return new Response(text, { status: res.status, headers });
+  };
+}
+StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => new Account(pk, String(781 + read().channels.length)),
@@ -5121,6 +5494,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           ...process.env,
           STARCAST_STATE_DIR: opts.stateDir ?? dir,
           PROBE_PROVIDER: baseUrl,
+          PROBE_TOKEN: opts.token ?? "",
           PROBE_LEDGER: dbPath,
           PROBE_WALLET: wallet.secret(),
           PROBE_SIGNER: signer.secret(),
@@ -5232,7 +5606,7 @@ if (TestStellarMppClient !== StellarMppClient) {
     //             gateway fallback after state wipe, and refusal when both unavailable)
     // -----------------------------------------------------------------------
     {
-      // 1) Local checkpoint preserves 4-token voucher across SIGKILL & closes at 0.0004 XLM
+      // 1) Local checkpoint preserves 4-token voucher across SIGKILL & closes at 0.0004 USDC
       const f = makeLiveFixture();
       try {
         const a = await f.launch();
@@ -5247,14 +5621,14 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal(b.snap!.cumulative_tokens, 4, "resumed paid channel must restore 4 tokens");
         const closeB = await b.close!();
         assert.equal(closeB.settlement_state, "settled_honest");
-        assert.equal(closeB.settled_paid_xlm, "0.0004", "must settle restored 4-token voucher, never 0");
+        assert.equal(closeB.settled_paid_usdc, "0.0004", "must settle restored 4-token voucher, never 0");
         assert.equal(f.ledger().closes[0].amount, 4000);
         await b.stop();
       } finally {
         await f.cleanup();
       }
 
-      // 2) Resumed paid channel can continue chatting (Turn 2) and settle 8 tokens (0.0008 XLM)
+      // 2) Resumed paid channel can continue chatting (Turn 2) and settle 8 tokens (0.0008 USDC)
       const f2 = makeLiveFixture();
       try {
         const a = await f2.launch();
@@ -5267,7 +5641,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal(b.ready, true, b.error);
         assert.equal((await b.chat!()).http, 200, "second chat on resumed paid channel must succeed");
         const closeB = await b.close!();
-        assert.equal(closeB.settled_paid_xlm, "0.0008");
+        assert.equal(closeB.settled_paid_usdc, "0.0008");
         await b.stop();
       } finally {
         await f2.cleanup();
@@ -5293,12 +5667,12 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal(f3.ledger().closes.length, 0);
         await bOffline.stop("SIGKILL");
 
-        // Wiped state + gateway online -> verifies client Ed25519 signature & settles 0.0004 XLM
+        // Wiped state + gateway online -> verifies client Ed25519 signature & settles 0.0004 USDC
         const bGateway = await f3.launch(hash, { stateDir: emptyStateB });
         assert.equal(bGateway.ready, true, bGateway.error);
         assert.equal(bGateway.snap!.cumulative_tokens, 4);
         const gwClose = await bGateway.close!();
-        assert.equal(gwClose.settled_paid_xlm, "0.0004");
+        assert.equal(gwClose.settled_paid_usdc, "0.0004");
         await bGateway.stop();
       } finally {
         fs.rmSync(emptyStateA, { recursive: true, force: true });
@@ -5324,7 +5698,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.match(b.error || "", /already owned by active Starcast process/i);
 
         const closeA = await a.close!();
-        assert.equal(closeA.settled_paid_xlm, "0.0004");
+        assert.equal(closeA.settled_paid_usdc, "0.0004");
         await a.stop();
       } finally {
         await f.cleanup();
@@ -5340,7 +5714,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           walletSecret: f2.wallet.secret(),
           providerWalletSecret: f2.signer.secret(),
           eagerOpen: true,
-          budgetXlm: 2,
+          budgetUsdc: 2,
           logger: () => {},
         };
         const readDb = () => f2.ledger();
@@ -5454,7 +5828,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           );
           await parentC.session.close();
           const closeB = await childB.close!();
-          assert.equal(closeB.settled_paid_xlm, "0.0004");
+          assert.equal(closeB.settled_paid_usdc, "0.0004");
         } finally {
           await parentC.shutdown();
           await childB.stop();
@@ -5604,7 +5978,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         providerUrl: baseUrl,
         walletSecret: client.secret(),
         eagerOpen: true,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         logger: () => {},
       };
       try {
@@ -5666,7 +6040,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         port: 0,
         providerUrl: baseUrl,
         walletSecret: Keypair.random().secret(),
-        budgetXlm: 2,
+        budgetUsdc: 2,
         allowUnauthenticatedTopUp: true,
         logger: () => {},
       });
@@ -5677,7 +6051,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         client: s.clientKeypair.publicKey(),
         clientEd25519PkHex: "",
         provider: s.providerAddress,
-        token: TESTNET_DEFAULTS.nativeXlmSacId,
+        token: TESTNET_DEFAULTS.tokenContractId,
         modelSlot: 3,
         deposit: 20_000_000n,
         pricePerToken: 1000n,
@@ -5724,7 +6098,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           (await post("chat/completions", { model: "starcast", max_tokens: 4, messages: [{ role: "user", content: "Hello" }] })).http,
           200,
         );
-        assert.equal((await post("mpp/topup", { extra_xlm: 2 })).http, 502);
+        assert.equal((await post("mpp/topup", { extra_usdc: 2 })).http, 502);
 
         const c1 = await post("mpp/close");
         assert.equal(c1.body.settlement_state, "pending_provider_close");
@@ -5743,7 +6117,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         const c3 = await post("mpp/close");
         assert.equal(c3.body.settlement_state, "settled_honest", "third close must refresh to settled_honest");
         assert.equal(c3.body.settled_on_chain, true);
-        assert.equal(c3.body.settled_refund_xlm, "3.9996");
+        assert.equal(c3.body.settled_refund_usdc, "3.9996");
       } finally {
         await proxy.shutdown();
         fs.rmSync(refreshStateDir, { recursive: true, force: true });
@@ -5812,7 +6186,7 @@ async function testSeventhReviewUpgradeLeasesRestartAndWriteResilienceSuite(): P
         cwd: ML_DIR,
         env: {
           ...process.env,
-          MPP_MOCK_MODE: "1",
+          MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
           MPP_MOCK_TOKEN_DELAY_MS: "2",
           MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
           OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -5927,6 +6301,21 @@ const toRecord = (c) => ({
   claimedAmount: BigInt(c.amount), claimedTokens: BigInt(c.tokens), voucherSeq: BigInt(c.seq), opmlJobId: 0n, token: c.token
 });
 
+if (process.env.PROBE_TOKEN) {
+  // The operator moved both sides to another token: the gateway advertises it too.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!String(url).startsWith(process.env.PROBE_PROVIDER)) return res;
+    if (!String(url).endsWith("/api/mpp/info") && res.status !== 402) return res;
+    const text = (await res.text()).replaceAll(${JSON.stringify(TESTNET_DEFAULTS.tokenContractId)}, process.env.PROBE_TOKEN);
+    const headers = { "content-type": "application/json" };
+    if (res.headers.get("www-authenticate")) headers["www-authenticate"] = res.headers.get("www-authenticate");
+    return new Response(text, { status: res.status, headers });
+  };
+}
+StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -6122,6 +6511,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           ...process.env,
           STARCAST_STATE_DIR: dir,
           PROBE_PROVIDER: provider,
+          PROBE_TOKEN: opts.token ?? "",
           PROBE_LEDGER: dbPath,
           PROBE_WALLET: wallet.secret(),
           PROBE_SIGNER: signer.secret(),
@@ -6330,7 +6720,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.equal((await b.chat!()).http, 200, "fresh-local Turn 2 must succeed");
           const closed = await b.close!();
           assert.equal(closed.http, 200);
-          assert.equal(closed.settled_paid_xlm, "0.0012");
+          assert.equal(closed.settled_paid_usdc, "0.0012");
           await b.stop();
         } else if (mode === "fresh-empty") {
           assert.equal(b.snap!.ok, false);
@@ -6349,7 +6739,7 @@ if (TestStellarMppClient !== StellarMppClient) {
             assert.equal(f.ledger().closes.length, 0);
           } else {
             assert.equal(second.http, 200, "unknown-then-online must reconcile against online gateway");
-            assert.equal(second.settled_paid_xlm, "0.0004");
+            assert.equal(second.settled_paid_usdc, "0.0004");
           }
           await c.stop();
         }
@@ -6378,7 +6768,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal((await b.chat!()).http, 200);
         const closed = await b.close!();
         assert.equal(closed.http, 200);
-        assert.equal(closed.settled_paid_xlm, "0.0004");
+        assert.equal(closed.settled_paid_usdc, "0.0004");
         assert.equal(f.ledger().closes.length, 1);
         await b.stop();
         await c.stop();
@@ -6395,7 +6785,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           const a = await f.launch(null, { [failure]: true });
           assert.equal(a.ready, true, a.error);
           assert.equal((await a.chat!()).http, 200);
-          const first = await a.call!("mpp/topup", { extra_xlm: 1 });
+          const first = await a.call!("mpp/topup", { extra_usdc: 1 });
           assert.equal(first.http, 502);
           const prev = await a.status!();
           assert.ok(prev.pending_topup_sync_tx);
@@ -6406,12 +6796,12 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.ok(b.snap!.pending_topup_sync_tx, `${failure} syncOnly=${syncOnly}: must restore pending_topup_sync_tx`);
           const retry = await b.call!(
             "mpp/topup",
-            syncOnly ? { sync_only: true } : { extra_xlm: 1 },
+            syncOnly ? { sync_only: true } : { extra_usdc: 1 },
           );
           assert.equal(retry.http, 200, `${failure} syncOnly=${syncOnly}: retry must succeed`);
           assert.equal(retry.retried_sync_only, true);
           const db = f.ledger();
-          assert.equal(db.channels[0].budget, 3, "must stay at 3 XLM without double top-up");
+          assert.equal(db.channels[0].budget, 3, "must stay at 3 USDC without double top-up");
           assert.equal(new Set(db.topups.map((t) => t.hash)).size, 1);
           const gwSnap = (await fetchMppChannelStatus(baseUrl, Number(b.id), f.wallet)) as {
             deposit_stroops: number;
@@ -6445,10 +6835,10 @@ if (TestStellarMppClient !== StellarMppClient) {
         const closeRes = await b.close!();
         if (fraud) {
           assert.equal(closeRes.settlement_state, "closing_pending");
-          assert.equal(closeRes.settled_paid_xlm, null, "must block cooperative settlement during restored dispute");
+          assert.equal(closeRes.settled_paid_usdc, null, "must block cooperative settlement during restored dispute");
           assert.equal(f.ledger().closes.length, 0);
         } else {
-          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+          assert.equal(closeRes.settled_paid_usdc, "0.0004");
         }
         await b.stop();
       } finally {
@@ -6505,7 +6895,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal(mid.unreconciled_tokens, null);
         assert.equal((await b.chat!()).http, 200);
         const closed = await b.close!();
-        assert.equal(closed.settled_paid_xlm, "0.0012");
+        assert.equal(closed.settled_paid_usdc, "0.0012");
         await b.stop();
       } finally {
         await f.cleanup();
@@ -6568,7 +6958,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           walletSecret: f.wallet.secret(),
           providerWalletSecret: f.signer.secret(),
           eagerOpen: true,
-          budgetXlm: 2,
+          budgetUsdc: 2,
           logger: () => {},
         };
         const channelStateDir = path.join(f.dir, "channel-state");
@@ -6627,13 +7017,13 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.equal(chatRes.http, 502);
           assert.match(String(st.desynced_reason), /Failed to persist pending final voucher checkpoint/);
           assert.equal(closeRes.http, 200);
-          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+          assert.equal(closeRes.settled_paid_usdc, "0.0004");
         } else {
           assert.equal(chatRes.http, 200, "post-ACK write failure must still return 200 for paid chat");
           assert.equal(st.cumulative_tokens, 4);
           assert.equal(st.desynced_reason, null);
           assert.equal(closeRes.http, 200, "close must succeed cleanly after post-ACK write warning");
-          assert.equal(closeRes.settled_paid_xlm, "0.0004");
+          assert.equal(closeRes.settled_paid_usdc, "0.0004");
         }
         await a.stop();
       } finally {
@@ -6666,7 +7056,7 @@ if (TestStellarMppClient !== StellarMppClient) {
 // ---------------------------------------------------------------------------
 // Test 14: Eighth-Review Kernel Flock, Top-Up, Interim, Upgrade & Candidate Suite
 //   14a. Finding A (P1): Lost top-up confirmation preserves pending op across no-turn,
-//        gateway-restart, and warm restarts (both sync_only and retry keep 1 tx / 3 XLM)
+//        gateway-restart, and warm restarts (both sync_only and retry keep 1 tx / 3 USDC)
 //   14b. Finding B (P1): Interrupted stream with interim voucher blocks zero close across
 //        online, offline, fresh gateway, and legacy zero-trace checkpoints
 //   14c. Finding C (P1): Legacy v1 empty checkpoint (missing accountingVerified) stays
@@ -6708,7 +7098,7 @@ async function testEighthReviewFlockTopUpInterimUpgradeAndCandidateSuite(): Prom
         cwd: ML_DIR,
         env: {
           ...process.env,
-          MPP_MOCK_MODE: "1",
+          MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
           MPP_MOCK_TOKEN_DELAY_MS: "2",
           MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
           OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -6800,6 +7190,21 @@ const toRecord = (c) => ({
   claimedAmount: BigInt(c.amount), claimedTokens: BigInt(c.tokens), voucherSeq: BigInt(c.seq), opmlJobId: 0n, token: c.token
 });
 
+if (process.env.PROBE_TOKEN) {
+  // The operator moved both sides to another token: the gateway advertises it too.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!String(url).startsWith(process.env.PROBE_PROVIDER)) return res;
+    if (!String(url).endsWith("/api/mpp/info") && res.status !== 402) return res;
+    const text = (await res.text()).replaceAll(${JSON.stringify(TESTNET_DEFAULTS.tokenContractId)}, process.env.PROBE_TOKEN);
+    const headers = { "content-type": "application/json" };
+    if (res.headers.get("www-authenticate")) headers["www-authenticate"] = res.headers.get("www-authenticate");
+    return new Response(text, { status: res.status, headers });
+  };
+}
+StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -7084,7 +7489,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           const a = await f.launch(null, { dropPoll: true });
           assert.equal(a.ready, true, a.error);
           if (mode !== "no-turn") assert.equal((await a.chat!()).http, 200);
-          assert.equal((await a.call!("mpp/topup", { extra_xlm: 1 })).http, 502);
+          assert.equal((await a.call!("mpp/topup", { extra_usdc: 1 })).http, 502);
           const before = await a.status!();
           await a.stop("SIGKILL");
 
@@ -7095,7 +7500,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.ok(b.snap!.pending_topup_sync_tx, `extra-topup ${mode} must preserve pending_topup_sync_tx`);
           const retry = await b.call!(
             "mpp/topup",
-            syncOnly ? { sync_only: true } : { extra_xlm: 1 },
+            syncOnly ? { sync_only: true } : { extra_usdc: 1 },
           );
           assert.equal(retry.http, 200, `extra-topup ${mode} sync=${syncOnly} must return 200`);
           assert.equal(retry.retried_sync_only, true);
@@ -7169,7 +7574,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         } else {
           assert.equal(b.snap!.ok, true);
           assert.equal(closed.http, 200);
-          assert.equal(closed.settled_paid_xlm, "0.0004");
+          assert.equal(closed.settled_paid_usdc, "0.0004");
         }
         await b.stop();
       } finally {
@@ -7212,7 +7617,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal((await winner.chat!()).http, 200);
         const closed = await winner.close!();
         assert.equal(closed.http, 200);
-        assert.equal(closed.settled_paid_xlm, "0.0004");
+        assert.equal(closed.settled_paid_usdc, "0.0004");
         assert.equal(f.ledger().closes.length, 1);
         await b.stop();
         await c.stop();
@@ -7242,7 +7647,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           if (!killFirst) {
             assert.equal((await a.chat!()).http, 200);
             const y = await a.close!();
-            assert.equal(y.settled_paid_xlm, "0.0004");
+            assert.equal(y.settled_paid_usdc, "0.0004");
             await a.stop();
           } else {
             fs.chmodSync(lockPath, 0o600);
@@ -7301,7 +7706,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.match(String((d.error as Record<string, unknown>)?.message), /initiateClose/);
           const c = await b2.close!();
           assert.equal(c.settlement_state, "closing_pending");
-          assert.equal(c.settled_paid_xlm, null);
+          assert.equal(c.settled_paid_usdc, null);
           assert.equal(f.ledger().closes.length, 0);
           await b2.stop();
         } else {
@@ -7311,7 +7716,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           assert.equal(f.ledger().closes.length, 0);
           const c = await b.call!("mpp/close", { accept_tampered: true });
           assert.equal(c.http, 200);
-          assert.equal(c.settled_paid_xlm, "0.0012");
+          assert.equal(c.settled_paid_usdc, "0.0012");
           await b.stop();
         }
       } finally {
@@ -7376,7 +7781,7 @@ async function testNinthReviewBoundaryOrderingUpgradeAndRollbackSuite(): Promise
         cwd: ML_DIR,
         env: {
           ...process.env,
-          MPP_MOCK_MODE: "1",
+          MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
           MPP_MOCK_TOKEN_DELAY_MS: "2",
           MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
           OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -7448,6 +7853,21 @@ const toRecord = (c) => ({
   claimedAmount: BigInt(c.amount), claimedTokens: BigInt(c.tokens), voucherSeq: BigInt(c.seq), opmlJobId: 0n, token: c.token
 });
 
+if (process.env.PROBE_TOKEN) {
+  // The operator moved both sides to another token: the gateway advertises it too.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!String(url).startsWith(process.env.PROBE_PROVIDER)) return res;
+    if (!String(url).endsWith("/api/mpp/info") && res.status !== 402) return res;
+    const text = (await res.text()).replaceAll(${JSON.stringify(TESTNET_DEFAULTS.tokenContractId)}, process.env.PROBE_TOKEN);
+    const headers = { "content-type": "application/json" };
+    if (res.headers.get("www-authenticate")) headers["www-authenticate"] = res.headers.get("www-authenticate");
+    return new Response(text, { status: res.status, headers });
+  };
+}
+StellarMppClient.prototype.getPaymentBalance = async () => 10n ** 13n;
+StellarMppClient.prototype.getJudgeConfig = async () => null;
 StellarMppClient.prototype.getOpmlModel = async function () {
   this.server = {
     getAccount: async (pk) => {
@@ -7730,7 +8150,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         if (mode === "fresh-chat") assert.equal((await a.chat!()).http, 200);
         const first = await a.call!(
           "mpp/topup",
-          mode === "operation-id" ? { extra_xlm: 1, operation_id: "op-1" } : { extra_xlm: 1 },
+          mode === "operation-id" ? { extra_usdc: 1, operation_id: "op-1" } : { extra_usdc: 1 },
         );
         assert.equal(first.http, 502);
         const h = String(a.snap!.opened_tx_hash);
@@ -7750,28 +8170,28 @@ if (TestStellarMppClient !== StellarMppClient) {
         }
 
         if (mode === "operation-id") {
-          // Distinct intentional operation_id reconciles op-1 AND executes op-2 (3 -> 4 XLM)
-          const op2 = await b.call!("mpp/topup", { extra_xlm: 1, operation_id: "op-2" });
+          // Distinct intentional operation_id reconciles op-1 AND executes op-2 (3 -> 4 USDC)
+          const op2 = await b.call!("mpp/topup", { extra_usdc: 1, operation_id: "op-2" });
           assert.equal(op2.http, 200);
           assert.equal(op2.retried_sync_only, false);
           assert.equal(f.ledger().channels[0].budget, 4);
           assert.equal(new Set(f.ledger().topups.map((t) => t.hash)).size, 2);
           // Replaying op-1 after op-2 returns cached result without a 3rd tx
-          const op1Replay = await b.call!("mpp/topup", { extra_xlm: 1, operation_id: "op-1" });
+          const op1Replay = await b.call!("mpp/topup", { extra_usdc: 1, operation_id: "op-1" });
           assert.equal(op1Replay.http, 200);
           assert.equal(op1Replay.retried_sync_only, true);
           assert.equal(new Set(f.ledger().topups.map((t) => t.hash)).size, 2);
         } else {
           const retry = await b.call!(
             "mpp/topup",
-            mode === "chat-sync" ? { sync_only: true } : { extra_xlm: 1 },
+            mode === "chat-sync" ? { sync_only: true } : { extra_usdc: 1 },
           );
           assert.equal(retry.http, 200, `${mode}: top-up retry after chat must succeed`);
           assert.equal(retry.retried_sync_only, true);
           assert.equal(f.ledger().channels[0].budget, 3);
           assert.equal(new Set(f.ledger().topups.map((t) => t.hash)).size, 1);
-          // Intentional second top-up AFTER retry succeeds cleanly (3 -> 4 XLM)
-          const second = await b.call!("mpp/topup", { extra_xlm: 1 });
+          // Intentional second top-up AFTER retry succeeds cleanly (3 -> 4 USDC)
+          const second = await b.call!("mpp/topup", { extra_usdc: 1 });
           assert.equal(second.http, 200);
           assert.equal(second.retried_sync_only, false);
           assert.equal(f.ledger().channels[0].budget, 4);
@@ -7864,7 +8284,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal(st.active_dispute_job_id, 1);
         const closed = await b.close!();
         assert.equal(closed.settlement_state, "closing_pending");
-        assert.equal(closed.settled_paid_xlm, null);
+        assert.equal(closed.settled_paid_usdc, null);
         assert.equal(f.ledger().closes.length, 0);
         await b.stop();
       } finally {
@@ -7888,7 +8308,7 @@ if (TestStellarMppClient !== StellarMppClient) {
           fs.chmodSync(stateDir, 0o700);
         }
         assert.equal(chatRes.http, 502);
-        assert.equal((await a.call!("mpp/topup", { extra_xlm: 1 })).http, 200);
+        assert.equal((await a.call!("mpp/topup", { extra_usdc: 1 })).http, 200);
         const cp = JSON.parse(fs.readFileSync(f.cpFile(), "utf8")) as Record<string, unknown>;
         assert.equal(cp.inFlightTurn, null, "abandoned pre-stream marker must not be persisted by top-up");
         assert.equal(cp.accountingVerified, true);
@@ -7919,7 +8339,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         fs.chmodSync(stateDir, 0o500);
         let first: { http: number; [k: string]: unknown };
         try {
-          first = await a.call!("mpp/topup", { extra_xlm: 1 });
+          first = await a.call!("mpp/topup", { extra_usdc: 1 });
         } finally {
           fs.chmodSync(stateDir, 0o700);
         }
@@ -7929,7 +8349,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         assert.equal((await a.status!()).pending_topup_sync_tx, null);
         assert.equal(f.ledger().topups.length, 0);
 
-        assert.equal((await a.call!("mpp/topup", { extra_xlm: 1 })).http, 200);
+        assert.equal((await a.call!("mpp/topup", { extra_usdc: 1 })).http, 200);
         assert.equal((await a.chat!()).http, 200);
         assert.equal(f.ledger().channels[0].budget, 3);
         assert.equal(f.ledger().topups.length, 1);
@@ -7968,7 +8388,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
         cwd: ML_DIR,
         env: {
           ...process.env,
-          MPP_MOCK_MODE: "1",
+          MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE),
           MPP_MOCK_TOKEN_DELAY_MS: "2",
           MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
           OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
@@ -8040,7 +8460,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
     startStarcastProxy({
       providerUrl: gatewayUrl,
       port: 0,
-      budgetXlm: 2,
+      budgetUsdc: 2,
       allowUnauthenticatedTopUp: true,
       logger: () => {},
       ...opts,
@@ -8100,7 +8520,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
           client: a.clientSigner.publicKey(),
           clientEd25519PkHex: "",
           provider: a.providerAddress,
-          token: this.config.nativeXlmSacId,
+          token: this.config.tokenContractId,
           modelSlot: a.modelSlot,
           deposit: a.depositStroops,
           pricePerToken: BigInt(a.pricePerTokenStroops),
@@ -8439,9 +8859,9 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       };
       const one = await run();
       assert.equal(one.snap.cumulative_tokens, 4);
-      const two = await run({ budgetXlm: 3 });
+      const two = await run({ budgetUsdc: 3 });
       assert.equal(two.r.status, 200, JSON.stringify(two.r.body));
-      assert.deepEqual([opens, two.snap.channel_id, two.snap.cumulative_tokens, two.snap.deposit_xlm], [1, one.snap.channel_id, 8, "2"]);
+      assert.deepEqual([opens, two.snap.channel_id, two.snap.cumulative_tokens, two.snap.deposit_usdc], [1, one.snap.channel_id, 8, "2"]);
 
       const atPrice = (stroops: number) => {
         globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -8471,7 +8891,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
         await run({ logger: (l) => lines.push(l) });
         globalThis.fetch = origFetch;
         assert.equal(opens, 3);
-        assert.match(lines.join("\n"), /was opened at 1000 stroops\/token and the provider now asks 1200/);
+        assert.match(lines.join("\n"), /was opened at 0\.0001 USDC\/token \(\$100 per 1M tokens\) and the provider now asks 0\.00012 USDC\/token \(\$120 per 1M tokens\)/);
       }
 
       // Expired channels are not resumed, and the log says how to get the deposit back
@@ -8493,9 +8913,9 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       assert.equal((await chat(p)).status, 502);
       p.session.releasePendingOpenOwnership();
       openFailure = null;
-      const q = await start({ walletSecret, budgetXlm: 5 });
+      const q = await start({ walletSecret, budgetUsdc: 5 });
       assert.equal((await chat(q)).status, 200);
-      assert.deepEqual([opens, q.session.getStatusSnapshot().deposit_xlm], [1, "2"]);
+      assert.deepEqual([opens, q.session.getStatusSnapshot().deposit_usdc], [1, "2"]);
       await q.shutdown();
       await p.shutdown();
     }
@@ -8513,7 +8933,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       const walletSecret = Keypair.random().secret();
       rewriteJson(/\/info$/, /"model_slot":\s*3/, '"model_slot":4');
       await assert.rejects(() => start({ walletSecret }), /two different models/);
-      rewriteJson(/\/stream$/, new RegExp(TESTNET_DEFAULTS.mppChannelId, "g"), TESTNET_DEFAULTS.nativeXlmSacId);
+      rewriteJson(/\/stream$/, new RegExp(TESTNET_DEFAULTS.mppChannelId, "g"), TESTNET_DEFAULTS.tokenContractId);
       await assert.rejects(() => start({ walletSecret }), /Nothing was deposited.*--channel-contract/);
       assert.equal(opens, 0);
 
@@ -8654,7 +9074,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       const r = await chat(p);
       assert.equal(r.status, 402);
       assert.equal(r.body.error.code, "channel_expired");
-      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1 })).status, 400);
+      assert.equal((await call(p, "mpp/topup", { extra_usdc: 1 })).status, 400);
       await p.shutdown();
     }
 
@@ -8693,12 +9113,12 @@ async function testPullRequestReviewRegressions(): Promise<void> {
           : { status: "NOT_FOUND", txHash, latestLedger: 101, latestLedgerCloseTime: 1, oldestLedger: 1, oldestLedgerCloseTime: 1 };
       const p = await start({ walletSecret: Keypair.random().secret() });
       assert.equal((await chat(p)).status, 200);
-      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1 })).status, 502);
+      assert.equal((await call(p, "mpp/topup", { extra_usdc: 1 })).status, 502);
       assert.equal((await chat(p)).status, 200, "the confirmed balance must stay usable");
       confirmed = true;
-      const other = await call(p, "mpp/topup", { extra_xlm: 3 });
+      const other = await call(p, "mpp/topup", { extra_usdc: 3 });
       assert.equal(other.status, 200, JSON.stringify(other.body));
-      assert.deepEqual([sent, other.body.deposit_xlm], [[10_000_000n, 30_000_000n], "6"]);
+      assert.deepEqual([sent, other.body.deposit_usdc], [[10_000_000n, 30_000_000n], "6"]);
       await p.shutdown();
     }
 
@@ -9199,13 +9619,13 @@ async function testPullRequestReviewRegressions(): Promise<void> {
         if (/top-?up/.test(String(url))) throw new Error("gateway unreachable");
         return origFetch(url, init);
       }) as typeof fetch;
-      assert.equal((await call(p, "mpp/topup", { extra_xlm: 1, operation_id: "op-1" })).status, 502);
+      assert.equal((await call(p, "mpp/topup", { extra_usdc: 1, operation_id: "op-1" })).status, 502);
       const id = p.session.channelId!;
       await p.shutdown();
       globalThis.fetch = origFetch;
       const again = byId ? { ...opts, resumeChannelId: id } : opts;
 
-      const retry = { extra_xlm: 1, operation_id: "op-1" };
+      const retry = { extra_usdc: 1, operation_id: "op-1" };
       for (const body of byId ? [{ sync_only: true }, retry] : [retry, retry]) {
         const q = await start(again);
         const synced = await call(q, "mpp/topup", body);
@@ -9317,7 +9737,7 @@ async function testPullRequestReviewRegressions(): Promise<void> {
       proto.lookupTopUpTx = async () => ({ status: lookup, txHash, ledger: ledgerNow, detail: "" });
       const first = await start(opts);
       assert.equal((await chat(first)).status, 200);
-      assert.equal((await call(first, "mpp/topup", { extra_xlm: 1 })).status, 502);
+      assert.equal((await call(first, "mpp/topup", { extra_usdc: 1 })).status, 502);
       assert.equal((await call(first, "mpp/close")).body.settlement_state, "pending_provider_close");
       const second = await start(opts);
       assert.equal((await chat(second)).status, 200);
@@ -9458,7 +9878,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
     ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port)],
     {
       cwd: ML_DIR,
-      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE), MPP_MOCK_TOKEN_DELAY_MS: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
@@ -9501,7 +9921,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         logger: () => {},
       });
@@ -9617,7 +10037,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         logger: () => {},
       });
@@ -9725,7 +10145,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         logger: () => {},
       });
@@ -9815,7 +10235,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           providerUrl: gatewayUrl,
           host: "127.0.0.1",
           port: 0,
-          budgetXlm: 5,
+          budgetUsdc: 5,
           noOnchain: true,
           allowClientPrivacyOverride: true,
           logger: () => {},
@@ -9853,7 +10273,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           providerUrl: gatewayUrl,
           host: "127.0.0.1",
           port: 0,
-          budgetXlm: 5,
+          budgetUsdc: 5,
           cadence: 8,
           noOnchain: true,
           logger: () => {},
@@ -10000,7 +10420,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         logger: () => {},
       });
@@ -10083,7 +10503,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         maxTokensDefault: 4096,
         noOnchain: true,
         logger: () => {},
@@ -10123,7 +10543,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
           providerUrl: gatewayUrl,
           host: "127.0.0.1",
           port: 0,
-          budgetXlm: 5,
+          budgetUsdc: 5,
           cadence: 8,
           noOnchain: true,
           logger: () => {},
@@ -10353,7 +10773,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         providerUrl: gatewayUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         allowUnauthenticatedTopUp: true,
         logger: () => {},
@@ -10478,7 +10898,7 @@ print(json.dumps([srv.compute_canonical_response_hash(c["fullText"], c["toolCall
         ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(capPort), "--log-level", "warning"],
         {
           cwd: ML_DIR,
-          env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1", MPP_MAX_NEW_TOKENS_CAP: "2048" },
+          env: { ...process.env, MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE), MPP_MOCK_TOKEN_DELAY_MS: "1", MPP_MAX_NEW_TOKENS_CAP: "2048" },
           stdio: ["ignore", "pipe", "pipe"],
         },
       );
@@ -10528,7 +10948,7 @@ async function testPullRequest4ReviewFixes(): Promise<void> {
     ["-m", "uvicorn", "colab_qwen30b_vllm_server:app", "--host", "127.0.0.1", "--port", String(port), "--log-level", "warning"],
     {
       cwd: ML_DIR,
-      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_MOCK_TOKEN_DELAY_MS: "1" },
+      env: { ...process.env, MPP_MOCK_MODE: "1", MPP_PRICE_PER_TOKEN_STROOPS: String(ARITHMETIC_PRICE), MPP_MOCK_TOKEN_DELAY_MS: "1" },
       stdio: ["ignore", "ignore", "ignore"],
     },
   );
@@ -10548,7 +10968,7 @@ async function testPullRequest4ReviewFixes(): Promise<void> {
       providerUrl: gatewayUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 5,
+      budgetUsdc: 5,
       cadence: 8,
       noOnchain: true,
       logger: () => {},
@@ -10809,7 +11229,7 @@ async function testBedrockMultiModelRelaySuite(): Promise<void> {
       providerUrl: gatewayUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 5,
+      budgetUsdc: 5,
       strictVouchers: true,
       noOnchain: true,
       logger: () => {},
@@ -11070,6 +11490,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       const baseChallenge = {
         protocol: "starcast-mpp-v1",
         channel_contract_id: mode === "spoof_contracts" ? fakeChannelId : TESTNET_DEFAULTS.mppChannelId,
+        token_contract_id: TESTNET_DEFAULTS.tokenContractId,
         opml_judge_id: mode === "spoof_contracts" ? fakeJudgeId : TESTNET_DEFAULTS.opmlJudgeV2Id,
         provider_address: TESTNET_DEFAULTS.defaultProviderAddress,
         model_slot: 3,
@@ -11233,7 +11654,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
     await new Promise<void>((resolve) => evilSrv.close(() => resolve()));
   }
 
-  // 20d. High #5 (`topup` auth & `--max-topup-xlm` cap) + Medium #11 (per-model `supports_tools` & `max_output_tokens`, skip `getOpmlModel` on UNVERIFIED_RELAY)
+  // 20d. High #5 (`topup` auth & `--max-topup-usdc` cap) + Medium #11 (per-model `supports_tools` & `max_output_tokens`, skip `getOpmlModel` on UNVERIFIED_RELAY)
   const bedrockPort = await getFreePort();
   const bedrockUrl = `http://127.0.0.1:${bedrockPort}`;
   const bedrockGw = spawn(
@@ -11251,21 +11672,21 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
   try {
     await waitForServer(bedrockUrl);
 
-    // Unauthenticated POST /v1/mpp/topup is refused by default (403); capped with maxTopUpXlm (400)
+    // Unauthenticated POST /v1/mpp/topup is refused by default (403); capped with maxTopUpUsdc (400)
     const lockedProxy = await startStarcastProxy({
       providerUrl: bedrockUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 5,
+      budgetUsdc: 5,
       noOnchain: true,
-      maxTopUpXlm: 3,
+      maxTopUpUsdc: 3,
       logger: () => {},
     });
     try {
       const rNoAuthTopUp = await fetch(`${lockedProxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ extra_xlm: 2 }),
+        body: JSON.stringify({ extra_usdc: 2 }),
       });
       assert.equal(rNoAuthTopUp.status, 403);
       assert.equal(((await rNoAuthTopUp.json()) as any).error.code, "topup_requires_auth");
@@ -11288,17 +11709,17 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       providerUrl: bedrockUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 5,
+      budgetUsdc: 5,
       noOnchain: true,
       apiKey: "topup-secret",
-      maxTopUpXlm: 3,
+      maxTopUpUsdc: 3,
       logger: () => {},
     });
     try {
       const rOverCap = await fetch(`${cappedProxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer topup-secret" },
-        body: JSON.stringify({ extra_xlm: 4 }),
+        body: JSON.stringify({ extra_usdc: 4 }),
       });
       assert.equal(rOverCap.status, 400);
       assert.equal(((await rOverCap.json()) as any).error.code, "topup_limit_exceeded");
@@ -11306,7 +11727,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       const rWithinCap = await fetch(`${cappedProxy.baseUrl}/v1/mpp/topup`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer topup-secret" },
-        body: JSON.stringify({ extra_xlm: 2 }),
+        body: JSON.stringify({ extra_usdc: 2 }),
       });
       assert.equal(rWithinCap.status, 200);
     } finally {
@@ -11342,7 +11763,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
     // On-chain init with walletSecret against UNVERIFIED_RELAY skips getOpmlModel!
     const relaySession = await MppChannelSession.init({
       providerUrl: bedrockUrl,
-      budgetXlm: 5,
+      budgetUsdc: 5,
       walletSecret: Keypair.random().secret(),
       noOnchain: false,
       logger: () => {},
@@ -11355,7 +11776,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       providerUrl: bedrockUrl,
       host: "127.0.0.1",
       port: 0,
-      budgetXlm: 50,
+      budgetUsdc: 50,
       noOnchain: true,
       logger: () => {},
     });
@@ -11393,7 +11814,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
         providerUrl: bedrockUrl,
         host: "127.0.0.1",
         port: 0,
-        budgetXlm: 50,
+        budgetUsdc: 50,
         noOnchain: true,
         logger: () => {},
       });
@@ -11423,7 +11844,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       // First start creates wallet & calls Friendbot once
       const s1 = await MppChannelSession.init({
         providerUrl: bedrockUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: false,
         logger: () => {},
       });
@@ -11433,7 +11854,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
       // Second start reuses saved wallet WITHOUT calling Friendbot (succeeds even though Friendbot returns 500!)
       const s2 = await MppChannelSession.init({
         providerUrl: bedrockUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: false,
         logger: () => {},
       });
@@ -11445,7 +11866,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
         () =>
           MppChannelSession.init({
             providerUrl: bedrockUrl,
-            budgetXlm: 2,
+            budgetUsdc: 2,
             noOnchain: false,
             networkOverrides: { networkPassphrase: "Public Global Stellar Network ; September 2015" },
             logger: () => {},
@@ -11481,7 +11902,7 @@ async function testUnifiedReviewHardeningSuite(): Promise<void> {
           () =>
             MppChannelSession.init({
               providerUrl: bedrockUrl,
-              budgetXlm: 2,
+              budgetUsdc: 2,
               noOnchain: false,
               networkOverrides: { networkPassphrase: mainnetPassphrase },
               logger: () => {},
@@ -11760,7 +12181,7 @@ print("PY_V2_OK")
       await waitForServer(urlV1);
       const sV1 = await MppChannelSession.init({
         providerUrl: urlV1,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: true,
         strictVouchers: true,
         logger: () => {},
@@ -11799,7 +12220,7 @@ print("PY_V2_OK")
       await waitForServer(urlV2);
       const sV2 = await MppChannelSession.init({
         providerUrl: urlV2,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         noOnchain: true,
         strictVouchers: true,
         logger: () => {},
@@ -11867,7 +12288,7 @@ print("PY_V2_OK")
           client: p.clientSigner.publicKey(),
           clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
           provider: p.providerAddress,
-          token: this.config.nativeXlmSacId,
+          token: this.config.tokenContractId,
           modelSlot: p.modelSlot ?? 3,
           deposit: p.depositStroops,
           pricePerToken: p.pricePerTokenStroops,
@@ -11894,7 +12315,7 @@ print("PY_V2_OK")
           client: p.clientSigner.publicKey(),
           clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
           provider: p.providerAddress,
-          token: this.config.nativeXlmSacId,
+          token: this.config.tokenContractId,
           modelSlot: p.modelSlot ?? 3,
           deposit: p.depositStroops,
           pricePerToken: p.pricePerTokenStroops,
@@ -11949,7 +12370,7 @@ print("PY_V2_OK")
       const provider = Keypair.random();
       const sRelay = await MppChannelSession.init({
         providerUrl: bUrl,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         walletSecret: buyer.secret(),
         providerWalletSecret: provider.secret(),
         noOnchain: false,
@@ -11976,7 +12397,7 @@ print("PY_V2_OK")
       simulateChallengeWindowActive = true;
       const sRelayPending = await MppChannelSession.init({
         providerUrl: bUrl,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         walletSecret: Keypair.random().secret(),
         providerWalletSecret: provider.secret(),
         noOnchain: false,
@@ -11996,7 +12417,7 @@ print("PY_V2_OK")
       // 3) legacyV1Contract falls back to openChannel
       const sLegacy = await MppChannelSession.init({
         providerUrl: bUrl,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         walletSecret: Keypair.random().secret(),
         noOnchain: false,
         legacyV1Contract: true,
@@ -12026,7 +12447,7 @@ print("PY_V2_OK")
       // 4a. Lazy-open enforces --max-price on pricier model before opening
       const sCap = await MppChannelSession.init({
         providerUrl: bUrl,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         maxPricePerTokenStroops: 2000n,
         noOnchain: true,
         logger: () => {},
@@ -12045,7 +12466,7 @@ print("PY_V2_OK")
       // 4b. Already-open lower-priced channel fails fast with model_price_exceeds_channel
       const sOpenLow = await MppChannelSession.init({
         providerUrl: bUrl,
-        budgetXlm: 5,
+        budgetUsdc: 5,
         noOnchain: true,
         eagerOpen: true,
         logger: () => {},
@@ -12057,7 +12478,7 @@ print("PY_V2_OK")
             messages: [{ role: "user", content: "Hi" }],
             maxTokens: 8,
           }),
-        /below model "glm-5" price \(5000 stroops\/token\)/,
+        /below model "glm-5" price \(0\.0005 USDC\/token \(\$500 per 1M tokens\)\)/,
       );
       await sOpenLow.close();
 
@@ -12214,7 +12635,7 @@ print("PY_V2_OK")
           client: p.clientSigner.publicKey(),
           clientEd25519PkHex: bytesToHex(p.clientSigner.rawPublicKey()),
           provider: p.providerAddress,
-          token: this.config.nativeXlmSacId,
+          token: this.config.tokenContractId,
           modelSlot: 3,
           deposit: p.depositStroops,
           pricePerToken: p.pricePerTokenStroops,
@@ -12376,7 +12797,7 @@ print("PY_V2_OK")
       // Case 1: Full buyer-only interactive dispute (NO providerWalletSecret!)
       const sBuyer = await MppChannelSession.init({
         providerUrl: tUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         walletSecret: buyer.secret(),
         noOnchain: false,
         logger: () => {},
@@ -12427,7 +12848,7 @@ print("PY_V2_OK")
       // Case 2: Provider stalls past turnDeadlineLedger -> buyer calls claim_timeout + settle_channel!
       const sTimeout = await MppChannelSession.init({
         providerUrl: tUrl,
-        budgetXlm: 2,
+        budgetUsdc: 2,
         walletSecret: buyer.secret(),
         noOnchain: false,
         newChannel: true,
@@ -12540,6 +12961,66 @@ function encodeVaultStruct(typeName: string, record: NativeRecord): xdr.ScVal {
   return nativeToScVal(value, { type });
 }
 
+type FailReason = "footprint" | "footprint-in-meta" | "other-limit" | "contract-error" | "no-events";
+
+/** A `getTransaction` answer for a contract call that failed on the ledger. */
+function failedTransaction(ledger: number, envelopeXdr: string, reason: FailReason): NativeRecord {
+  const storageLimit = xdr.ScError.sceStorage(xdr.ScErrorCode.scecExceededLimit);
+  const [error, message] =
+    reason === "contract-error"
+      ? [xdr.ScError.sceContract(12), "escalating Ok(ScErrorType::Contract) frame-exit to Err"]
+      : reason === "other-limit"
+        ? [storageLimit, "contract data key size exceeds the network limit"]
+        : [storageLimit, "trying to access contract data key outside of the footprint"];
+  const event = new xdr.DiagnosticEvent({
+    inSuccessfulContractCall: false,
+    event: new xdr.ContractEvent({
+      ext: xdr.ExtensionPoint.v0(),
+      contractId: null,
+      type: xdr.ContractEventType.diagnostic,
+      body: xdr.ContractEventBody.v0(
+        new xdr.ContractEventV0({
+          topics: [xdr.ScVal.scvSymbol("error"), xdr.ScVal.scvError(error)],
+          data: xdr.ScVal.scvVec([
+            xdr.ScVal.scvString(message),
+            xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Channel"), nativeToScVal(11n, { type: "u64" })]),
+          ]),
+        }),
+      ),
+    }),
+  });
+  const inMeta = reason === "footprint-in-meta";
+  return {
+    status: "FAILED",
+    ledger,
+    createdAt: "0",
+    applicationOrder: 1,
+    feeBump: false,
+    envelopeXdr,
+    ...(inMeta || reason === "no-events" ? {} : { diagnosticEventsXdr: [event.toXdr("base64")] }),
+    resultXdr: new xdr.TransactionResult({
+      feeCharged: 100n,
+      result: xdr.TransactionResultResult.txFailed([
+        xdr.OperationResult.opInner(
+          xdr.OperationResultTr.invokeHostFunction(xdr.InvokeHostFunctionResult.invokeHostFunctionTrapped()),
+        ),
+      ]),
+      ext: xdr.TransactionResultExt.v0(),
+    }).toXdr("base64"),
+    resultMetaXdr: xdr.TransactionMeta.v4(
+      new xdr.TransactionMetaV4({
+        ext: xdr.ExtensionPoint.v0(),
+        txChangesBefore: [],
+        operations: [],
+        txChangesAfter: [],
+        sorobanMeta: null,
+        events: [],
+        diagnosticEvents: inMeta ? [event] : [],
+      }),
+    ).toXdr("base64"),
+  };
+}
+
 /** The `mpp-vault` contract behind a Soroban RPC endpoint. */
 class FakeVaultChain {
   ledger = 1_000;
@@ -12551,6 +13032,14 @@ class FakeVaultChain {
   readonly config: NativeRecord;
   /** Apply the next transaction, but lose the answer. */
   loseNextReply = false;
+  /** Confirm the next transactions as failed for these reasons, one each, instead of applying them. */
+  readonly failNext: FailReason[] = [];
+  /** Called with the hash and sequence of every transaction sent, before anything else happens to it. */
+  onSend?: (hash: string, sequence: bigint) => void;
+  /** Runs before a request is answered; throw to fail it. */
+  onRequest?: (method: string) => void;
+  /** USDC held per account; an account missing here has no trustline. */
+  readonly usdc = new Map<string, bigint>();
   private readonly results = new Map<string, NativeRecord>();
 
   constructor(router: Keypair) {
@@ -12581,6 +13070,9 @@ class FakeVaultChain {
   }
 
   private call(contract: string, method: string, args: xdr.ScVal[], source: string): xdr.ScVal {
+    if (method === "open_channel" || method === "open_relay_channel" || method === "submit_inference") {
+      return nativeToScVal(7n, { type: "u64" });
+    }
     if (contract === TESTNET_DEFAULTS.opmlJudgeV2Id && method === "get_model") {
       return nativeToScVal(
         {
@@ -12602,6 +13094,12 @@ class FakeVaultChain {
           },
         },
       );
+    }
+    if (contract === TESTNET_DEFAULTS.tokenContractId && method === "balance") {
+      const owner = Address.fromScVal(args[0]).toString();
+      const balance = this.usdc.get(owner);
+      if (balance === undefined) throw new Error("HostError: Error(Contract, #13)");
+      return nativeToScVal(balance, { type: "i128" });
     }
     assert.equal(contract, VAULT_CONTRACT);
     const a = readVaultArgs(method, args);
@@ -12709,6 +13207,7 @@ class FakeVaultChain {
     });
     const parseTx = (envelope: string) =>
       TransactionBuilder.fromXDR(envelope, TESTNET_DEFAULTS.networkPassphrase) as Transaction;
+    this.onRequest?.(request.method);
     switch (request.method) {
       case "getLatestLedger":
         return reply({
@@ -12765,6 +13264,13 @@ class FakeVaultChain {
           Keypair.fromPublicKey(tx.source).verify(tx.hash(), tx.signatures[0].signature),
           "transaction signature",
         );
+        this.onSend?.(hash, BigInt(tx.sequence));
+        const reason = this.failNext.shift();
+        if (reason) {
+          this.ledger += 1;
+          this.results.set(hash, failedTransaction(this.ledger, request.params.transaction, reason));
+          return reply({ status: "PENDING", hash, latestLedgerCloseTime: "0" });
+        }
         const { method, returned } = this.invoke(tx);
         this.txs.push(method);
         this.ledger += 1;
@@ -12895,6 +13401,8 @@ async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
     router,
     down: false,
     contractId: VAULT_CONTRACT,
+    /** What `/api/vault/info` advertises as `token_contract_id`; null leaves the field out. */
+    token: TESTNET_DEFAULTS.tokenContractId as string | null,
     defaultLease: 5_000_000,
     maxLease: 50_000_000,
     refuseWith: null as { status: number; code: string } | null,
@@ -12939,6 +13447,7 @@ async function startMockCoordinator(chain: FakeVaultChain, router: Keypair) {
           lease_signer_pk_hex: bytesToHex(state.router.rawPublicKey()),
           default_lease_stroops: state.defaultLease,
           max_lease_stroops: state.maxLease,
+          ...(state.token === null ? {} : { token_contract_id: state.token, asset_code: "USDC" }),
         },
       };
     }
@@ -13137,6 +13646,8 @@ async function startMockVaultGateway(
           verification_mode: opts.tier === 0 ? "OPML_POSEIDON2" : "UNVERIFIED_RELAY",
           supports_opml_dispute: opts.tier === 0,
           price_per_token_stroops: opts.price,
+          token_contract_id: TESTNET_DEFAULTS.tokenContractId,
+          asset_code: "USDC",
           max_new_tokens_cap: 4096,
           supports_tools: true,
           privacy_tier: "OPEN_TIER",
@@ -13298,7 +13809,7 @@ async function withVaultWorld(test: (w: VaultWorld) => Promise<void>): Promise<v
   const options: VaultSessionOptions = {
     providerUrls: [tierA.url, tierB.url],
     coordinatorUrl: coordinator.url,
-    budgetXlm: 2,
+    budgetUsdc: 2,
     maxTokensDefault: 100,
     walletSecret: client.secret(),
     networkOverrides: { rpcUrl: VAULT_RPC_URL, vaultContractId: VAULT_CONTRACT },
@@ -13416,7 +13927,7 @@ async function testVaultEntrypoints(): Promise<void> {
     opml_job_id: 9n,
     client: signer.publicKey(),
     client_ed25519_pk: bytesToHex(signer.rawPublicKey()),
-    token: TESTNET_DEFAULTS.nativeXlmSacId,
+    token: TESTNET_DEFAULTS.tokenContractId,
     deposit: 111n,
     challenge_window_ledgers: 60,
     extra_deposit: 222n,
@@ -13499,7 +14010,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
           assert.equal(b2.turn.amountStroops, 20_000n);
           assert.equal(tierB.vouchers.at(-1)!.cumulative_amount_stroops, 30_000);
           assert.equal(tierA.vouchers.at(-1)!.cumulative_amount_stroops, 200_000);
-          assert.equal(session.snapshot().usage_xlm, formatStroopsToXlm(230_000n));
+          assert.equal(session.snapshot().usage_usdc, formatUsdcUnits(230_000n));
           for (const { vouchers } of [tierA, tierB]) {
             const last = vouchers.at(-1)!;
             assert.notEqual(last.trace_root_hex, ZERO_HASH_32_HEX);
@@ -13542,7 +14053,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
       "a host that settles through other contracts, keys or networks is refused",
       () =>
         withVaultWorld(async ({ chain, open }) => {
-          const other = TESTNET_DEFAULTS.mppChannelId === VAULT_CONTRACT ? TESTNET_DEFAULTS.nativeXlmSacId : TESTNET_DEFAULTS.mppChannelId;
+          const other = TESTNET_DEFAULTS.mppChannelId === VAULT_CONTRACT ? TESTNET_DEFAULTS.tokenContractId : TESTNET_DEFAULTS.mppChannelId;
           const bad: [NativeRecord, RegExp][] = [
             [{ supports_vault: false }, /does not take vault leases/],
             [{ vault_contract_id: other }, /--vault-contract/],
@@ -13565,7 +14076,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
       "a lease is renewed silently at 80% use, on the host's hint or by the client's own count",
       () =>
         withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
-          tierA.state.replyTokens = 100; // 0.1 XLM a turn, on a 0.5 XLM lease
+          tierA.state.replyTokens = 100; // 0.1 USDC a turn, on a 0.5 USDC lease
           const session = await open();
           const leaseIds: bigint[] = [];
           for (let i = 0; i < 5; i += 1) leaseIds.push((await session.runTurn(vaultPrompt())).lease.leaseId);
@@ -13639,12 +14150,12 @@ async function testUnifiedVaultSuite(): Promise<void> {
       () =>
         withVaultWorld(async ({ chain, coordinator, tierA, open }) => {
           tierA.state.replyTokens = 100;
-          const session = await open({ budgetXlm: 0.52 });
+          const session = await open({ budgetUsdc: 0.52 });
           let paid = 0n;
           const reply = async () => (paid += (await session.runTurn(vaultPrompt())).turn.amountStroops);
           for (let i = 0; i < 5; i += 1) await reply();
           assert.equal(coordinator.leases.length, 1);
-          // The last 0.02 XLM still buys 20 tokens.
+          // The last 0.02 USDC still buys 20 tokens.
           await reply();
           assert.equal(paid, 5_200_000n);
           await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_budget_exhausted"));
@@ -13675,7 +14186,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
       "forged, enlarged, replayed and misdirected lease tickets are refused",
       () =>
         withVaultWorld(async ({ chain, coordinator, tierA, tierB, open }) => {
-          const session = await open({ budgetXlm: 10 });
+          const session = await open({ budgetUsdc: 10 });
           const { state } = coordinator;
           const honest = state.router;
           await session.runTurn(vaultPrompt("mini"));
@@ -13764,7 +14275,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
       "a host that refuses lease after lease cannot tie up more than three",
       () =>
         withVaultWorld(async ({ coordinator, tierA, open }) => {
-          const session = await open({ budgetXlm: 5 });
+          const session = await open({ budgetUsdc: 5 });
           Object.assign(tierA.state, { refuseWith: "lease_exhausted", releaseFails: true });
           for (let i = 0; i < 4; i += 1) await assert.rejects(session.runTurn(vaultPrompt()));
           await assert.rejects(session.runTurn(vaultPrompt()), isVaultError("vault_host_blocked"));
@@ -13914,7 +14425,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
           assert.equal(after.lease.leaseId, before.lease.leaseId);
           assert.ok(after.lease.voucherSeq > seq);
           assert.equal(tierA.vouchers.at(-1)!.cumulative_amount_stroops, 200_000);
-          assert.equal(again.snapshot().usage_xlm, "0.02");
+          assert.equal(again.snapshot().usage_usdc, "0.02");
           assert.deepEqual(chain.txs, ["open_vault"]);
           again.retire();
 
@@ -13991,7 +14502,7 @@ async function testVaultProxy(): Promise<void> {
 
     await assert.rejects(withProxy({ providerUrls: [] }, async () => {}), /names no host/);
     await withProxy({}, async (request) => {
-      const topup = { extra_xlm: 1 };
+      const topup = { extra_usdc: 1 };
       assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", topup)), [403, "topup_requires_auth"]);
       assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/withdraw", {})), [403, "withdraw_requires_auth"]);
       const evil = { Origin: "https://evil.example" };
@@ -14022,21 +14533,21 @@ async function testVaultProxy(): Promise<void> {
       assert.equal(tierB.streams.at(-1)!.reasoning_effort, "max");
 
       const status = (await (await request("GET", "/v1/mpp/vault")).json()) as any;
-      assert.equal(status.balance.available_xlm, "2");
-      assert.equal(status.coordinator.leased_xlm, "1");
+      assert.equal(status.balance.available_usdc, "2");
+      assert.equal(status.coordinator.leased_usdc, "1");
       assert.equal(status.hosts.every((h: any) => h.lease !== null), true);
       assert.deepEqual(chain.txs, ["open_vault"]);
     });
     assert.equal(chain.vaults.get(1n)!.status, 0, "stopping the proxy leaves the vault open");
 
-    await withProxy({ apiKey: "k", maxTopUpXlm: 1.5 }, async (request) => {
+    await withProxy({ apiKey: "k", maxTopUpUsdc: 1.5 }, async (request) => {
       const auth = { Authorization: "Bearer k" };
       assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/withdraw", {})), [401, "invalid_api_key"]);
-      const tooMuch = await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 2 }, auth);
+      const tooMuch = await request("POST", "/v1/mpp/vault/topup", { extra_usdc: 2 }, auth);
       assert.deepEqual(await errorOf(tooMuch), [400, "topup_limit_exceeded"]);
-      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", {}, auth)), [400, "missing_extra_xlm"]);
-      const topup = await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 1 }, auth);
-      assert.equal(((await topup.json()) as any).available_xlm, "3");
+      assert.deepEqual(await errorOf(await request("POST", "/v1/mpp/vault/topup", {}, auth)), [400, "missing_extra_usdc"]);
+      const topup = await request("POST", "/v1/mpp/vault/topup", { extra_usdc: 1 }, auth);
+      assert.equal(((await topup.json()) as any).available_usdc, "3");
 
       coordinator.state.down = true;
       const down = await request("POST", "/v1/mpp/vault/withdraw", {}, auth);
@@ -14044,10 +14555,10 @@ async function testVaultProxy(): Promise<void> {
       const status = (await (await request("GET", "/v1/mpp/vault", undefined, auth)).json()) as any;
       assert.equal(status.coordinator.reachable, false);
       coordinator.state.down = false;
-      const some = await request("POST", "/v1/mpp/vault/withdraw", { amount_xlm: 0.5 }, auth);
-      assert.equal(((await some.json()) as any).withdrawn_xlm, "0.5");
+      const some = await request("POST", "/v1/mpp/vault/withdraw", { amount_usdc: 0.5 }, auth);
+      assert.equal(((await some.json()) as any).withdrawn_usdc, "0.5");
       const rest = (await (await request("POST", "/v1/mpp/vault/withdraw", {}, auth)).json()) as any;
-      assert.equal(rest.withdrawn_xlm, "2.489");
+      assert.equal(rest.withdrawn_usdc, "2.489");
       assert.equal(rest.exit, null);
       assert.equal(rest.locked_leases.length, 2);
       const broke = await request("POST", "/v1/chat/completions", chat("starcast"), auth);
@@ -14056,13 +14567,19 @@ async function testVaultProxy(): Promise<void> {
     assert.deepEqual(chain.txs, ["open_vault", "top_up_vault", "withdraw_instant", "withdraw_instant"]);
 
     await withProxy({ allowUnauthenticatedTopUp: true, allowUnauthenticatedWithdraw: true }, async (request) => {
-      assert.equal((await request("POST", "/v1/mpp/vault/topup", { extra_xlm: 1 })).status, 200);
-      assert.equal((await request("POST", "/v1/mpp/vault/withdraw", { amount_xlm: 1 })).status, 200);
+      assert.equal((await request("POST", "/v1/mpp/vault/topup", { extra_usdc: 1 })).status, 200);
+      assert.equal((await request("POST", "/v1/mpp/vault/withdraw", { amount_usdc: 1 })).status, 200);
     });
   });
 }
 
 async function testVaultCli(): Promise<void> {
+  // Nobody but the public vault's owner chose the public Coordinator.
+  const publicUrl = coordinatorUrlFor(TESTNET_DEFAULTS.vaultContractId);
+  assert.match(String(publicUrl), /^https:/);
+  assert.equal(coordinatorUrlFor(), publicUrl);
+  assert.equal(coordinatorUrlFor(VAULT_CONTRACT), undefined);
+  assert.equal(coordinatorUrlFor(VAULT_CONTRACT, "https://own.example"), "https://own.example");
   await withVaultWorld(async ({ chain, coordinator, client }) => {
     const rpcServer = await startMockServer((req) => ({ json: chain.rpc(req.body) }));
     // The SDK refuses plain-HTTP RPC, so the child process redirects the fake HTTPS host itself.
@@ -14075,6 +14592,7 @@ async function testVaultCli(): Promise<void> {
     };
     const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
     Object.assign(process.env, env);
+    chain.usdc.set(client.publicKey(), 100n * UNITS_PER_USDC);
     const vault = (...args: string[]) => runCli(["vault", ...args, "--rpc-url", VAULT_RPC_URL]);
     const ok = async (...args: string[]) => {
       const result = await vault(...args);
@@ -14083,16 +14601,22 @@ async function testVaultCli(): Promise<void> {
     };
     try {
       assert.equal((await ok("open", "--budget", "3")).stdout, "1\n");
-      assert.match((await ok("topup", "--vault-id", "1", "--amount", "1")).stderr, /4 XLM available/);
+      assert.match((await ok("topup", "--vault-id", "1", "--amount", "1")).stderr, /4 USDC available/);
       const status = (await ok("status", "--vault-id", "1")).stderr;
       assert.match(status, /Active/);
-      assert.match(status, /Withdrawable now  : 4 XLM/);
-      coordinator.state.contractId = TESTNET_DEFAULTS.nativeXlmSacId;
+      assert.match(status, /Withdrawable now  : 4 USDC/);
+      coordinator.state.contractId = TESTNET_DEFAULTS.tokenContractId;
       const foreign = (await ok("status", "--vault-id", "1")).stderr;
       assert.match(foreign, /Coordinator vault contract/);
       assert.doesNotMatch(foreign, /Withdrawable now/);
       coordinator.state.contractId = VAULT_CONTRACT;
-      assert.match((await ok("withdraw", "--vault-id", "1", "--amount", "1.5")).stderr, /Withdrew 1\.5 XLM; 2\.5 XLM left/);
+      assert.match((await ok("withdraw", "--vault-id", "1", "--amount", "1.5")).stderr, /Withdrew 1\.5 USDC; 2\.5 USDC left/);
+      delete process.env.VAULT_COORDINATOR_URL;
+      const forgotten = await vault("withdraw", "--vault-id", "1", "--exit-if-unreachable");
+      process.env.VAULT_COORDINATOR_URL = env.VAULT_COORDINATOR_URL;
+      assert.equal(forgotten.code, 1);
+      assert.match(forgotten.stderr, /No Lease Coordinator is configured/);
+      assert.equal(chain.txs.length, 3, "a forgotten --coordinator never starts an exit");
       coordinator.state.down = true;
       const unreachable = await vault("withdraw", "--vault-id", "1");
       assert.equal(unreachable.code, 1);
@@ -14100,7 +14624,7 @@ async function testVaultCli(): Promise<void> {
       assert.match((await ok("exit", "--vault-id", "1")).stderr, /--finalize/);
       assert.equal((await vault("exit", "--vault-id", "1", "--finalize")).code, 1);
       chain.ledger += 1_000;
-      assert.match((await ok("exit", "--vault-id", "1", "--finalize")).stderr, /2\.5 XLM returned/);
+      assert.match((await ok("exit", "--vault-id", "1", "--finalize")).stderr, /2\.5 USDC returned/);
       assert.deepEqual(chain.txs, [
         "open_vault",
         "top_up_vault",
@@ -14121,8 +14645,8 @@ async function testVaultCli(): Promise<void> {
       }
       const mixed = await runCli(["proxy", "--vault", "--simulate-fraud", "--resume-channel", "1"]);
       assert.match(mixed.stderr, /--simulate-fraud, --resume-channel cannot be used with --vault/);
-      delete process.env.VAULT_CONTRACT_ID;
-      assert.match((await vault("status", "--vault-id", "1")).stderr, /--vault-contract/);
+      const mistyped = await vault("status", "--vault-id", "1", "--vault-contract", "CNOTAVAULT");
+      assert.match(mistyped.stderr, /Invalid mpp-vault contract ID/);
       const parity = await runCli(["check-voucher"]);
       assert.equal(parity.code, 0);
       assert.match(parity.stderr, /7 vault preimages & signatures/);
@@ -14136,6 +14660,288 @@ async function testVaultCli(): Promise<void> {
   });
 }
 
+/**
+ * Opens that collide: each takes the next number, so the ledger fails all but one with "outside of
+ * the footprint". Only that confirmed failure may be sent again.
+ */
+async function testSimultaneousOpens(): Promise<void> {
+  console.log("[Test 2c] Simultaneous opens: resend after a confirmed collision only...");
+  const proto = StellarMppClient.prototype as unknown as {
+    waitBeforeResend: (resend: number) => Promise<void>;
+    getOpmlModel: StellarMppClient["getOpmlModel"];
+  };
+  const saved = { waitBeforeResend: proto.waitBeforeResend, getOpmlModel: proto.getOpmlModel };
+  const origFetch = globalThis.fetch;
+  const origSetTimeout = globalThis.setTimeout;
+  const origStateDir = process.env.STARCAST_STATE_DIR;
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-collide-"));
+  const gateway = await startTokenProbeGateway(TESTNET_DEFAULTS.tokenContractId);
+  const sessions: MppChannelSession[] = [];
+  let waits: number[] = [];
+  proto.getOpmlModel = async (slot: number) => ({
+    modelSlot: slot,
+    modelId: "Qwen3-30B-A3B",
+    numLayers: 48,
+    dModel: 2048,
+    quantScheme: 1,
+    modelWeightsRootHex: TESTNET_DEFAULTS.defaultWeightsRoot,
+    minStake: 100_000_000n,
+  });
+
+  /** Hashes of the unconfirmed opens on disk. */
+  const pendingHashes = () => {
+    const dir = resolvePendingOpenDir();
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir).filter((f) => /^[0-9a-f]{64}\.json$/.test(f)).map((f) => f.slice(0, 64));
+  };
+  let world = 0;
+  /** A fresh wallet, state directory and chain. `sends` holds what was on disk at each broadcast. */
+  const start = async (...failNext: FailReason[]) => {
+    while (sessions.length) sessions.pop()!.retire();
+    process.env.STARCAST_STATE_DIR = path.join(base, String(++world));
+    waits = [];
+    proto.waitBeforeResend = async (resend) => void waits.push(resend);
+    const chain = new FakeVaultChain(Keypair.random());
+    chain.failNext.push(...failNext);
+    globalThis.fetch = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      String(url).startsWith(VAULT_RPC_URL)
+        ? Response.json(chain.rpc(JSON.parse(String(init?.body))))
+        : origFetch(url, init)) as typeof fetch;
+    const sends: { hash: string; sequence: bigint; onDisk: string[] }[] = [];
+    chain.onSend = (hash, sequence) => sends.push({ hash, sequence, onDisk: pendingHashes() });
+    const logs: string[] = [];
+    const session = await MppChannelSession.init({
+      providerUrl: gateway.url,
+      budgetUsdc: 2,
+      walletSecret: Keypair.random().secret(),
+      networkOverrides: { rpcUrl: VAULT_RPC_URL },
+      logger: (line) => logs.push(line),
+    });
+    sessions.push(session);
+    return { chain, session, sends, logs };
+  };
+  const failedWith = (outcome: string, pattern: RegExp) => (err: unknown) => {
+    assert.ok(err instanceof SorobanCallError, String(err));
+    assert.equal(err.outcome, outcome, err.message);
+    assert.match(err.message, pattern);
+    return true;
+  };
+
+  try {
+    // 2c-a. The waits: at least a second, up to 10 s more each time.
+    assert.equal(MAX_SENDS, 6);
+    assert.deepEqual([1, 2, 5].map((n) => resendDelayMs(n, () => 0)), [1_000, 1_000, 1_000]);
+    assert.deepEqual([1, 2, 5].map((n) => resendDelayMs(n, () => 1)), [10_000, 20_000, 50_000]);
+
+    // 2c-b. Only the footprint error counts, wherever the RPC reports it.
+    for (const [reason, expected] of [
+      ["footprint", true],
+      ["footprint-in-meta", true],
+      ["other-limit", false],
+      ["contract-error", false],
+      ["no-events", false],
+    ] as const) {
+      const raw = failedTransaction(5, "", reason);
+      const parsed = {
+        resultXdr: xdr.TransactionResult.fromXdr(raw.resultXdr, "base64"),
+        resultMetaXdr: xdr.TransactionMeta.fromXdr(raw.resultMetaXdr, "base64"),
+        diagnosticEventsXdr: raw.diagnosticEventsXdr?.map((e: string) => xdr.DiagnosticEvent.fromXdr(e, "base64")),
+      } as unknown as rpc.Api.GetFailedTransactionResponse;
+      assert.equal(failedOutsideFootprint(parsed), expected, reason);
+    }
+
+    // 2c-c. Two collisions, then success. The saved record is always the one being sent.
+    {
+      const { chain, session, sends, logs } = await start("footprint", "footprint-in-meta");
+      assert.equal(await session.ensureOpen(), 7n);
+      assert.deepEqual(chain.txs, ["open_channel"], "one deposit");
+      assert.equal(sends.length, 3);
+      assert.equal(new Set(sends.map((s) => s.hash)).size, 3, "each send is a new transaction");
+      for (const { hash, onDisk } of sends) assert.deepEqual(onDisk, [hash], "the record follows the new hash before it is sent");
+      // This RPC node never shows the failed transactions, but their sequence numbers are used up.
+      assert.deepEqual(sends.map((s) => s.sequence - sends[0].sequence), [0n, 1n, 2n]);
+      assert.deepEqual(waits, [1, 2]);
+      assert.deepEqual(pendingHashes(), [], "nothing is left to recover");
+      assert.match(logs.join("\n"), /Another buyer opened at the same moment, so nothing was deposited\. Trying again \(2 of 6\)/);
+    }
+
+    // 2c-d. An unknown outcome is never sent again, on the first try or on a resend. The saved
+    // hash leads to the one deposit that was made.
+    const unknown: Record<string, (chain: FakeVaultChain) => void> = {
+      "lost sendTransaction reply": (chain) => {
+        const { onSend } = chain;
+        chain.onSend = (...sent) => {
+          onSend!(...sent);
+          chain.loseNextReply = chain.failNext.length === 0;
+        };
+      },
+      "getTransaction error": (chain) => {
+        chain.onRequest = (method) => {
+          if (method === "getTransaction" && chain.txs.length) throw new Error("connection reset");
+        };
+      },
+      "NOT_FOUND until the timeout": (chain) => {
+        const rpcOf = chain.rpc.bind(chain);
+        chain.rpc = (request) =>
+          rpcOf(request.method === "getTransaction" && chain.txs.length ? { ...request, params: { hash: "" } } : request);
+        // Poll without waiting; other timers (HTTP timeouts) keep their time.
+        globalThis.setTimeout = ((fn: () => void, ms?: number) => origSetTimeout(fn, ms === 1_000 ? 0 : ms)) as typeof setTimeout;
+      },
+    };
+    for (const [label, breakRpc] of Object.entries(unknown)) {
+      for (const collisions of [0, 1]) {
+        const { chain, session, sends } = await start(...Array<FailReason>(collisions).fill("footprint"));
+        const { rpc: realRpc } = chain;
+        breakRpc(chain);
+        await assert.rejects(session.ensureOpen(), failedWith("unknown", /unknown|lookup failed|timed out/), label);
+        globalThis.setTimeout = origSetTimeout;
+        assert.equal(sends.length, collisions + 1, `${label}: not sent again`);
+        assert.deepEqual(waits, collisions ? [1] : [], label);
+        assert.deepEqual(pendingHashes(), [sends.at(-1)!.hash], `${label}: only the unknown transaction is kept`);
+
+        chain.rpc = realRpc;
+        chain.onRequest = undefined;
+        const recovered = await session.stellar.lookupOpenChannelTx(sends.at(-1)!.hash);
+        assert.deepEqual([recovered.status, chain.txs], ["SUCCESS", ["open_channel"]], label);
+      }
+    }
+
+    // 2c-e. Every other failure is reported once, as before.
+    for (const reason of ["contract-error", "other-limit", "no-events"] as const) {
+      const { session, sends } = await start(reason);
+      await assert.rejects(session.ensureOpen(), failedWith("failed", /call failed: txFailed/), reason);
+      assert.deepEqual([sends.length, waits, pendingHashes()], [1, [], []], reason);
+    }
+    {
+      const { chain, session, sends } = await start();
+      const realRpc = chain.rpc.bind(chain);
+      chain.rpc = (request) =>
+        request.method === "sendTransaction"
+          ? { jsonrpc: "2.0", id: request.id, result: { status: "TRY_AGAIN_LATER", hash: "", latestLedger: 1, latestLedgerCloseTime: "0" } }
+          : realRpc(request);
+      await assert.rejects(session.ensureOpen(), failedWith("rejected", /TRY_AGAIN_LATER/));
+      assert.deepEqual([sends.length, waits], [0, []]);
+    }
+
+    // 2c-f. Giving up after the limit: a plain message, no record, and the next request may open again.
+    {
+      const { chain, session, sends } = await start(...Array<FailReason>(MAX_SENDS).fill("footprint"));
+      await assert.rejects(session.ensureOpen(), (err: unknown) => {
+        assert.ok(err instanceof SorobanCallError);
+        assert.equal(err.outcome, "failed");
+        assert.equal(
+          err.message,
+          "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute.",
+        );
+        return true;
+      });
+      assert.equal(sends.length, MAX_SENDS);
+      assert.deepEqual([waits, pendingHashes(), chain.txs], [[1, 2, 3, 4, 5], [], []]);
+      assert.equal(await session.ensureOpen(), 7n);
+    }
+
+    // 2c-g. The RPC drops out during the wait: nothing was sent, so nothing is left to recover.
+    {
+      const { chain, session, sends } = await start("footprint");
+      proto.waitBeforeResend = async () => {
+        chain.onRequest = (method) => {
+          if (method === "simulateTransaction") throw new Error("connection reset");
+        };
+      };
+      await assert.rejects(session.ensureOpen(), failedWith("failed", /could not be sent again \(.*Nothing was deposited/));
+      assert.deepEqual([sends.length, pendingHashes()], [1, []]);
+    }
+
+    // 2c-h. A proxy that is shutting down does not deposit after the wait.
+    {
+      const { session, sends } = await start("footprint");
+      proto.waitBeforeResend = async () => session.cancelActiveTurn();
+      await assert.rejects(session.ensureOpen(), /shutting down. Nothing was deposited/);
+      assert.deepEqual([sends.length, pendingHashes()], [1, []]);
+    }
+
+    // Once a resend is out, a shutdown must not call it undone, even if the RPC names another hash.
+    {
+      const { chain, session, sends } = await start("footprint");
+      const realRpc = chain.rpc.bind(chain);
+      chain.rpc = (request) => {
+        const answer = realRpc(request) as { result: NativeRecord };
+        if (request.method === "sendTransaction" && sends.length === 2) {
+          session.cancelActiveTurn();
+          answer.result.hash = "f".repeat(64);
+        }
+        return answer;
+      };
+      globalThis.setTimeout = ((fn: () => void, ms?: number) => origSetTimeout(fn, ms === 1_000 ? 0 : ms)) as typeof setTimeout;
+      await assert.rejects(session.ensureOpen(), failedWith("unknown", /timed out/));
+      globalThis.setTimeout = origSetTimeout;
+      assert.ok(pendingHashes().includes(sends[1].hash), "the sent transaction stays recoverable");
+    }
+
+    // 2c-i. Judge jobs are numbered the same way.
+    {
+      const { chain, session, sends } = await start("footprint");
+      const submitted: (string | undefined)[][] = [];
+      const { jobId } = await session.stellar.submitInference({
+        workerAddress: TESTNET_DEFAULTS.defaultProviderAddress,
+        modelSlot: 3,
+        promptHashHex: "11".repeat(32),
+        responseHashHex: "22".repeat(32),
+        traceRootHex: "33".repeat(32),
+        stakeStroops: 1n,
+        signer: Keypair.random(),
+        onSubmitted: (hash, _meta, replaces) => submitted.push([hash, replaces]),
+      });
+      assert.deepEqual([jobId, chain.txs], [7n, ["submit_inference"]]);
+      assert.deepEqual(submitted, [[sends[0].hash, undefined], [sends[1].hash, sends[0].hash]]);
+    }
+
+    // 2c-j. Vaults: the checkpoint follows the resend, and an unknown resend is recovered, not repeated.
+    await withVaultWorld(async ({ chain, open }) => {
+      process.env.STARCAST_STATE_DIR = path.join(base, "vault");
+      proto.getOpmlModel = saved.getOpmlModel;
+      proto.waitBeforeResend = async () => {};
+      const sends: [string, string[]][] = [];
+      chain.onSend = (hash) => {
+        const dir = resolveVaultStateDir();
+        const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+        sends.push([hash, files.map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).pendingOpen?.txHash)]);
+        chain.loseNextReply = sends.length === 2;
+      };
+      chain.failNext.push("footprint");
+      const session = await open();
+      await assert.rejects(session.ensureOpen(), /outcome is unknown/);
+      assert.equal(sends.length, 2);
+      for (const [hash, onDisk] of sends) assert.deepEqual(onDisk, [hash]);
+      assert.equal(await session.ensureOpen(), 1n);
+      assert.deepEqual([sends.length, chain.txs], [2, ["open_vault"]], "one deposit");
+    });
+
+    // 2c-k. A vault that is being closed while it waits deposits nothing, and says why it waited.
+    await withVaultWorld(async ({ chain, open, logs }) => {
+      process.env.STARCAST_STATE_DIR = path.join(base, "vault-closing");
+      const session = await open();
+      proto.waitBeforeResend = async () => void session.close();
+      chain.failNext.push("footprint");
+      await assert.rejects(session.ensureOpen(), isVaultError("vault_session_closed"));
+      assert.deepEqual(chain.txs, []);
+      assert.match(logs.join("\n"), /nothing was deposited\. Trying again \(2 of 6\)/);
+      const dir = resolveVaultStateDir();
+      for (const f of fs.readdirSync(dir).filter((name) => name.endsWith(".json")))
+        assert.equal(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).pendingOpen ?? null, null);
+    });
+    console.log("  PASS: Simultaneous channel, vault and job opens retry safely!");
+  } finally {
+    for (const session of sessions) session.retire();
+    Object.assign(proto, saved);
+    globalThis.fetch = origFetch;
+    globalThis.setTimeout = origSetTimeout;
+    process.env.STARCAST_STATE_DIR = origStateDir;
+    await gateway.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
 async function main(): Promise<void> {
   const suiteStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-cli-suite-state-"));
   const origStateDir = process.env.STARCAST_STATE_DIR;
@@ -14144,8 +14950,14 @@ async function main(): Promise<void> {
     console.log("=== starcast CLI Verification Suite ===");
     // Never ask the live Testnet how old a simulated channel is.
     StellarMppClient.prototype.getLatestLedgerSequence = async () => 100;
+    // Nor for a wallet's USDC: every simulated wallet holds plenty unless a test says otherwise.
+    StellarMppClient.prototype.getPaymentBalance = async () => 1_000_000n * UNITS_PER_USDC;
+    // Nor for the judge's stake token and bond (the judge enforces them on-chain anyway).
+    StellarMppClient.prototype.getJudgeConfig = async () => null;
     testVoucherParityWithPython();
     testPrivacyGuard();
+    await testUsdcPaymentSuite();
+    await testSimultaneousOpens();
     await testEndToEndMockServer();
     await testCancelAndCloseSerialization();
     await testAccountingSettlementAndVoucherIntegrity();

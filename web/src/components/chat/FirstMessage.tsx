@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import {
   amount,
   formatHostLabel,
-  formatStroopsToXlm as xlm,
+  formatUsdcMeter as usdc,
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
@@ -34,13 +34,13 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
         <label className="sc-control">
           <input
             inputMode="decimal"
-            aria-label="Deposit in test XLM"
+            aria-label="Deposit in test USDC"
             maxLength={18}
             value={value}
             onChange={(e) => setValue(e.target.value)}
             aria-invalid={!valid}
           />
-          <span>test XLM</span>
+          <span>test USDC</span>
         </label>
         <div className="sc-choices">
           {[1, 2, 5, 10].map((n) => (
@@ -49,13 +49,13 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
               aria-pressed={proposed === BigInt(n) * 10000000n}
               onClick={() => setValue(String(n))}
             >
-              {n} XLM
+              {n} USDC
             </button>
           ))}
         </div>
         {!valid && (
           <p className="sc-small sc-gold" role="alert">
-            Enter {chat.price ? `at least ${xlm(chat.price)} XLM` : "a positive amount"}, with up to
+            Enter {chat.price ? `at least ${usdc(chat.price)} USDC` : "a positive amount"}, with up to
             7 decimal places.
           </p>
         )}
@@ -68,9 +68,9 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
             : null}
       </p>
       <dl>
-        <Fact label="Current deposit">{amount(chat.deposit)} XLM</Fact>
+        <Fact label="Current deposit">{amount(chat.deposit)} USDC</Fact>
         <Fact label="Proposed deposit">
-          <span className="sc-mint">{valid ? amount(proposed) + " XLM" : "—"}</span>
+          <span className="sc-mint">{valid ? amount(proposed) + " USDC" : "—"}</span>
         </Fact>
       </dl>
       <div className="sc-actions">
@@ -103,14 +103,14 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
         <Fact label="Model">
           {chat.activeModel.name} · Slot #{chat.activeModel.slot}
         </Fact>
-        <Fact label="Previous rate">{xlm(change.previous)} XLM</Fact>
+        <Fact label="Previous rate">{usdc(change.previous)} USDC</Fact>
         <Fact label="New rate">
-          <span className="sc-gold">{xlm(change.current)} XLM</span>
+          <span className="sc-gold">{usdc(change.current)} USDC</span>
         </Fact>
         <Fact
           label={`Maximum for ${replyCap(limit, change.current, chat.deposit) / change.current} tokens`}
         >
-          {xlm(replyCap(limit, change.current, chat.deposit))} XLM
+          {usdc(replyCap(limit, change.current, chat.deposit))} USDC
         </Fact>
       </dl>
       <div className="sc-actions">
@@ -208,7 +208,7 @@ export function VaultReview({
         </Fact>
         <Fact label="Price per token">{chat.rateLabel}</Fact>
         <Fact label="Maximum for this reply">
-          <span className="sc-mint">{cap ? `${xlm(cap)} XLM` : "—"}</span>
+          <span className="sc-mint">{cap ? `${usdc(cap)} USDC` : "—"}</span>
         </Fact>
         <Fact label="Payout">
           <code title={chat.payoutAddress}>{truncateId(chat.payoutAddress)}</code>
@@ -265,7 +265,7 @@ export function VaultReview({
           disabled={!chat.canSend || (custom && !trusted)}
           onClick={confirm}
         >
-          {vault.ready ? "Send" : `Fund ${amount(deposit)} XLM & send`}
+          {vault.ready ? "Send" : `Fund ${amount(deposit)} USDC & send`}
           <Icon name="send" size={16} />
         </button>
       </div>
@@ -315,7 +315,7 @@ export function FirstMessage({
       )}
       <dl className="sc-cap" aria-live="polite">
         <dt>Maximum for this reply</dt>
-        <dd className="sc-mint">{cap ? xlm(cap) + " XLM" : "—"}</dd>
+        <dd className="sc-mint">{cap ? usdc(cap) + " USDC" : "—"}</dd>
         <dd className="sc-caption">
           {price ? (
             <>
@@ -345,7 +345,7 @@ export function FirstMessage({
           )}
         </div>
         <div className="sc-split">
-          <strong>{lock} test XLM deposit</strong>
+          <strong>{lock} test USDC deposit</strong>
           <button
             className="sc-text-action sc-mint"
             aria-label="Change deposit"
@@ -362,7 +362,7 @@ export function FirstMessage({
           </strong>{" "}
           (<code>{truncateId(chat.payoutAddress)}</code>).
           {isV2Voucher ? " Vouchers: v2 (184B domain-separated)." : ""} This deposit is shared
-          across replies. Settle to get unused XLM back.
+          across replies. Settle to get unused USDC back.
         </p>
         {tokens > 0 && tokens < settings.maxTokens && (
           <p className="sc-caption">
@@ -425,7 +425,7 @@ export function FirstMessage({
           disabled={!chat.canSend || (needsOverrideAck && !ackOverride)}
           onClick={confirm}
         >
-          Lock {lock} XLM &amp; send
+          Lock {lock} USDC &amp; send
           <Icon name="send" size={16} />
         </button>
       </div>

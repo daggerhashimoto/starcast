@@ -8,14 +8,23 @@ export const DEFAULT_FRIENDBOT_URL = "https://friendbot.stellar.org";
 
 /**
  * Default deployed Stellar Testnet contract IDs (Protocol 30 "Bell" + Protocol 25 "X-Ray").
- * Override live via URL query params (?channel=C...&worker=https://...&judge=C...&sac=C...&modelSlot=2) or the Settings drawer.
+ * Override live via URL query params (?channel=C...&worker=https://...&judge=C...&token=C...&modelSlot=2) or the Settings drawer.
+ * They pay, stake and settle in USDC; see AGENTS.md.
  */
 export const DEFAULT_MPP_CHANNEL_ID =
-  "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH";
-export const DEFAULT_NATIVE_XLM_SAC_ID =
-  "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+  "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ";
+/**
+ * Payments, stakes and bonds are in Circle's Testnet USDC. XLM only pays network fees and reserves.
+ * The contract ID must be the Stellar Asset Contract of `DEFAULT_ASSET_CODE:DEFAULT_ASSET_ISSUER`.
+ */
+export const DEFAULT_TOKEN_CONTRACT_ID =
+  "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+export const DEFAULT_ASSET_CODE = "USDC";
+export const DEFAULT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+/** The native XLM contract. Channels opened before the move to USDC hold this token. */
+export const XLM_TOKEN_CONTRACT_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 export const DEFAULT_OPML_JUDGE_ID =
-  "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2";
+  "CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD";
 export const DEFAULT_DEEPSEEK_MODEL_SLOT = 3;
 export const DEFAULT_OPML_MODEL_SLOT = DEFAULT_DEEPSEEK_MODEL_SLOT;
 export const DEFAULT_DEEPSEEK_WEIGHTS_ROOT =
@@ -23,6 +32,10 @@ export const DEFAULT_DEEPSEEK_WEIGHTS_ROOT =
 export const DEFAULT_PROVIDER_ADDRESS =
   "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV";
 export const DEFAULT_OPML_WORKER_URL = "https://starcast-gateway.0ai.run";
+/** The unified vault that pays for chats by default. The public host also runs its Coordinator. */
+export const DEFAULT_MPP_VAULT_ID =
+  "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN";
+export const DEFAULT_VAULT_COORDINATOR_URL = DEFAULT_OPML_WORKER_URL;
 
 // Archived R&D Testnet contracts (preserved for interactive reproducibility)
 export const DEFAULT_ENGINE_ID =
@@ -43,7 +56,9 @@ export const DEFAULT_CONTRACT_CONFIG: ContractConfig = {
   networkPassphrase: DEFAULT_NETWORK_PASSPHRASE,
   friendbotUrl: DEFAULT_FRIENDBOT_URL,
   mppChannelId: DEFAULT_MPP_CHANNEL_ID,
-  nativeXlmSacId: DEFAULT_NATIVE_XLM_SAC_ID,
+  tokenContractId: DEFAULT_TOKEN_CONTRACT_ID,
+  assetCode: DEFAULT_ASSET_CODE,
+  assetIssuer: DEFAULT_ASSET_ISSUER,
   providerAddress: DEFAULT_PROVIDER_ADDRESS,
   deepseekWeightsRoot: DEFAULT_DEEPSEEK_WEIGHTS_ROOT,
   engineId: DEFAULT_ENGINE_ID,
@@ -54,9 +69,24 @@ export const DEFAULT_CONTRACT_CONFIG: ContractConfig = {
   opmlModelSlot: DEFAULT_OPML_MODEL_SLOT,
   bitguardCartridgeId: DEFAULT_BITGUARD_CARTRIDGE_ID,
   tinystoryCartridgeId: DEFAULT_TINYSTORY_CARTRIDGE_ID,
+  mppVaultId: DEFAULT_MPP_VAULT_ID,
+  vaultCoordinatorUrl: DEFAULT_VAULT_COORDINATOR_URL,
 };
 
 export const STORAGE_KEY = "bitsoroban_contract_config_v6";
+
+/**
+ * Built-in contracts from before the move to USDC. Saving any one setting saves them all, so a
+ * browser can still hold these without anyone having chosen them. They fall back to the defaults.
+ */
+const RETIRED_CONTRACT_IDS: readonly string[] = [
+  "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH",
+  "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2",
+];
+
+function isCurrentContractId(raw: unknown): raw is string {
+  return isValidContractId(raw) && !RETIRED_CONTRACT_IDS.includes(raw.trim());
+}
 
 function isNonEmptyString(val: unknown): val is string {
   return typeof val === "string" && val.trim().length > 0;
@@ -86,6 +116,11 @@ export function isValidContractId(raw: unknown): raw is string {
 
 export function isValidPublicKey(raw: unknown): raw is string {
   return isValidPublicKeyStrKey(raw);
+}
+
+/** A classic Stellar asset code: 1 to 12 letters or digits. */
+export function isValidAssetCode(raw: unknown): raw is string {
+  return typeof raw === "string" && /^[A-Za-z0-9]{1,12}$/.test(raw.trim());
 }
 
 /**
@@ -151,8 +186,8 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
   const urlChannel = params.get("channel") ?? params.get("mppChannel");
   if (isValidContractId(urlChannel)) add("mppChannelId", urlChannel.trim());
 
-  const urlSac = params.get("sac") ?? params.get("token");
-  if (isValidContractId(urlSac)) add("nativeXlmSacId", urlSac.trim());
+  const urlToken = params.get("token") ?? params.get("sac");
+  if (isValidContractId(urlToken)) add("tokenContractId", urlToken.trim());
 
   const urlProvider = params.get("provider");
   if (isValidPublicKey(urlProvider)) {
@@ -226,19 +261,36 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
 
   const hasUntrustedOverride =
     nonLoopbackWorkerOverride ||
-    fields.mppVaultId !== undefined ||
-    (fields.vaultCoordinatorUrl !== undefined && isRemoteUrl(fields.vaultCoordinatorUrl)) ||
+    (fields.mppVaultId !== undefined &&
+      fields.mppVaultId !== DEFAULT_CONTRACT_CONFIG.mppVaultId) ||
+    (fields.vaultCoordinatorUrl !== undefined &&
+      fields.vaultCoordinatorUrl !== DEFAULT_CONTRACT_CONFIG.vaultCoordinatorUrl &&
+      isRemoteUrl(fields.vaultCoordinatorUrl)) ||
     (fields.rpcUrl !== undefined && fields.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl) ||
     (fields.mppChannelId !== undefined &&
       fields.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId) ||
     (fields.opmlJudgeId !== undefined &&
       fields.opmlJudgeId !== DEFAULT_CONTRACT_CONFIG.opmlJudgeId) ||
-    (fields.nativeXlmSacId !== undefined &&
-      fields.nativeXlmSacId !== DEFAULT_CONTRACT_CONFIG.nativeXlmSacId) ||
+    (fields.tokenContractId !== undefined &&
+      fields.tokenContractId !== DEFAULT_CONTRACT_CONFIG.tokenContractId) ||
     (fields.providerAddress !== undefined &&
       fields.providerAddress !== DEFAULT_CONTRACT_CONFIG.providerAddress);
 
   return { fields, keys, hasUntrustedOverride };
+}
+
+/** The vault and its Coordinator belong together. Empty means the user cleared them in Settings. */
+function storedVault({ mppVaultId, vaultCoordinatorUrl }: Partial<ContractConfig>) {
+  if (mppVaultId === "" && vaultCoordinatorUrl === "") return { mppVaultId, vaultCoordinatorUrl };
+  if (isValidContractId(mppVaultId) && isValidEndpointUrl(vaultCoordinatorUrl))
+    return {
+      mppVaultId: mppVaultId.trim(),
+      vaultCoordinatorUrl: normalizeWorkerUrl(vaultCoordinatorUrl),
+    };
+  return {
+    mppVaultId: DEFAULT_CONTRACT_CONFIG.mppVaultId,
+    vaultCoordinatorUrl: DEFAULT_CONTRACT_CONFIG.vaultCoordinatorUrl,
+  };
 }
 
 export function loadStoredContractConfig(): ContractConfig {
@@ -274,12 +326,19 @@ export function loadStoredContractConfig(): ContractConfig {
     friendbotUrl: isValidEndpointUrl(stored.friendbotUrl)
       ? normalizeWorkerUrl(stored.friendbotUrl)
       : DEFAULT_CONTRACT_CONFIG.friendbotUrl,
-    mppChannelId: isValidContractId(stored.mppChannelId)
+    mppChannelId: isCurrentContractId(stored.mppChannelId)
       ? stored.mppChannelId.trim()
       : DEFAULT_CONTRACT_CONFIG.mppChannelId,
-    nativeXlmSacId: isValidContractId(stored.nativeXlmSacId)
-      ? stored.nativeXlmSacId.trim()
-      : DEFAULT_CONTRACT_CONFIG.nativeXlmSacId,
+    // Settings saved before the move to USDC stored `nativeXlmSacId`; it is ignored.
+    tokenContractId: isValidContractId(stored.tokenContractId)
+      ? stored.tokenContractId.trim()
+      : DEFAULT_CONTRACT_CONFIG.tokenContractId,
+    assetCode: isValidAssetCode(stored.assetCode)
+      ? stored.assetCode.trim()
+      : DEFAULT_CONTRACT_CONFIG.assetCode,
+    assetIssuer: isValidPublicKey(stored.assetIssuer)
+      ? stored.assetIssuer.trim()
+      : DEFAULT_CONTRACT_CONFIG.assetIssuer,
     providerAddress: isValidPublicKey(stored.providerAddress)
       ? stored.providerAddress.trim()
       : DEFAULT_CONTRACT_CONFIG.providerAddress,
@@ -295,7 +354,7 @@ export function loadStoredContractConfig(): ContractConfig {
     vaultId: isValidContractId(stored.vaultId)
       ? stored.vaultId.trim()
       : DEFAULT_CONTRACT_CONFIG.vaultId,
-    opmlJudgeId: isValidContractId(stored.opmlJudgeId)
+    opmlJudgeId: isCurrentContractId(stored.opmlJudgeId)
       ? stored.opmlJudgeId.trim()
       : DEFAULT_CONTRACT_CONFIG.opmlJudgeId,
     aiArbiterId: isValidContractId(stored.aiArbiterId)
@@ -321,10 +380,7 @@ export function loadStoredContractConfig(): ContractConfig {
       stored.tinystoryCartridgeId > 0
         ? stored.tinystoryCartridgeId
         : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
-    ...(isValidContractId(stored.mppVaultId) ? { mppVaultId: stored.mppVaultId.trim() } : {}),
-    ...(isValidEndpointUrl(stored.vaultCoordinatorUrl)
-      ? { vaultCoordinatorUrl: normalizeWorkerUrl(stored.vaultCoordinatorUrl) }
-      : {}),
+    ...storedVault(stored),
   };
 }
 
@@ -377,7 +433,7 @@ export function hasNonDefaultContracts(config: ContractConfig): boolean {
   return (
     config.mppChannelId !== DEFAULT_CONTRACT_CONFIG.mppChannelId ||
     config.opmlJudgeId !== DEFAULT_CONTRACT_CONFIG.opmlJudgeId ||
-    config.nativeXlmSacId !== DEFAULT_CONTRACT_CONFIG.nativeXlmSacId ||
+    config.tokenContractId !== DEFAULT_CONTRACT_CONFIG.tokenContractId ||
     config.rpcUrl !== DEFAULT_CONTRACT_CONFIG.rpcUrl
   );
 }
@@ -407,24 +463,125 @@ export function truncateId(id: string, head = 6, tail = 6): string {
   return `${id.slice(0, head)}...${id.slice(-tail)}`;
 }
 
-/** XLM without trailing zeros, for amounts that people chose or compare. */
-export function amount(stroops: bigint): string {
-  return formatStroopsToXlm(stroops).replace(/\.?0+$/, "");
+/** Units of the payment token per USDC. Wire amounts (`*_stroops`) count units of 1e-7 USDC. */
+export const UNITS_PER_USDC = 10_000_000n;
+
+/**
+ * Most we offer to pay per operation, in stroops of XLM (0.01 XLM). The network charges the going
+ * rate, usually 100, so this only matters when it is busy: at the 100 minimum, a wallet setup can
+ * lose out to other DEX trades until it expires.
+ */
+export const MAX_FEE_PER_OPERATION = "100000";
+
+/** Parse a USDC amount such as `"2.5"` into units. Throws on anything else, like the CLI. */
+export function usdcToUnits(usdc: number | string): bigint {
+  const str = String(usdc).trim();
+  if (!/^\d+(\.\d+)?$/.test(str)) {
+    throw new Error(`Invalid USDC amount: "${str}"`);
+  }
+  const [wholePart, fracPart = ""] = str.split(".");
+  if (fracPart.length > 7) {
+    throw new Error(`USDC amount "${str}" has more than 7 decimal places.`);
+  }
+  return BigInt(wholePart) * UNITS_PER_USDC + BigInt(fracPart.padEnd(7, "0") || "0");
 }
 
-export function formatStroopsToXlm(stroops: string | bigint | number): string {
-  const n = typeof stroops === "bigint" ? stroops : BigInt(String(stroops));
+/** Units as a plain decimal USDC string without trailing zeros (`42000` -> `0.0042`), as in the CLI. */
+export function formatUsdcUnits(units: string | bigint | number): string {
+  const value = typeof units === "bigint" ? units : BigInt(String(units));
+  const neg = value < 0n;
+  const abs = neg ? -value : value;
+  const whole = abs / UNITS_PER_USDC;
+  const frac = (abs % UNITS_PER_USDC).toString().padStart(7, "0").replace(/0+$/, "");
+  const formatted = frac.length > 0 ? `${whole}.${frac}` : `${whole}`;
+  return neg ? `-${formatted}` : formatted;
+}
+
+/** `42000` -> `0.0042 USDC`. */
+export function formatUsdc(units: string | bigint | number): string {
+  return `${formatUsdcUnits(units)} USDC`;
+}
+
+/** A per-token price with its per-1M-token equivalent: `10` -> `0.000001 USDC/token ($1 per 1M tokens)`. */
+export function formatPricePerToken(units: string | bigint | number): string {
+  const value = typeof units === "bigint" ? units : BigInt(String(units));
+  return `${formatUsdcUnits(value)} USDC/token ($${formatUsdcUnits(value * 1_000_000n)} per 1M tokens)`;
+}
+
+/** USDC without trailing zeros, for amounts that people chose or compare. */
+export function amount(units: bigint): string {
+  return formatUsdcUnits(units);
+}
+
+/**
+ * Metered USDC with at least four decimals (`53000` -> `0.0053`), so running totals keep their width.
+ */
+export function formatUsdcMeter(units: string | bigint | number): string {
+  const n = typeof units === "bigint" ? units : BigInt(String(units));
   const negative = n < 0n;
   const abs = negative ? -n : n;
-  const whole = abs / 10_000_000n;
-  const frac = (abs % 10_000_000n).toString().padStart(7, "0");
+  const whole = abs / UNITS_PER_USDC;
+  const frac = (abs % UNITS_PER_USDC).toString().padStart(7, "0");
   const trimmed = frac.replace(/0+$/, "");
   const displayFrac = trimmed.length < 4 ? frac.slice(0, 4) : trimmed;
   return `${negative ? "-" : ""}${whole.toString()}.${displayFrac}`;
 }
 
-export function formatBalanceXlm(stroops: bigint): string {
-  const whole = stroops / 10_000_000n;
-  const frac = (stroops % 10_000_000n).toString().padStart(7, "0").slice(0, 2);
+/** A wallet balance in USDC with two decimals and thousands separators. */
+export function formatBalanceUsdc(units: bigint): string {
+  const whole = units / UNITS_PER_USDC;
+  const frac = (units % UNITS_PER_USDC).toString().padStart(7, "0").slice(0, 2);
   return `${whole.toLocaleString("en-US")}.${frac}`;
+}
+
+/** An XLM amount in stroops (network fees), with at least four decimals. */
+export function formatStroopsToXlm(stroops: string | bigint | number): string {
+  return formatUsdcMeter(stroops);
+}
+
+/** The XLM balance that pays network fees, with two decimals. */
+export function formatBalanceXlm(stroops: bigint): string {
+  return formatBalanceUsdc(stroops);
+}
+
+/**
+ * The token a saved channel was opened with. Chats saved before the move to USDC stored it as
+ * `nativeXlmSacId`, so they can still be recovered, settled or refunded in that token.
+ */
+export function openedToken(
+  config: ContractConfig & { nativeXlmSacId?: string },
+): string | undefined {
+  return config.tokenContractId ?? config.nativeXlmSacId;
+}
+
+/** How to show amounts of one token. The formatters return the number; `unit` goes after it. */
+export interface TokenMoney {
+  /** False for a token other than the one this app pays in: never add it to a USDC total. */
+  isPayment: boolean;
+  unit: string;
+  /** Running cost or balance, like `formatUsdcMeter`. */
+  meter: (units: string | bigint | number) => string;
+  /** Deposit or refund, like `formatUsdcUnits`. */
+  amount: (units: string | bigint | number) => string;
+}
+
+/** XLM and USDC by name; any other token as raw units, since its decimals are unknown. */
+export function tokenMoney(token: string | undefined, config: ContractConfig): TokenMoney {
+  const isPayment = token === config.tokenContractId;
+  const unit =
+    isPayment
+      ? config.assetCode
+      : token === XLM_TOKEN_CONTRACT_ID
+        ? "XLM"
+        : token === DEFAULT_TOKEN_CONTRACT_ID
+          ? DEFAULT_ASSET_CODE
+          : undefined;
+  if (unit) return { isPayment, unit, meter: formatUsdcMeter, amount: formatUsdcUnits };
+  const raw = (units: string | bigint | number) => String(units);
+  return {
+    isPayment,
+    unit: `units of token ${token ? truncateId(token, 4, 4) : "unknown"}`,
+    meter: raw,
+    amount: raw,
+  };
 }

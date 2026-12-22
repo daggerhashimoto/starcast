@@ -13,6 +13,7 @@ import {
   invokeVaultSettleLeaseClaim,
   readVaultLeaseClaim,
 } from "./stellar";
+import { prepareJudgeDeposit } from "./payment";
 import { fetchAccountBalance, fundWithFriendbot } from "./wallet";
 
 export interface LeaseDispute
@@ -74,6 +75,7 @@ export async function disputeLeaseReply(params: {
       await fundWithFriendbot(worker.address, config);
     }
     status("Committing the selected trace and provider bond…");
+    await prepareJudgeDeposit({ config, signer: worker, stakeUnits: model.minStakeStroops, status });
     const { jobId, meta } = await invokeOpmlSubmitInference({
       config,
       worker: provider,

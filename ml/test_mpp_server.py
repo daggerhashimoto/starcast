@@ -245,6 +245,9 @@ def test_info_402_multiturn_and_fraud_proof(client: TestClient) -> None:
     assert info["num_layers"] == 48
     assert info["d_model"] == 2048
     assert info["ready"] is True and info["mock_mode"] is True
+    assert info["price_per_token_stroops"] == 10  # default 10 units of 1e-7 USDC = $1.00 per 1M tokens
+    with patch.dict(os.environ, {"MPP_PRICE_PER_TOKEN_STROOPS": "25"}):
+        assert client.get("/api/mpp/info").json()["price_per_token_stroops"] == 25
 
     # Real HTTP 402 Payment Required challenge
     r402 = client.post("/api/mpp/stream", json={"prompt": "Probe"})
@@ -541,7 +544,7 @@ def test_timeout_and_security_rejections(client: TestClient) -> None:
                 "channel_id": 702,
                 "voucher_seq": 1,
                 "cumulative_tokens": 8,
-                "cumulative_amount_stroops": 8000,
+                "cumulative_amount_stroops": 8 * srv._price_per_token_stroops(),
                 "trace_root_hex": "00" * 32,
                 "response_hash_hex": "00" * 32,
                 "client_sig_hex": bad_sig,
@@ -1115,7 +1118,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         payload = {
             "channel_id": ch_id,
             "client_ed25519_pk_hex": "cd" * 32,
-            "deposit_stroops": 8_000,
+            "deposit_stroops": 80,
             "max_new_tokens": 4,
             "messages": [{"role": "user", "content": "Race test"}],
         }
@@ -1136,7 +1139,7 @@ def test_concurrent_channel_admission_and_validation_fixes(client: TestClient) -
         ch = srv.MPP_CHANNELS[(921, "cd" * 32)]
         assert ch.cumulative_tokens_delivered == 4
 
-        # Round 2: existing channel with 4 tokens remaining in deposit (8,000 stroops / 1,000 stroops/tok)
+        # Round 2: existing channel with 4 tokens remaining in deposit (80 units / 10 units per token)
         codes2 = asyncio.run(race_streams(921))
         assert codes2.count(200) == 1, f"Existing-channel race admitted != 1 stream: {codes2}"
         assert codes2.count(409) == 3, f"Existing-channel race did not reject 3 contenders with 409: {codes2}"
@@ -1514,6 +1517,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=srv._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=20_000,
                 price_per_token_stroops=1000,
@@ -1555,6 +1559,7 @@ def test_live_mode_onchain_admission_strict_cadence_and_signed_topup(client: Tes
                 client="GCLIENT",
                 client_ed25519_pk_hex=pk.hex(),
                 provider=srv._provider_address(),
+                token=wire.DEFAULT_PAYMENT_TOKEN_ID,
                 model_slot=3,
                 deposit_stroops=35_000,
                 price_per_token_stroops=1000,
@@ -1813,6 +1818,7 @@ def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestCl
         client="GCLIENT",
         client_ed25519_pk_hex=pk.hex(),
         provider=srv._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
         model_slot=3,
         deposit_stroops=50_000,
         price_per_token_stroops=1000,
@@ -1835,6 +1841,80 @@ def test_v2_voucher_vector_domain_separation_and_tier_enforcement(client: TestCl
         raise AssertionError("Expected Tier A verifier to reject UnverifiedRelay channel")
     except wire.OnChainVerificationError as exc:
         assert exc.status_code == 400 and "tier" in exc.detail.lower()
+
+
+def test_channel_token_allowlist(client: TestClient) -> None:
+    """The gateway serves only channels whose deposit is in an accepted token (USDC by default)."""
+    import dataclasses
+
+    import mpp_wire as wire
+
+    _, pk = ed25519_keypair_from_seed(hashlib.sha256(b"starcast-token-check").digest())
+    xlm_sac = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+    usdc_record = wire.OnChainChannelRecord(
+        channel_id=990,
+        client="GCLIENT",
+        client_ed25519_pk_hex=pk.hex(),
+        provider=srv._provider_address(),
+        token=wire.DEFAULT_PAYMENT_TOKEN_ID,
+        model_slot=3,
+        deposit_stroops=50_000,
+        price_per_token_stroops=10,
+        status="Open",
+        expiry_ledger=9_999_999,
+        latest_ledger=1_000,
+    )
+
+    def verify(record: wire.OnChainChannelRecord) -> wire.OnChainChannelRecord:
+        verifier = wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: record)
+        return verifier.get_verified_channel(
+            channel_id=record.channel_id,
+            contract_id=srv._channel_contract_id(),
+            expected_provider=srv._provider_address(),
+            expected_client_pk_hex=pk.hex(),
+            min_price_per_token=10,
+            expected_model_slot=3,
+            expected_tier=wire.CHANNEL_TIER_OPML_VERIFIED,
+        )
+
+    def expect_token_rejection(record: wire.OnChainChannelRecord) -> None:
+        try:
+            verify(record)
+        except wire.OnChainVerificationError as exc:
+            assert exc.status_code == 400 and "does not accept" in exc.detail, exc.detail
+            return
+        raise AssertionError(f"Expected token {record.token!r} to be rejected")
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("MPP_ALLOWED_TOKENS", "VAULT_ALLOWED_TOKENS")}
+    with patch.dict(os.environ, clean_env, clear=True):
+        assert verify(usdc_record).token == wire.DEFAULT_PAYMENT_TOKEN_ID
+        expect_token_rejection(dataclasses.replace(usdc_record, token=xlm_sac))
+        expect_token_rejection(dataclasses.replace(usdc_record, token=""))
+        with patch.dict(os.environ, {"MPP_ALLOWED_TOKENS": f"{wire.DEFAULT_PAYMENT_TOKEN_ID},"}):
+            expect_token_rejection(dataclasses.replace(usdc_record, token=""))  # a trailing comma admits nothing
+        with patch.dict(os.environ, {"VAULT_ALLOWED_TOKENS": xlm_sac}):
+            assert verify(dataclasses.replace(usdc_record, token=xlm_sac)).token == xlm_sac
+            expect_token_rejection(usdc_record)
+
+        # Live admission over HTTP: a channel funded in another token never gets a stream.
+        wrong = dataclasses.replace(usdc_record, channel_id=991, token=xlm_sac)
+        with patch.object(srv.runtime, "channel_verifier", wire.SorobanChannelVerifier(fetch_fn=lambda _cid, _c: wrong)), patch.object(
+            srv.runtime, "mock_mode", False
+        ):
+            r = client.post(
+                "/api/mpp/stream",
+                json={"prompt": "Hi", "channel_id": 991, "client_ed25519_pk_hex": pk.hex(), "max_new_tokens": 4},
+            )
+        assert r.status_code == 400 and "does not accept" in r.text, r.text
+        assert (991, pk.hex()) not in srv.MPP_CHANNELS
+
+        # Clients learn the accepted token before they lock a deposit.
+        info = client.get("/api/mpp/info").json()
+        challenge = client.post("/api/mpp/stream", json={"prompt": "Unpaid"}).json()["mpp_challenge"]
+        for body in (info, challenge):
+            assert (body["token_contract_id"], body["asset_code"]) == (wire.DEFAULT_PAYMENT_TOKEN_ID, "USDC")
+        with patch.dict(os.environ, {"MPP_ALLOWED_TOKENS": xlm_sac}):
+            assert client.get("/api/mpp/info").json()["token_contract_id"] == xlm_sac
 
 
 def test_live_trace_tree_proofs_match_mock_tree(_: TestClient) -> None:
@@ -2012,6 +2092,51 @@ def test_vault_live_mode(_client: TestClient) -> None:
         run_gateway_live_scenario(srv, srv.MPP_CHANNEL_TIER)
 
 
+def test_host_serves_coordinator_only_with_router_key(_client: TestClient) -> None:
+    """The Router key alone decides it, at import time, so each case runs in its own process."""
+    import tempfile
+
+    import mpp_wire as wire
+
+    probe = (
+        "import json, colab_qwen30b_vllm_server as srv\n"
+        "from fastapi.testclient import TestClient\n"
+        "h = {'Origin': 'https://starcast.example'}\n"
+        "with TestClient(srv.app) as c:\n"
+        "    info = c.get('/api/vault/info', headers=h)\n"
+        "    lease = c.post('/api/vault/lease', json={'vault_id': 1, 'provider': srv._provider_address(), 'tier': 'opml_verified'})\n"
+        "    asked = 'content-type,x-vault-client-pk,x-vault-timestamp,x-vault-signature'\n"
+        "    preflight = c.options('/api/vault/lease', headers={**h, 'Access-Control-Request-Method': 'POST',\n"
+        "        'Access-Control-Request-Headers': asked})\n"
+        "    print(json.dumps([c.get('/api/mpp/info').status_code, info.status_code, info.json().get('lease_signer_pk_hex'),\n"
+        "        info.headers.get_list('access-control-allow-origin'), lease.status_code, preflight.status_code]))\n"
+    )
+    seed = bytes(range(32))
+    with tempfile.TemporaryDirectory() as folder:
+        env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("VAULT_", "MPP_", "STARCAST_"))},
+            "MPP_MOCK_MODE": "1",
+            "VAULT_MOCK_MODE": "1",
+            "MPP_CORS_ALLOW_ORIGINS": "https://starcast.example",
+            "STARCAST_VAULT_COORDINATOR_DB": f"{folder}/vault/coordinator.db",
+        }
+
+        def run(extra: Dict[str, str]) -> List[Any]:
+            out = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=pathlib.Path(__file__).parent, env={**env, **extra}, capture_output=True, text=True, timeout=60,
+            )
+            assert out.returncode == 0, out.stderr[-1500:]
+            return json.loads(out.stdout.strip().splitlines()[-1])
+
+        assert run({})[:2] == [200, 404]
+        # Served, signing with the given key, CORS from the host's own list, and still asking for a signed request.
+        signer = wire.ed25519_public_key(seed).hex()
+        assert run({"VAULT_LEASE_SIGNER_SECRET_HEX": seed.hex()}) == [
+            200, 200, signer, ["https://starcast.example"], 401, 200,
+        ]
+
+
 def test_vault_dispute_bundle(client: TestClient) -> None:
     """A Tier A turn paid from a vault lease can be disputed like any other."""
     import test_vault_coordinator as tv
@@ -2043,10 +2168,12 @@ def main() -> int:
         ("body_size_limit_bounded_registry_cors_and_sanitization", test_body_size_limit_bounded_registry_cors_and_sanitization),
         ("q31_no_int64_overflow_and_bs_vllm_ext_path_confinement", test_q31_no_int64_overflow_and_bs_vllm_ext_path_confinement),
         ("v2_voucher_vector_domain_separation_and_tier_enforcement", test_v2_voucher_vector_domain_separation_and_tier_enforcement),
+        ("channel_token_allowlist", test_channel_token_allowlist),
         ("live_trace_tree_proofs_match_mock_tree", test_live_trace_tree_proofs_match_mock_tree),
         ("slot4_multimodel_gateway_and_supervisor", test_slot4_multimodel_gateway_and_supervisor),
         ("vault_rolling_lease_across_chats", test_vault_rolling_lease_across_chats),
         ("vault_live_mode", test_vault_live_mode),
+        ("host_serves_coordinator_only_with_router_key", test_host_serves_coordinator_only_with_router_key),
         ("vault_dispute_bundle", test_vault_dispute_bundle),
     ]
     with TestClient(srv.app) as client:

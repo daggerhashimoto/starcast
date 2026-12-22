@@ -8,7 +8,7 @@ import {
   type MouseEvent,
   type RefObject,
 } from "react";
-import { amount, formatStroopsToXlm as xlm } from "../config/contracts";
+import { amount, formatUsdcMeter as usdc } from "../config/contracts";
 import { chatCost, chatTitle, type ChatController } from "../lib/useChats";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
@@ -85,7 +85,10 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
       <span className="sc-turn-cost">
-        {xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price))} XLM
+        {chat.money.meter(
+          receipt?.turn_amount_stroops ?? BigInt(tokens) * (payment?.price ?? chat.price),
+        )}{" "}
+        {chat.money.unit}
       </span>
       {receipt && (
         <>
@@ -101,8 +104,8 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
   );
 }
 
-function Balance({ value }: { value: bigint }) {
-  const digits = xlm(value);
+function Balance({ value, format = usdc }: { value: bigint; format?: (units: bigint) => string }) {
+  const digits = format(value);
   return (
     <span className="sc-balance">
       {Array.from(digits, (digit, index) => (
@@ -328,7 +331,7 @@ function Conversation({
                         <Icon name="disputedRow" size={18} />
                         <span>
                           {turn.dispute?.result
-                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} XLM is back in your vault.`
+                            ? `Mismatch proven. ${amount(turn.dispute.result.claimedAmount)} USDC is back in your vault.`
                             : `Test mismatch at layer ${turn.receipt.tampered_layer}, row ${turn.receipt.tampered_row}.`}
                         </span>
                         {(turn.payment ? !turn.dispute?.result : chat.open) && (
@@ -431,9 +434,9 @@ function VaultBar({ chat, nav }: { chat: ChatController; nav: Navigation }) {
       onClick={() => nav.show("vault")}
     >
       <Icon name="credits" size={18} />
-      <span className="sr-only">This chat cost {xlm(cost)} XLM · </span>
+      <span className="sr-only">This chat cost {usdc(cost)} USDC · </span>
       <span className="sc-bar-meter" aria-hidden="true">
-        <Balance value={cost} /> XLM
+        <Balance value={cost} /> USDC
       </span>
       <TierBadge tier={tier} />
     </button>
@@ -460,7 +463,7 @@ function ChannelActions({
         title={channel ? `Channel #${channel.channelId} · Payment details` : undefined}
         aria-label={
           chat.open && !missing && !chat.current.syncPending
-            ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
+            ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
             : undefined
         }
         aria-expanded={nav.panel === channelPanel}
@@ -492,7 +495,7 @@ function ChannelActions({
                 `${chat.total} tokens metered`
               ) : (
                 <>
-                  <Balance value={chat.remaining} /> XLM left
+                  <Balance value={chat.remaining} format={chat.money.meter} /> {chat.money.unit} left
                 </>
               )}
             </span>
@@ -502,7 +505,7 @@ function ChannelActions({
           "Opening channel"
         ) : (
           <span>
-            New deposit · {chat.current.depositInput} XLM <Icon name="down" size={12} />
+            New deposit · {chat.current.depositInput} USDC <Icon name="down" size={12} />
           </span>
         )}
       </button>
@@ -679,8 +682,8 @@ function Thread({
           <div className="sc-closed">
             <ChatError chat={chat} nav={nav} />
             <p>
-              This channel expired and was refunded ({xlm(expiredRefund.result.depositStroops)}{" "}
-              XLM).
+              This channel expired and was refunded ({chat.money.meter(expiredRefund.result.depositStroops)}{" "}
+              {chat.money.unit}).
             </p>
             <button className="sc-primary" disabled={chat.busy} onClick={nav.newChat}>
               New chat

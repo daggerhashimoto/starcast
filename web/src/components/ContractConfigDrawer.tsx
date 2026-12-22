@@ -3,6 +3,7 @@ import {
   DEFAULT_CONTRACT_CONFIG as defaults,
   isExternalProviderMode,
   isValidContractId,
+  isValidAssetCode,
   isValidEndpointUrl,
   isValidPublicKey,
   stellarLabContractUrl,
@@ -105,8 +106,7 @@ export function ContractConfigDrawer({
       }
       const value = String(next[key] ?? "").trim();
       if (key === "mppVaultId" || key === "vaultCoordinatorUrl") {
-        if (value) next[key] = value.replace(/\/+$/, "");
-        else delete next[key];
+        next[key] = value.replace(/\/+$/, ""); // empty turns the vault off
         continue;
       }
       if (
@@ -129,7 +129,7 @@ export function ContractConfigDrawer({
     const contractKeys = [
       "mppChannelId",
       "opmlJudgeId",
-      "nativeXlmSacId",
+      "tokenContractId",
       "engineId",
       "vaultId",
       "aiArbiterId",
@@ -139,6 +139,10 @@ export function ContractConfigDrawer({
         setProblem(`Invalid Stellar contract ID for ${key}. Expected a valid C... StrKey.`);
         return;
       }
+    }
+    if (!isValidAssetCode(next.assetCode) || !isValidPublicKey(next.assetIssuer)) {
+      setProblem("Enter the payment asset code (1 to 12 letters or digits) and its G... issuer.");
+      return;
     }
     if (next.mppVaultId && !isValidContractId(next.mppVaultId)) {
       setProblem("Invalid vault contract ID. Expected a valid C... StrKey.");
@@ -235,7 +239,9 @@ export function ContractConfigDrawer({
             With both set, one vault pays every compatible provider. Leave both empty to use a
             separate deposit for each chat.
           </p>
-          {field("nativeXlmSacId", "Native XLM asset contract", "contract")}
+          {field("tokenContractId", "Payment token contract (USDC)", "contract")}
+          {field("assetCode", "Payment asset code")}
+          {field("assetIssuer", "Payment asset issuer")}
           {field("opmlModelSlot", "Model slot", "number")}
           <div className="sc-field">
             <span>Provider payout mode</span>

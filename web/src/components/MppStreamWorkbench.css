@@ -480,6 +480,15 @@
   .is-home .sc-entry-tools:has(.has-precise-budget):has(.sc-effort-trigger) .sc-send {
     width: 122px;
   }
+  .is-home .has-precise-budget:has(.sc-deposit):has(.sc-effort-trigger) {
+    gap: 4px;
+  }
+}
+/* A short budget beside the relay status and a chosen effort also needs the icon's room. */
+@media (min-width: 901px) and (max-width: 1080px) {
+  .is-home .sc-options:has(.sc-deposit) .sc-effort-trigger > .sc-icon:first-child {
+    display: none;
+  }
 }
 @media (max-width: 480px), (min-width: 901px) and (max-width: 1230px) {
   .has-precise-budget small,

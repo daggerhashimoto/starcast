@@ -46,6 +46,7 @@ import {
   createSessionSigner,
   detectFreighter,
   fetchAccountBalance,
+  fetchPaymentBalance,
   fundWithFriendbot,
   getOrCreateSessionKeypair,
   getOrCreateVarialVoucherKeypair,
@@ -53,6 +54,7 @@ import {
   rotateSessionKeypair,
   verifyFreighterStatus,
 } from "./lib/wallet";
+import { ensurePaymentBalance, WALLET_USDC_TARGET } from "./lib/payment";
 import type {
   CartridgeProbeState,
   ContractConfig,
@@ -201,6 +203,8 @@ export function App() {
     address: null,
     funded: false,
     balanceXlm: null,
+    paymentUnits: null,
+    trustline: null,
     balanceStroops: null,
     networkMatch: true,
     freighterAvailable: false,
@@ -246,10 +250,16 @@ export function App() {
     setTxLog((prev) => [entry, ...prev].slice(0, 120));
   }, []);
 
-  const refreshBalanceForAddress = useCallback(async (address: string | null, rpcUrl: string) => {
+  const refreshBalanceForAddress = useCallback(async (address: string | null, cfg: ContractConfig) => {
     if (!address) return;
     try {
-      const bal = await fetchAccountBalance(address, rpcUrl);
+      const [bal, payment] = await Promise.all([
+        fetchAccountBalance(address, cfg.rpcUrl),
+        fetchPaymentBalance(address, cfg).then(
+          (units) => ({ units, read: true }),
+          () => ({ units: null, read: false }),
+        ),
+      ]);
       setWallet((prev) => {
         if (prev.address !== address) return prev;
         return {
@@ -257,6 +267,9 @@ export function App() {
           funded: bal.funded,
           balanceStroops: bal.balanceStroops,
           balanceXlm: bal.balanceXlm,
+          ...(payment.read
+            ? { paymentUnits: payment.units, trustline: payment.units !== null }
+            : {}),
         };
       });
     } catch {
@@ -270,7 +283,7 @@ export function App() {
     let active = true;
     const addr = sessionKeypairRef.current?.publicKey() ?? null;
     if (addr) {
-      refreshBalanceForAddress(addr, config.rpcUrl);
+      refreshBalanceForAddress(addr, config);
     }
     detectFreighter().then((avail) => {
       if (!active) return;
@@ -279,7 +292,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [walletsReady, config.rpcUrl, refreshBalanceForAddress]);
+  }, [walletsReady, config, refreshBalanceForAddress]);
 
   // A slow RPC must not delay the provider availability or price display.
   // Probe every configured provider endpoint in parallel so the model switcher shows live status per model.
@@ -623,6 +636,15 @@ export function App() {
 
     try {
       const bal = await fundWithFriendbot(addr, config);
+      // A wallet this app created also gets the USDC trustline and test USDC, in one transaction.
+      const setup = bal.funded
+        ? await ensurePaymentBalance({
+            config,
+            signer: createSessionSigner(kp),
+            minimumUnits: WALLET_USDC_TARGET,
+            targetUnits: WALLET_USDC_TARGET,
+          })
+        : null;
       setWallet((prev) => ({
         ...prev,
         mode: "session",
@@ -630,12 +652,14 @@ export function App() {
         funded: bal.funded,
         balanceStroops: bal.balanceStroops,
         balanceXlm: bal.balanceXlm,
+        ...(setup ? { paymentUnits: setup.balanceUnits, trustline: true } : {}),
         networkMatch: true,
         busy: false,
         error: bal.funded
           ? null
           : "Friendbot submitted, but balance is still propagating. Click refresh in 2s.",
       }));
+      if (setup?.txHash) void refreshBalanceForAddress(addr, config);
       return bal.funded;
     } catch (err) {
       setWallet((prev) => ({
@@ -645,7 +669,7 @@ export function App() {
       }));
       return false;
     }
-  }, [config]);
+  }, [config, refreshBalanceForAddress]);
 
   const handleConnectFreighter = useCallback(async () => {
     setWallet((prev) => ({
@@ -655,12 +679,17 @@ export function App() {
       funded: false,
       balanceStroops: null,
       balanceXlm: null,
+      paymentUnits: null,
+      trustline: null,
       busy: true,
       error: null,
     }));
     try {
       const res = await connectFreighter(config.networkPassphrase);
-      const bal = await fetchAccountBalance(res.address, config.rpcUrl);
+      const [bal, payment] = await Promise.all([
+        fetchAccountBalance(res.address, config.rpcUrl),
+        fetchPaymentBalance(res.address, config).catch(() => undefined),
+      ]);
       setWallet((prev) => ({
         ...prev,
         mode: "freighter",
@@ -668,6 +697,7 @@ export function App() {
         funded: bal.funded,
         balanceStroops: bal.balanceStroops,
         balanceXlm: bal.balanceXlm,
+        ...(payment !== undefined ? { paymentUnits: payment, trustline: payment !== null } : {}),
         networkMatch: res.networkMatch,
         freighterAvailable: true,
         freighterNetwork: res.network,
@@ -683,12 +713,14 @@ export function App() {
         address: null,
         funded: false,
         balanceXlm: null,
+        paymentUnits: null,
+        trustline: null,
         balanceStroops: null,
         busy: false,
         error: err instanceof Error ? err.message : String(err),
       }));
     }
-  }, [config.networkPassphrase, config.rpcUrl]);
+  }, [config]);
 
   const handleSwitchWalletMode = useCallback(
     (mode: WalletMode) => {
@@ -702,11 +734,13 @@ export function App() {
           address: addr,
           funded: false,
           balanceXlm: null,
+          paymentUnits: null,
+          trustline: null,
           balanceStroops: null,
           networkMatch: true,
           error: null,
         }));
-        refreshBalanceForAddress(addr, config.rpcUrl);
+        refreshBalanceForAddress(addr, config);
       } else {
         setWallet((prev) => ({
           ...prev,
@@ -715,12 +749,14 @@ export function App() {
           networkMatch: true,
           funded: false,
           balanceXlm: null,
+          paymentUnits: null,
+          trustline: null,
           balanceStroops: null,
           error: null,
         }));
       }
     },
-    [config.rpcUrl, refreshBalanceForAddress],
+    [config, refreshBalanceForAddress],
   );
 
   const handleRotateSessionWallet = useCallback(async () => {
@@ -734,6 +770,8 @@ export function App() {
       address: addr,
       funded: false,
       balanceXlm: null,
+      paymentUnits: null,
+      trustline: null,
       balanceStroops: null,
       networkMatch: true,
       error: null,
@@ -813,6 +851,36 @@ export function App() {
       return createSessionSigner(kp);
     },
     [config, wallet.address, wallet.funded, wallet.mode, wallet.networkMatch],
+  );
+
+  /**
+   * "Get test USDC": swap the wallet's test XLM for what it needs, in the same single transaction
+   * the app uses for its own wallets. A connected wallet shows the transaction for approval first.
+   */
+  const handleGetTestUsdc = useCallback(
+    async (neededUnits: bigint, status: (msg: string) => void = () => {}) => {
+      const signer = await getSignerOrAutoFund(status);
+      status(
+        signer.mode === "freighter"
+          ? `Approve the ${config.assetCode} swap in Varial (Freighter)…`
+          : `Buying test ${config.assetCode}…`,
+      );
+      const units = neededUnits > 0n ? neededUnits : WALLET_USDC_TARGET;
+      const setup = await ensurePaymentBalance({
+        config,
+        signer,
+        minimumUnits: units,
+        targetUnits: units,
+        status,
+      });
+      setWallet((prev) =>
+        prev.address === signer.address
+          ? { ...prev, paymentUnits: setup.balanceUnits, trustline: true }
+          : prev,
+      );
+      void refreshBalanceForAddress(signer.address, config);
+    },
+    [config, getSignerOrAutoFund, refreshBalanceForAddress],
   );
 
   const handleSaveConfig = (next: ContractConfig) => {
@@ -905,7 +973,7 @@ export function App() {
     runOpmlProbe(configRef.current, archive);
   }, [archive, runMppProbe, runOpmlProbe]);
 
-  const refreshBalance = () => refreshBalanceForAddress(wallet.address, config.rpcUrl);
+  const refreshBalance = () => refreshBalanceForAddress(wallet.address, config);
   const chat = useChats({
     config,
     urlOverrides,
@@ -928,10 +996,12 @@ export function App() {
           mode: buyer.mode,
           address: buyer.address,
           balanceXlm: null,
+          paymentUnits: null,
+          trustline: null,
           balanceStroops: null,
           networkMatch: false,
         }));
-        void refreshBalanceForAddress(buyer.address, configRef.current.rpcUrl);
+        void refreshBalanceForAddress(buyer.address, configRef.current);
         void verifyFreighterStatus(buyer.address, configRef.current.networkPassphrase).then(
           (status) => {
             setWallet((prev) => {
@@ -956,6 +1026,7 @@ export function App() {
       }
     },
     onBalanceRefresh: refreshBalance,
+    onGetTestUsdc: handleGetTestUsdc,
     onLogTx: appendTxLog,
     onReprobeAll: handleReprobeAll,
     onSettlement: () => {
@@ -1248,12 +1319,14 @@ export function App() {
               onFundSessionWallet={handleFundSessionWallet}
               onConnectFreighter={handleConnectFreighter}
               onRefreshBalance={refreshBalance}
+              onGetTestUsdc={() => handleGetTestUsdc(WALLET_USDC_TARGET)}
               onRotate={handleRotateSessionWallet}
             />
           ) : panel === "activity" ? (
             <TxLogDrawer
               entries={txLog}
               chats={chat.chats}
+              config={config}
               onClose={() => setPanel(null)}
               onClear={() => {
                 chat.clearActivity();

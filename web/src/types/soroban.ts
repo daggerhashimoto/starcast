@@ -4,8 +4,13 @@ export interface WalletState {
   mode: WalletMode;
   address: string | null;
   funded: boolean;
+  /** XLM, which pays network fees. */
   balanceXlm: string | null;
   balanceStroops: bigint | null;
+  /** The payment token (USDC) in units of 1e-7. Null with no trustline or before the first read. */
+  paymentUnits: bigint | null;
+  /** False when the wallet has no trustline to the payment token; null before the first read. */
+  trustline: boolean | null;
   networkMatch: boolean;
   freighterAvailable: boolean;
   freighterNetwork: string | null;
@@ -24,7 +29,11 @@ export interface ContractConfig {
   networkPassphrase: string;
   friendbotUrl: string;
   mppChannelId: string;
-  nativeXlmSacId: string;
+  /** Stellar Asset Contract of the payment token (USDC). Deposits, stakes and bonds use it. */
+  tokenContractId: string;
+  /** The classic asset behind `tokenContractId`, for trustlines and the Testnet swap. */
+  assetCode: string;
+  assetIssuer: string;
   providerAddress: string;
   providerMode?: "demo" | "external";
   deepseekWeightsRoot: string;
@@ -73,7 +82,7 @@ export interface TransferReceipt {
   sender: string;
   recipient: string;
   amountStroops: bigint;
-  amountXlm: string;
+  amountUsdc: string;
   memoText: string;
   classId: BitGuardClassId;
   label: "SAFE" | "SPAM" | "PHISHING";
@@ -207,7 +216,7 @@ export interface MppStreamChannelRecord {
   modelSlot: number;
   tier?: ChannelTier;
   depositStroops: bigint;
-  depositXlm: string;
+  depositUsdc: string;
   pricePerTokenStroops: bigint;
   challengeWindowLedgers: number;
   expiryLedger: number;
@@ -215,7 +224,7 @@ export interface MppStreamChannelRecord {
   status: MppChannelStatus;
   claimedTokens: bigint;
   claimedAmountStroops: bigint;
-  claimedAmountXlm: string;
+  claimedAmountUsdc: string;
   voucherSeq: bigint;
   opmlJobId: bigint;
   closeInitiatedLedger: number;
@@ -257,8 +266,10 @@ export interface MppInfoResponse {
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
   supports_prompt_caching?: boolean;
-  xlm_usd_rate?: number;
   models?: MppRelayModelInfo[];
+  /** The token this host charges in. Missing on hosts from before the move to USDC. */
+  token_contract_id?: string;
+  asset_code?: string;
   provider_address: string;
   channel_contract_id: string;
   opml_judge_id: string;
@@ -286,6 +297,8 @@ export interface MppInfoResponse {
 export interface Mpp402Challenge {
   protocol: string;
   channel_contract_id: string;
+  token_contract_id?: string;
+  asset_code?: string;
   opml_judge_id: string;
   provider_address: string;
   model_slot: number;
@@ -578,7 +591,7 @@ export interface OpmlModelConfig {
   quantScheme: number;
   modelWeightsRootHex: string;
   minStakeStroops: bigint;
-  minStakeXlm: string;
+  minStakeUsdc: string;
   admin?: string;
 }
 
@@ -592,7 +605,7 @@ export interface OpmlJob {
   responseHashHex: string;
   traceRootHex: string;
   stakeStroops: bigint;
-  stakeXlm: string;
+  stakeUsdc: string;
   status: OpmlJobStatus;
   createdLedger: number;
 }
@@ -610,7 +623,7 @@ export interface EscrowRecord {
   beneficiary: string;
   modelSlot: number;
   amountStroops: bigint;
-  amountXlm: string;
+  amountUsdc: string;
   rubricHashHex: string;
   status: EscrowStatus;
   jobId: bigint;
@@ -643,7 +656,7 @@ export interface OpmlFraudVerdict {
   computedYQ10: number;
   fraudProven: boolean;
   slashedStakeStroops: bigint;
-  slashedStakeXlm: string;
+  slashedStakeUsdc: string;
 }
 
 export interface BisectRoundLog {

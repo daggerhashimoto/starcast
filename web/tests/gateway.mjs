@@ -4,6 +4,10 @@ import { createServer } from "vite";
 import { answer, Refusal, vaultFixture } from "./vault.mjs";
 
 const hash = (text) => createHash("sha256").update(text).digest("hex");
+/** Circle's Testnet USDC contract, which the app pays in by default. */
+export const USDC_TOKEN = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+/** The native XLM contract that hosts from before the move to USDC charged in. */
+export const XLM_TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 export const SLOT_3_MODEL = {
@@ -101,8 +105,12 @@ export async function launchTestServer() {
       networkPassphrase: undefined,
       networkIdHexOverride: undefined,
       providerAddress: undefined,
+      // A live host checks deposits on chain; a simulated one takes any channel.
+      live: false,
       bedrockUnilateralV2: false,
       price: 1000,
+      // The token hosts advertise; null leaves `token_contract_id` out, like an older host.
+      token: USDC_TOKEN,
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
@@ -202,6 +210,7 @@ export async function launchTestServer() {
     const passphrase = state.networkPassphrase ?? config.networkPassphrase;
     const networkIdHex = state.networkIdHexOverride ?? hash(passphrase);
     return {
+      ...(state.token !== null ? { token_contract_id: state.token, asset_code: "USDC" } : {}),
       ...(activeVersion !== undefined
         ? {
             voucher_version: activeVersion,
@@ -265,7 +274,7 @@ export async function launchTestServer() {
     if (path === "/api/mpp/info")
       return json({
         ready: true,
-        mock_mode: true,
+        mock_mode: !state.live,
         price_per_token_stroops: infoPrice,
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),

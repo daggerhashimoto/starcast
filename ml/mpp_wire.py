@@ -42,14 +42,45 @@ MPP_STATUS_MAX_SKEW_SEC = 300
 RESPONSE_V2_DOMAIN_TAG = b"\xffSTARCAST_RESP_V2\x00"
 
 DEFAULT_PROVIDER_ADDRESS = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
-DEFAULT_OPML_JUDGE_V2_ID = "CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2"
-DEFAULT_MPP_CHANNEL_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
+DEFAULT_OPML_JUDGE_V2_ID = "CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD"
+DEFAULT_MPP_CHANNEL_ID = "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ"
 DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org"
 DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015"
 DEFAULT_VOUCHER_VERSION = 2
 
 CHANNEL_TIER_OPML_VERIFIED = "opml_verified"
 CHANNEL_TIER_UNVERIFIED_RELAY = "unverified_relay"
+
+# Payments, stakes and bonds settle in Circle's USDC. XLM pays only network fees and reserves.
+# Amounts named `*_stroops` on the wire are 1e-7 of the token (USDC has 7 decimals, like XLM).
+DEFAULT_PAYMENT_TOKEN_ID = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA"  # Testnet USDC SAC
+DEFAULT_PAYMENT_ASSET_CODE = "USDC"
+DEFAULT_PAYMENT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"  # Circle Testnet
+
+
+def configured_allowed_tokens() -> List[str]:
+    """Token contracts this host accepts in a channel or vault, primary first.
+
+    Reads `MPP_ALLOWED_TOKENS`, then `VAULT_ALLOWED_TOKENS` (older name), then the USDC default.
+    Empty entries are dropped so a stray comma can never admit a record without a token.
+    """
+    for env_key in ("MPP_ALLOWED_TOKENS", "VAULT_ALLOWED_TOKENS"):
+        tokens = [t.strip() for t in os.environ.get(env_key, "").split(",") if t.strip()]
+        if tokens:
+            return tokens
+    return [DEFAULT_PAYMENT_TOKEN_ID]
+
+
+def is_allowed_token(token: Optional[str]) -> bool:
+    return bool(token) and token in configured_allowed_tokens()
+
+
+def payment_token_info_fields() -> Dict[str, Any]:
+    """What `/api/mpp/info`, 402 challenges and the Coordinator advertise, so clients can refuse a mismatch."""
+    return {
+        "token_contract_id": configured_allowed_tokens()[0],
+        "asset_code": os.environ.get("MPP_ASSET_CODE", "").strip() or DEFAULT_PAYMENT_ASSET_CODE,
+    }
 
 
 def configured_voucher_version() -> int:
@@ -943,6 +974,7 @@ class OnChainChannelRecord:
     client: str
     client_ed25519_pk_hex: str
     provider: str
+    token: str  # token contract the deposit is held in; no default so no record skips the check
     model_slot: int
     deposit_stroops: int
     price_per_token_stroops: int
@@ -983,12 +1015,17 @@ def decode_stream_channel_xdr(entry_xdr_b64: str, latest_ledger: int = 0) -> OnC
 
     # Backward-compatible decode: v1 deployed channels lack `tier` -> default OpmlVerified.
     tier_str = normalize_channel_tier(val.get("tier"))
+    # Every channel version stores `token`; a record without one is malformed, so fail closed.
+    token = val.get("token")
+    if not isinstance(token, str) or not token:
+        raise ValueError("StreamChannel record has no token address")
 
     return OnChainChannelRecord(
         channel_id=int(val["channel_id"]),
         client=str(val["client"]),
         client_ed25519_pk_hex=pk_hex,
         provider=str(val["provider"]),
+        token=token,
         model_slot=int(val["model_slot"]),
         deposit_stroops=int(val["deposit"]),
         price_per_token_stroops=int(val["price_per_token"]),
@@ -1119,6 +1156,12 @@ class SorobanChannelVerifier:
             raise OnChainVerificationError(
                 401, f"client_ed25519_pk_hex does not match on-chain channel #{channel_id}."
             )
+        if not is_allowed_token(record.token):
+            raise OnChainVerificationError(
+                400,
+                f"On-chain channel #{channel_id} holds token {record.token or '(none)'}, "
+                f"which this gateway does not accept (accepts {', '.join(configured_allowed_tokens())}).",
+            )
         if expected_model_slot is not None and record.model_slot != expected_model_slot:
             raise OnChainVerificationError(
                 400,
@@ -1165,7 +1208,6 @@ VAULT_RELEASE_DOMAIN_TAG = b"STARCAST_VLT_RL1"
 VAULT_AUTH_DOMAIN = "STARCAST_VLT_AUTH1"
 VAULT_AUTH_MAX_SKEW_SEC = 300
 
-DEFAULT_VAULT_TOKEN_ID = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"  # native XLM SAC
 MOCK_VAULT_CONTRACT_ID = "CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH"
 # Published test key: mock gateways sign releases with it, and only a mock Coordinator accepts it.
 MOCK_PROVIDER_RELEASE_SEED = hashlib.sha256(b"starcast-vault-mock-provider-release").digest()
@@ -1670,8 +1712,7 @@ def check_vault_spendable(vault: OnChainVaultRecord, *, client_pk_hex: str, prov
     check_vault_active(vault)
     if provider == vault.client:
         raise VaultError(400, "self_lease_not_allowed", "A vault cannot lease to its own client address.")
-    allowed = os.environ.get("VAULT_ALLOWED_TOKENS", "").strip() or DEFAULT_VAULT_TOKEN_ID
-    if vault.token not in [t.strip() for t in allowed.split(",")]:
+    if not is_allowed_token(vault.token):
         raise VaultError(400, "vault_token_not_allowed", "This vault holds a token that hosts do not accept.")
     max_window = int(
         os.environ.get("VAULT_MAX_CHALLENGE_WINDOW_LEDGERS", "").strip() or DEFAULT_MAX_CHALLENGE_WINDOW_LEDGERS

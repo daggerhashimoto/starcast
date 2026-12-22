@@ -1,6 +1,6 @@
 import { useRef } from "react";
-import { channelBalance, hasOpenChannel, type ChatController } from "../../lib/useChats";
-import { amount, Composer, quickPrompts } from "./Composer";
+import { hasOpenChannel, openBalances, type ChatController } from "../../lib/useChats";
+import { Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
 import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
@@ -73,7 +73,7 @@ export function Home({
                     {open.length === 1 && open[0].channel
                       ? `${describeOnChainModel(open[0].channel.model).shortName} · `
                       : ""}
-                    {amount(open.reduce((sum, c) => sum + channelBalance(c), 0n))} XLM left in this
+                    {openBalances(open, chat.appConfig)} left in this
                     tab
                   </p>
                 </div>

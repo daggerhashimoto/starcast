@@ -9,19 +9,21 @@
  *     `worker_commit_mid`, `challenger_select_half`, `resolve_single_row_fraud`, `get_job`,
  *     `get_challenger_rewards`)
  *   - `contracts/mpp-vault` through `StellarVaultClient` (unified multi-host payment vault)
- *   - Native XLM SAC (`balance`)
+ *   - The payment token's SAC (`balance`; Testnet USDC by default) and the classic wallet setup
+ *     (USDC trustline plus a swap from test XLM) for wallets the CLI creates
  */
 
 import {
   Account,
   Address,
-  BASE_FEE,
+  Asset,
   Contract,
   Keypair,
   Operation,
   ScInt,
   StrKey,
   TransactionBuilder,
+  type Transaction,
   authorizeEntry,
   nativeToScVal,
   rpc,
@@ -29,10 +31,15 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import {
+  MAX_FEE_PER_OPERATION,
   TESTNET_DEFAULTS,
+  UNITS_PER_USDC,
   createNetworkConfig,
+  formatUsdc,
+  formatUsdcUnits,
   type StellarNetworkConfig,
 } from "./config.js";
+import { PaymentTokenError } from "./mpp.js";
 import { bytesToHex, hexToBytes } from "./voucher.js";
 
 const CHANNEL_ERROR_NAMES: Record<number, string> = {
@@ -67,6 +74,8 @@ const CHANNEL_ERROR_NAMES: Record<number, string> = {
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
   31: "JobWindowTooShort",
+  32: "NoUnpaidPayout",
+  33: "TokenTransferFailed",
 };
 
 const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
@@ -155,7 +164,7 @@ const CONTRACT_ERROR_NAMES: Record<ContractLabel, Readonly<Record<number, string
   "mpp-stream-channel": CHANNEL_ERROR_NAMES,
   "opml-judge": OPML_JUDGE_ERROR_NAMES,
   "mpp-vault": VAULT_ERROR_NAMES,
-  token: {},
+  token: { 13: "TrustlineMissing" },
 };
 
 export type ChannelStatusName =
@@ -356,6 +365,95 @@ export class SorobanCallError extends Error {
     this.txHash = params.txHash ?? null;
     this.outcome = params.outcome ?? (params.txHash ? "unknown" : "rejected");
     this.submittedTx = params.submittedTx ?? null;
+  }
+}
+
+/**
+ * `replaces` is the hash of an earlier transaction of the same call that the ledger confirmed as
+ * failed. It is set only when the call is sent again, so a saved record can move to the new hash.
+ */
+export type SubmittedCallback = (
+  txHash: string,
+  meta?: SubmittedTxInfo,
+  replaces?: string,
+) => void;
+
+// ---------------------------------------------------------------------------
+// Sending again after another buyer took the same number
+// ---------------------------------------------------------------------------
+
+/**
+ * How often one call is sent, counting the first time.
+ *
+ * Channel, vault and job numbers come from a counter, and a transaction may only write the number
+ * it was simulated with. So at most one waiting open lands per 5-second ledger, and 10 buyers need
+ * at least 10 ledgers. Waits that spread the losers over more and more ledgers get 10 simultaneous
+ * buyers through in about 3 tries each (a simulation gave fewer than 1 in 1,000 giving up), while
+ * two or three buyers are done within a few ledgers.
+ */
+export const MAX_SENDS = 6;
+
+/** A random wait before resend number `resend` (1 = first): 1 second up to 10, 20, 30, 40, 50. */
+export function resendDelayMs(resend: number, random: () => number = Math.random): number {
+  return 1_000 + Math.floor(random() * (resend * 10_000 - 1_000));
+}
+
+const OPEN_METHODS = new Set(["open_channel", "open_relay_channel", "open_vault"]);
+
+/**
+ * Whether a transaction the ledger confirmed as failed stopped because it touched a key outside
+ * its simulated footprint. Nothing it did was kept, so the call can be simulated and sent again.
+ */
+export function failedOutsideFootprint(res: rpc.Api.GetFailedTransactionResponse): boolean {
+  try {
+    const { result } = res.resultXdr;
+    const trapped =
+      result.type === "txFailed" &&
+      result.results.some(
+        (op) =>
+          op.type === "opInner" &&
+          op.tr.type === "invokeHostFunction" &&
+          op.tr.invokeHostFunctionResult.type === "invokeHostFunctionTrapped",
+      );
+    if (!trapped) return false;
+    const meta = res.resultMetaXdr as xdr.TransactionMeta | undefined;
+    const events = [
+      ...(res.diagnosticEventsXdr ?? []),
+      ...(meta?.type === "v4" ? meta.value.diagnosticEvents : []),
+      ...(meta?.type === "v3" ? (meta.value.sorobanMeta?.diagnosticEvents ?? []) : []),
+    ];
+    return events.some(({ event }) => {
+      const { topics, data } = event.body.v0;
+      return (
+        topics.some(
+          (t) =>
+            t.type === "scvError" &&
+            t.error.type === "sceStorage" &&
+            t.error.code.name === "scecExceededLimit",
+        ) &&
+        (data.type === "scvVec" ? (data.vec ?? []) : [data]).some(
+          (v) => v.type === "scvString" && String(v.str).includes("outside of the footprint"),
+        )
+      );
+    });
+  } catch {
+    // Without a readable reason this is an ordinary failure.
+    return false;
+  }
+}
+
+/** Confirmed on the ledger as failed by `failedOutsideFootprint`. The only error that is retried. */
+class FootprintConflictError extends SorobanCallError {
+  constructor(
+    contractLabel: string,
+    readonly failedTx: SubmittedTxInfo,
+  ) {
+    super({
+      message: `Transaction ${failedTx.txHash} failed: another transaction took the same number first.`,
+      contractLabel,
+      txHash: failedTx.txHash,
+      outcome: "failed",
+    });
   }
 }
 
@@ -587,10 +685,134 @@ function decodeContractError(
 }
 
 // ---------------------------------------------------------------------------
+// Payment token (USDC) wallet setup
+// ---------------------------------------------------------------------------
+
+/** A Stellar Asset Contract answers `balance` with this error when the account has no trustline. */
+export const TRUSTLINE_MISSING_CODE = 13;
+
+/**
+ * The classic asset behind the configured payment token. Throws when the asset's contract on this
+ * network is not `config.tokenContractId`, so a wallet never buys or trusts the wrong asset.
+ */
+export function paymentAsset(
+  config: Pick<StellarNetworkConfig, "tokenContractId" | "assetCode" | "assetIssuer" | "networkPassphrase">,
+): Asset {
+  let asset: Asset;
+  try {
+    asset = new Asset(config.assetCode, config.assetIssuer);
+  } catch (err) {
+    throw new Error(
+      `Invalid payment asset ${config.assetCode}:${config.assetIssuer} (${err instanceof Error ? err.message : String(err)}). Set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER.`,
+    );
+  }
+  const derived = asset.contractId(config.networkPassphrase);
+  if (derived !== config.tokenContractId) {
+    throw new Error(
+      `Payment token ${config.tokenContractId} is not the contract of ${config.assetCode}:${config.assetIssuer} on this network (that is ${derived}). Set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER to the token's asset.`,
+    );
+  }
+  return asset;
+}
+
+/**
+ * One classic transaction that sets a wallet up to pay: `changeTrust` (only when the trustline is
+ * missing), then `pathPaymentStrictReceive` from the wallet to itself that buys exactly `buyUnits`
+ * of the asset with native XLM, spending at most `maxXlmPerUnit` XLM per unit. The fee limit covers
+ * every operation.
+ */
+export function buildPaymentSetupTx(params: {
+  source: Account;
+  networkPassphrase: string;
+  asset: Asset;
+  addTrustline: boolean;
+  buyUnits: bigint;
+  maxXlmPerUnit: number;
+}): Transaction {
+  if (!Number.isInteger(params.maxXlmPerUnit) || params.maxXlmPerUnit < 1) {
+    throw new Error(`maxXlmPerUnit must be a positive integer, got ${params.maxXlmPerUnit}.`);
+  }
+  const builder = new TransactionBuilder(params.source, {
+    fee: MAX_FEE_PER_OPERATION,
+    networkPassphrase: params.networkPassphrase,
+  });
+  if (params.addTrustline) {
+    builder.addOperation(Operation.changeTrust({ asset: params.asset }));
+  }
+  if (params.buyUnits > 0n) {
+    builder.addOperation(
+      Operation.pathPaymentStrictReceive({
+        sendAsset: Asset.native(),
+        sendMax: formatUsdcUnits(params.buyUnits * BigInt(params.maxXlmPerUnit)),
+        destination: params.source.accountId(),
+        destAsset: params.asset,
+        destAmount: formatUsdcUnits(params.buyUnits),
+        path: [],
+      }),
+    );
+  }
+  return builder.setTimeout(60).build();
+}
+
+/** Why a classic transaction failed, e.g. `txFailed: pathPaymentStrictReceiveOverSendmax`. */
+export function describeTransactionResult(result: xdr.TransactionResult): string {
+  const r = result.result;
+  if (r.type !== "txFailed") return r.type;
+  const ops = r.results.map((op) => {
+    if (op.type !== "opInner") return op.type;
+    const tr = op.tr;
+    if (tr.type === "changeTrust") return tr.changeTrustResult.type;
+    if (tr.type === "pathPaymentStrictReceive") return tr.pathPaymentStrictReceiveResult.type;
+    return tr.type;
+  });
+  return `txFailed: ${ops.join(", ")}`;
+}
+
+export type PaymentBalanceErrorCode = "trustline_missing" | "insufficient_balance";
+
+/** A wallet cannot pay what it is about to lock. Nothing was sent. */
+export class PaymentBalanceError extends Error {
+  readonly code: PaymentBalanceErrorCode;
+  readonly address: string;
+  readonly neededUnits: bigint;
+  /** Null when the wallet has no trustline. */
+  readonly balanceUnits: bigint | null;
+
+  constructor(params: {
+    address: string;
+    neededUnits: bigint;
+    balanceUnits: bigint | null;
+    purpose: string;
+    assetCode: string;
+    assetIssuer: string;
+  }) {
+    const { address, neededUnits, balanceUnits, purpose, assetCode, assetIssuer } = params;
+    const howTo = `On Testnet, swap test XLM for ${assetCode} on the Stellar DEX or use Circle's faucet (https://faucet.circle.com). Nothing was deposited.`;
+    super(
+      balanceUnits === null
+        ? `Wallet ${address} has no ${assetCode} trustline. ${purpose} needs ${formatUsdc(neededUnits)}. Add a trustline to ${assetCode} (issuer ${assetIssuer}) and get at least ${formatUsdc(neededUnits)}. ${howTo}`
+        : `Wallet ${address} holds ${formatUsdc(balanceUnits)}, but ${purpose.charAt(0).toLowerCase()}${purpose.slice(1)} needs ${formatUsdc(neededUnits)}. Get at least ${formatUsdc(neededUnits - balanceUnits)} more. ${howTo}`,
+    );
+    this.name = "PaymentBalanceError";
+    this.code = balanceUnits === null ? "trustline_missing" : "insufficient_balance";
+    this.address = address;
+    this.neededUnits = neededUnits;
+    this.balanceUnits = balanceUnits;
+  }
+}
+
+export interface PaymentSetupResult {
+  balanceUnits: bigint;
+  boughtUnits: bigint;
+  addedTrustline: boolean;
+  txHash: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // Friendbot & Ephemeral Testnet Wallet Helpers
 // ---------------------------------------------------------------------------
 
-/** Fund a Stellar Testnet public key with 10,000 test XLM via Friendbot. */
+/** Fund a Stellar Testnet public key with 10,000 test XLM (for fees and the USDC swap) via Friendbot. */
 export async function fundWithFriendbot(
   publicKey: string,
   friendbotUrl: string = TESTNET_DEFAULTS.friendbotUrl,
@@ -643,6 +865,19 @@ export async function resolveOrCreateWallet(
 // Soroban Protocol 30 ("Bell") Client
 // ---------------------------------------------------------------------------
 
+interface ExecuteCallParams<T> {
+  contractLabel: ContractLabel;
+  contractId: string;
+  method: string;
+  args: xdr.ScVal[];
+  signer: Keypair;
+  additionalSigners?: Keypair[];
+  onSubmitted?: SubmittedCallback;
+  /** Told why, each time the call is about to be sent again. */
+  onResend?: (message: string) => void;
+  parser: (nativeVal: unknown) => T;
+}
+
 export class StellarMppClient {
   readonly config: StellarNetworkConfig;
   readonly server: rpc.Server;
@@ -666,7 +901,7 @@ export class StellarMppClient {
       "0",
     );
     const tx = new TransactionBuilder(simSource, {
-      fee: BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: this.config.networkPassphrase,
     })
       .addOperation(contract.call(params.method, ...params.args))
@@ -687,16 +922,69 @@ export class StellarMppClient {
     return params.parser(nativeVal);
   }
 
-  protected async executeCall<T>(params: {
-    contractLabel: ContractLabel;
-    contractId: string;
-    method: string;
-    args: xdr.ScVal[];
-    signer: Keypair;
-    additionalSigners?: Keypair[];
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
-    parser: (nativeVal: unknown) => T;
-  }): Promise<TxResult<T>> {
+  /** Wait before resend number `resend`. */
+  protected async waitBeforeResend(resend: number): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, resendDelayMs(resend)));
+  }
+
+  /**
+   * Simulate, sign and send one contract call. It is sent again only after the ledger confirmed
+   * that it failed because another transaction took its number (`failedOutsideFootprint`). Any
+   * unknown outcome is thrown as is: that transaction may still land and lock a deposit.
+   */
+  protected async executeCall<T>(params: ExecuteCallParams<T>): Promise<TxResult<T>> {
+    const opening = OPEN_METHODS.has(params.method);
+    let failedTx: SubmittedTxInfo | undefined;
+    for (let send = 1; ; send++) {
+      let handedOver = false;
+      try {
+        return await this.sendCallOnce(
+          {
+            ...params,
+            onSubmitted: (txHash, meta) => {
+              // Only the call before the broadcast replaces the failed transaction. A later one
+              // corrects the hash of a transaction that is already out.
+              const replaces = handedOver ? undefined : failedTx?.txHash;
+              handedOver = true;
+              params.onSubmitted?.(txHash, meta, replaces);
+            },
+          },
+          failedTx,
+        );
+      } catch (err) {
+        if (!(err instanceof FootprintConflictError)) {
+          if (!failedTx || handedOver || err instanceof SorobanCallError) throw err;
+          // The last transaction failed on the ledger and the next was never sent.
+          throw new SorobanCallError({
+            message: `${params.contractLabel}::${params.method} could not be sent again (${err instanceof Error ? err.message : String(err)}). ${opening ? "Nothing was deposited." : "Nothing changed on the ledger."}`,
+            contractLabel: params.contractLabel,
+            txHash: failedTx.txHash,
+            outcome: "failed",
+          });
+        }
+        failedTx = err.failedTx;
+        if (send === MAX_SENDS) {
+          throw new SorobanCallError({
+            message: opening
+              ? "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute."
+              : `Many transactions are arriving at once, and others got in first each time. ${params.contractLabel}::${params.method} changed nothing on the ledger. Try again in a minute.`,
+            contractLabel: params.contractLabel,
+            txHash: failedTx.txHash,
+            outcome: "failed",
+          });
+        }
+        params.onResend?.(
+          `${opening ? "Another buyer opened at the same moment, so nothing was deposited." : "Another transaction got in first, so nothing changed on the ledger."} Trying again (${send + 1} of ${MAX_SENDS})...`,
+        );
+        await this.waitBeforeResend(send);
+      }
+    }
+  }
+
+  private async sendCallOnce<T>(
+    params: ExecuteCallParams<T>,
+    failedTx?: SubmittedTxInfo,
+  ): Promise<TxResult<T>> {
     const contract = new Contract(params.contractId);
     const sourceAddress = params.signer.publicKey();
 
@@ -709,10 +997,14 @@ export class StellarMppClient {
         contractLabel: params.contractLabel,
       });
     }
+    // The failed transaction used up its sequence number, even if this RPC node has not seen it yet.
+    if (failedTx?.sequence && BigInt(sourceAccount.sequenceNumber()) < BigInt(failedTx.sequence)) {
+      sourceAccount = new Account(sourceAddress, failedTx.sequence);
+    }
 
     const op = contract.call(params.method, ...params.args);
     const rawTx = new TransactionBuilder(sourceAccount, {
-      fee: BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: this.config.networkPassphrase,
     })
       .addOperation(op)
@@ -779,7 +1071,7 @@ export class StellarMppClient {
         // then re-simulate so resource fee includes signature bytes.
         const freshAccount = await this.server.getAccount(sourceAddress);
         txToAssemble = new TransactionBuilder(freshAccount, {
-          fee: BASE_FEE,
+          fee: MAX_FEE_PER_OPERATION,
           networkPassphrase: this.config.networkPassphrase,
         })
           .addOperation(
@@ -905,6 +1197,9 @@ export class StellarMppClient {
     }
 
     if (finalRes.status === rpc.Api.GetTransactionStatus.FAILED) {
+      if (failedOutsideFootprint(finalRes)) {
+        throw new FootprintConflictError(params.contractLabel, effectiveSubmittedTx);
+      }
       let failDetail = "On-chain transaction execution failed.";
       try {
         failDetail = finalRes.resultXdr.result.type;
@@ -1009,12 +1304,12 @@ export class StellarMppClient {
   }
 
   // -------------------------------------------------------------------------
-  // Native XLM SAC / Token Contract
+  // Payment token (Testnet USDC by default)
   // -------------------------------------------------------------------------
 
   async getTokenBalance(
     address: string,
-    tokenContractId: string = this.config.nativeXlmSacId,
+    tokenContractId: string = this.config.tokenContractId,
   ): Promise<bigint> {
     return this.simulateCall({
       contractLabel: "token",
@@ -1024,6 +1319,181 @@ export class StellarMppClient {
       sourceAddress: address,
       parser: (v) => toBigInt(v),
     });
+  }
+
+  /** The payment token balance, or null when the account has no trustline (`Error(Contract, #13)`). */
+  async getPaymentBalance(address: string): Promise<bigint | null> {
+    try {
+      return await this.getTokenBalance(address);
+    } catch (err) {
+      if (
+        err instanceof SorobanCallError &&
+        err.contractLabel === "token" &&
+        err.code === TRUSTLINE_MISSING_CODE
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Give a wallet the CLI owns at least `minimumUnits` of the payment token. When it has less (or
+   * no trustline), one classic transaction adds the trustline if needed and swaps Friendbot XLM for
+   * enough to reach `targetUnits`. Re-running is safe: a wallet that already holds enough sends
+   * nothing.
+   */
+  async ensurePaymentBalance(params: {
+    signer: Keypair;
+    minimumUnits: bigint;
+    targetUnits: bigint;
+    maxXlmPerUsdc?: number;
+  }): Promise<PaymentSetupResult> {
+    const address = params.signer.publicKey();
+    const asset = paymentAsset(this.config);
+    const before = await this.getPaymentBalance(address);
+    if (before !== null && before >= params.minimumUnits) {
+      return { balanceUnits: before, boughtUnits: 0n, addedTrustline: false, txHash: null };
+    }
+    const target = params.targetUnits > params.minimumUnits ? params.targetUnits : params.minimumUnits;
+    const buyUnits = target - (before ?? 0n);
+    const source = await this.server.getAccount(address);
+    const tx = buildPaymentSetupTx({
+      source,
+      networkPassphrase: this.config.networkPassphrase,
+      asset,
+      addTrustline: before === null,
+      buyUnits,
+      maxXlmPerUnit: params.maxXlmPerUsdc ?? TESTNET_DEFAULTS.maxXlmPerUsdc,
+    });
+    tx.sign(params.signer);
+    const txHash = await this.submitClassicTransaction(tx, `${asset.getCode()} wallet setup`);
+    const after = await this.getPaymentBalance(address);
+    if (after === null || after < params.minimumUnits) {
+      throw new Error(
+        `Wallet setup transaction ${txHash} succeeded, but ${address} now holds ${after === null ? "no trustline" : formatUsdc(after)}, less than ${formatUsdc(params.minimumUnits)}.`,
+      );
+    }
+    return { balanceUnits: after, boughtUnits: buyUnits, addedTrustline: before === null, txHash };
+  }
+
+  /**
+   * Make sure `signer` can pay `neededUnits` before anything is locked. Wallets the CLI created
+   * (`autoFund`) are set up and topped up with test XLM; any other wallet is only checked, and a
+   * shortfall throws `PaymentBalanceError` saying how much is needed and how to get it.
+   */
+  async ensureSpendable(
+    signer: Keypair,
+    neededUnits: bigint,
+    opts: { autoFund: boolean; purpose: string; log?: (line: string) => void },
+  ): Promise<void> {
+    const address = signer.publicKey();
+    if (opts.autoFund) {
+      const walletTarget = BigInt(TESTNET_DEFAULTS.walletUsdcTarget) * UNITS_PER_USDC;
+      const setup = await this.ensurePaymentBalance({
+        signer,
+        minimumUnits: neededUnits,
+        targetUnits: neededUnits > walletTarget ? neededUnits : walletTarget,
+      });
+      if (setup.txHash) {
+        opts.log?.(
+          `Bought ${formatUsdc(setup.boughtUnits)} with test XLM for ${address}${setup.addedTrustline ? " (and added the USDC trustline)" : ""}; balance ${formatUsdc(setup.balanceUnits)} (tx ${setup.txHash}).`,
+        );
+      }
+      return;
+    }
+    const balance = await this.getPaymentBalance(address);
+    if (balance === null || balance < neededUnits) {
+      throw new PaymentBalanceError({
+        address,
+        neededUnits,
+        balanceUnits: balance,
+        purpose: opts.purpose,
+        assetCode: this.config.assetCode,
+        assetIssuer: this.config.assetIssuer,
+      });
+    }
+  }
+
+  /**
+   * The judge's stake token and challenger bond, or null when they cannot be read (an older judge
+   * without `get_config`, or RPC trouble). Best effort: the judge still enforces both on-chain.
+   */
+  async getJudgeConfig(): Promise<{ stakeToken: string; challengerBond: bigint } | null> {
+    try {
+      return await this.simulateCall({
+        contractLabel: "opml-judge",
+        contractId: this.config.opmlJudgeV2Id,
+        method: "get_config",
+        args: [],
+        parser: (v) => {
+          const o = (v ?? {}) as Record<string, unknown>;
+          return {
+            stakeToken: typeof o.stake_token === "string" ? o.stake_token : "",
+            challengerBond: toBigInt(o.challenger_bond ?? 0),
+          };
+        },
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Before staking (`stakeUnits`) or posting the challenger bond (`stakeUnits` null) on the judge:
+   * refuse a judge that stakes another token, and make sure `signer` holds the amount. Wallets the
+   * CLI created buy what is missing; any other wallet gets a `PaymentBalanceError`.
+   */
+  async prepareJudgeDeposit(
+    signer: Keypair,
+    stakeUnits: bigint | null,
+    opts: { autoFund: boolean; log?: (line: string) => void },
+  ): Promise<void> {
+    const judge = await this.getJudgeConfig();
+    if (judge?.stakeToken && judge.stakeToken !== this.config.tokenContractId) {
+      throw new PaymentTokenError(
+        "token_mismatch",
+        `opml-judge ${this.config.opmlJudgeV2Id} takes stakes and bonds in token ${judge.stakeToken}, but this client pays in ${this.config.tokenContractId} (${this.config.assetCode}). Nothing was staked.`,
+        judge.stakeToken,
+        this.config.tokenContractId,
+      );
+    }
+    const units = stakeUnits ?? judge?.challengerBond ?? 0n;
+    if (units <= 0n) return;
+    await this.ensureSpendable(signer, units, {
+      autoFund: opts.autoFund,
+      purpose: stakeUnits === null ? "The challenger bond" : "The stake",
+      log: opts.log,
+    });
+  }
+
+  /** Send a signed classic transaction through Soroban RPC and wait for it. Returns its hash. */
+  protected async submitClassicTransaction(tx: Transaction, label: string): Promise<string> {
+    const txHash = Buffer.from(tx.hash()).toString("hex");
+    const sent = await this.server.sendTransaction(tx);
+    if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+      const detail =
+        sent.status === "ERROR" && sent.errorResult
+          ? describeTransactionResult(sent.errorResult)
+          : sent.status;
+      throw new Error(`${label} transaction ${txHash} was rejected: ${detail}.`);
+    }
+    let res = await this.server.getTransaction(txHash);
+    for (
+      let attempt = 0;
+      attempt < 45 && res.status === rpc.Api.GetTransactionStatus.NOT_FOUND;
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      res = await this.server.getTransaction(txHash);
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw new Error(`${label} transaction ${txHash} was not confirmed in time. Run the command again; it only buys what is still missing.`);
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`${label} transaction ${txHash} failed: ${describeTransactionResult(res.resultXdr)}.`);
+    }
+    return txHash;
   }
 
   // -------------------------------------------------------------------------
@@ -1039,7 +1509,8 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -1051,7 +1522,7 @@ export class StellarMppClient {
         addressScVal(clientPub),
         bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
         addressScVal(params.providerAddress),
-        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        addressScVal(params.tokenContractId ?? this.config.tokenContractId),
         u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
         i128ScVal(params.depositStroops),
         i128ScVal(params.pricePerTokenStroops),
@@ -1060,6 +1531,7 @@ export class StellarMppClient {
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
@@ -1078,7 +1550,8 @@ export class StellarMppClient {
     pricePerTokenStroops: bigint;
     challengeWindowLedgers?: number;
     ttlLedgers?: number;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<{ channelId: bigint; txHash: string; ledger: number | null }> {
     const clientPub = params.clientSigner.publicKey();
     const clientPkHex = bytesToHex(params.clientSigner.rawPublicKey());
@@ -1090,7 +1563,7 @@ export class StellarMppClient {
         addressScVal(clientPub),
         bytesHexScVal(clientPkHex, 32, "client_ed25519_pk"),
         addressScVal(params.providerAddress),
-        addressScVal(params.tokenContractId ?? this.config.nativeXlmSacId),
+        addressScVal(params.tokenContractId ?? this.config.tokenContractId),
         i128ScVal(params.depositStroops),
         i128ScVal(params.pricePerTokenStroops),
         u32ScVal(params.modelSlot ?? TESTNET_DEFAULTS.defaultModelSlot),
@@ -1099,6 +1572,7 @@ export class StellarMppClient {
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
     return { channelId: res.value, txHash: res.txHash, ledger: res.ledger };
@@ -1108,7 +1582,7 @@ export class StellarMppClient {
     clientSigner: Keypair;
     channelId: bigint | number;
     extraDepositStroops: bigint;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
   }): Promise<{ channel: StreamChannelRecord | null; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "mpp-stream-channel",
@@ -1356,7 +1830,7 @@ export class StellarMppClient {
     traceRootHex: string;
     stakeStroops: bigint;
     signer: Keypair;
-    onSubmitted?: (txHash: string, meta?: SubmittedTxInfo) => void;
+    onSubmitted?: SubmittedCallback;
   }): Promise<{ jobId: bigint; txHash: string; ledger: number | null }> {
     const res = await this.executeCall({
       contractLabel: "opml-judge",
@@ -1636,7 +2110,6 @@ function leaseVoucherArgs(p: LeaseVoucherParams, tier?: ChannelTierName): xdr.Sc
   ];
 }
 
-type SubmittedCallback = (txHash: string, meta?: SubmittedTxInfo) => void;
 
 /** `StellarMppClient` plus every `contracts/mpp-vault` entrypoint a buyer or provider calls. */
 export class StellarVaultClient extends StellarMppClient {
@@ -1671,6 +2144,7 @@ export class StellarVaultClient extends StellarMppClient {
     signer: Keypair;
     additionalSigners?: Keypair[];
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
     parser: (nativeVal: unknown) => T;
   }): Promise<TxResult<T>> {
     return this.executeCall({
@@ -1685,18 +2159,20 @@ export class StellarVaultClient extends StellarMppClient {
     depositStroops: bigint;
     challengeWindowLedgers: number;
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<TxResult<bigint>> {
     return this.vaultWrite({
       method: "open_vault",
       args: [
         addressScVal(params.clientSigner.publicKey()),
         bytesHexScVal(bytesToHex(params.clientSigner.rawPublicKey()), 32, "client_ed25519_pk"),
-        addressScVal(this.config.nativeXlmSacId),
+        addressScVal(this.config.tokenContractId),
         i128ScVal(params.depositStroops),
         u32ScVal(params.challengeWindowLedgers),
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
   }
@@ -1706,12 +2182,14 @@ export class StellarVaultClient extends StellarMppClient {
     vaultId: bigint;
     extraDepositStroops: bigint;
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<TxResult<VaultAccountRecord>> {
     return this.vaultWrite({
       method: "top_up_vault",
       args: [u64ScVal(params.vaultId), i128ScVal(params.extraDepositStroops)],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: parseVaultAccount,
     });
   }

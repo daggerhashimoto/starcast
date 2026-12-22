@@ -10,10 +10,10 @@ Unlike `contracts/mpp-stream-channel` (which locks one deposit to one `(client, 
 
 1. **Best-in-Class Chat UX:** One deposit (`open_vault` / `top_up_vault`) in the app header funds every chat, branch, and model switch instantly (`0` wallet popups per chat, `0` per-chat settlement chores).
 2. **100% Non-Custodial:** Only the buyer's Ed25519 key (`client_ed25519_pk`) can authorize spend to a provider; only the buyer's Stellar `Address` (`client.require_auth()`) can withdraw. The Starcast Router never holds buyer funds and cannot forge a voucher.
-3. **Double-Spend Safe Across Multiple Hosts:** Hosts only serve up to a short-lived **Router Lease Ticket** (`cap_stroops`, e.g., `$0.25` / `0.5 XLM`, `15–30 min` TTL). The Router enforces `sum(active_leases) <= vault.available_balance`, preventing a buyer from promising the same balance to two hosts simultaneously.
+3. **Double-Spend Safe Across Multiple Hosts:** Hosts only serve up to a short-lived **Router Lease Ticket** (`cap_stroops`, e.g., `0.5 USDC`, `15–30 min` TTL). The Router enforces `sum(active_leases) <= vault.available_balance`, preventing a buyer from promising the same balance to two hosts simultaneously.
 4. **Censorship-Resistant Exit Hatch:** In the normal path, the Router signs a short-lived `withdraw_instant` ticket so the buyer withdraws unused funds in **1 transaction (~5s)**. If the Router is offline or unresponsive, the buyer calls `request_exit` (no Router signature) and reclaims 100% of remaining funds after `max_lease_ttl_ledgers + claim_grace_ledgers` (~35 min) via `finalize_exit`. A host claim opened just before the unlock adds at most the vault's own `challenge_window_ledgers`, plus any live Tier A dispute.
 5. **Dual-Tier Honesty Preserved:** Both the Router Lease and the Buyer Voucher bind `tier` (`OpmlVerified = 0` or `UnverifiedRelay = 1`). Tier A claims bind strictly to `contracts/opml-judge` (slashing voids the claim and restores funds straight back into the buyer's vault balance); Tier B claims settle unilaterally after `challenge_window_ledgers` without `opml-judge`.
-6. **Direct Stroop Metering Inside Leases:** On-chain vouchers commit to `cumulative_amount` (stroops, bounded by `lease.cap_stroops`) rather than per-model rate tables. The client verifies exact `input`, `cached_input`, `cache_write`, `reasoning`, and `output` sub-stroop pricing locally before signing every voucher, allowing one rolling lease per host to span all 26 Bedrock models and open-weight slots without contract upgrades.
+6. **Direct Stroop Metering Inside Leases:** On-chain vouchers commit to `cumulative_amount` (stroops, i.e. units of 0.0000001 USDC, bounded by `lease.cap_stroops`) rather than per-model rate tables. The client verifies exact `input`, `cached_input`, `cache_write`, `reasoning`, and `output` sub-stroop pricing locally before signing every voucher, allowing one rolling lease per host to span all 26 Bedrock models and open-weight slots without contract upgrades.
 7. **Companion Contract Isolation:** `contracts/mpp-vault` sits alongside `contracts/mpp-stream-channel` (zero breaking changes to existing 1-to-1 channel deployments or tests) and reuses the hardened `contracts/opml-judge` v2 interface.
 
 ---
@@ -23,10 +23,10 @@ Unlike `contracts/mpp-stream-channel` (which locks one deposit to one `(client, 
 ```text
 Buyer (Web App / CLI / Agent)
   1. One-time fund:  open_vault(client, client_ed25519_pk, token, deposit, challenge_window_ledgers)
-                     -> locks XLM/USDC once in Soroban `mpp-vault` (1 tx)
+                     -> locks USDC once in Soroban `mpp-vault` (1 tx)
   2. Start any chat / switch any model (0 on-chain txs):
      a. Client requests a small rolling tab from Lease Coordinator:
-        POST /api/vault/lease -> returns Router-signed `STARCAST_VLT_LS1` (e.g. 0.5 XLM, 20 min TTL)
+        POST /api/vault/lease -> returns Router-signed `STARCAST_VLT_LS1` (e.g. 0.5 USDC, 20 min TTL)
      b. Client streams tokens on Chat 1, Chat 2, Chat N on that host (Tier A or Tier B):
         Signs pipelined `STARCAST_VLT_VC1` vouchers (cumulative stroops <= lease.cap_stroops)
         Auto-renews lease silently at >= 80% utilization
@@ -289,7 +289,7 @@ Offset    Length   Field                    Encoding
 Hosts and the Lease Coordinator must cover these off-chain:
 - **`STARCAST_VLT_RL1` is not enforced on-chain.** A provider that released a lease can still claim up to its cap until the claim deadline. A buyer colluding with its own provider can use that to double-spend headroom the Router already re-leased or let the buyer withdraw. The Coordinator must free released headroom early only for providers it trusts, and otherwise keep it locked until the claim deadline.
 - **`challenge_window_ledgers` is chosen by the buyer.** Before leasing, the Coordinator must reject vaults whose window is too long for hosts to wait out, or longer than the judge's window for Tier A.
-- **`token` is chosen by the buyer.** The Coordinator must lease only against allowlisted token contracts.
+- **`token` is chosen by the buyer.** The Coordinator must lease only against allowlisted token contracts (`MPP_ALLOWED_TOKENS`, default the Testnet USDC SAC `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`). Clients must check the Coordinator's and each host's advertised `token_contract_id` before `open_vault` or `top_up_vault`, and refuse a mismatch or a missing token.
 - **Lease TTL needs a margin.** A ticket issued for exactly `max_lease_ttl_ledgers` fails `verify_lease_voucher_readonly` on an RPC node one ledger behind. Issue a few ledgers less.
 
 ---
@@ -300,7 +300,7 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 
 | Endpoint | Auth | Behavior |
 | :--- | :--- | :--- |
-| `GET /api/vault/info` | Public | Returns `vault_contract_id`, `lease_signer_pk_hex`, `default_lease_stroops`, `max_lease_ttl_ledgers`, `claim_grace_ledgers`, `network_passphrase`. |
+| `GET /api/vault/info` | Public | Returns `vault_contract_id`, `token_contract_id` and `asset_code` (the token it leases in), `lease_signer_pk_hex`, `default_lease_stroops`, `max_lease_ttl_ledgers`, `claim_grace_ledgers`, `network_passphrase`. |
 | `POST /api/vault/lease` | Client Ed25519 sig | Verifies on-chain `get_vault(vault_id)` (`Active`, matching `client_ed25519_pk`, allowlisted `token`, acceptable `challenge_window_ledgers`), confirms `sum(active_leases) + cap <= vault.available_balance`, allocates monotonic `lease_id`, returns signed `STARCAST_VLT_LS1` ticket (`cap_stroops`, `expiry_ledger`, `router_sig_hex`). |
 | `POST /api/vault/lease/release` | Provider `STARCAST_VLT_RL1` sig | Marks unused portion `cap_stroops - final_amount_stroops` immediately free for new leases or `withdraw_instant`. Only for trusted providers; see §3.6. |
 | `POST /api/vault/prepare-withdraw` | Client Ed25519 sig | Freezes new leases briefly, asks online providers with open leases to return `STARCAST_VLT_RL1` release tickets (`<200ms` timeout per host), computes `max_withdraw_amount = vault.available_balance - sum(still_locked_leases)`, and returns a signed `STARCAST_VLT_WD1` ticket plus any remaining locked-lease countdowns. |
@@ -317,10 +317,10 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 ## 5. Web App & CLI UX Flows
 
 ### Web App (`web/`)
-1. **Header Vault Pill (Always Visible):** Replaces per-chat funding chrome with a single **Vault Balance** pill (`4.72 XLM` / `$1.84`) + quick **Top Up** and **Withdraw** actions.
-2. **First Message (No Vault Yet):** Shows a single clean *"Fund your Starcast Vault"* drawer (e.g., `2 / 5 / 10 XLM`), opens `mpp-vault::open_vault` once, and immediately streams the first reply.
+1. **Header Vault Pill (Always Visible):** Replaces per-chat funding chrome with a single **Vault Balance** pill (`4.72 USDC`) + quick **Top Up** and **Withdraw** actions.
+2. **First Message (No Vault Yet):** Shows a single clean *"Fund your Starcast Vault"* drawer (e.g., `2 / 5 / 10 USDC`), opens `mpp-vault::open_vault` once, and immediately streams the first reply.
 3. **Every Subsequent Chat, Branch & Model Switch:** **Zero wallet popups, zero on-chain delay.** Client checks for an active lease with remaining headroom for the target host; if none, fetches a silent lease from `POST /api/vault/lease` (`<50ms`) and streams immediately.
-4. **Per-Chat Transparency:** Each chat shows its own running cost (`0.0042 XLM`), active model, and honest trust pill (`OPML Verified` vs. `Bedrock Relay · Unverified`). If a Tier A GPU cheats, clicking **Dispute** runs `opml-judge` bisection, slashes the host's bond, and restores the voided claim straight back into the user's Vault balance.
+4. **Per-Chat Transparency:** Each chat shows its own running cost (`0.0042 USDC`), active model, and honest trust pill (`OPML Verified` vs. `Bedrock Relay · Unverified`). If a Tier A GPU cheats, clicking **Dispute** runs `opml-judge` bisection, slashes the host's bond, and restores the voided claim straight back into the user's Vault balance.
 5. **1-Click Withdraw:** Calls `prepare-withdraw` -> submits `withdraw_instant` (1 wallet sign) -> displays exact returned amount. If a host is offline, immediately withdraws all unlocked funds and shows a clear countdown for the small locked lease (plus a *"Force Exit (35 min)"* option if the Lease Coordinator itself is unreachable).
 
 ### CLI & Local Proxy (`cli/`)

@@ -4,7 +4,8 @@
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype, token,
-    xdr::ToXdr, Address, Bytes, BytesN, Env,
+    xdr::{ScErrorType, ToXdr},
+    Address, Bytes, BytesN, Env,
 };
 
 /// Extend persistent storage when remaining TTL falls below ~5.8 days (at ~5s/ledger).
@@ -138,6 +139,10 @@ pub enum ChannelError {
     InvalidChannelTier = 29,
     InvalidContractAddress = 30,
     JobWindowTooShort = 31,
+    /// `claim_unpaid_payout`: this channel owes the payee nothing.
+    NoUnpaidPayout = 32,
+    /// A settlement transfer failed for a reason other than the token refusing the payee.
+    TokenTransferFailed = 33,
 }
 
 #[contracttype]
@@ -252,6 +257,23 @@ pub struct ChannelSettledHonest {
     pub closed_at_ms: u64,
 }
 
+/// The token refused to pay `payee` its share of a settled channel, so the contract still holds it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpaidPayoutRecorded {
+    pub channel_id: u64,
+    pub payee: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpaidPayoutClaimed {
+    pub channel_id: u64,
+    pub payee: Address,
+    pub amount: i128,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChannelFraudRefunded {
@@ -280,6 +302,8 @@ enum DataKey {
     ChannelCount,
     Channel(u64),
     UsedJob(u64),
+    /// `(channel_id, payee)` -> `i128` share of a settled channel that the token refused to pay.
+    UnpaidPayout(u64, Address),
 }
 
 /// Extract the raw 32-byte contract hash from a Soroban contract `Address` via its XDR encoding,
@@ -568,6 +592,43 @@ fn open_channel_record(
     Ok(channel_id)
 }
 
+/// Pay one side of a settled channel, or record the amount for `claim_unpaid_payout` if the token
+/// refuses that payee (e.g. a missing, deauthorized or full trustline), so that neither side can
+/// block the other's money.
+///
+/// Only an explicit contract error from the token counts as a refusal. A caller can provoke
+/// host-level failures, such as an exhausted call stack, so those must revert the settlement.
+fn pay_or_record_unpaid(
+    env: &Env,
+    channel: &StreamChannel,
+    payee: &Address,
+    amount: i128,
+) -> Result<(), ChannelError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    match token::TokenClient::new(env, &channel.token).try_transfer(
+        &env.current_contract_address(),
+        payee,
+        &amount,
+    ) {
+        Ok(Ok(())) => Ok(()),
+        Err(Ok(e)) if e.is_type(ScErrorType::Contract) => {
+            let key = DataKey::UnpaidPayout(channel.channel_id, payee.clone());
+            env.storage().persistent().set(&key, &amount);
+            bump_persistent(env, &key);
+            UnpaidPayoutRecorded {
+                channel_id: channel.channel_id,
+                payee: payee.clone(),
+                amount,
+            }
+            .publish(env);
+            Ok(())
+        }
+        _ => Err(ChannelError::TokenTransferFailed),
+    }
+}
+
 fn settle_channel_honest_internal(
     env: &Env,
     key: &DataKey,
@@ -588,14 +649,8 @@ fn settle_channel_honest_internal(
     bump_instance(env);
     bump_persistent(env, key);
 
-    let contract_addr = env.current_contract_address();
-    let token_client = token::TokenClient::new(env, &channel.token);
-    if provider_payout > 0 {
-        token_client.transfer(&contract_addr, &channel.provider, &provider_payout);
-    }
-    if client_refund > 0 {
-        token_client.transfer(&contract_addr, &channel.client, &client_refund);
-    }
+    pay_or_record_unpaid(env, channel, &channel.provider, provider_payout)?;
+    pay_or_record_unpaid(env, channel, &channel.client, client_refund)?;
 
     ChannelSettledHonest {
         channel_id: channel.channel_id,
@@ -826,7 +881,8 @@ impl MppStreamChannel {
     /// Allowed on both `Open` and `ClosingPending` channels (for both `OpmlVerified` and
     /// `UnverifiedRelay` tiers) so buyer and provider can cooperatively settle without waiting out
     /// the unilateral challenge window. Pays exact `cumulative_amount` to `provider` and
-    /// immediately refunds `deposit - cumulative_amount` to `client`.
+    /// immediately refunds `deposit - cumulative_amount` to `client`. A share that the token refuses
+    /// to pay is kept for `claim_unpaid_payout`.
     #[allow(clippy::too_many_arguments)]
     pub fn cooperative_close(
         env: Env,
@@ -1112,6 +1168,9 @@ impl MppStreamChannel {
     ///   - `JobStatus::Pending` or `JobStatus::Finalized` => ALWAYS enforces
     ///     `sequence >= close_initiated_ledger + challenge_window_ledgers` (never skips the
     ///     channel's challenge window on `Finalized`) before transitioning to `SettledHonest`.
+    ///
+    /// `SettledHonest` pays each side on its own: a share that the token refuses to pay is kept for
+    /// `claim_unpaid_payout` and does not hold up the other side.
     pub fn settle_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
         let cfg = load_config(&env)?;
         let key = DataKey::Channel(channel_id);
@@ -1301,6 +1360,47 @@ impl MppStreamChannel {
         Ok(channel)
     }
 
+    /// Permissionless: pay `payee` the share of a settled channel that the token refused earlier.
+    /// Reverts, keeping the amount claimable, while the token still refuses. Returns the amount.
+    pub fn claim_unpaid_payout(
+        env: Env,
+        channel_id: u64,
+        payee: Address,
+    ) -> Result<i128, ChannelError> {
+        let key = DataKey::UnpaidPayout(channel_id, payee.clone());
+        let amount: i128 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(ChannelError::NoUnpaidPayout)?;
+        let channel = load_channel(&env, channel_id)?;
+
+        env.storage().persistent().remove(&key);
+        bump_instance(&env);
+        token::TokenClient::new(&env, &channel.token).transfer(
+            &env.current_contract_address(),
+            &payee,
+            &amount,
+        );
+
+        UnpaidPayoutClaimed {
+            channel_id,
+            payee,
+            amount,
+        }
+        .publish(&env);
+
+        Ok(amount)
+    }
+
+    /// Amount `claim_unpaid_payout` would pay `payee` for this channel (`0` when none is owed).
+    pub fn get_unpaid_payout(env: Env, channel_id: u64, payee: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::UnpaidPayout(channel_id, payee))
+            .unwrap_or(0)
+    }
+
     /// Fetch a channel record by ID.
     pub fn get_channel(env: Env, channel_id: u64) -> Result<StreamChannel, ChannelError> {
         load_channel(&env, channel_id)
@@ -1333,7 +1433,7 @@ mod test {
     use opml_judge::{
         JobStatus as RealJobStatus, JudgeError, OpmlJudge, OpmlJudgeClient as RealOpmlJudgeClient,
     };
-    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
+    use soroban_sdk::testutils::{Address as _, Events as _, IssuerFlags, Ledger as _};
     use soroban_sdk::token::{StellarAssetClient, TokenClient};
     use soroban_sdk::Vec;
     use std::collections::BTreeMap;
@@ -3638,6 +3738,66 @@ mod test {
         assert_eq!(relay_settled.status, ChannelStatus::SettledHonest);
         assert_eq!(token.balance(&ch_contract_id), 0);
 
+        // 8. Measure Tier B `settle_channel` while the token refuses the buyer, then
+        //    `claim_unpaid_payout`: the compiled contract must record and later pay the refund.
+        let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+        sac.issuer().set_flag(IssuerFlags::RevocableFlag);
+        let frozen_token = TokenClient::new(&env, &sac.address());
+        let frozen_asset = StellarAssetClient::new(&env, &sac.address());
+        frozen_asset.mint(&buyer, &deposit);
+        let ch5 = ch_client.open_relay_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &sac.address(),
+            &deposit,
+            &price,
+            &999,
+            &20,
+            &500,
+        );
+        let sig5 = sign_voucher(
+            &env,
+            &ch_contract_id,
+            &buyer_sk,
+            ch5,
+            1,
+            60,
+            60 * price,
+            &zero_trace,
+            &resp_h,
+        );
+        ch_client.initiate_relay_close(
+            &ch5,
+            &1,
+            &60,
+            &(60 * price),
+            &zero_trace,
+            &resp_h,
+            &sig5,
+        );
+        frozen_asset.set_authorized(&buyer, &false);
+        env.ledger().set_sequence_number(env.ledger().sequence() + 20);
+        env.cost_estimate().budget().reset_unlimited();
+        ch_client.settle_channel(&ch5);
+        let settle_refused_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let settle_refused_mem = env.cost_estimate().budget().memory_bytes_cost();
+        let refund = deposit - 60 * price;
+        assert_eq!(frozen_token.balance(&provider), 60 * price);
+        assert_eq!(ch_client.get_unpaid_payout(&ch5, &buyer), refund);
+        assert!(ch_client.try_claim_unpaid_payout(&ch5, &buyer).is_err());
+
+        frozen_asset.set_authorized(&buyer, &true);
+        env.cost_estimate().budget().reset_unlimited();
+        assert_eq!(ch_client.claim_unpaid_payout(&ch5, &buyer), refund);
+        let claim_cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let claim_mem = env.cost_estimate().budget().memory_bytes_cost();
+        assert_eq!(frozen_token.balance(&ch_contract_id), 0);
+        assert_eq!(
+            ch_client.try_claim_unpaid_payout(&ch5, &buyer),
+            Err(Ok(ChannelError::NoUnpaidPayout))
+        );
+
         std::println!(
             "=== REAL SOROBAN WASMI METERING: mpp_stream_channel.wasm ({} B) + opml_judge.wasm ({} B) ===",
             channel_wasm.len(),
@@ -3692,6 +3852,18 @@ mod test {
             settle_relay_mem
         );
         std::println!(
+            "[WASMI] settle_channel (refused)| cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            settle_refused_cpu,
+            (settle_refused_cpu as f64 / 100_000_000.0) * 100.0,
+            settle_refused_mem
+        );
+        std::println!(
+            "[WASMI] claim_unpaid_payout     | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
+            claim_cpu,
+            (claim_cpu as f64 / 100_000_000.0) * 100.0,
+            claim_mem
+        );
+        std::println!(
             "[WASMI] cooperative_close       | cpu={:>10} ({:.2}% cap) | mem={:>9} B",
             coop_cpu,
             (coop_cpu as f64 / 100_000_000.0) * 100.0,
@@ -3712,6 +3884,8 @@ mod test {
         assert!(init_relay_cpu < 100_000_000);
         assert!(settle_cpu < 100_000_000);
         assert!(settle_relay_cpu < 100_000_000);
+        assert!(settle_refused_cpu < 100_000_000);
+        assert!(claim_cpu < 100_000_000);
         assert!(coop_cpu < 100_000_000);
         assert!(refund_cpu < 100_000_000);
     }
@@ -4204,5 +4378,705 @@ mod test {
         assert_eq!(refunded.status, ChannelStatus::ExpiredRefunded);
         assert_eq!(token.balance(&buyer), b_before3 + deposit);
         assert_eq!(token.balance(&ch_contract_id), 0);
+    }
+
+    // ---- Independent payouts ---------------------------------------------------------------
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    enum MockTokenError {
+        InsufficientBalance = 10,
+        PayeeRefused = 13,
+    }
+
+    /// What `MockToken` does when asked to credit an address.
+    #[contracttype]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    enum Credit {
+        Accept = 0,
+        /// Fail with a contract error, as the Stellar asset contract does without a trustline.
+        Refuse = 1,
+        /// Trap, which the caller sees as a host-level error.
+        Trap = 2,
+    }
+
+    #[contracttype]
+    enum MockTokenKey {
+        Balance(Address),
+        Credit(Address),
+    }
+
+    /// Token with real balances whose treatment of each payee can be switched.
+    #[contract]
+    struct MockToken;
+
+    #[contractimpl]
+    impl MockToken {
+        pub fn balance(env: Env, id: Address) -> i128 {
+            let key = MockTokenKey::Balance(id);
+            env.storage().persistent().get(&key).unwrap_or(0)
+        }
+
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let new = Self::balance(env.clone(), to.clone()) + amount;
+            env.storage()
+                .persistent()
+                .set(&MockTokenKey::Balance(to), &new);
+        }
+
+        pub fn set_credit(env: Env, to: Address, credit: Credit) {
+            env.storage()
+                .persistent()
+                .set(&MockTokenKey::Credit(to), &credit);
+        }
+
+        pub fn transfer(
+            env: Env,
+            from: Address,
+            to: Address,
+            amount: i128,
+        ) -> Result<(), MockTokenError> {
+            from.require_auth();
+            let store = env.storage().persistent();
+            match store.get(&MockTokenKey::Credit(to.clone())) {
+                Some(Credit::Refuse) => return Err(MockTokenError::PayeeRefused),
+                Some(Credit::Trap) => panic!("mock token trapped"),
+                Some(Credit::Accept) | None => {}
+            }
+            let left = Self::balance(env.clone(), from.clone()) - amount;
+            if left < 0 {
+                return Err(MockTokenError::InsufficientBalance);
+            }
+            store.set(&MockTokenKey::Balance(from), &left);
+            Self::mint(env, to, amount);
+            Ok(())
+        }
+    }
+
+    const PAY_DEPOSIT: i128 = 1_0000000;
+    const PAY_PRICE: i128 = 100;
+    const PAY_TOKENS: u64 = 30_000;
+    const PAY_CLAIMED: i128 = PAY_TOKENS as i128 * PAY_PRICE;
+    const PAY_REFUND: i128 = PAY_DEPOSIT - PAY_CLAIMED;
+    const PAY_WINDOW: u32 = 20;
+
+    /// Tier B channels between one buyer and one provider, paid in a token of the test's choice.
+    struct Payouts {
+        env: Env,
+        contract: Address,
+        ch: MppStreamChannelClient<'static>,
+        token: TokenClient<'static>,
+        buyer: Address,
+        provider: Address,
+        buyer_sk: SigningKey,
+        buyer_pk: BytesN<32>,
+    }
+
+    impl Payouts {
+        fn new(env: Env, token_id: &Address, buyer: Address, provider: Address) -> Self {
+            env.mock_all_auths();
+            env.ledger().set_sequence_number(1_000);
+            env.ledger().set_timestamp(1_766_800_000);
+            // Tier B never calls the judge.
+            let no_judge = Address::generate(&env);
+            let contract = env.register(MppStreamChannel, (Address::generate(&env), no_judge));
+            let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x5Au8; 32]);
+            Payouts {
+                ch: MppStreamChannelClient::new(&env, &contract),
+                token: TokenClient::new(&env, token_id),
+                env,
+                contract,
+                buyer,
+                provider,
+                buyer_sk,
+                buyer_pk,
+            }
+        }
+
+        /// Paid in `MockToken`, with a buyer who can afford several deposits.
+        fn with_mock_token() -> Self {
+            let env = Env::default();
+            let token_id = env.register(MockToken, ());
+            let (buyer, provider) = (Address::generate(&env), Address::generate(&env));
+            MockTokenClient::new(&env, &token_id).mint(&buyer, &(10 * PAY_DEPOSIT));
+            Self::new(env, &token_id, buyer, provider)
+        }
+
+        fn credit(&self, who: &Address, credit: Credit) {
+            MockTokenClient::new(&self.env, &self.token.address).set_credit(who, &credit);
+        }
+
+        fn open(&self) -> u64 {
+            self.ch.open_relay_channel(
+                &self.buyer,
+                &self.buyer_pk,
+                &self.provider,
+                &self.token.address,
+                &PAY_DEPOSIT,
+                &PAY_PRICE,
+                &777,
+                &PAY_WINDOW,
+                &500,
+            )
+        }
+
+        fn voucher(&self, channel_id: u64) -> (BytesN<32>, BytesN<32>, BytesN<64>) {
+            let trace = BytesN::from_array(&self.env, &[0u8; 32]);
+            let response = BytesN::from_array(&self.env, &[0x42u8; 32]);
+            let sig = sign_voucher(
+                &self.env,
+                &self.contract,
+                &self.buyer_sk,
+                channel_id,
+                1,
+                PAY_TOKENS,
+                PAY_CLAIMED,
+                &trace,
+                &response,
+            );
+            (trace, response, sig)
+        }
+
+        fn close(&self, channel_id: u64) {
+            let (trace, response, sig) = self.voucher(channel_id);
+            self.ch.initiate_relay_close(
+                &channel_id,
+                &1,
+                &PAY_TOKENS,
+                &PAY_CLAIMED,
+                &trace,
+                &response,
+                &sig,
+            );
+            let now = self.env.ledger().sequence();
+            self.env.ledger().set_sequence_number(now + PAY_WINDOW);
+        }
+
+        /// A channel whose challenge window has passed: anyone may settle it.
+        fn settleable(&self) -> u64 {
+            let channel_id = self.open();
+            self.close(channel_id);
+            channel_id
+        }
+
+        /// `(provider, buyer)` amounts recorded as unpaid.
+        fn unpaid(&self, channel_id: u64) -> (i128, i128) {
+            (
+                self.ch.get_unpaid_payout(&channel_id, &self.provider),
+                self.ch.get_unpaid_payout(&channel_id, &self.buyer),
+            )
+        }
+
+        /// `(provider, buyer, contract)` token balances.
+        fn balances(&self) -> (i128, i128, i128) {
+            (
+                self.token.balance(&self.provider),
+                self.token.balance(&self.buyer),
+                self.token.balance(&self.contract),
+            )
+        }
+
+        fn status(&self, channel_id: u64) -> ChannelStatus {
+            self.ch.get_channel(&channel_id).status
+        }
+
+        /// Topic names of the channel contract's events in the last call.
+        fn events(&self) -> AllocVec<std::string::String> {
+            use soroban_sdk::xdr::{ContractEventBody, ScVal};
+            let events = self.env.events().all().filter_by_contract(&self.contract);
+            let name = |e: &soroban_sdk::xdr::ContractEvent| {
+                let ContractEventBody::V0(body) = &e.body;
+                match &body.topics[0] {
+                    ScVal::Symbol(s) => s.to_utf8_string_lossy(),
+                    other => panic!("unexpected topic {other:?}"),
+                }
+            };
+            events.events().iter().map(name).collect()
+        }
+    }
+
+    #[test]
+    fn refusing_client_cannot_block_the_providers_payout() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        let buyer_before = p.token.balance(&p.buyer);
+        p.credit(&p.buyer, Credit::Refuse);
+
+        let settled = p.ch.settle_channel(&id);
+        assert_eq!(
+            p.events(),
+            ["unpaid_payout_recorded", "channel_settled_honest"]
+        );
+        assert_eq!(settled.status, ChannelStatus::SettledHonest);
+        assert_eq!(p.ch.get_channel(&id), settled);
+        assert_eq!(p.balances(), (PAY_CLAIMED, buyer_before, PAY_REFUND));
+        assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+    }
+
+    #[test]
+    fn refusing_provider_cannot_block_the_clients_refund() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        let buyer_before = p.token.balance(&p.buyer);
+        p.credit(&p.provider, Credit::Refuse);
+
+        assert_eq!(
+            p.ch.settle_channel(&id).status,
+            ChannelStatus::SettledHonest
+        );
+        assert_eq!(p.balances(), (0, buyer_before + PAY_REFUND, PAY_CLAIMED));
+        assert_eq!(p.unpaid(id), (PAY_CLAIMED, 0));
+    }
+
+    #[test]
+    fn both_sides_refusing_records_both_amounts() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        let buyer_before = p.token.balance(&p.buyer);
+        p.credit(&p.buyer, Credit::Refuse);
+        p.credit(&p.provider, Credit::Refuse);
+
+        assert_eq!(
+            p.ch.settle_channel(&id).status,
+            ChannelStatus::SettledHonest
+        );
+        assert_eq!(p.balances(), (0, buyer_before, PAY_DEPOSIT));
+        assert_eq!(p.unpaid(id), (PAY_CLAIMED, PAY_REFUND));
+
+        // Each side is claimed on its own.
+        p.credit(&p.provider, Credit::Accept);
+        assert_eq!(p.ch.claim_unpaid_payout(&id, &p.provider), PAY_CLAIMED);
+        assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+        assert!(p.ch.try_claim_unpaid_payout(&id, &p.buyer).is_err());
+        p.credit(&p.buyer, Credit::Accept);
+        assert_eq!(p.ch.claim_unpaid_payout(&id, &p.buyer), PAY_REFUND);
+        assert_eq!(p.balances(), (PAY_CLAIMED, buyer_before + PAY_REFUND, 0));
+    }
+
+    #[test]
+    fn unpaid_payout_is_claimed_exactly_once_and_only_after_the_token_accepts() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        let buyer_before = p.token.balance(&p.buyer);
+        p.credit(&p.buyer, Credit::Refuse);
+        p.ch.settle_channel(&id);
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let ttl = p.env.as_contract(&p.contract, || {
+            let key = DataKey::UnpaidPayout(id, p.buyer.clone());
+            p.env.storage().persistent().get_ttl(&key)
+        });
+        assert_eq!(ttl, PERSISTENT_TTL_EXTEND_TO);
+
+        // Claims are permissionless, so no authorization is needed from here on.
+        p.env.set_auths(&[]);
+        for _ in 0..2 {
+            assert!(p.ch.try_claim_unpaid_payout(&id, &p.buyer).is_err());
+            assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+            assert_eq!(p.balances(), (PAY_CLAIMED, buyer_before, PAY_REFUND));
+        }
+
+        p.credit(&p.buyer, Credit::Accept);
+        assert_eq!(p.ch.claim_unpaid_payout(&id, &p.buyer), PAY_REFUND);
+        assert_eq!(p.events(), ["unpaid_payout_claimed"]);
+        let paid = (PAY_CLAIMED, buyer_before + PAY_REFUND, 0);
+        assert_eq!(p.balances(), paid);
+        assert_eq!(p.unpaid(id), (0, 0));
+
+        assert_eq!(
+            p.ch.try_claim_unpaid_payout(&id, &p.buyer),
+            Err(Ok(ChannelError::NoUnpaidPayout))
+        );
+        assert_eq!(p.balances(), paid);
+    }
+
+    #[test]
+    fn claim_for_anyone_but_the_recorded_payee_pays_nothing() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        p.credit(&p.buyer, Credit::Refuse);
+        p.ch.settle_channel(&id);
+        p.credit(&p.buyer, Credit::Accept);
+        let before = p.balances();
+
+        let stranger = Address::generate(&p.env);
+        // The provider was already paid, and channel 99 does not exist.
+        for (channel_id, payee) in [(id, &stranger), (id, &p.provider), (99, &p.buyer)] {
+            assert_eq!(p.ch.get_unpaid_payout(&channel_id, payee), 0);
+            assert_eq!(
+                p.ch.try_claim_unpaid_payout(&channel_id, payee),
+                Err(Ok(ChannelError::NoUnpaidPayout))
+            );
+        }
+        assert_eq!(p.token.balance(&stranger), 0);
+        assert_eq!(p.balances(), before);
+        assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+    }
+
+    #[test]
+    fn unpaid_payout_of_one_channel_never_touches_another_channels_deposit() {
+        let p = Payouts::with_mock_token();
+        let first = p.settleable();
+        let second = p.open();
+        p.credit(&p.buyer, Credit::Refuse);
+        p.ch.settle_channel(&first);
+        p.credit(&p.buyer, Credit::Accept);
+        assert_eq!(p.token.balance(&p.contract), PAY_REFUND + PAY_DEPOSIT);
+
+        // Same buyer and token, but the second channel owes nothing yet.
+        assert_eq!(
+            p.ch.try_claim_unpaid_payout(&second, &p.buyer),
+            Err(Ok(ChannelError::NoUnpaidPayout))
+        );
+        assert_eq!(p.ch.claim_unpaid_payout(&first, &p.buyer), PAY_REFUND);
+        assert!(p.ch.try_claim_unpaid_payout(&first, &p.buyer).is_err());
+        assert_eq!(p.token.balance(&p.contract), PAY_DEPOSIT);
+        assert_eq!(p.ch.get_channel(&second).deposit, PAY_DEPOSIT);
+
+        // The other order: settling the second channel leaves the first one's record funded.
+        let third = p.open();
+        p.close(second);
+        p.credit(&p.buyer, Credit::Refuse);
+        p.ch.settle_channel(&second);
+        p.credit(&p.buyer, Credit::Accept);
+        p.close(third);
+        p.ch.settle_channel(&third);
+        assert_eq!(p.token.balance(&p.contract), PAY_REFUND);
+        assert_eq!(p.unpaid(second), (0, PAY_REFUND));
+        assert_eq!(p.ch.claim_unpaid_payout(&second, &p.buyer), PAY_REFUND);
+        assert_eq!(
+            p.balances(),
+            (3 * PAY_CLAIMED, 10 * PAY_DEPOSIT - 3 * PAY_CLAIMED, 0)
+        );
+    }
+
+    #[test]
+    fn host_level_transfer_failure_reverts_the_whole_settlement() {
+        let p = Payouts::with_mock_token();
+        let id = p.settleable();
+        let before = p.balances();
+        // With the client trapping, the provider's transfer has already succeeded in this call.
+        for who in [&p.buyer, &p.provider] {
+            p.credit(who, Credit::Trap);
+            assert_eq!(
+                p.ch.try_settle_channel(&id),
+                Err(Ok(ChannelError::TokenTransferFailed))
+            );
+            assert_eq!(p.balances(), before);
+            assert_eq!(p.unpaid(id), (0, 0));
+            assert_eq!(p.status(id), ChannelStatus::ClosingPending);
+            p.credit(who, Credit::Accept);
+        }
+
+        // A refusal on one side does not excuse a host-level failure on the other.
+        p.credit(&p.provider, Credit::Refuse);
+        p.credit(&p.buyer, Credit::Trap);
+        assert_eq!(
+            p.ch.try_settle_channel(&id),
+            Err(Ok(ChannelError::TokenTransferFailed))
+        );
+        assert_eq!((p.balances(), p.unpaid(id)), (before, (0, 0)));
+    }
+
+    #[test]
+    fn cooperative_close_pays_the_provider_when_the_client_refuses() {
+        let p = Payouts::with_mock_token();
+        let id = p.open();
+        let buyer_before = p.token.balance(&p.buyer);
+        p.credit(&p.buyer, Credit::Refuse);
+
+        let (trace, response, sig) = p.voucher(id);
+        let settled =
+            p.ch.cooperative_close(&id, &1, &PAY_TOKENS, &PAY_CLAIMED, &trace, &response, &sig);
+        assert_eq!(settled.status, ChannelStatus::SettledHonest);
+        assert_eq!(p.balances(), (PAY_CLAIMED, buyer_before, PAY_REFUND));
+        assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+        p.credit(&p.buyer, Credit::Accept);
+        assert_eq!(p.ch.claim_unpaid_payout(&id, &p.buyer), PAY_REFUND);
+        assert_eq!(p.balances(), (PAY_CLAIMED, buyer_before + PAY_REFUND, 0));
+    }
+
+    /// Tier A takes the same path, with the real judge holding the worker's stake.
+    #[test]
+    fn tier_a_settlement_pays_the_provider_past_a_refusing_client() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(1_000);
+        env.ledger().set_timestamp(1_766_800_000);
+        let weights_root = BytesN::from_array(&env, &[0x66u8; 32]);
+        let (_, judge, contract, ch, _, _, _, judge_asset) =
+            setup_env_with_judge_and_channel(&env, &weights_root, 100_0000000);
+        let token_id = env.register(MockToken, ());
+        let token = MockTokenClient::new(&env, &token_id);
+        let (buyer, provider) = (Address::generate(&env), Address::generate(&env));
+        let (buyer_sk, buyer_pk) = keypair_from_seed(&env, [0x5Bu8; 32]);
+        token.mint(&buyer, &PAY_DEPOSIT);
+        judge_asset.mint(&provider, &100_0000000);
+
+        let id = ch.open_channel(
+            &buyer,
+            &buyer_pk,
+            &provider,
+            &token_id,
+            &DEEPSEEK_MODEL_SLOT,
+            &PAY_DEPOSIT,
+            &PAY_PRICE,
+            &PAY_WINDOW,
+            &500,
+        );
+        let [prompt, response, trace] =
+            [0x31u8, 0x32, 0x33].map(|b| BytesN::from_array(&env, &[b; 32]));
+        let job_id = judge.submit_inference(
+            &provider,
+            &DEEPSEEK_MODEL_SLOT,
+            &prompt,
+            &response,
+            &trace,
+            &100_0000000,
+        );
+        let sig = sign_voucher(
+            &env,
+            &contract,
+            &buyer_sk,
+            id,
+            1,
+            PAY_TOKENS,
+            PAY_CLAIMED,
+            &trace,
+            &response,
+        );
+        ch.initiate_close(
+            &id,
+            &1,
+            &PAY_TOKENS,
+            &PAY_CLAIMED,
+            &trace,
+            &response,
+            &sig,
+            &job_id,
+        );
+        token.set_credit(&buyer, &Credit::Refuse);
+        env.ledger().set_sequence_number(1_000 + PAY_WINDOW);
+
+        assert_eq!(ch.settle_channel(&id).status, ChannelStatus::SettledHonest);
+        assert_eq!(token.balance(&provider), PAY_CLAIMED);
+        assert_eq!(token.balance(&contract), PAY_REFUND);
+        assert_eq!(ch.get_unpaid_payout(&id, &buyer), PAY_REFUND);
+    }
+
+    /// Payments in the real Stellar asset contract, to classic accounts and to contracts.
+    mod real_token {
+        use super::*;
+        use alloc::rc::Rc;
+        use soroban_sdk::testutils::StellarAssetContract;
+        use soroban_sdk::{xdr, Error, String as SorobanString};
+
+        const PROVIDER_G: &str = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV";
+        const NO_LIMIT: i64 = i64::MAX;
+        const AUTHORIZED: u32 = xdr::TrustLineFlags::AuthorizedFlag as u32;
+
+        // Error codes of the Stellar asset contract.
+        const BALANCE_ERROR: u32 = 10;
+        const BALANCE_DEAUTHORIZED: u32 = 11;
+        const TRUSTLINE_MISSING: u32 = 13;
+
+        fn classic_account(env: &Env) -> (Address, xdr::AccountId) {
+            let address = Address::from_string(&SorobanString::from_str(env, PROVIDER_G));
+            let xdr::ScAddress::Account(id) = xdr::ScAddress::from(&address) else {
+                panic!("not a classic account");
+            };
+            (address, id)
+        }
+
+        /// Create or replace the account's trustline to the asset, as `changeTrust` would.
+        fn put_trustline(
+            env: &Env,
+            sac: &StellarAssetContract,
+            account_id: &xdr::AccountId,
+            limit: i64,
+            flags: u32,
+        ) {
+            let xdr::Asset::CreditAlphanum4(asset) = sac.asset() else {
+                panic!("unexpected test asset");
+            };
+            let asset = xdr::TrustLineAsset::CreditAlphanum4(asset);
+            let key = xdr::LedgerKey::Trustline(xdr::LedgerKeyTrustLine {
+                account_id: account_id.clone(),
+                asset: asset.clone(),
+            });
+            let entry = xdr::LedgerEntry {
+                last_modified_ledger_seq: 0,
+                data: xdr::LedgerEntryData::Trustline(xdr::TrustLineEntry {
+                    account_id: account_id.clone(),
+                    asset,
+                    balance: 0,
+                    limit,
+                    flags,
+                    ext: xdr::TrustLineEntryExt::V0,
+                }),
+                ext: xdr::LedgerEntryExt::V0,
+            };
+            env.host()
+                .add_ledger_entry(&Rc::new(key), &Rc::new(entry), None)
+                .unwrap();
+        }
+
+        /// The error the channel contract gets from the token when it pays `payee`.
+        fn refusal(p: &Payouts, payee: &Address) -> Error {
+            p.env.as_contract(&p.contract, || {
+                match p.token.try_transfer(&p.contract, payee, &1) {
+                    Err(Ok(e)) => e,
+                    other => panic!("expected a refusal, got {other:?}"),
+                }
+            })
+        }
+
+        #[test]
+        fn classic_provider_that_cannot_receive_is_recorded_and_paid_later() {
+            type Break = fn(&Env, &StellarAssetContract, &xdr::AccountId);
+            let cases: [(&str, u32, Break); 3] = [
+                ("no trustline", TRUSTLINE_MISSING, |_, _, _| {}),
+                (
+                    "deauthorized trustline",
+                    BALANCE_DEAUTHORIZED,
+                    |env, sac, id| put_trustline(env, sac, id, NO_LIMIT, 0),
+                ),
+                ("full trustline", BALANCE_ERROR, |env, sac, id| {
+                    put_trustline(env, sac, id, 0, AUTHORIZED)
+                }),
+            ];
+            for (name, code, break_trustline) in cases {
+                let env = Env::default();
+                env.mock_all_auths();
+                let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+                let buyer = Address::generate(&env);
+                let (provider, account_id) = classic_account(&env);
+                StellarAssetClient::new(&env, &sac.address()).mint(&buyer, &PAY_DEPOSIT);
+                break_trustline(&env, &sac, &account_id);
+                let p = Payouts::new(env, &sac.address(), buyer, provider);
+                let id = p.settleable();
+
+                let error = refusal(&p, &p.provider);
+                std::println!("[REAL SAC] {name}: {error:?}");
+                assert_eq!(error, Error::from_contract_error(code), "{name}");
+
+                let settled = p.ch.settle_channel(&id);
+                assert_eq!(settled.status, ChannelStatus::SettledHonest, "{name}");
+                assert_eq!(p.unpaid(id), (PAY_CLAIMED, 0), "{name}");
+                assert_eq!(p.token.balance(&p.buyer), PAY_REFUND, "{name}");
+                assert_eq!(p.token.balance(&p.contract), PAY_CLAIMED, "{name}");
+                assert!(p.ch.try_claim_unpaid_payout(&id, &p.provider).is_err());
+                assert_eq!(p.unpaid(id), (PAY_CLAIMED, 0), "{name}");
+
+                put_trustline(&p.env, &sac, &account_id, NO_LIMIT, AUTHORIZED);
+                assert_eq!(p.ch.claim_unpaid_payout(&id, &p.provider), PAY_CLAIMED);
+                assert_eq!(p.balances(), (PAY_CLAIMED, PAY_REFUND, 0), "{name}");
+                assert_eq!(p.unpaid(id), (0, 0), "{name}");
+            }
+        }
+
+        #[test]
+        fn deauthorized_client_cannot_block_the_provider() {
+            let env = Env::default();
+            env.mock_all_auths();
+            let sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+            sac.issuer().set_flag(IssuerFlags::RevocableFlag);
+            let asset = StellarAssetClient::new(&env, &sac.address());
+            let (buyer, provider) = (Address::generate(&env), Address::generate(&env));
+            asset.mint(&buyer, &PAY_DEPOSIT);
+            let p = Payouts::new(env.clone(), &sac.address(), buyer, provider);
+            let id = p.settleable();
+            asset.set_authorized(&p.buyer, &false);
+
+            let error = refusal(&p, &p.buyer);
+            std::println!("[REAL SAC] deauthorized holder: {error:?}");
+            assert_eq!(error, Error::from_contract_error(BALANCE_DEAUTHORIZED));
+
+            p.ch.settle_channel(&id);
+            assert_eq!(p.balances(), (PAY_CLAIMED, 0, PAY_REFUND));
+            assert_eq!(p.unpaid(id), (0, PAY_REFUND));
+            assert!(p.ch.try_claim_unpaid_payout(&id, &p.buyer).is_err());
+            asset.set_authorized(&p.buyer, &true);
+            assert_eq!(p.ch.claim_unpaid_payout(&id, &p.buyer), PAY_REFUND);
+            assert_eq!(p.balances(), (PAY_CLAIMED, PAY_REFUND, 0));
+        }
+
+        #[contract]
+        struct DepthRelay;
+
+        #[contractimpl]
+        impl DepthRelay {
+            pub fn settle(
+                env: Env,
+                mut chain: Vec<Address>,
+                contract: Address,
+                channel_id: u64,
+            ) -> u32 {
+                match chain.pop_front() {
+                    Some(next) => {
+                        DepthRelayClient::new(&env, &next).settle(&chain, &contract, &channel_id)
+                    }
+                    None => match MppStreamChannelClient::new(&env, &contract)
+                        .try_settle_channel(&channel_id)
+                    {
+                        Ok(_) => 0,
+                        Err(Ok(e)) => e as u32,
+                        Err(Err(_)) => u32::MAX,
+                    },
+                }
+            }
+        }
+
+        /// Near the host call-depth limit the token call fails with a recoverable host error. If
+        /// that read as a refusal, anyone could withhold both payouts of a healthy channel.
+        #[test]
+        fn exhausted_call_depth_cannot_fake_a_refusal() {
+            // 100 nested native frames need more than the default 2 MiB test stack.
+            std::thread::Builder::new()
+                .stack_size(256 << 20)
+                .spawn(|| {
+                    let env = Env::default();
+                    env.mock_all_auths();
+                    let (token_id, _, asset) = setup_sac(&env, &Address::generate(&env));
+                    let (buyer, provider) = (Address::generate(&env), Address::generate(&env));
+                    asset.mint(&buyer, &PAY_DEPOSIT);
+                    let p = Payouts::new(env.clone(), &token_id, buyer, provider);
+                    let id = p.settleable();
+                    let relays: AllocVec<Address> =
+                        (0..100).map(|_| p.env.register(DepthRelay, ())).collect();
+
+                    // Settling needs no authorization. Only the call depth may stop it, not the budget.
+                    p.env.set_auths(&[]);
+                    p.env.cost_estimate().disable_resource_limits();
+                    p.env.cost_estimate().budget().reset_unlimited();
+                    let mut seen = AllocVec::new();
+                    for depth in (90..=100).rev() {
+                        let chain = Vec::from_slice(&p.env, &relays[1..depth]);
+                        let result = DepthRelayClient::new(&p.env, &relays[0]).try_settle(
+                            &chain,
+                            &p.contract,
+                            &id,
+                        );
+                        let result = result.ok().map(|r| r.unwrap());
+                        seen.push(result);
+                        assert_eq!(p.unpaid(id), (0, 0), "{seen:?}");
+                        if result == Some(0) {
+                            break;
+                        }
+                        assert_eq!(p.status(id), ChannelStatus::ClosingPending);
+                        assert_eq!(p.balances(), (0, 0, PAY_DEPOSIT));
+                    }
+                    // One frame short of the token, the settlement reverts; one fewer, it pays.
+                    assert!(
+                        seen.ends_with(&[Some(ChannelError::TokenTransferFailed as u32), Some(0)]),
+                        "{seen:?}"
+                    );
+                    assert_eq!(p.balances(), (PAY_CLAIMED, PAY_REFUND, 0));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
     }
 }

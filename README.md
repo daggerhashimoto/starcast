@@ -2,27 +2,36 @@
 
 Verifiable pay-per-token AI streaming on Stellar.
 
-Starcast pairs Stellar Protocol 30 ("Bell") one-way MPP payment channels with Protocol 25 ("X-Ray") native BN254 Poseidon2 fraud proofs. A buyer or autonomous agent locks XLM in a Soroban channel, streams tokens from a 30.5B open-weight model (`Qwen/Qwen3-30B-A3B-Instruct-2507`), signs off-chain Ed25519 vouchers at zero gas per token, and settles exact usage in one transaction with an automatic refund of every unspent stroop. If an untrusted GPU host substitutes a weaker model, 5 rounds of interactive bisection and one Soroban single-row Poseidon2 check slash the host's 10 XLM bond and refund 100% of the buyer's deposit.
+Starcast pairs Stellar Protocol 30 ("Bell") one-way MPP payment channels with Protocol 25 ("X-Ray") native BN254 Poseidon2 fraud proofs. A buyer or autonomous agent locks USDC (Circle's Testnet USDC) in a Soroban channel, streams tokens from a 30.5B open-weight model (`Qwen/Qwen3-30B-A3B-Instruct-2507`), signs off-chain Ed25519 vouchers at zero gas per token, and settles exact usage in one transaction with an automatic refund of every unspent unit. If an untrusted GPU host substitutes a weaker model, 5 rounds of interactive bisection and one Soroban single-row Poseidon2 check slash the host's USDC stake and refund 100% of the buyer's deposit.
 
 ## Why this exists
 
 Pay-per-token AI streaming over payment channels fails in practice without verification.
 
 1. Buyers without US credit cards, and autonomous CLI agents, want to fund a $1 to $5 Stellar balance, stream tokens with no API account or monthly subscription, and get unspent funds back immediately.
-2. Independent GPU operators want to sell open-weight inference directly for XLM or USDC without card fees, payout holds, or marketplace cuts.
+2. Independent GPU operators want to sell open-weight inference directly for USDC without card fees, payout holds, or marketplace cuts.
 3. Without on-chain verification, an untrusted GPU host can advertise a 30B model, silently route prompts to a cheap 1B model, collect the buyer's signed off-chain vouchers, and withdraw the channel balance.
 
 Starcast binds channel settlement directly to `contracts/opml-judge`. The payment channel contract refuses to pay a provider whose Poseidon2 trace fails verification and refunds the buyer in full.
 
 ## Live Stellar Testnet deployment
 
-Both Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0` and `stellar-cli 30.0.1`. Both pass bytecode inspection with zero floating-point types and zero floating-point opcodes.
+All three Soroban contracts are compiled to `wasm32v1-none` with `soroban-sdk 30.0.0` and `stellar-cli 30.0.1`. All three pass bytecode inspection with zero floating-point types and zero floating-point opcodes.
 
 | Component | Binary | Live Testnet ID | Verified proof |
 | :--- | :--- | :--- | :--- |
-| `mpp-stream-channel` | `20,931 B` (`20.4 KiB`), 0 floats | [`CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH`](https://lab.stellar.org/r/testnet/contract/CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH) | Honest close [`42a62bef...b4328b7`](https://stellar.expert/explorer/testnet/tx/42a62bef19e89ed424a4d5721b4f6cef44cbd3d3a4b1f821da2ea9f1bb4328b7) (53 tokens at 68.39 tok/s, 1.9947 XLM auto-refunded). Fraud refund [`c7f4d08a...8b8958c2`](https://stellar.expert/explorer/testnet/tx/c7f4d08a3bd83d8df8f566a3c94f042302ed33011fe99d89d749e69a8b8958c2) (0 to rogue host, 100% of 2.0 XLM refunded). |
-| `opml-judge` v2 | `28,328 B` (`27.7 KiB`), 0 floats | [`CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2`](https://lab.stellar.org/r/testnet/contract/CDBOXKICWC4Z5S2VK3SV7RGKQ24W6HWJ7MJGGYFXT7EVL57PL75EYHE2) | Model Slot #3 registration [`ac54e4e9...9c78a0b7`](https://stellar.expert/explorer/testnet/tx/ac54e4e919ac58c24648cd4cb94bccc777fb0f332750094a1969796d9c78a0b7) (48 layers, `d=2048`, 98,304 INT8 rows, root `1682f280...560b87`). Live slash [`e687dcf6...127788c`](https://stellar.expert/explorer/testnet/tx/e687dcf65ae98965ff59fc6a590964cc259fdfd087b3fb55674947dcf127788c) (10.0 XLM bond slashed at L29 R412). |
-| Native XLM SAC | Stellar Testnet asset | [`CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`](https://lab.stellar.org/r/testnet/contract/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC) | Token settlement for `open_channel`, `top_up`, `cooperative_close`, `settle_channel`, and `emergency_refund`. |
+| `mpp-stream-channel` | `31,908 B` (`31.2 KiB`), 0 floats | [`CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ`](https://lab.stellar.org/r/testnet/contract/CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ) | Two-turn chat with the live GPU host, closed cooperatively: [`e01ccd09...03ff4c3f`](https://stellar.expert/explorer/testnet/tx/e01ccd093acd48450efde983a68ec5b674f77194d8c71ab8d0fdf67c03ff4c3f) (0.000011 USDC paid, the rest of the deposit refunded in the same transaction). |
+| `opml-judge` | `37,389 B` (`36.5 KiB`), 0 floats | [`CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD`](https://lab.stellar.org/r/testnet/contract/CBBLMFOS4RBM6EQLGM5FFHCVUIXERIVB4TEQDA2EDODOHPGU2OXLKRGD) | Slot #3 (48 layers, `d=2048`, root `1682f280...560b87`) and Slot #4 registered. Jobs #1 (channel #5) and #2 (a vault lease) were each proven fraudulent in 5 rounds; the host's 1 USDC stake was slashed and the buyer got the full deposit back. |
+| `mpp-vault` | `35,897 B` (`35.1 KiB`), 0 floats | [`CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN`](https://lab.stellar.org/r/testnet/contract/CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN) | Vault #1 paid several chats with no on-chain transaction per chat, then settled: [`9468d9eb...a4446396`](https://stellar.expert/explorer/testnet/tx/9468d9eb0092b9d585f8691d1c444af3731955f6af18e7d06e23abd3a4446396). The web app and CLI use this vault by default; its Coordinator runs on the public Qwen3 host. |
+| USDC (Circle, Testnet) | Stellar Asset Contract | [`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`](https://lab.stellar.org/r/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA) | Every deposit, payout, stake and bond. |
+
+These contracts were deployed from this repository on 2026-12-22 and pay only in USDC. They replace the earlier native XLM contracts, whose recorded runs are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Current clients refuse a host that charges in another token or names none.
+
+## Payment token
+
+Every deposit, price, budget, stake and bond is in Circle's Testnet USDC: token contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, classic asset `USDC` issued by `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`. XLM pays only network fees and account reserves (a USDC trustline reserves 0.5 XLM). USDC has 7 decimals like XLM, so wire fields such as `price_per_token_stroops`, `cap_stroops` and `cumulative_amount_stroops` keep their names and now count units of 0.0000001 USDC. The default gateway rate is 10 units per token, $1.00 per million output tokens.
+
+Hosts advertise the token they charge in as `token_contract_id` (with `asset_code`) in `/api/mpp/info`, the HTTP 402 challenge and the Coordinator's `/api/vault/info`, and serve only channels and vaults funded in a token they accept (`MPP_ALLOWED_TOKENS`). Clients compare it with their own token before any deposit. A wallet a client creates gets test XLM from Friendbot, then a USDC trustline and USDC bought from the Testnet DEX in one transaction. A wallet the user brings is only checked, and the user is told what it needs. You can also get test USDC from [Circle's faucet](https://faucet.circle.com).
 
 ## How it works
 
@@ -43,13 +52,13 @@ Buyer (Starcast web app, CLI or autonomous agent)
                 5-round bisection on opml-judge v2 narrows 48 layers to 1 layer.
                 resolve_single_row_fraud verifies depth-17 weight, depth-6 trace, and
                 depth-11 output BN254 Poseidon2 proofs plus a 2,048-weight INT8 dot product.
-                opml-judge slashes the host's 10 XLM bond.
+                opml-judge slashes the host's USDC stake.
                 mpp-stream-channel::settle_channel voids the voucher and refunds 100% of deposit.
 ```
 
 ## Measured performance
 
-- Every v2 `mpp-stream-channel` entrypoint runs under 3.2% of Stellar's 100M CPU instruction limit (`open_channel` 2.02%, `open_relay_channel` 0.96%, `top_up` 0.98%, `verify_voucher_readonly` 1.31%, `initiate_close` 3.18%, `initiate_relay_close` 1.51%, `settle_channel` Tier A 2.14% / Tier B 1.05%, `cooperative_close` 1.86%, `emergency_refund` 0.85%).
+- Every v2 `mpp-stream-channel` entrypoint takes at most 3.2% of Stellar's 100M CPU instruction limit (`open_channel` 2.04%, `open_relay_channel` 0.97%, `top_up` 0.99%, `verify_voucher_readonly` 1.32%, `initiate_close` 3.20%, `initiate_relay_close` 1.52%, `settle_channel` Tier A 2.17% / Tier B 1.07%, `cooperative_close` 1.89%, `claim_unpaid_payout` 0.77%, `emergency_refund` 0.87%).
 - `Qwen/Qwen3-30B-A3B-Instruct-2507` (30.5B total, 3.3B active MoE) runs on `vLLM 0.35.0` Marlin INT4 on one NVIDIA L4 (`15.6 GiB` VRAM) at 52 to 81.4 tok/s.
 - The pure-integer Soroban INT8 verifier matches live GPU Marlin `qkv_proj` outputs with `0.99973` cosine similarity.
 - Full numbers, binary sizes, and transaction links live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Protocol byte layouts and contract states live in [docs/SPEC.md](docs/SPEC.md).
@@ -64,7 +73,7 @@ npm ci
 npm run dev
 ```
 
-Open the URL printed by Vite. Select **Stellar Testnet** to connect a [Qwen3 gateway](ml/README.md) if the default provider is offline. The first message opens a Testnet payment channel after you confirm the deposit. Settle open channels before closing or reloading the tab.
+Open the URL printed by Vite. Select **Stellar Testnet** to connect a [Qwen3 gateway](ml/README.md) if the default provider is offline. The first message funds your vault after you confirm the deposit, and later chats are paid from it without another approval. Open **Vault** to withdraw what is left. A provider that does not accept the vault is paid from a channel for that chat instead; settle open channels before closing or reloading the tab.
 
 For local checks, install Chromium once with `npx playwright install chromium` in `web/`. Run `make check-web` from the repository root to build and test the app with simulated payments. This check also runs as part of `make check-all`.
 
@@ -97,7 +106,7 @@ node dist/index.js stream \
   --max-tokens 128 \
   --prompt "Explain how Stellar payment channels remove per-token gas fees in 3 bullets."
 
-# Simulate a bait-and-switch host, run 5-round Poseidon2 bisection, slash 10 XLM, and refund 100%
+# Simulate a bait-and-switch host, run 5-round Poseidon2 bisection, slash the host's stake, and refund 100%
 node dist/index.js stream \
   --budget 2 \
   --max-tokens 96 \
@@ -160,8 +169,8 @@ cd ml && MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 
 # Point starcast CLI or proxy at the Tier B relay and switch models on 1 channel
 cd cli
 node dist/index.js info --provider http://127.0.0.1:8090
-node dist/index.js stream --provider http://127.0.0.1:8090 --model deepseek-v3.2 --no-onchain --prompt "Hello"
-node dist/index.js proxy --provider http://127.0.0.1:8090 --model deepseek-v3.2 --budget 5 --port 8080
+node dist/index.js stream --provider http://127.0.0.1:8090 --model glm-5 --no-onchain --prompt "Hello"
+node dist/index.js proxy --provider http://127.0.0.1:8090 --model glm-5 --budget 5 --port 8080
 ```
 
 #### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)
@@ -180,7 +189,7 @@ python3 scripts/colab_qwen3_gateway.py stop
 
 ```text
 contracts/
-  mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 28.6 KiB WASM, 0 floats; Tier A + Tier B)
+  mpp-stream-channel/   Protocol 30 MPP payment channel contract (v2: 31.2 KiB WASM, 0 floats; Tier A + Tier B)
   opml-judge/           Protocol 25 BN254 Poseidon2 fraud-proof judge (v2: 36.5 KiB WASM, 0 floats)
 crates/
   starcast-math/        no_std zero-float INT8, INT4, and ternary single-row linear verifiers

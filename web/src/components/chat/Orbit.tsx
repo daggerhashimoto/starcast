@@ -6,7 +6,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
 import { useBackLayer } from "./useBackLayer";
@@ -16,7 +15,7 @@ import { amount } from "./Composer";
 import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSections";
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
-import { shortXlm } from "./VaultPanels";
+import { shortUsdc } from "./VaultPanels";
 import "../../styles/orbit.css";
 
 interface Point<Id extends string> {
@@ -77,13 +76,13 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
             ? "Settled"
             : settlement
               ? "Closing"
-              : amount(chat.remaining) + " XLM left",
+              : `${chat.money.amount(chat.remaining)} ${chat.money.unit} left`,
           text: settlement
             ? "Review the channel’s transactions and settlement details."
             : "Settle before closing this tab to collect the unused balance.",
           facts: [
-            ["Total deposit", xlm(chat.deposit) + " XLM"],
-            ["Metered so far", xlm(chat.spent) + " XLM"],
+            ["Total deposit", `${chat.money.meter(chat.deposit)} ${chat.money.unit}`],
+            ["Metered so far", `${chat.money.meter(chat.spent)} ${chat.money.unit}`],
             ["Price per token", rate],
           ],
           action: "Inspect channel",
@@ -92,7 +91,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
       : chat.fromVault
         ? {
             label: "Starcast Vault",
-            title: vault.ready ? `${shortXlm(vault.balance)} XLM` : "Fund once",
+            title: vault.ready ? `${shortUsdc(vault.balance)} USDC` : "Fund once",
             text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
             facts: [
               ["Price per token", rate],
@@ -104,7 +103,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           }
         : {
             label: "Payment channel",
-            title: amount(chat.deposit) + " test XLM",
+            title: amount(chat.deposit) + " test USDC",
             text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
             facts: [
               ["Price per token", rate],

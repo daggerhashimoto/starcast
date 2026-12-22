@@ -1,8 +1,10 @@
 import type { Account as StellarAccount, Keypair, rpc as StellarRpc, xdr as StellarXdr } from "@stellar/stellar-sdk";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
+  MAX_FEE_PER_OPERATION,
   TESTNET_DEPLOYER_ADDRESS,
   formatStroopsToXlm,
+  formatUsdcMeter,
 } from "../config/contracts";
 import { loadStellarSdk, type StellarSdkModule } from "./stellarSdk";
 import { sha256Bytes } from "./strkey";
@@ -127,6 +129,8 @@ const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
   29: "InvalidChannelTier",
   30: "InvalidContractAddress",
   31: "JobWindowTooShort",
+  32: "NoUnpaidPayout",
+  33: "TokenTransferFailed",
 };
 
 /** `VaultError` from `contracts/mpp-vault`. Names match `vault-vectors.json`. */
@@ -489,7 +493,7 @@ async function simulateCall<T>(params: {
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
 
   const tx = new sdk.TransactionBuilder(simAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -531,15 +535,144 @@ async function simulateCall<T>(params: {
   };
 }
 
-async function executeCall<T>(params: {
+/**
+ * How often one call is sent, counting the first time.
+ *
+ * Channel, vault and job numbers come from a counter, and a transaction may only write the number
+ * it was simulated with. So at most one waiting open lands per 5-second ledger, and 10 buyers need
+ * at least 10 ledgers. The CLI uses the same numbers; see `MAX_SENDS` in `cli/src/stellar.ts`.
+ */
+const MAX_SENDS = 6;
+
+/** A random wait before resend number `resend` (1 = first): 1 second up to 10, 20, 30, 40, 50. */
+function resendDelayMs(resend: number): number {
+  return 1_000 + Math.floor(Math.random() * (resend * 10_000 - 1_000));
+}
+
+const OPEN_METHODS = new Set(["open_channel", "open_relay_channel", "open_vault"]);
+
+/**
+ * Whether a transaction the ledger confirmed as failed stopped because it touched a key outside
+ * its simulated footprint. Nothing it did was kept, so the call can be simulated and sent again.
+ */
+function failedOutsideFootprint(res: StellarRpc.Api.GetFailedTransactionResponse): boolean {
+  try {
+    const { result } = res.resultXdr;
+    const trapped =
+      result.type === "txFailed" &&
+      result.results.some(
+        (op) =>
+          op.type === "opInner" &&
+          op.tr.type === "invokeHostFunction" &&
+          op.tr.invokeHostFunctionResult.type === "invokeHostFunctionTrapped",
+      );
+    if (!trapped) return false;
+    const meta = res.resultMetaXdr;
+    const events = [
+      ...(res.diagnosticEventsXdr ?? []),
+      ...(meta.type === "v4" ? meta.value.diagnosticEvents : []),
+      ...(meta.type === "v3" ? (meta.value.sorobanMeta?.diagnosticEvents ?? []) : []),
+    ];
+    return events.some(({ event }) => {
+      const { topics, data } = event.body.v0;
+      return (
+        topics.some(
+          (t) =>
+            t.type === "scvError" &&
+            t.error.type === "sceStorage" &&
+            t.error.code.name === "scecExceededLimit",
+        ) &&
+        (data.type === "scvVec" ? (data.vec ?? []) : [data]).some(
+          (v) => v.type === "scvString" && String(v.str).includes("outside of the footprint"),
+        )
+      );
+    });
+  } catch {
+    // Without a readable reason this is an ordinary failure.
+    return false;
+  }
+}
+
+/** Confirmed on the ledger as failed by `failedOutsideFootprint`. The only error that is retried. */
+class FootprintConflictError extends SorobanContractError {
+  /** The sequence number the failed transaction used up. */
+  readonly sequence: string;
+
+  constructor(contract: SorobanContractName, txHash: string, ledger: number, sequence: string) {
+    super({
+      message: "Another transaction took the same number first.",
+      contract,
+      txHash,
+      ledger,
+    });
+    this.sequence = sequence;
+  }
+}
+
+/** A signed transaction, named before it is sent so that its outcome can be looked up later. */
+export interface SentTransaction {
+  hash: string;
+  /** Unix time in seconds. No ledger accepts the transaction after it. */
+  validUntil: number;
+}
+
+interface ExecuteCallParams<T> {
   config: ContractConfig;
   contract: SorobanContractName;
   contractId: string;
   method: string;
   args: LazyScArg[];
   signer: WalletSigner;
+  /** Told why, each time the call is about to be sent (and with Freighter, approved) again. */
+  status?: (message: string) => void;
+  /** Awaited before each send. If the answer gets lost, `hash` still finds the transaction. */
+  beforeSend?: (sent: SentTransaction) => Promise<void>;
   parser: (nativeVal: unknown) => T;
-}): Promise<{ value: T; meta: ExecutionMeta }> {
+}
+
+/**
+ * Simulate, sign and send one contract call. It is sent again only after the ledger confirmed that
+ * it failed because another transaction took its number (`failedOutsideFootprint`). Any unknown
+ * outcome is thrown as is: that transaction may still land and lock a deposit.
+ */
+async function executeCall<T>(
+  params: ExecuteCallParams<T>,
+): Promise<{ value: T; meta: ExecutionMeta }> {
+  const opening = OPEN_METHODS.has(params.method);
+  let failed: FootprintConflictError | undefined;
+  for (let send = 1; ; send++) {
+    try {
+      return await sendCallOnce(params, failed?.sequence);
+    } catch (err) {
+      if (!(err instanceof FootprintConflictError)) throw err;
+      failed = err;
+      if (send === MAX_SENDS) {
+        throw new SorobanContractError({
+          message: opening
+            ? "Many people are opening at once, and others got in first each time. Nothing was deposited. Try again in a minute."
+            : "Many transactions are arriving at once, and others got in first each time. Nothing changed on the ledger. Try again in a minute.",
+          contract: params.contract,
+          txHash: err.txHash,
+          ledger: err.ledger,
+        });
+      }
+      params.status?.(
+        (opening
+          ? "Another buyer opened at the same moment, so nothing was deposited. "
+          : "Another transaction got in first, so nothing changed on the ledger. ") +
+          (params.signer.mode === "freighter"
+            ? `Freighter will ask you to approve again (try ${send + 1} of ${MAX_SENDS})…`
+            : `Trying again (${send + 1} of ${MAX_SENDS})…`),
+      );
+      await new Promise((resolve) => setTimeout(resolve, resendDelayMs(send)));
+    }
+  }
+}
+
+async function sendCallOnce<T>(
+  params: ExecuteCallParams<T>,
+  usedSequence?: string,
+): Promise<{ value: T; meta: ExecutionMeta }> {
   const started = performance.now();
   if (params.config.networkPassphrase !== DEFAULT_NETWORK_PASSPHRASE) {
     throw new SorobanContractError({
@@ -557,14 +690,18 @@ async function executeCall<T>(params: {
   } catch {
     throw new SorobanContractError({
       message:
-        "Wallet account is not yet funded on Stellar Testnet. Click 'Fund 10,000 XLM' in the top bar first.",
+        "Wallet account is not yet funded on Stellar Testnet. Open the wallet menu and fund it with test XLM and USDC first.",
       contract: params.contract,
     });
+  }
+  // The failed transaction used up its sequence number, even if this RPC node has not seen it yet.
+  if (usedSequence && BigInt(sourceAccount.sequenceNumber()) < BigInt(usedSequence)) {
+    sourceAccount = new sdk.Account(params.signer.address, usedSequence);
   }
 
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
   const rawTx = new sdk.TransactionBuilder(sourceAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -586,6 +723,10 @@ async function executeCall<T>(params: {
     params.config.networkPassphrase,
   );
 
+  await params.beforeSend?.({
+    hash: bytesToHex(signedTx.hash()),
+    validUntil: Number(preparedTx.timeBounds?.maxTime ?? 0),
+  });
   const sendRes = await server.sendTransaction(signedTx);
   if (sendRes.status === "ERROR") {
     let errText = "Transaction rejected by Soroban RPC.";
@@ -600,23 +741,23 @@ async function executeCall<T>(params: {
   }
 
   const txHash = sendRes.hash;
-  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(
-    txHash,
-  );
+  // The transaction is out, so one failed look says nothing about it. Keep looking.
+  const look = () => server.getTransaction(txHash).catch(() => undefined);
+  let finalRes = await look();
 
   for (
     let attempt = 0;
     attempt < 60 &&
-    finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
+    (!finalRes || finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND);
     attempt++
   ) {
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    finalRes = await server.getTransaction(txHash);
+    finalRes = await look();
   }
 
   const elapsedMs = Math.round(performance.now() - started);
 
-  if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND) {
+  if (!finalRes || finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND) {
     throw new SorobanContractError({
       message: `Transaction ${txHash.slice(0, 12)}... is still pending confirmation on Stellar Testnet.`,
       contract: params.contract,
@@ -625,6 +766,9 @@ async function executeCall<T>(params: {
   }
 
   if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.FAILED) {
+    if (failedOutsideFootprint(finalRes)) {
+      throw new FootprintConflictError(params.contract, txHash, finalRes.ledger, preparedTx.sequence);
+    }
     let feeText = "";
     try {
       feeText = ` (fee charged: ${finalRes.resultXdr.feeCharged.toString()} stroops)`;
@@ -699,7 +843,7 @@ async function executeDualPartyCall<T>(
   const scArgs = params.args.map((arg) => encodeLazyScArg(sdk, arg));
 
   const rawTx = new sdk.TransactionBuilder(sourceAccount, {
-    fee: sdk.BASE_FEE,
+    fee: MAX_FEE_PER_OPERATION,
     networkPassphrase: params.config.networkPassphrase,
   })
     .addOperation(contract.call(params.method, ...scArgs))
@@ -750,7 +894,7 @@ async function executeDualPartyCall<T>(
     // so Soroban resource fee & footprint include the co-signer signature XDR bytes.
     const freshAccount = await server.getAccount(params.signer.address);
     txToAssemble = new sdk.TransactionBuilder(freshAccount, {
-      fee: sdk.BASE_FEE,
+      fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: params.config.networkPassphrase,
     })
       .addOperation(
@@ -862,7 +1006,7 @@ function parseTransferReceipt(raw: unknown): TransferReceipt {
     sender: String(obj?.sender ?? ""),
     recipient: String(obj?.recipient ?? ""),
     amountStroops,
-    amountXlm: formatStroopsToXlm(amountStroops),
+    amountUsdc: formatUsdcMeter(amountStroops),
     memoText: textDecoder.decode(memoBytes),
     classId,
     label: classIdToLabel(classId),
@@ -998,15 +1142,15 @@ export async function invokeVaultSafeTransfer(params: {
   config: ContractConfig;
   sender: string;
   recipient: string;
-  amountXlm: number;
+  amountUsdc: number;
   memo: string;
   mode: "simulate" | "onchain";
   signer?: WalletSigner | null;
 }): Promise<{ receipt: TransferReceipt; meta: ExecutionMeta }> {
-  const amountStroops = BigInt(Math.round(params.amountXlm * 10_000_000));
+  const amountStroops = BigInt(Math.round(params.amountUsdc * 10_000_000));
   if (amountStroops <= 0n) {
     throw new SorobanContractError({
-      message: "InvalidAmount (Error #4): Transfer amount must be greater than 0 XLM.",
+      message: "InvalidAmount (Error #4): Transfer amount must be greater than 0 USDC.",
       contract: "guarded-vault",
       code: 4,
       codeName: "InvalidAmount",
@@ -1178,7 +1322,7 @@ function parseOpmlModelConfig(raw: unknown): OpmlModelConfig {
     quantScheme: toNumber(obj?.quant_scheme),
     modelWeightsRootHex: bytesToHex(rootBytes),
     minStakeStroops,
-    minStakeXlm: formatStroopsToXlm(minStakeStroops),
+    minStakeUsdc: formatUsdcMeter(minStakeStroops),
     admin: obj?.admin ? String(obj.admin) : undefined,
   };
 }
@@ -1194,7 +1338,7 @@ function parseOpmlJob(raw: unknown): OpmlJob {
     responseHashHex: bytesToHex(toUint8Array(obj?.response_hash)),
     traceRootHex: bytesToHex(toUint8Array(obj?.trace_root)),
     stakeStroops,
-    stakeXlm: formatStroopsToXlm(stakeStroops),
+    stakeUsdc: formatUsdcMeter(stakeStroops),
     status: parseOpmlJobStatus(obj?.status),
     createdLedger: toNumber(obj?.created_ledger),
   };
@@ -1229,7 +1373,7 @@ function parseOpmlFraudVerdict(raw: unknown): OpmlFraudVerdict {
     computedYQ10: toNumber(obj?.computed_y_q10),
     fraudProven: Boolean(obj?.fraud_proven),
     slashedStakeStroops,
-    slashedStakeXlm: formatStroopsToXlm(slashedStakeStroops),
+    slashedStakeUsdc: formatUsdcMeter(slashedStakeStroops),
   };
 }
 
@@ -1250,6 +1394,37 @@ export async function probeOpmlJudgeConfig(
     parser: parseOpmlModelConfig,
   });
   return res.value;
+}
+
+/**
+ * OpML Judge: get_config() -> the token stakes and bonds are paid in, and the challenger bond.
+ * Null when it cannot be read (an older judge without `get_config`, or RPC trouble); the judge
+ * still enforces both on-chain.
+ */
+export async function readOpmlJudgeStakeConfig(
+  config: ContractConfig,
+  sourceAddress?: string | null,
+): Promise<{ stakeToken: string; challengerBond: bigint } | null> {
+  try {
+    const res = await simulateCall({
+      config,
+      contract: "opml-judge",
+      contractId: config.opmlJudgeId,
+      method: "get_config",
+      args: [],
+      sourceAddress,
+      parser: (raw: unknown) => {
+        const o = (raw ?? {}) as Record<string, unknown>;
+        return {
+          stakeToken: typeof o.stake_token === "string" ? o.stake_token : "",
+          challengerBond: toBigInt(o.challenger_bond ?? 0),
+        };
+      },
+    });
+    return res.value;
+  } catch {
+    return null;
+  }
 }
 
 /** OpML Judge v2: submit_inference(worker, model_slot, prompt_hash, response_hash, trace_root, stake) -> u64 */
@@ -1464,7 +1639,7 @@ export async function invokeOpmlGetChallengerRewards(params: {
   config: ContractConfig;
   challenger: string;
   sourceAddress?: string | null;
-}): Promise<{ rewardsStroops: bigint; rewardsXlm: string; meta: ExecutionMeta }> {
+}): Promise<{ rewardsStroops: bigint; rewardsUsdc: string; meta: ExecutionMeta }> {
   const res = await simulateCall({
     config: params.config,
     contract: "opml-judge",
@@ -1476,7 +1651,7 @@ export async function invokeOpmlGetChallengerRewards(params: {
   });
   return {
     rewardsStroops: res.value,
-    rewardsXlm: formatStroopsToXlm(res.value),
+    rewardsUsdc: formatUsdcMeter(res.value),
     meta: res.meta,
   };
 }
@@ -1525,7 +1700,7 @@ function parseEscrowRecord(raw: unknown): EscrowRecord {
     beneficiary: String(obj?.beneficiary ?? ""),
     modelSlot: toNumber(obj?.model_slot),
     amountStroops,
-    amountXlm: formatStroopsToXlm(amountStroops),
+    amountUsdc: formatUsdcMeter(amountStroops),
     rubricHashHex: bytesToHex(toUint8Array(obj?.rubric_hash)),
     status: parseEscrowStatus(obj?.status),
     jobId: toBigInt(obj?.job_id ?? 0),
@@ -1740,7 +1915,7 @@ function parseMppStreamChannel(raw: unknown): MppStreamChannelRecord {
     modelSlot: toNumber(obj?.model_slot),
     tier: parseMppChannelTier(obj?.tier),
     depositStroops,
-    depositXlm: formatStroopsToXlm(depositStroops),
+    depositUsdc: formatUsdcMeter(depositStroops),
     pricePerTokenStroops: toBigInt(obj?.price_per_token ?? 0),
     challengeWindowLedgers: toNumber(obj?.challenge_window_ledgers),
     expiryLedger: toNumber(obj?.expiry_ledger),
@@ -1748,7 +1923,7 @@ function parseMppStreamChannel(raw: unknown): MppStreamChannelRecord {
     status: parseMppChannelStatus(obj?.status),
     claimedTokens: toBigInt(obj?.claimed_tokens ?? 0),
     claimedAmountStroops,
-    claimedAmountXlm: formatStroopsToXlm(claimedAmountStroops),
+    claimedAmountUsdc: formatUsdcMeter(claimedAmountStroops),
     voucherSeq: toBigInt(obj?.voucher_seq ?? 0),
     opmlJobId: toBigInt(obj?.opml_job_id ?? 0),
     closeInitiatedLedger: toNumber(obj?.close_initiated_ledger),
@@ -1797,6 +1972,7 @@ export async function invokeMppOpenChannel(params: {
   challengeWindowLedgers?: number;
   ttlLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
 }): Promise<{ channelId: bigint; meta: ExecutionMeta }> {
   const res = await executeCall({
     config: params.config,
@@ -1807,7 +1983,7 @@ export async function invokeMppOpenChannel(params: {
       addressScVal(params.client),
       bytesHexScVal(params.clientEd25519PkHex),
       addressScVal(params.provider),
-      addressScVal(params.token ?? params.config.nativeXlmSacId),
+      addressScVal(params.token ?? params.config.tokenContractId),
       u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
       i128ScVal(params.depositStroops),
       i128ScVal(params.pricePerTokenStroops),
@@ -1815,6 +1991,7 @@ export async function invokeMppOpenChannel(params: {
       u32ScVal(params.ttlLedgers ?? 1000),
     ],
     signer: params.signer,
+    status: params.status,
     parser: (nativeVal) => toBigInt(nativeVal),
   });
   return { channelId: res.value, meta: res.meta };
@@ -1833,6 +2010,7 @@ export async function invokeMppOpenRelayChannel(params: {
   challengeWindowLedgers?: number;
   ttlLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
 }): Promise<{ channelId: bigint; meta: ExecutionMeta }> {
   const res = await executeCall({
     config: params.config,
@@ -1843,7 +2021,7 @@ export async function invokeMppOpenRelayChannel(params: {
       addressScVal(params.client),
       bytesHexScVal(params.clientEd25519PkHex),
       addressScVal(params.provider),
-      addressScVal(params.token ?? params.config.nativeXlmSacId),
+      addressScVal(params.token ?? params.config.tokenContractId),
       i128ScVal(params.depositStroops),
       i128ScVal(params.pricePerTokenStroops),
       u32ScVal(params.modelSlot ?? params.config.opmlModelSlot),
@@ -1851,6 +2029,7 @@ export async function invokeMppOpenRelayChannel(params: {
       u32ScVal(params.ttlLedgers ?? 1000),
     ],
     signer: params.signer,
+    status: params.status,
     parser: (nativeVal) => toBigInt(nativeVal),
   });
   return { channelId: res.value, meta: res.meta };
@@ -2151,19 +2330,81 @@ export async function invokeVaultOpen(params: {
   depositStroops: bigint;
   challengeWindowLedgers?: number;
   signer: WalletSigner;
+  status?: (message: string) => void;
+  beforeSend?: (sent: SentTransaction) => Promise<void>;
 }): Promise<{ vaultId: bigint; meta: ExecutionMeta }> {
   const { value, meta } = await executeCall({
     ...vaultTarget(params.config, "open_vault", [
       addressScVal(params.signer.address),
       bytesHexScVal(params.clientEd25519PkHex),
-      addressScVal(params.config.nativeXlmSacId),
+      addressScVal(params.config.tokenContractId),
       i128ScVal(params.depositStroops),
       u32ScVal(params.challengeWindowLedgers ?? 20),
     ]),
     signer: params.signer,
+    status: params.status,
+    beforeSend: params.beforeSend,
     parser: toBigInt,
   });
   return { vaultId: value, meta };
+}
+
+/**
+ * What became of an `open_vault` whose confirmation never reached this browser. Waits until the
+ * ledger decides: the vault it opened, or null once it is certain that nothing was deposited.
+ */
+export async function findOpenedVault({
+  config,
+  sent,
+}: {
+  config: ContractConfig;
+  sent: SentTransaction;
+}): Promise<{ vaultId: bigint; meta: ExecutionMeta } | null> {
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(config.rpcUrl);
+  const Status = sdk.rpc.Api.GetTransactionStatus;
+  // About two minutes, twice as long as the network can still accept the transaction.
+  for (let look = 0, failures = 0; look < 100 && failures < 5; look++) {
+    const res = await server.getTransaction(sent.hash).catch(() => undefined);
+    if (res?.status === Status.FAILED) return null;
+    if (res?.status === Status.SUCCESS) {
+      if (!res.returnValue) throw new Error("The earlier deposit confirmed without a vault number.");
+      const feeStroops = res.resultXdr.feeCharged.toString();
+      return {
+        vaultId: toBigInt(sdk.scValToNative(res.returnValue)),
+        meta: {
+          mode: "onchain",
+          txHash: sent.hash,
+          ledger: res.ledger,
+          feeStroops,
+          feeXlm: formatStroopsToXlm(feeStroops),
+          minResourceFeeStroops: null,
+          elapsedMs: 0,
+          timestampIso: new Date(Number(res.createdAt) * 1000 || Date.now()).toISOString(),
+        },
+      };
+    }
+    const [oldest, latest] = [Number(res?.oldestLedgerCloseTime), Number(res?.latestLedgerCloseTime)];
+    if (!(oldest >= 0 && latest > 0 && sent.validUntil > 0)) {
+      failures++; // no answer, or one without the times: it proves nothing
+    } else if (oldest > sent.validUntil) {
+      // Only a node that still remembers the time of sending can rule the transaction out.
+      throw new ForgottenTransaction(sent.hash);
+    } else if (latest > sent.validUntil) {
+      return null;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+  }
+  throw new Error("Couldn’t check your earlier deposit, so no new one was made. Try again in a moment.");
+}
+
+/** The network no longer keeps the transaction, so its outcome can't be read here. */
+export class ForgottenTransaction extends Error {
+  constructor(hash: string) {
+    super(
+      `An earlier deposit is too old to check here. Look up transaction ${hash} on stellar.expert. Sending again makes a new deposit.`,
+    );
+  }
 }
 
 /** mpp-vault: top_up_vault(vault_id, extra_deposit) -> VaultAccount */

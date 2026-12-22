@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
 import { replyCap, type ChatTurn } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { DismissButton, Fact, Sheet } from "../Controls";
@@ -97,10 +96,10 @@ export function ReplyActions({
               {chat.current.draft.trim() && " Your draft stays in the composer."}
             </p>
             <dl>
-              <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{xlm(chat.remaining)} XLM</Fact>
+              <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
               <Fact label="Available for this reply">{String(cap / chat.price)} tokens</Fact>
               <Fact label="Maximum extra cost">
-                <span className="sc-mint">{xlm(cap)} XLM</span>
+                <span className="sc-mint">{chat.money.meter(cap)} {chat.money.unit}</span>
               </Fact>
             </dl>
             <div className="sc-actions">

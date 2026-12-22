@@ -2,15 +2,16 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   channelBalance,
   chatCost,
+  chatMoney,
   chatTitle,
   hasOpenChannel,
   paidFromVault,
   type ChatController,
   type Conversation,
 } from "../../lib/useChats";
-import { formatStroopsToXlm as xlm } from "../../config/contracts";
+import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
-import type { WalletState } from "../../types/soroban";
+import type { ContractConfig, WalletState } from "../../types/soroban";
 import { PanelLink } from "../Controls";
 import { Icon, Star } from "../Icon";
 import type { Navigation } from "./navigation";
@@ -19,9 +20,9 @@ import { shortcut } from "./Commands";
 import { NetworkButton, WalletButton } from "./WalletControls";
 import { useBackLayer } from "./useBackLayer";
 
-function chatStatus(c: Conversation) {
+function chatStatus(c: Conversation, config: ContractConfig) {
   if (!c.channel) {
-    if (paidFromVault(c)) return `Vault · ${xlm(chatCost(c))} XLM`;
+    if (paidFromVault(c)) return `Vault · ${usdc(chatCost(c))} USDC`;
     if (c.draft) return "Draft";
     if (c.context.length) return c.source ? "Branch" : "Saved conversation";
     return "Empty";
@@ -29,16 +30,19 @@ function chatStatus(c: Conversation) {
   const prefix = `#${c.channel.channelId} · `;
   if (c.expiredRefund) return prefix + "Refunded";
   if (c.settlement) return prefix + (c.settlement.result ? "Settled" : "Closing");
-  return prefix + xlm(channelBalance(c)) + " XLM left";
+  const money = chatMoney(c.channel, config);
+  return `${prefix}${money.meter(channelBalance(c))} ${money.unit} left`;
 }
 
 function ChatDetails({
   conversation: c,
+  config,
   match,
   compact,
   opening,
 }: {
   conversation: Conversation;
+  config: ContractConfig;
   match?: Match;
   compact: boolean;
   opening: boolean;
@@ -54,7 +58,7 @@ function ChatDetails({
           {match.index + 1 - (earlier ? 0 : c.context.length)}
         </span>
       )}
-      <span>{opening ? "Opening…" : chatStatus(c)}</span>
+      <span>{opening ? "Opening…" : chatStatus(c, config)}</span>
       {channel && (
         <span className="sc-chat-model">
           {
@@ -196,7 +200,13 @@ function ChatRow({
             </span>
             {match && <Icon name="send" size={15} className="sc-result-arrow" />}
             {match && <SearchExcerpt chat={c} match={match} />}
-            <ChatDetails conversation={c} compact={compact} opening={opening} match={match} />
+            <ChatDetails
+              conversation={c}
+              config={chat.appConfig}
+              compact={compact}
+              opening={opening}
+              match={match}
+            />
           </button>
           {!match && (
             <button
