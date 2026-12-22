@@ -1,0 +1,1053 @@
+/* thread.css is here for the markdown styles. Its layout rules also match this page, so put back
+   the header height and gutter it changes. Keep in step with starcast.css and next.css. */
+.sc-app.nx.is-chat {
+  --header: 76px;
+  --gutter: clamp(20px, 3.4vw, 56px);
+  --inspector: 422px;
+}
+@media (max-width: 900px) {
+  .sc-app.nx.is-chat {
+    --header: 66px;
+  }
+}
+@media (max-width: 375px), (max-height: 630px) and (max-width: 900px) {
+  .sc-app.nx.is-chat {
+    --header: 54px;
+  }
+}
+
+/* Two columns the whole way down: words on the left, money on the right. */
+.nx-chat {
+  --money: 150px;
+  --gap: 36px;
+  --column: 866px;
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.nx-chat.has-receipt {
+  grid-template-columns: minmax(0, 1fr) var(--inspector);
+}
+.nx-chat-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.nx-chat-thread,
+.nx-chat-foot,
+.nx-chat-payer {
+  width: min(var(--column), 100% - 2 * var(--gutter));
+  margin-inline: auto;
+}
+.nx-chat-thread {
+  position: relative;
+  flex: 1;
+  padding: 40px 0 28px;
+}
+.nx-chat-thread::before {
+  content: "";
+  position: absolute;
+  inset: 0 calc(var(--money) + var(--gap) / 2) 0 auto;
+  width: 1px;
+  background: linear-gradient(transparent, #ffffff1f 90px);
+}
+.nx-chat-payer {
+  padding-top: 26px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-chat-payer a {
+  display: inline;
+  color: var(--mint);
+}
+.nx-chat-stop {
+  display: inline-block;
+  width: 0.24em;
+  height: 0.16em;
+  margin-left: 0.11em;
+  background: var(--mint);
+  transform: skewX(-24deg);
+}
+
+.nx-chat-fine i {
+  font-style: normal;
+  opacity: 0.5;
+}
+
+.nx-chat-fine.is-undone {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+/* Nothing asked yet */
+.nx-chat-empty {
+  padding-top: clamp(8px, 5vh, 56px);
+}
+.nx-chat-empty h1,
+.nx-chat-lost h1 {
+  font-size: clamp(33px, 3.6vw, 46px);
+  line-height: 1.08;
+  letter-spacing: -0.052em;
+  font-weight: 560;
+  text-wrap: balance;
+}
+.nx-chat-lead {
+  margin: 16px calc(var(--money) + var(--gap)) 30px 0;
+  max-width: 58ch;
+  font-size: 16.5px;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-chat-empty h2 {
+  margin: 30px 0 6px;
+  font-size: 13px;
+  letter-spacing: -0.015em;
+  color: var(--muted);
+}
+.nx-chat-menu button {
+  display: grid;
+  grid-template-columns: auto minmax(20px, 1fr) var(--money);
+  align-items: baseline;
+  gap: 0;
+  width: 100%;
+  min-height: 46px;
+  align-content: center;
+  text-align: left;
+  font-size: 17px;
+  letter-spacing: -0.024em;
+}
+.nx-chat-dish {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  transition: translate 0.28s var(--ease);
+}
+.nx-chat-leader {
+  height: 3px;
+  margin: 0 calc(var(--gap) + 10px) 0 12px;
+  background: radial-gradient(circle, #ffffff45 0.8px, transparent 1.1px) right / 7px 3px repeat-x;
+}
+.nx-chat-price {
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+.nx-chat-price small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.nx-chat-price .nx-money {
+  display: inline-block;
+}
+.nx-chat-menu.is-experiment button {
+  align-items: center;
+  font-size: 15px;
+  min-height: 42px;
+}
+.nx-chat-menu.is-experiment .sc-icon {
+  color: var(--warm);
+  --facet: var(--warm);
+}
+@media (hover: hover) {
+  .nx-chat-menu button:enabled:hover .nx-chat-dish {
+    translate: 5px;
+    color: var(--mint);
+  }
+  .nx-chat-menu.is-experiment button:enabled:hover .nx-chat-dish {
+    color: var(--warm);
+  }
+}
+
+/* A question, its reply, and what they cost */
+.nx-chat-turn {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--money);
+  column-gap: var(--gap);
+  align-items: start;
+  font-size: 16px;
+}
+.nx-chat-turn + .nx-chat-turn,
+.nx-chat-group + .nx-chat-turn,
+.nx-chat-turn + .nx-chat-group {
+  margin-top: 46px;
+}
+.nx-chat-turn > * {
+  grid-column: 1;
+}
+.nx-chat-turn > .nx-chat-cell {
+  grid-column: 2;
+}
+.nx-chat-cell {
+  font-size: 13.5px;
+  line-height: 20px;
+  min-width: 0;
+}
+.nx-chat-cell small {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.nx-chat-why {
+  display: block;
+}
+.nx-chat-past {
+  margin-bottom: 28px;
+}
+.nx-chat-past + .nx-chat-empty {
+  padding-top: 0;
+}
+.nx-chat-switch {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 30px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-chat-group > .nx-chat-switch {
+  margin: 40px calc(var(--money) + var(--gap)) 0 0;
+}
+.nx-chat-switch::before,
+.nx-chat-switch::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.nx-chat-ask {
+  justify-self: end;
+  max-width: min(88%, 560px);
+  margin-bottom: 26px;
+  padding: 11px 17px;
+  border: 1px solid #98f7d52e;
+  border-radius: 17px 17px 3px;
+  background: linear-gradient(160deg, #1a2a26, #111c19);
+}
+.nx-chat-ask p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.nx-chat-cell.is-reading {
+  padding-top: 14px;
+}
+.nx-chat-think {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 13.5px;
+  line-height: 20px;
+  color: var(--muted);
+}
+.nx-chat-think span {
+  color: #7f8f8c;
+}
+.is-live .nx-chat-think {
+  color: var(--secondary);
+}
+.nx-chat-answer {
+  position: relative;
+  min-height: 26px;
+}
+:is(.nx-chat-answer, .nx-chat-think) > .sc-star {
+  position: absolute;
+  top: 2px;
+  right: calc(100% + 15px);
+}
+.nx-chat-think > .sc-star {
+  top: -1px;
+}
+/* The writing is what costs, so the line beside it lights up as far as the words go. */
+.nx-chat-turn > .nx-chat-rule {
+  grid-column: 2;
+  align-self: stretch;
+  width: 3px;
+  margin-left: calc(var(--gap) / -2 - 2px);
+  background: #98f7d5;
+  opacity: 0.34;
+  transition: opacity 0.6s;
+}
+.is-live > .nx-chat-rule {
+  opacity: 1;
+  box-shadow: 0 0 14px #72ffce66;
+}
+.is-capped > .nx-chat-rule {
+  background: linear-gradient(#98f7d5, var(--warm));
+  opacity: 0.7;
+}
+.nx-chat-row {
+  display: flex;
+  align-items: center;
+  margin-top: 12px;
+}
+.nx-chat-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-height: 38px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-chat-signing {
+  color: #7f8f8c;
+}
+.nx-chat-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.nx-chat-turn .nx-chat-open {
+  padding: 0 9px;
+  height: 32px;
+  border-radius: 7px;
+}
+.nx-chat-open[aria-expanded="true"] {
+  color: var(--mint);
+  background: #98f7d517;
+}
+.nx-chat-cell.is-total {
+  position: relative;
+  margin-top: 12px;
+  line-height: 38px;
+  white-space: nowrap;
+}
+.nx-chat-cell.is-total .nx-money {
+  font-size: 16px;
+}
+.nx-chat-cell.is-now {
+  position: relative;
+  font-size: 16px;
+}
+.nx-chat-cell:is(.is-total, .is-now)::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--gap) / -2 - 6px);
+  top: 15px;
+  width: 11px;
+  height: 7px;
+  background: #5a9a86;
+  transform: skewX(-24deg);
+  transition: background 0.6s;
+}
+.nx-chat-cell.is-now::before {
+  top: 7px;
+}
+.is-live > .nx-chat-cell:is(.is-total, .is-now)::before {
+  background: var(--mint);
+  box-shadow: 0 0 12px #72ffce80;
+}
+.is-capped > .nx-chat-cell.is-total::before {
+  background: var(--warm);
+}
+.nx-chat-turn.is-capped .sc-prose > p:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 4px;
+  vertical-align: -2px;
+  background: var(--warm);
+  transform: skewX(-17deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .is-live :is(.nx-chat-answer, .nx-chat-think) > .sc-star {
+    animation: nx-chat-breathe 1.2s ease-in-out infinite alternate;
+  }
+}
+@keyframes nx-chat-breathe {
+  to {
+    opacity: 0.45;
+    transform: scale(0.9);
+  }
+}
+
+/* Money or the limit ran out */
+.nx-chat-end {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 18px 20px 20px;
+  border: 1px solid #ffc18b4d;
+  border-radius: var(--radius);
+  background: linear-gradient(165deg, #1d1712, #0e0f0e 75%);
+}
+.nx-chat-end h3 {
+  font-size: 17px;
+}
+.nx-chat-end p {
+  max-width: 62ch;
+  font-size: 14px;
+  color: var(--secondary);
+}
+.nx-chat-end :is(.sc-primary, .sc-button) {
+  margin-top: 10px;
+}
+.nx-chat-end.is-limit {
+  border-color: var(--outline);
+  background: none;
+}
+
+/* The challenge, inside the chat */
+.nx-chat-catch {
+  margin-top: 10px;
+  padding: 18px 20px 20px;
+  border: 1px solid #ffc18b4d;
+  border-radius: var(--radius);
+  background: #0c1110;
+}
+.nx-chat-catch.is-refunded {
+  border-color: #98f7d566;
+}
+.nx-chat-catch.is-upheld {
+  border-color: var(--outline);
+}
+.nx-chat-catch h3 {
+  font-size: 17px;
+}
+.nx-chat-catch p:not(.sr-only) {
+  margin-top: 4px;
+  min-height: 42px;
+  max-width: 58ch;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-chat-layers {
+  display: flex;
+  justify-content: space-between;
+  height: 26px;
+  margin: 14px 5px 2px;
+}
+.nx-chat-layers i {
+  width: 5px;
+  background: #6fc5a8;
+  transform: skewX(-17deg);
+  transition:
+    opacity 0.35s,
+    transform 0.35s var(--ease),
+    background-color 0.2s;
+}
+.nx-chat-layers .is-out {
+  opacity: 0.2;
+  transform: skewX(-17deg) scaleY(0.45);
+}
+.nx-chat-layers .is-probe {
+  background: #f2fffa;
+  transform: skewX(-17deg) scaleY(1.25);
+}
+.nx-chat-layers .is-found {
+  background: var(--warm);
+  box-shadow: 0 0 16px #ffc18b99;
+  transform: skewX(-17deg) scaleY(1.3);
+}
+.nx-chat-catch.is-refunded .nx-chat-layers i:not(.is-found) {
+  opacity: 0.34;
+}
+.nx-chat-catch :is(.sc-button, .sc-text-action) {
+  margin-top: 16px;
+}
+.nx-chat-catch .sc-text-action {
+  color: var(--mint);
+}
+.nx-chat-turn > .nx-chat-moves {
+  display: grid;
+  gap: 12px;
+  padding-top: 24px;
+}
+.nx-chat-moves li {
+  display: grid;
+  color: var(--mint);
+  animation: nx-chat-land 0.5s var(--ease) backwards;
+}
+.nx-chat-moves li:nth-child(2) {
+  animation-delay: 0.25s;
+}
+.nx-chat-moves li:nth-child(3) {
+  animation-delay: 0.45s;
+}
+.nx-chat-moves li:nth-child(4) {
+  animation-delay: 0.65s;
+}
+.nx-chat-moves .is-down {
+  color: var(--warm);
+}
+.nx-chat-moves .nx-money {
+  font-size: 15px;
+}
+@keyframes nx-chat-land {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+}
+
+/* The composer */
+.nx-chat-foot {
+  position: sticky;
+  bottom: var(--tabs);
+  z-index: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--money);
+  column-gap: var(--gap);
+  padding: 20px 0 8px;
+  background: linear-gradient(transparent, #060909 20px);
+}
+.nx-chat-write {
+  grid-column: 1;
+  min-width: 0;
+}
+.nx-chat-box {
+  --cut: polygon(14px 0, 100% 0, 100% calc(100% - 14px), calc(100% - 14px) 100%, 0 100%, 0 14px);
+  position: relative;
+  isolation: isolate;
+  padding: 15px 14px 12px 18px;
+  cursor: text;
+}
+.nx-chat-box::before,
+.nx-chat-box::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  clip-path: var(--cut);
+  background: linear-gradient(125deg, #d8fff1b0, #ffffff30 14%, #98f7d540 65%, #98f7d58c);
+  transition: opacity 0.2s;
+}
+.nx-chat-box::after {
+  inset: 1px;
+  background: linear-gradient(150deg, #151d1b, #0c1211 60%);
+}
+.nx-chat-box:focus-within::before {
+  background: linear-gradient(125deg, #e9fff7, #98f7d580 14%, #98f7d580 65%, #98f7d5);
+}
+.nx-chat-box.is-armed::before {
+  background: linear-gradient(125deg, #ffe6c8, #ffc18b80 14%, #ffc18b80 65%, #ffc18b);
+}
+.nx-chat-box textarea {
+  display: block;
+  width: 100%;
+  max-height: 36dvh;
+  resize: none;
+  overflow-y: auto;
+  font-size: 16.5px;
+  line-height: 1.5;
+  scrollbar-width: thin;
+}
+.nx-chat-box textarea:focus-visible {
+  outline: none;
+}
+.nx-chat-box textarea::placeholder {
+  color: var(--muted);
+}
+.nx-chat-armed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 11px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid #ffc18b33;
+  font-size: 13px;
+  color: var(--warm);
+  --facet: var(--warm);
+}
+.nx-chat-armed span {
+  flex: 1;
+}
+.nx-chat-armed button {
+  min-height: 28px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-color: #ffc18b66;
+}
+.nx-chat-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  min-height: 44px;
+}
+.nx-chat-space {
+  flex: 1;
+}
+.nx-chat-tool {
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-chat-tool[aria-pressed="true"] {
+  color: var(--warm);
+  --facet: var(--warm);
+  background: #ffc18b1a;
+}
+.nx-chat-tool.is-new {
+  display: none;
+}
+.nx-chat-resold {
+  padding-left: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.nx-chat-tool,
+.nx-chat-send,
+.nx-chat-halt {
+  flex-shrink: 0;
+}
+.nx-chat-send,
+.nx-chat-halt {
+  height: 44px;
+  border-radius: 9px;
+}
+.nx-chat-send {
+  width: 44px;
+  background: linear-gradient(175deg, #c2ffe8, #a0f9d8 45%, #89e1c2);
+  color: #0a211a;
+}
+.nx-chat-tools .nx-chat-send:disabled {
+  background: #24302d;
+  color: #90a09b;
+  opacity: 1;
+}
+.nx-chat-up {
+  rotate: -90deg;
+}
+.nx-chat-halt {
+  padding: 0 15px 0 13px;
+  border: 1px solid #98f7d573;
+  background: #98f7d51a;
+  color: var(--main);
+  font-size: 14px;
+  font-weight: 520;
+  white-space: nowrap;
+  --facet: var(--mint);
+  animation: nx-chat-pop 0.24s var(--ease);
+}
+.nx-chat-halt .nx-money {
+  font-weight: 400;
+  color: var(--mint);
+}
+@keyframes nx-chat-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+}
+.nx-chat-tally {
+  position: relative;
+  grid-column: 2;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  padding-top: 14px;
+  font-size: 15px;
+}
+.nx-chat-tally::before {
+  content: "";
+  position: absolute;
+  inset: -20px auto -8px calc(var(--gap) / -2 - 1px);
+  width: 1px;
+  background: #ffffff1f;
+}
+.nx-chat-tally small {
+  display: block;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.nx-chat-tally .sc-text-action {
+  margin-top: 16px;
+}
+.nx-chat-jump {
+  position: absolute;
+  bottom: calc(100% - 8px);
+  left: calc((100% - var(--money) - var(--gap)) / 2);
+  transform: translateX(-50%);
+  height: 38px;
+  padding: 0 15px 0 12px;
+  border: 1px solid #98f7d54d;
+  border-radius: 9px;
+  background: #101b18;
+  box-shadow: 0 8px 28px #0009;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+/* The receipt */
+.nx-chat-side {
+  position: sticky;
+  top: calc(var(--header) + 2px);
+  height: calc(var(--screen) - var(--header) - 2px);
+  align-self: start;
+  border-left: 1px solid #ffffff1f;
+  background: linear-gradient(140deg, #101917, #0a0f0e 45%);
+  animation: nx-chat-slide 0.36s var(--glide);
+}
+@keyframes nx-chat-slide {
+  from {
+    opacity: 0;
+    transform: translateX(48px);
+  }
+}
+.has-receipt .nx-chat-main {
+  animation: nx-chat-shift 0.36s var(--glide);
+}
+@keyframes nx-chat-shift {
+  from {
+    transform: translateX(min(211px, 14vw));
+  }
+}
+.nx-chat-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.nx-chat-panel > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 64px;
+  padding: 0 18px 0 28px;
+}
+.nx-chat-panel h2 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 16px;
+  outline: none;
+}
+.nx-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 28px 28px;
+  scrollbar-width: thin;
+}
+.nx-chat-receipt {
+  display: grid;
+  gap: 26px;
+}
+.nx-chat-sum .nx-money {
+  font-size: 40px;
+  line-height: 1.1;
+  letter-spacing: -0.06em;
+}
+.nx-chat-sum p {
+  margin-top: 8px;
+  font-size: 14px;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-chat-bar {
+  display: flex;
+  gap: 2px;
+  height: 14px;
+  background: #ffffff12;
+  transform: skewX(-17deg);
+  margin-inline: 2px;
+}
+.nx-chat-bar i {
+  flex: 0 1 0;
+  min-width: 3px;
+}
+/* What the model reads is white and grey. What it writes is green. */
+.nx-chat-split .is-reading {
+  background: #eef4f2;
+}
+.nx-chat-split .is-cached {
+  background: #7c8d89;
+}
+.nx-chat-split .is-thinking {
+  background: #3f8a73;
+}
+.nx-chat-split .is-writing {
+  background: var(--mint);
+}
+.nx-chat-split dl {
+  margin-top: 8px;
+}
+.nx-chat-split dl > div {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1px 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.nx-chat-split dt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+}
+.nx-chat-split dt i {
+  width: 11px;
+  height: 11px;
+  transform: skewX(-17deg);
+}
+.nx-chat-split dd {
+  font: 400 13.5px/1.5 var(--mono);
+  letter-spacing: -0.03em;
+}
+.nx-chat-split dd + dd {
+  grid-column: 1 / -1;
+  padding-left: 21px;
+  font: 400 12.5px/1.45 var(--sans);
+  letter-spacing: -0.012em;
+  color: var(--muted);
+}
+.nx-chat-receipt .nx-chat-tiny {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.nx-chat-proof {
+  display: grid;
+  gap: 16px;
+}
+.nx-chat-signature {
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+  color: var(--secondary);
+}
+.nx-chat-signature summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 52px;
+}
+.nx-chat-signature summary span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  color: var(--main);
+}
+.nx-chat-signature summary code {
+  color: var(--muted);
+}
+.nx-chat-signature summary .sc-icon {
+  transition: rotate 0.25s var(--ease);
+}
+.nx-chat-signature[open] summary .sc-icon {
+  rotate: 180deg;
+}
+.nx-chat-signature p {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.nx-page.nx-chat-lost {
+  width: min(866px, 100% - 2 * var(--gutter));
+  padding-top: clamp(40px, 14vh, 140px);
+}
+.nx-chat-lost p {
+  margin: 16px 0 26px;
+  max-width: 52ch;
+  font-size: 16.5px;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.nx-chat-lost div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+@media (width < 1000px) {
+  :is(.nx-chat-answer, .nx-chat-think) > .sc-star {
+    display: none;
+  }
+}
+
+@media (width < 1300px) {
+  .has-receipt :is(.nx-chat-answer, .nx-chat-think) > .sc-star {
+    display: none;
+  }
+}
+
+/* Phones keep the money on the right, but it shares the line with the words. */
+@media (width < 860px) {
+  .nx-chat-thread {
+    padding: 28px 0 20px;
+  }
+  .nx-chat-thread::before,
+  .nx-chat-tally,
+  .nx-chat-turn > .nx-chat-rule,
+  .nx-chat-cell::before {
+    display: none;
+  }
+  .nx-chat-foot {
+    bottom: max(var(--tabs), var(--keyboard, 0px));
+    padding: 18px 0 2px;
+  }
+  .nx-chat-foot .nx-chat-write {
+    grid-column: 1 / -1;
+  }
+  .nx-chat-jump {
+    left: 50%;
+    height: 44px;
+  }
+  .nx-chat-tool.is-new {
+    display: inline-flex;
+  }
+  .nx-chat-turn {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 14px;
+  }
+  .nx-chat-turn > :is(.nx-chat-switch, .nx-chat-ask, .nx-chat-answer, .nx-chat-end, .nx-chat-catch),
+  .nx-chat-turn > :is(.is-reading, .nx-chat-moves) {
+    grid-column: 1 / -1;
+  }
+  .nx-chat-row {
+    display: contents;
+  }
+  /* The total sits beside the count, and the actions get a row of their own. */
+  .nx-chat-turn > .is-total {
+    order: 1;
+    justify-self: end;
+  }
+  .nx-chat-cell:is(.is-thinking, .is-now) {
+    justify-self: end;
+  }
+  .nx-chat-acts {
+    order: 2;
+    grid-column: 1 / -1;
+  }
+  .nx-chat-turn > :is(.nx-chat-end, .nx-chat-catch, .nx-chat-moves) {
+    order: 3;
+  }
+  .nx-chat-line,
+  .nx-chat-cell.is-total {
+    margin-top: 12px;
+  }
+  .nx-chat-ask {
+    margin-bottom: 0;
+  }
+  .nx-chat-cell.is-reading {
+    justify-self: end;
+    padding: 6px 2px 0;
+    margin-bottom: 18px;
+    min-height: 20px;
+  }
+  .nx-chat-cell.is-reading.is-free {
+    visibility: hidden;
+    min-height: 0;
+    height: 0;
+  }
+  .nx-chat-why {
+    display: inline;
+  }
+}
+@media (width < 700px) {
+  .nx-chat-empty {
+    padding-top: 0;
+  }
+  .nx-chat-lead {
+    margin: 12px 0 18px;
+    font-size: 15.5px;
+  }
+  .nx-chat-menu li + li {
+    border-top: 1px solid var(--line);
+  }
+  .nx-chat-menu button {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 16px;
+    min-height: 58px;
+    padding: 8px 0;
+    font-size: 15.5px;
+    line-height: 1.35;
+  }
+  .nx-chat-menu.is-experiment button {
+    min-height: 52px;
+  }
+  .nx-chat-leader {
+    display: none;
+  }
+  .nx-chat-price {
+    display: grid;
+    justify-items: end;
+    padding: 0;
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.3;
+  }
+  .nx-chat-price small {
+    font-size: 11.5px;
+  }
+  .nx-chat-acts {
+    margin: 0 -9px 0 -13px;
+  }
+  .nx-chat-acts .sc-icon-button {
+    width: 44px;
+    height: 44px;
+  }
+  .nx-chat-turn .nx-chat-open {
+    height: 44px;
+    margin-left: auto;
+  }
+  .nx-chat-cell.is-total.has-parts small {
+    display: none;
+  }
+  .nx-chat-box {
+    padding: 13px 10px 9px 15px;
+  }
+  .nx-chat-tools {
+    margin-top: 6px;
+    margin-left: -5px;
+  }
+  .nx-chat-tool {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .nx-chat-tool span,
+  .nx-chat-resold span,
+  .is-busy :is(.nx-chat-tool, .nx-chat-resold) {
+    display: none;
+  }
+  .nx-chat-armed button {
+    min-height: 44px;
+  }
+  .nx-chat-end :is(.sc-primary, .sc-button),
+  .nx-chat-catch .sc-button {
+    width: 100%;
+  }
+  .nx-chat-layers i {
+    width: 3.4px;
+  }
+  .nx-chat-turn > .nx-chat-moves {
+    gap: 0;
+    padding-top: 6px;
+  }
+  .nx-chat-moves li {
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    min-height: 36px;
+    border-bottom: 1px solid var(--line);
+  }
+  .nx-chat-moves li small::first-letter {
+    text-transform: uppercase;
+  }
+  .nx-chat-moves li small {
+    order: -1;
+    font-size: 13.5px;
+    color: var(--secondary);
+  }
+  .nx-chat-lost div > a {
+    flex: 1 1 100%;
+  }
+}
+@media (forced-colors: active) {
+  .nx-chat-box {
+    outline: 1px solid ButtonText;
+  }
+  .nx-chat-box:focus-within {
+    outline: 2px solid Highlight;
+  }
+}

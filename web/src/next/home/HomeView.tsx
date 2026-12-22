@@ -81,8 +81,8 @@ export default function HomeView() {
                 <Title text="AI without a subscription." />
               </h1>
               <p>
-                Pay for each reply as it’s written. If the provider cheats on Qwen3&nbsp;30B, you
-                can prove it and get your money back.
+                Pay for each reply as it’s written. If a provider fakes the arithmetic behind a
+                Qwen3&nbsp;30B reply, you can prove it and get your money back.
               </p>
             </>
           ) : (

@@ -387,7 +387,7 @@ function Stage({
             <p>
               {result.aside}{" "}
               {result.compared &&
-                "Every lane had the same scripted words, so this compares speed and price only."}
+                "Every lane had the same scripted words, and the amount of thinking is made up. This compares speed and price only."}
             </p>
           )}
         </div>

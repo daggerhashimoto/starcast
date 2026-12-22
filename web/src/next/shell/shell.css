@@ -266,3 +266,19 @@
     display: none;
   }
 }
+
+/* With the keyboard up, the tab bar would take a fifth of what is left of the screen. */
+@media (width < 700px) and (height < 560px) {
+  .sc-app.nx.nx:has(main textarea:focus) {
+    --tabs: 0px;
+  }
+  .nx:has(main textarea:focus) .nx-shell-tabs {
+    display: none;
+  }
+}
+/* A shared receipt shows no balance, so the label takes its place at the end. */
+@media (width < 1000px) {
+  .is-receipt .nx-shell-sim {
+    margin-left: auto;
+  }
+}

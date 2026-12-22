@@ -1,0 +1,245 @@
+/* Reading is a known price, so it is solid: white for this message, grey for earlier ones. The
+   reply is a ceiling, so it is only sketched in. */
+.nx-cost {
+  --hatch: repeating-linear-gradient(107deg, #98f7d58c 0 1.2px, transparent 1.2px 5px);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--secondary);
+}
+.nx-cost button {
+  font-size: inherit;
+}
+.nx-cost .nx-cost-line {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px 16px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 0 5px;
+  align-content: center;
+  text-align: left;
+  color: inherit;
+}
+.nx-cost-tape {
+  grid-column: 1 / -1;
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  background: var(--hatch);
+}
+.nx-cost-tape i {
+  position: absolute;
+  inset: 0;
+  transform-origin: left;
+  transition: transform 0.25s var(--ease);
+}
+.nx-cost-tape .is-reading,
+.nx-cost-row .is-reading {
+  background: #eef4f2;
+}
+.nx-cost-tape .is-again,
+.nx-cost-row .is-again {
+  background: #7c8d89;
+}
+.nx-cost-read,
+.nx-cost-write {
+  white-space: nowrap;
+}
+.nx-cost-read {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nx-cost-read small {
+  font-size: inherit;
+  color: var(--muted);
+}
+.nx-cost-write {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+}
+.nx-cost-write .sc-icon {
+  margin-left: 3px;
+  transition: rotate 0.25s var(--ease);
+}
+.nx-cost.is-open .nx-cost-write .sc-icon {
+  rotate: 180deg;
+}
+.nx-cost b.nx-money {
+  font-weight: 450;
+  color: var(--main);
+}
+
+.nx-cost-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 18px;
+  padding: 2px 0 8px;
+  color: var(--warm);
+}
+.nx-cost-warning p {
+  flex: 1 1 260px;
+  text-wrap: pretty;
+}
+.nx-cost-warning button,
+.nx-cost-note button {
+  min-height: 32px;
+  color: var(--mint);
+  text-decoration: underline;
+  text-decoration-color: #98f7d55e;
+  text-underline-offset: 4px;
+}
+
+.nx-cost-more {
+  max-height: max(150px, 100dvh - 380px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.nx-cost-more:not([hidden]) {
+  animation: nx-cost-in 0.28s var(--ease);
+}
+@keyframes nx-cost-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.nx-cost-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 92px;
+  gap: 4px 16px;
+  align-items: baseline;
+  padding: 11px 0;
+  border-top: 1px solid var(--line);
+}
+.nx-cost-row dt {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--main);
+}
+.nx-cost-row dt i {
+  width: 11px;
+  height: 11px;
+  transform: skewX(-17deg);
+}
+.nx-cost-row .is-writing {
+  background: repeating-linear-gradient(90deg, #98f7d5aa 0 1.2px, transparent 1.2px 3.6px);
+}
+.nx-cost-detail {
+  color: var(--muted);
+}
+.nx-cost-row > .nx-money {
+  text-align: right;
+  color: var(--main);
+}
+.nx-cost-note {
+  grid-column: 1 / -1;
+  padding-left: 20px;
+  max-width: 62ch;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.nx-cost-note button {
+  display: block;
+}
+.nx-cost-limit {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--secondary);
+}
+.nx-cost-limit input {
+  appearance: none;
+  flex: 0 1 240px;
+  min-width: 0;
+  height: 44px;
+  cursor: pointer;
+}
+.nx-cost-limit input::-webkit-slider-runnable-track {
+  height: 6px;
+  background:
+    linear-gradient(var(--mint), var(--mint)) 0 / calc(var(--at) * 100%) 100% no-repeat,
+    #ffffff1c;
+}
+.nx-cost-limit input::-moz-range-track {
+  height: 6px;
+  background: #ffffff1c;
+}
+.nx-cost-limit input::-moz-range-progress {
+  height: 6px;
+  background: var(--mint);
+}
+.nx-cost-limit input::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 24px;
+  margin-top: -9px;
+  background: #e9fff7;
+  transform: skewX(-17deg);
+  border-radius: 2px;
+}
+.nx-cost-limit input::-moz-range-thumb {
+  width: 14px;
+  height: 24px;
+  border: 0;
+  background: #e9fff7;
+  transform: skewX(-17deg);
+  border-radius: 2px;
+}
+.nx-cost-most {
+  display: flex;
+  justify-content: space-between;
+  padding: 11px 0 6px;
+  border-top: 1px solid var(--outline);
+  color: var(--main);
+}
+.nx-cost .nx-cost-most b {
+  font-size: 15px;
+}
+.nx-cost-foot {
+  padding-bottom: 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+@media (width < 700px) {
+  .nx-cost {
+    font-size: 12.5px;
+  }
+  .nx-cost .nx-cost-line {
+    gap: 7px 8px;
+  }
+  .nx-cost-read small {
+    display: block;
+  }
+  .nx-cost-read small span {
+    display: none;
+  }
+  .nx-cost-write {
+    align-self: start;
+  }
+  .nx-cost-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .nx-cost-row > .nx-money {
+    grid-area: 1 / 2;
+  }
+  .nx-cost-detail {
+    grid-column: 1 / -1;
+    padding-left: 20px;
+  }
+  .nx-cost-limit {
+    flex-wrap: wrap;
+    gap: 0 14px;
+  }
+  .nx-cost-limit input {
+    flex: 1 1 100%;
+  }
+  .nx-cost-warning button,
+  .nx-cost-note button {
+    min-height: 44px;
+  }
+}
