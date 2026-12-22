@@ -149,7 +149,7 @@ Management endpoints on the same local port:
 A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 USDC by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
 
 ```bash
-# Only for your own vault. Without these, the CLI uses the public Testnet vault and its Coordinator.
+# Only for your own vault: set both. Without these, the CLI uses the public Testnet vault and its Coordinator.
 export VAULT_CONTRACT_ID=C...                                # or --vault-contract
 export VAULT_COORDINATOR_URL=https://coordinator.example     # or --coordinator
 

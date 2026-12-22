@@ -54,7 +54,9 @@ make e2e-live
 
 ### Hosting the Vault Coordinator on the Same Machine
 
-The web app and CLI need a public Lease Coordinator to pay from a vault. Add `"host_coordinator": true` to `deployment.json`, or pass `--host-coordinator` to `up` or `reload-gateway`, and the gateway serves `/api/vault/*` next to `/api/mpp/*`. This copies the Router signing key to the VM, together with the other Vault secrets. It needs a fixed public URL, so it does not work with `--quick-tunnel`. The lease records live on the VM's disk: a reload keeps them, a replaced VM starts empty.
+The web app and CLI need a public Lease Coordinator to pay from a vault. Add `"host_coordinator": true` to `deployment.json`, or pass `--host-coordinator` to `up` or `reload-gateway`, and the gateway serves `/api/vault/*` next to `/api/mpp/*`. This copies the Router signing key to the VM, together with the other Vault secrets. It needs a fixed public URL, so it does not work with `--quick-tunnel`. `up` and `reload-gateway` fail if the public Coordinator does not sign with the key the vault expects. A reload whose settings would switch the Coordinator off is refused; pass `--no-host-coordinator` to do that on purpose.
+
+The lease records live on the VM's disk, one file per vault contract. A reload keeps them. A replaced VM starts empty and does not know which leases are still open, so for about 35 minutes a buyer could withdraw money that a host other than this one has earned but not claimed yet. That is acceptable for test money. For anything else, run the Coordinator where its database survives.
 
 ### Keeping a Long-Running Colab Session Alive
 

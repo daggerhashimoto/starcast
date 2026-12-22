@@ -11,6 +11,7 @@ import {
   TESTNET_DEFAULTS,
   accountExplorerUrl,
   contractExplorerUrl,
+  coordinatorUrlFor,
   formatPricePerToken,
   formatUsdc,
   formatUsdcUnits,
@@ -1762,7 +1763,7 @@ function vaultSessionOptions(flags: Map<string, string | boolean>): VaultSession
     vaultId: parseVaultId(flags),
     budgetUsdc: getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc),
     challengeWindowLedgers,
-    coordinatorUrl: getStringFlag(flags, "coordinator") || TESTNET_DEFAULTS.vaultCoordinatorUrl || undefined,
+    coordinatorUrl: coordinatorUrlFor(getStringFlag(flags, "vault-contract"), getStringFlag(flags, "coordinator")),
     walletSecret: getStringFlag(flags, "wallet") || process.env.STARCAST_WALLET_SECRET,
     networkOverrides: {
       rpcUrl: getStringFlag(flags, "rpc-url"),

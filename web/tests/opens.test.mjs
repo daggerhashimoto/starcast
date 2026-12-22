@@ -135,6 +135,7 @@ async function fakeRpc(page, plan = []) {
     assert.equal(method, "getTransaction");
     const result = results.get(params.hash);
     if (result === "lost-poll") return route.abort();
+    if (rpc.time) return reply({ status: "NOT_FOUND", oldestLedgerCloseTime: "0", ...rpc.time(), ...result });
     return reply(typeof result === "object" ? result : { status: "NOT_FOUND" });
   });
   return rpc;
@@ -242,6 +243,78 @@ for (const fate of ["lost-send", "lost-poll", "not-found"]) {
     }
   });
 }
+
+test("a sent deposit is looked up until the ledger decides, and never guessed", async (t) => {
+  const page = await visit(t);
+  const rpc = await fakeRpc(page);
+  const find = (hash, validUntil) =>
+    page.evaluate(
+      async ([hash, validUntil]) => {
+        const { findOpenedVault } = await import("/src/lib/stellar.ts?original");
+        const { DEFAULT_CONTRACT_CONFIG: config } = await import("/src/config/contracts.ts");
+        const realSetTimeout = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms === 1200 ? 0 : ms, ...args);
+        try {
+          const found = await findOpenedVault({ config, sent: { hash, validUntil } });
+          return found && [Number(found.vaultId), found.meta.txHash === hash];
+        } catch (e) {
+          return e.message;
+        } finally {
+          window.setTimeout = realSetTimeout;
+        }
+      },
+      [hash, validUntil],
+    );
+
+  // Named before it is sent, and valid for a minute.
+  const sent = await page.evaluate(async () => {
+    const { invokeVaultOpen } = await import("/src/lib/stellar.ts?original");
+    const { DEFAULT_CONTRACT_CONFIG: config } = await import("/src/config/contracts.ts");
+    const sdk = await (await import("/src/lib/stellarSdk.ts")).loadStellarSdk();
+    const key = sdk.Keypair.random();
+    let named;
+    await invokeVaultOpen({
+      config,
+      clientEd25519PkHex: "11".repeat(32),
+      depositStroops: 1n,
+      signer: {
+        mode: "session",
+        address: key.publicKey(),
+        signTransactionXdr: async (xdr, passphrase) => {
+          const tx = sdk.TransactionBuilder.fromXDR(xdr, passphrase);
+          tx.sign(key);
+          return tx.toXDR();
+        },
+      },
+      beforeSend: async (tx) => {
+        named = tx;
+      },
+    });
+    return { ...named, left: named.validUntil - Date.now() / 1000 };
+  });
+  assert.equal(sent.hash, rpc.sends[0].hash);
+  assert.ok(sent.left > 0 && sent.left <= 61, `valid for ${sent.left}s`);
+  assert.deepEqual(await find(sent.hash, sent.validUntil), [7, true]);
+
+  // Not seen yet: wait. Only a ledger that closed after the deadline rules it out.
+  let now = 98;
+  rpc.time = () => ({ latestLedgerCloseTime: String(now++) });
+  assert.equal(await find("ab".repeat(32), 100), null);
+  assert.equal(now, 102, "it looked again until a ledger closed after second 100");
+
+  rpc.time = () => ({ oldestLedgerCloseTime: "500", latestLedgerCloseTime: "900" });
+  assert.match(await find("ab".repeat(32), 100), /too old to check here/);
+
+  // Anything that proves nothing is an error, never "nothing was deposited".
+  rpc.time = () => ({ oldestLedgerCloseTime: undefined, latestLedgerCloseTime: undefined });
+  assert.match(await find("ab".repeat(32), 100), /no new one was made/);
+  rpc.time = () => ({ latestLedgerCloseTime: "900" });
+  assert.match(await find("ab".repeat(32), 0), /no new one was made/);
+  rpc.time = () => ({ latestLedgerCloseTime: "99" });
+  assert.match(await find("ab".repeat(32), 100), /no new one was made/, "a ledger that stands still");
+  await page.route("https://soroban-testnet.stellar.org/**", (route) => route.abort());
+  assert.match(await find("ab".repeat(32), 100), /no new one was made/);
+});
 
 test("every other failure is reported once, as before", async (t) => {
   const page = await visit(t);

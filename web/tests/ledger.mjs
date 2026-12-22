@@ -503,8 +503,20 @@ export async function readVaultAccount({ vaultId }) {
   return { vault: structuredClone(vaults.get(vaultId)), meta: meta(true) };
 }
 export const readVaultLeaseClaim = async (ref) => structuredClone(claims.get(claimKey(ref))) ?? null;
-export async function invokeVaultOpen({ config, clientEd25519PkHex, depositStroops, signer }) {
+/** Deposits by transaction hash. `testLedger.loseOpenReply` drops the next confirmation. */
+const sentOpens = (testLedger.sentOpens ??= {});
+export const findOpenedVault = async ({ sent }) => {
+  const vaultId = sentOpens[sent.hash];
+  return vaultId === undefined ? null : { vaultId, meta: { ...meta(true), txHash: sent.hash } };
+};
+export async function invokeVaultOpen({ config, clientEd25519PkHex, depositStroops, signer, beforeSend }) {
+  const lost = testLedger.loseOpenReply;
+  testLedger.loseOpenReply = undefined;
+  const hash = crypto.randomUUID().replaceAll("-", "").repeat(2);
+  await beforeSend?.({ hash, validUntil: Math.floor(Date.now() / 1000) + 60 });
+  if (lost === "before") throw new TypeError("Failed to fetch");
   testLedger.vaultOpens = (testLedger.vaultOpens ?? 0) + 1;
+  sentOpens[hash] = BigInt(vaults.size + 7);
   const vaultId = BigInt(vaults.size + 7);
   vaults.set(vaultId, {
     vaultId,
@@ -522,7 +534,9 @@ export async function invokeVaultOpen({ config, clientEd25519PkHex, depositStroo
     status: "Active",
     exitUnlockLedger: 0,
   });
-  return committed({ vaultId });
+  const result = await committed({ vaultId });
+  if (lost) throw new TypeError("Failed to fetch");
+  return result;
 }
 export async function invokeVaultTopUp({ vaultId, extraStroops }) {
   const vault = vaults.get(vaultId);

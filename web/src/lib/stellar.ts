@@ -609,6 +609,13 @@ class FootprintConflictError extends SorobanContractError {
   }
 }
 
+/** A signed transaction, named before it is sent so that its outcome can be looked up later. */
+export interface SentTransaction {
+  hash: string;
+  /** Unix time in seconds. No ledger accepts the transaction after it. */
+  validUntil: number;
+}
+
 interface ExecuteCallParams<T> {
   config: ContractConfig;
   contract: SorobanContractName;
@@ -618,6 +625,8 @@ interface ExecuteCallParams<T> {
   signer: WalletSigner;
   /** Told why, each time the call is about to be sent (and with Freighter, approved) again. */
   status?: (message: string) => void;
+  /** Awaited before each send. If the answer gets lost, `hash` still finds the transaction. */
+  beforeSend?: (sent: SentTransaction) => Promise<void>;
   parser: (nativeVal: unknown) => T;
 }
 
@@ -714,6 +723,10 @@ async function sendCallOnce<T>(
     params.config.networkPassphrase,
   );
 
+  await params.beforeSend?.({
+    hash: bytesToHex(signedTx.hash()),
+    validUntil: Number(preparedTx.timeBounds?.maxTime ?? 0),
+  });
   const sendRes = await server.sendTransaction(signedTx);
   if (sendRes.status === "ERROR") {
     let errText = "Transaction rejected by Soroban RPC.";
@@ -728,23 +741,23 @@ async function sendCallOnce<T>(
   }
 
   const txHash = sendRes.hash;
-  let finalRes: StellarRpc.Api.GetTransactionResponse = await server.getTransaction(
-    txHash,
-  );
+  // The transaction is out, so one failed look says nothing about it. Keep looking.
+  const look = () => server.getTransaction(txHash).catch(() => undefined);
+  let finalRes = await look();
 
   for (
     let attempt = 0;
     attempt < 60 &&
-    finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND;
+    (!finalRes || finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND);
     attempt++
   ) {
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    finalRes = await server.getTransaction(txHash);
+    finalRes = await look();
   }
 
   const elapsedMs = Math.round(performance.now() - started);
 
-  if (finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND) {
+  if (!finalRes || finalRes.status === sdk.rpc.Api.GetTransactionStatus.NOT_FOUND) {
     throw new SorobanContractError({
       message: `Transaction ${txHash.slice(0, 12)}... is still pending confirmation on Stellar Testnet.`,
       contract: params.contract,
@@ -2318,6 +2331,7 @@ export async function invokeVaultOpen(params: {
   challengeWindowLedgers?: number;
   signer: WalletSigner;
   status?: (message: string) => void;
+  beforeSend?: (sent: SentTransaction) => Promise<void>;
 }): Promise<{ vaultId: bigint; meta: ExecutionMeta }> {
   const { value, meta } = await executeCall({
     ...vaultTarget(params.config, "open_vault", [
@@ -2329,9 +2343,68 @@ export async function invokeVaultOpen(params: {
     ]),
     signer: params.signer,
     status: params.status,
+    beforeSend: params.beforeSend,
     parser: toBigInt,
   });
   return { vaultId: value, meta };
+}
+
+/**
+ * What became of an `open_vault` whose confirmation never reached this browser. Waits until the
+ * ledger decides: the vault it opened, or null once it is certain that nothing was deposited.
+ */
+export async function findOpenedVault({
+  config,
+  sent,
+}: {
+  config: ContractConfig;
+  sent: SentTransaction;
+}): Promise<{ vaultId: bigint; meta: ExecutionMeta } | null> {
+  const sdk = await loadStellarSdk();
+  const server = new sdk.rpc.Server(config.rpcUrl);
+  const Status = sdk.rpc.Api.GetTransactionStatus;
+  // About two minutes, twice as long as the network can still accept the transaction.
+  for (let look = 0, failures = 0; look < 100 && failures < 5; look++) {
+    const res = await server.getTransaction(sent.hash).catch(() => undefined);
+    if (res?.status === Status.FAILED) return null;
+    if (res?.status === Status.SUCCESS) {
+      if (!res.returnValue) throw new Error("The earlier deposit confirmed without a vault number.");
+      const feeStroops = res.resultXdr.feeCharged.toString();
+      return {
+        vaultId: toBigInt(sdk.scValToNative(res.returnValue)),
+        meta: {
+          mode: "onchain",
+          txHash: sent.hash,
+          ledger: res.ledger,
+          feeStroops,
+          feeXlm: formatStroopsToXlm(feeStroops),
+          minResourceFeeStroops: null,
+          elapsedMs: 0,
+          timestampIso: new Date(Number(res.createdAt) * 1000 || Date.now()).toISOString(),
+        },
+      };
+    }
+    const [oldest, latest] = [Number(res?.oldestLedgerCloseTime), Number(res?.latestLedgerCloseTime)];
+    if (!(oldest >= 0 && latest > 0 && sent.validUntil > 0)) {
+      failures++; // no answer, or one without the times: it proves nothing
+    } else if (oldest > sent.validUntil) {
+      // Only a node that still remembers the time of sending can rule the transaction out.
+      throw new ForgottenTransaction(sent.hash);
+    } else if (latest > sent.validUntil) {
+      return null;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+  }
+  throw new Error("Couldn’t check your earlier deposit, so no new one was made. Try again in a moment.");
+}
+
+/** The network no longer keeps the transaction, so its outcome can't be read here. */
+export class ForgottenTransaction extends Error {
+  constructor(hash: string) {
+    super(
+      `An earlier deposit is too old to check here. Look up transaction ${hash} on stellar.expert. Sending again makes a new deposit.`,
+    );
+  }
 }
 
 /** mpp-vault: top_up_vault(vault_id, extra_deposit) -> VaultAccount */

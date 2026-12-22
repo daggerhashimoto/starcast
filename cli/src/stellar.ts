@@ -2144,6 +2144,7 @@ export class StellarVaultClient extends StellarMppClient {
     signer: Keypair;
     additionalSigners?: Keypair[];
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
     parser: (nativeVal: unknown) => T;
   }): Promise<TxResult<T>> {
     return this.executeCall({
@@ -2158,6 +2159,7 @@ export class StellarVaultClient extends StellarMppClient {
     depositStroops: bigint;
     challengeWindowLedgers: number;
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<TxResult<bigint>> {
     return this.vaultWrite({
       method: "open_vault",
@@ -2170,6 +2172,7 @@ export class StellarVaultClient extends StellarMppClient {
       ],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: (v) => toBigInt(v),
     });
   }
@@ -2179,12 +2182,14 @@ export class StellarVaultClient extends StellarMppClient {
     vaultId: bigint;
     extraDepositStroops: bigint;
     onSubmitted?: SubmittedCallback;
+    onResend?: (message: string) => void;
   }): Promise<TxResult<VaultAccountRecord>> {
     return this.vaultWrite({
       method: "top_up_vault",
       args: [u64ScVal(params.vaultId), i128ScVal(params.extraDepositStroops)],
       signer: params.clientSigner,
       onSubmitted: params.onSubmitted,
+      onResend: params.onResend,
       parser: parseVaultAccount,
     });
   }

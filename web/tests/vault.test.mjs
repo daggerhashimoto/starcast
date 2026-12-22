@@ -852,6 +852,29 @@ test("a second tab uses the vault that the first tab funded", async (t) => {
   assert.equal(server.state.vault.leases.length, 2);
 });
 
+for (const [lost, what] of [
+  ["after", "a deposit whose confirmation got lost is found again, not paid twice"],
+  ["before", "a deposit that never went out can simply be sent again"],
+])
+  test(what, async (t) => {
+    const page = await openVaultApp(t);
+    await page.evaluate(async (value) => {
+      (await import("/tests/ledger.mjs")).testLedger.loseOpenReply = value;
+    }, lost);
+    await ask(page, "Is my money safe?");
+    await button(dialog(page), "Fund 5 USDC & send").click();
+    await page.getByText(/^Connection failed\./).first().waitFor();
+    assert.equal((await chain(page)).vaultOpens, lost === "after" ? 1 : undefined);
+
+    // The browser must remember the deposit even if the page is closed in between.
+    await page.reload();
+    await message(page).waitFor();
+    await button(page, "Fund Vault").waitFor();
+    await fundWithFirstMessage(page, "And now?");
+    assert.equal((await chain(page)).vaultOpens, 1);
+    await button(page, "Vault · 4.99 USDC").waitFor();
+  });
+
 test("a chat can still use its own payment channel", async (t) => {
   const page = await openVaultApp(t);
   const drawer = await openDrawer(page);

@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -125,7 +126,8 @@ REMOTE_TOKEN_STAGING = "/tmp/starcast_cf/tunnel.token.staging"
 REMOTE_TOKEN_PATH = "/tmp/starcast_cf/tunnel.token"
 REMOTE_VAULT_SECRETS_STAGING = "/tmp/starcast_cf/vault.secrets.staging"
 REMOTE_VAULT_SECRETS_PATH = "/tmp/starcast_cf/vault.secrets.json"
-REMOTE_COORDINATOR_DB = "/content/starcast_vault/coordinator.db"  # lost when Colab replaces the VM
+# One lease database per vault contract, so a reload can switch vaults. Lost when Colab replaces the VM.
+REMOTE_COORDINATOR_DB = "/content/starcast_vault/coordinator-{contract_id}.db"
 REMOTE_PID_DIR = "/tmp/starcast_pids"
 REMOTE_ACTS_DIR = "/tmp/starcast_vllm_acts"
 
@@ -274,6 +276,22 @@ def _upload_vault_secrets(colab_bin: str, session: str, secrets_map: Dict[str, s
             pass
 
 
+def _stop_hosting_coordinator(colab_bin: str, session: str, asked: bool) -> None:
+    """Before a reload without the Router key: stop if the VM serves the Coordinator, unless that was asked for."""
+    refusal = (
+        "This host serves the vault Coordinator, and the new settings would switch it off. "
+        "Pass --host-coordinator to keep it, or --no-host-coordinator to remove it."
+    )
+    code = (
+        "import json, os\n"
+        f"p = {REMOTE_VAULT_SECRETS_PATH!r}\n"
+        "if os.path.exists(p) and 'VAULT_LEASE_SIGNER_SECRET_HEX' in json.load(open(p, encoding='utf-8')):\n"
+        + ("    os.remove(p)\n" if asked else f"    raise RuntimeError({refusal!r})\n")
+    )
+    if _colab_exec(colab_bin, session, code, timeout=30).returncode != 0:
+        raise SystemExit("Error: the gateway was not reloaded. " + ("" if asked else refusal))
+
+
 def resolve_gateway_runtime_settings(args: argparse.Namespace) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Resolve non-secret gateway config and sensitive vault secrets from deployment file, flags, and env."""
     dep_data: Dict[str, Any] = {}
@@ -349,7 +367,8 @@ def resolve_gateway_runtime_settings(args: argparse.Namespace) -> Tuple[Dict[str
 
     # 3. Router key and settings, only when this host also serves the vault Lease Coordinator.
     # They travel with the secrets, so a supervisor restart brings the Coordinator back too.
-    if getattr(args, "host_coordinator", False) or dep_data.get("host_coordinator") is True:
+    wanted = getattr(args, "host_coordinator", None)
+    if wanted or (wanted is None and dep_data.get("host_coordinator") is True):
         secrets_map.update(_coordinator_env(public_cfg, dep_data, dep_dir, args))
 
     return public_cfg, secrets_map
@@ -372,6 +391,12 @@ def _coordinator_env(
             "Error: --host-coordinator needs a vault contract and the Router key "
             "(secrets.json beside --deployment-file, or VAULT_LEASE_SIGNER_SECRET_HEX)."
         )
+    if not public_cfg["vault_lease_signer_pk"] or not public_cfg["vault_judge_window"]:
+        raise SystemExit(
+            "Error: --host-coordinator needs the Router public key and the judge's challenge window "
+            "(router_pk_hex and judge_challenge_window_ledgers in deployment.json, "
+            "or --vault-lease-signer-pk and --vault-judge-window)."
+        )
     if getattr(args, "quick_tunnel", False) or not args.public_url:
         raise SystemExit("Error: --host-coordinator needs a fixed --public-url, so it cannot run on a quick tunnel.")
     provider = public_cfg["provider_address"]
@@ -379,7 +404,13 @@ def _coordinator_env(
         "VAULT_LEASE_SIGNER_SECRET_HEX": signer,
         "VAULT_TRUSTED_PROVIDERS": provider,
         "VAULT_PROVIDER_URLS": f"{provider}={args.public_url.rstrip('/')}",
-        "STARCAST_VAULT_COORDINATOR_DB": REMOTE_COORDINATOR_DB,
+        "STARCAST_VAULT_COORDINATOR_DB": REMOTE_COORDINATOR_DB.format(contract_id=public_cfg["vault_contract_id"]),
+        # Not secret, but the key without them stops the whole gateway from starting. Staged together,
+        # a supervisor that was started without --deployment-file can still restart it.
+        "VAULT_CONTRACT_ID": public_cfg["vault_contract_id"],
+        "VAULT_LEASE_SIGNER_PK_HEX": public_cfg["vault_lease_signer_pk"],
+        "VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS": public_cfg["vault_judge_window"],
+        "OPML_JUDGE_ID": public_cfg["opml_judge_id"],
     }
     for env_key, dep_key in (
         ("VAULT_MAX_LEASE_TTL_LEDGERS", "vault_max_lease_ttl_ledgers"),
@@ -1650,9 +1681,12 @@ def cmd_up(args: argparse.Namespace) -> int:
         _probe_public_gateway(args.public_url, _hosted_signer_pk(rt_cfg, vault_secrets))
 
     if args.no_supervise:
+        supervise = f"python3 scripts/colab_qwen3_gateway.py supervise -s {args.session}"
+        if args.deployment_file:
+            supervise += f" --deployment-file {shlex.quote(args.deployment_file)}"
         print(
             "[done] Boot finished (`--no-supervise` set). Note: Colab may reclaim an IDLE kernel "
-            f"after ~25 minutes unless you run `python3 scripts/colab_qwen3_gateway.py supervise -s {args.session}`.",
+            f"after ~25 minutes unless you run `{supervise}`.",
             flush=True,
         )
         return 0
@@ -1666,14 +1700,16 @@ def cmd_reload_gateway(args: argparse.Namespace) -> int:
     if not _colab_session_exists(colab_bin, args.session, retries=2):
         print(f"[reload] Session `{args.session}` is not active.", file=sys.stderr)
         return 1
+    slot_cfg = resolve_slot_settings(args)
+    rt_cfg, vault_secrets = resolve_gateway_runtime_settings(args)
+    if "VAULT_LEASE_SIGNER_SECRET_HEX" not in vault_secrets:
+        _stop_hosting_coordinator(colab_bin, args.session, asked=args.host_coordinator is False)
     for name in UPLOAD_FILES:
         path = ML_DIR / name
         if not path.is_file():
             raise SystemExit(f"Error: missing required file {path}")
         _run([colab_bin, "upload", "-s", args.session, str(path), f"/content/{name}"])
 
-    slot_cfg = resolve_slot_settings(args)
-    rt_cfg, vault_secrets = resolve_gateway_runtime_settings(args)
     if vault_secrets:
         _upload_vault_secrets(colab_bin, args.session, vault_secrets)
 
@@ -1756,7 +1792,8 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
 def _add_gateway_env_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--host-coordinator",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Also serve the vault Lease Coordinator from this host (same as \"host_coordinator\": true in deployment.json). "
         "Sends the Router signing key to the VM",
     )

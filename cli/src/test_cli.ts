@@ -31,6 +31,7 @@ import {
 } from "@stellar/stellar-sdk";
 import {
   TESTNET_DEFAULTS,
+  coordinatorUrlFor,
   UNITS_PER_USDC,
   createNetworkConfig,
   formatPricePerToken,
@@ -14573,6 +14574,12 @@ async function testVaultProxy(): Promise<void> {
 }
 
 async function testVaultCli(): Promise<void> {
+  // Nobody but the public vault's owner chose the public Coordinator.
+  const publicUrl = coordinatorUrlFor(TESTNET_DEFAULTS.vaultContractId);
+  assert.match(String(publicUrl), /^https:/);
+  assert.equal(coordinatorUrlFor(), publicUrl);
+  assert.equal(coordinatorUrlFor(VAULT_CONTRACT), undefined);
+  assert.equal(coordinatorUrlFor(VAULT_CONTRACT, "https://own.example"), "https://own.example");
   await withVaultWorld(async ({ chain, coordinator, client }) => {
     const rpcServer = await startMockServer((req) => ({ json: chain.rpc(req.body) }));
     // The SDK refuses plain-HTTP RPC, so the child process redirects the fake HTTPS host itself.
@@ -14604,6 +14611,12 @@ async function testVaultCli(): Promise<void> {
       assert.doesNotMatch(foreign, /Withdrawable now/);
       coordinator.state.contractId = VAULT_CONTRACT;
       assert.match((await ok("withdraw", "--vault-id", "1", "--amount", "1.5")).stderr, /Withdrew 1\.5 USDC; 2\.5 USDC left/);
+      delete process.env.VAULT_COORDINATOR_URL;
+      const forgotten = await vault("withdraw", "--vault-id", "1", "--exit-if-unreachable");
+      process.env.VAULT_COORDINATOR_URL = env.VAULT_COORDINATOR_URL;
+      assert.equal(forgotten.code, 1);
+      assert.match(forgotten.stderr, /No Lease Coordinator is configured/);
+      assert.equal(chain.txs.length, 3, "a forgotten --coordinator never starts an exit");
       coordinator.state.down = true;
       const unreachable = await vault("withdraw", "--vault-id", "1");
       assert.equal(unreachable.code, 1);
@@ -14902,6 +14915,20 @@ async function testSimultaneousOpens(): Promise<void> {
       for (const [hash, onDisk] of sends) assert.deepEqual(onDisk, [hash]);
       assert.equal(await session.ensureOpen(), 1n);
       assert.deepEqual([sends.length, chain.txs], [2, ["open_vault"]], "one deposit");
+    });
+
+    // 2c-k. A vault that is being closed while it waits deposits nothing, and says why it waited.
+    await withVaultWorld(async ({ chain, open, logs }) => {
+      process.env.STARCAST_STATE_DIR = path.join(base, "vault-closing");
+      const session = await open();
+      proto.waitBeforeResend = async () => void session.close();
+      chain.failNext.push("footprint");
+      await assert.rejects(session.ensureOpen(), isVaultError("vault_session_closed"));
+      assert.deepEqual(chain.txs, []);
+      assert.match(logs.join("\n"), /nothing was deposited\. Trying again \(2 of 6\)/);
+      const dir = resolveVaultStateDir();
+      for (const f of fs.readdirSync(dir).filter((name) => name.endsWith(".json")))
+        assert.equal(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")).pendingOpen ?? null, null);
     });
     console.log("  PASS: Simultaneous channel, vault and job opens retry safely!");
   } finally {

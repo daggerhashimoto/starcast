@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import pathlib
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -101,6 +103,26 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
             assert secrets_map["VAULT_PROVIDER_URLS"] == f"{provider}={args_hosted.public_url}"
             assert secrets_map["VAULT_MAX_LEASE_TTL_LEDGERS"] == "360"
             assert secrets_map["VAULT_CLAIM_GRACE_LEDGERS"] == "60"
+            # Enough to restart the Coordinator even if the supervisor got no deployment file
+            assert secrets_map["VAULT_CONTRACT_ID"] == dep["mpp_vault_id"]
+            assert secrets_map["VAULT_LEASE_SIGNER_PK_HEX"] == dep["router_pk_hex"]
+            assert secrets_map["VAULT_JUDGE_CHALLENGE_WINDOW_LEDGERS"] == "240"
+            assert secrets_map["OPML_JUDGE_ID"] == dep["opml_judge_id"]
+            # A database belongs to one vault contract, so each gets its own
+            assert dep["mpp_vault_id"] in secrets_map["STARCAST_VAULT_COORDINATOR_DB"]
+            args_off = gw.build_parser().parse_args(
+                ["reload-gateway", "--deployment-file", str(dep_file), "--no-host-coordinator"]
+            )
+            assert "VAULT_LEASE_SIGNER_SECRET_HEX" not in gw.resolve_gateway_runtime_settings(args_off)[1]
+            for missing in ("router_pk_hex", "judge_challenge_window_ledgers"):
+                partial = {k: v for k, v in hosted.items() if k != missing}
+                dep_file.write_text(json.dumps({**partial, "host_coordinator": True}), encoding="utf-8")
+                try:
+                    gw.resolve_gateway_runtime_settings(args_hosted)
+                    raise AssertionError(f"a Coordinator host without {missing} must be refused")
+                except SystemExit as exc:
+                    assert "Router public key" in str(exc)
+            dep_file.write_text(json.dumps({**hosted, "host_coordinator": True}), encoding="utf-8")
             assert "vault_coordinator.py" in gw.UPLOAD_FILES
             (td_path / "secrets.json").write_text(json.dumps({"coord_token": sentinel_tok}), encoding="utf-8")
             try:
@@ -147,9 +169,68 @@ def test_colab_gateway_vault_staging_and_scripts() -> None:
 
         # Least privilege: vLLM receives `env`, uvicorn receives `gw_env`
         assert "vllm_cmd, cwd=\"/content\", env=env" in boot_src
+        assert "vllm_cmd, cwd=\"/content\", env=env" in sup_src
         assert "env=gw_env" in boot_src
         assert "EXPECT_VAULT = True" in boot_src and "EXPECT_VAULT = True" in reload_src
     print("[PASS] test_colab_gateway_vault_staging_and_scripts")
+
+
+def test_colab_hosted_coordinator_checks() -> None:
+    """A reload never drops the Coordinator by accident, and a wrong or silent one is fatal."""
+    gw = _load("colab_qwen3_gateway")
+    with tempfile.TemporaryDirectory() as td:
+        staged = pathlib.Path(td) / "vault.secrets.json"
+        gw.REMOTE_VAULT_SECRETS_PATH = str(staged)
+
+        def fake_exec(_bin: str, _session: str, code: str, **_kw: object) -> SimpleNamespace:
+            try:
+                exec(code, {})
+            except RuntimeError:
+                return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(gw, "_colab_exec", fake_exec):
+            gw._stop_hosting_coordinator("colab", "s", asked=False)  # a VM without staged secrets
+            staged.write_text(json.dumps({"VAULT_COORDINATOR_TOKEN": "t"}), encoding="utf-8")
+            gw._stop_hosting_coordinator("colab", "s", asked=False)
+            staged.write_text(json.dumps({"VAULT_LEASE_SIGNER_SECRET_HEX": "bb" * 32}), encoding="utf-8")
+            try:
+                gw._stop_hosting_coordinator("colab", "s", asked=False)
+                raise AssertionError("dropping the Coordinator by accident must be refused")
+            except SystemExit as exc:
+                assert "--no-host-coordinator" in str(exc)
+            assert staged.is_file()
+            gw._stop_hosting_coordinator("colab", "s", asked=True)
+            assert not staged.exists()
+
+    calls = []
+
+    def serve(signer: object):
+        def urlopen(req: object, timeout: float = 0) -> io.BytesIO:
+            url = req.full_url  # type: ignore[attr-defined]
+            calls.append(url)
+            if url.endswith("/api/vault/info") and signer is None:
+                raise OSError("no route")
+            body = {"ready": True, "supports_tools": True, "lease_signer_pk_hex": signer}
+            return io.BytesIO(json.dumps(body).encode())
+
+        return patch.object(gw.urllib.request, "urlopen", urlopen)
+
+    with patch.object(gw.time, "sleep", lambda _s: None):
+        with serve("aa" * 32):
+            gw._probe_public_gateway("https://host.example", "aa" * 32)
+            assert calls[-1] == "https://host.example/api/vault/info"
+            calls.clear()
+            gw._probe_public_gateway("https://host.example")
+            assert calls == ["https://host.example/api/mpp/info"]
+        for wrong in ("cc" * 32, None):
+            with serve(wrong):
+                try:
+                    gw._probe_public_gateway("https://host.example", "aa" * 32)
+                    raise AssertionError("a Coordinator with the wrong key, or none, must be fatal")
+                except SystemExit as exc:
+                    assert "but the vault expects" in str(exc)
+    print("[PASS] test_colab_hosted_coordinator_checks")
 
 
 def test_deploy_testnet_stack_helpers() -> None:
@@ -386,6 +467,7 @@ def test_e2e_unpaid_payout_check() -> None:
 
 def main() -> int:
     test_colab_gateway_vault_staging_and_scripts()
+    test_colab_hosted_coordinator_checks()
     test_deploy_testnet_stack_helpers()
     test_deploy_usdc_wallet_setup()
     test_e2e_live_testnet_phases_and_daemon_cleanup()

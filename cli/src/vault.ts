@@ -931,7 +931,11 @@ export class MppVaultSession {
         depositStroops,
         challengeWindowLedgers:
           this.opts.challengeWindowLedgers ?? TESTNET_DEFAULTS.defaultChallengeWindowLedgers,
-        onSubmitted: (_hash, meta) => this.savePendingOpen(meta ?? null),
+        onSubmitted: (_hash, meta, replaces) => {
+          this.assertMayResend(replaces);
+          this.savePendingOpen(meta ?? null);
+        },
+        onResend: (message) => this.log(`[vault] ${message}`),
       });
       this.log(
         `[vault] Opened vault #${opened.value} with ${formatUsdcUnits(depositStroops)} USDC (tx ${opened.txHash}).`,
@@ -1036,9 +1040,11 @@ export class MppVaultSession {
           clientSigner: this.clientKeypair,
           vaultId,
           extraDepositStroops: extraStroops,
-          onSubmitted: (_hash, meta) => {
+          onSubmitted: (_hash, meta, replaces) => {
+            this.assertMayResend(replaces);
             if (meta) this.savePendingTopUp({ extraStroops, tx: meta });
           },
+          onResend: (message) => this.log(`[vault] ${message}`),
         });
         this.vaultAccount = value;
         this.savePendingTopUp(null);
@@ -1048,6 +1054,13 @@ export class MppVaultSession {
         throw err;
       }
     });
+  }
+
+  /** Called before each broadcast. `replaces` names the transaction that the ledger just refused. */
+  private assertMayResend(replaces?: string): void {
+    if (replaces && this.closed) {
+      throw new VaultError("vault_session_closed", "Starcast is shutting down. Nothing was deposited.");
+    }
   }
 
   private savePendingTopUp(pending: { extraStroops: bigint; tx: SubmittedTxInfo } | null): void {
@@ -2064,6 +2077,7 @@ function voucherFields(voucher: VaultVoucher) {
 
 /** The transaction certainly had no effect, as opposed to an outcome that was not seen. */
 function didNotLand(err: unknown): boolean {
+  if (err instanceof VaultError) return err.code === "vault_session_closed"; // see assertMayResend
   return err instanceof SorobanCallError && err.outcome !== "unknown";
 }
 

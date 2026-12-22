@@ -3,6 +3,12 @@
  * and formatting utilities for `starcast`.
  */
 
+/** The public `mpp-vault` contract, and the only Coordinator that serves it. */
+const PUBLIC_VAULT = {
+  contractId: "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN",
+  coordinatorUrl: "https://starcast-gateway.0ai.run",
+};
+
 export const TESTNET_DEFAULTS = {
   rpcUrl:
     process.env.STARCAST_RPC_URL?.trim() ||
@@ -31,13 +37,8 @@ export const TESTNET_DEFAULTS = {
   assetIssuer:
     process.env.STARCAST_ASSET_ISSUER?.trim() ||
     "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-  /** `mpp-vault` contract. Its Coordinator runs on the public host; its key is checked against this contract. */
-  vaultContractId:
-    process.env.VAULT_CONTRACT_ID?.trim() ||
-    "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN",
-  vaultCoordinatorUrl:
-    process.env.VAULT_COORDINATOR_URL?.trim() ||
-    "https://starcast-gateway.0ai.run",
+  /** `mpp-vault` contract. The Coordinator's key is checked against it. */
+  vaultContractId: process.env.VAULT_CONTRACT_ID?.trim() || PUBLIC_VAULT.contractId,
   defaultProviderAddress:
     process.env.MPP_PROVIDER_ADDRESS?.trim() ||
     "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV",
@@ -60,6 +61,18 @@ export const TESTNET_DEFAULTS = {
   /** Most test XLM a wallet setup may spend per USDC bought. */
   maxXlmPerUsdc: 5,
 } as const;
+
+/**
+ * The Coordinator for a vault contract. The public one is only assumed for the public contract:
+ * asking it about any other vault would look like that vault's own Coordinator is down, which is
+ * what lets `--exit-if-unreachable` start an exit.
+ */
+export function coordinatorUrlFor(vaultContractId?: string, given?: string): string | undefined {
+  const url = given?.trim() || process.env.VAULT_COORDINATOR_URL?.trim();
+  if (url) return url;
+  const contract = vaultContractId?.trim() || TESTNET_DEFAULTS.vaultContractId;
+  return contract === PUBLIC_VAULT.contractId ? PUBLIC_VAULT.coordinatorUrl : undefined;
+}
 
 /** Most tokens one reply may ever ask for. A host's and a model's own limits are usually lower. */
 export const MAX_REPLY_TOKENS = 128_000;

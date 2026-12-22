@@ -6,7 +6,7 @@ import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { invokeMppGetChannel } from "./stellar";
-import type { VaultLease, VaultRecord } from "./useVault";
+import type { PendingVaultOpen, VaultLease, VaultRecord } from "./useVault";
 
 const sessionKey = "starcast.tab.v1";
 const ownerKey = "starcast.owner.v1";
@@ -448,14 +448,17 @@ async function load(db: IDBDatabase, onErase: () => void) {
       ]);
       const records: VaultRecord[] = [];
       const leases: VaultLease[] = [];
+      const opens: PendingVaultOpen[] = [];
       for (const [i, row] of rows.entries()) {
         const id = String(ids[i]);
-        const value = await decrypt<VaultRecord & VaultLease>(row, id).catch(() => null);
-        if (value) (id.startsWith("vault:lease:") ? leases : records).push(value);
+        const value = await decrypt<VaultRecord & VaultLease & PendingVaultOpen>(row, id).catch(() => null);
+        if (!value) continue;
+        const kind = id.startsWith("vault:lease:") ? leases : id.startsWith("vault:open:") ? opens : records;
+        kind.push(value);
       }
-      return { records, leases };
+      return { records, leases, opens };
     },
-    put(id: string, value: VaultRecord | VaultLease | null) {
+    put(id: string, value: VaultRecord | VaultLease | PendingVaultOpen | null) {
       const key = "vault:" + id;
       const write = writes.then(async () => {
         const row = value && (await encrypt(value, key));

@@ -17,6 +17,8 @@ import type { VaultStore } from "./chatStorage";
 import { assertHostPaymentToken, getKeypairEd25519PkHex } from "./mpp";
 import { ensureSpendable, PaymentBalanceError } from "./payment";
 import {
+  findOpenedVault,
+  ForgottenTransaction,
   invokeVaultFinalizeExit,
   invokeVaultOpen,
   invokeVaultReclaimStalledClaim,
@@ -27,6 +29,7 @@ import {
   readVaultAccount,
   readVaultConfig,
   readVaultLeaseClaim,
+  type SentTransaction,
 } from "./stellar";
 import {
   checkVaultInfo,
@@ -77,6 +80,13 @@ export interface VaultLease extends LeaseTicket {
   /** The Coordinator has already freed the unspent part. */
   released?: boolean;
   claim?: VaultLeaseClaimRecord;
+}
+
+/** Saved before a deposit is sent, and kept until its outcome is known. One per wallet and vault contract. */
+export interface PendingVaultOpen extends SentTransaction {
+  contractId: string;
+  owner: string;
+  signingKey: string;
 }
 
 export interface VaultRecord {
@@ -131,6 +141,7 @@ interface Options {
 
 const leaseKey = (l: Pick<VaultLease, "contractId" | "vaultId" | "provider" | "leaseId">) =>
   `lease:${l.contractId}:${l.vaultId}:${l.provider}:${l.leaseId}`;
+const openKey = (o: Pick<PendingVaultOpen, "contractId" | "owner">) => `open:${o.contractId}:${o.owner}`;
 const recordKey = (r: Pick<VaultRecord, "contractId" | "owner">) => `${r.contractId}:${r.owner}`;
 const least = (a: bigint, b: bigint) => (a < b ? a : b);
 const atLeastZero = (value: bigint) => (value > 0n ? value : 0n);
@@ -146,10 +157,11 @@ export function useVault(options: Options) {
   tab.current = store?.tab ?? (tab.current || crypto.randomUUID());
 
   const [loaded, setLoaded] = useState(false);
-  const [data, setData] = useState<{ records: VaultRecord[]; leases: VaultLease[] }>({
-    records: [],
-    leases: [],
-  });
+  const [data, setData] = useState<{
+    records: VaultRecord[];
+    leases: VaultLease[];
+    opens: PendingVaultOpen[];
+  }>({ records: [], leases: [], opens: [] });
   const latest = useRef(data);
   const [service, setService] = useState<{ online: boolean; leases: HostLease[] }>();
   const [lockedLeases, setLockedLeases] = useState<HostLease[]>([]);
@@ -201,7 +213,9 @@ export function useVault(options: Options) {
     );
     const known = new Set(latest.current.records.map((r) => recordKey(r)));
     const saved = (r: VaultRecord) => rows.records.find((n) => recordKey(n) === recordKey(r));
+    const pending = new Set(rows.opens.map(openKey));
     commit({
+      opens: [...rows.opens, ...latest.current.opens.filter((o) => !pending.has(openKey(o)))],
       records: [
         ...latest.current.records.map((r) => {
           const other = saved(r);
@@ -222,7 +236,7 @@ export function useVault(options: Options) {
     let cancelled = false;
     void store
       .load()
-      .catch(() => ({ records: [], leases: [] }))
+      .catch(() => ({ records: [], leases: [], opens: [] }))
       .then((rows) => {
         if (cancelled) return;
         commit(rows);
@@ -399,6 +413,7 @@ export function useVault(options: Options) {
       await refresh();
       if (current().account.status !== "Closed") return;
     }
+    if (await recoverOpen({ contractId, owner: signer.address }, status)) return;
     await ensureSpendable({
       config,
       signer,
@@ -414,6 +429,8 @@ export function useVault(options: Options) {
       depositStroops,
       signer,
       status,
+      beforeSend: (sent) =>
+        savePending({ ...sent, contractId, owner: signer.address, signingKey: keypair.publicKey() }),
     });
     // Save the vault number first. Without it, this browser can't find the deposit again.
     const opened: VaultRecord = {
@@ -443,7 +460,58 @@ export function useVault(options: Options) {
     };
     identity.current = recordKey(opened);
     saveRecord(log(opened, "open_vault", meta, `${usdc(depositStroops)} USDC deposited`));
+    forgetPending(opened);
     options.onBalanceRefresh();
+  }
+
+  async function savePending(pending: PendingVaultOpen) {
+    const others = latest.current.opens.filter((o) => openKey(o) !== openKey(pending));
+    commit({ opens: [...others, pending] });
+    // Without storage this tab still remembers it.
+    await store?.put(openKey(pending), pending).catch(() => undefined);
+  }
+  function forgetPending(of: Pick<PendingVaultOpen, "contractId" | "owner">) {
+    commit({ opens: latest.current.opens.filter((o) => openKey(o) !== openKey(of)) });
+    void store?.put(openKey(of), null).catch(() => undefined);
+  }
+
+  /** Uses the vault of an earlier deposit whose confirmation got lost, instead of paying twice. */
+  async function recoverOpen(
+    of: Pick<PendingVaultOpen, "contractId" | "owner">,
+    status: (message: string) => void,
+  ) {
+    const pending = latest.current.opens.find((o) => openKey(o) === openKey(of));
+    if (!pending) return false;
+    status("Checking your earlier deposit…");
+    const found = await findOpenedVault({ config, sent: pending }).catch((e) => {
+      if (e instanceof ForgottenTransaction) forgetPending(pending);
+      throw e;
+    });
+    if (!found) {
+      forgetPending(pending);
+      return false;
+    }
+    const { vault: account, meta } = await readVaultAccount({ config, vaultId: found.vaultId });
+    if (account.status !== "Closed") {
+      const { contractId, owner, signingKey } = pending;
+      const recovered: VaultRecord = {
+        contractId,
+        owner,
+        signingKey,
+        vaultId: found.vaultId,
+        account,
+        ledger: meta.ledger ?? found.meta.ledger ?? 0,
+        readAt: Date.now(),
+        transactions: [],
+      };
+      identity.current = recordKey(recovered);
+      saveRecord(
+        log(recovered, "open_vault", found.meta, `${usdc(account.totalDeposited)} USDC deposited`),
+      );
+      options.onBalanceRefresh();
+    }
+    forgetPending(pending);
+    return account.status !== "Closed";
   }
 
   async function topUpVault(extraStroops: bigint) {
