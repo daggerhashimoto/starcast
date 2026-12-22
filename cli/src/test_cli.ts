@@ -16328,7 +16328,7 @@ async function testVaultExitPaysOwedCharge(): Promise<void> {
     tap.state.loseVouchers = 9;
     await session.requestExit();
     assert.equal(tap.finalVouchers().length, 0);
-    assert.ok(!logs.some((l) => l.includes("still owed.")));
+    assert.ok(!logs.some((l) => l.includes("still owed")));
   });
 }
 

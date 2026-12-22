@@ -1988,7 +1988,7 @@ export class MppVaultSession {
       this.stopPaying(host, lease, charge.reason);
       throw new VaultError("vault_host_blocked", `${host.url} is not paid again in this session: ${host.blockedReason}`);
     }
-    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} on ${host.url} still owed.`);
+    this.log(`[charge] Paid for reply ${streamId} on ${host.url}, which still owed its final charge: ${formatUsdcUnits(charge.turnAmountStroops)} USDC for the whole reply.`);
     return true;
   }
 

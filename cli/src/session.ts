@@ -3440,7 +3440,7 @@ export class MppChannelSession {
     if (!charge.pay) {
       throw new Error(`Signed only for what was streamed in reply ${streamId}; ${this.providerUrl} is not paid again in this session: ${this.paymentBlockReason}`);
     }
-    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} still owed.`);
+    this.log(`[charge] Paid for reply ${streamId}, which still owed its final charge: ${formatUsdcUnits(charge.turnAmountStroops)} USDC for the whole reply.`);
     return true;
   }
 
