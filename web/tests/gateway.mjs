@@ -200,6 +200,8 @@ export async function launchTestServer() {
       rewrite: null,
       // A charge owed for a reply nobody here knows about.
       strayDebt: false,
+      // A promise: the relay finishes and charges, and the reader waits one piece short of the end.
+      hold: null,
       // For each stream request, whether it carried the signed headers.
       signed: [],
       refused: [],
@@ -644,6 +646,7 @@ export async function launchTestServer() {
       ...answerTokens.map((t) => ({ token_text: t, in_think: false })),
     ];
     const sending = streamItems.slice(0, limit);
+    let held;
     const cut = state.cutLastPiece;
     state.cutLastPiece = false;
     for (const [index, { token_text, in_think }] of sending.entries()) {
@@ -663,14 +666,16 @@ export async function launchTestServer() {
         : { cumulative_tokens, cumulative_amount_stroops: cumulative_tokens * price };
       // The relay has billed the lost piece: it left, and never arrived.
       if (cut && index === sending.length - 1) break;
-      emit("token", {
+      const frame = {
         stream_id,
         turn_tokens,
         token_text,
         in_think,
         ...billed,
         elapsed_ms: turn_tokens * 15,
-      });
+      };
+      if (state.hold && index === sending.length - 1) held = frame;
+      else emit("token", frame);
       if (state.delay) await delay(state.delay);
     }
     while (state.inflate > turn_tokens) {
@@ -736,6 +741,11 @@ export async function launchTestServer() {
     }
     state.receipts.set(stream_id, receipt);
     if (lease) lease.lease.busy = false;
+    if (state.hold && held) {
+      await state.hold;
+      if (res.destroyed) return;
+      emit("token", held);
+    }
     if (state.loseReceipt || cut) {
       await new Promise((r) => setTimeout(r, 50));
       return res.destroy();

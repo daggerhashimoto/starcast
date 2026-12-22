@@ -1,4 +1,4 @@
-import type { ChannelTier } from "../types/soroban";
+import type { ChannelTier, UsageRates } from "../types/soroban";
 import { formatUsdcUnits, type TokenMoney } from "./contracts";
 
 export type Proof = ChannelTier | "Mixed";
@@ -46,6 +46,12 @@ export function perMillion(units: bigint): string {
 /** A rate that a relay publishes, already per 1M tokens in units of 0.0000001 USDC: `50000000` -> `$5.00`. */
 export function publishedRate(rate: number): string {
   return usd.format(rate / 1e7);
+}
+
+/** What input costs at a relay that charges for it. Input that it caches for later can cost more. */
+export function inputRate({ input_stroops_per_1m: plain, cache_write_stroops_per_1m: cached }: UsageRates) {
+  const rate = `${publishedRate(plain)} / 1M tokens`;
+  return cached > plain ? `${rate} (${publishedRate(cached)} if cached for later)` : rate;
 }
 
 /** The price of a model. A chat opened in another token has no dollar price, so it stays per token. */

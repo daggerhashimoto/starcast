@@ -19,9 +19,11 @@ export function ReplyActions({
   const [dialog, setDialog] = useState<"actions" | "regenerate" | "continue" | null>(null);
   const latest = turn === chat.lastTurn;
   const repeat = latest && chat.open && chat.canRepeat;
-  const limits = chat.replyLimits(chat.current.settings.maxTokens, chat.remaining, {
-    action: dialog === "regenerate" || dialog === "continue" ? dialog : undefined,
-  });
+  const repeating = dialog === "regenerate" || dialog === "continue" ? dialog : undefined;
+  // Measuring a reply reads the whole conversation, so only the open dialog does it.
+  const limits =
+    repeating &&
+    chat.replyLimits(chat.current.settings.maxTokens, chat.remaining, { action: repeating });
   const close = () => setDialog(null);
   function branch() {
     if (chat.busy) return;
@@ -99,9 +101,9 @@ export function ReplyActions({
             </p>
             <dl>
               <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
-              <Fact label="Available for this reply">{String(limits.tokens)} tokens</Fact>
+              <Fact label="Available for this reply">{String(limits!.tokens)} tokens</Fact>
               <Fact label="Maximum extra cost">
-                <span className="sc-mint">{chat.money.meter(limits.cost)} {chat.money.unit}</span>
+                <span className="sc-mint">{chat.money.meter(limits!.cost)} {chat.money.unit}</span>
               </Fact>
             </dl>
             <div className="sc-actions">

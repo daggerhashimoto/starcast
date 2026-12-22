@@ -7,7 +7,7 @@ import {
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
-import { PROOF, priceLabel, publishedRate } from "../../config/labels";
+import { PROOF, inputRate, priceLabel, publishedRate } from "../../config/labels";
 import { parseDeposit } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
@@ -251,7 +251,11 @@ export function VaultReview({
         </Fact>
         {chat.usageRates && (
           <Fact label="Input, added at the end">
-            {publishedRate(chat.usageRates.input_stroops_per_1m)} / 1M tokens
+            <span>
+              {publishedRate(chat.usageRates.input_stroops_per_1m)} / 1M tokens
+              {chat.usageRates.cache_write_stroops_per_1m > chat.usageRates.input_stroops_per_1m &&
+                `, ${publishedRate(chat.usageRates.cache_write_stroops_per_1m)} if cached for later`}
+            </span>
           </Fact>
         )}
         <div className="sc-fact">
@@ -365,7 +369,7 @@ export function FirstMessage({
                   <span>{`${tokens} ${tokens === 1n ? "token" : "tokens"}`}</span> at{" "}
                   {priceLabel(price, chat.money)}
                   {chat.usageRates &&
-                    `, plus your input at ${publishedRate(chat.usageRates.input_stroops_per_1m)} / 1M`}{" "}
+                    `, plus your input at ${inputRate(chat.usageRates)}`}{" "}
                   · Network fees extra
                 </>
               ) : (

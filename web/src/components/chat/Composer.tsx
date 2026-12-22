@@ -192,8 +192,9 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     else send();
   }
   const needsFunds = chat.remaining < chat.price;
-  // Answer "what will this cost?" while the message is being written.
-  const most = draft.trim() ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
+  // Answer "what will this cost?" while the message is being written. That measures the whole
+  // conversation, so not on every token of a reply.
+  const most = draft.trim() && !chat.busy ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
   const mostLabel = most > 0n && (
     <span className="is-cost">
       At most{" "}

@@ -243,14 +243,17 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
               </span>
               <p className={validLimit ? undefined : "sc-gold"} aria-live="polite">
                 {validLimit &&
-                  (chat.price ? (
-                    <strong>
-                      Up to{" "}
-                      {chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)}{" "}
-                      {chat.money.unit}
-                    </strong>
-                  ) : (
+                  (!chat.price ? (
                     <strong>Cost available when the provider connects.</strong>
+                  ) : (
+                    // Measuring reads the whole conversation, so not on every token of a reply.
+                    !chat.busy && (
+                      <strong>
+                        Up to{" "}
+                        {chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)}{" "}
+                        {chat.money.unit}
+                      </strong>
+                    )
                   ))}
                 <span>Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.</span>
               </p>
