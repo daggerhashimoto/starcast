@@ -199,6 +199,8 @@ The client sends `usage_rates` in `POST /api/mpp/stream`: the exact object it re
 | Differ from the current rates | `optional` or `required` | `402` `usage_rates_changed`, with the current ones in the challenge. Nothing is streamed. |
 | Equal | `optional` or `required` | `meta.usage_rates` repeats them. |
 
+**On a channel, agreeing takes a signature.** Channel ids and client keys are public on-chain, so without one anybody could run up a debt for somebody else's key. A `channel_id` request with `usage_rates` carries the same `x-mpp-client-pk`, `x-mpp-timestamp` and `x-mpp-signature` headers as `GET /api/mpp/channel/{id}`, signed for that channel. The relay answers `400` or `401` without them. A vault request needs none: only the vault's own key can get a lease ticket.
+
 Before opting in, a client checks that the rates are in proportion to the price it accepted: the base output rate is at most `P * 1_000_000`, no input-side rate is above the output rate of its tier, and no long-prompt rate is above 10 times its base rate.
 
 ### Setting input aside
@@ -213,7 +215,9 @@ The relay keeps room for the input before it starts, so input and output both fi
 
 ### The charge
 
-A relay adds the charge only when the provider finished the reply by itself and reported its usage. For a stopped, dropped or failed reply the buyer pays for what arrived, and the relay logs its likely loss.
+A relay adds the charge only when the provider finished the reply by itself, with a stop event, and reported both input and output tokens. For a reply that was stopped, dropped or failed before that, the buyer pays for what arrived, and the relay logs its likely loss.
+
+**The last piece settles it.** In a reply with `usage_rates`, the relay holds the newest piece back until the next one arrives or the provider finishes. It therefore stores the receipt and the charge before it sends the last piece, and nothing after that changes them: not `/stop`, a missing voucher, a lost connection or a lease release. If the provider goes on for more than 10 seconds past the reply limit, the relay cuts it off and there is no charge.
 
 - `output_tokens = min(reported output including thinking, meta.max_new_tokens)`
 - `cost = ceil((input * input rate + cache_read * cache read rate + cache_write * cache write rate + output_tokens * output rate) / 1_000_000)`
@@ -263,8 +267,10 @@ For a receipt with a charge, the relay accepts a final voucher bound to its `tra
 
 ### Unpaid charges
 
-From the moment a receipt with `units > 0` exists until its full voucher arrives, the client key owes the charge. The relay refuses new replies to that key, on any lease or channel, with `402` `final_charge_unpaid` (`unpaid_stream_id`, `unpaid_amount_stroops`).
+From the moment a receipt with `units > 0` exists until its full voucher arrives, the client key owes the charge. The relay refuses new replies to that key, on any lease or channel, with `402` `final_charge_unpaid` (`unpaid_amount_stroops`, and `unpaid_stream_id` when the request came with a lease ticket or the signed headers).
 
 - **Parallel chats:** the relay waits up to 10 seconds for a voucher in flight before it refuses.
 - **Lost voucher:** a request whose `prior_voucher` is the full final voucher of the unpaid reply pays it. The relay applies it before it compares `expected_prior_*` totals.
-- **Lost receipt:** `POST /api/mpp/receipt` with `{"stream_id": "..."}` returns the receipt of a finished reply, so a client whose connection dropped at the very end can check and pay it as usual. `404` when there is none.
+- **Lost receipt:** `POST /api/mpp/receipt` with `{"stream_id": "..."}` returns the receipt of a finished reply, so a client whose connection dropped at the very end can check and pay it. `404` when there is none. The stream id works as the key to it, as it does for `/stop`, so clients keep it private. The client may have fewer pieces than `turn_tokens`. It accepts the difference if the text and tool calls it has are the beginning of the receipt's, and `turn_tokens` is at most `meta.max_new_tokens` and at most the UTF-8 bytes of the receipt's text and tool calls plus 64. It then checks the charge as usual and can show the full reply.
+- **Late payment:** the relay accepts the full voucher at any time, even when the lease or channel can no longer be claimed on-chain. The key works again, and the relay has lost that charge.
+- **Limits:** debts are kept in memory, so a restart forgets them. Replies running at the same time on several leases can each end unpaid before the first refusal.

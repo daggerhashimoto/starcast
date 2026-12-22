@@ -7,8 +7,10 @@ Run with: `uv run python test_final_charge.py`
 from __future__ import annotations
 
 import contextlib
+import asyncio
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -22,9 +24,15 @@ from fastapi.testclient import TestClient
 
 import bedrock_catalog as cat
 import bedrock_relay_server as brs
+import mpp_wire as wire
 import test_vault_coordinator as tvc
-from relay_upstreams import UpstreamStreamEvent
-from test_bedrock_relay_server import ed25519_keypair_from_seed, sign_mpp_voucher, signed_status
+from relay_upstreams import UpstreamStreamEvent, stream_openai_compat_events
+from test_bedrock_relay_server import (
+    ed25519_keypair_from_seed,
+    ed25519_sign,
+    sign_mpp_voucher,
+    signed_status,
+)
 
 RELAY = tvc.RELAY
 ZERO32 = "00" * 32
@@ -395,7 +403,12 @@ class ChannelBuyer:
         self.seq += reply.status_code == 200
         return reply
 
-    def chat(self, **fields: Any) -> Any:
+    def key_headers(self, seed: Optional[bytes] = None) -> Dict[str, str]:
+        now = int(time.time())
+        preimage = wire.MPP_STATUS_DOMAIN_TAG + struct.pack(">QQ", self.channel_id, now)
+        return {"x-mpp-timestamp": str(now), "x-mpp-signature": ed25519_sign(seed or self.seed, preimage).hex()}
+
+    def chat(self, headers: Optional[Dict[str, str]] = None, **fields: Any) -> Any:
         body = {
             "model": SOL,
             "messages": MESSAGES,
@@ -407,7 +420,8 @@ class ChannelBuyer:
             "usage_rates": rates(),
             **fields,
         }
-        reply = self.http.post("/api/mpp/stream", json=body)
+        headers = self.key_headers() if headers is None else headers
+        reply = self.http.post("/api/mpp/stream", json=body, headers=headers)
         if reply.status_code != 200:
             return reply
         frames = [f for f in reply.text.split("\n\n") if f.startswith("event: receipt")]
@@ -444,9 +458,64 @@ def test_channel_mode() -> None:
         assert declined.status_code == 200 and declined.json()["is_final_settlement_voucher"]
         assert buyer.delivered() == total
         # Another channel does not get this key around what it owes.
-        assert buyer.chat(channel_id=802).json()["error_code"] == "final_charge_unpaid"
+        buyer.channel_id = 802
+        assert buyer.chat().json()["error_code"] == "final_charge_unpaid"
         # Someone else is not affected.
         assert ChannelBuyer(url, 803, 0x52).chat()["final_charge"]["units"] > 0
+
+
+def test_only_the_key_holder_can_owe() -> None:
+    """Channel ids and client keys are public on-chain, so knowing them must not be enough."""
+    with relay() as url:
+        victim, stranger = ChannelBuyer(url, 811, 0x61), ChannelBuyer(url, 812, 0x62)
+        for channel_id in (811, 812):
+            stranger.channel_id = channel_id
+            as_victim = {"client_ed25519_pk_hex": victim.pk.hex()}
+            assert stranger.chat(headers={}, **as_victim).status_code == 400
+            assert stranger.chat(headers=stranger.key_headers(), **as_victim).status_code == 401
+        assert not brs.UNPAID_FINAL_CHARGES
+
+        # The victim owes a charge. A stranger who names that key does not learn which reply it is.
+        receipt = victim.chat()
+        assert victim.chat().json()["unpaid_stream_id"] == receipt["stream_id"]
+        peek = stranger.chat(headers={}, usage_rates=None, client_ed25519_pk_hex=victim.pk.hex()).json()
+        assert peek["error_code"] == "final_charge_unpaid" and "unpaid_stream_id" not in peek
+
+
+def test_the_last_piece_settles_it() -> None:
+    """Once the last piece is out, no move by the buyer makes the charge go away."""
+    with relay(MPP_VOUCHER_TIMEOUT_SEC="0.2") as url:
+        for n, move in enumerate(("stop", "withhold", "disconnect", "release"), start=1):
+            brs.UNPAID_FINAL_CHARGES.clear()
+            buyer, seen, released = lease(url, n), [], {}
+
+            def on_event(name: str, data: Dict[str, Any]) -> None:
+                if name != "token":
+                    return
+                seen.append(data)
+                state = brs.MPP_STREAMS[data["stream_id"]]
+                if state.receipt is None:
+                    if data["needs_voucher"]:
+                        assert buyer.voucher(data["stream_id"], data["cumulative_amount_stroops"]).status_code == 200
+                elif move == "stop":
+                    buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop")
+                elif move == "disconnect":
+                    raise ConnectionAbortedError
+                elif move == "release":
+                    released.update(buyer.release().json())
+
+            with contextlib.suppress(ConnectionAbortedError):
+                # 16 pieces with a voucher due every 8, so the last piece is also waiting for one.
+                buyer.stream(price=price(), max_tokens=16, model=SOL, usage_rates=rates(), on_event=on_event)
+            stream_id = seen[-1]["stream_id"]
+            receipt = buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).json()
+            assert len(seen) == receipt["turn_tokens"] == 16 and receipt["stopped"] is False, (move, len(seen))
+            assert receipt["final_charge"]["units"] > 0, move
+            if move == "release":
+                assert released["final_amount_stroops"] == receipt["cumulative_amount_stroops"]
+            assert refused(lease(url, 100 + n), "final_charge_unpaid")["unpaid_stream_id"] == stream_id, move
+            assert pay_final(buyer, receipt).status_code == 200, move
+            assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -518,9 +587,67 @@ def test_provider_usage() -> None:
         assert (receipt["full_text"], receipt["finish_reason"]) == ("abcde", "length")
         assert receipt["final_charge"]["usage"]["output_tokens"] == 5  # never above the limit asked for
 
-        # No usage, no charge.
-        receipt = reply(SOL, *text("Hi"), done)
-        assert "final_charge" not in receipt and receipt["cumulative_amount_stroops"] == price(SOL)
+        # No charge without a real end and full usage: a cut-off stream just stops arriving.
+        for events in (
+            [*text("Hi"), done],
+            [usage(100_000, 1), *text("Hi")],
+            [*text("Hi"), done, UpstreamStreamEvent(kind="usage", output_tokens=9)],
+            [*text("Hi"), done, UpstreamStreamEvent(kind="usage", input_tokens=100_000)],
+        ):
+            receipt = reply(SOL, *events)
+            assert "final_charge" not in receipt and receipt["cumulative_amount_stroops"] == price(SOL), events
+
+        # Usage may arrive in two parts, as Anthropic sends it.
+        parts = [UpstreamStreamEvent(kind="usage", input_tokens=100), *text("Hi"), done]
+        receipt = reply(SOL, *parts, UpstreamStreamEvent(kind="usage", output_tokens=1))
+        assert receipt["final_charge"]["usage"]["input_tokens"] == 100
+
+        # A provider that ignores the limit is cut off after a while, and then there is no charge.
+        with patch.object(brs, "USAGE_WAIT_SEC", 0.0):
+            receipt = reply(SOL, *text(*"abcdefgh"), done, usage(1_000, 16), limit=5)
+            assert receipt["full_text"] == "abcde" and "final_charge" not in receipt
+
+        # A reply the relay fails to finish leaves no debt behind: half an emoji cannot be hashed.
+        n = next(ids)
+        broken = ChannelBuyer(url, n, n - 800)
+        with provider(*text("Hi", "\ud83d"), done, usage(1_000, 5)):
+            reply_text = broken.http.post(
+                "/api/mpp/stream",
+                headers=broken.key_headers(),
+                json={
+                    "model": SOL, "messages": MESSAGES, "channel_id": n, "client_ed25519_pk_hex": broken.pk.hex(),
+                    "deposit_stroops": 5_000_000, "price_per_token_stroops": price(), "usage_rates": rates(),
+                },
+            ).text
+        assert "stream_failed" in reply_text and brs._unpaid_final_charge(broken.pk.hex()) is None
+
+
+def test_thinking_outside_completion_tokens() -> None:
+    """xAI's documented usage object: 32 + 9 + 110 = 151, so its thinking is not in completion_tokens."""
+
+    def output_tokens(completion: int, total: int) -> int:
+        chunk = {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 32, "completion_tokens": completion, "total_tokens": total,
+                "completion_tokens_details": {"reasoning_tokens": 110},
+            },
+        }
+        body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+
+        async def read() -> List[UpstreamStreamEvent]:
+            answer = httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer)) as client:
+                events = stream_openai_compat_events(
+                    client=client, spec=SPECS["grok-4.7"], payload={}, stream_id="s", cancel_event=threading.Event()
+                )
+                return [event async for event in events]
+
+        with patch.dict(os.environ, {"XAI_API_KEY": "xai-test"}):
+            return next(e.output_tokens for e in asyncio.run(read()) if e.kind == "usage")
+
+    assert output_tokens(completion=9, total=151) == 119
+    assert output_tokens(completion=119, total=151) == 119  # OpenAI and DeepSeek include it
 
 
 def test_stopped_reply_pays_for_what_arrived() -> None:
@@ -552,7 +679,10 @@ TESTS = [
     test_release_keeps_room_for_the_charge,
     test_input_and_output_fit_in_what_is_left,
     test_channel_mode,
+    test_only_the_key_holder_can_owe,
+    test_the_last_piece_settles_it,
     test_provider_usage,
+    test_thinking_outside_completion_tokens,
     test_stopped_reply_pays_for_what_arrived,
 ]
 

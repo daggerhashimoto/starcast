@@ -590,6 +590,10 @@ async def stream_openai_compat_events(
                     in_tok = usage.get("prompt_tokens")
                     out_tok = usage.get("completion_tokens")
                     tot_tok = usage.get("total_tokens")
+                    # xAI's example leaves thinking out of completion_tokens and counts it only in the total.
+                    if reasoning_raw and None not in (in_tok, out_tok, tot_tok):
+                        if int(tot_tok) == int(in_tok) + int(out_tok) + int(reasoning_raw):
+                            out_tok = int(out_tok) + int(reasoning_raw)
                     yield UpstreamStreamEvent(
                         kind="usage",
                         input_tokens=int(in_tok) if in_tok is not None else None,
