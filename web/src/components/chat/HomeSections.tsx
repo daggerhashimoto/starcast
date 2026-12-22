@@ -25,7 +25,7 @@ interface SectionProps {
 /** The balance at each step, drawn as light: all of it, partly spent, and what goes back. */
 function Balance({ step }: { step: "full" | "spent" | "back" }) {
   return (
-    <span className={`sc-balance is-${step}`} aria-hidden="true">
+    <span className={`sc-step-light is-${step}`} aria-hidden="true">
       {Array.from({ length: 30 }, (_, i) => (
         <i key={i} style={{ "--i": i } as CSSProperties} />
       ))}

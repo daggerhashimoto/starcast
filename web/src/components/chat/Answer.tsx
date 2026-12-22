@@ -21,6 +21,34 @@ const HighlightedCode = lazy(() =>
   })),
 );
 
+const LANGUAGES: Record<string, string> = {
+  bash: "Shell",
+  css: "CSS",
+  html: "HTML",
+  js: "JavaScript",
+  json: "JSON",
+  jsx: "JavaScript",
+  php: "PHP",
+  py: "Python",
+  rs: "Rust",
+  sh: "Shell",
+  sql: "SQL",
+  text: "Text",
+  toml: "TOML",
+  ts: "TypeScript",
+  tsx: "TypeScript",
+  txt: "Text",
+  xml: "XML",
+  yaml: "YAML",
+  yml: "YAML",
+  zsh: "Shell",
+};
+/** "js" -> "JavaScript". A name we don't know is shown as written, with a capital. */
+function languageName(language: string): string {
+  if (!language) return "Code";
+  return LANGUAGES[language.toLowerCase()] ?? language[0].toUpperCase() + language.slice(1);
+}
+
 function CodeBlock({ language, value }: { language: string; value: string }) {
   const streaming = useContext(Streaming);
   const [wrap, setWrap] = useState(() => matchMedia("(max-width: 600px)").matches);
@@ -33,7 +61,7 @@ function CodeBlock({ language, value }: { language: string; value: string }) {
   return (
     <div className="sc-code">
       <div className="sc-split">
-        <span title={language}>{language || "Code"}</span>
+        <span title={language}>{languageName(language)}</span>
         <div className="sc-row">
           <button
             type="button"
