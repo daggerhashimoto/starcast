@@ -417,8 +417,9 @@ test("Models & pricing compares independent million-token rates without touching
   const cards = pane.getByRole("group", { name: "Model for your next chat" });
   const large = cards.getByRole("button", { name: /^Qwen3 30B/ });
   const small = cards.getByRole("button", { name: /^Qwen3 14B/ });
+  await button(page, "Free test USDC. No card needed.").waitFor();
   await input(page).fill("A draft for either model");
-  await button(page, "Free test USDC. No card needed.").click();
+  await page.getByRole("button", { name: "At most 0.2048 USDC for this reply" }).click();
   assert.ok(await pane.evaluate((el) => el === document.activeElement));
   await pane.getByText("USDC per 1M tokens").waitFor();
   assert.equal(await pane.getByRole("slider").count(), 0);
