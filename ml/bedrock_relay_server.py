@@ -2637,6 +2637,15 @@ async def mpp_stream(req: MppStreamRequest):
                     "margin_multiplier": margin,
                     "input_price_per_token_stroops": spec.input_price_per_token_stroops(margin),
                     "output_price_per_token_stroops": spec.output_price_per_token_stroops(margin),
+                    "long_prompt_rates": spec.is_long_prompt(
+                        sum(
+                            spec.split_input_tokens(
+                                bedrock_usage["input_tokens"],
+                                bedrock_usage["cache_read_input_tokens"],
+                                bedrock_usage["cache_write_input_tokens"],
+                            )
+                        )
+                    ),
                     "estimated_cost_stroops": estimated_cost_stroops,
                     "billed_stroops": seq * price,
                 },

@@ -126,6 +126,11 @@ class BedrockModelSpec:
     output_usd_per_1m: float = 1.50
     cache_read_usd_per_1m: Optional[float] = None
     cache_write_usd_per_1m: Optional[float] = None
+    # Some providers bill the whole request at higher rates once the prompt, cached tokens
+    # included, is longer than `long_prompt_over_tokens`.
+    long_prompt_over_tokens: Optional[int] = None
+    long_prompt_input_multiplier: float = 1.0  # applies to cache reads and writes too
+    long_prompt_output_multiplier: float = 1.0
     backend: str = BACKEND_BEDROCK
     upstream_provider_id: str = "bedrock"
     upstream_base_url: Optional[str] = None
@@ -154,6 +159,20 @@ class BedrockModelSpec:
             return self.cache_write_usd_per_1m
         return round(self.input_usd_per_1m * 1.25, 6)
 
+    def split_input_tokens(self, input_tokens: int, cache_read_tokens: int, cache_write_tokens: int) -> Tuple[int, int, int]:
+        """Split reported usage into (uncached, cache-read, cache-write) tokens that never overlap.
+
+        OpenAI-style APIs count cached tokens inside the input total. Anthropic and Bedrock report
+        them next to it.
+        """
+        total, read, write = (max(0, int(n)) for n in (input_tokens, cache_read_tokens, cache_write_tokens))
+        if self.backend in (BACKEND_OPENAI_COMPAT, BACKEND_OPENAI_RESPONSES):
+            return max(0, total - read - write), read, write
+        return total, read, write
+
+    def is_long_prompt(self, prompt_tokens: int) -> bool:
+        return self.long_prompt_over_tokens is not None and prompt_tokens > self.long_prompt_over_tokens
+
     def input_price_per_token_stroops(self, margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER) -> int:
         return usd_per_1m_to_stroops_per_token(self.input_usd_per_1m, margin_multiplier)
 
@@ -169,18 +188,19 @@ class BedrockModelSpec:
         cache_write_tokens: int = 0,
         margin_multiplier: float = DEFAULT_MARGIN_MULTIPLIER,
     ) -> int:
-        """Compute the total USDC units (1e-7 USD) for input, cache-read, cache-write and output tokens."""
+        """Compute the total USDC units (1e-7 USD) for one turn from the usage its provider reported."""
         margin = margin_multiplier if (math.isfinite(margin_multiplier) and margin_multiplier >= 1.0) else DEFAULT_MARGIN_MULTIPLIER
-        in_tok = max(0, int(input_tokens))
-        out_tok = max(0, int(output_tokens))
-        cr_tok = max(0, int(cache_read_tokens))
-        cw_tok = max(0, int(cache_write_tokens))
-        total_usd_millionths = (
+        in_tok, cr_tok, cw_tok = self.split_input_tokens(input_tokens, cache_read_tokens, cache_write_tokens)
+        input_usd_millionths = (
             Decimal(in_tok) * Decimal(str(self.input_usd_per_1m))
-            + Decimal(out_tok) * Decimal(str(self.output_usd_per_1m))
             + Decimal(cr_tok) * Decimal(str(self.effective_cache_read_usd_per_1m))
             + Decimal(cw_tok) * Decimal(str(self.effective_cache_write_usd_per_1m))
         )
+        output_usd_millionths = Decimal(max(0, int(output_tokens))) * Decimal(str(self.output_usd_per_1m))
+        if self.is_long_prompt(in_tok + cr_tok + cw_tok):
+            input_usd_millionths *= Decimal(str(self.long_prompt_input_multiplier))
+            output_usd_millionths *= Decimal(str(self.long_prompt_output_multiplier))
+        total_usd_millionths = input_usd_millionths + output_usd_millionths
         if total_usd_millionths <= 0:
             return 0
         units = total_usd_millionths * Decimal(str(margin)) * Decimal(UNITS_PER_USD) / Decimal(1_000_000)
@@ -223,6 +243,15 @@ class BedrockModelSpec:
             "output_usd_per_1m": self.output_usd_per_1m,
             "cache_read_usd_per_1m": self.effective_cache_read_usd_per_1m if self.supports_prompt_caching else None,
             "cache_write_usd_per_1m": self.effective_cache_write_usd_per_1m if self.supports_prompt_caching else None,
+            "long_prompt": (
+                {
+                    "over_tokens": self.long_prompt_over_tokens,
+                    "input_multiplier": self.long_prompt_input_multiplier,
+                    "output_multiplier": self.long_prompt_output_multiplier,
+                }
+                if self.long_prompt_over_tokens is not None
+                else None
+            ),
             "margin_multiplier": margin_multiplier,
             "verification_mode": "unverified_relay",
             "requires_anthropic_use_case": self.requires_anthropic_use_case,
@@ -487,6 +516,9 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=2.00,
             output_usd_per_1m=10.00,
             cache_read_usd_per_1m=0.10,
+            long_prompt_over_tokens=272_000,
+            long_prompt_input_multiplier=2.0,
+            long_prompt_output_multiplier=1.5,
             backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
@@ -506,6 +538,9 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=8.00,
             output_usd_per_1m=40.00,
             cache_read_usd_per_1m=0.40,
+            long_prompt_over_tokens=272_000,
+            long_prompt_input_multiplier=2.0,
+            long_prompt_output_multiplier=1.5,
             backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
@@ -525,6 +560,9 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=0.10,
             output_usd_per_1m=0.50,
             cache_read_usd_per_1m=0.01,
+            long_prompt_over_tokens=272_000,
+            long_prompt_input_multiplier=2.0,
+            long_prompt_output_multiplier=1.5,
             backend=BACKEND_OPENAI_RESPONSES,
             upstream_provider_id="openai",
             upstream_base_url=DEFAULT_OPENAI_BASE_URL,
@@ -594,6 +632,9 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=0.10,
             output_usd_per_1m=0.50,
             cache_read_usd_per_1m=0.01,
+            long_prompt_over_tokens=100_000,
+            long_prompt_input_multiplier=5.0,
+            long_prompt_output_multiplier=5.0,
             backend=BACKEND_ANTHROPIC,
             upstream_provider_id="anthropic",
             upstream_base_url=DEFAULT_ANTHROPIC_BASE_URL,
@@ -635,6 +676,9 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             input_usd_per_1m=2.00,
             output_usd_per_1m=6.00,
             cache_read_usd_per_1m=0.50,
+            long_prompt_over_tokens=199_999,
+            long_prompt_input_multiplier=2.0,
+            long_prompt_output_multiplier=2.0,
             backend=BACKEND_OPENAI_COMPAT,
             upstream_provider_id="xai",
             upstream_base_url=DEFAULT_XAI_BASE_URL,
@@ -642,6 +686,8 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             supports_reasoning_effort=True,
         ),
     ),
+    # DeepSeek's off-peak rates, used at all hours: it bills twice as much on weekdays 01:00-04:00
+    # and 06:00-10:00 UTC, and the relay absorbs that. It has no separate charge for cache writes.
     "deepseek": (
         BedrockModelSpec(
             alias="deepseek-flash",
@@ -651,9 +697,10 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             max_context_tokens=1_048_576,
             max_output_tokens=128_000,
             supports_prompt_caching=True,
-            input_usd_per_1m=0.14,
-            output_usd_per_1m=0.28,
-            cache_read_usd_per_1m=0.0028,
+            input_usd_per_1m=0.15,
+            output_usd_per_1m=0.60,
+            cache_read_usd_per_1m=0.003,
+            cache_write_usd_per_1m=0.15,
             backend=BACKEND_OPENAI_COMPAT,
             upstream_provider_id="deepseek",
             upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
@@ -668,9 +715,10 @@ DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
             max_context_tokens=1_048_576,
             max_output_tokens=65_536,
             supports_prompt_caching=True,
-            input_usd_per_1m=0.435,
-            output_usd_per_1m=0.87,
-            cache_read_usd_per_1m=0.0036,
+            input_usd_per_1m=0.66,
+            output_usd_per_1m=1.98,
+            cache_read_usd_per_1m=0.022,
+            cache_write_usd_per_1m=0.66,
             backend=BACKEND_OPENAI_COMPAT,
             upstream_provider_id="deepseek",
             upstream_base_url=DEFAULT_DEEPSEEK_BASE_URL,
@@ -881,6 +929,14 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
     output_usd = float(raw.get("output_usd_per_1m", 1.50))
     if not math.isfinite(input_usd) or input_usd < 0 or not math.isfinite(output_usd) or output_usd < 0:
         raise ValueError(f"Invalid USD pricing for model '{alias}'")
+    long_over = raw.get("long_prompt_over_tokens")
+    long_input, long_output = (
+        float(raw.get(key, 1.0)) for key in ("long_prompt_input_multiplier", "long_prompt_output_multiplier")
+    )
+    if (long_over is not None and int(long_over) < 1) or not all(
+        math.isfinite(m) and m >= 1.0 for m in (long_input, long_output)
+    ):
+        raise ValueError(f"Invalid long-prompt pricing for model '{alias}'")
     cr_raw = raw.get("cache_read_usd_per_1m")
     cw_raw = raw.get("cache_write_usd_per_1m")
     default_provider_id = (
@@ -926,6 +982,9 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
         output_usd_per_1m=output_usd,
         cache_read_usd_per_1m=float(cr_raw) if cr_raw is not None else None,
         cache_write_usd_per_1m=float(cw_raw) if cw_raw is not None else None,
+        long_prompt_over_tokens=int(long_over) if long_over is not None else None,
+        long_prompt_input_multiplier=long_input,
+        long_prompt_output_multiplier=long_output,
         backend=backend,
         upstream_provider_id=upstream_provider_id,
         upstream_base_url=upstream_base_url,
