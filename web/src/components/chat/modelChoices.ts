@@ -94,6 +94,7 @@ type Source = Pick<
   | "info"
   | "price"
   | "money"
+  | "usageRates"
   | "activeModel"
   | "activeWorkerUrl"
 > & { bound: boolean };
@@ -140,6 +141,7 @@ function slotChoice(source: Source, option: ModelOption): ModelChoice {
       !price && option.workerUrl === DEFAULT_OPML_WORKER_URL && catalog && !matched
         ? BigInt(catalog.listPriceStroops)
         : null,
+    usageRates: selected ? source.usageRates : undefined,
     money,
     selected,
     bound: option.boundToChannel,
@@ -176,7 +178,12 @@ function relayChoices(
       status: price ? "Ready" : "No quote",
       price,
       listPrice: null,
-      usageRates: price ? chargeOffer(info.final_charge, spec?.usage_rates, price).rates : undefined,
+      // The model in use shows the very rates that its review and maximum count.
+      usageRates: selected
+        ? source.usageRates
+        : price
+          ? chargeOffer(info.final_charge, spec?.usage_rates, price).rates
+          : undefined,
       money: selected ? source.money : option.money,
       selected,
       bound: selected && source.bound,
@@ -225,6 +232,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
     info,
     price,
     money,
+    usageRates,
     activeModel,
     activeWorkerUrl,
   } = chat;
@@ -239,6 +247,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
         info,
         price,
         money,
+        usageRates,
         activeModel,
         activeWorkerUrl,
         bound,
@@ -252,6 +261,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
       info,
       price,
       money.unit,
+      usageRates,
       activeModel,
       activeWorkerUrl,
       bound,

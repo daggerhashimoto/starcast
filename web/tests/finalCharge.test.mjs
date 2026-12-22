@@ -302,17 +302,23 @@ test("prices and maximums count the input a relay charges for", async (t) => {
   assert.ok(Number((await extra.innerText()).match(/([\d.]+) USDC/)[1]) * 1e7 > 2048 * 2500);
 });
 
-for (const [mode, prices] of [
-  ["optional", ["$50.00", "$250.00", "$5.00"]],
-  ["off", ["$0.00", "$250.00", "$0.00"]],
+for (const [mode, vault, prices, says] of [
+  ["optional", true, ["$50.00", "$250.00", "$5.00"], /Input, at \$50\.00 \/ 1M tokens/],
+  ["optional", false, ["$50.00", "$250.00", "$5.00"], /Input, at \$50\.00 \/ 1M tokens/],
+  ["off", true, ["$0.00", "$250.00", "$0.00"], /You pay for output tokens only/],
 ])
-  test(`the pricing page shows what a relay charges for input (${mode})`, async (t) => {
-    const page = await openRelay(t, { mode });
+  test(`the prices and the model panel show what a relay charges for input (${mode}, ${vault ? "vault" : "channel"})`, async (t) => {
+    const page = await openRelay(t, { mode, vault });
     await button(page, "Models & pricing").first().click();
     const pane = page.getByRole("region", { name: "Models & pricing" });
     const card = pane.getByRole("button", { pressed: true });
     await card.getByText("$250").waitFor();
     assert.deepEqual(await card.locator(".sc-rates b").allInnerTexts(), prices);
+    await button(page, "Chat").first().click();
+    await page.locator(".sc-model-trigger").first().click();
+    await page.getByText("Model details & endpoints").click();
+    const lead = dialog(page).getByRole("region", { name: "Selected model details" });
+    assert.match(await lead.innerText(), says);
   });
 
 for (const [width, height] of [
