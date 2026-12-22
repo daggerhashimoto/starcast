@@ -6,6 +6,7 @@ import {
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
+import { PROOF, priceLabel } from "../../config/labels";
 import { parseDeposit, replyCap } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
@@ -101,11 +102,11 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
       </p>
       <dl>
         <Fact label="Model">
-          {chat.activeModel.name} · Slot #{chat.activeModel.slot}
+          {chat.activeModel.name}
         </Fact>
-        <Fact label="Previous rate">{usdc(change.previous)} USDC</Fact>
+        <Fact label="Previous rate">{priceLabel(change.previous)}</Fact>
         <Fact label="New rate">
-          <span className="sc-gold">{usdc(change.current)} USDC</span>
+          <span className="sc-gold">{priceLabel(change.current)}</span>
         </Fact>
         <Fact
           label={`Maximum for ${replyCap(limit, change.current, chat.deposit) / change.current} tokens`}
@@ -203,10 +204,10 @@ export function VaultReview({
             </button>
           )}
         </Fact>
-        <Fact label="Verification">
+        <Fact label="Replies">
           <TierBadge tier={chat.isRelay ? "UnverifiedRelay" : "OpmlVerified"} />
         </Fact>
-        <Fact label="Price per token">{chat.rateLabel}</Fact>
+        <Fact label="Price">{price ? priceLabel(price, chat.money) : chat.rateLabel}</Fact>
         <Fact label="Maximum for this reply">
           <span className="sc-mint">{cap ? `${usdc(cap)} USDC` : "—"}</span>
         </Fact>
@@ -226,8 +227,7 @@ export function VaultReview({
           <div className="sc-gold">
             <Icon name="attention" size={17} />
             <span>
-              <strong>UNVERIFIED_RELAY (Tier B):</strong> This relay commits to hashes only, so you
-              can’t dispute its replies.
+              <strong>{PROOF.UnverifiedRelay.label}.</strong> {PROOF.UnverifiedRelay.detail}
             </span>
           </div>
         )}
@@ -290,11 +290,6 @@ export function FirstMessage({
   const hostLabel = formatHostLabel(chat.activeWorkerUrl);
   const needsOverrideAck =
     chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
-  const isUnilateralRelayV2 =
-    chat.isRelay &&
-    (chat.info?.settlement_mode === "unilateral_relay_v2" ||
-      chat.info?.channel_tier === "unverified_relay");
-  const isV2Voucher = chat.info?.voucher_version === 2;
   if (change) return <DepositSheet nested chat={chat} onClose={() => setChange(false)} />;
   return (
     <Sheet
@@ -319,8 +314,8 @@ export function FirstMessage({
         <dd className="sc-caption">
           {price ? (
             <>
-              <span>{`${tokens} ${tokens === 1 ? "token" : "tokens"}`}</span> × {chat.rateLabel} ·
-              Network fees extra
+              <span>{`${tokens} ${tokens === 1 ? "token" : "tokens"}`}</span> at{" "}
+              {priceLabel(price, chat.money)} · Network fees extra
             </>
           ) : (
             "Waiting for a confirmed rate."
@@ -330,9 +325,7 @@ export function FirstMessage({
       <section className="sc-chat-budget">
         <div className="sc-split sc-review-model">
           <span className="sc-small">
-            {chat.isRelay
-              ? `${chat.activeModel.name} · UNVERIFIED_RELAY`
-              : `${chat.activeModel.name} · Slot #${chat.activeModel.slot}`}
+            {chat.activeModel.name}
           </span>
           {onSwitchModel && (
             <button
@@ -361,8 +354,7 @@ export function FirstMessage({
             {chat.externalProvider ? "External provider" : "Demo Testnet signer"}
           </strong>{" "}
           (<code>{truncateId(chat.payoutAddress)}</code>).
-          {isV2Voucher ? " Vouchers: v2 (184B domain-separated)." : ""} This deposit is shared
-          across replies. Settle to get unused USDC back.
+          This deposit is shared across replies. Settle to get unused USDC back.
         </p>
         {tokens > 0 && tokens < settings.maxTokens && (
           <p className="sc-caption">
@@ -383,11 +375,7 @@ export function FirstMessage({
           <div className="sc-gold">
             <Icon name="attention" size={17} />
             <span>
-              <strong>UNVERIFIED_RELAY (Tier B):</strong> Closed-weight relay with SHA-256
-              commitments only. OPML fraud disputes are unavailable on this provider.
-              {isUnilateralRelayV2
-                ? " Opens an UnverifiedRelay channel (open_relay_channel) with unilateral relay settlement."
-                : ""}
+              <strong>{PROOF.UnverifiedRelay.label}.</strong> {PROOF.UnverifiedRelay.detail}
             </span>
           </div>
         )}

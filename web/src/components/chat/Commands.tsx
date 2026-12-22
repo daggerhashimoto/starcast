@@ -73,8 +73,8 @@ export function Commands({ chat, nav }: { chat: ChatController; nav: Navigation 
       .filter((option) => !option.selected)
       .map((option) => ({
         label: chat.current.channel
-          ? `New chat with ${option.descriptor.name} (Slot #${option.slot})`
-          : `Switch to ${option.descriptor.name} (Slot #${option.slot})`,
+          ? `New chat with ${option.descriptor.name}`
+          : `Switch to ${option.descriptor.name}`,
         icon: "model",
         terms: `model switch slot ${option.slot} ${option.descriptor.modelId} ${option.descriptor.badge}`,
         run: () => {

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { truncateId } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
+import { PROOF, priceLabel } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import type { MppSignedVoucher } from "../../types/soroban";
 import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
@@ -78,26 +79,25 @@ export function ReplyReceipt({ chat, nav }: Props) {
           Channel #{String(channel.channelId)} <span className="sc-sep">/</span> Reply{" "}
           {r.turn_index}
         </span>
-        {isRelay ? `${modelDesc.shortName} · UNVERIFIED_RELAY` : `${modelDesc.shortName} · Slot #${r.model_slot}`}
+        <span>{modelDesc.shortName}</span>
       </div>
       <div className="sc-ticket">
         <h3>
           {chat.money.meter(r.turn_amount_stroops)} <small>{chat.money.unit}</small>
         </h3>
         <p>
-          {r.turn_tokens} tokens at {chat.money.meter(chat.price)} {chat.money.unit} each{r.stopped ? " · Stopped" : ""}
+          {r.turn_tokens} tokens at {priceLabel(chat.price, chat.money)}{r.stopped ? " · Stopped" : ""}
         </p>
       </div>
       <section className="sc-track">
         {isRelay ? (
           <>
             <div className="sc-split">
-              <strong>Relay commitment</strong>
-              <span className="sc-small">UNVERIFIED_RELAY</span>
+              <strong>Reply hashes</strong>
+              <span className="sc-small">{PROOF.UnverifiedRelay.label}</span>
             </div>
             <p>
-              Tier B closed-weight relay. The final voucher commits SHA-256 prompt and response
-              hashes only (no OPML layer trace).
+              {PROOF.UnverifiedRelay.detail}
             </p>
           </>
         ) : (
@@ -176,7 +176,7 @@ function Voucher({
       <div className="sc-stack">
         <div className="sc-split">
           <span>Preimage format</span>
-          <span>{v.voucherVersion === 2 ? "v2 · 184B (BTSR_MPP_VOUCH_2)" : "v1 · 120B"}</span>
+          <span>{v.voucherVersion === 2 ? "Version 2" : "Version 1"}</span>
         </div>
         <div className="sc-split">
           <span>Host acknowledgement</span>

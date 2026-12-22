@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { tokenMoney, XLM_TOKEN_CONTRACT_ID } from "../../config/contracts";
 import { describeOnChainModel } from "../../config/models";
+import { channelProof, PROOF } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import { CopyButton, Fact, TxLink } from "../Controls";
 import { Icon } from "../Icon";
@@ -289,7 +290,7 @@ export function SettlementView({
                 {dispute
                   ? "Dispute result"
                   : channel?.unverifiedRelay
-                    ? "Relay commitment"
+                    ? "Reply hashes"
                     : "Model trace"}
               </h2>
               <span className="sc-small">
@@ -297,8 +298,8 @@ export function SettlementView({
                   ? "Qwen3 30B-A3B"
                   : channel
                     ? channel.unverifiedRelay
-                      ? `${describeOnChainModel(channel.model, { unverifiedRelay: true, bedrockModelId: channel.bedrockModelId, region: channel.bedrockRegion }).name} · UNVERIFIED_RELAY`
-                      : `${describeOnChainModel(channel.model).name} · Slot #${channel.model.modelSlot}`
+                      ? `${describeOnChainModel(channel.model, { unverifiedRelay: true, bedrockModelId: channel.bedrockModelId, region: channel.bedrockRegion }).name}`
+                      : describeOnChainModel(channel.model).name
                     : "Qwen3"}
               </span>
             </div>
@@ -328,14 +329,14 @@ export function SettlementView({
                     <Fact label="Reply">{state?.receipt.turn_index}</Fact>
                     <Fact label="Final voucher">
                       #{state?.voucher.voucherSeq}
-                      {state?.voucher.voucherVersion === 2 ? " · v2 (184B)" : ""}
+                      
                     </Fact>
-                    <Fact label="Channel tier">
-                      {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
+                    <Fact label="Replies">
+                      {channel && PROOF[channelProof(channel)].label}
                     </Fact>
-                    <Fact label={channel?.unverifiedRelay ? "Verification" : "Layer hashes"}>
+                    <Fact label={channel?.unverifiedRelay ? "Model trace" : "Layer hashes"}>
                       {channel?.unverifiedRelay
-                        ? "Tier B SHA-256 (UNVERIFIED_RELAY)"
+                        ? "None"
                         : state?.receipt.layer_hashes.length}
                     </Fact>
                   </>
@@ -459,12 +460,12 @@ export function SettlementView({
                 <Fact label="Closing voucher">
                   #{state.voucher.voucherSeq} · {state.voucher.cumulativeTokens} tokens
                 </Fact>
-                <Fact label="Channel tier">
-                  {isUnverifiedRelayTier ? "UnverifiedRelay" : "OpmlVerified"}
+                <Fact label="Replies">
+                  {channel && PROOF[channelProof(channel)].label}
                 </Fact>
                 <Fact label="Job">
                   {isUnverifiedRelayTier
-                    ? "None (UnverifiedRelay)"
+                    ? "None"
                     : state.jobId != null
                       ? "#" + state.jobId
                       : "Pending"}

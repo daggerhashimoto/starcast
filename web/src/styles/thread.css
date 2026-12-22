@@ -4,8 +4,8 @@
   --bar: clamp(56px, 7.3dvh, 72px);
   --sidebar: clamp(228px, 18.4vw, 272px);
   --inspector: clamp(320px, 28vw, 404px);
-  --chat-nav: clamp(13px, 1.02vw, 15px);
-  --chat-font: clamp(14px, 1.1vw, 16px);
+  --chat-nav: clamp(14px, 1.04vw, 15px);
+  --chat-font: clamp(15px, 1.14vw, 17px);
   --column: clamp(560px, 58vw, 748px);
   --gutter: clamp(45px, 5.9vw, 92px);
 }
@@ -168,7 +168,7 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: 12.5px;
+  font-size: var(--t-2);
   color: var(--muted);
 }
 .sc-origin {
@@ -264,12 +264,12 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 13px;
+  font-size: var(--t-3);
   color: var(--secondary);
 }
 .sc-answer-tools .sc-token-count:disabled {
   color: var(--mint);
-  font: 400 12px var(--mono);
+  font: 400 var(--t-2) var(--mono);
   min-height: 37px;
   opacity: 1;
   cursor: default;
@@ -330,7 +330,7 @@
   color: var(--mint);
 }
 .sc-think-label {
-  font-size: 13px;
+  font-size: var(--t-3);
   font-weight: 500;
   letter-spacing: -0.012em;
   line-height: 1.3;
@@ -339,7 +339,7 @@
   color: var(--main);
 }
 .sc-think-time {
-  font: 400 11.5px/1 var(--mono);
+  font: 400 var(--t-1)/1 var(--mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
@@ -361,7 +361,7 @@
   background: #070b0b;
 }
 .sc-think-body p {
-  font-size: 13.5px;
+  font-size: var(--t-3);
   line-height: 1.62;
   letter-spacing: -0.004em;
   color: var(--secondary);
@@ -573,10 +573,10 @@
   color: var(--muted);
   background: linear-gradient(155deg, #19221f, #111715);
   border-bottom: 1px solid var(--line);
-  font: 500 12px/1.5 var(--mono);
+  font: 500 var(--t-2)/1.5 var(--mono);
 }
 .sc-code .sc-text-action {
-  font: 480 12.5px var(--sans);
+  font: 480 var(--t-2) var(--sans);
 }
 .sc-code > .sc-split > span {
   overflow: hidden;
@@ -647,7 +647,7 @@
 .sc-table-wrap table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: var(--t-4);
   text-align: start;
   color: var(--secondary);
 }
@@ -685,7 +685,7 @@
   flex-wrap: wrap;
   gap: 0 var(--space);
   margin-top: clamp(8px, 1.44dvh, 16px);
-  font-size: clamp(12px, 0.865vw, 13px);
+  font-size: clamp(13px, 0.92vw, 14px);
   font-weight: 431;
   letter-spacing: -0.008em;
 }
@@ -728,7 +728,7 @@
     background: #15211f;
     box-shadow: 0 4px 12px #0005;
     color: var(--main);
-    font-size: 12px;
+    font-size: var(--t-2);
     white-space: nowrap;
     pointer-events: none;
     opacity: 0;
@@ -811,7 +811,7 @@
     bottom: 5px;
     right: 50%;
     translate: 50% 0;
-    font-size: 12px;
+    font-size: var(--t-2);
     height: 34px;
     width: auto;
     border-radius: 20px;
@@ -834,7 +834,7 @@
   padding: 6px 0 calc(clamp(9px, 1.75dvh, 20px) + env(safe-area-inset-bottom));
   flex-shrink: 0;
   position: relative;
-  font-size: clamp(12px, 0.916vw, 14px);
+  font-size: clamp(13px, 0.96vw, 15px);
 }
 .sc-chat-foot .sc-glass {
   --cut: 14px;
@@ -941,7 +941,7 @@
   justify-content: space-between;
   gap: 14px;
   padding-top: 20px;
-  font-size: 14px;
+  font-size: var(--t-4);
   color: var(--secondary);
 }
 .sc-closed .sc-error {
@@ -1040,7 +1040,7 @@
     --gutter: clamp(14px, 4.35vw, 25px);
     --column: 518px;
     --bar: 56px;
-    --chat-font: clamp(14px, 3.72vw, 16px);
+    --chat-font: 16px;
     --chat-nav: 14px;
   }
   .sc-chat-bar {
@@ -1051,7 +1051,7 @@
     gap: 6px;
   }
   .sc-thread-title {
-    font-size: 14.5px;
+    font-size: var(--t-4);
     font-weight: 533;
     letter-spacing: -0.025em;
   }
@@ -1104,7 +1104,7 @@
     --action-width: 35.5px;
     --space: 12px;
     margin-top: clamp(5px, 1.18dvh, 12px);
-    font-size: 11.7px;
+    font-size: var(--t-1);
   }
   .sc-full-action {
     display: none;
@@ -1117,7 +1117,7 @@
     height: 12px;
   }
   .sc-chat-foot {
-    font-size: 12px;
+    font-size: var(--t-2);
     padding-bottom: calc(4px + env(safe-area-inset-bottom));
   }
   .sc-chat-foot .sc-entry {
@@ -1127,12 +1127,12 @@
     margin-bottom: 15px;
   }
   .sc-app .sc-chat-foot .sc-writing textarea {
-    font-size: 16px;
+    font-size: var(--t-5);
     line-height: 1.5;
     min-height: 1.5em;
   }
   .sc-chat-foot .sc-options button {
-    font-size: 12.25px;
+    font-size: var(--t-2);
     gap: 7px;
   }
   .sc-chat-foot .sc-options button:last-child {
@@ -1140,7 +1140,7 @@
   }
   .sc-chat-foot :is(.sc-send, .sc-stop) {
     min-height: 37px;
-    font-size: 12.5px;
+    font-size: var(--t-2);
     padding-inline: 12px;
   }
   .sc-chat-foot .sc-send-icon {
@@ -1152,7 +1152,7 @@
   }
   .sc-channel-actions {
     font-weight: 408;
-    font-size: 11.6px;
+    font-size: var(--t-1);
     padding-inline: 2px;
     gap: 9px;
     min-height: 44px;
@@ -1183,7 +1183,7 @@
   .sc-channel-actions .sc-button {
     min-height: 44px;
     padding: 0;
-    font-size: 12.12px;
+    font-size: var(--t-2);
     gap: 5px;
     background: none;
     box-shadow: none;
@@ -1192,14 +1192,14 @@
 }
 @media (width < 368px) {
   .sc-thread-title {
-    font-size: 13px;
+    font-size: var(--t-3);
     gap: 5px;
   }
   .sc-answer-tools {
     --action-width: 30px;
     --space: 9px;
     margin-top: 8px;
-    font-size: 11.3px;
+    font-size: var(--t-1);
   }
   .sc-regenerate,
   .sc-chat-foot .sc-branch-send .sc-icon {

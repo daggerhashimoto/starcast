@@ -6,14 +6,13 @@ import {
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
-import { describeOnChainModel } from "../../config/models";
+import { PROOF } from "../../config/labels";
 import { parseDeposit, type ChatTurn } from "../../lib/mppChat";
 import { FIRST_VAULT_DEPOSIT, type ChatController } from "../../lib/useChats";
 import type { LeaseRow, VaultController } from "../../lib/useVault";
 import type { ChannelTier, WalletState } from "../../types/soroban";
-import { CopyButton, DismissButton, Fact, Notice, PanelLink, Sheet } from "../Controls";
+import { DismissButton, Fact, Notice, PanelLink, Sheet } from "../Controls";
 import { Icon } from "../Icon";
-import { LayerTrace } from "./LayerTrace";
 import type { Navigation } from "./navigation";
 import "../../styles/vault.css";
 
@@ -30,19 +29,12 @@ function waitFor(ledgers: number) {
 }
 
 export function TierBadge({ tier }: { tier: ChannelTier | "Mixed" }) {
-  const verified = tier === "OpmlVerified";
   return (
     <span
-      className={`sc-tier${verified ? " is-verified" : ""}`}
-      title={
-        verified
-          ? "Tier A: replies commit to a model trace that you can dispute on Stellar"
-          : tier === "Mixed"
-            ? "Some replies came from a Tier B relay and can’t be disputed"
-            : "Tier B: replies commit to hashes only and can’t be disputed"
-      }
+      className={`sc-tier${tier === "OpmlVerified" ? " is-verified" : ""}`}
+      title={PROOF[tier].detail}
     >
-      {verified ? "OPML Verified" : tier === "Mixed" ? "Part unverified" : "Unverified Relay"}
+      {PROOF[tier].label}
     </span>
   );
 }
@@ -109,7 +101,7 @@ export function OverrideCheck({
         {chat.fromVault && config.mppVaultId && (
           <>
             {" "}
-            · vault <code>{truncateId(config.mppVaultId)}</code> · Coordinator{" "}
+            · vault <code>{truncateId(config.mppVaultId)}</code> · vault service{" "}
             <code>{formatHostLabel(config.vaultCoordinatorUrl ?? "")}</code>
           </>
         )}
@@ -182,7 +174,7 @@ export function KeyNotice({ vault }: { vault: VaultController }) {
   return (
     <Notice warning>
       Freighter users: this tab keeps the vault’s signing key in memory only. After a reload you
-      can’t chat from this vault, and only the exit hatch returns its balance. Withdraw before you
+      can’t chat from this vault, and only an emergency withdrawal returns its balance. Withdraw before you
       close or reload the tab.
     </Notice>
   );
@@ -196,7 +188,7 @@ function Leases({ rows, ledger }: { rows: LeaseRow[]; ledger: number }) {
           <div className="sc-split">
             <span title={l.provider}>{truncateId(l.provider)}</span>
             <span className={l.tier === "OpmlVerified" ? "sc-mint" : "sc-gold"}>
-              {l.tier === "OpmlVerified" ? "Tier A OPML" : "Tier B Relay"}
+              {PROOF[l.tier].label}
             </span>
           </div>
           <div className="sc-split sc-caption">
@@ -206,7 +198,7 @@ function Leases({ rows, ledger }: { rows: LeaseRow[]; ledger: number }) {
             <span title={`Ledger ${l.expiryLedger.toLocaleString("en-US")}`}>
               {l.expiryLedger > ledger
                 ? `Expires in ${waitFor(l.expiryLedger - ledger)}`
-                : "Expired · claim window open"}
+                : "Expired · the provider can still claim"}
             </span>
           </div>
         </li>
@@ -222,13 +214,13 @@ function ExitHatch({ vault, disabled }: { vault: VaultController; disabled: bool
   return (
     <details className="sc-disclosure" open={exiting || stuck}>
       <summary>
-        Trustless exit hatch
+        Emergency withdrawal
         <Icon name="down" size={15} />
       </summary>
       <p className="sc-small">
         {exiting
           ? "Providers can still claim what you signed for. After that, one transaction returns everything else."
-          : "Recover your balance with your wallet alone, even if the Coordinator is gone. This closes the vault after a waiting period, when providers can still claim what you signed for."}
+          : "Recover your balance with your wallet alone, even if Starcast is gone. This closes the vault after a waiting period, when providers can still claim what you signed for."}
       </p>
       {exiting && (
         <dl>
@@ -328,7 +320,7 @@ export function VaultDrawer({
   };
   const withdraw = async (value?: bigint) => {
     setReturned(undefined);
-    const done = await vault.run("Asking your providers to release their leases…", () =>
+    const done = await vault.run("Asking your providers to release what they hold…", () =>
       vault.withdrawVault(value),
     );
     if (done !== undefined) {
@@ -371,7 +363,7 @@ export function VaultDrawer({
   if (!vault.enabled)
     return (
       <Sheet title="Starcast Vault" icon="credits" onClose={() => nav.show(null)}>
-        <p>Add a vault contract and its Coordinator in Settings to pay for every chat from one balance.</p>
+        <p>Add a vault contract and its vault service in Settings to pay for every chat from one balance.</p>
         <PanelLink icon="network" onClick={() => nav.show("config")}>
           Provider and contracts
         </PanelLink>
@@ -437,7 +429,7 @@ export function VaultDrawer({
         <div
           className="sc-vault-bar"
           role="img"
-          aria-label={`${amount(vault.withdrawableNow)} USDC available, ${amount(reserved)} USDC in active leases`}
+          aria-label={`${amount(vault.withdrawableNow)} USDC available, ${amount(reserved)} USDC reserved for providers`}
         >
           <i style={{ flexGrow: Number(vault.withdrawableNow) / total }} />
           <i className="is-leased" style={{ flexGrow: Number(reserved) / total }} />
@@ -446,7 +438,7 @@ export function VaultDrawer({
           <Fact label="Available">
             <span className="sc-mint">{usdc(vault.withdrawableNow)} USDC</span>
           </Fact>
-          <Fact label="Active leases">
+          <Fact label="Reserved for providers">
             <span className="sc-gold">{usdc(reserved)} USDC</span>
           </Fact>
           {spent > 0n && <Fact label="Spent, not yet claimed">{usdc(spent)} USDC</Fact>}
@@ -454,14 +446,14 @@ export function VaultDrawer({
       </div>
       {vault.online === false && vault.status === "Active" && (
         <Notice warning>
-          The Coordinator is offline. Current leases keep working. If it doesn’t return, use the
-          exit hatch below.
+          The vault service is offline. You can keep chatting with your current providers. If it
+          doesn’t return, use the emergency withdrawal below.
         </Notice>
       )}
       {!vault.canSign && vault.status === "Active" && (
         <Notice warning>
           This browser no longer holds the vault’s signing key, so it can’t chat or withdraw
-          instantly. Use the exit hatch to recover the balance.
+          instantly. Use the emergency withdrawal to recover the balance.
         </Notice>
       )}
       {!chat.trusted && (
@@ -528,8 +520,8 @@ export function VaultDrawer({
       {vault.activeLeases.length > 0 && (
         <section className="sc-stack">
           <div className="sc-split">
-            <strong>Active leases</strong>
-            <span className="sc-caption">Spent / Cap</span>
+            <strong>Reserved for providers</strong>
+            <span className="sc-caption">Spent / Limit</span>
           </div>
           <Leases rows={vault.activeLeases} ledger={vault.ledger} />
         </section>
@@ -544,115 +536,6 @@ export function VaultDrawer({
         </PanelLink>
       </div>
       {lane}
-    </Sheet>
-  );
-}
-
-function Hash({ label, value }: { label: string; value: string }) {
-  return (
-    <Fact label={label}>
-      <span title={value}>{truncateId(value, 7, 7)}</span>
-      <CopyButton label={"Copy " + label.toLowerCase()} value={value} />
-    </Fact>
-  );
-}
-
-export function VaultReceipt({
-  chat,
-  nav,
-  turn,
-}: {
-  chat: ChatController;
-  nav: Navigation;
-  turn: ChatTurn;
-}) {
-  const { receipt, payment } = turn;
-  if (!receipt || !payment) return null;
-  const { voucher, tier } = payment;
-  const relay = tier === "UnverifiedRelay";
-  const reply = chat.current.turns.indexOf(turn) + 1;
-  const model = turn.modelLabel ?? describeOnChainModel(payment.model).name;
-  return (
-    <Sheet title="Reply receipt" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
-      <div className="sc-split sc-caption">
-        <span>
-          Vault #{String(payment.vaultId)} <span className="sc-sep">/</span> Reply {reply}
-        </span>
-        <TierBadge tier={tier} />
-      </div>
-      <div className="sc-ticket">
-        <h3>
-          {usdc(receipt.turn_amount_stroops)} <small>USDC</small>
-        </h3>
-        <p>
-          {turn.tokens} tokens at {usdc(payment.price)} USDC each{receipt.stopped ? " · Stopped" : ""}{" "}
-          · {model}
-        </p>
-      </div>
-      <section className="sc-track">
-        <div className="sc-split">
-          <strong>{relay ? "Relay commitment" : "Model trace"}</strong>
-          <span className="sc-small">
-            {relay ? "UNVERIFIED_RELAY" : `${receipt.layer_hashes.length} layers`}
-          </span>
-        </div>
-        {relay ? (
-          <p>
-            Tier B closed-weight relay. The final voucher commits SHA-256 prompt and response hashes
-            only, so this reply can’t be disputed.
-          </p>
-        ) : (
-          <>
-            <LayerTrace
-              layer={
-                receipt.bait_and_switch_tampered ? (receipt.tampered_layer ?? undefined) : undefined
-              }
-              count={receipt.layer_hashes.length}
-            />
-            <p>
-              The final voucher links the reply to these {receipt.layer_hashes.length} layer hashes.
-              It records what the provider returned.
-            </p>
-          </>
-        )}
-      </section>
-      <section className="sc-verify">
-        {voucher ? (
-          <div className="sc-stack">
-            <div className="sc-split">
-              <strong className="sc-row">
-                <Icon name="signature" size={17} />
-                Final voucher #{voucher.voucherSeq}
-              </strong>
-              <span className="sc-mint">Acknowledged</span>
-            </div>
-            <p>
-              It covers {usdc(voucher.cumulativeAmount)} USDC in total on lease #
-              {String(payment.leaseId)}, across every chat with this provider.
-            </p>
-            <details className="sc-disclosure" open={nav.panel === "vouchers"}>
-              <summary>
-                Hashes and signature
-                <Icon name="down" size={15} />
-              </summary>
-              <dl>
-                <Fact label="Format">VC1 · 224B</Fact>
-                <Hash label="Provider" value={payment.provider} />
-                <Hash label="Trace root" value={voucher.traceRootHex} />
-                <Hash label="Response hash" value={voucher.responseHashHex} />
-                <Hash label="Prompt hash" value={receipt.prompt_hash} />
-                <Hash label="Weights root" value={receipt.weights_root} />
-                <Hash label="Signature" value={voucher.clientSigHex} />
-              </dl>
-            </details>
-          </div>
-        ) : (
-          <p>The provider hasn’t acknowledged a final voucher for this reply.</p>
-        )}
-      </section>
-      <PanelLink icon="credits" onClick={() => nav.show("vault")}>
-        Starcast Vault
-      </PanelLink>
     </Sheet>
   );
 }
@@ -674,7 +557,7 @@ export function VaultDispute({ chat, nav }: { chat: ChatController; nav: Navigat
       <p>
         {dispute?.result
           ? "The judge slashed the provider’s bond and voided its claim. The money is back in your vault."
-          : `Challenge layer ${receipt.tampered_layer}, row ${receipt.tampered_row} on Stellar. A provider makes one claim per lease, so proving this mismatch cancels payment for every reply on lease #${payment.leaseId}.`}
+          : `Challenge layer ${receipt.tampered_layer}, row ${receipt.tampered_row} on Stellar. Proving this mismatch cancels payment for every reply this provider hasn’t been paid for yet.`}
       </p>
       <dl>
         <Fact label="Reply cost">{usdc(receipt.turn_amount_stroops)} USDC</Fact>

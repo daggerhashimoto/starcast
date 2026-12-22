@@ -14,7 +14,7 @@
 .sc-crumbs {
   height: 89px;
   color: var(--secondary);
-  font-size: 13px;
+  font-size: var(--t-3);
 }
 .sc-crumbs .sc-text-action {
   color: #c7d4cf;
@@ -28,7 +28,7 @@
   padding: 0 8px;
   gap: 6px;
   border-radius: 4px;
-  font: 400 11px/1 var(--mono);
+  font: 400 var(--t-1)/1 var(--mono);
   letter-spacing: 0.05em;
   text-transform: uppercase;
 }
@@ -40,7 +40,7 @@
   margin: 20px 0 45px;
 }
 .sc-result-label {
-  font-size: 15px;
+  font-size: var(--t-5);
   font-weight: 510;
   letter-spacing: -0.017em;
 }
@@ -67,14 +67,14 @@
   letter-spacing: -0.042em;
 }
 .sc-page p {
-  font-size: 16px;
+  font-size: var(--t-5);
   color: #b9c6c2;
   line-height: 1.55;
   letter-spacing: -0.015em;
   text-wrap: pretty;
 }
 .sc-money .sc-caption {
-  font-size: 12.5px;
+  font-size: var(--t-2);
   color: #a2b1ac;
   margin-top: 13px;
 }
@@ -82,7 +82,7 @@
   min-height: 50px;
 }
 .sc-money .sc-fact > * {
-  font-size: 15px;
+  font-size: var(--t-5);
 }
 .sc-money .sc-fact:last-child dt {
   font-weight: 530;
@@ -158,7 +158,7 @@
 }
 .sc-settlement h2,
 .sc-reports h3 {
-  font-size: 18px;
+  font-size: var(--t-6);
   font-weight: 540;
   letter-spacing: -0.033em;
 }
@@ -170,7 +170,7 @@
   margin: 16px 0 26px;
 }
 .sc-trace-data .sc-trace figcaption {
-  font-size: 12.5px;
+  font-size: var(--t-2);
   padding: 0 6px;
   position: relative;
 }
@@ -179,14 +179,14 @@
   padding-left: 30px;
 }
 .sc-trace-data .sc-fact > * {
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-proof-actions {
   border-top: 1px solid var(--line);
   min-height: 59px;
 }
 .sc-proof-actions .sc-text-action {
-  font-size: 13.5px;
+  font-size: var(--t-3);
   color: #c4d2ce;
 }
 .sc-proof-actions .sc-text-action[aria-expanded="true"] .sc-next,
@@ -198,7 +198,7 @@
 }
 .sc-proof-extra p,
 .sc-breakdown p {
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-trail {
   display: flex;
@@ -206,21 +206,21 @@
   align-items: center;
   gap: 18px;
   margin-top: 32px;
-  font-size: 14px;
+  font-size: var(--t-4);
   color: #ced9d6;
 }
 .sc-trail-link {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 13px;
+  font-size: var(--t-3);
   line-height: 1.3;
   color: #c9d5d1;
 }
 .sc-trail-link .sc-link,
 .sc-tx-line .sc-link {
   justify-content: flex-start;
-  font: 400 13px var(--mono);
+  font: 400 var(--t-3) var(--mono);
 }
 .sc-trail .sc-primary {
   min-width: 144px;
@@ -243,7 +243,7 @@
   gap: 12px;
   min-height: 43px;
   color: var(--secondary);
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-steps {
   padding: 28px 0 19px;
@@ -256,7 +256,7 @@
   min-height: 48px;
   gap: 15px;
   color: #d9e1de;
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-steps li span {
   margin-left: auto;
@@ -283,7 +283,7 @@
   border-bottom: 1px solid var(--line);
   height: 65px;
   color: var(--secondary);
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-tabs button {
   position: relative;
@@ -358,7 +358,7 @@
 }
 .sc-report-grid p {
   margin: 19px 0 22px;
-  font-size: 15px;
+  font-size: var(--t-5);
 }
 .sc-page .sc-disclosure {
   border-top: 1px solid var(--line);
@@ -380,11 +380,11 @@
   margin: 38px 0;
 }
 .sc-report-tables h2 {
-  font-size: 23px;
+  font-size: var(--t-8);
   margin-bottom: 12px;
 }
 .sc-report-tables p {
-  font-size: 14px;
+  font-size: var(--t-4);
 }
 .sc-report-tables .sc-row {
   gap: 24px;
@@ -415,7 +415,7 @@
   color: #c4efde;
 }
 .sc-activity-group h3 {
-  font-size: 28px;
+  font-size: var(--t-9);
   letter-spacing: -0.043em;
   margin: 4px 0 8px;
 }
@@ -430,11 +430,11 @@
   min-height: 70px;
   display: flex;
   gap: 12px;
-  font-size: 14px;
+  font-size: var(--t-4);
   color: var(--main);
 }
 .sc-activity summary > span:last-child {
-  font-size: 12px;
+  font-size: var(--t-2);
   display: flex;
   align-items: center;
   gap: 5px;
@@ -442,7 +442,7 @@
 }
 .sc-activity summary small {
   display: block;
-  font-size: 13px;
+  font-size: var(--t-3);
   color: var(--secondary);
   margin-top: 3px;
 }
@@ -464,7 +464,7 @@
     height: 49px;
   }
   .sc-crumbs .sc-stamp {
-    font-size: 10.5px;
+    font-size: var(--t-1);
     min-height: 24px;
   }
   .sc-outcome {
@@ -476,11 +476,11 @@
     margin: 7px 0;
   }
   .sc-outcome p {
-    font-size: 14px;
+    font-size: var(--t-4);
     line-height: 1.52;
   }
   .sc-result-label {
-    font-size: 14px;
+    font-size: var(--t-4);
   }
   .sc-money {
     margin-top: 13px;
@@ -492,14 +492,14 @@
     min-height: 36px;
   }
   .sc-money .sc-fact > * {
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-proof.sc-entry {
     padding: 15px 15px 0;
   }
   .sc-proof h2,
   .sc-steps h2 {
-    font-size: 16px;
+    font-size: var(--t-5);
   }
   .sc-trace-data {
     display: block;
@@ -514,17 +514,17 @@
     min-height: 30px;
   }
   .sc-trace-data .sc-fact > * {
-    font-size: 12.5px;
+    font-size: var(--t-2);
   }
   .sc-trace-data .sc-trace figcaption {
-    font-size: 11.5px;
+    font-size: var(--t-1);
   }
   .sc-proof-actions {
     min-height: 42px;
     gap: 3px;
   }
   .sc-proof-actions .sc-text-action {
-    font-size: 12px;
+    font-size: var(--t-2);
     gap: 3px;
     text-align: left;
   }
@@ -547,10 +547,10 @@
     display: none;
   }
   .sc-tx-line {
-    font-size: 12px;
+    font-size: var(--t-2);
   }
   .sc-tx-line .sc-link {
-    font-size: 12px;
+    font-size: var(--t-2);
     white-space: nowrap;
   }
   .sc-reports h1 {
@@ -559,7 +559,7 @@
   .sc-tabs {
     justify-content: space-between;
     height: 53px;
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-result {
     padding: 24px 0;
@@ -576,18 +576,18 @@
     margin: 21px 0 26px;
   }
   .sc-result h2 small {
-    font-size: 16px;
+    font-size: var(--t-5);
   }
   .sc-result p,
   .sc-report-grid p {
-    font-size: 14px;
+    font-size: var(--t-4);
     max-width: none;
   }
   .sc-result .sc-row:first-child {
     gap: 6px;
   }
   .sc-result .sc-stamp {
-    font-size: 10px;
+    font-size: var(--t-1);
   }
   .sc-report-grid {
     display: block;
@@ -595,10 +595,10 @@
   }
   .sc-page .sc-disclosure > summary {
     height: 55px;
-    font-size: 14px;
+    font-size: var(--t-4);
   }
   .sc-report-grid h3 {
-    font-size: 16px;
+    font-size: var(--t-5);
   }
   .sc-report-grid dl {
     margin-top: 12px;
@@ -626,7 +626,7 @@
     gap: 6px;
   }
   .sc-report-tables :is(th, td) {
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-steps li {
     gap: 9px;
@@ -650,7 +650,7 @@
     gap: 10px;
   }
   .sc-proof-actions .sc-text-action {
-    font-size: 11.5px;
+    font-size: var(--t-1);
   }
   .sc-result img {
     right: -41px;
@@ -660,7 +660,7 @@
     font-size: 34px;
   }
   .sc-crumbs .sc-stamp {
-    font-size: 9px;
+    font-size: var(--t-1);
     padding-inline: 6px;
   }
 }

@@ -1,5 +1,6 @@
 import { amount, DEFAULT_OPML_WORKER_URL, formatUsdcUnits } from "../../config/contracts";
 import { findCatalogModel, isUnverifiedRelay } from "../../config/models";
+import { PROOF } from "../../config/labels";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
@@ -176,7 +177,10 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
                   {card.rate && !card.quoted && " · List price"}
                 </span>
               </strong>
-              <small>{card.model.summary}</small>
+              <small>
+                {card.model.summary} ·{" "}
+                {PROOF[card.model.supportsOpmlDispute ? "OpmlVerified" : "UnverifiedRelay"].label}
+              </small>
             </span>
             <span className="sc-model-tick">
               <Icon name="check" size={12} />

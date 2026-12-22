@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
 import { DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
+import { priceLabel } from "../../config/labels";
 import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
@@ -317,12 +318,12 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             <strong>
               <Icon name="attention" size={16} />
               {channel
-                ? `Channel #${String(channel.channelId)} is bound to ${chat.activeModel.shortName} (Slot #${chat.activeModel.slot})`
+                ? `Channel #${String(channel.channelId)} is locked to ${chat.activeModel.shortName}`
                 : `This provider offers ${chat.slotMismatch.shortName}`}
             </strong>
             <p>
               {channel
-                ? `This gateway is now serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot}). Start or branch a chat to use it, or settle this channel.`
+                ? `This provider now serves ${chat.slotMismatch.name}. Start or branch a chat to use it, or settle this channel.`
                 : `${draft ? "Your draft is here. " : ""}Change providers to use ${chat.activeModel.shortName}.`}
             </p>
             <div className="sc-row">
@@ -617,14 +618,17 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             {unavailable ? "View pricing" : "Free test USDC. No card needed."}
           </button>
         ) : (
-          <button onClick={() => nav.show(chat.price ? "channel" : "model")}>
+          <button
+            title={chat.price ? `${chat.rateLabel} / token` : undefined}
+            onClick={() => nav.show(chat.price ? "channel" : "model")}
+          >
             <Icon name="price" size={16} />
             {chat.price
-              ? chat.rateLabel + " / token"
+              ? priceLabel(chat.price, chat.money)
               : chat.checking
                 ? "Checking rate…"
                 : chat.slotMismatch
-                  ? `Slot #${chat.slotMismatch.slot} live · Switch model`
+                  ? `Serves ${chat.slotMismatch.shortName} · Switch model`
                   : "Rate unavailable"}
           </button>
         )}

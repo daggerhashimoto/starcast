@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { formatUsdcMeter as usdc } from "../../config/contracts";
 import { describeRelayModel } from "../../config/models";
+import { PROOF, priceLabel } from "../../config/labels";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import type { MppRelayModelInfo } from "../../types/soroban";
 import { Icon } from "../Icon";
@@ -217,7 +217,7 @@ export function ModelDropdown({
         aria-controls={open ? menuId : undefined}
         title={
           chat.slotMismatch
-            ? `Gateway is serving ${chat.slotMismatch.name} (Slot #${chat.slotMismatch.slot}) · Switch model`
+            ? `This provider serves ${chat.slotMismatch.name} · Switch model`
             : offline
               ? `${chat.activeModel.name} offline · Switch model`
               : `${chat.activeModel.name} · Switch model`
@@ -238,33 +238,19 @@ export function ModelDropdown({
       >
         {!compactIcon && <Icon name="model" size={19} />}
         <span className="sc-model-name">{chat.activeModel.shortName}</span>
-        {(!home || offline || chat.isRelay) && (
+        {(chat.slotMismatch || offline || chat.isRelay || (!home && chat.checking)) && (
           <small
             className={
               home && offline ? "sr-only" : offline || chat.slotMismatch ? "sc-offline" : undefined
             }
           >
-            {chat.slotMismatch ? (
-              `Slot #${chat.slotMismatch.slot}`
-            ) : offline ? (
-              "Offline"
-            ) : chat.checking ? (
-              "Checking"
-            ) : chat.isRelay ? (
-              <>
-                <span className="sc-desktop-only">UNVERIFIED_RELAY</span>
-                <span className="sc-phone-only">Relay</span>
-              </>
-            ) : /abliterat/i.test(chat.activeModel.badge) ? (
-              <>
-                <span className="sc-desktop-only">Abliterated</span>
-                <span className="sc-phone-only">Abl</span>
-              </>
-            ) : chat.activeModel.slot === 3 ? (
-              "MoE"
-            ) : (
-              `Slot #${chat.activeModel.slot}`
-            )}
+            {chat.slotMismatch
+              ? "Needs provider"
+              : offline
+                ? "Offline"
+                : chat.checking
+                  ? "Checking"
+                  : "Relay"}
           </small>
         )}
         <Icon name="down" size={13} className="sc-model-caret" />
@@ -324,20 +310,20 @@ export function ModelDropdown({
                           <span
                             className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}
                           >
-                            {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
+                            {isBound ? "This chat" : PROOF.UnverifiedRelay.label}
                           </span>
                         </span>
                         <span className="sc-dropdown-meta">
                           {desc.summary}
                           {desc.maxContextTokens
-                            ? ` · ${Math.round(desc.maxContextTokens / 1000)}k ctx`
+                            ? ` · ${Math.round(desc.maxContextTokens / 1000)}k context`
                             : ""}
                         </span>
                       </span>
                       <span className="sc-dropdown-state">
                         <span className="sc-model-status is-ready">
                           <i className="sc-led" />
-                          {priceStroops ? `${usdc(priceStroops)} USDC` : "Ready"}
+                          {priceStroops ? priceLabel(priceStroops) : "Ready"}
                         </span>
                       </span>
                     </button>
@@ -368,15 +354,12 @@ export function ModelDropdown({
                           }
                         >
                           {option.boundToChannel
-                            ? `Channel · #${option.slot}`
-                            : `Slot #${option.slot}`}
+                            ? "This chat"
+                            : PROOF[option.descriptor.supportsOpmlDispute ? "OpmlVerified" : "UnverifiedRelay"].label}
                         </span>
                       </span>
                       <span className="sc-dropdown-meta">
                         {option.descriptor.summary}
-                        {option.descriptor.numLayers > 0
-                          ? ` · ${option.descriptor.numLayers}L`
-                          : ""}
                       </span>
                     </span>
                     <span className="sc-dropdown-state">
@@ -402,12 +385,12 @@ export function ModelDropdown({
                         />
                         {option.status === "ready"
                           ? option.priceStroops
-                            ? `${option.money.meter(option.priceStroops)} ${option.money.unit}`
+                            ? priceLabel(option.priceStroops, option.money)
                             : "Ready"
                           : option.status === "checking"
                             ? "Checking…"
                             : option.status === "mismatch" && option.endpointInfo
-                              ? `Slot #${option.endpointInfo.model_slot} live`
+                              ? "Needs provider"
                               : "Offline"}
                       </span>
                       {option.hasCustomEndpoint && (

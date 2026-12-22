@@ -1,18 +1,19 @@
 import { useState } from "react";
 import type { ContractConfig, TxLogEntry } from "../types/soroban";
 import { chatMoney, type Conversation } from "../lib/useChats";
+import { formatStroopsToXlm } from "../config/contracts";
 import { CopyButton, Fact, Sheet, TxLink } from "./Controls";
 import { Icon, type IconName } from "./Icon";
 
 const events: Record<string, [string, IconName]> = {
   open_channel: ["Opened the channel", "channel"],
-  open_relay_channel: ["Opened Tier B relay channel", "channel"],
+  open_relay_channel: ["Opened a relay channel", "channel"],
   top_up: ["Topped up", "plus"],
   verify_voucher_readonly: ["Checked signature", "validSignature"],
   submit_inference: ["Submitted inference", "proof"],
   initiate_close: ["Started closing", "channel"],
-  initiate_relay_close: ["Started Tier B relay close", "channel"],
-  cooperative_close: ["Cooperatively closed channel", "returned"],
+  initiate_relay_close: ["Started closing", "channel"],
+  cooperative_close: ["Closed the channel together", "returned"],
   finalize_honest: ["Finalized result", "check"],
   open_dispute: ["Opened a dispute", "dispute"],
   worker_commit_mid: ["Submitted midpoint", "bisection"],
@@ -25,8 +26,8 @@ const events: Record<string, [string, IconName]> = {
   withdraw_instant: ["Withdrew from the vault", "returned"],
   request_exit: ["Requested exit", "refund"],
   finalize_exit: ["Closed the vault", "returned"],
-  initiate_opml_lease_claim: ["Provider claimed a lease", "channel"],
-  settle_lease_claim: ["Settled the lease claim", "returned"],
+  initiate_opml_lease_claim: ["Provider claimed payment", "channel"],
+  settle_lease_claim: ["Settled the provider’s claim", "returned"],
   claim_timeout: ["Claimed a missed deadline", "dispute"],
 };
 
@@ -58,7 +59,9 @@ function Transaction({ tx }: { tx: TxLogEntry }) {
           <Fact label="Method">{tx.method}</Fact>
           {tx.ledger != null && <Fact label="Ledger">{tx.ledger.toLocaleString()}</Fact>}
           {tx.feeStroops && (
-            <Fact label={readOnly ? "Fee estimate" : "Fee"}>{tx.feeStroops} stroops</Fact>
+            <Fact label={readOnly ? "Fee estimate" : "Fee"}>
+              {formatStroopsToXlm(tx.feeStroops)} XLM
+            </Fact>
           )}
         </dl>
         {tx.txHash && (

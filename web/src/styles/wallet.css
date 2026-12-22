@@ -1,0 +1,62 @@
+/* Wallet and connection settings. */
+.sc-wallet-balance {
+  background: #0c1715 url(/starcast/arc.png) right -35px bottom -70px/445px auto no-repeat;
+  background-blend-mode: screen;
+  padding: 17px 20px;
+  border: 1px solid #89c6b53b;
+  border-radius: 10px;
+}
+.sc-wallet-balance > strong {
+  display: block;
+  font-size: 34px;
+  line-height: 1.16;
+  margin: 18px 0 4px;
+  letter-spacing: -0.05em;
+  font-weight: 540;
+}
+.sc-wallet-balance strong small {
+  font-size: var(--t-6);
+  color: var(--secondary);
+  letter-spacing: -0.03em;
+}
+.sc-wallet-balance .sc-link {
+  color: #c5efe1;
+  font: 400 var(--t-3) var(--mono);
+  align-self: center;
+}
+.sc-connections {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.sc-connections .sc-probes {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 21px;
+}
+.sc-connections .sc-probes dl {
+  margin: 9px 0;
+}
+.sc-probes .sc-fact {
+  min-height: 36px;
+  border: none;
+}
+.sc-probes p {
+  margin-top: 10px;
+}
+.sc-connections input:not([type="checkbox"]) {
+  font: 400 var(--t-2) var(--mono);
+}
+.sc-connections .sc-disclosure {
+  padding-bottom: 15px;
+  border-bottom: 1px solid var(--line);
+}
+.sc-connections .sc-disclosure + .sc-disclosure {
+  margin-top: -5px;
+}
+.sc-sheet .sc-stack .sc-mint,
+.sc-sheet p.sc-mint {
+  color: var(--mint);
+}
+.sc-sheet p.sc-gold {
+  color: var(--warm);
+}

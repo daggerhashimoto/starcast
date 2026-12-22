@@ -105,7 +105,7 @@
   align-items: center;
   gap: 5px;
   color: #e7cb98;
-  font-size: 11.5px;
+  font-size: var(--t-1);
   letter-spacing: 0;
   font-weight: 470;
 }
@@ -266,13 +266,13 @@ ol.sc-home-list li:not(:last-child)::after {
 }
 @media (max-width: 900px) {
   .sc-rate-unit {
-    font-size: 14px;
+    font-size: var(--t-4);
   }
   .sc-home-pane {
     --pane-gap: 21px;
     --pane-lead: 15px;
     --pane-small: 12px;
-    font-size: 13.5px;
+    font-size: var(--t-3);
   }
   .sc-home-pane:not(:first-child) > h1 {
     font-size: clamp(28px, 7.8vw, 39px);
@@ -290,13 +290,13 @@ ol.sc-home-list li:not(:last-child)::after {
     width: 30px;
   }
   .sc-rates b {
-    font-size: 18px;
+    font-size: var(--t-6);
   }
   .sc-home-faq {
     --question-height: 46px;
   }
   .sc-home-faq button {
-    font-size: 14px;
+    font-size: var(--t-4);
   }
 }
 @media (max-width: 900px), (max-height: 820px) {
@@ -319,13 +319,13 @@ ol.sc-home-list li:not(:last-child)::after {
   .sc-home-pane {
     --pane-gap: 16px;
     --pane-small: 11.5px;
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-home-actions {
     gap: 6px 14px;
   }
   .sc-home-actions .sc-text-action {
-    font-size: 12px;
+    font-size: var(--t-2);
   }
   .sc-home-actions .sc-primary {
     gap: 8px;
@@ -366,19 +366,19 @@ ol.sc-home-list li:not(:last-child)::after {
   }
   .sc-home-pane .sc-orbit-heading {
     margin-bottom: 6px;
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-home-pane .sc-intro {
-    font-size: 13px;
+    font-size: var(--t-3);
     line-height: 1.4;
     margin-top: 8px;
   }
   .sc-home-pane:not(:first-child) > h1 {
-    font-size: 26px;
+    font-size: var(--t-8);
   }
   .sc-rate-unit {
     margin-top: 0;
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-model-choices {
     gap: 6px;
@@ -393,14 +393,14 @@ ol.sc-home-list li:not(:last-child)::after {
   }
   .sc-rates b {
     margin-top: 1px;
-    font-size: 17px;
+    font-size: var(--t-6);
   }
   .sc-home-faq {
     --question-height: 41px;
     --answer-gap: 9px;
   }
   .sc-home-faq button {
-    font-size: 13px;
+    font-size: var(--t-3);
   }
   .sc-home-list li {
     row-gap: 2px;

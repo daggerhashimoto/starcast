@@ -355,7 +355,7 @@ function Conversation({
                     <p>
                       We couldn’t match the receipt to this answer. {turn.tokens} tokens metered.{" "}
                       {turn.payment &&
-                        "Your vault pays at most what you signed for, and your next message uses a new lease."}
+                        "Your vault pays at most what you signed for."}
                       {chat.current.channel &&
                         chat.open &&
                         (!chat.canSettle

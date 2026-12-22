@@ -186,8 +186,9 @@ export function ContractConfigDrawer({
                 ? "Checking…"
                 : !available
                   ? "Unavailable"
-                  : (mpp.mppInfo?.mock_mode ? "Test fixture" : "Ready") +
-                    (mpp.mppInfo?.model_slot ? ` · Slot #${mpp.mppInfo.model_slot}` : "")}
+                  : mpp.mppInfo?.mock_mode
+                    ? "Test fixture"
+                    : "Ready"}
             </Fact>
             <Fact label="Payment channel">
               {mpp.channelLoading ? "Checking…" : mpp.factoryConfig ? "Connected" : "Unavailable"}
@@ -232,9 +233,9 @@ export function ContractConfigDrawer({
             <Icon name="down" size={15} />
           </summary>
           {field("mppChannelId", "Payment channel contract", "contract")}
-          {field("opmlJudgeId", "OpML judge contract", "contract")}
-          {field("mppVaultId", "Unified vault contract", "contract")}
-          {field("vaultCoordinatorUrl", "Vault Coordinator", "url")}
+          {field("opmlJudgeId", "Dispute judge contract", "contract")}
+          {field("mppVaultId", "Vault contract", "contract")}
+          {field("vaultCoordinatorUrl", "Vault service", "url")}
           <p className="sc-small">
             With both set, one vault pays every compatible provider. Leave both empty to use a
             separate deposit for each chat.
@@ -275,8 +276,8 @@ export function ContractConfigDrawer({
           </div>
           {field("providerAddress", "External provider address (G…)", "text")}
           <p className="sc-small">
-            Use the model picker to switch registered slots (such as Slot #3 for Qwen3 30B-A3B or
-            Slot #4 for Qwen3 14B Abliterated) or set per-model provider URLs.
+            A slot is a model’s number in the on-chain registry. To switch models or give one its own
+            provider, use the model picker.
           </p>
           <div className="sc-field">
             <span>Network passphrase</span>

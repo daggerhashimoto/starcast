@@ -1,0 +1,90 @@
+/* The review before the first paid message. */
+.sc-sheet.sc-review {
+  width: min(518px, 100vw - 40px);
+}
+.sc-review .sc-sheet-inner > header {
+  padding-block: 0;
+  min-height: 65px;
+}
+.sc-review .sc-sheet-inner > header h2 {
+  font-size: var(--t-5);
+  letter-spacing: -0.02em;
+}
+.sc-review .sc-sheet-body {
+  display: block;
+  padding-block: 0 27px;
+}
+.sc-review .sc-actions {
+  margin-top: 24px;
+}
+.sc-review .sc-actions .sc-primary {
+  min-width: 0;
+}
+.sc-cap {
+  margin-top: 30px;
+  display: grid;
+  gap: 7px;
+}
+.sc-cap dt {
+  color: var(--secondary);
+  font-size: var(--t-4);
+}
+.sc-cap .sc-mint {
+  font-size: var(--t-9);
+  font-weight: 520;
+  letter-spacing: -0.05em;
+  line-height: 1.19;
+}
+.sc-cap .sc-caption {
+  font-size: var(--t-3);
+}
+.sc-chat-budget {
+  margin-top: 20px;
+  padding-top: 19px;
+  position: relative;
+}
+.sc-chat-budget::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: var(--line);
+  transform-origin: left;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sc-chat-budget::before {
+    animation: sc-grow 0.42s var(--glide) both;
+  }
+}
+@keyframes sc-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+.sc-chat-budget .sc-text-action {
+  flex-shrink: 0;
+}
+.sc-chat-budget p {
+  margin-top: 9px;
+}
+.sc-notes {
+  margin-top: 19px;
+  border-block: 1px solid var(--line);
+  padding: 19px 0;
+  display: grid;
+  gap: 13px;
+}
+.sc-notes > div {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: var(--t-3);
+  line-height: 1.52;
+  color: #bfcdc8;
+}
+.sc-notes .sc-icon {
+  margin-top: 2px;
+}
+.sc-notes strong {
+  color: var(--main);
+}

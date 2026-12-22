@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { PROOF } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { ModelsAndPricing } from "./ModelsAndPricing";
@@ -142,7 +143,7 @@ const vaultAnswers: Record<string, string> = {
   "What happens if I close this tab?":
     "A session wallet keeps your vault in this browser, so it’s there when you return. With Freighter, withdraw before you close the tab.",
   "Can I dispute a charge?":
-    "On OPML Verified models, a proven mismatch in the provider’s calculation returns the money to your vault. A wrong answer alone can’t. Unverified Relay replies can’t be disputed.",
+    `On models marked “${PROOF.OpmlVerified.label}”, a proven mismatch in the provider’s calculation returns the money to your vault. A wrong answer alone can’t. Relay replies can’t be disputed.`,
 };
 
 function FAQ({ chat }: { chat: ChatController }) {

@@ -1,0 +1,190 @@
+/* Reply receipts and vouchers. */
+.sc-reply .sc-sheet-body {
+  display: block;
+}
+.sc-sep {
+  color: var(--muted);
+  padding: 0 3px;
+}
+.sc-ticket {
+  margin: 18px 0 28px;
+}
+.sc-ticket h3 {
+  font-size: 46px;
+  font-weight: 490;
+  line-height: 1.18;
+  letter-spacing: -0.06em;
+}
+.sc-ticket small {
+  font-size: 0.52em;
+  letter-spacing: -0.04em;
+  color: var(--secondary);
+  font-weight: 440;
+}
+.sc-ticket p {
+  margin-top: 6px;
+  font-size: var(--t-3);
+}
+.sc-ticket progress {
+  width: 100%;
+  height: 5px;
+  accent-color: var(--mint);
+  margin-top: 10px;
+}
+.sc-sheet-body > .sc-ticket:first-child,
+.sc-sheet-body > .sc-ticket:has(progress) {
+  margin: 0;
+}
+.sc-track,
+.sc-verify {
+  border-top: 1px solid var(--line);
+  padding: 24px 0;
+}
+.sc-track .sc-trace {
+  margin-top: 6px;
+}
+.sc-layers {
+  width: 100%;
+  height: auto;
+}
+.sc-layer-index {
+  position: absolute;
+  translate: -50% 0;
+}
+.sc-trace figcaption {
+  position: relative;
+  font-size: var(--t-1);
+  color: var(--secondary);
+}
+.sc-track p,
+.sc-verify p {
+  font-size: var(--t-3);
+  color: var(--secondary);
+  margin-top: 14px;
+  line-height: 1.54;
+}
+.sc-verify .sc-split .sc-mint,
+.sc-verify .sc-split .sc-gold {
+  font-size: var(--t-2);
+}
+.sc-verify .sc-button,
+.sc-verify .sc-success {
+  width: 100%;
+  margin-top: 20px;
+}
+.sc-verify .sc-success {
+  justify-content: center;
+  min-height: 43px;
+}
+.sc-reply .sc-panel-link {
+  font-size: var(--t-3);
+  color: #bdcac7;
+  min-height: 57px;
+}
+.sc-voucher-head,
+.sc-voucher summary {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1.4fr 0.8fr minmax(90px, 1fr) 14px;
+  gap: 9px;
+}
+.sc-voucher-head {
+  font-size: var(--t-2);
+  color: var(--secondary);
+  padding-block: 0 11px;
+}
+.sc-voucher {
+  border-top: 1px solid var(--line);
+  font-size: var(--t-3);
+  color: var(--secondary);
+}
+.sc-voucher summary {
+  min-height: 46px;
+}
+.sc-voucher summary > span:not(:first-child) {
+  font: 400 var(--t-2) var(--mono);
+  color: var(--main);
+}
+:is(.sc-voucher-head, .sc-voucher summary) > span:is(:nth-child(2), :nth-child(3)) {
+  text-align: right;
+}
+.sc-voucher summary > span > strong {
+  color: var(--main);
+  margin-right: 3px;
+}
+.sc-voucher[open] {
+  background: #9cf5d609;
+  border: 1px solid #a6ffe130;
+  border-radius: 8px;
+  margin: 0 -9px;
+  padding: 0 8px 14px;
+}
+.sc-voucher[open] > summary {
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
+}
+.sc-voucher[open] > summary > span:first-child {
+  color: var(--mint);
+}
+.sc-voucher:not([open]) > summary > .sc-icon {
+  rotate: -90deg;
+}
+.sc-voucher[open] + .sc-voucher:not([open]) {
+  border: none;
+}
+.sc-voucher .sc-stack .sc-row {
+  gap: 6px;
+}
+.sc-voucher .sc-stack .sc-text-action {
+  color: var(--mint);
+}
+.sc-voucher .sc-stack {
+  padding-top: 6px;
+  gap: 12px;
+}
+.sc-hashes {
+  border-top: 1px solid var(--line);
+}
+.sc-vouchers > .sc-text-action {
+  margin-top: 14px;
+}
+.sc-orbit-sheet .sc-sheet-body {
+  gap: 0;
+}
+.is-chat :is(.sc-reply, .sc-orbit-sheet) {
+  --rail: clamp(19px, 1.96vw, 30px);
+  background: radial-gradient(ellipse 95% 85% at -20% -20%, #1c302b, transparent), #0c1211;
+  font-size: clamp(13px, 0.98vw, 15px);
+  font-weight: 419;
+  letter-spacing: -0.013em;
+}
+.is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header {
+  min-height: var(--bar);
+}
+.is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header h2 {
+  font-size: 1.18em;
+}
+.is-chat .sc-reply .sc-ticket h3 {
+  font-size: 3.2em;
+  font-weight: 530;
+}
+.is-chat .sc-reply .sc-ticket {
+  margin: 1.5em 0 1.68em;
+}
+.is-chat .sc-reply :is(.sc-track, .sc-verify) {
+  padding-block: 1.68em;
+}
+.is-chat .sc-reply .sc-track p,
+.is-chat .sc-reply .sc-verify p {
+  font-size: 0.98em;
+}
+.is-chat .sc-reply .sc-verify .sc-button {
+  margin-top: 1.38em;
+}
+.is-chat .sc-reply .sc-panel-link {
+  min-height: 4.5em;
+  font-size: inherit;
+}
+.is-chat .sc-orbit-sheet .sc-sheet-body {
+  padding-top: clamp(11px, 1.3dvh, 15px);
+}

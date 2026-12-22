@@ -56,7 +56,7 @@ function Streaming({ nav }: { nav: Navigation }) {
             <Fact label="Returned">
               <span className="sc-success">1.9947 XLM</span>
             </Fact>
-            <Fact label="Closing fee">9,333 stroops</Fact>
+            <Fact label="Closing fee">0.0009333 XLM</Fact>
           </dl>
         </section>
         <section>
@@ -120,7 +120,7 @@ function Audit() {
             rel="noreferrer"
             className="sc-link"
           >
-            OpML judge <Icon name="launch" size={14} />
+            Dispute judge <Icon name="launch" size={14} />
           </a>
         </div>
         <div className="sc-table-wrap">
