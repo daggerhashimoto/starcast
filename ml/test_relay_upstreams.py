@@ -709,7 +709,7 @@ def test_catalog_auto_discovery_hybrid_custom_and_json_security() -> None:
 
 
 def test_payload_translations() -> None:
-    # OpenAI GPT-6 (`/v1/responses`): uses instructions, input, max_output_tokens, store=False, strict=False tools, omits sampling.
+    # OpenAI GPT-6 (`/v1/responses`): uses input, max_output_tokens, store=False, strict=False tools, omits sampling.
     gpt_spec = cat.DIRECT_PROVIDER_CATALOGS["openai"][1]  # gpt-6.3-astra
     assert gpt_spec.backend == cat.BACKEND_OPENAI_RESPONSES
     gpt_resp_payload = up.translate_openai_responses_payload(
@@ -749,7 +749,20 @@ def test_payload_translations() -> None:
     assert gpt_resp_payload["max_output_tokens"] == 256
     assert gpt_resp_payload["store"] is False
     assert gpt_resp_payload["reasoning"] == {"summary": "auto", "effort": "xhigh"}
-    assert gpt_resp_payload["instructions"] == "Be concise."
+    # The system prompt leads `input`: OpenAI never caches the top-level `instructions` field.
+    assert "instructions" not in gpt_resp_payload
+    assert gpt_resp_payload["input"][:2] == [
+        {"role": "developer", "content": "Be concise."},
+        {"role": "user", "content": "Call weather."},
+    ]
+    try:
+        up.translate_openai_responses_payload(
+            spec=gpt_spec, messages=[{"role": "system", "content": "Only a system prompt."}], max_tokens=16
+        )
+    except up.UpstreamTranslationError as exc:
+        assert "non-system message" in str(exc)
+    else:
+        raise AssertionError("Expected a request with only a system prompt to be refused")
     assert "temperature" not in gpt_resp_payload
     assert "top_p" not in gpt_resp_payload
     assert gpt_resp_payload["tools"][0] == {
@@ -761,6 +774,7 @@ def test_payload_translations() -> None:
     }
     assert gpt_resp_payload["tool_choice"] == {"type": "function", "name": "get_weather"}
     assert [it.get("type") or it.get("role") for it in gpt_resp_payload["input"]] == [
+        "developer",
         "user",
         "function_call",
         "function_call_output",
@@ -1319,8 +1333,8 @@ DIRECT_PRICES = {
     "gpt-6.2-sol": 110,  # $10.00
     "gpt-6-luna": 6,  # $0.50: 5.5 rounds up
     "claude-opus-5.5": 220,  # $20.00
-    "deepseek-flash": 4,  # $0.28: 3.08 rounds up
-    "deepseek-v4-pro": 10,  # $0.87: 9.57 rounds up
+    "deepseek-flash": 7,  # $0.60: 6.6 rounds up
+    "deepseek-v4-pro": 22,  # $1.98: 21.78 rounds up
     "house-tiny": 1,  # $0.02: 0.22 is lifted to the minimum
 }
 
@@ -1449,11 +1463,63 @@ def test_direct_models_refuse_other_tokens() -> None:
         server.server_close()
 
 
+def test_turn_cost_counts_each_input_token_once() -> None:
+    """Usage below is what the providers reported for one small OpenCode task on 2026-12-22."""
+    specs = {m.alias: m for group in cat.DIRECT_PROVIDER_CATALOGS.values() for m in group}
+
+    def units(alias: str, inp: int, out: int, read: int = 0, write: int = 0) -> int:
+        return specs[alias].estimate_turn_cost_stroops(
+            input_tokens=inp, output_tokens=out, cache_read_tokens=read, cache_write_tokens=write
+        )
+
+    # OpenAI and DeepSeek count cached tokens inside the input total.
+    # 16_091 x $2.00 + 2_301 x $2.50 + 75 x $10.00 per 1M = $0.0386845, x 1.10 = 425_529.5 units
+    assert units("gpt-6.2-sol", 18_392, 75, write=2_301) == 425_530
+    # 200 x $0.15 + 18_688 x $0.003 + 121 x $0.60 per 1M = $0.000158664, x 1.10 = 1_745.304 units
+    assert units("deepseek-flash", 18_888, 121, read=18_688) == 1_746
+    # Anthropic reports them next to it: 60 x $2.00 + 25 x $0.10 + 10 x $2.50 + 5 x $10.00 per 1M
+    assert units("claude-sonnet-5.5", 60, 5, read=25, write=10) == 2_173
+    assert specs["gpt-6.2-sol"].split_input_tokens(10, 20, 0) == (0, 20, 0)  # never negative
+
+    # Past the threshold the whole request costs more, and cached tokens count toward it.
+    for alias, last_normal, input_x, output_x in (
+        ("gpt-6.2-sol", 272_000, 2, 1.5),
+        ("gpt-6.3-astra", 272_000, 2, 1.5),
+        ("gpt-6-luna", 272_000, 2, 1.5),
+        ("grok-4.7", 199_999, 2, 2),
+    ):
+        spec, cached = specs[alias], 150_000
+        for prompt, ix, ox in ((last_normal, 1, 1), (last_normal + 1, input_x, output_x)):
+            usd = (
+                (prompt - cached) * spec.input_usd_per_1m + cached * spec.effective_cache_read_usd_per_1m
+            ) * ix + 1_000 * spec.output_usd_per_1m * ox
+            assert abs(units(alias, prompt, 1_000, read=cached) - usd * 11) <= 1, (alias, prompt)
+    haiku = specs["claude-haiku-5.5"]
+    assert not haiku.is_long_prompt(100_000) and haiku.is_long_prompt(100_001)
+    # 1 x $0.50 + 100_000 x $0.05 + 1_000 x $2.50 per 1M = $0.0075005, x 1.10 = 82_505.5 units
+    assert units("claude-haiku-5.5", 1, 1_000, read=100_000) == 82_506
+    assert haiku.to_public_dict(None, "direct")["long_prompt"] == {
+        "over_tokens": 100_000, "input_multiplier": 5.0, "output_multiplier": 5.0,
+    }
+    assert specs["deepseek-flash"].to_public_dict(None, "direct")["long_prompt"] is None
+
+    entry = {"alias": "x", "upstream_model_id": "x", "backend": "anthropic", "long_prompt_over_tokens": 1_000}
+    assert cat._spec_from_json({**entry, "long_prompt_input_multiplier": 2}).long_prompt_input_multiplier == 2.0
+    for bad in ({"long_prompt_input_multiplier": 0.5}, {"long_prompt_over_tokens": 0}):
+        try:
+            cat._spec_from_json({**entry, **bad})
+        except ValueError as exc:
+            assert "long-prompt" in str(exc)
+        else:
+            raise AssertionError(f"Expected {bad} to be refused")
+
+
 def main() -> None:
     tests = [
         ("ssrf_url_validation_and_secret_scrubbing", test_ssrf_url_validation_and_secret_scrubbing),
         ("catalog_auto_discovery_hybrid_custom_and_json_security", test_catalog_auto_discovery_hybrid_custom_and_json_security),
         ("payload_translations", test_payload_translations),
+        ("turn_cost_counts_each_input_token_once", test_turn_cost_counts_each_input_token_once),
         ("live_local_direct_api_streaming_and_vault_e2e", test_live_local_direct_api_streaming_and_vault_e2e),
         ("direct_models_are_priced_in_usdc", test_direct_models_are_priced_in_usdc),
         ("direct_models_advertise_the_payment_token", test_direct_models_advertise_the_payment_token),

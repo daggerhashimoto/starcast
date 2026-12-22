@@ -8,6 +8,8 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import {
   MAX_REPLY_TOKENS,
+  MAX_VOUCHER_CADENCE,
+  MIN_VOUCHER_CADENCE,
   TESTNET_DEFAULTS,
   accountExplorerUrl,
   contractExplorerUrl,
@@ -283,7 +285,7 @@ ${c.bold("STREAM OPTIONS")}
   --budget <usdc>           Max USDC locked in MPP channel (default: ${TESTNET_DEFAULTS.defaultBudgetUsdc})
   --max-price <units>       Refuse providers charging more per token, in units of 0.0000001 USDC
   --max-tokens <n>          Maximum tokens to generate, 1..${MAX_REPLY_TOKENS} (clamped to model cap; default: ${TESTNET_DEFAULTS.defaultMaxTokens})
-  --cadence <n>             Tokens per off-chain Ed25519 voucher (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
+  --cadence <n>             Tokens per off-chain Ed25519 voucher, ${MIN_VOUCHER_CADENCE}..${MAX_VOUCHER_CADENCE} (default: ${TESTNET_DEFAULTS.defaultVoucherCadence})
   --strict-vouchers         Require server-side pause until each cumulative voucher verifies
   --simulate-fraud          Inject bait-and-switch fault, run 5-round P25 Poseidon2 bisection,
                             slash rogue provider on opml-judge v2 & claim 100% channel refund
@@ -709,7 +711,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   const budgetUsdc = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc);
   const maxPriceStroops = parseOptionalMaxPrice(flags);
   const maxTokens = Math.trunc(getNumberFlag(flags, "max-tokens", TESTNET_DEFAULTS.defaultMaxTokens));
-  const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
+  const cadence = parseCadence(flags);
   const strictVouchers = getBoolFlag(flags, "strict-vouchers");
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
@@ -732,9 +734,6 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
 
   if (maxTokens < 1 || maxTokens > MAX_REPLY_TOKENS) {
     throw new Error(`--max-tokens must be between 1 and ${MAX_REPLY_TOKENS}.`);
-  }
-  if (cadence < 1 || cadence > 128) {
-    throw new Error("--cadence must be between 1 and 128.");
   }
 
   const depositStroops = usdcToUnits(budgetUsdc);
@@ -1552,6 +1551,14 @@ function parseMaxTokensDefault(flags: Map<string, string | boolean>): number {
   return maxTokens;
 }
 
+function parseCadence(flags: Map<string, string | boolean>): number {
+  const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
+  if (cadence < MIN_VOUCHER_CADENCE || cadence > MAX_VOUCHER_CADENCE) {
+    throw new Error(`--cadence must be between ${MIN_VOUCHER_CADENCE} and ${MAX_VOUCHER_CADENCE}.`);
+  }
+  return cadence;
+}
+
 function parseStreamTimeoutMs(flags: Map<string, string | boolean>): number {
   const seconds = getNumberFlag(flags, "stream-timeout", 90);
   if (seconds < 1 || seconds > 3600) {
@@ -1617,7 +1624,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
   const budgetUsdc = getNumberFlag(flags, "budget", TESTNET_DEFAULTS.defaultBudgetUsdc);
   const maxPriceStroops = parseOptionalMaxPrice(flags);
   const maxTokensDefault = parseMaxTokensDefault(flags);
-  const cadence = Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence));
+  const cadence = parseCadence(flags);
   const strictVouchers = getBoolFlag(flags, "strict-vouchers");
   const simulateFraud = getBoolFlag(flags, "simulate-fraud");
   const allowSensitive = getBoolFlag(flags, "allow-sensitive");
@@ -1945,7 +1952,7 @@ async function cmdVaultProxy(flags: Map<string, string | boolean>): Promise<numb
     defaultModel: getStringFlag(flags, "model"),
     maxPricePerTokenStroops: parseOptionalMaxPrice(flags),
     maxTokensDefault: parseMaxTokensDefault(flags),
-    cadence: Math.trunc(getNumberFlag(flags, "cadence", TESTNET_DEFAULTS.defaultVoucherCadence)),
+    cadence: parseCadence(flags),
     strictVouchers: getBoolFlag(flags, "strict-vouchers"),
     allowSensitive: getBoolFlag(flags, "allow-sensitive"),
     streamIdleTimeoutMs: parseStreamTimeoutMs(flags),

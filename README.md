@@ -29,7 +29,7 @@ These contracts were deployed from this repository on 2026-12-22 and pay only in
 
 ## Payment token
 
-Every deposit, price, budget, stake and bond is in Circle's Testnet USDC: token contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, classic asset `USDC` issued by `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`. XLM pays only network fees and account reserves (a USDC trustline reserves 0.5 XLM). USDC has 7 decimals like XLM, so wire fields such as `price_per_token_stroops`, `cap_stroops` and `cumulative_amount_stroops` keep their names and now count units of 0.0000001 USDC. The default gateway rate is 10 units per token, $1.00 per million output tokens.
+Every deposit, price, budget, stake and bond is in Circle's Testnet USDC: token contract `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`, classic asset `USDC` issued by `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5`. XLM pays only network fees and account reserves (a USDC trustline reserves 0.5 XLM). USDC has 7 decimals like XLM, so wire fields such as `price_per_token_stroops`, `cap_stroops` and `cumulative_amount_stroops` keep their names and now count units of 0.0000001 USDC. The default gateway rate is 1 unit per token, $0.10 per million output tokens.
 
 Hosts advertise the token they charge in as `token_contract_id` (with `asset_code`) in `/api/mpp/info`, the HTTP 402 challenge and the Coordinator's `/api/vault/info`, and serve only channels and vaults funded in a token they accept (`MPP_ALLOWED_TOKENS`). Clients compare it with their own token before any deposit. A wallet a client creates gets test XLM from Friendbot, then a USDC trustline and USDC bought from the Testnet DEX in one transaction. A wallet the user brings is only checked, and the user is told what it needs. You can also get test USDC from [Circle's faucet](https://faucet.circle.com).
 
@@ -40,7 +40,7 @@ Buyer (Starcast web app, CLI or autonomous agent)
   1. Probes POST /api/mpp/stream -> receives HTTP 402 Payment Required challenge
   2. Calls mpp-stream-channel::open_channel (Tier A) or open_relay_channel (Tier B) on Stellar Testnet
   3. Streams Qwen3-30B-A3B (Slot #3), Qwen3-14B (Slot #4), or Bedrock tokens and OpenAI tool calls via SSE across 1 or more turns (up to 4,096 tok/turn, 64K L4 FP8 KV context)
-  4. Signs 184-byte BTSR_MPP_VOUCH_2 network+contract domain-separated Ed25519 cumulative vouchers every 8 tokens off-chain (0 gas per token; auto-negotiates legacy 120B BTSR_MPP_VOUCH_1 on older gateways)
+  4. Signs 184-byte BTSR_MPP_VOUCH_2 network+contract domain-separated Ed25519 cumulative vouchers every 32 tokens off-chain (0 gas per token; auto-negotiates legacy 120B BTSR_MPP_VOUCH_1 on older gateways)
   5. Can call top_up on-chain to extend the deposit without closing the channel
          |
          +--> Honest session:

@@ -319,22 +319,11 @@ export function Vouchers({ chat, nav }: Props) {
           </p>
         </>
       )}
-      {!r && (
+      {!r && channel && (
         <div className="sc-settings-links">
-          {channel && (
-            <PanelLink icon="channel" onClick={() => nav.show("channel")}>
-              Payment channel
-            </PanelLink>
-          )}
-          {!chat.current.settlement && (
-            <PanelLink
-              icon="tune"
-              detail={`Every ${chat.current.settings.cadence} tokens`}
-              onClick={() => nav.show("settings")}
-            >
-              Voucher settings
-            </PanelLink>
-          )}
+          <PanelLink icon="channel" onClick={() => nav.show("channel")}>
+            Payment channel
+          </PanelLink>
         </div>
       )}
     </Sheet>

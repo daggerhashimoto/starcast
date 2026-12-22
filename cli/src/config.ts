@@ -3,6 +3,10 @@
  * and formatting utilities for `starcast`.
  */
 
+/** Tokens per voucher. A strict gateway pauses for each one, so shorter intervals slow the reply. */
+export const MIN_VOUCHER_CADENCE = 32;
+export const MAX_VOUCHER_CADENCE = 128;
+
 /** The public `mpp-vault` contract, and the only Coordinator that serves it. */
 const PUBLIC_VAULT = {
   contractId: "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN",
@@ -53,9 +57,7 @@ export const TESTNET_DEFAULTS = {
   defaultBudgetUsdc: 2,
   defaultMaxTopUpUsdc: 10,
   defaultMaxTokens: 512,
-  defaultVoucherCadence: 8,
-  /** 10 units = 0.000001 USDC per token, $1 per 1M tokens. */
-  defaultPricePerTokenStroops: 10n,
+  defaultVoucherCadence: MIN_VOUCHER_CADENCE,
   /** USDC a wallet the CLI creates buys with its Friendbot XLM. */
   walletUsdcTarget: 50,
   /** Most test XLM a wallet setup may spend per USDC bought. */

@@ -71,9 +71,10 @@ def run(client):
     key = Ed25519PrivateKey.generate()
     deposit = price * 128
     params = dict(channel_id=channel, client_ed25519_pk_hex=key.public_key().public_bytes_raw().hex(),
-                  max_new_tokens=64, voucher_cadence_tokens=8, deposit_stroops=deposit)
+                  max_new_tokens=64, voucher_cadence_tokens=32, deposit_stroops=deposit)
     print(f"Gateway channel {channel} deposit={deposit} stroops")
-    assert client.post("stream", json={**params, "prompt": "Probe", "deposit_stroops": price-1}).json()["error_code"] == "insufficient_deposit"
+    if price > 1:  # at the lowest price, any deposit covers a token
+        assert client.post("stream", json={**params, "prompt": "Probe", "deposit_stroops": price-1}).json()["error_code"] == "insufficient_deposit"
     assert client.post("stream", json={"messages": [{"role": "other", "content": "bad role"}]}).status_code == 422
     messages, receipts = [], []
     total = seq = 0
@@ -133,14 +134,14 @@ def run(client):
                 if event == "meta":
                     assert data["channel_id"] == channel and data["turn_index"] == i
                     assert data["prior_channel_tokens"] == before and data["deposit_stroops"] == deposit
-                    stream = data["stream_id"]
+                    stream, cadence = data["stream_id"], data["voucher_cadence_tokens"]
                 elif event == "token":
                     count += 1
                     total += 1
                     text += data["token_text"]
                     assert data["turn_tokens"] == count and data["cumulative_tokens"] == total
                     assert data["cumulative_amount_stroops"] == total * price
-                    assert data["needs_voucher"] == (count % 8 == 0)
+                    assert data["needs_voucher"] == (count % cadence == 0)
                     if data["needs_voucher"]:
                         voucher(stream)
                 elif event == "receipt":

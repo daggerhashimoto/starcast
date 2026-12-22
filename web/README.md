@@ -12,7 +12,7 @@ New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by 
 
 ## Model rates
 
-**Models & pricing** shows USDC per 1M input, output and cached input tokens. Starcast meters only output. A dash means cached input is unavailable. Both Qwen models list at 10 units of 0.0000001 USDC per output token, or 1 test USDC per million. Prices are in USDC, so no exchange rate is involved. Test USDC has no cash value.
+**Models & pricing** shows USDC per 1M input, output and cached input tokens. Starcast meters only output. A dash means cached input is unavailable. Both Qwen models list at 1 unit of 0.0000001 USDC per output token, or 0.10 test USDC per million, the lowest rate a voucher can carry. Prices are in USDC, so no exchange rate is involved. Test USDC has no cash value.
 
 Each card uses its own provider quote. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
 
@@ -54,7 +54,7 @@ Run `npm ci` and `npm run build` in `cli/`. In bash or zsh, set `SC_PROVIDER` to
 - **Branch from here** copies the conversation through that reply. The first send in the branch reviews a separate deposit and shares the copied context with the selected provider. The original channel stays in your chats. On phones, open **Reply actions** beside the receipt.
 - **Wrap lines** toggles line wrapping in a code block. On phones it starts enabled. Expand long snippets or use **Copy code** to copy the entire block.
 - Open the receipt below a reply to see its cost, trace and cumulative voucher. **Check signature** is available for the latest eligible voucher.
-- Use **Chat settings** to adjust the reply limit and signing cadence. **Dispute test** requests a deliberately altered trace for the next reply.
+- Use **Chat settings** to adjust the reply limit. The app signs a voucher every 32 tokens, or more often if the gateway asks. **Dispute test** requests a deliberately altered trace for the next reply.
 - Use **Settle** to review the provider payment and expected return. Starting a new chat leaves the previous channel open. If a confirmed top-up is still waiting for the provider, use **Sync balance** to retry that check.
 - When the remaining balance cannot buy another token, choose **Review top-up** to continue or **Settle** to close a channel with a valid receipt. The completed summary shows what went to the provider and what returned to the wallet. Network fees are separate.
 

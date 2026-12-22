@@ -57,6 +57,10 @@ DEFAULT_PAYMENT_TOKEN_ID = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQ
 DEFAULT_PAYMENT_ASSET_CODE = "USDC"
 DEFAULT_PAYMENT_ASSET_ISSUER = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"  # Circle Testnet
 
+# Tokens a gateway sends before it waits for the buyer's next voucher. Each wait costs a network
+# round trip: at 8, a reply an L4 writes at 91 tokens/s reached the buyer at about 26.
+DEFAULT_VOUCHER_CADENCE_TOKENS = 32
+
 
 def configured_allowed_tokens() -> List[str]:
     """Token contracts this host accepts in a channel or vault, primary first.

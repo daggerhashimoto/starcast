@@ -6,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { VOUCHER_CADENCE } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, Sheet } from "../Controls";
 import { useBackLayer } from "./useBackLayer";
@@ -46,10 +47,10 @@ interface Detail {
 }
 
 function destinations(chat: ChatController, nav: Navigation): Record<Destination, Detail> {
-  const { channel, vouchers, settings, settlement } = chat.current;
+  const { channel, vouchers, settings, turns, settlement } = chat.current;
   const { vault } = chat;
   const channelName = channel ? "Channel #" + channel.channelId : "Payment channel";
-  const interval = "Every " + settings.cadence + " tokens";
+  const interval = `Every ${turns.at(-1)?.cadence ?? VOUCHER_CADENCE} tokens`;
   const rate = chat.rateLabel;
   const model = chat.activeModel;
   return {
@@ -127,7 +128,7 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
         ["Signing interval", interval],
         ["Gas per voucher", "0"],
       ],
-      action: channel ? "View vouchers" : "Voucher settings",
+      action: "View vouchers",
       go: () => nav.show("vouchers"),
     },
     benchmarks: {

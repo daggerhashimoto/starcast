@@ -710,7 +710,6 @@ def translate_openai_responses_payload(
             f"Model '{spec.alias}' ({spec.upstream_model_id}) does not support tool calling."
         )
 
-    instructions_parts: List[str] = []
     input_items: List[Dict[str, Any]] = []
     seen_non_system = False
 
@@ -719,11 +718,10 @@ def translate_openai_responses_payload(
         text = _content_to_plain_text(raw.get("content"))
 
         if role in ("system", "developer"):
+            # Not `instructions`: from GPT-6.2 on, OpenAI never caches that field and bills it in
+            # full on every request.
             if text.strip():
-                if not seen_non_system:
-                    instructions_parts.append(text)
-                else:
-                    input_items.append({"role": "developer", "content": text})
+                input_items.append({"role": "developer", "content": text})
             continue
 
         seen_non_system = True
@@ -766,7 +764,7 @@ def translate_openai_responses_payload(
 
         input_items.append({"role": "user", "content": text})
 
-    if not input_items:
+    if not seen_non_system:
         raise UpstreamTranslationError("At least one non-system message is required.")
 
     # OpenAI Responses API enforces max_output_tokens >= 16; relay `iter_deltas` still caps at client budget.
@@ -778,8 +776,6 @@ def translate_openai_responses_payload(
         "stream": True,
         "store": False,
     }
-    if instructions_parts:
-        payload["instructions"] = "\n\n".join(instructions_parts)
 
     effort = normalize_reasoning_effort(reasoning_effort)
     if spec.supports_reasoning_effort:

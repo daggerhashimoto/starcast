@@ -114,7 +114,7 @@ const __filename = fileURLToPath(import.meta.url);
 /**
  * Per-token price for suites whose expected amounts were worked out by hand (for example "3.9996
  * USDC left"). Those suites set it on their mock gateway explicitly; the end-to-end tests use the
- * gateway's own default (10 units, $1 per 1M tokens) and derive their amounts from it.
+ * gateway's own default (1 unit, $0.10 per 1M tokens) and derive their amounts from it.
  */
 const ARITHMETIC_PRICE = 1000;
 /** The real balance read; `main()` replaces it with a stub so no test asks the live Testnet. */
@@ -759,6 +759,7 @@ async function testEndToEndMockServer(): Promise<void> {
         ...process.env,
         MPP_MOCK_MODE: "1",
         MPP_MOCK_TOKEN_DELAY_MS: "1",
+        MPP_VOUCHER_CADENCE_TOKENS: "8", // shorter than the CLI asks for: the host's interval wins
         MPP_CHANNEL_CONTRACT_ID: TESTNET_DEFAULTS.mppChannelId,
         OPML_JUDGE_V2_ID: TESTNET_DEFAULTS.opmlJudgeV2Id,
       },
@@ -815,14 +816,18 @@ async function testEndToEndMockServer(): Promise<void> {
       "2",
       "--max-tokens",
       "32",
-      "--cadence",
-      "8",
       "--prompt",
       "Explain Stellar Protocol 30 MPP payment channels concisely.",
     ]);
     assert.equal(honestRes.code, 0, `honest strict stream failed:\n${honestRes.stderr}`);
     assert.ok(honestRes.stderr.includes("HTTP 402 Payment Required"), "Missing HTTP 402 log");
     assert.ok(honestRes.stderr.includes("Ed25519 verified | 0 gas"), "Missing mid-stream Ed25519 voucher ack");
+    assert.ok(honestRes.stderr.includes("cadence=8"), "Expected the host's shorter voucher interval");
+    for (const [command, cadence] of [["stream", "31"], ["proxy", "8"], ["proxy", "129"]] as const) {
+      const refused = await runCli([command, "--provider", baseUrl, "--no-onchain", "--cadence", cadence, "--prompt", "Hi"]);
+      assert.notEqual(refused.code, 0);
+      assert.ok(refused.stderr.includes("--cadence must be between 32 and 128."), refused.stderr);
+    }
     assert.ok(honestRes.stderr.includes("Tokens Streamed   : 32 tokens"), "Expected 32 streamed tokens");
     assert.ok(
       honestRes.stderr.includes(`Total Cost        : ${formatUsdc(32n * price)}`),
@@ -848,8 +853,6 @@ async function testEndToEndMockServer(): Promise<void> {
       "2",
       "--max-tokens",
       "24",
-      "--cadence",
-      "8",
       "--prompt",
       "Audit Soroban withdraw_all missing require_auth.",
     ]);
