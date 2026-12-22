@@ -27,6 +27,7 @@ import {
 } from "./config.js";
 import {
   MppStreamRejectedError,
+  MppVoucherRejectedError,
   assertHostPaymentToken,
   fetchMppChannelStatus,
   fetchMppDisputeBundle,
@@ -35,7 +36,11 @@ import {
   probeMpp402,
   requireMidLayerProof,
   stopMppStream,
-  streamMppInference,
+  sentInputBytes,
+  streamWithReceiptRecovery,
+  fetchMppReceipt,
+  missedTokenEvents,
+  unpayableChargeError,
   topUpMppChannel,
   type MppAdvertisedModel,
   type MppBedrockUsage,
@@ -45,6 +50,7 @@ import {
   type MppMetaEvent,
   type MppProviderInfo,
   type MppReasoningEffort,
+  type MppUsageRates,
   type MppReceiptEvent,
   type MppTokenEvent,
   type MppToolCall,
@@ -103,8 +109,18 @@ import {
 import {
   StreamTurnValidator,
   VoucherIntegrityError,
+  affordableReplyTokens,
+  checkOwedReceipt,
+  isOpenCharge,
+  validatorForOpenCharge,
+  type OpenCharge,
+  agreeUsageRates,
+  inputReserve,
   parseNonNegBigInt,
   receiptProblem,
+  replyBudget,
+  voucherTotals,
+  type FinalChargeVerdict,
 } from "./stream_validator.js";
 import {
   ZERO_HASH_32_HEX,
@@ -260,14 +276,23 @@ export class ChannelBudgetError extends Error {
   readonly remainingStroops: bigint;
   readonly pricePerTokenStroops: bigint;
 
-  constructor(remainingStroops: bigint, pricePerTokenStroops: bigint) {
+  constructor(remainingStroops: bigint, pricePerTokenStroops: bigint, inputStroops = 0n) {
+    const input =
+      inputStroops > 0n ? `, plus ${formatUsdcUnits(inputStroops)} USDC set aside for this request's input` : "";
     super(
-      `Channel budget exhausted (${formatUsdcUnits(remainingStroops)} USDC left; need at least ${formatUsdcUnits(pricePerTokenStroops)} USDC per token). Call top_up to add USDC.`,
+      `Channel budget exhausted (${formatUsdcUnits(remainingStroops)} USDC left; need at least ${formatUsdcUnits(pricePerTokenStroops)} USDC per token${input}). Call top_up to add USDC.`,
     );
     this.name = "ChannelBudgetError";
     this.remainingStroops = remainingStroops;
     this.pricePerTokenStroops = pricePerTokenStroops;
   }
+}
+
+export function describeUsageRates(rates: MppUsageRates | undefined): string {
+  if (!rates) return "no final charge now";
+  const usdc = (units: number) => formatUsdcUnits(BigInt(units));
+  const above = rates.long_prompt ? `, more above ${rates.long_prompt.over_tokens} input tokens` : "";
+  return `per 1M tokens: input ${usdc(rates.input_stroops_per_1m)}, cache read ${usdc(rates.cache_read_stroops_per_1m)}, cache write ${usdc(rates.cache_write_stroops_per_1m)}, output ${usdc(rates.output_stroops_per_1m)} USDC${above}`;
 }
 
 export class ContextLengthExceededError extends MppStreamRejectedError {
@@ -617,6 +642,8 @@ export interface SessionTurnResult {
   toolCalls: MppToolCall[];
   promptTokens?: number;
   abortedByClient: boolean;
+  /** Set when the receipt carried a final charge: paid with the reply, or declined. */
+  finalCharge?: FinalChargeVerdict;
 }
 
 export interface SessionTopUpResult {
@@ -699,7 +726,8 @@ export async function openClientWallet(
 export class MppChannelSession {
   readonly providerUrl: string;
   readonly stellar: StellarMppClient;
-  readonly providerInfo: MppProviderInfo;
+  /** Its models, prices and final charge are read again when the provider says they changed. */
+  providerInfo: MppProviderInfo;
   readonly onchainModel: OpmlModelConfigRecord | null;
   readonly clientKeypair: Keypair;
   readonly clientEd25519PkHex: string;
@@ -755,6 +783,10 @@ export class MppChannelSession {
   private pendingOpenBackedByLocalFile = false;
   private persistedTurnsCount = 0;
   private unreconciledPriorUsage = false;
+  /** A reply whose final charge may still be owed, saved to check it later. */
+  private openCharge: OpenCharge | null = null;
+  /** What arrived of that reply. Not saved: replies are not written to disk. */
+  private arrived: StreamTurnValidator | null = null;
   private pendingLocalCheckpointDirty = false;
   private pendingTopUpReconciliation: {
     operationId: string | null;
@@ -785,6 +817,9 @@ export class MppChannelSession {
   /** Tokens accepted as lost in transit since the last completed reply. */
   private inTransitAccepted = 0n;
   private closeOnlyReason: string | null = null;
+  /** Set once the provider broke the final charge rules. No new turn is paid; closing still works. */
+  private paymentBlockReason: string | null = null;
+  private readonly chargeWarnings = new Set<string>();
   /**
    * Highest channel total in any voucher we signed, interim ones included. The provider can still
    * claim it on-chain, so our total never goes below it.
@@ -1456,6 +1491,7 @@ export class MppChannelSession {
           }
         : null,
       inFlightTurn: this.inFlightTurn ? { ...this.inFlightTurn } : null,
+      ...(this.openCharge ? { openCharge: this.openCharge } : {}),
       turnsCount: Math.max(this.turns.length, this.persistedTurnsCount),
       accountingVerified: !this.unreconciledPriorUsage && this.inFlightTurn === null,
       unreconciledReason: this.unreconciledPriorUsage ? this.desyncedReason : null,
@@ -1773,6 +1809,8 @@ export class MppChannelSession {
           }
         }
       }
+
+      if (isOpenCharge(checkpoint.openCharge)) this.openCharge = checkpoint.openCharge;
 
       if (checkpoint.inFlightTurn) {
         this.inFlightTurn = { ...checkpoint.inFlightTurn };
@@ -2251,6 +2289,8 @@ export class MppChannelSession {
       persistedTurnsCount: this.persistedTurnsCount,
       pendingFinalVoucherCandidate: this.pendingFinalVoucherCandidate,
       inFlightTurn: this.inFlightTurn,
+      openCharge: this.openCharge,
+      arrived: this.arrived,
       pendingTopUpReconciliation: this.pendingTopUpReconciliation,
       completedTopUpOperations: new Map(this.completedTopUpOperations),
       activeDispute: this.activeDispute,
@@ -2263,6 +2303,8 @@ export class MppChannelSession {
     this.openedTxHash = openTxHash;
     this.openedLedger = openLedger;
     this.expiryLedger = ch.expiryLedger || null;
+    this.openCharge = null;
+    this.arrived = null;
     try {
       await this.restoreAccountingForRecoveredChannel(id, ch, backedByUnconfirmedOpen);
       this.closeOnlyReason = loadChannelCheckpoint(this.channelOwnerKey(id))?.closeOnlyReason ?? null;
@@ -2530,6 +2572,7 @@ export class MppChannelSession {
     this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
     this.pendingFinalVoucherCandidate = null;
     this.inFlightTurn = null;
+    if (this.openCharge?.streamId === cand.turn.streamId) this.dropOpenCharge();
     this.inTransitAccepted = 0n;
     this.desyncedReason = null;
     this.unreconciledPriorUsage = false;
@@ -2601,6 +2644,14 @@ export class MppChannelSession {
     }
   }
 
+  /** A relay serves no dispute bundle, but its channel record holds the latest voucher too. */
+  private async relayLatestVoucher(channelId: bigint): Promise<Pick<MppDisputeBundle, "latest_voucher">> {
+    const gw = await fetchMppChannelStatus(this.providerUrl, channelId, this.clientKeypair);
+    // A forgotten channel is handled like a forgotten stream.
+    if (!gw.exists) throw new Error(`The relay has no record of channel #${channelId} (HTTP 404).`);
+    return { latest_voucher: gw.latest_voucher ?? null };
+  }
+
   /**
    * Reconcile a signed final voucher whose HTTP acknowledgment was lost by inspecting the
    * gateway's recorded `latest_voucher` (or re-submitting the identical signed candidate if
@@ -2610,9 +2661,11 @@ export class MppChannelSession {
     const cand = this.pendingFinalVoucherCandidate;
     if (!cand) return;
 
-    let bundle: MppDisputeBundle;
+    let bundle: Pick<MppDisputeBundle, "latest_voucher">;
     try {
-      bundle = await fetchMppDisputeBundle(this.providerUrl, cand.voucher.streamId);
+      bundle = this.isUnverifiedRelay
+        ? await this.relayLatestVoucher(cand.voucher.channelId)
+        : await fetchMppDisputeBundle(this.providerUrl, cand.voucher.streamId);
     } catch (bundleErr) {
       const msg = bundleErr instanceof Error ? bundleErr.message : String(bundleErr);
       if (msg.includes("HTTP 404")) {
@@ -2665,16 +2718,23 @@ export class MppChannelSession {
 
     const gatewaySeq = lv && lv.voucher_seq !== undefined ? Number(lv.voucher_seq) : 0;
     if (gatewaySeq < Number(cand.voucher.voucherSeq)) {
-      await postMppVoucher(this.providerUrl, {
-        stream_id: cand.voucher.streamId,
-        channel_id: Number(cand.voucher.channelId),
-        voucher_seq: Number(cand.voucher.voucherSeq),
-        cumulative_tokens: Number(cand.voucher.cumulativeTokens),
-        cumulative_amount_stroops: Number(cand.voucher.cumulativeAmountStroops),
-        trace_root_hex: cand.voucher.traceRootHex,
-        response_hash_hex: cand.voucher.responseHashHex,
-        client_sig_hex: cand.voucher.signatureHex,
-      });
+      try {
+        await postMppVoucher(this.providerUrl, {
+          stream_id: cand.voucher.streamId,
+          channel_id: Number(cand.voucher.channelId),
+          voucher_seq: Number(cand.voucher.voucherSeq),
+          cumulative_tokens: Number(cand.voucher.cumulativeTokens),
+          cumulative_amount_stroops: Number(cand.voucher.cumulativeAmountStroops),
+          trace_root_hex: cand.voucher.traceRootHex,
+          response_hash_hex: cand.voucher.responseHashHex,
+          client_sig_hex: cand.voucher.signatureHex,
+        });
+      } catch (err) {
+        // After a declined charge the signature stands, and closing must not wait on a host that refuses it.
+        const refused = err instanceof MppVoucherRejectedError && err.status < 500;
+        if (!refused || !this.paymentBlockReason) throw err;
+        this.log(`[voucher] The provider refused the voucher for the streamed total: ${errorMessage(err)}`);
+      }
       this.commitPendingFinalVoucherCandidate();
       return;
     }
@@ -3021,6 +3081,8 @@ export class MppChannelSession {
       return;
     }
     if (inTransit < 0n || inTransit > allowance) {
+      // A finished reply's receipt says more than the count alone: check and pay that instead.
+      if (cut.streamId && (await this.payOwedCharge(cut.streamId))) return;
       this.desyncedReason = `The last request failed: ${cut.receivedTokens} tokens received in total, but the gateway counts ${delivered}. Choose the total to pay for with POST /v1/mpp/reconcile {"accept_tokens": <n>}.`;
       throw new Error(this.desyncedReason);
     }
@@ -3193,6 +3255,189 @@ export class MppChannelSession {
     }
   }
 
+  /** The rates a turn of this model agrees to; undefined to pay for streamed tokens only. */
+  private agreedUsageRates(requestedModel?: string): MppUsageRates | undefined {
+    return agreeUsageRates({
+      url: this.providerUrl,
+      isRelay: this.isUnverifiedRelay,
+      mode: this.providerInfo.final_charge,
+      usageRates: this.resolveAdvertisedModel(requestedModel)?.usage_rates,
+      price: this.pricePerTokenStroops,
+      warned: this.chargeWarnings,
+      log: (line) => this.log(line),
+    });
+  }
+
+  /** Read the prices and final charge again. What identifies the provider stays as checked. */
+  private async refreshTerms(): Promise<void> {
+    const fresh = await fetchMppInfo(this.providerUrl);
+    this.providerInfo = {
+      ...this.providerInfo,
+      models: fresh.models,
+      final_charge: fresh.final_charge,
+      price_per_token_stroops: fresh.price_per_token_stroops,
+    };
+  }
+
+  /** Run a turn, once more if the provider's rates moved since they were read. */
+  private async executeTurnOnCurrentTerms(
+    req: SessionTurnRequest,
+    callbacks: SessionTurnCallbacks,
+  ): Promise<SessionTurnResult> {
+    let repriced = false;
+    const paidOwed = new Set<string>();
+    for (;;) {
+      try {
+        return await this.executeTurn(req, callbacks);
+      } catch (err) {
+        if (!(err instanceof MppStreamRejectedError)) throw err;
+        // So that the next request can agree to it.
+        if (err.errorCode === "app_update_required") await this.refreshTerms().catch(() => undefined);
+        if (err.errorCode === "final_charge_unpaid") {
+          const streamId = err.unpaidStreamId ?? this.openCharge?.streamId;
+          if (!streamId || paidOwed.has(streamId)) throw err;
+          paidOwed.add(streamId);
+          if (!(await this.payOwedCharge(streamId))) {
+            throw unpayableChargeError(err, this.unpayableAdvice(streamId));
+          }
+          continue;
+        }
+        if (err.errorCode !== "usage_rates_changed" || repriced) throw err;
+        repriced = true;
+        await this.refreshTerms();
+        const rates = describeUsageRates(this.agreedUsageRates(req.model));
+        this.log(`[charge] ${this.providerUrl} changed its rates (${rates}). Trying once more.`);
+      }
+    }
+  }
+
+  /** A turn cut off by this process stopping, which the reply's receipt can still settle. */
+  private get cutOffCharge(): OpenCharge | null {
+    return this.desyncedReason && !this.interruptedTurn && this.inFlightTurn ? this.openCharge : null;
+  }
+
+  private dropOpenCharge(): void {
+    this.arrived = null;
+    if (!this.openCharge) return;
+    this.openCharge = null;
+    this.persistChannelCheckpointBestEffort();
+  }
+
+  /** What the user can do about a reply that the relay says is owed and this session cannot pay. */
+  private unpayableAdvice(streamId: string): string {
+    if (this.openCharge?.streamId === streamId) {
+      return "It serves no receipt with a charge for that reply, so there is nothing to check: use another provider or wallet.";
+    }
+    let other: PersistedChannelCheckpoint | undefined;
+    try {
+      other = listChannelCheckpoints().find(
+        (cp) => cp.openCharge?.streamId === streamId && cp.clientAddress === this.clientKeypair.publicKey(),
+      );
+    } catch (err) {
+      // An unreadable file must not hide the refusal that this is advice for.
+      this.log(`[charge] ${errorMessage(err)}`);
+    }
+    return other
+      ? `That reply ran on channel #${other.channelId}: restart with --resume-channel ${other.channelId} to check and pay it.`
+      : "Nothing is saved here to check that reply against, so it cannot be paid: use another provider or wallet.";
+  }
+
+  /**
+   * A relay refuses a key that owes a final charge, as after a stop or a lost last piece. Fetch that
+   * reply's receipt, check it against what was saved when the reply began, and pay it. False if
+   * there is nothing here to check or no charge; throws when only the streamed part may be paid, or
+   * nothing at all.
+   */
+  private async payOwedCharge(streamId: string): Promise<boolean> {
+    const open = this.openCharge;
+    if (open?.streamId !== streamId || this.channelId === null || this.pendingFinalVoucherCandidate) {
+      return false;
+    }
+    // Not if a later turn was cut off: this receipt says nothing about what that one delivered.
+    if (this.inFlightTurn && this.inFlightTurn.priorCumulativeTokens !== open.priorTokens) return false;
+    const receipt = await fetchMppReceipt(this.providerUrl, streamId);
+    if (!receipt?.final_charge) return false;
+    const validator =
+      this.arrived ??
+      validatorForOpenCharge(open, {
+        depositStroops: this.depositStroops,
+        modelSlot: this.modelSlot,
+        weightsRoot: this.weightsRoot,
+        isUnverifiedRelay: this.isUnverifiedRelay,
+      });
+    const checked = checkOwedReceipt(validator, receipt, open);
+    // A later reply on the channel would mean that this one was settled already.
+    const reason =
+      typeof checked === "string"
+        ? checked
+        : this.cumulativeTokens > voucherTotals(checked).cumTokens
+          ? "the channel has moved past it"
+          : null;
+    if (typeof checked === "string" || reason) {
+      this.dropOpenCharge();
+      this.paymentBlockReason = `its receipt for reply ${streamId} cannot be paid: ${reason}`;
+      throw new Error(`Nothing was signed, and ${this.providerUrl} is not paid again in this session: ${this.paymentBlockReason}`);
+    }
+    const charge = checked.finalCharge!;
+    if (!charge.pay) {
+      this.paymentBlockReason = `its final charge was declined: ${charge.reason}.`;
+      this.dropOpenCharge();
+    }
+
+    const { cumTokens, cumAmount } = voucherTotals(checked);
+    const channelId = this.channelId;
+    const voucherSeq = this.voucherSeq + 1n;
+    const signed = this.sign({
+      channelId,
+      voucherSeq,
+      cumulativeTokens: cumTokens,
+      cumulativeAmount: cumAmount,
+      traceRootHex: receipt.trace_root,
+      responseHashHex: receipt.response_hash,
+    });
+    this.voucherSeq = voucherSeq;
+    const voucher: SignedFinalVoucher = {
+      streamId,
+      channelId,
+      voucherSeq,
+      cumulativeTokens: cumTokens,
+      cumulativeAmountStroops: cumAmount,
+      traceRootHex: signed.traceRootHex,
+      responseHashHex: signed.responseHashHex,
+      signatureHex: signed.signatureHex,
+    };
+    const turn: RecordedTurn = {
+      turnIndex: this.turns.reduce((max, t) => Math.max(max, t.turnIndex), 0) + 1,
+      streamId,
+      modelId: receipt.model_id?.trim() || this.modelId,
+      turnTokens: validator.observedTurnTokens,
+      cumulativeTokens: Number(cumTokens),
+      cumulativeAmountStroops: cumAmount,
+      traceRoot: receipt.trace_root,
+      responseHash: receipt.response_hash,
+      tokPerSec: receipt.tok_per_sec,
+      elapsedMs: receipt.elapsed_ms,
+      stopped: Boolean(receipt.stopped),
+      finishReason: checked.finishReason,
+      tampered: false,
+      tamperedLayer: receipt.tampered_layer,
+      tamperedRow: receipt.tampered_row,
+      finalVoucher: voucher,
+    };
+    this.pendingFinalVoucherCandidate = { voucher, turn };
+    this.interruptedTurn = null;
+    this.inFlightTurn = null;
+    this.uncheckedChoice = null;
+    this.persistChannelCheckpoint();
+    // Posts the voucher unless the relay already has it, then commits the turn.
+    await this.reconcilePendingFinalVoucher();
+    if (!charge.pay) {
+      throw new Error(`Signed only for what was streamed in reply ${streamId}; ${this.providerUrl} is not paid again in this session: ${this.paymentBlockReason}`);
+    }
+    this.log(`[charge] Paid ${formatUsdcUnits(charge.amountStroops)} USDC that reply ${streamId} still owed.`);
+    return true;
+  }
+
   /** Serialize channel turns so monotonic `voucher_seq` and token counts never race. */
   async runTurn(
     req: SessionTurnRequest,
@@ -3204,10 +3449,11 @@ export class MppChannelSession {
         `MPP payment channel is ${this.lifecycle}; cannot start a new turn.`,
       );
     }
-    if (this.desyncedReason && !this.pendingFinalVoucherCandidate && !this.interruptedTurn) {
+    const settlesItself = this.pendingFinalVoucherCandidate || this.interruptedTurn || this.openCharge;
+    if (this.desyncedReason && !settlesItself) {
       throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason} See POST /v1/mpp/reconcile.`);
     }
-    return this.enqueue(() => this.executeTurn(req, callbacks));
+    return this.enqueue(() => this.executeTurnOnCurrentTerms(req, callbacks));
   }
 
   private async executeTurn(
@@ -3225,13 +3471,18 @@ export class MppChannelSession {
         `MPP payment channel is ${this.lifecycle}; cannot start a new turn.`,
       );
     }
+    if (this.paymentBlockReason) {
+      throw new Error(
+        `${this.providerUrl} is not paid again in this session: ${this.paymentBlockReason} Close the channel to get the rest of the deposit back.`,
+      );
+    }
     if (this.pendingFinalVoucherCandidate) {
       await this.reconcilePendingFinalVoucher();
     }
     if (this.interruptedTurn) {
       await this.reconcileInterruptedTurn();
     }
-    if (this.desyncedReason) {
+    if (this.desyncedReason && !this.cutOffCharge) {
       throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason} See POST /v1/mpp/reconcile.`);
     }
     if (!req.messages || req.messages.length === 0) {
@@ -3287,9 +3538,16 @@ export class MppChannelSession {
     // 2. Ensure budget covers at least 1 token (reconciling on-chain/gateway state for an
     // unacknowledged top-up WITHOUT consuming the caller's top-up retry acknowledgment).
     await this.settlePendingTopUpForTurn();
+    const sentBytes = sentInputBytes(req);
+    // Refuses an unusable required charge, and an input that cannot be covered, before depositing.
+    const openingReserve = inputReserve(this.pricePerTokenStroops, this.agreedUsageRates(req.model), sentBytes);
     const currentRemaining = this.depositStroops - this.cumulativeAmountStroops;
-    if (currentRemaining < this.pricePerTokenStroops) {
-      throw new ChannelBudgetError(currentRemaining > 0n ? currentRemaining : 0n, this.pricePerTokenStroops);
+    if (currentRemaining < replyBudget(openingReserve, 1)) {
+      throw new ChannelBudgetError(
+        currentRemaining > 0n ? currentRemaining : 0n,
+        this.pricePerTokenStroops,
+        openingReserve.stroops,
+      );
     }
 
     // 3. Ensure channel is open, then re-check any state restored by lazy recovery before streaming.
@@ -3303,15 +3561,20 @@ export class MppChannelSession {
     if (this.pendingFinalVoucherCandidate) {
       await this.reconcilePendingFinalVoucher();
     }
+    if (this.cutOffCharge) await this.payOwedCharge(this.cutOffCharge.streamId);
     if (this.desyncedReason) {
       throw new Error(`MPP channel accounting is out of sync: ${this.desyncedReason} See POST /v1/mpp/reconcile.`);
     }
     await this.settlePendingTopUpForTurn();
+    // A recovered channel may have another price than the one assumed above.
+    const usageRates = this.agreedUsageRates(req.model);
+    const reserve = inputReserve(this.pricePerTokenStroops, usageRates, sentBytes);
     const postOpenRemaining = this.depositStroops - this.cumulativeAmountStroops;
-    if (postOpenRemaining < this.pricePerTokenStroops) {
+    if (postOpenRemaining < replyBudget(reserve, 1)) {
       throw new ChannelBudgetError(
         postOpenRemaining > 0n ? postOpenRemaining : 0n,
         this.pricePerTokenStroops,
+        reserve.stroops,
       );
     }
 
@@ -3319,7 +3582,7 @@ export class MppChannelSession {
     await this.assertNotExpiring();
 
     const requestedMax = req.maxTokens ?? this.defaultMaxTokens;
-    const maxAffordable = Number(postOpenRemaining / this.pricePerTokenStroops);
+    const maxAffordable = affordableReplyTokens(reserve, postOpenRemaining);
     const maxNewTokens = Math.min(requestedMax, maxAffordable);
     const simulateFraud = req.simulateFraud ?? this.defaultSimulateFraud;
     if (simulateFraud && this.isUnverifiedRelay) {
@@ -3347,7 +3610,9 @@ export class MppChannelSession {
       modelSlot: this.modelSlot,
       weightsRoot: this.weightsRoot,
       isUnverifiedRelay: this.isUnverifiedRelay,
+      ...(usageRates ? { finalCharge: { usageRates, sentBytes } } : {}),
     });
+    let replyLimit: number | undefined;
     const integrityState: { error: VoucherIntegrityError | null } = { error: null };
     let voucherPostChain: Promise<void> = Promise.resolve();
     const ackedVoucherSeqs = new Set<number>();
@@ -3507,7 +3772,7 @@ export class MppChannelSession {
     }
 
     try {
-      const streamRes = await streamMppInference(
+      const streamRes = await streamWithReceiptRecovery(
         this.providerUrl,
         {
           model: req.model,
@@ -3520,6 +3785,7 @@ export class MppChannelSession {
           stop: req.stop,
           reasoningEffort: req.reasoningEffort,
           channelId: Number(channelId),
+          channelKey: this.clientKeypair,
           clientEd25519PkHex: this.clientEd25519PkHex,
           depositStroops: Number(this.depositStroops),
           expectedPriorChannelTokens: priorTokens,
@@ -3532,12 +3798,30 @@ export class MppChannelSession {
           fraudDeltaQ10: req.fraudDelta ?? this.defaultFraudDelta,
           voucherCadenceTokens: this.cadence,
           strictVouchers: this.strictVouchers,
+          usageRates,
           signal: upstreamAbort.signal,
           idleTimeoutMs: this.streamIdleTimeoutMs,
         },
         {
           onMeta: (m) => {
             activeStreamId = m.stream_id;
+            replyLimit = m.max_new_tokens;
+            // A relay starts no reply to a key that owes it, so nothing saved is owed now.
+            if (usageRates) {
+              this.openCharge = {
+                streamId: m.stream_id,
+                usageRates,
+                sentBytes,
+                pricePerTokenStroops: String(this.pricePerTokenStroops),
+                replyLimit: Math.min(m.max_new_tokens ?? maxNewTokens, maxNewTokens),
+                priorTokens: String(priorTokensBig),
+                priorAmountStroops: String(priorTokensBig * this.pricePerTokenStroops),
+              };
+              this.arrived = validator;
+              this.persistChannelCheckpointBestEffort();
+            } else {
+              this.dropOpenCharge();
+            }
             if (typeof m.model_id === "string" && m.model_id.trim().length > 0) {
               resolvedModelId = m.model_id.trim();
             }
@@ -3594,6 +3878,10 @@ export class MppChannelSession {
             }
           },
         },
+        () =>
+          activeStreamId && !clientAborted && !integrityState.error
+            ? { streamId: activeStreamId, turnTokens: observedTurnTokens }
+            : null,
       );
 
       await voucherPostChain;
@@ -3682,22 +3970,35 @@ export class MppChannelSession {
       // Strictly reconcile receipt totals against observed tokens, turn cap, and price BEFORE signing!
       let validatedReceipt;
       try {
-        validatedReceipt = validator.validateReceipt(receipt, activeStreamId, {
-          clientAborted,
-        });
+        const opts = { clientAborted, replyLimit };
+        // Only a receipt fetched afterwards may count pieces that never arrived.
+        if (streamRes.recovered) {
+          const recovered = validator.validateRecovered(receipt, activeStreamId, opts);
+          if (recovered.rest) {
+            observedTurnTokens = validator.observedTurnTokens;
+            const missed = clientAborted ? [] : missedTokenEvents(recovered.rest, receipt);
+            for (const token of missed) callbacks.onToken?.(token);
+          }
+          validatedReceipt = recovered;
+        } else {
+          validatedReceipt = validator.validateReceipt(receipt, activeStreamId, opts);
+        }
       } catch (err) {
         const vErr =
           err instanceof VoucherIntegrityError ? err : new VoucherIntegrityError(String(err));
         this.desyncedReason = vErr.message;
         throw vErr;
       }
-      const {
-        expectedCumTokens,
-        expectedCumAmount,
-        fullText,
-        reconstructedToolCalls,
-        finishReason,
-      } = validatedReceipt;
+      const { fullText, reconstructedToolCalls, finishReason, finalCharge } = validatedReceipt;
+      const { cumTokens: dueTokens, cumAmount: dueAmount } = voucherTotals(validatedReceipt);
+      const declined = finalCharge?.pay === false ? finalCharge.reason : null;
+      if (declined) {
+        this.paymentBlockReason = `its final charge was declined: ${declined}.`;
+        this.dropOpenCharge();
+        this.log(
+          `[charge] Declined the final charge of ${this.providerUrl}: ${declined}. Paying for what was streamed; this host is not used again in this session.`,
+        );
+      }
       const promptTokens =
         typeof receipt.prompt_tokens === "number" &&
         Number.isInteger(receipt.prompt_tokens) &&
@@ -3712,8 +4013,8 @@ export class MppChannelSession {
       const finalSigned = this.sign({
         channelId,
         voucherSeq: finalSeq,
-        cumulativeTokens: expectedCumTokens,
-        cumulativeAmount: expectedCumAmount,
+        cumulativeTokens: dueTokens,
+        cumulativeAmount: dueAmount,
         traceRootHex: receipt.trace_root,
         responseHashHex: receipt.response_hash,
       });
@@ -3722,8 +4023,8 @@ export class MppChannelSession {
         streamId: receipt.stream_id,
         channelId,
         voucherSeq: finalSeq,
-        cumulativeTokens: expectedCumTokens,
-        cumulativeAmountStroops: expectedCumAmount,
+        cumulativeTokens: dueTokens,
+        cumulativeAmountStroops: dueAmount,
         traceRootHex: finalSigned.traceRootHex,
         responseHashHex: finalSigned.responseHashHex,
         signatureHex: finalSigned.signatureHex,
@@ -3746,8 +4047,8 @@ export class MppChannelSession {
         streamId: receipt.stream_id,
         modelId: resolvedModelId,
         turnTokens: observedTurnTokens,
-        cumulativeTokens: Number(expectedCumTokens),
-        cumulativeAmountStroops: expectedCumAmount,
+        cumulativeTokens: Number(dueTokens),
+        cumulativeAmountStroops: dueAmount,
         traceRoot: receipt.trace_root,
         responseHash: receipt.response_hash,
         tokPerSec: receipt.tok_per_sec,
@@ -3769,7 +4070,7 @@ export class MppChannelSession {
       } catch (persistErr) {
         this.inFlightTurn = prevInFlightTurn;
         const detail = persistErr instanceof Error ? persistErr.message : String(persistErr);
-        this.desyncedReason = `Failed to persist pending final voucher checkpoint before posting (stream ${receipt.stream_id}, seq=${finalSeq}, cumulative_tokens=${expectedCumTokens}): ${detail}`;
+        this.desyncedReason = `Failed to persist pending final voucher checkpoint before posting (stream ${receipt.stream_id}, seq=${finalSeq}, cumulative_tokens=${dueTokens}): ${detail}`;
         throw persistErr;
       }
       try {
@@ -3777,15 +4078,31 @@ export class MppChannelSession {
           stream_id: receipt.stream_id,
           channel_id: Number(channelId),
           voucher_seq: Number(finalSeq),
-          cumulative_tokens: Number(expectedCumTokens),
-          cumulative_amount_stroops: Number(expectedCumAmount),
+          cumulative_tokens: Number(dueTokens),
+          cumulative_amount_stroops: Number(dueAmount),
           trace_root_hex: finalSigned.traceRootHex,
           response_hash_hex: finalSigned.responseHashHex,
           client_sig_hex: finalSigned.signatureHex,
         });
       } catch (postErr) {
         const msg = postErr instanceof Error ? postErr.message : String(postErr);
-        this.desyncedReason = `Final voucher acknowledgment lost for stream ${receipt.stream_id} (seq=${finalSeq}, cumulative_tokens=${expectedCumTokens}): ${msg}`;
+        if (declined && postErr instanceof MppVoucherRejectedError && postErr.status < 500) {
+          // The signature stands, and closing must not wait on a host that refuses it.
+          this.commitPendingFinalVoucherCandidate();
+          this.log(`[voucher] The provider refused the voucher for the streamed total: ${msg}`);
+          return {
+            turn: recorded,
+            receipt,
+            modelId: resolvedModelId,
+            ...(receipt.bedrock_usage ? { bedrockUsage: receipt.bedrock_usage } : {}),
+            fullText,
+            toolCalls: reconstructedToolCalls,
+            promptTokens,
+            abortedByClient: clientAborted,
+            finalCharge,
+          };
+        }
+        this.desyncedReason = `Final voucher acknowledgment lost for stream ${receipt.stream_id} (seq=${finalSeq}, cumulative_tokens=${dueTokens}): ${msg}`;
         // The reply is complete and its payment signed, so deliver it. Failing here would make
         // clients retry and pay for a second reply.
         try {
@@ -3804,15 +4121,18 @@ export class MppChannelSession {
           toolCalls: reconstructedToolCalls,
           promptTokens,
           abortedByClient: clientAborted,
+          ...(finalCharge ? { finalCharge } : {}),
         };
       }
 
       this.pendingFinalVoucherCandidate = null;
       this.inFlightTurn = null;
+      this.openCharge = null;
+      this.arrived = null;
       this.desyncedReason = null;
       this.inTransitAccepted = 0n;
-      this.cumulativeTokens = expectedCumTokens;
-      this.cumulativeAmountStroops = expectedCumAmount;
+      this.cumulativeTokens = dueTokens;
+      this.cumulativeAmountStroops = dueAmount;
       this.latestFinalVoucher = finalVoucher;
       this.turns.push(recorded);
       this.persistedTurnsCount = Math.max(this.persistedTurnsCount, this.turns.length);
@@ -3839,6 +4159,7 @@ export class MppChannelSession {
         toolCalls: reconstructedToolCalls,
         promptTokens,
         abortedByClient: clientAborted,
+        ...(finalCharge ? { finalCharge } : {}),
       };
     } catch (err) {
       // A frozen host would hold every queued voucher for the full request timeout. Give a healthy
@@ -3846,6 +4167,8 @@ export class MppChannelSession {
       const voucherDrain = setTimeout(() => voucherAbort.abort(), FAILED_STREAM_VOUCHER_DRAIN_MS);
       await voucherPostChain;
       clearTimeout(voucherDrain);
+      // What a reply owes is not to be trusted later if it failed a check now.
+      if (integrityState.error || err instanceof VoucherIntegrityError) this.dropOpenCharge();
       if (integrityState.error) {
         if (observedTurnTokens > 0 && !this.desyncedReason) {
           this.desyncedReason = integrityState.error.message;
@@ -5213,6 +5536,12 @@ export class MppChannelSession {
           } catch (err) {
             if (this.providerKeypair) throw err;
           }
+        }
+        // What is owed cannot be paid once the channel is gone, and the relay would keep refusing.
+        if (this.openCharge) {
+          await this.payOwedCharge(this.openCharge.streamId).catch((err: unknown) =>
+            this.log(`[charge] ${errorMessage(err)}`),
+          );
         }
 
         if (this.providerKeypair) {

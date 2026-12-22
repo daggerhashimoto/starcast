@@ -43,6 +43,11 @@ export function perMillion(units: bigint): string {
   return usd.format(Number(formatUsdcUnits(units * 1_000_000n)));
 }
 
+/** A rate that a relay publishes, already per 1M tokens in units of 0.0000001 USDC: `50000000` -> `$5.00`. */
+export function publishedRate(rate: number): string {
+  return usd.format(rate / 1e7);
+}
+
 /** The price of a model. A chat opened in another token has no dollar price, so it stays per token. */
 export function priceLabel(units: bigint, money?: TokenMoney): string {
   return !money || money.isPayment

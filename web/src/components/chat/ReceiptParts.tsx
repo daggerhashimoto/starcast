@@ -46,6 +46,7 @@ export function Ticket({
   money,
   reply,
   signedAt,
+  charged,
 }: {
   receipt: MppStreamReceiptEvent;
   model: string;
@@ -55,6 +56,8 @@ export function Ticket({
   reply: number;
   /** When the final signature was made, if it was kept. */
   signedAt?: number;
+  /** A final charge was paid on top of the tokens. The bill below the ticket lists it. */
+  charged?: boolean;
 }) {
   const time = took(receipt.elapsed_ms);
   return (
@@ -68,7 +71,9 @@ export function Ticket({
       </h3>
       <p className="sc-ticket-model">{model}</p>
       <p>
-        {countOf(tokens, "token")} at {priceLabel(price, money)}
+        {charged
+          ? `${countOf(tokens, "streamed token")} plus a final charge`
+          : `${countOf(tokens, "token")} at ${priceLabel(price, money)}`}
       </p>
       {(signedAt || time || receipt.stopped) && (
         <p className="sc-ticket-when">

@@ -12,7 +12,7 @@ New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by 
 
 ## Model rates
 
-**Models & pricing** shows USDC per 1M input, output and cached input tokens. Starcast meters only output. A dash means cached input is unavailable. Both Qwen models list at 1 unit of 0.0000001 USDC per output token, or 0.10 test USDC per million, the lowest rate a voucher can carry. Prices are in USDC, so no exchange rate is involved. Test USDC has no cash value.
+**Models & pricing** shows USDC per 1M input, output and cached input tokens. Starcast charges for output only, unless a relay publishes a final charge. Then the page, the “At most” line and the review also count your input, and the reply’s receipt lists input, cached input and hidden thinking line by line. Your browser works the charge out from its own numbers, and declines it and stops paying that host if anything doesn’t match. A dash means cached input is unavailable. Both Qwen models list at 1 unit of 0.0000001 USDC per output token, or 0.10 test USDC per million, the lowest rate a voucher can carry. Prices are in USDC, so no exchange rate is involved. Test USDC has no cash value.
 
 Each card uses its own provider quote. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
 

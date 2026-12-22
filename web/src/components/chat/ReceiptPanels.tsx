@@ -5,6 +5,7 @@ import type { MppSignedVoucher } from "../../types/soroban";
 import { CopyButton, Fact, PanelLink, Sheet } from "../Controls";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
+import { FinalChargeBill } from "./FinalChargeBill";
 import { PaymentSteps } from "./PaymentSteps";
 import {
   Hash,
@@ -64,8 +65,9 @@ function CheckSignature({ chat, voucher }: { chat: ChatController; voucher: MppS
 
 export function ReplyReceipt({ chat, nav }: Props) {
   const { turns, vouchers, channel } = chat.current;
-  const r = turns.find((t) => t.streamId === nav.receiptStream)?.receipt;
-  if (!r || !channel) return null;
+  const turn = turns.find((t) => t.streamId === nav.receiptStream);
+  const r = turn?.receipt;
+  if (!turn || !r || !channel) return null;
   const final = vouchers
     .slice()
     .reverse()
@@ -92,7 +94,9 @@ export function ReplyReceipt({ chat, nav }: Props) {
           money={chat.money}
           reply={r.turn_index}
           signedAt={final?.signedAtMs}
+          charged={!!turn.charge?.units}
         />
+        <FinalChargeBill turn={turn} price={channel.price} money={chat.money} />
         <Trace receipt={r} relay={relay} />
       </Slip>
       <Standing relay={relay} />
@@ -243,6 +247,7 @@ export function Vouchers({ chat, nav }: Props) {
   const r = turns.find((t) => t.streamId === nav.receiptStream)?.receipt;
   const list = r ? vouchers.filter((v) => v.streamId === r.stream_id) : vouchers;
   const visible = list.slice(more ? 0 : -6).reverse();
+  const charged = turns.some((t) => !!t.charge?.units);
   return (
     <Sheet title="Signed vouchers" className="sc-reply" icon="voucher" onClose={() => nav.show(null)}>
       {r && (
@@ -256,7 +261,7 @@ export function Vouchers({ chat, nav }: Props) {
       )}
       {list.length ? (
         <>
-          <PaymentSteps vouchers={list} money={chat.money} from={r?.prior_channel_tokens ?? 0} />
+          <PaymentSteps vouchers={list} money={chat.money} from={r?.prior_channel_tokens ?? 0} charged={charged} />
           <section>
             <h3>
               {list.length} {list.length === 1 ? "signature" : "signatures"}
@@ -272,13 +277,16 @@ export function Vouchers({ chat, nav }: Props) {
           </section>
           <Technical open>
             <p>
-              Each voucher carries an Ed25519 signature over a running total. The final one also
-              links the answer to its model trace.
+              Each voucher carries an Ed25519 signature over a running total. The final one also{" "}
+              {channel?.unverifiedRelay
+                ? "holds the hashes of your prompt and the reply."
+                : "links the answer to its model trace."}
+              {charged && " A final charge counts here as the output tokens it would buy."}
             </p>
             <div className="sc-vouchers">
               <div className="sc-voucher-head">
                 <span>Voucher</span>
-                <span>Tokens</span>
+                <span>{charged ? "Token units" : "Tokens"}</span>
                 <span>Total {chat.money.unit}</span>
               </div>
               {visible.map((v, i) => (

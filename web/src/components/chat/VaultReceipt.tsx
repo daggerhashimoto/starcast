@@ -3,6 +3,7 @@ import { describeOnChainModel } from "../../config/models";
 import type { ChatTurn } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { Fact, PanelLink, Sheet } from "../Controls";
+import { FinalChargeBill } from "./FinalChargeBill";
 import type { Navigation } from "./navigation";
 import {
   Hash,
@@ -42,7 +43,9 @@ export function VaultReceipt({
           price={payment.price}
           money={money}
           reply={chat.current.turns.indexOf(turn) + 1}
+          charged={!!turn.charge?.units}
         />
+        <FinalChargeBill turn={turn} price={payment.price} money={money} />
         <Trace receipt={receipt} relay={relay} />
       </Slip>
       <Standing relay={relay} />

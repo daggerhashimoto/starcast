@@ -183,6 +183,43 @@
   margin: 0 0 8px;
   font-size: var(--t-3);
 }
+/* A relay's final charge, line by line. */
+.sc-bill dl {
+  margin-top: 8px;
+}
+.sc-bill dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 14px;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.sc-bill dl > .sc-bill-total {
+  border: 0;
+  color: var(--main);
+  font-size: var(--t-5);
+  font-weight: 620;
+}
+.sc-bill dt {
+  min-width: 0;
+  font-size: var(--t-4);
+}
+.sc-bill dd {
+  flex: none;
+  text-align: right;
+  font-size: var(--t-4);
+  font-variant-numeric: tabular-nums;
+}
+.sc-bill .sc-bill-total :is(dt, dd) {
+  font-size: inherit;
+}
+.sc-bill small {
+  display: block;
+  margin-top: 2px;
+  color: var(--secondary);
+  font-size: var(--t-3);
+}
 .sc-reply .sc-sheet-body {
   container-type: inline-size;
   gap: 24px;

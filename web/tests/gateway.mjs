@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, verify as ed25519Verify } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { createServer } from "vite";
 import { answer, Refusal, vaultFixture } from "./vault.mjs";
 
@@ -61,6 +62,66 @@ export const BEDROCK_RELAY_MODELS = [
   },
 ];
 
+/** Rates that fit claude-sonnet-4-6's 2500 units a token: a relay with a final charge publishes them. */
+export const USAGE_RATES = {
+  input_stroops_per_1m: 500_000_000,
+  cache_read_stroops_per_1m: 50_000_000,
+  cache_write_stroops_per_1m: 625_000_000,
+  output_stroops_per_1m: 2_500_000_000,
+  long_prompt: null,
+};
+
+/** The signed headers a relay asks of a channel request that agrees to a charge. */
+function keyProblem(headers, p, key_hex) {
+  const at = headers["x-mpp-timestamp"],
+    signature = headers["x-mpp-signature"],
+    pk = headers["x-mpp-client-pk"];
+  if (!at || !signature || !pk) return 400;
+  const preimage = Buffer.alloc(32);
+  preimage.write("BTSR_MPP_STATUS1", "ascii");
+  preimage.writeBigUInt64BE(BigInt(p.channel_id), 16);
+  preimage.writeBigUInt64BE(BigInt(at), 24);
+  const key = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(key_hex, "hex")]),
+    format: "der",
+    type: "spki",
+  });
+  if (
+    pk !== key_hex ||
+    Math.abs(Date.now() / 1000 - Number(at)) > 300 ||
+    !ed25519Verify(null, preimage, key, Buffer.from(signature, "hex"))
+  )
+    return 401;
+}
+
+/** The charge as docs/SPEC.md defines it, worked out here without the app's code. */
+function finalCharge(rates, price, usage, limit, streamed, room) {
+  const input = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
+  const long = !!rates.long_prompt && input > rates.long_prompt.over_tokens;
+  const tier = long ? rates.long_prompt : rates;
+  const cost = Math.ceil(
+    (usage.input_tokens * tier.input_stroops_per_1m +
+      usage.cache_read_tokens * tier.cache_read_stroops_per_1m +
+      usage.cache_write_tokens * tier.cache_write_stroops_per_1m +
+      Math.min(usage.output_tokens, limit) * tier.output_stroops_per_1m) /
+      1_000_000,
+  );
+  const units = Math.min(Math.max(0, Math.ceil((cost - streamed * price) / price)), room);
+  return { long, cost, units };
+}
+
+/** The relay keeps room for the input before it starts, then limits the reply to what is left. */
+function affordableTokens(rates, p, price, remaining) {
+  const json = JSON.stringify({ messages: p.messages, tools: [] });
+  const tokens = Math.ceil(Buffer.byteLength(json) / 3);
+  const tier = rates.long_prompt && tokens > rates.long_prompt.over_tokens ? rates.long_prompt : rates;
+  const reserve = Math.ceil(
+    (tokens * Math.max(tier.input_stroops_per_1m, tier.cache_write_stroops_per_1m)) / 1_000_000,
+  );
+  const unit = Math.max(price * 1_000_000, tier.output_stroops_per_1m);
+  return Math.floor(((remaining - reserve) * 1_000_000) / unit);
+}
+
 export const BEDROCK_RELAY_MODEL = {
   model_slot: 3,
   model_id: "claude-sonnet-4-6",
@@ -116,6 +177,38 @@ export async function launchTestServer() {
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
+      // The relay's MPP_FINAL_CHARGE: "off", "optional" or "required".
+      finalCharge: "off",
+      // What the provider reports, besides the streamed pieces.
+      usage: {
+        input_tokens: 200,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        hidden_thinking_tokens: 0,
+      },
+      // A way to cheat: "meta", "input", "output", "rates", "units", "totals", "stopped", "verified"
+      // or "unasked".
+      cheat: undefined,
+      // Cut the connection where the receipt would arrive.
+      loseReceipt: false,
+      // Lose the next reply's last piece and receipt: the relay stored both before sending them.
+      cutLastPiece: false,
+      // How many requests for a lost receipt fail first.
+      receiptDown: 0,
+      // Cheats in a receipt: a piece count, or another text.
+      inflate: 0,
+      rewrite: null,
+      // A charge owed for a reply nobody here knows about.
+      strayDebt: false,
+      // For each stream request, whether it carried the signed headers.
+      signed: [],
+      refused: [],
+      receipts: new Map(),
+      receiptRequests: [],
+      // Replies with a charge, the keys that owe one, and the final voucher each charge got.
+      charges: new Map(),
+      owing: new Map(),
+      settled: [],
     });
   };
   reset();
@@ -268,6 +361,7 @@ export async function launchTestServer() {
             supports_reasoning_effort: m.supports_reasoning_effort,
             price_per_token_stroops: m.price_per_token_stroops,
             verification_mode: m.verification_mode,
+            ...(m.usage_rates ? { usage_rates: m.usage_rates } : {}),
           },
         })),
       });
@@ -280,6 +374,7 @@ export async function launchTestServer() {
         price_per_token_stroops: infoPrice,
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),
+        ...(isRelay && state.finalCharge !== "off" ? { final_charge: state.finalCharge } : {}),
         ...activeModel,
         ...proto,
       });
@@ -314,8 +409,35 @@ export async function launchTestServer() {
     }
     if (path === "/api/mpp/lease/release")
       return answer(res, () => vault.release(name, req, path, body));
+    if (path === "/api/mpp/receipt" && req.method === "POST") {
+      state.receiptRequests.push(p.stream_id);
+      if (state.receiptDown > 0) {
+        state.receiptDown--;
+        return json({ detail: "Try again later." }, 503);
+      }
+      const receipt = state.receipts.get(p.stream_id);
+      return receipt ? json(receipt) : json({ detail: "No receipt for this stream." }, 404);
+    }
+    // A final voucher pays a charge with the full total, or declines it with the streamed one.
+    const charge = state.charges.get(p.stream_id);
+    const settles = path === "/api/mpp/voucher" && charge && p.trace_root_hex !== "0".repeat(64);
+    if (settles && ![charge.full, charge.streamed].includes(p.cumulative_amount_stroops))
+      return json({ detail: "Final voucher cumulative amount does not match the receipt" }, 400);
+    const settle = () => {
+      const paid = p.cumulative_amount_stroops === charge.full;
+      if (paid) state.owing.delete(charge.key);
+      state.settled.push({
+        stream_id: p.stream_id,
+        total: paid ? "full" : "streamed",
+        amount: p.cumulative_amount_stroops,
+      });
+    };
     if (path === "/api/mpp/voucher" && p.vault_id !== undefined)
-      return answer(res, () => vault.voucher(name, p, activeModel.model_slot));
+      return answer(res, async () => {
+        const ack = await vault.voucher(name, p, activeModel.model_slot);
+        if (settles) settle();
+        return ack;
+      });
     if (path === "/api/mpp/voucher") {
       if (proto.voucher_version === 2) {
         const pkHex = state.channelKeys.get(p.channel_id);
@@ -348,6 +470,7 @@ export async function launchTestServer() {
         }
         state.verifiedV2Vouchers++;
       }
+      if (settles) settle();
       state.vouchers.push(p);
       return json({
         ...p,
@@ -379,6 +502,9 @@ export async function launchTestServer() {
             channel_contract_id: config.mppChannelId,
             opml_judge_id: config.opmlJudgeId,
             price_per_token_stroops: effectiveChallengePrice,
+            ...(isRelay && state.finalCharge !== "off"
+              ? { final_charge: state.finalCharge, usage_rates: relaySpec.usage_rates }
+              : {}),
             ...effectiveModel,
             ...proto,
           },
@@ -399,6 +525,51 @@ export async function launchTestServer() {
       );
     }
 
+    const mode = isRelay ? state.finalCharge : "off";
+    const refuse = (error_code, extra = {}) =>
+      json({ error: error_code, error_code, detail: `Fixture: ${error_code}`, ...extra }, 402);
+    if (mode === "required" && !p.usage_rates) return refuse("app_update_required");
+    if (mode !== "off" && p.usage_rates && !isDeepStrictEqual(p.usage_rates, relaySpec.usage_rates))
+      return refuse("usage_rates_changed", {
+        mpp_challenge: {
+          price_per_token_stroops: effectiveChallengePrice,
+          usage_rates: relaySpec.usage_rates,
+          final_charge: mode,
+        },
+      });
+    const chargesUsage = mode !== "off" && !!p.usage_rates;
+    state.signed.push("x-mpp-signature" in req.headers);
+    if (chargesUsage && !p.vault_lease) {
+      // The relay reads the channel's key from the chain. Here it is the one first seen.
+      const channelKey = state.channelKeys.get(p.channel_id) ?? p.client_ed25519_pk_hex;
+      const status = keyProblem(req.headers, p, channelKey);
+      if (status) return json({ detail: "Channel key headers missing or invalid." }, status);
+    }
+    // Only a lease ticket or the signed headers show who is asking, so only then is the reply named.
+    const unpaid = (stream_id, amount) => {
+      state.refused.push("final_charge_unpaid");
+      return refuse("final_charge_unpaid", {
+        ...(chargesUsage || p.vault_lease ? { unpaid_stream_id: stream_id } : {}),
+        unpaid_amount_stroops: amount,
+      });
+    };
+    if (state.strayDebt) return unpaid("fixture-elsewhere", 5000);
+    const owed = state.owing.get(p.client_ed25519_pk_hex);
+    if (owed) {
+      // A lost final voucher arrives again as the prior one, and pays before totals are compared.
+      const prior = p.prior_voucher;
+      const sameLease = !p.vault_lease || p.vault_lease.lease_id === owed.leaseId;
+      if (sameLease && prior?.cumulative_amount_stroops === owed.full) {
+        const held = vault.state.leases.find((l) => l.lease_id === owed.leaseId);
+        if (held && held.spent < owed.full) {
+          held.spent = owed.full;
+          held.tokens += owed.units;
+          held.offered = 0;
+        }
+        state.owing.delete(p.client_ed25519_pk_hex);
+      } else return unpaid(owed.stream_id, owed.amount);
+    }
+
     let lease;
     if (p.vault_lease) {
       try {
@@ -411,6 +582,19 @@ export async function launchTestServer() {
     }
     if (p.channel_id !== undefined && p.client_ed25519_pk_hex) {
       state.channelKeys.set(p.channel_id, p.client_ed25519_pk_hex);
+    }
+    let maxTokens = p.max_new_tokens;
+    if (chargesUsage) {
+      const price = p.price_per_token_stroops;
+      const remaining = lease
+        ? lease.meta.cap_stroops - lease.meta.prior_lease_amount_stroops
+        : p.deposit_stroops - p.expected_prior_channel_tokens * price;
+      const affordable = affordableTokens(relaySpec.usage_rates, p, price, remaining);
+      if (affordable < 1) {
+        if (lease) lease.lease.busy = false;
+        return refuse(lease ? "lease_exhausted" : "insufficient_deposit");
+      }
+      maxTokens = Math.min(maxTokens, affordable);
     }
     state.streams.push(p);
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
@@ -430,7 +614,15 @@ export async function launchTestServer() {
       price_per_token_stroops: p.price_per_token_stroops,
       simulate_fraud: isRelay ? false : p.simulate_fraud,
       voucher_cadence_tokens: Math.min(p.voucher_cadence_tokens, state.cadence),
-      max_new_tokens: p.max_new_tokens,
+      max_new_tokens: maxTokens,
+      ...(chargesUsage
+        ? {
+            usage_rates:
+              state.cheat === "meta"
+                ? { ...relaySpec.usage_rates, cache_read_stroops_per_1m: 1 }
+                : relaySpec.usage_rates,
+          }
+        : {}),
     };
     const emit = (event, data) =>
       res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
@@ -441,7 +633,7 @@ export async function launchTestServer() {
       turn_tokens = 0;
     const price = p.price_per_token_stroops;
     const limit = Math.min(
-      p.max_new_tokens,
+      maxTokens,
       lease ? lease.limit : p.deposit_stroops / price - prior,
     );
     if (lease) res.on("close", () => (lease.lease.busy = false));
@@ -451,7 +643,10 @@ export async function launchTestServer() {
       ...thinkTokens.map((t) => ({ token_text: t, in_think: true })),
       ...answerTokens.map((t) => ({ token_text: t, in_think: false })),
     ];
-    for (const { token_text, in_think } of streamItems.slice(0, limit)) {
+    const sending = streamItems.slice(0, limit);
+    const cut = state.cutLastPiece;
+    state.cutLastPiece = false;
+    for (const [index, { token_text, in_think }] of sending.entries()) {
       if (res.destroyed) return;
       if (state.stopped.has(stream_id)) break;
       if (turn_tokens === state.dropAfter) {
@@ -463,18 +658,26 @@ export async function launchTestServer() {
       else answer_text += token_text;
       turn_tokens++;
       const cumulative_tokens = prior + turn_tokens;
+      const billed = lease
+        ? lease.bill(price)
+        : { cumulative_tokens, cumulative_amount_stroops: cumulative_tokens * price };
+      // The relay has billed the lost piece: it left, and never arrived.
+      if (cut && index === sending.length - 1) break;
       emit("token", {
         stream_id,
         turn_tokens,
         token_text,
         in_think,
-        ...(lease
-          ? lease.bill(price)
-          : { cumulative_tokens, cumulative_amount_stroops: cumulative_tokens * price }),
+        ...billed,
         elapsed_ms: turn_tokens * 15,
       });
       if (state.delay) await delay(state.delay);
     }
+    while (state.inflate > turn_tokens) {
+      turn_tokens++;
+      lease?.bill(price);
+    }
+    if (state.rewrite) full_text = state.rewrite;
     const total = prior + turn_tokens;
     const layerCount = isRelay ? 0 : (activeModel.num_layers ?? 48);
     const layer_hashes = Array.from({ length: layerCount }, (_, i) => hash(String(i)));
@@ -518,9 +721,96 @@ export async function launchTestServer() {
         fraud_proof: { layer_idx: p.fraud_layer, row_idx: p.fraud_row },
       });
     }
+    const cheats = state.cheat === "verified" ? !isRelay : state.cheat === "unasked" && isRelay;
+    // Only a reply the provider finished by itself is charged.
+    if (cheats || (chargesUsage && !receipt.stopped)) {
+      addCharge(receipt, {
+        p,
+        lease,
+        rates: (chargesUsage ? relaySpec.usage_rates : null) ?? relaySpec?.usage_rates ?? USAGE_RATES,
+        price,
+        limit: maxTokens,
+        streamed: turn_tokens,
+        prior,
+      });
+    }
+    state.receipts.set(stream_id, receipt);
     if (lease) lease.lease.busy = false;
+    if (state.loseReceipt || cut) {
+      await new Promise((r) => setTimeout(r, 50));
+      return res.destroy();
+    }
     emit("receipt", receipt);
     res.end();
+  }
+
+  /** Puts a final charge on a finished reply, honest unless `state.cheat` says how not to be. */
+  function addCharge(receipt, { p, lease, rates, price, limit, streamed, prior }) {
+    const total = prior + streamed;
+    const streamedAmount = lease ? lease.lease.spent : total * price;
+    const hidden = state.usage.hidden_thinking_tokens;
+    const output = Math.min(streamed + hidden, limit);
+    const usage = {
+      ...state.usage,
+      output_tokens: output,
+      hidden_thinking_tokens: Math.min(hidden, output),
+    };
+    let used = rates;
+    let counted = limit;
+    if (state.cheat === "input") usage.input_tokens = 5_000_000;
+    if (state.cheat === "output") {
+      usage.output_tokens = counted = limit + 1000;
+      usage.hidden_thinking_tokens = usage.output_tokens - streamed;
+    }
+    if (state.cheat === "rates")
+      used = { ...rates, input_stroops_per_1m: rates.input_stroops_per_1m * 4 };
+    const room = lease
+      ? Math.floor((lease.meta.cap_stroops - streamedAmount) / price)
+      : Math.floor(p.deposit_stroops / price) - total;
+    // A dishonest host does not stop at what the deposit covers.
+    const honest = finalCharge(used, price, usage, counted, streamed, state.cheat ? 1e9 : room);
+    const units = honest.units + (state.cheat === "units" ? 50 : 0);
+    const amount = units * price;
+    const more = state.cheat === "totals" ? 25 * price : 0;
+    const full = streamedAmount + amount + more;
+    const tokens = (lease ? lease.lease.tokens : total) + units;
+    Object.assign(receipt, {
+      turn_amount_stroops: streamed * price + amount + more,
+      cumulative_amount_stroops: full,
+      tokens_streamed: tokens,
+      ...(lease
+        ? {
+            lease_cumulative_amount_stroops: full,
+            lease_cumulative_tokens: tokens,
+            lease_remaining_stroops: lease.meta.cap_stroops - full,
+          }
+        : { channel_cumulative_amount_stroops: full, channel_cumulative_tokens: tokens }),
+      final_charge: {
+        units,
+        amount_stroops: amount,
+        cost_stroops: honest.cost,
+        streamed_cumulative_tokens: lease ? lease.lease.tokens : total,
+        streamed_cumulative_amount_stroops: streamedAmount,
+        usage,
+        usage_rates: used,
+        long_prompt_applied: honest.long,
+      },
+    });
+    if (state.cheat === "stopped") Object.assign(receipt, { stopped: true, finish_reason: "stop" });
+    if (!units) return;
+    state.charges.set(receipt.stream_id, {
+      full,
+      streamed: streamedAmount,
+      key: p.client_ed25519_pk_hex,
+    });
+    state.owing.set(p.client_ed25519_pk_hex, {
+      stream_id: receipt.stream_id,
+      full,
+      amount,
+      units,
+      leaseId: lease?.lease.lease_id,
+    });
+    if (lease) lease.lease.offered = full - streamedAmount;
   }
   return {
     origin,

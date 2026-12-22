@@ -130,6 +130,8 @@ export function SettlementView({
         : state?.jobId != null
           ? 1
           : 0;
+  // A paid final charge is counted in token units, which are not tokens that anybody read.
+  const charged = !example && chat.current.turns.some((t) => !!t.charge?.units);
   const share = deposit > 0n ? Number(paid) / Number(deposit) : 0;
   const layers = example ? recorded.layers : channel?.model.numLayers || 48;
   const relay = !!channel?.unverifiedRelay;
@@ -212,8 +214,8 @@ export function SettlementView({
                   : refunded
                     ? `The contract found a mismatch${layer == null || row == null ? "" : ` at layer ${layer}, row ${row}`}. The provider received no payment.`
                     : fullySpent
-                      ? `Your ${state?.voucher.cumulativeTokens} tokens used the full deposit. There’s no remaining balance to return.`
-                      : `The provider was paid for ${state?.voucher.cumulativeTokens} tokens. The rest of your deposit went back to your wallet.`
+                      ? `Your ${charged ? "replies" : `${state?.voucher.cumulativeTokens} tokens`} used the full deposit. There’s no remaining balance to return.`
+                      : `The provider was paid ${charged ? `${money.meter(paid)} ${money.unit}, final charge included` : `for ${state?.voucher.cumulativeTokens} tokens`}. The rest of your deposit went back to your wallet.`
                 : paused
                   ? "Keep this tab open. Resume from the last confirmed step when you’re ready."
                   : chat.status}
@@ -424,7 +426,10 @@ export function SettlementView({
             <>
               <dl>
                 <Fact label="Closing voucher">
-                  #{state.voucher.voucherSeq} · {countOf(state.voucher.cumulativeTokens, "token")}
+                  #{state.voucher.voucherSeq} ·{" "}
+                  {charged
+                    ? `${money.meter(state.voucher.cumulativeAmountStroops)} ${money.unit}`
+                    : countOf(state.voucher.cumulativeTokens, "token")}
                 </Fact>
                 <Fact label="Last reply">
                   Reply {state.receipt.turn_index} · {state.receipt.layer_hashes.length} layer hashes

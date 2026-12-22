@@ -87,7 +87,9 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
       {turn.receipt
         ? turn.thinking
           ? "The model used the whole reply limit on thinking. Continue this reply, or raise the limit in Chat settings and ask again."
-          : "The model finished without writing anything. Regenerate the reply, or reword your message."
+          : turn.charge?.units
+            ? "No visible text. The receipt lists what the provider billed."
+            : "The model finished without writing anything. Regenerate the reply, or reword your message."
         : turn.thinking
           ? "The reply stopped while the model was still thinking."
           : "The reply stopped before the first word."}
@@ -280,6 +282,17 @@ function Conversation({
                         </div>
                       )}
                     </div>
+                    {turn.charge?.declined && (
+                      <div className="sc-tamper sc-declined" role="alert">
+                        <Icon name="attention" size={18} />
+                        <span>
+                          <strong>Final charge not paid</strong>
+                          <small>
+                            {turn.charge.declined} Starcast won’t pay this host again in this tab.
+                          </small>
+                        </span>
+                      </div>
+                    )}
                     {turn.receipt?.bait_and_switch_tampered && (
                       <div className={`sc-tamper${turn.dispute?.result ? " is-proven" : ""}`}>
                         <Icon name={turn.dispute?.result ? "returned" : "disputedRow"} size={18} />
@@ -454,7 +467,7 @@ function ChannelActions({
               ) : chat.current.syncPending ? (
                 "Sync pending"
               ) : missing ? (
-                `${chat.total} tokens metered`
+                `${spent} metered`
               ) : (
                 <>
                   <span className="sc-bar-spent">{spent} spent</span>

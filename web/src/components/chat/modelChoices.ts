@@ -7,9 +7,10 @@ import {
   isUnverifiedRelay,
   type ModelDescriptor,
 } from "../../config/models";
+import { chargeOffer } from "../../lib/finalCharge";
 import { providerRate } from "../../lib/mpp";
 import type { ChatController, ModelOption } from "../../lib/useChats";
-import type { MppInfoResponse, MppRelayModelInfo } from "../../types/soroban";
+import type { MppInfoResponse, MppRelayModelInfo, UsageRates } from "../../types/soroban";
 
 export type ChoiceStatus = "Ready" | "Checking…" | "Needs provider" | "No quote" | "Offline";
 
@@ -34,6 +35,8 @@ export interface ModelChoice {
   price: bigint | null;
   /** A published price to show while the built-in provider is away. It never enables a chat. */
   listPrice: bigint | null;
+  /** What a relay adds at the end of a reply for input and hidden thinking. Input is free without it. */
+  usageRates?: UsageRates;
   money: TokenMoney;
   selected: boolean;
   /** An open channel is locked to this model. */
@@ -173,6 +176,7 @@ function relayChoices(
       status: price ? "Ready" : "No quote",
       price,
       listPrice: null,
+      usageRates: price ? chargeOffer(info.final_charge, spec?.usage_rates, price).rates : undefined,
       money: selected ? source.money : option.money,
       selected,
       bound: selected && source.bound,

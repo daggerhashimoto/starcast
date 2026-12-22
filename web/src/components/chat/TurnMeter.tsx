@@ -182,11 +182,18 @@ export function TurnMeter({
         </span>
         <span className="sc-meter-note">
           {receipt
-            ? [cents, count].filter(Boolean).join(" · ")
+            ? turn.charge?.units
+              ? `${count} + final charge`
+              : [cents, count].filter(Boolean).join(" · ")
             : !tokens
-              ? "You pay as the words arrive"
+              ? // A relay may bill for input and hidden thinking once the reply ends. Say so before it does.
+                turn.open
+                ? "Input is added at the end"
+                : "You pay as the words arrive"
               : `${count} · ${
-                  signatures ? `signed ${signatures === 1 ? "once" : `${signatures} times`}` : `signing every ${cadence}`
+                  turn.open
+                    ? "input is added at the end"
+                    : signatures ? `signed ${signatures === 1 ? "once" : `${signatures} times`}` : `signing every ${cadence}`
                 }`}
         </span>
       </span>

@@ -7,8 +7,8 @@ import {
   hasNonDefaultContracts,
   truncateId,
 } from "../../config/contracts";
-import { PROOF, priceLabel } from "../../config/labels";
-import { parseDeposit, replyCap } from "../../lib/mppChat";
+import { PROOF, priceLabel, publishedRate } from "../../config/labels";
+import { parseDeposit } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
 import { DismissButton, Fact, Sheet } from "../Controls";
@@ -92,7 +92,9 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
 export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onReview: () => void }) {
   const change = chat.priceChange;
   if (!change) return null;
-  const limit = chat.current.settings.maxTokens;
+  const { tokens, cost } = chat.replyLimits(chat.current.settings.maxTokens, chat.deposit, {
+    rate: change.current,
+  });
   return (
     <Sheet title="The price changed" compact onClose={onClose}>
       <p>
@@ -113,11 +115,7 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
       </dl>
       <dl className="sc-lines">
         <Fact label="Model">{chat.activeModel.name}</Fact>
-        <Fact
-          label={`Maximum for ${replyCap(limit, change.current, chat.deposit) / change.current} tokens`}
-        >
-          {usdc(replyCap(limit, change.current, chat.deposit))} USDC
-        </Fact>
+        <Fact label={`Maximum for ${tokens} tokens`}>{usdc(cost)} USDC</Fact>
       </dl>
       <div className="sc-actions">
         <DismissButton className="sc-text-action">Cancel</DismissButton>
@@ -210,7 +208,7 @@ export function VaultReview({
   const { vault, price, deposit } = chat;
   const [trusted, setTrusted] = useState(false);
   const { settings, draft } = chat.current;
-  const cap = replyCap(settings.maxTokens, price, deposit);
+  const { cost: cap } = chat.replyLimits(settings.maxTokens, deposit);
   const tokens = price > 0n ? deposit / price : 0n;
   const custom = chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
   return (
@@ -251,6 +249,11 @@ export function VaultReview({
         <Fact label="This reply costs at most">
           <strong>{cap ? `${usdc(cap)} USDC` : "—"}</strong>
         </Fact>
+        {chat.usageRates && (
+          <Fact label="Input, added at the end">
+            {publishedRate(chat.usageRates.input_stroops_per_1m)} / 1M tokens
+          </Fact>
+        )}
         <div className="sc-fact">
           <dt>
             <span className="sr-only">Model </span>
@@ -282,13 +285,13 @@ export function VaultReview({
         )}
       </ReviewNotes>
       <TechnicalDetails open={custom || ownProvider(chat)}>
-        <Fact label="Price">{price ? priceLabel(price, chat.money) : chat.rateLabel}</Fact>
         <Fact label="Provider host">
           <code>{formatHostLabel(chat.activeWorkerUrl)}</code>
         </Fact>
         <Fact label="Payout">
           <code title={chat.payoutAddress}>{truncateId(chat.payoutAddress)}</code>
         </Fact>
+        <Fact label="Price">{price ? priceLabel(price, chat.money) : chat.rateLabel}</Fact>
       </TechnicalDetails>
       <div className="sc-actions">
         <span className="sc-desktop-only sc-row sc-small">
@@ -321,8 +324,7 @@ export function FirstMessage({
   const { settings, draft } = chat.current;
   const price = chat.price;
   const lock = amount(chat.deposit);
-  const cap = replyCap(settings.maxTokens, price, chat.deposit);
-  const tokens = price ? Number(cap / price) : 0;
+  const { cost: cap, tokens } = chat.replyLimits(settings.maxTokens, chat.deposit);
   const hostLabel = formatHostLabel(chat.activeWorkerUrl);
   const needsOverrideAck =
     chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
@@ -360,8 +362,11 @@ export function FirstMessage({
             <dd className="sc-plate-note">
               {price ? (
                 <>
-                  <span>{`${tokens} ${tokens === 1 ? "token" : "tokens"}`}</span> at{" "}
-                  {priceLabel(price, chat.money)} · Network fees extra
+                  <span>{`${tokens} ${tokens === 1n ? "token" : "tokens"}`}</span> at{" "}
+                  {priceLabel(price, chat.money)}
+                  {chat.usageRates &&
+                    `, plus your input at ${publishedRate(chat.usageRates.input_stroops_per_1m)} / 1M`}{" "}
+                  · Network fees extra
                 </>
               ) : (
                 "Waiting for a confirmed price."
@@ -380,7 +385,7 @@ export function FirstMessage({
             </button>
             {tokens > 0 && tokens < settings.maxTokens && (
               <p>
-                This deposit covers {tokens} of {settings.maxTokens} tokens.
+                This deposit covers {String(tokens)} of {settings.maxTokens} tokens.
               </p>
             )}
             {cap === 0n && price > 0n && (

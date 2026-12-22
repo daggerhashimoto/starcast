@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isValidEndpointUrl, stellarExpertAccountUrl, truncateId } from "../../config/contracts";
-import { PROOF, perMillion, priceLabel } from "../../config/labels";
+import { PROOF, priceLabel, publishedRate } from "../../config/labels";
 import { providerRate } from "../../lib/mpp";
 import { describeGatewayInfo, normalizeWorkerUrl } from "../../config/models";
 import { CopyButton, DismissButton, Notice } from "../Controls";
@@ -151,7 +151,11 @@ export function ModelPanel({ chat, nav, mppProbe, reprobe, wallet }: PanelProps)
         </div>
         <p>
           {shown.price && shown.money.isPayment && (
-            <>You pay for output tokens only. Input is {perMillion(0n)}. </>
+            <>
+              {shown.usageRates
+                ? `You pay for output as it arrives. Input, at ${publishedRate(shown.usageRates.input_stroops_per_1m)} / 1M tokens, and hidden thinking are added at the end. `
+                : `You pay for output tokens only. Input is ${publishedRate(0)}. `}
+            </>
           )}
           <strong className={disputable ? "sc-mint" : undefined}>
             {PROOF[disputable ? "OpmlVerified" : "UnverifiedRelay"].label}.

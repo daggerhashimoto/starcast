@@ -177,7 +177,7 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
         )}
         <Fact label="Price">{priceLabel(chat.price, chat.money)}</Fact>
         <Fact label="Conversation">
-          {turns.length} replies · {chat.total} tokens
+          {turns.length} replies · {turns.reduce((n, t) => n + t.tokens, 0)} tokens
         </Fact>
         {!chat.closed && (
           <Fact label="Available tokens">
@@ -348,7 +348,11 @@ export function SettleSheet({ chat, nav, wallet }: PanelProps) {
       <p>
         {chat.tampered
           ? `Challenge the mismatch on reply ${chat.tampered.turn_index}. If a contract on Stellar proves it, you recover the full deposit.`
-          : `This ends the chat and pays the provider for ${settleTokens} tokens.`}{" "}
+          : `This ends the chat and pays the provider ${
+              chat.current.turns.some((t) => !!t.charge?.units)
+                ? "for every reply, final charges included"
+                : `for ${settleTokens} tokens`
+            }.`}{" "}
         Keep this tab open until settlement finishes.
       </p>
       <dl className="sc-lines">

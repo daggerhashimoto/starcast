@@ -1,6 +1,5 @@
 import { useEffect, useId, useState } from "react";
 import { PROOF } from "../../config/labels";
-import { replyCap } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { buildDefaultSystemPrompt, type SystemPromptMode } from "../../lib/systemPrompt";
 import { DismissButton, Notice, Sheet } from "../Controls";
@@ -247,7 +246,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
                   (chat.price ? (
                     <strong>
                       Up to{" "}
-                      {chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))}{" "}
+                      {chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)}{" "}
                       {chat.money.unit}
                     </strong>
                   ) : (

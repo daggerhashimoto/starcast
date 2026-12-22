@@ -1,6 +1,6 @@
 import { memo, useCallback, useId, useRef, type CSSProperties } from "react";
 import { amount, formatUsdcUnits } from "../../config/contracts";
-import { perMillion } from "../../config/labels";
+import { perMillion, publishedRate } from "../../config/labels";
 import type { ChatController } from "../../lib/useChats";
 import { Icon } from "../Icon";
 import {
@@ -27,7 +27,7 @@ import type { Navigation } from "./navigation";
 // Rates are in USDC units (1e-7 USDC per token), so a price per 1M tokens needs no conversion.
 const MILLION = 1_000_000n;
 
-/** The most output a budget can pay for. The app charges for generated tokens only. */
+/** The most output a budget can pay for, before any input that a relay charges for. */
 function outputTokens(budget: bigint, rate: bigint) {
   const tokens = budget / rate;
   return `${tokens.toLocaleString("en-US")} ${tokens === 1n ? "output token" : "output tokens"}`;
@@ -43,7 +43,7 @@ interface CardProps {
 
 /** One of a few models, with everything there is to know about its price. */
 const RateCard = memo(function RateCard({ choice, scale, budget, disabled, onPick }: CardProps) {
-  const { model, selected, status } = choice;
+  const { model, selected, status, usageRates } = choice;
   // Another token has no USDC price for the next chat.
   const rate = choice.money.isPayment ? (choice.price ?? choice.listPrice) : null;
   return (
@@ -67,7 +67,7 @@ const RateCard = memo(function RateCard({ choice, scale, budget, disabled, onPic
         <>
           <span className="sc-rates">
             <span>
-              Input <b>{perMillion(0n)}</b>
+              Input <b>{publishedRate(usageRates?.input_stroops_per_1m ?? 0)}</b>
             </span>{" "}
             <span>
               Output <b>{perMillion(rate)}</b>
@@ -77,7 +77,7 @@ const RateCard = memo(function RateCard({ choice, scale, budget, disabled, onPic
               {/* Never treat a missing cache capability as a free or discounted one. */}
               <b>
                 {choice.cached ? (
-                  perMillion(0n)
+                  publishedRate(usageRates?.cache_read_stroops_per_1m ?? 0)
                 ) : (
                   <>
                     <span aria-hidden="true">None</span>
@@ -91,7 +91,8 @@ const RateCard = memo(function RateCard({ choice, scale, budget, disabled, onPic
           <span className="sc-rate-details">
             <span>{formatUsdcUnits(rate * MILLION)} USDC / 1M</span>{" "}
             <span>
-              {amount(budget)} USDC buys <b>{outputTokens(budget, rate)}</b>
+              {amount(budget)} USDC buys {usageRates && "up to "}
+              <b>{outputTokens(budget, rate)}</b>
             </span>
           </span>
         </>
@@ -223,7 +224,8 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
                   {amount(budget)} USDC buys up to{" "}
                   <strong>{outputTokens(budget, active.price)}</strong>
                   <small>
-                    Output {choicePrice(active)} · Input {perMillion(0n)}
+                    Output {choicePrice(active)} · Input{" "}
+                    {publishedRate(active.usageRates?.input_stroops_per_1m ?? 0)}
                   </small>
                 </>
               ) : (

@@ -4,7 +4,6 @@ import { DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
 import { priceLabel } from "../../config/labels";
 import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
-import { replyCap } from "../../lib/mppChat";
 import { Sheet } from "../Controls";
 import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
 import { ModelDropdown } from "./ModelDropdown";
@@ -194,7 +193,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   }
   const needsFunds = chat.remaining < chat.price;
   // Answer "what will this cost?" while the message is being written.
-  const most = draft.trim() ? replyCap(settings.maxTokens, chat.price, chat.remaining) : 0n;
+  const most = draft.trim() ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
   const mostLabel = most > 0n && (
     <span className="is-cost">
       At most{" "}
@@ -438,7 +437,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               </button>
             </div>
           </div>
-        ) : retry && channel ? (
+        ) : retry && channel && !chat.current.chargeError ? (
           <div className="sc-recovery" role="alert">
             <strong>
               <Icon name="attention" size={16} />
@@ -454,7 +453,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             </button>
           </div>
         ) : (
-          !missing && <ChatError chat={chat} nav={nav} />
+          (!missing || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
         )}
         {!!chat.findings.length && (
           <button

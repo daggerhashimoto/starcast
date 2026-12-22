@@ -192,6 +192,8 @@ function snapshot(chat: Conversation): Snapshot {
       ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
       isThinking: false,
       receipt: t.receipt && receipt(t.receipt),
+      // A later receipt is checked against the text that arrived. Without it, nothing is signed.
+      ...(t.open && protectedText(t.open.text) ? { open: undefined } : {}),
     })),
     transactions: chat.transactions,
     activityStart: chat.activityStart,

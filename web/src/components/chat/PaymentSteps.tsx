@@ -16,11 +16,14 @@ export function PaymentSteps({
   vouchers,
   money,
   from,
+  charged,
 }: {
   vouchers: MppSignedVoucher[];
   money: TokenMoney;
   /** Tokens that were already paid for before the first of these signatures. */
   from: number;
+  /** A final charge is in these totals, so they count more than the tokens that arrived. */
+  charged: boolean;
 }) {
   const id = useId();
   const [hover, setHover] = useState<number>();
@@ -31,6 +34,11 @@ export function PaymentSteps({
   const index = Math.min(hover ?? kept ?? last, last);
   const now = steps[index];
   const span = Math.max(1, steps[last].cumulativeTokens - from);
+  const covers = !charged
+    ? `after ${countOf(now.cumulativeTokens, "token")}`
+    : now.paysCharge
+      ? "with the final charge"
+      : "";
   const pitch = (WIDTH - HEIGHT * LEAN) / steps.length;
   return (
     <figure className="sc-steps-paid">
@@ -38,7 +46,7 @@ export function PaymentSteps({
         <strong>
           {money.meter(now.cumulativeAmountStroops)} <small>{money.unit}</small>
         </strong>
-        <span className="sc-small">after {countOf(now.cumulativeTokens, "token")}</span>
+        <span className="sc-small">{covers}</span>
       </div>
       <div className={vouchers.length > 1 ? "sc-steps-view" : "sc-steps-view is-single"}>
         <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" aria-hidden="true">
@@ -71,14 +79,14 @@ export function PaymentSteps({
             width={100 - (HEIGHT * LEAN * 50) / WIDTH}
             value={index}
             label="Signature"
-            text={`${now.voucherSeq}, ${countOf(now.cumulativeTokens, "token")}, ${money.meter(now.cumulativeAmountStroops)} ${money.unit}`}
+            text={[now.voucherSeq, covers, `${money.meter(now.cumulativeAmountStroops)} ${money.unit}`].filter(Boolean).join(", ")}
             onHover={setHover}
             onPick={setKept}
           />
         )}
       </div>
       <figcaption className="sc-split sc-caption">
-        <span>{from ? `${countOf(from, "token")} before` : "Start"}</span>
+        <span>{!from ? "Start" : charged ? "Earlier replies" : `${countOf(from, "token")} before`}</span>
         <span>{every > 1 ? `1 in ${every} signatures shown` : `Signature #${now.voucherSeq}`}</span>
       </figcaption>
     </figure>

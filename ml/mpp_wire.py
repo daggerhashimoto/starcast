@@ -1842,6 +1842,7 @@ class VaultLeaseSession:
     stream_ids: List[str] = field(default_factory=list)
     active_stream_id: Optional[str] = None
     frozen: bool = False
+    offered_amount: int = 0  # a relay's final charge that the client has neither paid nor declined
 
     channel_id = None  # not a dataclass field: marks the session as vault-funded
 
@@ -1855,14 +1856,15 @@ class VaultLeaseSession:
 
     @property
     def remaining_stroops(self) -> int:
-        return self.lease.cap_stroops - self.cumulative_amount_delivered
+        return self.lease.cap_stroops - self.cumulative_amount_delivered - self.offered_amount
 
     def status_fields(self) -> Dict[str, Any]:
         """Headroom hints sent with every `voucher_ack` and `receipt`."""
         return {
             "lease_remaining_stroops": self.remaining_stroops,
             "lease_renew_suggested": (
-                self.cumulative_amount_delivered * 100 >= self.lease.cap_stroops * LEASE_RENEW_PERCENT
+                (self.lease.cap_stroops - self.remaining_stroops) * 100
+                >= self.lease.cap_stroops * LEASE_RENEW_PERCENT
             ),
         }
 
@@ -2041,6 +2043,7 @@ class VaultLeaseGate:
         return session
 
     def begin_turn(self, session: VaultLeaseSession) -> None:
+        session.offered_amount = 0
         if session.key not in self.leases:
             self._store(session)
 
@@ -2122,7 +2125,12 @@ class VaultLeaseGate:
         amount = req.cumulative_amount_stroops
         if amount > session.lease.cap_stroops:
             raise reject("cumulative_amount_stroops exceeds the lease cap")
-        if amount > session.cumulative_amount_delivered:
+        is_final = trace_root != _ZERO_HASH_32 or response_hash != _ZERO_HASH_32
+        # Only relays offer a final charge. A release fixed the lease's total, so a charge that was
+        # declined before it can no longer be paid.
+        charge = getattr(state, "final_charge_units", 0) * state.price_per_token_stroops
+        payable = charge if is_final and (session.offered_amount or not session.frozen) else 0
+        if amount > session.cumulative_amount_delivered + payable:
             raise reject("Voucher exceeds delivered spend")
         turn_tokens, remainder = divmod(amount - state.prior_amount, state.price_per_token_stroops)
         if amount == 0 or turn_tokens < 0 or remainder:
@@ -2131,7 +2139,6 @@ class VaultLeaseGate:
         if req.cumulative_tokens is not None and req.cumulative_tokens != tokens:
             raise reject("cumulative_tokens does not match cumulative_amount_stroops")
 
-        is_final = trace_root != _ZERO_HASH_32 or response_hash != _ZERO_HASH_32
         if is_final:
             if state.receipt is None:
                 raise reject("Final settlement voucher submitted before turn receipt is ready")
@@ -2139,7 +2146,9 @@ class VaultLeaseGate:
                 raise reject("Final voucher trace_root_hex does not match turn receipt")
             if response_hash.hex() != state.receipt["response_hash"]:
                 raise reject("Final voucher response_hash_hex does not match turn receipt")
-            if amount != state.receipt["cumulative_amount_stroops"]:
+            full_amount = state.receipt["cumulative_amount_stroops"]
+            declined_amount = (state.receipt.get("final_charge") or {}).get("streamed_cumulative_amount_stroops")
+            if amount not in (full_amount, declined_amount):
                 raise reject("Final voucher cumulative_amount_stroops does not match turn receipt")
 
         self._verify_voucher_sig(session, req, trace_root, response_hash, sig)
@@ -2147,6 +2156,12 @@ class VaultLeaseGate:
             raise reject("Non-monotonic voucher_seq")
         if amount < session.last_voucher_amount:
             raise reject("Cumulative amount must be non-decreasing")
+        if is_final and charge:
+            session.offered_amount = 0
+            if amount == full_amount:
+                session.cumulative_tokens_delivered += state.final_charge_units
+                session.cumulative_amount_delivered += charge
+                state.final_charge_units = 0
 
         ack = {
             "stream_id": req.stream_id,
@@ -2242,7 +2257,8 @@ class VaultLeaseGate:
     ) -> Tuple[VaultLeaseSession, Dict[str, Any]]:
         """Freeze the lease and sign `STARCAST_VLT_RL1` for the spend delivered so far. Idempotent.
 
-        Signing delivered rather than vouchered spend leaves room for the last turn's final voucher.
+        Signing delivered rather than vouchered spend leaves room for the last turn's final voucher,
+        and so does counting a final charge that is still on offer.
         """
         seed = self._release_seed()
         sessions = self._sessions(req.vault_id, req.lease_id)
@@ -2257,7 +2273,7 @@ class VaultLeaseGate:
             raise VaultError(404, "lease_not_found", "This gateway has not served this lease.")
         session.frozen = True
         provider = session.lease.provider
-        final_amount = session.cumulative_amount_delivered
+        final_amount = session.cumulative_amount_delivered + session.offered_amount
         signature = sign_vault_release(
             seed,
             **self._domain(),
