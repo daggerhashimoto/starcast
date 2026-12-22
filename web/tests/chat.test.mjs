@@ -2578,6 +2578,7 @@ test("v2 voucher negotiation verifies 184B Ed25519 signatures and rejects mismat
   assert.equal(server.state.vouchers.at(-1).voucher_version, 2);
 
   await inspectChannel(page);
+  await dialog(page).getByText("Technical details", { exact: true }).click();
   await dialog(page).getByText("Version 2", { exact: true }).waitFor();
   await dialog(page).getByText("Can be disputed", { exact: true }).waitFor();
   await button(dialog(page), "Signed vouchers").click();
