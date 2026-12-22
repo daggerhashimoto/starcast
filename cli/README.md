@@ -134,7 +134,8 @@ Command-line flags are visible to other users in the process list. Use `STARCAST
 - Channels last about 24 hours (`--ttl-ledgers`, about 5 seconds each). Shortly before expiry the proxy stops spending and asks you to close.
 - When a reply is cut off, the proxy settles on the gateway's token count if the difference could have been in transit (up to two voucher intervals, at least 16 tokens, shared by all cut-off replies until one completes). A request the gateway rejected adds nothing. Otherwise it stops and waits for `POST /v1/mpp/reconcile`.
 - If the gateway restarted and forgot the channel, the proxy continues from the last reply that both sides confirmed. If it had already signed for part of a later reply, that channel can only be closed.
-- A provider that sends nothing for 90 seconds is given up on (`--stream-timeout`).
+- A provider that sends nothing for 90 seconds is given up on (`--stream-timeout`). Keep it at 45 or more for relays with a final charge: they can take that long to answer while they bill a reply that was stopped.
+- `Ctrl+C` gives a running reply 5 more seconds, then stops it and waits for what it costs. A relay with a final charge can take 45 seconds to say, and closing a channel whose relay has stopped answering can take over two minutes. A second `Ctrl+C` quits at once.
 
 Management endpoints on the same local port:
 

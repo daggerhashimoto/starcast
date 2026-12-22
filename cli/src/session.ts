@@ -28,6 +28,7 @@ import {
 import {
   MppStreamRejectedError,
   MppVoucherRejectedError,
+  RELAY_BILL_TIMEOUT_MS,
   assertHostPaymentToken,
   fetchMppChannelStatus,
   fetchMppDisputeBundle,
@@ -133,8 +134,11 @@ import {
 
 export { VoucherIntegrityError };
 
+/** Longest wait for the receipt of a stopped reply that ends without a bill. */
 export const CANCEL_RECEIPT_DRAIN_TIMEOUT_MS = 15_000;
 export const FAILED_STREAM_VOUCHER_DRAIN_MS = 2_000;
+/** Says why the next reply, or shutting down, can take a while after a stop. */
+export const STOPPED_REPLY_NOTE = `[charge] Reply stopped. Waiting up to ${RELAY_BILL_TIMEOUT_MS / 1000} seconds for the relay's bill for its input and thinking.`;
 
 /** ~24h at 5s per ledger: long enough for a working day behind one proxy. */
 export const PROXY_TTL_LEDGERS = 17_280;
@@ -3043,20 +3047,20 @@ export class MppChannelSession {
   /**
    * Settle a stream that broke off before its receipt by agreeing on the delivered count with the
    * gateway. Tokens still in transit when the connection dropped are accepted up to two voucher
-   * intervals; a larger gap needs the user's explicit consent via `reconcileUsage`.
+   * intervals; a larger gap needs the user's explicit consent via `reconcileUsage`. A relay counts
+   * a reply with a final charge as active until it has billed it, which `billWaitMs` allows for.
    */
-  private async reconcileInterruptedTurn(): Promise<void> {
+  private async reconcileInterruptedTurn(billWaitMs = RELAY_BILL_TIMEOUT_MS): Promise<void> {
     const cut = this.interruptedTurn;
     if (!cut || this.channelId === null) return;
     const readGateway = () =>
       fetchMppChannelStatus(this.providerUrl, this.channelId!, this.clientKeypair);
     let gw = await readGateway();
-    if (gw.active_stream && cut.streamId) {
-      await stopMppStream(this.providerUrl, cut.streamId);
-      for (let i = 0; i < 20 && gw.active_stream; i++) {
-        await new Promise((r) => setTimeout(r, 250));
-        gw = await readGateway();
-      }
+    if (gw.active_stream && cut.streamId) await stopMppStream(this.providerUrl, cut.streamId);
+    const deadline = AbortSignal.timeout(this.openCharge ? billWaitMs : 5_000);
+    while (gw.active_stream && !deadline.aborted) {
+      await new Promise((r) => setTimeout(r, 250));
+      gw = await readGateway();
     }
     if (gw.active_stream) {
       throw new Error("The gateway is still streaming the interrupted turn; retry shortly.");
@@ -3640,11 +3644,12 @@ export class MppChannelSession {
       if (activeStreamId) {
         stopSent = true;
         void stopMppStream(this.providerUrl, activeStreamId).catch(() => undefined);
+        if (usageRates && clientAborted) this.log(STOPPED_REPLY_NOTE);
       }
       if (!drainTimer) {
         drainTimer = setTimeout(() => {
           upstreamAbort.abort();
-        }, CANCEL_RECEIPT_DRAIN_TIMEOUT_MS);
+        }, usageRates ? RELAY_BILL_TIMEOUT_MS : CANCEL_RECEIPT_DRAIN_TIMEOUT_MS);
         drainTimer.unref?.();
       }
     };
@@ -4242,7 +4247,7 @@ export class MppChannelSession {
       this.desyncedReason = `Stream broke off after ${observedTurnTokens} tokens without a final receipt; waiting to agree on usage with the gateway.`;
       this.persistChannelCheckpointBestEffort();
       try {
-        await this.reconcileInterruptedTurn();
+        await this.reconcileInterruptedTurn(5_000);
       } catch {
         // Retried before the next chat or close.
       }

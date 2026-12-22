@@ -920,8 +920,6 @@ export class StreamTurnValidator {
     if (!this.opts.isUnverifiedRelay) return decline("a verified host may not add a final charge");
     if (!agreed) return decline("this request did not agree to a final charge");
     if (!isWellFormedCharge(charge)) return decline("it is malformed");
-    // "For a stopped reply the buyer pays for what arrived", whatever the receipt asks.
-    if (receipt.stopped && charge.units > 0) return decline("the reply was stopped");
     if (!isDeepStrictEqual(charge.usage_rates, agreed.usageRates)) {
       return decline("it is priced at rates that were not agreed to");
     }

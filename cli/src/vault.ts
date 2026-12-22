@@ -27,6 +27,7 @@ import {
   MppStreamRejectedError,
   MppVoucherRejectedError,
   PROVIDER_REQUEST_TIMEOUT_MS,
+  RELAY_BILL_TIMEOUT_MS,
   assertHostPaymentToken,
   fetchMppInfo,
   fetchProviderNoRedirect,
@@ -61,6 +62,7 @@ import {
   CANCEL_RECEIPT_DRAIN_TIMEOUT_MS,
   ContextLengthExceededError,
   FAILED_STREAM_VOUCHER_DRAIN_MS,
+  STOPPED_REPLY_NOTE,
   advertisedToolSupport,
   assertPromptIsPrivate,
   describeUsageRates,
@@ -131,6 +133,7 @@ const FASTEST_LEDGER_MS = 4_000;
  */
 const MAX_WASTED_LEASES_PER_HOST = 3;
 const COORDINATOR_RETRY_PAUSE_MS = 2_000;
+const LEASE_BUSY_RETRY_PAUSE_MS = 1_000;
 
 /** Refusals that say "this lease cannot pay for the turn", which a new lease fixes. */
 const REPLACE_LEASE_CODES = new Set([
@@ -1368,18 +1371,28 @@ export class MppVaultSession {
   /** Have the host sign off on what was spent, and give the rest back to the vault. */
   private async releaseLease(lease: ActiveLeaseState): Promise<void> {
     if (lease.freed) return;
-    const o = await signedVaultRequest(
-      lease.providerUrl,
-      this.clientKeypair,
-      "POST",
-      "/api/mpp/lease/release",
-      {
-        vault_id: jsonInt(this.requireVault().vaultId, "vault_id"),
-        lease_id: jsonInt(lease.leaseId, "lease_id"),
-        client_ed25519_pk_hex: keypairRawPublicKeyHex(this.clientKeypair),
-        vault_lease: this.ticketOf(lease),
-      },
-    );
+    const deadline = AbortSignal.timeout(RELAY_BILL_TIMEOUT_MS);
+    let o: JsonObject | null = null;
+    while (!o) {
+      try {
+        o = await signedVaultRequest(
+          lease.providerUrl,
+          this.clientKeypair,
+          "POST",
+          "/api/mpp/lease/release",
+          {
+            vault_id: jsonInt(this.requireVault().vaultId, "vault_id"),
+            lease_id: jsonInt(lease.leaseId, "lease_id"),
+            client_ed25519_pk_hex: keypairRawPublicKeyHex(this.clientKeypair),
+            vault_lease: this.ticketOf(lease),
+          },
+        );
+      } catch (err) {
+        // A relay refuses while it is still billing a reply that was stopped or dropped.
+        if (!(err instanceof VaultError) || err.code !== "lease_busy" || deadline.aborted) throw err;
+        await new Promise((resolve) => setTimeout(resolve, LEASE_BUSY_RETRY_PAUSE_MS));
+      }
+    }
     const release: VaultLeaseRelease = {
       vaultId: readInt(o, "vault_id"),
       provider: readString(o, "provider"),
@@ -1449,7 +1462,7 @@ export class MppVaultSession {
     return this.onLanes([route.host.url], () => this.executeTurn(route, req, callbacks));
   }
 
-  /** End running replies early. What was delivered is still paid for. */
+  /** End running replies early. What they cost up to then, final charge included, is still paid. */
   cancelActiveTurns(): void {
     for (const cancel of this.cancelTurns) cancel();
   }
@@ -1498,6 +1511,10 @@ export class MppVaultSession {
     for (;;) {
       const reserve = inputReserve(terms.price, terms.usageRates, sentBytes);
       const lease = await this.leaseFor(host, reserve, maxTokens);
+      // An earlier reply may have been billed and paid first, which takes a while: start none for a
+      // caller who has left by now, or while closing.
+      if (req.signal?.aborted) throw new Error("Request aborted before streaming started.");
+      this.assertUsable();
       try {
         return await this.streamOnLease(route, lease, { ...terms, reserve, sentBytes }, maxTokens, req, callbacks);
       } catch (err) {
@@ -1630,8 +1647,10 @@ export class MppVaultSession {
       if (state.streamId && !stopSent) {
         stopSent = true;
         void stopMppStream(host.url, state.streamId).catch(() => undefined);
+        if (usageRates && state.aborted) this.log(STOPPED_REPLY_NOTE);
       }
-      drainTimer ??= setTimeout(() => upstreamAbort.abort(), CANCEL_RECEIPT_DRAIN_TIMEOUT_MS).unref();
+      const waitMs = usageRates ? RELAY_BILL_TIMEOUT_MS : CANCEL_RECEIPT_DRAIN_TIMEOUT_MS;
+      drainTimer ??= setTimeout(() => upstreamAbort.abort(), waitMs).unref();
     };
     const onAbort = () => {
       state.aborted = true;

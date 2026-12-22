@@ -16,6 +16,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
   Account,
   Address,
@@ -47,6 +49,8 @@ import {
   fetchMppChannelStatus,
   fetchMppDisputeBundle,
   fetchMppInfo,
+  fetchMppReceipt,
+  fetchProviderNoRedirect,
   probeMpp402,
   requireMidLayerProof,
   sentInputBytes,
@@ -72,7 +76,9 @@ import {
   PrivacyGuardError,
   TopUpSyncError,
   VoucherIntegrityError,
+  type SessionTurnCallbacks,
   type SessionTurnRequest,
+  type SessionTurnResult,
 } from "./session.js";
 import {
   MAX_SENDS,
@@ -15051,7 +15057,8 @@ function testFinalChargeVectors(): void {
   }
 }
 
-function testFinalChargeValidator(): void {
+/** A stopped reply owes its charge like any other, and no check is any looser for it. */
+function testFinalChargeValidator(stopped: boolean): void {
   const rates: MppUsageRates = {
     input_stroops_per_1m: 22_000_000,
     cache_read_stroops_per_1m: 1_100_000,
@@ -15098,6 +15105,7 @@ function testFinalChargeValidator(): void {
       weights_root: weightsRoot,
       response_hash: computeCanonicalResponseHash(words.join(""), []),
       trace_root: "dd".repeat(32),
+      stopped,
       turn_tokens: 2,
       turn_amount_stroops: 330_330,
       tokens_streamed: 3008,
@@ -15122,7 +15130,7 @@ function testFinalChargeValidator(): void {
       },
     };
     change(receipt);
-    return validator.validateReceipt(receipt, "s1", { replyLimit });
+    return validator.validateReceipt(receipt, "s1", { replyLimit, clientAborted: stopped });
   };
 
   const honest = run();
@@ -15166,21 +15174,20 @@ function testFinalChargeValidator(): void {
   declined(/malformed/, (r) => (r.final_charge.units = -1));
   declined(/malformed/, (r) => delete r.final_charge.usage);
   declined(/malformed/, (r) => (r.final_charge = 7));
-  declined(/reply was stopped/, (r) => (r.stopped = true));
 
   // Fewer units than are owed, or none, are paid as asked.
   const less = run((r) => addUnits(r, -3001));
   assert.ok(less.finalCharge?.pay);
   assert.deepEqual(voucherTotals(less).cumAmount, 770n);
 
-  const stoppedWithNothingExtra = run((r) => {
-    addUnits(r, -3001);
-    r.stopped = true;
-  });
-  assert.ok(stoppedWithNothingExtra.finalCharge?.pay);
-
   // Without a charge the totals are held to what was streamed, as before.
   assert.throws(() => run((r) => delete r.final_charge), /does not match expected/);
+  const uncharged = run((r) => {
+    addUnits(r, -3001);
+    delete r.final_charge;
+  });
+  assert.equal(uncharged.finalCharge, undefined);
+  assert.deepEqual(voucherTotals(uncharged), { cumTokens: 7n, cumAmount: 770n });
   // A wrong streamed part still throws, charge or not.
   assert.throws(() => run((r) => (r.turn_tokens = 3)), /turn_tokens/);
   assert.throws(() => run((r) => (r.response_hash = "ee".repeat(32))), /response_hash/);
@@ -15230,8 +15237,11 @@ async function startRelayTap(target: string) {
   const state = {
     info: null as ((info: any) => void) | null,
     receipt: null as ((receipt: any) => void) | null,
-    /** `drop` cuts the connection where the receipt would be; `end` closes the stream there. */
-    cut: null as "drop" | "end" | null,
+    /**
+     * `drop` cuts the connection where the receipt would be; `end` closes the stream there. `leave`
+     * cuts it at once and on both sides, so the relay sees its reader go.
+     */
+    cut: null as "drop" | "end" | "leave" | null,
     /** Forward only this many pieces, then cut the stream as `cut` says. */
     keep: null as number | null,
     /** Let the relay finish the next reply, and lose all of it: not even `meta` arrives. */
@@ -15239,6 +15249,8 @@ async function startRelayTap(target: string) {
     /** Send the next request to the relay twice, and pass on only the second answer. */
     resend: false,
     noReceiptLookup: false,
+    /** Say that the channel's last reply is still being streamed. */
+    staysActive: false,
     /** Change receipts that are fetched afterwards. */
     lookup: null as ((receipt: any) => void) | null,
     /** Fail this many final vouchers before they reach the relay. */
@@ -15274,8 +15286,10 @@ async function startRelayTap(target: string) {
       Object.entries(req.headers).filter(([k]) => /^(content-type|accept|authorization|x-.*)$/.test(k)),
     ) as Record<string, string>;
     record.headers = headers;
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
     const forward = () =>
-      fetch(`${target}${record.path}`, { method: req.method, headers, ...(raw ? { body: raw } : {}) });
+      fetch(`${target}${record.path}`, { method: req.method, headers, signal: gone.signal, ...(raw ? { body: raw } : {}) });
     if (paid && state.resend) {
       state.resend = false;
       const frame = (await (await forward()).text()).split("\n\n").find((f) => f.startsWith("event: receipt"))!;
@@ -15295,6 +15309,9 @@ async function startRelayTap(target: string) {
         const receipt = JSON.parse(text);
         state.lookup(receipt);
         return answer(upstream.status, receipt);
+      }
+      if (record.path.startsWith("/api/mpp/channel/") && state.staysActive) {
+        return answer(upstream.status, { ...JSON.parse(text), active_stream: true });
       }
       res.writeHead(upstream.status, { "Content-Type": type || "application/json" });
       return void res.end(text);
@@ -15328,6 +15345,7 @@ async function startRelayTap(target: string) {
           frame = `event: receipt\ndata: ${JSON.stringify(receipt)}\n\n`;
           cut = state.cut;
         }
+        if (cut === "leave") return void req.socket.destroy();
         if (!cut) res.write(frame);
       }
     }
@@ -15629,9 +15647,9 @@ const inflatePieces = (extra: number) => (receipt: any) => {
 };
 
 /** Lose the stream after `keep` pieces; the rest, and the receipt, never arrive. */
-const loseAfter = (tap: RelayTap, keep: number | null) => {
+const loseAfter = (tap: RelayTap, keep: number | null, cut: "drop" | "leave" = "drop") => {
   tap.state.keep = keep;
-  tap.state.cut = keep === null ? null : "drop";
+  tap.state.cut = keep === null ? null : cut;
 };
 
 const weatherChat = () =>
@@ -15801,6 +15819,7 @@ async function testChargeOwedOnChannel(): Promise<void> {
 /** A relay channel with a saved checkpoint, so that another session can resume it. */
 async function withSavedChannel(
   test: (tap: RelayTap, open: (resume?: bigint) => Promise<MppChannelSession>) => Promise<void>,
+  env: Record<string, string> = {},
 ): Promise<void> {
   const proto = StellarMppClient.prototype;
   const { openRelayChannel, getChannel } = proto;
@@ -15810,7 +15829,7 @@ async function withSavedChannel(
   proto.openRelayChannel = async () => ({ channelId, txHash: "sim-open-charge", ledger: 100 });
   proto.getChannel = async () => ({ ...record! });
   try {
-    await withChargingRelay({}, async (tap) => {
+    await withChargingRelay(env, async (tap) => {
       await test(tap, async (resume) => {
         const { session } = await openCharged(tap, {
           walletSecret,
@@ -15851,12 +15870,13 @@ async function withSavedChannel(
   }
 }
 
+/** As when the process ends: only what is on disk is left. */
+const stopProcess = (session: MppChannelSession) =>
+  (session as unknown as { releaseChannelOwnership: () => void }).releaseChannelOwnership();
+
 async function testChargeOwedAfterRestartOnChannel(): Promise<void> {
   const ownerKey = (session: MppChannelSession) =>
     (session as unknown as { channelOwnerKey: (id: bigint) => string }).channelOwnerKey(BigInt(session.getStatusSnapshot().channel_id!));
-  /** As when the process ends: only what is on disk is left. */
-  const stopProcess = (session: MppChannelSession) =>
-    (session as unknown as { releaseChannelOwnership: () => void }).releaseChannelOwnership();
 
   for (const killedMidTurn of [false, true]) {
     await withSavedChannel(async (tap, open) => {
@@ -16352,11 +16372,298 @@ async function testVaultExitPaysOwedCharge(): Promise<void> {
   });
 }
 
+/** One piece every 120 ms: a reply that ends early after 2 of its 22 pieces is billed 2.4 seconds later. */
+const SLOW_RELAY = { MPP_MOCK_TOKEN_DELAY_MS: "120" };
+
+/**
+ * Run `task` with the client's waits of 5 seconds or more cut to a tenth. The 45 seconds for a bill
+ * then take 4.5, and 15 seconds would take 1.5.
+ */
+async function withShortWaits<T>(task: () => Promise<T>, divisor = 10): Promise<T> {
+  const { setTimeout: wait } = globalThis;
+  const { timeout } = AbortSignal;
+  // Longer ones are those of `fetch` itself.
+  const shorten = (ms = 0) => (ms >= 5_000 && ms <= 90_000 ? Math.round(ms / divisor) : ms);
+  globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: []) =>
+    wait(fn, shorten(ms), ...args)) as typeof setTimeout;
+  AbortSignal.timeout = (ms) => timeout.call(AbortSignal, shorten(ms));
+  try {
+    return await task();
+  } finally {
+    globalThis.setTimeout = wait;
+    AbortSignal.timeout = timeout;
+  }
+}
+
+/** What a channel session and a vault session have in common. */
+interface ChargedSession {
+  runTurn: (
+    req: SessionTurnRequest,
+    callbacks?: SessionTurnCallbacks,
+  ) => Promise<Pick<SessionTurnResult, "receipt" | "finalCharge" | "abortedByClient">>;
+  close: () => Promise<unknown>;
+}
+
+/** Run `test` once with replies paid from a channel and once from a lease, each with its own relay. */
+async function onChannelAndLease(
+  env: Record<string, string>,
+  test: (tap: RelayTap, session: ChargedSession, logs: string[]) => Promise<void>,
+): Promise<void> {
+  await withChargingRelay(env, async (tap) => {
+    const { session, logs } = await openCharged(tap);
+    await test(tap, session, logs);
+  });
+  await withChargingVaultRelay(env, async ({ open, logs }, tap) => {
+    await test(tap, await open({ providerUrls: [tap.url] }), logs);
+  });
+}
+
+/** Ask for all 22 pieces, and leave after two. */
+const leaveEarly = (session: ChargedSession) => {
+  const abort = new AbortController();
+  let seen = 0;
+  return session.runTurn(
+    { ...vaultChat(22), signal: abort.signal },
+    { onToken: () => ++seen === 2 && abort.abort() },
+  );
+};
+
+/** What the relay asks for one of the replies it started. Waits until it has billed that reply. */
+const billOf = async (tap: RelayTap, reply: number): Promise<any> => {
+  const bill: any = await fetchMppReceipt(tap.url, tap.metas.at(reply).stream_id);
+  assert.ok(bill.stopped && bill.turn_tokens < 22 && bill.final_charge.units > 0, JSON.stringify(bill));
+  return bill;
+};
+
+/** The final vouchers so far: each one's total, and how the relay answered. */
+const signedTotals = (tap: RelayTap) =>
+  tap.finalVouchers().map((v) => [v.body.cumulative_amount_stroops, v.status]);
+
+/** Whoever stops a reply still pays for its input and thinking, however long the relay takes to say. */
+async function testStoppedReplyIsPaid(): Promise<void> {
+  await onChannelAndLease(SLOW_RELAY, async (tap, session, logs) => {
+    const reply = await withShortWaits(() => leaveEarly(session));
+    assert.ok(reply.abortedByClient && reply.finalCharge?.pay);
+    const bill = await billOf(tap, 0);
+    assert.deepEqual(signedTotals(tap), [[bill.cumulative_amount_stroops, 200]]);
+    assert.ok(logs.some((l) => l.includes("Reply stopped. Waiting up to 45 seconds")));
+
+    // That bill is checked like any other.
+    tap.state.receipt = inflateCharge(5);
+    const refused = await leaveEarly(session);
+    assert.ok(refused.receipt.stopped);
+    assert.equal(refused.finalCharge?.pay, false);
+    const streamed = refused.receipt.final_charge!.streamed_cumulative_amount_stroops;
+    assert.deepEqual(signedTotals(tap).slice(1), [[streamed, 200]]);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 200]);
+    await assert.rejects(session.runTurn(vaultChat(2)), /not paid again in this session/);
+  });
+}
+
+/** A bill that takes longer than the client waits: nothing final is signed, so it can be paid later. */
+async function testStoppedReplyStaysPayable(): Promise<void> {
+  /** Leave early, and wait 0.3 seconds for the bill instead of 45. */
+  const giveUp = (session: ChargedSession) =>
+    assert.rejects(withShortWaits(() => leaveEarly(session), 150));
+  await onChannelAndLease(SLOW_RELAY, async (tap, session) => {
+    await giveUp(session);
+    assert.equal(tap.finalVouchers().length, 0);
+    const next = await withShortWaits(() => session.runTurn(vaultChat(2)));
+    assert.ok(next.finalCharge?.pay);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 402, 200]);
+    assert.deepEqual(signedTotals(tap)[0], [(await billOf(tap, 0)).cumulative_amount_stroops, 200]);
+
+    // A request that waits for the bill starts no reply if its client leaves meanwhile, or on closing.
+    await giveUp(session);
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 300);
+    await assert.rejects(
+      session.runTurn({ ...vaultChat(22), signal: abort.signal }),
+      /aborted before streaming started/,
+    );
+    assert.equal(tap.metas.length, 3);
+    await giveUp(session);
+    const waiting = assert.rejects(session.runTurn(vaultChat(22)), /closed|closing/);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await session.close();
+    await waiting;
+    assert.equal(tap.metas.length, 4);
+  });
+  await withChargingVaultRelay(SLOW_RELAY, async ({ open }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    await giveUp(session);
+    await session.close();
+    const reopened = await open({ providerUrls: [tap.url] });
+    assert.ok((await reopened.runTurn(vaultChat(2))).finalCharge?.pay);
+    assert.deepEqual(signedTotals(tap)[0], [(await billOf(tap, 0)).cumulative_amount_stroops, 200]);
+  });
+  for (const restarted of [false, true]) {
+    await withSavedChannel(async (tap, open) => {
+      // Closing the channel is the last chance to pay it.
+      let session = await open();
+      await giveUp(session);
+      if (restarted) {
+        stopProcess(session);
+        session = await open(BigInt(session.getStatusSnapshot().channel_id!));
+      }
+      const closed = await withShortWaits(() => session.close());
+      const { cumulative_amount_stroops: total } = await billOf(tap, 0);
+      assert.deepEqual(signedTotals(tap), [[total, 200]]);
+      assert.equal(closed.usageAmountStroops, BigInt(total));
+    }, SLOW_RELAY);
+  }
+  await withChargingRelay({ MPP_FINAL_CHARGE: "off" }, async (tap) => {
+    // A host without a final charge has no bill to wait for: it gets 5 seconds, not 45.
+    const { session } = await openCharged(tap);
+    tap.state.staysActive = true;
+    loseAfter(tap, 2);
+    await assert.rejects(withShortWaits(() => session.runTurn(vaultChat(22))));
+    const began = Date.now();
+    await assert.rejects(withShortWaits(() => session.runTurn(vaultChat(2))), /still streaming/);
+    assert.ok(Date.now() - began < 3_000);
+  });
+}
+
+/** The relay sees its reader go in the middle of a reply, reads on, and bills it all the same. */
+async function testDroppedReplyIsPaid(): Promise<void> {
+  await onChannelAndLease(SLOW_RELAY, async (tap, session) => {
+    loseAfter(tap, 2, "leave");
+    tap.state.noReceiptLookup = true;
+    await assert.rejects(session.runTurn(vaultChat(22)));
+    assert.equal(tap.finalVouchers().length, 0);
+    loseAfter(tap, null);
+    tap.state.noReceiptLookup = false;
+    assert.ok((await session.runTurn(vaultChat(2))).finalCharge?.pay);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 402, 200]);
+    assert.deepEqual(signedTotals(tap)[0], [(await billOf(tap, 0)).cumulative_amount_stroops, 200]);
+
+    // Where the receipt can be fetched, the reply is paid at once, and one request outlasts the relay.
+    const lookups = tap.to("/api/mpp/receipt").length;
+    loseAfter(tap, 2, "leave");
+    const reply = await withShortWaits(() => session.runTurn(vaultChat(22)));
+    assert.equal(tap.to("/api/mpp/receipt").length, lookups + 1);
+    assert.ok(!reply.abortedByClient && reply.finalCharge?.pay);
+    assert.deepEqual(signedTotals(tap).at(-1), [(await billOf(tap, -1)).cumulative_amount_stroops, 200]);
+  });
+}
+
+/** A host that stops in the middle of an answer must not outlast its time limit, or quitting could hang. */
+async function testLimitsOutliveCollection(): Promise<void> {
+  setFlagsFromString("--expose-gc");
+  const collecting = setInterval(runInNewContext("gc") as () => void, 20);
+  const server = http.createServer((_req, res) => {
+    res.write("{");
+    setTimeout(() => res.end("}"), 2_000);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  try {
+    const answer = await fetchProviderNoRedirect(url, { signal: AbortSignal.timeout(200) });
+    await assert.rejects(answer.text(), { name: "TimeoutError" });
+  } finally {
+    clearInterval(collecting);
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+/** A lease can't be given back while its last reply is being billed, so its release is asked for again. */
+async function testReleaseWaitsForBill(): Promise<void> {
+  await withChargingVaultRelay(SLOW_RELAY, async ({ open, coordinator }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    loseAfter(tap, 2, "leave");
+    tap.state.noReceiptLookup = true;
+    await assert.rejects(session.runTurn(vaultChat(22)));
+    tap.state.noReceiptLookup = false;
+    // A relay that takes too long is not waited for. The whole lease stays locked until a later withdrawal.
+    const first = await withShortWaits(() => session.withdraw(), 60);
+    assert.deepEqual(first.lockedLeases.map((l) => l.lockedStroops), [UNITS_PER_USDC / 2n]);
+    const second = await withShortWaits(() => session.withdraw());
+    const answers = tap.to("/api/mpp/lease/release").map((r) => r.status);
+    assert.deepEqual([answers[0], answers.at(-1)], [409, 200], String(answers));
+    const { cumulative_amount_stroops: total } = await billOf(tap, 0);
+    assert.equal(coordinator.leases[0].final, total);
+    assert.equal(first.withdrawnStroops + second.withdrawnStroops, 2n * UNITS_PER_USDC - BigInt(total));
+    // The lease is given back, and what it owes can still be paid from it.
+    await session.requestExit();
+    assert.deepEqual(signedTotals(tap), [[total, 200]]);
+  });
+}
+
+/** Run `test` against a proxy that pays from a channel, and against one that pays from a vault. */
+async function withChargingProxies(
+  env: Record<string, string>,
+  test: (tap: RelayTap, proxy: { baseUrl: string; shutdown: () => Promise<void> }, logs: string[]) => Promise<void>,
+): Promise<void> {
+  const local = { host: "127.0.0.1", port: 0 };
+  await withChargingRelay(env, async (tap) => {
+    const logs: string[] = [];
+    const proxy = await startStarcastProxy({
+      ...local,
+      providerUrl: tap.url,
+      budgetUsdc: 0.5,
+      noOnchain: true,
+      defaultModel: CHARGE_MODEL,
+      logger: (line) => logs.push(line),
+    });
+    await test(tap, proxy, logs).finally(proxy.shutdown);
+  });
+  await withChargingVaultRelay(env, async ({ options, logs }, tap) => {
+    const proxy = await startStarcastVaultProxy({ ...options, ...local, providerUrls: [tap.url] });
+    await test(tap, proxy, logs).finally(proxy.shutdown);
+  });
+}
+
+/** A reply that broke off is paid, but not passed on as a finished one. Quitting waits for the bill. */
+async function testProxyReplyCutShort(): Promise<void> {
+  await withChargingProxies(SLOW_RELAY, async (tap, proxy, logs) => {
+    const ask = (stream: boolean) =>
+      fetch(`${proxy.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: CHARGE_MODEL, stream, max_tokens: 22, messages: chargeChat().messages }),
+      });
+    /** The client gets an error, and the relay what the reply cost. Returns whether any text was sent. */
+    const breaksOff = async (asked: Promise<Response>) => {
+      const res = await asked;
+      const body = await res.text();
+      assert.match(body, /broke off before its end\. What it cost up to there is paid/);
+      assert.ok(!body.includes('"finish_reason":"stop"'), body);
+      assert.deepEqual(signedTotals(tap).at(-1), [(await billOf(tap, -1)).cumulative_amount_stroops, 200]);
+      const sent = /"content":"[^"]/.test(body);
+      assert.equal(res.status, sent ? 200 : 502);
+      return sent;
+    };
+    loseAfter(tap, 2, "leave");
+    assert.equal(await breaksOff(ask(false)), false);
+    assert.equal(await breaksOff(ask(true)), true);
+
+    // Someone else can stop a reply too, as the Coordinator does for a withdrawal: here before its first piece.
+    loseAfter(tap, null);
+    const asked = ask(true);
+    while (tap.metas.length < 3) await new Promise((resolve) => setTimeout(resolve, 5));
+    await fetch(`${tap.url}/api/mpp/stream/${tap.metas[2].stream_id}/stop`, { method: "POST" });
+    await breaksOff(asked);
+
+    const running = await ask(true);
+    await withShortWaits(proxy.shutdown);
+    assert.equal(tap.receipts.length, 2);
+    const bill = tap.receipts[1];
+    assert.ok(bill.stopped && bill.final_charge.units > 0);
+    assert.deepEqual(signedTotals(tap).at(-1), [bill.cumulative_amount_stroops, 200]);
+    assert.ok(logs.some((l) => l.includes("Reply stopped. Waiting up to 45 seconds")));
+    assert.ok(!(await running.text()).includes('"finish_reason":"stop"'));
+  });
+}
+
 async function testFinalChargeSuite(): Promise<void> {
   console.log("[Test 23] Relay final charge: shared vectors, client checks, pay or decline, lost messages...");
   const cases: Array<[string, () => Promise<void>]> = [
     ["every shared vector, and rates out of proportion are refused", async () => testFinalChargeVectors()],
-    ["a crafted receipt is paid only if every check holds", async () => testFinalChargeValidator()],
+    [
+      "a crafted receipt is paid only if every check holds, also for a stopped reply",
+      async () => [false, true].forEach((stopped) => testFinalChargeValidator(stopped)),
+    ],
     ["channel: an honest charge is paid, and both sides size the reply alike", testChargePaidOnChannel],
     ["unusable rates are never agreed to, and an old relay sees no change", testUnusableRatesAndOldRelays],
     ["channel: an inflated charge is declined and the relay is not paid again", testChargeDeclinedOnChannel],
@@ -16376,6 +16683,12 @@ async function testFinalChargeSuite(): Promise<void> {
     ["vault: a signed reply is never billed again for more", testSignedReplyIsNotBilledAgain],
     ["a reply that was lost whole is still checked and paid", testChargeOwedForLostReply],
     ["leaving the vault pays what a relay is owed", testVaultExitPaysOwedCharge],
+    ["a stopped reply pays its charge, also when the bill is late, and declines a wrong one", testStoppedReplyIsPaid],
+    ["a stop that ends without a bill signs nothing, and is paid later", testStoppedReplyStaysPayable],
+    ["a time limit on a host's answer holds after a garbage collection", testLimitsOutliveCollection],
+    ["a dropped reply pays its charge at once, or with the next request", testDroppedReplyIsPaid],
+    ["vault: a lease whose reply is still being billed is given back afterwards", testReleaseWaitsForBill],
+    ["the proxy reports a reply that broke off, and quitting pays a stopped one", testProxyReplyCutShort],
   ];
   for (const [name, test] of cases) {
     await test();
