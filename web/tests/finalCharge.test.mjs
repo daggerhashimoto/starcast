@@ -1467,7 +1467,7 @@ const UNPAID = /Exit countdown started · A relay may still be owed for an earli
 async function requestExit(page) {
   await page.getByRole("button", { name: /^Vault · / }).click();
   const drawer = dialog(page);
-  await drawer.getByText("Trustless exit hatch").click();
+  await drawer.getByText("Emergency withdrawal").click();
   await button(drawer, "Request exit").click();
   await drawer.getByText(/^in about 35 min/).waitFor({ timeout: 12_000 });
   return drawer;
@@ -1499,7 +1499,7 @@ test("a reply paid on the way out loses its old error, even if the exit then fai
   });
   await page.getByRole("button", { name: /^Vault · / }).click();
   const drawer = dialog(page);
-  await drawer.getByText("Trustless exit hatch").click();
+  await drawer.getByText("Emergency withdrawal").click();
   await button(drawer, "Request exit").click();
   await drawer.getByText(/Test network interruption/).waitFor();
   assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
@@ -1587,7 +1587,7 @@ test("leaving says a relay may be owed for a request that got no answer", async 
 test("leaving signs nothing for a broken-off reply that carries no charge", async (t) => {
   const page = await openRelay(t, { usage: NO_USAGE, set: breaks(1) });
   await start(page);
-  await page.getByText("Final voucher withheld").waitFor();
+  await page.getByText("The final payment wasn’t signed.").waitFor();
   await idle(page);
   const before = signed(true).length;
   await requestExit(page);
