@@ -11,7 +11,7 @@ import {
 } from "../config/contracts";
 import { providerRate } from "../lib/mpp";
 import type { ContractConfig, MppProbeState, OpmlProbeState } from "../types/soroban";
-import { DismissButton, Fact, Notice, Sheet } from "./Controls";
+import { DismissButton, Notice, Sheet } from "./Controls";
 import { Icon } from "./Icon";
 
 interface Props {
@@ -61,6 +61,30 @@ export function ContractConfigDrawer({
   const loading = mpp.infoLoading || mpp.channelLoading || opml.judgeLoading;
   const available = providerRate(mpp.mppInfo) > 0n;
   const connected = available && mpp.factoryConfig && opml.judgeConfig;
+  const probes = [
+    {
+      name: "Provider",
+      about: "Runs the model",
+      loading: mpp.infoLoading,
+      ok: available,
+      state: !available ? "Unavailable" : mpp.mppInfo?.mock_mode ? "Test fixture" : "Ready",
+    },
+    {
+      name: "Payment channel",
+      about: "Holds deposits",
+      loading: mpp.channelLoading,
+      ok: !!mpp.factoryConfig,
+      state: mpp.factoryConfig ? "Connected" : "Unavailable",
+    },
+    {
+      name: "Model registry",
+      about: "Settles disputes",
+      loading: opml.judgeLoading,
+      ok: !!opml.judgeConfig,
+      state: opml.judgeConfig ? "Connected" : "Unavailable",
+    },
+  ];
+  const working = probes.filter((probe) => probe.ok).length;
   function field(key: Field, title: string, kind: "text" | "url" | "number" | "contract" = "text") {
     const id = "cfg-" + key;
     return (
@@ -178,25 +202,34 @@ export function ContractConfigDrawer({
             Changes apply to new channels. Open channels keep their original provider and contracts.
           </Notice>
         )}
-        <section className="sc-probes">
-          <h3>Saved connections</h3>
-          <dl>
-            <Fact label="Model gateway">
-              {mpp.infoLoading
-                ? "Checking…"
-                : !available
-                  ? "Unavailable"
-                  : mpp.mppInfo?.mock_mode
-                    ? "Test fixture"
-                    : "Ready"}
-            </Fact>
-            <Fact label="Payment channel">
-              {mpp.channelLoading ? "Checking…" : mpp.factoryConfig ? "Connected" : "Unavailable"}
-            </Fact>
-            <Fact label="Model registry">
-              {opml.judgeLoading ? "Checking…" : opml.judgeConfig ? "Connected" : "Unavailable"}
-            </Fact>
-          </dl>
+        <section className="sc-probes" aria-busy={loading}>
+          <h3>
+            {loading
+              ? "Checking connections…"
+              : connected
+                ? "Everything is connected"
+                : working
+                  ? `${working} of ${probes.length} connected`
+                  : "Nothing is connected"}
+          </h3>
+          <ul>
+            {probes.map((probe) => (
+              <li key={probe.name}>
+                <i
+                  className={
+                    probe.loading ? "sc-led is-off" : probe.ok ? "sc-led" : "sc-led is-warning"
+                  }
+                />
+                <span>
+                  {probe.name}
+                  <small>{probe.about}</small>
+                </span>
+                <span className={probe.ok || probe.loading ? "sc-probe-state" : "sc-probe-state sc-gold"}>
+                  {probe.loading ? "Checking…" : probe.state}
+                </span>
+              </li>
+            ))}
+          </ul>
           <button
             className="sc-text-action sc-mint"
             type="button"
@@ -219,81 +252,100 @@ export function ContractConfigDrawer({
             </p>
           )}
         </section>
-        {field("opmlWorkerUrl", "Provider for new chats", "url")}
-        {mpp.infoError && (
-          <Notice warning>
-            Couldn’t reach the current provider. Enter the gateway base URL without{" "}
-            <code>/api/mpp</code>.
-          </Notice>
-        )}
-        {field("rpcUrl", "Stellar Testnet RPC", "url")}
+        <section className="sc-config-group">
+          {field("opmlWorkerUrl", "Provider for new chats", "url")}
+          {mpp.infoError && (
+            <Notice warning>
+              Couldn’t reach the current provider. Enter the gateway base URL without{" "}
+              <code>/api/mpp</code>.
+            </Notice>
+          )}
+        </section>
         <details className="sc-disclosure" open={!!problem}>
           <summary>
-            Contracts and model registry
+            Contracts and network
             <Icon name="down" size={15} />
           </summary>
-          {field("mppChannelId", "Payment channel contract", "contract")}
-          {field("opmlJudgeId", "Dispute judge contract", "contract")}
-          {field("mppVaultId", "Vault contract", "contract")}
-          {field("vaultCoordinatorUrl", "Vault service", "url")}
-          <p className="sc-small">
-            With both set, one vault pays every compatible provider. Leave both empty to use a
-            separate deposit for each chat.
-          </p>
-          {field("tokenContractId", "Payment token contract (USDC)", "contract")}
-          {field("assetCode", "Payment asset code")}
-          {field("assetIssuer", "Payment asset issuer")}
-          {field("opmlModelSlot", "Model slot", "number")}
-          <div className="sc-field">
-            <span>Provider payout mode</span>
-            <div className="sc-choices">
-              <button
-                type="button"
-                aria-pressed={!isExternalProviderMode(draft)}
-                onClick={() => {
-                  setDraft({ ...draft, providerMode: "demo" });
-                  setSaved(false);
-                }}
-              >
-                Demo Testnet signer
-              </button>
-              <button
-                type="button"
-                aria-pressed={isExternalProviderMode(draft)}
-                onClick={() => {
-                  setDraft({ ...draft, providerMode: "external" });
-                  setSaved(false);
-                }}
-              >
-                External provider
-              </button>
-            </div>
+          <section className="sc-config-group">
+            <h4>Vault</h4>
             <p className="sc-small">
-              {isExternalProviderMode(draft)
-                ? "External mode verifies the gateway’s advertised provider_address against the Stellar G... address below and routes funds directly to that provider."
-                : "Demo Testnet mode uses a browser-funded ephemeral provider keypair so you can run full open/dispute/settle flows in 1 click without a hot wallet."}
+              With both set, one vault pays every compatible provider. Leave both empty to use a
+              separate deposit for each chat.
             </p>
-          </div>
-          {field("providerAddress", "External provider address (G…)", "text")}
-          <p className="sc-small">
-            A slot is a model’s number in the on-chain registry. To switch models or give one its own
-            provider, use the model picker.
-          </p>
-          <div className="sc-field">
-            <span>Network passphrase</span>
-            <code>{draft.networkPassphrase}</code>
-          </div>
+            {field("mppVaultId", "Vault contract", "contract")}
+            {field("vaultCoordinatorUrl", "Vault service", "url")}
+          </section>
+          <section className="sc-config-group">
+            <h4>Payments and disputes</h4>
+            {field("mppChannelId", "Payment channel contract", "contract")}
+            {field("opmlJudgeId", "Dispute judge contract", "contract")}
+            {field("tokenContractId", "Payment token contract (USDC)", "contract")}
+            {field("assetCode", "Payment asset code")}
+            {field("assetIssuer", "Payment asset issuer")}
+          </section>
+          <section className="sc-config-group">
+            <h4>Provider payout</h4>
+            <div className="sc-field">
+              <span>Provider payout mode</span>
+              <div className="sc-choices">
+                <button
+                  type="button"
+                  aria-pressed={!isExternalProviderMode(draft)}
+                  onClick={() => {
+                    setDraft({ ...draft, providerMode: "demo" });
+                    setSaved(false);
+                  }}
+                >
+                  Demo Testnet signer
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={isExternalProviderMode(draft)}
+                  onClick={() => {
+                    setDraft({ ...draft, providerMode: "external" });
+                    setSaved(false);
+                  }}
+                >
+                  External provider
+                </button>
+              </div>
+              <p className="sc-small">
+                {isExternalProviderMode(draft)
+                  ? "External mode verifies the gateway’s advertised provider_address against the Stellar G... address below and routes funds directly to that provider."
+                  : "Demo Testnet mode uses a browser-funded ephemeral provider keypair so you can run full open/dispute/settle flows in 1 click without a hot wallet."}
+              </p>
+            </div>
+            {field("providerAddress", "External provider address (G…)", "text")}
+          </section>
+          <section className="sc-config-group">
+            <h4>Model</h4>
+            {field("opmlModelSlot", "Model slot", "number")}
+            <p className="sc-small">
+              A slot is a model’s number in the on-chain registry. To switch models or give one its
+              own provider, use the model picker.
+            </p>
+          </section>
+          <section className="sc-config-group">
+            <h4>Network</h4>
+            {field("rpcUrl", "Stellar Testnet RPC", "url")}
+            <div className="sc-field">
+              <span>Network passphrase</span>
+              <code>{draft.networkPassphrase}</code>
+            </div>
+          </section>
         </details>
         <details className="sc-disclosure">
           <summary>
             Archived R&amp;D contracts
             <Icon name="down" size={15} />
           </summary>
-          {field("engineId", "Inference engine", "contract")}
-          {field("vaultId", "Guarded vault", "contract")}
-          {field("aiArbiterId", "AI arbiter", "contract")}
-          {field("bitguardCartridgeId", "BitGuard cartridge", "number")}
-          {field("tinystoryCartridgeId", "TinyStory cartridge", "number")}
+          <section className="sc-config-group">
+            {field("engineId", "Inference engine", "contract")}
+            {field("vaultId", "Guarded vault", "contract")}
+            {field("aiArbiterId", "AI arbiter", "contract")}
+            {field("bitguardCartridgeId", "BitGuard cartridge", "number")}
+            {field("tinystoryCartridgeId", "TinyStory cartridge", "number")}
+          </section>
         </details>
         {problem && (
           <div className="sc-error" role="alert">

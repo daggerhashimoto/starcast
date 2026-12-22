@@ -1,28 +1,80 @@
 /* Wallet and connection settings. */
-.sc-wallet-balance {
-  background: #0c1715 url(/starcast/arc.png) right -35px bottom -70px/445px auto no-repeat;
-  background-blend-mode: screen;
-  padding: 17px 20px;
+/* The balance leads, over the ribbon of light. */
+.sc-wallet-sheet .sc-wallet-balance {
+  position: relative;
+  overflow: hidden;
+  padding: 22px 20px 16px;
   border: 1px solid #89c6b53b;
   border-radius: 10px;
+  background: #0c1715 url(/starcast/arc.png) right -70px bottom -96px/480px auto no-repeat;
+  background-blend-mode: screen;
 }
-.sc-wallet-balance > strong {
+.sc-wallet-sheet .sc-wallet-balance > strong {
   display: block;
-  font-size: 34px;
-  line-height: 1.16;
-  margin: 18px 0 4px;
-  letter-spacing: -0.05em;
-  font-weight: 540;
+  margin: 0;
+  padding-right: 34px;
+  font-size: 42px;
+  font-weight: 520;
+  line-height: 1.08;
+  letter-spacing: -0.055em;
 }
-.sc-wallet-balance strong small {
-  font-size: var(--t-6);
+.sc-wallet-sheet .sc-wallet-balance > strong.is-text {
+  font-size: var(--t-9);
+  letter-spacing: -0.045em;
+}
+.sc-wallet-sheet .sc-wallet-balance strong small {
   color: var(--secondary);
+  font-size: 0.5em;
   letter-spacing: -0.03em;
 }
-.sc-wallet-balance .sc-link {
+.sc-sheet.sc-wallet-sheet .sc-wallet-balance p {
+  margin-top: 8px;
+  color: #d3dfdb;
+  font-size: var(--t-3);
+  line-height: 1.5;
+}
+.sc-wallet-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 18px;
+  margin-top: 26px;
+  color: var(--secondary);
+  font-size: var(--t-3);
+}
+.sc-wallet-facts > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sc-wallet-sheet .sc-wallet-balance > .sc-icon-button {
+  position: absolute;
+  top: 14px;
+  right: 12px;
+}
+.sc-wallet-kind {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sc-sheet .sc-wallet-kind p {
+  font-size: var(--t-3);
+  line-height: 1.54;
+}
+.sc-wallet-kind .sc-note strong {
+  color: var(--main);
+}
+.sc-wallet-address {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sc-wallet-address .sc-link {
+  align-self: center;
   color: #c5efe1;
   font: 400 var(--t-3) var(--mono);
-  align-self: center;
+}
+.sc-wallet-kind > .sc-text-action {
+  min-height: 34px;
 }
 .sc-connections {
   display: flex;
@@ -59,4 +111,127 @@
 }
 .sc-sheet p.sc-gold {
   color: var(--warm);
+}
+
+/* Connections: is it working, then the provider, then everything else under details. */
+.sc-connections {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.sc-probes h3 {
+  font-size: var(--t-7);
+  line-height: 1.24;
+  letter-spacing: -0.036em;
+}
+.sc-probes ul {
+  margin: 12px 0 8px;
+}
+.sc-probes li {
+  display: flex;
+  align-items: baseline;
+  gap: 13px;
+  min-height: 34px;
+  font-size: var(--t-4);
+}
+.sc-probes li .sc-led {
+  align-self: baseline;
+  translate: 0 -2px;
+  width: 7px;
+  height: 7px;
+}
+.sc-probes li .sc-led.is-off {
+  background: #6d827b;
+  box-shadow: none;
+}
+.sc-probes li > span:nth-child(2) {
+  flex: 1;
+}
+.sc-probes small {
+  margin-left: 9px;
+  color: var(--secondary);
+  font-size: var(--t-3);
+}
+.sc-probe-state {
+  color: var(--secondary);
+  font-size: var(--t-3);
+}
+.sc-probes p {
+  margin-top: 8px;
+}
+.sc-config-group {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.sc-config-group h4 {
+  color: var(--main);
+  font-size: var(--t-4);
+}
+.sc-config-group + .sc-config-group {
+  padding-top: 22px;
+}
+.sc-config-group .sc-field {
+  gap: 8px;
+  font-size: var(--t-3);
+  font-weight: 460;
+}
+.sc-connections input:not([type="checkbox"]) {
+  font: 400 var(--t-2) var(--mono);
+}
+.sc-connections .sc-disclosure {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.sc-connections .sc-disclosure > summary {
+  color: var(--main);
+  font-size: var(--t-4);
+}
+.sc-connections .sc-disclosure + .sc-disclosure {
+  margin-top: -10px;
+}
+/* The form gets long once the details are open, so saving stays in reach. */
+@media (min-height: 560px) {
+  .sc-config .sc-sheet-body {
+    padding-bottom: 0;
+    scroll-padding-bottom: 84px;
+  }
+  .sc-connections .sc-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    margin-inline: calc(-1 * var(--rail));
+    padding: 14px var(--rail) calc(20px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, #0c1312 18%);
+  }
+}
+@media (max-width: 420px) {
+  .sc-probes small {
+    display: block;
+    margin-left: 0;
+  }
+  .sc-probes li {
+    min-height: 56px;
+    line-height: 1.4;
+  }
+}
+@media (max-width: 900px) {
+  .sc-connections input:not([type="checkbox"]) {
+    font-size: var(--t-5);
+  }
+}
+@media (max-width: 360px) {
+  .sc-wallet-sheet .sc-wallet-balance > strong:not(.is-text) {
+    font-size: 36px;
+  }
+}
+/* Thumbs: every choice and every disclosure is a full 44px tall. */
+@media (max-width: 900px) {
+  .sc-sheet:is(.sc-wallet-sheet, .sc-config, .sc-settings-sheet) .sc-choices {
+    height: auto;
+  }
+  .sc-sheet:is(.sc-wallet-sheet, .sc-config, .sc-settings-sheet) .sc-choices button,
+  .sc-sheet:is(.sc-config, .sc-settings-sheet) .sc-sheet-body .sc-disclosure > summary {
+    min-height: 44px;
+  }
 }

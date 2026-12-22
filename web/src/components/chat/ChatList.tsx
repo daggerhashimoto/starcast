@@ -15,8 +15,8 @@ import type { ContractConfig, WalletState } from "../../types/soroban";
 import { PanelLink } from "../Controls";
 import { Icon, Star } from "../Icon";
 import type { Navigation } from "./navigation";
-import { findMessage, matchLabel, SearchExcerpt, type Match } from "./search";
-import { shortcut } from "./Commands";
+import { findMessage, matchLabel, SearchExcerpt, SearchTitle, type Match } from "./search";
+import { Keys } from "./Keys";
 import { NetworkButton, WalletButton } from "./WalletControls";
 import { useBackLayer } from "./useBackLayer";
 
@@ -27,50 +27,97 @@ function chatStatus(c: Conversation, config: ContractConfig) {
     if (c.context.length) return c.source ? "Branch" : "Saved conversation";
     return "Empty";
   }
-  const prefix = `#${c.channel.channelId} · `;
-  if (c.expiredRefund) return prefix + "Refunded";
-  if (c.settlement) return prefix + (c.settlement.result ? "Settled" : "Closing");
-  const money = chatMoney(c.channel, config);
-  return `${prefix}${money.meter(channelBalance(c))} ${money.unit} left`;
+  // The number finds this deposit again in Activity and on the explorer.
+  const number = `#${c.channel.channelId}`;
+  if (hasOpenChannel(c) && !c.settlement) {
+    const money = chatMoney(c.channel, config);
+    return `${number} · ${money.meter(channelBalance(c))} ${money.unit} left`;
+  }
+  return `${number} · ${c.expiredRefund ? "Refunded" : c.settlement?.result ? "Settled" : "Closing"}`;
 }
+
+/** The model that answers in this chat, short enough to share a line with the money. */
+function chatModel(c: Conversation) {
+  if (c.channel)
+    return describeOnChainModel(c.channel.model, {
+      unverifiedRelay: c.channel.unverifiedRelay,
+      bedrockModelId: c.channel.bedrockModelId,
+      region: c.channel.bedrockRegion,
+    }).shortName;
+  const last = c.turns.at(-1);
+  if (!last?.payment) return undefined;
+  // A relay serves many models under one registry entry, so only the reply knows its name.
+  return last.payment.tier === "UnverifiedRelay"
+    ? last.modelLabel
+    : describeOnChainModel(last.payment.model).shortName;
+}
+
+/** A wrong calculation that nobody has disputed yet. */
+const hasMismatch = (c: Conversation) =>
+  (!c.channel || hasOpenChannel(c)) &&
+  c.turns.some((t) => t.receipt?.bait_and_switch_tampered && !t.dispute?.result);
+
+type Activity = "opening" | "replying" | undefined;
 
 function ChatDetails({
   conversation: c,
   config,
   match,
   compact,
-  opening,
+  activity,
 }: {
   conversation: Conversation;
   config: ContractConfig;
   match?: Match;
   compact: boolean;
-  opening: boolean;
+  activity: Activity;
 }) {
-  const { channel } = c;
   const earlier = !!match && match.index < c.context.length;
+  const mismatch = hasMismatch(c) && activity !== "replying";
+  // Inside a result, the place that matched matters more than the model and its cost.
+  const place = !match
+    ? ""
+    : match.field === "draft"
+      ? "Draft"
+      : match.index >= 0 &&
+        `${earlier ? "Earlier " : ""}${match.field === "prompt" ? "Prompt" : "Reply"} ${
+          match.index + 1 - (earlier ? 0 : c.context.length)
+        }`;
+  const model = chatModel(c);
   return (
-    <small className={compact ? "sr-only" : hasOpenChannel(c) ? "sc-mint" : ""}>
-      {match && match.index >= 0 && (
-        <span className="sc-mint">
-          {earlier ? "Earlier " : ""}
-          {match.field === "prompt" ? "Prompt " : "Reply "}
-          {match.index + 1 - (earlier ? 0 : c.context.length)}
+    <small className={compact ? "sr-only" : undefined}>
+      {activity === "replying" && (
+        <span className="sc-needs is-live">
+          <i />
+          <i />
+          <i />
+          Replying
         </span>
       )}
-      <span>{opening ? "Opening…" : chatStatus(c, config)}</span>
-      {channel && (
-        <span className="sc-chat-model">
-          {
-            describeOnChainModel(channel.model, {
-              unverifiedRelay: channel.unverifiedRelay,
-              bedrockModelId: channel.bedrockModelId,
-              region: channel.bedrockRegion,
-            }).shortName
-          }
+      {mismatch && (
+        <span className="sc-needs is-warning">
+          <i />
+          Mismatch
         </span>
       )}
-      {paidFromVault(c) && <span className="sc-chat-model">{c.turns.at(-1)?.modelLabel}</span>}
+      {place ? (
+        <span>{place}</span>
+      ) : (
+        <>
+          <span
+            className={
+              hasOpenChannel(c) || activity === "opening"
+                ? "sc-chat-money is-held"
+                : "sc-chat-money"
+            }
+          >
+            {activity === "opening" ? "Opening…" : chatStatus(c, config)}
+          </span>
+          {model && !mismatch && activity !== "replying" && (
+            <span className="sc-chat-model">{model}</span>
+          )}
+        </>
+      )}
     </small>
   );
 }
@@ -82,16 +129,17 @@ function ChatRow({
   nav,
   conversation: c,
   compact,
-  opening,
+  activity,
   match,
 }: {
   chat: ChatController;
   nav: Navigation;
   conversation: Conversation;
   compact: boolean;
-  opening: boolean;
+  activity: Activity;
   match?: Match;
 }) {
+  const opening = activity === "opening";
   const current = c.id === chat.current.id;
   const label = chatTitle(c);
   const titleId = useId();
@@ -196,15 +244,14 @@ function ChatRow({
             }}
           >
             <span id={titleId} className="sc-chat-title" dir="auto">
-              {label}
+              {match?.field === "title" ? <SearchTitle title={label} query={match.query} /> : label}
             </span>
-            {match && <Icon name="send" size={15} className="sc-result-arrow" />}
             {match && <SearchExcerpt chat={c} match={match} />}
             <ChatDetails
               conversation={c}
               config={chat.appConfig}
               compact={compact}
-              opening={opening}
+              activity={activity}
               match={match}
             />
           </button>
@@ -315,6 +362,9 @@ export function ChatList({
   // A first send stays in the same row while the provider opens the channel.
   const opening =
     chat.pendingPrompt && !chat.fromVault && !chat.current.channel ? chat.current.id : null;
+  const replying = !opening && chat.busy && (chat.pendingPrompt || chat.streamId);
+  const activityOf = (c: Conversation): Activity =>
+    c.id === opening ? "opening" : replying && c.id === chat.current.id ? "replying" : undefined;
   const openChats: Conversation[] = [];
   const drafts: Conversation[] = [];
   const others: Conversation[] = [];
@@ -387,9 +437,9 @@ export function ChatList({
           onClick={nav.newChat}
           disabled={chat.busy}
         >
-          <Icon name="compose" size={17} />
+          <Icon name="compose" size={18} />
           New chat
-          <kbd aria-hidden="true" data-keys={shortcut("O", true)} />
+          <Keys letter="O" shift />
         </button>
         <div className="sc-search">
           <label>
@@ -422,7 +472,7 @@ export function ChatList({
                 }
               }}
             />
-            {!query && <kbd aria-hidden="true">{shortcut("K")}</kbd>}
+            {!query && <Keys letter="K" />}
           </label>
           {query && (
             <button className="sc-icon-button" aria-label="Clear search" onClick={clearSearch}>
@@ -430,20 +480,6 @@ export function ChatList({
             </button>
           )}
         </div>
-        <button
-          aria-label="Orbit menu"
-          aria-haspopup="dialog"
-          aria-expanded={nav.panel === "orbit"}
-          onClick={() => nav.show(nav.panel === "orbit" ? null : "orbit")}
-        >
-          <Icon name="orbit" size={18} />
-          Orbit
-        </button>
-        {!docked && nav.togglePin && (
-          <button onClick={nav.togglePin}>
-            <Icon name="sidebar" size={16} /> {nav.pinned ? "Collapse sidebar" : "Pin sidebar"}
-          </button>
-        )}
       </div>
       <div
         className="sc-chat-scroll"
@@ -502,10 +538,8 @@ export function ChatList({
                     chat={chat}
                     nav={nav}
                     match={results.get(c.id)}
-                    opening={c.id === opening}
-                    compact={
-                      id === "drafts" || (id === "open" && openChats.length === 1 && !c.settlement)
-                    }
+                    activity={activityOf(c)}
+                    compact={id === "drafts"}
                   />
                 ))}
                 {id === "open" && (
@@ -531,13 +565,17 @@ export function ChatList({
         )}
       </div>
       <div className="sc-settings-links">
-        <PanelLink
-          icon="commands"
-          detail={<kbd aria-hidden="true">{shortcut("K", true)}</kbd>}
-          onClick={() => nav.show("commands")}
+        <button
+          type="button"
+          className="sc-panel-link"
+          aria-label="Orbit menu"
+          aria-haspopup="dialog"
+          aria-expanded={nav.panel === "orbit"}
+          onClick={() => nav.show(nav.panel === "orbit" ? null : "orbit")}
         >
-          Commands
-        </PanelLink>
+          <Icon name="orbit" size={17} />
+          Orbit
+        </button>
         <PanelLink
           icon="ledger"
           expanded={nav.panel === "activity"}
@@ -555,10 +593,22 @@ export function ChatList({
         >
           Settings
         </PanelLink>
+        {!docked && nav.togglePin && (
+          <PanelLink icon="sidebar" onClick={nav.togglePin}>
+            {nav.pinned ? "Collapse sidebar" : "Pin sidebar"}
+          </PanelLink>
+        )}
+        <PanelLink
+          icon="commands"
+          detail={<Keys letter="K" shift />}
+          onClick={() => nav.show("commands")}
+        >
+          Commands
+        </PanelLink>
       </div>
       <div className="sc-account">
         <WalletButton wallet={wallet} nav={nav} sidebar />
-        <NetworkButton wallet={wallet} nav={nav} sidebar />
+        <NetworkButton wallet={wallet} nav={nav} />
       </div>
     </aside>
   );

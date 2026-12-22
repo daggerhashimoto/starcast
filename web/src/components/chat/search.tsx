@@ -42,6 +42,18 @@ export function findMessage(chat: Conversation, query: string): Match | undefine
   if (find(chatTitle(chat), query) >= 0) return { ...base, index: -1, field: "title" };
 }
 
+/** The words around a match, cut between words so the result reads as a sentence. */
+function around(text: string, pos: number, end: number) {
+  let from = Math.max(0, pos - 32);
+  if (from > 0) from = Math.min(pos, text.indexOf(" ", from) + 1 || pos);
+  let to = Math.min(text.length, end + 68);
+  if (to < text.length) to = Math.max(end, text.lastIndexOf(" ", to));
+  return {
+    before: (from > 0 ? "…" : "") + text.slice(from, pos),
+    after: text.slice(end, to) + (to < text.length ? "…" : ""),
+  };
+}
+
 export function SearchExcerpt({ chat, match }: { chat: Conversation; match: Match }) {
   const { field, index, query } = match;
   if (field === "title") return null;
@@ -49,14 +61,26 @@ export function SearchExcerpt({ chat, match }: { chat: Conversation; match: Matc
     field === "draft" ? chat.draft : excerpt([...chat.context, ...chat.turns][index][field], field);
   const pos = find(text, query);
   const end = pos + query.length;
+  const { before, after } = around(text, pos, end);
   return (
     <span className="sc-excerpt">
-      {pos > 34 ? "…" : ""}
-      {text.slice(Math.max(0, pos - 34), pos)}
+      {before}
       <mark>{text.slice(pos, end)}</mark>
-      {text.slice(end, end + 54)}
-      {text.length > end + 54 ? "…" : ""}
+      {after}
     </span>
+  );
+}
+
+/** A chat found by its name: the title itself is the result. */
+export function SearchTitle({ title, query }: { title: string; query: string }) {
+  const pos = find(title, query);
+  if (pos < 0) return title;
+  return (
+    <>
+      {title.slice(0, pos)}
+      <mark>{title.slice(pos, pos + query.length)}</mark>
+      {title.slice(pos + query.length)}
+    </>
   );
 }
 

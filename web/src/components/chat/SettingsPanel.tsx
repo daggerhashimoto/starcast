@@ -1,13 +1,78 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { PROOF } from "../../config/labels";
 import { replyCap } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { buildDefaultSystemPrompt, type SystemPromptMode } from "../../lib/systemPrompt";
-import { DismissButton, Notice, PanelLink, Sheet } from "../Controls";
-import { Icon } from "../Icon";
+import { DismissButton, Notice, Sheet } from "../Controls";
+import { Icon, type IconName } from "../Icon";
 import type { PanelProps } from "./ChatPanels";
+import "../../styles/settings.css";
+
+/** A link to another panel, with one line about what is there. */
+function SettingLink({
+  icon,
+  title,
+  about,
+  value,
+  onClick,
+}: {
+  icon: IconName;
+  title: string;
+  about: string;
+  value?: string;
+  onClick: () => void;
+}) {
+  const id = useId();
+  return (
+    <button
+      type="button"
+      className="sc-setting-link"
+      aria-labelledby={id}
+      aria-describedby={`${id}-about ${id}-value`}
+      onClick={onClick}
+    >
+      <Icon name={icon} size={18} />
+      <span>
+        <strong id={id}>{title}</strong>
+        <span id={`${id}-about`}>{about}</span>
+      </span>
+      <span id={`${id}-value`} className="sc-setting-value">
+        {value}
+      </span>
+      <Icon name="down" size={13} className="sc-next" />
+    </button>
+  );
+}
+
+/** The dispute test in three steps. The first one lights up once the test is on. */
+function DisputeSteps({ on, fromVault }: { on: boolean; fromVault: boolean }) {
+  const steps = [
+    [
+      "Ask for a wrong calculation",
+      "The provider changes one number in the calculation behind your next reply.",
+    ],
+    ["Catch it", "The receipt shows where the numbers don’t match, and a Dispute button appears."],
+    [
+      "Get your money back",
+      `Stellar checks the step that doesn’t match and returns ${
+        fromVault ? "the payment to your vault" : "your whole deposit"
+      }.`,
+    ],
+  ];
+  return (
+    <ol className={on ? "sc-dispute-steps is-on" : "sc-dispute-steps"}>
+      {steps.map(([title, about]) => (
+        <li key={title}>
+          <strong>{title}</strong>
+          <span>{about}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
 
 export function SettingsPanel({ chat, nav, panel }: PanelProps) {
+  const limitId = useId();
   const { settings } = chat.current;
   const maxLayer = Math.max(0, chat.activeModel.numLayers - 1);
   const maxRow = Math.max(0, chat.activeModel.dModel - 1);
@@ -56,6 +121,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
       key={panel}
       title={test ? "Dispute test" : "Chat settings"}
       icon={test ? "dispute" : "tune"}
+      className="sc-settings-sheet"
       onClose={close}
     >
       {test ? (
@@ -69,18 +135,27 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
               Set a valid reply limit in Chat settings before applying.
             </p>
           )}
-          {chat.isRelay ? (
-            <Notice warning>
-              Replies from this relay can’t be disputed. To run this test, switch to a model marked
-              “{PROOF.OpmlVerified.label}”.
-            </Notice>
-          ) : (
+          <div className="sc-stack">
+            <h3 className="sc-setting-lead">See a wrong calculation get caught</h3>
             <p>
-              Ask the provider for a deliberately altered trace on the next reply. Use that receipt
-              to challenge the result on Stellar Testnet.
+              A practice run with test money. You ask for a mistake on purpose, then prove it and
+              take your money back.
             </p>
+          </div>
+          {chat.isRelay && (
+            <>
+              <Notice warning>
+                Replies from this relay can’t be disputed. To run this test, switch to a model
+                marked “{PROOF.OpmlVerified.label}”.
+              </Notice>
+              <button className="sc-button" onClick={() => nav.show("model")}>
+                <Icon name="model" size={16} />
+                Choose a model
+              </button>
+            </>
           )}
-          <div className="sc-choices">
+          <DisputeSteps on={effectiveFraud} fromVault={chat.fromVault} />
+          <div className="sc-choices" role="group" aria-label="Next reply">
             <button
               aria-pressed={!effectiveFraud}
               disabled={!editable}
@@ -97,12 +172,18 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
             </button>
           </div>
           {effectiveFraud && (
-            <>
+            <div className="sc-stack sc-mistake">
+              <strong>Where to put the mistake</strong>
+              <p>
+                The model works through {maxLayer + 1} layers of numbers. Keep this spot or pick
+                your own.
+              </p>
               <div className="sc-row sc-flex">
                 <label className="sc-field">
                   Layer (0–{maxLayer})
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={0}
                     max={maxLayer}
                     disabled={!editable}
@@ -114,6 +195,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
                   Row (0–{maxRow})
                   <input
                     type="number"
+                    inputMode="numeric"
                     min={0}
                     max={maxRow}
                     disabled={!editable}
@@ -134,39 +216,51 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
                     : "close the entire channel."}
                 </Notice>
               )}
-            </>
+            </div>
           )}
         </>
       ) : (
         <>
-          <div className="sc-stack">
-            <label className="sc-field">
-              Reply limit
+          <section className="sc-setting">
+            <label htmlFor={limitId}>Reply limit</label>
+            <p id={limitId + "-about"}>
+              The longest a reply can get, which also sets the most it can cost.
+            </p>
+            <div className="sc-limit">
               <span className="sc-control">
                 <input
-                  aria-label="Reply limit"
+                  id={limitId}
                   type="number"
+                  inputMode="numeric"
                   min={1}
                   max={maxTokensCap}
                   value={limit}
                   aria-invalid={!validLimit}
+                  aria-describedby={limitId + "-about"}
                   onChange={(e) => setLimit(e.target.value)}
                   disabled={!editable}
                 />
                 <span>tokens</span>
               </span>
-            </label>
-            <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
-              {validLimit &&
-                (chat.price
-                  ? `Up to ${chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))} ${chat.money.unit} at this token limit. `
-                  : "Cost available when the provider connects. ")}
-              Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
-            </p>
-          </div>
-          <div className="sc-stack">
-            <strong>System prompt</strong>
-            <div className="sc-choices">
+              <p className={validLimit ? undefined : "sc-gold"} aria-live="polite">
+                {validLimit &&
+                  (chat.price ? (
+                    <strong>
+                      Up to{" "}
+                      {chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))}{" "}
+                      {chat.money.unit}
+                    </strong>
+                  ) : (
+                    <strong>Cost available when the provider connects.</strong>
+                  ))}
+                <span>Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.</span>
+              </p>
+            </div>
+          </section>
+          <section className="sc-setting">
+            <strong id={limitId + "-prompt"}>System prompt</strong>
+            <p>Instructions the model reads before your first message.</p>
+            <div className="sc-choices" role="group" aria-labelledby={limitId + "-prompt"}>
               {(
                 [
                   ["default", "Starcast"],
@@ -187,11 +281,15 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
             </div>
             {promptMode === "default" && (
               <>
-                <p className="sc-small">
-                  Anchors model identity, today’s date, and concise Markdown formatting (~95 tokens).
+                <p>
+                  Tells the model its name and today’s date, and asks for short, formatted answers.
+                  Adds about 95 tokens.
                 </p>
                 <details className="sc-disclosure sc-prompt-preview">
-                  <summary>Preview default prompt</summary>
+                  <summary>
+                    Preview default prompt
+                    <Icon name="down" size={15} />
+                  </summary>
                   <pre>{defaultPromptPreview}</pre>
                 </details>
               </>
@@ -208,36 +306,40 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
                   onChange={(e) => setCustomPrompt(e.target.value)}
                   placeholder="Write custom instructions for the model…"
                 />
-                <p className="sc-small">
-                  Sent as the system message before Turn 1. Leave blank to send no system message.
-                </p>
+                <p>Replaces Starcast’s instructions. Leave it blank to send none.</p>
               </>
             )}
             {promptMode === "off" && (
-              <p className="sc-small">
-                Raw model mode. Sends only your conversation messages with no system prompt.
-              </p>
+              <p>The model gets only your conversation, with no instructions from Starcast.</p>
             )}
-          </div>
-          <div className="sc-settings-links">
-            <PanelLink
+          </section>
+          <div className="sc-setting-links">
+            <SettingLink
               icon="model"
-              detail={chat.activeModel.shortName}
+              title="Model and provider"
+              about="Who answers, and the price"
+              value={chat.activeModel.shortName}
               onClick={() => nav.show("model")}
-            >
-              Model and provider
-            </PanelLink>
-            <PanelLink icon="guard" onClick={() => nav.show("privacy")}>
-              Privacy and data
-            </PanelLink>
-            <PanelLink icon="network" onClick={() => nav.show("config")}>
-              Network and contracts
-            </PanelLink>
-            <PanelLink
+            />
+            <SettingLink
+              icon="guard"
+              title="Privacy and data"
+              about="Who can read this, and what is saved"
+              onClick={() => nav.show("privacy")}
+            />
+            <SettingLink
+              icon="network"
+              title="Network and contracts"
+              about="Where Starcast connects"
+              onClick={() => nav.show("config")}
+            />
+            <SettingLink
               icon="dispute"
-              detail={
+              title="Dispute test"
+              about="Catch a wrong calculation on purpose"
+              value={
                 chat.isRelay
-                  ? "Unavailable (Relay)"
+                  ? "Not on relays"
                   : invalidTest
                     ? "Check values"
                     : effectiveFraud
@@ -245,9 +347,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
                       : "Off"
               }
               onClick={() => nav.show("dispute")}
-            >
-              Dispute test
-            </PanelLink>
+            />
           </div>
           {invalidTest && (
             <p role="alert" className="sc-gold">

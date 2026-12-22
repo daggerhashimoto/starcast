@@ -554,9 +554,6 @@ body:has(.sc-sheet:modal) {
 .sc-header-left {
   gap: clamp(14px, 1.8vw, 24px);
 }
-.sc-header-right {
-  gap: clamp(14px, 10vw - 76px, 29px);
-}
 @media (min-width: 901px) {
   .sc-header button {
     white-space: nowrap;

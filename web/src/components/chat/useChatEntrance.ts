@@ -25,14 +25,14 @@ export function useChatEntrance(inChat: boolean, chat: ChatController) {
       scene: { top, height, "--header": header } as CSSProperties,
       entry,
       snapshot: chat,
-      glass: entry.querySelector(".sc-glass")!.getBoundingClientRect(),
+      glass: entry.querySelector(".sc-composer > .sc-glass")!.getBoundingClientRect(),
     });
   }
 
   useLayoutEffect(() => {
     if (!origin) return;
     const box = footer.current?.querySelector<HTMLElement>(".sc-composer");
-    const glass = box?.querySelector(".sc-glass");
+    const glass = box?.querySelector(":scope > .sc-glass");
     if (!departure || !box || !glass) {
       setOrigin(null);
       return;

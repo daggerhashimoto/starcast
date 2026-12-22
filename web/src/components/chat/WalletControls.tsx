@@ -32,14 +32,16 @@ export function WalletButton({ wallet, nav, sidebar }: Props) {
       aria-expanded={expanded}
       onClick={() => nav.show(expanded ? null : "wallet")}
     >
-      {sidebar ? <span className="sc-account-icon">{icon}</span> : icon}
-      <span>{label}</span>
-      <Icon name="down" size={sidebar ? 16 : 14} />
+      {icon}
+      <span className={wallet.address && wallet.mode !== "session" ? "sc-mono" : undefined}>
+        {label}
+      </span>
+      {!sidebar && <Icon name="down" size={14} />}
     </button>
   );
 }
 
-export function NetworkButton({ wallet, nav, sidebar }: Props) {
+export function NetworkButton({ wallet, nav }: Omit<Props, "sidebar">) {
   const expanded = nav.panel === "config";
   return (
     <button
@@ -51,14 +53,7 @@ export function NetworkButton({ wallet, nav, sidebar }: Props) {
       onClick={() => nav.show(expanded ? null : "config")}
     >
       <i className={wallet.networkMatch ? "sc-led" : "sc-led is-warning"} />
-      {wallet.networkMatch ? (
-        <span>
-          <span className={sidebar ? undefined : "sc-desktop-only"}>Stellar </span>Testnet
-        </span>
-      ) : (
-        "Wrong network"
-      )}
-      {sidebar && <Icon name="tune" size={15} />}
+      {wallet.networkMatch ? "Testnet" : "Wrong network"}
     </button>
   );
 }

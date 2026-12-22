@@ -128,12 +128,6 @@
   .sc-history > p {
     margin-bottom: 12px;
   }
-  .sc-wallet-balance {
-    padding-block: 13px;
-  }
-  .sc-wallet-balance > strong {
-    margin-top: 14px;
-  }
   .sc-chats {
     gap: 19px;
   }

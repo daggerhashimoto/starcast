@@ -6,7 +6,8 @@
 .sc-app.is-chat {
   --header: 0px;
   --bar: clamp(56px, 7.3dvh, 72px);
-  --sidebar: clamp(228px, 18.4vw, 272px);
+  /* Where there is room, a title and a cost with its model fit on a line each. */
+  --sidebar: clamp(228px, 19.6vw, 296px);
   --inspector: clamp(320px, 28vw, 404px);
   --chat-nav: clamp(14px, 1.04vw, 15px);
   --chat-font: clamp(15px, 1.14vw, 17px);
