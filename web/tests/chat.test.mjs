@@ -73,7 +73,7 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   await dialog(page).getByRole("img", { name: "48 model layers", exact: true }).waitFor();
   await button(dialog(page), "Check signature").click();
   await dialog(page).getByText("Signature valid").waitFor();
-  await button(dialog(page), "Hashes and vouchers").click();
+  await button(dialog(page), "Signed vouchers").click();
   await dialog(page).getByText("Signature valid").waitFor();
   await button(dialog(page), "Close panel").click();
   await button(page, "Top up").click();
@@ -226,7 +226,7 @@ test("dispute UI uses the selected layer and row, then displays the full refund"
   await dialog(page)
     .getByRole("button", { name: /Dispute test/ })
     .click();
-  await button(dialog(page), "Mismatch next turn").click();
+  await button(dialog(page), "Mismatch on next reply").click();
   await dialog(page).getByLabel("Layer (0–47)").fill("6");
   await dialog(page).getByLabel("Row (0–2047)").fill("123");
   await button(dialog(page), "Apply settings").click();
@@ -263,7 +263,7 @@ test("disputes send no midpoint proof to the older judge and stop if a newer one
     }, legacyJudge);
     await button(page, "Chat settings").click();
     await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
-    await button(dialog(page), "Mismatch next turn").click();
+    await button(dialog(page), "Mismatch on next reply").click();
     await button(dialog(page), "Apply settings").click();
     await send(page, "Test the trace");
     await received(page);
@@ -299,7 +299,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(await input(page).inputValue(), "[removed] changed");
   server.state.price = 1500;
   await send(page, "Review this rate");
-  await dialog(page).getByText("The token rate changed").waitFor();
+  await dialog(page).getByText("The price changed").waitFor();
   await dialog(page).getByText("0.3072 USDC").waitFor();
   assert.equal(await input(page).inputValue(), "Review this rate");
   assert.equal(server.state.streams.length, 0);
@@ -309,7 +309,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(server.state.challenges.length, 1);
   server.state.wrongHash = true;
   await approve(page);
-  await page.getByText(/Final voucher withheld/).waitFor();
+  await page.getByText(/The final payment wasn’t signed/).waitFor();
   assert.equal(server.state.vouchers.length, 0);
   assert.ok(await button(page, "Settle").isDisabled());
   await button(page, "Reuse prompt").click();
@@ -536,7 +536,7 @@ test("model rates reflect a revised checkout price instead of the original provi
   const page = await visit(t);
   server.state.price = 1200;
   await send(page, "Check the new quote");
-  await dialog(page).getByText("The token rate changed").waitFor();
+  await dialog(page).getByText("The price changed").waitFor();
   await page.keyboard.press("Escape");
   await dialog(page).waitFor({ state: "detached" });
   await button(page, "Models & pricing").click();
@@ -1373,7 +1373,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
   server.state.reply = "One two three four";
   await approve(page);
   await received(page);
-  await page.getByText("Balance below one token").waitFor();
+  await page.getByText("Not enough left for another reply").waitFor();
   assert.equal(server.state.streams[0].max_new_tokens, 128);
   assert.equal(server.state.streams[0].voucher_cadence_tokens, 32);
   assert.equal(server.state.vouchers.at(-1).cumulative_tokens, 2);
@@ -1499,7 +1499,7 @@ test("receipt costs are per reply and only the latest signature can be checked",
   await page
     .locator(".sc-answer-tools")
     .first()
-    .getByRole("button", { name: "Hashes and vouchers" })
+    .getByRole("button", { name: "Signed vouchers" })
     .click();
   await button(dialog(page), "Reply 1").waitFor();
   await dialog(page)
@@ -1515,7 +1515,7 @@ test("receipt costs are per reply and only the latest signature can be checked",
   await dialog(page).getByText("0.0003 USDC", { exact: true }).waitFor();
   await button(dialog(page), "Check signature").click();
   await dialog(page).getByText("Signature valid").waitFor();
-  await button(dialog(page), "Hashes and vouchers").click();
+  await button(dialog(page), "Signed vouchers").click();
   await dialog(page)
     .getByText(/last one covers 0.0005 USDC/)
     .waitFor();
@@ -2104,7 +2104,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
     .getByLabel("Provider URL for Qwen3 14B Abliterated")
     .fill(server.origin + "/slot4");
   await button(dialog(page), "Save URL").click();
-  await dialog(page).getByText("Verified on-chain").waitFor();
+  await dialog(page).getByText("Matches its Stellar registration").waitFor();
   await dialog(page).getByText("Custom URL").waitFor();
   await button(dialog(page), "Done").click();
 
@@ -2123,7 +2123,7 @@ test("model picker dropdown detects slot mismatch, recovers in one click, and su
 
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
-  await dialog(page).getByRole("button", { name: "Mismatch next turn" }).click();
+  await dialog(page).getByRole("button", { name: "Mismatch on next reply" }).click();
   await dialog(page).getByLabel("Layer (0–39)").waitFor();
   await dialog(page).getByLabel("Row (0–5119)").waitFor();
   await fits(page);
@@ -2163,7 +2163,7 @@ test("auto-aligns to live Slot 4 on fresh load and runs a 40-layer dispute clean
 
   await button(page, "Chat settings").tap();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).tap();
-  await button(dialog(page), "Mismatch next turn").tap();
+  await button(dialog(page), "Mismatch on next reply").tap();
   await dialog(page).getByLabel("Layer (0–39)").fill("35");
   await dialog(page).getByLabel("Row (0–5119)").fill("4200");
   await button(dialog(page), "Apply settings").tap();
@@ -2193,7 +2193,7 @@ test("switching models mid-channel offers New chat and Branch thread without mut
     .getByLabel("Provider URL for Qwen3 14B Abliterated")
     .fill(server.origin + "/slot4");
   await button(dialog(page), "Save URL").click();
-  await dialog(page).getByText("Verified on-chain").waitFor();
+  await dialog(page).getByText("Matches its Stellar registration").waitFor();
   await button(dialog(page), "Close panel").click();
 
   await page.locator(".sc-model-trigger").click();
@@ -2277,7 +2277,7 @@ test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML 
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
   await dialog(page).getByText(/Replies from this relay can’t be disputed/).waitFor();
-  assert.equal(await button(dialog(page), "Mismatch next turn").isDisabled(), true);
+  assert.equal(await button(dialog(page), "Mismatch on next reply").isDisabled(), true);
   await button(dialog(page), "Cancel").click();
 
   await msgBox.fill("Explain Bedrock Tier B relay");
@@ -2370,10 +2370,10 @@ test("Turn-2 failure preserves Turn-1 settlement, emits prior_voucher on Turn 2,
   await received(page);
   const firstFinalVoucher = server.state.vouchers.at(-1);
 
-  // Turn 2 triggers wrongHash -> Final voucher withheld, but prior_voucher was sent and Turn 1 stays settleable!
+  // Turn 2 triggers wrongHash -> the final payment is not signed, but prior_voucher was sent and Turn 1 stays settleable!
   server.state.wrongHash = true;
   await send(page, "Second failing reply");
-  await page.getByText(/Final voucher withheld/).waitFor();
+  await page.getByText(/The final payment wasn’t signed/).waitFor();
   assert.ok(server.state.streams[1].prior_voucher, "Turn 2 must include prior_voucher");
   assert.equal(
     server.state.streams[1].prior_voucher.voucher_seq,
@@ -2394,7 +2394,7 @@ test("Turn-2 failure preserves Turn-1 settlement, emits prior_voucher on Turn 2,
   await button(page, "New chat").click();
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
-  await button(dialog(page), "Mismatch next turn").click();
+  await button(dialog(page), "Mismatch on next reply").click();
   await button(dialog(page), "Apply settings").click();
   await send(page, "Verify POST dispute bundle");
   await received(page);
@@ -2410,10 +2410,10 @@ test("zero-receipt channel can recover funds via emergency refund", async (t) =>
   const page = await visit(t, 1440, 900);
   server.state.wrongHash = true;
   await send(page, "Corrupted first turn");
-  await page.getByText(/Final voucher withheld/).waitFor();
+  await page.getByText(/The final payment wasn’t signed/).waitFor();
   assert.equal(await button(page, "Settle").isDisabled(), true);
 
-  await button(page, "Channel & refund").click();
+  await button(page, "Refund options").click();
   await button(dialog(page), "Claim emergency refund").click();
   await page.getByText(/This channel expired and was refunded/).waitFor();
   await page.getByText("Refunded", { exact: true }).waitFor();

@@ -528,7 +528,7 @@ test("the exit hatch returns the balance without the Coordinator", async (t) => 
 async function askForMismatch(page) {
   await button(page, "Chat settings").click();
   await dialog(page).getByRole("button", { name: /Dispute test/ }).click();
-  await button(dialog(page), "Mismatch next turn").click();
+  await button(dialog(page), "Mismatch on next reply").click();
   await button(dialog(page), "Apply settings").click();
 }
 
@@ -753,7 +753,7 @@ test("a disagreement or a dropped reply moves on to a new lease without asking",
 
   server.state.dropAfter = 4;
   await ask(page, "Third");
-  await page.getByText("Final voucher withheld").waitFor();
+  await page.getByText("The final payment wasn’t signed").waitFor();
   await page.getByText(/4 tokens metered\. Your vault pays at most what you signed for/).waitFor();
   server.state.dropAfter = undefined;
   await page.locator('.sc-live[aria-busy="false"]').waitFor();
@@ -770,10 +770,10 @@ test("a higher token rate needs one approval and never charges the vault first",
   await fundWithFirstMessage(page);
   server.state.price = 1200;
   await ask(page, "Is it still cheap?");
-  await dialog(page).getByRole("heading", { name: "The token rate changed" }).waitFor();
+  await dialog(page).getByRole("heading", { name: "The price changed" }).waitFor();
   await dialog(page).getByText(/Your vault wasn’t charged/).waitFor();
   assert.equal(server.state.streams.length, 1);
-  await button(dialog(page), "Accept new rate").click();
+  await button(dialog(page), "Accept new price").click();
   await dialog(page).waitFor({ state: "detached" });
   assert.equal(await message(page).inputValue(), "Is it still cheap?");
   await message(page).press("Enter");
@@ -820,7 +820,7 @@ test("a gateway that bills more than the agreed rate gets no voucher for it", as
   const signed = vault.vouchers.length;
   vault.overbill = 1;
   await ask(page, "Charge me extra");
-  await page.getByText("Final voucher withheld").waitFor();
+  await page.getByText("The final payment wasn’t signed").waitFor();
   await page.getByText(/0 tokens metered/).waitFor();
   assert.equal(vault.vouchers.length, signed);
   vault.overbill = 0;
@@ -842,7 +842,7 @@ test("a receipt without a trace commitment gets no final voucher", async (t) => 
   const signed = vault.vouchers.length;
   server.state.zeroTrace = true;
   await ask(page, "Nothing to dispute");
-  await page.getByText("Final voucher withheld").waitFor();
+  await page.getByText("The final payment wasn’t signed").waitFor();
   assert.equal(vault.vouchers.length, signed);
 });
 
