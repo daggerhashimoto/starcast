@@ -110,16 +110,19 @@ function Conversation({
   const content = useRef<HTMLDivElement>(null);
   const follow = useRef(!readingPositions.current.has(uid));
   const lastAutoScroll = useRef(-1);
+  const frame = useRef(0);
   const [showJump, setShowJump] = useState(false);
   const [menu, setMenu] = useState("");
+  function pin(el: HTMLDivElement) {
+    el.scrollTop = el.scrollHeight;
+    lastAutoScroll.current = el.scrollTop;
+    frame.current = el.clientHeight;
+  }
   function jump() {
     readingPositions.current.delete(uid);
     follow.current = true;
     const el = thread.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-      lastAutoScroll.current = el.scrollTop;
-    }
+    if (el) pin(el);
     setShowJump(false);
   }
   useLayoutEffect(() => {
@@ -132,9 +135,7 @@ function Conversation({
     }
     // Follow a live answer until the reader scrolls back to a previous message.
     const observer = new ResizeObserver(() => {
-      if (!follow.current) return;
-      el.scrollTop = el.scrollHeight;
-      lastAutoScroll.current = el.scrollTop;
+      if (follow.current) pin(el);
     });
     observer.observe(body);
     observer.observe(el);
@@ -159,8 +160,11 @@ function Conversation({
           // A scroll event from the previous token can arrive after the next
           // paragraph has grown. It isn't a request to stop following.
           if (follow.current && Math.abs(el.scrollTop - lastAutoScroll.current) < 1) return;
+          // Nor is the jump when the footer grows. The observer pins the end again next.
+          if (follow.current && frame.current !== el.clientHeight) return;
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 68;
           lastAutoScroll.current = -1;
+          frame.current = el.clientHeight;
           if (follow.current) readingPositions.current.delete(uid);
           else readingPositions.current.set(uid, el.scrollTop);
           setShowJump(!follow.current);
