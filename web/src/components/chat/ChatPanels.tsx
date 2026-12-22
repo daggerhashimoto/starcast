@@ -3,7 +3,6 @@ import { ReplyReceipt, Vouchers } from "./ReceiptPanels";
 import { VaultDispute, VaultDrawer, VaultReceipt } from "./VaultPanels";
 import { DepositSheet } from "./FirstMessage";
 import { providerRate } from "../../lib/mpp";
-import { replyCap } from "../../lib/mppChat";
 import {
   formatUsdcMeter as usdc,
   isValidEndpointUrl,
@@ -982,7 +981,7 @@ function Settings({ chat, nav, panel }: Props) {
             <p className={validLimit ? "sc-small" : "sc-small sc-gold"} aria-live="polite">
               {validLimit &&
                 (chat.price
-                  ? `Up to ${chat.money.meter(replyCap(Number(limit), chat.price, chat.remaining))} ${chat.money.unit} at this token limit. `
+                  ? `Up to ${chat.money.meter(chat.replyLimits(Number(limit), chat.remaining).cost)} ${chat.money.unit} at this token limit. `
                   : "Cost available when the provider connects. ")}
               Choose 1 to {maxTokensCap.toLocaleString("en-US")} tokens.
             </p>

@@ -243,6 +243,71 @@ test("rates must be complete and in proportion, and every claim in a charge is c
   );
 });
 
+test("no charge the app accepts costs more than the maximum it showed", async () => {
+  const lib = await server.loadModule("/src/lib/finalCharge.ts");
+  const long = { over_tokens: 1500, ...USAGE_RATES, long_prompt: undefined };
+  delete long.long_prompt;
+  for (const key of Object.keys(USAGE_RATES).filter((k) => k !== "long_prompt")) long[key] *= 2;
+  const price = 2500n;
+  for (const rates of [USAGE_RATES, { ...USAGE_RATES, long_prompt: long }])
+    for (const bytes of [10, 500, 3000])
+      for (const kind of ["input_tokens", "cache_read_tokens", "cache_write_tokens"])
+        for (const streamed of [0, 2, 100]) {
+          // Every check at its limit: as much input as the app allows, and a full-length reply.
+          const usage = {
+            input_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 100,
+            hidden_thinking_tokens: 0,
+            [kind]: bytes + 1024,
+          };
+          const { units } = lib.finalChargeFor({
+            rates,
+            price,
+            usage,
+            maxNewTokens: 100,
+            streamedUnits: streamed,
+          });
+          const paid = (BigInt(streamed) + units) * price;
+          const most = lib.mostFor(rates, bytes, 100n, price);
+          assert.ok(paid <= most, `${paid} is over ${most} (${kind}, ${bytes}, ${streamed})`);
+        }
+});
+
+test("prices and maximums count the input a relay charges for", async (t) => {
+  const page = await openRelay(t);
+  await ask(page, "Hello");
+  await dialog(page).getByText("50 USDC per 1M tokens").waitFor();
+  const shown = await dialog(page).getByText("Maximum for this reply").locator("..").innerText();
+  const maximum = Math.round(Number(shown.match(/([\d.]+) USDC/)[1]) * 1e7);
+  await button(dialog(page), "Fund 5 USDC & send").click();
+  await received(page);
+  await settled(1);
+  const { messages } = server.state.streams[0];
+  const tokens = Buffer.byteLength(JSON.stringify(messages)) + 1024;
+  // The reply limit in Settings. The lease then covered a little less.
+  const cost = tokens * 625 + 2048 * 2500;
+  assert.equal(maximum, Math.ceil(cost / 2500) * 2500);
+
+  await page.getByRole("button", { name: "Regenerate" }).first().click();
+  const extra = dialog(page).getByText("Maximum extra cost").locator("..");
+  assert.ok(Number((await extra.innerText()).match(/([\d.]+) USDC/)[1]) * 1e7 > 2048 * 2500);
+});
+
+for (const [mode, prices] of [
+  ["optional", ["$50.00", "$250.00", "$5.00"]],
+  ["off", ["$0.00", "$250.00", "$0.00"]],
+])
+  test(`the pricing page shows what a relay charges for input (${mode})`, async (t) => {
+    const page = await openRelay(t, { mode });
+    await button(page, "Models & pricing").first().click();
+    const pane = page.getByRole("region", { name: "Models & pricing" });
+    const card = pane.getByRole("button", { pressed: true });
+    await card.getByText("$250").waitFor();
+    assert.deepEqual(await card.locator(".sc-rates b").allInnerTexts(), prices);
+  });
+
 for (const [width, height] of [
   [1440, 900],
   [390, 844],

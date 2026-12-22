@@ -5,8 +5,9 @@ import {
   formatUsdcMeter as usdc,
   hasNonDefaultContracts,
   truncateId,
+  formatUsdcUnits,
 } from "../../config/contracts";
-import { parseDeposit, replyCap } from "../../lib/mppChat";
+import { parseDeposit } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
 import { DismissButton, Fact, Sheet } from "../Controls";
@@ -91,7 +92,9 @@ export function DepositSheet({ chat, onClose, nested }: ReviewProps & { nested?:
 export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onReview: () => void }) {
   const change = chat.priceChange;
   if (!change) return null;
-  const limit = chat.current.settings.maxTokens;
+  const { tokens, cost } = chat.replyLimits(chat.current.settings.maxTokens, chat.deposit, {
+    rate: change.current,
+  });
   return (
     <Sheet title="The token rate changed" compact onClose={onClose}>
       <p>
@@ -107,11 +110,7 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
         <Fact label="New rate">
           <span className="sc-gold">{usdc(change.current)} USDC</span>
         </Fact>
-        <Fact
-          label={`Maximum for ${replyCap(limit, change.current, chat.deposit) / change.current} tokens`}
-        >
-          {usdc(replyCap(limit, change.current, chat.deposit))} USDC
-        </Fact>
+        <Fact label={`Maximum for ${tokens} tokens`}>{usdc(cost)} USDC</Fact>
       </dl>
       <div className="sc-actions">
         <DismissButton className="sc-text-action">Cancel</DismissButton>
@@ -174,7 +173,7 @@ export function VaultReview({
   const { vault, price, deposit } = chat;
   const [trusted, setTrusted] = useState(false);
   const { settings, draft } = chat.current;
-  const cap = replyCap(settings.maxTokens, price, deposit);
+  const { cost: cap } = chat.replyLimits(settings.maxTokens, deposit);
   const custom = chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
   return (
     <Sheet
@@ -207,6 +206,9 @@ export function VaultReview({
           <TierBadge tier={chat.isRelay ? "UnverifiedRelay" : "OpmlVerified"} />
         </Fact>
         <Fact label="Price per token">{chat.rateLabel}</Fact>
+        {chat.usageRates && (
+          <Fact label="Input">{formatUsdcUnits(chat.usageRates.input_stroops_per_1m)} USDC per 1M tokens</Fact>
+        )}
         <Fact label="Maximum for this reply">
           <span className="sc-mint">{cap ? `${usdc(cap)} USDC` : "—"}</span>
         </Fact>
@@ -285,8 +287,7 @@ export function FirstMessage({
   const { settings, draft } = chat.current;
   const price = chat.price;
   const lock = amount(chat.deposit);
-  const cap = replyCap(settings.maxTokens, price, chat.deposit);
-  const tokens = price ? Number(cap / price) : 0;
+  const { cost: cap, tokens } = chat.replyLimits(settings.maxTokens, chat.deposit);
   const hostLabel = formatHostLabel(chat.activeWorkerUrl);
   const needsOverrideAck =
     chat.urlOverrides.hasUntrustedOverride || hasNonDefaultContracts(chat.config);
@@ -319,8 +320,10 @@ export function FirstMessage({
         <dd className="sc-caption">
           {price ? (
             <>
-              <span>{`${tokens} ${tokens === 1 ? "token" : "tokens"}`}</span> × {chat.rateLabel} ·
-              Network fees extra
+              <span>{`${tokens} ${tokens === 1n ? "token" : "tokens"}`}</span> × {chat.rateLabel}
+              {chat.usageRates &&
+                `, plus your input at ${formatUsdcUnits(chat.usageRates.input_stroops_per_1m)} USDC per 1M`}{" "}
+              · Network fees extra
             </>
           ) : (
             "Waiting for a confirmed rate."

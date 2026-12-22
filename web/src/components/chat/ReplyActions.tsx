@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { replyCap, type ChatTurn } from "../../lib/mppChat";
+import type { ChatTurn } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { DismissButton, Fact, Sheet } from "../Controls";
 import { Icon, type IconName } from "../Icon";
@@ -19,7 +19,9 @@ export function ReplyActions({
   const [dialog, setDialog] = useState<"actions" | "regenerate" | "continue" | null>(null);
   const latest = turn === chat.lastTurn;
   const repeat = latest && chat.open && chat.canRepeat;
-  const cap = replyCap(chat.current.settings.maxTokens, chat.price, chat.remaining);
+  const limits = chat.replyLimits(chat.current.settings.maxTokens, chat.remaining, {
+    action: dialog === "regenerate" || dialog === "continue" ? dialog : undefined,
+  });
   const close = () => setDialog(null);
   function branch() {
     if (chat.busy) return;
@@ -97,9 +99,9 @@ export function ReplyActions({
             </p>
             <dl>
               <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
-              <Fact label="Available for this reply">{String(cap / chat.price)} tokens</Fact>
+              <Fact label="Available for this reply">{String(limits.tokens)} tokens</Fact>
               <Fact label="Maximum extra cost">
-                <span className="sc-mint">{chat.money.meter(cap)} {chat.money.unit}</span>
+                <span className="sc-mint">{chat.money.meter(limits.cost)} {chat.money.unit}</span>
               </Fact>
             </dl>
             <div className="sc-actions">

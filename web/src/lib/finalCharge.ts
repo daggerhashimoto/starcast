@@ -12,6 +12,8 @@ import type {
 } from "../types/soroban";
 
 const MILLION = 1_000_000n;
+/** Input tokens a relay may bill beyond the bytes this app sent. */
+const INPUT_SLACK = 1024;
 const RATE_KEYS = [
   "input_stroops_per_1m",
   "cache_read_stroops_per_1m",
@@ -114,6 +116,19 @@ export function replyRoom(rates: UsageRates, bytes: number, remaining: bigint, p
   const perToken = price * MILLION > reserve.outputRate ? price * MILLION : reserve.outputRate;
   const room = remaining - reserve.amount;
   return room > 0n ? (room * MILLION) / perToken : 0n;
+}
+
+/** The most a reply can cost: every check in `judgeFinalCharge` at its limit, in whole tokens. */
+export function mostFor(rates: UsageRates, bytes: number, replyTokens: bigint, price: bigint) {
+  const input = bytes + INPUT_SLACK;
+  const long = rates.long_prompt && input > rates.long_prompt.over_tokens ? [rates.long_prompt] : [];
+  const costs = [rates, ...long].map((tier) => {
+    const inputRate = Math.max(tier.input_stroops_per_1m, tier.cache_write_stroops_per_1m);
+    const output = BigInt(tier.output_stroops_per_1m);
+    const perToken = price * MILLION > output ? price * MILLION : output;
+    return BigInt(input) * BigInt(inputRate) + replyTokens * perToken;
+  });
+  return up(up(costs.reduce((a, b) => (a > b ? a : b)), MILLION), price) * price;
 }
 
 export function finalChargeFor(params: {
@@ -228,7 +243,7 @@ export function judgeFinalCharge(receipt: MppStreamReceiptEvent, own: OwnNumbers
   if (!sameRates(charge.usage_rates, own.rates))
     return decline("The charge used other rates than the ones agreed before the reply.");
   const { usage } = charge;
-  if (usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens > own.bytes + 1024)
+  if (usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens > own.bytes + INPUT_SLACK)
     return decline("The host billed more input than this app sent.");
   if (usage.output_tokens > own.maxNewTokens || usage.hidden_thinking_tokens > usage.output_tokens)
     return decline("The host billed a longer reply than this app asked for.");

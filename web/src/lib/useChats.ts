@@ -41,7 +41,9 @@ import {
   chargeOffer,
   chargeRejection,
   leaseNeed,
+  mostFor,
   refusedHost,
+  replyRoom,
   sentBytes,
   stopPaying,
 } from "./finalCharge";
@@ -53,6 +55,7 @@ import {
   openChatChannel,
   parseDeposit,
   PriceChange,
+  replyCap,
   refusesChannel,
   streamTurn,
   voucherQueue,
@@ -1091,14 +1094,47 @@ export function useChats(props: ChatOptions) {
     error instanceof StreamRejected && error.code === "final_charge_unpaid";
 
   /** What a reply agrees to when its relay can charge for input and hidden thinking. */
-  function finalChargeOffer(relayTurn: boolean) {
+  function finalChargeOffer(relayTurn: boolean, rate = price) {
     if (!relayTurn) return {};
     const published =
       selectedRelaySpec?.usage_rates ??
       endpointInfo?.models?.find(
         (m) => m.id === selectedRelayModel || m.alias === selectedRelayModel,
       )?.usage_rates;
-    return chargeOffer(info?.final_charge, published, price);
+    return chargeOffer(info?.final_charge, published, rate);
+  }
+
+  function nextMessage(action?: ChatTurn["action"]) {
+    const prompt =
+      action === "regenerate"
+        ? lastTurn!.prompt
+        : action === "continue"
+          ? continuePrompt
+          : draft.trim();
+    const outgoing = action
+      ? [
+          ...messages.slice(0, action === "regenerate" ? -3 : -1),
+          { role: "user" as const, content: prompt },
+        ]
+      : messages;
+    return { prompt, outgoing };
+  }
+
+  /** The longest next reply that fits in `available`, and the most it can cost with its input. */
+  function replyLimits(
+    maxTokens: number,
+    available: bigint,
+    { rate = price, action }: { rate?: bigint; action?: ChatTurn["action"] } = {},
+  ) {
+    const cost = replyCap(maxTokens, rate, available);
+    const { rates } = finalChargeOffer(isRelay, rate);
+    if (!cost || !rates) return { tokens: cost ? cost / rate : 0n, cost };
+    const bytes = sentBytes(nextMessage(action).outgoing);
+    const room = replyRoom(rates, bytes, available, rate);
+    const tokens = room < BigInt(maxTokens) ? room : BigInt(maxTokens);
+    if (!tokens) return { tokens, cost: 0n };
+    const most = mostFor(rates, bytes, tokens, rate);
+    return { tokens, cost: most < available ? most : available };
   }
 
   function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
@@ -1116,18 +1152,7 @@ export function useChats(props: ChatOptions) {
       patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
       return;
     }
-    const prompt =
-      action === "regenerate"
-        ? lastTurn!.prompt
-        : action === "continue"
-          ? continuePrompt
-          : draft.trim();
-    const outgoing = action
-      ? [
-          ...messages.slice(0, action === "regenerate" ? -3 : -1),
-          { role: "user" as const, content: prompt },
-        ]
-      : messages;
+    const { prompt, outgoing } = nextMessage(action);
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
@@ -1672,6 +1697,9 @@ export function useChats(props: ChatOptions) {
     offline,
     refresh: props.onReprobeAll,
     priceChange: quote && !quote.reviewed ? quote.change : undefined,
+    replyLimits,
+    /** What a relay charges for input and hidden thinking, when it does. */
+    usageRates: finalChargeOffer(isRelay).rates,
     acknowledgePrice: () => quote && patch({ quote: { ...quote, reviewed: true } }),
     override,
     setOverride,

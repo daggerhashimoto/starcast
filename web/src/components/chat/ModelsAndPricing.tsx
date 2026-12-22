@@ -1,5 +1,6 @@
 import { amount, DEFAULT_OPML_WORKER_URL, formatUsdcUnits } from "../../config/contracts";
 import { findCatalogModel, isUnverifiedRelay } from "../../config/models";
+import { chargeOffer } from "../../lib/finalCharge";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import { Icon } from "../Icon";
 import type { Navigation } from "./navigation";
@@ -60,6 +61,10 @@ function rateCard(chat: ChatController, option: ModelOption) {
     rate,
     quoted,
     cache,
+    usageRates:
+      relay && quoted
+        ? chargeOffer(liveInfo?.final_charge, relayModel?.usage_rates, quoted).rates
+        : undefined,
   };
 }
 
@@ -73,8 +78,11 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
       </span>
     );
   }
-  // The channel and vault meter generated tokens only. Never treat a missing
+  // Input is free unless a relay publishes rates for it. Never treat a missing
   // cache capability as a discounted or free cache offer.
+  const { usageRates } = card;
+  const input = usageRates ? usageRates.input_stroops_per_1m / 1e7 : 0;
+  const cached = usageRates ? usageRates.cache_read_stroops_per_1m / 1e7 : 0;
   const perMillion = formatUsdcUnits(card.rate * million);
   const output = Number(perMillion);
   const tokens = budget / card.rate;
@@ -82,7 +90,7 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
     <>
       <span className="sc-rates">
         <span>
-          Input<b>{usd.format(0)}</b>
+          Input<b>{usd.format(input)}</b>
         </span>
         <span>
           Output<b>{usd.format(output)}</b>
@@ -91,7 +99,7 @@ function Rates({ card, budget }: { card: Card; budget: bigint }) {
           Cached input
           <b>
             {card.cache ? (
-              usd.format(0)
+              usd.format(cached)
             ) : (
               <>
                 <span aria-hidden="true">—</span>
