@@ -779,7 +779,7 @@ function logFinalCharge(log: (line: string) => void, turnRes: ProxyTurnResult): 
   if (!charge?.pay || charge.amountStroops === 0n) return;
   const { usage } = charge;
   log(
-    `[charge] turn #${turnRes.turn.turnIndex}: ${usage.output_tokens - usage.hidden_thinking_tokens} visible output tokens, ${usage.hidden_thinking_tokens} hidden thinking (reported by the provider), ${usage.input_tokens + usage.cache_write_tokens} input, ${usage.cache_read_tokens} cached input, ${formatUsdcUnits(charge.turnAmountStroops)} USDC total.`,
+    `[charge] turn #${turnRes.turn.turnIndex}: ${usage.output_tokens - usage.hidden_thinking_tokens} visible output tokens, ${usage.hidden_thinking_tokens} hidden thinking (reported by the provider), ${usage.input_tokens} input, ${usage.cache_read_tokens} cached input, ${usage.cache_write_tokens} stored in the cache, ${formatUsdcUnits(charge.turnAmountStroops)} USDC total.`,
   );
 }
 

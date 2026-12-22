@@ -519,6 +519,33 @@ def test_the_last_piece_settles_it() -> None:
             assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
 
 
+def test_leaving_after_the_relay_finished() -> None:
+    """The relay runs ahead of the reader, so a buyer can leave pieces unread and still owe the charge."""
+    with relay(MPP_VOUCHER_TIMEOUT_SEC="0.2") as url:
+        buyer, seen = lease(url, 1), []
+
+        def on_event(name: str, data: Dict[str, Any]) -> None:
+            if name != "token":
+                return
+            seen.append(data)
+            if data["needs_voucher"]:
+                assert buyer.voucher(data["stream_id"], data["cumulative_amount_stroops"]).status_code == 200
+            if data["seq"] == 13:
+                deadline = time.monotonic() + 5
+                while brs.MPP_STREAMS[data["stream_id"]].receipt is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                raise ConnectionAbortedError
+
+        with contextlib.suppress(ConnectionAbortedError):
+            buyer.stream(price=price(), max_tokens=16, model=SOL, usage_rates=rates(), on_event=on_event)
+        stream_id = seen[-1]["stream_id"]
+        receipt = buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id}).json()
+        assert len(seen) == 13 and receipt["turn_tokens"] == 16 and receipt["final_charge"]["units"] > 0
+        assert refused(lease(url, 101), "final_charge_unpaid")["unpaid_stream_id"] == stream_id
+        assert pay_final(buyer, receipt).status_code == 200
+        assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+
+
 # ---------------------------------------------------------------------------
 # What providers send
 # ---------------------------------------------------------------------------
@@ -682,6 +709,7 @@ TESTS = [
     test_channel_mode,
     test_only_the_key_holder_can_owe,
     test_the_last_piece_settles_it,
+    test_leaving_after_the_relay_finished,
     test_provider_usage,
     test_thinking_outside_completion_tokens,
     test_stopped_reply_pays_for_what_arrived,

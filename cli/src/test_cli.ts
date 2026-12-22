@@ -15991,7 +15991,7 @@ async function testChargeProxyUsage(): Promise<void> {
         assert.equal(usage.total_tokens, usage.prompt_tokens + usage.completion_tokens);
         const line = logs.filter((l) => l.startsWith("[charge] turn #")).at(-1)!;
         assert.ok(line.includes(`${billed.output_tokens - 50} visible output tokens, 50 hidden thinking (reported by the provider)`), line);
-        assert.ok(line.includes(`${billed.cache_read_tokens} cached input, ${formatUsdcUnits(receipt.turn_amount_stroops)} USDC total`), line);
+        assert.ok(line.includes(`${billed.cache_read_tokens} cached input, ${billed.cache_write_tokens} stored in the cache, ${formatUsdcUnits(receipt.turn_amount_stroops)} USDC total`), line);
       }
       // A declined charge's counts are not repeated.
       tap.state.receipt = inflateCharge(5);
