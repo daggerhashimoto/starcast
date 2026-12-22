@@ -314,6 +314,7 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 - **Final charge (Tier B only):** a relay may add one itemised charge for input and hidden thinking at the end of a reply. The rules are in `docs/SPEC.md`, "Final charge for relay replies". On a lease:
   - A `STARCAST_VLT_VC1` voucher for the full total is valid once the receipt offers it, although the lease's delivered spend still stands at the streamed total.
   - `STARCAST_VLT_RL1` releases sign the delivered spend plus a charge that is offered but neither paid nor declined, so a release cannot free the headroom that its voucher still needs. That voucher stays valid after the release. A charge that was declined before the release cannot be paid afterwards.
+  - A release during such a reply ends the reply and answers `409` `lease_busy` until its cost is known, which can take `MPP_STOP_WAIT_SEC` (30 seconds by default). `prepare-withdraw` then still counts the whole lease as locked. Asking again after that frees the rest.
   - Clients ask for leases that cover the input they are about to send as well as the reply.
 
 ---

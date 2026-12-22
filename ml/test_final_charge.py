@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
 
 import httpx
@@ -670,32 +670,51 @@ def test_provider_usage() -> None:
         assert "stream_failed" in reply_text and brs._unpaid_final_charge(broken.pk.hex()) is None
 
 
+def read_compat(alias: str, *chunks: Dict[str, Any]) -> List[UpstreamStreamEvent]:
+    """What the relay makes of these chunks from an OpenAI-compatible provider."""
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+    async def read() -> List[UpstreamStreamEvent]:
+        answer = httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer)) as client:
+            events = stream_openai_compat_events(
+                client=client, spec=SPECS[alias], payload={}, stream_id="s", cancel_event=threading.Event()
+            )
+            return [event async for event in events]
+
+    with patch.dict(os.environ, {"XAI_API_KEY": "xai-test", "DEEPSEEK_API_KEY": "sk-test-deepseek"}):
+        return asyncio.run(read())
+
+
 def test_thinking_outside_completion_tokens() -> None:
     """xAI's documented usage object: 32 + 9 + 110 = 151, so its thinking is not in completion_tokens."""
 
     def output_tokens(completion: int, total: int) -> int:
-        chunk = {
-            "choices": [],
-            "usage": {
-                "prompt_tokens": 32, "completion_tokens": completion, "total_tokens": total,
-                "completion_tokens_details": {"reasoning_tokens": 110},
-            },
+        reported = {
+            "prompt_tokens": 32, "completion_tokens": completion, "total_tokens": total,
+            "completion_tokens_details": {"reasoning_tokens": 110},
         }
-        body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
-
-        async def read() -> List[UpstreamStreamEvent]:
-            answer = httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body)
-            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: answer)) as client:
-                events = stream_openai_compat_events(
-                    client=client, spec=SPECS["grok-4.7"], payload={}, stream_id="s", cancel_event=threading.Event()
-                )
-                return [event async for event in events]
-
-        with patch.dict(os.environ, {"XAI_API_KEY": "xai-test"}):
-            return next(e.output_tokens for e in asyncio.run(read()) if e.kind == "usage")
+        events = read_compat("grok-4.7", {"choices": [], "usage": reported})
+        return next(e.output_tokens for e in events if e.kind == "usage")
 
     assert output_tokens(completion=9, total=151) == 119
     assert output_tokens(completion=119, total=151) == 119  # OpenAI and DeepSeek include it
+
+
+def test_a_provider_that_gives_up_is_a_failure() -> None:
+    """DeepSeek documents both values for a generation that was interrupted. That is no normal end to charge for."""
+
+    def end(reason: str) -> Dict[str, Any]:
+        return {"choices": [{"delta": {"content": "Hi"}, "finish_reason": reason}]}
+
+    for reason in ("insufficient_system_resource", "aborted"):
+        try:
+            read_compat(FLASH, end(reason))
+        except brs.UpstreamRequestError as exc:
+            assert exc.error_code == "stream_failed" and reason in exc.detail
+        else:
+            raise AssertionError(f"{reason} passed as a normal end")
+    assert [e.kind for e in read_compat(FLASH, end("stop"))] == ["text", "stop"]
 
 
 def leave_early(url: str, buyer: tvc.LeaseBuyer, move: str, after: int = 3, **fields: Any) -> Dict[str, Any]:
@@ -803,22 +822,27 @@ def test_leaving_without_agreeing_to_a_charge() -> None:
 def test_unsent_text_is_not_billed() -> None:
     """The share of the output that came after the buyer left is taken out, hidden thinking is not."""
 
-    def billed(alias: str, sent: int, unsent: int, reasoning_chunks: int, reasoning: int) -> Dict[str, Any]:
+    def billed(alias: str, sent: int, unsent: int, reasoning_chunks: int) -> Tuple[int, int]:
         reported = {
             "input_tokens": 100, "cache_read_input_tokens": 0, "cache_write_input_tokens": 0,
-            "output_tokens": 1_000, "reasoning_tokens": reasoning, "reasoning_chunks": reasoning_chunks,
+            "output_tokens": 1_000, "reasoning_tokens": 600, "reasoning_chunks": reasoning_chunks,
         }
-        return brs._final_charge(
-            SPECS[alias], rates(alias), reported, price=price(alias), streamed_units=sent, max_new_tokens=4_096,
-            affordable_units=10**9, pieces_sent=sent, pieces_unsent=unsent,
+        result = brs._final_charge(
+            SPECS[alias], rates(alias), reported, price=price(alias), streamed_units=1, max_new_tokens=4_096,
+            affordable_units=10**9, bytes_sent=sent, bytes_unsent=unsent,
         )["usage"]
+        return result["output_tokens"], result["hidden_thinking_tokens"]
 
-    # 600 hidden tokens, and 400 visible ones of which the buyer got 3 pieces in 8.
-    assert billed(SOL, 3, 5, 0, 600)["output_tokens"] == 600 + 150
-    assert billed(SOL, 0, 5, 0, 600) == {**billed(SOL, 0, 5, 0, 600), "output_tokens": 600, "hidden_thinking_tokens": 600}
-    assert billed(SOL, 7, 0, 0, 600)["output_tokens"] == 1_000
-    # DeepSeek streams its thinking, so all of the output counts by the piece.
-    assert billed(FLASH, 1, 3, 40, 600) == {**billed(FLASH, 1, 3, 40, 600), "output_tokens": 250, "hidden_thinking_tokens": 0}
+    # 600 hidden tokens, and 400 visible ones of which the buyer got 3 bytes in 8. A streamed summary of the
+    # thinking changes nothing: OpenAI, Anthropic, xAI and Google never stream the thinking itself.
+    for alias in (SOL, "claude-opus-5.5", "grok-4.7", "gemini-4-neon"):
+        for summary_chunks in (0, 40):
+            assert billed(alias, 3, 5, summary_chunks) == (600 + 150, 600), alias
+            assert billed(alias, 0, 5, summary_chunks) == (600, 600), alias
+            assert billed(alias, 7, 0, summary_chunks) == (1_000, 600), alias
+    # DeepSeek streams its thinking in full, so all of the output counts by what was sent.
+    assert billed(FLASH, 1, 3, 40) == (250, 0)
+    assert billed(FLASH, 1, 3, 0) == (700, 600)
 
 
 def leaving(before: List[UpstreamStreamEvent], after: List[Any]) -> Any:
@@ -891,6 +915,177 @@ def test_leaving_real_providers() -> None:
                 assert time.monotonic() - started < 4  # a silent provider is cut off too
 
 
+def test_a_whole_tool_call_in_one_piece() -> None:
+    """xAI sends a tool call in a single chunk, so counting pieces would bill the wrong half of the reply."""
+    done = UpstreamStreamEvent(kind="stop", raw_stop_reason="stop", finish_reason="tool_calls")
+    call = UpstreamStreamEvent(
+        kind="tool_start", block_key=0, tool_id="call_1", tool_name="save", arguments_delta='{"text":"' + "x" * 885 + '"}'
+    )
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    with relay(**live) as url:
+        # 100 bytes of text, then a call of 900: "save" and 896 bytes of arguments.
+        with leaving(text("a" * 50, "b" * 50), [call, done, usage(100, 500)]):
+            receipt = ChannelBuyer(url, 940, 140).leave(1, "stop", max_new_tokens=1_000)["receipt"]
+            assert receipt["final_charge"]["usage"]["output_tokens"] == 500 * 50 // 1_000, receipt["final_charge"]
+        with leaving([call, *text("a" * 50)], [*text("b" * 50), done, usage(100, 500)]):
+            receipt = ChannelBuyer(url, 941, 141).leave(1, "stop", max_new_tokens=1_000)["receipt"]
+            assert receipt["final_charge"]["usage"]["output_tokens"] == 500 * 900 // 1_000, receipt["final_charge"]
+
+
+def wait_for(done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 5
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+def test_nothing_is_sent_for_a_buyer_who_left() -> None:
+    """A request can wait for a free connection or worker. Once its buyer is gone it must not start, nor be owed."""
+    live = dict(MPP_MOCK_MODE="0", MPP_VERIFY_ONCHAIN="0", MPP_ALLOW_UNSTRICT_VOUCHERS="1")
+    done = UpstreamStreamEvent(kind="stop", raw_stop_reason="completed", finish_reason="stop")
+    asked: List[str] = []
+    go = threading.Event()
+
+    async def stream(stream_id: str, **_kwargs: Any) -> Any:
+        asked.append(stream_id)
+        yield UpstreamStreamEvent(kind="text", text="a")
+        while not go.is_set():
+            await asyncio.sleep(0.005)
+        yield done
+        yield usage(100_000, 1)
+
+    class Bedrock(_FakeBedrockClient):
+        def converse_stream(self, **kwargs: Any) -> Dict[str, Any]:
+            asked.append("bedrock")
+            go.wait(5)
+            return super().converse_stream(**kwargs)
+
+    bedrock = Bedrock()
+    bedrock.next_events = [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "a"}}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {"metadata": {"usage": {"inputTokens": 100_000, "outputTokens": 1, "totalTokens": 100_001}}},
+    ]
+    for n, alias in enumerate((SOL, "claude-haiku-4-5")):
+        asked.clear()
+        go.clear()
+        with (
+            relay(**live, STARCAST_BEDROCK_ENABLED="1", STARCAST_BEDROCK_MAX_WORKERS="1") as url,
+            patch.object(brs, "iter_direct_upstream_events", stream),
+            patch.object(brs.runtime, "bedrock_client", bedrock),
+        ):
+            brs.runtime.ensure_http_client()
+            brs.runtime.http_slots = asyncio.Semaphore(1)
+            spec = brs.runtime.catalog.resolve(alias)
+            fields = {
+                "model": alias, "usage_rates": json.loads(json.dumps(spec.usage_rates(1.1))),
+                "price_per_token_stroops": spec.output_price_per_token_stroops(1.1),
+            }
+            busy, late = ChannelBuyer(url, 950 + 2 * n, 150 + 2 * n), ChannelBuyer(url, 951 + 2 * n, 151 + 2 * n)
+            first = threading.Thread(target=busy.chat, kwargs=fields)
+            first.start()
+            wait_for(lambda: len(asked) == 1)
+            with late.http.stream("POST", "/api/mpp/stream", json=late.body(**fields), headers=late.key_headers()) as reply:
+                meta = next(line for line in reply.iter_lines() if line.startswith("data:"))
+            state = brs.MPP_STREAMS[json.loads(meta[len("data:"):])["stream_id"]]
+            wait_for(lambda: state.left)
+            go.set()
+            first.join()
+            wait_for(lambda: state.closing.done())
+            assert len(asked) == 1 and state.receipt is None, (alias, asked)
+            assert brs._unpaid_final_charge(late.pk.hex()) is None and brs._unpaid_final_charge(busy.pk.hex()) is not None
+
+
+def test_room_for_other_buyers() -> None:
+    """The relay reads on for a few replies at a time. It cuts off the rest at once, and those owe nothing."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="20") as url, patch.object(brs, "MAX_CLOSING_PER_KEY", 2), patch.object(brs, "MAX_CLOSING", 3):
+
+        def leave_together(numbers: List[int], seed_byte: int) -> List[Any]:
+            """Leave parallel replies of one key at the same moment, and return what the relay kept of them."""
+            ready = threading.Barrier(len(numbers))
+            streams: List[Any] = []
+
+            def reply(n: int) -> None:
+                buyer = ChannelBuyer(url, n, seed_byte)
+                name = ""
+                with buyer.http.stream("POST", "/api/mpp/stream", json=buyer.body(), headers=buyer.key_headers()) as answer:
+                    for line in answer.iter_lines():
+                        if line.startswith("event:"):
+                            name = line[len("event:"):].strip()
+                        elif line.startswith("data:") and name == "token":
+                            streams.append(brs.MPP_STREAMS[json.loads(line[len("data:"):])["stream_id"]])
+                            ready.wait(5)
+                            return
+
+            threads = [threading.Thread(target=reply, args=(n,)) for n in numbers]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            wait_for(lambda: all(state.left for state in streams))
+            return streams
+
+        mine, theirs = leave_together([970, 971, 972], 170), leave_together([973, 974], 171)
+        wait_for(lambda: all(state.closing.done() for state in mine + theirs))
+        assert sum(state.receipt is not None for state in mine) == 2  # the limit per key
+        assert sum(state.receipt is not None for state in theirs) == 1  # and three in all
+
+
+def test_the_next_request_after_a_stop() -> None:
+    """It waits for the stopped reply. When that ends without a charge the lease is free, not still busy."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="60", MPP_STOP_WAIT_SEC="0.4") as url:
+        for n in range(1, 4):
+            buyer = lease(url, n)
+            answers: List[Any] = []
+
+            def ask_again() -> None:
+                other = tvc.LeaseBuyer(url, buyer.ticket)
+                answers.append(other.stream(price=price(), max_tokens=3, model=SOL))
+
+            asking = threading.Thread(target=ask_again)
+
+            def on_event(name: str, data: Dict[str, Any]) -> None:
+                if name == "token" and data["seq"] == 3:
+                    buyer.http.post(f"/api/mpp/stream/{data['stream_id']}/stop")
+                    asking.start()
+
+            _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
+            asking.join()
+            assert "final_charge" not in dict(events)["receipt"]
+            assert answers[0][0] == 200, answers
+
+
+def test_a_release_as_the_first_reply_starts() -> None:
+    """The relay looks up a lease it hasn't seen before it releases it, and a reply can start in the meantime."""
+    with relay(MPP_MOCK_TOKEN_DELAY_MS="10") as url:
+        buyer = lease(url, 1)
+        real = brs.vault_gate.check_unseen_release
+        started = threading.Event()
+        events: List[Any] = []
+
+        def on_event(name: str, _data: Dict[str, Any]) -> None:
+            if name == "token":
+                started.set()
+
+        def reply() -> None:
+            body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
+            events.extend(tvc.LeaseBuyer(url, buyer.ticket).stream(on_event=on_event, **body)[1])
+
+        replying = threading.Thread(target=reply)
+
+        def check(*args: Any) -> Any:
+            ledger = real(*args)
+            replying.start()
+            assert started.wait(5)
+            return ledger
+
+        with patch.object(brs.vault_gate, "check_unseen_release", check):
+            tvc.expect_error(buyer.release(), 409, "lease_busy")
+        replying.join()
+        receipt = dict(events)["receipt"]
+        assert receipt["stopped"] is True and receipt["final_charge"]["units"] > 0
+
+
 def test_leaving_a_bedrock_reply() -> None:
     """Bedrock has a reading loop of its own, and reports its usage after the stop event."""
     haiku = "claude-haiku-4-5"
@@ -900,7 +1095,7 @@ def test_leaving_a_bedrock_reply() -> None:
     client = _FakeBedrockClient()
     client.delay_sec = 0.02
     client.next_events = [
-        *({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": f" word{i}"}}} for i in range(20)),
+        *({"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": f" word{i:02d}"}}} for i in range(20)),
         {"messageStop": {"stopReason": "end_turn"}},
         {"metadata": {"usage": {"inputTokens": 500, "outputTokens": 40, "totalTokens": 540}}},
     ]
@@ -960,7 +1155,7 @@ def test_stop_before_a_tool_call_without_arguments() -> None:
                 )
             assert receipt["stopped"] is stopping, receipt
             assert receipt["final_charge"]["usage"]["hidden_thinking_tokens"] == 70
-            assert receipt["final_charge"]["usage"]["output_tokens"] == (75 if stopping else 80), receipt
+            assert receipt["final_charge"]["usage"]["output_tokens"] == (76 if stopping else 80), receipt
 
 
 TESTS = [
@@ -981,13 +1176,19 @@ TESTS = [
     test_leaving_after_the_relay_finished,
     test_provider_usage,
     test_thinking_outside_completion_tokens,
+    test_a_provider_that_gives_up_is_a_failure,
     test_leaving_early_still_pays,
     test_leaving_twice_changes_nothing,
     test_a_provider_that_takes_too_long_is_cut_off,
     test_leaving_without_agreeing_to_a_charge,
     test_unsent_text_is_not_billed,
     test_leaving_real_providers,
+    test_a_whole_tool_call_in_one_piece,
     test_leaving_a_bedrock_reply,
+    test_nothing_is_sent_for_a_buyer_who_left,
+    test_room_for_other_buyers,
+    test_the_next_request_after_a_stop,
+    test_a_release_as_the_first_reply_starts,
     test_a_relay_that_breaks_a_reply_adds_nothing,
     test_stop_before_a_tool_call_without_arguments,
 ]
