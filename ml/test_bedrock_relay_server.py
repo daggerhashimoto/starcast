@@ -1727,6 +1727,9 @@ def test_reply_cap_and_sse_keepalive() -> None:
             if raw is not None:
                 os.environ["MPP_MAX_NEW_TOKENS_CAP"] = raw
             assert brs._max_new_tokens_cap() == expected, raw
+            assert brs.MppStreamRequest(prompt="hi").max_new_tokens == 4096, raw
+        os.environ["MPP_MAX_NEW_TOKENS_CAP"] = "300"
+        assert brs.MppStreamRequest(prompt="hi").max_new_tokens == 300
 
     produced: List[str] = []
     closed: List[bool] = []

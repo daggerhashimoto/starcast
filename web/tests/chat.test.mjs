@@ -47,7 +47,7 @@ test("opens once, renders the stream, keeps context and settles the channel", as
   const prompt = await input(page).inputValue();
   await input(page).press("Enter");
   assert.equal(gateway.challenges.length, 0);
-  await dialog(page).getByText("0.0512 USDC").waitFor();
+  await dialog(page).getByText("0.2048 USDC").waitFor();
   await approve(page);
   await button(page, "Stop").waitFor();
   await received(page);
@@ -300,7 +300,7 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   server.state.price = 1500;
   await send(page, "Review this rate");
   await dialog(page).getByText("The token rate changed").waitFor();
-  await dialog(page).getByText("0.0768 USDC").waitFor();
+  await dialog(page).getByText("0.3072 USDC").waitFor();
   assert.equal(await input(page).inputValue(), "Review this rate");
   assert.equal(server.state.streams.length, 0);
   assert.equal(server.state.vouchers.length, 0);
@@ -673,7 +673,7 @@ test("a provider without a valid quote stays unavailable until retry restores pr
   }
   await button(page, "Review cost").click();
   assert.equal(probes, 1);
-  await dialog(page).getByText("0.0512 USDC").waitFor();
+  await dialog(page).getByText("0.2048 USDC").waitFor();
   await dialog(page).getByText("Keep this draft while pricing is unavailable.").waitFor();
   assert.equal(server.state.challenges.length, 0);
   assert.equal((await ledger(page)).opens, 0);
@@ -1252,10 +1252,10 @@ test("the developer starter shows the reply maximum before the shared budget", a
   await dialog(page)
     .getByText(/Use Python/)
     .waitFor();
-  const cap = dialog(page).getByText("0.0512 USDC", { exact: true });
+  const cap = dialog(page).getByText("0.2048 USDC", { exact: true });
   const deposit = dialog(page).getByText("2 test USDC deposit", { exact: true });
   assert.ok((await cap.boundingBox()).y < (await deposit.boundingBox()).y);
-  await dialog(page).getByText("512 tokens × 0.0001 USDC · Network fees extra").waitFor();
+  await dialog(page).getByText("2048 tokens × 0.0001 USDC · Network fees extra").waitFor();
   await button(dialog(page), "Edit message").click();
   assert.match(await input(page).inputValue(), /Use Python/);
   assert.equal((await ledger(page)).opens, 0);
@@ -1274,14 +1274,44 @@ test("vouchers follow a gateway that wants them more often than the app asks", a
   await dialog(page).getByText("Every 2 tokens").first().waitFor();
 });
 
+for (const [cap, expected] of [[4096, 4096], [1000, 1000], [undefined, 2048]])
+  test(`a reply may be ${expected} tokens long when the host's limit is ${cap ?? "unknown"}`, async (t) => {
+    const page = await visit(t, 1440, 900, async (context) => {
+      server.state.maxNewTokensCap = cap;
+      await context.route("**/api/mpp/info", async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 700)); // the app renders without the limit first
+        await route.continue();
+      });
+    });
+    await page.waitForTimeout(1000);
+    await send(page, "Tell me a long story");
+    await received(page);
+    assert.equal(server.state.streams[0].max_new_tokens, expected);
+  });
+
+test("a host with a low limit does not shorten later replies elsewhere", async (t) => {
+  const page = await visit(t, 1440, 900, () => {
+    server.state.maxNewTokensCap = 1000;
+  });
+  await button(page, "Chat settings").click();
+  await dialog(page).getByText("Choose 1 to 1,000 tokens.").waitFor();
+  await page.keyboard.press("Escape");
+  server.state.maxNewTokensCap = 4096;
+  await page.reload();
+  await page.getByTitle(/USDC \/ token/).waitFor();
+  await button(page, "Chat settings").click();
+  await dialog(page).getByText("Choose 1 to 4,096 tokens.").waitFor();
+  assert.equal(await dialog(page).getByLabel("Reply limit").inputValue(), "4096");
+});
+
 test("the lowest token price shows a real cost, not zero", async (t) => {
   const page = await visit(t, 390, 844, () => {
     server.state.price = 1;
     server.state.model.price_per_token_stroops = 1;
   });
   await review(page);
-  await dialog(page).getByText("0.0000512 USDC", { exact: true }).waitFor();
-  await dialog(page).getByText(/512 tokens × 0\.0000001 USDC/).waitFor();
+  await dialog(page).getByText("0.0002048 USDC", { exact: true }).waitFor();
+  await dialog(page).getByText(/2048 tokens × 0\.0000001 USDC/).waitFor();
   await fits(page);
 });
 
@@ -1318,7 +1348,7 @@ test("a staged deposit and reply limit can be canceled, and the review uses whol
     .waitFor();
   await button(dialog(page), "Cancel").tap();
   await review(page);
-  await dialog(page).getByText("512 tokens").waitFor();
+  await dialog(page).getByText("2048 tokens").waitFor();
   await button(dialog(page), "Change deposit").tap();
   await button(dialog(page), "5 USDC").tap();
   await page.keyboard.press("Escape");
@@ -1656,7 +1686,7 @@ test("regeneration and continuation preview costs and preserve drafts and signed
   await received(page);
   await input(page).fill("Still composing");
   await button(page, "Regenerate").click();
-  await dialog(page).getByText("0.0512 USDC").waitFor();
+  await dialog(page).getByText("0.2048 USDC").waitFor();
   assert.equal(server.state.streams.length, 1);
   server.state.reply = "New version";
   await button(dialog(page), "Regenerate reply").click();

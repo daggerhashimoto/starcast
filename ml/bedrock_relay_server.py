@@ -65,6 +65,7 @@ from relay_upstreams import (
     sanitize_upstream_error,
 )
 from mpp_wire import (
+    DEFAULT_MAX_NEW_TOKENS,
     DEFAULT_VOUCHER_CADENCE_TOKENS,
     BoundedRegistry,
     CHANNEL_TIER_UNVERIFIED_RELAY,
@@ -1100,7 +1101,7 @@ class MppStreamRequest(MppPaymentFields):
     deposit_stroops: Optional[int] = Field(default=None, ge=0, lt=2**127)
     expected_prior_channel_tokens: Optional[int] = Field(default=None, ge=0, lt=2**64)
     price_per_token_stroops: Optional[int] = Field(default=None, ge=1, lt=2**127)
-    max_new_tokens: int = Field(default=512, ge=1)
+    max_new_tokens: int = Field(default_factory=lambda: min(DEFAULT_MAX_NEW_TOKENS, _max_new_tokens_cap()), ge=1)
     simulate_fraud: bool = False
     fraud_layer: int = 0
     fraud_row: int = 0
