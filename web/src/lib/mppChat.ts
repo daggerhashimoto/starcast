@@ -24,7 +24,7 @@ import {
   stopPaying,
   type OwnNumbers,
 } from "./finalCharge";
-import { stillAsked, type OpenReply } from "./unpaid";
+import { stillAsked, withEarlier, type OpenReply } from "./unpaid";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatHostLabel,
@@ -62,6 +62,7 @@ import {
   probeMpp402Challenge,
   signMppVoucher,
   streamMppInference,
+  StreamRejected,
   type VoucherVersion,
 } from "./mpp";
 
@@ -553,8 +554,7 @@ interface StreamParams {
   usageRates?: UsageRates;
   /** An earlier request on this channel that got no answer. */
   asked?: ChatTurn;
-  /** The relay refused this message over an earlier reply, which has been settled since. */
-  settled?: boolean;
+  knows: (streamId: string) => boolean;
   signal?: AbortSignal;
   messages: MppChatMessage[];
   queue: ReturnType<typeof voucherQueue>;
@@ -574,7 +574,7 @@ export async function streamTurn({
   priorVoucher,
   usageRates,
   asked,
-  settled,
+  knows,
   signal,
   queue,
   update,
@@ -619,14 +619,18 @@ export async function streamTurn({
     turnIndex: m?.turn_index,
     limit: deposit,
     modelSlot: model.modelSlot,
-    weightsRoot: model.modelWeightsRootHex,
     text: "",
   });
-  // Saved before the request goes out: the relay may charge for a reply whose response never
-  // arrives. An older request still waiting keeps its place, since the relay asks about that first.
-  const asking = !!rates && (settled || !asked);
-  const waiting = asking ? { ...turn, open: numbersFor(rates) } : asked;
-  if (asking) await saveAsked(waiting);
+  // Saved before the request goes out: the relay may charge for a reply whose response never arrives.
+  // The reply may be to any message without an answer, so it would be shown under all of them.
+  const prompts = asked ? `${asked.prompt}\n\n${turn.prompt}` : turn.prompt;
+  const again = asked && `\n\n${asked.prompt}`.endsWith(`\n\n${turn.prompt}`);
+  const waiting: ChatTurn | undefined = rates && {
+    ...turn,
+    prompt: again ? asked.prompt : prompts,
+    open: withEarlier(numbersFor(rates), asked?.open),
+  };
+  if (waiting) await saveAsked(waiting);
   const { meta, receipt, fetched } = await streamMppInference({
     workerUrl: config.opmlWorkerUrl,
     messages,
@@ -661,7 +665,9 @@ export async function streamTurn({
         m.price_per_token_stroops !== Number(price) ||
         m.deposit_stroops !== Number(deposit) ||
         m.model_slot !== channel.model.modelSlot ||
-        m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase() ||
+        // A relay's root only names its list of models, which can change while a chat is open.
+        (!relay &&
+          m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase()) ||
         !acceptsCadence(m.voucher_cadence_tokens) ||
         Boolean(m.simulate_fraud) !== effectiveFraud ||
         !m.stream_id ||
@@ -706,14 +712,11 @@ export async function streamTurn({
       if (turn.tokens % turn.cadence! === 0) void queue.enqueue(turn.streamId, total);
     },
   }).catch((error) => {
-    if (rates && waiting && !turn.streamId) {
-      const open = stillAsked(waiting.open, asking, error, opened);
-      const { prompt } = waiting;
-      // Once crowded, the reply may be to either message, so it is shown under both.
-      const both = open !== waiting.open && prompt !== turn.prompt;
-      void saveAsked(
-        open && { ...waiting, open, prompt: both ? `${prompt}\n\n${turn.prompt}` : prompt },
-      );
+    if (waiting && !turn.streamId) {
+      const left = stillAsked(waiting, asked, error, opened, knows);
+      // Refused over an earlier reply: that is most likely to the message before this one.
+      const older = asked && error instanceof StreamRejected && !!error.unpaid;
+      void saveAsked(left && older ? { ...left, prompt: asked.prompt } : left);
     }
     throw error;
   });

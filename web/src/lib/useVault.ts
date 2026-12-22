@@ -22,7 +22,7 @@ import {
   unlessAborted,
 } from "./mpp";
 import { ensureSpendable, PaymentBalanceError } from "./payment";
-import { savedCharge, type LeaseCharge } from "./unpaid";
+import { named, openIds, savedCharge, type LeaseCharge } from "./unpaid";
 import {
   findOpenedVault,
   ForgottenTransaction,
@@ -168,6 +168,7 @@ interface Options {
 
 /** The longest a way out spends on paying relays that are still owed. */
 const EXIT_SETTLE_MS = 5_000;
+const STILL_OWED = " · A relay may still be owed for an earlier reply";
 /** How often a lease is asked for again while its relay is still billing a reply on it. */
 const BUSY_RETRY_MS = 1_000;
 export const EARLIER_COST =
@@ -689,7 +690,7 @@ export function useVault(options: Options) {
         lease = { ...now, tab: tab.current, retired: true };
       }
       if (unanswered && lease.asked?.streamId === "")
-        lease = { ...lease, asked: { ...lease.asked, streamId } };
+        lease = { ...lease, asked: named(lease.asked, streamId) };
       const open = savedCharge(lease, streamId);
       if (!open) return;
       // Saved before anything is signed, so that the next tab to look sees an open owner.
@@ -823,7 +824,7 @@ export function useVault(options: Options) {
       .filter((l) => !l.released && !l.claim && l.deadline >= now)
       .map((l) => release(l, { onBusy }));
     // The bills are in by then, and this may be the last chance to pay: no message has to follow.
-    await unlessAborted(
+    const settled = await unlessAborted(
       Promise.all(releases).then(() => settleBeforeExit(signal, onBusy)),
       signal,
       "Withdrawal stopped. Nothing was withdrawn.",
@@ -848,7 +849,8 @@ export function useVault(options: Options) {
       ...ticket,
       signer,
     });
-    confirmed("withdraw_instant", vault, meta, `${usdc(payout)} USDC returned to your wallet`);
+    const owing = settled ? "" : STILL_OWED;
+    confirmed("withdraw_instant", vault, meta, `${usdc(payout)} USDC returned to your wallet${owing}`);
     return payout;
   }
 
@@ -866,16 +868,16 @@ export function useVault(options: Options) {
       // for each other.
       const relays = new Map<string, Promise<boolean>>();
       for (const l of leasesOf(current()))
-        for (const c of [l.openCharge, l.asked]) {
-          if (!c) continue;
+        for (const streamId of openIds(l)) {
           const url = normalizeWorkerUrl(l.workerUrl);
-          const next = async (paid: boolean) =>
+          const pay = async () => {
             // A request that got no answer has no id to ask about, and may be owed.
-            !!c.streamId &&
-            (await options
-              .settleOwed(c.streamId, url, l.provider, stopped)
-              .catch(() => false)) &&
-            paid;
+            if (!streamId) return false;
+            // An open tab pays for its own, and asking would end a reply that still runs there.
+            if (l.tab !== tab.current && (await tabIsOpen(l.tab))) return false;
+            return options.settleOwed(streamId, url, l.provider, stopped);
+          };
+          const next = async (paid: boolean) => (await pay().catch(() => false)) && paid;
           relays.set(url, (relays.get(url) ?? Promise.resolve(true)).then(next));
         }
       if (relays.size) onOwed?.();
@@ -903,7 +905,7 @@ export function useVault(options: Options) {
     const signer = await options.getSignerOrAutoFund();
     const { vault, meta } = await invokeVaultRequestExit({ config, vaultId, signer });
     for (const l of leasesOf(current())) patchLease(leaseKey(l), { retired: true });
-    const owing = settled ? "" : " · A relay may still be owed for an earlier reply";
+    const owing = settled ? "" : STILL_OWED;
     confirmed("request_exit", vault, meta, "Exit countdown started" + owing);
   }
 
@@ -1054,6 +1056,8 @@ export function useVault(options: Options) {
     ensureHostLease,
     replyLease,
     claimReply,
+    knowsReply: (streamId: string) =>
+      latest.current.leases.some((l) => openIds(l).includes(streamId)),
     withdrawVault,
     requestVaultExit,
     finalizeVaultExit,

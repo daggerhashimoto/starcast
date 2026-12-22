@@ -32,7 +32,7 @@ import {
   type TurnSettings,
 } from "./mppChat";
 import { bytesToHex, sha256Hex } from "./stellar";
-import { saveCharge, stillAsked } from "./unpaid";
+import { saveCharge, stillAsked, withEarlier, type LeaseCharge } from "./unpaid";
 import type { LeaseHandle, VaultVoucher } from "./useVault";
 import { StreamTextAccumulator } from "./thinking";
 import { buildVaultVoucherPreimage, leaseWire, type LeaseTicket } from "./vault";
@@ -143,6 +143,7 @@ export function payLeaseReply(
 
 interface VaultTurnParams {
   handle: LeaseHandle;
+  knows: (streamId: string) => boolean;
   config: ContractConfig;
   model: OpmlModelConfig;
   modelLabel: string;
@@ -153,8 +154,6 @@ interface VaultTurnParams {
   messages: MppChatMessage[];
   /** Agrees to a relay's final charge. Already checked against `price`. */
   usageRates?: UsageRates;
-  /** The relay refused this message over an earlier reply, which has been settled since. */
-  settled?: boolean;
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
   /** The reply broke off, and its receipt is being asked for. */
@@ -214,7 +213,11 @@ export async function streamVaultTurn(params: VaultTurnParams) {
   // A final charge has been signed for.
   let owed = false;
   // What a charge is checked against, saved on the lease, which outlives this tab. No text.
-  const numbersFor = (streamId: string, maxNewTokens: number, agreedRates: UsageRates) => ({
+  const numbersFor = (
+    streamId: string,
+    maxNewTokens: number,
+    agreedRates: UsageRates,
+  ): LeaseCharge => ({
     streamId,
     rates: agreedRates,
     price,
@@ -224,12 +227,10 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     limit: lease.cap,
     vaultContractId: handle.domain.vaultContractId,
     modelSlot: model.modelSlot,
-    weightsRoot: model.modelWeightsRootHex,
   });
-  // Saved before the request goes out: the relay may charge for a reply whose response never
-  // arrives. An older request still waiting keeps its place, since the relay asks about that first.
-  const asking = !!rates && (params.settled || !lease.asked);
-  if (asking) await handle.save({ asked: numbersFor("", limit, rates) });
+  // Saved before the request goes out: the relay may charge for a reply whose response never arrives.
+  const asked = rates && withEarlier(numbersFor("", limit, rates), lease.asked);
+  if (asked) await handle.save({ asked });
   try {
     const { meta, receipt, fetched } = await streamMppInference({
       workerUrl,
@@ -278,7 +279,7 @@ export async function streamVaultTurn(params: VaultTurnParams) {
           m.lease_id !== Number(leaseId) ||
           m.prior_lease_amount_stroops !== Number(prior) ||
           m.model_slot !== model.modelSlot ||
-          m.weights_root.toLowerCase() !== model.modelWeightsRootHex.toLowerCase() ||
+          (!relay && m.weights_root.toLowerCase() !== model.modelWeightsRootHex.toLowerCase()) ||
           !acceptsCadence(m.voucher_cadence_tokens) ||
           Boolean(m.simulate_fraud) !== fraud ||
           !m.stream_id ||
@@ -415,8 +416,8 @@ export async function streamVaultTurn(params: VaultTurnParams) {
     // A later honest voucher would let the provider claim around this mismatch.
     if (fraud) handle.retire();
   } catch (error) {
-    if (rates && !turn.streamId)
-      handle.save({ asked: stillAsked(handle.current().asked, asking, error, opened) });
+    if (asked && !turn.streamId)
+      handle.save({ asked: stillAsked(asked, lease.asked, error, opened, params.knows) });
     // Once a turn has opened, the provider's total for this lease may differ from ours.
     // A signed charge keeps the lease: only a request on it can deliver that voucher again.
     if (!owed && (opened || rejectsLease(error))) handle.retire();

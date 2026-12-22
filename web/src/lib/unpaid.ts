@@ -33,13 +33,12 @@ export interface OpenReply {
   /** The channel deposit or the lease cap. */
   limit: bigint;
   modelSlot: number;
-  weightsRoot: string;
   /** The text that has arrived. */
   text: string;
   /** The total of a final voucher signed for it, accepted or not. */
   signed?: bigint;
-  /** A later request got no answer either, so the relay may have run that one instead. */
-  crowded?: boolean;
+  /** Earlier requests that got no answer either. The relay may have run one of those instead. */
+  rivals?: LeaseCharge[];
 }
 
 /** An `OpenReply` as saved outside its tab: numbers only, so any tab of this browser can use them. */
@@ -47,8 +46,29 @@ export type LeaseCharge = Omit<OpenReply, "text">;
 /** What a lease or a channel may still owe. */
 type Charges = Pick<VaultLease, "openCharge" | "asked">;
 
-export const savedCharge = (from: Charges, streamId: string) =>
-  [from.openCharge, from.asked].find((c) => c?.streamId === streamId);
+/** The requests without an answer, latest first. */
+function each(asked?: LeaseCharge): LeaseCharge[] {
+  if (!asked) return [];
+  const { rivals = [], ...latest } = asked;
+  return [latest, ...rivals];
+}
+const together = ([latest, ...rivals]: LeaseCharge[]): LeaseCharge | undefined =>
+  rivals.length ? { ...latest, rivals } : latest;
+
+/** What is saved about one reply. It may be to any of several requests. */
+export const savedCharge = ({ openCharge, asked }: Charges, streamId: string) =>
+  openCharge?.streamId === streamId
+    ? openCharge
+    : together(each(asked).filter((c) => c.streamId === streamId));
+
+/** The replies that may be owed. An empty id stands for one that no relay has named yet. */
+export const openIds = ({ openCharge, asked }: Charges) => [
+  ...new Set([...each(openCharge), ...each(asked)].map((c) => c.streamId)),
+];
+
+/** The relay has said which reply is owed. It is to one of the requests without an answer. */
+export const named = (asked: LeaseCharge, streamId: string) =>
+  together(each(asked).map((c) => (c.streamId ? c : { ...c, streamId })))!;
 
 /** Changes what is saved about one reply. With no change, drops it. */
 export function saveCharge(
@@ -59,28 +79,46 @@ export function saveCharge(
   const { openCharge, asked } = handle.current();
   if (openCharge?.streamId === streamId)
     handle.save({ openCharge: change && { ...openCharge, ...change } });
-  if (asked?.streamId === streamId) handle.save({ asked: change && { ...asked, ...change } });
+  if (!each(asked).some((c) => c.streamId === streamId)) return;
+  const rest = each(asked).flatMap((c) =>
+    c.streamId !== streamId ? [c] : change ? [{ ...c, ...change }] : [],
+  );
+  handle.save({ asked: together(rest) });
+}
+
+const facts = (numbers: LeaseCharge) =>
+  JSON.stringify(numbers, (_, v) => (typeof v === "bigint" ? String(v) : v));
+
+/** A request's numbers next to those of `earlier` ones without an answer: any of them may have run. */
+export function withEarlier<T extends LeaseCharge>(numbers: T, earlier?: LeaseCharge): T {
+  // Sending the same message again adds nothing.
+  const rivals = each(earlier).filter((c) => facts(c) !== facts(numbers));
+  return rivals.length ? { ...numbers, rivals } : numbers;
 }
 
 /**
- * What stays saved of a request that failed before its reply had an id. `own` says that `saved` is
- * about this request, and not about an earlier one that got no answer either.
+ * What stays saved once a request has failed before its reply had an id: `asked`, which includes that
+ * request, or only what was saved `earlier`. `knows` tells whether a reply's id is known here.
  */
-export function stillAsked<T extends { crowded?: boolean }>(
-  saved: T | undefined,
-  own: boolean,
+export function stillAsked<T>(
+  asked: T,
+  earlier: T | undefined,
   error: unknown,
   opened: boolean,
+  knows: (streamId: string) => boolean,
 ): T | undefined {
+  // Started on terms this app won't take, or turned down as too long: nothing here to pay for.
+  if (opened || error instanceof ContextLengthError) return earlier;
+  if (!(error instanceof StreamRejected)) return asked;
   // A browser may send a request again by itself when its connection drops. The second copy is
-  // then refused over the reply that the first one got, so these numbers are still needed.
-  if (error instanceof StreamRejected && error.code === "final_charge_unpaid") return saved;
-  // A 409 says no more than a dropped connection does: the first copy may be what keeps the relay
-  // busy, and it will be billed.
-  const refused = error instanceof StreamRejected && error.status !== 409;
-  // Refused outright, or started on terms this app won't take: nothing here to pay for.
-  if (opened || refused || error instanceof ContextLengthError) return own ? undefined : saved;
-  return own || !saved ? saved : { ...saved, crowded: true };
+  // then refused over the reply that the first one got, whose id is news here, or because that one
+  // keeps the relay busy. And a tunnel's own error doesn't say whether the request arrived.
+  const owed = error.unpaid?.streamId;
+  const mayHaveRun =
+    error.code === "final_charge_unpaid"
+      ? !owed || !knows(owed)
+      : error.status === 409 || error.status >= 500;
+  return mayHaveRun ? asked : earlier;
 }
 
 export type CheckedReply =
@@ -94,6 +132,8 @@ export type CheckedReply =
       units: number;
       declined?: string;
       total: bigint;
+      /** The numbers it was checked against. */
+      open: OpenReply;
     };
 
 /** Fetches the reply's receipt and says what to sign for it. `tokens` is what arrived here. */
@@ -107,6 +147,21 @@ export async function checkOpenReply(
   const receipt = await fetchMppReceipt(workerUrl, open.streamId, undefined, signal);
   if (!receipt)
     return { ok: false, reason: "The relay didn’t return that reply’s receipt.", block: false };
+  const textHash = await sha256Hex(String(receipt.full_text));
+  const checks = each(open).map((asked) =>
+    judge(receipt, textHash, { ...asked, text: open.text }, tokens, paidBy),
+  );
+  // One of these requests ran, and an honest bill fits it. A bill that fits none is wrong.
+  return checks.find((c) => c.ok && !c.declined) ?? checks[checks.length - 1];
+}
+
+function judge(
+  receipt: MppStreamReceiptEvent,
+  textHash: string,
+  open: OpenReply,
+  tokens: number,
+  paidBy: { channelId: number } | { vaultId: number; leaseId: number },
+): CheckedReply {
   const samePayer =
     "channelId" in paidBy
       ? receipt.channel_id === paidBy.channelId &&
@@ -116,7 +171,6 @@ export async function checkOpenReply(
   if (
     !samePayer ||
     receipt.model_slot !== open.modelSlot ||
-    String(receipt.weights_root).toLowerCase() !== open.weightsRoot.toLowerCase() ||
     receipt.bait_and_switch_tampered ||
     !Array.isArray(receipt.layer_hashes) ||
     receipt.layer_hashes.length !== 0 ||
@@ -124,7 +178,7 @@ export async function checkOpenReply(
     open.priorAmount + BigInt(receipt.turn_tokens) * open.price > open.limit ||
     !/^[a-f0-9]{64}$/i.test(receipt.trace_root) ||
     receipt.trace_root === ZERO_HASH_32_HEX ||
-    receipt.response_hash !== (await sha256Hex(receipt.full_text))
+    receipt.response_hash !== textHash
   )
     return { ok: false, reason: MISCOUNT, block: true };
   const own: OwnNumbers = {
@@ -148,5 +202,6 @@ export async function checkOpenReply(
     units,
     declined: verdict && !verdict.pay ? verdict.reason : undefined,
     total: open.priorAmount + BigInt(receipt.turn_tokens + units) * open.price,
+    open,
   };
 }

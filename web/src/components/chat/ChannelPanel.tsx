@@ -359,6 +359,8 @@ export function SettleSheet({ chat, nav, wallet }: PanelProps) {
             }.`}{" "}
         {chat.addsCost &&
           "The final cost of your last reply is added first, so less may come back than shown here. This can take up to 30 seconds. "}
+        {chat.missesCost &&
+          "A message got no answer, and what it may have cost isn’t included. Send another message first to settle that too. "}
         Keep this tab open until settlement finishes.
       </p>
       <dl className="sc-lines">

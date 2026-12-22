@@ -454,7 +454,8 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             </button>
           </div>
         ) : (
-          (!missing || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
+          // A broken-off reply says so itself, but a message that failed after it doesn't.
+          (!missing || retry || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
         )}
         {!!chat.findings.length && (
           <button

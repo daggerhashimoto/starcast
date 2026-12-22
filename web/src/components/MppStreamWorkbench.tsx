@@ -208,8 +208,10 @@ function Conversation({
             const ended = streaming && chat.stopping;
             const live = streaming && !ended;
             const { receipt, payment } = turn;
-            const unpaid =
-              isLeft(turns, i) && !refusedHost(payment?.workerUrl ?? chat.config.opmlWorkerUrl);
+            const trusted = !refusedHost(payment?.workerUrl ?? chat.config.opmlWorkerUrl);
+            const unpaid = trusted && isLeft(turns, i);
+            // A provider answers no one who owes it, so another tab has paid for this reply.
+            const settledElsewhere = trusted && !!turn.open && !unpaid;
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
             return (
               <article
@@ -359,7 +361,11 @@ function Conversation({
                             (!chat.lastReceipt
                               ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
                               : "You can still settle your earlier replies.")}{" "}
-                          <span>The final payment wasn’t signed.</span>
+                          <span>
+                            {settledElsewhere
+                              ? "The provider has answered since, so nothing is owed for it."
+                              : "The final payment wasn’t signed."}
+                          </span>
                         </>
                       )}
                     </p>

@@ -7,7 +7,7 @@ import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { normalizeWorkerUrl } from "../config/models";
 import { invokeMppGetChannel } from "./stellar";
-import { savedCharge, type LeaseCharge, type OpenReply } from "./unpaid";
+import { named, savedCharge, type LeaseCharge, type OpenReply } from "./unpaid";
 import type { PendingVaultOpen, VaultLease, VaultRecord } from "./useVault";
 
 const sessionKey = "starcast.tab.v1";
@@ -580,7 +580,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
       if (!found && charged && (await find(unanswered))) {
         const receipt = await charged();
         found = await find((d) => unanswered(d) && Number(d.channel.channelId) === receipt?.channel_id);
-        if (found) found.debt.asked = { ...found.debt.asked!, streamId };
+        if (found) found.debt.asked = named(found.debt.asked!, streamId);
       }
       if (!found) return;
       const { id, channel } = found;

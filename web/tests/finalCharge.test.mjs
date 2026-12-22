@@ -1178,7 +1178,9 @@ test("a relay that gives a later reply an earlier one's id gets nothing signed f
   await idle(page);
   const { lease_id } = server.state.vault.leases[1];
   server.state.receipts.set("fixture-1", { ...first, lease_id });
-  server.state.owing.set(server.state.streams[0].client_ed25519_pk_hex, {
+  server.state.owing.clear();
+  server.state.owing.set("fixture-1", {
+    key: server.state.streams[0].client_ed25519_pk_hex,
     stream_id: "fixture-1",
     full: FULL,
     amount: FULL,
@@ -1227,7 +1229,12 @@ test("a closed tab's lease is taken as it now stands, not as it was first read",
   const [{ leaseId }] = await askedLeases(next);
   // The relay tells the second tab that this reply is owed, and is slow to say which lease it was.
   const key = server.state.streams[0].client_ed25519_pk_hex;
-  server.state.owing.set(key, { stream_id: "fixture-2", full: 9 * FULL, amount: FULL });
+  server.state.owing.set("fixture-2", {
+    key,
+    stream_id: "fixture-2",
+    full: 9 * FULL,
+    amount: FULL,
+  });
   let answer;
   const slow = new Promise((resolve) => (answer = resolve));
   let asked = 0;
@@ -1265,26 +1272,6 @@ test("a reply this app turned down at its start leaves nothing to pay", async (t
   await page.getByText(/Gateway changed the usage rates/).waitFor();
   await idle(page);
   assert.deepEqual(await askedLeases(page), []);
-});
-
-test("a request that never arrived doesn't get the next one judged by its numbers", async (t) => {
-  const page = await openRelay(t, {});
-  await funded(page);
-  await page.route(STREAM(), (route) => route.abort(), { times: 1 });
-  await lost(page, "Hi");
-  // The relay runs and charges a far longer one, and its response is lost.
-  server.state.usage = { ...USAGE, input_tokens: 4000 };
-  await loseResponses(page);
-  await lost(page, "A much longer message. ".repeat(170));
-  // Both went out on the lease that already had a reply, so only the first's numbers are saved.
-  assert.equal(
-    server.state.streams[1].vault_lease.lease_id,
-    server.state.streams[0].vault_lease.lease_id,
-  );
-  const before = signed(true);
-  await ask(page, "Again");
-  await page.getByText(/doesn’t have what it needs to check that reply/).waitFor();
-  assert.deepEqual(signed(true), before);
 });
 
 // The numbers are saved before the request goes out: its response can be lost after the relay ran it.
@@ -1495,27 +1482,272 @@ test("channel: a reply to one of two unanswered messages is shown under both", a
   assert.match(await question.innerText(), /Never arrived\s+Ran unheard/);
 });
 
+for (const vault of [true, false])
+  test(`${vault ? "vault" : "channel"}: a message that fails after a broken-off reply says so`, async (t) => {
+    const page = await openRelay(t, { vault, set: breaks(1) });
+    await start(page, "Hello", { vault });
+    await brokeOff(page);
+    await loseResponses(page);
+    await lost(page, "Refused unheard");
+    await idle(page);
+    await fits(page);
+    await ask(page, "Again");
+    await received(page, 2);
+    await settled(2);
+    assert.ok(outcomes().every((o) => o.total === "full"));
+    await noDebts(page, vault, "nothing left to pay");
+  });
+
+for (const vault of [true, false])
+  test(`${vault ? "vault" : "channel"}: a lost final voucher and then a lost answer leave nothing unpaid`, async (t) => {
+    const page = await openRelay(t, { vault });
+    const vouchers = `${server.origin}/bedrock/api/mpp/voucher`;
+    await page.route(vouchers, (route) => route.abort());
+    await start(page, "Hello", { vault });
+    await page.getByText("0.13575 USDC").first().waitFor();
+    await idle(page);
+    await page.unroute(vouchers);
+    // This request brings that voucher along, so the relay runs it.
+    await loseResponses(page, 1, true);
+    await lost(page, "Ran unheard");
+    await idle(page);
+    await ask(page, "Ran unheard");
+    await received(page, 2);
+    // A vault chat keeps no text for it, so there the message goes out again.
+    await settled(vault ? 2 : 1);
+    assert.equal(server.state.streams.length, vault ? 3 : 2);
+    assert.equal(server.state.owing.size, 0);
+    await noDebts(page, vault, "nothing left to pay");
+  });
+
+test("channel: once a closed tab's reply is paid, nothing asked after it is left", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await neverArrives(page);
+  await ask(page, "Hi");
+  await until(async () => (await debts(page, false))[0]?.asked, "the unanswered message");
+  await idle(page);
+  const next = await anotherTab(t, page);
+  await page.close();
+  await askThere(next, "Again", false);
+  await received(next);
+  await settled(2);
+  assert.deepEqual(outcomes()[0], { total: "full", amount: FULL });
+  await noDebts(next, false, "nothing left to pay");
+});
+
+test("channel: a message sent again isn't taken to be answered by the reply to another", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  await funded(page, false);
+  // The first one runs. The second is refused over it, and that refusal is lost too.
+  await loseResponses(page, 2);
+  await lost(page, "Ran unheard");
+  await lost(page, "Refused unheard");
+  await ask(page, "Refused unheard");
+  await billed(page, 3);
+  await settled(3);
+  assert.equal(server.state.streams.length, 3);
+  assert.equal(server.state.streams[2].messages.at(-1).content, "Refused unheard");
+  assert.match(await page.locator(".sc-user").nth(1).innerText(), /Ran unheard\s+Refused unheard/);
+});
+
 test("the numbers of a request that failed stay saved only while its reply may be owed", async () => {
   const { stillAsked } = await server.loadModule("/src/lib/unpaid.ts");
-  const { StreamRejected } = await server.loadModule("/src/lib/mpp.ts");
-  const saved = { streamId: "" };
-  const owed = new StreamRejected("", 402, "final_charge_unpaid");
-  const refused = new StreamRejected("", 503, "relay_busy");
-  const busy = new StreamRejected("", 409, "lease_busy");
-  const dropped = new TypeError("Failed to fetch");
-  assert.equal(stillAsked(saved, true, dropped, false), saved);
-  assert.equal(stillAsked(saved, true, owed, false), saved);
-  assert.equal(stillAsked(saved, true, busy, false), saved);
-  assert.equal(stillAsked(saved, true, refused, false), undefined);
-  assert.equal(stillAsked(saved, true, new Error("Other terms"), true), undefined);
-  // An earlier request's numbers, while a later one fails.
-  assert.equal(stillAsked(saved, false, owed, false), saved);
-  assert.equal(stillAsked(saved, false, refused, false), saved);
-  assert.equal(stillAsked(saved, false, new Error("Other terms"), true), saved);
-  for (const unclear of [dropped, busy])
-    assert.deepEqual(stillAsked(saved, false, unclear, false), { streamId: "", crowded: true });
-  assert.equal(stillAsked(undefined, false, dropped, false), undefined);
+  const { ContextLengthError, StreamRejected } = await server.loadModule("/src/lib/mpp.ts");
+  const [asked, earlier] = [{ streamId: "" }, { streamId: "" }];
+  const knows = (streamId) => ["known", ""].includes(streamId);
+  const unpaid = (streamId) =>
+    new StreamRejected("", 402, "final_charge_unpaid", undefined, { streamId });
+  for (const mayHaveRun of [
+    new TypeError("Failed to fetch"),
+    unpaid(undefined),
+    unpaid("news"),
+    new StreamRejected("", 409, "lease_busy"),
+    new StreamRejected("", 502, ""),
+  ])
+    assert.equal(stillAsked(asked, earlier, mayHaveRun, false, knows), asked);
+  for (const refused of [
+    unpaid("known"),
+    new StreamRejected("", 402, "payment_required"),
+    new StreamRejected("", 422, ""),
+    new ContextLengthError("Too long"),
+  ]) {
+    assert.equal(stillAsked(asked, earlier, refused, false, knows), earlier);
+    assert.equal(stillAsked(asked, undefined, refused, false, knows), undefined);
+  }
+  assert.equal(stillAsked(asked, earlier, new Error("Other terms"), true, knows), earlier);
 });
+
+test("requests without an answer are kept side by side, each with its own bill", async () => {
+  const { named, openIds, saveCharge, savedCharge, withEarlier } =
+    await server.loadModule("/src/lib/unpaid.ts");
+  const numbers = (bytes) => ({ streamId: "", price: 2500n, bytes });
+  const [one, two, three] = [100, 200, 300].map(numbers);
+  assert.equal(withEarlier(one), one);
+  assert.equal(withEarlier(numbers(100), one).rivals, undefined, "the same message again");
+  let asked = withEarlier(three, withEarlier(two, one));
+  assert.deepEqual(asked, { ...three, rivals: [two, one] });
+  assert.deepEqual(withEarlier(numbers(200), asked), { ...two, rivals: [three, one] });
+
+  // The relay names a reply, which may be to any of them. The next request is none of those.
+  asked = withEarlier(numbers(400), named(asked, "first"));
+  assert.deepEqual(openIds({ asked }), ["", "first"]);
+  assert.deepEqual(savedCharge({ asked }, "first").rivals.length, 2);
+  const lease = { asked };
+  const handle = { current: () => lease, save: (changes) => Object.assign(lease, changes) };
+  saveCharge(handle, "first", { signed: 7n });
+  assert.equal(savedCharge(lease, "first").signed, 7n);
+  assert.equal(lease.asked.signed, undefined);
+  saveCharge(handle, "first");
+  assert.deepEqual(lease.asked, numbers(400));
+  saveCharge(handle, "");
+  assert.equal(lease.asked, undefined);
+});
+
+const LONG = "A much longer message. ".repeat(170);
+const neverArrives = (page) => page.route(STREAM(), (route) => route.abort(), { times: 1 });
+
+for (const vault of [true, false]) {
+  const kind = vault ? "vault" : "channel";
+  /** Two messages without an answer. The relay ran the long one. */
+  async function twoLost(page, later = true) {
+    await funded(page, vault);
+    // More input than the short message has bytes.
+    server.state.usage = { ...USAGE, input_tokens: 4000 };
+    if (later) {
+      await neverArrives(page);
+      await lost(page, "Short");
+      await idle(page);
+    }
+    await loseResponses(page);
+    await lost(page, LONG);
+    await owed();
+    await idle(page);
+    if (!later) {
+      await neverArrives(page);
+      await lost(page, "Short");
+      await idle(page);
+    }
+  }
+  const paidForLong = async (page) => {
+    await settled(3);
+    assert.equal(server.state.settled[1].stream_id, "fixture-2");
+    assert.ok(outcomes().every((o) => o.total === "full"));
+    assert.equal(server.state.owing.size, 0);
+    await noDebts(page, vault, "nothing left to pay");
+  };
+
+  for (const later of [true, false])
+    test(`${kind}: after two unanswered messages, the ${later ? "later" : "earlier"} one is paid for if it ran`, async (t) => {
+      const page = await openRelay(t, { vault });
+      await twoLost(page, later);
+      server.state.usage = { ...USAGE };
+      await ask(page, "Again");
+      await billed(page, vault ? 2 : 3);
+      await paidForLong(page);
+    });
+
+  test(`${kind}: another tab pays for the later of two messages that a closed tab got no answer to`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await twoLost(page);
+    const next = await anotherTab(t, page);
+    await page.close();
+    server.state.usage = { ...USAGE };
+    await askThere(next, "Again", vault);
+    await received(next);
+    await paidForLong(next);
+  });
+
+  test(`${kind}: a bill that fits neither of two unanswered messages gets nothing signed`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await twoLost(page);
+    server.state.usage = { ...USAGE, input_tokens: 40_000 };
+    server.state.rebills.get("fixture-2")();
+    const before = signed(vault);
+    const { length } = server.state.streams;
+    await ask(page, "Again");
+    await page.getByText(/billed more input than this app sent/).waitFor();
+    await idle(page);
+    await ask(page, "Once more");
+    await page.getByText(/Starcast declined a charge from this host/).waitFor();
+    assert.deepEqual(signed(vault), before);
+    assert.equal(server.state.streams.length, length);
+    if (vault) return;
+    // This host gets no other message, so settling must not suggest one.
+    await button(page, "Settle").click();
+    await button(dialog(page), "Settle channel").waitFor();
+    assert.equal(await dialog(page).getByText(/Send another message first/).count(), 0);
+  });
+
+  test(`${kind}: two replies owed at once are each checked against their own request`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await funded(page, vault);
+    // Each connection breaks before the first word, and a tunnel hides that from the relay.
+    const { running, owing } = server.state;
+    server.state.pauseAfter = 0;
+    await page.route("**/api/mpp/lease/release", (route) => route.abort());
+    await page.route(STREAM(), async (route) => {
+      const others = running.size;
+      const refused = await Promise.race([
+        route.fetch().catch(() => null),
+        until(() => running.size > others, "the reply to start").catch(() => null),
+      ]);
+      return refused ? route.fulfill({ response: refused }) : route.abort();
+    });
+    await lost(page, "Ran unheard");
+    await idle(page);
+    // The first still keeps its lease busy, so this one goes out on another.
+    if (!vault) await button(page, "Start new chat").click();
+    await ask(page, LONG);
+    if (!vault) await approve(page);
+    await until(() => running.size === 2, "both replies to run");
+    await idle(page);
+    await page.unroute(STREAM());
+    server.state.pauseAfter = undefined;
+    const [first, second] = running.values();
+    first.cut();
+    await until(() => owing.size === 1, "the first bill");
+    // More input than any other message here has bytes.
+    server.state.usage = { ...USAGE, input_tokens: 4000 };
+    second.cut();
+    await until(() => owing.size === 2, "the second bill");
+    server.state.usage = { ...USAGE };
+    await ask(page, "Again");
+    await page.getByText(/another earlier reply still owes its final charge/).waitFor();
+    await idle(page);
+    assert.equal(owing.size, 1);
+    await ask(page, "Again");
+    await settled(4);
+    await idle(page);
+    assert.ok(outcomes().every((o) => o.total === "full"));
+    assert.equal(owing.size, 0);
+    await noDebts(page, vault, "nothing left to pay");
+  });
+
+  test(`${kind}: a bill signed for an unanswered message stays fixed while more messages fail`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await funded(page, vault);
+    await loseResponses(page);
+    await lost(page, "Ran unheard");
+    await owed();
+    await idle(page);
+    await refuseFinalVoucher(page);
+    const before = signed(vault).length;
+    await ask(page, "Again");
+    await until(() => signed(vault).length > before || server.state.receiptRequests.length > 1, "the bill");
+    await idle(page);
+    server.state.usage = { ...USAGE, cache_write_tokens: 500 };
+    server.state.rebills.get("fixture-2")();
+    for (const text of ["Once more", "And again"]) {
+      await ask(page, text);
+      await page.getByText(/has changed since it was signed/).waitFor();
+      await idle(page);
+    }
+    assert.ok(signed(vault).every((amount) => amount <= FULL + NO_TEXT), String(signed(vault)));
+    assert.equal(outcomes().length, 1);
+  });
+}
 
 test("a request sent twice is paid with the next message if its receipt can't be read at first", async (t) => {
   const page = await openRelay(t, {});
@@ -1542,11 +1774,11 @@ test("a request refused over another reply leaves nothing saved once that reply 
   let asks = 0;
   await page.route(STREAM(), (route) =>
     ++asks === 2
-      ? route.fulfill({ status: 503, json: { detail: "The relay is busy." } })
+      ? route.fulfill({ status: 422, json: { detail: "Reply limit too high." } })
       : route.continue(),
   );
   await ask(page, "Again");
-  await page.getByText(/The relay is busy/).waitFor();
+  await page.getByText(/Reply limit too high/).waitFor();
   await idle(page);
   assert.equal(server.state.owing.size, 0);
   assert.deepEqual(await askedLeases(page), []);
@@ -1592,20 +1824,24 @@ for (const vault of [true, false]) {
     await noDebts(page, vault, "nothing left to pay");
   });
 
-  test(`${kind}: a request refused with an HTTP error leaves nothing saved`, async (t) => {
+  test(`${kind}: a request the relay refused leaves nothing saved, unlike one that a tunnel failed`, async (t) => {
     const page = await openRelay(t, { vault });
     await funded(page, vault);
-    await page.route(STREAM(), (route) =>
-      route.fulfill({ status: 503, json: { detail: "The relay is busy." } }),
-    );
+    let answer = { status: 422, json: { detail: "Reply limit too high." } };
+    await page.route(STREAM(), (route) => route.fulfill(answer));
     await ask(page, "Again");
-    await page.getByText(vault ? /The relay is busy/ : /Reply interrupted/).waitFor();
+    await page.getByText(vault ? /Reply limit too high/ : /Reply interrupted/).waitFor();
     await idle(page);
     await noDebts(page, vault, "nothing saved");
+    answer = { status: 502, contentType: "text/html", body: "<h1>Bad gateway</h1>" };
+    await ask(page, "Again");
+    await until(async () => (await debts(page, vault)).length === 1, "its numbers to stay");
+    await idle(page);
+    assert.equal((await debts(page, vault)).length, 1);
   });
 }
 
-test("an unanswered request keeps its numbers while the next one gets no answer either", async (t) => {
+test("an unanswered request keeps its numbers while the refusal of the next one is lost", async (t) => {
   const page = await openRelay(t, {});
   await funded(page);
   await loseResponses(page, 2);
@@ -1616,7 +1852,7 @@ test("an unanswered request keeps its numbers while the next one gets no answer 
   assert.equal(server.state.refused.length, 1);
   assert.equal(server.state.streams.length, 2);
   const [second] = await askedLeases(page);
-  assert.equal(second.asked.bytes, first.asked.bytes);
+  assert.deepEqual(second.asked.rivals, [first.asked]);
   await ask(page, "Again");
   await received(page, 2);
   await settled(3);
@@ -1668,7 +1904,8 @@ for (const vault of [true, false]) {
     await page.route(STREAM(), (route) => route.abort(), { times: 1 });
     await lost(page, "Never sent");
     const [sent] = server.state.streams;
-    server.state.owing.set(sent.client_ed25519_pk_hex, {
+    server.state.owing.set("fixture-1", {
+      key: sent.client_ed25519_pk_hex,
       stream_id: "fixture-1",
       full: 9 * FULL,
       amount: FULL,
@@ -1808,6 +2045,42 @@ test("leaving says a relay may be owed for a request that got no answer", async 
   await (await activity(page)).getByText(UNPAID).waitFor();
 });
 
+test("leaving pays a reply without suspecting the message that was refused over it", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  server.state.receiptDown = Infinity;
+  await ask(page, "Again");
+  await page.getByText(/didn’t return that reply’s receipt/).waitFor();
+  await idle(page);
+  assert.deepEqual(await askedLeases(page), []);
+  server.state.receiptDown = 0;
+  await requestExit(page);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+  const log = await activity(page);
+  await log.getByText("Exit countdown started").waitFor();
+  assert.doesNotMatch(await log.innerText(), UNPAID);
+  await noDebts(page, true, "nothing left to pay");
+});
+
+test("leaving the vault lets a reply in another open tab run on", async (t) => {
+  const page = await openRelay(t, { set: (s) => (s.cadence = 1) });
+  const release = holdReplies();
+  await start(page);
+  await prose(page).getByText("Test").waitFor();
+  await until(() => signed(true).length === 1, "the first piece's voucher");
+  const next = await anotherTab(t, page);
+  const chain = await page.evaluate(async () => (await import("/tests/ledger.mjs")).snapshot());
+  await next.evaluate(async (json) => (await import("/tests/ledger.mjs")).adopt(json), chain);
+  await requestExit(next);
+  // The relay takes a question about this reply's receipt as its buyer leaving.
+  assert.deepEqual(server.state.receiptRequests, []);
+  release();
+  await received(page);
+  await settled(1);
+  assert.deepEqual(outcomes(), [{ total: "full", amount: FULL }]);
+});
+
 test("leaving signs nothing for a broken-off reply that carries no charge", async (t) => {
   const page = await openRelay(t, { usage: NO_USAGE, set: breaks(1) });
   await start(page);
@@ -1845,7 +2118,6 @@ for (const vault of [true, false])
         "priorAmount",
         "rates",
         "streamId",
-        "weightsRoot",
         ...(vault ? ["vaultContractId"] : ["priorTokens", "turnIndex"]),
       ].sort(),
     );
@@ -1953,6 +2225,27 @@ test("changed rates are read again, and the next message uses them", async (t) =
   assert.deepEqual(server.state.streams[0].usage_rates, changed);
   await settled(1);
 });
+
+for (const vault of [true, false])
+  test(`${vault ? "vault" : "channel"}: a relay that changes its list of models is still paid`, async (t) => {
+    const page = await openRelay(t, { vault });
+    await funded(page, vault);
+    // A restart with one more model does this.
+    server.state.catalogRoot = "ab".repeat(32);
+    await ask(page, "A whole reply");
+    await received(page, 2);
+    await settled(2);
+    server.state.catalogRoot = "cd".repeat(32);
+    await loseResponses(page);
+    await lost(page, "One without an answer");
+    await owed();
+    await ask(page, "Again");
+    await settled(4);
+    await idle(page);
+    assert.ok(outcomes().every((o) => o.total === "full"), JSON.stringify(outcomes()));
+    assert.equal(server.state.owing.size, 0);
+    await noDebts(page, vault, "nothing left to pay");
+  });
 
 for (const [code, says] of [
   ["final_charge_unpaid", /but didn’t say for which reply/],
@@ -2236,6 +2529,9 @@ test("a withdrawal waits for a stopped reply's cost, and returns the rest", asyn
   assert.equal(server.state.owing.size, 0);
   const [{ max_withdraw_amount }] = server.state.vault.withdrawals;
   assert.equal(max_withdraw_amount, 50_000_000 - STOPPED);
+  const log = await activity(page);
+  await log.getByText(/returned to your wallet/).waitFor();
+  assert.doesNotMatch(await log.innerText(), /may still be owed/);
 });
 
 test("a withdrawal goes on when what is owed can't be checked, and leaves that to the provider", async (t) => {
@@ -2251,6 +2547,8 @@ test("a withdrawal goes on when what is owed can't be checked, and leaves that t
   assert.deepEqual(finals(true), []);
   const [{ max_withdraw_amount }] = server.state.vault.withdrawals;
   assert.equal(max_withdraw_amount, 50_000_000 - STOPPED);
+  const log = await activity(page);
+  await log.getByText(/returned to your wallet · A relay may still be owed/).waitFor();
 });
 
 test("the emergency exit cuts short a withdrawal that is paying, which then signs nothing", async (t) => {
@@ -2447,6 +2745,55 @@ for (const [name, spoil, paid] of [
     await page.getByText(/^The provider was paid/).waitFor();
     assert.equal(await claimed(page), paid);
   });
+
+test("channel: a top-up goes through while a reply is unpaid, which the next message then pays", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await button(page, "Top up").click();
+  await button(dialog(page), "Confirm top-up").click();
+  await until(() => server.state.toppedUp.length === 1, "the top-up");
+  await dialog(page).waitFor({ state: "detached" });
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  assert.ok(outcomes().every((o) => o.total === "full"));
+  assert.equal(server.state.streams[1].deposit_stroops, server.state.toppedUp[0].new_deposit_stroops);
+});
+
+test("channel: settling says that a message without an answer isn't included", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  await funded(page, false);
+  const note = dialog(page).getByText(/A message got no answer, and what it may have cost isn’t included/);
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").waitFor();
+  assert.equal(await note.count(), 0);
+  await button(dialog(page), "Cancel").click();
+  await loseResponses(page);
+  await lost(page, "Lost on the way");
+  await idle(page);
+  await button(page, "Settle").click();
+  await note.waitFor();
+  await fits(page);
+});
+
+test("vault: a tab that comes back after another one paid for its reply doesn't call it unsigned", async (t) => {
+  const page = await openRelay(t, { set: breaks(1) });
+  await start(page);
+  await brokeOff(page);
+  await page.goto(`${server.origin}/starcast/polyfills.js`);
+  const next = await anotherTab(t, page);
+  await ask(next, "Again");
+  await received(next);
+  await settled(2);
+  await page.goto(`${server.origin}/?`);
+  await page.getByText(LEFT).waitFor();
+  await ask(page, "Back again");
+  await page.getByText("The provider has answered since, so nothing is owed for it.").waitFor();
+  assert.equal(await page.getByText(/The final payment wasn’t signed/).count(), 0);
+  await settled(3);
+  assert.ok(outcomes().every((o) => o.total === "full"));
+});
 
 test("channel: a first reply without a receipt says what else settles the chat", async (t) => {
   const page = await openRelay(t, { vault: false, set: quiet() });

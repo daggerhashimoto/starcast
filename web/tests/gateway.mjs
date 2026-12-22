@@ -193,6 +193,8 @@ export async function launchTestServer() {
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
+      /** A relay's root is a hash of its list of models. */
+      catalogRoot: BEDROCK_RELAY_MODEL.weights_root,
       // The relay's MPP_FINAL_CHARGE: "off", "optional" or "required".
       finalCharge: "off",
       // What the provider reports, besides the streamed pieces.
@@ -233,6 +235,7 @@ export async function launchTestServer() {
       receiptRequests: [],
       // Replies with a charge, the keys that owe one, and the final voucher each charge got.
       charges: new Map(),
+      /** By reply. The one that has waited longest is asked for first. */
       owing: new Map(),
       // Charges a finished reply again from `usage` as it now stands.
       rebills: new Map(),
@@ -280,7 +283,7 @@ export async function launchTestServer() {
                 pathname.slice(8),
                 req,
                 res,
-                BEDROCK_RELAY_MODEL,
+                { ...BEDROCK_RELAY_MODEL, weights_root: state.catalogRoot },
                 state.bedrockModels[0].price_per_token_stroops,
                 state.bedrockModels[0].price_per_token_stroops,
                 true,
@@ -432,11 +435,17 @@ export async function launchTestServer() {
         return json({ detail: "Channel not found in memory" }, 404);
       }
       const current = state.vouchers.filter((v) => v.channel_id === p.channel_id).at(-1);
+      // It counts what it delivered, signed for or not.
+      const last = [...state.receipts.values()].filter((r) => r.channel_id === p.channel_id).at(-1);
+      const delivered = Math.max(
+        current?.cumulative_amount_stroops ?? 0,
+        state.charges.get(last?.stream_id)?.streamed ?? 0,
+      );
       return json({
         ok: true,
         channel_id: p.channel_id,
         deposit_stroops: p.new_deposit_stroops,
-        remaining_stroops: p.new_deposit_stroops - (current?.cumulative_amount_stroops ?? 0),
+        remaining_stroops: p.new_deposit_stroops - delivered,
       });
     }
     if (path === "/api/mpp/lease/release")
@@ -465,7 +474,7 @@ export async function launchTestServer() {
       return json({ detail: "Final voucher cumulative amount does not match the receipt" }, 400);
     const settle = () => {
       const paid = p.cumulative_amount_stroops === charge.full;
-      if (paid) state.owing.delete(charge.key);
+      if (paid) state.owing.delete(p.stream_id);
       state.settled.push({
         stream_id: p.stream_id,
         total: paid ? "full" : "streamed",
@@ -603,7 +612,7 @@ export async function launchTestServer() {
     if (twin) await Promise.race([twin.gone, delay(100)]);
     for (const reply of running)
       if (reply.left && reply.key === p.client_ed25519_pk_hex) await reply.closed;
-    const owed = state.owing.get(p.client_ed25519_pk_hex);
+    const owed = [...state.owing.values()].find((o) => o.key === p.client_ed25519_pk_hex);
     if (owed) {
       // A lost final voucher arrives again as the prior one, and pays before totals are compared.
       const prior = p.prior_voucher;
@@ -615,7 +624,7 @@ export async function launchTestServer() {
           held.tokens += owed.units;
           held.offered = 0;
         }
-        state.owing.delete(p.client_ed25519_pk_hex);
+        state.owing.delete(owed.stream_id);
       } else return unpaid(owed.stream_id, owed.amount);
     }
 
@@ -887,12 +896,9 @@ export async function launchTestServer() {
       },
     });
     if (!units) return;
-    state.charges.set(receipt.stream_id, {
-      full,
-      streamed: streamedAmount,
+    state.charges.set(receipt.stream_id, { full, streamed: streamedAmount });
+    state.owing.set(receipt.stream_id, {
       key: p.client_ed25519_pk_hex,
-    });
-    state.owing.set(p.client_ed25519_pk_hex, {
       stream_id: receipt.stream_id,
       full,
       amount,
