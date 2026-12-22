@@ -261,8 +261,9 @@ function isToolCall(value: unknown): value is MppToolCall {
   );
 }
 
-/** What checking a reply's final charge later needs. Saved before the first piece arrives. */
+/** What checking a reply's final charge later needs. Saved before the request is sent. */
 export interface OpenCharge {
+  /** Empty until the relay names it: this is saved before the request goes out. */
   streamId: string;
   usageRates: MppUsageRates;
   sentBytes: number;
@@ -271,6 +272,8 @@ export interface OpenCharge {
   replyLimit: number;
   priorTokens: string;
   priorAmountStroops: string;
+  /** A checked total is signed. No other receipt counts now: only that voucher may go out again. */
+  signed?: boolean;
 }
 
 export function isOpenCharge(value: unknown): value is OpenCharge {

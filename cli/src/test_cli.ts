@@ -94,6 +94,7 @@ import {
   replyBudget,
   usageRatesProblem,
   voucherTotals,
+  type FinalChargeVerdict,
 } from "./stream_validator.js";
 import { MppVaultSession, VaultError, type VaultSessionOptions } from "./vault.js";
 import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
@@ -15233,12 +15234,14 @@ async function startRelayTap(target: string) {
     cut: null as "drop" | "end" | null,
     /** Forward only this many pieces, then cut the stream as `cut` says. */
     keep: null as number | null,
+    /** Let the relay finish the next reply, and lose all of it: not even `meta` arrives. */
+    swallow: false,
     noReceiptLookup: false,
     /** Change receipts that are fetched afterwards. */
     lookup: null as ((receipt: any) => void) | null,
     /** Fail this many final vouchers before they reach the relay. */
     loseVouchers: 0,
-    refuseStream: null as { status: number; json: unknown } | null,
+    refuseStream: null as { status: number; json: unknown; once?: boolean } | null,
   };
   const requests: TapRequest[] = [];
   const receipts: any[] = [];
@@ -15255,7 +15258,11 @@ async function startRelayTap(target: string) {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(json));
     };
-    if (paid && state.refuseStream) return answer(state.refuseStream.status, state.refuseStream.json);
+    if (paid && state.refuseStream) {
+      const { status, json, once } = state.refuseStream;
+      if (once) state.refuseStream = null;
+      return answer(status, json);
+    }
     if (record.path === "/api/mpp/receipt" && state.noReceiptLookup) return answer(404, { detail: "none" });
     if (record.path === "/api/mpp/voucher" && state.loseVouchers > 0 && !/^0{64}$/.test(record.body.trace_root_hex)) {
       state.loseVouchers -= 1;
@@ -15286,6 +15293,12 @@ async function startRelayTap(target: string) {
       }
       res.writeHead(upstream.status, { "Content-Type": type || "application/json" });
       return void res.end(text);
+    }
+    if (paid && state.swallow) {
+      state.swallow = false;
+      const frame = (await upstream.text()).split("\n\n").find((f) => f.startsWith("event: receipt"))!;
+      receipts.push(JSON.parse(frame.slice(frame.indexOf("data: ") + 6)));
+      return void req.socket.destroy();
     }
     res.writeHead(200, {
       "Content-Type": type,
@@ -16203,6 +16216,122 @@ async function testChargeLeaseEdges(): Promise<void> {
   });
 }
 
+/** The same reply with `pieces` more of them, billed for twice as many tokens, all of it adding up. */
+const longerReceipt = (pieces: number) => (receipt: any) => {
+  const charge = receipt.final_charge;
+  const price = charge.amount_stroops / charge.units;
+  inflatePieces(pieces)(receipt);
+  charge.usage.output_tokens += 2 * pieces;
+  const own = computeFinalCharge({
+    usageRates: charge.usage_rates,
+    usage: charge.usage,
+    pricePerTokenStroops: BigInt(price),
+    maxNewTokens: 1_000,
+    streamedUnits: receipt.turn_tokens,
+    remainingUnits: null,
+  });
+  charge.cost_stroops = Number(own.costStroops);
+  inflateCharge(Number(own.units) - charge.units)(receipt);
+};
+
+/** Once a total is signed, no other receipt for that reply may raise it, also after a restart. */
+async function testSignedReplyIsNotBilledAgain(): Promise<void> {
+  for (const restart of [false, true]) {
+    await withChargingVaultRelay({}, async ({ open }, tap) => {
+      let session = await open({ providerUrls: [tap.url] });
+      // Twice after the reply, and once more before the next request.
+      tap.state.loseVouchers = restart ? 2 : 3;
+      tap.state.lookup = longerReceipt(5);
+      const reply = await session.runTurn(vaultChat(200));
+      const signed = reply.receipt.cumulative_amount_stroops;
+      tap.state.refuseStream = {
+        status: 402,
+        json: { error_code: "final_charge_unpaid", unpaid_stream_id: reply.turn.streamId },
+        once: true,
+      };
+      if (restart) {
+        await session.close();
+        session = await open({ providerUrls: [tap.url] });
+      }
+      assert.ok((await session.runTurn(vaultChat(8))).finalCharge?.pay);
+      const forReply = tap.finalVouchers().filter((v) => v.body.stream_id === reply.turn.streamId);
+      assert.ok(forReply.length > 2);
+      for (const { body } of forReply) {
+        assert.deepEqual([body.voucher_seq, body.cumulative_amount_stroops], [forReply[0].body.voucher_seq, signed]);
+      }
+      assert.equal(forReply.at(-1)!.status, 200);
+    });
+  }
+  // The receipt above is one that would be paid, had nothing been signed yet.
+  await withChargingVaultRelay({}, async ({ open }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    const owed = await oweACharge(tap, () => session.runTurn(vaultChat(200)));
+    tap.state.lookup = longerReceipt(5);
+    await session.runTurn(vaultChat(8)).catch(() => undefined);
+    assert.ok(tap.finalVouchers()[0].body.cumulative_amount_stroops > owed.cumulative_amount_stroops);
+  });
+}
+
+/** The relay finished, and nothing of the reply arrived: it is still checked, paid, and not a dead end. */
+async function testChargeOwedForLostReply(): Promise<void> {
+  const settled = async (tap: RelayTap, turn: () => Promise<{ finalCharge?: FinalChargeVerdict }>) => {
+    await turn();
+    tap.state.swallow = true;
+    await assert.rejects(turn());
+    const lost = tap.receipts.at(-1);
+    assert.ok((await turn()).finalCharge?.pay);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 200, 402, 200]);
+    const paid = tap.finalVouchers().find((v) => v.body.stream_id === lost.stream_id)!;
+    assert.deepEqual([paid.body.cumulative_amount_stroops, paid.status], [lost.cumulative_amount_stroops, 200]);
+  };
+  await withChargingRelay({}, async (tap) => {
+    const { session } = await openCharged(tap);
+    await settled(tap, () => session.runTurn(chargeChat({ maxTokens: 22 })));
+    await session.close();
+  });
+  await withChargingVaultRelay({}, async ({ open }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    await settled(tap, () => session.runTurn(vaultChat(22)));
+
+    // A request that was refused outright started nothing, so nothing stays saved for it.
+    tap.state.refuseStream = { status: 429, json: { detail: "busy" } };
+    await assert.rejects(session.runTurn(vaultChat(22)));
+    const leases = (session as unknown as { activeLeases: Map<string, { openCharge?: unknown }> }).activeLeases;
+    assert.equal(leases.get(tap.url)!.openCharge, null);
+  });
+}
+
+/** Leaving the vault pays what is owed first, so the relay takes this wallet's next vault. */
+async function testVaultExitPaysOwedCharge(): Promise<void> {
+  await withChargingVaultRelay({}, async ({ open, chain }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    const owed = await oweACharge(tap, () => session.runTurn(vaultChat(22)));
+    const vaultId = session.vaultId!;
+    await session.close();
+    // As `starcast vault exit` does it: no providers are named.
+    const leaving = await open({ providerUrls: [], vaultId });
+    const { unlockLedger } = await leaving.requestExit();
+    const [paid] = tap.finalVouchers();
+    assert.deepEqual([paid.body.cumulative_amount_stroops, paid.status], [owed.cumulative_amount_stroops, 200]);
+    chain.ledger = unlockLedger + 1;
+    await leaving.finalizeExit();
+    await leaving.close();
+    const next = await open({ providerUrls: [tap.url] });
+    assert.notEqual(next.vaultId, vaultId);
+    assert.ok((await next.runTurn(vaultChat(8))).finalCharge?.pay);
+  });
+  await withChargingVaultRelay({}, async ({ open, logs }, tap) => {
+    // A relay that is gone does not keep anyone in.
+    const session = await open({ providerUrls: [tap.url] });
+    await oweACharge(tap, () => session.runTurn(vaultChat(22)));
+    tap.state.noReceiptLookup = true;
+    tap.state.loseVouchers = 9;
+    await session.requestExit();
+    assert.equal(tap.finalVouchers().length, 0);
+    assert.ok(!logs.some((l) => l.includes("still owed.")));
+  });
+}
+
 async function testFinalChargeSuite(): Promise<void> {
   console.log("[Test 23] Relay final charge: shared vectors, client checks, pay or decline, lost messages...");
   const cases: Array<[string, () => Promise<void>]> = [
@@ -16224,6 +16353,9 @@ async function testFinalChargeSuite(): Promise<void> {
     ["channel: an owed charge is paid from the saved context, or not at all", testChargeOwedOnChannel],
     ["channel: an owed charge survives a restart, and closing pays it", testChargeOwedAfterRestartOnChannel],
     ["vault: an owed charge is paid from the saved context, or not at all", testChargeOwedOnLease],
+    ["vault: a signed reply is never billed again for more", testSignedReplyIsNotBilledAgain],
+    ["a reply that was lost whole is still checked and paid", testChargeOwedForLostReply],
+    ["leaving the vault pays what a relay is owed", testVaultExitPaysOwedCharge],
   ];
   for (const [name, test] of cases) {
     await test();

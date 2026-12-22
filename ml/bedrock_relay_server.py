@@ -2652,7 +2652,6 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                                 usage_seen["input"] |= uev.input_tokens is not None
                                 usage_seen["output"] |= uev.output_tokens is not None
 
-                        provider_finished = saw_stop and all(usage_seen.values()) and not state.stop_requested
                         # Emit `{}` for any zero-argument tool call that ended without an explicit tool_stop.
                         if not state.stop_requested and not hit_limit_direct:
                             for tc_idx in sorted(emitted_tools.keys()):
@@ -2669,6 +2668,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                                         upstream_finish_reason = "length"
                                         hit_limit_direct = True
                                         break
+                        # Last, as a stop can still arrive while the `{}` above goes out.
+                        provider_finished = saw_stop and all(usage_seen.values()) and not state.stop_requested
 
                     except UpstreamRequestError as exc:
                         stream_error_tuple = (exc.error_code, exc.detail)
