@@ -646,7 +646,7 @@
     padding-inline: 3px 0;
   }
 }
-@media (max-width: 879px) {
+@media (max-width: 1200px) {
   .sc-sidebar .sc-account-wallet > .sc-icon {
     display: none;
   }

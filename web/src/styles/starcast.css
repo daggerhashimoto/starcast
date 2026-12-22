@@ -233,9 +233,6 @@ body:has(.sc-sheet:modal) {
 .sc-success {
   color: var(--mint);
 }
-.sc-muted {
-  color: var(--muted);
-}
 .sc-loading {
   display: grid;
   place-items: center;
@@ -329,12 +326,6 @@ body:has(.sc-sheet:modal) {
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
 }
-.sc-kicker {
-  font: 400 var(--t-1)/1.4 var(--mono);
-  letter-spacing: 0.092em;
-  text-transform: uppercase;
-  color: #a0b7b1;
-}
 .sc-small {
   font-size: var(--t-3);
   line-height: 1.54;
@@ -344,10 +335,6 @@ body:has(.sc-sheet:modal) {
   font-size: var(--t-2);
   line-height: 1.5;
   color: #9fadaa;
-}
-.sc-sheet .sc-heading {
-  font-size: var(--t-9);
-  letter-spacing: -0.043em;
 }
 .sc-row,
 .sc-split,

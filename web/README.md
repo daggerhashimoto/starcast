@@ -6,9 +6,9 @@ Starcast lets you chat with Qwen3 without a subscription. Set a budget in free t
 
 Use Node 22.12 or later. From `web/`, run `npm ci` and `npm run dev`. Open the URL Vite prints.
 
-New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the home header or at the bottom of the chat sidebar and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
+New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by default. To change it, select **Stellar Testnet** in the home header, or **Testnet** at the bottom of the chat sidebar, and enter a base URL in **Provider for new chats**. Omit `/api/mpp`. Select **Save and check**, then open the model menu to check availability. A `?worker=` URL overrides the saved setting on reload.
 
-**Models & pricing** and the chat picker share the same selection. The catalog includes Qwen3 30B-A3B and Huihui’s Qwen3 14B Abliterated. If a model shows **Needs provider**, the configured gateway serves a different model. In **Models & pricing → Provider settings**, select the model, choose **Edit URL** and save its gateway URL. A chat with an open channel keeps its original model.
+**Models & pricing** and the chat picker share the same selection. The catalog includes Qwen3 30B-A3B and Huihui’s Qwen3 14B Abliterated. If a model shows **Needs provider**, the configured gateway serves a different model. In **Models & pricing → Provider settings**, select the model, open **Technical details**, choose **Edit URL** and save its gateway URL. A chat with an open channel keeps its original model.
 
 ## Model rates
 
@@ -16,11 +16,11 @@ New chats use the [Starcast Qwen3 gateway](https://starcast-gateway.0ai.run) by 
 
 Each card uses its own provider quote. If the default gateway is unavailable or serves a different slot, **List price** shows the catalog rate for comparison only. Custom providers without a matching quote show **No provider quote**. A list price can’t authorize a payment.
 
-Each card also shows the USDC rate per million and how many whole output tokens the same budget covers. The comparison uses your chat budget, planned vault deposit or remaining vault balance.
+Models whose replies can be disputed come first, then relay models. Each one has a stroke of light on a log scale from 10 cents to $100 per million. Up to three models show as cards. A longer catalog becomes one list you can search and order by price or by maker, both here and in the chat’s model menu. The page also says how many whole output tokens your chat budget, planned vault deposit or remaining vault balance covers.
 
 If the provider is unavailable, use **View recorded run** to inspect a past Testnet payment. Return to **Chat** to pick up your draft. Viewing the run and retrying the connection never send your message or lock funds.
 
-Choose **Review cost** to see the most the first reply can cost at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused USDC back.
+Once you type a message, the line under the message box says the most the reply can cost. Choose **Review cost** to check it at the quoted rate, excluding network fees. The Testnet deposit funds the whole chat. **Change** lets you adjust it before sending. A small deposit can lower the number of whole tokens available for the reply. Settle the channel to get unused USDC back.
 
 Confirming **Lock … USDC & send** requests an unpaid challenge and checks the contracts, model, price and payment token. Starcast can then fund the session wallet and open a channel. If the rate changes, review it again before opening the channel.
 
@@ -34,6 +34,10 @@ The session wallet sets itself up: before its first deposit it gets test XLM fro
 
 The GPU provider sees the conversation. Keep private keys and sensitive information out of prompts. The local warning can miss secrets.
 
+## The moving ribbon
+
+On the home page a WebGL2 layer slides light along the ribbon in `public/starcast/arc.png`. It answers when you type, pick a starter or change section. The still picture stays in place without a fast graphics chip or with reduced motion, and the layer rests while a panel is open or the tab is hidden. The curve in `components/chat/ribbonLight.ts` was traced from that picture, so trace it again if the picture changes.
+
 ## Use in code
 
 Open **Models & pricing → Provider settings → Use in code** to copy a [Starcast CLI](../cli/README.md) command with the current budget and reply limit. The command leaves out your provider URL and chat history. It opens a separate Testnet channel at the rate quoted by the [gateway](../ml/README.md) you choose.
@@ -45,16 +49,17 @@ Run `npm ci` and `npm run build` in `cli/`. In bash or zsh, set `SC_PROVIDER` to
 - On the homepage, **Chat**, **Models & pricing**, **How it works**, **Privacy** and **FAQ** replace one another in place. Use **1–5** or the arrow keys on the Orbit arc. **Escape** returns to your draft.
 - Select **Chats** on the homepage to open the left drawer. Desktop conversations open with the sidebar visible. Use the sidebar icon to hide or show it. The browser remembers your choice. On phones, tap the sidebar icon to open the drawer. **Orbit** in the sidebar opens channel tools and recorded examples.
 - On the home screen, press **/** to focus the message box. **Prompts** inserts an example you can edit before sending.
+- While a reply arrives, its cost counts up beside it. Every eight strokes of light are one running total. They brighten once your browser has signed for it. When the reply ends, the same line becomes its receipt.
 - Press **Enter** to review the first message or send a follow-up, and **Shift+Enter** for a new line. Reusing a prompt offers **Insert** or **Replace** when a draft exists.
 - Press **⌘/Ctrl K** to search titles, drafts and replies. Use the arrow keys to move through matches, **Enter** to open one and **Escape** to clear the search. **Search results** takes you back to the query. On desktop, the first **Tab** stop in the sidebar is **Skip to chat**.
 - Open **Chat actions** next to a title to rename a chat or delete it with confirmation. Chats with an opening or open payment channel cannot be deleted. **Escape** cancels an edit.
 - If the provider is unavailable, you can still draft a message. **Retry connection** checks the rate without sending the draft or funding a chat.
-- Press **⌘/Ctrl Shift K** to filter commands, use the arrow keys to move through them and press **Enter** to choose one. **⌘/Ctrl Shift O** starts a new chat. On a phone, find **Commands** in the chat list. Use Back or swipe down from a sheet’s handle to dismiss it.
+- Press **⌘/Ctrl Shift K** to filter commands, use the arrow keys to move through them and press **Enter** to choose one. Type a model’s name to switch to it. **⌘/Ctrl Shift O** starts a new chat. On a phone, find **Commands** in the chat list. Use Back or swipe down from a sheet’s handle to dismiss it.
 - **Regenerate** and **Continue response** show the maximum extra cost before requesting another paid reply. Both preserve an unfinished draft. Receipts stay attached to each reply. Subsequent prompts use the latest version of a regenerated answer.
 - **Branch from here** copies the conversation through that reply. The first send in the branch reviews a separate deposit and shares the copied context with the selected provider. The original channel stays in your chats. On phones, open **Reply actions** beside the receipt.
 - **Wrap lines** toggles line wrapping in a code block. On phones it starts enabled. Expand long snippets or use **Copy code** to copy the entire block.
-- Open the receipt below a reply to see its cost, trace and cumulative voucher. **Check signature** is available for the latest eligible voucher.
-- Use **Chat settings** to adjust the reply limit. The app signs a voucher every 32 tokens, or more often if the gateway asks. **Dispute test** requests a deliberately altered trace for the next reply.
+- Open the receipt below a reply to see its cost, trace and cumulative voucher. Hover, tap or use the arrow keys on the trace to read one layer’s hash. **Check signature** is available for the latest eligible voucher.
+- Use **Chat settings** to adjust the reply limit. The app signs a voucher every 32 tokens, or more often if the gateway asks. **Dispute test** requests a deliberately altered trace for the next reply. After a dispute, the settlement page replays each round that narrowed the mismatch to one layer.
 - Use **Settle** to review the provider payment and expected return. Starting a new chat leaves the previous channel open. If a confirmed top-up is still waiting for the provider, use **Sync balance** to retry that check.
 - When the remaining balance cannot buy another token, choose **Review top-up** to continue or **Settle** to close a channel with a valid receipt. The completed summary shows what went to the provider and what returned to the wallet. Network fees are separate.
 
