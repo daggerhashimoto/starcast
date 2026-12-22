@@ -562,7 +562,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             {chat.streamId ? (
               <button className="sc-button sc-stop" onClick={chat.stop}>
                 <Icon name="stop" size={16} />
-                {chat.stopping ? "Force stop" : "Stop"}
+                {!chat.stopping ? "Stop" : chat.lastTurn?.open ? "Don’t wait" : "Force stop"}
               </button>
             ) : (
               <button

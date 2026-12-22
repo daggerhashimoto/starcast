@@ -10,12 +10,13 @@ import {
   MISCOUNT,
   type OwnNumbers,
 } from "./finalCharge";
-import { fetchMppReceipt, ZERO_HASH_32_HEX } from "./mpp";
+import { ContextLengthError, fetchMppReceipt, StreamRejected, ZERO_HASH_32_HEX } from "./mpp";
 import { sha256Hex } from "./stellar";
-import type { LeaseHandle, VaultLease } from "./useVault";
+import type { VaultLease } from "./useVault";
 
 /** Written down when a reply agrees to a charge, and dropped once its final voucher is accepted. */
 export interface OpenReply {
+  /** Empty for a request that got no answer, until a relay names its reply. */
   streamId: string;
   rates: UsageRates;
   price: bigint;
@@ -26,7 +27,7 @@ export interface OpenReply {
   priorAmount: bigint;
   /** Vault mode only: the contract the lease is on. */
   vaultContractId?: string;
-  /** Channel mode only. */
+  /** Channel mode only. The index is unknown until the reply starts. */
   priorTokens?: number;
   turnIndex?: number;
   /** The channel deposit or the lease cap. */
@@ -41,18 +42,45 @@ export interface OpenReply {
   crowded?: boolean;
 }
 
-/** An `OpenReply` as saved on a vault lease: numbers only, so any tab of this browser can use them. */
+/** An `OpenReply` as saved outside its tab: numbers only, so any tab of this browser can use them. */
 export type LeaseCharge = Omit<OpenReply, "text">;
+/** What a lease or a channel may still owe. */
+type Charges = Pick<VaultLease, "openCharge" | "asked">;
 
-export const savedCharge = (lease: VaultLease, streamId: string) =>
-  [lease.openCharge, lease.asked].find((c) => c?.streamId === streamId);
+export const savedCharge = (from: Charges, streamId: string) =>
+  [from.openCharge, from.asked].find((c) => c?.streamId === streamId);
 
 /** Changes what is saved about one reply. With no change, drops it. */
-export function saveCharge(handle: LeaseHandle, streamId: string, change?: Partial<LeaseCharge>) {
+export function saveCharge(
+  handle: { current(): Charges; save(changes: Charges): unknown },
+  streamId: string,
+  change?: Partial<LeaseCharge>,
+) {
   const { openCharge, asked } = handle.current();
   if (openCharge?.streamId === streamId)
     handle.save({ openCharge: change && { ...openCharge, ...change } });
   if (asked?.streamId === streamId) handle.save({ asked: change && { ...asked, ...change } });
+}
+
+/**
+ * What stays saved of a request that failed before its reply had an id. `own` says that `saved` is
+ * about this request, and not about an earlier one that got no answer either.
+ */
+export function stillAsked<T extends { crowded?: boolean }>(
+  saved: T | undefined,
+  own: boolean,
+  error: unknown,
+  opened: boolean,
+): T | undefined {
+  // A browser may send a request again by itself when its connection drops. The second copy is
+  // then refused over the reply that the first one got, so these numbers are still needed.
+  if (error instanceof StreamRejected && error.code === "final_charge_unpaid") return saved;
+  // A 409 says no more than a dropped connection does: the first copy may be what keeps the relay
+  // busy, and it will be billed.
+  const refused = error instanceof StreamRejected && error.status !== 409;
+  // Refused outright, or started on terms this app won't take: nothing here to pay for.
+  if (opened || refused || error instanceof ContextLengthError) return own ? undefined : saved;
+  return own || !saved ? saved : { ...saved, crowded: true };
 }
 
 export type CheckedReply =
@@ -74,14 +102,15 @@ export async function checkOpenReply(
   open: OpenReply,
   tokens: number,
   paidBy: { channelId: number } | { vaultId: number; leaseId: number },
+  signal?: AbortSignal,
 ): Promise<CheckedReply> {
-  const receipt = await fetchMppReceipt(workerUrl, open.streamId);
+  const receipt = await fetchMppReceipt(workerUrl, open.streamId, undefined, signal);
   if (!receipt)
     return { ok: false, reason: "The relay didn’t return that reply’s receipt.", block: false };
   const samePayer =
     "channelId" in paidBy
       ? receipt.channel_id === paidBy.channelId &&
-        receipt.turn_index === open.turnIndex &&
+        (open.turnIndex === undefined || receipt.turn_index === open.turnIndex) &&
         receipt.prior_channel_tokens === open.priorTokens
       : receipt.vault_id === paidBy.vaultId && receipt.lease_id === paidBy.leaseId;
   if (
@@ -109,14 +138,15 @@ export async function checkOpenReply(
     priorTokens: open.priorTokens,
     limit: open.limit,
   };
-  const verdict = judgeFinalCharge(receipt, own);
-  const units = verdict.pay ? verdict.units : 0;
+  // Without a charge, the reply costs what arrived. The totals then come from this side.
+  const verdict = receipt.final_charge == null ? undefined : judgeFinalCharge(receipt, own);
+  const units = verdict?.pay ? verdict.units : 0;
   return {
     ok: true,
-    receipt: verdict.pay ? receipt : declinedReceipt(receipt, own),
+    receipt: verdict?.pay ? receipt : declinedReceipt(receipt, own),
     tokens: receipt.turn_tokens,
     units,
-    declined: verdict.pay ? undefined : verdict.reason,
+    declined: verdict && !verdict.pay ? verdict.reason : undefined,
     total: open.priorAmount + BigInt(receipt.turn_tokens + units) * open.price,
   };
 }

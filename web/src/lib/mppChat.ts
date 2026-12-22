@@ -7,6 +7,7 @@ import type {
   MppInfoResponse,
   MppPriorVoucherPayload,
   MppSignedVoucher,
+  MppStreamMetaEvent,
   MppStreamReceiptEvent,
   OpmlModelConfig,
   ReasoningEffort,
@@ -23,7 +24,7 @@ import {
   stopPaying,
   type OwnNumbers,
 } from "./finalCharge";
-import type { OpenReply } from "./unpaid";
+import { stillAsked, type OpenReply } from "./unpaid";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatHostLabel,
@@ -550,10 +551,18 @@ interface StreamParams {
   priorVoucher?: MppPriorVoucherPayload;
   /** Agrees to a relay's final charge. Already checked against the channel's price. */
   usageRates?: UsageRates;
+  /** An earlier request on this channel that got no answer. */
+  asked?: ChatTurn;
+  /** The relay refused this message over an earlier reply, which has been settled since. */
+  settled?: boolean;
   signal?: AbortSignal;
   messages: MppChatMessage[];
   queue: ReturnType<typeof voucherQueue>;
   update: (turn: ChatTurn) => void;
+  /** Saves what a charge for a request without an answer is checked against, or drops it. */
+  saveAsked: (asked?: ChatTurn) => Promise<void>;
+  /** The reply broke off, and its receipt is being asked for. */
+  onLost: () => void;
   status: (message: string) => void;
 }
 
@@ -564,9 +573,13 @@ export async function streamTurn({
   prior,
   priorVoucher,
   usageRates,
+  asked,
+  settled,
   signal,
   queue,
   update,
+  saveAsked,
+  onLost,
   status,
 }: StreamParams) {
   const { channelId, config, deposit, price, key, model } = channel;
@@ -594,6 +607,26 @@ export async function streamTurn({
     modelSlot: model.modelSlot,
     modelLabel: turnModel.name,
   };
+  let opened = false;
+  const numbersFor = (agreedRates: UsageRates, m?: MppStreamMetaEvent): OpenReply => ({
+    streamId: m?.stream_id ?? "",
+    rates: agreedRates,
+    price,
+    bytes,
+    maxNewTokens: replyLimit,
+    priorAmount: BigInt(prior) * price,
+    priorTokens: prior,
+    turnIndex: m?.turn_index,
+    limit: deposit,
+    modelSlot: model.modelSlot,
+    weightsRoot: model.modelWeightsRootHex,
+    text: "",
+  });
+  // Saved before the request goes out: the relay may charge for a reply whose response never
+  // arrives. An older request still waiting keeps its place, since the relay asks about that first.
+  const asking = !!rates && (settled || !asked);
+  const waiting = asking ? { ...turn, open: numbersFor(rates) } : asked;
+  if (asking) await saveAsked(waiting);
   const { meta, receipt, fetched } = await streamMppInference({
     workerUrl: config.opmlWorkerUrl,
     messages,
@@ -619,7 +652,9 @@ export async function streamTurn({
     usageRates: rates,
     channelKey: key,
     signal,
+    onLost,
     onMeta(m) {
+      opened = true;
       if (
         m.channel_id !== Number(channelId) ||
         m.prior_channel_tokens !== prior ||
@@ -641,21 +676,7 @@ export async function streamTurn({
       if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
       turn.streamId = m.stream_id;
       // Written down now: should the reply break off, its charge is checked against this.
-      if (agreed)
-        turn.open = {
-          streamId: m.stream_id,
-          rates: agreed,
-          price,
-          bytes,
-          maxNewTokens: replyLimit,
-          priorAmount: BigInt(prior) * price,
-          priorTokens: prior,
-          turnIndex: m.turn_index,
-          limit: deposit,
-          modelSlot: m.model_slot,
-          weightsRoot: m.weights_root,
-          text: "",
-        };
+      if (agreed) turn.open = numbersFor(agreed, m);
       turn.cadence = m.voucher_cadence_tokens;
       update({ ...turn });
       status(`Streaming turn #${m.turn_index} · signing every ${turn.cadence} tokens`);
@@ -684,6 +705,17 @@ export async function streamTurn({
       update({ ...turn });
       if (turn.tokens % turn.cadence! === 0) void queue.enqueue(turn.streamId, total);
     },
+  }).catch((error) => {
+    if (rates && waiting && !turn.streamId) {
+      const open = stillAsked(waiting.open, asking, error, opened);
+      const { prompt } = waiting;
+      // Once crowded, the reply may be to either message, so it is shown under both.
+      const both = open !== waiting.open && prompt !== turn.prompt;
+      void saveAsked(
+        open && { ...waiting, open, prompt: both ? `${prompt}\n\n${turn.prompt}` : prompt },
+      );
+    }
+    throw error;
   });
   const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
   if (fetched && meta && receipt && !fairCount(receipt, arrived)) {

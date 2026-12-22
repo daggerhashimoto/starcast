@@ -239,7 +239,6 @@ export function judgeFinalCharge(receipt: MppStreamReceiptEvent, own: OwnNumbers
   if (!own.rates)
     return decline("The host added a final charge that this request never agreed to.");
   if (!isCharge(charge)) return decline("The host sent incomplete charge details.");
-  if (receipt.stopped) return decline("The host added a charge to a stopped reply.");
   if (!sameRates(charge.usage_rates, own.rates))
     return decline("The charge used other rates than the ones agreed before the reply.");
   const { usage } = charge;

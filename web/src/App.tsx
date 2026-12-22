@@ -1154,13 +1154,13 @@ export function App() {
     },
     settle: () => {
       const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastReceipt;
-      if (!receipt || chat.busy || wallet.busy) return;
+      if (!(receipt || chat.canSettle) || chat.busy || wallet.busy) return;
       setPanel(null);
       chat.settle(receipt);
     },
     cooperativeSettle: () => {
       const receipt = chat.current.settlement?.receipt ?? chat.tampered ?? chat.lastReceipt;
-      if (!receipt || chat.busy || wallet.busy) return;
+      if (!(receipt || chat.canSettle) || chat.busy || wallet.busy) return;
       setPanel(null);
       chat.settle(receipt, { cooperative: true });
     },

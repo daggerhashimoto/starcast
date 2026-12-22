@@ -1,11 +1,13 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import type { Conversation } from "./useChats";
-import type { ChatChannel } from "./mppChat";
-import type { WalletMode, WalletSigner } from "../types/soroban";
+import type { ChatChannel, ChatTurn } from "./mppChat";
+import type { MppStreamReceiptEvent, WalletMode, WalletSigner } from "../types/soroban";
 import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
+import { normalizeWorkerUrl } from "../config/models";
 import { invokeMppGetChannel } from "./stellar";
+import { savedCharge, type LeaseCharge, type OpenReply } from "./unpaid";
 import type { PendingVaultOpen, VaultLease, VaultRecord } from "./useVault";
 
 const sessionKey = "starcast.tab.v1";
@@ -75,6 +77,23 @@ type Snapshot = Omit<
 > & {
   channel: SavedChannel | null;
 };
+/**
+ * What a channel may still owe its relay. The rest of its record stays in its tab, but a relay that
+ * is owed refuses the key in every tab, and only this can tell whether what it asks for is right.
+ */
+interface ChannelDebt {
+  channel: SavedChannel;
+  /** Only this tab may sign on the channel while it is open. */
+  tab: string;
+  /** Vouchers signed when this was saved. */
+  seq: number;
+  /** As on a `VaultLease`. */
+  openCharge?: LeaseCharge;
+  asked?: LeaseCharge;
+}
+const debtKey = ({ config, channelId }: Pick<SavedChannel, "config" | "channelId">) =>
+  `channel:${config.mppChannelId}:${channelId}`;
+
 type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source">;
 type Sealed = { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
 export type RecoveryWallets = { session: Keypair; extension: Keypair; provider: WalletSigner };
@@ -177,6 +196,16 @@ function snapshot(chat: Conversation): Snapshot {
     think_text: "",
     answer_text: "",
   });
+  const turn = (t: ChatTurn): ChatTurn => ({
+    ...t,
+    prompt: clean(t.prompt),
+    answer: clean(t.answer),
+    ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+    isThinking: false,
+    receipt: t.receipt && receipt(t.receipt),
+    // Without the text that arrived, a later receipt is checked on its numbers alone.
+    ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
+  });
   return {
     id: chat.id,
     uid: chat.uid,
@@ -193,16 +222,8 @@ function snapshot(chat: Conversation): Snapshot {
       ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
       ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
     })),
-    turns: turns.map((t) => ({
-      ...t,
-      prompt: clean(t.prompt),
-      answer: clean(t.answer),
-      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
-      isThinking: false,
-      receipt: t.receipt && receipt(t.receipt),
-      // A later receipt is checked against the text that arrived. Without it, nothing is signed.
-      ...(t.open && protectedText(t.open.text) ? { open: undefined } : {}),
-    })),
+    turns: turns.map(turn),
+    asked: chat.asked && turn(chat.asked),
     transactions: chat.transactions,
     activityStart: chat.activityStart,
     vouchers: chat.vouchers,
@@ -275,10 +296,9 @@ export async function openChatStore(onErase: () => void) {
   let db: IDBDatabase | undefined;
   try {
     db = await openDatabase();
-    const store = await load(db, onErase);
+    const store = await load(db, owner.id, onErase);
     return {
       ...store,
-      vaults: { ...store.vaults, tab: owner.id },
       duplicate: owner.duplicate,
       close() {
         store.close();
@@ -292,7 +312,7 @@ export async function openChatStore(onErase: () => void) {
   }
 }
 
-async function load(db: IDBDatabase, onErase: () => void) {
+async function load(db: IDBDatabase, owner: string, onErase: () => void) {
   // Generate outside the transaction, then get-or-create atomically across tabs.
   const candidate = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
     "encrypt",
@@ -306,11 +326,11 @@ async function load(db: IDBDatabase, onErase: () => void) {
     db.transaction("settings").objectStore("settings").get("remember"),
   ));
 
+  const toJson = (value: unknown) =>
+    JSON.stringify(value, (_, v) => (typeof v === "bigint" ? { $integer: String(v) } : v));
   async function encrypt(value: unknown, scope: string): Promise<Sealed> {
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const json = JSON.stringify(value, (_, v) =>
-      typeof v === "bigint" ? { $integer: String(v) } : v,
-    );
+    const json = toJson(value);
     const data = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv, additionalData: encoder.encode(scope) },
       key,
@@ -403,6 +423,7 @@ async function load(db: IDBDatabase, onErase: () => void) {
       if (revision !== version) return;
       sessionStorage.setItem(sessionKey, toBase64(iv.buffer) + "." + toBase64(data));
     } else sessionStorage.removeItem(sessionKey);
+    await Promise.all(chats.map(noteDebt));
     if (!remember) return;
     const changes = await Promise.all(
       snapshots.map(async (c, i) => {
@@ -445,45 +466,141 @@ async function load(db: IDBDatabase, onErase: () => void) {
     if (!enabled) notifications?.postMessage("erased");
   }
 
+  /** The rows whose key starts with `prefix`, without those that can't be read. */
+  async function rowsUnder<T>(prefix: string) {
+    const store = db.transaction("settings").objectStore("settings");
+    const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
+    const [ids, rows] = await Promise.all([
+      request(store.getAllKeys(range)),
+      request<Sealed[]>(store.getAll(range)),
+    ]);
+    const found: { id: string; value: T }[] = [];
+    for (const [i, row] of rows.entries()) {
+      const id = String(ids[i]);
+      const value = await decrypt<T>(row, id).catch(() => null);
+      if (value) found.push({ id, value });
+    }
+    return found;
+  }
+  let writes = Promise.resolve();
+  function put(key: string, value: unknown) {
+    const write = writes.then(async () => {
+      const row = value ? await encrypt(value, key) : null;
+      const store = db.transaction("settings", "readwrite").objectStore("settings");
+      await (row ? request(store.put(row, key)) : request(store.delete(key)));
+    });
+    writes = write.catch(() => undefined);
+    return write;
+  }
+
   // A vault outlives its tab. Rows hold public facts and signed totals, never a private key.
   // One row per lease means that tabs never overwrite each other's voucher sequence.
-  let writes = Promise.resolve();
   const vaults = {
+    tab: owner,
     async load() {
-      const store = db.transaction("settings").objectStore("settings");
-      const range = IDBKeyRange.bound("vault:", "vault:\uffff");
-      const [ids, rows] = await Promise.all([
-        request(store.getAllKeys(range)),
-        request<Sealed[]>(store.getAll(range)),
-      ]);
       const records: VaultRecord[] = [];
       const leases: VaultLease[] = [];
       const opens: PendingVaultOpen[] = [];
-      for (const [i, row] of rows.entries()) {
-        const id = String(ids[i]);
-        const value = await decrypt<VaultRecord & VaultLease & PendingVaultOpen>(row, id).catch(() => null);
-        if (!value) continue;
+      for (const { id, value } of await rowsUnder<VaultRecord & VaultLease & PendingVaultOpen>("vault:")) {
         const kind = id.startsWith("vault:lease:") ? leases : id.startsWith("vault:open:") ? opens : records;
         kind.push(value);
       }
       return { records, leases, opens };
     },
-    put(id: string, value: VaultRecord | VaultLease | PendingVaultOpen | null) {
-      const key = "vault:" + id;
-      const write = writes.then(async () => {
-        const row = value && (await encrypt(value, key));
-        const store = db.transaction("settings", "readwrite").objectStore("settings");
-        await (row ? request(store.put(row, key)) : request(store.delete(key)));
-      });
-      writes = write.catch(() => undefined);
-      return write;
-    },
+    put: (id: string, value: VaultRecord | VaultLease | PendingVaultOpen | null) =>
+      put("vault:" + id, value),
   };
+
+  const noted = new Map<string, string>();
+  /** Saves what this chat's channel may owe, and drops it once that is settled. */
+  function noteDebt({ channel, turns, asked, vouchers }: Conversation) {
+    if (!channel) return;
+    const numbers = (open?: OpenReply) => {
+      if (!open) return;
+      const { text: _, ...charge } = open;
+      const final = vouchers.find((v) => v?.isFinal && v.streamId === open.streamId);
+      return { ...charge, signed: open.signed ?? final?.cumulativeAmountStroops };
+    };
+    // A relay starts no reply for a key that owes it, so only the last one can be unpaid.
+    const openCharge = numbers(turns.at(-1)?.open);
+    const waiting = numbers(asked?.open);
+    const debt: ChannelDebt | undefined =
+      openCharge || waiting
+        ? {
+            channel: serializeChannel(channel),
+            tab: owner,
+            seq: vouchers.length,
+            openCharge,
+            asked: waiting,
+          }
+        : undefined;
+    const key = debtKey(channel);
+    const next = toJson(debt);
+    // A row this page didn't write may be newer than its chat, so it is never dropped unread.
+    if (noted.get(key) === next) return;
+    noted.set(key, next);
+    return put(key, debt).catch((error) => {
+      // The next save tries again.
+      noted.delete(key);
+      throw error;
+    });
+  }
+
+  /**
+   * What a channel owes for the reply `streamId`, if this tab may pay it: once the channel's own tab
+   * has closed, or here once its chat is gone. For `charged`, see `claimReply`, which does the same
+   * for leases.
+   */
+  function claimDebt(
+    streamId: string,
+    workerUrl: string,
+    wallets: RecoveryWallets,
+    chats: Conversation[],
+    charged?: () => Promise<MppStreamReceiptEvent | null>,
+  ) {
+    const here = new Set(chats.map((c) => c.channel && debtKey(c.channel)));
+    const find = async (matches: (debt: ChannelDebt) => boolean) => {
+      // Looked up before the rows are read: a tab that has closed can't change its row any more.
+      const { held = [] } = await navigator.locks.query();
+      const open = new Set(held.map((lock) => lock.name));
+      for (const { id, value } of await rowsUnder<ChannelDebt>("channel:")) {
+        const channel = bindChannel(value.channel, wallets, true);
+        if (
+          (value.tab === owner ? !here.has(id) : !open.has(tabLock(value.tab))) &&
+          channel.key.publicKey() === value.channel.voucherKey &&
+          normalizeWorkerUrl(channel.config.opmlWorkerUrl) === workerUrl &&
+          matches(value)
+        )
+          return { id, channel, debt: { ...value, tab: owner } };
+      }
+    };
+    return navigator.locks.request("starcast.vault.claim", async () => {
+      let found = await find((d) => !!savedCharge(d, streamId));
+      const unanswered = (d: ChannelDebt) => d.asked?.streamId === "";
+      if (!found && charged && (await find(unanswered))) {
+        const receipt = await charged();
+        found = await find((d) => unanswered(d) && Number(d.channel.channelId) === receipt?.channel_id);
+        if (found) found.debt.asked = { ...found.debt.asked!, streamId };
+      }
+      if (!found) return;
+      const { id, channel } = found;
+      let { debt } = found;
+      const save = (changes: Partial<ChannelDebt>) => {
+        debt = { ...debt, ...changes };
+        return put(id, debt.openCharge || debt.asked ? debt : null);
+      };
+      // Saved before anything is signed, so that the next tab to look sees an open owner.
+      await save({});
+      return { channel, current: () => debt, save };
+    });
+  }
   return {
     restore,
     save,
     persist,
     vaults,
+    noteDebt,
+    claimDebt,
     remember,
     close() {
       ++version;

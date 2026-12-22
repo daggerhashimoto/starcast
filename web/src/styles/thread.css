@@ -280,6 +280,17 @@
   margin: 0;
   font-size: var(--t-4);
 }
+.sc-final-cost {
+  max-width: 40em;
+  margin-top: 10px;
+  color: var(--secondary);
+  font-size: var(--t-4);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.sc-final-cost strong {
+  color: var(--main);
+}
 .sc-thread .sc-tamper {
   gap: 10px 14px;
   margin-top: 12px;

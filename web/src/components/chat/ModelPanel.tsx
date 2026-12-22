@@ -153,7 +153,7 @@ export function ModelPanel({ chat, nav, mppProbe, reprobe, wallet }: PanelProps)
           {shown.price && shown.money.isPayment && (
             <>
               {shown.usageRates
-                ? `You pay for output as it arrives. Input, at ${inputRate(shown.usageRates)}, and hidden thinking are added at the end. `
+                ? `You pay for output as it arrives. Input, at ${inputRate(shown.usageRates)}, and hidden thinking are added at the end, even if you stop the reply. `
                 : `You pay for output tokens only. Input is ${publishedRate(0)}. `}
             </>
           )}

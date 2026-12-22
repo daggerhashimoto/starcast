@@ -15,7 +15,8 @@ function settlementOf(chat: PanelProps["chat"]) {
     (m, v) => (v.verifiedByServer ? Math.max(m, v.cumulativeTokens) : m),
     0,
   );
-  const tokens = receipt ? Math.max(receipt.channel_cumulative_tokens, verified) : chat.total;
+  const tokens =
+    receipt && !chat.addsCost ? Math.max(receipt.channel_cumulative_tokens, verified) : chat.total;
   const spent = BigInt(tokens) * chat.price;
   return { tokens, spent, remaining: chat.deposit - spent };
 }
@@ -30,8 +31,10 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
   // A reply that ended without a receipt is metered, but settling doesn't pay for it.
   const { remaining, spent } = settles ?? chat;
   const unpaid = chat.spent - spent;
+  // No provider's answer holds a refund up.
+  const busy = chat.busy && !chat.waiting;
   const refund = (
-    <details className="sc-disclosure sc-hatch" open={!chat.canSettle}>
+    <details className="sc-disclosure sc-hatch" open={!chat.lastReceipt}>
       <summary>
         <span className="sc-row">
           <Icon name="refund" size={17} />
@@ -46,11 +49,11 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
       <button
         type="button"
         className="sc-button"
-        disabled={chat.busy || wallet.busy}
+        disabled={busy || wallet.busy}
         onClick={() => void chat.emergencyRefund()}
       >
         <Icon name="returned" size={15} />
-        {chat.busy ? "Refunding…" : "Claim emergency refund"}
+        {busy ? "Refunding…" : "Claim emergency refund"}
       </button>
     </details>
   );
@@ -108,10 +111,11 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
             Keep this tab open until settlement. Closing the tab clears the vouchers needed to close
             this channel.
           </Notice>
-          {!chat.canSettle && (
+          {!chat.lastReceipt && (
             <p className="sc-small">
-              Finish a reply to get a valid receipt before settling. If you can’t, use the emergency
-              refund once the channel expires.
+              {chat.canSettle
+                ? "Settling asks the provider for the final cost of your reply first. If it doesn’t come, use the emergency refund once the channel expires."
+                : "Finish a reply to get a valid receipt before settling. If you can’t, use the emergency refund once the channel expires."}
             </p>
           )}
           <ChatError chat={chat} nav={nav} />
@@ -132,7 +136,7 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
               {chat.tampered ? "Dispute" : "Review settlement"} <Icon name="send" size={16} />
             </button>
           </div>
-          {!chat.canSettle && refund}
+          {!chat.lastReceipt && refund}
         </>
       )}
       {expiredRefund && (
@@ -152,7 +156,7 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
         </button>
       )}
       <div className="sc-settings-links">
-        {chat.open && chat.canSettle && refund}
+        {chat.open && chat.lastReceipt && refund}
         <PanelLink icon="voucher" onClick={() => nav.show("vouchers")}>
           Signed vouchers
         </PanelLink>
@@ -353,6 +357,8 @@ export function SettleSheet({ chat, nav, wallet }: PanelProps) {
                 ? "for every reply, final charges included"
                 : `for ${settleTokens} tokens`
             }.`}{" "}
+        {chat.addsCost &&
+          "The final cost of your last reply is added first, so less may come back than shown here. This can take up to 30 seconds. "}
         Keep this tab open until settlement finishes.
       </p>
       <dl className="sc-lines">

@@ -9,7 +9,8 @@ import {
   type RefObject,
 } from "react";
 import { amount, formatUsdcMeter as usdc } from "../config/contracts";
-import { chatCost, chatTitle, type ChatController } from "../lib/useChats";
+import { chatCost, chatTitle, isLeft, type ChatController } from "../lib/useChats";
+import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
@@ -84,7 +85,7 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
   if (streaming) return turn.thinking ? null : <p className="sc-progress">Waiting for the first word…</p>;
   return (
     <p className="sc-no-text">
-      {turn.receipt
+      {turn.receipt && !turn.receipt.stopped
         ? turn.thinking
           ? "The model used the whole reply limit on thinking. Continue this reply, or raise the limit in Chat settings and ask again."
           : turn.charge?.units
@@ -96,6 +97,11 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
     </p>
   );
 }
+
+const ENDED = {
+  stopped: "Reply stopped. Its final cost is on its way.",
+  lost: "The reply broke off. Its final cost is on its way.",
+};
 
 function Conversation({
   chat,
@@ -199,13 +205,17 @@ function Conversation({
           )}
           {turns.map((turn, i) => {
             const streaming = chat.streamId === turn.streamId;
+            const ended = streaming && chat.stopping;
+            const live = streaming && !ended;
             const { receipt, payment } = turn;
+            const unpaid =
+              isLeft(turns, i) && !refusedHost(payment?.workerUrl ?? chat.config.opmlWorkerUrl);
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
             return (
               <article
                 key={turn.streamId}
                 aria-label={`Turn ${i + 1}`}
-                className={streaming ? "is-streaming" : i === turns.length - 1 ? "is-latest" : ""}
+                className={live ? "is-streaming" : i === turns.length - 1 ? "is-latest" : ""}
               >
                 {turn.action ? (
                   <RepeatNote action={turn.action} previous={i} />
@@ -238,13 +248,13 @@ function Conversation({
                   </div>
                 )}
                 <Assistant
-                  working={streaming}
+                  working={live}
                   modelLabel={turn.modelLabel ?? chat.activeModel.shortName}
                 />
                 {turn.thinking && (
                   <ThinkingBlock
                     text={turn.thinking}
-                    streaming={streaming}
+                    streaming={live}
                     active={Boolean(turn.isThinking)}
                     hasAnswer={Boolean(turn.answer)}
                     durationMs={turn.thinkingMs}
@@ -252,10 +262,10 @@ function Conversation({
                 )}
                 {turn.answer ? (
                   <Suspense fallback={<PlainAnswer text={turn.answer} />}>
-                    <Answer text={turn.answer} streaming={streaming} />
+                    <Answer text={turn.answer} streaming={live} />
                   </Suspense>
                 ) : (
-                  <ReplyWithoutText turn={turn} streaming={streaming} />
+                  <ReplyWithoutText turn={turn} streaming={live} />
                 )}
                 {turn.receipt || streaming ? (
                   <>
@@ -282,6 +292,13 @@ function Conversation({
                         </div>
                       )}
                     </div>
+                    {ended && turn.open && (
+                      <p className="sc-final-cost">
+                        <strong>{ENDED[ended]}</strong> It can take up to 30 seconds. You still pay
+                        for your input and the model’s thinking. If you don’t wait, that is paid
+                        with your next message.
+                      </p>
+                    )}
                     {turn.charge?.declined && (
                       <div className="sc-tamper sc-declined" role="alert">
                         <Icon name="attention" size={18} />
@@ -321,26 +338,36 @@ function Conversation({
                     )}
                   </>
                 ) : (
-                  <div className="sc-recovery" role="alert">
+                  <div className="sc-recovery" role={unpaid ? "status" : "alert"}>
                     <strong>
                       <Icon name="attention" size={17} />
-                      This reply ended without a matching receipt
+                      {unpaid
+                        ? "This reply ended before its final cost arrived"
+                        : "This reply ended without a matching receipt"}
                     </strong>
                     <p>
                       {turn.tokens} {turn.tokens === 1 ? "token" : "tokens"} metered.{" "}
-                      {turn.payment && "Your vault pays at most what you signed for."}
-                      {chat.current.channel &&
-                        chat.open &&
-                        (!chat.canSettle
-                          ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
-                          : "You can still settle your earlier replies.")}{" "}
-                      <span>The final payment wasn’t signed.</span>
+                      {unpaid ? (
+                        `Its input and thinking may still cost something. That is paid with your next message to this provider${
+                          turn.payment ? ", or when you withdraw" : chat.open ? ", or when you settle" : ""
+                        }.`
+                      ) : (
+                        <>
+                          {turn.payment && "Your vault pays at most what you signed for."}
+                          {chat.current.channel &&
+                            chat.open &&
+                            (!chat.lastReceipt
+                              ? "This channel needs a valid receipt to settle, or an emergency refund after expiry."
+                              : "You can still settle your earlier replies.")}{" "}
+                          <span>The final payment wasn’t signed.</span>
+                        </>
+                      )}
                     </p>
                     <div className="sc-row">
                       <button className="sc-text-action" onClick={() => nav.show("channel")}>
                         {turn.payment
                           ? "Vault details"
-                          : chat.open && !chat.canSettle
+                          : chat.open && !chat.lastReceipt
                             ? "Refund options"
                             : "Channel details"}
                         <Icon name="down" className="sc-next" size={12} />
@@ -632,7 +659,7 @@ function Thread({
         >
           {chat.busy ? (
             chat.stopping ? (
-              "Stopping and signing this turn…"
+              chat.lastTurn?.open ? ENDED[chat.stopping] : "Stopping and signing this turn…"
             ) : chat.pendingPrompt ? (
               <span className="sr-only">{chat.status}</span>
             ) : (
