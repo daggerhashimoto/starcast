@@ -176,7 +176,7 @@ Offset    Length   Field                    Encoding
 120..128   8 B     lease_id                 u64 BE
 128..132   4 B     tier                     u32 BE (must match lease.tier)
 132..136   4 B     model_slot               u32 BE (Tier A opml-judge slot; 0 or catalog slot on Tier B)
-136..144   8 B     voucher_seq              u64 BE (strictly monotonic: 1, 2, 3, ...)
+136..144   8 B     voucher_seq              u64 BE (>= 1, strictly increasing; gaps are allowed)
 144..160  16 B     cumulative_amount        i128 BE (> 0, <= lease.cap_stroops)
 160..192  32 B     trace_root               BN254 Poseidon2 root (0 on interim or Tier B)
 192..224  32 B     response_hash            SHA-256 / STARCAST_RESP_V2 (0 on interim; non-zero on settlement)

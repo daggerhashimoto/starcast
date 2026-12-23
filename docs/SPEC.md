@@ -86,7 +86,7 @@ Offset    Length   Field                    Encoding
 16..48    32 B     network_id               env.ledger().network_id() == SHA-256(network_passphrase)
 48..80    32 B     channel_contract_id_32   32B raw contract hash (StrKey.decodeContract / XDR ScVal::Address[8..40])
 80..88     8 B     channel_id               u64 big-endian
-88..96     8 B     voucher_seq              u64 big-endian (strictly monotonic on Open: 1, 2, 3, ...)
+88..96     8 B     voucher_seq              u64 big-endian (>= 1, strictly increasing on Open; gaps are allowed)
 96..104    8 B     cumulative_tokens        u64 big-endian (total tokens across all turns in channel)
 104..120  16 B     cumulative_amount        i128 big-endian (<= deposit and <= cumulative_tokens * price)
 120..152  32 B     trace_root               BN254 Poseidon2 commitment (or 32 zero bytes for Tier B / interim vouchers)
