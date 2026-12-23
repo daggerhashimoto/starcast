@@ -348,7 +348,9 @@ function Conversation({
                         : "This reply ended without a matching receipt"}
                     </strong>
                     <p>
-                      {turn.tokens} {turn.tokens === 1 ? "token" : "tokens"} metered.{" "}
+                      {/* After a crash, what arrived can be unknown. */}
+                      {(turn.tokens > 0 || !unpaid) &&
+                        `${turn.tokens} ${turn.tokens === 1 ? "token" : "tokens"} metered. `}
                       {unpaid ? (
                         `Its input and thinking may still cost something. That is paid with your next message to this provider${
                           turn.payment ? ", or when you withdraw" : chat.open ? ", or when you settle" : ""
@@ -684,7 +686,7 @@ function Thread({
         {chat.current.recovery ? (
           <div className="sc-closed" role="status">
             {chat.current.recovery === "check" ? (
-              "Checking your channel on Stellar…"
+              "Checking your channel…"
             ) : (
               <>
                 <p>Couldn’t verify the saved channel. Payments are paused.</p>

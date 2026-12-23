@@ -391,7 +391,7 @@ export function HistoryPreference({ chat }: { chat: ChatController }) {
       </div>
       <p className="sc-small">
         Keep drafts and settled conversations between visits in this browser. Anyone using this
-        browser profile can read them. Your vouchers stay in this tab.
+        browser profile can read them. Your vouchers aren’t included.
       </p>
       {confirm && (
         <div className="sc-stack">

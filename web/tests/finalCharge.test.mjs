@@ -926,7 +926,7 @@ const owedLeases = async (page) => (await saved(page)).vault.filter((row) => row
 /** What is saved about unpaid replies, outside the tab that asked: on leases, or in a row per channel. */
 const debts = async (page, vault) => {
   const { vault: leases, channels } = await saved(page);
-  return vault ? leases.filter((row) => row.openCharge || row.asked) : channels;
+  return (vault ? leases : channels).filter((row) => row.openCharge || row.asked);
 };
 const noDebts = (page, vault, why) => until(async () => !(await debts(page, vault)).length, why);
 /** A message from another tab, which has a channel of its own. */
@@ -2777,6 +2777,36 @@ test("channel: settling says that a message without an answer isn't included", a
   await fits(page);
 });
 
+test("channel: closing doesn't forget a message that ran after a reply nobody billed", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  await funded(page, false);
+  quiet()(server.state);
+  server.state.outlasts = true;
+  const close = holdClosing();
+  await ask(page, "Again");
+  await leaveReply(page, 2);
+  close();
+  await until(() => server.state.receipts.has("fixture-2"), "that reply's receipt");
+  // The relay is owed nothing for it, so it runs the next message, and that answer gets lost.
+  server.state.outlasts = false;
+  await loseResponses(page);
+  await lost(page, "Ran unheard");
+  await idle(page);
+  assert.deepEqual(server.state.refused, []);
+  assert.equal(server.state.owing.size, 1);
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText(/^The provider was paid/).waitFor();
+
+  // The relay refuses the key until that message is paid, whichever chat asks.
+  await button(page, "New chat").click();
+  await ask(page, "Other");
+  await approve(page);
+  await received(page);
+  assert.equal(server.state.owing.size, 0);
+  assert.equal(server.state.streams.length, 4);
+});
+
 test("vault: a tab that comes back after another one paid for its reply doesn't call it unsigned", async (t) => {
   const page = await openRelay(t, { set: breaks(1) });
   await start(page);
@@ -2824,4 +2854,476 @@ test("channel: a first reply without a charge settles for what arrived, whatever
   await button(dialog(page), "Settle channel").click();
   await page.getByText(/^The provider was paid/).waitFor();
   assert.equal(await claimed(page), 2_500);
+});
+
+// A channel's own tab can come back after another one has paid for its reply, and a browser that
+// crashed brings a tab back as it was some time before.
+
+const VOUCHERS = () => `${server.origin}/bedrock/api/mpp/voucher`;
+const LOST = "[This message wasn’t saved]";
+/** Leaves the app in this tab, which keeps its saved chats. */
+const leave = (page) => page.goto(`${server.origin}/starcast/polyfills.js`);
+/** The composer is there once the channel has been checked. */
+async function comeBack(page) {
+  await page.goto(`${server.origin}/?`);
+  await message(page).waitFor();
+  // The provider has been checked as well by the time one of these shows.
+  const price = page.getByText("$250.00 / 1M tokens");
+  await price.or(page.getByText(/Reply interrupted| for this reply/)).first().waitFor();
+}
+/** The latest message has its reply, and that is paid for. */
+async function answered(page, text) {
+  const last = page.locator("article").last();
+  await last.locator(".sc-user").getByText(text).waitFor();
+  await last.locator(".sc-receipt").waitFor();
+  await idle(page);
+}
+/** Holds this tab's vouchers back until `arrive`. `sent` tells when it has sent one. */
+async function holdVouchers(page) {
+  let arrive, tell;
+  const [held, sent] = [new Promise((r) => (arrive = r)), new Promise((r) => (tell = r))];
+  await page.route(VOUCHERS(), async (route) => {
+    tell();
+    await held;
+    await route.continue();
+  });
+  return { arrive, sent };
+}
+/** The tab's saved chats, once nothing more is being saved. */
+async function save(page) {
+  const read = () => page.evaluate(() => sessionStorage.getItem("starcast.tab.v1"));
+  let now = await read();
+  for (let last; now !== last; now = await read()) {
+    last = now;
+    await delay(300);
+  }
+  return now;
+}
+/** Keeps a copy of the channel's row in the browser, or puts it back. */
+const rowCopy = (page, back = false) =>
+  page.evaluate(async (back) => {
+    const done = (r) => new Promise((resolve) => (r.onsuccess = () => resolve(r.result)));
+    const db = await done(indexedDB.open("starcast.chat"));
+    const store = () => db.transaction("settings", "readwrite").objectStore("settings");
+    const id = (await done(store().getAllKeys())).find((k) => String(k).startsWith("channel:"));
+    const row = await done(store().get(back ? "copy" : id));
+    if (row) await done(store().put(row, back ? id : "copy"));
+    db.close();
+  }, back);
+/** The browser never wrote this tab's latest changes to its disk, nor those to the row since a copy. */
+async function crash(page, older) {
+  await leave(page);
+  await page.evaluate((chats) => sessionStorage.setItem("starcast.tab.v1", chats), older);
+  await rowCopy(page, true);
+  await comeBack(page);
+}
+/** What the relay turns down as wrong. */
+function refusals(page) {
+  const list = [];
+  page.on("response", async (r) => {
+    if ([400, 404, 409].includes(r.status())) list.push(`${r.status()} ${await r.text()}`);
+  });
+  return list;
+}
+async function settleChannel(page) {
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText(/^The provider was paid/).waitFor();
+}
+/** A tab whose reply broke off is away while another one asks, and so pays for that reply. */
+async function paidByAnotherTab(t, page) {
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await leave(page);
+  const next = await anotherTab(t, page);
+  await start(next, "From another tab", { vault: false });
+  await received(next);
+  await settled(2);
+  return next;
+}
+
+test("channel: a tab goes on from the reply that another one paid for meanwhile", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  const refused = refusals(page);
+  const next = await paidByAnotherTab(t, page);
+  await comeBack(page);
+  await ask(page, "Again");
+  await answered(page, "Again");
+  await settled(3);
+  assert.equal(await prose(page).innerText(), "Test answer", "with the piece that got lost");
+  assert.equal(await page.getByText(LEFT).count(), 0);
+  await receipt(page).getByText("0.13575 USDC").waitFor();
+  await ask(next, "Once more");
+  await received(next, 2);
+  await settled(4);
+  assert.deepEqual(
+    outcomes().map((o) => o.amount),
+    [FULL, FULL, 2 * FULL, 2 * FULL],
+  );
+  assert.equal(server.state.refused.length, 1, "only the other tab was asked to pay");
+  const rows = (await saved(page)).channels;
+  assert.deepEqual(
+    rows.map((row) => row.paid.receipt.stream_id),
+    ["fixture-3", "fixture-4"],
+  );
+  assert.doesNotMatch(JSON.stringify(rows), /Hello|Again|From another|Once more|Test answer/);
+  await settleChannel(page);
+  assert.equal(await claimed(page), 2 * FULL);
+  assert.deepEqual(refused, []);
+});
+
+for (const [relay, spoil] of Object.entries({
+  "is down": (page) => page.route("**/bedrock/**", (route) => route.abort()),
+  "has another text for it": () => {
+    server.state.receipts.get("fixture-1").full_text = "Not that reply";
+  },
+}))
+  test(`channel: what another tab paid for settles when the relay ${relay}`, async (t) => {
+    const page = await openRelay(t, { vault: false, set: breaks(1) });
+    await paidByAnotherTab(t, page);
+    await spoil(page);
+    await page.goto(`${server.origin}/?`);
+    await receipt(page).getByText("0.13575 USDC").waitFor();
+    assert.equal(await prose(page).innerText(), "Test", "the piece that arrived");
+    await settleChannel(page);
+    assert.equal(await claimed(page), FULL);
+  });
+
+test("channel: a tab that returns while another one pays for its reply waits for that", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await leave(page);
+  const next = await anotherTab(t, page);
+  const { arrive, sent } = await holdVouchers(next);
+  await start(next, "From another tab", { vault: false });
+  await sent;
+
+  const refused = refusals(page);
+  await page.goto(`${server.origin}/?`);
+  await page.locator(".sc-user").waitFor();
+  await delay(1500);
+  assert.equal((await message(page).count()) + (await button(page, "Settle").count()), 0);
+  await page.getByText("Checking your channel…").waitFor();
+  assert.ok((await debts(next, false))[0].paid, "saved before it was sent");
+  arrive();
+  await received(page);
+  await settled(2);
+  await ask(page, "Again");
+  await received(page, 2);
+  await received(next);
+  assert.equal(server.state.refused.length, 1);
+  assert.deepEqual(refused, []);
+});
+
+test("channel: a tab that returns signs nothing on a channel that another one is paying on", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  const refused = refusals(page);
+  await funded(page, false);
+  await button(page, "Start new chat").click();
+  breaks(1)(server.state);
+  await start(page, "Other", { vault: false });
+  await page.getByText(LEFT).waitFor();
+  await idle(page);
+  // The chat in front is checked first when the tab returns. The other one waits until it is opened.
+  const open = (name) => page.getByRole("button", { name }).first().click();
+  await open(/^Hello/);
+  await save(page);
+  await leave(page);
+  const next = await anotherTab(t, page);
+  const { arrive, sent } = await holdVouchers(next);
+  await start(next, "From another tab", { vault: false });
+  await sent;
+
+  await comeBack(page);
+  await ask(page, "Again");
+  await page.getByText(/send a message there/).waitFor();
+  assert.equal(finals(false).length, 1, "only the first reply's");
+  arrive();
+  await received(next);
+  await ask(page, "Again");
+  await received(page, 2);
+  await open(/^Other/);
+  await receipt(page).getByText("0.13575 USDC").waitFor();
+  await ask(page, "And on");
+  await received(page, 2);
+  await settled(5);
+  assert.equal(finals(false).length, 5, "each reply is paid once");
+  assert.deepEqual(refused, []);
+});
+
+for (const [name, { fails, hands }] of Object.entries({
+  "whose voucher never arrived": { fails: VOUCHERS, hands: true },
+  "that couldn’t read the receipt": { fails: () => RECEIPTS() },
+}))
+  test(`channel: a tab pays by itself after another one ${name}`, async (t) => {
+    const page = await openRelay(t, { vault: false, set: breaks(1) });
+    const refused = refusals(page);
+    await start(page, "Hello", { vault: false });
+    await brokeOff(page);
+    await leave(page);
+    const next = await anotherTab(t, page);
+    await next.route(fails(), (route) => route.abort());
+    await start(next, "From another tab", { vault: false });
+    await idle(next);
+    assert.equal(server.state.owing.size, 1);
+    await comeBack(page);
+    // The other tab is still open, and signs no more on this channel.
+    await ask(page, "Again");
+    await received(page, 2);
+    await idle(page);
+    assert.equal(server.state.owing.size, 0);
+    // A voucher that was signed goes along with the message. No other total is ever signed.
+    assert.equal(server.state.refused.length, hands ? 1 : 2);
+    assert.equal(await prose(page).innerText(), "Test answer");
+    assert.deepEqual([...new Set(finals(false).map((v) => v.cumulative_amount_stroops))].sort(), hands ? [2 * FULL] : [FULL, 2 * FULL]);
+    await ask(next, "Once more");
+    await received(next);
+    assert.deepEqual(refused, []);
+  });
+
+test("channel: a message without an answer isn't sent again once another tab has paid for its reply", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  await funded(page, false);
+  await loseResponses(page);
+  await lost(page, "Lost on the way");
+  await owed();
+  await leave(page);
+  const next = await anotherTab(t, page);
+  await start(next, "From another tab", { vault: false });
+  await received(next);
+  await settled(3);
+  await comeBack(page);
+  await billed(page, 2);
+  await page.locator(".sc-user").nth(1).getByText("Lost on the way").waitFor();
+  await page.getByText("The reply stopped before the first word.").waitFor();
+  assert.equal(await page.getByText(/Reply interrupted/).count(), 0);
+  assert.equal(await message(page).inputValue(), "");
+  await ask(page, "Again");
+  await billed(page, 3);
+  assert.equal(server.state.refused.length, 1);
+});
+
+async function forgets(page, reply, broken) {
+  if (broken) breaks(1)(server.state);
+  await ask(page, "Forgotten");
+  if (!broken) return Promise.all([received(page, reply), settled(reply)]);
+  await prose(page, reply).getByText("Test").waitFor();
+  await page.getByText(LEFT).waitFor();
+  await idle(page);
+}
+test("channel: a reload keeps the words of a message whose answer got lost", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  await page.route(VOUCHERS(), (route) => route.abort());
+  await start(page, "Hello", { vault: false });
+  await page.getByText("0.13575 USDC").first().waitFor();
+  await idle(page);
+  await page.unroute(VOUCHERS());
+  // This request brings the first reply's voucher along, so the relay runs it.
+  await loseResponses(page, 1, true);
+  await lost(page, "Ran unheard");
+  await idle(page);
+  await save(page);
+  await comeBack(page);
+  await ask(page, "Again");
+  await billed(page, 3);
+  assert.equal(server.state.owing.size, 0);
+  await page.locator(".sc-user").nth(1).getByText("Ran unheard").waitFor();
+  assert.equal(await page.getByText(LOST).count(), 0);
+});
+
+async function midReply(page, row) {
+  Object.assign(server.state, { cadence: 1, delay: 250, reply: "One two three four five six" });
+  await ask(page, "Forgotten");
+  await until(() => signed(false).length === 3, "two pieces' vouchers");
+  if (row) await rowCopy(page);
+  const older = await page.evaluate(() => sessionStorage.getItem("starcast.tab.v1"));
+  await until(() => signed(false).length === 6, "more of them");
+  return older;
+}
+/** Returns the chat as it was around its second message, and goes on with it until the crash. */
+const CRASHES = {
+  "before a reply that broke off": async (page) => {
+    const older = await save(page);
+    await forgets(page, 2, true);
+    return older;
+  },
+  "in the middle of a reply": (page) => midReply(page),
+  "in the middle of a reply, like its row,": (page) => midReply(page, true),
+  "before a reply that was paid": async (page) => {
+    const older = await save(page);
+    await forgets(page, 2);
+    return older;
+  },
+  "two replies earlier": async (page) => {
+    const older = await save(page);
+    await forgets(page, 2);
+    await forgets(page, 3);
+    return older;
+  },
+  "two replies earlier, of which one is unpaid,": async (page) => {
+    const older = await save(page);
+    await forgets(page, 2);
+    await forgets(page, 3, true);
+    return older;
+  },
+  "while its message was on the way": async (page) => {
+    let go;
+    const out = new Promise((resolve) => (go = resolve));
+    await page.route(STREAM(), async (route) => (await out, route.continue()), { times: 1 });
+    await ask(page, "Forgotten");
+    await until(async () => (await debts(page, false)).length, "the saved request");
+    const older = await save(page);
+    go();
+    await received(page, 2);
+    await settled(2);
+    return older;
+  },
+};
+for (const [when, forget] of Object.entries(CRASHES))
+  for (const settles of [false, true])
+    test(`channel: a chat restored as it was ${when} can still ${settles ? "settle" : "go on"}`, async (t) => {
+      const page = await openRelay(t, { vault: false });
+      const refused = refusals(page);
+      await funded(page, false);
+      const older = await forget(page);
+      await crash(page, older);
+      const draft = await message(page).inputValue();
+      const untrue = await page.getByText(/before the first word|\b0 tokens/).allInnerTexts();
+      Object.assign(server.state, { delay: 0, reply: "Test answer" });
+      if (settles) await settleChannel(page);
+      else {
+        await ask(page, "Again");
+        await answered(page, "Again");
+        const known = /^(in|while) /.test(when) ? "Forgotten" : LOST;
+        await page.locator(".sc-user").nth(1).getByText(known).waitFor();
+        const text = when.includes("middle") ? /^One two three/ : /^Test answer$/;
+        assert.match(await prose(page, 2).innerText(), text);
+      }
+      assert.equal(draft, "", "nothing to send again");
+      assert.deepEqual(untrue, [], "what arrived isn't known");
+      assert.equal(server.state.owing.size, 0);
+      const bills = finals(false).map((v) => v.cumulative_amount_stroops);
+      assert.equal(bills.length, server.state.streams.length, "each reply is paid once");
+      const total = bills.at(-1);
+      const shown = (total / 1e7).toFixed(7).replace(/0{1,3}$/, "");
+      if (settles) assert.equal(await claimed(page), total);
+      else await page.getByText(`${shown} USDC spent`).first().waitFor();
+      assert.deepEqual(refused, []);
+    });
+
+test("channel: a chat keeps count of its vouchers across the numbers it skips", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  const refused = refusals(page);
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  const [{ seq, openCharge }] = await debts(page, false);
+  await page.reload();
+  await page.getByText("$250.00 / 1M tokens").first().waitFor();
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  // Nothing is under way now, so this reload skips no more of them.
+  await save(page);
+  await page.reload();
+  await page.getByText("$250.00 / 1M tokens").first().waitFor();
+  await ask(page, "Once more");
+  await received(page, 3);
+  await settled(3);
+  // Each reply gets a voucher per piece and a final one. This one may have had them all.
+  const used = seq + openCharge.maxNewTokens + 1;
+  assert.deepEqual(
+    server.state.vouchers.map((v) => v.voucher_seq),
+    [seq, ...[1, 2, 3, 4, 5, 6, 7].map((n) => used + n)],
+  );
+  await receipt(page, 3).click();
+  await button(dialog(page), "Signed vouchers").click();
+  await button(dialog(page), "See all 8 channel vouchers").click();
+  await dialog(page).getByText("8 signatures").waitFor();
+  await dialog(page).locator(".sc-vouchers").getByText(`#${used + 7}`).waitFor();
+  await fits(page);
+  assert.deepEqual(refused, []);
+});
+
+test("channel: a voucher that didn't arrive isn't put down to a missing final cost", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await page.route(VOUCHERS(), (route) =>
+    route.fulfill({ status: 503, json: { detail: "Try that voucher again." } }),
+  );
+  await button(page, "Settle").click();
+  await button(dialog(page), "Settle channel").click();
+  await page.getByText("Try that voucher again.").waitFor();
+  assert.equal(await page.getByText(/sent no final cost/).count(), 0);
+});
+
+test("channel: rows of tabs that never return are limited, and those that still owe go last", async (t) => {
+  const page = await openRelay(t, { vault: false, set: breaks(1) });
+  await start(page, "Hello", { vault: false });
+  await brokeOff(page);
+  await until(async () => (await debts(page, false)).length, "the unpaid reply's row");
+  await leave(page);
+  // Sixty channels of closed tabs, all opened later than that one and all paid for.
+  await page.evaluate(async () => {
+    const done = (r) => new Promise((resolve) => (r.onsuccess = () => resolve(r.result)));
+    const db = await done(indexedDB.open("starcast.chat"));
+    const store = () => db.transaction("settings", "readwrite").objectStore("settings");
+    const key = await done(store().get("key"));
+    const id = (await done(store().getAllKeys())).find((k) => String(k).startsWith("channel:"));
+    const seal = (additionalData) => ({
+      name: "AES-GCM",
+      iv: crypto.getRandomValues(new Uint8Array(12)),
+      additionalData: new TextEncoder().encode(additionalData),
+    });
+    const { iv, data } = await done(store().get(id));
+    const row = await crypto.subtle.decrypt({ ...seal(id), iv }, key, data);
+    const { openCharge, ...paid } = JSON.parse(new TextDecoder().decode(row));
+    for (let n = 1000; n < 1060; n++) {
+      const as = id.replace(/\d+$/, n);
+      const opening = { ...paid.channel.opening, timestampIso: new Date(Date.now() + n * 1000).toISOString() };
+      const channel = { ...paid.channel, channelId: { $integer: String(n) }, opening };
+      const algorithm = seal(as);
+      const text = new TextEncoder().encode(JSON.stringify({ ...paid, tab: "closed", channel }));
+      const copy = { iv: algorithm.iv, data: await crypto.subtle.encrypt(algorithm, key, text) };
+      await done(store().put(copy, as));
+    }
+    db.close();
+  });
+  const kept = async () =>
+    (await saved(page)).channels.map((row) => Number(row.channel.channelId.$integer));
+  assert.equal((await kept()).length, 61);
+  await anotherTab(t, page);
+  await until(async () => (await kept()).length === 50, "the oldest rows to go");
+  assert.deepEqual(await kept(), [...Array.from({ length: 49 }, (_, i) => 1011 + i), 81]);
+});
+
+test("the test relay refuses on a channel what the real gateways refuse", async (t) => {
+  const page = await openRelay(t, { vault: false });
+  const sent = [];
+  page.on("request", (r) => {
+    if ([VOUCHERS(), STREAM()].includes(r.url())) sent.push({ url: r.url(), data: r.postDataJSON(), headers: r.headers() });
+  });
+  await funded(page, false);
+  const first = sent.find((r) => r.url === VOUCHERS());
+  const request = sent.find((r) => r.url === STREAM() && r.data.channel_id);
+  const answer = async ({ url, data, headers }, change = {}) => {
+    const response = await page.request.post(url, { data: { ...data, ...change }, headers });
+    return `${response.status()} ${(await response.json()).detail}`;
+  };
+  assert.equal(await answer(first), "400 Non-monotonic voucher_seq");
+  assert.equal(await answer(first, { stream_id: "news" }), "404 Unknown stream_id");
+  assert.match(await answer(request), /^409 Channel total changed/);
+  await ask(page, "Again");
+  await received(page, 2);
+  await settled(2);
+  assert.match(await answer(first), /^400 .* superseded stream_id$/);
+  // Asking for a running reply's receipt ends it.
+  Object.assign(server.state, { delay: 200, reply: "One two three four five six" });
+  await ask(page, "At length");
+  await prose(page, 3).getByText("One").waitFor();
+  const response = await page.request.post(RECEIPTS(), { data: { stream_id: "fixture-3" } });
+  const { stopped, turn_tokens } = await response.json();
+  assert.ok(stopped && turn_tokens < 6, `${stopped} ${turn_tokens}`);
+  await received(page, 3);
 });

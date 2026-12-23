@@ -1,12 +1,18 @@
 import type { Keypair } from "@stellar/stellar-sdk";
 import type { Conversation } from "./useChats";
-import type { ChatChannel, ChatTurn } from "./mppChat";
-import type { MppStreamReceiptEvent, WalletMode, WalletSigner } from "../types/soroban";
-import { scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
+import { lastNumber, withVoucher, type ChatChannel, type ChatTurn } from "./mppChat";
+import type {
+  MppSignedVoucher,
+  MppStreamReceiptEvent,
+  WalletMode,
+  WalletSigner,
+} from "../types/soroban";
+import { fetchMppReceipt, scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { normalizeWorkerUrl } from "../config/models";
-import { invokeMppGetChannel } from "./stellar";
+import { invokeMppGetChannel, sha256Hex } from "./stellar";
+import { StreamTextAccumulator } from "./thinking";
 import { named, savedCharge, type LeaseCharge, type OpenReply } from "./unpaid";
 import type { PendingVaultOpen, VaultLease, VaultRecord } from "./useVault";
 
@@ -22,25 +28,29 @@ export function hasSnapshot() {
 
 const tabLock = (id: string) => "starcast.chat." + id;
 
-/** A tab holds a lock under its own name for as long as it is open. */
-export async function tabIsOpen(id: string) {
+async function heldLocks() {
   const { held = [] } = await navigator.locks.query();
-  return held.some((lock) => lock.name === tabLock(id));
+  return new Set(held.map((lock) => lock.name));
 }
+/** A tab holds a lock under its own name for as long as it is open. */
+export const tabIsOpen = async (id: string) => (await heldLocks()).has(tabLock(id));
+
+/** Takes a lock and returns how to let go of it, or nothing if it was only wanted when free. */
+const hold = (name: string, options: LockOptions) =>
+  new Promise<(() => void) | undefined>((resolve, reject) => {
+    void navigator.locks
+      .request(name, options, (lock) => {
+        if (!lock) return resolve(undefined);
+        return new Promise<void>((release) => resolve(release));
+      })
+      .catch(reject);
+  });
 
 // Browsers can copy a tab's sessionStorage into a duplicate window. Only one
 // document may use that tab's voucher sequence, even with the same wallet.
 async function ownTab() {
   if (!navigator.locks) throw new Error("Cannot verify tab ownership.");
-  const claim = (id: string) =>
-    new Promise<(() => void) | undefined>((resolve, reject) => {
-      void navigator.locks
-        .request(tabLock(id), { ifAvailable: true }, (lock) => {
-          if (!lock) return resolve(undefined);
-          return new Promise<void>((release) => resolve(release));
-        })
-        .catch(reject);
-    });
+  const claim = (id: string) => hold(tabLock(id), { ifAvailable: true });
   const existing = sessionStorage.getItem(ownerKey);
   const id = existing ?? crypto.randomUUID();
   const release = await claim(id);
@@ -78,21 +88,36 @@ type Snapshot = Omit<
   channel: SavedChannel | null;
 };
 /**
- * What a channel may still owe its relay. The rest of its record stays in its tab, but a relay that
- * is owed refuses the key in every tab, and only this can tell whether what it asks for is right.
+ * Where a channel stands, and what it may still owe its relay. The chat stays in its tab, but a relay
+ * that is owed refuses the key in every tab, and only this can tell whether what it asks for is right.
  */
 interface ChannelDebt {
   channel: SavedChannel;
   /** Only this tab may sign on the channel while it is open. */
   tab: string;
-  /** Vouchers signed when this was saved. */
+  /** The highest voucher number used when this was saved. */
   seq: number;
   /** As on a `VaultLease`. */
   openCharge?: LeaseCharge;
   asked?: LeaseCharge;
+  /** What was signed for the last reply, here or by another tab: a chat that returns goes on from it. */
+  paid?: { voucher: MppSignedVoucher; receipt: MppStreamReceiptEvent };
 }
+/** Rows kept for tabs that may still come back. */
+const MOST_DEBTS = 50;
+/** Longer than a payment can take, so that a tab only gives up on one that hangs. */
+const RECLAIM_MS = 30_000;
 const debtKey = ({ config, channelId }: Pick<SavedChannel, "config" | "channelId">) =>
   `channel:${config.mppChannelId}:${channelId}`;
+
+// Receipts also contain copies of the model output. They are unnecessary
+// for signing or settlement, which use the original hashes.
+const withoutText = <T extends { full_text: string }>(receipt: T) => ({
+  ...receipt,
+  full_text: "",
+  think_text: "",
+  answer_text: "",
+});
 
 type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source">;
 type Sealed = { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
@@ -185,24 +210,105 @@ export async function checkRecoveredChannel(
   }
 }
 
+/** Stand in for a message and a reply that only their channel's row tells of. */
+const unsaved = "[This reply’s text wasn’t saved]";
+const lost: ChatTurn = {
+  prompt: "[This message wasn’t saved]",
+  streamId: "",
+  answer: "",
+  tokens: 0,
+  rate: 0,
+};
+
+/** Rows hold no text. For a reply that didn't all arrive here, its host may still have it. */
+async function textOf({ stream_id, response_hash }: MppStreamReceiptEvent, workerUrl: string) {
+  const found = await fetchMppReceipt(workerUrl, stream_id, 3_000);
+  if (!found || (await sha256Hex(String(found.full_text))) !== response_hash) return;
+  const { answer, thinking } = new StreamTextAccumulator().finalize(found);
+  return { answer, thinking: thinking || undefined };
+}
+
+/**
+ * What a restored chat lacks of its channel's row. Another tab may have paid for its last reply
+ * since, and a browser that crashed can bring back an older copy of the chat.
+ */
+async function catchUp(chat: Conversation, row?: ChannelDebt): Promise<Partial<Conversation>> {
+  let { turns, vouchers, asked } = chat;
+  let answered: ChatTurn | undefined;
+  const { paid, openCharge, asked: waiting } = row ?? {};
+  const find = (streamId: string) => turns.find((t) => t.streamId === streamId);
+  // A reply that is news here is to the request without an answer, if there is one.
+  const add = (reply: Partial<ChatTurn>) => {
+    turns = [...turns, { ...(asked ?? lost), ...reply }];
+    answered ??= asked;
+    asked = undefined;
+  };
+  if (paid) {
+    const { voucher, receipt } = paid;
+    const known = find(receipt.stream_id);
+    if (!known?.receipt || known.open) {
+      const { tokens, answer, thinking } = known ?? lost;
+      const owed = savedCharge(row!, receipt.stream_id);
+      const units =
+        voucher.cumulativeTokens - receipt.prior_channel_tokens - receipt.turn_tokens;
+      const reply: Partial<ChatTurn> = {
+        ...(tokens < receipt.turn_tokens &&
+          ((await textOf(receipt, chat.channel!.config.opmlWorkerUrl)) ??
+            (!answer && !thinking && { answer: unsaved }))),
+        streamId: receipt.stream_id,
+        modelSlot: receipt.model_slot,
+        tokens: receipt.turn_tokens,
+        rate: receipt.tok_per_sec,
+        isThinking: false,
+        receipt,
+        charge: units ? { units } : undefined,
+        open: owed && { ...owed, text: known?.open?.text ?? "" },
+      };
+      if (known) turns = turns.map((t) => (t === known ? { ...t, ...reply } : t));
+      else add(reply);
+      vouchers = withVoucher(vouchers, voucher);
+      // Until this one is paid, a message asked after it may have run and be owed as well.
+      if (!owed) asked = undefined;
+    }
+  }
+  if (openCharge && !find(openCharge.streamId))
+    add({
+      streamId: openCharge.streamId,
+      modelSlot: openCharge.modelSlot,
+      answer: unsaved,
+      open: { ...openCharge, text: "" },
+    });
+  if (waiting && waiting.streamId !== paid?.receipt.stream_id)
+    asked = { ...(asked ?? lost), open: { ...waiting, text: "" } };
+  const seq = Math.max(lastNumber({ vouchers, usedSeq: chat.usedSeq }), row?.seq ?? 0);
+  const unpaid = turns.at(-1)?.open ?? asked?.open;
+  return {
+    turns,
+    vouchers,
+    asked,
+    // A reply that isn't paid can have been signed for since: once per piece and once at its end.
+    usedSeq:
+      paid && !unpaid ? seq : seq + (unpaid?.maxNewTokens ?? chat.settings.maxTokens) + 1,
+    ...(answered && {
+      retry: false,
+      draft: chat.draft.trim() === answered.prompt ? "" : chat.draft,
+    }),
+  };
+}
+
+const isClosed = (chat: Pick<Conversation, "settlement" | "expiredRefund">) =>
+  Boolean(chat.settlement?.result || chat.expiredRefund);
+
 function snapshot(chat: Conversation): Snapshot {
   const { channel, name, draft, turns, context, settlement, settings, source } = chat;
   const clean = (text: string) => (protectedText(text) ? hidden : text);
-  // Receipts also contain copies of the model output. They are unnecessary
-  // for signing or settlement, which use the original hashes.
-  const receipt = <T extends { full_text: string }>(r: T) => ({
-    ...r,
-    full_text: "",
-    think_text: "",
-    answer_text: "",
-  });
   const turn = (t: ChatTurn): ChatTurn => ({
     ...t,
     prompt: clean(t.prompt),
     answer: clean(t.answer),
     ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
     isThinking: false,
-    receipt: t.receipt && receipt(t.receipt),
+    receipt: t.receipt && withoutText(t.receipt),
     // Without the text that arrived, a later receipt is checked on its numbers alone.
     ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
   });
@@ -227,7 +333,8 @@ function snapshot(chat: Conversation): Snapshot {
     transactions: chat.transactions,
     activityStart: chat.activityStart,
     vouchers: chat.vouchers,
-    settlement: settlement && { ...settlement, receipt: receipt(settlement.receipt) },
+    usedSeq: chat.usedSeq,
+    settlement: settlement && { ...settlement, receipt: withoutText(settlement.receipt) },
     expiredRefund: chat.expiredRefund,
     retry: chat.retry,
     syncPending: chat.syncPending,
@@ -375,14 +482,14 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
 
   function restore(wallets: RecoveryWallets, blank: (id: number) => Conversation) {
     const chats: Conversation[] = tab.map((c, i) => {
-      const isClosed = Boolean(c.settlement?.result || c.expiredRefund);
-      const channel = c.channel && bindChannel(c.channel, wallets, isClosed);
+      const closed = isClosed(c);
+      const channel = c.channel && bindChannel(c.channel, wallets, closed);
       return {
         ...c,
         id: i + 1,
         channel,
         error: "",
-        recovery: channel && !isClosed ? "check" : undefined,
+        recovery: channel && !closed ? "check" : undefined,
       };
     });
     if (!chats.length) chats.push(blank(1));
@@ -512,26 +619,31 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
   };
 
   const noted = new Map<string, string>();
-  /** Saves what this chat's channel may owe, and drops it once that is settled. */
-  function noteDebt({ channel, turns, asked, vouchers }: Conversation) {
-    if (!channel) return;
+  /** Saves where this chat's channel stands, until it is closed and owes nothing. */
+  function noteDebt(chat: Conversation) {
+    const { channel, turns, asked, vouchers } = chat;
+    // Until `reclaim`, the row may be another tab's.
+    if (!channel || chat.recovery) return;
     const numbers = (open?: OpenReply) => {
       if (!open) return;
       const { text: _, ...charge } = open;
-      const final = vouchers.find((v) => v?.isFinal && v.streamId === open.streamId);
+      const final = vouchers.find((v) => v.isFinal && v.streamId === open.streamId);
       return { ...charge, signed: open.signed ?? final?.cumulativeAmountStroops };
     };
     // A relay starts no reply for a key that owes it, so only the last one can be unpaid.
-    const openCharge = numbers(turns.at(-1)?.open);
+    const last = turns.at(-1);
+    const openCharge = numbers(last?.open);
     const waiting = numbers(asked?.open);
+    const voucher = vouchers.filter((v) => v.isFinal && v.streamId === last?.streamId).at(-1);
     const debt: ChannelDebt | undefined =
-      openCharge || waiting
+      openCharge || waiting || !isClosed(chat)
         ? {
             channel: serializeChannel(channel),
             tab: owner,
-            seq: vouchers.length,
+            seq: lastNumber(chat),
             openCharge,
             asked: waiting,
+            paid: last?.receipt && voucher && { voucher, receipt: withoutText(last.receipt) },
           }
         : undefined;
     const key = debtKey(channel);
@@ -548,8 +660,8 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
 
   /**
    * What a channel owes for the reply `streamId`, if this tab may pay it: once the channel's own tab
-   * has closed, or here once its chat is gone. For `charged`, see `claimReply`, which does the same
-   * for leases.
+   * has closed, or here when its chat is gone or not checked yet. Keeps others off the channel until
+   * `releaseDebt`. For `charged`, see `claimReply`, which does the same for leases.
    */
   function claimDebt(
     streamId: string,
@@ -561,8 +673,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
     const here = new Set(chats.map((c) => c.channel && debtKey(c.channel)));
     const find = async (matches: (debt: ChannelDebt) => boolean) => {
       // Looked up before the rows are read: a tab that has closed can't change its row any more.
-      const { held = [] } = await navigator.locks.query();
-      const open = new Set(held.map((lock) => lock.name));
+      const open = await heldLocks();
       for (const { id, value } of await rowsUnder<ChannelDebt>("channel:")) {
         const channel = bindChannel(value.channel, wallets, true);
         if (
@@ -571,7 +682,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
           normalizeWorkerUrl(channel.config.opmlWorkerUrl) === workerUrl &&
           matches(value)
         )
-          return { id, channel, debt: { ...value, tab: owner } };
+          return { id, channel, from: value.tab, debt: { ...value, tab: owner } };
       }
     };
     return navigator.locks.request("starcast.vault.claim", async () => {
@@ -583,17 +694,74 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
         if (found) found.debt.asked = named(found.debt.asked!, streamId);
       }
       if (!found) return;
-      const { id, channel } = found;
+      const { id, channel, from } = found;
+      const release = await hold(id, { ifAvailable: true });
+      if (!release) return;
+      let paying = true;
+      claims.set(streamId, () => {
+        paying = false;
+        void writes.then(release);
+      });
+      // Its own tab may be back since then, and takes the channel back under this lock.
+      if (from !== owner && (await tabIsOpen(from))) return;
       let { debt } = found;
-      const save = (changes: Partial<ChannelDebt>) => {
+      const save = async (changes: Partial<ChannelDebt>) => {
         debt = { ...debt, ...changes };
-        return put(id, debt.openCharge || debt.asked ? debt : null);
+        const { paid } = debt;
+        if (paying)
+          await put(id, {
+            ...debt,
+            paid: paid && { ...paid, receipt: withoutText(paid.receipt) },
+          });
       };
       // Saved before anything is signed, so that the next tab to look sees an open owner.
       await save({});
       return { channel, current: () => debt, save };
     });
   }
+  const claims = new Map<string, () => void>();
+  /** Gives back what `claimDebt` took for this reply, once all of it is written down. */
+  function releaseDebt(streamId = "") {
+    claims.get(streamId)?.();
+    claims.delete(streamId);
+  }
+
+  /**
+   * Takes a restored chat's channel back, once no other tab is paying on it. Returns what the chat
+   * has missed.
+   */
+  async function reclaim(chat: Conversation) {
+    const id = debtKey(chat.channel!);
+    const release = await hold(id, { signal: AbortSignal.timeout(RECLAIM_MS) });
+    let debt: ChannelDebt | undefined;
+    try {
+      debt = (await rowsUnder<ChannelDebt>(id)).find((row) => row.id === id)?.value;
+      if (debt) await put(id, { ...debt, tab: owner });
+      // It has been read now, so the chat's next save may replace or drop it.
+      noted.set(id, "");
+    } finally {
+      release?.();
+    }
+    return catchUp(chat, debt);
+  }
+
+  /** Rows of tabs that never come back would pile up. Paid ones go first, then the oldest. */
+  async function trimDebts() {
+    const open = await heldLocks();
+    const here = new Set(tab.map((c) => c.channel && debtKey(c.channel)));
+    const rows = (await rowsUnder<ChannelDebt>("channel:")).filter(
+      ({ id, value }) => !here.has(id) && !open.has(tabLock(value.tab)),
+    );
+    const owed = ({ openCharge, asked }: ChannelDebt) => Number(!!(openCharge || asked));
+    const opened = ({ channel }: ChannelDebt) => channel.opening.timestampIso;
+    rows.sort(
+      ({ value: a }, { value: b }) =>
+        owed(b) - owed(a) || opened(b).localeCompare(opened(a)),
+    );
+    await Promise.all(rows.slice(MOST_DEBTS).map(({ id }) => put(id, null)));
+  }
+  void trimDebts().catch(() => undefined);
+
   return {
     restore,
     save,
@@ -601,6 +769,8 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
     vaults,
     noteDebt,
     claimDebt,
+    releaseDebt,
+    reclaim,
     remember,
     close() {
       ++version;

@@ -54,7 +54,9 @@ import { checkOpenReply, named, saveCharge, savedCharge, type OpenReply } from "
 import { StreamTextAccumulator } from "./thinking";
 import {
   balances,
+  billedSoFar,
   billedTokens,
+  lastNumber,
   openChatChannel,
   parseDeposit,
   PriceChange,
@@ -62,6 +64,7 @@ import {
   refusesChannel,
   streamTurn,
   voucherQueue,
+  withVoucher,
   type Balances,
   type ChatChannel,
   type ChatTurn,
@@ -159,6 +162,8 @@ export interface Conversation {
    */
   asked?: ChatTurn;
   vouchers: MppSignedVoucher[];
+  /** Numbers up to this one may be used, by vouchers that this copy of the chat has lost. */
+  usedSeq?: number;
   transactions: TxLogEntry[];
   activityStart?: number;
   settlement: Settlement | null;
@@ -226,11 +231,9 @@ function blank(id: number): Conversation {
 }
 
 /** What this chat has cost so far, across every model it used. */
-export function chatCost(chat: Conversation) {
-  return chat.turns.reduce(
-    (sum, t) => sum + BigInt(billedTokens(t)) * (t.payment?.price ?? chat.channel?.price ?? 0n),
-    0n,
-  );
+export function chatCost({ channel, turns, vouchers }: Conversation) {
+  if (channel) return BigInt(billedSoFar(turns, vouchers)) * channel.price;
+  return turns.reduce((sum, t) => sum + BigInt(billedTokens(t)) * (t.payment?.price ?? 0n), 0n);
 }
 
 export const paidFromVault = (chat: Conversation) =>
@@ -257,9 +260,7 @@ function vaultHost(
 }
 
 export function channelBalance(chat: Conversation) {
-  const { channel, turns } = chat;
-  if (!channel) return 0n;
-  return channel.deposit - BigInt(turns.reduce((n, t) => n + billedTokens(t), 0)) * channel.price;
+  return chat.channel ? chat.channel.deposit - chatCost(chat) : 0n;
 }
 
 /** The token a chat's amounts are in: its channel's, or the payment token without a channel. */
@@ -672,7 +673,7 @@ export function useChats(props: ChatOptions) {
     () => [...turns].reverse().find((t) => !!t.receipt)?.receipt,
     [turns],
   );
-  const total = turns.reduce((n, t) => n + billedTokens(t), 0);
+  const total = billedSoFar(turns, vouchers);
   const spent = fromVault ? chatCost(chat) : BigInt(total) * price;
   const remaining = fromVault ? deposit : deposit - spent;
   const tampered = turns.find(
@@ -831,9 +832,13 @@ export function useChats(props: ChatOptions) {
   useEffect(() => {
     if (chat.recovery !== "check" || !channel) return;
     let cancelled = false;
-    void checkRecoveredChannel(channel, settlement).then(
-      () => {
-        if (!cancelled) patch({ recovery: undefined });
+    const check = async () => {
+      await checkRecoveredChannel(channel, settlement);
+      return storage.store?.reclaim(chat);
+    };
+    void check().then(
+      (missed) => {
+        if (!cancelled) patch({ ...missed, recovery: undefined });
       },
       () => {
         if (!cancelled) patch({ recovery: "failed" });
@@ -846,11 +851,6 @@ export function useChats(props: ChatOptions) {
   function change(fields: Partial<TurnSettings>) {
     patch((c) => ({ settings: { ...c.settings, ...fields } }));
   }
-  const withVoucher = (vouchers: MppSignedVoucher[], v: MppSignedVoucher) => {
-    const next = vouchers.slice();
-    next[v.voucherSeq - 1] = v;
-    return next;
-  };
   function patchChat(id: number, changes: (c: Conversation) => Partial<Conversation>) {
     setChats((prev) => prev.map((c) => (c.id === id ? { ...c, ...changes(c) } : c)));
   }
@@ -1004,13 +1004,18 @@ export function useChats(props: ChatOptions) {
     }
   }
 
+  const settleUnpaid: typeof payUnpaid = (refusal, ...rest) =>
+    payUnpaid(refusal, ...rest).finally(() =>
+      storage.store?.releaseDebt(refusal.unpaid?.streamId),
+    );
+
   /**
    * Pays, or declines, the earlier reply a relay says still owes its final charge, checked against
    * what was written down about it. Returns this chat's replies as they now stand, and its requests
    * without an answer less the one just refused, which didn't run. Throws when the message can't be
    * sent again.
    */
-  async function settleUnpaid(
+  async function payUnpaid(
     refusal: StreamRejected,
     here: Pick<Conversation, "turns" | "asked"> & Partial<Pick<Conversation, "channel">>,
     hereQueue?: ReturnType<typeof voucherQueue>,
@@ -1026,8 +1031,11 @@ export function useChats(props: ChatOptions) {
     const lost = new ChargeError(
       `${owes}, but this tab doesn’t have what it needs to check that reply. Nothing was signed. If you sent it from another open tab, send a message there, or choose another provider.`,
     );
-    // The key is shared, so the reply may belong to another chat.
-    const all = chats.map((c) => (c.id === chat.id ? { ...c, ...here } : c));
+    // The key is shared, so the reply may belong to another chat. One that hasn't been checked since
+    // a reload can be behind its channel's row, so that is paid from instead.
+    const all = chats
+      .filter((c) => !c.recovery)
+      .map((c) => (c.id === chat.id ? { ...c, ...here } : c));
     const isUnpaid = (t: ChatTurn) => t.open?.streamId === unpaid;
     const known = all.find((c) => c.turns.some(isUnpaid));
     // A reply that no chat or lease knows may be one whose response was lost before its id arrived.
@@ -1133,14 +1141,14 @@ export function useChats(props: ChatOptions) {
     const signed = lease
       ? lease.current().spent
       : vouchers.reduce(
-          (most, v) => (v && v.cumulativeAmountStroops > most ? v.cumulativeAmountStroops : most),
+          (most, v) => (v.cumulativeAmountStroops > most ? v.cumulativeAmountStroops : most),
           0n,
         );
     // A final voucher already signed for this reply fixes its total, whether or not it arrived.
     const changed = book
       ? fixed !== undefined && total !== fixed
       : vouchers.some(
-          (v) => v?.isFinal && v.streamId === unpaid && v.cumulativeAmountStroops !== total,
+          (v) => v.isFinal && v.streamId === unpaid && v.cumulativeAmountStroops !== total,
         );
     if (changed)
       throw new ChargeError(
@@ -1193,13 +1201,17 @@ export function useChats(props: ChatOptions) {
       lease.save(allPaid);
     } else {
       // The closed tab signed at most one voucher per piece after it last saved their number.
-      const seq = debt ? debt.current().seq + open.maxNewTokens : vouchers.length;
+      const seq = debt ? debt.current().seq + open.maxNewTokens : lastNumber(owner!);
       const queue =
         (owner?.id === chat.id && hereQueue) ||
-        voucherQueue(
-          channel!,
-          seq,
-          (v) => owner && patchChat(owner.id, (c) => ({ vouchers: withVoucher(c.vouchers, v) })),
+        voucherQueue(channel!, seq, (v) =>
+          debt
+            ? debt.save({
+                seq: v.voucherSeq,
+                paid: { voucher: v, receipt },
+                ...(v.verifiedByServer && allPaid),
+              })
+            : patchChat(owner!.id, (c) => ({ vouchers: withVoucher(c.vouchers, v) })),
         );
       if (debt) saveCharge(debt, unpaid, { signed: total });
       const delivery = queue.enqueue(
@@ -1211,7 +1223,6 @@ export function useChats(props: ChatOptions) {
       // Counted once signed, arrived or not: the next message hands the voucher over again.
       if (finished) show(finished);
       await unlessAborted(delivery, signal);
-      debt?.save(allPaid);
     }
     // The text of a reply nobody here wrote down stays unsaved: there is no chat to add it to.
     if (!owner || !finished) return { turns: here.turns, asked: chat.asked };
@@ -1269,8 +1280,15 @@ export function useChats(props: ChatOptions) {
   const owesCharge = (error: unknown): error is StreamRejected =>
     error instanceof StreamRejected && error.code === "final_charge_unpaid";
 
-  /** The same for closing a channel. Returns the receipt of its last reply once that is paid. */
-  async function settleLeft({ streamId }: ChatTurn, queue: ReturnType<typeof voucherQueue>) {
+  /**
+   * The same for closing a channel. Returns the receipt of its last reply once that is paid, or
+   * `earlier`.
+   */
+  async function settleLeft(
+    { streamId }: ChatTurn,
+    queue: ReturnType<typeof voucherQueue>,
+    earlier?: MppStreamReceiptEvent,
+  ) {
     const workerUrl = normalizeWorkerUrl(config.opmlWorkerUrl);
     const { signal } = (streamAbortRef.current = new AbortController());
     setStatus(EARLIER_COST);
@@ -1279,13 +1297,13 @@ export function useChats(props: ChatOptions) {
       !signal.aborted && receipt && !refusedHost(workerUrl)
         ? await settleUnpaid(owedFor(streamId), chat, queue).catch((error) => {
             // Said once when this host is at fault. Otherwise nothing about that reply may keep the
-            // channel open.
-            if (refusedHost(workerUrl)) throw error;
+            // channel open, as long as an earlier one can close it.
+            if (refusedHost(workerUrl) || (!earlier && !signal.aborted)) throw error;
           })
         : undefined;
     if (signal.aborted) throw new Error("Settlement stopped before anything was sent to Stellar.");
     streamAbortRef.current = null;
-    return left?.turns.find((t) => t.streamId === streamId)?.receipt;
+    return left?.turns.find((t) => t.streamId === streamId)?.receipt ?? earlier;
   }
 
   /** What a message waits for. A relay answers none while it still bills a reply that ended early. */
@@ -1411,7 +1429,7 @@ export function useChats(props: ChatOptions) {
       let replies = turns;
       let signedVouchers = vouchers;
       let asked = chat.asked;
-      const queue = voucherQueue(active, vouchers.length, (v) => {
+      const queue = voucherQueue(active, lastNumber(chat), (v) => {
         signedVouchers = withVoucher(signedVouchers, v);
         noteVoucher(v);
       });
@@ -1420,7 +1438,7 @@ export function useChats(props: ChatOptions) {
       setStatus(awaited());
       let started = false;
       const attempt = () => {
-        const prior = replies.reduce((n, t) => n + billedTokens(t), 0);
+        const prior = billedSoFar(replies, signedVouchers);
         const latestFinalVoucher =
           prior > 0
             ? [...signedVouchers]
@@ -1817,11 +1835,11 @@ export function useChats(props: ChatOptions) {
       let start = settlement;
       if (!start) {
         let signed = vouchers;
-        const queue = voucherQueue(channel, vouchers.length, (v) => {
+        const queue = voucherQueue(channel, lastNumber(chat), (v) => {
           signed = withVoucher(signed, v);
           noteVoucher(v);
         });
-        const receipt = (left && (await settleLeft(left, queue))) ?? selected;
+        const receipt = left ? await settleLeft(left, queue, selected) : selected;
         if (!receipt)
           throw new ChargeError(
             "The provider sent no final cost for this reply, so the channel can’t settle yet. Send another message, or use the emergency refund once the channel expires.",

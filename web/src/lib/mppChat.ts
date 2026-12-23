@@ -129,6 +129,16 @@ export interface ChatTurn {
 export const billedTokens = (turn: Pick<ChatTurn, "tokens" | "charge">) =>
   turn.tokens + (turn.charge?.units ?? 0);
 
+/**
+ * The same for all of a channel's replies. The last final voucher also covers those that this copy
+ * of the chat has lost.
+ */
+export const billedSoFar = (turns: ChatTurn[], vouchers: MppSignedVoucher[]) =>
+  Math.max(
+    turns.reduce((n, t) => n + billedTokens(t), 0),
+    vouchers.filter((v) => v.isFinal).at(-1)?.cumulativeTokens ?? 0,
+  );
+
 /** Tokens per voucher this app asks for. A gateway pauses for each voucher, so a shorter interval is slower. */
 export const VOUCHER_CADENCE = 32;
 
@@ -467,12 +477,23 @@ export async function openChatChannel({
   };
 }
 
+/** Adds a voucher, or replaces its earlier state. Numbers rise, but some may be missing. */
+export const withVoucher = (vouchers: MppSignedVoucher[], v: MppSignedVoucher) =>
+  vouchers.some((old) => old.voucherSeq === v.voucherSeq)
+    ? vouchers.map((old) => (old.voucherSeq === v.voucherSeq ? v : old))
+    : [...vouchers, v];
+
+/** The highest voucher number a chat may have used. */
+export const lastNumber = (chat: { vouchers: MppSignedVoucher[]; usedSeq?: number }) =>
+  Math.max(chat.usedSeq ?? 0, chat.vouchers.at(-1)?.voucherSeq ?? 0);
+
 // Allocate sequence numbers synchronously, serialize delivery independently of
 // the SSE reader, and require an acknowledged final signature before closing.
 export function voucherQueue(
   channel: ChatChannel,
   initialSeq: number,
-  onChange: (v: MppSignedVoucher) => void,
+  /** A voucher is sent only once this is done with it. */
+  onChange: (v: MppSignedVoucher) => unknown,
 ) {
   let seq = initialSeq;
   let pending = Promise.resolve();
@@ -509,8 +530,9 @@ export function voucherQueue(
       ...(paysCharge ? { paysCharge } : {}),
       signedAtMs: Date.now(),
     };
-    onChange(voucher);
+    const noted = onChange(voucher);
     const delivery = pending.then(async () => {
+      await noted;
       const ack = await postMppVoucher(channel.config.opmlWorkerUrl, {
         channel_id: Number(channel.channelId),
         stream_id: streamId,
