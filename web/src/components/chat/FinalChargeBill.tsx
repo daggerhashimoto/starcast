@@ -71,6 +71,8 @@ export function FinalChargeBill({ turn, price, money }: Props) {
         paid for as they arrived. The final charge of {money.meter(BigInt(turn.charge.units) * price)}{" "}
         {money.unit} paid the rest.
         {charge.long_prompt_applied && " The request was long enough for the long-prompt rates."}
+        {turn.receipt!.stopped &&
+          " This reply ended early. You don’t pay for text you didn’t get, but your input and the model’s thinking still count."}
       </p>
     </section>
   );

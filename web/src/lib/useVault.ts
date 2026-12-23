@@ -6,6 +6,7 @@ import type {
   ChannelTier,
   ContractConfig,
   ExecutionMeta,
+  MppStreamReceiptEvent,
   TxLogEntry,
   VaultAccountRecord,
   VaultLeaseClaimRecord,
@@ -14,9 +15,14 @@ import type {
   WalletState,
 } from "../types/soroban";
 import { tabIsOpen, type VaultStore } from "./chatStorage";
-import { assertHostPaymentToken, getKeypairEd25519PkHex } from "./mpp";
+import {
+  assertHostPaymentToken,
+  FINAL_COST_WAIT_MS,
+  getKeypairEd25519PkHex,
+  unlessAborted,
+} from "./mpp";
 import { ensureSpendable, PaymentBalanceError } from "./payment";
-import { savedCharge, type LeaseCharge } from "./unpaid";
+import { named, openIds, savedCharge, type LeaseCharge } from "./unpaid";
 import {
   findOpenedVault,
   ForgottenTransaction,
@@ -160,8 +166,13 @@ interface Options {
   ) => Promise<boolean>;
 }
 
-/** The longest an exit waits for relays that are still owed. */
+/** The longest a way out spends on paying relays that are still owed. */
 const EXIT_SETTLE_MS = 5_000;
+const STILL_OWED = " · A relay may still be owed for an earlier reply";
+/** How often a lease is asked for again while its relay is still billing a reply on it. */
+const BUSY_RETRY_MS = 1_000;
+export const EARLIER_COST =
+  "Getting the final cost of an earlier reply first. This can take up to 30 seconds…";
 
 const leaseKey = (l: Pick<VaultLease, "contractId" | "vaultId" | "provider" | "leaseId">) =>
   `lease:${l.contractId}:${l.vaultId}:${l.provider}:${l.leaseId}`;
@@ -194,6 +205,9 @@ export function useVault(options: Options) {
     error: "",
   });
   const [, tick] = useState(0);
+  // A withdrawal waits for a relay that is still working out what a stopped reply costs.
+  const [billing, setBilling] = useState(false);
+  const patience = useRef(new AbortController());
 
   const id = enabled && wallet.address ? `${contractId}:${wallet.address}` : "";
   const identity = useRef(id);
@@ -382,8 +396,11 @@ export function useVault(options: Options) {
     // A payment that confirmed meanwhile already saved a newer balance.
     if (identity.current !== recordKey(before) || current().account !== before.account) return;
     for (const [key, claim] of claims) if (claim) patchLease(key, { claim, retired: true });
+    // A relay takes a late payment at any time, and refuses this key until then. Only what is saved
+    // on the lease can tell whether what it asks for is right.
     const done = leasesOf(before).filter(
-      (l) => l.deadline < ledger && l.claim?.status !== "ClosingPending",
+      (l) =>
+        l.deadline < ledger && l.claim?.status !== "ClosingPending" && !l.openCharge && !l.asked,
     );
     if (done.length) {
       for (const l of done) persist(leaseKey(l), null);
@@ -552,43 +569,52 @@ export function useVault(options: Options) {
     confirmed("top_up_vault", vault, meta, `${usdc(extraStroops)} USDC added`);
   }
 
-  async function release(lease: VaultLease, timeoutMs?: number) {
+  /** `wait` sits out a relay that is still working out what a stopped reply on the lease costs. */
+  async function release(
+    lease: VaultLease,
+    { wait = true, onBusy }: { wait?: boolean; onBusy?: () => void } = {},
+  ) {
     const r = current();
     const key = signingKey(r);
     patchLease(leaseKey(lease), { retired: true });
     if (!key || !coordinatorUrl) return false;
-    try {
-      const freed = await releaseVaultLease(
-        coordinatorUrl,
-        key,
-        domainOf(r),
-        { ...lease, ticket: lease },
-        timeoutMs,
-      );
-      if (freed > 0n) {
-        patchLease(leaseKey(lease), { released: true });
-        setService(
-          (prev) =>
-            prev && {
-              ...prev,
-              leases: prev.leases.map((l) =>
-                l.provider === lease.provider && l.leaseId === lease.leaseId
-                  ? { ...l, locked: atLeastZero(l.locked - freed) }
-                  : l,
-              ),
-            },
-        );
+    const { signal } = patience.current;
+    const until = Date.now() + FINAL_COST_WAIT_MS;
+    for (;;) {
+      try {
+        const freed = await releaseVaultLease(coordinatorUrl, key, domainOf(r), {
+          ...lease,
+          ticket: lease,
+        });
+        if (freed > 0n) {
+          patchLease(leaseKey(lease), { released: true });
+          setService(
+            (prev) =>
+              prev && {
+                ...prev,
+                leases: prev.leases.map((l) =>
+                  l.provider === lease.provider && l.leaseId === lease.leaseId
+                    ? { ...l, locked: atLeastZero(l.locked - freed) }
+                    : l,
+                ),
+              },
+          );
+        }
+        return freed > 0n;
+      } catch (error) {
+        // An offline host keeps its lease until the claim deadline.
+        const busy = error instanceof VaultServiceError && error.code === "lease_busy";
+        if (!busy || !wait || signal.aborted || Date.now() > until) return false;
+        onBusy?.();
+        await new Promise((next) => window.setTimeout(next, BUSY_RETRY_MS));
       }
-      return freed > 0n;
-    } catch {
-      return false; // An offline host keeps its lease until the claim deadline.
     }
   }
 
-  function handle(r: VaultRecord, key: Keypair, lease: VaultLease): LeaseHandle {
+  function handle(key: Keypair, lease: VaultLease): LeaseHandle {
     const name = leaseKey(lease);
     return {
-      domain: domainOf(r),
+      domain: domainOf(lease),
       key,
       current: () => latest.current.leases.find((l) => leaseKey(l) === name) ?? lease,
       meter: (spent) => patchLease(name, { spent }, false),
@@ -608,7 +634,7 @@ export function useVault(options: Options) {
     const lease = leasesOf(r).find(
       (l) => l.tab === tab.current && l.provider === provider && l.leaseId === leaseId,
     );
-    return lease && handle(r, requireKey(r), lease);
+    return lease && handle(requireKey(r), lease);
   }
 
   /**
@@ -617,13 +643,15 @@ export function useVault(options: Options) {
    * as long as it is open, so a free name means nothing else can be signing. An open tab's lease is
    * left alone, idle or not, since it wouldn't see what was signed here.
    *
-   * `leaseNamed` is for a reply nothing here knows, whose response was lost before its id arrived:
-   * it says which lease the relay charged, to find the numbers saved before the request.
+   * The lease can be of an earlier vault: a relay refuses the key, whichever vault pays now.
+   *
+   * `charged` is for a reply nothing here knows, whose response was lost before its id arrived: its
+   * receipt says which lease the relay charged, to find the numbers saved before the request.
    */
   async function claimReply(
     streamId: string,
     workerUrl: string,
-    leaseNamed?: () => Promise<number | undefined>,
+    charged?: () => Promise<MppStreamReceiptEvent | null>,
   ) {
     const r = latest.current.records.find((r) => recordKey(r) === identity.current);
     if (!r || !navigator.locks) return;
@@ -632,16 +660,18 @@ export function useVault(options: Options) {
       // The saved row, not this tab's copy, says which tab has the lease now.
       const load = async () => (store ? (await store.load()).leases : latest.current.leases);
       const here = (await load()).filter(
-        (l) =>
-          l.contractId === r.contractId &&
-          l.vaultId === r.vaultId &&
-          normalizeWorkerUrl(l.workerUrl) === workerUrl,
+        (l) => l.contractId === r.contractId && normalizeWorkerUrl(l.workerUrl) === workerUrl,
       );
       let saved = here.find((l) => savedCharge(l, streamId));
       let unanswered = false;
-      if (!saved && leaseNamed && here.some((l) => l.asked?.streamId === "")) {
-        const named = await leaseNamed();
-        saved = here.find((l) => l.asked?.streamId === "" && Number(l.leaseId) === named);
+      if (!saved && charged && here.some((l) => l.asked?.streamId === "")) {
+        const receipt = await charged();
+        saved = here.find(
+          (l) =>
+            l.asked?.streamId === "" &&
+            Number(l.vaultId) === receipt?.vault_id &&
+            Number(l.leaseId) === receipt.lease_id,
+        );
         unanswered = !!saved;
       }
       if (!saved) return;
@@ -660,13 +690,13 @@ export function useVault(options: Options) {
         lease = { ...now, tab: tab.current, retired: true };
       }
       if (unanswered && lease.asked?.streamId === "")
-        lease = { ...lease, asked: { ...lease.asked, streamId } };
+        lease = { ...lease, asked: named(lease.asked, streamId) };
       const open = savedCharge(lease, streamId);
       if (!open) return;
       // Saved before anything is signed, so that the next tab to look sees an open owner.
       if (foreign || unanswered) await store?.put(name, lease);
       keep(lease);
-      return { lease: handle(r, requireKey(r), lease), open };
+      return { lease: handle(requireKey(r), lease), open };
     });
   }
 
@@ -716,7 +746,7 @@ export function useVault(options: Options) {
           usable.spent * 100n < usable.cap * 80n &&
           left >= least(reserve + BigInt(reply.tokens) * reply.price, reserve + usable.cap / 2n))
     )
-      return handle(r, key, usable);
+      return handle(key, usable);
 
     try {
       const { trust, info } = await connect({ vaultId: r.vaultId });
@@ -751,7 +781,7 @@ export function useVault(options: Options) {
           // Give back the unused part of every older lease at this host.
           for (const old of here)
             if (!old.released && !old.claim && old.deadline >= now) void release(old);
-          return handle(r, key, lease);
+          return handle(key, lease);
         } catch (error) {
           if (
             attempt >= 3 ||
@@ -764,7 +794,9 @@ export function useVault(options: Options) {
             const idle = leasesOf(r).filter(
               (l) => l.tab === tab.current && l !== usable && !l.released && l.deadline >= now,
             );
-            if ((await Promise.all(idle.map((l) => release(l)))).some(Boolean)) continue;
+            // The message waits for this provider anyway. Without another's, a smaller lease may do.
+            const freed = idle.map((l) => release(l, { wait: here.includes(l) }));
+            if ((await Promise.all(freed)).some(Boolean)) continue;
           }
           const rest = integer(error.body.available_headroom_stroops ?? 0, "available balance");
           if (rest < oneToken || rest >= cap) throw error;
@@ -773,7 +805,7 @@ export function useVault(options: Options) {
       }
     } catch (error) {
       // The rest of the old lease still pays for a shorter reply.
-      if (usable && left >= oneToken) return handle(r, key, usable);
+      if (usable && left >= oneToken) return handle(key, usable);
       if (!(error instanceof VaultServiceError)) connection.current = undefined;
       throw error;
     }
@@ -785,12 +817,18 @@ export function useVault(options: Options) {
     const key = requireKey(r);
     const { trust } = await connect({ vaultId: r.vaultId, fresh: true });
     const now = ledgerOf(r);
+    const { signal } = patience.current;
+    const onBusy = () => setBilling(true);
     // Ask each host to let go of its lease. A host that is offline keeps it until it expires.
-    await Promise.all(
-      leasesOf(r)
-        .filter((l) => !l.released && !l.claim && l.deadline >= now)
-        .map((l) => release(l)),
-    );
+    const releases = leasesOf(r)
+      .filter((l) => !l.released && !l.claim && l.deadline >= now)
+      .map((l) => release(l, { onBusy }));
+    // The bills are in by then, and this may be the last chance to pay: no message has to follow.
+    const settled = await unlessAborted(
+      Promise.all(releases).then(() => settleBeforeExit(signal, onBusy)),
+      signal,
+      "Withdrawal stopped. Nothing was withdrawn.",
+    ).finally(() => setBilling(false));
     const { ticket, lockedLeases, currentLedger } = await prepareVaultWithdraw(
       coordinatorUrl!,
       key,
@@ -811,31 +849,38 @@ export function useVault(options: Options) {
       ...ticket,
       signer,
     });
-    confirmed("withdraw_instant", vault, meta, `${usdc(payout)} USDC returned to your wallet`);
+    const owing = settled ? "" : STILL_OWED;
+    confirmed("withdraw_instant", vault, meta, `${usdc(payout)} USDC returned to your wallet${owing}`);
     return payout;
   }
 
-  /** Pays, as far as this tab may, what relays are still owed. False when something may remain. */
-  async function settleBeforeExit() {
+  /**
+   * Pays, as far as this tab may, what relays are still owed. Signs nothing once `signal` aborts.
+   * False when something may remain.
+   */
+  async function settleBeforeExit(signal?: AbortSignal, onOwed?: () => void) {
     let late = false;
+    const stopped = () => late || !!signal?.aborted;
     const settle = async () => {
       await reload();
+      if (stopped()) return false;
       // Each relay's in turn, so that one caught overcharging is paid no more. Relays don't wait
       // for each other.
       const relays = new Map<string, Promise<boolean>>();
       for (const l of leasesOf(current()))
-        for (const c of [l.openCharge, l.asked]) {
-          if (!c) continue;
+        for (const streamId of openIds(l)) {
           const url = normalizeWorkerUrl(l.workerUrl);
-          const next = async (paid: boolean) =>
+          const pay = async () => {
             // A request that got no answer has no id to ask about, and may be owed.
-            !!c.streamId &&
-            (await options
-              .settleOwed(c.streamId, url, l.provider, () => late)
-              .catch(() => false)) &&
-            paid;
+            if (!streamId) return false;
+            // An open tab pays for its own, and asking would end a reply that still runs there.
+            if (l.tab !== tab.current && (await tabIsOpen(l.tab))) return false;
+            return options.settleOwed(streamId, url, l.provider, stopped);
+          };
+          const next = async (paid: boolean) => (await pay().catch(() => false)) && paid;
           relays.set(url, (relays.get(url) ?? Promise.resolve(true)).then(next));
         }
+      if (relays.size) onOwed?.();
       return (await Promise.all(relays.values())).every(Boolean);
     };
     // The way out comes first: a relay that hangs or refuses is only noted.
@@ -860,7 +905,7 @@ export function useVault(options: Options) {
     const signer = await options.getSignerOrAutoFund();
     const { vault, meta } = await invokeVaultRequestExit({ config, vaultId, signer });
     for (const l of leasesOf(current())) patchLease(leaseKey(l), { retired: true });
-    const owing = settled ? "" : " · A relay may still be owed for an earlier reply";
+    const owing = settled ? "" : STILL_OWED;
     confirmed("request_exit", vault, meta, "Exit countdown started" + owing);
   }
 
@@ -982,7 +1027,14 @@ export function useVault(options: Options) {
     exitUnlockLedger: record?.account.exitUnlockLedger ?? 0,
     ledger,
     online: service?.online,
-    busy: action.busy,
+    busy: billing ? EARLIER_COST : action.busy,
+    /** A withdrawal waits for a provider, and can be given up. */
+    waiting: billing,
+    async stopWaiting() {
+      patience.current.abort();
+      patience.current = new AbortController();
+      while (lock.current) await new Promise((next) => window.setTimeout(next, 50));
+    },
     error: action.error,
     /** What the connected wallet lacked for the last deposit, for "Get test USDC". */
     fundsNeeded: action.fundsNeeded,
@@ -1004,6 +1056,8 @@ export function useVault(options: Options) {
     ensureHostLease,
     replyLease,
     claimReply,
+    knowsReply: (streamId: string) =>
+      latest.current.leases.some((l) => openIds(l).includes(streamId)),
     withdrawVault,
     requestVaultExit,
     finalizeVaultExit,

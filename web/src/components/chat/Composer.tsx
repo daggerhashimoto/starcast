@@ -454,7 +454,8 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             </button>
           </div>
         ) : (
-          (!missing || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
+          // A broken-off reply says so itself, but a message that failed after it doesn't.
+          (!missing || retry || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
         )}
         {!!chat.findings.length && (
           <button
@@ -562,7 +563,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             {chat.streamId ? (
               <button className="sc-button sc-stop" onClick={chat.stop}>
                 <Icon name="stop" size={16} />
-                {chat.stopping ? "Force stop" : "Stop"}
+                {!chat.stopping ? "Stop" : chat.lastTurn?.open ? "Don’t wait" : "Force stop"}
               </button>
             ) : (
               <button

@@ -520,7 +520,7 @@ def _start_stub_upstream_server() -> Tuple[ThreadingHTTPServer, str, _UpstreamRe
                                 {
                                     "type": "message_delta",
                                     "delta": {"stop_reason": "tool_use"},
-                                    "usage": {"output_tokens": 7},
+                                    "usage": {"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 4}},
                                 },
                             ),
                         ]
@@ -1132,6 +1132,7 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
                 assert rec_anth["tool_calls"][1]["function"] == {"name": "ping", "arguments": "{}"}
                 assert rec_anth["bedrock_usage"]["input_tokens"] == 60
                 assert rec_anth["bedrock_usage"]["cache_read_input_tokens"] == 25
+                assert rec_anth["bedrock_usage"]["reasoning_tokens"] == 4
                 assert rec_anth["bedrock_usage"]["cache_creation_input_tokens" if False else "cache_write_input_tokens"] == 10
                 assert rec_anth["response_hash"] == wire.compute_canonical_response_hash(
                     rec_anth["full_text"], rec_anth["tool_calls"]

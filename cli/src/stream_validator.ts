@@ -276,7 +276,7 @@ export interface OpenCharge {
   signed?: boolean;
 }
 
-export function isOpenCharge(value: unknown): value is OpenCharge {
+function isOpenCharge(value: unknown): value is OpenCharge {
   const open = value as Partial<OpenCharge> | null | undefined;
   const decimals = [open?.pricePerTokenStroops, open?.priorTokens, open?.priorAmountStroops];
   return (
@@ -287,6 +287,25 @@ export function isOpenCharge(value: unknown): value is OpenCharge {
     BigInt(open.pricePerTokenStroops!) > 0n &&
     usageRatesProblem(open.usageRates, BigInt(open.pricePerTokenStroops!)) === null
   );
+}
+
+/** What one lease or channel may still owe. */
+export interface OpenCharges {
+  /** The last reply that the relay named, if its final charge may still be owed. */
+  openCharge: OpenCharge | null;
+  /** Requests sent after that reply that got no answer. The relay may have run one of them. */
+  unanswered: OpenCharge[];
+}
+
+/** From a saved state. A request without an id is an unanswered one wherever the file has it. */
+export function readOpenCharges(saved: { openCharge?: unknown; unanswered?: unknown }): OpenCharges {
+  const all = [saved.openCharge, saved.unanswered].flat().filter(isOpenCharge);
+  return { openCharge: all.find((c) => c.streamId) ?? null, unanswered: all.filter((c) => !c.streamId) };
+}
+
+/** `unanswered` plus a request about to go out. Sending the same one again adds nothing. */
+export function withRequest(unanswered: OpenCharge[], asked: OpenCharge): OpenCharge[] {
+  return unanswered.some((other) => isDeepStrictEqual(other, asked)) ? unanswered : [...unanswered, asked];
 }
 
 export type FinalChargeVerdict =
@@ -789,10 +808,10 @@ export class StreamTurnValidator {
         `Receipt amount (${expectedCumAmount}) exceeds channel deposit (${this.opts.depositStroops}); refusing to sign settlement voucher.`,
       );
     }
-    if (
-      receipt.model_slot !== this.opts.modelSlot ||
-      receipt.weights_root.toLowerCase() !== this.opts.weightsRoot.toLowerCase()
-    ) {
+    // A relay's root is a hash of its model list and proves nothing. It changes whenever the list does.
+    const isSameRoot =
+      this.opts.isUnverifiedRelay || receipt.weights_root.toLowerCase() === this.opts.weightsRoot.toLowerCase();
+    if (receipt.model_slot !== this.opts.modelSlot || !isSameRoot) {
       throw new VoucherIntegrityError(
         `Receipt is for model slot #${receipt.model_slot} (${receipt.weights_root}), not the verified model; refusing to sign settlement voucher.`,
       );
@@ -920,8 +939,6 @@ export class StreamTurnValidator {
     if (!this.opts.isUnverifiedRelay) return decline("a verified host may not add a final charge");
     if (!agreed) return decline("this request did not agree to a final charge");
     if (!isWellFormedCharge(charge)) return decline("it is malformed");
-    // "For a stopped reply the buyer pays for what arrived", whatever the receipt asks.
-    if (receipt.stopped && charge.units > 0) return decline("the reply was stopped");
     if (!isDeepStrictEqual(charge.usage_rates, agreed.usageRates)) {
       return decline("it is priced at rates that were not agreed to");
     }
@@ -976,11 +993,13 @@ export class StreamTurnValidator {
   }
 }
 
+type ReceiptTerms = Pick<
+  StreamTurnValidatorOptions,
+  "depositStroops" | "modelSlot" | "weightsRoot" | "isUnverifiedRelay"
+>;
+
 /** A validator for a saved reply of which nothing is left here, as after a restart. */
-export function validatorForOpenCharge(
-  open: OpenCharge,
-  host: Pick<StreamTurnValidatorOptions, "depositStroops" | "modelSlot" | "weightsRoot" | "isUnverifiedRelay">,
-): StreamTurnValidator {
+function validatorForOpenCharge(open: OpenCharge, host: ReceiptTerms): StreamTurnValidator {
   return new StreamTurnValidator({
     ...host,
     priorTokens: BigInt(open.priorTokens),
@@ -995,17 +1014,49 @@ export function validatorForOpenCharge(
  * Check the receipt of an owed charge, fetched after its reply ended early here. Returns why it
  * cannot be taken at all, or the checked result, whose verdict says whether to pay the charge.
  */
-export function checkOwedReceipt(
+function checkOwedReceipt(
   validator: StreamTurnValidator,
   receipt: MppReceiptEvent,
   open: OpenCharge,
+  spentStroops: bigint,
 ): ValidatedReceiptResult | string {
   if (receipt.bait_and_switch_tampered) return "it reports a tampered reply";
   try {
     const checked = validator.validateRecovered(receipt, open.streamId, { replyLimit: open.replyLimit });
-    return checked.finalCharge ? checked : "it carries no final charge";
+    if (!checked.finalCharge) return "it carries no final charge";
+    // A later reply would mean that this one was settled already.
+    return spentStroops > voucherTotals(checked).cumAmount ? "the running total is past it" : checked;
   } catch (err) {
     if (err instanceof VoucherIntegrityError) return err.message;
     throw err;
   }
+}
+
+/**
+ * Check an owed reply's receipt against each request that it may belong to, and give the first that
+ * fits and says to pay. Every request that may have run is saved, so a receipt that fits none is
+ * wrong: the oldest one's result then says why. Null if there is no request to check it against.
+ */
+export function matchOwedReply(
+  receipt: MppReceiptEvent,
+  streamId: string,
+  requests: OpenCharge[],
+  payer: ReceiptTerms & {
+    /** What the lease or channel has paid so far. */
+    spentStroops: bigint;
+    /** What arrived of the reply, if anything is left here. */
+    arrived?: StreamTurnValidator | null;
+  },
+): { open: OpenCharge; checked: ValidatedReceiptResult | string } | null {
+  const results = requests.map((asked) => {
+    const open = { ...asked, streamId };
+    const validator = payer.arrived ?? validatorForOpenCharge(open, payer);
+    const checked = checkOwedReceipt(validator, receipt, open, payer.spentStroops);
+    const verdict = typeof checked === "string" ? null : checked.finalCharge;
+    // Nothing arrived of a request without an id, so even the piece count is only the relay's word.
+    // It may also be a reply that was declined before, whose pieces were signed for then.
+    return { open, checked: !asked.streamId && verdict?.pay === false ? verdict.reason : checked };
+  });
+  const paid = results.find(({ checked }) => typeof checked !== "string" && checked.finalCharge?.pay);
+  return paid ?? results[0] ?? null;
 }

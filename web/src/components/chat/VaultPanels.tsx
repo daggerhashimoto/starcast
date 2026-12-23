@@ -248,10 +248,16 @@ function Leases({ rows, ledger }: { rows: LeaseRow[]; ledger: number }) {
   );
 }
 
-function ExitHatch({ vault, disabled }: { vault: VaultController; disabled: boolean }) {
+function ExitHatch({ chat, disabled }: { chat: ChatController; disabled: boolean }) {
+  const { vault } = chat;
   const exiting = vault.status === "Exiting";
   const wait = vault.exitUnlockLedger - vault.ledger;
   const stuck = vault.online === false || !vault.canSign;
+  async function exit() {
+    if (chat.waiting) await chat.stopWaiting();
+    if (exiting) await vault.run("Closing your vault on Stellar…", vault.finalizeVaultExit);
+    else await vault.run("Starting the exit countdown…", vault.requestVaultExit);
+  }
   return (
     <details className="sc-disclosure sc-hatch" open={exiting || stuck}>
       <summary>
@@ -280,7 +286,7 @@ function ExitHatch({ vault, disabled }: { vault: VaultController; disabled: bool
           type="button"
           className="sc-primary"
           disabled={disabled || wait > 0}
-          onClick={() => void vault.run("Closing your vault on Stellar…", vault.finalizeVaultExit)}
+          onClick={() => void exit()}
         >
           <Icon name="returned" size={16} />
           Finalize exit
@@ -290,7 +296,7 @@ function ExitHatch({ vault, disabled }: { vault: VaultController; disabled: bool
           type="button"
           className="sc-button"
           disabled={disabled}
-          onClick={() => void vault.run("Starting the exit countdown…", vault.requestVaultExit)}
+          onClick={() => void exit()}
         >
           <Icon name="refund" size={16} />
           Request exit
@@ -341,7 +347,8 @@ export function VaultDrawer({
   // A vault funded from this panel fills up from empty.
   const from = useRef(closed ? 0n : undefined).current;
   // Settings from a link decide which contract and network an approval reaches.
-  const disabled = busy || (!closed && !chat.trusted);
+  const untrusted = !closed && !chat.trusted;
+  const disabled = busy || untrusted;
   useEffect(() => {
     if (!closed && !chat.busy) void vault.refresh().catch(() => undefined);
   }, []);
@@ -476,7 +483,13 @@ export function VaultDrawer({
   // Fewer than ten of the longest replies left with this model.
   const low =
     vault.balance <= 0n || vault.balance < price * BigInt(chat.current.settings.maxTokens) * 10n;
-  const hatch = <ExitHatch vault={vault} disabled={disabled} />;
+  // No provider's answer holds this up.
+  const hatch = (
+    <ExitHatch
+      chat={chat}
+      disabled={wallet.busy || (chat.busy && !chat.waiting) || untrusted}
+    />
+  );
   // The only way left to get the balance back, so it comes right after the balance.
   const leaving = vault.status === "Exiting" || !vault.canSign;
   const line = vault.busy ? (

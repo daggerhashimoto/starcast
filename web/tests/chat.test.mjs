@@ -1637,6 +1637,41 @@ test("reload recovers the draft and exact signing sequence without opening anoth
   await page.getByText("Balance returned", { exact: true }).waitFor();
 });
 
+for (const when of ["before", "in the middle of"])
+  test(`a chat that a crash took back to ${when} a reply goes on after it`, async (t) => {
+    const page = await visit(t);
+    const save = () => page.evaluate(() => sessionStorage.getItem("starcast.tab.v1"));
+    await send(page, "Remember the channel");
+    await received(page);
+    await input(page).fill("Forgotten");
+    await page.waitForTimeout(500);
+    let older = await save();
+    Object.assign(server.state, { cadence: 1, delay: 100, reply: "One two three four five" });
+    await input(page).press("Enter");
+    if (when !== "before") {
+      await page.getByText("One two").waitFor();
+      older = await save();
+    }
+    await received(page, 2);
+    await page.waitForTimeout(500);
+    const last = server.state.vouchers.at(-1);
+    // The browser never wrote the rest of that reply to its disk.
+    const url = page.url();
+    await page.goto(`${server.origin}/starcast/polyfills.js`);
+    await page.evaluate((chats) => sessionStorage.setItem("starcast.tab.v1", chats), older);
+    await page.goto(url);
+    await received(page, 2);
+    await input(page).fill("Again");
+    await input(page).press("Enter");
+    await received(page, 3);
+    const [first] = server.state.vouchers.slice(-6);
+    assert.equal(first.voucher_seq, last.voucher_seq + 1);
+    assert.equal(server.state.streams.at(-1).expected_prior_channel_tokens, last.cumulative_tokens);
+    await button(page, "Settle").click();
+    await button(dialog(page), "Settle channel").click();
+    await page.getByText("Balance returned", { exact: true }).waitFor();
+  });
+
 async function openDataSettings(page) {
   await button(page, "Who can read this?").click();
   await button(page, "Data settings").click();

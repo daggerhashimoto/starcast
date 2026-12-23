@@ -12,6 +12,11 @@ import { signChannelStatusHeaders, signChannelTopUpHeaders } from "./voucher.js"
 export const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 /** Longest silence allowed inside a stream (covers strict voucher waits and trace generation). */
 const STREAM_IDLE_TIMEOUT_MS = 90_000;
+/**
+ * Longest wait for the bill of a reply that was stopped or dropped. A relay first reads on from its
+ * provider, by default for up to 30 seconds.
+ */
+export const RELAY_BILL_TIMEOUT_MS = 45_000;
 
 const warnedInsecureOrigins = new Set<string>();
 
@@ -52,7 +57,11 @@ export async function fetchProviderNoRedirect(url: string, init: RequestInit): P
       `Provider responded with HTTP ${resp.status} redirect for ${url}; redirects are refused to prevent credential/prompt forwarding.`,
     );
   }
-  return resp;
+  if (!resp.body || !init.signal) return resp;
+  // With `redirect: "error"`, a garbage collection can make Node 22 forget the signal once the
+  // headers are in. The body gets it as well, so that no time limit or stop is lost.
+  const body = resp.body.pipeThrough(new TransformStream(), { signal: init.signal });
+  return new Response(body, { status: resp.status, headers: resp.headers });
 }
 
 /** The provider answered a voucher POST with an HTTP error, so it did not record the voucher. */
@@ -477,7 +486,8 @@ export interface MppVoucherAckEvent extends MppLeaseHeadroom {
 export interface MppReceiptEvent extends MppLeaseHeadroom {
   stream_id: string;
   channel_id: number | null;
-  /** Set when a vault lease pays for the stream. */
+  /** Both set when a vault lease pays for the stream. */
+  vault_id?: number;
   lease_id?: number;
   turn_index?: number;
   prior_channel_tokens?: number;
@@ -648,13 +658,15 @@ export async function fetchMppReceipt(
   streamId: string,
 ): Promise<MppReceiptEvent | null> {
   const base = resolveProviderBaseUrl(providerUrl);
+  // A relay that is still billing the reply answers when it is done.
+  const signal = AbortSignal.timeout(RELAY_BILL_TIMEOUT_MS);
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const resp = await fetchProviderNoRedirect(`${base}/api/mpp/receipt`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ stream_id: streamId }),
-        signal: AbortSignal.timeout(PROVIDER_REQUEST_TIMEOUT_MS),
+        signal,
       });
       if (resp.ok) return (await resp.json()) as MppReceiptEvent;
     } catch {

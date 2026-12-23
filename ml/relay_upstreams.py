@@ -77,6 +77,7 @@ _SECRET_PATTERN = re.compile(
 )
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
+UPSTREAM_MAX_CONNECTIONS = 100
 
 
 class UpstreamTranslationError(ValueError):
@@ -248,7 +249,7 @@ def create_upstream_http_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=_DEFAULT_TIMEOUT,
         follow_redirects=False,
-        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        limits=httpx.Limits(max_connections=UPSTREAM_MAX_CONNECTIONS, max_keepalive_connections=20),
         headers={"User-Agent": RELAY_USER_AGENT},
     )
 
@@ -358,6 +359,10 @@ def _content_to_plain_text(content: Any) -> str:
                     parts.append(item["input_text"])
         return "\n".join(p for p in parts if p)
     return json.dumps(content, ensure_ascii=False)
+
+
+# The provider gave up on the reply. DeepSeek documents the first two, other compatible servers use the rest.
+_BROKEN_OFF = {"insufficient_system_resource", "aborted", "abort", "error"}
 
 
 def _map_openai_finish_reason(raw_reason: Optional[str]) -> str:
@@ -653,6 +658,10 @@ async def stream_openai_compat_events(
                             )
 
                 finish_reason = choice0.get("finish_reason")
+                if finish_reason in _BROKEN_OFF:
+                    raise UpstreamRequestError(
+                        "stream_failed", f"Upstream provider '{spec.provider}' broke off the reply ({finish_reason})."
+                    )
                 if isinstance(finish_reason, str) and finish_reason:
                     yield UpstreamStreamEvent(
                         kind="stop",
@@ -1456,6 +1465,7 @@ async def stream_anthropic_messages_events(
                                     if usage.get("cache_creation_input_tokens") is not None
                                     else None
                                 ),
+                                reasoning_tokens=(usage.get("output_tokens_details") or {}).get("thinking_tokens"),
                             )
                         )
                 elif ev_type == "message_stop":

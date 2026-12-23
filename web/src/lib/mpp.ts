@@ -936,6 +936,8 @@ export interface StreamMppInferenceParams {
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
+  /** The stream broke off, and its receipt is being asked for. */
+  onLost?: () => void;
   onToken?: (token: MppStreamTokenEvent) => void;
   onVoucherAck?: (ack: MppVoucherAckEvent) => void;
   onReceipt?: (receipt: MppStreamReceiptEvent) => void;
@@ -968,14 +970,39 @@ function parseSseFrame(rawFrame: string): { event: string; data: string } | null
   return { event: eventName, data: dataLines.join("\n") };
 }
 
+/**
+ * How long a relay may take over the final cost of a reply its buyer left. It reads on from the
+ * provider for 30 seconds, or up to 40 if its host set that (`MPP_STOP_WAIT_SEC`), and says nothing
+ * about the reply before that.
+ */
+export const FINAL_COST_WAIT_MS = 45_000;
+
+/** Waits for `work` until `signal` aborts. The work goes on: a signed voucher should still arrive. */
+export function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  reason = "Stopped waiting for the provider.",
+): Promise<T> {
+  const aborted = new Promise<never>((_, reject) => {
+    const stop = () => reject(new Error(reason));
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+  });
+  return Promise.race([work, aborted]);
+}
+
 /** The receipt of a finished reply, or null when the host has none to give. */
 export async function fetchMppReceipt(
   workerUrl: string,
   streamId: string,
   timeoutMs = 8_000,
+  signal?: AbortSignal,
 ): Promise<MppStreamReceiptEvent | null> {
+  if (signal?.aborted) return null;
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  const timer = window.setTimeout(abort, timeoutMs);
+  signal?.addEventListener("abort", abort, { once: true });
   try {
     const res = await fetch(`${cleanBaseUrl(workerUrl)}/api/mpp/receipt`, {
       method: "POST",
@@ -990,6 +1017,7 @@ export async function fetchMppReceipt(
     return null;
   } finally {
     window.clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -1139,10 +1167,11 @@ export async function streamMppInference(
   // A charge is due only with its receipt, so ask once for one that got lost.
   const lostReceipt = async () => {
     const streamId = finalMeta?.stream_id;
-    if (!params.usageRates || !streamId || params.signal?.aborted) return null;
-    const receipt = finalReceipt ?? (await fetchMppReceipt(base, streamId));
-    if (params.signal?.aborted) return null;
-    fetched = !finalReceipt && !!receipt;
+    if (!params.usageRates || !streamId) return null;
+    if (finalReceipt || params.signal?.aborted) return finalReceipt;
+    params.onLost?.();
+    const receipt = await fetchMppReceipt(base, streamId, FINAL_COST_WAIT_MS, params.signal);
+    fetched = !!receipt;
     return receipt;
   };
 

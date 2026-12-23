@@ -7,6 +7,7 @@ import type {
   MppInfoResponse,
   MppPriorVoucherPayload,
   MppSignedVoucher,
+  MppStreamMetaEvent,
   MppStreamReceiptEvent,
   OpmlModelConfig,
   ReasoningEffort,
@@ -23,7 +24,7 @@ import {
   stopPaying,
   type OwnNumbers,
 } from "./finalCharge";
-import type { OpenReply } from "./unpaid";
+import { stillAsked, withEarlier, type OpenReply } from "./unpaid";
 import {
   DEFAULT_NETWORK_PASSPHRASE,
   formatHostLabel,
@@ -61,6 +62,7 @@ import {
   probeMpp402Challenge,
   signMppVoucher,
   streamMppInference,
+  StreamRejected,
   type VoucherVersion,
 } from "./mpp";
 
@@ -126,6 +128,16 @@ export interface ChatTurn {
 /** What the buyer pays for: the tokens that arrived and any final charge. */
 export const billedTokens = (turn: Pick<ChatTurn, "tokens" | "charge">) =>
   turn.tokens + (turn.charge?.units ?? 0);
+
+/**
+ * The same for all of a channel's replies. The last final voucher also covers those that this copy
+ * of the chat has lost.
+ */
+export const billedSoFar = (turns: ChatTurn[], vouchers: MppSignedVoucher[]) =>
+  Math.max(
+    turns.reduce((n, t) => n + billedTokens(t), 0),
+    vouchers.filter((v) => v.isFinal).at(-1)?.cumulativeTokens ?? 0,
+  );
 
 /** Tokens per voucher this app asks for. A gateway pauses for each voucher, so a shorter interval is slower. */
 export const VOUCHER_CADENCE = 32;
@@ -465,12 +477,23 @@ export async function openChatChannel({
   };
 }
 
+/** Adds a voucher, or replaces its earlier state. Numbers rise, but some may be missing. */
+export const withVoucher = (vouchers: MppSignedVoucher[], v: MppSignedVoucher) =>
+  vouchers.some((old) => old.voucherSeq === v.voucherSeq)
+    ? vouchers.map((old) => (old.voucherSeq === v.voucherSeq ? v : old))
+    : [...vouchers, v];
+
+/** The highest voucher number a chat may have used. */
+export const lastNumber = (chat: { vouchers: MppSignedVoucher[]; usedSeq?: number }) =>
+  Math.max(chat.usedSeq ?? 0, chat.vouchers.at(-1)?.voucherSeq ?? 0);
+
 // Allocate sequence numbers synchronously, serialize delivery independently of
 // the SSE reader, and require an acknowledged final signature before closing.
 export function voucherQueue(
   channel: ChatChannel,
   initialSeq: number,
-  onChange: (v: MppSignedVoucher) => void,
+  /** A voucher is sent only once this is done with it. */
+  onChange: (v: MppSignedVoucher) => unknown,
 ) {
   let seq = initialSeq;
   let pending = Promise.resolve();
@@ -507,8 +530,9 @@ export function voucherQueue(
       ...(paysCharge ? { paysCharge } : {}),
       signedAtMs: Date.now(),
     };
-    onChange(voucher);
+    const noted = onChange(voucher);
     const delivery = pending.then(async () => {
+      await noted;
       const ack = await postMppVoucher(channel.config.opmlWorkerUrl, {
         channel_id: Number(channel.channelId),
         stream_id: streamId,
@@ -550,10 +574,17 @@ interface StreamParams {
   priorVoucher?: MppPriorVoucherPayload;
   /** Agrees to a relay's final charge. Already checked against the channel's price. */
   usageRates?: UsageRates;
+  /** An earlier request on this channel that got no answer. */
+  asked?: ChatTurn;
+  knows: (streamId: string) => boolean;
   signal?: AbortSignal;
   messages: MppChatMessage[];
   queue: ReturnType<typeof voucherQueue>;
   update: (turn: ChatTurn) => void;
+  /** Saves what a charge for a request without an answer is checked against, or drops it. */
+  saveAsked: (asked?: ChatTurn) => Promise<void>;
+  /** The reply broke off, and its receipt is being asked for. */
+  onLost: () => void;
   status: (message: string) => void;
 }
 
@@ -564,9 +595,13 @@ export async function streamTurn({
   prior,
   priorVoucher,
   usageRates,
+  asked,
+  knows,
   signal,
   queue,
   update,
+  saveAsked,
+  onLost,
   status,
 }: StreamParams) {
   const { channelId, config, deposit, price, key, model } = channel;
@@ -594,6 +629,30 @@ export async function streamTurn({
     modelSlot: model.modelSlot,
     modelLabel: turnModel.name,
   };
+  let opened = false;
+  const numbersFor = (agreedRates: UsageRates, m?: MppStreamMetaEvent): OpenReply => ({
+    streamId: m?.stream_id ?? "",
+    rates: agreedRates,
+    price,
+    bytes,
+    maxNewTokens: replyLimit,
+    priorAmount: BigInt(prior) * price,
+    priorTokens: prior,
+    turnIndex: m?.turn_index,
+    limit: deposit,
+    modelSlot: model.modelSlot,
+    text: "",
+  });
+  // Saved before the request goes out: the relay may charge for a reply whose response never arrives.
+  // The reply may be to any message without an answer, so it would be shown under all of them.
+  const prompts = asked ? `${asked.prompt}\n\n${turn.prompt}` : turn.prompt;
+  const again = asked && `\n\n${asked.prompt}`.endsWith(`\n\n${turn.prompt}`);
+  const waiting: ChatTurn | undefined = rates && {
+    ...turn,
+    prompt: again ? asked.prompt : prompts,
+    open: withEarlier(numbersFor(rates), asked?.open),
+  };
+  if (waiting) await saveAsked(waiting);
   const { meta, receipt, fetched } = await streamMppInference({
     workerUrl: config.opmlWorkerUrl,
     messages,
@@ -619,14 +678,18 @@ export async function streamTurn({
     usageRates: rates,
     channelKey: key,
     signal,
+    onLost,
     onMeta(m) {
+      opened = true;
       if (
         m.channel_id !== Number(channelId) ||
         m.prior_channel_tokens !== prior ||
         m.price_per_token_stroops !== Number(price) ||
         m.deposit_stroops !== Number(deposit) ||
         m.model_slot !== channel.model.modelSlot ||
-        m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase() ||
+        // A relay's root only names its list of models, which can change while a chat is open.
+        (!relay &&
+          m.weights_root.toLowerCase() !== channel.model.modelWeightsRootHex.toLowerCase()) ||
         !acceptsCadence(m.voucher_cadence_tokens) ||
         Boolean(m.simulate_fraud) !== effectiveFraud ||
         !m.stream_id ||
@@ -641,21 +704,7 @@ export async function streamTurn({
       if (Number.isSafeInteger(m.max_new_tokens)) replyLimit = m.max_new_tokens;
       turn.streamId = m.stream_id;
       // Written down now: should the reply break off, its charge is checked against this.
-      if (agreed)
-        turn.open = {
-          streamId: m.stream_id,
-          rates: agreed,
-          price,
-          bytes,
-          maxNewTokens: replyLimit,
-          priorAmount: BigInt(prior) * price,
-          priorTokens: prior,
-          turnIndex: m.turn_index,
-          limit: deposit,
-          modelSlot: m.model_slot,
-          weightsRoot: m.weights_root,
-          text: "",
-        };
+      if (agreed) turn.open = numbersFor(agreed, m);
       turn.cadence = m.voucher_cadence_tokens;
       update({ ...turn });
       status(`Streaming turn #${m.turn_index} · signing every ${turn.cadence} tokens`);
@@ -684,6 +733,14 @@ export async function streamTurn({
       update({ ...turn });
       if (turn.tokens % turn.cadence! === 0) void queue.enqueue(turn.streamId, total);
     },
+  }).catch((error) => {
+    if (waiting && !turn.streamId) {
+      const left = stillAsked(waiting, asked, error, opened, knows);
+      // Refused over an earlier reply: that is most likely to the message before this one.
+      const older = asked && error instanceof StreamRejected && !!error.unpaid;
+      void saveAsked(left && older ? { ...left, prompt: asked.prompt } : left);
+    }
+    throw error;
   });
   const arrived = { text: acc.fullText, tokens: turn.tokens, maxNewTokens: replyLimit };
   if (fetched && meta && receipt && !fairCount(receipt, arrived)) {

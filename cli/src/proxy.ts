@@ -783,6 +783,17 @@ function logFinalCharge(log: (line: string) => void, turnRes: ProxyTurnResult): 
   );
 }
 
+/**
+ * Fail a reply that was cut short although its client is still there, for example because the
+ * connection to the relay broke. It is paid by now, but must not pass for a finished one.
+ */
+function assertWholeReply(turnRes: ProxyTurnResult): void {
+  if (!turnRes.receipt.stopped) return;
+  throw new Error(
+    "This reply broke off before its end. What it cost up to there is paid. Send the request again to get a whole reply.",
+  );
+}
+
 /** Where one chat request goes. */
 interface ProxyRoute {
   /** Model name for `runTurn`; undefined means the default. */
@@ -1700,6 +1711,7 @@ async function startProxyServer(
           log(
             `[proxy] turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatUsdcUnits(turnRes.spentStroops)} USDC spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
           );
+          assertWholeReply(turnRes);
           const content = stripLikeGateway(answer);
           const assistantMessage: Record<string, unknown> = {
             role: "assistant",
@@ -1831,10 +1843,11 @@ async function startProxyServer(
           return;
         }
 
-        startSseIfNeeded(turnRes.turn.streamId);
         log(
           `[proxy] stream turn #${turnRes.turn.turnIndex} ${turnRes.account} model=${responseModel} +${completionTokens} tok (total ${turnRes.totalTokens} tok, ${formatUsdcUnits(turnRes.spentStroops)} USDC spent, ${turnRes.turn.tokPerSec} tok/s, finish=${turnRes.turn.finishReason}, trace ${turnRes.turn.traceRoot.slice(0, 12)}...)`,
         );
+        assertWholeReply(turnRes);
+        startSseIfNeeded(turnRes.turn.streamId);
 
         const starcastMeta = turnMeta(turnRes, responseModel);
 
@@ -1958,7 +1971,8 @@ async function startProxyServer(
       server.close(() => resolve());
     });
     server.closeIdleConnections?.();
-    // close() waits for the running reply, so cut a long one short. Its tokens are still settled.
+    // close() waits for the running reply, so cut a long one short. It is still paid, once the relay
+    // has billed it.
     const cancelTimer = setTimeout(() => backend.cancelActiveTurns(), SHUTDOWN_TURN_GRACE_MS);
     try {
       await backend.close();

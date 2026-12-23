@@ -100,6 +100,7 @@ export function useChatRecovery(
   return {
     ready,
     vaults,
+    store: store.current,
     remember,
     saving,
     setHistory,

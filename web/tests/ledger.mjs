@@ -29,6 +29,12 @@ const claims = new Map(saved.claims);
 let tx = saved.tx ?? 0;
 let skipped = saved.skipped ?? 0;
 const now = () => 1000 + tx + skipped;
+// Each tab has a ledger of its own, but a relay must never see two channels with one number.
+function nextChannelId() {
+  const id = Number(localStorage.getItem("test-channel") ?? 80) + 1;
+  localStorage.setItem("test-channel", String(id));
+  return BigInt(id);
+}
 /** Every submitted transaction, whoever signed it. */
 export const transactions = () => tx;
 function checkpoint() {
@@ -197,7 +203,7 @@ export async function invokeMppOpenChannel({
 }) {
   testLedger.opens++;
   testLedger.lastOpenProvider = provider;
-  const channelId = BigInt(channels.size + 81);
+  const channelId = nextChannelId();
   channels.set(channelId, {
     channelId,
     modelSlot,
@@ -226,7 +232,7 @@ export async function invokeMppOpenRelayChannel({
   testLedger.opens++;
   testLedger.relayOpens = (testLedger.relayOpens ?? 0) + 1;
   testLedger.lastOpenProvider = provider;
-  const channelId = BigInt(channels.size + 81);
+  const channelId = nextChannelId();
   channels.set(channelId, {
     channelId,
     modelSlot,

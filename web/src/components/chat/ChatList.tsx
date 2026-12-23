@@ -362,7 +362,8 @@ export function ChatList({
   // A first send stays in the same row while the provider opens the channel.
   const opening =
     chat.pendingPrompt && !chat.fromVault && !chat.current.channel ? chat.current.id : null;
-  const replying = !opening && chat.busy && (chat.pendingPrompt || chat.streamId);
+  const replying =
+    !opening && chat.busy && !chat.stopping && (chat.pendingPrompt || chat.streamId);
   const activityOf = (c: Conversation): Activity =>
     c.id === opening ? "opening" : replying && c.id === chat.current.id ? "replying" : undefined;
   const openChats: Conversation[] = [];

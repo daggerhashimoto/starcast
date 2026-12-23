@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import hashlib
 import json
 import math
@@ -29,11 +30,14 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any, AsyncGenerator, AsyncIterator, Callable, Deque, Dict, List, Optional, Set, Tuple, Union,
+)
 
 import boto3
 import httpx
@@ -45,7 +49,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from bedrock_catalog import (
-    BACKEND_OPENAI_RESPONSES,
     BedrockModelCatalog,
     BedrockModelSpec,
     DEFAULT_BEDROCK_REGION,
@@ -57,7 +60,9 @@ from bedrock_catalog import (
     usage_cost_stroops,
 )
 from relay_upstreams import (
+    UPSTREAM_MAX_CONNECTIONS,
     UpstreamRequestError,
+    UpstreamStreamEvent,
     UpstreamTranslationError,
     create_upstream_http_client,
     iter_direct_upstream_events,
@@ -128,7 +133,10 @@ TRACE_ROOT_DOMAIN_TAG = b"STARCAST_BEDROCK_RELAY_TRACE_V1\x00"
 MAX_NEW_TOKENS_CAP = 128_000
 MIN_COMPLETION_HEADROOM = 64
 FINAL_CHARGE_GRACE_SEC = 10.0  # parallel chats may still have their final vouchers in flight
+BROKEN_CONNECTION_GRACE_SEC = 1.0  # a client can ask again before the relay sees that its connection broke
 USAGE_WAIT_SEC = 10.0  # how long a provider may go on past the reply limit before its usage is given up
+HTTP_SLOT_WAIT_SEC = 10.0  # as long as the HTTP client waits for a free connection
+ANSWER_WITHIN_SEC = 40.0  # clients give up on an answer after 45 seconds
 DEFAULT_MODEL_SLOT = 3
 DEFAULT_BEDROCK_MAX_WORKERS = 32
 _BEDROCK_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -156,6 +164,16 @@ def _voucher_wait_timeout_sec() -> float:
         return 15.0
 
 
+def _stop_wait_sec() -> float:
+    """How long to read on for the provider's usage once the buyer has left."""
+    raw = os.environ.get("MPP_STOP_WAIT_SEC", "30").strip()
+    try:
+        val = float(raw)
+        return min(val, ANSWER_WITHIN_SEC) if 0 <= val < math.inf else 30.0
+    except ValueError:
+        return 30.0
+
+
 def _sse_keepalive_sec() -> float:
     raw = os.environ.get("MPP_SSE_KEEPALIVE_SEC", "15").strip()
     try:
@@ -163,6 +181,16 @@ def _sse_keepalive_sec() -> float:
         return val if val > 0 else 15.0
     except ValueError:
         return 15.0
+
+
+def _log_reply_error(done: "asyncio.Future[str]") -> None:
+    """Log what broke a reply, as its reader may be gone. The message can hold their text, so it stays out."""
+    error = None if done.cancelled() else done.exception()
+    # A client can hang up just as the frames end. asyncio would log that end as a lost error.
+    if error is None or isinstance(error, StopAsyncIteration):
+        return
+    stack = "".join(traceback.format_tb(error.__traceback__))
+    print(f"[starcast-bedrock] A reply broke with {type(error).__name__}\n{stack}", file=sys.stderr, flush=True)
 
 
 async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float) -> AsyncIterator[str]:
@@ -176,6 +204,7 @@ async def _with_keepalive(frames: AsyncGenerator[str, None], interval_sec: float
     try:
         while True:
             pending = asyncio.ensure_future(frames.__anext__())
+            pending.add_done_callback(_log_reply_error)
             while not (await asyncio.wait({pending}, timeout=interval_sec))[0]:
                 yield ": keepalive\n\n"
             try:
@@ -719,6 +748,7 @@ class BedrockRelayRuntime:
         self.catalog: Optional[BedrockModelCatalog] = None
         self.bedrock_client: Any = None
         self.http_client: Optional[httpx.AsyncClient] = None
+        self.http_slots = asyncio.Semaphore(UPSTREAM_MAX_CONNECTIONS)
         self.executor: Optional[ThreadPoolExecutor] = None
         self.max_workers = DEFAULT_BEDROCK_MAX_WORKERS
         self.channel_verifier = SorobanChannelVerifier()
@@ -735,6 +765,7 @@ class BedrockRelayRuntime:
     def ensure_http_client(self) -> httpx.AsyncClient:
         if self.http_client is None or self.http_client.is_closed:
             self.http_client = create_upstream_http_client()
+            self.http_slots = asyncio.Semaphore(UPSTREAM_MAX_CONNECTIONS)
         return self.http_client
 
     def device_label(self, *, include_region: bool = False) -> str:
@@ -840,12 +871,13 @@ class BedrockRelayRuntime:
         self,
         converse_kwargs: Dict[str, Any],
         cancel_event: threading.Event,
+        buyer_left: Callable[[], bool] = lambda: False,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Bridge synchronous boto3 `converse_stream` onto asyncio via a bounded ThreadPoolExecutor.
 
         Uses a bounded semaphore for backpressure on data chunks while always delivering
         terminal `error`/`done` sentinels non-blockingly so `/stop` and client disconnects
-        can never deadlock.
+        can never deadlock. A call still waiting for a worker is not made once `buyer_left()`.
         """
         if self.bedrock_client is None:
             raise RuntimeError("Bedrock runtime client is not initialized")
@@ -868,7 +900,7 @@ class BedrockRelayRuntime:
             stream_obj: Any = None
             terminal_sent = False
             try:
-                if cancel_event.is_set() or loop.is_closed():
+                if cancel_event.is_set() or buyer_left() or loop.is_closed():
                     return
                 response = client.converse_stream(**converse_kwargs)
                 stream_obj = response.get("stream")
@@ -955,7 +987,13 @@ class MppStreamState:
     pending_voucher_acks: List[Dict[str, Any]] = field(default_factory=list)
     latest_voucher: Optional[Dict[str, Any]] = None
     receipt: Optional[Dict[str, Any]] = None
+    charges_usage: bool = False  # its buyer agreed to a final charge
     final_charge_units: int = 0  # offered on the receipt and not paid yet
+    # Set while a reply that ends with a charge is being read. It ends the reply for the buyer only.
+    leave: Optional[Callable[[], None]] = None
+    left: bool = False
+    reader_gone: bool = False  # before the receipt, so no voucher for it can be on its way
+    closing: Optional["asyncio.Task[None]"] = None  # waits for the provider's usage after the buyer left
 
 
 MPP_CHANNELS: BoundedRegistry[Tuple[int, str], MppChannelSession] = BoundedRegistry(
@@ -966,6 +1004,19 @@ MPP_CHANNELS: BoundedRegistry[Tuple[int, str], MppChannelSession] = BoundedRegis
 UNPAID_FINAL_CHARGES: BoundedRegistry[str, List[MppStreamState]] = BoundedRegistry(
     max_entries=10_000, ttl_sec=math.inf
 )
+
+
+# Client key -> replies whose buyer left, while the relay still waits for what they cost.
+CLOSING_REPLIES: Dict[str, Set["asyncio.Task[None]"]] = {}
+MAX_CLOSING_PER_KEY = 4
+MAX_CLOSING = 16
+
+
+def _room_to_read_on(client_pk_hex: str) -> bool:
+    """Replies whose buyer left hold connections and workers that other buyers need."""
+    limit = min(MAX_CLOSING, max(1, _configured_max_workers() // 2))
+    closing = sum(map(len, CLOSING_REPLIES.values()))
+    return closing < limit and len(CLOSING_REPLIES.get(client_pk_hex, ())) < MAX_CLOSING_PER_KEY
 
 
 def _can_forget_stream(stream_id: str, state: MppStreamState) -> bool:
@@ -1690,9 +1741,15 @@ async def mpp_topup(req: MppTopUpRequest, request: Request) -> Dict[str, Any]:
 
 
 def _request_stop(state: MppStreamState) -> None:
-    """Cancel upstream generation but keep SSE alive through the partial receipt."""
+    """End the reply for the buyer but keep SSE alive through the partial receipt.
+
+    A reply that ends with a charge still needs the provider's usage, so the relay reads on for that.
+    """
     state.stop_requested = True
-    state.cancel_event.set()
+    if state.leave is not None:
+        state.leave()
+    else:
+        state.cancel_event.set()
     state.voucher_event.set()
 
 
@@ -1711,9 +1768,20 @@ async def mpp_lease_release(req: VaultLeaseReleaseRequest, request: Request) -> 
     from_coordinator = vault_gate.authorize_release(
         request.headers, request.method, request.url.path, await request.body(), pk.hex()
     )
+
+    def refuse_while_billing() -> None:
+        """A release fixes the lease's final amount, and what the reply on it costs isn't known yet."""
+        busy = vault_gate.leases.get((req.vault_id, req.lease_id, pk.hex()))
+        reply = MPP_STREAMS.get(busy.active_stream_id) if busy is not None and busy.active_stream_id else None
+        if reply is not None and reply.leave is not None and reply.receipt is None:
+            _request_stop(reply)
+            raise VaultError(409, "lease_busy", "A reply on this lease is still being billed. Ask again shortly.")
+
+    refuse_while_billing()
     ledger: Optional[int] = None
     if not vault_gate.is_known(req.vault_id, req.lease_id):
         ledger = await asyncio.to_thread(vault_gate.check_unseen_release, req, pk.hex(), from_coordinator)
+        refuse_while_billing()  # its first reply can have started in the meantime
     session, release = vault_gate.release(req, pk, ledger)
     if session.active_stream_id:
         _request_stop(MPP_STREAMS[session.active_stream_id])
@@ -1742,16 +1810,48 @@ def _prior_voucher_pays(req: MppStreamRequest, unpaid: MppStreamState) -> bool:
     return True
 
 
-async def _await_final_charge(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
+def _running_reply(req: MppStreamRequest, client_pk_hex: str) -> Optional[MppStreamState]:
+    """The reply that occupies the lease or channel of this request."""
+    if req.vault_lease is not None:
+        payer = vault_gate.leases.get((req.vault_lease.vault_id, req.vault_lease.lease_id, client_pk_hex))
+    else:
+        payer = MPP_CHANNELS.get((req.channel_id, client_pk_hex))
+    return MPP_STREAMS.get(payer.active_stream_id) if payer is not None and payer.active_stream_id else None
+
+
+async def _await_final_charge(
+    req: MppStreamRequest, client_pk_hex: str, answer_by: float
+) -> Optional[MppStreamState]:
     """The reply this key still owes a final charge for, after giving a voucher in flight time to land."""
-    unpaid = _unpaid_final_charge(client_pk_hex)
-    if unpaid is not None and _prior_voucher_pays(req, unpaid):
+    waited = True
+    while waited:  # another copy of this request can have been let in meanwhile
+        waited = False
+        deadline = min(answer_by, time.monotonic() + BROKEN_CONNECTION_GRACE_SEC)
+        while (
+            (running := _running_reply(req, client_pk_hex)) is not None
+            and running.charges_usage
+            and not running.left
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        billing: Set["asyncio.Task[None]"] = set()
+        if closing := CLOSING_REPLIES.get(client_pk_hex):
+            waited = True
+            _, billing = await asyncio.wait(set(closing), timeout=max(0.0, answer_by - time.monotonic()))
         unpaid = _unpaid_final_charge(client_pk_hex)
-    deadline = time.monotonic() + FINAL_CHARGE_GRACE_SEC
-    while unpaid is not None and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-        unpaid = _unpaid_final_charge(client_pk_hex)
-    return unpaid
+        if unpaid is not None and _prior_voucher_pays(req, unpaid):
+            unpaid = _unpaid_final_charge(client_pk_hex)
+        deadline = min(answer_by, time.monotonic() + FINAL_CHARGE_GRACE_SEC)
+        while unpaid is not None and not unpaid.reader_gone and time.monotonic() < deadline:
+            waited = True
+            await asyncio.sleep(0.05)
+            unpaid = _unpaid_final_charge(client_pk_hex)
+        if unpaid is not None:
+            return unpaid
+        if billing:
+            # Not `lease_busy`: this lease can be free, and clients would give it up.
+            raise VaultError(409, "final_charge_pending", "An earlier reply is still being billed. Ask again shortly.")
+    return None
 
 
 def add_tool_call_delta(calls: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
@@ -1775,6 +1875,20 @@ def _input_reserve(
     return ceil_div(reserve_tokens * input_rate, 1_000_000), rates["output_stroops_per_1m"]
 
 
+# These stream a summary of the thinking at most, never the thinking itself. Others stream all of it or none.
+SUMMARIZE_THINKING = {"openai", "anthropic", "xai", "gemini"}
+
+
+def _thinking_is_hidden(spec: BedrockModelSpec, usage: Dict[str, Any]) -> bool:
+    return spec.upstream_provider_id in SUMMARIZE_THINKING or not usage["reasoning_chunks"]
+
+
+def _visible_bytes(tok: str, tc_delta: Optional[Dict[str, Any]]) -> int:
+    """The size of one streamed piece. Pieces range from part of a word to a whole tool call."""
+    call = (tc_delta or {}).get("function") or {}
+    return len(f"{tok}{call.get('name') or ''}{call.get('arguments') or ''}".encode("utf-8", "replace"))
+
+
 def _final_charge(
     spec: BedrockModelSpec,
     usage_rates: Dict[str, Any],
@@ -1784,14 +1898,21 @@ def _final_charge(
     streamed_units: int,
     max_new_tokens: int,
     affordable_units: int,
+    bytes_sent: int = 0,
+    bytes_unsent: int = 0,
 ) -> Dict[str, Any]:
-    """Full cost of a finished reply minus what was paid while it streamed, in whole price units."""
+    """Full cost of a finished reply minus what was paid while it streamed, in whole price units.
+
+    `bytes_unsent` of the visible output came after the buyer left, and they don't pay for that share.
+    """
     uncached, cache_read, cache_write = spec.split_input_tokens(
         usage["input_tokens"], usage["cache_read_input_tokens"], usage["cache_write_input_tokens"]
     )
-    output = min(max(0, usage["output_tokens"]), max_new_tokens)
-    # OpenAI streams a summary, never the thinking itself. Others stream all of it or none.
-    thinking_is_hidden = spec.backend == BACKEND_OPENAI_RESPONSES or not usage["reasoning_chunks"]
+    output, thinking = max(0, usage["output_tokens"]), usage["reasoning_tokens"]
+    hidden = min(thinking, output) if _thinking_is_hidden(spec, usage) else 0
+    if bytes_unsent:
+        output = hidden + (output - hidden) * bytes_sent // (bytes_sent + bytes_unsent)
+    output = min(output, max_new_tokens)
     billed = {
         "input_tokens": uncached,
         "cache_read_tokens": cache_read,
@@ -1806,7 +1927,7 @@ def _final_charge(
         "cost_stroops": cost,
         "usage": {
             **billed,
-            "hidden_thinking_tokens": min(usage["reasoning_tokens"], output) if thinking_is_hidden else 0,
+            "hidden_thinking_tokens": min(hidden, output),
         },
         "usage_rates": usage_rates,
         "long_prompt_applied": rates_for_prompt(usage_rates, uncached + cache_read + cache_write)[1],
@@ -1815,6 +1936,7 @@ def _final_charge(
 
 @app.post("/api/mpp/stream")
 async def mpp_stream(req: MppStreamRequest, request: Request):
+    answer_by = time.monotonic() + ANSWER_WITHIN_SEC
     if not runtime.ready:
         raise HTTPException(503, "Starcast Bedrock relay is still starting")
     catalog = runtime.require_catalog()
@@ -1959,7 +2081,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     knows_key = charges_usage or req.vault_lease is not None
 
     async def refuse_while_unpaid() -> Optional[JSONResponse]:
-        unpaid = await _await_final_charge(req, pk.hex())
+        unpaid = await _await_final_charge(req, pk.hex(), answer_by)
         if unpaid is None:
             return None
         amount = unpaid.final_charge_units * unpaid.price_per_token_stroops
@@ -2235,7 +2357,9 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     channel.turn_count += 1
     channel.stream_ids.append(stream_id)
     channel.active_stream_id = stream_id
-    state = MppStreamState(channel, channel.channel_id, channel.turn_count, prior, prior_amount, price)
+    state = MppStreamState(
+        channel, channel.channel_id, channel.turn_count, prior, prior_amount, price, charges_usage=charges_usage
+    )
     MPP_STREAMS[stream_id] = state
 
     turn = {
@@ -2265,7 +2389,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
         while (
             channel.last_voucher_tokens < required_tokens
             or channel.last_voucher_amount < required_amount
-        ) and not state.stop_requested:
+        ) and not (state.stop_requested or state.left):
             state.voucher_event.clear()
             await state.voucher_event.wait()
 
@@ -2309,7 +2433,17 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
         stream_error_tuple: Optional[Tuple[str, str]] = None
         provider_finished = False  # by itself, and it reported its full usage
         streamed_tools: Dict[int, Dict[str, Any]] = {}
+        sent_bytes = {True: 0, False: 0}  # by whether the piece is thinking
         last_piece = False
+        # Read from the provider and not sent. The buyer doesn't get these once they have left.
+        waiting: Deque[Tuple[str, Optional[Dict[str, Any]], bool]] = collections.deque()
+        past_limit: List[Tuple[str, Dict[str, Any], bool]] = []  # counts only if the buyer left early
+        arrived, taken = asyncio.Event(), asyncio.Event()
+        reading: Optional["asyncio.Task[None]"] = None
+
+        def halted() -> bool:
+            """A stop ends the provider's work too, unless its usage is needed for the charge."""
+            return state.stop_requested and not charges_usage
 
         def store_receipt() -> None:
             """Build the receipt and, with it, the final charge. No await, so both appear in one step."""
@@ -2338,10 +2472,18 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
             final_charge: Optional[Dict[str, Any]] = None
             released = lease_session is not None and lease_session.frozen
             if charges_usage and provider_finished and not released:
+                # A streamed summary of hidden thinking is no part of the visible output.
+                skip_thinking = _thinking_is_hidden(spec, bedrock_usage)
                 final_charge = _final_charge(
                     spec,
                     usage_rates,
                     bedrock_usage,
+                    bytes_sent=sent_bytes[False] + (0 if skip_thinking else sent_bytes[True]),
+                    bytes_unsent=sum(
+                        _visible_bytes(tok, tc_delta)
+                        for tok, tc_delta, in_think in (*waiting, *past_limit)
+                        if state.left and not (skip_thinking and in_think)
+                    ),
                     price=price,
                     streamed_units=seq,
                     max_new_tokens=effective_max_tokens,
@@ -2377,7 +2519,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                     "lease_cumulative_amount_stroops": spent,
                     **lease_session.status_fields(),
                 }
-            if state.stop_requested:
+            if state.stop_requested or state.left:
                 finish_reason = "stop"
             elif upstream_finish_reason == "length" or (
                 not upstream_finish_reason and seq >= effective_max_tokens
@@ -2404,7 +2546,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 "tokens_streamed": total,
                 **payer_totals,
                 "cumulative_amount_stroops": spent,
-                "stopped": state.stop_requested,
+                "stopped": state.stop_requested or state.left,
                 "finish_reason": finish_reason,
                 "latest_voucher": state.latest_voucher,
                 "prompt_hash": prompt_hash,
@@ -2454,6 +2596,27 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 UNPAID_FINAL_CHARGES[pk.hex()] = [*UNPAID_FINAL_CHARGES.get(pk.hex(), []), state]
 
         try:
+            async def ask_provider() -> AsyncIterator[UpstreamStreamEvent]:
+                """Wait for a connection here and not inside httpx, so nothing is sent once the buyer has left."""
+                client = runtime.ensure_http_client()
+                slots = runtime.http_slots
+                try:
+                    await asyncio.wait_for(slots.acquire(), HTTP_SLOT_WAIT_SEC)
+                except asyncio.TimeoutError:
+                    raise UpstreamRequestError("upstream_unavailable", "The relay is busy. Please retry.") from None
+                try:
+                    if not state.left:
+                        async for uev in iter_direct_upstream_events(
+                            client=client,
+                            spec=spec,
+                            payload=direct_payload,
+                            stream_id=stream_id,
+                            cancel_event=state.cancel_event,
+                        ):
+                            yield uev
+                finally:
+                    slots.release()
+
             async def iter_deltas() -> AsyncIterator[Tuple[str, Optional[Dict[str, Any]], bool]]:
                 nonlocal bedrock_stop_reason, upstream_finish_reason, stream_error_tuple, provider_finished
                 emitted = 0
@@ -2466,7 +2629,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             mock_tool, stream_id, effective_max_tokens
                         )
                         for md in mock_deltas:
-                            if state.stop_requested or emitted >= effective_max_tokens:
+                            if halted() or emitted >= effective_max_tokens:
                                 break
                             if delay_ms > 0:
                                 await asyncio.sleep(delay_ms / 1000.0)
@@ -2491,11 +2654,11 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             emitted += 1
                             yield "", md, False
                         bedrock_stop_reason = "tool_use" if mock_finish == "tool_calls" else "max_tokens"
-                        upstream_finish_reason = "stop" if state.stop_requested else mock_finish
+                        upstream_finish_reason = "stop" if halted() else mock_finish
                     else:
                         mock_tokens, mock_finish = _mock_stream_tokens(spec, effective_max_tokens)
                         for mock_tok in mock_tokens:
-                            if state.stop_requested or emitted >= effective_max_tokens:
+                            if halted() or emitted >= effective_max_tokens:
                                 break
                             if delay_ms > 0:
                                 await asyncio.sleep(delay_ms / 1000.0)
@@ -2504,13 +2667,13 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             emitted += 1
                             yield mock_tok, None, False
                         bedrock_stop_reason = "end_turn" if mock_finish == "stop" else "max_tokens"
-                        upstream_finish_reason = "stop" if state.stop_requested else mock_finish
+                        upstream_finish_reason = "stop" if halted() else mock_finish
 
                     thinking = max(0, int(os.environ.get("MPP_MOCK_HIDDEN_THINKING_TOKENS", "0") or "0"))
                     bedrock_usage["reasoning_tokens"] = thinking
                     bedrock_usage["output_tokens"] = emitted + thinking
                     bedrock_usage["total_tokens"] = est_prompt_tokens + emitted + thinking
-                    provider_finished = not state.stop_requested
+                    provider_finished = not halted()
                     if _prompt_caching_enabled() and spec.supports_prompt_caching:
                         bedrock_usage["cache_read_input_tokens"] = max(0, est_prompt_tokens // 2)
                     return
@@ -2526,13 +2689,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                     usage_seen = {"input": False, "output": False}
 
                     try:
-                        async for uev in iter_direct_upstream_events(
-                            client=runtime.ensure_http_client(),
-                            spec=spec,
-                            payload=direct_payload,
-                            stream_id=stream_id,
-                            cancel_event=state.cancel_event,
-                        ):
+                        async for uev in ask_provider():
                             if emitted >= effective_max_tokens and (
                                 uev.kind == "tool_start"
                                 or (uev.kind in ("reasoning", "text") and uev.text)
@@ -2545,7 +2702,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                                 upstream_finish_reason = "length"
                                 hit_limit_direct = True
                                 limit_reached_at = limit_reached_at or time.monotonic()
-                            if state.stop_requested or (
+                            if halted() or (
                                 hit_limit_direct
                                 and (not charges_usage or time.monotonic() - limit_reached_at > USAGE_WAIT_SEC)
                             ):
@@ -2555,6 +2712,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             # The provider stops at the same limit. When its usage prices the reply,
                             # read on for that and drop the rest.
                             if hit_limit_direct and uev.kind != "usage":
+                                call = {"function": {"name": uev.tool_name, "arguments": uev.arguments_delta}}
+                                past_limit.append((uev.text, call, uev.kind == "reasoning"))
                                 continue
 
                             if uev.kind == "reasoning" and uev.text:
@@ -2653,7 +2812,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                                 usage_seen["output"] |= uev.output_tokens is not None
 
                         # Emit `{}` for any zero-argument tool call that ended without an explicit tool_stop.
-                        if not state.stop_requested and not hit_limit_direct:
+                        if not halted() and not hit_limit_direct:
                             for tc_idx in sorted(emitted_tools.keys()):
                                 if not tool_has_args_direct.get(tc_idx, False):
                                     if emitted < effective_max_tokens:
@@ -2668,8 +2827,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                                         upstream_finish_reason = "length"
                                         hit_limit_direct = True
                                         break
-                        # Last, as a stop can still arrive while the `{}` above goes out.
-                        provider_finished = saw_stop and all(usage_seen.values()) and not state.stop_requested
+                        provider_finished = saw_stop and all(usage_seen.values()) and not halted()
 
                     except UpstreamRequestError as exc:
                         stream_error_tuple = (exc.error_code, exc.detail)
@@ -2699,9 +2857,9 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
 
                 try:
                     async for ev in runtime.iter_converse_stream_events(
-                        converse_kwargs, state.cancel_event
+                        converse_kwargs, state.cancel_event, lambda: state.left
                     ):
-                        if state.stop_requested or hit_limit:
+                        if halted() or hit_limit:
                             state.cancel_event.set()
                             break
 
@@ -2842,11 +3000,20 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 provider_finished = (
                     bedrock_stop_reason is not None
                     and usage_complete
-                    and not (state.stop_requested or hit_limit)
+                    and not (halted() or hit_limit)
                 )
                 if bedrock_usage["output_tokens"] == 0 and emitted > 0:
                     bedrock_usage["output_tokens"] = emitted
                     bedrock_usage["total_tokens"] = bedrock_usage["input_tokens"] + emitted
+
+            async def read_provider() -> None:
+                """Read in a task of its own, so that a buyer who leaves doesn't end it."""
+                async for piece in iter_deltas():
+                    while len(waiting) > 1 and not state.left:
+                        taken.clear()
+                        await taken.wait()
+                    waiting.append(piece)
+                    arrived.set()
 
             async def pieces() -> AsyncIterator[Tuple[str, Optional[Dict[str, Any]], bool]]:
                 """Hold the newest piece back until the next one, when the reply ends with a charge.
@@ -2856,22 +3023,69 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 afterwards (stop, disconnect, withhold a voucher, release the lease) can undo it.
                 """
                 nonlocal last_piece
-                held = None
-                async for piece in iter_deltas():
-                    if not charges_usage:
+                if not charges_usage:
+                    async for piece in iter_deltas():
                         yield piece
+                    return
+                while reading is not None and not state.left:
+                    if len(waiting) < 2 and not reading.done():
+                        arrived.clear()
+                        await arrived.wait()
                         continue
-                    if held is not None:
-                        yield held
-                    held = piece
-                if held is not None and not state.stop_requested:
-                    last_piece = True
-                    yield held
+                    if not waiting:
+                        reading.result()  # raises what the reading task raised
+                        return
+                    last_piece = len(waiting) == 1
+                    piece = waiting.popleft()
+                    taken.set()
+                    yield piece
+
+            async def close_reply(wait_sec: float) -> None:
+                """The buyer left. Wait for the provider's own end, for a while, and price the reply."""
+                try:
+                    await asyncio.wait({reading}, timeout=wait_sec)
+                    if not reading.done():
+                        state.cancel_event.set()
+                        reading.cancel()
+                        await asyncio.wait({reading})
+                    if not reading.cancelled() and (failure := reading.exception()) is not None:
+                        print(f"[starcast-bedrock] sid={stream_id} failed after its buyer left: {failure}", file=sys.stderr, flush=True)
+                    # A stopped reader still waits for a receipt. Others need one only to pay a charge.
+                    if state.receipt is None and (provider_finished or state.stop_requested):
+                        store_receipt()
+                except Exception as exc:
+                    print(f"[starcast-bedrock] No receipt for sid={stream_id}: {exc}", file=sys.stderr, flush=True)
+                finally:
+                    end_turn()
+
+            def leave() -> None:
+                if state.left or state.receipt is not None:
+                    return
+                state.left = True
+                for event in (arrived, taken, state.voucher_event):
+                    event.set()
+                wait_sec = _stop_wait_sec() if _room_to_read_on(pk.hex()) else 0
+                state.closing = task = asyncio.create_task(close_reply(wait_sec))
+                tasks = CLOSING_REPLIES.setdefault(pk.hex(), set())
+                tasks.add(task)
+
+                def forget(_task: "asyncio.Task[None]") -> None:
+                    tasks.discard(task)
+                    if not tasks and CLOSING_REPLIES.get(pk.hex()) is tasks:
+                        del CLOSING_REPLIES[pk.hex()]
+
+                task.add_done_callback(forget)
+
+            if charges_usage and not state.stop_requested:
+                reading = asyncio.create_task(read_provider())
+                reading.add_done_callback(lambda _task: arrived.set())
+                state.leave = leave
 
             async for tok, tc_delta, in_think in pieces():
                 if lease_session is not None and lease_session.frozen:
                     break  # the signed release already fixed this lease's final amount
                 seq += 1
+                sent_bytes[in_think] += _visible_bytes(tok, tc_delta)
                 if tc_delta is not None:
                     add_tool_call_delta(streamed_tools, tc_delta)
                 if tok:
@@ -2913,7 +3127,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             wait_for_voucher(total), timeout=_voucher_wait_timeout_sec()
                         )
                     except asyncio.TimeoutError:
-                        state.cancel_event.set()
+                        if not charges_usage:
+                            state.cancel_event.set()
                         yield format_sse(
                             "error",
                             {
@@ -2928,10 +3143,14 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 for frame in drain_acks():
                     yield frame
                 if state.stop_requested:
-                    state.cancel_event.set()
+                    if not charges_usage:
+                        state.cancel_event.set()
                     break
 
-            if stream_error_tuple is not None:
+            if state.closing is not None:
+                # Shielded, as the buyer can still drop the connection and owes the charge all the same.
+                await asyncio.shield(state.closing)
+            elif stream_error_tuple is not None:
                 err_code, err_detail = stream_error_tuple
                 yield format_sse(
                     "error",
@@ -2952,6 +3171,10 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
 
         except Exception as exc:
             print(f"[starcast-bedrock] Unhandled stream error sid={stream_id}: {exc}", file=sys.stderr, flush=True)
+            # The relay broke this reply, so the buyer didn't leave it and owes nothing more.
+            if state.closing is None and reading is not None:
+                state.leave = None
+                reading.cancel()
             yield format_sse(
                 "error",
                 {
@@ -2961,26 +3184,34 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                 },
             )
 
+    def end_turn() -> None:
+        state.cancel_event.set()
+        state.leave = None  # it holds on to the whole request
+        channel.active_stream_id = None
+        if charges_usage and "final_charge" not in (state.receipt or {}):
+            input_cost = spec.estimate_turn_cost_stroops(
+                input_tokens=est_prompt_tokens,
+                output_tokens=0,
+                margin_multiplier=1.0,
+            )
+            print(
+                f"[starcast-bedrock] sid={stream_id} ended early after {state.tokens_streamed} pieces: "
+                f"{spec.alias} may still bill about ${input_cost / 10_000_000:.4f} for its input, "
+                "plus any thinking. The buyer paid only for what arrived.",
+                file=sys.stderr,
+                flush=True,
+            )
+
     class TurnResponse(StreamingResponse):
         async def __call__(self, scope, receive, send):
             try:
                 await super().__call__(scope, receive, send)
             finally:
-                state.cancel_event.set()
-                channel.active_stream_id = None
-                if charges_usage and "final_charge" not in (state.receipt or {}):
-                    input_cost = spec.estimate_turn_cost_stroops(
-                        input_tokens=est_prompt_tokens,
-                        output_tokens=0,
-                        margin_multiplier=1.0,
-                    )
-                    print(
-                        f"[starcast-bedrock] sid={stream_id} ended early after {state.tokens_streamed} pieces: "
-                        f"{spec.alias} may still bill about ${input_cost / 10_000_000:.4f} for its input, "
-                        "plus any thinking. The buyer paid only for what arrived.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                state.reader_gone = state.receipt is None
+                if state.leave is not None:
+                    state.leave()
+                if state.closing is None:
+                    end_turn()
 
     return TurnResponse(
         _with_keepalive(event_generator(), _sse_keepalive_sec()),
@@ -2996,10 +3227,18 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
 
 @app.post("/api/mpp/receipt")
 async def mpp_receipt(req: MppDisputeBundleRequest) -> Dict[str, Any]:
-    """The receipt of a finished reply, for a client whose connection dropped before it arrived."""
+    """The receipt of a reply, for a client whose connection dropped before it arrived.
+
+    Asking says that the client has lost the reply, even if the relay hasn't seen the connection break.
+    """
     state = _get_stream(req.stream_id)
+    if state.leave is not None and not state.left:
+        _request_stop(state)
+    if state.closing is not None:
+        await asyncio.wait({state.closing})
     if state.receipt is None:
         raise HTTPException(404, "No receipt for this stream")
+    state.reader_gone = False  # the client can pay now, so a voucher can be on its way
     return state.receipt
 
 

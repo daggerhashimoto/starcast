@@ -176,7 +176,7 @@ Offset    Length   Field                    Encoding
 120..128   8 B     lease_id                 u64 BE
 128..132   4 B     tier                     u32 BE (must match lease.tier)
 132..136   4 B     model_slot               u32 BE (Tier A opml-judge slot; 0 or catalog slot on Tier B)
-136..144   8 B     voucher_seq              u64 BE (strictly monotonic: 1, 2, 3, ...)
+136..144   8 B     voucher_seq              u64 BE (>= 1, strictly increasing; gaps are allowed)
 144..160  16 B     cumulative_amount        i128 BE (> 0, <= lease.cap_stroops)
 160..192  32 B     trace_root               BN254 Poseidon2 root (0 on interim or Tier B)
 192..224  32 B     response_hash            SHA-256 / STARCAST_RESP_V2 (0 on interim; non-zero on settlement)
@@ -314,6 +314,7 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 - **Final charge (Tier B only):** a relay may add one itemised charge for input and hidden thinking at the end of a reply. The rules are in `docs/SPEC.md`, "Final charge for relay replies". On a lease:
   - A `STARCAST_VLT_VC1` voucher for the full total is valid once the receipt offers it, although the lease's delivered spend still stands at the streamed total.
   - `STARCAST_VLT_RL1` releases sign the delivered spend plus a charge that is offered but neither paid nor declined, so a release cannot free the headroom that its voucher still needs. That voucher stays valid after the release. A charge that was declined before the release cannot be paid afterwards.
+  - A release during such a reply ends the reply and answers `409` `lease_busy` until its cost is known, which can take `MPP_STOP_WAIT_SEC` (30 seconds by default). `prepare-withdraw` then still counts the whole lease as locked. Asking again after that frees the rest.
   - Clients ask for leases that cover the input they are about to send as well as the reply.
 
 ---

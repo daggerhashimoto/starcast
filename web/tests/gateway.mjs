@@ -110,6 +110,22 @@ function finalCharge(rates, price, usage, limit, streamed, room) {
   return { long, cost, units };
 }
 
+/**
+ * A charged reply the relay is still producing or, once its buyer has `left`, still closing. Until it
+ * is `closed`, new requests from its key and requests for its receipt wait.
+ */
+function runningReply(key, { channel_id, vault_lease }) {
+  const reply = { key, channelId: channel_id, leaseId: vault_lease?.lease_id, left: false };
+  reply.gone = new Promise((resolve) => {
+    reply.leave = () => {
+      reply.left = true;
+      resolve();
+    };
+  });
+  reply.closed = new Promise((resolve) => (reply.close = resolve));
+  return reply;
+}
+
 /** The relay keeps room for the input before it starts, then limits the reply to what is left. */
 function affordableTokens(rates, p, price, remaining) {
   const json = JSON.stringify({ messages: p.messages, tools: [] });
@@ -148,6 +164,8 @@ export async function launchTestServer() {
       challenges: [],
       toppedUp: [],
       disputeBundleRequests: [],
+      /** By id: a channel's replies, what they delivered, and the last voucher taken on it. */
+      channels: new Map(),
       omitLayerProofs: false,
       bundles: new Map(),
       stopped: new Set(),
@@ -177,6 +195,8 @@ export async function launchTestServer() {
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
+      /** A relay's root is a hash of its list of models. */
+      catalogRoot: BEDROCK_RELAY_MODEL.weights_root,
       // The relay's MPP_FINAL_CHARGE: "off", "optional" or "required".
       finalCharge: "off",
       // What the provider reports, besides the streamed pieces.
@@ -186,9 +206,17 @@ export async function launchTestServer() {
         cache_write_tokens: 0,
         hidden_thinking_tokens: 0,
       },
-      // A way to cheat: "meta", "input", "output", "rates", "units", "totals", "stopped", "verified"
-      // or "unasked".
+      // A way to cheat: "meta", "input", "output", "rates", "units", "totals", "verified" or "unasked".
       cheat: undefined,
+      // A charged reply goes quiet after this many pieces, until its buyer leaves.
+      pauseAfter: undefined,
+      // A promise: how long the provider goes on after the buyer of a charged reply has left.
+      closing: null,
+      // That provider takes longer than the relay waits for it, so there is no charge.
+      outlasts: false,
+      running: new Map(),
+      // The connection of a charged reply breaks before any of it arrives. The relay stops writing.
+      loseAnswer: false,
       // Cut the connection where the receipt would arrive.
       loseReceipt: false,
       // Lose the next reply's last piece and receipt: the relay stored both before sending them.
@@ -209,6 +237,7 @@ export async function launchTestServer() {
       receiptRequests: [],
       // Replies with a charge, the keys that owe one, and the final voucher each charge got.
       charges: new Map(),
+      /** By reply. The one that has waited longest is asked for first. */
       owing: new Map(),
       // Charges a finished reply again from `usage` as it now stands.
       rebills: new Map(),
@@ -256,7 +285,7 @@ export async function launchTestServer() {
                 pathname.slice(8),
                 req,
                 res,
-                BEDROCK_RELAY_MODEL,
+                { ...BEDROCK_RELAY_MODEL, weights_root: state.catalogRoot },
                 state.bedrockModels[0].price_per_token_stroops,
                 state.bedrockModels[0].price_per_token_stroops,
                 true,
@@ -397,7 +426,9 @@ export async function launchTestServer() {
       return json(state.bundles.get(streamId));
     }
     if (path.endsWith("/stop")) {
-      state.stopped.add(path.split("/").at(-2));
+      const id = path.split("/").at(-2);
+      state.stopped.add(id);
+      state.running.get(id)?.leave();
       return json({ ok: true });
     }
     if (path === "/api/mpp/channel/topup") {
@@ -406,21 +437,37 @@ export async function launchTestServer() {
         return json({ detail: "Channel not found in memory" }, 404);
       }
       const current = state.vouchers.filter((v) => v.channel_id === p.channel_id).at(-1);
+      // It counts what it delivered, signed for or not.
+      const last = [...state.receipts.values()].filter((r) => r.channel_id === p.channel_id).at(-1);
+      const delivered = Math.max(
+        current?.cumulative_amount_stroops ?? 0,
+        state.charges.get(last?.stream_id)?.streamed ?? 0,
+      );
       return json({
         ok: true,
         channel_id: p.channel_id,
         deposit_stroops: p.new_deposit_stroops,
-        remaining_stroops: p.new_deposit_stroops - (current?.cumulative_amount_stroops ?? 0),
+        remaining_stroops: p.new_deposit_stroops - delivered,
       });
     }
     if (path === "/api/mpp/lease/release")
-      return answer(res, () => vault.release(name, req, path, body));
+      return answer(res, async () => {
+        const released = await vault.release(name, req, path, body);
+        const reply = [...state.running.values()].find((r) => r.leaseId === p.lease_id);
+        if (!reply) return released;
+        reply.leave();
+        throw new Refusal(409, "lease_busy");
+      });
     if (path === "/api/mpp/receipt" && req.method === "POST") {
       state.receiptRequests.push(p.stream_id);
       if (state.receiptDown > 0) {
         state.receiptDown--;
         return json({ detail: "Try again later." }, 503);
       }
+      // Whoever asks has lost the reply, even if its connection still looks open.
+      const running = state.running.get(p.stream_id);
+      running?.leave();
+      await running?.closed;
       const receipt = state.receipts.get(p.stream_id);
       return receipt ? json(receipt) : json({ detail: "No receipt for this stream." }, 404);
     }
@@ -431,7 +478,7 @@ export async function launchTestServer() {
       return json({ detail: "Final voucher cumulative amount does not match the receipt" }, 400);
     const settle = () => {
       const paid = p.cumulative_amount_stroops === charge.full;
-      if (paid) state.owing.delete(charge.key);
+      if (paid) state.owing.delete(p.stream_id);
       state.settled.push({
         stream_id: p.stream_id,
         total: paid ? "full" : "streamed",
@@ -476,6 +523,8 @@ export async function launchTestServer() {
         }
         state.verifiedV2Vouchers++;
       }
+      const refused = refuseVoucher(p);
+      if (refused) return json({ detail: refused[1] }, refused[0]);
       if (settles) settle();
       state.vouchers.push(p);
       return json({
@@ -560,21 +609,54 @@ export async function launchTestServer() {
       });
     };
     if (state.strayDebt) return unpaid("fixture-elsewhere", 5000);
-    const owed = state.owing.get(p.client_ed25519_pk_hex);
+    const running = isRelay ? [...state.running.values()] : [];
+    // A copy of this request may still be running because the relay hasn't seen its buyer leave. The
+    // relay gives that a moment, then says it is busy.
+    const twin = running.find((r) =>
+      p.vault_lease ? r.leaseId === p.vault_lease.lease_id : r.channelId === p.channel_id,
+    );
+    if (twin) await Promise.race([twin.gone, delay(100)]);
+    for (const reply of running)
+      if (reply.left && reply.key === p.client_ed25519_pk_hex) await reply.closed;
+    const owed = [...state.owing.values()].find((o) => o.key === p.client_ed25519_pk_hex);
     if (owed) {
       // A lost final voucher arrives again as the prior one, and pays before totals are compared.
       const prior = p.prior_voucher;
-      const sameLease = !p.vault_lease || p.vault_lease.lease_id === owed.leaseId;
-      if (sameLease && prior?.cumulative_amount_stroops === owed.full) {
+      const { stream_id, channelId, leaseId } = owed;
+      if (
+        channelId === p.channel_id &&
+        leaseId === p.vault_lease?.lease_id &&
+        prior?.cumulative_amount_stroops === owed.full &&
+        (leaseId || !refuseVoucher({ ...prior, stream_id, channel_id: channelId }))
+      ) {
         const held = vault.state.leases.find((l) => l.lease_id === owed.leaseId);
         if (held && held.spent < owed.full) {
           held.spent = owed.full;
           held.tokens += owed.units;
           held.offered = 0;
         }
-        state.owing.delete(p.client_ed25519_pk_hex);
+        state.owing.delete(owed.stream_id);
       } else return unpaid(owed.stream_id, owed.amount);
     }
+
+    if (!p.vault_lease && !twin?.left && [...state.running.values()].includes(twin))
+      return json({ detail: "A turn is still streaming on this channel" }, 409);
+
+    // A gateway that has restarted knows a channel from the voucher that comes with the request.
+    const { cumulative_tokens: known = 0, voucher_seq = 0 } = p.prior_voucher ?? {};
+    const channel = p.vault_lease
+      ? undefined
+      : (state.channels.get(p.channel_id) ?? {
+          streams: [],
+          delivered: known,
+          signed: known,
+          seq: voucher_seq,
+        });
+    if (channel && p.expected_prior_channel_tokens !== channel.delivered)
+      return json(
+        { detail: "Channel total changed. Check the last receipt before continuing." },
+        409,
+      );
 
     let lease;
     if (p.vault_lease) {
@@ -605,6 +687,8 @@ export async function launchTestServer() {
     state.streams.push(p);
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
     const stream_id = state.reuse ?? "fixture-" + state.streams.length;
+    channel?.streams.push(stream_id);
+    if (channel) state.channels.set(p.channel_id, channel);
     const prior = lease ? 0 : p.expected_prior_channel_tokens;
     const meta = {
       ...effectiveModel,
@@ -642,7 +726,19 @@ export async function launchTestServer() {
       maxTokens,
       lease ? lease.limit : p.deposit_stroops / price - prior,
     );
-    if (lease) res.on("close", () => (lease.lease.busy = false));
+    const reply = runningReply(p.client_ed25519_pk_hex, p);
+    reply.cut = () => res.destroy();
+    const finish = () => {
+      state.running.delete(stream_id);
+      if (lease) lease.lease.busy = false;
+      reply.close();
+    };
+    if (chargesUsage) state.running.set(stream_id, reply);
+    res.on("close", chargesUsage ? reply.leave : finish);
+    if (state.loseAnswer) {
+      reply.leave();
+      res.destroy();
+    }
     const thinkTokens = state.thinking ? (state.thinking.match(/\S+\s*|\s+/g) ?? []) : [];
     const answerTokens = state.reply.match(/\S+\s*|\s+/g) ?? [];
     const streamItems = [
@@ -654,16 +750,20 @@ export async function launchTestServer() {
     const cut = state.cutLastPiece;
     state.cutLastPiece = false;
     for (const [index, { token_text, in_think }] of sending.entries()) {
+      if (chargesUsage && turn_tokens === state.pauseAfter) await reply.gone;
+      if (chargesUsage && reply.left) break;
       if (res.destroyed) return;
       if (state.stopped.has(stream_id)) break;
       if (turn_tokens === state.dropAfter) {
         await new Promise((r) => setTimeout(r, 50)); // Let the page receive what was sent.
+        finish();
         return res.destroy();
       }
       full_text += token_text;
       if (in_think) think_text += token_text;
       else answer_text += token_text;
       turn_tokens++;
+      if (channel) channel.delivered++;
       const cumulative_tokens = prior + turn_tokens;
       const billed = lease
         ? lease.bill(price)
@@ -682,8 +782,16 @@ export async function launchTestServer() {
       else emit("token", frame);
       if (state.delay) await delay(state.delay);
     }
+    const { left } = reply;
+    if (chargesUsage && left) {
+      if (!res.destroyed) res.write(": keepalive\n\n");
+      await state.closing;
+      // Nothing is due then. A stopped reply gets a receipt all the same, a dropped one doesn't.
+      if (state.outlasts && !state.stopped.has(stream_id)) return finish();
+    }
     while (state.inflate > turn_tokens) {
       turn_tokens++;
+      if (channel) channel.delivered++;
       lease?.bill(price);
     }
     if (state.rewrite) full_text = state.rewrite;
@@ -697,7 +805,7 @@ export async function launchTestServer() {
       turn_tokens,
       layer_hashes,
       tok_per_sec: 66.67,
-      stopped: state.stopped.has(stream_id),
+      stopped: chargesUsage ? left : state.stopped.has(stream_id),
       turn_amount_stroops: turn_tokens * price,
       ...(lease
         ? lease.totals()
@@ -731,8 +839,8 @@ export async function launchTestServer() {
       });
     }
     const cheats = state.cheat === "verified" ? !isRelay : state.cheat === "unasked" && isRelay;
-    // Only a reply the provider finished by itself is charged.
-    if (cheats || (chargesUsage && !receipt.stopped)) {
+    // Only a reply the provider finished by itself is charged, whether or not its buyer waited.
+    if (cheats || (chargesUsage && !(left && state.outlasts))) {
       // The lease's totals as this reply left them, whatever has run on it since.
       const billed = lease && { spent: lease.lease.spent, tokens: lease.lease.tokens };
       const charge = () =>
@@ -751,7 +859,7 @@ export async function launchTestServer() {
       state.rebills.set(stream_id, charge);
     }
     state.receipts.set(stream_id, receipt);
-    if (lease) lease.lease.busy = false;
+    finish();
     if (state.hold && held) {
       await state.hold;
       if (res.destroyed) return;
@@ -761,8 +869,27 @@ export async function launchTestServer() {
       await new Promise((r) => setTimeout(r, 50));
       return res.destroy();
     }
+    if (res.destroyed) return;
     emit("receipt", receipt);
     res.end();
+  }
+
+  /** Takes a channel's voucher, or tells why both real gateways would refuse it. */
+  function refuseVoucher(p) {
+    const channel = state.channels.get(p.channel_id);
+    if (!channel?.streams.includes(p.stream_id)) return [404, "Unknown stream_id"];
+    if (p.stream_id !== channel.streams.at(-1))
+      return [400, "Cannot submit voucher for a superseded stream_id"];
+    const owed = state.owing.get(p.stream_id);
+    const pays = p.cumulative_amount_stroops === owed?.full;
+    if (p.cumulative_tokens > channel.delivered + (pays ? owed.units : 0))
+      return [400, "Voucher exceeds delivered tokens"];
+    if (p.voucher_seq <= channel.seq) return [400, "Non-monotonic voucher_seq"];
+    if (p.cumulative_tokens < channel.signed)
+      return [400, "Cumulative tokens/amount must be non-decreasing"];
+    if (pays) channel.delivered = p.cumulative_tokens;
+    channel.signed = p.cumulative_tokens;
+    channel.seq = p.voucher_seq;
   }
 
   /** Puts a final charge on a finished reply, honest unless `state.cheat` says how not to be. */
@@ -817,18 +944,15 @@ export async function launchTestServer() {
         long_prompt_applied: honest.long,
       },
     });
-    if (state.cheat === "stopped") Object.assign(receipt, { stopped: true, finish_reason: "stop" });
     if (!units) return;
-    state.charges.set(receipt.stream_id, {
-      full,
-      streamed: streamedAmount,
+    state.charges.set(receipt.stream_id, { full, streamed: streamedAmount });
+    state.owing.set(receipt.stream_id, {
       key: p.client_ed25519_pk_hex,
-    });
-    state.owing.set(p.client_ed25519_pk_hex, {
       stream_id: receipt.stream_id,
       full,
       amount,
       units,
+      channelId: p.channel_id,
       leaseId: lease?.lease.lease_id,
     });
     if (lease) lease.lease.offered = full - streamedAmount;
