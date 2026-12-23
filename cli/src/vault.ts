@@ -86,13 +86,14 @@ import {
   VoucherIntegrityError,
   affordableReplyTokens,
   agreeUsageRates,
-  checkOwedReceipt,
-  isOpenCharge,
-  validatorForOpenCharge,
   inputReserve,
+  matchOwedReply,
+  readOpenCharges,
   replyBudget,
   voucherTotals,
+  withRequest,
   type OpenCharge,
+  type OpenCharges,
   type ValidatedReceiptResult,
   type InputReserve,
 } from "./stream_validator.js";
@@ -132,6 +133,11 @@ const FASTEST_LEDGER_MS = 4_000;
  * ones is the limit, so that a broken or hostile host cannot tie up the whole vault.
  */
 const MAX_WASTED_LEASES_PER_HOST = 3;
+/**
+ * How many retired leases to keep just for requests that got no answer. A new reply from their relay
+ * clears them, but a relay that stays silent adds one every 20 minutes or so.
+ */
+const MAX_UNANSWERED_LEASES = 50;
 const COORDINATOR_RETRY_PAUSE_MS = 2_000;
 const LEASE_BUSY_RETRY_PAUSE_MS = 1_000;
 
@@ -483,7 +489,7 @@ interface VaultVoucher {
   signatureHex: string;
 }
 
-export interface ActiveLeaseState {
+export interface ActiveLeaseState extends OpenCharges {
   readonly providerUrl: string;
   readonly provider: string;
   readonly tier: VaultLeaseTier;
@@ -502,9 +508,7 @@ export interface ActiveLeaseState {
   finalVoucher: VaultVoucher | null;
   freed: boolean;
   renewSuggested: boolean;
-  /** A reply on this lease whose final charge may still be owed, saved to check it later. */
-  openCharge?: OpenCharge | null;
-  /** What arrived of that reply. Not saved: replies are not written to disk. */
+  /** What arrived of the reply in `openCharge`. Not saved: replies are not written to disk. */
   arrived?: StreamTurnValidator;
 }
 
@@ -598,11 +602,12 @@ function serializeLease(lease: ActiveLeaseState, retired: boolean): PersistedVau
     retired,
     freed: lease.freed,
     ...(lease.openCharge ? { openCharge: lease.openCharge } : {}),
+    ...(lease.unanswered.length ? { unanswered: lease.unanswered } : {}),
   };
 }
 
 function deserializeLease(saved: PersistedVaultLease): ActiveLeaseState {
-  const { retired: _retired, finalVoucher: v, openCharge, ...rest } = saved;
+  const { retired: _retired, finalVoucher: v, ...rest } = saved;
   return {
     ...rest,
     leaseId: BigInt(saved.leaseId),
@@ -617,7 +622,7 @@ function deserializeLease(saved: PersistedVaultLease): ActiveLeaseState {
       cumulativeAmountStroops: BigInt(v.cumulativeAmountStroops),
     },
     renewSuggested: false,
-    openCharge: isOpenCharge(openCharge) ? openCharge : null,
+    ...readOpenCharges(saved),
   };
 }
 
@@ -833,7 +838,10 @@ export class MppVaultSession {
   private persist(): void {
     const ledger = this.ledgerSample?.sequence ?? 0;
     // A relay takes an owed voucher at any time, so a lease that may owe one stays.
-    this.retiredLeases = this.retiredLeases.filter((l) => ledger < l.unlockLedger || l.openCharge);
+    const unclear = this.retiredLeases.filter((l) => l.unanswered.length).slice(-MAX_UNANSWERED_LEASES);
+    this.retiredLeases = this.retiredLeases.filter(
+      (l) => ledger < l.unlockLedger || l.openCharge || unclear.includes(l),
+    );
     saveVaultCheckpoint({
       version: 1,
       ownerKey: this.ownerKey,
@@ -1215,6 +1223,8 @@ export class MppVaultSession {
       finalVoucher: null,
       freed: false,
       renewSuggested: false,
+      openCharge: null,
+      unanswered: [],
     };
     const previous = this.activeLeases.get(host.url);
     this.activeLeases.set(host.url, lease);
@@ -1515,6 +1525,7 @@ export class MppVaultSession {
       // caller who has left by now, or while closing.
       if (req.signal?.aborted) throw new Error("Request aborted before streaming started.");
       this.assertUsable();
+      const { unanswered } = lease;
       try {
         return await this.streamOnLease(route, lease, { ...terms, reserve, sentBytes }, maxTokens, req, callbacks);
       } catch (err) {
@@ -1527,7 +1538,11 @@ export class MppVaultSession {
           const streamId = err.unpaidStreamId ?? this.lastOpenCharge(host);
           if (!streamId || paidOwed.has(streamId)) throw err;
           paidOwed.add(streamId);
-          if (await this.payOwedCharge(host, streamId)) continue;
+          if (await this.payOwedCharge(host, streamId)) {
+            // The request itself did not run, unless that reply was its own. It may get another lease now.
+            this.keepUnanswered(lease, (asked) => unanswered.includes(asked));
+            continue;
+          }
           throw unpayableChargeError(
             err,
             "Nothing here can check that reply, so it cannot be paid: use another provider or wallet.",
@@ -1671,13 +1686,12 @@ export class MppVaultSession {
             priorAmountStroops: String(priorAmount),
           }
         : null;
-    // Saved now, as the relay may finish a reply of which nothing arrives here. One that is already
-    // open stays: the relay may be about to ask for it.
-    const unnamed = this.leasesOf(host).some((l) => l.openCharge) ? null : openCharge("", maxNewTokens);
+    // Saved now, as the relay may finish a reply of which nothing arrives here.
+    const asked = openCharge("", maxNewTokens);
 
     try {
-      if (unnamed) {
-        lease.openCharge = unnamed;
+      if (asked) {
+        lease.unanswered = withRequest(lease.unanswered, asked);
         this.persist();
       }
       const { receipt, streamError, recovered } = await streamWithReceiptRecovery(
@@ -1713,8 +1727,7 @@ export class MppVaultSession {
           onMeta: (meta) => {
             state.streamId = meta.stream_id;
             state.replyLimit = meta.max_new_tokens;
-            // A relay starts no reply to a key that owes it, so nothing saved for it is owed now.
-            this.forgetCharges(host);
+            this.forgetSettled(lease);
             if (usageRates) {
               lease.openCharge = openCharge(meta.stream_id, Math.min(meta.max_new_tokens ?? maxNewTokens, maxNewTokens));
               lease.arrived = validator;
@@ -1817,7 +1830,7 @@ export class MppVaultSession {
       clearTimeout(voucherDrain);
 
       const cause = state.integrityError ?? err;
-      if (unnamed && lease.openCharge === unnamed && refusedOutright(cause)) this.forgetCharge(lease);
+      if (asked && refusedOutright(cause)) this.keepUnanswered(lease, (other) => other !== asked);
       if (cause instanceof VoucherIntegrityError) {
         // What this reply owes is not to be trusted later either.
         this.forgetCharge(lease);
@@ -1925,13 +1938,28 @@ export class MppVaultSession {
 
   private forgetCharge(lease: ActiveLeaseState): void {
     lease.arrived = undefined;
-    if (!lease.openCharge) return;
+    if (!lease.openCharge && !lease.unanswered.length) return;
     lease.openCharge = null;
+    lease.unanswered = [];
     this.persistBestEffort();
   }
 
-  private forgetCharges(host: VaultHost): void {
-    for (const lease of this.leasesOf(host)) this.forgetCharge(lease);
+  /**
+   * A lease runs one reply at a time, and a relay starts none for a key that owes it. So once one
+   * starts on `lease`, nothing saved there is owed. A reply on another lease may still be running and
+   * be billed later, unless that lease is over.
+   */
+  private forgetSettled(lease: ActiveLeaseState): void {
+    const ledger = this.ledgerSample?.sequence ?? 0;
+    for (const other of [lease, ...this.retiredLeases]) {
+      const isOver = other.providerUrl === lease.providerUrl && ledger >= other.unlockLedger;
+      if (other === lease || isOver) this.forgetCharge(other);
+    }
+  }
+
+  private keepUnanswered(lease: ActiveLeaseState, keep: (asked: OpenCharge) => boolean): void {
+    lease.unanswered = lease.unanswered.filter(keep);
+    this.persistBestEffort();
   }
 
   private leasesOf(host: VaultHost): ActiveLeaseState[] {
@@ -1967,43 +1995,40 @@ export class MppVaultSession {
    */
   private async payOwedCharge(host: VaultHost, streamId: string): Promise<boolean> {
     const leases = this.leasesOf(host);
-    const lease =
-      leases.find((l) => l.openCharge?.streamId === streamId) ?? leases.find((l) => l.openCharge?.streamId === "");
-    if (!lease?.openCharge) return false;
-    const saved = lease.openCharge;
-    if (saved.signed) {
-      await postMppVoucher(host.url, this.voucherPayload(lease, streamId, lease.finalVoucher!));
+    const named = leases.find((l) => l.openCharge?.streamId === streamId);
+    if (named?.openCharge?.signed) {
+      await postMppVoucher(host.url, this.voucherPayload(named, streamId, named.finalVoucher!));
       this.log(`[charge] Sent the voucher for reply ${streamId} to ${host.url} again.`);
-      this.forgetCharge(lease);
+      this.forgetCharge(named);
       return true;
     }
+    if (!named && !leases.some((l) => l.unanswered.length)) return false;
     const receipt = await fetchMppReceipt(host.url, streamId);
     if (!receipt?.final_charge) return false;
-    // Nothing had named that request's reply, so this may be one that another lease paid for.
-    if (!saved.streamId && receipt.lease_id !== Number(lease.leaseId)) return false;
-    const open = (lease.openCharge = { ...saved, streamId });
-    const validator =
-      lease.arrived ??
-      validatorForOpenCharge(open, {
-        depositStroops: lease.capStroops,
-        modelSlot: lease.modelSlot,
-        weightsRoot: host.info.weights_root,
-        isUnverifiedRelay: host.tier === 1,
-      });
-    const checked = checkOwedReceipt(validator, receipt, open);
-    // A later reply on the lease would mean that this one was settled already.
-    const reason =
-      typeof checked === "string"
-        ? checked
-        : lease.spentStroops > voucherTotals(checked).cumAmount
-          ? "the lease has moved past it"
-          : null;
-    if (typeof checked === "string" || reason) {
+    // No id is saved for it, so it may have run on any lease, even one of another vault.
+    const lease =
+      named ??
+      leases.find((l) => receipt.vault_id === Number(this.vaultId) && receipt.lease_id === Number(l.leaseId));
+    if (!lease) return false;
+    const owed = matchOwedReply(receipt, streamId, named?.openCharge ? [named.openCharge] : lease.unanswered, {
+      depositStroops: lease.capStroops,
+      modelSlot: lease.modelSlot,
+      weightsRoot: host.info.weights_root,
+      isUnverifiedRelay: host.tier === 1,
+      spentStroops: lease.spentStroops,
+      arrived: named?.arrived,
+    });
+    if (!owed) return false;
+    const { open, checked } = owed;
+    if (typeof checked === "string") {
       this.forgetCharge(lease);
-      host.blockedReason = `its receipt for reply ${streamId} cannot be paid: ${reason}`;
+      host.blockedReason = `its receipt for reply ${streamId} cannot be paid: ${checked}`;
       this.retireLease(lease);
       throw new VaultError("vault_host_blocked", `Nothing was signed, and ${host.url} is not paid again in this session: ${host.blockedReason}`);
     }
+    lease.openCharge = open;
+    lease.unanswered = [];
+    lease.arrived = named?.arrived;
     await this.payReply(host, lease, receipt, checked);
     const charge = checked.finalCharge!;
     if (!charge.pay) {

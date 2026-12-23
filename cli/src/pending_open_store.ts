@@ -200,6 +200,8 @@ export interface PersistedChannelCheckpoint {
   highestSignedTokens?: string;
   /** A reply whose final charge may still be owed. */
   openCharge?: OpenCharge | null;
+  /** Requests that got no answer, one of which may be owed as well. */
+  unanswered?: OpenCharge[];
   updatedAtMs: number;
 }
 
@@ -1555,6 +1557,8 @@ export interface PersistedVaultLease {
   freed: boolean;
   /** A reply on this lease whose final charge may still be owed. */
   openCharge?: OpenCharge | null;
+  /** Requests on this lease that got no answer, one of which may be owed as well. */
+  unanswered?: OpenCharge[];
 }
 
 export interface PersistedVaultCheckpoint {

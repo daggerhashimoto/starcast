@@ -62,8 +62,10 @@ import {
   claimLiveChannel,
   claimSavedWallet,
   isChannelLeaseLost,
+  listVaultCheckpoints,
   loadChannelCheckpoint,
   saveChannelCheckpoint,
+  saveVaultCheckpoint,
   recordOwnedPendingOpen,
   resolveChannelLeaseDir,
   resolveChannelStateDir,
@@ -101,8 +103,9 @@ import {
   usageRatesProblem,
   voucherTotals,
   type FinalChargeVerdict,
+  type OpenCharge,
 } from "./stream_validator.js";
-import { MppVaultSession, VaultError, type VaultSessionOptions } from "./vault.js";
+import { MppVaultSession, VaultError, type ActiveLeaseState, type VaultSessionOptions } from "./vault.js";
 import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
 import {
   VOUCHER_DOMAIN_TAG,
@@ -15175,6 +15178,10 @@ function testFinalChargeValidator(stopped: boolean): void {
   declined(/malformed/, (r) => delete r.final_charge.usage);
   declined(/malformed/, (r) => (r.final_charge = 7));
 
+  // A relay's root changes with its model list, its slot does not.
+  assert.ok(run((r) => (r.weights_root = "cd".repeat(32))).finalCharge?.pay);
+  assert.throws(() => run((r) => (r.model_slot = 4)), /not the verified model/);
+
   // Fewer units than are owed, or none, are paid as asked.
   const less = run((r) => addUnits(r, -3001));
   assert.ok(less.finalCharge?.pay);
@@ -15233,7 +15240,10 @@ interface TapRequest {
  * A relay reached through a man in the middle, which records what the client sends and can change
  * what it gets back.
  */
-async function startRelayTap(target: string) {
+async function startRelayTap(
+  target: string,
+  restart: (env: Record<string, string>) => Promise<void> = async () => {},
+) {
   const state = {
     info: null as ((info: any) => void) | null,
     receipt: null as ((receipt: any) => void) | null,
@@ -15248,6 +15258,13 @@ async function startRelayTap(target: string) {
     swallow: false,
     /** Send the next request to the relay twice, and pass on only the second answer. */
     resend: false,
+    /** As `resend`, but the second copy goes out while the first one is being answered. */
+    resendEarly: false,
+    /**
+     * Lose the next request before it reaches the relay, or all of its reply. The relay doesn't see
+     * that the connection for a reply broke until `reveal`.
+     */
+    lose: null as "request" | "reply" | null,
     noReceiptLookup: false,
     /** Say that the channel's last reply is still being streamed. */
     staysActive: false,
@@ -15256,7 +15273,9 @@ async function startRelayTap(target: string) {
     /** Fail this many final vouchers before they reach the relay. */
     loseVouchers: 0,
     refuseStream: null as { status: number; json: unknown; once?: boolean } | null,
+    refuseRelease: false,
   };
+  const unseen: AbortController[] = [];
   const requests: TapRequest[] = [];
   const receipts: any[] = [];
   const metas: any[] = [];
@@ -15278,6 +15297,7 @@ async function startRelayTap(target: string) {
       return answer(status, json);
     }
     if (record.path === "/api/mpp/receipt" && state.noReceiptLookup) return answer(404, { detail: "none" });
+    if (record.path === "/api/mpp/lease/release" && state.refuseRelease) return answer(502, { detail: "Bad gateway" });
     if (record.path === "/api/mpp/voucher" && state.loseVouchers > 0 && !/^0{64}$/.test(record.body.trace_root_hex)) {
       state.loseVouchers -= 1;
       return void req.socket.destroy();
@@ -15288,8 +15308,21 @@ async function startRelayTap(target: string) {
     record.headers = headers;
     const gone = new AbortController();
     res.on("close", () => gone.abort());
-    const forward = () =>
-      fetch(`${target}${record.path}`, { method: req.method, headers, signal: gone.signal, ...(raw ? { body: raw } : {}) });
+    const forward = ({ signal } = gone) =>
+      fetch(`${target}${record.path}`, { method: req.method, headers, signal, ...(raw ? { body: raw } : {}) });
+    if (paid && (state.lose || state.resendEarly)) {
+      const { lose } = state;
+      Object.assign(state, { lose: null, resendEarly: false });
+      if (lose !== "request") {
+        const connection = new AbortController();
+        const reply = await forward(connection);
+        record.status = reply.status;
+        metas.push({ stream_id: reply.headers.get("x-mpp-stream-id") });
+        reply.text().catch(() => undefined);
+        unseen.push(connection);
+      }
+      if (lose) return void req.socket.destroy();
+    }
     if (paid && state.resend) {
       state.resend = false;
       const frame = (await (await forward()).text()).split("\n\n").find((f) => f.startsWith("event: receipt"))!;
@@ -15357,7 +15390,12 @@ async function startRelayTap(target: string) {
   const to = (wanted: string) => requests.filter((r) => r.path === wanted);
   return {
     url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
+    target,
     state,
+    /** Start the relay again with other settings. It has forgotten every channel, lease and reply. */
+    restart,
+    /** Let the relay see that connections broke. */
+    reveal: () => unseen.splice(0).forEach((connection) => connection.abort()),
     receipts,
     metas,
     to,
@@ -15377,13 +15415,14 @@ type RelayTap = Awaited<ReturnType<typeof startRelayTap>>;
 async function withChargingRelay(
   env: Record<string, string>,
   test: (tap: RelayTap) => Promise<void>,
+  app = "bedrock_relay_server",
 ): Promise<void> {
   const port = await getFreePort();
   const url = `http://127.0.0.1:${port}`;
   const inherited = Object.entries(process.env).filter(([k]) => !/^(MPP|VAULT|STARCAST)_/.test(k));
-  const relay = spawn(
+  const start = (more: Record<string, string> = {}) => spawn(
     findPython(),
-    ["-m", "uvicorn", "bedrock_relay_server:app", "--host", "127.0.0.1", "--port", String(port)],
+    ["-m", "uvicorn", `${app}:app`, "--host", "127.0.0.1", "--port", String(port)],
     {
       cwd: ML_DIR,
       env: {
@@ -15397,20 +15436,36 @@ async function withChargingRelay(
         STARCAST_DIRECT_PROVIDERS: "openai,deepseek",
         OPENAI_API_KEY: "sk-test-openai",
         DEEPSEEK_API_KEY: "sk-test-deepseek",
+        // Mock mode asks no provider. If it ever did, the request would stay on this computer.
+        OPENAI_BASE_URL: "http://127.0.0.1:9/v1",
+        DEEPSEEK_BASE_URL: "http://127.0.0.1:9/v1",
+        XAI_BASE_URL: "http://127.0.0.1:9/v1",
         STARCAST_STATE_DIR: process.env.STARCAST_STATE_DIR ?? "",
         ...env,
+        ...more,
       },
       stdio: ["ignore", "ignore", "pipe"],
     },
   );
-  let stderr = "";
-  relay.stderr!.on("data", (d) => (stderr = (stderr + String(d)).slice(-4_000)));
-  let tap: RelayTap | null = null;
-  try {
+  let relay = start();
+  const ready = async () => {
+    let stderr = "";
+    relay.stderr!.on("data", (d) => (stderr = (stderr + String(d)).slice(-4_000)));
     await waitForServer(url).catch((err) => {
       throw new Error(`${String(err)}\n${stderr}`);
     });
-    tap = await startRelayTap(url);
+  };
+  const restart = async (more: Record<string, string>) => {
+    const ended = new Promise((resolve) => relay.once("exit", resolve));
+    relay.kill();
+    await ended;
+    relay = start(more);
+    await ready();
+  };
+  let tap: RelayTap | null = null;
+  try {
+    await ready();
+    tap = await startRelayTap(url, restart);
     await test(tap);
   } finally {
     await tap?.close();
@@ -16336,8 +16391,7 @@ async function testChargeOwedForLostReply(): Promise<void> {
     // A request that was refused outright started nothing, so nothing stays saved for it.
     tap.state.refuseStream = { status: 429, json: { detail: "busy" } };
     await assert.rejects(session.runTurn(vaultChat(22)));
-    const leases = (session as unknown as { activeLeases: Map<string, { openCharge?: unknown }> }).activeLeases;
-    assert.equal(leases.get(tap.url)!.openCharge, null);
+    assert.deepEqual(leasesIn(session).activeLeases.get(tap.url)!.unanswered, []);
   });
 }
 
@@ -16590,6 +16644,388 @@ async function testReleaseWaitsForBill(): Promise<void> {
   });
 }
 
+/** Its input alone costs more than the numbers of a short message allow. */
+const longChat = () =>
+  chargeChat({ model: CHARGE_MODEL, maxTokens: 22, messages: [{ role: "user", content: "word ".repeat(2_500) }] });
+
+/** A short and a long message get no answer. The relay ran only the long one, and this is its bill. */
+async function loseTwo(tap: RelayTap, session: ChargedSession, longOneFirst = false): Promise<any> {
+  for (const ran of [longOneFirst, !longOneFirst]) {
+    if (ran) tap.state.swallow = true;
+    else tap.state.lose = "request";
+    await assert.rejects(session.runTurn(ran ? longChat() : vaultChat(22)));
+  }
+  return tap.receipts.at(-1);
+}
+
+/** The next request is refused over `bill`. That is paid in full, and the request then gets its answer. */
+async function paysWithNext(tap: RelayTap, session: ChargedSession, bill: any): Promise<void> {
+  const reply = await session.runTurn(vaultChat(2));
+  assert.ok(reply.finalCharge?.pay);
+  assert.deepEqual(tap.streams().slice(-2).map((r) => r.status), [402, 200]);
+  assert.deepEqual(signedTotals(tap).slice(-2), [
+    [bill.cumulative_amount_stroops, 200],
+    [reply.receipt.cumulative_amount_stroops, 200],
+  ]);
+  assert.equal(tap.finalVouchers().at(-2)!.body.stream_id, bill.stream_id);
+}
+
+/** Of several requests that got no answer the relay may have run any, so the numbers of each are kept. */
+async function testChargeOwedForOneOfTwo(): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    await session.runTurn(vaultChat(2));
+    await paysWithNext(tap, session, await loseTwo(tap, session));
+    await paysWithNext(tap, session, await loseTwo(tap, session, true));
+  });
+}
+
+/** The next request is refused over a bill that is wrong. The relay is told why, and gets no other request. */
+async function isBlockedBy(tap: RelayTap, session: ChargedSession, reason: RegExp): Promise<void> {
+  await assert.rejects(session.runTurn(vaultChat(2)), reason);
+  const sent = tap.streams().length;
+  await assert.rejects(session.runTurn(vaultChat(2)), /not paid again in this session/);
+  assert.equal(tap.streams().length, sent);
+}
+
+/** Every request that may have run is saved, so a bill that fits none of them is wrong. */
+async function testChargeThatFitsNoRequest(): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    await session.runTurn(vaultChat(2));
+    await loseTwo(tap, session);
+    tap.state.lookup = inflateCharge(5);
+    await isBlockedBy(tap, session, /Nothing was signed.*cannot be paid: it bills more input tokens/);
+    assert.equal(tap.finalVouchers().length, 1);
+  });
+}
+
+/** The request that is refused over a bill is saved as well. That is no excuse for a wrong one. */
+async function testWrongChargeForLostRequest(): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    tap.state.swallow = true;
+    await assert.rejects(session.runTurn(longChat()));
+    tap.state.lookup = inflatePieces(5);
+    await isBlockedBy(tap, session, /cannot be paid: .*more pieces than the reply limit/);
+    assert.equal(tap.finalVouchers().length, 0);
+  });
+}
+
+/** A receipt for another channel, lease or vault says nothing about the requests here. */
+async function testChargeForAnotherPayer(): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    await session.runTurn(vaultChat(2));
+    const bill = await loseTwo(tap, session);
+    for (const field of ["channel_id", "vault_id", "lease_id"].filter((f) => bill[f] != null)) {
+      tap.state.lookup = (receipt) => (receipt[field] += 1);
+      await assert.rejects(session.runTurn(vaultChat(2)), /cannot be paid: use another provider or wallet/);
+    }
+    assert.equal(tap.finalVouchers().length, 1);
+    tap.state.lookup = null;
+    await paysWithNext(tap, session, bill);
+  });
+}
+
+/** The relay names a declined reply again, as its charge stays unpaid. It is never signed for twice. */
+async function testDeclinedChargeAfterRestart(): Promise<void> {
+  const signsOnce = async (tap: RelayTap, session: ChargedSession, restart: () => Promise<ChargedSession>) => {
+    tap.state.receipt = inflateCharge(5);
+    assert.equal((await session.runTurn(vaultChat(22))).finalCharge?.pay, false);
+    tap.state.receipt = null;
+    session = await restart();
+    await assert.rejects(session.runTurn(vaultChat(22)), /streamed totals differ|Nothing here can check that reply/);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 402]);
+    assert.equal(tap.finalVouchers().length, 1);
+  };
+  await withSavedChannel(async (tap, open) => {
+    const session = await open();
+    await signsOnce(tap, session, () => {
+      stopProcess(session);
+      return open(BigInt(session.getStatusSnapshot().channel_id!));
+    });
+  });
+  await withChargingVaultRelay({}, async ({ open }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    await signsOnce(tap, session, async () => {
+      await session.close();
+      return open({ providerUrls: [tap.url] });
+    });
+  });
+}
+
+/** A lost request that ran on another saved channel can be paid from there, so the error names it. */
+async function testLostRequestOnAnotherChannel(): Promise<void> {
+  await withSavedChannel(async (tap, open) => {
+    const session = await open();
+    const { channelOwnerKey } = session as unknown as { channelOwnerKey: (id: bigint) => string };
+    const keyOf = channelOwnerKey.bind(session);
+    const id = BigInt(session.getStatusSnapshot().channel_id!);
+    tap.state.swallow = true;
+    await assert.rejects(session.runTurn(longChat()));
+    saveChannelCheckpoint({
+      ...loadChannelCheckpoint(keyOf(id))!,
+      channelId: String(id + 1n),
+      channelOwnerKey: keyOf(id + 1n),
+    });
+    tap.state.lookup = (receipt) => (receipt.channel_id = Number(id + 1n));
+    await assert.rejects(session.runTurn(vaultChat(2)), new RegExp(`--resume-channel ${id + 1n} to check and pay it`));
+    assert.equal(tap.finalVouchers().length, 0);
+  });
+}
+
+/** Rewrite what the leases or channels saved in `dir` may owe. */
+const editUnanswered = (change: (owed: { openCharge?: any; unanswered?: any[] }) => void) => (dir: string) => {
+  for (const name of fs.readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+    for (const owed of saved.leases ?? [saved]) if (owed.unanswered) change(owed);
+    fs.writeFileSync(path.join(dir, name), JSON.stringify(saved));
+  }
+};
+
+/** What is saved for lost requests outlasts the process, also as an older version or a bad disk left it. */
+async function testLostRequestsOutlastRestart(): Promise<void> {
+  /** `restart` gives a session that knows only what is on disk, after `edit` has changed the files there. */
+  const outlasts = async (
+    tap: RelayTap,
+    session: ChargedSession,
+    restart: (edit?: (dir: string) => void) => Promise<ChargedSession>,
+  ) => {
+    await session.runTurn(vaultChat(2));
+    let bill = await loseTwo(tap, session);
+    session = await restart();
+    await paysWithNext(tap, session, bill);
+
+    tap.state.swallow = true;
+    await assert.rejects(session.runTurn(longChat()));
+    bill = tap.receipts.at(-1);
+    session = await restart(
+      editUnanswered((owed) => {
+        owed.openCharge = owed.unanswered!.pop();
+        delete owed.unanswered;
+      }),
+    );
+    await paysWithNext(tap, session, bill);
+
+    bill = await loseTwo(tap, session);
+    session = await restart(
+      editUnanswered(({ unanswered }) => unanswered!.unshift(null, "x", { ...unanswered![0], priorTokens: "-1" })),
+    );
+    await paysWithNext(tap, session, bill);
+  };
+  await withSavedChannel(async (tap, open) => {
+    let session = await open();
+    const id = BigInt(session.getStatusSnapshot().channel_id!);
+    await outlasts(tap, session, async (edit) => {
+      stopProcess(session);
+      edit?.(resolveChannelStateDir());
+      session = await open(id);
+      // How much of the lost reply was delivered is for the user to accept.
+      await session.reconcileUsage(tap.receipts.at(-1).final_charge.streamed_cumulative_tokens);
+      return session;
+    });
+  });
+  await withChargingVaultRelay({}, async ({ open }, tap) => {
+    let session = await open({ providerUrls: [tap.url] });
+    await outlasts(tap, session, async (edit) => {
+      await session.close();
+      edit?.(resolveVaultStateDir());
+      return (session = await open({ providerUrls: [tap.url] }));
+    });
+  });
+}
+
+/** The relay is busy with a request's first copy, so it refuses the second one. The first is billed. */
+async function testChargeOwedForFirstCopy(): Promise<void> {
+  await onChannelAndLease(SLOW_RELAY, async (tap, session) => {
+    await session.runTurn(vaultChat(2));
+    tap.state.resendEarly = true;
+    // A vault takes another lease and goes on. A channel has only itself.
+    let turn = session.runTurn(vaultChat(22));
+    if (session instanceof MppChannelSession) {
+      await assert.rejects(turn, /still streaming on this channel/);
+      const { final_charge: charge }: any = await fetchMppReceipt(tap.url, tap.metas[1].stream_id);
+      await session.reconcileUsage(charge.streamed_cumulative_tokens);
+      turn = session.runTurn(vaultChat(2));
+    }
+    assert.ok((await turn).finalCharge?.pay);
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 409, 402, 200]);
+    const bill: any = await fetchMppReceipt(tap.url, tap.metas[1].stream_id);
+    assert.deepEqual(signedTotals(tap)[1], [bill.cumulative_amount_stroops, 200]);
+  });
+}
+
+/** A relay need not bill a reply that broke off. That must not hide the next one, which it does bill. */
+async function testChargeOwedAfterUnbilledReply(): Promise<void> {
+  // This one gives a reply up as soon as its buyer leaves.
+  await onChannelAndLease({ MPP_STOP_WAIT_SEC: "0.01", MPP_MOCK_TOKEN_DELAY_MS: "20" }, async (tap, session) => {
+    loseAfter(tap, 2, "leave");
+    await assert.rejects(withShortWaits(() => session.runTurn(vaultChat(22))));
+    loseAfter(tap, null);
+    tap.state.swallow = true;
+    await assert.rejects(session.runTurn(longChat()));
+    await paysWithNext(tap, session, tap.receipts.at(-1));
+  });
+}
+
+const leasesIn = (session: MppVaultSession) =>
+  session as unknown as { activeLeases: Map<string, ActiveLeaseState>; retiredLeases: ActiveLeaseState[] };
+
+/** Slow enough that a reply of 22 pieces outlasts another request of two. */
+const SLOWER_RELAY = { MPP_MOCK_TOKEN_DELAY_MS: "300" };
+
+/** A new reply on one lease settles nothing on another, where an earlier one may still be running. */
+async function testChargeOwedOnBusyLease(): Promise<void> {
+  await withChargingVaultRelay(SLOWER_RELAY, async ({ open }, tap) => {
+    const session = await open({ providerUrls: [tap.url] });
+    const leases = leasesIn(session);
+    // The connection breaks, and the relay goes on. So the lease is busy, and it can't be given back.
+    tap.state.lose = "reply";
+    tap.state.refuseRelease = true;
+    await assert.rejects(session.runTurn(longChat()));
+    const second = await session.runTurn(vaultChat(2));
+    assert.deepEqual(tap.streams().map((r) => r.status), [200, 409, 200]);
+    tap.reveal();
+    const bill = await billOf(tap, 0);
+    assert.notEqual(bill.lease_id, Number(second.lease.leaseId));
+
+    // The next request is refused over that bill on the second lease, and then runs on a third one.
+    tap.state.lookup = () => (leases.activeLeases.get(tap.url)!.renewSuggested = true);
+    await paysWithNext(tap, session, bill);
+    assert.equal(tap.finalVouchers().at(-2)!.body.lease_id, bill.lease_id);
+    assert.equal(leases.retiredLeases.length, 2);
+    for (const lease of [...leases.activeLeases.values(), ...leases.retiredLeases]) {
+      assert.deepEqual([lease.openCharge, lease.unanswered], [null, []]);
+    }
+  });
+}
+
+/** Two addresses of one relay are two hosts here, so their replies run at the same time. */
+async function testChargeOwedBesideAnotherHost(): Promise<void> {
+  await withChargingVaultRelay(SLOWER_RELAY, async ({ open }, tap) => {
+    const other = await startRelayTap(tap.target);
+    const only = (id: string) => (info: any) => (info.models = info.models.filter((m: any) => m.id === id));
+    tap.state.info = only(CHARGE_MODEL);
+    other.state.info = only("deepseek-flash");
+    try {
+      const session = await open({ providerUrls: [tap.url, other.url] });
+      let began = () => {};
+      const running = new Promise<void>((resolve) => (began = resolve));
+      const broken = assert.rejects(session.runTurn(vaultChat(22), { onToken: () => began() }));
+      await running;
+      await session.runTurn({ ...vaultChat(2), model: "deepseek-flash" });
+      assert.deepEqual([...tap.streams(), ...other.streams()].map((r) => r.status), [200, 200]);
+      tap.state.noReceiptLookup = true;
+      loseAfter(tap, 0, "leave");
+      await broken;
+      loseAfter(tap, null);
+      tap.state.noReceiptLookup = false;
+      await paysWithNext(tap, session, await billOf(tap, 0));
+    } finally {
+      await other.close();
+    }
+  });
+}
+
+/** What is saved for lost requests is bounded, and goes once the relay can't bill them any more. */
+async function testLostRequestsDontPileUp(): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    const payer = () => (session instanceof MppVaultSession ? leasesIn(session).activeLeases.get(tap.url)! : session);
+    const saved = () => (payer() as unknown as { unanswered: OpenCharge[] }).unanswered;
+    await session.runTurn(vaultChat(2));
+    for (let tries = 0; tries < 3; tries += 1) {
+      tap.state.lose = "request";
+      await assert.rejects(session.runTurn(vaultChat(22)));
+    }
+    const [first] = saved();
+    assert.deepEqual([saved().length, first.replyLimit], [1, 22]);
+    // A request that was refused, or never left, started nothing. It says nothing about the one before.
+    tap.state.refuseStream = { status: 429, json: { detail: "busy" }, once: true };
+    await assert.rejects(session.runTurn(vaultChat(8)));
+    assert.deepEqual(saved(), [first]);
+    const { fetch: send } = globalThis;
+    globalThis.fetch = async (url, init) => {
+      if (!String(url).endsWith("/api/mpp/stream")) return send(url, init);
+      throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    };
+    await assert.rejects(session.runTurn(vaultChat(9)), /fetch failed/).finally(() => (globalThis.fetch = send));
+    assert.deepEqual(saved(), [first]);
+    await session.runTurn(vaultChat(2));
+    assert.deepEqual(saved(), []);
+  });
+  await withChargingVaultRelay({}, async ({ open, chain }, tap) => {
+    const start = () => open({ providerUrls: [tap.url] });
+    let session = await start();
+    const { ownerKey } = session as unknown as { ownerKey: string };
+    const retired = () => leasesIn(session).retiredLeases.map((l) => Number(l.leaseId));
+    tap.state.lose = "request";
+    await assert.rejects(session.runTurn(vaultChat(22)));
+    const lease = leasesIn(session).activeLeases.get(tap.url)!;
+    lease.renewSuggested = true;
+    await session.runTurn(vaultChat(2));
+    assert.deepEqual([retired(), lease.unanswered.length], [[Number(lease.leaseId)], 1]);
+
+    // Once that lease is over, the relay's next reply shows that nothing is owed on it.
+    await session.close();
+    const saved = listVaultCheckpoints(ownerKey)[0].leases.find((l) => l.leaseId === String(lease.leaseId))!;
+    chain.ledger = lease.unlockLedger;
+    session = await start();
+    await session.runTurn(vaultChat(2));
+    assert.deepEqual(retired(), []);
+
+    // A relay that never replies again shows nothing, so the oldest of its leases go.
+    await session.close();
+    const [state] = listVaultCheckpoints(ownerKey);
+    for (let id = 1_001; id <= 1_060; id += 1) {
+      state.leases.push({ ...saved, providerUrl: "http://127.0.0.1:9", leaseId: String(id) });
+    }
+    saveVaultCheckpoint(state);
+    session = await start();
+    await session.runTurn(vaultChat(2));
+    assert.deepEqual(retired(), Array.from({ length: 50 }, (_, i) => 1_011 + i));
+  });
+}
+
+/** A relay that starts again with one more provider has another root. A running client pays it as before. */
+async function testRelayAddsModels(isLost: boolean): Promise<void> {
+  await onChannelAndLease({}, async (tap, session) => {
+    const root = async () => (await fetchMppInfo(tap.url)).weights_root;
+    await session.runTurn(vaultChat(22));
+    const before = await root();
+    await tap.restart({ STARCAST_DIRECT_PROVIDERS: "openai,deepseek,xai", XAI_API_KEY: "sk-test-xai" });
+    assert.notEqual(await root(), before);
+    if (isLost) {
+      loseAfter(tap, 2, "leave");
+      tap.state.noReceiptLookup = true;
+      await assert.rejects(session.runTurn(vaultChat(22)));
+      loseAfter(tap, null);
+      tap.state.noReceiptLookup = false;
+      await paysWithNext(tap, session, await fetchMppReceipt(tap.url, tap.metas.at(-1).stream_id));
+    }
+    const reply = await session.runTurn(vaultChat(22));
+    assert.ok(reply.finalCharge?.pay);
+    assert.deepEqual(signedTotals(tap).at(-1), [reply.receipt.cumulative_amount_stroops, 200]);
+    await session.runTurn(vaultChat(2));
+    assert.deepEqual(tap.streams().map((r) => r.status), isLost ? [200, 200, 402, 200, 200, 200] : [200, 200, 200]);
+  });
+}
+
+/** A verified host's root is its model. A receipt for another one gets nothing. */
+async function testVerifiedRootMustMatch(): Promise<void> {
+  const refuses = async (tap: RelayTap, session: ChargedSession) => {
+    tap.state.receipt = (receipt) => (receipt.weights_root = "cd".repeat(32));
+    await assert.rejects(session.runTurn(vaultPrompt()), /not the verified model/);
+    assert.equal(tap.receipts.length, 1);
+    assert.equal(tap.finalVouchers().length, 0);
+  };
+  await withChargingRelay(
+    {},
+    async (tap) => refuses(tap, (await openCharged(tap, { defaultModel: undefined })).session),
+    "colab_qwen30b_vllm_server",
+  );
+  await withVaultWorld(async ({ tierA, open }) => {
+    const tap = await startRelayTap(tierA.url);
+    await refuses(tap, await open({ providerUrls: [tap.url] })).finally(tap.close);
+  });
+}
+
 /** Run `test` against a proxy that pays from a channel, and against one that pays from a vault. */
 async function withChargingProxies(
   env: Record<string, string>,
@@ -16689,6 +17125,21 @@ async function testFinalChargeSuite(): Promise<void> {
     ["a dropped reply pays its charge at once, or with the next request", testDroppedReplyIsPaid],
     ["vault: a lease whose reply is still being billed is given back afterwards", testReleaseWaitsForBill],
     ["the proxy reports a reply that broke off, and quitting pays a stopped one", testProxyReplyCutShort],
+    ["of two requests that got no answer, the one that ran is paid", testChargeOwedForOneOfTwo],
+    ["a bill that fits none of two lost requests is not paid, and blocks its relay", testChargeThatFitsNoRequest],
+    ["a wrong bill for a lost request blocks its relay when a different one follows", testWrongChargeForLostRequest],
+    ["a bill for another channel, lease or vault is not paid, and blocks nobody", testChargeForAnotherPayer],
+    ["a declined charge is not signed for again after a restart", testDeclinedChargeAfterRestart],
+    ["channel: a lost request that ran on another channel names it", testLostRequestOnAnotherChannel],
+    ["lost requests are still paid after a restart, also from an older state file", testLostRequestsOutlastRestart],
+    ["a request refused because its first copy is running pays that copy", testChargeOwedForFirstCopy],
+    ["a reply that is never billed does not hide the next one", testChargeOwedAfterUnbilledReply],
+    ["vault: a reply on a new lease leaves what a busy one may owe", testChargeOwedOnBusyLease],
+    ["vault: a reply from another host leaves what this one may owe", testChargeOwedBesideAnotherHost],
+    ["lost requests are saved once each, and not for longer than they can be billed", testLostRequestsDontPileUp],
+    ["a relay that adds a model is paid as before", () => testRelayAddsModels(false)],
+    ["a relay that adds a model is paid for a dropped reply too", () => testRelayAddsModels(true)],
+    ["a verified host is not paid for another model than the one checked", testVerifiedRootMustMatch],
   ];
   for (const [name, test] of cases) {
     await test();
