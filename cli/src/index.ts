@@ -63,6 +63,8 @@ import {
   type VaultLockedLease,
   type VaultSessionOptions,
 } from "./vault.js";
+import { V2_HELP, cmdV2Vault, openV2Proxy } from "./v2_cli.js";
+import { DEFAULT_V2_PORT } from "./v2_proxy.js";
 import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
 import {
   VOUCHER_DOMAIN_TAG,
@@ -142,6 +144,8 @@ const BOOLEAN_FLAGS = new Set([
   "vault",
   "finalize",
   "exit-if-unreachable",
+  "force",
+  "allow-local-sellers",
   "no-color",
   "version",
   "v",
@@ -236,6 +240,8 @@ ${c.bold("COMMANDS")}
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
                   (or, with --vault, by 1 vault that pays many providers)
   vault           Open, inspect, top up, withdraw from or exit a payment vault
+  v2-proxy        Run a local OpenAI- and Anthropic-compatible proxy that picks among many sellers
+  v2-vault        Deposit, inspect, withdraw and settle the USDC that v2-proxy pays sellers from
   channel         Inspect a live MPP payment channel on Stellar Testnet
   refund          Get an expired channel's deposit back, or finish a close already under way
   check-voucher   Run self-test verifying v1 (120B), v2 (184B) & vault preimages & Ed25519 parity
@@ -277,6 +283,9 @@ ${c.bold("VAULT")} (one balance for many providers; switching between them needs
   --finalize                Collect the balance after the exit has unlocked
   --allow-unauthenticated-withdraw
                             Allow POST /v1/mpp/vault/withdraw without --api-key on loopback
+
+${c.bold("V2")} (one deposit for all sellers in a directory, one payment channel for each)
+${V2_HELP}
 
 ${c.bold("STREAM OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
@@ -1577,8 +1586,11 @@ function parseStreamTimeoutMs(flags: Map<string, string | boolean>): number {
 }
 
 /** Options of the local server itself, the same whether it pays from a channel or a vault. */
-function parseProxyHttpOptions(flags: Map<string, string | boolean>): ProxyHttpOptions {
-  const port = Math.trunc(getNumberFlag(flags, "port", 8080));
+function parseProxyHttpOptions(
+  flags: Map<string, string | boolean>,
+  defaultPort = 8080,
+): ProxyHttpOptions {
+  const port = Math.trunc(getNumberFlag(flags, "port", defaultPort));
   if (port < 0 || port > 65535) {
     throw new Error("--port must be between 0 and 65535.");
   }
@@ -2036,6 +2048,18 @@ async function main(): Promise<void> {
       break;
     case "vault":
       exitCode = await cmdVault(parsed.flags, parsed.positionals);
+      break;
+    case "v2-proxy": {
+      const proxy = await openV2Proxy(
+        parsed.flags,
+        parseProxyHttpOptions(parsed.flags, DEFAULT_V2_PORT),
+        log,
+      );
+      await runUntilSignal(proxy.shutdown);
+      break;
+    }
+    case "v2-vault":
+      exitCode = await cmdV2Vault(parsed.flags, parsed.positionals, log);
       break;
     case "channel":
       exitCode = await cmdChannel(parsed.flags, parsed.positionals);

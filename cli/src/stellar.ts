@@ -158,12 +158,68 @@ export const VAULT_ERROR_NAMES: Readonly<Record<number, string>> = {
   46: "SolvencyViolation",
 };
 
-type ContractLabel = "mpp-stream-channel" | "opml-judge" | "mpp-vault" | "token";
+const DEPOSITS_ERROR_NAMES: Record<number, string> = {
+  1: "NotInitialized",
+  2: "InvalidAmount",
+  3: "InvalidSigningKey",
+  4: "SigningKeyMismatch",
+  5: "BuyerNotFound",
+  6: "InsufficientAvailable",
+  7: "InvalidNonceFloor",
+  8: "InvalidModuleAddress",
+  9: "ModuleAlreadyAuthorized",
+  10: "ModuleNotPending",
+  11: "ModuleTimelockActive",
+  12: "ModuleNotAuthorized",
+  13: "LockAlreadyExists",
+  14: "LockNotFound",
+  15: "InvalidSettlement",
+  16: "InexactTransfer",
+  17: "ArithmeticOverflow",
+  18: "SolvencyViolation",
+  19: "TransferRefused",
+  20: "ExternalCallFailed",
+};
+
+const CHANNELS_ERROR_NAMES: Record<number, string> = {
+  1: "NotInitialized",
+  2: "InvalidConfig",
+  3: "InvalidContractAddress",
+  4: "InvalidReserveAmount",
+  5: "InvalidSessionTtl",
+  6: "DeadlinePassed",
+  7: "SelfChannelNotAllowed",
+  8: "ChannelAlreadyExists",
+  9: "BuyerNotFound",
+  10: "ReserveNonceTooLow",
+  11: "InsufficientAvailable",
+  12: "ChannelNotFound",
+  13: "InvalidChannelStatus",
+  14: "ChannelExpired",
+  15: "SellerMismatch",
+  16: "InvalidVoucherSeq",
+  17: "InvalidSpentAmount",
+  18: "CloseTimeoutActive",
+  19: "ExternalCallFailed",
+  20: "ArithmeticOverflow",
+  21: "ModuleNotAuthorized",
+  22: "PayoutRefused",
+};
+
+export type ContractLabel =
+  | "mpp-stream-channel"
+  | "opml-judge"
+  | "mpp-vault"
+  | "starcast-deposits"
+  | "starcast-channels"
+  | "token";
 
 const CONTRACT_ERROR_NAMES: Record<ContractLabel, Readonly<Record<number, string>>> = {
   "mpp-stream-channel": CHANNEL_ERROR_NAMES,
   "opml-judge": OPML_JUDGE_ERROR_NAMES,
   "mpp-vault": VAULT_ERROR_NAMES,
+  "starcast-deposits": DEPOSITS_ERROR_NAMES,
+  "starcast-channels": CHANNELS_ERROR_NAMES,
   token: { 13: "TrustlineMissing" },
 };
 
