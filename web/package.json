@@ -10,7 +10,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test:ui": "node --test --test-concurrency=1 tests/*.test.mjs"
+    "test:ui": "node --test --test-concurrency=1 \"tests/{chat,finalCharge,opens,usdc,vault}.test.mjs\""
   },
   "dependencies": {
     "@stellar/freighter-api": "^6.0.1",

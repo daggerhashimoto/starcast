@@ -1,0 +1,19 @@
+[package]
+name = "whole-ai-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Runs a slice of a whole-number language model, signs the work, and catches others who got it wrong"
+
+[dependencies]
+whole-ai = { workspace = true }
+bytemuck = { version = "1.23", features = ["extern_crate_alloc", "wasm_simd"] }
+sha2 = { version = "0.10.9", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "zeroize"] }
+
+# `make engine` sets it for the second file of the engine.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(quick)"] }
+
+[dev-dependencies]
+serde_json = "1.0"

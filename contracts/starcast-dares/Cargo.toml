@@ -1,0 +1,19 @@
+[package]
+name = "starcast-dares"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Holds a prize for whoever makes an AI say something, and lets the Starcast swarm decide who did"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+starcast-swarm = { path = "../starcast-swarm" }
+whole-ai = { workspace = true }
+whole-ai-engine = { path = "../../crates/whole-ai-engine" }
+serde_json = "1.0"

@@ -1,0 +1,9 @@
+[package]
+name = "whole-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The rules of a language model that uses whole numbers only, shared by the browser engine and the Stellar contract"
+
+[dependencies]
+# None: no_std, no floats, no unsafe code.

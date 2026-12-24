@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <title>Starcast: an AI with no server</title>
+    <meta
+      name="description"
+      content="One AI that runs on the phones and laptops of whoever has this page open. Every device gets paid for every word, and a device that lies loses its stake."
+    />
+    <meta name="theme-color" content="#030606" />
+    <link rel="preload" href="/starcast/inter.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="icon" type="image/svg+xml" href="/starcast/star.svg" />
+    <style>
+      body {
+        margin: 0;
+        background: #030606;
+        color: #f1f6f5;
+        font: 18px/1.5 Inter, system-ui, sans-serif;
+      }
+      .too-old {
+        max-width: 30em;
+        padding: 20vh 24px;
+      }
+      /* A browser that can run the page replaces these words before they show up. */
+      @supports (inset: 0) {
+        .too-old {
+          visibility: hidden;
+          animation: too-old 0s 8s forwards;
+        }
+      }
+      @keyframes too-old {
+        to {
+          visibility: visible;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="too-old">
+        <h1>Still dark?</h1>
+        <p>
+          Then this browser is probably too old to join. This AI runs inside the browsers of the people
+          who visit it. Please update yours, or open this page in a new version of Chrome, Edge, Safari
+          or Firefox.
+        </p>
+      </div>
+    </div>
+    <script type="module" src="/src/swarm/view/main.tsx"></script>
+  </body>
+</html>

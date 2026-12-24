@@ -10,7 +10,15 @@ E2E_PHASES ?= all
 E2E_TIER_B ?= auto
 
 .PHONY: test build-wasm audit-wasm check-typecheck check-cli check-web check-ml check-scripts check-all \
-        deploy-testnet colab-up colab-reload colab-stop e2e-live
+        deploy-testnet colab-up colab-reload colab-stop e2e-live engine mirror start check-swarm
+
+# Installs the web app and opens the AI without a server. It needs nothing but Node 22.12 or later.
+start: web/node_modules
+	cd web && npm run dev -- --open /swarm/
+
+web/node_modules: web/package-lock.json
+	cd web && npm ci
+	touch web/node_modules
 
 test:
 	cargo test -- --nocapture
@@ -22,7 +30,9 @@ audit-wasm: build-wasm
 	python3 scripts/audit_wasm_no_floats.py \
 		$(WASM_DIR)/mpp_stream_channel.wasm \
 		$(WASM_DIR)/opml_judge.wasm \
-		$(WASM_DIR)/mpp_vault.wasm
+		$(WASM_DIR)/mpp_vault.wasm \
+		$(WASM_DIR)/starcast_swarm.wasm \
+		$(WASM_DIR)/starcast_dares.wasm
 
 check-typecheck:
 	cd cli && npm run typecheck
@@ -42,6 +52,13 @@ check-scripts:
 	node --check scripts/soroban_multiauth.mjs
 	cd ml && uv run --frozen python ../scripts/test_live_scripts.py
 
+# Everything about the AI without a server. The tests with a Stellar network need Docker, and are left out
+# if there is none. The browsers come with `cd web && npx playwright install`.
+check-swarm: web/node_modules
+	CARGO_INCREMENTAL=0 cargo test -p whole-ai -p whole-ai-engine -p starcast-swarm -p starcast-dares
+	-node --no-warnings scripts/swarm_network.mjs local
+	cd web && node --no-warnings --test --test-concurrency=1 --test-force-exit "tests/swarm-*.test.mjs"
+
 check-all: test audit-wasm check-cli check-ml check-scripts check-web
 
 # Replicable Live GPU + Stellar Testnet E2E Workflow
@@ -59,3 +76,21 @@ colab-stop:
 
 e2e-live:
 	cd ml && uv run --frozen python ../scripts/e2e_live_testnet.py --state-dir "$(E2E_STATE_DIR)" --phases "$(E2E_PHASES)" --tier-b "$(E2E_TIER_B)"
+
+# The engine is not a contract, so its crate type is given here: `stellar contract build` would
+# otherwise try to build it too. It comes in two files that do the same, one for every browser and a
+# quicker one. Where they were built is left out of them.
+BUILD_ENGINE = CARGO_INCREMENTAL=0 RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix $(HOME)=~" cargo rustc --profile engine \
+	--target wasm32-unknown-unknown -p whole-ai-engine --crate-type cdylib
+BUILT_ENGINE = $(CARGO_TARGET_DIR)/wasm32-unknown-unknown/engine/whole_ai_engine.wasm
+
+engine:
+	$(BUILD_ENGINE)
+	cp $(BUILT_ENGINE) web/src/swarm/engine.wasm
+	$(BUILD_ENGINE) -- --cfg quick
+	cp $(BUILT_ENGINE) web/src/swarm/engine-quick.wasm
+
+# Folders with converted models, from which pages load them quicker than from the makers. It downloads the
+# makers' files and uploads nothing. MIRROR_DIR=<folder> puts them somewhere else than web/public/models.
+mirror:
+	node --no-warnings scripts/swarm_mirror.mjs $(MIRROR_DIR)

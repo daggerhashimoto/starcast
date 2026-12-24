@@ -1,0 +1,5 @@
+# What Cloudflare Pages sends along with the converted models (`make mirror`). Every site may load them. They
+# can be kept for a year, because a page asks for a model by its version, as in 4-0.bin?a07a6ccf.
+/models/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=31536000, immutable

@@ -2,9 +2,13 @@
 resolver = "2"
 members = [
     "crates/starcast-math",
+    "crates/whole-ai",
+    "crates/whole-ai-engine",
     "contracts/opml-judge",
     "contracts/mpp-stream-channel",
     "contracts/mpp-vault",
+    "contracts/starcast-swarm",
+    "contracts/starcast-dares",
 ]
 
 [workspace.package]
@@ -15,6 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 soroban-sdk = "30.0.0"
 starcast-math = { path = "crates/starcast-math" }
+whole-ai = { path = "crates/whole-ai" }
 
 [profile.release]
 opt-level = "z"
@@ -29,3 +34,19 @@ lto = true
 [profile.release-with-logs]
 inherits = "release"
 debug-assertions = true
+
+# The engine is built for speed, the contracts for size.
+[profile.engine]
+inherits = "release"
+opt-level = 3
+overflow-checks = false
+
+# Tests run a real model, which takes minutes without this.
+[profile.dev.package.whole-ai]
+opt-level = 2
+
+[profile.dev.package.whole-ai-engine]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 3

@@ -31,3 +31,10 @@ bedrock/
 
 # macOS
 .DS_Store
+
+# Converted models. Only the tiny one is small enough for the repository.
+web/public/models/*
+!web/public/models/tiny
+# The engine is built by `make engine`, and the web app needs it.
+!web/src/swarm/engine.wasm
+!web/src/swarm/engine-quick.wasm

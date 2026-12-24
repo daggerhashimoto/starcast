@@ -55,6 +55,7 @@ export default defineConfig({
     sourcemap: false,
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
+      input: { main: "index.html", swarm: "swarm/index.html" },
       output: {
         manualChunks(id) {
           if (

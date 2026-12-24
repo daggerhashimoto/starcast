@@ -1,0 +1,18 @@
+[package]
+name = "starcast-swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pays the devices that run an AI together, and takes the stake of any that gets a number wrong"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true, features = ["alloc"] }
+whole-ai = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+whole-ai-engine = { path = "../../crates/whole-ai-engine" }
+serde_json = "1.0"
