@@ -1,0 +1,16 @@
+[package]
+name = "starcast-deposits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Starcast v2 custody: holds buyer USDC, always withdrawable, with per-channel locks for authorized channel modules"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+starcast-wire = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
