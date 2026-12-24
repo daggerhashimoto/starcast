@@ -40,6 +40,7 @@ import {
   isUnverifiedRelay,
   resolveModelWorkerUrl,
 } from "../config/models";
+import type { FreeMode } from "./freeTier";
 import { ensureSpendable } from "./payment";
 import { fetchAccountBalance, fetchPaymentBalance, fundWithFriendbot } from "./wallet";
 import type { VaultVoucher } from "./useVault";
@@ -118,6 +119,8 @@ export interface ChatTurn {
   rate: number;
   modelSlot?: number;
   modelLabel?: string;
+  /** The relay paid for this reply and counted it for a guest or a wallet key. It costs nothing. */
+  free?: FreeMode;
   receipt?: MppStreamReceiptEvent;
   /** A relay's final charge: the units paid on top of `tokens`, or why the app declined it. */
   charge?: { units: number; declined?: string };
@@ -125,9 +128,9 @@ export interface ChatTurn {
   open?: OpenReply;
 }
 
-/** What the buyer pays for: the tokens that arrived and any final charge. */
-export const billedTokens = (turn: Pick<ChatTurn, "tokens" | "charge">) =>
-  turn.tokens + (turn.charge?.units ?? 0);
+/** What the buyer pays for: the tokens that arrived and any final charge. Nothing, if it was free. */
+export const billedTokens = (turn: Pick<ChatTurn, "tokens" | "charge" | "free">) =>
+  turn.free ? 0 : turn.tokens + (turn.charge?.units ?? 0);
 
 /**
  * The same for all of a channel's replies. The last final voucher also covers those that this copy

@@ -108,15 +108,17 @@ export function VaultPill({ vault, nav }: { vault: VaultController; nav: Navigat
   );
 }
 
-/** Required whenever a link or custom settings decide where the deposit goes. */
+/** Required whenever a link or custom settings decide where the deposit, or a free message, goes. */
 export function OverrideCheck({
   chat,
   checked,
   onChange,
+  before = "depositing",
 }: {
   chat: ChatController;
   checked: boolean;
   onChange: (checked: boolean) => void;
+  before?: "depositing" | "sending" | "signing";
 }) {
   const { config } = chat;
   const custom = hasNonDefaultContracts(config);
@@ -124,7 +126,7 @@ export function OverrideCheck({
     <div className="sc-override">
       <Notice warning>
         <p>
-          <strong>Custom endpoint or contract override active.</strong> Verify before depositing: host{" "}
+          <strong>Custom endpoint or contract override active.</strong> Verify before {before}: host{" "}
           <code>{formatHostLabel(chat.activeWorkerUrl)}</code>
           {chat.fromVault && config.mppVaultId && (
             <>

@@ -153,6 +153,37 @@ export const BEDROCK_RELAY_MODEL = {
   gpu_name: "Amazon Bedrock (eu-north-1)",
 };
 
+const FREE_FIELDS = [
+  "free_tier_enabled",
+  "guest_daily_turns",
+  "guest_max_tokens",
+  "wallet_daily_turns",
+  "wallet_max_tokens",
+];
+const freeFields = (model) =>
+  Object.fromEntries(FREE_FIELDS.filter((f) => f in model).map((f) => [f, model[f]]));
+
+/** Who a free request is counted as. The proof is put together from docs/SPEC.md, not the app's code. */
+function freeCaller({ free_wallet_pk_hex: pk, free_wallet_sig_hex: signature, free_wallet_day: day }) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (!pk && !signature && !day) return { day: today, mode: "guest", key: "guest" };
+  if (!/^[0-9a-f]{64}$/.test(pk) || !/^[0-9a-f]{128}$/.test(signature)) return undefined;
+  const raw = Buffer.from(pk, "hex");
+  const preimage = Buffer.concat([Buffer.from("STARCAST_FREE_QUOTA_V1\0"), raw, Buffer.from(day)]);
+  const key = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, raw]),
+    format: "der",
+    type: "spki",
+  });
+  if (
+    day !== today ||
+    preimage.length !== 65 ||
+    !ed25519Verify(null, preimage, key, Buffer.from(signature, "hex"))
+  )
+    return undefined;
+  return { day: today, mode: "wallet", key: pk };
+}
+
 export async function launchTestServer() {
   const state = {};
   let vault;
@@ -239,6 +270,14 @@ export async function launchTestServer() {
       charges: new Map(),
       /** By reply. The one that has waited longest is asked for first. */
       owing: new Map(),
+      // What a relay with free replies says about them. A model takes part with its own limits.
+      freeTier: null,
+      /** By model and person: how many of today's free replies are used. */
+      freeUsed: new Map(),
+      freeStreams: [],
+      freeQuotaRequests: [],
+      // Refuses the next free message with this code.
+      freeRefusal: undefined,
       // Charges a finished reply again from `usage` as it now stands.
       rebills: new Map(),
       // Gives the next replies this stream id, as only a dishonest relay would.
@@ -397,6 +436,7 @@ export async function launchTestServer() {
             price_per_token_stroops: m.price_per_token_stroops,
             verification_mode: m.verification_mode,
             ...(m.usage_rates ? { usage_rates: m.usage_rates } : {}),
+            ...freeFields(m),
           },
         })),
       });
@@ -409,6 +449,7 @@ export async function launchTestServer() {
         price_per_token_stroops: infoPrice,
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),
+        ...(isRelay && state.freeTier ? { free_tier: state.freeTier } : {}),
         ...(isRelay && state.finalCharge !== "off" ? { final_charge: state.finalCharge } : {}),
         ...activeModel,
         ...proto,
@@ -534,11 +575,17 @@ export async function launchTestServer() {
         is_final_settlement_voucher: p.trace_root_hex !== "0".repeat(64),
       });
     }
-    if (path !== "/api/mpp/stream") return json({}, 404);
     const relaySpec = isRelay
       ? (state.bedrockModels.find((m) => m.id === p.model || m.alias === p.model) ??
         state.bedrockModels[0])
       : null;
+    if (path === "/api/mpp/free/quota" && isRelay) {
+      state.freeQuotaRequests.push(p);
+      const caller = freeCaller(p);
+      if (!caller) return json({ detail: "Invalid free-reply wallet signature" }, 401);
+      return json(freeQuota(caller, relaySpec));
+    }
+    if (path !== "/api/mpp/stream") return json({}, 404);
     const effectiveModel = relaySpec
       ? {
           ...activeModel,
@@ -548,6 +595,8 @@ export async function launchTestServer() {
         }
       : activeModel;
     const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
+    if (p.free_tier && isRelay && p.channel_id === undefined && !p.vault_lease)
+      return freeReply(p, res, json, relaySpec, effectiveModel);
     if (p.channel_id === undefined && !p.vault_lease) {
       state.challenges.push(p);
       res.setHeader("WWW-Authenticate", "MPP fixture");
@@ -871,6 +920,150 @@ export async function launchTestServer() {
     }
     if (res.destroyed) return;
     emit("receipt", receipt);
+    res.end();
+  }
+
+  /** What `/api/mpp/free/quota` and every free frame say, in the relay's own words. */
+  function freeQuota(caller, model) {
+    const left = (mode) => {
+      const [turns, max_tokens] = [model[`${mode}_daily_turns`] ?? 0, model[`${mode}_max_tokens`] ?? 0];
+      const turns_used =
+        mode === caller.mode ? (state.freeUsed.get(`${model.id} ${caller.key}`) ?? 0) : 0;
+      const closed = state.freeTier?.global_cap_reached;
+      return {
+        turns_used,
+        turns_limit: turns,
+        turns_remaining: closed ? 0 : Math.max(0, turns - turns_used),
+        max_tokens,
+      };
+    };
+    const [guest, wallet] = [left("guest"), left("wallet")];
+    const named = (mode, values) =>
+      Object.fromEntries(Object.entries(values).map(([name, value]) => [`${mode}_${name}`, value]));
+    return {
+      enabled: !!state.freeTier?.enabled && !!model.free_tier_enabled,
+      utc_day: caller.day,
+      model_id: model.id,
+      mode: caller.mode,
+      wallet_unlocked: caller.mode === "wallet",
+      ...(caller.mode === "wallet" ? wallet : guest),
+      ...named("guest", guest),
+      ...named("wallet", wallet),
+      turnstile_required: !!state.freeTier?.turnstile_required,
+      identity_cap_reached: false,
+      global_cap_reached: !!state.freeTier?.global_cap_reached,
+    };
+  }
+
+  /** A reply that the relay pays for: the frames of a paid one, at a price of 0 and with no vouchers. */
+  async function freeReply(p, res, json, model, served) {
+    const refuse = (status, error_code, detail, extra = {}) =>
+      json({ error: error_code, error_code, detail, ...extra }, status);
+    // Every 402 of the relay carries its offer to sell the reply instead.
+    const offer = { mpp_challenge: { price_per_token_stroops: model.price_per_token_stroops } };
+    if (!state.freeTier?.enabled || !model.free_tier_enabled)
+      return refuse(402, "free_tier_unavailable", `${model.id} has no free replies on this relay.`, offer);
+    const caller = freeCaller(p);
+    if (!caller) return json({ detail: "Invalid free-reply wallet signature" }, 401);
+    if (state.freeTier.turnstile_required && caller.mode === "guest")
+      return json({ detail: "Free replies for guests need a Turnstile check." }, 403);
+    const quota = () => freeQuota(caller, model);
+    if (state.freeRefusal) {
+      const code = state.freeRefusal;
+      state.freeRefusal = undefined;
+      return refuse(429, code, "Too many free messages at once. Wait a minute and try again.", {
+        free_quota: quota(),
+      });
+    }
+    if (!quota().turns_remaining)
+      return refuse(
+        402,
+        state.freeTier.global_cap_reached ? "free_global_cap_reached" : `free_${caller.mode}_quota_exceeded`,
+        "You have used today's free replies for this model.",
+        { free_quota: quota(), ...offer },
+      );
+    const used = `${model.id} ${caller.key}`;
+    state.freeUsed.set(used, (state.freeUsed.get(used) ?? 0) + 1);
+    state.freeStreams.push(p);
+    const stream_id = "fixture-free-" + state.freeStreams.length;
+    const turn = {
+      ...served,
+      stream_id,
+      channel_id: 0,
+      prior_channel_tokens: 0,
+      turn_index: state.freeUsed.get(used),
+      free_tier: true,
+      free_tier_mode: caller.mode,
+    };
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    const emit = (event, data) =>
+      res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
+    const max_new_tokens = Math.min(p.max_new_tokens, model[`${caller.mode}_max_tokens`]);
+    emit("meta", {
+      ...turn,
+      price_per_token_stroops: 0,
+      deposit_stroops: 0,
+      voucher_cadence_tokens: 0,
+      strict_vouchers: false,
+      max_new_tokens,
+      simulate_fraud: false,
+      free_quota: quota(),
+    });
+    let turn_tokens = 0;
+    const text = { true: "", false: "" };
+    let full_text = "";
+    const pieces = [
+      ...(state.thinking.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, true]),
+      ...(state.reply.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, false]),
+    ];
+    for (const [token_text, in_think] of pieces.slice(0, max_new_tokens)) {
+      if (res.destroyed) return;
+      if (state.stopped.has(stream_id)) break;
+      if (turn_tokens === state.dropAfter) {
+        await delay(50); // Let the page receive what was sent.
+        return res.destroy();
+      }
+      full_text += token_text;
+      text[in_think] += token_text;
+      turn_tokens++;
+      emit("token", {
+        stream_id,
+        seq: turn_tokens,
+        token_text,
+        turn_tokens,
+        cumulative_tokens: turn_tokens,
+        cumulative_amount_stroops: 0,
+        elapsed_ms: turn_tokens * 15,
+        in_think,
+        needs_voucher: false,
+      });
+      if (state.delay) await delay(state.delay);
+    }
+    emit("receipt", {
+      ...turn,
+      turn_tokens,
+      tokens_streamed: turn_tokens,
+      channel_cumulative_tokens: turn_tokens,
+      turn_amount_stroops: 0,
+      channel_cumulative_amount_stroops: 0,
+      cumulative_amount_stroops: 0,
+      stopped: state.stopped.has(stream_id),
+      finish_reason: "stop",
+      latest_voucher: null,
+      prompt_hash: hash(p.messages.at(-1).content),
+      response_hash: hash(state.wrongHash ? "wrong" : full_text.trim()),
+      trace_root: hash(stream_id),
+      layer_hashes: [],
+      elapsed_ms: Math.max(1, turn_tokens * 15),
+      tok_per_sec: 66.67,
+      bait_and_switch_tampered: false,
+      tampered_layer: null,
+      tampered_row: null,
+      full_text: full_text.trim(),
+      think_text: text.true.trim(),
+      answer_text: text.false.trim(),
+      free_quota: quota(),
+    });
     res.end();
   }
 

@@ -197,7 +197,54 @@ function ReviewNotes({ chat, children }: { chat: ChatController; children?: Reac
   );
 }
 
-/** Funds the vault with the first message. With a funded vault, only a custom link needs a check. */
+/** A free message costs nothing, so only settings that came from a link need a check. */
+export function FreeReview({ chat, onClose, confirm, retiring, onSwitchModel }: FirstMessageProps) {
+  const [trusted, setTrusted] = useState(false);
+  return (
+    <Sheet
+      retiring={retiring}
+      className="sc-review"
+      title="Check this provider"
+      backLabel="Edit message"
+      compact
+      onClose={onClose}
+    >
+      <MessagePreview
+        text={chat.findings.length ? "Sensitive message hidden" : chat.current.draft.trim()}
+      />
+      <dl className="sc-lines">
+        <Fact label="This reply costs">
+          <strong>Nothing</strong>
+        </Fact>
+        <div className="sc-fact">
+          <dt>
+            <span className="sr-only">Model </span>
+            <strong>{chat.activeModel.name}</strong>
+            {onSwitchModel && (
+              <button type="button" className="sc-text-action sc-mint" onClick={onSwitchModel}>
+                Switch
+              </button>
+            )}
+          </dt>
+        </div>
+      </dl>
+      <OverrideCheck chat={chat} checked={trusted} onChange={setTrusted} before="sending" />
+      <ReviewNotes chat={chat} />
+      <div className="sc-actions">
+        <DismissButton className="sc-text-action">Back</DismissButton>
+        <button className="sc-primary" disabled={!chat.canSend || !trusted} onClick={confirm}>
+          Send
+          <Icon name="send" size={16} />
+        </button>
+      </div>
+    </Sheet>
+  );
+}
+
+/**
+ * Funds the vault with the first message. With a funded vault, only a custom link needs a check, and
+ * a model that was free until now.
+ */
 export function VaultReview({
   chat,
   onClose,
@@ -215,7 +262,7 @@ export function VaultReview({
     <Sheet
       retiring={retiring}
       className="sc-review"
-      title={vault.ready || custom ? "Check this provider" : "Fund your vault"}
+      title={custom ? "Check this provider" : vault.ready ? "Review cost" : "Fund your vault"}
       backLabel="Edit message"
       compact
       onClose={onClose}

@@ -4,6 +4,7 @@ export type MainView = "stream" | "benchmarks" | "record" | "settlement";
 export type Panel =
   | "wallet"
   | "vault"
+  | "free"
   | "config"
   | "activity"
   | "history"

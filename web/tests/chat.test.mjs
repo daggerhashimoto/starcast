@@ -17,6 +17,7 @@ import {
   send,
   server,
   visit,
+  visitUrl,
   waitForSheetMotion,
 } from "./helpers.mjs";
 
@@ -2264,41 +2265,6 @@ test("switching models mid-channel offers New chat and Branch thread without mut
   await history.getByText("Qwen3 14B", { exact: true }).waitFor();
   await fits(page);
 });
-
-async function visitUrl(t, pathAndQuery, width = 1440, height = 900) {
-  server.reset();
-  const context = await browser.newContext({
-    viewport: { width, height },
-    isMobile: width < 760,
-    hasTouch: width < 760,
-    reducedMotion: "reduce",
-  });
-  const page = await context.newPage();
-  page.setDefaultTimeout(6500);
-  const errors = [],
-    external = [];
-  page.on("pageerror", (e) => errors.push(e.message));
-  page.on("console", (e) => {
-    if (e.type() === "error" && !e.text().includes("Failed to load resource"))
-      errors.push(e.text().slice(0, 200));
-  });
-  await context.route("**/*", (route) => {
-    const url = new URL(route.request().url());
-    if (url.origin === server.origin) return route.continue();
-    external.push(url.origin);
-    return route.abort();
-  });
-  t.after(async () => {
-    if (!t.passed)
-      console.log("Last screen:", (await page.locator("body").innerText()).slice(-880), errors);
-    await context.close();
-    assert.deepEqual(errors, []);
-    assert.deepEqual(external, []);
-  });
-  await page.goto(server.origin + pathAndQuery);
-  await page.getByRole("textbox", { name: /^Message / }).waitFor();
-  return page;
-}
 
 test("Tier B Bedrock relay discovers /v1/models, switches models, disables OPML dispute, and settles 0-layer receipts", async (t) => {
   const page = await visitUrl(

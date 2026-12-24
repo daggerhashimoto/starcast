@@ -30,8 +30,11 @@ export const capture = async (page, name) => {
       ".png",
   });
 };
-/** `setup` prepares the server or the browser context before the page loads. */
-export async function visit(t, width = 1440, height = 900, setup) {
+/**
+ * Opens the app at `path`. That can be a function, which prepares the server or the browser context
+ * before the page loads.
+ */
+export async function visitUrl(t, path, width = 1440, height = 900) {
   server.reset();
   const context = await browser.newContext({
     viewport: { width, height },
@@ -63,8 +66,19 @@ export async function visit(t, width = 1440, height = 900, setup) {
     assert.deepEqual(errors, []);
     assert.deepEqual(external, []);
   });
-  const query = (await setup?.(context)) ?? "worker=" + encodeURIComponent(server.origin);
-  await page.goto(`${server.origin}/?${query}`);
+  await page.goto(server.origin + (typeof path === "function" ? await path(context) : path));
+  await page.getByRole("textbox", { name: /^Message / }).waitFor();
+  return page;
+}
+/** `setup` prepares the server or the browser context, and may return other query parameters. */
+export async function visit(t, width, height, setup) {
+  const page = await visitUrl(
+    t,
+    async (context) =>
+      `/?${(await setup?.(context)) ?? "worker=" + encodeURIComponent(server.origin)}`,
+    width,
+    height,
+  );
   await input(page).waitFor();
   await page.getByTitle(/USDC \/ token/).waitFor();
   return page;

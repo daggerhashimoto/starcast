@@ -8,6 +8,7 @@ import {
   type ModelDescriptor,
 } from "../../config/models";
 import { chargeOffer } from "../../lib/finalCharge";
+import { freeOffer, type FreeMode } from "../../lib/freeTier";
 import { providerRate } from "../../lib/mpp";
 import type { ChatController, ModelOption } from "../../lib/useChats";
 import type { MppInfoResponse, MppRelayModelInfo, UsageRates } from "../../types/soroban";
@@ -37,6 +38,8 @@ export interface ModelChoice {
   listPrice: bigint | null;
   /** What a relay adds at the end of a reply for input and hidden thinking. Input is free without it. */
   usageRates?: UsageRates;
+  /** How many replies a day the relay gives away on this model. */
+  freeReplies?: number;
   money: TokenMoney;
   selected: boolean;
   /** An open channel is locked to this model. */
@@ -97,6 +100,7 @@ type Source = Pick<
   | "usageRates"
   | "activeModel"
   | "activeWorkerUrl"
+  | "freeMode"
 > & { bound: boolean };
 
 function slotChoice(source: Source, option: ModelOption): ModelChoice {
@@ -156,6 +160,11 @@ function relayChoices(
   info: MppInfoResponse,
   active: boolean,
 ): ModelChoice[] {
+  // Guests can be held back by a check that this app can't pass. They sign with a key instead.
+  const mode: FreeMode =
+    info.free_tier?.turnstile_required || (active && source.freeMode === "wallet")
+      ? "wallet"
+      : "guest";
   const describe = (model: ModelDescriptor, spec?: MppRelayModelInfo): ModelChoice => {
     const id = spec?.id ?? source.selectedRelayModel ?? model.modelId;
     const chosen = source.selectedRelayModel;
@@ -184,6 +193,7 @@ function relayChoices(
         : price
           ? chargeOffer(info.final_charge, spec?.usage_rates, price).rates
           : undefined,
+      freeReplies: freeOffer(info, spec)?.[mode].replies || undefined,
       money: selected ? source.money : option.money,
       selected,
       bound: selected && source.bound,
@@ -235,6 +245,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
     usageRates,
     activeModel,
     activeWorkerUrl,
+    freeMode,
   } = chat;
   const bound = !!chat.current.channel;
   return useMemo(
@@ -250,6 +261,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
         usageRates,
         activeModel,
         activeWorkerUrl,
+        freeMode,
         bound,
       }),
     // `money` is rebuilt on every render; its unit says whether it changed.
@@ -264,6 +276,7 @@ export function useModelChoices(chat: ChatController): ModelChoice[] {
       usageRates,
       activeModel,
       activeWorkerUrl,
+      freeMode,
       bound,
     ],
   );

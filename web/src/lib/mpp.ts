@@ -6,6 +6,7 @@ import {
   networkIdBytesFromPassphrase,
   sha256Bytes,
 } from "./strkey";
+import type { FreeProof } from "./freeTier";
 import type { leaseWire } from "./vault";
 import type {
   Mpp402Challenge,
@@ -95,6 +96,8 @@ export class StreamRejected extends Error {
     readonly challenge?: Partial<Mpp402Challenge>,
     /** With `final_charge_unpaid`: what is owed, and for which reply if the host said. */
     readonly unpaid?: { streamId?: string; amount?: number },
+    /** With a refused free message: what is left today, as the relay sent it. */
+    readonly freeQuota?: unknown,
   ) {
     super(message);
     this.name = "StreamRejected";
@@ -669,7 +672,14 @@ export async function fetchRelayModels(
           price_per_token_stroops?: number;
           verification_mode?: string;
           usage_rates?: unknown;
-        };
+        } & Pick<
+          MppRelayModelInfo,
+          | "free_tier_enabled"
+          | "guest_daily_turns"
+          | "guest_max_tokens"
+          | "wallet_daily_turns"
+          | "wallet_max_tokens"
+        >;
       }>;
     };
     if (!Array.isArray(body.data)) return [];
@@ -692,6 +702,11 @@ export async function fetchRelayModels(
         price_per_token_stroops: sc?.price_per_token_stroops,
         verification_mode: sc?.verification_mode,
         usage_rates: sc?.usage_rates,
+        free_tier_enabled: sc?.free_tier_enabled,
+        guest_daily_turns: sc?.guest_daily_turns,
+        guest_max_tokens: sc?.guest_max_tokens,
+        wallet_daily_turns: sc?.wallet_daily_turns,
+        wallet_max_tokens: sc?.wallet_max_tokens,
       });
     }
     return out;
@@ -904,11 +919,29 @@ export async function fetchMppDisputeBundle(
   }
 }
 
-export interface StreamMppInferenceParams {
+interface StreamRequest {
   workerUrl: string;
   model?: string;
   prompt?: string;
   messages?: MppChatMessage[];
+  maxNewTokens: number;
+  reasoningEffort?: "low" | "medium" | "high" | "max";
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+  onMeta?: (meta: MppStreamMetaEvent) => void;
+  onToken?: (token: MppStreamTokenEvent) => void;
+  onVoucherAck?: (ack: MppVoucherAckEvent) => void;
+  onReceipt?: (receipt: MppStreamReceiptEvent) => void;
+  onErrorEvent?: (err: { error: string; detail: string }) => void;
+}
+
+/** Asks for a reply that the relay pays for. It names no payment, and a wallet only by its proof. */
+interface FreeStream extends StreamRequest {
+  free: Partial<FreeProof>;
+}
+
+interface PaidStream extends StreamRequest {
+  free?: undefined;
   priorChannelTokens?: number;
   priorVoucher?: MppPriorVoucherPayload;
   /** Pays from a channel, or from a vault lease when `vault` is set. */
@@ -921,28 +954,21 @@ export interface StreamMppInferenceParams {
   clientEd25519PkHex: string;
   depositStroops?: bigint;
   pricePerTokenStroops: bigint;
-  maxNewTokens: number;
   voucherCadenceTokens: number;
   strictVouchers?: boolean;
   simulateFraud: boolean;
   fraudLayer: number;
   fraudRow: number;
   fraudDeltaQ10: number;
-  reasoningEffort?: "low" | "medium" | "high" | "max";
   /** Agrees to a relay's final charge at these rates. */
   usageRates?: UsageRates;
   /** A channel's voucher key, which signs a request that agrees to a charge. */
   channelKey?: Keypair;
-  idleTimeoutMs?: number;
-  signal?: AbortSignal;
-  onMeta?: (meta: MppStreamMetaEvent) => void;
   /** The stream broke off, and its receipt is being asked for. */
   onLost?: () => void;
-  onToken?: (token: MppStreamTokenEvent) => void;
-  onVoucherAck?: (ack: MppVoucherAckEvent) => void;
-  onReceipt?: (receipt: MppStreamReceiptEvent) => void;
-  onErrorEvent?: (err: { error: string; detail: string }) => void;
 }
+
+export type StreamMppInferenceParams = PaidStream | FreeStream;
 
 function parseSseFrame(rawFrame: string): { event: string; data: string } | null {
   const lines = rawFrame.split(/\r?\n/);
@@ -1021,6 +1047,31 @@ export async function fetchMppReceipt(
   }
 }
 
+/** What a paid request says about its channel or lease, its price and its test mismatch. */
+const paymentTerms = (params: PaidStream) => ({
+  ...(params.vault
+    ? {
+        vault_lease: params.vault.lease,
+        expected_prior_lease_amount_stroops: Number(params.vault.priorAmount),
+        ...(params.vault.priorVoucher ? { prior_voucher: params.vault.priorVoucher } : {}),
+      }
+    : {
+        expected_prior_channel_tokens: params.priorChannelTokens,
+        ...(params.priorVoucher ? { prior_voucher: params.priorVoucher } : {}),
+        channel_id: Number(params.channelId),
+        deposit_stroops: Number(params.depositStroops),
+      }),
+  client_ed25519_pk_hex: params.clientEd25519PkHex,
+  price_per_token_stroops: Number(params.pricePerTokenStroops),
+  voucher_cadence_tokens: params.voucherCadenceTokens,
+  strict_vouchers: params.strictVouchers ?? false,
+  simulate_fraud: params.simulateFraud,
+  fraud_layer: params.fraudLayer,
+  fraud_row: params.fraudRow,
+  fraud_delta_q10: params.fraudDeltaQ10,
+  ...(params.usageRates ? { usage_rates: params.usageRates } : {}),
+});
+
 /**
  * Streams live Qwen3 SSE tokens over `POST /api/mpp/stream`,
  * handling arbitrary chunk boundaries cleanly via `ReadableStream`.
@@ -1033,6 +1084,7 @@ export async function streamMppInference(
   fetched: boolean;
 }> {
   const base = cleanBaseUrl(params.workerUrl);
+  const paid = params.free ? undefined : params;
   const idleMs = params.idleTimeoutMs ?? 90_000;
   const controller = new AbortController();
   let timedOut = false;
@@ -1060,37 +1112,17 @@ export async function streamMppInference(
       headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
-        ...(params.usageRates && !params.vault && params.channelKey
-          ? signChannelStatusHeaders(params.channelKey, params.channelId!)
+        ...(paid?.usageRates && !paid.vault && paid.channelKey
+          ? signChannelStatusHeaders(paid.channelKey, paid.channelId!)
           : {}),
       },
       body: JSON.stringify({
         ...(params.model ? { model: params.model } : {}),
         prompt: params.prompt,
         messages: params.messages,
-        ...(params.vault
-          ? {
-              vault_lease: params.vault.lease,
-              expected_prior_lease_amount_stroops: Number(params.vault.priorAmount),
-              ...(params.vault.priorVoucher ? { prior_voucher: params.vault.priorVoucher } : {}),
-            }
-          : {
-              expected_prior_channel_tokens: params.priorChannelTokens,
-              ...(params.priorVoucher ? { prior_voucher: params.priorVoucher } : {}),
-              channel_id: Number(params.channelId),
-              deposit_stroops: Number(params.depositStroops),
-            }),
-        client_ed25519_pk_hex: params.clientEd25519PkHex,
-        price_per_token_stroops: Number(params.pricePerTokenStroops),
         max_new_tokens: params.maxNewTokens,
-        voucher_cadence_tokens: params.voucherCadenceTokens,
-        strict_vouchers: params.strictVouchers ?? false,
-        simulate_fraud: params.simulateFraud,
-        fraud_layer: params.fraudLayer,
-        fraud_row: params.fraudRow,
-        fraud_delta_q10: params.fraudDeltaQ10,
         ...(params.reasoningEffort ? { reasoning_effort: params.reasoningEffort } : {}),
-        ...(params.usageRates ? { usage_rates: params.usageRates } : {}),
+        ...(paid ? paymentTerms(paid) : { free_tier: true, ...params.free }),
       }),
       signal: controller.signal,
     });
@@ -1115,6 +1147,7 @@ export async function streamMppInference(
     let maxModelLen: number | undefined;
     let challenge: Partial<Mpp402Challenge> | undefined;
     let unpaid: { streamId?: string; amount?: number } | undefined;
+    let freeQuota: unknown;
     try {
       const json = (await res.json()) as {
         detail?: string;
@@ -1125,7 +1158,9 @@ export async function streamMppInference(
         mpp_challenge?: Partial<Mpp402Challenge>;
         unpaid_stream_id?: string;
         unpaid_amount_stroops?: number;
+        free_quota?: unknown;
       };
+      freeQuota = json.free_quota;
       unpaid = { streamId: json.unpaid_stream_id, amount: json.unpaid_amount_stroops };
       challenge = json.mpp_challenge;
       detail = json.detail ?? json.error ?? detail;
@@ -1140,11 +1175,12 @@ export async function streamMppInference(
       throw new ContextLengthError(detail, promptTokens, maxModelLen);
     }
     throw new StreamRejected(
-      `MPP stream rejected (${res.status}): ${detail}`,
+      paid ? `MPP stream rejected (${res.status}): ${detail}` : detail,
       res.status,
       errorCode ?? "",
       challenge,
       unpaid,
+      freeQuota,
     );
   }
 
@@ -1167,9 +1203,9 @@ export async function streamMppInference(
   // A charge is due only with its receipt, so ask once for one that got lost.
   const lostReceipt = async () => {
     const streamId = finalMeta?.stream_id;
-    if (!params.usageRates || !streamId) return null;
+    if (!paid?.usageRates || !streamId) return null;
     if (finalReceipt || params.signal?.aborted) return finalReceipt;
-    params.onLost?.();
+    paid.onLost?.();
     const receipt = await fetchMppReceipt(base, streamId, FINAL_COST_WAIT_MS, params.signal);
     fetched = !!receipt;
     return receipt;
@@ -1246,7 +1282,9 @@ export async function streamMppInference(
     const receipt = broken ? await lostReceipt() : null;
     if (receipt) return { meta: finalMeta, receipt, fetched };
     if (timedOut) {
-      throw new Error("The stream stalled waiting for tokens. Retry or settle the channel.");
+      throw new Error(
+        `The stream stalled waiting for tokens. Retry${paid ? " or settle the channel" : ""}.`,
+      );
     }
     if (controller.signal.aborted && !(error instanceof ContextLengthError)) {
       throw new Error("Stream cancelled before the provider finished.");

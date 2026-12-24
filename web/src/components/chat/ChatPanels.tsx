@@ -4,6 +4,7 @@ import { DismissButton, Notice, Sheet } from "../Controls";
 import { ChannelPanel, SettleSheet, TopUp } from "./ChannelPanel";
 import { ChatList } from "./ChatList";
 import { Commands } from "./Commands";
+import { FreePanel, FreeReceipt } from "./FreeReplies";
 import { DepositSheet } from "./FirstMessage";
 import { ModelPanel } from "./ModelPanel";
 import type { Navigation, Panel } from "./navigation";
@@ -25,9 +26,11 @@ export interface PanelProps {
 export function ChatPanels(props: PanelProps) {
   const { chat, nav, panel, wallet } = props;
   const close = () => nav.show(null);
-  const paid = nav.receiptStream
+  const shown = nav.receiptStream
     ? chat.current.turns.find((t) => t.streamId === nav.receiptStream)
     : [...chat.current.turns].reverse().find((t) => t.payment && t.receipt);
+  if (shown?.free && (panel === "receipt" || panel === "vouchers"))
+    return <FreeReceipt chat={chat} nav={nav} turn={shown} />;
   switch (panel) {
     case "commands":
       return <Commands chat={chat} nav={nav} />;
@@ -49,6 +52,8 @@ export function ChatPanels(props: PanelProps) {
           <ModelPanel {...props} />
         </Sheet>
       );
+    case "free":
+      return <FreePanel chat={chat} nav={nav} />;
     case "vault":
       return <VaultDrawer chat={chat} nav={nav} wallet={wallet} />;
     case "channel":
@@ -62,10 +67,10 @@ export function ChatPanels(props: PanelProps) {
         </Sheet>
       );
     case "vouchers":
-      if (paid?.payment) return <VaultReceipt chat={chat} nav={nav} turn={paid} />;
+      if (shown?.payment) return <VaultReceipt chat={chat} nav={nav} turn={shown} />;
       return <Vouchers key={nav.receiptStream} chat={chat} nav={nav} />;
     case "receipt":
-      if (paid?.payment) return <VaultReceipt chat={chat} nav={nav} turn={paid} />;
+      if (shown?.payment) return <VaultReceipt chat={chat} nav={nav} turn={shown} />;
       return <ReplyReceipt key={nav.receiptStream} chat={chat} nav={nav} />;
     case "privacy":
       return (
