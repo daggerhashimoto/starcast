@@ -2,6 +2,7 @@
 
 import {
   type Ed25519Signer,
+  MAX_DIRECTORY_FRAME_BYTES,
   type NodeFrame,
   type RequestFrame,
   type SellerTransport,
@@ -25,7 +26,6 @@ export interface TunnelClientOptions {
   minRetryMs?: number;
 }
 
-const MAX_FRAME_BYTES = 40 * 1024 * 1024;
 const MAX_RETRY_MS = 30_000;
 /** Until the directory says how often it pings. */
 const FIRST_SILENCE_MS = 30_000;
@@ -48,7 +48,7 @@ export class TunnelClient {
   }
 
   start(): void {
-    const socket = new WebSocket(this.#url, { maxPayload: MAX_FRAME_BYTES, perMessageDeflate: false });
+    const socket = new WebSocket(this.#url, { maxPayload: MAX_DIRECTORY_FRAME_BYTES, perMessageDeflate: false });
     this.#socket = socket;
     /** Running requests by frame ID. */
     const requests = new Map<number, AbortController>();

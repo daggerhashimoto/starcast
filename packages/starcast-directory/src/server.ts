@@ -80,6 +80,7 @@ const FORWARDED_REQUEST_HEADERS = [
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after"];
 
 const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
+  body_too_large: 413,
   seller_offline: 503,
   seller_timeout: 504,
   too_many_streams: 429,
@@ -216,9 +217,10 @@ export class DirectoryServer {
         this.#log(`Probe of ${serviceId} at ${sellerId} failed: ${result.failure} ${result.detail ?? ""}`.trim());
       }
     } catch (err) {
+      // The shopper's own trouble, which must not count against the seller.
       const reason = err instanceof ShopperError ? err.message : String(err);
       this.#log(`Could not probe ${serviceId} at ${sellerId}: ${reason}`);
-      this.quality.recordBusy(sellerId, serviceId);
+      this.quality.postpone(sellerId, serviceId);
     }
     const after = this.quality.get(sellerId, serviceId).status;
     if (after !== before) this.#log(`${serviceId} at ${sellerId} is now ${after}`);
@@ -275,6 +277,7 @@ export class DirectoryServer {
       seller_id: sellerId,
       expires_at_unix: manifest.issued_at_unix + manifest.ttl_sec,
       offerings: manifest.offerings.map(({ service_id }) => {
+        this.quality.seen(sellerId, service_id);
         const { status, lastFailure } = this.quality.get(sellerId, service_id);
         return {
           service_id,

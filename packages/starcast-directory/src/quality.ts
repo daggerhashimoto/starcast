@@ -33,8 +33,8 @@ export interface QualityPolicy {
   retryMs: number;
   /** Wait before a suspended offering is tried again. */
   cooldownMs: number;
-  /** A seller that is always too busy to be probed fails after this long. */
-  maxUnprobedMs: number;
+  /** A seller that has been too busy for every probe during this time fails one. */
+  maxBusyMs: number;
 }
 
 const MINUTE = 60_000;
@@ -48,7 +48,7 @@ export const DEFAULT_QUALITY_POLICY: QualityPolicy = {
   maxIntervalMs: 30 * MINUTE,
   retryMs: 2 * MINUTE,
   cooldownMs: 10 * MINUTE,
-  maxUnprobedMs: 120 * MINUTE,
+  maxBusyMs: 120 * MINUTE,
 };
 
 export interface OfferingQuality {
@@ -69,7 +69,9 @@ interface Track {
   tokensPerSec: number | null;
   lastFailure: ProbeFailure | null;
   lastProbeAt: number | null;
-  firstSeenAt: number;
+  /** Since when the seller has been too busy for every probe. */
+  busySince: number | null;
+  lastSeenAt: number;
   nextProbeAt: number;
 }
 
@@ -121,6 +123,8 @@ export class QualityTracker {
     const track = this.#track(sellerId, serviceId);
     const now = this.options.now();
     track.lastProbeAt = now;
+    track.lastSeenAt = now;
+    track.busySince = null;
     track.scores = [...track.scores, result.score].slice(-policy.window);
     track.lastFailure = result.failure;
 
@@ -151,18 +155,32 @@ export class QualityTracker {
   recordBusy(sellerId: string, serviceId: string): void {
     const track = this.#track(sellerId, serviceId);
     const now = this.options.now();
-    if (now - (track.lastProbeAt ?? track.firstSeenAt) > this.policy.maxUnprobedMs) {
+    track.busySince ??= now;
+    if (now - track.busySince > this.policy.maxBusyMs) {
       this.record(sellerId, serviceId, UNREACHABLE);
     } else {
       track.nextProbeAt = now + this.policy.retryMs;
     }
   }
 
-  /** Drops offerings that have not been probed for a day. If they return, they start over. */
+  /** The probe could not be made, for reasons that have nothing to do with the seller. */
+  postpone(sellerId: string, serviceId: string): void {
+    const track = this.#track(sellerId, serviceId);
+    track.busySince = null;
+    track.nextProbeAt = this.options.now() + this.policy.retryMs;
+  }
+
+  /** Notes that a seller still offers it, so that `prune` keeps what is known about it. */
+  seen(sellerId: string, serviceId: string): void {
+    const track = this.#tracks.get(trackKey(sellerId, serviceId));
+    if (track) track.lastSeenAt = this.options.now();
+  }
+
+  /** Drops offerings that no seller has offered for a day. If they return, they start over. */
   prune(): void {
     const oldest = this.options.now() - KEEP_MS;
     for (const [key, track] of this.#tracks) {
-      if ((track.lastProbeAt ?? track.firstSeenAt) < oldest) this.#tracks.delete(key);
+      if (track.lastSeenAt < oldest) this.#tracks.delete(key);
     }
   }
 
@@ -179,7 +197,8 @@ export class QualityTracker {
         tokensPerSec: null,
         lastFailure: null,
         lastProbeAt: null,
-        firstSeenAt: this.options.now(),
+        busySince: null,
+        lastSeenAt: this.options.now(),
         nextProbeAt: 0,
       };
       this.#tracks.set(key, track);

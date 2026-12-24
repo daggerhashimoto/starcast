@@ -74,6 +74,7 @@ async function startProbedMarket(t: TestContext, shopperFunds = 50_000_000n) {
   const { clock, directory, discovery, node } = market;
   return {
     ...market,
+    identities,
     listed: async () => (await discovery.query({ model: MODEL })).length === 1,
     quality: () => directory.quality.get(node.sellerId, MODEL),
     /** Moves the clock past any waiting time and runs the probe that is then due. */
@@ -153,6 +154,24 @@ test("a shopper without money says nothing about the seller", async (t) => {
   assert.equal(quality().lastFailure, null);
   assert.equal(model.requests.length, 0);
   assert.ok(logs.some((line) => line.includes("needs a deposit")));
+});
+
+test("a shopper that runs out of money leaves listed sellers alone, for however long", async (t) => {
+  const { quality, probe, listed, ledger, identities, model, node, clock } = await startProbedMarket(t);
+  await probe();
+  assert.equal(quality().status, "listed");
+  const before = quality();
+  // The seller settles the idle channel, so the next probe needs a new one.
+  clock.now += 10 * 60_000;
+  await node.sweep();
+  for (const { stellarAddress } of identities) {
+    ledger.withdraw(stellarAddress, ledger.getBuyer(stellarAddress)!.availableStroops);
+  }
+  // More than a day.
+  for (let i = 0; i < 50; i++) await probe();
+  assert.equal(model.requests.length, 2);
+  assert.deepEqual(quality(), before);
+  assert.equal(await listed(), true);
 });
 
 // --- Broken turns --------------------------------------------------------------

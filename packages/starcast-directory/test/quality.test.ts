@@ -87,19 +87,29 @@ test("the next probe comes at a random time, sooner after a failure", () => {
 
 test("being busy is no failure, unless it never ends", () => {
   const { clock, tracker, status, record } = setup();
+  const lastFailure = () => tracker.get("seller", "model").lastFailure;
   record(PASS);
   tracker.recordBusy("seller", "model");
-  assert.equal(tracker.get("seller", "model").lastFailure, null);
-  clock.now += DEFAULT_QUALITY_POLICY.maxUnprobedMs + 1;
+  clock.now += DEFAULT_QUALITY_POLICY.maxBusyMs + 1;
+  tracker.postpone("seller", "model");
   tracker.recordBusy("seller", "model");
-  assert.equal(tracker.get("seller", "model").lastFailure, "unreachable");
+  assert.equal(lastFailure(), null, "a time without probes does not count as busy");
+  clock.now += DEFAULT_QUALITY_POLICY.maxBusyMs + 1;
+  tracker.recordBusy("seller", "model");
+  assert.equal(lastFailure(), "unreachable");
   assert.equal(status(), "listed");
 });
 
-test("offerings that were not probed for a day are forgotten", () => {
+test("offerings are forgotten a day after they were last offered", () => {
   const { clock, tracker, status, record } = setup();
+  const day = 24 * 60 * 60_000;
   record(PASS);
-  clock.now += 25 * 60 * 60_000;
+  clock.now += day;
+  tracker.seen("seller", "model");
+  clock.now += day;
+  tracker.prune();
+  assert.equal(status(), "listed");
+  clock.now += 1;
   tracker.prune();
   assert.equal(status(), "pending");
 });

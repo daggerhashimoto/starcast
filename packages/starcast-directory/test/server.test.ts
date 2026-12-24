@@ -340,6 +340,24 @@ test("a silent seller times out, and too many requests are refused", async (t) =
   assert.equal((await node.next("cancel")).id, id);
 });
 
+test("a request that is too large for a frame is refused, and the tunnel stays up", async (t) => {
+  const { url, post } = await startDirectory(t);
+  const signer = Ed25519Signer.random();
+  const node = await dial(t, url, signer);
+  await node.next("welcome");
+  const path = `/v1/route/${signer.publicKeyHex}/infer`;
+  // JSON writes each of these bytes as six characters.
+  const reply = await post(path, "\0".repeat(8 * 1024 * 1024));
+  assert.equal(reply.status, 413);
+  assert.equal(reply.body.error.code, "body_too_large");
+  const next = post(path, {});
+  const { id } = await node.next("request");
+  node.send({ type: "response_head", id, status: 200, headers: {} });
+  node.send({ type: "response_chunk", id, data: "{}" });
+  node.send({ type: "response_end", id });
+  assert.equal((await next).status, 200);
+});
+
 test("route errors tell the buyer where to go", async (t) => {
   const { url, post } = await startDirectory(t);
   const signer = Ed25519Signer.random();

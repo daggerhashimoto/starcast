@@ -9,6 +9,8 @@ import type { Duplex } from "node:stream";
 import {
   type DirectoryFrame,
   MAX_CLOCK_SKEW_SEC,
+  MAX_DIRECTORY_FRAME_BYTES,
+  MAX_NODE_FRAME_BYTES,
   type NodeFrame,
   type SellerOp,
   type SellerRequest,
@@ -21,7 +23,12 @@ import {
 } from "@starcast/protocol";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
 
-export type TunnelErrorCode = "seller_offline" | "seller_timeout" | "too_many_streams" | "tunnel_error";
+export type TunnelErrorCode =
+  | "body_too_large"
+  | "seller_offline"
+  | "seller_timeout"
+  | "too_many_streams"
+  | "tunnel_error";
 
 export class TunnelError extends Error {
   constructor(
@@ -49,7 +56,6 @@ export interface TunnelBrokerOptions {
   idleTimeoutMs?: number;
 }
 
-const MAX_FRAME_BYTES = 9 * 1024 * 1024;
 /** Unread reply text held for one slow buyer. */
 const MAX_BUFFERED_CHARS = 8 * 1024 * 1024;
 
@@ -163,7 +169,7 @@ class SellerTunnel {
   constructor(readonly socket: WebSocket) {}
 
   send(frame: DirectoryFrame): void {
-    this.socket.send(JSON.stringify(frame));
+    this.socket.send(encodeFrame(frame));
   }
 
   nextId(): number {
@@ -178,7 +184,7 @@ class SellerTunnel {
 export class TunnelBroker {
   readonly #server = new WebSocketServer({
     noServer: true,
-    maxPayload: MAX_FRAME_BYTES,
+    maxPayload: MAX_NODE_FRAME_BYTES,
     perMessageDeflate: false,
   });
   readonly #tunnels = new Map<string, SellerTunnel>();
@@ -216,6 +222,7 @@ export class TunnelBroker {
     request.signal?.throwIfAborted();
 
     const id = tunnel.nextId();
+    const frame = encodeFrame({ type: "request", id, op, headers: request.headers, body: request.body });
     const abort = () => stream.fail(new TunnelError("tunnel_error", "The buyer went away"));
     const stream = new ReplyStream(
       this.#options.headTimeoutMs,
@@ -228,7 +235,7 @@ export class TunnelBroker {
     );
     tunnel.streams.set(id, stream);
     request.signal?.addEventListener("abort", abort, { once: true });
-    tunnel.send({ type: "request", id, op, headers: request.headers, body: request.body });
+    tunnel.socket.send(frame);
     const head = await stream.head;
     return { ...head, body: stream.body() };
   }
@@ -310,6 +317,14 @@ export class TunnelBroker {
     for (const socket of this.#server.clients) socket.terminate();
     this.#server.close();
   }
+}
+
+function encodeFrame(frame: DirectoryFrame): string {
+  const text = JSON.stringify(frame);
+  if (Buffer.byteLength(text) > MAX_DIRECTORY_FRAME_BYTES) {
+    throw new TunnelError("body_too_large", "The request is too large for the seller's tunnel");
+  }
+  return text;
 }
 
 function rawText(data: RawData): string {

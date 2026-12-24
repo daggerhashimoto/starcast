@@ -24,6 +24,13 @@ import {
 export const TUNNEL_TAG = "STARCAST_V2_TUN1";
 export const TUNNEL_PATH = "/v1/tunnel";
 
+/**
+ * Largest frames. A WebSocket closes on a larger one, which would cut off every other request in
+ * the tunnel, so the sender must check. JSON can make a body of control characters six times longer.
+ */
+export const MAX_DIRECTORY_FRAME_BYTES = 40 * 1024 * 1024;
+export const MAX_NODE_FRAME_BYTES = 9 * 1024 * 1024;
+
 /** Close codes. After `REPLACED` or `UNAUTHORIZED` a node must not reconnect by itself. */
 export const TUNNEL_CLOSE = {
   UNAUTHORIZED: 4401,
