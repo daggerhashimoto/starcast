@@ -10,15 +10,9 @@ import { loadStellarSdk, type StellarSdkModule } from "./stellarSdk";
 import { sha256Bytes } from "./strkey";
 import {
   SorobanContractError,
-  type BitGuardClassId,
-  type CartridgeInfo,
   type ChannelTier,
-  type ClassificationResult,
   type ContractConfig,
-  type EscrowRecord,
-  type EscrowStatus,
   type ExecutionMeta,
-  type GenerationStep,
   type MppChannelFactoryConfig,
   type MppChannelStatus,
   type MppStreamChannelRecord,
@@ -28,10 +22,8 @@ import {
   type OpmlJob,
   type OpmlJobStatus,
   type OpmlModelConfig,
-  type SessionSummary,
   type SorobanContractName,
   type LeaseClaimStatus,
-  type TransferReceipt,
   type VaultAccountRecord,
   type VaultConfigRecord,
   type VaultLeaseClaimRecord,
@@ -41,29 +33,6 @@ import {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
-
-const ENGINE_ERROR_NAMES: Record<number, string> = {
-  1: "CartridgeNotFound",
-  2: "CartridgeNotFinalized",
-  3: "CartridgeAlreadyExists",
-  4: "InvalidChunkIndex",
-  5: "HashMismatch",
-  6: "Unauthorized",
-  7: "CartridgeAlreadyFinalized",
-  8: "InvalidHeader",
-  9: "InvalidWeights",
-  10: "InferenceFailed",
-  11: "InvalidModelMode",
-  12: "SessionNotFound",
-  13: "SessionFinished",
-};
-
-const VAULT_ERROR_NAMES: Record<number, string> = {
-  1: "NotInitialized",
-  2: "AlreadyInitialized",
-  3: "BlockedPhishingMemo",
-  4: "InvalidAmount",
-};
 
 const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
   1: "AlreadyInitialized",
@@ -85,16 +54,6 @@ const OPML_JUDGE_ERROR_NAMES: Record<number, string> = {
   17: "InvalidMathInput",
   18: "ModelNotFound",
   19: "UnsupportedQuantScheme",
-};
-
-const AI_ARBITER_ERROR_NAMES: Record<number, string> = {
-  1: "AlreadyInitialized",
-  2: "NotInitialized",
-  3: "InvalidAmount",
-  4: "EscrowNotFound",
-  5: "InvalidEscrowStatus",
-  6: "JobNotResolved",
-  7: "InvalidStake",
 };
 
 const MPP_CHANNEL_ERROR_NAMES: Record<number, string> = {
@@ -359,15 +318,8 @@ function parseContractError(
     ? { [code!]: vaultError[0] }
     : contract === "mpp-stream-channel"
       ? MPP_CHANNEL_ERROR_NAMES
-      : contract === "guarded-vault"
-        ? VAULT_ERROR_NAMES
-        : contract === "opml-judge"
-          ? OPML_JUDGE_ERROR_NAMES
-          : contract === "ai-arbiter"
-            ? AI_ARBITER_ERROR_NAMES
-            : ENGINE_ERROR_NAMES;
+      : OPML_JUDGE_ERROR_NAMES;
   const codeName = code !== null ? (map[code] ?? `ContractError#${code}`) : null;
-  const isPhishingBlock = contract === "guarded-vault" && code === 3;
   const lower = rawError.toLowerCase();
   const isMethodMissing =
     lower.includes("missingvalue") ||
@@ -379,18 +331,6 @@ function parseContractError(
   let friendly = rawError;
   if (vaultError) {
     friendly = `${vaultError[1]} (${vaultError[0]}, error #${code})`;
-  } else if (isPhishingBlock) {
-    friendly =
-      "Atomic revert: GuardedVault synchronously invoked BitGuard on-chain, classified this memo as PHISHING, and aborted with Error(Contract, #3) BlockedPhishingMemo.";
-  } else if (contract === "bitsoroban-engine" && code === 1) {
-    friendly =
-      "CartridgeNotFound (Error #1): This cartridge ID is not registered on the configured Engine contract.";
-  } else if (contract === "bitsoroban-engine" && code === 2) {
-    friendly =
-      "CartridgeNotFinalized (Error #2): Cartridge weights have not yet passed on-chain SHA-256 finalization.";
-  } else if (contract === "bitsoroban-engine" && code === 13) {
-    friendly =
-      "SessionFinished (Error #13): This generation session already reached <EOS> or max sequence length.";
   } else if (contract === "opml-judge" && code === 4) {
     friendly =
       "InsufficientStake (Error #4): Submitted stake is below the OpML Judge contract's minimum bond requirement.";
@@ -406,12 +346,6 @@ function parseContractError(
   } else if (contract === "opml-judge" && code === 18) {
     friendly =
       "ModelNotFound (Error #18): This model slot is not registered on the configured opml-judge v2 contract.";
-  } else if (contract === "ai-arbiter" && code === 6) {
-    friendly =
-      "JobNotResolved (Error #6): The bound OpML inference job is still Pending or Disputed. Finalize or slash it on opml-judge before settling this escrow.";
-  } else if (contract === "ai-arbiter" && code === 5) {
-    friendly =
-      "InvalidEscrowStatus (Error #5): This escrow is not in the required status for this step (it may already have a bound verdict or be settled).";
   } else if (contract === "mpp-stream-channel" && code === 17) {
     friendly =
       "JobTraceMismatch (Error #17): The bound opml-judge job's Poseidon2 trace_root does not match the signed MPP voucher.";
@@ -446,12 +380,8 @@ function parseContractError(
       contract === "mpp-vault"
         ? "Method not found on the configured mpp-vault contract. Check the unified vault contract in Settings."
         : contract === "mpp-stream-channel"
-        ? "Method not found on the configured mpp-stream-channel contract. Verify the MPP Channel Contract ID in Contract Settings."
-        : contract === "opml-judge"
-          ? "Method not found on the configured opml-judge contract. Verify the opml-judge v2 Contract ID in Contract Settings."
-          : contract === "ai-arbiter"
-            ? "Method not found on the configured ai-arbiter contract. Verify the AI Arbiter Contract ID in Contract Settings."
-            : "Method not found on the configured Engine contract. Deploy BitSoroban Engine v2 and update Engine ID in Contract Settings.";
+          ? "Method not found on the configured mpp-stream-channel contract. Verify the MPP Channel Contract ID in Contract Settings."
+          : "Method not found on the configured opml-judge contract. Verify the opml-judge v2 Contract ID in Contract Settings.";
   }
 
   return new SorobanContractError({
@@ -459,7 +389,6 @@ function parseContractError(
     contract,
     code,
     codeName,
-    isPhishingBlock,
     isMethodMissing,
     txHash: txHash ?? null,
     ledger: ledger ?? null,
@@ -964,332 +893,6 @@ async function executeDualPartyCall<T>(
   };
 }
 
-function parseClassificationResult(raw: unknown): ClassificationResult {
-  const obj = raw as Record<string, unknown>;
-  const classId = toNumber(obj?.class_id) as BitGuardClassId;
-  const rawLogits = Array.isArray(obj?.logits) ? obj.logits : [0, 0, 0];
-  const logits: [number, number, number] = [
-    toNumber(rawLogits[0] ?? 0),
-    toNumber(rawLogits[1] ?? 0),
-    toNumber(rawLogits[2] ?? 0),
-  ];
-  const confidenceBps = toNumber(obj?.confidence_bps);
-  return {
-    classId,
-    label: classIdToLabel(classId),
-    logits,
-    confidenceBps,
-    confidencePct: Number((confidenceBps / 100).toFixed(2)),
-  };
-}
-
-function parseCartridgeInfo(raw: unknown): CartridgeInfo {
-  const obj = raw as Record<string, unknown>;
-  const hashBytes = toUint8Array(obj?.expected_hash);
-  return {
-    id: toNumber(obj?.id),
-    owner: String(obj?.owner ?? ""),
-    numChunks: toNumber(obj?.num_chunks),
-    expectedHashHex: bytesToHex(hashBytes),
-    finalized: Boolean(obj?.finalized),
-  };
-}
-
-function parseTransferReceipt(raw: unknown): TransferReceipt {
-  const obj = raw as Record<string, unknown>;
-  const amountStroops = toBigInt(obj?.amount ?? 0);
-  const classId = toNumber(obj?.class_id) as BitGuardClassId;
-  const confidenceBps = toNumber(obj?.confidence_bps);
-  const memoBytes = toUint8Array(obj?.memo);
-  return {
-    id: toBigInt(obj?.id ?? 0),
-    sender: String(obj?.sender ?? ""),
-    recipient: String(obj?.recipient ?? ""),
-    amountStroops,
-    amountUsdc: formatUsdcMeter(amountStroops),
-    memoText: textDecoder.decode(memoBytes),
-    classId,
-    label: classIdToLabel(classId),
-    confidenceBps,
-    confidencePct: Number((confidenceBps / 100).toFixed(2)),
-    spamFlagged: Boolean(obj?.spam_flagged),
-    ledgerSequence: toNumber(obj?.ledger_sequence),
-  };
-}
-
-function parseGenerationStep(raw: unknown): GenerationStep {
-  const obj = raw as Record<string, unknown>;
-  const tokenBytes = toUint8Array(obj?.token_bytes);
-  const fullBytes = toUint8Array(obj?.full_text);
-  const rawTopTokens = Array.isArray(obj?.top_tokens) ? obj.top_tokens : [];
-  const rawTopLogits = Array.isArray(obj?.top_logits) ? obj.top_logits : [];
-
-  return {
-    sessionId: toBigInt(obj?.session_id ?? 0),
-    step: toNumber(obj?.step),
-    tokenId: toNumber(obj?.token_id),
-    tokenBytes,
-    tokenText: textDecoder.decode(tokenBytes),
-    fullText: textDecoder.decode(fullBytes),
-    topTokens: rawTopTokens.map((t) => toNumber(t)),
-    topLogits: rawTopLogits.map((l) => toNumber(l)),
-    isEos: Boolean(obj?.finished ?? obj?.is_eos),
-  };
-}
-
-function parseSessionSummary(raw: unknown): SessionSummary {
-  const obj = raw as Record<string, unknown>;
-  const fullBytes = toUint8Array(obj?.full_text);
-  return {
-    sessionId: toBigInt(obj?.session_id ?? 0),
-    cartridgeId: toNumber(obj?.cartridge_id),
-    step: toNumber(obj?.step),
-    tokenCount: toNumber(obj?.token_count),
-    finished: Boolean(obj?.finished),
-    fullText: textDecoder.decode(fullBytes),
-  };
-}
-
-/** Query cartridge metadata from bitsoroban-engine (returns null if not found). */
-export async function probeCartridge(
-  config: ContractConfig,
-  cartridgeId: number,
-  sourceAddress?: string | null,
-): Promise<CartridgeInfo | null> {
-  try {
-    const res = await simulateCall({
-      config,
-      contract: "bitsoroban-engine",
-      contractId: config.engineId,
-      method: "get_cartridge",
-      args: [u32ScVal(cartridgeId)],
-      sourceAddress,
-      parser: parseCartridgeInfo,
-    });
-    return res.value;
-  } catch (err) {
-    if (err instanceof SorobanContractError && err.code === 1) {
-      return null;
-    }
-    throw err;
-  }
-}
-
-/** Cartridge #1 (BitGuard): classify(cartridge_id: u32, text: Bytes) */
-export async function invokeBitGuardClassify(params: {
-  config: ContractConfig;
-  text: string;
-  mode: "simulate" | "onchain";
-  signer?: WalletSigner | null;
-}): Promise<{ result: ClassificationResult; meta: ExecutionMeta }> {
-  const args = [
-    u32ScVal(params.config.bitguardCartridgeId),
-    utf8BytesScVal(params.text),
-  ];
-
-  if (params.mode === "simulate") {
-    const res = await simulateCall({
-      config: params.config,
-      contract: "bitsoroban-engine",
-      contractId: params.config.engineId,
-      method: "classify",
-      args,
-      sourceAddress: params.signer?.address,
-      parser: parseClassificationResult,
-    });
-    return { result: res.value, meta: res.meta };
-  }
-
-  if (!params.signer) {
-    throw new SorobanContractError({
-      message: "Connect or fund a Stellar Testnet wallet to execute on-chain.",
-      contract: "bitsoroban-engine",
-    });
-  }
-
-  const res = await executeCall({
-    config: params.config,
-    contract: "bitsoroban-engine",
-    contractId: params.config.engineId,
-    method: "classify",
-    args,
-    signer: params.signer,
-    parser: parseClassificationResult,
-  });
-  return { result: res.value, meta: res.meta };
-}
-
-/** GuardedVault: screen_memo(memo: Bytes) */
-export async function invokeVaultScreenMemo(params: {
-  config: ContractConfig;
-  memo: string;
-  sourceAddress?: string | null;
-}): Promise<{ result: ClassificationResult; meta: ExecutionMeta }> {
-  const res = await simulateCall({
-    config: params.config,
-    contract: "guarded-vault",
-    contractId: params.config.vaultId,
-    method: "screen_memo",
-    args: [utf8BytesScVal(params.memo)],
-    sourceAddress: params.sourceAddress,
-    parser: parseClassificationResult,
-  });
-  return { result: res.value, meta: res.meta };
-}
-
-/** GuardedVault: safe_transfer_record(sender: Address, recipient: Address, amount: i128, memo: Bytes) */
-export async function invokeVaultSafeTransfer(params: {
-  config: ContractConfig;
-  sender: string;
-  recipient: string;
-  amountUsdc: number;
-  memo: string;
-  mode: "simulate" | "onchain";
-  signer?: WalletSigner | null;
-}): Promise<{ receipt: TransferReceipt; meta: ExecutionMeta }> {
-  const amountStroops = BigInt(Math.round(params.amountUsdc * 10_000_000));
-  if (amountStroops <= 0n) {
-    throw new SorobanContractError({
-      message: "InvalidAmount (Error #4): Transfer amount must be greater than 0 USDC.",
-      contract: "guarded-vault",
-      code: 4,
-      codeName: "InvalidAmount",
-    });
-  }
-
-  const args = [
-    addressScVal(params.sender),
-    addressScVal(params.recipient),
-    i128ScVal(amountStroops),
-    utf8BytesScVal(params.memo),
-  ];
-
-  if (params.mode === "simulate") {
-    const res = await simulateCall({
-      config: params.config,
-      contract: "guarded-vault",
-      contractId: params.config.vaultId,
-      method: "safe_transfer_record",
-      args,
-      sourceAddress: params.sender,
-      parser: parseTransferReceipt,
-    });
-    return { receipt: res.value, meta: res.meta };
-  }
-
-  if (!params.signer) {
-    throw new SorobanContractError({
-      message:
-        "Fund the Session Wallet or connect Varial (Freighter) to send on-chain.",
-      contract: "guarded-vault",
-    });
-  }
-
-  const res = await executeCall({
-    config: params.config,
-    contract: "guarded-vault",
-    contractId: params.config.vaultId,
-    method: "safe_transfer_record",
-    args,
-    signer: params.signer,
-    parser: parseTransferReceipt,
-  });
-  return { receipt: res.value, meta: res.meta };
-}
-
-/**
- * Cartridge #2 (TinyStory): start_generation(...) -> GenerationStep
- * Supports both 4-arg (cartridge_id, prompt, temp_q10, seed) and 5-arg
- * (owner, cartridge_id, prompt, temp_q10, seed) signatures transparently.
- */
-export async function invokeTinyStoryStart(params: {
-  config: ContractConfig;
-  prompt: string;
-  tempQ10: number;
-  seed: bigint;
-  signer: WalletSigner;
-}): Promise<{ step: GenerationStep; meta: ExecutionMeta }> {
-  const args4 = [
-    u32ScVal(params.config.tinystoryCartridgeId),
-    utf8BytesScVal(params.prompt),
-    u32ScVal(params.tempQ10),
-    u64ScVal(params.seed),
-  ];
-
-  try {
-    const res = await executeCall({
-      config: params.config,
-      contract: "bitsoroban-engine",
-      contractId: params.config.engineId,
-      method: "start_generation",
-      args: args4,
-      signer: params.signer,
-      parser: parseGenerationStep,
-    });
-    return { step: res.value, meta: res.meta };
-  } catch (err) {
-    const raw = err instanceof SorobanContractError ? err.rawMessage : String(err);
-    const looksLikeArityMismatch =
-      raw.toLowerCase().includes("invalidinput") ||
-      raw.toLowerCase().includes("arity") ||
-      raw.toLowerCase().includes("argument") ||
-      raw.toLowerCase().includes("wrong number");
-
-    if (!looksLikeArityMismatch) {
-      throw err;
-    }
-
-    // Retry with SPEC_V2_GEN 5-arg signature: (owner, cartridge_id, prompt, temp_q10, seed)
-    const args5 = [addressScVal(params.signer.address), ...args4];
-    const res = await executeCall({
-      config: params.config,
-      contract: "bitsoroban-engine",
-      contractId: params.config.engineId,
-      method: "start_generation",
-      args: args5,
-      signer: params.signer,
-      parser: parseGenerationStep,
-    });
-    return { step: res.value, meta: res.meta };
-  }
-}
-
-/** Cartridge #2 (TinyStory): step_generation(session_id: u64) -> GenerationStep */
-export async function invokeTinyStoryStep(params: {
-  config: ContractConfig;
-  sessionId: bigint;
-  signer: WalletSigner;
-}): Promise<{ step: GenerationStep; meta: ExecutionMeta }> {
-  const res = await executeCall({
-    config: params.config,
-    contract: "bitsoroban-engine",
-    contractId: params.config.engineId,
-    method: "step_generation",
-    args: [u64ScVal(params.sessionId)],
-    signer: params.signer,
-    parser: parseGenerationStep,
-  });
-  return { step: res.value, meta: res.meta };
-}
-
-/** Cartridge #2 (TinyStory): get_session(session_id: u64) -> SessionSummary */
-export async function invokeTinyStoryGetSession(params: {
-  config: ContractConfig;
-  sessionId: bigint;
-  sourceAddress?: string | null;
-}): Promise<{ summary: SessionSummary; meta: ExecutionMeta }> {
-  const res = await simulateCall({
-    config: params.config,
-    contract: "bitsoroban-engine",
-    contractId: params.config.engineId,
-    method: "get_session",
-    args: [u64ScVal(params.sessionId)],
-    sourceAddress: params.sourceAddress,
-    parser: parseSessionSummary,
-  });
-  return { summary: res.value, meta: res.meta };
-}
-
 // ---------------------------------------------------------------------------
 // Slot 03 — V4 Multi-Model Protocol 25 Poseidon2 OpML Judge (contracts/opml-judge)
 // ---------------------------------------------------------------------------
@@ -1655,207 +1258,6 @@ export async function invokeOpmlGetChallengerRewards(params: {
     meta: res.meta,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Tier 2 — Autonomous AI Escrow Arbiter (contracts/ai-arbiter)
-// ---------------------------------------------------------------------------
-
-function parseEscrowStatus(raw: unknown): EscrowStatus {
-  if (typeof raw === "number" || typeof raw === "bigint") {
-    const n = Number(raw);
-    if (n === 1) return "PendingVerification";
-    if (n === 2) return "PaidToBeneficiary";
-    if (n === 3) return "RefundedToCreator";
-    if (n === 4) return "VoidedByFraudProof";
-    return "Open";
-  }
-  const str = Array.isArray(raw) ? String(raw[0] ?? "") : String(raw ?? "");
-  if (
-    str === "PendingVerification" ||
-    str === "PaidToBeneficiary" ||
-    str === "RefundedToCreator" ||
-    str === "VoidedByFraudProof"
-  ) {
-    return str;
-  }
-  return "Open";
-}
-
-function parseOptionalAddress(raw: unknown): string | null {
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    return raw.trim();
-  }
-  if (Array.isArray(raw) && raw.length > 0 && typeof raw[0] === "string") {
-    return raw[0].trim();
-  }
-  return null;
-}
-
-function parseEscrowRecord(raw: unknown): EscrowRecord {
-  const obj = raw as Record<string, unknown>;
-  const amountStroops = toBigInt(obj?.amount ?? 0);
-  return {
-    id: toBigInt(obj?.id ?? 0),
-    creator: String(obj?.creator ?? ""),
-    beneficiary: String(obj?.beneficiary ?? ""),
-    modelSlot: toNumber(obj?.model_slot),
-    amountStroops,
-    amountUsdc: formatUsdcMeter(amountStroops),
-    rubricHashHex: bytesToHex(toUint8Array(obj?.rubric_hash)),
-    status: parseEscrowStatus(obj?.status),
-    jobId: toBigInt(obj?.job_id ?? 0),
-    approvePayout: Boolean(obj?.approve_payout),
-    reasoningHashHex: bytesToHex(toUint8Array(obj?.reasoning_hash)),
-    worker: parseOptionalAddress(obj?.worker),
-    createdLedger: toNumber(obj?.created_ledger),
-    settledLedger: toNumber(obj?.settled_ledger),
-  };
-}
-
-/** AI Arbiter: probe get_judge() and get_escrow_count() */
-export async function probeAiArbiter(
-  config: ContractConfig,
-  sourceAddress?: string | null,
-): Promise<{ judgeId: string; escrowCount: bigint }> {
-  const [judgeRes, countRes] = await Promise.all([
-    simulateCall({
-      config,
-      contract: "ai-arbiter",
-      contractId: config.aiArbiterId,
-      method: "get_judge",
-      args: [],
-      sourceAddress,
-      parser: (nativeVal) => String(nativeVal ?? ""),
-    }),
-    simulateCall({
-      config,
-      contract: "ai-arbiter",
-      contractId: config.aiArbiterId,
-      method: "get_escrow_count",
-      args: [],
-      sourceAddress,
-      parser: (nativeVal) => toBigInt(nativeVal),
-    }),
-  ]);
-  return { judgeId: judgeRes.value, escrowCount: countRes.value };
-}
-
-/** AI Arbiter: create_escrow(creator, beneficiary, model_slot, amount, rubric_hash) -> u64 */
-export async function invokeArbiterCreateEscrow(params: {
-  config: ContractConfig;
-  creator: string;
-  beneficiary: string;
-  modelSlot?: number;
-  amountStroops: bigint;
-  rubricHashHex: string;
-  signer: WalletSigner;
-}): Promise<{ escrowId: bigint; meta: ExecutionMeta }> {
-  const slot = params.modelSlot ?? params.config.opmlModelSlot;
-  const res = await executeCall({
-    config: params.config,
-    contract: "ai-arbiter",
-    contractId: params.config.aiArbiterId,
-    method: "create_escrow",
-    args: [
-      addressScVal(params.creator),
-      addressScVal(params.beneficiary),
-      u32ScVal(slot),
-      i128ScVal(params.amountStroops),
-      bytesHexScVal(params.rubricHashHex),
-    ],
-    signer: params.signer,
-    parser: (nativeVal) => toBigInt(nativeVal),
-  });
-  return { escrowId: res.value, meta: res.meta };
-}
-
-/** AI Arbiter: submit_ai_verdict(worker, escrow_id, approve_payout, reasoning_hash, prompt_hash, response_hash, trace_root, worker_stake) -> u64 */
-export async function invokeArbiterSubmitVerdict(params: {
-  config: ContractConfig;
-  worker: string;
-  escrowId: bigint;
-  approvePayout: boolean;
-  reasoningHashHex: string;
-  promptHashHex: string;
-  responseHashHex: string;
-  traceRootHex: string;
-  workerStakeStroops: bigint;
-  signer: WalletSigner;
-}): Promise<{ jobId: bigint; meta: ExecutionMeta }> {
-  const res = await executeCall({
-    config: params.config,
-    contract: "ai-arbiter",
-    contractId: params.config.aiArbiterId,
-    method: "submit_ai_verdict",
-    args: [
-      addressScVal(params.worker),
-      u64ScVal(params.escrowId),
-      boolScVal(params.approvePayout),
-      bytesHexScVal(params.reasoningHashHex),
-      bytesHexScVal(params.promptHashHex),
-      bytesHexScVal(params.responseHashHex),
-      bytesHexScVal(params.traceRootHex),
-      i128ScVal(params.workerStakeStroops),
-    ],
-    signer: params.signer,
-    parser: (nativeVal) => toBigInt(nativeVal),
-  });
-  return { jobId: res.value, meta: res.meta };
-}
-
-/** AI Arbiter: settle_escrow(escrow_id) -> EscrowRecord */
-export async function invokeArbiterSettleEscrow(params: {
-  config: ContractConfig;
-  escrowId: bigint;
-  signer: WalletSigner;
-}): Promise<{ escrow: EscrowRecord; meta: ExecutionMeta }> {
-  const res = await executeCall({
-    config: params.config,
-    contract: "ai-arbiter",
-    contractId: params.config.aiArbiterId,
-    method: "settle_escrow",
-    args: [u64ScVal(params.escrowId)],
-    signer: params.signer,
-    parser: parseEscrowRecord,
-  });
-  return { escrow: res.value, meta: res.meta };
-}
-
-/** AI Arbiter: get_escrow(escrow_id) -> EscrowRecord */
-export async function invokeArbiterGetEscrow(params: {
-  config: ContractConfig;
-  escrowId: bigint;
-  sourceAddress?: string | null;
-}): Promise<{ escrow: EscrowRecord; meta: ExecutionMeta }> {
-  const res = await simulateCall({
-    config: params.config,
-    contract: "ai-arbiter",
-    contractId: params.config.aiArbiterId,
-    method: "get_escrow",
-    args: [u64ScVal(params.escrowId)],
-    sourceAddress: params.sourceAddress,
-    parser: parseEscrowRecord,
-  });
-  return { escrow: res.value, meta: res.meta };
-}
-
-/** AI Arbiter: get_escrow_count() -> u64 */
-export async function invokeArbiterGetEscrowCount(params: {
-  config: ContractConfig;
-  sourceAddress?: string | null;
-}): Promise<{ count: bigint; meta: ExecutionMeta }> {
-  const res = await simulateCall({
-    config: params.config,
-    contract: "ai-arbiter",
-    contractId: params.config.aiArbiterId,
-    method: "get_escrow_count",
-    args: [],
-    sourceAddress: params.sourceAddress,
-    parser: (nativeVal) => toBigInt(nativeVal),
-  });
-  return { count: res.value, meta: res.meta };
-}
-
 
 // ---------------------------------------------------------------------------
 // Path A Flagship — Verifiable Pay-Per-Token MPP Payment Channels (Protocol 30)

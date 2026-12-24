@@ -1,11 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from "react";
 import {
-  ABLATION_DATA,
-  CONFUSION_MATRIX,
   MPP_CHANNEL_ENTRYPOINTS,
-  VERIFIED_TESTNET_PROOFS,
   WASM_BINARY_AUDIT,
-  WASM_CPU_METER_DATA,
 } from "../config/benchmarks";
 import {
   DEFAULT_MPP_CHANNEL_ID,
@@ -252,7 +248,7 @@ function Audit() {
         </More>
       </section>
       <section>
-        <Finding title="None of the five contracts uses floating-point numbers">
+        <Finding title="None of the contracts uses floating-point numbers">
           Floating-point results can differ between machines, so Stellar bans them. Whole numbers
           give every machine the same answer.
         </Finding>
@@ -287,148 +283,6 @@ function Audit() {
   );
 }
 
-const sentence = (label: string) => label[0] + label.slice(1).toLowerCase();
-
-function Historical() {
-  const heaviest = Math.max(...WASM_CPU_METER_DATA.map((r) => r.baselineCpuM));
-  const largest = Math.max(...ABLATION_DATA.map((r) => r.cartridgeKiB));
-  return (
-    <div className="sc-findings">
-      <section>
-        <Finding title="A small model caught 99.75% of phishing messages">
-          BitGuard (slot 01) sorts payment memos into safe, spam and phishing. This is an earlier
-          experiment, tested on 1,200 memos it had not seen before.
-        </Finding>
-        <Table
-          columns={[
-            { label: "Actual" },
-            { label: "Safe", num: true },
-            { label: "Spam", num: true },
-            { label: "Phishing", num: true },
-            { label: "Recall", num: true },
-          ]}
-          rows={CONFUSION_MATRIX.map((r, row) => ({
-            key: r.actual,
-            cells: [
-              sentence(r.actual),
-              ...[r.predSafe, r.predSpam, r.predPhishing].map((n, i) =>
-                i === row ? <strong>{n}</strong> : n,
-              ),
-              `${r.recall.toFixed(2)}%`,
-            ],
-          }))}
-        />
-        <p className="sc-caption">
-          Each row is what the memos really were. Each column is what the model called them.
-        </p>
-      </section>
-      <section>
-        <Finding title="The most accurate version also fits in one ledger entry">
-          BitNet stores its weights as very small whole numbers. It scored 95.92% at 57.1 KiB. The
-          full-size version scored 95.75% at 525 KiB.
-        </Finding>
-        <Table
-          stack
-          columns={[
-            { label: "Version" },
-            { label: "Size", num: true },
-            { label: "One entry" },
-            { label: "Runs on Stellar" },
-            { label: "Accuracy", num: true },
-          ]}
-          rows={ABLATION_DATA.map((r) => ({
-            key: r.id,
-            cells: [
-              <>
-                {r.name}
-                <span className="sc-caption">{r.arch}</span>
-              </>,
-              <>
-                {r.cartridgeKiB} KiB
-                <Bar
-                  value={r.cartridgeKiB}
-                  of={largest}
-                  tone={r.highlight ? "mint" : undefined}
-                />
-              </>,
-              r.fitsOneEntry ? "Yes" : "No",
-              r.sorobanValid ? "Yes" : "No, floats banned",
-              `${r.testAcc.toFixed(2)}%`,
-            ],
-          }))}
-        />
-      </section>
-      <section>
-        <Finding title="Tuning brought every input size under the CPU limit">
-          Before, only the shortest input fit in one transaction. The tuned contract used
-          4.11 to 4.56 times less CPU.
-        </Finding>
-        <dl className="sc-bars">
-          {WASM_CPU_METER_DATA.map((r) => (
-            <div key={r.tokens}>
-              <dt>{r.label}</dt>
-              <dd>
-                {r.baselineCpuM}M to <strong>{r.optimizedCpuM}M</strong>
-              </dd>
-              <Bar value={r.baselineCpuM} of={heaviest} limit={100} />
-              <Bar value={r.optimizedCpuM} of={heaviest} limit={100} tone="mint" />
-            </div>
-          ))}
-        </dl>
-        <p className="sc-caption">
-          CPU instructions before and after. The line marks the 100 million limit.
-        </p>
-        <More>
-          <Table
-            columns={[
-              { label: "Input" },
-              { label: "Of the limit", num: true },
-              { label: "Speedup", num: true },
-            ]}
-            rows={WASM_CPU_METER_DATA.map((r) => ({
-              key: r.tokens,
-              cells: [r.label, `${r.pctOfCap}%`, `${r.speedup}×`],
-            }))}
-          />
-        </More>
-      </section>
-      <section>
-        <Finding title="Seven runs are on Stellar Testnet for anyone to check">
-          Each one is a real transaction where a contract ran a small model by itself.
-        </Finding>
-        <ul className="sc-runs">
-          {VERIFIED_TESTNET_PROOFS.map((p) => (
-            <li key={p.txHash}>
-              <div>
-                <strong>{p.label}</strong>
-                <p>{p.memo}</p>
-              </div>
-              <div>
-                <strong>{p.result}</strong>
-                <TxLink hash={p.txHash} label="Transaction" />
-              </div>
-            </li>
-          ))}
-        </ul>
-        <More>
-          <Table
-            stack
-            columns={[
-              { label: "Run" },
-              { label: "Raw output" },
-              { label: "Fee in stroops", num: true },
-            ]}
-            rows={VERIFIED_TESTNET_PROOFS.map((p) => ({
-              key: p.txHash,
-              cells: [p.label, p.logits, p.feeStroops],
-            }))}
-          />
-        </More>
-      </section>
-    </div>
-  );
-}
-
 export function BenchmarksView({ nav }: { nav: Navigation }) {
   const [section, setSection] = useState("Streaming");
   return (
@@ -442,19 +296,13 @@ export function BenchmarksView({ nav }: { nav: Navigation }) {
       </div>
       <h1>Benchmarks</h1>
       <div className="sc-tabs" role="group" aria-label="Benchmark categories">
-        {["Streaming", "Contracts", "Historical"].map((label) => (
+        {["Streaming", "Contracts"].map((label) => (
           <button key={label} aria-pressed={section === label} onClick={() => setSection(label)}>
             {label}
           </button>
         ))}
       </div>
-      {section === "Streaming" ? (
-        <Streaming nav={nav} />
-      ) : section === "Contracts" ? (
-        <Audit />
-      ) : (
-        <Historical />
-      )}
+      {section === "Streaming" ? <Streaming nav={nav} /> : <Audit />}
     </main>
   );
 }

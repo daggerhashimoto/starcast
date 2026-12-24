@@ -37,80 +37,14 @@ export interface ContractConfig {
   providerAddress: string;
   providerMode?: "demo" | "external";
   deepseekWeightsRoot: string;
-  engineId: string;
-  vaultId: string;
   opmlJudgeId: string;
-  aiArbiterId: string;
   opmlWorkerUrl: string;
   opmlModelSlot: number;
   modelEndpoints?: Record<string, string>;
   selectedRelayModel?: string;
-  bitguardCartridgeId: number;
-  tinystoryCartridgeId: number;
   /** `mpp-vault` contract and its Lease Coordinator. Vault mode needs both; there is no default. */
   mppVaultId?: string;
   vaultCoordinatorUrl?: string;
-}
-
-export interface CartridgeInfo {
-  id: number;
-  owner: string;
-  numChunks: number;
-  expectedHashHex: string;
-  finalized: boolean;
-}
-
-export interface CartridgeProbeState {
-  loading: boolean;
-  checked: boolean;
-  info: CartridgeInfo | null;
-  error: string | null;
-}
-
-export type BitGuardClassId = 0 | 1 | 2;
-
-export interface ClassificationResult {
-  classId: BitGuardClassId;
-  label: "SAFE" | "SPAM" | "PHISHING";
-  logits: [number, number, number];
-  confidenceBps: number;
-  confidencePct: number;
-}
-
-export interface TransferReceipt {
-  id: bigint;
-  sender: string;
-  recipient: string;
-  amountStroops: bigint;
-  amountUsdc: string;
-  memoText: string;
-  classId: BitGuardClassId;
-  label: "SAFE" | "SPAM" | "PHISHING";
-  confidenceBps: number;
-  confidencePct: number;
-  spamFlagged: boolean;
-  ledgerSequence: number;
-}
-
-export interface GenerationStep {
-  sessionId: bigint;
-  step: number;
-  tokenId: number;
-  tokenBytes: Uint8Array;
-  tokenText: string;
-  fullText: string;
-  topTokens: number[];
-  topLogits: number[];
-  isEos: boolean;
-}
-
-export interface SessionSummary {
-  sessionId: bigint;
-  cartridgeId: number;
-  step: number;
-  tokenCount: number;
-  finished: boolean;
-  fullText: string;
 }
 
 export interface ExecutionMeta {
@@ -124,25 +58,10 @@ export interface ExecutionMeta {
   timestampIso: string;
 }
 
-export interface GeneratedTokenRecord {
-  step: number;
-  sessionId: bigint;
-  tokenId: number;
-  tokenText: string;
-  tokenHex: string;
-  topTokens: number[];
-  topLogits: number[];
-  isEos: boolean;
-  meta: ExecutionMeta;
-}
-
 export type SorobanContractName =
   | "mpp-stream-channel"
   | "mpp-vault"
-  | "bitsoroban-engine"
-  | "guarded-vault"
-  | "opml-judge"
-  | "ai-arbiter";
+  | "opml-judge";
 
 export type MppChannelStatus =
   | "Open"
@@ -576,56 +495,6 @@ export interface OpmlFraudProof {
   output_row_proof: string[];
 }
 
-export interface OpmlInferResponse {
-  trace_id: string;
-  model_id: string;
-  model_slot?: number;
-  quant_scheme?: number;
-  hash_scheme?: string;
-  num_layers?: number;
-  d_model?: number;
-  model_weights_root: string;
-  prompt: string;
-  thinking?: string;
-  answer?: string;
-  response: string;
-  prompt_hash: string;
-  response_hash: string;
-  reasoning_hash?: string;
-  tokens_generated: number;
-  elapsed_ms: number;
-  trace_ms?: number;
-  honest_trace_root: string;
-  worker_trace_root: string;
-  tamper_mode: boolean;
-  tamper_layer: number;
-  tamper_row: number;
-  tamper_delta: number;
-  honest_layer_hashes: string[];
-  worker_layer_hashes: string[];
-  divergence_layer: number | null;
-  fraud_proof: OpmlFraudProof;
-}
-
-export interface OpmlArbitrateResponse extends OpmlInferResponse {
-  approve_payout: boolean;
-  rubric_hash: string;
-}
-
-export interface OpmlHealthResponse {
-  status: string;
-  model_id: string;
-  model_slot?: number;
-  quant_scheme?: number;
-  hash_scheme?: string;
-  device: string;
-  num_layers: number;
-  d_model: number;
-  model_weights_root: string;
-  startup_sec?: number;
-  ready: boolean;
-}
-
 export interface OpmlModelConfig {
   modelSlot: number;
   modelId: string;
@@ -651,30 +520,6 @@ export interface OpmlJob {
   stakeUsdc: string;
   status: OpmlJobStatus;
   createdLedger: number;
-}
-
-export type EscrowStatus =
-  | "Open"
-  | "PendingVerification"
-  | "PaidToBeneficiary"
-  | "RefundedToCreator"
-  | "VoidedByFraudProof";
-
-export interface EscrowRecord {
-  id: bigint;
-  creator: string;
-  beneficiary: string;
-  modelSlot: number;
-  amountStroops: bigint;
-  amountUsdc: string;
-  rubricHashHex: string;
-  status: EscrowStatus;
-  jobId: bigint;
-  approvePayout: boolean;
-  reasoningHashHex: string;
-  worker: string | null;
-  createdLedger: number;
-  settledLedger: number;
 }
 
 export interface OpmlDisputeState {
@@ -730,15 +575,6 @@ export interface OpmlProbeState {
   judgeConfig: OpmlModelConfig | null;
   judgeError: string | null;
   slotModels?: Record<number, OpmlModelConfig>;
-  arbiterLoading: boolean;
-  arbiterChecked: boolean;
-  arbiterJudgeId: string | null;
-  arbiterEscrowCount: bigint | null;
-  arbiterError: string | null;
-  workerLoading: boolean;
-  workerChecked: boolean;
-  workerHealth: OpmlHealthResponse | null;
-  workerError: string | null;
 }
 
 export interface TxLogEntry {
@@ -765,7 +601,6 @@ export class SorobanContractError extends Error {
   readonly contract: SorobanContractName;
   readonly code: number | null;
   readonly codeName: string | null;
-  readonly isPhishingBlock: boolean;
   readonly isMethodMissing: boolean;
   readonly txHash: string | null;
   readonly ledger: number | null;
@@ -776,7 +611,6 @@ export class SorobanContractError extends Error {
     contract: SorobanContractName;
     code?: number | null;
     codeName?: string | null;
-    isPhishingBlock?: boolean;
     isMethodMissing?: boolean;
     txHash?: string | null;
     ledger?: number | null;
@@ -787,7 +621,6 @@ export class SorobanContractError extends Error {
     this.contract = params.contract;
     this.code = params.code ?? null;
     this.codeName = params.codeName ?? null;
-    this.isPhishingBlock = params.isPhishingBlock ?? false;
     this.isMethodMissing = params.isMethodMissing ?? false;
     this.txHash = params.txHash ?? null;
     this.ledger = params.ledger ?? null;

@@ -439,7 +439,7 @@ test("the public vault pays by default, and clearing it in Settings keeps it off
       const { mppVaultId, vaultCoordinatorUrl } = c.loadStoredContractConfig();
       return [mppVaultId, vaultCoordinatorUrl];
     };
-    const own = { mppVaultId: c.DEFAULT_VAULT_ID, vaultCoordinatorUrl: "https://vault.example" };
+    const own = { mppVaultId: c.DEFAULT_MPP_CHANNEL_ID, vaultCoordinatorUrl: "https://vault.example" };
     const link = (query) => c.parseUrlConfigOverrides(query).hasUntrustedOverride;
     return {
       defaults: [c.DEFAULT_MPP_VAULT_ID, c.DEFAULT_VAULT_COORDINATOR_URL],

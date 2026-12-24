@@ -37,17 +37,6 @@ export const DEFAULT_MPP_VAULT_ID =
   "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN";
 export const DEFAULT_VAULT_COORDINATOR_URL = DEFAULT_OPML_WORKER_URL;
 
-// Archived R&D Testnet contracts (preserved for interactive reproducibility)
-export const DEFAULT_ENGINE_ID =
-  "CBTLILEKTYCITLVZXNS34CZ7LO5PM63VLIA3KX6VQNSHG3KFHKTHDNZO";
-export const DEFAULT_VAULT_ID =
-  "CCGAVKTG22E6TEUBYFW22UTG3QQ2AF4KRDVQYITOAEDQTMQFEE3HKK7H";
-export const DEFAULT_AI_ARBITER_ID =
-  "CB3OASGN2LBC3YOQ4PG7UEX3A4UYH2DY7R5OZREYOTVBURQCQCAFBAVX";
-
-export const DEFAULT_BITGUARD_CARTRIDGE_ID = 1;
-export const DEFAULT_TINYSTORY_CARTRIDGE_ID = 2;
-
 /** Known funded Testnet address used for read-only simulations before wallet funding, and default beneficiary. */
 export const TESTNET_DEPLOYER_ADDRESS = DEFAULT_PROVIDER_ADDRESS;
 
@@ -61,14 +50,9 @@ export const DEFAULT_CONTRACT_CONFIG: ContractConfig = {
   assetIssuer: DEFAULT_ASSET_ISSUER,
   providerAddress: DEFAULT_PROVIDER_ADDRESS,
   deepseekWeightsRoot: DEFAULT_DEEPSEEK_WEIGHTS_ROOT,
-  engineId: DEFAULT_ENGINE_ID,
-  vaultId: DEFAULT_VAULT_ID,
   opmlJudgeId: DEFAULT_OPML_JUDGE_ID,
-  aiArbiterId: DEFAULT_AI_ARBITER_ID,
   opmlWorkerUrl: DEFAULT_OPML_WORKER_URL,
   opmlModelSlot: DEFAULT_OPML_MODEL_SLOT,
-  bitguardCartridgeId: DEFAULT_BITGUARD_CARTRIDGE_ID,
-  tinystoryCartridgeId: DEFAULT_TINYSTORY_CARTRIDGE_ID,
   mppVaultId: DEFAULT_MPP_VAULT_ID,
   vaultCoordinatorUrl: DEFAULT_VAULT_COORDINATOR_URL,
 };
@@ -202,13 +186,6 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
     add("providerMode", urlProviderMode);
   }
 
-  const urlEngine = params.get("engine");
-  if (isValidContractId(urlEngine)) add("engineId", urlEngine.trim());
-
-  const urlVault = params.get("vault");
-  if (isValidContractId(urlVault)) add("vaultId", urlVault.trim());
-
-  // `vault` above is the archived GuardedVault; the payment vault has its own parameters.
   const urlMppVault = params.get("mppVault");
   if (isValidContractId(urlMppVault)) add("mppVaultId", urlMppVault.trim());
 
@@ -220,9 +197,6 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
   const urlJudge = params.get("judge");
   if (isValidContractId(urlJudge)) add("opmlJudgeId", urlJudge.trim());
 
-  const urlArbiter = params.get("arbiter");
-  if (isValidContractId(urlArbiter)) add("aiArbiterId", urlArbiter.trim());
-
   const urlWorker = params.get("worker");
   if (isValidEndpointUrl(urlWorker)) add("opmlWorkerUrl", normalizeWorkerUrl(urlWorker));
 
@@ -233,18 +207,6 @@ export function parseUrlConfigOverrides(search?: string): UrlConfigOverrides {
   const parsedModelSlot = urlModelSlot ? Number.parseInt(urlModelSlot, 10) : NaN;
   if (Number.isInteger(parsedModelSlot) && parsedModelSlot > 0) {
     add("opmlModelSlot", parsedModelSlot);
-  }
-
-  const urlBitguard = params.get("bitguardId");
-  const parsedBitguard = urlBitguard ? Number.parseInt(urlBitguard, 10) : NaN;
-  if (Number.isInteger(parsedBitguard) && parsedBitguard > 0) {
-    add("bitguardCartridgeId", parsedBitguard);
-  }
-
-  const urlTinystory = params.get("tinystoryId");
-  const parsedTinystory = urlTinystory ? Number.parseInt(urlTinystory, 10) : NaN;
-  if (Number.isInteger(parsedTinystory) && parsedTinystory > 0) {
-    add("tinystoryCartridgeId", parsedTinystory);
   }
 
   const isRemoteUrl = (url: string) => {
@@ -348,18 +310,9 @@ export function loadStoredContractConfig(): ContractConfig {
     deepseekWeightsRoot: isNonEmptyString(stored.deepseekWeightsRoot)
       ? stored.deepseekWeightsRoot.trim()
       : fallbackRoot,
-    engineId: isValidContractId(stored.engineId)
-      ? stored.engineId.trim()
-      : DEFAULT_CONTRACT_CONFIG.engineId,
-    vaultId: isValidContractId(stored.vaultId)
-      ? stored.vaultId.trim()
-      : DEFAULT_CONTRACT_CONFIG.vaultId,
     opmlJudgeId: isCurrentContractId(stored.opmlJudgeId)
       ? stored.opmlJudgeId.trim()
       : DEFAULT_CONTRACT_CONFIG.opmlJudgeId,
-    aiArbiterId: isValidContractId(stored.aiArbiterId)
-      ? stored.aiArbiterId.trim()
-      : DEFAULT_CONTRACT_CONFIG.aiArbiterId,
     opmlWorkerUrl: isValidEndpointUrl(stored.opmlWorkerUrl)
       ? normalizeWorkerUrl(stored.opmlWorkerUrl)
       : DEFAULT_CONTRACT_CONFIG.opmlWorkerUrl,
@@ -368,18 +321,6 @@ export function loadStoredContractConfig(): ContractConfig {
     ...(isNonEmptyString(stored.selectedRelayModel)
       ? { selectedRelayModel: stored.selectedRelayModel.trim() }
       : {}),
-    bitguardCartridgeId:
-      typeof stored.bitguardCartridgeId === "number" &&
-      Number.isInteger(stored.bitguardCartridgeId) &&
-      stored.bitguardCartridgeId > 0
-        ? stored.bitguardCartridgeId
-        : DEFAULT_CONTRACT_CONFIG.bitguardCartridgeId,
-    tinystoryCartridgeId:
-      typeof stored.tinystoryCartridgeId === "number" &&
-      Number.isInteger(stored.tinystoryCartridgeId) &&
-      stored.tinystoryCartridgeId > 0
-        ? stored.tinystoryCartridgeId
-        : DEFAULT_CONTRACT_CONFIG.tinystoryCartridgeId,
     ...storedVault(stored),
   };
 }

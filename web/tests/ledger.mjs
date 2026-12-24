@@ -152,7 +152,6 @@ export function createFreighterSigner(address) {
 export async function fundWithFriendbot() {
   throw new Error("Unexpected funding in browser test");
 }
-export const probeAiArbiter = async () => ({ judgeId: "fixture", escrowCount: 0 });
 export const probeMppChannelFactory = async () => ({
   factoryConfig: {},
   channelCount: channels.size,

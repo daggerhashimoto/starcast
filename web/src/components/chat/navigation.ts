@@ -1,6 +1,6 @@
 import type { Match } from "./search";
 
-export type MainView = "stream" | "benchmarks" | "archive" | "record" | "settlement";
+export type MainView = "stream" | "benchmarks" | "record" | "settlement";
 export type Panel =
   | "wallet"
   | "vault"

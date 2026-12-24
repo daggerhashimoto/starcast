@@ -1,5 +1,5 @@
 import "./styles/starcast.css";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChats } from "./lib/useChats";
 import { InlinePanels, Sheet } from "./components/Controls";
 import { Star } from "./components/Icon";
@@ -33,10 +33,7 @@ import {
   resolveModelWorkerUrl,
 } from "./config/models";
 import { fetchMppInfo, fetchRelayModels } from "./lib/mpp";
-import { fetchOpmlWorkerHealth } from "./lib/opmlWorker";
 import {
-  probeAiArbiter,
-  probeCartridge,
   probeMppChannelFactory,
   probeOpmlJudgeConfig,
 } from "./lib/stellar";
@@ -56,7 +53,6 @@ import {
 } from "./lib/wallet";
 import { ensurePaymentBalance, WALLET_USDC_TARGET } from "./lib/payment";
 import type {
-  CartridgeProbeState,
   ContractConfig,
   EndpointProbeResult,
   MppProbeState,
@@ -68,9 +64,6 @@ import type {
   WalletState,
 } from "./types/soroban";
 
-const ArchivedRdView = lazy(async () => ({
-  default: (await import("./components/ArchivedRdView")).ArchivedRdView,
-}));
 function useMinWidth(width: number) {
   const query = useMemo(() => window.matchMedia(`(min-width: ${width}px)`), [width]);
   const [matches, setMatches] = useState(() => query.matches);
@@ -99,27 +92,11 @@ function collectWorkerUrls(cfg: ContractConfig): string[] {
   for (const url of Object.values(cfg.modelEndpoints ?? {})) add(url);
   return [...seen];
 }
-const INITIAL_PROBE: CartridgeProbeState = {
-  loading: true,
-  checked: false,
-  info: null,
-  error: null,
-};
-
 const INITIAL_OPML_PROBE: OpmlProbeState = {
   judgeLoading: true,
   judgeChecked: false,
   judgeConfig: null,
   judgeError: null,
-  arbiterLoading: true,
-  arbiterChecked: false,
-  arbiterJudgeId: null,
-  arbiterEscrowCount: null,
-  arbiterError: null,
-  workerLoading: true,
-  workerChecked: false,
-  workerHealth: null,
-  workerError: null,
 };
 
 const INITIAL_MPP_PROBE: MppProbeState = {
@@ -241,8 +218,6 @@ export function App() {
     };
   }, []);
 
-  const [bitguardProbe, setBitguardProbe] = useState<CartridgeProbeState>(INITIAL_PROBE);
-  const [tinystoryProbe, setTinystoryProbe] = useState<CartridgeProbeState>(INITIAL_PROBE);
   const [opmlProbe, setOpmlProbe] = useState<OpmlProbeState>(INITIAL_OPML_PROBE);
   const [mppProbe, setMppProbe] = useState<MppProbeState>(INITIAL_MPP_PROBE);
 
@@ -431,70 +406,15 @@ export function App() {
     );
   }, []);
 
-  // Live on-chain cartridge probe (Archived Slots 01–02)
-  const runCartridgeProbes = useCallback(async (cfg: ContractConfig) => {
-    setBitguardProbe({ loading: true, checked: false, info: null, error: null });
-    setTinystoryProbe({ loading: true, checked: false, info: null, error: null });
-
-    const [p1, p2] = await Promise.allSettled([
-      probeCartridge(cfg, cfg.bitguardCartridgeId),
-      probeCartridge(cfg, cfg.tinystoryCartridgeId),
-    ]);
-
-    if (p1.status === "fulfilled") {
-      setBitguardProbe({
-        loading: false,
-        checked: true,
-        info: p1.value,
-        error: null,
-      });
-    } else {
-      setBitguardProbe({
-        loading: false,
-        checked: true,
-        info: null,
-        error: p1.reason instanceof Error ? p1.reason.message : String(p1.reason),
-      });
-    }
-
-    if (p2.status === "fulfilled") {
-      setTinystoryProbe({
-        loading: false,
-        checked: true,
-        info: p2.value,
-        error: null,
-      });
-    } else {
-      setTinystoryProbe({
-        loading: false,
-        checked: true,
-        info: null,
-        error: p2.reason instanceof Error ? p2.reason.message : String(p2.reason),
-      });
-    }
-  }, []);
-
-  const runOpmlProbe = useCallback(async (cfg: ContractConfig, archive = false) => {
+  const runOpmlProbe = useCallback(async (cfg: ContractConfig) => {
     const request = ++judgeRequest.current;
     setOpmlProbe(INITIAL_OPML_PROBE);
     const slots = [...new Set([cfg.opmlModelSlot, ...MODEL_CATALOG.map((m) => m.slot)])].filter(
       (s) => Number.isInteger(s) && s > 0,
     );
-    const [slotResults, arbiter, worker] = await Promise.all([
-      Promise.allSettled(slots.map((slot) => probeOpmlJudgeConfig(cfg, undefined, slot))),
-      archive
-        ? probeAiArbiter(cfg).then(
-            (value) => ({ status: "fulfilled" as const, value }),
-            (reason) => ({ status: "rejected" as const, reason }),
-          )
-        : Promise.resolve({ status: "fulfilled" as const, value: null }),
-      archive
-        ? fetchOpmlWorkerHealth(cfg.opmlWorkerUrl).then(
-            (value) => ({ status: "fulfilled" as const, value }),
-            (reason) => ({ status: "rejected" as const, reason }),
-          )
-        : Promise.resolve({ status: "fulfilled" as const, value: null }),
-    ]);
+    const slotResults = await Promise.allSettled(
+      slots.map((slot) => probeOpmlJudgeConfig(cfg, undefined, slot)),
+    );
     if (request !== judgeRequest.current) return;
     const slotModels: Record<number, OpmlModelConfig> = {};
     let activeJudgeConfig: OpmlModelConfig | null = null;
@@ -514,16 +434,6 @@ export function App() {
       judgeConfig: activeJudgeConfig,
       judgeError: activeJudgeError,
       slotModels: { ...(prev.slotModels ?? {}), ...slotModels },
-      arbiterLoading: false,
-      arbiterChecked: archive,
-      arbiterJudgeId: arbiter.status === "fulfilled" ? (arbiter.value?.judgeId ?? null) : null,
-      arbiterEscrowCount:
-        arbiter.status === "fulfilled" ? (arbiter.value?.escrowCount ?? null) : null,
-      arbiterError: arbiter.status === "rejected" ? errorText(arbiter.reason) : null,
-      workerLoading: false,
-      workerChecked: archive,
-      workerHealth: worker.status === "fulfilled" ? worker.value : null,
-      workerError: worker.status === "rejected" ? errorText(worker.reason) : null,
     }));
   }, []);
 
@@ -549,7 +459,6 @@ export function App() {
     runMppProbe(configRef.current);
   }, [mppProbeKey, runMppProbe]);
 
-  const archive = activeView === "archive";
   const opmlProbeKey = useMemo(
     () =>
       JSON.stringify([
@@ -557,24 +466,17 @@ export function App() {
         config.rpcUrl,
         config.networkPassphrase,
         config.opmlJudgeId,
-        config.aiArbiterId,
-        config.opmlWorkerUrl,
-        archive,
       ]),
     [
       probeNonce,
       config.rpcUrl,
       config.networkPassphrase,
       config.opmlJudgeId,
-      config.aiArbiterId,
-      config.opmlWorkerUrl,
-      archive,
     ],
   );
   useEffect(() => {
-    runOpmlProbe(configRef.current, archive);
-    if (archive) runCartridgeProbes(configRef.current);
-  }, [opmlProbeKey, archive, runOpmlProbe, runCartridgeProbes]);
+    runOpmlProbe(configRef.current);
+  }, [opmlProbeKey, runOpmlProbe]);
 
   // If the user switches to a custom on-chain slot not yet in slotModels, probe just that slot without flicker.
   useEffect(() => {
@@ -970,8 +872,8 @@ export function App() {
 
   const handleReprobeAll = useCallback(() => {
     runMppProbe(configRef.current);
-    runOpmlProbe(configRef.current, archive);
-  }, [archive, runMppProbe, runOpmlProbe]);
+    runOpmlProbe(configRef.current);
+  }, [runMppProbe, runOpmlProbe]);
 
   const refreshBalance = () => refreshBalanceForAddress(wallet.address, config);
   const chat = useChats({
@@ -1173,7 +1075,6 @@ export function App() {
   });
   const busy = chat.busy || wallet.busy;
   useEffect(() => {
-    if (activeView === "archive") return;
     const shortcuts = (event: KeyboardEvent) => {
       if (
         event.defaultPrevented ||
@@ -1222,7 +1123,7 @@ export function App() {
           nav={nav}
           wallet={wallet}
           vault={chat.vault}
-          orbit={activeView !== "archive" && activeView !== "stream"}
+          orbit={activeView !== "stream"}
           leaving={!!entrance.departure}
         />
       )}
@@ -1270,25 +1171,6 @@ export function App() {
         </main>
       ) : activeView === "benchmarks" ? (
         <BenchmarksView nav={nav} />
-      ) : activeView === "archive" ? (
-        <main className="sc-legacy">
-          <div className="sc-legacy-wrap">
-            <Suspense fallback={<p role="status">Loading archive…</p>}>
-              <ArchivedRdView
-                config={config}
-                wallet={wallet}
-                bitguardProbe={bitguardProbe}
-                tinystoryProbe={tinystoryProbe}
-                opmlProbe={effectiveOpmlProbe}
-                getSignerOrAutoFund={getSignerOrAutoFund}
-                onBalanceRefresh={refreshBalance}
-                onLogTx={appendTxLog}
-                onReprobeOpml={() => runOpmlProbe(config, true)}
-                onOpenConfig={() => setPanel("config")}
-              />
-            </Suspense>
-          </div>
-        </main>
       ) : (
         <SettlementView chat={chat} nav={nav} example={activeView === "record"} />
       )}

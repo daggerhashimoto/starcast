@@ -567,7 +567,7 @@ test("keyboard Orbit controls, benchmark tabs and the recorded dispute stay sepa
   assert.ok(await input(page).evaluate((el) => el === document.activeElement));
   await button(page, "Open chats").click();
   await button(dialog(page), "Benchmarks").click();
-  for (const tab of ["Contracts", "Historical", "Streaming"]) {
+  for (const tab of ["Contracts", "Streaming"]) {
     await button(page, tab).click();
     assert.equal(await button(page, tab).getAttribute("aria-pressed"), "true");
   }

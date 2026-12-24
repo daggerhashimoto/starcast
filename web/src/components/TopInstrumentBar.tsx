@@ -300,9 +300,6 @@ export function WalletSheet({
         <PanelLink icon="network" onClick={() => nav.show("config")}>
           Provider and contracts
         </PanelLink>
-        <PanelLink icon="archive" onClick={() => nav.go("archive")}>
-          Archived R&amp;D
-        </PanelLink>
       </div>
     </Sheet>
   );

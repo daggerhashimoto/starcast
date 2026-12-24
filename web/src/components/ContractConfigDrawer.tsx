@@ -133,12 +133,7 @@ export function ContractConfigDrawer({
         next[key] = value.replace(/\/+$/, ""); // empty turns the vault off
         continue;
       }
-      if (
-        key === "opmlModelSlot" ||
-        key === "bitguardCartridgeId" ||
-        key === "tinystoryCartridgeId"
-      )
-        next[key] = Number(value) || defaults[key];
+      if (key === "opmlModelSlot") next[key] = Number(value) || defaults[key];
       else next[key] = value || defaults[key];
     }
     next.opmlWorkerUrl = next.opmlWorkerUrl.replace(/\/+$/, "");
@@ -154,9 +149,6 @@ export function ContractConfigDrawer({
       "mppChannelId",
       "opmlJudgeId",
       "tokenContractId",
-      "engineId",
-      "vaultId",
-      "aiArbiterId",
     ] as const;
     for (const key of contractKeys) {
       if (!isValidContractId(next[key])) {
@@ -332,19 +324,6 @@ export function ContractConfigDrawer({
               <span>Network passphrase</span>
               <code>{draft.networkPassphrase}</code>
             </div>
-          </section>
-        </details>
-        <details className="sc-disclosure">
-          <summary>
-            Archived R&amp;D contracts
-            <Icon name="down" size={15} />
-          </summary>
-          <section className="sc-config-group">
-            {field("engineId", "Inference engine", "contract")}
-            {field("vaultId", "Guarded vault", "contract")}
-            {field("aiArbiterId", "AI arbiter", "contract")}
-            {field("bitguardCartridgeId", "BitGuard cartridge", "number")}
-            {field("tinystoryCartridgeId", "TinyStory cartridge", "number")}
           </section>
         </details>
         {problem && (
