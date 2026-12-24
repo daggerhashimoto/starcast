@@ -202,6 +202,12 @@ export interface MppRelayModelInfo {
   requires_anthropic_use_case?: boolean;
   /** As the relay sent it. `parseUsageRates` decides whether it can be used. */
   usage_rates?: unknown;
+  /** Free replies on this model: how many a day, and how long. `freeOffer` checks them. */
+  free_tier_enabled?: boolean;
+  guest_daily_turns?: number;
+  guest_max_tokens?: number;
+  wallet_daily_turns?: number;
+  wallet_max_tokens?: number;
 }
 
 export interface MppInfoResponse {
@@ -218,6 +224,8 @@ export interface MppInfoResponse {
   settlement_mode?: string;
   /** `off` (default), `optional` or `required`. */
   final_charge?: string;
+  /** Set by a relay that can answer some messages at its own cost (docs/SPEC.md, "Free replies"). */
+  free_tier?: { enabled?: boolean; turnstile_required?: boolean; global_cap_reached?: boolean };
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
@@ -357,6 +365,9 @@ export interface MppStreamMetaEvent extends VaultFrameFields {
   simulate_fraud: boolean;
   /** Repeats the rates the request agreed to. */
   usage_rates?: unknown;
+  free_tier?: boolean;
+  /** What is left of today's free replies. `parseFreeQuota` checks it. */
+  free_quota?: unknown;
 }
 
 export interface MppStreamTokenEvent {
@@ -417,6 +428,8 @@ export interface MppStreamReceiptEvent extends VaultFrameFields {
   answer_text: string;
   /** Unchecked until `judgeFinalCharge` has passed it. */
   final_charge?: FinalCharge | null;
+  free_tier?: boolean;
+  free_quota?: unknown;
 }
 
 export interface MppDisputeBundle {

@@ -3,6 +3,7 @@ import type { ChatTurn } from "../../lib/mppChat";
 import type { ChatController } from "../../lib/useChats";
 import { DismissButton, Fact, Sheet } from "../Controls";
 import { Icon, type IconName } from "../Icon";
+import { freeLeft } from "./FreeReplies";
 import type { Navigation } from "./navigation";
 
 export function ReplyActions({
@@ -41,10 +42,8 @@ export function ReplyActions({
       { label: "Continue response", icon: "onward", run: () => setDialog("continue") },
     );
   }
-  actions.push(
-    { label: "Branch from here", icon: "branch", run: branch },
-    { label: "Signed vouchers", icon: "voucher", run: inspect },
-  );
+  actions.push({ label: "Branch from here", icon: "branch", run: branch });
+  if (!turn.free) actions.push({ label: "Signed vouchers", icon: "voucher", run: inspect });
   return (
     <>
       {actions.map(({ label, icon, run }) => (
@@ -95,17 +94,26 @@ export function ReplyActions({
           >
             <p>
               {dialog === "regenerate"
-                ? "Ask the same question again. Both replies and their costs stay in this chat."
+                ? `Ask the same question again. Both replies ${chat.free ? "" : "and their costs "}stay in this chat.`
                 : "Ask the model to pick up where it left off. This adds a new reply to your chat."}
               {chat.current.draft.trim() && " Your draft stays in the composer."}
             </p>
-            <dl>
-              <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
-              <Fact label="Available for this reply">{String(limits!.tokens)} tokens</Fact>
-              <Fact label="Maximum extra cost">
-                <span className="sc-mint">{chat.money.meter(limits!.cost)} {chat.money.unit}</span>
-              </Fact>
-            </dl>
+            {chat.free ? (
+              <dl>
+                <Fact label="Cost">
+                  <span className="sc-mint">Free</span>
+                </Fact>
+                <Fact label="Left today">{freeLeft(chat.free)}</Fact>
+              </dl>
+            ) : (
+              <dl>
+                <Fact label={chat.fromVault ? "Vault balance" : "Channel balance"}>{chat.money.meter(chat.remaining)} {chat.money.unit}</Fact>
+                <Fact label="Available for this reply">{String(limits!.tokens)} tokens</Fact>
+                <Fact label="Maximum extra cost">
+                  <span className="sc-mint">{chat.money.meter(limits!.cost)} {chat.money.unit}</span>
+                </Fact>
+              </dl>
+            )}
             <div className="sc-actions">
               <DismissButton className="sc-text-action">Cancel</DismissButton>
               <button

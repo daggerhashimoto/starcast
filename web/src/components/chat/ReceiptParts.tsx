@@ -51,8 +51,9 @@ export function Ticket({
   receipt: MppStreamReceiptEvent;
   model: string;
   tokens: number;
-  price: bigint;
-  money: TokenMoney;
+  /** Left out for a free reply. */
+  price?: bigint;
+  money?: TokenMoney;
   reply: number;
   /** When the final signature was made, if it was kept. */
   signedAt?: number;
@@ -67,13 +68,21 @@ export function Ticket({
         <span>Reply {reply}</span>
       </div>
       <h3>
-        {money.meter(receipt.turn_amount_stroops)} <small>{money.unit}</small>
+        {money ? (
+          <>
+            {money.meter(receipt.turn_amount_stroops)} <small>{money.unit}</small>
+          </>
+        ) : (
+          "Nothing"
+        )}
       </h3>
       <p className="sc-ticket-model">{model}</p>
       <p>
         {charged
           ? `${countOf(tokens, "streamed token")} plus a final charge`
-          : `${countOf(tokens, "token")} at ${priceLabel(price, money)}`}
+          : price === undefined
+            ? `${countOf(tokens, "token")} · Free from this relay`
+            : `${countOf(tokens, "token")} at ${priceLabel(price, money)}`}
       </p>
       {(signedAt || time || receipt.stopped) && (
         <p className="sc-ticket-when">

@@ -95,6 +95,7 @@ export function modelName(modelId: string): string {
   const leaf = (modelId.split("/").pop() ?? modelId)
     .trim()
     .replace(/^(?:[a-z]+\.)+(?=[a-z])/, "")
+    .replace(/^featherless-/, "")
     .replace(/^Huihui-/i, "")
     .replace(/-Instruct-\d+$/i, "")
     .replace(/-Instruct$/i, "")

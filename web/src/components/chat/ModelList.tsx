@@ -258,6 +258,7 @@ export function PriceRibbon({ choice, scale }: { choice: ModelChoice; scale: Pri
 
 export function choiceFacts(choice: ModelChoice) {
   return [
+    choice.freeReplies && `${choice.freeReplies} free a day`,
     choice.summary,
     choice.context && `${choice.context} context`,
     choice.thinks && "thinks",
@@ -303,7 +304,7 @@ const ModelRow = memo(function ModelRow({
   disabled,
   onPick,
 }: RowProps) {
-  const { model, selected, bound, status, context, thinks, maker } = choice;
+  const { model, selected, bound, status, context, thinks, maker, freeReplies } = choice;
   const price = status === "Ready" ? choicePrice(choice) : null;
   // The name takes over the space that another row uses for "thinks".
   const wide = dense && (bound || !thinks);
@@ -323,7 +324,12 @@ const ModelRow = memo(function ModelRow({
       <span className="sc-pick-mark">{selected && <Icon name="check" size={14} />}</span>
       <span className="sc-pick-name">
         <span>
-          <strong>{model.name}</strong> {bound && <em>This chat</em>}
+          <strong>{model.name}</strong>{" "}
+          {bound ? (
+            <em>This chat</em>
+          ) : (
+            dense && freeReplies && <em className="is-free">{freeReplies} free a day</em>
+          )}
         </span>{" "}
         {dense && showMaker && !bound && <small>{maker}</small>}
         {!dense && <small>{choiceFacts(choice)}</small>}

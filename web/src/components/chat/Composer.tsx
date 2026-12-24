@@ -5,7 +5,15 @@ import { priceLabel } from "../../config/labels";
 import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
-import { PriceReview, SensitiveReview, FirstMessage, VaultReview, amount } from "./FirstMessage";
+import {
+  PriceReview,
+  SensitiveReview,
+  FirstMessage,
+  FreeReview,
+  VaultReview,
+  amount,
+} from "./FirstMessage";
+import { FreeLimit, freeLeft } from "./FreeReplies";
 import { ModelDropdown } from "./ModelDropdown";
 import { EffortDropdown } from "./EffortDropdown";
 import { sendLight } from "./ribbonLight";
@@ -61,7 +69,7 @@ export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation
             </button>
           )}
           <button onClick={() => nav.show("config")}>Settings</button>
-          {chat.current.channel ? (
+          {chat.free ? null : chat.current.channel ? (
             <button onClick={() => nav.show("channel")}>Channel details</button>
           ) : chat.fromVault ? (
             <button onClick={() => nav.show("vault")}>Vault details</button>
@@ -94,7 +102,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   );
   const close = () => setDialog(null);
   const { draft, settings, channel } = chat.current;
-  const { fromVault, needsReview } = chat;
+  const { free, fromVault, needsReview } = chat;
   const promptId = useId();
   const providerStatusId = useId();
   const [retrying, setRetrying] = useState(false);
@@ -106,7 +114,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       input.current?.focus({ preventScroll: true });
     }
   }, [retrying, chat.checking, chat.price, input]);
-  const Review = fromVault ? VaultReview : FirstMessage;
+  const Review = free ? FreeReview : fromVault ? VaultReview : FirstMessage;
   // Layout depends on the length of the number alone, without its unit.
   const digits = chat.money.amount(chat.deposit);
   const budget = `${digits} ${chat.money.unit}`;
@@ -179,7 +187,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     chat.send(needsReview ? chat.price : undefined);
   }
   function submit() {
-    if (chat.busy || offline || !!chat.slotMismatch || chat.checking) return;
+    if (chat.busy || offline || !!chat.slotMismatch || chat.checking || free?.blocked) return;
     if (chat.guarded) {
       setDialog("sensitive");
       return;
@@ -191,10 +199,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     if (needsReview) setDialog("review");
     else send();
   }
-  const needsFunds = chat.remaining < chat.price;
+  const needsFunds = !free && chat.remaining < chat.price;
   // Answer "what will this cost?" while the message is being written. That measures the whole
   // conversation, so not on every token of a reply.
-  const most = draft.trim() && !chat.busy ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
+  const most = !free && draft.trim() && !chat.busy ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
   const mostLabel = most > 0n && (
     <span className="is-cost">
       At most{" "}
@@ -213,6 +221,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     offline ||
     !!chat.slotMismatch ||
     !draft.trim() ||
+    !!free?.blocked ||
     (!(home && needsReview) && !chat.canSend && !chat.guarded);
   const unavailable = (offline || retrying) && (
     <div className="sc-recovery sc-provider-offline" role="alert" aria-busy={retrying}>
@@ -457,6 +466,13 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           // A broken-off reply says so itself, but a message that failed after it doesn't.
           (!missing || retry || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
         )}
+        {free && <FreeLimit chat={chat} nav={nav} free={free} />}
+        {chat.freeInstead && !chat.freeInstead.blocked && !chat.busy && (
+          <button className="sc-flag" onClick={() => chat.payInstead(false)}>
+            <Icon name="credits" size={16} />
+            {freeLeft(chat.freeInstead)} · Use them instead
+          </button>
+        )}
         {!!chat.findings.length && (
           <button
             className="sc-flag"
@@ -499,7 +515,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 home
                   ? "Ask Starcast anything…"
                   : sendingDraft
-                    ? channel || !needsReview
+                    ? channel || free || !needsReview
                       ? "Sending…"
                       : "Opening your chat…"
                     : "Ask a follow-up…"
@@ -535,7 +551,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 home={home}
                 offline={offline || retrying}
               />
-              {home && !fromVault && (
+              {home && !free && !fromVault && (
                 <button
                   title={`Change chat budget · ${budget} deposit`}
                   aria-label={`${budget} budget`}
@@ -593,7 +609,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                     <span className={compactSend ? "sr-only" : undefined}>
                       {chat.guarded
                         ? "Review"
-                        : needsReview
+                        : needsReview && !free
                           ? "Review cost"
                           : retry
                             ? "Retry"
@@ -610,11 +626,22 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       <div className="sc-terms sc-split">
         {onExplore && (!unavailable || chat.activeWorkerUrl === DEFAULT_OPML_WORKER_URL) ? (
           <button
-            title={chat.price ? `${chat.rateLabel} / token · Models & pricing` : "Models & pricing"}
+            title={
+              chat.price && !free ? `${chat.rateLabel} / token · Models & pricing` : "Models & pricing"
+            }
             onClick={() => onExplore("models")}
           >
             <Icon name={unavailable || most ? "price" : "spark"} size={16} />
-            {unavailable ? "View pricing" : mostLabel || "Free test USDC. No card needed."}
+            {unavailable
+              ? "View pricing"
+              : free
+                ? `${freeLeft(free)}. No card needed.`
+                : mostLabel || "Free test USDC. No card needed."}
+          </button>
+        ) : free ? (
+          <button onClick={() => nav.show("free")}>
+            <Icon name="spark" size={16} />
+            Free replies from this relay
           </button>
         ) : (
           <button

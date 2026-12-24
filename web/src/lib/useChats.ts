@@ -80,7 +80,9 @@ import {
 import { ensureSpendable, PaymentBalanceError } from "./payment";
 import { createSessionSigner } from "./wallet";
 import { checkRecoveredChannel, type RecoveryWallets } from "./chatStorage";
+import { streamFreeTurn } from "./freeTier";
 import { useChatRecovery } from "./useChatRecovery";
+import { useFreeTier, type FreeTier } from "./useFreeTier";
 import { EARLIER_COST, useVault } from "./useVault";
 import { needsNewLease, payLeaseReply, streamVaultTurn } from "./vaultChat";
 import { disputeLeaseReply } from "./vaultDispute";
@@ -155,6 +157,8 @@ export interface Conversation {
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
+  /** The user chose to pay here, although the model has free replies. */
+  paid?: boolean;
   turns: ChatTurn[];
   /**
    * A request on this channel that got no answer, which the relay may still have run and charged.
@@ -402,6 +406,9 @@ export function useChats(props: ChatOptions) {
   const [vaultDeposit, setVaultDeposit] = useState(FIRST_VAULT_DEPOSIT);
   // A link can change where payments go. Ask once per page load, even with a funded vault.
   const [trusted, setTrusted] = useState(!props.urlOverrides.hasUntrustedOverride);
+  // The user let such a link's host have a free message. That says nothing about paying it.
+  const [mayMessage, setMayMessage] = useState(false);
+  const trustsHost = trusted || mayMessage;
   const selectedSlot = channel ? channel.model.modelSlot : props.config.opmlModelSlot;
   const activeWorkerUrl = channel
     ? normalizeWorkerUrl(channel.config.opmlWorkerUrl)
@@ -621,6 +628,20 @@ export function useChats(props: ChatOptions) {
     !channel && (activeEndpointProbe ? activeEndpointProbe.loading : mppProbe.infoLoading);
   const host = useMemo(() => vaultHost(config, info), [config, info]);
   const vaultChat = paidFromVault(chat);
+  // Once a chat has paid, it goes on paying. Before that, only the user can turn free replies off:
+  // running out of them must not lead to a charge.
+  const { mode: freeMode, tier: freeTier } = useFreeTier({
+    workerUrl: activeWorkerUrl,
+    info: isRelay ? info : null,
+    model: selectedRelaySpec,
+    on: !channel && !vaultChat,
+    ready: storage.ready,
+    trusted: trustsHost,
+    wallet: wallet.address ?? "",
+    getKey: () => getVoucherKeypair().keypair,
+  });
+  const free = chat.paid ? undefined : freeTier;
+  const wasFree = !channel && !vaultChat && !chat.paid && turns.length > 0;
   const vaultUsable =
     vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
   const fromVault =
@@ -670,14 +691,14 @@ export function useChats(props: ChatOptions) {
   const latest = vouchers.at(-1);
   const lastTurn = turns.at(-1);
   const lastReceipt = useMemo(
-    () => [...turns].reverse().find((t) => !!t.receipt)?.receipt,
+    () => [...turns].reverse().find((t) => !!t.receipt && !t.free)?.receipt,
     [turns],
   );
   const total = billedSoFar(turns, vouchers);
   const spent = fromVault ? chatCost(chat) : BigInt(total) * price;
   const remaining = fromVault ? deposit : deposit - spent;
   const tampered = turns.find(
-    (t) => t.receipt?.bait_and_switch_tampered && !t.dispute?.result,
+    (t) => t.receipt?.bait_and_switch_tampered && !t.free && !t.dispute?.result,
   )?.receipt;
   const refused = !!channel && !!refusedHost(config.opmlWorkerUrl);
   // A channel's last reply, left before its final cost was in. Settling gets that first.
@@ -685,9 +706,12 @@ export function useChats(props: ChatOptions) {
   const canSettle = Boolean(tampered || lastReceipt || left);
   const open = channel
     ? !settlement && !chat.expiredRefund && !chat.recovery
-    : vaultChat && !vaultNotice;
-  // Only a funded vault may pay without another confirmation.
-  const needsReview = !channel && !(fromVault && vault.ready && trusted);
+    : vaultChat
+      ? !vaultNotice
+      : !!free || turns.length > 0;
+  // Only a funded vault may pay without another confirmation, and not in a chat that was free so far.
+  const needsReview =
+    !channel && !(free ? trustsHost : fromVault && vault.ready && trusted && !wasFree);
   const gatewayCap =
     info?.max_new_tokens_cap &&
     Number.isInteger(info.max_new_tokens_cap) &&
@@ -700,7 +724,11 @@ export function useChats(props: ChatOptions) {
     selectedRelaySpec.max_output_tokens > 0
       ? selectedRelaySpec.max_output_tokens
       : undefined;
-  const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  const maxTokensCap = Math.min(
+    gatewayCap,
+    relayOutputCap ?? gatewayCap,
+    free?.limit.tokens || gatewayCap,
+  );
   // Keep what was chosen: this host's cap may still be loading, and the next host's may be higher.
   const settings = { ...chosen, maxTokens: Math.min(chosen.maxTokens, maxTokensCap) };
   const systemPrompt = useMemo(
@@ -770,15 +798,17 @@ export function useChats(props: ChatOptions) {
     !busy &&
     !vault.busy &&
     !wallet.busy &&
-    (!fromVault || (vault.loaded && !vaultNotice)) &&
+    (free
+      ? !free.blocked
+      : (!fromVault || (vault.loaded && !vaultNotice)) &&
+        (!quote || quote.reviewed) &&
+        remaining >= price) &&
     !settlement &&
     !chat.expiredRefund &&
     !chat.syncPending &&
-    (!quote || quote.reviewed) &&
     !offline &&
     !slotMismatch &&
     !checking &&
-    remaining >= price &&
     Number.isInteger(settings.maxTokens) &&
     settings.maxTokens >= 1 &&
     (!settings.fraud ||
@@ -794,6 +824,7 @@ export function useChats(props: ChatOptions) {
   const canRepeat =
     available &&
     !needsReview &&
+    !!(channel || vaultChat || free) &&
     !!lastTurn?.receipt &&
     !!lastTurn.answer &&
     !settings.fraud &&
@@ -974,6 +1005,13 @@ export function useChats(props: ChatOptions) {
       }
       if (e instanceof ContextLengthError) {
         patch({ contextExceeded: true, error: e.message });
+        return false;
+      }
+      if (free && e instanceof StreamRejected) {
+        // The notice for a used-up allowance says all there is to say about that.
+        const quota = free.note(e.freeQuota);
+        patch({ error: quota && !quota.left[quota.mode] ? "" : e.message });
+        if (!quota) props.onReprobeAll();
         return false;
       }
       const refused = e instanceof StreamRejected ? chargeRejection(e.code) : undefined;
@@ -1370,13 +1408,13 @@ export function useChats(props: ChatOptions) {
     // A follow-up can never implicitly authorize a new deposit.
     if (
       action
-        ? !canRepeat || !(channel || vaultChat) || !lastTurn
+        ? !canRepeat || !lastTurn
         : !canSend || (needsReview && approvedPrice !== price)
     )
       return;
     // A vault has no fixed rate per chat. Never accept a higher one without asking.
     const accepted = lastQuote?.reviewed ? lastQuote.change.current : agreedPrice;
-    if (fromVault && !needsReview && accepted && price > accepted) {
+    if (!free && fromVault && !needsReview && accepted && price > accepted) {
       const change = new PriceChange(accepted, price);
       patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
       return;
@@ -1386,6 +1424,7 @@ export function useChats(props: ChatOptions) {
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
+      if (free) return replyForFree(free, outgoing, action);
       const declinedHost = refusedHost(
         normalizeWorkerUrl(config.opmlWorkerUrl),
         fromVault ? host?.provider : undefined,
@@ -1525,6 +1564,53 @@ export function useChats(props: ChatOptions) {
         if (!abortController.signal.aborted) await queue.drain();
       }
     });
+  }
+
+  /** The relay pays. Nothing is opened, signed or counted here but the proof of a key's allowance. */
+  async function replyForFree(
+    allowance: FreeTier,
+    outgoing: MppChatMessage[],
+    action?: ChatTurn["action"],
+  ) {
+    setMayMessage(true);
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+    setStatus("Waiting for relay…");
+    let started = false;
+    try {
+      await streamFreeTurn({
+        workerUrl: activeWorkerUrl,
+        model: selectedRelayModel!,
+        modelLabel: activeModel.name,
+        modelSlot: activeModel.slot,
+        mode: allowance.mode,
+        proof: allowance.prove(),
+        maxTokens: settings.maxTokens,
+        effort: settings.reasoningEffort,
+        messages: outgoing,
+        signal: abortController.signal,
+        onQuota: allowance.note,
+        update(turn) {
+          if (!started) {
+            started = true;
+            setPending(undefined);
+            if (!action) edit("");
+            activeStream.current = turn.streamId;
+            setStreamId(turn.streamId);
+          }
+          if (turn.receipt) {
+            activeStream.current = "";
+            setStreamId("");
+          }
+          patch({ turns: [...turns, { ...turn, action }] });
+        },
+      });
+    } catch (error) {
+      if (!started && !action) patch({ retry: true });
+      throw error;
+    } finally {
+      if (streamAbortRef.current === abortController) streamAbortRef.current = null;
+    }
   }
 
   async function vaultModel(): Promise<OpmlModelConfig> {
@@ -1938,10 +2024,19 @@ export function useChats(props: ChatOptions) {
     takesChannels:
       isExternalProviderMode(config) || !info || !refusesChannel(info, provider.address),
     vaultNotice,
+    /** The relay pays for the next message, up to today's allowance. No vault or channel is used. */
+    free,
+    freeMode,
+    /** Free replies that this chat could have, but pays instead. */
+    freeInstead: chat.paid ? freeTier : undefined,
+    payInstead: (paid: boolean) => patch({ paid, error: "", retry: false }),
     needsReview,
     /** False until the user approves settings that came from a link. */
     trusted,
     trustOverrides: () => setTrusted(true),
+    /** Like `trusted`, but enough for a free message or a free-reply proof only, and never for money. */
+    trustsHost,
+    trustHost: () => setMayMessage(true),
     selectChat,
     newChat,
     branch,
@@ -1999,7 +2094,7 @@ export function useChats(props: ChatOptions) {
     checking,
     offline,
     refresh: props.onReprobeAll,
-    priceChange: quote && !quote.reviewed ? quote.change : undefined,
+    priceChange: !free && quote && !quote.reviewed ? quote.change : undefined,
     replyLimits,
     /** What a relay charges for input and hidden thinking, when it does. */
     usageRates: finalChargeOffer(isRelay).rates,

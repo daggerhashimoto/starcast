@@ -14,6 +14,7 @@ import { useBackLayer } from "./useBackLayer";
 import { Icon, type IconName } from "../Icon";
 import { Backdrop } from "./Backdrop";
 import { amount } from "./Composer";
+import { freeLeft } from "./FreeReplies";
 import { homeSections, HomeSectionContent, type HomeSection } from "./HomeSections";
 import { ModelOptic } from "./ModelOptic";
 import type { MainView, Navigation } from "./navigation";
@@ -91,34 +92,43 @@ function destinations(chat: ChatController, nav: Navigation): Record<Destination
           action: "Inspect channel",
           go: () => nav.show("channel"),
         }
-      : chat.fromVault
+      : chat.free
         ? {
-            label: "Starcast Vault",
-            title: vault.ready ? `${shortUsdc(vault.balance)} USDC` : "Fund once",
-            text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
-            facts: [
-              ["Price", rate],
-              ["Providers holding funds", String(vault.activeLeases.length)],
-              ["Network fee per message", "None"],
-            ],
-            action: "Open vault",
-            go: () => nav.show("vault"),
+            label: "Free replies",
+            title: freeLeft(chat.free),
+            text: "The relay pays for this chat, so there is no deposit and nothing to settle.",
+            facts: [["Longest reply", `${chat.free.limit.tokens.toLocaleString("en-US")} tokens`]],
+            action: "Open free replies",
+            go: () => nav.show("free"),
           }
-        : {
-            label: "Payment channel",
-            title: amount(chat.deposit) + " test USDC",
-            text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
-            facts: [
-              ["Price", rate],
-              [
-                "Token capacity",
-                chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
+        : chat.fromVault
+          ? {
+              label: "Starcast Vault",
+              title: vault.ready ? `${shortUsdc(vault.balance)} USDC` : "Fund once",
+              text: "One vault pays for every chat and model. Withdraw what you don’t use at any time.",
+              facts: [
+                ["Price", rate],
+                ["Providers holding funds", String(vault.activeLeases.length)],
+                ["Network fee per message", "None"],
               ],
-              ["Network fee per message", "None"],
-            ],
-            action: "Set deposit",
-            go: () => nav.show("channel"),
-          },
+              action: "Open vault",
+              go: () => nav.show("vault"),
+            }
+          : {
+              label: "Payment channel",
+              title: amount(chat.deposit) + " test USDC",
+              text: "One channel pays for your entire conversation. When you settle, the unused balance returns to your wallet.",
+              facts: [
+                ["Price", rate],
+                [
+                  "Token capacity",
+                  chat.price ? (chat.deposit / chat.price).toLocaleString("en-US") : "—",
+                ],
+                ["Network fee per message", "None"],
+              ],
+              action: "Set deposit",
+              go: () => nav.show("channel"),
+            },
     vouchers: {
       label: channel ? channelName : "Payment vouchers",
       title: channel

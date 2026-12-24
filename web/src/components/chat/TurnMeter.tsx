@@ -152,6 +152,7 @@ export function TurnMeter({
   const [wasLive] = useState(!receipt);
   const cadence = turn.cadence ?? VOUCHER_CADENCE;
   const signatures = Math.floor(tokens / cadence);
+  const { free } = turn;
   const cost = receipt ? BigInt(receipt.turn_amount_stroops) : BigInt(tokens) * price;
   const count = `${tokens.toLocaleString()} ${tokens === 1 ? "token" : "tokens"}`;
   const cents = money.isPayment ? inCents(cost) : "";
@@ -172,39 +173,54 @@ export function TurnMeter({
       {receipt?.stopped && <strong>Stopped</strong>}
       <span className="sc-meter-text">
         <span className="sc-meter-sum">
-          {receipt && <span className="sc-meter-lead">This reply cost </span>}
+          {receipt && (
+            <span className="sc-meter-lead">This reply {free ? "was" : "cost"} </span>
+          )}
           <span className="sc-turn-cost">
-            <Figure
-              value={receipt ? money.meter(cost) : steady(money.meter(cost), price)}
-              unit={money.unit}
-            />
+            {free ? (
+              receipt ? (
+                "free"
+              ) : (
+                "Free"
+              )
+            ) : (
+              <Figure
+                value={receipt ? money.meter(cost) : steady(money.meter(cost), price)}
+                unit={money.unit}
+              />
+            )}
           </span>
         </span>
         <span className="sc-meter-note">
-          {receipt
-            ? turn.charge?.units
-              ? `${count} + final charge`
-              : [cents, count].filter(Boolean).join(" · ")
-            : !tokens
-              ? // A relay may bill for input and hidden thinking once the reply ends. Say so before it does.
-                turn.open
-                ? "Input is added at the end"
-                : "You pay as the words arrive"
-              : `${count} · ${
+          {free
+            ? tokens
+              ? count
+              : "The relay pays for this reply"
+            : receipt
+              ? turn.charge?.units
+                ? `${count} + final charge`
+                : [cents, count].filter(Boolean).join(" · ")
+              : !tokens
+                ? // A relay may bill for input and hidden thinking once the reply ends. Say so before it does.
                   turn.open
-                    ? "input is added at the end"
-                    : signatures ? `signed ${signatures === 1 ? "once" : `${signatures} times`}` : `signing every ${cadence}`
-                }`}
+                  ? "Input is added at the end"
+                  : "You pay as the words arrive"
+                : `${count} · ${
+                    turn.open
+                      ? "input is added at the end"
+                      : signatures ? `signed ${signatures === 1 ? "once" : `${signatures} times`}` : `signing every ${cadence}`
+                  }`}
         </span>
       </span>
-      <Ribbon tokens={tokens} cadence={cadence} done={!!receipt} flaw={flaw} />
+      {/* The strokes stand for signed money. */}
+      {!free && <Ribbon tokens={tokens} cadence={cadence} done={!!receipt} flaw={flaw} />}
       {receipt ? (
         <>
           <Icon name="down" size={13} className="sc-next" />
           <span className="sr-only">{label}</span>
         </>
       ) : (
-        signatures > 0 && <i className="sc-signing" key={signatures} aria-hidden="true" />
+        !free && signatures > 0 && <i className="sc-signing" key={signatures} aria-hidden="true" />
       )}
     </Condensing>
   );

@@ -109,6 +109,9 @@
   font-size: var(--t-3);
   font-style: normal;
 }
+.sc-pick-name em.is-free {
+  color: var(--mint);
+}
 .sc-pick.is-dense.is-wide .sc-pick-name {
   grid-column: 2 / 4;
 }

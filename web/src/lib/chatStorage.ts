@@ -316,6 +316,7 @@ function snapshot(chat: Conversation): Snapshot {
     id: chat.id,
     uid: chat.uid,
     depositInput: chat.depositInput,
+    paid: chat.paid,
     channel: channel && serializeChannel(channel),
     name: clean(name),
     draft: protectedText(draft) ? "" : draft,

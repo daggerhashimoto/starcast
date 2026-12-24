@@ -9,7 +9,13 @@ import {
   type RefObject,
 } from "react";
 import { amount, formatUsdcMeter as usdc } from "../config/contracts";
-import { chatCost, chatTitle, isLeft, type ChatController } from "../lib/useChats";
+import {
+  chatCost,
+  chatTitle,
+  isLeft,
+  paidFromVault,
+  type ChatController,
+} from "../lib/useChats";
 import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
@@ -19,6 +25,7 @@ import ThinkingBlock from "./chat/ThinkingBlock";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
 import type { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
+import { FreeBar } from "./chat/FreeReplies";
 import { ReplyActions } from "./chat/ReplyActions";
 import { useSearchJump } from "./chat/search";
 import { steady, TurnMeter } from "./chat/TurnMeter";
@@ -278,9 +285,11 @@ function Conversation({
                         money={chat.money}
                         selected={selected}
                         label={
-                          payment
-                            ? `Reply ${i + 1} receipt · Vault ${payment.vaultId}`
-                            : `Reply ${receipt?.turn_index} receipt · Channel ${chat.current.channel?.channelId}`
+                          turn.free
+                            ? `Reply ${i + 1} receipt`
+                            : payment
+                              ? `Reply ${i + 1} receipt · Vault ${payment.vaultId}`
+                              : `Reply ${receipt?.turn_index} receipt · Channel ${chat.current.channel?.channelId}`
                         }
                         onToggle={() => (selected ? nav.show(null) : nav.inspect(turn.streamId))}
                       />
@@ -339,6 +348,22 @@ function Conversation({
                       </div>
                     )}
                   </>
+                ) : turn.free ? (
+                  <div className="sc-recovery" role="alert">
+                    <strong>
+                      <Icon name="attention" size={17} />
+                      This free reply ended without a matching receipt
+                    </strong>
+                    <p>You owe nothing for it.</p>
+                    <button
+                      className="sc-text-action"
+                      disabled={chat.busy}
+                      onClick={() => reuse(turn.prompt)}
+                    >
+                      Reuse prompt
+                      <Icon name="send" size={14} />
+                    </button>
+                  </div>
                 ) : (
                   <div className="sc-recovery" role={unpaid ? "status" : "alert"}>
                     <strong>
@@ -456,7 +481,8 @@ function ChannelActions({
 }: Pick<ChatProps, "chat" | "nav"> & { depleted: boolean }) {
   const { channel, settlement, expiredRefund } = chat.current;
   const hasReceipt = chat.canSettle;
-  const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
+  const missing =
+    !!chat.lastTurn && !chat.lastTurn.receipt && !chat.lastTurn.free && !chat.streamId;
   const settling = !!settlement && !chat.closed;
   const spent = `${chat.money.meter(chatCost(chat.current))} ${chat.money.unit}`;
   const channelPanel =
@@ -473,7 +499,7 @@ function ChannelActions({
             : undefined
         }
         aria-label={
-          chat.open && !missing && !chat.current.syncPending
+          channel && chat.open && !missing && !chat.current.syncPending
             ? `Channel #${channel?.channelId}, ${chat.money.meter(chat.remaining)} ${chat.money.unit} left`
             : undefined
         }
@@ -567,7 +593,11 @@ function Thread({
   const editor = useDraftActions(chat);
   const { channel, settlement, expiredRefund } = chat.current;
   const depleted =
-    chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
+    chat.open &&
+    (!!channel || paidFromVault(chat.current)) &&
+    chat.remaining < chat.price &&
+    !chat.current.syncPending &&
+    !chat.busy;
   const title = chatTitle(chat.current);
   // The receipt line shows this moment. A line of text here would push the thread as it lands.
   const signingReceipt = !!chat.lastTurn?.receipt && /^Confirming /.test(chat.status);
@@ -585,7 +615,9 @@ function Thread({
           {networkMatch ? "Testnet" : "Wrong network"}
         </button>
       )}
-      {chat.fromVault ? (
+      {chat.free ? (
+        <FreeBar free={chat.free} nav={nav} />
+      ) : chat.fromVault ? (
         <VaultBar chat={chat} nav={nav} />
       ) : (
         <ChannelActions chat={chat} nav={nav} depleted={depleted} />
@@ -667,7 +699,13 @@ function Thread({
         >
           {chat.busy ? (
             chat.stopping ? (
-              chat.lastTurn?.open ? ENDED[chat.stopping] : "Stopping and signing this turn…"
+              chat.lastTurn?.open ? (
+                ENDED[chat.stopping]
+              ) : chat.lastTurn?.free ? (
+                "Stopping this reply…"
+              ) : (
+                "Stopping and signing this turn…"
+              )
             ) : chat.pendingPrompt ? (
               <span className="sr-only">{chat.status}</span>
             ) : (
