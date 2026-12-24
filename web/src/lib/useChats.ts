@@ -18,18 +18,23 @@ import {
 } from "../config/models";
 import {
   ContextLengthError,
+  FreeQuotaExceededError,
   ZERO_HASH_32_HEX,
+  fetchFreeQuota,
   getKeypairEd25519PkHex,
   providerRate,
   scanPromptForSecrets,
+  signFreeQuotaProof,
   stopMppStream,
   syncMppTopUp,
+  type FreeQuotaErrorCode,
 } from "./mpp";
 import {
   balances,
   openChatChannel,
   parseDeposit,
   PriceChange,
+  streamFreeTurn,
   streamTurn,
   voucherQueue,
   type Balances,
@@ -49,6 +54,7 @@ import { useChatRecovery } from "./useChatRecovery";
 import type {
   ContractConfig,
   MppChatMessage,
+  MppFreeQuotaSnapshot,
   MppInfoResponse,
   MppPriorVoucherPayload,
   MppProbeState,
@@ -101,7 +107,25 @@ interface ChatOptions {
 }
 
 const TOP_UP = 20_000_000n;
+const FREE_WALLET_UNLOCK_KEY = "starcast.free_wallet_unlocked.v1";
 const initialSettings = { maxTokens: 512, cadence: 8, fraud: false, layer: 29, row: 412 };
+
+function loadFreeWalletUnlocked(): boolean {
+  try {
+    return window.localStorage.getItem(FREE_WALLET_UNLOCK_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveFreeWalletUnlocked(unlocked: boolean): void {
+  try {
+    if (unlocked) window.localStorage.setItem(FREE_WALLET_UNLOCK_KEY, "1");
+    else window.localStorage.removeItem(FREE_WALLET_UNLOCK_KEY);
+  } catch {
+    // Non-fatal in restricted storage modes
+  }
+}
 
 export interface Conversation {
   id: number;
@@ -250,6 +274,16 @@ export function useChats(props: ChatOptions) {
   const [streamId, setStreamId] = useState("");
   const [stopping, setStopping] = useState(false);
   const [pending, setPending] = useState<Pick<ChatTurn, "prompt" | "action">>();
+  const [freeWalletUnlocked, setFreeWalletUnlocked] = useState<boolean>(() =>
+    loadFreeWalletUnlocked(),
+  );
+  const [freeQuota, setFreeQuota] = useState<MppFreeQuotaSnapshot | null>(null);
+  const [freeQuotaError, setFreeQuotaError] = useState<{
+    code: FreeQuotaErrorCode;
+    message: string;
+  } | null>(null);
+  const [freeUnlockBusy, setFreeUnlockBusy] = useState(false);
+  const [forcePaidChannel, setForcePaidChannel] = useState(false);
   const locked = useRef(false);
   const activeStream = useRef("");
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -487,7 +521,128 @@ export function useChats(props: ChatOptions) {
     selectedRelaySpec.max_output_tokens > 0
       ? selectedRelaySpec.max_output_tokens
       : undefined;
-  const maxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  const baseMaxTokensCap = relayOutputCap ? Math.min(gatewayCap, relayOutputCap) : gatewayCap;
+  const freeTierConfig = isRelay && info?.free_tier?.enabled ? info.free_tier : null;
+  const selectedModelSupportsFree = Boolean(
+    freeTierConfig &&
+      (selectedRelaySpec
+        ? Boolean(selectedRelaySpec.free_tier_enabled)
+        : Boolean(
+            info?.models?.find(
+              (m) => m.id === selectedRelayModel || m.alias === selectedRelayModel,
+            )?.free_tier_enabled,
+          )),
+  );
+  const isFreeMode = Boolean(!channel && selectedModelSupportsFree && !forcePaidChannel);
+  const activeFreeQuota =
+    freeQuota &&
+    (!freeQuota.model_id || !selectedRelayModel || freeQuota.model_id === selectedRelayModel)
+      ? freeQuota
+      : null;
+  const freeModelGuestLimit =
+    activeFreeQuota?.guest_turns_limit ??
+    selectedRelaySpec?.guest_daily_turns ??
+    freeTierConfig?.guest_daily_turns ??
+    25;
+  const freeModelWalletLimit =
+    activeFreeQuota?.wallet_turns_limit ??
+    selectedRelaySpec?.wallet_daily_turns ??
+    freeTierConfig?.wallet_daily_turns ??
+    120;
+  const freeModelGuestMaxTokens =
+    activeFreeQuota?.guest_max_tokens ??
+    selectedRelaySpec?.guest_max_tokens ??
+    freeTierConfig?.guest_max_tokens ??
+    baseMaxTokensCap;
+  const freeModelWalletMaxTokens =
+    activeFreeQuota?.wallet_max_tokens ??
+    selectedRelaySpec?.wallet_max_tokens ??
+    freeTierConfig?.wallet_max_tokens ??
+    baseMaxTokensCap;
+  const freeTurnCap = isFreeMode
+    ? freeWalletUnlocked
+      ? freeModelWalletMaxTokens
+      : freeModelGuestMaxTokens
+    : baseMaxTokensCap;
+  const maxTokensCap = Math.min(baseMaxTokensCap, freeTurnCap);
+  const freeQuotaBlocked = Boolean(
+    isFreeMode &&
+      (activeFreeQuota?.global_cap_reached ||
+        freeTierConfig?.global_cap_reached ||
+        freeQuotaError?.code === "free_guest_quota_exceeded" ||
+        freeQuotaError?.code === "free_wallet_quota_exceeded" ||
+        freeQuotaError?.code === "free_global_cap_reached" ||
+        (activeFreeQuota !== null && activeFreeQuota.turns_remaining <= 0)),
+  );
+
+  // Fetch live per-model free-tier quota whenever connected to a gateway advertising free models.
+  useEffect(() => {
+    if (!freeTierConfig || !props.walletsReady) {
+      setFreeQuota(null);
+      setFreeQuotaError(null);
+      return;
+    }
+    let cancelled = false;
+    const proof = freeWalletUnlocked ? signFreeQuotaProof(getVoucherKeypair().keypair) : undefined;
+    void fetchFreeQuota(activeWorkerUrl, proof, selectedRelayModel).then(
+      (snap) => {
+        if (cancelled) return;
+        setFreeQuota(snap);
+        if (!snap.global_cap_reached && snap.turns_remaining > 0) {
+          setFreeQuotaError(null);
+        }
+      },
+      () => {
+        // Non-fatal: UI falls back to per-model catalog defaults until next turn.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    freeTierConfig,
+    activeWorkerUrl,
+    selectedRelayModel,
+    freeWalletUnlocked,
+    props.walletsReady,
+    getVoucherKeypair,
+  ]);
+
+  const unlockFreeWallet = useCallback(async () => {
+    if (!freeTierConfig || !props.walletsReady || freeUnlockBusy) return;
+    setFreeUnlockBusy(true);
+    try {
+      const proof = signFreeQuotaProof(getVoucherKeypair().keypair);
+      const snap = await fetchFreeQuota(activeWorkerUrl, proof, selectedRelayModel);
+      saveFreeWalletUnlocked(true);
+      setFreeWalletUnlocked(true);
+      setFreeQuota(snap);
+      if (!snap.global_cap_reached && snap.turns_remaining > 0) {
+        setFreeQuotaError(null);
+      } else if (snap.global_cap_reached) {
+        setFreeQuotaError({
+          code: "free_global_cap_reached",
+          message: "Daily free-tier capacity has been reached for today.",
+        });
+      } else {
+        setFreeQuotaError({
+          code: "free_wallet_quota_exceeded",
+          message: `Free wallet daily limit reached (${snap.wallet_turns_limit} turns/day).`,
+        });
+      }
+    } catch (err) {
+      patch({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setFreeUnlockBusy(false);
+    }
+  }, [
+    freeTierConfig,
+    props.walletsReady,
+    freeUnlockBusy,
+    getVoucherKeypair,
+    activeWorkerUrl,
+    selectedRelayModel,
+  ]);
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
     for (const turn of transcript(chat)) {
@@ -550,7 +705,7 @@ export function useChats(props: ChatOptions) {
     !offline &&
     !slotMismatch &&
     !checking &&
-    remaining >= price &&
+    (isFreeMode ? !freeQuotaBlocked : remaining >= price) &&
     Number.isInteger(settings.maxTokens) &&
     settings.maxTokens >= 1 &&
     settings.maxTokens <= maxTokensCap &&
@@ -565,7 +720,12 @@ export function useChats(props: ChatOptions) {
 
   const canSend = available && !guarded && !!draft.trim();
   const canRepeat =
-    available && !!lastTurn?.receipt && !!lastTurn.answer && !settings.fraud && !inHistory;
+    available &&
+    !!lastTurn?.receipt &&
+    !!lastTurn.answer &&
+    !settings.fraud &&
+    !inHistory &&
+    (Boolean(channel) || isFreeMode);
   const warnOnExit = busy || unsettled > 0;
   useEffect(() => {
     if (!warnOnExit) return;
@@ -626,8 +786,12 @@ export function useChats(props: ChatOptions) {
     if (locked.current) return;
     const id = nextId.current++;
     setOverride(false);
+    setForcePaidChannel(false);
+    setFreeQuotaError(null);
     setChats((prev) => {
-      const empty = prev.find((c) => !c.channel && !c.context.length && !c.draft.trim() && !c.name);
+      const empty = prev.find(
+        (c) => !c.channel && !c.turns.length && !c.context.length && !c.draft.trim() && !c.name,
+      );
       if (!empty) return [blank(id), ...prev];
       return [empty, ...prev.filter((c) => c.id !== empty.id)];
     });
@@ -661,6 +825,8 @@ export function useChats(props: ChatOptions) {
   }
   function selectRelayModel(modelId: string) {
     if (locked.current) return;
+    setForcePaidChannel(false);
+    setFreeQuotaError(null);
     onSelectRelayModel(modelId);
   }
   function newChatWithRelayModel(modelId: string) {
@@ -720,6 +886,11 @@ export function useChats(props: ChatOptions) {
         patch({ contextExceeded: true, error: e.message });
         return false;
       }
+      if (e instanceof FreeQuotaExceededError) {
+        if (e.quota) setFreeQuota(e.quota);
+        setFreeQuotaError({ code: e.code, message: e.message });
+        return false;
+      }
       const message = e instanceof Error ? e.message : String(e);
       patch({
         error:
@@ -741,11 +912,12 @@ export function useChats(props: ChatOptions) {
   }
 
   function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
+    const sendFree = !channel && isFreeMode && approvedPrice === undefined;
     // A follow-up can never implicitly authorize a new deposit.
     if (
       action
-        ? !canRepeat || !channel || !lastTurn
-        : !canSend || (!channel && approvedPrice !== price)
+        ? !canRepeat || (!channel && !sendFree) || !lastTurn
+        : !canSend || (!channel && !sendFree && approvedPrice !== price)
     )
       return;
     const prompt =
@@ -764,6 +936,55 @@ export function useChats(props: ChatOptions) {
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
+      if (sendFree) {
+        const walletProof = freeWalletUnlocked
+          ? signFreeQuotaProof(getVoucherKeypair().keypair)
+          : undefined;
+        setStatus(
+          walletProof
+            ? "Connecting to free wallet tier…"
+            : "Connecting to free guest tier…",
+        );
+        const abortController = new AbortController();
+        streamAbortRef.current = abortController;
+        let started = false;
+        try {
+          await streamFreeTurn({
+            workerUrl: activeWorkerUrl,
+            modelId: selectedRelayModel ?? activeModel.modelId,
+            modelLabel: activeModel.name,
+            modelSlot: activeModel.slot,
+            maxTokens: Math.min(settings.maxTokens, maxTokensCap),
+            messages: outgoing,
+            walletProof,
+            signal: abortController.signal,
+            status: setStatus,
+            onQuota(snap) {
+              setFreeQuota(snap);
+              if (!snap.global_cap_reached && snap.turns_remaining > 0) {
+                setFreeQuotaError(null);
+              }
+            },
+            update(turn) {
+              if (!started) {
+                started = true;
+                setPending(undefined);
+                if (!action) edit("");
+                activeStream.current = turn.streamId;
+                setStreamId(turn.streamId);
+              }
+              if (turn.receipt) {
+                activeStream.current = "";
+                setStreamId("");
+              }
+              patch({ turns: [...turns, { ...turn, action }] });
+            },
+          });
+        } finally {
+          if (streamAbortRef.current === abortController) streamAbortRef.current = null;
+        }
+        return;
+      }
       let active = channel;
       if (!active) {
         active = await openChatChannel({
@@ -1066,6 +1287,20 @@ export function useChats(props: ChatOptions) {
     isRelay,
     relayModels,
     selectedRelayModel,
+    freeTierConfig,
+    selectedModelSupportsFree,
+    isFreeMode,
+    freeWalletUnlocked,
+    freeQuota: activeFreeQuota,
+    freeModelGuestLimit,
+    freeModelWalletLimit,
+    freeQuotaError,
+    freeQuotaBlocked,
+    freeUnlockBusy,
+    forcePaidChannel,
+    unlockFreeWallet,
+    setForcePaidChannel,
+    clearFreeQuotaError: () => setFreeQuotaError(null),
     maxTokensCap,
     slotMismatch,
     modelOptions,

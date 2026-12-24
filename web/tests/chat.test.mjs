@@ -2337,3 +2337,57 @@ test("real external provider mode verifies challenge.provider_address and routes
   await page.getByText(/must be closed by provider/).waitFor();
   await fits(page);
 });
+
+test("Tier B free-tier acquisition funnel: zero-friction guest turns, abliterated model switch, and off-chain Ed25519 wallet unlock", async (t) => {
+  const page = await visitUrl(
+    t,
+    "/?worker=" + encodeURIComponent(server.origin + "/free-relay"),
+  );
+  // Loads GLM-4.7-Flash in free guest mode with zero XLM deposit wall.
+  await button(page, "Send free").waitFor();
+  await page.getByText(/2\/2 free guest turns/).waitFor();
+
+  // Guest turn 1: streams immediately without opening any Stellar channel.
+  const msgBox = page.getByRole("textbox", { name: /Message GLM-4\.7-Flash/i });
+  await msgBox.fill("Hello free Starcast");
+  await button(page, "Send free").click();
+  await page.getByText("GLM-4.7-Flash: Test answer").waitFor();
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal((await ledger(page)).relayOpens, 0);
+  assert.equal(server.state.freeStreams.length, 1);
+  assert.equal(server.state.freeStreams[0].mode, "guest");
+
+  // Receipt inspector works cleanly on free turns with zero XLM cost.
+  await page.locator(".sc-receipt").first().click();
+  await dialog(page).getByText(/Free · Guest/).waitFor();
+  await dialog(page).getByText(/XLM · Free/).waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  // Switch to heavyweight Llama 3.3 70B Abliterated (tighter 1/d guest, 3/d wallet quota).
+  await page.locator(".sc-model-trigger").click();
+  await page.getByRole("menuitemradio", { name: /Gemma 4 31B Abliterated.*Free · 2\/d/i }).waitFor();
+  await page.getByRole("menuitemradio", { name: /Llama 3\.3 70B Abliterated.*Free · 1\/d/i }).click();
+  await page.getByText(/1\/1 free guest turns/).waitFor();
+  const ablBox = page.getByRole("textbox", { name: /Message Llama 3\.3 70B Abliterated/i });
+  await ablBox.fill("Test abliterated 70B free turn");
+  await button(page, "Send free").click();
+  await page.getByText("Llama 3.3 70B Abliterated: Test answer").waitFor();
+  assert.equal(server.state.freeStreams.length, 2);
+  assert.equal(server.state.freeStreams[1].model, "llama-3.3-70b-abliterated");
+
+  // 70B guest quota (1/1) is now reached -> shows wallet unlock CTA for 3/day (0 XLM).
+  await page.getByText("Free guest turns used for today").waitFor();
+  await button(page, "Unlock 3 free turns/day (0 XLM)").click();
+  await page.getByText(/3\/3 free wallet turns today/).waitFor();
+  assert.ok(server.state.verifiedFreeWalletProofs >= 1);
+
+  // Turn 3 streams immediately using the verified off-chain wallet proof (still 0 on-chain opens!).
+  await ablBox.fill("Wallet unlocked 70B free turn");
+  await button(page, "Send free").click();
+  await page.getByText(/2\/3 free wallet turns today/).waitFor();
+  assert.equal(server.state.freeStreams.length, 3);
+  assert.equal(server.state.freeStreams[2].mode, "wallet");
+  assert.equal((await ledger(page)).opens, 0);
+  assert.equal((await ledger(page)).relayOpens, 0);
+  await fits(page);
+});

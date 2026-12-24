@@ -47,8 +47,9 @@ export function Home({
                 <span className="sc-kite" />
               </h1>
               <p>
-                Set a budget and pay as you go. Get your unused credits back when you finish the
-                chat.
+                {chat.isFreeMode
+                  ? "Start chatting free right away — no card or wallet needed. Connect a wallet for higher daily limits or pay per token on Stellar."
+                  : "Set a budget and pay as you go. Get your unused credits back when you finish the chat."}
               </p>
             </div>
             <div ref={entry} className="sc-home-entry">

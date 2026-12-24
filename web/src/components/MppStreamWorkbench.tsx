@@ -76,12 +76,19 @@ function TurnMeter({ turn, chat, nav }: { turn: ChatTurn; chat: ChatController; 
       <span>
         {tokens.toLocaleString()} {tokens === 1 ? "token" : "tokens"}
       </span>
-      <span>{xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * chat.price)} XLM</span>
+      <span>
+        {turn.freeTier || receipt?.free_tier
+          ? "Free"
+          : `${xlm(receipt?.turn_amount_stroops ?? BigInt(tokens) * chat.price)} XLM`}
+      </span>
       {receipt && (
         <>
           <Icon name="down" size={12} className="sc-next" />
           <span className="sr-only">
-            Reply {receipt.turn_index} receipt · Channel {String(chat.current.channel?.channelId)}
+            Reply {receipt.turn_index} receipt ·{" "}
+            {turn.freeTier || receipt.free_tier
+              ? "Free tier"
+              : `Channel ${String(chat.current.channel?.channelId)}`}
           </span>
         </>
       )}
@@ -387,6 +394,14 @@ function Thread({
   const settling = !!settlement && !chat.closed;
   const depleted =
     chat.open && chat.remaining < chat.price && !chat.current.syncPending && !chat.busy;
+  const isFreeThread = !channel && (chat.isFreeMode || chat.current.turns.some((t) => t.freeTier));
+  const freeLeft =
+    chat.freeQuota?.turns_remaining ??
+    (chat.freeWalletUnlocked ? chat.freeModelWalletLimit : chat.freeModelGuestLimit);
+  const freeLimit =
+    chat.freeQuota?.turns_limit ??
+    (chat.freeWalletUnlocked ? chat.freeModelWalletLimit : chat.freeModelGuestLimit);
+  const walletLimit = chat.freeQuota?.wallet_turns_limit ?? chat.freeModelWalletLimit;
   return (
     <section className="sc-live" aria-busy={chat.busy}>
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
@@ -396,12 +411,14 @@ function Thread({
           aria-label={
             chat.open && !missing && !chat.current.syncPending
               ? `Channel #${channel?.channelId}, ${xlm(chat.remaining)} XLM left`
-              : undefined
+              : isFreeThread
+                ? `Free tier, ${freeLeft} of ${freeLimit} turns left today`
+                : undefined
           }
-          onClick={() => nav.show("channel")}
-          disabled={!channel && !!chat.pendingPrompt}
+          onClick={() => nav.show(isFreeThread ? "model" : "channel")}
+          disabled={!channel && !isFreeThread && !!chat.pendingPrompt}
         >
-          <Icon name="channel" size={18} />
+          <Icon name={isFreeThread ? "spark" : "channel"} size={18} />
           {channel ? (
             <>
               <span>
@@ -434,6 +451,16 @@ function Thread({
               </span>
               <Icon name="down" size={13} />
             </>
+          ) : isFreeThread ? (
+            <>
+              <span>
+                Free · {chat.freeWalletUnlocked ? "Wallet" : "Guest"}
+              </span>
+              <span className={`sc-bar-meter${chat.freeQuotaBlocked ? " sc-gold" : ""}`}>
+                {freeLeft}/{freeLimit} left today
+              </span>
+              <Icon name="down" size={13} />
+            </>
           ) : chat.pendingPrompt ? (
             "Opening channel"
           ) : (
@@ -443,6 +470,31 @@ function Thread({
           )}
         </button>
         <div className="sc-row">
+          {isFreeThread && !chat.freeWalletUnlocked && !chat.freeQuota?.global_cap_reached && (
+            <button
+              type="button"
+              className="sc-text-action sc-top-up"
+              disabled={chat.freeUnlockBusy || chat.busy}
+              onClick={() => void chat.unlockFreeWallet()}
+            >
+              <Icon name="wallet" size={15} />
+              {chat.freeUnlockBusy ? "Unlocking…" : `Unlock ${walletLimit}/day`}
+            </button>
+          )}
+          {isFreeThread && chat.freeWalletUnlocked && (
+            <button
+              type="button"
+              className="sc-text-action sc-top-up"
+              disabled={chat.busy}
+              onClick={() => {
+                chat.setForcePaidChannel(true);
+                chat.clearFreeQuotaError();
+              }}
+            >
+              <Icon name="channel" size={15} />
+              Paid channel
+            </button>
+          )}
           {channel && !settlement && !expiredRefund && !depleted && !chat.current.recovery && (
             <button
               className="sc-text-action sc-top-up"
@@ -594,7 +646,12 @@ function Thread({
 
 export function MppStreamWorkbench(props: ChatProps) {
   const { chat } = props;
-  const inChat = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
+  const inChat = !!(
+    chat.current.channel ||
+    chat.current.turns.length ||
+    chat.current.context.length ||
+    chat.pendingPrompt
+  );
   const { depart, departure, footer } = useChatEntrance(inChat, chat);
   return (
     <>

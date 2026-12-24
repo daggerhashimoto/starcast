@@ -135,11 +135,11 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   function send() {
     if (!chat.canSend) return;
     nav.clearMatch();
-    if (onFirstSend) setDialog("retiring");
+    if (onFirstSend && !chat.isFreeMode) setDialog("retiring");
     else close();
     editor.clearUndo();
     onFirstSend?.();
-    chat.send(!channel ? chat.price : undefined);
+    chat.send(!channel && !chat.isFreeMode ? chat.price : undefined);
   }
   function submit() {
     if (chat.busy || offline || !!chat.slotMismatch || chat.checking) return;
@@ -151,10 +151,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       input.current?.focus();
       return;
     }
+    if (!channel && chat.isFreeMode) {
+      if (chat.freeQuotaBlocked) return;
+      send();
+      return;
+    }
     if (!channel) setDialog("review");
     else send();
   }
-  const needsFunds = chat.remaining < chat.price;
+  const needsFunds = !chat.isFreeMode && chat.remaining < chat.price;
   const { retry, syncPending } = chat.current;
   const missing = !!chat.lastTurn && !chat.lastTurn.receipt && !chat.streamId;
   const disabled =
@@ -163,7 +168,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     offline ||
     !!chat.slotMismatch ||
     !draft.trim() ||
+    (chat.isFreeMode && chat.freeQuotaBlocked) ||
     (!home && !chat.canSend && !chat.guarded);
+  const freeTurnsRemaining =
+    chat.freeQuota?.turns_remaining ??
+    (chat.freeWalletUnlocked ? chat.freeModelWalletLimit : chat.freeModelGuestLimit);
+  const freeTurnsLimit =
+    chat.freeQuota?.turns_limit ??
+    (chat.freeWalletUnlocked ? chat.freeModelWalletLimit : chat.freeModelGuestLimit);
+  const walletDailyLimit = chat.freeQuota?.wallet_turns_limit ?? chat.freeModelWalletLimit;
   const unavailable = offline && (
     <div className="sc-recovery sc-provider-offline" role="alert">
       <strong>
@@ -369,6 +382,55 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         ) : (
           !missing && <ChatError chat={chat} nav={nav} />
         )}
+        {chat.isFreeMode && (chat.freeQuotaBlocked || chat.freeQuotaError) && (
+          <div className="sc-recovery" role="alert">
+            <strong>
+              <Icon name="spark" size={16} />
+              {chat.freeQuotaError?.code === "free_global_cap_reached" ||
+              chat.freeQuota?.global_cap_reached
+                ? "Daily free capacity reached"
+                : !chat.freeWalletUnlocked
+                  ? "Free guest turns used for today"
+                  : "Free daily wallet quota reached"}
+            </strong>
+            <p>
+              {chat.freeQuotaError?.message ||
+                (!chat.freeWalletUnlocked
+                  ? `Unlock ${walletDailyLimit} free daily turns with your Stellar wallet (zero XLM needed), or open a paid MPP channel.`
+                  : "Open a Stellar MPP channel to keep streaming without daily limits.")}
+            </p>
+            <div className="sc-row">
+              {!chat.freeWalletUnlocked &&
+                chat.freeQuotaError?.code !== "free_global_cap_reached" &&
+                !chat.freeQuota?.global_cap_reached && (
+                  <button
+                    type="button"
+                    className="sc-primary"
+                    disabled={chat.freeUnlockBusy || chat.busy}
+                    onClick={() => void chat.unlockFreeWallet()}
+                  >
+                    <Icon name="wallet" size={15} />
+                    {chat.freeUnlockBusy
+                      ? "Unlocking…"
+                      : `Unlock ${walletDailyLimit} free turns/day (0 XLM)`}
+                  </button>
+                )}
+              <button
+                type="button"
+                className="sc-text-action sc-mint"
+                disabled={chat.busy}
+                onClick={() => {
+                  chat.setForcePaidChannel(true);
+                  chat.clearFreeQuotaError();
+                  if (draft.trim()) setDialog("review");
+                }}
+              >
+                Open paid MPP channel
+                <Icon name="send" size={14} />
+              </button>
+            </div>
+          </div>
+        )}
         {!!chat.findings.length && (
           <button
             className="sc-flag"
@@ -446,7 +508,7 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 compactIcon={wideBudget}
               />
               <i className="sc-divider" />
-              {home && (
+              {home && !chat.isFreeMode && (
                 <>
                   <button
                     title={`Change chat budget · ${budget} XLM deposit`}
@@ -460,6 +522,30 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                       {budget.length <= 2 && <span className="sc-budget-label"> budget</span>}
                     </span>
                     <Icon name="down" size={13} />
+                  </button>
+                  <i className="sc-divider" />
+                </>
+              )}
+              {!channel && chat.isFreeMode && !chat.freeWalletUnlocked && !chat.freeQuotaBlocked && (
+                <>
+                  <button
+                    type="button"
+                    className="sc-deposit sc-free-pill"
+                    title={`Sign off-chain with your Stellar wallet to unlock ${walletDailyLimit} free daily turns (no XLM required)`}
+                    disabled={chat.freeUnlockBusy || chat.busy}
+                    onClick={() => void chat.unlockFreeWallet()}
+                  >
+                    <Icon name="spark" size={16} />
+                    <span>
+                      {chat.freeUnlockBusy ? (
+                        "Unlocking…"
+                      ) : (
+                        <>
+                          <span className="sc-desktop-only">Free · </span>
+                          {freeTurnsRemaining}/{freeTurnsLimit}
+                        </>
+                      )}
+                    </span>
                   </button>
                   <i className="sc-divider" />
                 </>
@@ -498,7 +584,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                   </>
                 ) : (
                   <>
-                    {chat.guarded ? "Review" : !channel ? "Review cost" : retry ? "Retry" : "Send"}
+                    {chat.guarded
+                      ? "Review"
+                      : !channel && chat.isFreeMode
+                        ? "Send free"
+                        : !channel
+                          ? "Review cost"
+                          : retry
+                            ? "Retry"
+                            : "Send"}
                     <Icon name="send" size={16} />
                   </>
                 )}
@@ -508,7 +602,32 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
         </div>
       </div>
       <div className="sc-terms sc-split">
-        {onExplore && !offline ? (
+        {chat.isFreeMode && !offline ? (
+          !chat.freeWalletUnlocked ? (
+            <button
+              type="button"
+              disabled={chat.freeUnlockBusy || chat.busy}
+              title={`Sign off-chain with your Stellar wallet for ${walletDailyLimit} free turns/day (0 XLM)`}
+              onClick={() => void chat.unlockFreeWallet()}
+            >
+              <Icon name="spark" size={16} />
+              {freeTurnsRemaining}/{freeTurnsLimit} free guest turns · Unlock {walletDailyLimit}/day
+              with wallet (0 XLM)
+            </button>
+          ) : (
+            <button
+              type="button"
+              title="Switch to a paid Stellar MPP channel for uncapped streaming"
+              onClick={() => {
+                chat.setForcePaidChannel(true);
+                chat.clearFreeQuotaError();
+              }}
+            >
+              <Icon name="spark" size={16} />
+              {freeTurnsRemaining}/{freeTurnsLimit} free wallet turns today · Zero XLM needed
+            </button>
+          )
+        ) : onExplore && !offline ? (
           <button
             title={chat.price ? `${chat.rateLabel} / token · See pricing` : "See pricing"}
             onClick={() => onExplore("pricing")}

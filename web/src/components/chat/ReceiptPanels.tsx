@@ -54,8 +54,48 @@ function Hash({ label, value }: { label: string; value: string }) {
 
 export function ReplyReceipt({ chat, nav }: Props) {
   const { turns, vouchers, channel } = chat.current;
-  const r = turns.find((t) => t.streamId === nav.receiptStream)?.receipt;
-  if (!r || !channel) return null;
+  const turn = turns.find((t) => t.streamId === nav.receiptStream);
+  const r = turn?.receipt;
+  if (!r) return null;
+  if (!channel) {
+    if (!r.free_tier && !turn?.freeTier) return null;
+    const modeLabel =
+      (r.free_tier_mode ?? turn?.freeTierMode) === "wallet" ? "Free · Wallet" : "Free · Guest";
+    return (
+      <Sheet title="Reply receipt" className="sc-reply" icon="spark" onClose={() => nav.show(null)}>
+        <div className="sc-split sc-caption">
+          <span>
+            {modeLabel} <span className="sc-sep">/</span> Reply {r.turn_index}
+          </span>
+          {turn?.modelLabel ?? r.model_id ?? chat.activeModel.shortName} · UNVERIFIED_RELAY
+        </div>
+        <div className="sc-ticket">
+          <h3>
+            0 <small>XLM · Free</small>
+          </h3>
+          <p>
+            {r.turn_tokens} tokens · {r.tok_per_sec.toFixed(1)} tok/s
+            {r.stopped ? " · Stopped" : ""}
+          </p>
+        </div>
+        <section className="sc-track">
+          <div className="sc-split">
+            <strong>Relay commitment</strong>
+            <span className="sc-small">UNVERIFIED_RELAY</span>
+          </div>
+          <p>
+            Tier B free-tier relay. No Stellar deposit or vouchers were used for this turn; SHA-256
+            prompt and response hashes verify the delivered output.
+          </p>
+        </section>
+        <dl>
+          <Hash label="Response hash" value={r.response_hash} />
+          <Hash label="Prompt hash" value={r.prompt_hash} />
+          <Hash label="Trace root" value={r.trace_root} />
+        </dl>
+      </Sheet>
+    );
+  }
   const final = vouchers
     .slice()
     .reverse()

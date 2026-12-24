@@ -69,6 +69,80 @@ export const BEDROCK_RELAY_MODEL = {
   gpu_name: "Amazon Bedrock (eu-north-1)",
 };
 
+export const FREE_RELAY_MODELS = [
+  {
+    id: "glm-4.7-flash",
+    alias: "glm-4.7-flash",
+    display_name: "GLM-4.7-Flash",
+    upstream_model_id: "zai-org/GLM-4.7-Flash",
+    provider: "Featherless",
+    region: "global",
+    max_context_tokens: 202752,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    free_tier_enabled: true,
+    is_abliterated: false,
+    guest_daily_turns: 2,
+    guest_max_tokens: 2048,
+    wallet_daily_turns: 5,
+    wallet_max_tokens: 4096,
+    price_per_token_stroops: 22,
+    verification_mode: "unverified_relay",
+  },
+  {
+    id: "gemma-4-31b-abliterated",
+    alias: "gemma-4-31b-abliterated",
+    display_name: "Gemma 4 31B Abliterated",
+    upstream_model_id: "huihui-ai/Huihui-gemma-4-31B-it-abliterated-v2",
+    provider: "Featherless",
+    region: "global",
+    max_context_tokens: 32768,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    free_tier_enabled: true,
+    is_abliterated: true,
+    guest_daily_turns: 2,
+    guest_max_tokens: 2048,
+    wallet_daily_turns: 5,
+    wallet_max_tokens: 4096,
+    price_per_token_stroops: 24,
+    verification_mode: "unverified_relay",
+  },
+  {
+    id: "llama-3.3-70b-abliterated",
+    alias: "llama-3.3-70b-abliterated",
+    display_name: "Llama 3.3 70B Abliterated",
+    upstream_model_id: "huihui-ai/Llama-3.3-70B-Instruct-abliterated",
+    provider: "Featherless",
+    region: "global",
+    max_context_tokens: 32768,
+    max_output_tokens: 4096,
+    supports_tools: true,
+    free_tier_enabled: true,
+    is_abliterated: true,
+    guest_daily_turns: 1,
+    guest_max_tokens: 1024,
+    wallet_daily_turns: 3,
+    wallet_max_tokens: 2048,
+    price_per_token_stroops: 76,
+    verification_mode: "unverified_relay",
+  },
+];
+
+export const FREE_RELAY_MODEL = {
+  model_slot: 3,
+  model_id: "glm-4.7-flash",
+  upstream_model_id: "zai-org/GLM-4.7-Flash",
+  verification_mode: "unverified_relay",
+  supports_opml_dispute: false,
+  privacy_tier: "UNVERIFIED_RELAY",
+  num_layers: 0,
+  d_model: 0,
+  quant_scheme: 0,
+  weights_root: "1".repeat(64),
+  gpu_name: "OpenAI Relay Mock (Featherless)",
+};
+
 export async function launchTestServer() {
   const state = {};
   const reset = () =>
@@ -98,6 +172,11 @@ export async function launchTestServer() {
       model: { ...SLOT_3_MODEL },
       slot4Price: 1500,
       bedrockModels: BEDROCK_RELAY_MODELS.map((m) => ({ ...m })),
+      freeRelayModels: FREE_RELAY_MODELS.map((m) => ({ ...m })),
+      freeGuestUsedByModel: {},
+      freeWalletUsedByModel: {},
+      verifiedFreeWalletProofs: 0,
+      freeStreams: [],
     });
   reset();
   const vite = await createServer({
@@ -132,6 +211,10 @@ export async function launchTestServer() {
                 state.bedrockModels[0].price_per_token_stroops,
                 true,
               ).catch((e) => res.destroy(e));
+              return;
+            }
+            if (pathname.startsWith("/free-relay/api/") || pathname === "/free-relay/v1/models") {
+              respondFreeRelay(pathname.slice(11), req, res).catch((e) => res.destroy(e));
               return;
             }
             if (!pathname.startsWith("/api/")) return next();
@@ -175,6 +258,232 @@ export async function launchTestServer() {
         ? { provider_address: state.providerAddress }
         : {}),
     };
+  }
+
+  async function respondFreeRelay(path, req, res) {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const p = JSON.parse(body || "{}");
+    const json = (value, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(value));
+    };
+    const today = new Date().toISOString().slice(0, 10);
+    const verifyWallet = (payload) => {
+      const pkHex = payload.free_wallet_pk_hex;
+      const sigHex = payload.free_wallet_sig_hex;
+      const day = payload.free_wallet_day;
+      if (!pkHex && !sigHex && !day) return null;
+      if (day !== today) return false;
+      const preimage = Buffer.concat([
+        Buffer.from("STARCAST_FREE_QUOTA_V1\0", "utf8"),
+        Buffer.from(pkHex, "hex"),
+        Buffer.from(day, "ascii"),
+      ]);
+      const pubKey = createPublicKey({
+        key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pkHex, "hex")]),
+        format: "der",
+        type: "spki",
+      });
+      const ok = ed25519Verify(null, preimage, pubKey, Buffer.from(sigHex, "hex"));
+      if (ok) state.verifiedFreeWalletProofs++;
+      return ok ? pkHex : false;
+    };
+    const resolveFreeSpec = (modelId) =>
+      state.freeRelayModels.find((m) => m.id === modelId || m.alias === modelId) ??
+      state.freeRelayModels[0];
+    const quotaSnap = (walletUnlocked, spec) => {
+      const gUsed = state.freeGuestUsedByModel[spec.id] ?? 0;
+      const wUsed = state.freeWalletUsedByModel[spec.id] ?? 0;
+      const gLim = spec.guest_daily_turns;
+      const wLim = spec.wallet_daily_turns;
+      return {
+        enabled: true,
+        utc_day: today,
+        model_id: spec.id,
+        mode: walletUnlocked ? "wallet" : "guest",
+        wallet_unlocked: walletUnlocked,
+        turns_used: walletUnlocked ? wUsed : gUsed,
+        turns_limit: walletUnlocked ? wLim : gLim,
+        turns_remaining: walletUnlocked ? Math.max(0, wLim - wUsed) : Math.max(0, gLim - gUsed),
+        max_tokens: walletUnlocked ? spec.wallet_max_tokens : spec.guest_max_tokens,
+        guest_turns_used: gUsed,
+        guest_turns_limit: gLim,
+        guest_turns_remaining: Math.max(0, gLim - gUsed),
+        guest_max_tokens: spec.guest_max_tokens,
+        wallet_turns_used: wUsed,
+        wallet_turns_limit: wLim,
+        wallet_turns_remaining: Math.max(0, wLim - wUsed),
+        wallet_max_tokens: spec.wallet_max_tokens,
+        turnstile_required: false,
+        identity_cap_reached: false,
+        global_cap_reached: false,
+      };
+    };
+    if (path === "/v1/models") {
+      return json({
+        object: "list",
+        data: state.freeRelayModels.map((m) => ({
+          id: m.id,
+          object: "model",
+          owned_by: `starcast-relay-${m.provider.toLowerCase()}`,
+          starcast: { ...m },
+        })),
+      });
+    }
+    if (path === "/api/opml/health") return json({ ready: true });
+    if (path === "/api/mpp/info") {
+      const defSpec = state.freeRelayModels[0];
+      return json({
+        ready: true,
+        mock_mode: true,
+        price_per_token_stroops: defSpec.price_per_token_stroops,
+        models: state.freeRelayModels,
+        free_tier: {
+          enabled: true,
+          per_model_quotas: true,
+          guest_daily_turns: defSpec.guest_daily_turns,
+          guest_max_tokens: defSpec.guest_max_tokens,
+          wallet_daily_turns: defSpec.wallet_daily_turns,
+          wallet_max_tokens: defSpec.wallet_max_tokens,
+          turnstile_required: false,
+          global_cap_reached: false,
+        },
+        ...FREE_RELAY_MODEL,
+        ...protocolAdvertisements(true),
+      });
+    }
+    if (path === "/api/mpp/free/quota") {
+      const spec = resolveFreeSpec(p.model);
+      const walletPk = verifyWallet(p);
+      if (walletPk === false) return json({ detail: "Invalid wallet proof" }, 401);
+      return json(quotaSnap(Boolean(walletPk), spec));
+    }
+    if (path === "/api/mpp/stream" && p.free_tier && p.channel_id === undefined) {
+      const spec = resolveFreeSpec(p.model);
+      const walletPk = verifyWallet(p);
+      if (walletPk === false) return json({ detail: "Invalid wallet proof" }, 401);
+      const isWallet = Boolean(walletPk);
+      const gUsed = state.freeGuestUsedByModel[spec.id] ?? 0;
+      const wUsed = state.freeWalletUsedByModel[spec.id] ?? 0;
+      if (isWallet && wUsed >= spec.wallet_daily_turns) {
+        return json(
+          {
+            error: "free_wallet_quota_exceeded",
+            error_code: "free_wallet_quota_exceeded",
+            detail: `Free wallet daily limit reached (${spec.wallet_daily_turns} turns/day).`,
+            free_quota: quotaSnap(true, spec),
+            mpp_challenge: {
+              channel_contract_id: config.mppChannelId,
+              opml_judge_id: config.opmlJudgeId,
+              price_per_token_stroops: spec.price_per_token_stroops,
+              ...FREE_RELAY_MODEL,
+              model_id: spec.id,
+              ...protocolAdvertisements(true),
+            },
+          },
+          402,
+        );
+      }
+      if (!isWallet && gUsed >= spec.guest_daily_turns) {
+        return json(
+          {
+            error: "free_guest_quota_exceeded",
+            error_code: "free_guest_quota_exceeded",
+            detail: `Free guest daily limit reached (${spec.guest_daily_turns} turns/day).`,
+            free_quota: quotaSnap(false, spec),
+            mpp_challenge: {
+              channel_contract_id: config.mppChannelId,
+              opml_judge_id: config.opmlJudgeId,
+              price_per_token_stroops: spec.price_per_token_stroops,
+              ...FREE_RELAY_MODEL,
+              model_id: spec.id,
+              ...protocolAdvertisements(true),
+            },
+          },
+          402,
+        );
+      }
+      if (isWallet) state.freeWalletUsedByModel[spec.id] = wUsed + 1;
+      else state.freeGuestUsedByModel[spec.id] = gUsed + 1;
+      state.freeStreams.push({ ...p, model: spec.id, mode: isWallet ? "wallet" : "guest" });
+      const snap = quotaSnap(isWallet, spec);
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      const stream_id = "free-" + state.freeStreams.length;
+      const emit = (event, data) =>
+        res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
+      const meta = {
+        ...FREE_RELAY_MODEL,
+        model_id: spec.id,
+        stream_id,
+        channel_id: 0,
+        turn_index: state.freeStreams.length,
+        prior_channel_tokens: 0,
+        price_per_token_stroops: 0,
+        deposit_stroops: 0,
+        voucher_cadence_tokens: 8,
+        strict_vouchers: false,
+        max_new_tokens: p.max_new_tokens ?? 512,
+        simulate_fraud: false,
+        free_tier: true,
+        free_tier_mode: isWallet ? "wallet" : "guest",
+        free_quota: snap,
+        is_abliterated: spec.is_abliterated,
+      };
+      emit("meta", meta);
+      const replyText = `${spec.display_name}: ${state.reply}`;
+      const tokens = replyText.match(/\S+\s*|\s+/g) ?? [];
+      let full_text = "";
+      let turn_tokens = 0;
+      for (const token_text of tokens) {
+        full_text += token_text;
+        turn_tokens++;
+        emit("token", {
+          stream_id,
+          seq: turn_tokens,
+          token_text,
+          turn_tokens,
+          cumulative_tokens: turn_tokens,
+          cumulative_amount_stroops: 0,
+          elapsed_ms: turn_tokens * 10,
+          in_think: false,
+          needs_voucher: false,
+        });
+      }
+      emit("receipt", {
+        ...meta,
+        full_text: full_text.trim(),
+        think_text: "",
+        answer_text: full_text.trim(),
+        turn_tokens,
+        tokens_streamed: turn_tokens,
+        channel_cumulative_tokens: turn_tokens,
+        turn_amount_stroops: 0,
+        cumulative_amount_stroops: 0,
+        channel_cumulative_amount_stroops: 0,
+        layer_hashes: [],
+        tok_per_sec: 80,
+        stopped: false,
+        bait_and_switch_tampered: false,
+        tampered_layer: null,
+        tampered_row: null,
+        fraud_delta_q10: 0,
+        prompt_hash: hash(p.messages.at(-1).content),
+        trace_root: hash(stream_id),
+        response_hash: hash(full_text.trim()),
+      });
+      res.end();
+      return;
+    }
+    return respond(
+      path,
+      req,
+      res,
+      FREE_RELAY_MODEL,
+      state.freeRelayModels[0].price_per_token_stroops,
+      state.freeRelayModels[0].price_per_token_stroops,
+      true,
+    );
   }
 
   async function respond(path, req, res, activeModel, infoPrice, challengePrice, isRelay = false) {

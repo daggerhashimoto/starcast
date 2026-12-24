@@ -214,7 +214,8 @@
   flex-shrink: 0;
 }
 .sc-send,
-.sc-stop {
+.sc-stop,
+.sc-free-pill {
   flex-shrink: 0;
   white-space: nowrap;
 }

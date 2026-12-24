@@ -9,6 +9,7 @@ import {
 import type {
   Mpp402Challenge,
   MppChatMessage,
+  MppFreeQuotaSnapshot,
   MppTopUpResult,
   Mpp402ProbeResult,
   MppDisputeBundle,
@@ -20,6 +21,24 @@ import type {
   MppStreamTokenEvent,
   MppVoucherAckEvent,
 } from "../types/soroban";
+
+export type FreeQuotaErrorCode =
+  | "free_guest_quota_exceeded"
+  | "free_wallet_quota_exceeded"
+  | "free_global_cap_reached"
+  | "free_tier_unavailable";
+
+export class FreeQuotaExceededError extends Error {
+  constructor(
+    message: string,
+    readonly code: FreeQuotaErrorCode,
+    readonly quota?: MppFreeQuotaSnapshot,
+    readonly challenge?: Mpp402Challenge,
+  ) {
+    super(message);
+    this.name = "FreeQuotaExceededError";
+  }
+}
 
 export class ContextLengthError extends Error {
   constructor(
@@ -299,6 +318,44 @@ export function getKeypairEd25519PkHex(keypair: Keypair): string {
   return bytesToHex(keypair.rawPublicKey());
 }
 
+const FREE_QUOTA_DOMAIN_PREFIX = asciiEncoder.encode("STARCAST_FREE_QUOTA_V1\0");
+
+export interface FreeWalletProofPayload {
+  free_wallet_pk_hex: string;
+  free_wallet_sig_hex: string;
+  free_wallet_day: string;
+}
+
+export function currentUtcDay(now = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Exact 65-byte domain-separated off-chain wallet proof matching
+ * `ml/openai_relay_server.py::build_free_quota_preimage` bit-for-bit:
+ *   "STARCAST_FREE_QUOTA_V1\0" (23B) || ed25519_pk (32B) || YYYY-MM-DD UTC (10B)
+ */
+export function signFreeQuotaProof(
+  keypair: Keypair,
+  utcDay = currentUtcDay(),
+): FreeWalletProofPayload {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(utcDay)) {
+    throw new Error(`Invalid UTC day format: ${utcDay}`);
+  }
+  const pk = keypair.rawPublicKey();
+  const dayBytes = asciiEncoder.encode(utcDay);
+  const preimage = new Uint8Array(FREE_QUOTA_DOMAIN_PREFIX.length + pk.length + dayBytes.length);
+  preimage.set(FREE_QUOTA_DOMAIN_PREFIX, 0);
+  preimage.set(pk, FREE_QUOTA_DOMAIN_PREFIX.length);
+  preimage.set(dayBytes, FREE_QUOTA_DOMAIN_PREFIX.length + pk.length);
+  const sig = keypair.sign(preimage);
+  return {
+    free_wallet_pk_hex: bytesToHex(pk),
+    free_wallet_sig_hex: bytesToHex(sig),
+    free_wallet_day: utcDay,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Client-Side Open-Tier Secret & PII Scanner
 // ---------------------------------------------------------------------------
@@ -571,6 +628,9 @@ export async function fetchRelayModels(
         id?: string;
         owned_by?: string;
         starcast?: {
+          display_name?: string;
+          upstream_model_id?: string;
+          provider?: string;
           bedrock_model_id?: string;
           bedrock_region?: string;
           access_type?: string;
@@ -578,6 +638,12 @@ export async function fetchRelayModels(
           max_output_tokens?: number;
           supports_tools?: boolean;
           supports_prompt_caching?: boolean;
+          free_tier_enabled?: boolean;
+          is_abliterated?: boolean;
+          guest_daily_turns?: number;
+          guest_max_tokens?: number;
+          wallet_daily_turns?: number;
+          wallet_max_tokens?: number;
           price_per_token_stroops?: number;
           verification_mode?: string;
         };
@@ -591,14 +657,24 @@ export async function fetchRelayModels(
       out.push({
         id: item.id,
         alias: item.id,
+        display_name: sc?.display_name,
+        upstream_model_id: sc?.upstream_model_id,
         bedrock_model_id: sc?.bedrock_model_id,
-        provider: item.owned_by?.replace(/^starcast-bedrock-/i, ""),
+        provider:
+          sc?.provider ||
+          item.owned_by?.replace(/^starcast-(?:bedrock|relay)-/i, ""),
         access_type: sc?.access_type,
         region: sc?.bedrock_region,
         max_context_tokens: sc?.max_context_tokens,
         max_output_tokens: sc?.max_output_tokens,
         supports_tools: sc?.supports_tools,
         supports_prompt_caching: sc?.supports_prompt_caching,
+        free_tier_enabled: sc?.free_tier_enabled,
+        is_abliterated: sc?.is_abliterated,
+        guest_daily_turns: sc?.guest_daily_turns,
+        guest_max_tokens: sc?.guest_max_tokens,
+        wallet_daily_turns: sc?.wallet_daily_turns,
+        wallet_max_tokens: sc?.wallet_max_tokens,
         price_per_token_stroops: sc?.price_per_token_stroops,
         verification_mode: sc?.verification_mode,
       });
@@ -1027,6 +1103,253 @@ export async function streamMppInference(
     await reader.cancel().catch(() => undefined);
     if (timedOut) {
       throw new Error("The stream stalled waiting for tokens. Retry or settle the channel.");
+    }
+    if (controller.signal.aborted && !(error instanceof ContextLengthError)) {
+      throw new Error("Stream cancelled before the provider finished.");
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
+    reader.releaseLock();
+  }
+
+  return { meta: finalMeta, receipt: finalReceipt };
+}
+
+export async function fetchFreeQuota(
+  workerUrl: string,
+  proof?: FreeWalletProofPayload,
+  model?: string,
+  timeoutMs = 8_000,
+): Promise<MppFreeQuotaSnapshot> {
+  const base = cleanBaseUrl(workerUrl);
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${base}/api/mpp/free/quota`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...(model ? { model } : {}),
+        ...(proof ?? {}),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(`Free quota check failed (HTTP ${res.status})${detail ? `: ${detail}` : ""}`);
+    }
+    return (await res.json()) as MppFreeQuotaSnapshot;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error(`Timed out checking free quota at ${base}.`);
+    }
+    throw err instanceof Error ? err : new Error(String(err));
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export interface StreamFreeInferenceParams {
+  workerUrl: string;
+  model?: string;
+  prompt?: string;
+  messages?: MppChatMessage[];
+  maxNewTokens: number;
+  walletProof?: FreeWalletProofPayload;
+  turnstileToken?: string;
+  idleTimeoutMs?: number;
+  signal?: AbortSignal;
+  onMeta?: (meta: MppStreamMetaEvent) => void;
+  onToken?: (token: MppStreamTokenEvent) => void;
+  onReceipt?: (receipt: MppStreamReceiptEvent) => void;
+  onErrorEvent?: (err: { error: string; detail: string }) => void;
+}
+
+const FREE_QUOTA_ERROR_CODES = new Set<FreeQuotaErrorCode>([
+  "free_guest_quota_exceeded",
+  "free_wallet_quota_exceeded",
+  "free_global_cap_reached",
+  "free_tier_unavailable",
+]);
+
+/**
+ * Streams a Tier B Free-Tier turn (Guest or off-chain Wallet-unlocked) over
+ * `POST /api/mpp/stream` with zero on-chain channel or vouchers required.
+ */
+export async function streamFreeInference(
+  params: StreamFreeInferenceParams,
+): Promise<{
+  meta: MppStreamMetaEvent | null;
+  receipt: MppStreamReceiptEvent | null;
+}> {
+  const base = cleanBaseUrl(params.workerUrl);
+  const idleMs = params.idleTimeoutMs ?? 90_000;
+  const controller = new AbortController();
+  let timedOut = false;
+  let idleTimer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, idleMs);
+  const resetIdle = () => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const onExternalAbort = () => controller.abort();
+  if (params.signal) {
+    if (params.signal.aborted) controller.abort();
+    else params.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${base}/api/mpp/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({
+        ...(params.model ? { model: params.model } : {}),
+        prompt: params.prompt,
+        messages: params.messages,
+        max_new_tokens: params.maxNewTokens,
+        free_tier: true,
+        ...(params.walletProof ? params.walletProof : {}),
+        ...(params.turnstileToken ? { cf_turnstile_token: params.turnstileToken } : {}),
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
+    if (timedOut) {
+      throw new Error("The provider took too long to respond. Retry or check Settings.");
+    }
+    if (controller.signal.aborted) {
+      throw new Error("Stream cancelled before the provider finished.");
+    }
+    throw err;
+  }
+
+  if (!res.ok) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
+    let detail = `HTTP ${res.status}`;
+    let errorCode: string | undefined;
+    let promptTokens: number | undefined;
+    let maxModelLen: number | undefined;
+    let freeQuota: MppFreeQuotaSnapshot | undefined;
+    let challenge: Mpp402Challenge | undefined;
+    try {
+      const json = (await res.json()) as {
+        detail?: string;
+        error?: string;
+        error_code?: string;
+        prompt_tokens?: number;
+        max_model_len?: number;
+        free_quota?: MppFreeQuotaSnapshot;
+        mpp_challenge?: Mpp402Challenge;
+      };
+      detail = json.detail ?? json.error ?? detail;
+      errorCode = json.error_code ?? json.error;
+      promptTokens = json.prompt_tokens;
+      maxModelLen = json.max_model_len;
+      freeQuota = json.free_quota;
+      challenge = json.mpp_challenge;
+    } catch {
+      const text = await res.text().catch(() => "");
+      if (text) detail = text;
+    }
+    if (errorCode === "context_length_exceeded") {
+      throw new ContextLengthError(detail, promptTokens, maxModelLen);
+    }
+    if (
+      res.status === 402 &&
+      errorCode &&
+      FREE_QUOTA_ERROR_CODES.has(errorCode as FreeQuotaErrorCode)
+    ) {
+      throw new FreeQuotaExceededError(
+        detail,
+        errorCode as FreeQuotaErrorCode,
+        freeQuota,
+        challenge,
+      );
+    }
+    throw new Error(`Free stream rejected (${res.status}): ${detail}`);
+  }
+
+  if (!res.body) {
+    window.clearTimeout(idleTimer);
+    params.signal?.removeEventListener("abort", onExternalAbort);
+    throw new Error("Browser response stream unavailable for SSE streaming.");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalMeta: MppStreamMetaEvent | null = null;
+  let finalReceipt: MppStreamReceiptEvent | null = null;
+
+  const dispatchFrame = (rawFrame: string) => {
+    const parsed = parseSseFrame(rawFrame);
+    if (!parsed) return;
+    let payload: unknown;
+    try {
+      payload = JSON.parse(parsed.data);
+    } catch {
+      throw new Error("Malformed stream frame.");
+    }
+    if (parsed.event === "meta") {
+      const meta = payload as MppStreamMetaEvent;
+      finalMeta = meta;
+      params.onMeta?.(meta);
+    } else if (parsed.event === "token") {
+      params.onToken?.(payload as MppStreamTokenEvent);
+    } else if (parsed.event === "receipt") {
+      const receipt = payload as MppStreamReceiptEvent;
+      finalReceipt = receipt;
+      params.onReceipt?.(receipt);
+    } else if (parsed.event === "error") {
+      const errObj = payload as { error?: string; detail?: string };
+      const detail = errObj.detail || errObj.error || "Unknown stream error";
+      params.onErrorEvent?.({ error: errObj.error || "stream_error", detail });
+      if (errObj.error === "context_length_exceeded") {
+        throw new ContextLengthError(detail);
+      }
+      throw new Error(detail);
+    }
+  };
+
+  try {
+    while (true) {
+      resetIdle();
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let boundaryMatch = buffer.match(/\r?\n\r?\n/);
+      while (boundaryMatch && boundaryMatch.index !== undefined) {
+        const frameEnd = boundaryMatch.index;
+        const delimiterLen = boundaryMatch[0].length;
+        const rawFrame = buffer.slice(0, frameEnd);
+        buffer = buffer.slice(frameEnd + delimiterLen);
+        dispatchFrame(rawFrame);
+        boundaryMatch = buffer.match(/\r?\n\r?\n/);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim().length > 0) {
+      dispatchFrame(buffer);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    if (timedOut) {
+      throw new Error("The stream stalled waiting for tokens. Please retry.");
     }
     if (controller.signal.aborted && !(error instanceof ContextLengthError)) {
       throw new Error("Stream cancelled before the provider finished.");

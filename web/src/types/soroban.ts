@@ -169,9 +169,45 @@ export interface MppStreamChannelRecord {
   closedAtMs: bigint;
 }
 
+export interface MppFreeTierConfig {
+  enabled: boolean;
+  guest_daily_turns: number;
+  guest_max_tokens: number;
+  wallet_daily_turns: number;
+  wallet_max_tokens: number;
+  per_model_quotas?: boolean;
+  turnstile_required?: boolean;
+  global_cap_reached?: boolean;
+}
+
+export interface MppFreeQuotaSnapshot {
+  enabled: boolean;
+  utc_day: string;
+  model_id?: string;
+  mode: "guest" | "wallet";
+  wallet_unlocked: boolean;
+  turns_used: number;
+  turns_limit: number;
+  turns_remaining: number;
+  max_tokens: number;
+  guest_turns_used: number;
+  guest_turns_limit: number;
+  guest_turns_remaining: number;
+  guest_max_tokens: number;
+  wallet_turns_used: number;
+  wallet_turns_limit: number;
+  wallet_turns_remaining: number;
+  wallet_max_tokens: number;
+  turnstile_required?: boolean;
+  identity_cap_reached?: boolean;
+  global_cap_reached: boolean;
+}
+
 export interface MppRelayModelInfo {
   id: string;
   alias?: string;
+  display_name?: string;
+  upstream_model_id?: string;
   bedrock_model_id?: string;
   provider?: string;
   access_type?: string;
@@ -180,6 +216,12 @@ export interface MppRelayModelInfo {
   max_output_tokens?: number;
   supports_tools?: boolean;
   supports_prompt_caching?: boolean;
+  free_tier_enabled?: boolean;
+  is_abliterated?: boolean;
+  guest_daily_turns?: number;
+  guest_max_tokens?: number;
+  wallet_daily_turns?: number;
+  wallet_max_tokens?: number;
   price_per_token_stroops?: number;
   verification_mode?: string;
   requires_anthropic_use_case?: boolean;
@@ -192,6 +234,8 @@ export interface MppInfoResponse {
   privacy_note: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  free_tier_enabled?: boolean;
+  is_abliterated?: boolean;
   voucher_version?: 1 | 2;
   network_passphrase?: string;
   network_id_hex?: string;
@@ -199,7 +243,9 @@ export interface MppInfoResponse {
   settlement_mode?: string;
   bedrock_region?: string;
   bedrock_model_id?: string;
+  upstream_model_id?: string;
   prompt_caching_enabled?: boolean;
+  free_tier?: MppFreeTierConfig;
   models?: MppRelayModelInfo[];
   provider_address: string;
   channel_contract_id: string;
@@ -235,6 +281,8 @@ export interface Mpp402Challenge {
   privacy_tier?: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  free_tier_enabled?: boolean;
+  is_abliterated?: boolean;
   voucher_version?: 1 | 2;
   network_passphrase?: string;
   network_id_hex?: string;
@@ -304,6 +352,10 @@ export interface MppStreamMetaEvent {
   weights_root: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  free_tier?: boolean;
+  free_tier_mode?: "guest" | "wallet";
+  free_quota?: MppFreeQuotaSnapshot;
+  is_abliterated?: boolean;
   prompt_tokens?: number;
   price_per_token_stroops: number;
   deposit_stroops: number;
@@ -345,6 +397,10 @@ export interface MppStreamReceiptEvent {
   bedrock_region?: string;
   verification_mode?: string;
   supports_opml_dispute?: boolean;
+  free_tier?: boolean;
+  free_tier_mode?: "guest" | "wallet";
+  free_quota?: MppFreeQuotaSnapshot;
+  is_abliterated?: boolean;
   privacy_tier?: string;
   finish_reason?: string;
   weights_root: string;

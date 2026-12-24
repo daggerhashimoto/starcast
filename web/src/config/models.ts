@@ -113,11 +113,14 @@ export interface ModelDescriptor {
   region?: string;
   maxContextTokens?: number;
   maxOutputTokens?: number;
+  freeTierEnabled?: boolean;
+  isAbliterated?: boolean;
 }
 
 export function describeModel(params: {
   slot: number;
   modelId?: string | null;
+  displayName?: string | null;
   numLayers?: number | null;
   dModel?: number | null;
   quantScheme?: number | null;
@@ -128,25 +131,50 @@ export function describeModel(params: {
   region?: string | null;
   maxContextTokens?: number | null;
   maxOutputTokens?: number | null;
+  freeTierEnabled?: boolean | null;
+  isAbliterated?: boolean | null;
 }): ModelDescriptor {
   const unverifiedRelay = Boolean(params.unverifiedRelay);
   const rawId = params.modelId?.trim() || "";
   if (unverifiedRelay) {
     const modelId = rawId || `relay-slot-${params.slot}`;
-    const name = rawId ? cleanRepoName(rawId) : `Relay Model #${params.slot}`;
+    const name =
+      params.displayName?.trim() || (rawId ? cleanRepoName(rawId) : `Relay Model #${params.slot}`);
     const family = params.provider?.trim() || name.split(" ")[0] || "Relay";
-    const shortName = name.length <= 20 ? name : `${name.slice(0, 19).trim()}…`;
     const providerLabel = params.provider?.trim();
-    const regionLabel = params.region?.trim();
+    const regionLabel =
+      params.region?.trim() && params.region.trim().toLowerCase() !== "global"
+        ? params.region.trim()
+        : undefined;
+    const freeTierEnabled = Boolean(params.freeTierEnabled);
+    const isAbliterated = Boolean(
+      params.isAbliterated || /abliterat|uncensor/i.test(modelId) || /abliterat|uncensor/i.test(name),
+    );
+    const compactName = isAbliterated
+      ? name.replace(/\s+(?:Abliterated|Uncensored)$/i, "").trim() || name
+      : name;
+    const shortName =
+      compactName.length <= 20 ? compactName : `${compactName.slice(0, 19).trim()}…`;
+    const badge = freeTierEnabled
+      ? isAbliterated
+        ? "Abliterated"
+        : "Relay"
+      : isAbliterated
+        ? "Abliterated · Relay"
+        : "UNVERIFIED_RELAY";
     return {
       slot: params.slot,
       modelId,
       name,
       shortName,
       family,
-      badge: "UNVERIFIED_RELAY",
-      compactBadge: "Relay",
-      summary: [providerLabel, regionLabel, "Tier B · Unverified relay"]
+      badge,
+      compactBadge: freeTierEnabled ? "Free" : "Relay",
+      summary: [
+        providerLabel,
+        regionLabel,
+        freeTierEnabled ? "Tier B relay" : "Tier B · Unverified relay",
+      ]
         .filter(Boolean)
         .join(" · "),
       numLayers: Math.max(0, params.numLayers ?? 0),
@@ -160,6 +188,8 @@ export function describeModel(params: {
       ...(regionLabel ? { region: regionLabel } : {}),
       ...(params.maxContextTokens ? { maxContextTokens: params.maxContextTokens } : {}),
       ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+      ...(freeTierEnabled ? { freeTierEnabled: true } : {}),
+      ...(isAbliterated ? { isAbliterated: true } : {}),
     };
   }
   const preset = findCatalogModel(params.slot);
@@ -234,6 +264,7 @@ export function describeGatewayInfo(info: MppInfoResponse): ModelDescriptor {
   return describeModel({
     slot: info.model_slot,
     modelId: info.model_id,
+    displayName: matchingRelay?.display_name,
     numLayers: info.num_layers,
     dModel: info.d_model,
     quantScheme: info.quant_scheme,
@@ -244,6 +275,8 @@ export function describeGatewayInfo(info: MppInfoResponse): ModelDescriptor {
     region: matchingRelay?.region ?? info.bedrock_region,
     maxContextTokens: matchingRelay?.max_context_tokens ?? info.max_model_len,
     maxOutputTokens: matchingRelay?.max_output_tokens ?? info.max_new_tokens_cap,
+    freeTierEnabled: Boolean(info.free_tier?.enabled && matchingRelay?.free_tier_enabled),
+    isAbliterated: matchingRelay?.is_abliterated,
   });
 }
 
@@ -254,6 +287,7 @@ export function describeRelayModel(
   return describeModel({
     slot: info.model_slot,
     modelId: spec.alias || spec.id,
+    displayName: spec.display_name,
     numLayers: 0,
     dModel: 0,
     quantScheme: 0,
@@ -264,6 +298,8 @@ export function describeRelayModel(
     region: spec.region ?? info.bedrock_region,
     maxContextTokens: spec.max_context_tokens ?? info.max_model_len,
     maxOutputTokens: spec.max_output_tokens ?? info.max_new_tokens_cap,
+    freeTierEnabled: Boolean(info.free_tier?.enabled && spec.free_tier_enabled),
+    isAbliterated: spec.is_abliterated,
   });
 }
 

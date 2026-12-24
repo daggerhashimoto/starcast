@@ -24,6 +24,6 @@ check-web:
 	cd web && npm run build && npm run test:ui
 
 check-ml:
-	cd ml && uv run python test_mpp_server.py && uv run python test_bedrock_relay_server.py
+	cd ml && uv run python test_mpp_server.py && uv run python test_bedrock_relay_server.py && uv run python test_openai_relay_server.py
 
 check-all: test audit-wasm check-cli check-ml check-web

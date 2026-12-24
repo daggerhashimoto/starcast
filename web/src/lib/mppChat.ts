@@ -4,6 +4,7 @@ import type {
   ContractConfig,
   ExecutionMeta,
   MppChatMessage,
+  MppFreeQuotaSnapshot,
   MppPriorVoucherPayload,
   MppSignedVoucher,
   MppStreamReceiptEvent,
@@ -36,7 +37,9 @@ import {
   postMppVoucher,
   probeMpp402Challenge,
   signMppVoucher,
+  streamFreeInference,
   streamMppInference,
+  type FreeWalletProofPayload,
   type VoucherVersion,
 } from "./mpp";
 
@@ -70,6 +73,8 @@ export interface ChatTurn {
   rate: number;
   modelSlot?: number;
   modelLabel?: string;
+  freeTier?: boolean;
+  freeTierMode?: "guest" | "wallet";
   receipt?: MppStreamReceiptEvent;
 }
 
@@ -544,4 +549,88 @@ export async function streamTurn({
   update({ ...turn, receipt, answer: receipt.full_text, rate: receipt.tok_per_sec });
   status("Confirming cumulative Ed25519 voucher…");
   await queue.enqueue(turn.streamId, total, receipt);
+}
+
+export interface FreeStreamParams {
+  workerUrl: string;
+  modelId: string;
+  modelLabel: string;
+  modelSlot: number;
+  maxTokens: number;
+  messages: MppChatMessage[];
+  walletProof?: FreeWalletProofPayload;
+  signal?: AbortSignal;
+  update: (turn: ChatTurn) => void;
+  status: (message: string) => void;
+  onQuota?: (quota: MppFreeQuotaSnapshot) => void;
+}
+
+export async function streamFreeTurn({
+  workerUrl,
+  modelId,
+  modelLabel,
+  modelSlot,
+  maxTokens,
+  messages,
+  walletProof,
+  signal,
+  update,
+  status,
+  onQuota,
+}: FreeStreamParams) {
+  const turn: ChatTurn = {
+    prompt: messages[messages.length - 1].content,
+    streamId: "",
+    answer: "",
+    tokens: 0,
+    rate: 0,
+    modelSlot,
+    modelLabel,
+    freeTier: true,
+    freeTierMode: walletProof ? "wallet" : "guest",
+  };
+  const { meta, receipt } = await streamFreeInference({
+    workerUrl,
+    model: modelId,
+    messages,
+    maxNewTokens: maxTokens,
+    walletProof,
+    signal,
+    onMeta(m) {
+      if (!m.stream_id || !m.free_tier) {
+        throw new Error("Gateway returned unexpected free-tier metadata.");
+      }
+      turn.streamId = m.stream_id;
+      turn.freeTierMode = m.free_tier_mode ?? turn.freeTierMode;
+      if (m.free_quota) onQuota?.(m.free_quota);
+      update({ ...turn });
+      status(
+        turn.freeTierMode === "wallet"
+          ? "Streaming free wallet turn…"
+          : "Streaming free guest turn…",
+      );
+    },
+    onToken(frame) {
+      if (!turn.streamId || frame.stream_id !== turn.streamId || frame.turn_tokens > maxTokens) {
+        throw new Error("Unexpected token counter on free stream.");
+      }
+      turn.answer += frame.token_text;
+      turn.tokens++;
+      turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
+      update({ ...turn });
+    },
+  });
+  if (
+    !meta ||
+    !receipt ||
+    receipt.stream_id !== turn.streamId ||
+    receipt.turn_tokens !== turn.tokens ||
+    receipt.full_text !== turn.answer.trim() ||
+    receipt.response_hash !== (await sha256Hex(receipt.full_text))
+  ) {
+    throw new Error("Incomplete or inconsistent free turn receipt.");
+  }
+  if (receipt.free_quota) onQuota?.(receipt.free_quota);
+  update({ ...turn, receipt, answer: receipt.full_text, rate: receipt.tok_per_sec });
+  return { meta, receipt };
 }

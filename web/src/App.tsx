@@ -965,7 +965,12 @@ export function App() {
       setActiveView("settlement");
     },
   });
-  const thread = !!(chat.current.channel || chat.current.context.length || chat.pendingPrompt);
+  const thread = !!(
+    chat.current.channel ||
+    chat.current.turns.length ||
+    chat.current.context.length ||
+    chat.pendingPrompt
+  );
   const inline = desktop && activeView === "stream" && thread;
   const inspector =
     inline &&

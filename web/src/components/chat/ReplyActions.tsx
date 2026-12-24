@@ -19,7 +19,7 @@ export function ReplyActions({
 }) {
   const [dialog, setDialog] = useState<"actions" | "regenerate" | "continue" | null>(null);
   const latest = turn === chat.lastTurn;
-  const repeat = latest && chat.open && chat.canRepeat;
+  const repeat = latest && (chat.open || chat.isFreeMode) && chat.canRepeat;
   const cap = replyCap(chat.current.settings.maxTokens, chat.price, chat.remaining);
   const close = () => setDialog(null);
   function branch() {
@@ -96,13 +96,24 @@ export function ReplyActions({
                 : "Ask the model to pick up where it left off. This adds a new reply to your chat."}
               {chat.current.draft.trim() && " Your draft stays in the composer."}
             </p>
-            <dl>
-              <Fact label="Channel balance">{xlm(chat.remaining)} XLM</Fact>
-              <Fact label="Available for this reply">{String(cap / chat.price)} tokens</Fact>
-              <Fact label="Maximum extra cost">
-                <span className="sc-mint">{xlm(cap)} XLM</span>
-              </Fact>
-            </dl>
+            {chat.isFreeMode ? (
+              <dl>
+                <Fact label="Tier">
+                  {chat.freeWalletUnlocked ? "Free · Wallet (0 XLM)" : "Free · Guest (0 XLM)"}
+                </Fact>
+                <Fact label="Cost">
+                  <span className="sc-mint">Free</span>
+                </Fact>
+              </dl>
+            ) : (
+              <dl>
+                <Fact label="Channel balance">{xlm(chat.remaining)} XLM</Fact>
+                <Fact label="Available for this reply">{String(cap / chat.price)} tokens</Fact>
+                <Fact label="Maximum extra cost">
+                  <span className="sc-mint">{xlm(cap)} XLM</span>
+                </Fact>
+              </dl>
+            )}
             <div className="sc-actions">
               <DismissButton className="sc-text-action">Cancel</DismissButton>
               <button

@@ -243,6 +243,15 @@ export function ModelDropdown({
               "Offline"
             ) : chat.checking ? (
               "Checking"
+            ) : chat.isFreeMode ? (
+              chat.activeModel.isAbliterated ? (
+                <>
+                  <span className="sc-desktop-only">Abliterated</span>
+                  <span className="sc-phone-only">Abl</span>
+                </>
+              ) : (
+                "Free"
+              )
             ) : chat.isRelay ? (
               "UNVERIFIED_RELAY"
             ) : /abliterat/i.test(chat.activeModel.badge) ? (
@@ -310,11 +319,21 @@ export function ModelDropdown({
                         </span>
                         <span className="sc-dropdown-main">
                           <span className="sc-dropdown-title">
-                            <strong>{desc.name}</strong>
+                            <strong>
+                              {desc.freeTierEnabled && desc.isAbliterated
+                                ? desc.shortName
+                                : desc.name}
+                            </strong>
                             <span
                               className={isBound ? "sc-model-chip is-bound" : "sc-model-chip"}
                             >
-                              {isBound ? "Channel · Relay" : "UNVERIFIED_RELAY"}
+                              {isBound
+                                ? "Channel · Relay"
+                                : desc.freeTierEnabled
+                                  ? desc.isAbliterated
+                                    ? "Abliterated"
+                                    : "Relay"
+                                  : "UNVERIFIED_RELAY"}
                             </span>
                           </span>
                           <span className="sc-dropdown-meta">
@@ -327,7 +346,16 @@ export function ModelDropdown({
                         <span className="sc-dropdown-state">
                           <span className="sc-model-status is-ready">
                             <i className="sc-led" />
-                            {priceStroops ? `${xlm(priceStroops)} XLM` : "Ready"}
+                            {desc.freeTierEnabled
+                              ? (() => {
+                                  const daily = chat.freeWalletUnlocked
+                                    ? spec.wallet_daily_turns
+                                    : spec.guest_daily_turns;
+                                  return daily ? `Free · ${daily}/d` : "Free";
+                                })()
+                              : priceStroops
+                                ? `${xlm(priceStroops)} XLM`
+                                : "Ready"}
                           </span>
                         </span>
                       </button>
