@@ -1,0 +1,395 @@
+/**
+ * The directory's HTTP and WebSocket server.
+ *
+ *   POST /v1/manifests               a seller publishes its signed manifest
+ *   GET  /v1/offerings               buyers find sellers
+ *   GET  /v1/health
+ *   WSS  /v1/tunnel                  a seller connects from behind NAT
+ *   POST /v1/route/:sellerId/infer   buyer requests, passed on through the seller's tunnel
+ *   POST /v1/route/:sellerId/voucher
+ *   POST /v1/route/:sellerId/close
+ */
+
+import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  AUTH_HEADER,
+  BodyTooLargeError,
+  type ErrorBody,
+  HttpSellerTransport,
+  MAX_BODY_BYTES,
+  ManifestError,
+  OFFERING_SORTS,
+  type OfferingFilter,
+  type OfferingsResponse,
+  type PublishResponse,
+  RESERVE_HEADER,
+  SELLER_OPS,
+  SellerConnection,
+  type SellerOp,
+  type SettlementChain,
+  TOP_UP_HEADER,
+  TUNNEL_PATH,
+  VERIFICATION_TIERS,
+  VOUCHER_HEADER,
+  ValidationError,
+  parseJsonBody,
+  readFinite,
+  readInteger,
+  readOneOf,
+  readTextBody,
+  sendJson,
+  streamText,
+} from "@starcast/protocol";
+import { type QualityPolicy, QualityTracker } from "./quality.js";
+import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
+import { SecretShopper, ShopperError, type ShopperOptions } from "./shopper.js";
+import { TunnelBroker, type TunnelBrokerOptions, TunnelError, type TunnelErrorCode } from "./tunnel_broker.js";
+
+export interface DirectoryOptions {
+  chain: SettlementChain;
+  /** Address that nodes and buyers use, such as `https://directory.example.com`. */
+  publicUrl?: string;
+  /** Buys probes. Without it nothing is listed, unless `allowUnprobed` is set. */
+  shopper?: ShopperOptions;
+  /** List offerings that were never probed. */
+  allowUnprobed?: boolean;
+  /** Accept `direct` sellers on local hosts. For development only. */
+  allowLocalEndpoints?: boolean;
+  maxSellers?: number;
+  quality?: Partial<QualityPolicy>;
+  tunnel?: Omit<TunnelBrokerOptions, "audiences" | "now">;
+  /** How often to look for due probes. 0 leaves it to `runDueProbes`. */
+  probeTickMs?: number;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_CONCURRENT_PROBES = 4;
+const DEFAULT_LIMIT = 100;
+
+const FORWARDED_REQUEST_HEADERS = [
+  "accept",
+  "content-type",
+  AUTH_HEADER,
+  RESERVE_HEADER,
+  TOP_UP_HEADER,
+  VOUCHER_HEADER,
+];
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after"];
+
+const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
+  body_too_large: 413,
+  seller_offline: 503,
+  seller_timeout: 504,
+  too_many_streams: 429,
+  tunnel_error: 502,
+};
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+export class DirectoryServer {
+  readonly quality: QualityTracker;
+  readonly #registry: Registry;
+  readonly #broker: TunnelBroker;
+  readonly #shopper: SecretShopper | null;
+  readonly #http: Server;
+  readonly #now: () => number;
+  readonly #log: (message: string) => void;
+  /** Sellers that are being probed right now. */
+  readonly #probing = new Set<string>();
+  #audiences: string[] = [];
+  #tick: NodeJS.Timeout | null = null;
+
+  constructor(private readonly options: DirectoryOptions) {
+    this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? (() => {});
+    this.#shopper = options.shopper ? new SecretShopper({ now: this.#now, ...options.shopper }) : null;
+    this.quality = new QualityTracker({
+      initialStatus: options.allowUnprobed ? "listed" : "pending",
+      now: this.#now,
+      ...(options.quality ? { policy: options.quality } : {}),
+    });
+    this.#registry = new Registry({
+      chain: options.chain,
+      allowLocalEndpoints: options.allowLocalEndpoints ?? false,
+      maxSellers: options.maxSellers ?? 1_000,
+      now: this.#now,
+    });
+    this.#broker = new TunnelBroker({
+      ...options.tunnel,
+      audiences: () => this.#audiences,
+      now: this.#now,
+    });
+    this.#http = createServer((request, response) => void this.#handle(request, response));
+    this.#http.on("upgrade", (request, socket, head) => {
+      if (pathOf(request) === TUNNEL_PATH) {
+        this.#broker.handleUpgrade(request, socket, head);
+      } else {
+        socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      }
+    });
+  }
+
+  /** Starts listening and returns the local URL. */
+  async listen(port = 0, host = "127.0.0.1"): Promise<string> {
+    await new Promise<void>((resolve, reject) => {
+      this.#http.once("error", reject);
+      this.#http.listen(port, host, () => {
+        this.#http.off("error", reject);
+        resolve();
+      });
+    });
+    const { port: actualPort } = this.#http.address() as AddressInfo;
+    const local = ["127.0.0.1", "localhost", "[::1]"].map((name) => `${name}:${actualPort}`);
+    this.#audiences = this.options.publicUrl ? [new URL(this.options.publicUrl).host] : local;
+    const tickMs = this.options.probeTickMs ?? 5_000;
+    if (this.#shopper && tickMs > 0) {
+      this.#tick = setInterval(() => void this.runDueProbes(), tickMs);
+    }
+    return `http://${host.includes(":") ? `[${host}]` : host}:${actualPort}`;
+  }
+
+  async close(): Promise<void> {
+    if (this.#tick) clearInterval(this.#tick);
+    this.#broker.close();
+    await new Promise<void>((resolve) => {
+      this.#http.close(() => resolve());
+      this.#http.closeAllConnections();
+    });
+  }
+
+  // --- Probing -------------------------------------------------------------
+
+  #isOnline({ sellerId, manifest }: SellerEntry): boolean {
+    return manifest.endpoint_mode === "direct" || this.#broker.isOnline(sellerId);
+  }
+
+  #connect({ sellerId, manifest }: SellerEntry): SellerConnection {
+    return new SellerConnection(
+      manifest.endpoint_url
+        ? new HttpSellerTransport(`${manifest.endpoint_url}/v1`)
+        : this.#broker.transportFor(sellerId),
+    );
+  }
+
+  /** Probes what is due, one offering per seller at a time. Resolves when those probes are done. */
+  async runDueProbes(): Promise<void> {
+    const shopper = this.#shopper;
+    if (!shopper) return;
+    this.quality.prune();
+    const started: Promise<void>[] = [];
+    for (const seller of this.#registry.entries()) {
+      if (this.#probing.size >= MAX_CONCURRENT_PROBES) break;
+      if (this.#probing.has(seller.sellerId) || !this.#isOnline(seller)) continue;
+      const due = seller.manifest.offerings.find((o) => this.quality.isDue(seller.sellerId, o.service_id));
+      if (!due) continue;
+      this.#probing.add(seller.sellerId);
+      started.push(
+        this.#probe(shopper, seller, due.service_id).finally(() => this.#probing.delete(seller.sellerId)),
+      );
+    }
+    await Promise.all(started);
+  }
+
+  async #probe(shopper: SecretShopper, seller: SellerEntry, serviceId: string): Promise<void> {
+    const { sellerId, manifest } = seller;
+    const offering = manifest.offerings.find((o) => o.service_id === serviceId)!;
+    const before = this.quality.get(sellerId, serviceId).status;
+    try {
+      const result = await shopper.probe(this.#connect(seller), manifest, offering);
+      if (result === "busy") {
+        this.quality.recordBusy(sellerId, serviceId);
+        return;
+      }
+      this.quality.record(sellerId, serviceId, result);
+      if (result.failure) {
+        this.#log(`Probe of ${serviceId} at ${sellerId} failed: ${result.failure} ${result.detail ?? ""}`.trim());
+      }
+    } catch (err) {
+      // The shopper's own trouble, which must not count against the seller.
+      const reason = err instanceof ShopperError ? err.message : String(err);
+      this.#log(`Could not probe ${serviceId} at ${sellerId}: ${reason}`);
+      this.quality.postpone(sellerId, serviceId);
+    }
+    const after = this.quality.get(sellerId, serviceId).status;
+    if (after !== before) this.#log(`${serviceId} at ${sellerId} is now ${after}`);
+  }
+
+  // --- HTTP ----------------------------------------------------------------
+
+  async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    try {
+      await this.#dispatch(request, response);
+    } catch (err) {
+      const error = toHttpError(err);
+      if (error.status === 500) this.#log(`Internal error: ${err instanceof Error ? err.stack : String(err)}`);
+      if (response.headersSent) {
+        // The status is out, so only a broken connection can tell the buyer that this is not the end.
+        response.destroy();
+        return;
+      }
+      const body: ErrorBody = {
+        error: {
+          code: error.code,
+          message: error.message,
+          retryable: error.status === 429 || error.status >= 500,
+          ...error.details,
+        },
+      };
+      sendJson(response, error.status, body);
+    }
+  }
+
+  async #dispatch(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const path = pathOf(request);
+    const route = /^\/v1\/route\/([0-9a-f]{64})\/([a-z]+)$/.exec(path);
+    if (route && (SELLER_OPS as readonly string[]).includes(route[2]!)) {
+      requireMethod(request, "POST");
+      await this.#route(route[1]!, route[2] as SellerOp, request, response);
+    } else if (path === "/v1/manifests") {
+      requireMethod(request, "POST");
+      sendJson(response, 200, this.#publish(parseJsonBody(await readTextBody(request, MAX_MANIFEST_BYTES))));
+    } else if (path === "/v1/offerings") {
+      requireMethod(request, "GET");
+      sendJson(response, 200, this.#offerings(new URL(request.url!, "http://directory").searchParams));
+    } else if (path === "/v1/health") {
+      requireMethod(request, "GET");
+      sendJson(response, 200, this.#health());
+    } else {
+      throw new HttpError(404, "not_found", "No such route");
+    }
+  }
+
+  #publish(value: unknown): PublishResponse {
+    const { sellerId, manifest } = this.#registry.publish(value);
+    return {
+      seller_id: sellerId,
+      expires_at_unix: manifest.issued_at_unix + manifest.ttl_sec,
+      offerings: manifest.offerings.map(({ service_id }) => {
+        this.quality.seen(sellerId, service_id);
+        const { status, lastFailure } = this.quality.get(sellerId, service_id);
+        return {
+          service_id,
+          status,
+          ...(status !== "listed" && lastFailure ? { reason: lastFailure } : {}),
+        };
+      }),
+    };
+  }
+
+  #offerings(params: URLSearchParams): OfferingsResponse {
+    const online = this.#registry.entries().filter((seller) => this.#isOnline(seller));
+    return {
+      generated_at_unix: Math.floor(this.#now() / 1000),
+      offerings: findOfferings(online, this.quality, readFilter(params)),
+    };
+  }
+
+  #health() {
+    const sellers = this.#registry.entries();
+    const statuses = sellers.flatMap(({ sellerId, manifest }) =>
+      manifest.offerings.map((offering) => this.quality.get(sellerId, offering.service_id).status),
+    );
+    const count = (status: string) => statuses.filter((s) => s === status).length;
+    return {
+      ok: true,
+      protocol_version: 2,
+      settlement_chain: this.options.chain,
+      probing: this.#shopper !== null,
+      sellers: sellers.length,
+      sellers_online: sellers.filter((seller) => this.#isOnline(seller)).length,
+      tunnels: this.#broker.onlineCount,
+      offerings: { listed: count("listed"), pending: count("pending"), suspended: count("suspended") },
+    };
+  }
+
+  async #route(
+    sellerId: string,
+    op: SellerOp,
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    const seller = this.#registry.get(sellerId);
+    if (seller?.manifest.endpoint_url) {
+      throw new HttpError(409, "seller_is_direct", "This seller takes requests at its own address", {
+        endpoint_url: seller.manifest.endpoint_url,
+      });
+    }
+    // An open tunnel is enough: a buyer must be able to pay a seller whose manifest just ran out.
+    if (!seller && !this.#broker.isOnline(sellerId)) {
+      throw new HttpError(404, "seller_not_found", "No such seller");
+    }
+    const body = await readTextBody(request, MAX_BODY_BYTES);
+    const buyerLeft = new AbortController();
+    response.once("close", () => buyerLeft.abort());
+
+    const reply = await this.#broker.request(sellerId, op, {
+      headers: pickHeaders(request.headers, FORWARDED_REQUEST_HEADERS),
+      body,
+      signal: buyerLeft.signal,
+    });
+    const headers = pickHeaders(reply.headers, FORWARDED_RESPONSE_HEADERS);
+    await streamText(response, reply.status, headers, reply.body);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function toHttpError(err: unknown): HttpError {
+  if (err instanceof HttpError) return err;
+  if (err instanceof TunnelError) return new HttpError(TUNNEL_STATUS[err.code], err.code, err.message);
+  if (err instanceof ManifestError) return new HttpError(400, `manifest_${err.reason}`, err.message);
+  if (err instanceof BodyTooLargeError) return new HttpError(413, "body_too_large", err.message);
+  if (err instanceof ValidationError) return new HttpError(400, "invalid_request", err.message);
+  if (err instanceof RegistryError) {
+    return new HttpError(err.code === "directory_full" ? 503 : 409, err.code, err.message);
+  }
+  return new HttpError(500, "internal_error", "The directory hit an internal error");
+}
+
+function readFilter(params: URLSearchParams): OfferingFilter {
+  const filter: OfferingFilter = {
+    sort: readOneOf(params.get("sort") ?? "price", "sort", OFFERING_SORTS),
+    limit: readInteger(Number(params.get("limit") ?? DEFAULT_LIMIT), "limit", 1, 1_000),
+  };
+  const model = params.get("model");
+  if (model) filter.model = model;
+  const tier = params.get("tier");
+  if (tier) filter.tier = readOneOf(tier, "tier", VERIFICATION_TIERS);
+  const maxOutput = params.get("max_output_nusd");
+  if (maxOutput) filter.max_output_nusd = readInteger(Number(maxOutput), "max_output_nusd");
+  const minQuality = params.get("min_quality");
+  if (minQuality) filter.min_quality = readFinite(Number(minQuality), "min_quality", 0, 1);
+  return filter;
+}
+
+function pathOf(request: IncomingMessage): string {
+  return (request.url ?? "/").split("?", 1)[0]!;
+}
+
+function requireMethod(request: IncomingMessage, method: string): void {
+  if (request.method !== method) throw new HttpError(405, "method_not_allowed", `Use ${method}`);
+}
+
+function pickHeaders(
+  headers: Record<string, string | string[] | undefined>,
+  names: readonly string[],
+): Record<string, string> {
+  return Object.fromEntries(
+    names.flatMap((name) => {
+      const value = headers[name];
+      return typeof value === "string" ? [[name, value]] : [];
+    }),
+  );
+}
