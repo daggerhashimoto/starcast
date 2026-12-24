@@ -671,7 +671,7 @@ function ensureDirStrict(dir: string, label: string): void {
   }
 }
 
-function writeJsonAtomicStrict(filePath: string, payload: unknown, label: string): void {
+export function writeJsonAtomicStrict(filePath: string, payload: unknown, label: string): void {
   const dir = path.dirname(filePath);
   ensureDirStrict(dir, label);
   const tmpPath = path.join(

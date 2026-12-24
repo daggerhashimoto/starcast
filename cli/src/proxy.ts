@@ -93,7 +93,7 @@ const HARD_CUT_BODY_BYTES = 64 * 1024 * 1024;
 /** How long shutdown lets a running reply finish before cutting it short. */
 const SHUTDOWN_TURN_GRACE_MS = 5_000;
 
-class PayloadTooLargeError extends Error {
+export class PayloadTooLargeError extends Error {
   readonly hardCut: boolean;
   constructor(maxBytes: number, hardCut = false) {
     super(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
@@ -146,7 +146,7 @@ function isLoopbackHostname(hostname: string): boolean {
   return isStrictLoopbackHost(hostname);
 }
 
-function isLoopbackUrl(url: string): boolean {
+export function isLoopbackUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     return (
@@ -158,7 +158,7 @@ function isLoopbackUrl(url: string): boolean {
   }
 }
 
-function bearerMatches(header: string | undefined, apiKey: string): boolean {
+export function bearerMatches(header: string | undefined, apiKey: string): boolean {
   const digest = (v: string) => crypto.createHash("sha256").update(v).digest();
   return crypto.timingSafeEqual(digest(header ?? ""), digest(`Bearer ${apiKey}`));
 }
@@ -242,7 +242,7 @@ function sendPayloadTooLarge(
   });
 }
 
-async function readJsonBody(
+export async function readJsonBody(
   req: IncomingMessage,
   maxBytes = MAX_REQUEST_BODY_BYTES,
 ): Promise<unknown> {
