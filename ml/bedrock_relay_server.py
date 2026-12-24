@@ -48,6 +48,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
+import free_tier
 from bedrock_catalog import (
     BedrockModelCatalog,
     BedrockModelSpec,
@@ -95,6 +96,7 @@ from mpp_wire import (
     VaultLeaseGate,
     VaultLeaseReleaseRequest,
     VaultLeaseSession,
+    add_tool_call_delta,
     build_topup_preimage,
     build_voucher_preimage,
     build_voucher_preimage_for_version,
@@ -830,7 +832,8 @@ class BedrockRelayRuntime:
             f"providers={','.join(self.catalog.upstream_providers)} | "
             f"region={self.region} | slot={self.model_slot} | models={len(self.catalog.models)} | "
             f"default={self.catalog.default_spec.alias} ({self.catalog.default_spec.bedrock_model_id}) | "
-            f"final_charge={_final_charge_mode()} | mock={self.mock_mode} | ed25519={ED25519_BACKEND}",
+            f"final_charge={_final_charge_mode()} | "
+            f"free_models={sum(map(free_tier.is_free, self.catalog.models))} | mock={self.mock_mode} | ed25519={ED25519_BACKEND}",
             flush=True,
         )
 
@@ -1031,6 +1034,10 @@ MPP_STREAMS: BoundedRegistry[str, MppStreamState] = BoundedRegistry(
 )
 
 
+# Free replies that are being written. Kept apart from the paid ones, which all have a payer.
+FREE_REPLIES: Dict[str, free_tier.FreeReply] = {}
+
+
 def _unpaid_final_charge(client_pk_hex: str) -> Optional[MppStreamState]:
     unpaid = [s for s in UNPAID_FINAL_CHARGES.get(client_pk_hex, []) if s.final_charge_units]
     if unpaid:
@@ -1162,6 +1169,19 @@ class MppStreamRequest(MppPaymentFields):
     strict_vouchers: bool = False
     usage_rates: Optional[Dict[str, Any]] = None  # the published rates the client agrees to pay
     system_prompt: Optional[str] = None
+    # Asks for a free reply. Ignored when the request also names a channel or lease to pay from.
+    free_tier: bool = False
+    free_wallet_pk_hex: Optional[str] = Field(default=None, max_length=66)
+    free_wallet_sig_hex: Optional[str] = Field(default=None, max_length=130)
+    free_wallet_day: Optional[str] = Field(default=None, max_length=10)
+    cf_turnstile_token: Optional[str] = Field(default=None, max_length=2_048)
+
+
+class FreeQuotaRequest(BaseModel):
+    model: Optional[str] = None
+    free_wallet_pk_hex: Optional[str] = Field(default=None, max_length=66)
+    free_wallet_sig_hex: Optional[str] = Field(default=None, max_length=130)
+    free_wallet_day: Optional[str] = Field(default=None, max_length=10)
 
 
 class MppTopUpRequest(BaseModel):
@@ -1533,7 +1553,13 @@ def mpp_info() -> Dict[str, Any]:
         "model_id": default_spec.alias,
         "bedrock_model_id": default_spec.bedrock_model_id,
         "upstream_model_id": default_spec.upstream_model_id,
-        "models": catalog.list_public_models(public_price_arg, margin_multiplier=margin),
+        "models": [
+            {**entry, **free_tier.public_model_fields(spec)}
+            for spec, entry in zip(
+                catalog.models, catalog.list_public_models(public_price_arg, margin_multiplier=margin)
+            )
+        ],
+        "free_tier": free_tier.public_info(),
         "num_layers": 0,
         "d_model": 0,
         "quant_scheme": 0,
@@ -1564,7 +1590,8 @@ def list_v1_models() -> Dict[str, Any]:
     )
     now = int(time.time())
     data: List[Dict[str, Any]] = []
-    for entry in catalog.list_public_models(public_price_arg, margin_multiplier=margin):
+    entries = catalog.list_public_models(public_price_arg, margin_multiplier=margin)
+    for spec, entry in zip(catalog.models, entries):
         is_bedrock_entry = entry.get("backend", "bedrock") == "bedrock"
         owned_by = (
             f"starcast-bedrock-{entry['provider'].lower().replace(' ', '-')}"
@@ -1603,10 +1630,26 @@ def list_v1_models() -> Dict[str, Any]:
                     "input_usd_per_1m": entry["input_usd_per_1m"],
                     "output_usd_per_1m": entry["output_usd_per_1m"],
                     "usage_rates": entry["usage_rates"],
+                    "display_name": entry["display_name"],
+                    "is_abliterated": entry["is_abliterated"],
+                    **free_tier.public_model_fields(spec),
                 },
             }
         )
     return {"object": "list", "data": data}
+
+
+@app.post("/api/mpp/free/quota")
+def mpp_free_quota(req: FreeQuotaRequest, request: Request) -> Dict[str, Any]:
+    """What is left of today's free replies, for a guest or for the wallet that signed the request."""
+    try:
+        spec = runtime.require_catalog().resolve(req.model)
+    except UnknownBedrockModelError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    caller = free_tier.identify(
+        request, req.free_wallet_pk_hex, req.free_wallet_sig_hex, req.free_wallet_day
+    )
+    return free_tier.FREE_QUOTA.snapshot(caller, spec)
 
 
 def _require_channel_key(request: Request, channel_id: int, pk: bytes) -> None:
@@ -1755,6 +1798,9 @@ def _request_stop(state: MppStreamState) -> None:
 
 @app.post("/api/mpp/stream/{stream_id}/stop")
 async def mpp_stop(stream_id: str) -> Dict[str, Any]:
+    if (free_reply := FREE_REPLIES.get(stream_id)) is not None:
+        free_reply.stop()
+        return {"ok": True, "stream_id": stream_id}
     state = _get_stream(stream_id)
     if state.channel.active_stream_id == stream_id:
         _request_stop(state)
@@ -1854,16 +1900,6 @@ async def _await_final_charge(
     return None
 
 
-def add_tool_call_delta(calls: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
-    """Assemble streamed tool-call deltas the way a client does."""
-    call = calls.setdefault(
-        int(delta["index"]), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-    )
-    call["id"] = delta.get("id") or call["id"]
-    for key, value in (delta.get("function") or {}).items():
-        call["function"][key] = call["function"].get(key, "") + (value or "")
-
-
 def _input_reserve(
     usage_rates: Dict[str, Any], messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]
 ) -> Tuple[int, int]:
@@ -1932,6 +1968,184 @@ def _final_charge(
         "usage_rates": usage_rates,
         "long_prompt_applied": rates_for_prompt(usage_rates, uncached + cache_read + cache_write)[1],
     }
+
+
+def _prompt_hash(
+    req: MppStreamRequest,
+    spec: BedrockModelSpec,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    tool_choice: Any,
+) -> str:
+    if not req.messages:
+        return hashlib.sha256((req.prompt or "").encode("utf-8")).hexdigest()
+    hashed: Dict[str, Any] = {"model": spec.bedrock_model_id, "messages": messages}
+    if tools is not None or tool_choice is not None:
+        hashed.update(tools=tools or [], tool_choice=tool_choice)
+    return hashlib.sha256(json.dumps(hashed, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _refuse_free_reply(
+    code: str, quota: Dict[str, Any], refuse: Callable[..., JSONResponse]
+) -> JSONResponse:
+    if code in ("rate_limited", "free_concurrent_limit"):
+        detail = (
+            "Too many free messages at once. Wait a minute and try again."
+            if code == "rate_limited"
+            else "Wait for your other free reply to finish before you start another."
+        )
+        content = {"error": code, "error_code": code, "detail": detail, "free_quota": quota}
+        return JSONResponse(status_code=429, content=content)
+    if code == "free_global_cap_reached":
+        detail = "This relay has given out all of its free replies for today."
+    elif quota["turns_remaining"]:
+        detail = "This message is too long for what is left of today's free allowance."
+    else:
+        detail = "You have used today's free replies for this model."
+    return refuse(code, detail=detail, free_quota=quota)
+
+
+async def _free_reply(
+    req: MppStreamRequest,
+    request: Request,
+    spec: BedrockModelSpec,
+    *,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    tool_choice: Any,
+    temperature: Optional[float],
+    top_p: Optional[float],
+    stop: Optional[List[str]],
+    prompt_tokens: int,
+    max_tokens: int,
+    refuse: Callable[..., JSONResponse],
+) -> Any:
+    """A reply that its operator pays for. It has no channel, lease, voucher or charge."""
+    if not free_tier.is_free(spec):
+        return refuse("free_tier_unavailable", detail=f"{spec.alias} has no free replies on this relay.")
+    caller = free_tier.identify(
+        request, req.free_wallet_pk_hex, req.free_wallet_sig_hex, req.free_wallet_day
+    )
+    if caller.wallet is None and not runtime.mock_mode:
+        await free_tier.check_turnstile(runtime.ensure_http_client(), req.cf_turnstile_token, caller.ip)
+    max_tokens = min(max_tokens, free_tier.limits(spec, caller.mode)[1])
+
+    try:
+        payload = prepare_direct_upstream_payload(
+            spec=spec,
+            messages=messages,
+            max_tokens=max(1, max_tokens),
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            top_p=top_p,
+            stop=stop,
+            enable_prompt_caching=_prompt_caching_enabled(),
+            reasoning_effort=req.reasoning_effort,
+        )
+    except UpstreamTranslationError as exc:
+        content = {"error": "invalid_request", "error_code": "invalid_request", "detail": str(exc)}
+        return JSONResponse(status_code=400, content=content)
+
+    sent = json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
+    most_input = ceil_div(len(sent.encode("utf-8")), 3)
+    prompt_hash = _prompt_hash(req, spec, messages, tools, tool_choice)
+    hold, code = free_tier.FREE_QUOTA.reserve(caller, spec, free_tier.cost_units(spec, most_input, max_tokens))
+    if hold is None:
+        return _refuse_free_reply(code, free_tier.FREE_QUOTA.snapshot(caller, spec), refuse)
+
+    stream_id = uuid.uuid4().hex[:16]
+    reply = free_tier.FreeReply(stream_id, spec, hold, prompt_tokens, max_tokens)
+
+    async def ask_provider() -> AsyncGenerator[UpstreamStreamEvent, None]:
+        client, slots = runtime.ensure_http_client(), runtime.http_slots
+        try:
+            await asyncio.wait_for(slots.acquire(), HTTP_SLOT_WAIT_SEC)
+        except asyncio.TimeoutError:
+            raise UpstreamRequestError("upstream_unavailable", "The relay is busy. Please retry.") from None
+        try:
+            if reply.stopped:
+                return
+            reply.sent = True
+            async for event in iter_direct_upstream_events(
+                client=client, spec=spec, payload=payload, stream_id=stream_id, cancel_event=reply.cancel_event
+            ):
+                yield event
+        finally:
+            slots.release()
+
+    async def pretend() -> AsyncGenerator[UpstreamStreamEvent, None]:
+        reply.sent = True
+        delay_sec = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2")) / 1000
+        tool = should_mock_tool_call(messages, tools, tool_choice)
+        if tool is None:
+            texts, finish = _mock_stream_tokens(spec, max_tokens)
+            events = [UpstreamStreamEvent(kind="text", text=text) for text in texts]
+        else:
+            deltas, finish = mock_stream_tool_deltas(tool, stream_id, max_tokens)
+            events = [
+                UpstreamStreamEvent(
+                    kind="tool_start" if "id" in delta else "tool_args",
+                    block_key=delta["index"],
+                    tool_id=delta.get("id", ""),
+                    tool_name=delta["function"].get("name", ""),
+                    arguments_delta=delta["function"]["arguments"],
+                )
+                for delta in deltas
+            ]
+        for event in events:
+            await asyncio.sleep(delay_sec)
+            yield event
+        yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
+        yield UpstreamStreamEvent(kind="usage", input_tokens=prompt_tokens, output_tokens=len(events))
+
+    class FreeResponse(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            FREE_REPLIES[stream_id] = reply
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                FREE_REPLIES.pop(stream_id, None)
+                reply.cancel_event.set()
+                reply.settle()
+
+    frames = reply.frames(
+        pretend() if runtime.mock_mode else ask_provider(),
+        {
+            "protocol": MPP_PROTOCOL_NAME,
+            "model_slot": runtime.model_slot,
+            "model_id": spec.alias,
+            "bedrock_model_id": spec.bedrock_model_id,
+            "upstream_model_id": spec.upstream_model_id,
+            "backend": spec.backend,
+            "upstream_provider_id": spec.upstream_provider_id,
+            "bedrock_region": "direct",
+            "weights_root": runtime.require_catalog().weights_root,
+            "verification_mode": MPP_VERIFICATION_MODE,
+            "privacy_tier": MPP_PRIVACY_TIER,
+            "supports_opml_dispute": False,
+        },
+        prompt_hash,
+        lambda response_hash, pieces, usage: _compute_relay_trace_root(
+            region="direct",
+            bedrock_model_id=spec.bedrock_model_id,
+            stream_id=stream_id,
+            prompt_hash=prompt_hash,
+            response_hash=response_hash,
+            turn_tokens=pieces,
+            bedrock_usage=usage,
+        ),
+    )
+    return FreeResponse(
+        _with_keepalive(frames, _sse_keepalive_sec()),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-MPP-Stream-Id": stream_id,
+        },
+    )
 
 
 @app.post("/api/mpp/stream")
@@ -2039,6 +2253,25 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     server_price_floor = _price_per_token_stroops(spec)
     price = req.price_per_token_stroops or server_price_floor
     cadence = min(req.voucher_cadence_tokens, _voucher_cadence_tokens())
+
+    if req.free_tier and req.vault_lease is None and req.channel_id is None:
+        return await _free_reply(
+            req,
+            request,
+            spec,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            temperature=temperature,
+            top_p=top_p,
+            stop=[stop] if isinstance(stop, str) else stop,
+            prompt_tokens=est_prompt_tokens,
+            max_tokens=min(req.max_new_tokens, max_tokens_cap, headroom),
+            refuse=lambda code, **extra: _build_402_response(
+                catalog, spec, server_price_floor, cadence, req.max_new_tokens, code, **extra
+            ),
+        )
+
     strict_vouchers = _effective_strict_vouchers(req.strict_vouchers)
 
     if req.vault_lease is not None:
@@ -2321,27 +2554,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
     if lease_session is None:
         channel.deposit_stroops = candidate_deposit
 
-    if req.messages:
-        if tools is not None or tool_choice is not None:
-            prompt_digest_input = json.dumps(
-                {
-                    "model": spec.bedrock_model_id,
-                    "messages": messages,
-                    "tools": tools or [],
-                    "tool_choice": tool_choice,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        else:
-            prompt_digest_input = json.dumps(
-                {"model": spec.bedrock_model_id, "messages": messages},
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-    else:
-        prompt_digest_input = req.prompt or ""
-    prompt_hash = hashlib.sha256(prompt_digest_input.encode("utf-8")).hexdigest()
+    prompt_hash = _prompt_hash(req, spec, messages, tools, tool_choice)
 
     stream_id = uuid.uuid4().hex[:16]
     prior = channel.cumulative_tokens_delivered

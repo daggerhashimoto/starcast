@@ -10,6 +10,7 @@ FastAPI streaming gateways for:
 - `bedrock_relay_server.py` (and launcher alias `tier_b_relay_server.py`): Tier B (`UNVERIFIED_RELAY`) multi-provider MPP & Unified Vault gateway supporting direct lab APIs, custom OpenAI-compatible servers, and Amazon Bedrock ConverseStream.
 - `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
 - `bedrock_catalog.py`: Curated allowlist and USDC margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
+- `free_tier.py`: Free replies on the Tier B relay: daily counts for guests and wallets, spending caps, and the reply stream itself, which has no channel, lease or voucher.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
@@ -18,6 +19,7 @@ FastAPI streaming gateways for:
 - `test_bedrock_relay_server.py`: Offline unit and integration test suite for Tier B Amazon Bedrock relay.
 - `test_relay_upstreams.py`: Offline unit and live local HTTP/SSE integration test suite for direct-API upstreams (OpenAI-compat, Anthropic `2026-10-21`, mixed-lab Unified Vault leases, SSRF/redirect/secret hardening).
 - `test_final_charge.py`: Offline tests for the relay's final charge (input and hidden thinking), in channel and vault mode, using the vectors in `testdata/final-charge-vectors.json`.
+- `test_free_tier.py`: Offline tests for free replies.
 - `test_vault_coordinator.py`: Offline tests for the vault wire formats and Coordinator, and the vault scenario that both gateway suites run.
 - `verify_qwen_mpp_chat.py`: Live multi-turn gateway verification script for a running GPU provider URL.
 
@@ -32,6 +34,7 @@ uv run python test_bedrock_relay_server.py
 uv run python test_relay_upstreams.py
 uv run python test_vault_coordinator.py
 uv run python test_final_charge.py
+uv run python test_free_tier.py
 ```
 
 ## Run the Tier B multi-provider relay (Direct APIs & Bedrock)
@@ -70,7 +73,7 @@ AWS_PROFILE=starcast STARCAST_BEDROCK_REGION=eu-north-1 \
 ```
 
 Optional environment variables:
-- `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,custom`), `all` (auto-detect from API keys), or `none` (disable direct-API auto-discovery)
+- `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,featherless,custom`), `all` (auto-detect from API keys), or `none` (disable direct-API auto-discovery)
 - `STARCAST_BEDROCK_ENABLED`: `1` (hybrid mode alongside direct APIs), `0` (disable Bedrock), or `auto` (default: include Bedrock only when no direct API keys are active)
 - `STARCAST_RELAY_DEFAULT_MODEL` / `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or upstream model ID
 - `STARCAST_RELAY_MODELS` / `STARCAST_BEDROCK_MODELS`: comma-separated subset of allowlisted aliases/IDs
@@ -80,6 +83,39 @@ Optional environment variables:
 - `MPP_FINAL_CHARGE`: whether replies end with a charge for input and hidden thinking. `off` (default), `optional` (only apps that agree to it pay it), or `required` (older apps are asked to update). Needs per-model prices, so a flat `MPP_PRICE_PER_TOKEN_STROOPS` keeps it off. See `docs/SPEC.md`.
 - `MPP_STOP_WAIT_SEC`: how long to read on for the provider's usage after a buyer stops or drops a reply that ends with a charge (default `30`, at most `40`, as apps give up on an answer after 45; anything but a number of 0 or more means the default). They owe the charge if the provider ends in that time. A longer wait covers longer replies, but you pay the provider for the text the buyer never gets.
 - `ANTHROPIC_API_VERSION`: Anthropic Messages API version header (default `2026-10-21`; set `2023-06-01` for legacy `x-api-key` + sampling params)
+
+## Offer free replies
+
+A relay can give away a few replies a day, which its operator pays for. This is off unless you turn it on, and then only for models whose catalog entry has `free` limits. The seven Featherless models have them:
+
+```bash
+FEATHERLESS_API_KEY=rc_... \
+STARCAST_FREE_TIER_ENABLED=1 \
+STARCAST_CLIENT_IP_HEADER=cf-connecting-ip \
+MPP_CORS_ALLOW_ORIGINS=https://your-starcast-domain \
+  uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
+```
+
+A visitor starts as a guest, counted by address. Signing a message with a wallet key moves them to a higher allowance, counted by key. The same models can still be paid for as usual. To try it offline, add `MPP_MOCK_MODE=1`.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `STARCAST_FREE_TIER_ENABLED` | off | `1` turns free replies on. |
+| `STARCAST_CLIENT_IP_HEADER` | none | The header in which your proxy or tunnel passes on the visitor's address, such as `cf-connecting-ip`. **Set it behind any proxy.** Without it all visitors share the proxy's address and one guest allowance. Name only a header that your proxy always sets itself, as visitors can send any other. |
+| `STARCAST_FREE_DAILY_USD_CAP` | `3.00` | The most that all free replies of a UTC day may cost you. |
+| `STARCAST_FREE_GUEST_DAILY_USD_CAP`, `STARCAST_FREE_WALLET_DAILY_USD_CAP` | `0.03`, `0.12` | The same for one guest or wallet, over all models. |
+| `STARCAST_FREE_GUEST_DAILY_TURNS`, `STARCAST_FREE_WALLET_DAILY_TURNS` | per model | Replies a day per model, instead of the catalog's own numbers. |
+| `STARCAST_FREE_GUEST_MAX_TOKENS`, `STARCAST_FREE_WALLET_MAX_TOKENS` | per model | Longest free reply, from 64 to 16384 tokens. |
+| `STARCAST_FREE_RPM_PER_IP` | `12` | Free replies a minute from one address, wallets included. |
+| `STARCAST_TURNSTILE_SECRET_KEY` | none | Ask Cloudflare Turnstile about guests. The web app has no Turnstile widget yet, so its guests would be refused. |
+
+In a JSON catalog, add all four limits to a direct-API model: `"free": {"guest_daily_turns": 10, "guest_max_tokens": 1536, "wallet_daily_turns": 50, "wallet_max_tokens": 3072}`.
+
+Limits to plan for:
+
+- **The daily cap is the real limit.** Making a new wallet key costs nothing, so the wallet allowance keeps honest people in bounds but not determined ones. Those are held back only by the rate per address and the daily cap.
+- **Counts live in memory.** A restart starts the day's counts and the spending cap again. Run one relay process.
+- **Costs come from the catalog's prices.** Before a reply starts, its highest estimated cost is set aside, so replies at the same time can't overshoot a cap. It is replaced by the usage that the provider reports. Keep the prices current, and set a limit at the provider too.
 
 ## Accept unified vault payments
 
