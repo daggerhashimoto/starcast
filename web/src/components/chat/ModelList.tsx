@@ -314,7 +314,7 @@ const ModelRow = memo(function ModelRow({
       role={role === "button" ? undefined : role}
       aria-checked={role === "button" ? undefined : selected}
       aria-pressed={role === "button" ? selected : undefined}
-      className={`sc-pick${dense ? " is-dense" : ""}${wide ? " is-wide" : ""}${first ? " is-first" : ""}`}
+      className={`sc-pick${dense ? " is-dense" : ""}${wide ? " is-wide" : ""}${freeReplies ? " is-free" : ""}${first ? " is-first" : ""}`}
       data-pending={pending || undefined}
       tabIndex={tabbable ? 0 : -1}
       disabled={disabled}
@@ -324,12 +324,7 @@ const ModelRow = memo(function ModelRow({
       <span className="sc-pick-mark">{selected && <Icon name="check" size={14} />}</span>
       <span className="sc-pick-name">
         <span>
-          <strong>{model.name}</strong>{" "}
-          {bound ? (
-            <em>This chat</em>
-          ) : (
-            dense && freeReplies && <em className="is-free">{freeReplies} free a day</em>
-          )}
+          <strong>{model.name}</strong> {bound && <em>This chat</em>}
         </span>{" "}
         {dense && showMaker && !bound && <small>{maker}</small>}
         {!dense && <small>{choiceFacts(choice)}</small>}
@@ -337,8 +332,16 @@ const ModelRow = memo(function ModelRow({
       {dense && !wide && <span className="sc-pick-thinks">thinks</span>}{" "}
       {dense && (
         <span className="sc-pick-context">
-          {context}
-          {context && <span> context</span>}
+          {freeReplies ? (
+            <b>
+              {freeReplies} free<span> a day</span>
+            </b>
+          ) : (
+            <>
+              {context}
+              {context && <span> context</span>}
+            </>
+          )}
         </span>
       )}{" "}
       <span className={`sc-pick-price${price ? "" : TONE[status]}`}>
