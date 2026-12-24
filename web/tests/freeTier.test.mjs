@@ -169,9 +169,10 @@ test("a wallet key unlocks more free replies, and only for the relay it was unlo
   nothingPaid();
 });
 
-test("a funded vault isn’t charged when free replies run out or go away", async (t) => {
+/** A funded vault next to the free relay, and an empty chat on its free model. */
+async function openWithVault(t, options) {
   const page = await visitUrl(t, async (context) => {
-    await relay({ guest: 1 })(context);
+    await relay(options)(context);
     server.state.vault.enabled = true;
     await context.addInitScript(
       ([key, value]) => {
@@ -189,17 +190,20 @@ test("a funded vault isn’t charged when free replies run out or go away", asyn
     );
     return "/";
   });
-  // Fund the vault with a paid message on a model without free replies.
+  // Fund it with a paid message on a model without free replies.
   await ask(page, "Paid");
   await button(dialog(page), "Fund 5 USDC & send").click();
   await received(page);
-  const paid = () => server.state.streams.length;
-  assert.equal(paid(), 1);
-  const leases = server.state.vault.leases.length;
-
   await button(page, "Start new chat").click();
   await pickModel(page, /Claude Sonnet 4\.6/);
-  await page.getByText("1 free reply left today. No card needed.").waitFor();
+  await page.getByText(/free repl(y|ies) left today\. No card needed\./).waitFor();
+  return page;
+}
+const paid = () => server.state.streams.length;
+
+test("a funded vault isn’t charged when free replies run out or go away", async (t) => {
+  const page = await openWithVault(t, { guest: 1 });
+  const leases = server.state.vault.leases.length;
   await ask(page, "Free");
   await received(page);
   await limit(page).waitFor();
@@ -211,6 +215,7 @@ test("a funded vault isn’t charged when free replies run out or go away", asyn
   server.state.freeTier = null;
   await page.reload();
   await ask(page, "Ask before charging");
+  await dialog(page).getByRole("heading", { name: "Review cost" }).waitFor();
   await dialog(page).getByText("This reply costs at most").waitFor();
   assert.equal(paid(), 1);
   await button(dialog(page), "Send").click();
@@ -219,6 +224,50 @@ test("a funded vault isn’t charged when free replies run out or go away", asyn
   await ask(page, "No second question");
   await received(page, 3);
   assert.equal(paid(), 3);
+});
+
+test("a first message that was meant to be free isn’t retried from the vault without a yes", async (t) => {
+  const page = await openWithVault(t);
+  const leases = server.state.vault.leases.length;
+  server.state.freeTier = null;
+  await ask(page, "Free, I think");
+  await page.getByText(/has no free replies on this relay/).waitFor();
+  assert.equal(await message(page).inputValue(), "Free, I think");
+  await page.getByTitle(/USDC \/ token/).waitFor();
+  await message(page).press("Enter");
+  await dialog(page).getByText("This reply costs at most").waitFor();
+  assert.deepEqual([paid(), server.state.vault.leases.length, sent().length], [1, leases, 0]);
+  await button(dialog(page), "Send").click();
+  await received(page);
+  assert.equal(paid(), 2);
+
+  // That yes was for this model at its price, so the next chat doesn't ask again.
+  await button(page, "Start new chat").click();
+  await ask(page, "Another");
+  await received(page);
+  assert.equal(paid(), 3);
+});
+
+test("“Pay for replies” is the yes that lets a funded vault pay", async (t) => {
+  const page = await openWithVault(t, { guest: 1 });
+  await ask(page, "Free");
+  await received(page);
+  await button(page, "Pay for replies").click();
+  await message(page).fill("Paid now");
+  // The most it can cost is in view before the message goes out.
+  await page.locator(".sc-terms").getByText(/At most .* USDC/).waitFor();
+  assert.equal(paid(), 1);
+  await message(page).press("Enter");
+  await received(page, 2);
+  assert.deepEqual([paid(), sent().length], [2, 1]);
+  const { vault_lease, expected_prior_lease_amount_stroops, free_tier } = server.state.streams[1];
+  assert.ok(vault_lease);
+  assert.equal(free_tier, undefined);
+  // The lease already holds the first chat's reply of 2 tokens, and nothing for the free one.
+  assert.equal(
+    expected_prior_lease_amount_stroops,
+    server.state.streams[0].price_per_token_stroops * 2,
+  );
 });
 
 test("paying in a chat that began free starts its channel at zero and settles only what was paid", async (t) => {

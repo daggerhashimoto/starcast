@@ -45,7 +45,7 @@ export function FreeBar({ free, nav }: { free: FreeTier; nav: Navigation }) {
 export function FreeLimit({ chat, nav, free }: Props & { free: FreeTier }) {
   const { blocked, more, resetsAt } = free;
   if (!blocked || chat.busy) return null;
-  const unlock = more > 0 && `Sign with your wallet key to get ${more} a day. It costs nothing.`;
+  const unlock = more > 0 && `Sign with this browser’s key to get ${more} a day. It costs nothing.`;
   const [title, detail] = {
     used: ["You’ve used today’s free replies", unlock || `You get more at ${clock.format(resetsAt)}.`],
     guests: ["Guests can’t send free replies here", unlock || "You can pay for this model instead."],
@@ -98,8 +98,8 @@ function Unlock({ chat, free, done }: { chat: ChatController; free: FreeTier; do
     <section className="sc-stack">
       <h3>Get {free.more} a day</h3>
       <p>
-        Your browser signs today’s date with your wallet key, and the relay counts replies for that
-        key instead of your network address. The signature is free and can’t move money.
+        Your browser signs today’s date with its own key, and the relay counts replies for that key
+        instead of your network address. The signature is free and can’t move money.
       </p>
       <dl>
         <Fact label="The relay will see">
@@ -183,7 +183,7 @@ export function FreeReceipt({ chat, nav, turn }: Props & { turn: ChatTurn }) {
       <Technical>
         <dl>
           <Fact label="Counted for">
-            {turn.free === "wallet" ? "Your wallet key" : "Your network address"}
+            {turn.free === "wallet" ? "This browser’s key" : "Your network address"}
           </Fact>
           <Fact label="Relay">{formatHostLabel(chat.activeWorkerUrl)}</Fact>
           <ReceiptHashes

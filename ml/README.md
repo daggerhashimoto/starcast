@@ -114,6 +114,7 @@ In a JSON catalog, add all four limits to a direct-API model: `"free": {"guest_d
 Limits to plan for:
 
 - **The daily cap is the real limit.** Making a new wallet key costs nothing, so the wallet allowance keeps honest people in bounds but not determined ones. Those are held back only by the rate per address and the daily cap.
+- **A proof names no relay.** A relay that receives one can use up that key’s free replies at other relays until the day ends. It can’t do anything else with it.
 - **Counts live in memory.** A restart starts the day's counts and the spending cap again. Run one relay process.
 - **Costs come from the catalog's prices.** Before a reply starts, its highest estimated cost is set aside, so replies at the same time can't overshoot a cap. It is replaced by the usage that the provider reports. Keep the prices current, and set a limit at the provider too.
 

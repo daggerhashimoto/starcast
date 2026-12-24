@@ -641,7 +641,6 @@ export function useChats(props: ChatOptions) {
     getKey: () => getVoucherKeypair().keypair,
   });
   const free = chat.paid ? undefined : freeTier;
-  const wasFree = !channel && !vaultChat && !chat.paid && turns.length > 0;
   const vaultUsable =
     vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
   const fromVault =
@@ -678,6 +677,16 @@ export function useChats(props: ChatOptions) {
   const quoteKey = modelQuoteKey(config.opmlWorkerUrl, selectedSlot, selectedRelayModel);
   const lastQuote = chat.quote?.provider === quoteKey ? chat.quote : undefined;
   const quote = currentQuote(lastQuote, advertised, fromVault);
+  // A price where there was none is a price increase, so it needs a yes even from a funded vault.
+  const offeredFree = useRef(new Set<string>());
+  useEffect(() => {
+    if (free) offeredFree.current.add(quoteKey);
+  }, [!!free, quoteKey]);
+  const wasFree =
+    !channel &&
+    !vaultChat &&
+    !chat.paid &&
+    (turns.length > 0 || offeredFree.current.has(quoteKey));
   const quoted = advertised ? (quote?.change.current ?? advertised) : 0n;
   const price = channel?.price ?? quoted;
   const offline = !channel && !checking && !slotMismatch && !price;
@@ -709,7 +718,7 @@ export function useChats(props: ChatOptions) {
     : vaultChat
       ? !vaultNotice
       : !!free || turns.length > 0;
-  // Only a funded vault may pay without another confirmation, and not in a chat that was free so far.
+  // Only a funded vault may pay without another confirmation, and not for what was free so far.
   const needsReview =
     !channel && !(free ? trustsHost : fromVault && vault.ready && trusted && !wasFree);
   const gatewayCap =
@@ -1425,6 +1434,7 @@ export function useChats(props: ChatOptions) {
       patch({ retry: false, contextExceeded: false });
       setPending({ prompt, action });
       if (free) return replyForFree(free, outgoing, action);
+      offeredFree.current.delete(quoteKey);
       const declinedHost = refusedHost(
         normalizeWorkerUrl(config.opmlWorkerUrl),
         fromVault ? host?.provider : undefined,

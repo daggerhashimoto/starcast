@@ -241,7 +241,10 @@ export function FreeReview({ chat, onClose, confirm, retiring, onSwitchModel }: 
   );
 }
 
-/** Funds the vault with the first message. With a funded vault, only a custom link needs a check. */
+/**
+ * Funds the vault with the first message. With a funded vault, only a custom link needs a check, and
+ * a model that was free until now.
+ */
 export function VaultReview({
   chat,
   onClose,
@@ -259,7 +262,7 @@ export function VaultReview({
     <Sheet
       retiring={retiring}
       className="sc-review"
-      title={vault.ready || custom ? "Check this provider" : "Fund your vault"}
+      title={custom ? "Check this provider" : vault.ready ? "Review cost" : "Fund your vault"}
       backLabel="Edit message"
       compact
       onClose={onClose}
