@@ -9,8 +9,11 @@
 import {
   BuyerChannels,
   type BuyerChannel,
+  ChannelBusyError,
   InsufficientFundsError,
   ReceiptError,
+  TOOL_CALL_WRAPPER_BYTES,
+  deliveredBytes,
   errorText,
   hashHex,
   newRequestId,
@@ -33,8 +36,11 @@ import {
 } from "./v2_protocol.js";
 import { type SettlementChain, SettlementError } from "./v2_settlement.js";
 import {
+  type PricingNusd,
+  type TokenRates,
   type Usage,
   ZERO_USAGE,
+  maxBillableInputTokens,
   nanodollarsToStroopsCeil,
   readArray,
   readRecord,
@@ -134,12 +140,16 @@ export interface RankOptions {
   mode: RouteMode;
   /** What the request will probably use, to compare prices by. */
   expected: Usage;
-  /** Most nanodollars per token. */
+  /** The most input a seller could bill, which decides on long-context rates. Default: `expected`. */
+  maxInputTokens?: number;
+  /** Most nanodollars per token, whether a seller calls it plain input, a cache write or a cache read. */
   maxPriceInputNusd?: number;
   maxPriceOutputNusd?: number;
   needsTools?: boolean;
   /** Whether a channel to the seller is open, which saves the time and cost of opening one. */
   hasChannel?: (sellerId: string) => boolean;
+  /** 1, or less for a seller whose bills looked wrong. */
+  trustIn?: (sellerId: string) => number;
 }
 
 /** Time to answer that is assumed for a seller nobody has measured. */
@@ -152,6 +162,26 @@ function expectedMs(candidate: SellerCandidate, expected: Usage): number {
   return (candidate.ttft_ms ?? UNKNOWN_TTFT_MS) + (expected.output_tokens / tokensPerSec) * 1_000;
 }
 
+const dearestInput = (rates: TokenRates): number =>
+  Math.max(rates.input, rates.cache_write, rates.cache_read);
+
+/** All rates that a seller could bill at. It counts the tokens, so it also picks the side of the threshold. */
+function possibleRates(pricing: PricingNusd, maxInputTokens: number): TokenRates[] {
+  const { long_context: long, long_context_threshold: threshold } = pricing;
+  return long && threshold > 0 && maxInputTokens > threshold ? [pricing, long] : [pricing];
+}
+
+/** Nanodollars if all input is billed at its dearest rate. Nobody but the seller knows which applies. */
+function worstCost(expected: Usage, pricing: PricingNusd): number {
+  const { input_tokens: tokens } = expected;
+  const costs = [
+    expected,
+    { ...expected, input_tokens: 0, cache_write_tokens: tokens },
+    { ...expected, input_tokens: 0, cache_read_tokens: tokens },
+  ].map((usage) => Number(turnNanodollars(usage, pricing)));
+  return Math.max(...costs);
+}
+
 function ratio(best: number, value: number): number {
   return value <= 0 ? 1 : best / value;
 }
@@ -162,25 +192,24 @@ export function rankCandidates(
   options: RankOptions,
 ): SellerCandidate[] {
   const { mode, expected, maxPriceInputNusd, maxPriceOutputNusd } = options;
+  const maxInputTokens = options.maxInputTokens ?? expected.input_tokens;
   const eligible = candidates.flatMap((candidate) => {
     const { offering } = candidate;
     const { pricing_nusd: pricing } = offering;
-    const long =
-      pricing.long_context && expected.input_tokens > pricing.long_context_threshold
-        ? pricing.long_context
-        : pricing;
+    const rates = possibleRates(pricing, maxInputTokens);
     if (mode === "tee_only" && offering.verification_tier !== "tee_e2ee") return [];
     if (options.needsTools && offering.supports_tools === false) return [];
     if (expected.input_tokens > offering.context_length) return [];
-    if (maxPriceInputNusd !== undefined && long.input > maxPriceInputNusd) return [];
-    if (maxPriceOutputNusd !== undefined && long.output > maxPriceOutputNusd) return [];
+    if (maxPriceInputNusd !== undefined && rates.some((r) => dearestInput(r) > maxPriceInputNusd)) return [];
+    if (maxPriceOutputNusd !== undefined && rates.some((r) => r.output > maxPriceOutputNusd)) return [];
     return [
       {
         candidate,
-        cost: Number(turnNanodollars(expected, pricing)),
+        cost: worstCost(expected, pricing),
         ms: expectedMs(candidate, expected),
         quality: candidate.quality_score ?? UNKNOWN_QUALITY,
         open: options.hasChannel?.(candidate.seller_id) ? 1 : 0,
+        trust: options.trustIn?.(candidate.seller_id) ?? 1,
       },
     ];
   });
@@ -200,7 +229,7 @@ export function rankCandidates(
     }
   };
   return eligible
-    .map((e) => ({ ...e, score: score(e) }))
+    .map((e) => ({ ...e, score: score(e) * e.trust }))
     .sort(
       (a, b) =>
         b.score - a.score ||
@@ -219,11 +248,17 @@ export function rankCandidates(
 const FAILURES_TO_OPEN = 2;
 const FIRST_PAUSE_MS = 30_000;
 const LONGEST_PAUSE_MS = 10 * 60_000;
+/** How long an unlikely bill counts against a seller, how much, and how many of them do. */
+const SUSPICION_MS = 60 * 60_000;
+const TRUST_AFTER_SUSPICION = 0.8;
+const MAX_SUSPICIONS = 5;
 
 /** Remembers which sellers failed, from real requests only. */
 export class CircuitBreaker {
   readonly #sellers = new Map<string, { failures: number; blockedUntilMs: number }>();
   readonly #banned = new Set<string>();
+  /** When each unlikely bill came in. */
+  readonly #suspicions = new Map<string, number[]>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -244,6 +279,22 @@ export class CircuitBreaker {
     const doublings = Math.min(failures - FAILURES_TO_OPEN, 10);
     const pauseMs = doublings < 0 ? 0 : Math.min(FIRST_PAUSE_MS * 2 ** doublings, LONGEST_PAUSE_MS);
     this.#sellers.set(sellerId, { failures, blockedUntilMs: this.now() + pauseMs });
+  }
+
+  /** For a bill that is possible but unlikely. Success does not wipe it out: the reply itself was fine. */
+  recordSuspicion(sellerId: string): void {
+    const recent = this.#recentSuspicions(sellerId);
+    this.#suspicions.set(sellerId, [...recent, this.now()].slice(-MAX_SUSPICIONS));
+  }
+
+  /** What a seller's rank is multiplied by: 1, and a fifth less for each unlikely bill of the last hour. */
+  trustIn(sellerId: string): number {
+    return TRUST_AFTER_SUSPICION ** this.#recentSuspicions(sellerId).length;
+  }
+
+  #recentSuspicions(sellerId: string): number[] {
+    const since = this.now() - SUSPICION_MS;
+    return (this.#suspicions.get(sellerId) ?? []).filter((at) => at > since);
   }
 
   /** For a seller that sent a wrong bill or a changed reply. */
@@ -330,12 +381,29 @@ export interface V2RouterOptions {
   verifyAttestation?: (candidate: SellerCandidate) => Promise<boolean>;
   breaker?: CircuitBreaker;
   connection?: SellerConnectionOptions;
+  /** How long a seller may take from accepting a request to its first token. */
+  firstTokenTimeoutMs?: number;
+  /** How long a request waits behind others with the same seller while another seller could take it. */
+  queueTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
 const MAX_SELLERS_PER_REQUEST = 5;
 /** Steps to agree on payment with one seller, such as paying an old bill or topping up. */
 const MAX_PAYMENT_STEPS = 6;
+/** Reserves signed for one request to one seller: the first, and another if the seller cannot use it. */
+const MAX_RESERVES_PER_REQUEST = 2;
+const FIRST_TOKEN_TIMEOUT_MS = 120_000;
+const QUEUE_TIMEOUT_MS = 30_000;
+/** The same if there is no other seller to go to. */
+const LAST_SELLER_QUEUE_TIMEOUT_MS = 10 * 60_000;
+/** Most of a reply that is read: this many bytes for each token asked for, or `MIN_REPLY_BYTES`. */
+const MAX_REPLY_BYTES_PER_TOKEN = 64;
+const MIN_REPLY_BYTES = 256 * 1024;
+/** Counted for each event on top of its text, so that empty ones do not come free. */
+const EVENT_BYTES = 16;
+/** What a request holds besides its prompt: IDs, the model and the output limit. */
+const REQUEST_FRAME_BYTES = 512;
 const OFFERINGS_CACHE_MS = 10_000;
 /** Sent when the client set no limit. The whole amount must fit into the reserve. */
 export const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
@@ -406,6 +474,10 @@ export class V2Router {
     let ranked = rankCandidates(found, {
       mode,
       expected,
+      maxInputTokens: maxBillableInputTokens(
+        Buffer.byteLength(JSON.stringify(request.prompt)) + REQUEST_FRAME_BYTES,
+      ),
+      trustIn: (sellerId) => this.breaker.trustIn(sellerId),
       needsTools: (request.prompt.tools?.length ?? 0) > 0,
       hasChannel: (sellerId) => this.channels.has(sellerId),
       ...(maxPriceInputNusd === undefined ? {} : { maxPriceInputNusd }),
@@ -454,23 +526,37 @@ export class V2Router {
     let fresh = false;
     let repriced = false;
     let lastError: unknown = null;
+    /** The first seller that called the request itself wrong. */
+    let refusal: { sellerId: string; error: RouteError } | null = null;
     while (tried.size < MAX_SELLERS_PER_REQUEST) {
       const ranked = await this.#ranked(request, expected, fresh);
       fresh = false;
-      const next = ranked.find((c) => !tried.has(offeringKey(c)));
+      const left = ranked.filter((c) => !tried.has(offeringKey(c)) && c.seller_id !== refusal?.sellerId);
+      const [next] = left;
       if (!next) break;
       tried.add(offeringKey(next));
       try {
-        return await this.#tryDelivery(next, request, signal);
+        const reply = await this.#tryDelivery(next, request, {
+          signal,
+          isLast: left.every((c) => c.seller_id === next.seller_id),
+        });
+        // Another seller took the same request, so nothing was wrong with it.
+        if (refusal) this.breaker.recordFailure(refusal.sellerId);
+        return reply;
       } catch (err) {
         if (signal?.aborted) throw err;
         if (err instanceof SettlementError) {
           // Our own ledger access or deposit, not the seller.
-          throw new RouteError(err.code === "buyer_not_found" ? 402 : 503, err.code, err.message);
+          const canPay = err.code !== "buyer_not_found" && err.code !== "module_not_approved";
+          throw new RouteError(canPay ? 503 : 402, err.code, err.message);
         }
         if (err instanceof SellerResponseError && [400, 413].includes(err.status)) {
-          // The next seller would say the same, after reading the same prompt.
-          throw new RouteError(err.status, err.code, err.message);
+          const error = new RouteError(err.status, err.code, err.message);
+          // One seller may be broken. If a second one agrees, the others need not read the prompt too.
+          if (refusal) throw error;
+          refusal = { sellerId: next.seller_id, error };
+          this.#log(`Seller ${next.seller_id.slice(0, 12)} refused the request (${err.code}): ${err.message}`);
+          continue;
         }
         lastError = err;
         const code = this.#noteFailure(next.seller_id, err);
@@ -484,6 +570,7 @@ export class V2Router {
         this.#log(`Seller ${next.seller_id.slice(0, 12)} failed before its first token (${code}): ${errorText(err)}`);
       }
     }
+    if (refusal) throw refusal.error;
     if (failures.length > 0 && failures.every((f) => f.code === "insufficient_funds")) {
       throw new RouteError(402, "insufficient_funds", errorText(lastError), failures);
     }
@@ -500,6 +587,8 @@ export class V2Router {
   /** Counts a failure against the seller if it was the seller's, and names it. */
   #noteFailure(sellerId: string, err: unknown): string {
     if (err instanceof InsufficientFundsError) return "insufficient_funds";
+    // Our own requests keep the seller busy.
+    if (err instanceof ChannelBusyError) return "channel_busy";
     if (err instanceof ReceiptError) {
       this.breaker.ban(sellerId);
       return "wrong_receipt";
@@ -513,17 +602,34 @@ export class V2Router {
   async #tryDelivery(
     candidate: SellerCandidate,
     request: RouteRequest,
-    signal: AbortSignal | undefined,
+    options: { signal: AbortSignal | undefined; isLast: boolean },
   ): Promise<RoutedReply> {
-    const events = await this.#open(candidate, request, signal);
+    const { signal, isLast } = options;
+    const late = new AbortController();
+    const events = await this.#open(
+      candidate,
+      request,
+      signal ? AbortSignal.any([signal, late.signal]) : late.signal,
+      isLast ? LAST_SELLER_QUEUE_TIMEOUT_MS : (this.#options.queueTimeoutMs ?? QUEUE_TIMEOUT_MS),
+    );
+    const deadline = setTimeout(
+      () => late.abort(new ReplyError("first_token_timeout", "The seller sent no token in time")),
+      this.#options.firstTokenTimeoutMs ?? FIRST_TOKEN_TIMEOUT_MS,
+    );
     const early: ReplyEvent[] = [];
     let usage: Usage = ZERO_USAGE;
-    for (;;) {
-      const next = await events.next();
-      if (next.done) throw new ReplyError("cut_off", "The seller ended the reply without a word");
-      early.push(next.value);
-      if (next.value.type === "usage") usage = next.value;
-      if (next.value.type === "done" || (next.value.type === "delta" && !isEmpty(next.value))) break;
+    try {
+      for (;;) {
+        const next = await events.next();
+        if (next.done) throw new ReplyError("cut_off", "The seller ended the reply without a word");
+        early.push(next.value);
+        if (next.value.type === "usage") usage = next.value;
+        if (next.value.type === "done" || (next.value.type === "delta" && !isEmpty(next.value))) break;
+      }
+    } catch (err) {
+      throw late.signal.aborted ? late.signal.reason : err;
+    } finally {
+      clearTimeout(deadline);
     }
     return {
       sellerId: candidate.seller_id,
@@ -560,7 +666,8 @@ export class V2Router {
   async #open(
     candidate: SellerCandidate,
     request: RouteRequest,
-    signal: AbortSignal | undefined,
+    signal: AbortSignal,
+    queueTimeoutMs: number,
   ): Promise<AsyncGenerator<ReplyEvent>> {
     const { offering, manifest } = candidate;
     const baseUrl = this.#options.discovery.endpointOf(candidate);
@@ -572,6 +679,14 @@ export class V2Router {
     );
     let minReserve = 0n;
     let requiredReserve = 0n;
+    let channelId = "";
+    /** Channels that this request found or made, and that the seller had not opened yet. */
+    const reserves = new Set<string>();
+    /** Gives up a channel, so that the next step signs for a new one, unless that was done before. */
+    const replace = (channel: BuyerChannel, reason: Error): void => {
+      channel.retire("retired");
+      if (reserves.size >= MAX_RESERVES_PER_REQUEST) throw reason;
+    };
     for (let step = 1; ; step += 1) {
       const canonical: CanonicalInferRequest = {
         request_id: newRequestId(),
@@ -587,21 +702,27 @@ export class V2Router {
         ),
       );
       const channel = await this.channels.acquire(seller, ceiling, minReserve);
-      await channel.enter(signal);
+      // What the seller asked for was about the channel it had then.
+      if (channel.id !== channelId) requiredReserve = 0n;
+      channelId = channel.id;
+      if (!channel.state.opened) reserves.add(channel.id);
+      await channel.enter(signal, queueTimeoutMs);
       if (channel.state.use !== "open") {
         // It was closed while this request waited for a place on it.
         channel.leave();
-        if (step === MAX_PAYMENT_STEPS) throw new ReplyError("channel_closed", "The channel keeps closing");
+        const closing = new ReplyError("channel_closed", "The channel keeps closing");
+        if (step === MAX_PAYMENT_STEPS) throw closing;
+        replace(channel, closing);
         continue;
       }
       let running = false;
       try {
         const topUp = await this.channels.topUpToFit(channel, ceiling, requiredReserve);
         const call = channel.prepare(canonical, offering.pricing_nusd, topUp);
-        const events = await connection.infer({ ...call, ...(signal ? { signal } : {}) });
+        const events = await connection.infer({ ...call, signal });
         channel.markOpened();
         running = true;
-        return this.#follow(channel, connection, canonical.request_id, hashHex(call.body), events);
+        return this.#follow(channel, connection, canonical, hashHex(call.body), events);
       } catch (err) {
         if (!(err instanceof SellerResponseError)) throw err;
         // After a 5xx or a dropped connection, the turn may have run and may still be billed.
@@ -621,7 +742,7 @@ export class V2Router {
               throw new InsufficientFundsError(ceiling, "The deposit does not cover the top-up. Add to it with \"starcast v2-vault deposit\".");
             }
             if (!["channel_expired", "channel_not_active", "channel_not_found"].includes(String(details.reason))) throw err;
-            channel.retire("retired");
+            replace(channel, err);
             break;
           case "reserve_required":
             minReserve = readAmount(details.min_reserve_stroops);
@@ -632,6 +753,12 @@ export class V2Router {
             if (details.reason === "insufficient_available") {
               throw new InsufficientFundsError(ceiling, "The deposit does not cover the reserve. Add to it with \"starcast v2-vault deposit\".");
             }
+            if (details.reason === "module_not_approved" && !(await this.#isApproved())) {
+              throw new SettlementError(
+                "module_not_approved",
+                'This wallet has not allowed the channels contract to reserve its deposit. Run "starcast v2-vault approve-module".',
+              );
+            }
             if (details.reason === "below_minimum") {
               const asked = readAmount(details.min_reserve_stroops);
               if (asked <= channel.reservedStroops) throw err;
@@ -639,9 +766,10 @@ export class V2Router {
             } else if (!["deadline_passed", "nonce_too_low", "channel_exists"].includes(String(details.reason))) {
               throw err;
             }
+            replace(channel, err);
             break;
           case "channel_closed":
-            channel.retire("retired");
+            replace(channel, err);
             break;
           default:
             throw err;
@@ -655,9 +783,21 @@ export class V2Router {
     }
   }
 
+  /** Asks the ledger. A seller's word is no reason to blame the buyer, nor is an RPC server that is down. */
+  #isApproved(): Promise<boolean> {
+    return this.channels.isApproved().catch(() => true);
+  }
+
+  #noteSuspicions(sellerId: string, suspicions: string[]): void {
+    for (const what of suspicions) {
+      this.breaker.recordSuspicion(sellerId);
+      this.#log(`Seller ${sellerId.slice(0, 12)} is ranked lower after an unlikely bill: ${what}.`);
+    }
+  }
+
   #acceptUnpaid(channel: BuyerChannel, receipts: unknown): void {
     try {
-      channel.acceptUnpaid(receipts);
+      this.#noteSuspicions(channel.state.seller_id, channel.acceptUnpaid(receipts));
     } catch (err) {
       if (err instanceof ReceiptError) channel.retire("disputed");
       throw err;
@@ -668,16 +808,39 @@ export class V2Router {
   async *#follow(
     channel: BuyerChannel,
     connection: SellerConnection,
-    requestId: string,
+    request: CanonicalInferRequest,
     requestHash: string,
     events: AsyncGenerator<StreamEvent>,
   ): AsyncGenerator<ReplyEvent> {
+    const requestId = request.request_id;
     const hasher = new ResponseHasher();
+    const delivered = { visible: 0, reasoning: 0 };
+    const toolCalls = new Set<number>();
+    // Whoever reads this may keep all of it until the end.
+    const maxBytes = Math.max(MIN_REPLY_BYTES, request.max_output_tokens * MAX_REPLY_BYTES_PER_TOKEN);
+    let bytes = 0;
     let done = false;
     try {
       for await (const event of events) {
         if (done && event.type !== "receipt" && event.type !== "error") {
           throw new ReplyError("bad_stream", "The seller went on after the end of its reply");
+        }
+        bytes += EVENT_BYTES;
+        if (event.type === "delta") {
+          const { visible, reasoning } = deliveredBytes(event);
+          delivered.visible += visible;
+          delivered.reasoning += reasoning;
+          bytes += visible + reasoning;
+          if ("reasoning_signature" in event) bytes += event.reasoning_signature.length;
+          if ("tool_call" in event) {
+            const { index, id = "" } = event.tool_call;
+            bytes += id.length;
+            if (!toolCalls.has(index)) delivered.visible += TOOL_CALL_WRAPPER_BYTES;
+            toolCalls.add(index);
+          }
+        }
+        if (bytes > maxBytes) {
+          throw new ReplyError("reply_too_long", "The seller sent far more than was asked for");
         }
         switch (event.type) {
           case "delta":
@@ -689,7 +852,7 @@ export class V2Router {
             break;
           case "done":
             done = true;
-            channel.noteResponse(requestId, hasher.digestHex());
+            channel.noteResponse(requestId, hasher.digestHex(), delivered);
             break;
           case "error":
             channel.forgetTurn(requestId);
@@ -699,8 +862,8 @@ export class V2Router {
             if (!done || receipt.request_id !== requestId) {
               throw new ReceiptError("The receipt does not belong to this reply");
             }
-            channel.checkReply(receipt, requestHash, hasher.digestHex());
-            channel.acceptReceipt(receipt);
+            channel.checkReply(receipt, requestHash, hasher.digestHex(), delivered);
+            this.#noteSuspicions(channel.state.seller_id, channel.acceptReceipt(receipt));
             this.channels.pay(channel, connection);
             if (receipt.finish_reason === "error" || receipt.finish_reason === "cancelled") {
               throw new ReplyError("upstream_error", "The seller did not finish its reply");

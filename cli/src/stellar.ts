@@ -179,6 +179,12 @@ const DEPOSITS_ERROR_NAMES: Record<number, string> = {
   18: "SolvencyViolation",
   19: "TransferRefused",
   20: "ExternalCallFailed",
+  21: "ModuleProposalExpired",
+  22: "ModuleWasmMismatch",
+  23: "ModuleNotWasm",
+  24: "ModuleFrozen",
+  25: "ModuleNotApprovedByBuyer",
+  26: "NoUnpaidFee",
 };
 
 const CHANNELS_ERROR_NAMES: Record<number, string> = {
@@ -204,6 +210,9 @@ const CHANNELS_ERROR_NAMES: Record<number, string> = {
   20: "ArithmeticOverflow",
   21: "ModuleNotAuthorized",
   22: "PayoutRefused",
+  23: "InvalidChannelId",
+  24: "ModuleNotApprovedByBuyer",
+  25: "ModuleFrozen",
 };
 
 export type ContractLabel =

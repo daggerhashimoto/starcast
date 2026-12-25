@@ -16,6 +16,7 @@ import {
   AUTH_HEADER,
   type CanonicalInferRequest,
   type CloseAck,
+  type DeltaEvent,
   RESERVE_HEADER,
   SellerConnection,
   SellerResponseError,
@@ -30,6 +31,7 @@ import {
   verifyReceipt,
 } from "./v2_protocol.js";
 import {
+  type BuyerAccount,
   type ChannelRecord,
   type SettlementAdapter,
   SettlementError,
@@ -42,6 +44,7 @@ import {
   type ReserveAuthJson,
   type SignedTopUpAuth,
   type SpendingAuthJson,
+  type Usage,
   canonicalHashHex,
   canonicalJson,
   maxBillableInputTokens,
@@ -77,6 +80,69 @@ export class InsufficientFundsError extends Error {
   }
 }
 
+/** Every place on the channel stayed taken by other requests of this buyer. */
+export class ChannelBusyError extends Error {
+  constructor() {
+    super("The requests already running with this seller took too long to make room");
+    this.name = "ChannelBusyError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Delivered content
+// ---------------------------------------------------------------------------
+
+/** Bytes of a reply that reached the buyer. A token stands for one byte or more. */
+export interface DeliveredBytes {
+  /** Text and tool calls. */
+  visible: number;
+  reasoning: number;
+}
+
+/** What a model writes around each tool call. It is billed, but only the call itself is sent. */
+export const TOOL_CALL_WRAPPER_BYTES = 32;
+
+export function deliveredBytes(delta: DeltaEvent): DeliveredBytes {
+  if ("text" in delta) return { visible: Buffer.byteLength(delta.text), reasoning: 0 };
+  if ("reasoning" in delta) return { visible: 0, reasoning: Buffer.byteLength(delta.reasoning) };
+  if (!("tool_call" in delta)) return { visible: 0, reasoning: 0 };
+  const { name = "", arguments: args = "" } = delta.tool_call;
+  return { visible: Buffer.byteLength(name) + Buffer.byteLength(args), reasoning: 0 };
+}
+
+/** Tokens without any text of their own, such as the end of the reply. */
+const UNSEEN_TOKEN_ALLOWANCE = 64;
+
+/**
+ * Whether a bill has more output than the reply had bytes. Reasoning may be hidden, so it has a
+ * count of its own. Some sellers leave that at zero and count the reasoning they sent as output.
+ */
+function billsUnseenOutput(usage: Usage, delivered: DeliveredBytes): boolean {
+  const visible = delivered.visible + UNSEEN_TOKEN_ALLOWANCE;
+  return usage.output_tokens > visible && totalOutputTokens(usage) > visible + delivered.reasoning;
+}
+
+/** More than this is no text or code, even with a chat template around it. */
+const SUSPICIOUS_BYTES_PER_TOKEN = 2;
+const TEMPLATE_TOKENS = 1_024;
+/** Hidden reasoning is suspicious once it is this long, and this much longer than the answer. */
+const HIDDEN_REASONING_TOKENS = 1_024;
+const HIDDEN_REASONING_RATIO = 8;
+
+/** What in a bill is possible, so that it is paid, but unlikely. */
+function suspicionsAbout(usage: Usage, bodyBytes: number, delivered?: DeliveredBytes): string[] {
+  const found: string[] = [];
+  const input = totalInputTokens(usage);
+  if (input > bodyBytes / SUSPICIOUS_BYTES_PER_TOKEN + TEMPLATE_TOKENS) {
+    found.push(`${input} input tokens for a request of ${bodyBytes} bytes`);
+  }
+  const hidden = usage.reasoning_tokens - (delivered?.reasoning ?? Infinity);
+  if (hidden > HIDDEN_REASONING_TOKENS && hidden > HIDDEN_REASONING_RATIO * (delivered?.visible ?? 0)) {
+    found.push(`${hidden} reasoning tokens that were not sent, for an answer of ${delivered?.visible} bytes`);
+  }
+  return found;
+}
+
 // ---------------------------------------------------------------------------
 // Saved state
 // ---------------------------------------------------------------------------
@@ -90,8 +156,9 @@ interface TurnState {
   max_output_tokens: number;
   pricing: PricingNusd;
   sent_at_ms: number;
-  /** Once the reply was read to its end. */
+  /** Both once the reply was read to its end. Before that, a seller may have sent more. */
   response_hash?: string;
+  delivered?: DeliveredBytes;
 }
 
 /**
@@ -194,6 +261,7 @@ export class BuyerChannel {
   /** Most that each running turn may still cost. */
   readonly #running = new Map<string, bigint>();
   readonly #queue: (() => void)[] = [];
+  readonly #whenIdle: (() => void)[] = [];
   #slots = 0;
   /** Payments go out one after the other, so an older voucher never follows a newer one. */
   payments: Promise<void> = Promise.resolve();
@@ -227,22 +295,33 @@ export class BuyerChannel {
     return this.#running.size;
   }
 
-  /** Waits for one of the channel's places. The caller gives it back with `leave`. */
-  async enter(signal?: AbortSignal): Promise<void> {
+  /**
+   * Waits for one of the channel's places, and throws `ChannelBusyError` after `timeoutMs`. The
+   * caller gives the place back with `leave`.
+   */
+  async enter(signal?: AbortSignal, timeoutMs?: number): Promise<void> {
     signal?.throwIfAborted();
     if (this.#slots < MAX_TURNS_AT_ONCE) {
       this.#slots += 1;
       return;
     }
     await new Promise<void>((resolve, reject) => {
-      const go = () => {
+      const settle = () => {
+        clearTimeout(timer);
         signal?.removeEventListener("abort", stop);
+      };
+      const go = () => {
+        settle();
         resolve();
       };
-      const stop = () => {
+      const quit = (reason: unknown) => {
+        settle();
         this.#queue.splice(this.#queue.indexOf(go), 1);
-        reject(signal?.reason);
+        reject(reason);
       };
+      const stop = () => quit(signal?.reason);
+      const timer =
+        timeoutMs === undefined ? undefined : setTimeout(() => quit(new ChannelBusyError()), timeoutMs);
       this.#queue.push(go);
       signal?.addEventListener("abort", stop, { once: true });
     });
@@ -250,8 +329,17 @@ export class BuyerChannel {
 
   leave(): void {
     const next = this.#queue.shift();
-    if (next) next();
-    else this.#slots -= 1;
+    if (next) {
+      next();
+      return;
+    }
+    this.#slots -= 1;
+    if (this.#slots === 0) for (const resolve of this.#whenIdle.splice(0)) resolve();
+  }
+
+  /** Resolves once no request has a place on the channel or waits for one. */
+  async idle(): Promise<void> {
+    if (this.#slots > 0) await new Promise<void>((resolve) => this.#whenIdle.push(resolve));
   }
 
   /** Signs one request. The turn is saved first, so that its bill is known after a crash. */
@@ -277,7 +365,6 @@ export class BuyerChannel {
       sent_at_ms: Date.now(),
     });
     this.state.turns.splice(0, this.state.turns.length - MAX_SAVED_TURNS);
-    if (topUp) this.#noteSigned(topUp);
     this.persist();
 
     const headers = this.#authHeaders("infer", request.request_id, requestHash, pricing);
@@ -311,9 +398,10 @@ export class BuyerChannel {
     this.#running.delete(requestId);
   }
 
-  noteResponse(requestId: string, responseHash: string): void {
+  /** The whole reply was read, so its bill can be held against it. */
+  noteResponse(requestId: string, responseHash: string, delivered: DeliveredBytes): void {
     const turn = this.state.turns.find((t) => t.request_id === requestId);
-    if (turn) turn.response_hash = responseHash;
+    if (turn) Object.assign(turn, { response_hash: responseHash, delivered });
   }
 
   retire(use: "retired" | "disputed"): void {
@@ -346,9 +434,10 @@ export class BuyerChannel {
     }
   }
 
-  #noteSigned(topUp: SignedTopUpAuth): void {
+  noteSigned(topUp: SignedTopUpAuth): void {
     if (topUp.newReservedStroops > BigInt(this.state.signed_stroops)) {
       this.state.signed_stroops = topUp.newReservedStroops.toString();
+      this.persist();
     }
   }
 
@@ -363,20 +452,28 @@ export class BuyerChannel {
     if (record.status !== "active" && this.state.use === "open") this.state.use = "retired";
   }
 
-  /** Accepts all unpaid receipts a seller lists. The next request or payment carries the voucher. */
-  acceptUnpaid(value: unknown): void {
+  /**
+   * Accepts all unpaid receipts a seller lists, and returns what looks wrong about them. The next
+   * request or payment carries the voucher.
+   */
+  acceptUnpaid(value: unknown): string[] {
     const before = this.state.seq;
-    for (const receipt of readArray(value, "receipts", 1_000)) this.acceptReceipt(readReceipt(receipt));
+    const suspicions = readArray(value, "receipts", 1_000).flatMap((receipt) =>
+      this.acceptReceipt(readReceipt(receipt)),
+    );
     if (this.state.seq === before) this.forgetAck();
+    return suspicions;
   }
 
   /**
    * Checks a receipt, and signs for it once every earlier one is in. Receipts are numbered in the
    * order in which turns finish, so with several turns at once they can arrive out of order.
+   *
+   * Returns what is unlikely about a bill that is not provably wrong.
    */
-  acceptReceipt(receipt: SignedReceipt): void {
+  acceptReceipt(receipt: SignedReceipt): string[] {
     const seq = BigInt(receipt.seq);
-    if (seq <= BigInt(this.state.seq) || this.#waiting.has(seq)) return;
+    if (seq <= BigInt(this.state.seq) || this.#waiting.has(seq)) return [];
     const turn = this.state.turns.find((t) => t.request_id === receipt.request_id);
     if (!turn) throw new ReceiptError("The receipt is for a request that was never sent");
     // A turn stays open until its receipt is signed for, so this one could be billed twice.
@@ -384,10 +481,11 @@ export class BuyerChannel {
       throw new ReceiptError("The seller sent two receipts for one request");
     }
     this.#check(receipt, turn);
+    const suspicions = suspicionsAbout(receipt.usage, turn.body_bytes, turn.delivered);
     this.#waiting.set(seq, receipt);
     for (;;) {
       const next = this.#waiting.get(BigInt(this.state.seq) + 1n);
-      if (!next) return;
+      if (!next) return suspicions;
       this.#sign(next);
       this.#waiting.delete(BigInt(next.seq));
     }
@@ -397,13 +495,26 @@ export class BuyerChannel {
    * Checks that the seller signed for this request and this reply. `acceptReceipt` cannot tell: it
    * passes over a number that was signed for before, whatever else the receipt says.
    */
-  checkReply(receipt: SignedReceipt, requestHash: string, responseHash: string): void {
-    const problem = this.#replyProblem(receipt, requestHash, responseHash);
+  checkReply(
+    receipt: SignedReceipt,
+    requestHash: string,
+    responseHash: string,
+    delivered: DeliveredBytes,
+  ): void {
+    const problem = this.#replyProblem(receipt, requestHash, responseHash, delivered);
     if (problem) throw new ReceiptError(problem);
   }
 
-  /** `responseHash` is left out while the reply is still being read. */
-  #replyProblem(receipt: SignedReceipt, requestHash: string, responseHash?: string): string | null {
+  /**
+   * `responseHash` and `delivered` are left out unless the reply was read to its end: a seller also
+   * bills what it wrote after the buyer stopped reading.
+   */
+  #replyProblem(
+    receipt: SignedReceipt,
+    requestHash: string,
+    responseHash?: string,
+    delivered?: DeliveredBytes,
+  ): string | null {
     return receipt.seller_ed25519_pk !== this.state.seller_id || !verifyReceipt(receipt)
       ? "The receipt is not signed by this seller"
       : receipt.channel_id !== this.id
@@ -412,13 +523,15 @@ export class BuyerChannel {
           ? "The receipt is for another request body"
           : responseHash !== undefined && receipt.response_hash !== responseHash
             ? "The reply was changed on its way here"
-            : null;
+            : delivered && billsUnseenOutput(receipt.usage, delivered)
+              ? `The receipt bills ${receipt.usage.output_tokens} output tokens for a reply of ${delivered.visible} bytes`
+              : null;
   }
 
   #check(receipt: SignedReceipt, turn: TurnState): void {
     const { usage } = receipt;
     const problem =
-      this.#replyProblem(receipt, turn.request_hash, turn.response_hash) ??
+      this.#replyProblem(receipt, turn.request_hash, turn.response_hash, turn.delivered) ??
       (receipt.service_id !== turn.service_id
         ? "The receipt is for another model"
         : canonicalJson(receipt.pricing_nusd) !== canonicalJson(turn.pricing)
@@ -465,10 +578,6 @@ export class BuyerChannel {
   async send(connection: SellerConnection, topUp: SignedTopUpAuth | null): Promise<VoucherAck | null> {
     const voucher = this.unpaidVoucher;
     if (!voucher && !topUp) return null;
-    if (topUp) {
-      this.#noteSigned(topUp);
-      this.persist();
-    }
     const ack = await connection.sendVoucher({
       ...(voucher ? { voucher } : {}),
       ...(topUp ? { topup: topUpAuthToJson(this.settlement.domain, topUp) } : {}),
@@ -518,8 +627,10 @@ export interface BuyerChannelsOptions {
   store?: ChannelStore;
   /** Locked for each seller at first, and added by each top-up. */
   reserveStroops?: bigint;
-  /** Most that may be locked for one seller. */
+  /** Most that may be locked for one seller, in all of the buyer's channels to it together. */
   maxReserveStroops?: bigint;
+  /** Reaches the seller of a channel that was replaced, to have it settled. */
+  connect?: (baseUrl: string) => SellerConnection;
   log?: (line: string) => void;
 }
 
@@ -546,15 +657,21 @@ const MIN_DEADLINE_LEDGERS = 12;
 const LEDGER_CACHE_MS = 15_000;
 const LEDGER_MS = 5_000;
 const CLOSE_ATTEMPTS = 4;
+/** How long a request waits for old channels to settle when their reserves leave it no room. */
+const SETTLE_WAIT_MS = 15_000;
 
 export class BuyerChannels {
   readonly #settlement: SettlementAdapter;
   readonly #store: ChannelStore;
   readonly #reserveStroops: bigint;
   readonly #maxReserveStroops: bigint;
+  readonly #connect: (baseUrl: string) => SellerConnection;
   readonly #log: (line: string) => void;
   readonly #channels: BuyerChannel[] = [];
+  readonly #closing = new Map<BuyerChannel, Promise<CloseResult>>();
   readonly #opening = new Map<string, Promise<BuyerChannel>>();
+  /** For each seller, the last step that counts its reserves and may sign for more. */
+  readonly #signing = new Map<string, Promise<unknown>>();
   #ledger: { sequence: number; readAtMs: number } | null = null;
 
   constructor(options: BuyerChannelsOptions) {
@@ -562,6 +679,7 @@ export class BuyerChannels {
     this.#store = options.store ?? new MemoryChannelStore();
     this.#reserveStroops = options.reserveStroops ?? DEFAULT_RESERVE_STROOPS;
     this.#maxReserveStroops = options.maxReserveStroops ?? DEFAULT_MAX_RESERVE_STROOPS;
+    this.#connect = options.connect ?? ((baseUrl) => new SellerConnection(baseUrl));
     this.#log = options.log ?? (() => {});
     if (this.#reserveStroops <= 0n || this.#maxReserveStroops < this.#reserveStroops) {
       throw new Error("The reserve must be above zero and not above the most allowed per seller");
@@ -591,6 +709,8 @@ export class BuyerChannels {
       if (!record && ledger > state.reserve.deadline_ledger) return;
       const channel = this.#track(state);
       if (record) channel.syncWithLedger(record);
+      // Signed by an older version. Nobody can open it any more without its salt.
+      else if (state.reserve.channel_salt === undefined && state.use === "open") state.use = "retired";
     });
     this.#save();
   }
@@ -633,15 +753,28 @@ export class BuyerChannels {
       channel.retire("retired");
     }
 
-    const available = (await this.#requireAccount()).availableStroops;
+    const closings = this.#closeReplaced(seller.sellerId);
     const roomy = divideCeil(ceilingStroops * 10_000n, TOP_UP_THRESHOLD_BPS);
-    const needed = max(ceilingStroops, minReserveStroops);
+    const needed = max(ceilingStroops, minReserveStroops, 1n);
     const wanted = max(this.#reserveStroops, roomy, minReserveStroops);
-    const amount = min(wanted, available, this.#maxReserveStroops);
-    if (amount < needed) {
-      throw this.#shortfall(needed, available, `This request may cost up to ${formatUsdc(needed)}`);
+    const open = () => this.#oneByOne(seller.sellerId, () => this.#open(seller, needed, wanted, ledger));
+    try {
+      return await open();
+    } catch (err) {
+      if (closings.length === 0 || !(err instanceof InsufficientFundsError)) throw err;
+      await settledWithin(closings, SETTLE_WAIT_MS);
+      return open();
     }
+  }
 
+  async #open(seller: SellerRef, needed: bigint, wanted: bigint, ledger: number): Promise<BuyerChannel> {
+    const account = await this.#requireAccount();
+    const { availableStroops } = account;
+    const held = await this.#heldBySeller(seller.sellerId, account);
+    const amount = min(wanted, availableStroops, this.#maxReserveStroops - held);
+    if (amount < needed) {
+      throw this.#shortfall(needed, availableStroops, held, `This request may cost up to ${formatUsdc(needed)}`);
+    }
     const reserve = await this.#settlement.signReserve({
       seller: seller.sellerAddress,
       maxAmountStroops: amount,
@@ -668,12 +801,60 @@ export class BuyerChannels {
     return channel;
   }
 
-  /** `fundedStroops` is the most the deposit could cover, whatever the limit for one seller. */
-  #shortfall(needed: bigint, fundedStroops: bigint, what: string): InsufficientFundsError {
+  /** Two steps at once would both sign for the same room below the limit of the seller. */
+  #oneByOne<T>(sellerId: string, step: () => Promise<T>): Promise<T> {
+    const result = (this.#signing.get(sellerId) ?? Promise.resolve()).then(step);
+    this.#signing.set(sellerId, result.catch(() => {}));
+    return result;
+  }
+
+  /**
+   * What the seller can still lock, or has locked, with the buyer's signatures for its channels
+   * other than `except`. A seller's word is not enough to count a reserve as gone: it could open the
+   * channel and say that it did not. Forgets channels that hold nothing any more.
+   */
+  async #heldBySeller(sellerId: string, account: BuyerAccount, except?: BuyerChannel): Promise<bigint> {
+    const others = this.#channels.filter((c) => c.state.seller_id === sellerId && c !== except);
+    if (others.length === 0) return 0n;
+    const ledger = await this.#currentLedger();
+    const held = await Promise.all(
+      others.map(async (channel) => {
+        const { state } = channel;
+        const lapsed =
+          ledger > state.reserve.deadline_ledger ||
+          (!state.opened && BigInt(state.reserve.reserve_nonce) < account.reserveNonceFloor);
+        if (state.opened || lapsed) {
+          const record = await this.#settlement.getChannel(channel.id).catch(() => undefined);
+          if (record?.status === "closed" || (record === null && lapsed)) {
+            this.#drop(channel);
+            return 0n;
+          }
+          if (record) channel.syncWithLedger(record);
+        }
+        return BigInt(state.signed_stroops);
+      }),
+    );
+    return held.reduce((sum, stroops) => sum + stroops, 0n);
+  }
+
+  /**
+   * `fundedStroops` is the most the deposit could cover, whatever the limit for one seller, and
+   * `heldStroops` the part of that limit that the seller's other channels take up.
+   */
+  #shortfall(
+    needed: bigint,
+    fundedStroops: bigint,
+    heldStroops: bigint,
+    what: string,
+  ): InsufficientFundsError {
+    const held =
+      heldStroops > 0n
+        ? ` Earlier channels to this seller still hold ${formatUsdc(heldStroops)} of that; "starcast v2-vault close" settles them.`
+        : "";
     return new InsufficientFundsError(
       needed,
       fundedStroops >= needed
-        ? `${what}, above the ${formatUsdc(this.#maxReserveStroops)} allowed for one seller. Ask for fewer output tokens or raise --max-reserve-usdc.`
+        ? `${what}, above the ${formatUsdc(this.#maxReserveStroops)} allowed for one seller.${held} Ask for fewer output tokens or raise --max-reserve-usdc.`
         : `${what}, but the deposit covers only ${formatUsdc(fundedStroops)}. Add to it with "starcast v2-vault deposit".`,
     );
   }
@@ -689,37 +870,46 @@ export class BuyerChannels {
   ): Promise<SignedTopUpAuth | null> {
     const needed = max(channel.committedStroops + ceilingStroops, requiredStroops);
     if (needed <= channel.reservedStroops) return null;
-    const { availableStroops } = await this.#requireAccount();
-    const target = this.#planTopUp(channel, max(needed, channel.reservedStroops), availableStroops);
+    return this.#oneByOne(channel.state.seller_id, () => this.#raiseTo(channel, needed));
+  }
+
+  async #raiseTo(channel: BuyerChannel, needed: bigint): Promise<SignedTopUpAuth> {
+    const account = await this.#requireAccount();
+    const { availableStroops } = account;
+    const held = await this.#heldBySeller(channel.state.seller_id, account, channel);
+    const target = this.#planTopUp(channel, max(needed, channel.reservedStroops), availableStroops, held);
     if (target === null || target < needed) {
       throw this.#shortfall(
         needed,
         channel.reservedStroops + availableStroops,
+        held,
         `With this request, this seller's reserve would have to be ${formatUsdc(needed)}`,
       );
     }
     return this.#signTopUp(channel, target);
   }
 
-  #planTopUp(channel: BuyerChannel, committed: bigint, available: bigint): bigint | null {
+  #planTopUp(channel: BuyerChannel, committed: bigint, available: bigint, held: bigint): bigint | null {
     return planTopUp({
       reservedStroops: channel.reservedStroops,
       committedStroops: committed,
       availableStroops: available,
       stepStroops: this.#reserveStroops,
-      maxReservedStroops: this.#maxReserveStroops,
+      maxReservedStroops: this.#maxReserveStroops - held,
     });
   }
 
-  #signTopUp(channel: BuyerChannel, newReservedStroops: bigint): Promise<SignedTopUpAuth> {
+  async #signTopUp(channel: BuyerChannel, newReservedStroops: bigint): Promise<SignedTopUpAuth> {
     this.#log(
       `Raising the reserve for seller ${channel.state.seller_id.slice(0, 12)} to ${formatUsdc(newReservedStroops)}.`,
     );
-    return this.#settlement.signTopUp({
+    const topUp = await this.#settlement.signTopUp({
       channelIdHex: channel.id,
       seller: channel.state.seller_address,
       newReservedStroops,
     });
+    channel.noteSigned(topUp);
+    return topUp;
   }
 
   /** The proactive top-up at 80%, so that a conversation does not stall. Null if there is no need. */
@@ -727,11 +917,14 @@ export class BuyerChannels {
     if (channel.state.use !== "open") return null;
     const committed = channel.committedStroops;
     if (committed * 10_000n < channel.reservedStroops * TOP_UP_THRESHOLD_BPS) return null;
-    const { availableStroops } = await this.#requireAccount();
-    const target = this.#planTopUp(channel, committed, availableStroops);
-    // The last crumbs of a deposit are not worth a transaction.
-    if (target === null || (target - channel.reservedStroops) * 10n < this.#reserveStroops) return null;
-    return this.#signTopUp(channel, target);
+    return this.#oneByOne(channel.state.seller_id, async () => {
+      const account = await this.#requireAccount();
+      const held = await this.#heldBySeller(channel.state.seller_id, account, channel);
+      const target = this.#planTopUp(channel, committed, account.availableStroops, held);
+      // The last crumbs of a deposit are not worth a transaction.
+      if (target === null || (target - channel.reservedStroops) * 10n < this.#reserveStroops) return null;
+      return this.#signTopUp(channel, target);
+    });
   }
 
   /**
@@ -769,10 +962,46 @@ export class BuyerChannels {
     return Promise.all(open.map((channel) => this.close(channel, connect(channel.state.base_url))));
   }
 
-  async close(channel: BuyerChannel, connection: SellerConnection): Promise<CloseResult> {
-    await channel.payments;
+  /**
+   * Has the seller settle its channels that are no longer used, so that their reserves come free.
+   * Goes on in the background.
+   */
+  #closeReplaced(sellerId: string): Promise<unknown>[] {
+    return this.#channels
+      .filter(({ state }) => state.seller_id === sellerId && state.opened && state.use !== "open")
+      .map((channel) =>
+        this.close(channel, this.#connect(channel.state.base_url)).then(
+          ({ outcome, detail }) =>
+            this.#log(
+              outcome === "unreachable"
+                ? `Channel ${channel.id} was replaced, but its seller did not settle it yet: ${detail}`
+                : `Channel ${channel.id} was replaced and is ${outcome}.`,
+            ),
+          (err: unknown) => this.#log(`Channel ${channel.id} could not be closed: ${errorText(err)}`),
+        ),
+      );
+  }
+
+  /** Waits for channels that are closing in the background. */
+  async closings(): Promise<void> {
+    await Promise.allSettled(this.#closing.values());
+  }
+
+  /** Pays the channel, once its last request is through, and asks its seller to settle. */
+  close(channel: BuyerChannel, connection: SellerConnection): Promise<CloseResult> {
+    let closing = this.#closing.get(channel);
+    if (!closing) {
+      closing = this.#closeNow(channel, connection).finally(() => this.#closing.delete(channel));
+      this.#closing.set(channel, closing);
+    }
+    return closing;
+  }
+
+  async #closeNow(channel: BuyerChannel, connection: SellerConnection): Promise<CloseResult> {
     const base = { channelIdHex: channel.id, sellerId: channel.state.seller_id };
     channel.retire("retired");
+    await channel.idle();
+    await channel.payments;
     for (let attempt = 1; ; attempt += 1) {
       try {
         await channel.send(connection, null);
@@ -821,7 +1050,12 @@ export class BuyerChannels {
     this.#store.save(this.#channels.map((channel) => channel.state));
   }
 
-  async #requireAccount(): Promise<{ availableStroops: bigint }> {
+  /** Whether the ledger lets the buyer's channels contract lock the deposit. */
+  isApproved(): Promise<boolean> {
+    return this.#settlement.isModuleApproved();
+  }
+
+  async #requireAccount(): Promise<BuyerAccount> {
     const account = await this.#settlement.getBuyerAccount();
     if (!account) {
       throw new SettlementError(
@@ -859,6 +1093,16 @@ export function readAmount(value: unknown): bigint {
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Waits until all are settled, but no longer than `ms`. */
+export async function settledWithin(work: Promise<unknown>[], ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  await Promise.race([Promise.allSettled(work), timeout]);
+  clearTimeout(timer);
 }
 
 function divideCeil(a: bigint, b: bigint): bigint {

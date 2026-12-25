@@ -113,7 +113,10 @@ class V2Proxy {
   port = 0;
   readonly #router: V2Router;
   readonly #secretMode: SecretMode;
-  /** One for the proxy's lifetime, so that a conversation masks a secret the same way each time. */
+  /**
+   * One for the proxy's lifetime, so that a conversation masks a secret the same way each time. Each
+   * request uses a scope of it, so that its reply gets back only its own secrets.
+   */
   readonly #masker = new SecretMasker();
   readonly #log: (line: string) => void;
   readonly #running = new Map<AbortController, Promise<void>>();
@@ -248,16 +251,17 @@ class V2Proxy {
   ): Promise<void> {
     const { encoder } = request;
     const startedAt = Date.now();
+    const masker = this.#secretMode === "mask" ? this.#masker.scope() : null;
     const reply = await this.#router.infer(
       {
         model: request.model,
-        prompt: this.#guard(request.prompt),
+        prompt: masker ? maskPrompt(request.prompt, masker) : this.#guard(request.prompt),
         ...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
         ...routeOptions(req),
       },
       signal,
     );
-    const blocks = new ReplyBlocks(this.#secretMode === "mask" ? this.#masker : null, (tool, secret) =>
+    const blocks = new ReplyBlocks(masker, (tool, secret) =>
       this.#log(
         `WARNING: the model put a secret (${secret.kind}, ${secret.placeholder}) into a call of the tool "${tool}". Your client gets the real value; check the call before it runs.`,
       ),
@@ -306,24 +310,17 @@ class V2Proxy {
     }
   }
 
-  /** The prompt as sellers may see it. */
+  /** A prompt that goes out as it is, unless mode `block` finds a secret in it. */
   #guard(prompt: Prompt): Prompt {
-    switch (this.#secretMode) {
-      case "off":
-        return prompt;
-      case "mask":
-        return maskPrompt(prompt, this.#masker);
-      case "block": {
-        const { findings } = scanForMaskableSecrets(promptText(prompt));
-        if (findings.length === 0) return prompt;
-        const kinds = [...new Set(findings.map((finding) => finding.kind))].join(", ");
-        throw new RouteError(
-          400,
-          "secret_blocked",
-          `The prompt holds what looks like a secret (${kinds}), so nothing was sent. Take it out, or start the proxy with --secrets mask.`,
-        );
-      }
-    }
+    if (this.#secretMode === "off") return prompt;
+    const { findings } = scanForMaskableSecrets(promptText(prompt));
+    if (findings.length === 0) return prompt;
+    const kinds = [...new Set(findings.map((finding) => finding.kind))].join(", ");
+    throw new RouteError(
+      400,
+      "secret_blocked",
+      `The prompt holds what looks like a secret (${kinds}), so nothing was sent. Take it out, or start the proxy with --secrets mask.`,
+    );
   }
 
   #status() {
