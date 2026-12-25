@@ -1,0 +1,588 @@
+/** Sellers and a directory for tests. They keep to the frozen v2 protocol and check every signature. */
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
+import { BuyerChannels, type BuyerChannelsOptions } from "../v2_channel.js";
+import {
+  type CanonicalInferRequest,
+  type DeltaEvent,
+  type FinishReason,
+  type OfferingSpec,
+  type ResponseReceipt,
+  ResponseHasher,
+  type SignedOfferingManifest,
+  type SignedReceipt,
+  type SignedRequestAuth,
+  decodeHeaderJson,
+  receiptHashHex,
+  signManifest,
+  signReceipt,
+  tunnelIdFor,
+  verifyRequestAuth,
+} from "../v2_protocol.js";
+import { DirectoryDiscoveryAdapter, V2Router, type V2RouterOptions } from "../v2_router.js";
+import {
+  InMemoryV2Ledger,
+  InMemoryV2SettlementAdapter,
+  SettlementError,
+} from "../v2_settlement.js";
+import {
+  Ed25519Signer,
+  type PricingNusd,
+  type ReserveAuthJson,
+  type SignedSpendingAuth,
+  type SpendingAuthJson,
+  type TopUpAuthJson,
+  type Usage,
+  ZERO_USAGE,
+  canonicalHashHex,
+  createWireDomain,
+  nanodollarsToStroopsCeil,
+  reserveAuthFromJson,
+  spendingAuthFromJson,
+  topUpAuthFromJson,
+  turnCeilingNanodollars,
+  turnNanodollars,
+  verifySpendingAuth,
+} from "../v2_wire.js";
+
+export const PRICING: PricingNusd = {
+  input: 200,
+  cache_read: 20,
+  cache_write: 250,
+  output: 1_000,
+  long_context_threshold: 0,
+};
+
+/** What a mock seller does with one request. */
+export interface Script {
+  deltas?: DeltaEvent[];
+  usage?: Partial<Usage>;
+  finish?: FinishReason;
+  /** Refuses the request. */
+  refuse?: { status: number; code: string; details?: Record<string, unknown> };
+  /** Ends the reply with an error event after this many deltas. */
+  errorAfter?: number;
+  /** Drops the connection after this many deltas. */
+  dropAfter?: number;
+  /** Changes a delta on the wire but not in the signed hash. */
+  tamper?: (delta: DeltaEvent) => DeltaEvent;
+  /** Changes the bill before it is signed. */
+  bill?: (receipt: ResponseReceipt) => ResponseReceipt;
+  /** Changes the signed bill on the wire, as someone between seller and buyer could. */
+  forge?: (receipt: SignedReceipt) => SignedReceipt;
+  /** Waits before the first delta. */
+  hold?: Promise<void>;
+  /** Waits before each delta. */
+  pauseMs?: number;
+  /** Splits the stream into pieces of this many bytes. */
+  chunkBytes?: number;
+}
+
+interface SellerChannel {
+  buyerPk: string;
+  reserved: bigint;
+  cumulativeNusd: bigint;
+  receipts: SignedReceipt[];
+  voucher: SignedSpendingAuth | null;
+  requestIds: Set<string>;
+}
+
+class Refusal extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(code);
+  }
+}
+
+export const say = (...texts: string[]): DeltaEvent[] => texts.map((text) => ({ type: "delta", text }));
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Waits until something holds, for work that goes on after a reply has ended. */
+export async function until(holds: () => boolean, what: string): Promise<void> {
+  for (let waited = 0; waited < 15_000; waited += 5) {
+    if (holds()) return;
+    await sleep(5);
+  }
+  assert.fail(`Timed out waiting until ${what}`);
+}
+
+async function listen(handler: http.RequestListener): Promise<{ url: string; close: () => Promise<void> }> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
+}
+
+async function readText(req: http.IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export interface SellerOptions {
+  offering?: Partial<OfferingSpec>;
+  mode?: "tunnel" | "direct";
+  quality?: number | null;
+  ttftMs?: number | null;
+  tokensPerSec?: number | null;
+  minReserve?: bigint;
+  /** Answers one request. `n` counts from 1. */
+  script?: (request: CanonicalInferRequest, n: number) => Script;
+}
+
+export class MockSeller {
+  readonly signer = Ed25519Signer.random();
+  readonly channels = new Map<string, SellerChannel>();
+  /** Bodies of all accepted requests. */
+  readonly requests: CanonicalInferRequest[] = [];
+  /** Every call that came in, as "infer 200" or "voucher 402 voucher_rejected". */
+  readonly calls: string[] = [];
+  readonly topUps: bigint[] = [];
+  script: (request: CanonicalInferRequest, n: number) => Script;
+  offering: OfferingSpec;
+  url = "";
+  close: () => Promise<void> = async () => {};
+  readonly #ledger: InMemoryV2SettlementAdapter;
+  #inferCount = 0;
+
+  constructor(
+    ledger: InMemoryV2Ledger,
+    readonly options: SellerOptions = {},
+  ) {
+    this.#ledger = new InMemoryV2SettlementAdapter(ledger, this.signer);
+    this.script = options.script ?? (() => ({ deltas: say("Hello", " there") }));
+    this.offering = {
+      service_id: "qwen3-32b",
+      aliases: ["qwen"],
+      protocols: ["openai-chat"],
+      modality: "text",
+      verification_tier: "community",
+      context_length: 131_072,
+      max_output_tokens: 8_192,
+      pricing_nusd: PRICING,
+      tee_attestation_url: null,
+      ...options.offering,
+    };
+  }
+
+  get id(): string {
+    return this.signer.publicKeyHex;
+  }
+
+  get paidStroops(): bigint {
+    let paid = 0n;
+    for (const { voucher } of this.channels.values()) paid += voucher?.cumulativeAmountStroops ?? 0n;
+    return paid;
+  }
+
+  manifest(changes: Partial<SignedOfferingManifest> = {}): SignedOfferingManifest {
+    const direct = this.options.mode === "direct";
+    return signManifest(this.signer, {
+      manifest_version: 2,
+      seller_address: this.signer.stellarAddress,
+      seller_ed25519_pk: this.id,
+      settlement_chains: ["stellar-testnet"],
+      endpoint_mode: direct ? "direct" : "tunnel",
+      tunnel_id: direct ? null : tunnelIdFor(this.id),
+      endpoint_url: direct ? this.url : null,
+      offerings: [this.offering],
+      issued_at_unix: Math.floor(Date.now() / 1000),
+      ttl_sec: 300,
+      ...changes,
+    });
+  }
+
+  async start(): Promise<this> {
+    const { url, close } = await listen((req, res) => {
+      const op = req.url!.replace("/v1/", "");
+      this.#handle(op, req, res).then(
+        () => this.calls.push(`${op} 200`),
+        (err: unknown) => {
+          if (!(err instanceof Refusal)) {
+            res.destroy();
+            this.calls.push(`${op} ${String(err)}`);
+            return;
+          }
+          this.calls.push(`${op} ${err.status} ${err.code}`);
+          const error = {
+            code: err.code,
+            message: `Refused: ${err.code}`,
+            retryable: err.status === 429 || err.status >= 500,
+            ...err.details,
+          };
+          res.writeHead(err.status, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error }));
+        },
+      );
+    });
+    this.url = url;
+    this.close = close;
+    return this;
+  }
+
+  async #handle(op: string, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const body = await readText(req);
+    const header = (name: string): unknown => {
+      const value = req.headers[`x-starcast-${name}`];
+      return typeof value === "string" ? decodeHeaderJson(value) : undefined;
+    };
+    if (op === "infer") return this.#infer(body, header, res);
+    if (op === "voucher") {
+      const { voucher, topup } = JSON.parse(body) as { voucher?: SpendingAuthJson; topup?: TopUpAuthJson };
+      const id = voucher?.channel_id ?? topup!.channel_id;
+      const channel = this.channels.get(id);
+      if (!channel) throw new Refusal(404, "unknown_channel");
+      if (topup) await this.#topUp(channel, topup);
+      if (voucher) this.#acceptVoucher(channel, voucher);
+      const accepted = channel.voucher;
+      reply(res, {
+        type: "voucher_ack",
+        channel_id: id,
+        accepted_seq: (accepted?.seq ?? 0n).toString(),
+        accepted_amount_stroops: (accepted?.cumulativeAmountStroops ?? 0n).toString(),
+        reserved_stroops: channel.reserved.toString(),
+        unpaid_receipts: this.#unpaid(channel).length,
+        top_up_suggested: false,
+      });
+      return;
+    }
+    const auth = header("auth") as SignedRequestAuth;
+    const channel = this.channels.get(auth.channel_id);
+    if (!channel) throw new Refusal(404, "unknown_channel");
+    this.#checkAuth("close", auth, channel.buyerPk, body);
+    if (this.#unpaid(channel).length > 0) {
+      throw new Refusal(402, "voucher_required", { receipts: this.#unpaid(channel) });
+    }
+    const closed = channel.voucher ? await this.#ledger.closeChannel(channel.voucher) : null;
+    this.channels.delete(auth.channel_id);
+    reply(res, {
+      type: "close_ack",
+      channel_id: auth.channel_id,
+      status: closed ? "settled" : "cancelled",
+      spent_stroops: (channel.voucher?.cumulativeAmountStroops ?? 0n).toString(),
+      tx_hash: closed?.txHash ?? null,
+    });
+  }
+
+  #checkAuth(op: "infer" | "close", auth: SignedRequestAuth, buyerPk: string, body: string): void {
+    const hash = createHash("sha256").update(body).digest("hex");
+    if (auth.op !== op || auth.request_hash !== hash || !verifyRequestAuth(buyerPk, auth)) {
+      throw new Refusal(401, "invalid_auth");
+    }
+  }
+
+  async #infer(
+    body: string,
+    header: (name: string) => unknown,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    this.#inferCount += 1;
+    const request = JSON.parse(body) as CanonicalInferRequest;
+    const script = this.script(request, this.#inferCount);
+    if (script.refuse) {
+      throw new Refusal(script.refuse.status, script.refuse.code, script.refuse.details);
+    }
+    const auth = header("auth") as SignedRequestAuth;
+    const ceiling = nanodollarsToStroopsCeil(
+      turnCeilingNanodollars(Buffer.byteLength(body), request.max_output_tokens, this.offering.pricing_nusd),
+    );
+    let channel = this.channels.get(auth.channel_id);
+    if (!channel) {
+      const reserve = header("reserve") as ReserveAuthJson | undefined;
+      const minimum = this.options.minReserve ?? 100_000n;
+      if (!reserve) throw new Refusal(402, "reserve_required", { min_reserve_stroops: minimum.toString() });
+      const signed = reserveAuthFromJson(this.#ledger.domain, reserve);
+      const least = ceiling > minimum ? ceiling : minimum;
+      if (signed.maxAmountStroops < least) {
+        throw new Refusal(402, "reserve_rejected", {
+          reason: "below_minimum",
+          min_reserve_stroops: least.toString(),
+        });
+      }
+      const record = await this.#settle("reserve_rejected", () => this.#ledger.openChannel(signed));
+      channel = {
+        buyerPk: record.buyerPkHex,
+        reserved: record.reservedStroops,
+        cumulativeNusd: 0n,
+        receipts: [],
+        voucher: null,
+        requestIds: new Set(),
+      };
+      this.channels.set(auth.channel_id, channel);
+    }
+    this.#checkAuth("infer", auth, channel.buyerPk, body);
+    if (auth.request_id !== request.request_id) throw new Refusal(401, "invalid_auth");
+    if (auth.pricing_hash !== canonicalHashHex(this.offering.pricing_nusd)) {
+      throw new Refusal(409, "price_changed", { pricing_nusd: this.offering.pricing_nusd });
+    }
+    if (channel.requestIds.has(request.request_id)) throw new Refusal(409, "duplicate_request");
+    const topup = header("topup") as TopUpAuthJson | undefined;
+    if (topup) await this.#topUp(channel, topup);
+    const voucher = header("voucher") as SpendingAuthJson | undefined;
+    if (voucher) this.#acceptVoucher(channel, voucher);
+    const unpaid = this.#unpaid(channel);
+    if (unpaid.length > 0) throw new Refusal(402, "voucher_required", { receipts: unpaid });
+    const required = nanodollarsToStroopsCeil(channel.cumulativeNusd) + ceiling;
+    if (required > channel.reserved) {
+      throw new Refusal(402, "top_up_required", {
+        reserved_stroops: channel.reserved.toString(),
+        required_reserved_stroops: required.toString(),
+      });
+    }
+    channel.requestIds.add(request.request_id);
+    this.requests.push(request);
+    await this.#stream(request, body, auth, channel, script, res);
+  }
+
+  async #stream(
+    request: CanonicalInferRequest,
+    body: string,
+    auth: SignedRequestAuth,
+    channel: SellerChannel,
+    script: Script,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.flushHeaders();
+    const send = async (event: { type: string }) => {
+      const bytes = Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      const size = script.chunkBytes ?? bytes.length;
+      for (let at = 0; at < bytes.length; at += size) {
+        res.write(bytes.subarray(at, at + size));
+        if (script.chunkBytes) await sleep(0);
+      }
+    };
+    res.write(": keep-alive\n\n");
+    await script.hold;
+    const hasher = new ResponseHasher();
+    const deltas = script.deltas ?? [];
+    for (const [i, delta] of deltas.entries()) {
+      if (script.dropAfter === i) {
+        this.#bill(request, body, auth, channel, hasher, { ...script, usage: { output_tokens: i } }, "cancelled");
+        await sleep(20);
+        res.destroy();
+        return;
+      }
+      if (script.errorAfter === i) break;
+      if (script.pauseMs) await sleep(script.pauseMs);
+      hasher.add(delta);
+      await send(script.tamper ? script.tamper(delta) : delta);
+    }
+    if (script.errorAfter !== undefined) {
+      await send({
+        type: "error",
+        error: { code: "upstream_error", message: "The model failed", retryable: true },
+      } as { type: string });
+      res.end();
+      return;
+    }
+    const finish = script.finish ?? "stop";
+    const receipt = this.#bill(request, body, auth, channel, hasher, script, finish);
+    await send({ type: "usage", ...receipt.usage } as { type: string });
+    await send({ type: "done", finish_reason: finish } as { type: string });
+    await send({ type: "receipt", receipt: script.forge?.(receipt) ?? receipt } as { type: string });
+    res.end();
+  }
+
+  #bill(
+    request: CanonicalInferRequest,
+    body: string,
+    auth: SignedRequestAuth,
+    channel: SellerChannel,
+    hasher: ResponseHasher,
+    script: Script,
+    finish: FinishReason,
+  ): SignedReceipt {
+    const usage: Usage = { ...ZERO_USAGE, input_tokens: 10, output_tokens: 5, ...script.usage };
+    const turnNusd = turnNanodollars(usage, this.offering.pricing_nusd);
+    const total = channel.cumulativeNusd + turnNusd;
+    const receipt: ResponseReceipt = {
+      receipt_version: 1,
+      request_id: request.request_id,
+      channel_id: auth.channel_id,
+      seller_ed25519_pk: this.id,
+      service_id: request.service_id,
+      seq: String(channel.receipts.length + 1),
+      usage,
+      pricing_nusd: this.offering.pricing_nusd,
+      turn_nusd: turnNusd.toString(),
+      cumulative_nusd: total.toString(),
+      cumulative_amount_stroops: nanodollarsToStroopsCeil(total).toString(),
+      request_hash: createHash("sha256").update(body).digest("hex"),
+      response_hash: hasher.digestHex(),
+      finish_reason: finish,
+      issued_at_unix: Math.floor(Date.now() / 1000),
+    };
+    const signed = signReceipt(this.signer, script.bill ? script.bill(receipt) : receipt);
+    channel.cumulativeNusd = total;
+    channel.receipts.push(signed);
+    return signed;
+  }
+
+  #unpaid(channel: SellerChannel): SignedReceipt[] {
+    return channel.receipts.slice(Number(channel.voucher?.seq ?? 0n));
+  }
+
+  #acceptVoucher(channel: SellerChannel, json: SpendingAuthJson): void {
+    const voucher = spendingAuthFromJson(this.#ledger.domain, json);
+    const receipt = channel.receipts[Number(voucher.seq) - 1];
+    if (
+      !receipt ||
+      !verifySpendingAuth(channel.buyerPk, this.#ledger.domain, voucher) ||
+      voucher.cumulativeAmountStroops.toString() !== receipt.cumulative_amount_stroops ||
+      voucher.receiptHashHex !== receiptHashHex(receipt) ||
+      voucher.usageHashHex !== canonicalHashHex(receipt.usage)
+    ) {
+      throw new Refusal(402, "voucher_rejected");
+    }
+    if (voucher.seq > (channel.voucher?.seq ?? 0n)) channel.voucher = voucher;
+  }
+
+  async #topUp(channel: SellerChannel, json: TopUpAuthJson): Promise<void> {
+    const topUp = topUpAuthFromJson(this.#ledger.domain, json);
+    if (topUp.newReservedStroops <= channel.reserved) return;
+    const record = await this.#settle("top_up_rejected", () => this.#ledger.topUpChannel(topUp));
+    channel.reserved = record.reservedStroops;
+    this.topUps.push(record.reservedStroops);
+  }
+
+  async #settle<T>(code: string, send: () => Promise<{ value: T }>): Promise<T> {
+    try {
+      return (await send()).value;
+    } catch (err) {
+      if (err instanceof SettlementError) throw new Refusal(402, code, { reason: err.code });
+      throw err;
+    }
+  }
+}
+
+function reply(res: http.ServerResponse, body: unknown): void {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+/** A directory that lists sellers and passes requests on to those behind a tunnel. */
+export class MockDirectory {
+  readonly sellers: MockSeller[] = [];
+  /** Changes an entry on its way to the buyer, as a dishonest directory would. */
+  tamper: (entry: Record<string, unknown>) => Record<string, unknown> = (entry) => entry;
+  queries: string[] = [];
+  isDown = false;
+  url = "";
+  close: () => Promise<void> = async () => {};
+
+  async start(): Promise<this> {
+    const { url, close } = await listen((req, res) => void this.#handle(req, res));
+    this.url = url;
+    this.close = close;
+    return this;
+  }
+
+  async #handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const url = new URL(req.url!, "http://directory");
+    if (this.isDown) {
+      res.writeHead(500).end();
+      return;
+    }
+    if (url.pathname === "/v1/offerings") {
+      this.queries.push(url.search);
+      const model = url.searchParams.get("model")?.toLowerCase();
+      const offerings = this.sellers
+        .filter(({ offering }) => !model || [offering.service_id, ...offering.aliases].some((id) => id.toLowerCase() === model))
+        .map((seller) =>
+          this.tamper({
+            seller_id: seller.id,
+            offering: seller.offering,
+            quality_score: seller.options.quality ?? null,
+            ttft_ms: seller.options.ttftMs ?? null,
+            tokens_per_sec: seller.options.tokensPerSec ?? null,
+            last_probe_at_unix: null,
+            manifest: seller.manifest(),
+          }),
+        );
+      reply(res, { generated_at_unix: Math.floor(Date.now() / 1000), offerings });
+      return;
+    }
+    const [, id, op] = /^\/v1\/route\/([0-9a-f]{64})\/(\w+)$/.exec(url.pathname) ?? [];
+    const seller = this.sellers.find((s) => s.id === id);
+    if (!seller) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "seller_not_found", message: "No such seller", retryable: false } }));
+      return;
+    }
+    const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers: req.headers }, (from) => {
+      res.writeHead(from.statusCode!, from.headers);
+      from.on("error", () => res.destroy());
+      from.pipe(res);
+    });
+    passed.on("error", () => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.writeHead(503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "seller_offline", message: "The seller is offline", retryable: true } }));
+    });
+    res.on("close", () => passed.destroy());
+    req.pipe(passed);
+  }
+}
+
+/** One buyer with a deposit, one directory and any number of sellers, on one ledger. */
+export class Market {
+  readonly ledger = new InMemoryV2Ledger({
+    domain: createWireDomain(
+      "Test SDF Network ; September 2015",
+      "CDNXN6XYTAI4HCBGFPIP26IGDESYDWHJ4UUKXZTO6XMZFHZS7FBMNWLN",
+    ),
+  });
+  readonly directory = new MockDirectory();
+  readonly buyer = new InMemoryV2SettlementAdapter(this.ledger, Ed25519Signer.random());
+  readonly logs: string[] = [];
+
+  static async open(
+    deposit = 100_000_000n,
+    sellers: SellerOptions[] = [{}],
+  ): Promise<Market & { sellers: MockSeller[] }> {
+    const market = new Market();
+    await market.directory.start();
+    if (deposit > 0n) await market.buyer.deposit(deposit);
+    for (const options of sellers) {
+      market.directory.sellers.push(await new MockSeller(market.ledger, options).start());
+    }
+    return Object.assign(market, { sellers: market.directory.sellers });
+  }
+
+  buyerChannels(options: Partial<BuyerChannelsOptions> = {}): BuyerChannels {
+    return new BuyerChannels({ settlement: this.buyer, log: (line) => this.logs.push(line), ...options });
+  }
+
+  router(options: Partial<V2RouterOptions> = {}): V2Router {
+    return new V2Router({
+      discovery: new DirectoryDiscoveryAdapter(this.directory.url, { allowLocalEndpoints: true }),
+      channels: options.channels ?? this.buyerChannels(),
+      chain: "stellar-testnet",
+      log: (line) => this.logs.push(line),
+      ...options,
+    });
+  }
+
+  async close(): Promise<void> {
+    await Promise.all([this.directory.close(), ...this.directory.sellers.map((seller) => seller.close())]);
+  }
+}

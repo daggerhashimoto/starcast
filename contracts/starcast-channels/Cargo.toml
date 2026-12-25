@@ -1,0 +1,18 @@
+[package]
+name = "starcast-channels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Starcast v2 payment channels: buyer-signed reserves, top-ups and cumulative vouchers settled against starcast-deposits"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+starcast-wire = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+starcast-deposits = { path = "../starcast-deposits" }
+ed25519-dalek = "2.2.0"

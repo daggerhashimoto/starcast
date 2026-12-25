@@ -1,0 +1,371 @@
+/**
+ * Answers buyers. It has the same shape as a buyer's `SellerTransport`, so the tunnel, the direct
+ * HTTP server and tests all call it the same way.
+ */
+
+import {
+  AUTH_HEADER,
+  type CanonicalInferRequest,
+  type FinishReason,
+  MAX_CLOCK_SKEW_SEC,
+  MAX_REQUEST_AGE_SEC,
+  NDJSON_CONTENT_TYPE,
+  type OfferingSpec,
+  RESERVE_HEADER,
+  ResponseHasher,
+  SSE_CONTENT_TYPE,
+  type SellerOp,
+  type SellerRequest,
+  type SellerResponse,
+  type SellerTransport,
+  type SignedRequestAuth,
+  type StreamEvent,
+  TOP_UP_HEADER,
+  type Usage,
+  VOUCHER_HEADER,
+  ValidationError,
+  WrongDomainError,
+  ZERO_USAGE,
+  decodeHeaderJson,
+  formatStreamEvent,
+  parseJsonBody,
+  pricingHashHex,
+  readHex,
+  readInferRequest,
+  readPluginEvent,
+  readRecord,
+  readRequestAuth,
+  reserveAuthFromJson,
+  sha256Hex,
+  spendingAuthFromJson,
+  topUpAuthFromJson,
+  turnCeilingNanodollars,
+  verifyRequestAuth,
+  type WireDomain,
+} from "@starcast/protocol";
+import { type Channel, type ChannelBook, type Turn, badAuth } from "./channel_book.js";
+import { PluginError, type SellerPlugin } from "./plugin.js";
+import { SellerError } from "./seller_error.js";
+
+export interface ServedOffering {
+  offering: OfferingSpec;
+  plugin: SellerPlugin;
+}
+
+export interface SellerHandlerOptions {
+  book: ChannelBook;
+  domain: WireDomain;
+  /** What is on sale right now, by `service_id`. */
+  offerings: () => ReadonlyMap<string, ServedOffering>;
+  keepAliveMs: number;
+  now: () => number;
+  log: (message: string) => void;
+}
+
+export class SellerHandler implements SellerTransport {
+  /** Turns that are still being served, so that a stopping node can wait for them. */
+  readonly #running = new Set<Promise<void>>();
+  readonly #stop = new AbortController();
+  #accepting = true;
+
+  constructor(private readonly options: SellerHandlerOptions) {}
+
+  async request(op: SellerOp, request: SellerRequest): Promise<SellerResponse> {
+    try {
+      if (op === "infer") return await this.#infer(request);
+      return jsonResponse(200, op === "voucher" ? await this.#voucher(request) : await this.#close(request));
+    } catch (err) {
+      const error = this.#toSellerError(err);
+      return jsonResponse(error.status, error.toBody());
+    }
+  }
+
+  /** Refuses new turns, lets running ones finish for `drainMs`, and then cancels them. */
+  async drain(drainMs: number): Promise<void> {
+    this.#accepting = false;
+    const timer = setTimeout(() => this.#stop.abort(), drainMs);
+    await Promise.all(this.#running);
+    clearTimeout(timer);
+  }
+
+  #toSellerError(err: unknown): SellerError {
+    if (err instanceof SellerError) return err;
+    if (err instanceof WrongDomainError) return new SellerError("wrong_domain", err.message);
+    if (err instanceof ValidationError) return new SellerError("invalid_request", err.message);
+    this.options.log(`Internal error: ${err instanceof Error ? err.stack : String(err)}`);
+    return new SellerError("internal_error", "The seller hit an internal error");
+  }
+
+  // --- infer ---------------------------------------------------------------
+
+  async #infer(request: SellerRequest): Promise<SellerResponse> {
+    if (!this.#accepting) throw new SellerError("overloaded", "This seller is shutting down");
+    const { book, domain } = this.options;
+    const { headers, body } = request;
+    const auth = this.#readAuth(request, "infer");
+    const inferRequest = readInferRequest(parseJsonBody(body));
+    if (inferRequest.request_id !== auth.request_id) throw badAuth("The signature is for another request_id");
+
+    const served = this.options.offerings().get(inferRequest.service_id);
+    if (!served) throw new SellerError("unknown_service", `This seller does not serve ${inferRequest.service_id}`);
+    const { offering } = served;
+    if (auth.pricing_hash !== pricingHashHex(offering.pricing_nusd)) {
+      throw new SellerError("price_changed", "The buyer agreed to other prices than the current ones", {
+        pricing_nusd: offering.pricing_nusd,
+      });
+    }
+    if (inferRequest.max_output_tokens > offering.max_output_tokens) {
+      throw new ValidationError(`max_output_tokens must be at most ${offering.max_output_tokens}`);
+    }
+
+    const bodyBytes = Buffer.byteLength(body);
+    const maxOutputTokens = inferRequest.max_output_tokens;
+    const ceilingNusd = turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd);
+    const channel = book.find(auth.channel_id) ?? (await this.#open(headers, auth, ceilingNusd));
+    if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
+    const topUp = headers[TOP_UP_HEADER];
+    if (topUp) await this.#topUp(channel, decodeHeaderJson(topUp, TOP_UP_HEADER), domain);
+    const voucher = headers[VOUCHER_HEADER];
+    if (voucher) await this.#acceptVoucher(channel, decodeHeaderJson(voucher, VOUCHER_HEADER), domain);
+
+    const turn: Turn = {
+      requestId: inferRequest.request_id,
+      requestHash: auth.request_hash,
+      serviceId: inferRequest.service_id,
+      bodyBytes,
+      maxOutputTokens,
+      pricing: offering.pricing_nusd,
+      ceilingNusd,
+      cancel: new AbortController(),
+    };
+    await book.beginTurn(channel, turn);
+
+    const contentType = headers.accept?.includes(NDJSON_CONTENT_TYPE) ? NDJSON_CONTENT_TYPE : SSE_CONTENT_TYPE;
+    const reply = new TextQueue();
+    const signal = AbortSignal.any([
+      this.#stop.signal,
+      turn.cancel.signal,
+      ...(request.signal ? [request.signal] : []),
+    ]);
+    const running = this.#serve(channel, turn, served.plugin, inferRequest, signal, (event) =>
+      reply.push(formatStreamEvent(event, contentType)),
+    );
+    const keepAlive = setInterval(
+      () => reply.push(contentType === SSE_CONTENT_TYPE ? ": keep-alive\n\n" : "\n"),
+      this.options.keepAliveMs,
+    );
+    const finished = running
+      .catch((err: unknown) => this.#toSellerError(err))
+      .then(() => {
+        clearInterval(keepAlive);
+        reply.end();
+        this.#running.delete(finished);
+      });
+    this.#running.add(finished);
+    return { status: 200, headers: { "content-type": contentType }, body: reply };
+  }
+
+  #open(headers: Record<string, string>, auth: SignedRequestAuth, ceilingNusd: bigint): Promise<Channel> {
+    const { book, domain } = this.options;
+    if (book.closedAck(auth.channel_id)) {
+      throw new SellerError("channel_closed", "This channel is closed; open a new one");
+    }
+    const header = headers[RESERVE_HEADER];
+    if (!header) {
+      throw new SellerError("reserve_required", "Send a signed reserve to open this channel", {
+        min_reserve_stroops: book.minReserveStroops.toString(),
+      });
+    }
+    const reserve = reserveAuthFromJson(domain, decodeHeaderJson(header, RESERVE_HEADER));
+    if (reserve.channelIdHex !== auth.channel_id) throw new ValidationError("The reserve is for another channel");
+    return book.open(reserve, auth, ceilingNusd);
+  }
+
+  /** Runs one turn to its end, also when the buyer is gone, so that it is always billed or dropped. */
+  async #serve(
+    channel: Channel,
+    turn: Turn,
+    plugin: SellerPlugin,
+    request: CanonicalInferRequest,
+    signal: AbortSignal,
+    send: (event: StreamEvent) => void,
+  ): Promise<void> {
+    const { book, log } = this.options;
+    const hasher = new ResponseHasher();
+    let usage: Usage | null = null;
+    let finishReason: FinishReason | null = null;
+    try {
+      for await (const raw of untilAborted((abort) => plugin.infer(request, abort), signal)) {
+        // Buyers hash what they can read, so nothing else may be hashed or sent.
+        const event = readPluginEvent(raw);
+        if (event.type === "delta") hasher.add(event);
+        if (event.type === "usage") {
+          const { type: _type, ...counts } = event;
+          usage = counts;
+        }
+        if (event.type === "done") {
+          if (event.finish_reason === "error") throw new PluginError("The model server failed", true);
+          finishReason = event.finish_reason;
+        }
+        send(event);
+        if (finishReason) break;
+      }
+      if (!finishReason) throw new PluginError("The model server broke off the reply", true);
+    } catch (err) {
+      if (!signal.aborted) {
+        book.dropTurn(channel, turn.requestId);
+        if (!(err instanceof PluginError)) this.#toSellerError(err);
+        const error =
+          err instanceof PluginError
+            ? { code: "upstream_error", message: err.message, retryable: err.retryable }
+            : { code: "internal_error", message: "The seller hit an internal error", retryable: true };
+        send({ type: "error", error });
+        return;
+      }
+      finishReason ??= "cancelled";
+    }
+
+    if (!usage) log(`${plugin.name} reported no token counts for ${turn.requestId}, so it is not billed`);
+    const receipt = await book.finishTurn(channel, turn, {
+      usage: usage ?? ZERO_USAGE,
+      finishReason,
+      responseHash: hasher.digestHex(),
+    });
+    if (receipt) send({ type: "receipt", receipt });
+  }
+
+  // --- voucher and close ---------------------------------------------------
+
+  async #voucher(request: SellerRequest): Promise<unknown> {
+    const { book, domain } = this.options;
+    const raw = readRecord(parseJsonBody(request.body), "body");
+    const payments = [raw.topup, raw.voucher].filter((payment) => payment !== undefined);
+    if (payments.length === 0) throw new ValidationError("Send a voucher, a topup, or both");
+    const [id, other = id] = payments.map((payment) =>
+      readHex(readRecord(payment, "payment").channel_id, "channel_id", 32),
+    );
+    if (id !== other) throw new ValidationError("The voucher and the topup are for different channels");
+
+    const channel = book.require(id!);
+    if (raw.topup !== undefined) await this.#topUp(channel, raw.topup, domain);
+    if (raw.voucher !== undefined) await this.#acceptVoucher(channel, raw.voucher, domain);
+    return book.ack(channel);
+  }
+
+  async #close(request: SellerRequest): Promise<unknown> {
+    const { book } = this.options;
+    const auth = this.#readAuth(request, "close");
+    const { channel_id: id } = readRecord(parseJsonBody(request.body), "body");
+    if (id !== auth.channel_id) throw badAuth("The signature is for another channel");
+    const closed = book.closedAck(auth.channel_id);
+    if (closed) return closed;
+    const channel = book.require(auth.channel_id);
+    if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
+    return book.closeForBuyer(channel);
+  }
+
+  async #topUp(channel: Channel, value: unknown, domain: WireDomain): Promise<void> {
+    const topUp = topUpAuthFromJson(domain, value);
+    if (topUp.channelIdHex !== channel.state.channelIdHex) {
+      throw new ValidationError("The topup is for another channel");
+    }
+    await this.options.book.topUp(channel, topUp);
+  }
+
+  async #acceptVoucher(channel: Channel, value: unknown, domain: WireDomain): Promise<void> {
+    const voucher = spendingAuthFromJson(domain, value);
+    if (voucher.channelIdHex !== channel.state.channelIdHex) {
+      throw new ValidationError("The voucher is for another channel");
+    }
+    await this.options.book.acceptVoucher(channel, voucher);
+  }
+
+  /** Checks everything about the signed header but the signature, which needs the channel's key. */
+  #readAuth(request: SellerRequest, op: SignedRequestAuth["op"]): SignedRequestAuth {
+    const header = request.headers[AUTH_HEADER];
+    if (!header) throw badAuth(`The ${AUTH_HEADER} header is missing`);
+    let auth: SignedRequestAuth;
+    try {
+      auth = readRequestAuth(decodeHeaderJson(header, AUTH_HEADER));
+    } catch (err) {
+      throw badAuth(err instanceof Error ? err.message : undefined);
+    }
+    const age = this.options.now() / 1000 - auth.issued_at_unix;
+    if (auth.op !== op) throw badAuth("The signature is for another operation");
+    if (age > MAX_REQUEST_AGE_SEC || age < -MAX_CLOCK_SKEW_SEC) {
+      throw badAuth("The signature is too old, or the buyer's clock is wrong");
+    }
+    if (auth.request_hash !== sha256Hex(request.body)) throw badAuth("The signature is for another body");
+    return auth;
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function jsonResponse(status: number, body: unknown): SellerResponse {
+  const reply = new TextQueue();
+  reply.push(JSON.stringify(body));
+  reply.end();
+  return { status, headers: { "content-type": "application/json" }, body: reply };
+}
+
+/** Text on its way to one reader. A reply's length is bounded by the tokens the buyer asked for. */
+class TextQueue implements AsyncIterable<string> {
+  #chunks: string[] = [];
+  #ended = false;
+  #wake: () => void = () => {};
+
+  push(text: string): void {
+    this.#chunks.push(text);
+    this.#wake();
+  }
+
+  end(): void {
+    this.#ended = true;
+    this.#wake();
+  }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<string> {
+    for (;;) {
+      if (this.#chunks.length > 0) {
+        const text = this.#chunks.join("");
+        this.#chunks = [];
+        yield text;
+      } else if (this.#ended) {
+        return;
+      } else {
+        await new Promise<void>((resolve) => {
+          this.#wake = resolve;
+        });
+      }
+    }
+  }
+}
+
+/** Stops at once when `signal` aborts, even if the source does not listen to it. */
+async function* untilAborted<T>(
+  start: (signal: AbortSignal) => AsyncIterable<T>,
+  signal: AbortSignal,
+): AsyncGenerator<T> {
+  signal.throwIfAborted();
+  const stop = new AbortController();
+  const aborted = new Promise<never>((_, reject) => {
+    stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true });
+  });
+  aborted.catch(() => {});
+  const abort = () => stop.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  const iterator = start(stop.signal)[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = await Promise.race([iterator.next(), aborted]);
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    signal.removeEventListener("abort", abort);
+    // Also frees the model server when a reply ends early for any other reason.
+    stop.abort();
+    Promise.resolve(iterator.return?.()).catch(() => {});
+  }
+}

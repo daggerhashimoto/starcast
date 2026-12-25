@@ -15,5 +15,5 @@
     "sourceMap": false
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/test_cli.ts"]
+  "exclude": ["src/test_cli.ts", "src/v2_tests"]
 }

@@ -1,0 +1,332 @@
+/**
+ * Carries buyer requests over the WebSocket that each seller opened to this directory, so sellers
+ * behind NAT need no open port. It passes bytes on and never reads prompts or replies.
+ */
+
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import {
+  type DirectoryFrame,
+  MAX_CLOCK_SKEW_SEC,
+  MAX_DIRECTORY_FRAME_BYTES,
+  MAX_NODE_FRAME_BYTES,
+  type NodeFrame,
+  type SellerOp,
+  type SellerRequest,
+  type SellerResponse,
+  type SellerTransport,
+  TUNNEL_CLOSE,
+  parseNodeFrame,
+  tunnelIdFor,
+  verifyHello,
+} from "@starcast/protocol";
+import { type RawData, WebSocket, WebSocketServer } from "ws";
+
+export type TunnelErrorCode =
+  | "body_too_large"
+  | "seller_offline"
+  | "seller_timeout"
+  | "too_many_streams"
+  | "tunnel_error";
+
+export class TunnelError extends Error {
+  constructor(
+    readonly code: TunnelErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "TunnelError";
+  }
+}
+
+export interface TunnelBrokerOptions {
+  /**
+   * Names (`host` or `host:port`) that this directory is reached by. A node signs the name it
+   * dialled, so a hostile directory cannot pass a node's login on to this one.
+   */
+  audiences: () => readonly string[];
+  now: () => number;
+  maxStreamsPerSeller?: number;
+  pingIntervalMs?: number;
+  helloTimeoutMs?: number;
+  /** Opening a channel on the ledger happens before the head, so this is generous. */
+  headTimeoutMs?: number;
+  /** Nodes send a keep-alive every 15 seconds. */
+  idleTimeoutMs?: number;
+}
+
+/** Unread reply text held for one slow buyer. */
+const MAX_BUFFERED_CHARS = 8 * 1024 * 1024;
+
+/** One reply on its way: first the head, then text that waits here until the buyer reads it. */
+class ReplyStream {
+  readonly head: Promise<{ status: number; headers: Record<string, string> }>;
+  #settleHead!: {
+    resolve: (head: { status: number; headers: Record<string, string> }) => void;
+    reject: (err: Error) => void;
+  };
+  #chunks: string[] = [];
+  #buffered = 0;
+  #ended = false;
+  #error: Error | null = null;
+  #wake: (() => void) | null = null;
+  #timer: NodeJS.Timeout;
+
+  constructor(
+    headTimeoutMs: number,
+    private readonly idleTimeoutMs: number,
+    /** Called once, when no more frames are wanted. `finished` tells if the seller had ended it. */
+    private readonly onDone: (finished: boolean) => void,
+  ) {
+    this.head = new Promise((resolve, reject) => {
+      this.#settleHead = { resolve, reject };
+    });
+    this.head.catch(() => {});
+    this.#timer = this.#startTimer(headTimeoutMs);
+  }
+
+  #startTimer(ms: number): NodeJS.Timeout {
+    return setTimeout(
+      () => this.fail(new TunnelError("seller_timeout", "The seller stopped answering")),
+      ms,
+    );
+  }
+
+  #restartTimer(): void {
+    clearTimeout(this.#timer);
+    this.#timer = this.#startTimer(this.idleTimeoutMs);
+  }
+
+  receive(frame: Exclude<NodeFrame, { type: "hello" }>): void {
+    if (this.#ended) return;
+    switch (frame.type) {
+      case "response_head":
+        this.#restartTimer();
+        this.#settleHead.resolve({ status: frame.status, headers: frame.headers });
+        return;
+      case "response_chunk":
+        this.#restartTimer();
+        this.#buffered += frame.data.length;
+        if (this.#buffered > MAX_BUFFERED_CHARS) {
+          this.fail(new TunnelError("tunnel_error", "The buyer reads too slowly"));
+          return;
+        }
+        this.#chunks.push(frame.data);
+        this.#wake?.();
+        return;
+      case "response_end":
+        this.#finish(null, true);
+        return;
+      case "response_error":
+        this.#finish(new TunnelError("tunnel_error", "The seller broke off the reply"), true);
+        return;
+    }
+  }
+
+  fail(error: Error): void {
+    this.#finish(error, false);
+  }
+
+  #finish(error: Error | null, bySeller: boolean): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    this.#error = error;
+    clearTimeout(this.#timer);
+    this.#settleHead.reject(error ?? new TunnelError("tunnel_error", "The seller sent no reply"));
+    this.#wake?.();
+    this.onDone(bySeller);
+  }
+
+  async *body(): AsyncGenerator<string> {
+    try {
+      for (;;) {
+        const chunk = this.#chunks.shift();
+        if (chunk !== undefined) {
+          this.#buffered -= chunk.length;
+          yield chunk;
+        } else if (this.#error) {
+          throw this.#error;
+        } else if (this.#ended) {
+          return;
+        } else {
+          await new Promise<void>((resolve) => {
+            this.#wake = resolve;
+          });
+          this.#wake = null;
+        }
+      }
+    } finally {
+      this.fail(new TunnelError("tunnel_error", "The buyer went away"));
+    }
+  }
+}
+
+class SellerTunnel {
+  readonly streams = new Map<number, ReplyStream>();
+  #nextId = 1;
+
+  constructor(readonly socket: WebSocket) {}
+
+  send(frame: DirectoryFrame): void {
+    this.socket.send(encodeFrame(frame));
+  }
+
+  nextId(): number {
+    return this.#nextId++;
+  }
+
+  close(error: TunnelError): void {
+    for (const stream of [...this.streams.values()]) stream.fail(error);
+  }
+}
+
+export class TunnelBroker {
+  readonly #server = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_NODE_FRAME_BYTES,
+    perMessageDeflate: false,
+  });
+  readonly #tunnels = new Map<string, SellerTunnel>();
+  readonly #options: Required<TunnelBrokerOptions>;
+
+  constructor(options: TunnelBrokerOptions) {
+    this.#options = {
+      maxStreamsPerSeller: 64,
+      pingIntervalMs: 25_000,
+      helloTimeoutMs: 10_000,
+      headTimeoutMs: 100_000,
+      idleTimeoutMs: 60_000,
+      ...options,
+    };
+  }
+
+  get onlineCount(): number {
+    return this.#tunnels.size;
+  }
+
+  isOnline(sellerId: string): boolean {
+    return this.#tunnels.has(sellerId);
+  }
+
+  transportFor(sellerId: string): SellerTransport {
+    return { request: (op, request) => this.request(sellerId, op, request) };
+  }
+
+  async request(sellerId: string, op: SellerOp, request: SellerRequest): Promise<SellerResponse> {
+    const tunnel = this.#tunnels.get(sellerId);
+    if (!tunnel) throw new TunnelError("seller_offline", "The seller is not connected");
+    if (tunnel.streams.size >= this.#options.maxStreamsPerSeller) {
+      throw new TunnelError("too_many_streams", "The seller has too many open requests");
+    }
+    request.signal?.throwIfAborted();
+
+    const id = tunnel.nextId();
+    const frame = encodeFrame({ type: "request", id, op, headers: request.headers, body: request.body });
+    const abort = () => stream.fail(new TunnelError("tunnel_error", "The buyer went away"));
+    const stream = new ReplyStream(
+      this.#options.headTimeoutMs,
+      this.#options.idleTimeoutMs,
+      (finished) => {
+        request.signal?.removeEventListener("abort", abort);
+        tunnel.streams.delete(id);
+        if (!finished && tunnel.socket.readyState === WebSocket.OPEN) tunnel.send({ type: "cancel", id });
+      },
+    );
+    tunnel.streams.set(id, stream);
+    request.signal?.addEventListener("abort", abort, { once: true });
+    tunnel.socket.send(frame);
+    const head = await stream.head;
+    return { ...head, body: stream.body() };
+  }
+
+  handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    this.#server.handleUpgrade(request, socket, head, (ws) => this.#greet(ws));
+  }
+
+  #greet(socket: WebSocket): void {
+    const nonce = randomBytes(32).toString("hex");
+    const reject = (code: number, reason: string) => socket.close(code, reason);
+    const timer = setTimeout(
+      () => reject(TUNNEL_CLOSE.UNAUTHORIZED, "No hello in time"),
+      this.#options.helloTimeoutMs,
+    );
+    socket.on("error", () => socket.terminate());
+    socket.once("close", () => clearTimeout(timer));
+    socket.once("message", (data) => {
+      clearTimeout(timer);
+      try {
+        const hello = parseNodeFrame(rawText(data));
+        if (hello.type !== "hello") throw new Error("Expected hello");
+        const age = Math.abs(this.#options.now() / 1000 - hello.issued_at_unix);
+        if (hello.nonce !== nonce) throw new Error("Wrong nonce");
+        if (!this.#options.audiences().includes(hello.audience)) throw new Error("Wrong audience");
+        if (age > MAX_CLOCK_SKEW_SEC) throw new Error("Check the clock");
+        if (!verifyHello(hello)) throw new Error("Bad signature");
+        this.#accept(hello.seller_ed25519_pk, socket);
+      } catch (err) {
+        reject(TUNNEL_CLOSE.UNAUTHORIZED, err instanceof Error ? err.message.slice(0, 100) : "Refused");
+      }
+    });
+    socket.send(JSON.stringify({ type: "challenge", nonce } satisfies DirectoryFrame));
+  }
+
+  #accept(sellerId: string, socket: WebSocket): void {
+    const tunnel = new SellerTunnel(socket);
+    const previous = this.#tunnels.get(sellerId);
+    this.#tunnels.set(sellerId, tunnel);
+    previous?.socket.close(TUNNEL_CLOSE.REPLACED, "This seller connected from somewhere else");
+    previous?.close(new TunnelError("tunnel_error", "The seller reconnected"));
+
+    let alive = true;
+    const ping = setInterval(() => {
+      if (!alive) {
+        socket.terminate();
+        return;
+      }
+      alive = false;
+      socket.ping();
+    }, this.#options.pingIntervalMs);
+    socket.on("pong", () => {
+      alive = true;
+    });
+    socket.on("message", (data) => {
+      try {
+        const frame = parseNodeFrame(rawText(data));
+        if (frame.type === "hello") throw new Error("Unexpected hello");
+        // A frame for an unknown stream belongs to one that was just cancelled.
+        tunnel.streams.get(frame.id)?.receive(frame);
+      } catch {
+        socket.close(TUNNEL_CLOSE.PROTOCOL_ERROR, "Bad frame");
+      }
+    });
+    socket.once("close", () => {
+      clearInterval(ping);
+      if (this.#tunnels.get(sellerId) === tunnel) this.#tunnels.delete(sellerId);
+      tunnel.close(new TunnelError("tunnel_error", "The seller's connection dropped"));
+    });
+    tunnel.send({
+      type: "welcome",
+      tunnel_id: tunnelIdFor(sellerId),
+      max_streams: this.#options.maxStreamsPerSeller,
+      ping_interval_ms: this.#options.pingIntervalMs,
+    });
+  }
+
+  close(): void {
+    for (const socket of this.#server.clients) socket.terminate();
+    this.#server.close();
+  }
+}
+
+function encodeFrame(frame: DirectoryFrame): string {
+  const text = JSON.stringify(frame);
+  if (Buffer.byteLength(text) > MAX_DIRECTORY_FRAME_BYTES) {
+    throw new TunnelError("body_too_large", "The request is too large for the seller's tunnel");
+  }
+  return text;
+}
+
+function rawText(data: RawData): string {
+  return (Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as Buffer)).toString("utf8");
+}

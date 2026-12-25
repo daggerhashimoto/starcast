@@ -1,0 +1,41 @@
+{
+  "name": "@starcast/directory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Signed directory of Starcast sellers with a tunnel broker for sellers behind NAT and a secret-shopper prober",
+  "type": "module",
+  "bin": {
+    "starcast-directory": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/.test"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test 'dist/.test/test/*.test.js'",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@starcast/protocol": "file:../starcast-protocol",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "~5.8.3"
+  }
+}
