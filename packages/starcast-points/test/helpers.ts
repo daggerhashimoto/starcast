@@ -5,18 +5,20 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { Address, Keypair, ScInt, StrKey, nativeToScVal, xdr } from "@stellar/stellar-sdk";
+import { Address, Keypair, Networks, ScInt, StrKey, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import {
   type AuditOptions,
+  type HorizonOptions,
+  HorizonTransferGraphSource,
   type SellerQualitySample,
   type SettledChannelEvent,
+  type TransferGraphSource,
   type UsdcTransfer,
   auditEpoch,
   collectTransferGraph,
   epochById,
   MemoryTransferGraphSource,
   scoreEpoch,
-  summarizeQuality,
 } from "../src/index.js";
 
 export const EPOCH = epochById("2026-W52");
@@ -66,12 +68,18 @@ export const transfer = (from: string, to: string, extra: Partial<UsdcTransfer> 
   amountStroops: 5n * USD,
   timestampUnix: NOON,
   txHash: hash(`transfer ${from} ${to}`),
+  operationId: "1",
+  changeIndex: 0,
   ...extra,
 });
 
 export const sample = (seller: string, extra: Partial<SellerQualitySample> = {}): SellerQualitySample => ({
   seller,
+  serviceId: "qwen3",
   timestampUnix: NOON,
+  status: "listed",
+  probesTotal: null,
+  probesPassed: null,
   qualityScore: 1,
   passRate: 1,
   uptimeRatio: null,
@@ -84,7 +92,7 @@ export const buyers = (count: number) => Array.from({ length: count }, (_, i) =>
 
 export const AUDIT_OPTIONS: AuditOptions = {
   exchangeAllowlist: new Set(),
-  depositsContract: DEPOSITS,
+  depositsContracts: [DEPOSITS],
   treasury: TREASURY,
 };
 
@@ -94,13 +102,15 @@ export async function evaluate(input: {
   transfers?: UsdcTransfer[];
   samples?: SellerQualitySample[];
   options?: Partial<AuditOptions>;
+  /** Instead of reading `transfers` from memory. */
+  source?: TransferGraphSource;
 }) {
   const options = { ...AUDIT_OPTIONS, ...input.options };
-  const quality = summarizeQuality(input.samples ?? []);
-  const source = new MemoryTransferGraphSource(input.transfers ?? []);
+  const samples = input.samples ?? [];
+  const source = input.source ?? new MemoryTransferGraphSource(input.transfers ?? []);
   const graph = await collectTransferGraph(source, EPOCH, input.events, options);
-  const audit = auditEpoch({ epoch: EPOCH, events: input.events, graph, quality, options });
-  const scores = scoreEpoch({ events: input.events, audit: audit.report, quality });
+  const audit = auditEpoch({ epoch: EPOCH, events: input.events, graph, samples, options });
+  const scores = scoreEpoch({ events: input.events, audit: audit.report });
   const find = <T extends { address: string }>(list: T[], address: string) => {
     const score = list.find((entry) => entry.address === address);
     if (!score) throw new Error(`No score for ${address}`);
@@ -151,6 +161,61 @@ export async function serve(
 }
 
 // ---------------------------------------------------------------------------
+// A Horizon
+// ---------------------------------------------------------------------------
+
+export const USDC_ISSUER = wallet("circle");
+
+export interface MockHorizon {
+  /** Each is listed for both of its ends. */
+  transfers: UsdcTransfer[];
+  /** Accounts whose list of payments never ends. */
+  busy?: string[];
+  /** Accounts that it answers 404 for. */
+  unknown?: string[];
+  networkPassphrase?: string;
+  latestCloseUnix?: number;
+  /** Paths, in order. */
+  calls?: string[];
+}
+
+/** Answers `/` and `/accounts/:id/payments` as Horizon does. */
+export async function serveHorizon(t: TestContext, horizon: MockHorizon): Promise<string> {
+  const payment = (from: string, to: string, amount: bigint, id: string, txHash: string, unix: number) => ({
+    ...{ id, paging_token: id, type: "payment", transaction_successful: true, transaction_hash: txHash },
+    created_at: new Date(unix * 1_000).toISOString(),
+    ...{ from, to, asset_code: "USDC", asset_issuer: USDC_ISSUER },
+    amount: `${amount / USD}.${String(amount % USD).padStart(7, "0")}`,
+  });
+  return serve(t, (request) => {
+    horizon.calls?.push(request.url!);
+    if (request.url === "/") {
+      const closedAt = new Date((horizon.latestCloseUnix ?? EPOCH.endUnix + 3_600) * 1_000);
+      return {
+        body: {
+          network_passphrase: horizon.networkPassphrase ?? Networks.TESTNET,
+          history_latest_ledger_closed_at: closedAt.toISOString().replace(".000", ""),
+        },
+      };
+    }
+    const account = request.url!.split("/")[2]!;
+    if (horizon.unknown?.includes(account)) return { status: 404 };
+    const records = horizon.busy?.includes(account)
+      ? Array.from({ length: 200 }, (_, i) => payment(account, wallet("customer"), 1n, String(i), hash(`busy ${i}`), NOON))
+      : horizon.transfers
+          .filter(({ from, to }) => from === account || to === account)
+          .map((t) => payment(t.from, t.to, t.amountStroops, t.operationId, t.txHash, t.timestampUnix));
+    return { body: { _embedded: { records } } };
+  });
+}
+
+export const horizonSource = (horizonUrl: string, extra: Partial<HorizonOptions> = {}) =>
+  new HorizonTransferGraphSource({
+    ...{ horizonUrl, usdc: { code: "USDC", issuer: USDC_ISSUER }, retryDelayMs: 1, attempts: 2 },
+    ...extra,
+  });
+
+// ---------------------------------------------------------------------------
 // A Soroban RPC
 // ---------------------------------------------------------------------------
 
@@ -186,6 +251,8 @@ export interface MockRpc {
   latestLedger: number;
   latestCloseUnix: number;
   events: SettledChannelEvent[];
+  /** Events of other contracts than `CHANNELS`. */
+  others?: Record<string, SettledChannelEvent[]>;
   /** Methods and parameters, in order. */
   calls: { method: string; params: any; userAgent: string | undefined }[];
 }
@@ -212,7 +279,8 @@ export async function serveRpc(t: TestContext, rpc: MockRpc): Promise<string> {
       return { body: { jsonrpc: "2.0", id, error: { code: -32600, message } } };
     }
     const last = Math.min(first + 9_999, rpc.latestLedger);
-    const found = rpc.events
+    const contractId: string = params.filters[0].contractIds[0];
+    const found = (contractId === CHANNELS ? rpc.events : (rpc.others?.[contractId] ?? []))
       .map((event, i) => ({ event, id: cursorAt(position(event.ledger), i) }))
       .filter((e) => e.event.ledger >= first && e.event.ledger <= last && (!cursor || e.id > cursor))
       .slice(0, limit);
@@ -221,7 +289,7 @@ export async function serveRpc(t: TestContext, rpc: MockRpc): Promise<string> {
         type: "contract",
         ledger: event.ledger,
         ledgerClosedAt: new Date(event.ledgerClosedAtUnix * 1_000).toISOString().replace(".000", ""),
-        contractId: CHANNELS,
+        contractId,
         id: eventId,
         transactionIndex: 1,
         operationIndex: 0,

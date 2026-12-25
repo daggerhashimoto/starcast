@@ -72,6 +72,17 @@ export function readString(value: unknown, label: string): string {
   return value;
 }
 
+export function readBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") throw new ValidationError(`${label} must be true or false`);
+  return value;
+}
+
+export function readOneOf<T extends string>(value: unknown, label: string, known: readonly T[]): T {
+  const found = known.find((option) => option === value);
+  if (found === undefined) throw new ValidationError(`${label} must be one of: ${known.join(", ")}`);
+  return found;
+}
+
 export function readInteger(
   value: unknown,
   label: string,
