@@ -2970,6 +2970,50 @@ test("free chat web search toggle defaults off, discloses provider, filters unsa
   assert.equal(await privacyLink.getAttribute("target"), "_blank");
   assert.equal(await privacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
 
+  // Verify Home composer + disclosure + terms stay on a single row & clear every Orbit orb/label on desktop & phone.
+  async function checkHomeClearOfOrbit(width, height) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+    const collisions = await page.evaluate(() => {
+      const overlaps = (a, b) =>
+        a.width > 0 &&
+        a.height > 0 &&
+        b.width > 0 &&
+        b.height > 0 &&
+        a.left < b.right &&
+        a.right > b.left &&
+        a.top < b.bottom &&
+        a.bottom > b.top;
+      const composerParts = [
+        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button"),
+      ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
+      const orbitParts = [
+        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+      const hits = [];
+      for (const c of composerParts) {
+        for (const o of orbitParts) {
+          if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+        }
+      }
+      // On desktop, model trigger and Search toggle stay on the same row.
+      const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
+      const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
+      const wrapped =
+        window.innerWidth >= 901 &&
+        modelBox &&
+        searchBox &&
+        Math.abs(modelBox.top - searchBox.top) > 6;
+      return { hits, wrapped: Boolean(wrapped) };
+    });
+    assert.deepEqual(collisions.hits, [], `Orbit overlap at ${width}x${height}`);
+    assert.equal(collisions.wrapped, false, `Search toggle wrapped onto 2nd row at ${width}x${height}`);
+  }
+  await checkHomeClearOfOrbit(1280, 800);
+  await checkHomeClearOfOrbit(1024, 768);
+  await checkHomeClearOfOrbit(390, 844);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
   // Configure mixed safe + unsafe sources + raw snippet to verify strict sanitization & zero external images.
   server.state.webSearchDelay = 250;
   server.state.reply = "Stellar Protocol 30 adds native payment channel improvements [1].";
