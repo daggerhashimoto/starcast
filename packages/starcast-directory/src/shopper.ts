@@ -559,8 +559,10 @@ async function collect(
   const refuse = (tokens: number, what: string): never => {
     throw new ProbeFailed("bad_receipt", `Billed ${tokens} tokens for ${what}`);
   };
-  if (usage.output_tokens > sentChars + UNSEEN_TOKEN_ALLOWANCE) {
-    refuse(usage.output_tokens, `${sentChars} characters`);
+  // Some model servers stream reasoning but do not count it apart, so it is part of the output.
+  const unsplitChars = usage.reasoning_tokens === 0 ? reasoningChars : 0;
+  if (usage.output_tokens > sentChars + unsplitChars + UNSEEN_TOKEN_ALLOWANCE) {
+    refuse(usage.output_tokens, `${sentChars + unsplitChars} characters`);
   }
   if (!offering.supports_reasoning && usage.reasoning_tokens > reasoningChars + UNSEEN_TOKEN_ALLOWANCE) {
     refuse(usage.reasoning_tokens, `${reasoningChars} characters of reasoning, which is not in the manifest`);
@@ -575,10 +577,12 @@ async function collect(
   // sends the reply in one piece has no such time to measure, so its whole time counts.
   const streamedMs = lastVisibleAt - firstVisibleAt;
   const generationMs = streamedMs > 50 ? streamedMs : lastVisibleAt - startedAt;
+  const visibleShare = unsplitChars > 0 ? sentChars / (sentChars + unsplitChars) : 1;
+  const visibleTokens = usage.output_tokens * visibleShare;
   return {
     text,
     toolCalls: toolCalls.filter(Boolean),
     ttftMs: firstAt - startedAt,
-    tokensPerSec: lastVisibleAt === 0 ? 0 : (usage.output_tokens * 1_000) / Math.max(generationMs, 1),
+    tokensPerSec: lastVisibleAt === 0 ? 0 : (visibleTokens * 1_000) / Math.max(generationMs, 1),
   };
 }

@@ -74,7 +74,7 @@ describe("probing", { concurrency: true }, () => {
     assert.deepEqual(hanging.map((seller) => seller.steps.length), [2, 2, 2, 2]);
   });
 
-  test("the offering that has waited longest is probed first, whoever offers it", async (t) => {
+  test("the seller that has waited longest is probed first, whichever was published first", async (t) => {
     const { directory, ledger, clock, publish } = await startProbing(t);
     const sellers = Array.from({ length: 6 }, () => new ScriptedSeller(ledger));
     // Due from last to first, a second apart, but published from first to last.
@@ -223,5 +223,67 @@ describe("probing", { concurrency: true }, () => {
     const missing = join(folder, "missing", "state.json");
     const nowhere = new DirectoryServer({ chain: "stellar-testnet", stateFile: missing });
     await assert.rejects(nowhere.listen(), "a path that cannot be written is noticed at once");
+  });
+});
+
+// One at a time and after the others, whose sellers have to answer within milliseconds.
+describe("probing for hours", () => {
+  /** Ten minutes go by between two rounds, as when every probe is slow. */
+  const ROUND_MS = 10 * 60_000;
+
+  test("sellers take turns, however many offerings each of them has", async (t) => {
+    const { directory, ledger, clock, publish, listed } = await startProbing(t);
+    const good = new ScriptedSeller(ledger);
+    const many = Array.from({ length: 16 }, (_, i) => offering(`model-${i}`));
+    const sellers: [ScriptedSeller, OfferingSpec[], number][] = [[good, [offering("model-0")], await good.listen(t)]];
+    for (let i = 0; i < 4; i++) {
+      const large = new ScriptedSeller(ledger);
+      sellers.push([large, many, await large.listen(t)]);
+    }
+    // One round more than a pass is good for.
+    const rounds = 14;
+    for (let round = 0; round < rounds; round++) {
+      for (const seller of sellers) await publish(...seller);
+      await directory.runDueProbes();
+      assert.ok((await listed()).includes(good.id), `still listed in round ${round}`);
+      clock.now += ROUND_MS;
+    }
+    const probes = sellers.map(([seller]) => seller.steps.filter((step) => step === "open").length);
+    assert.ok(probes[0]! >= 4, `probed as soon as it was due, ${probes[0]} times in all`);
+    // One of the others has to wait whenever it is the small seller's turn, but only for that round.
+    assert.ok(probes.slice(1).every((count) => count >= rounds - probes[0]!), `the others keep theirs: ${probes}`);
+  });
+
+  test("new sellers cannot push a listed one off the list, nor keep it from being tested again", async (t) => {
+    const { directory, ledger, clock, publish, listed } = await startProbing(t);
+    const known = [new ScriptedSeller(ledger), new ScriptedSeller(ledger)];
+    const ports = await Promise.all(known.map((seller) => seller.listen(t)));
+    let served = 0;
+    for (let round = 0; round <= 13; round++) {
+      for (const [i, seller] of known.entries()) await publish(seller, [offering("model-a")], ports[i]!);
+      // Each round brings as many new sellers as there are places, and they have never been probed.
+      const strangers = round === 0 ? [] : Array.from({ length: 4 }, () => new ScriptedSeller(ledger));
+      for (const seller of strangers) await publish(seller, [offering("model-a")], await seller.listen(t));
+      await directory.runDueProbes();
+      served = Math.max(served, ...(round < 9 ? [0] : [strangers.filter(({ steps }) => steps.length > 0).length]));
+      const online = await listed();
+      assert.ok(known.every(({ id }) => online.includes(id)), `both still listed in round ${round}`);
+      clock.now += ROUND_MS;
+    }
+    assert.ok(served >= 3, "only one place is kept for them");
+  });
+
+  test("made-up offerings leave nothing in the state file", async (t) => {
+    const stateFile = join(await stateFolder(t), "state.json");
+    const { directory, ledger, clock, publish } = await startProbing(t, {}, { stateFile });
+    const seller = new ScriptedSeller(ledger);
+    const port = await seller.listen(t);
+    for (let tick = 0; tick < 5; tick++) {
+      const names = Array.from({ length: 64 }, (_, i) => offering(`org/model-${tick}-${i}`));
+      await publish(seller, names, port);
+      await directory.runDueProbes();
+      clock.now += 5_000;
+    }
+    assert.equal(JSON.parse(await readFile(stateFile, "utf8")).quality.length, 5, "one for each probe");
   });
 });

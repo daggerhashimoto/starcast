@@ -407,8 +407,9 @@ impl StarcastChannels {
         max_session_ttl_ledgers: u32,
     ) -> Result<(), ChannelsError> {
         extract_contract_id_32(&env, &deposits_contract)?;
-        // Custody would pay a fee for itself to itself, where no account could ever claim it.
+        // Neither contract has a way to pay out a fee that was sent to itself.
         if treasury == deposits_contract
+            || treasury == env.current_contract_address()
             || protocol_fee_bps > MAX_PROTOCOL_FEE_BPS
             || !(MIN_CLOSE_TIMEOUT_LEDGERS..=MAX_CLOSE_TIMEOUT_LEDGERS)
                 .contains(&close_timeout_ledgers)

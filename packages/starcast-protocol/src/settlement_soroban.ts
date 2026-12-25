@@ -232,6 +232,8 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
   readonly #seller: Keypair;
   /** Transactions of one account must go out one at a time, in the order of their sequence number. */
   #lastSend: Promise<unknown> = Promise.resolve();
+  /** The highest sequence number that the ledger showed as used. An RPC server may lag behind it. */
+  #usedSequence = 0n;
 
   constructor(options: SorobanSettlementOptions) {
     this.#options = options;
@@ -477,7 +479,7 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     const txHash = bytesToHex(tx.hash());
     signal?.throwIfAborted();
     await this.#submit(method, tx, txHash, validUntil);
-    await this.#confirm(method, txHash, giveUpAt);
+    await this.#confirm(method, tx, txHash, giveUpAt);
     return txHash;
   }
 
@@ -491,7 +493,8 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     if (entry?.type !== "account") {
       throw new SettlementError("unavailable", `${what} does not exist; it needs some XLM for fees`);
     }
-    return new Account(this.sellerAddress, entry.value.seqNum.toString());
+    const shown = BigInt(entry.value.seqNum);
+    return new Account(this.sellerAddress, (shown > this.#usedSequence ? shown : this.#usedSequence).toString());
   }
 
   /**
@@ -505,9 +508,9 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
       const before = unsure;
       unsure = true;
       try {
-        const { status } = await server.sendTransaction(tx);
+        const { status, errorResult } = await server.sendTransaction(tx);
         unsure = before;
-        return status;
+        return { status, reason: errorResult?.result.type };
       } catch (err) {
         if (isJsonRpcError(err)) unsure = before;
         throw err;
@@ -515,8 +518,9 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     };
     for (let attempt = 0; ; attempt++) {
       let status: string;
+      let reason: string | undefined;
       try {
-        status = await this.#ask(method, send, giveUpAt);
+        ({ status, reason } = await this.#ask(method, send, giveUpAt));
       } catch (err) {
         // The ledger tells whether it arrived all the same.
         if (unsure) return;
@@ -524,7 +528,11 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
       }
       // After it landed, a second copy is refused for its used sequence number.
       if (status === "ERROR" && !unsure) {
-        throw new SettlementError("rejected", `${method} was refused`, txHash);
+        // Some server lags behind, or the account is used elsewhere too. A new transaction may do.
+        if (reason === "txBadSeq") {
+          throw new SettlementError("unavailable", `${method} was sent with a wrong sequence number`, txHash);
+        }
+        throw new SettlementError("rejected", `${method} was refused${reason ? `: ${reason}` : ""}`, txHash);
       }
       if (status !== "TRY_AGAIN_LATER") return;
       const pause = 1_000 * 2 ** attempt;
@@ -536,13 +544,16 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     }
   }
 
-  async #confirm(method: string, txHash: string, giveUpAt: number): Promise<void> {
+  async #confirm(method: string, tx: SignedTransaction, txHash: string, giveUpAt: number): Promise<void> {
+    const { SUCCESS, FAILED } = rpc.Api.GetTransactionStatus;
     while (Date.now() < giveUpAt) {
       const result = await this.#ask(method, (server) => server.getTransaction(txHash), giveUpAt).catch(
         () => null,
       );
-      if (result?.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
-      if (result?.status === rpc.Api.GetTransactionStatus.FAILED) {
+      if (result?.status === SUCCESS || result?.status === FAILED) {
+        const used = BigInt(tx.sequence);
+        if (used > this.#usedSequence) this.#usedSequence = used;
+        if (result.status === SUCCESS) return;
         throw new SettlementError("rejected", `${method} failed on the ledger`, txHash);
       }
       await sleep(Math.min(POLL_INTERVAL_MS, Math.max(giveUpAt - Date.now(), 0)));

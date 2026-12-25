@@ -69,20 +69,21 @@ function channelScVal(status: number, reservedStroops: bigint): xdr.ScVal {
   );
 }
 
-const accountXdr = xdr.LedgerEntryData.account(
-  new xdr.AccountEntry({
-    accountId: sellerKeys.xdrPublicKey(),
-    balance: 100_000_000n,
-    seqNum: 41n,
-    numSubEntries: 0,
-    inflationDest: null,
-    flags: 0,
-    homeDomain: "",
-    thresholds: new Uint8Array([1, 0, 0, 0]),
-    signers: [],
-    ext: xdr.AccountEntryExt.v0(),
-  }),
-).toXdr("base64");
+const accountXdr = (seqNum: bigint) =>
+  xdr.LedgerEntryData.account(
+    new xdr.AccountEntry({
+      accountId: sellerKeys.xdrPublicKey(),
+      balance: 100_000_000n,
+      seqNum,
+      numSubEntries: 0,
+      inflationDest: null,
+      flags: 0,
+      homeDomain: "",
+      thresholds: new Uint8Array([1, 0, 0, 0]),
+      signers: [],
+      ext: xdr.AccountEntryExt.v0(),
+    }),
+  ).toXdr("base64");
 const accountKeyXdr = xdr.LedgerKey.account(
   new xdr.LedgerKeyAccount({ accountId: sellerKeys.xdrPublicKey() }),
 ).toXdr("base64");
@@ -93,11 +94,8 @@ const metaXdr = new xdr.TransactionMetaV3({
   txChangesAfter: [],
   sorobanMeta: null,
 });
-const resultXdr = new xdr.TransactionResult({
-  feeCharged: 100n,
-  result: xdr.TransactionResultResult.txSuccess([]),
-  ext: xdr.TransactionResultExt.v0(),
-}).toXdr("base64");
+const resultXdr = (result: xdr.TransactionResultResult) =>
+  new xdr.TransactionResult({ feeCharged: 100n, result, ext: xdr.TransactionResultExt.v0() }).toXdr("base64");
 
 function decode(transactionXdr: string) {
   const tx = TransactionBuilder.fromXDR(transactionXdr, PASSPHRASE);
@@ -107,20 +105,33 @@ function decode(transactionXdr: string) {
     throw new Error("unexpected operation");
   }
   const { functionName, args } = operation.func.value;
-  return { hash: bytesToHex(tx.hash()), maxTime: Number(tx.timeBounds?.maxTime), fn: functionName.toString(), args };
+  return {
+    hash: bytesToHex(tx.hash()),
+    sequence: BigInt(tx.sequence),
+    maxTime: Number(tx.timeBounds?.maxTime),
+    fn: functionName.toString(),
+    args,
+  };
 }
 
 /** Status of the one channel, by what was sent. Null until it is opened. */
 class Chain {
   channel: { status: number; reserved: bigint } | null = { status: 0, reserved: 5_000_000n };
   approved = true;
+  /** Sequence number of the seller's last transaction. */
+  sequence = 41n;
+  /** Takes transactions, and their sequence numbers, but every call in them fails. */
+  failing = false;
   /** Every transaction as it was sent, by its hash. */
   readonly landed = new Map<string, string>();
+  readonly failed = new Set<string>();
 
   apply(transactionXdr: string): void {
-    const { hash, fn } = decode(transactionXdr);
+    const { hash, sequence, fn } = decode(transactionXdr);
     if (this.landed.has(hash)) return;
     this.landed.set(hash, transactionXdr);
+    this.sequence = sequence;
+    if (this.failing) return void this.failed.add(hash);
     if (fn === "open_channel") this.channel = { status: 0, reserved: 5_000_000n };
     if (fn === "top_up_channel") this.channel!.reserved = 6_000_000n;
     if (fn === "request_close") this.channel!.status = 1;
@@ -137,8 +148,12 @@ class MockRpc {
   trouble: (call: string, nth: number) => Trouble | undefined = () => undefined;
   /** How many reads of the channel still miss the last transaction. */
   staleReads = 0;
+  /** The seller's sequence number as this server shows it, if it lags behind the ledger. */
+  staleSequence: bigint | null = null;
   /** Never shows a transaction, as if none ever landed. */
   blind = false;
+  /** Says that it takes transactions, but none of them ever lands. */
+  losesSends = false;
   /** Comes in place of the real status of a sent transaction. */
   sendStatus: "ERROR" | null = null;
   /** Takes transactions and passes them on, but never says so. */
@@ -184,18 +199,34 @@ class MockRpc {
     const { chain } = this;
     switch (method) {
       case "getLedgerEntries":
-        return { latestLedger: 1_000, entries: [{ key: accountKeyXdr, xdr: accountXdr, lastModifiedLedgerSeq: 1 }] };
+        return {
+          latestLedger: 1_000,
+          entries: [
+            { key: accountKeyXdr, xdr: accountXdr(this.staleSequence ?? chain.sequence), lastModifiedLedgerSeq: 1 },
+          ],
+        };
       case "sendTransaction": {
-        const { hash } = decode(params.transaction);
+        const { hash, sequence } = decode(params.transaction);
+        const reply = { hash, latestLedger: 1_000, latestLedgerCloseTime: 1 };
+        if (!this.sendStatus && !chain.landed.has(hash) && sequence !== chain.sequence + 1n) {
+          return { ...reply, status: "ERROR", errorResultXdr: resultXdr(xdr.TransactionResultResult.txBadSeq()) };
+        }
         const status = this.sendStatus ?? (chain.landed.has(hash) ? "DUPLICATE" : "PENDING");
-        if (status !== "ERROR") chain.apply(params.transaction);
-        return { status, hash, latestLedger: 1_000, latestLedgerCloseTime: 1 };
+        if (status !== "ERROR" && !this.losesSends) chain.apply(params.transaction);
+        return { ...reply, status };
       }
       case "getTransaction": {
         const envelopeXdr = this.blind ? undefined : chain.landed.get(params.hash);
-        const status = envelopeXdr ? "SUCCESS" : "NOT_FOUND";
-        const resultMetaXdr = xdr.TransactionMeta.v3(metaXdr).toXdr("base64");
-        return { status, latestLedger: 1_000, ...(envelopeXdr ? { envelopeXdr, resultXdr, resultMetaXdr } : {}) };
+        if (!envelopeXdr) return { status: "NOT_FOUND", latestLedger: 1_000 };
+        const failed = chain.failed.has(params.hash);
+        const { txFailed, txSuccess } = xdr.TransactionResultResult;
+        return {
+          status: failed ? "FAILED" : "SUCCESS",
+          latestLedger: 1_000,
+          envelopeXdr,
+          resultXdr: resultXdr(failed ? txFailed([]) : txSuccess([])),
+          resultMetaXdr: xdr.TransactionMeta.v3(metaXdr).toXdr("base64"),
+        };
       }
       default:
         return this.#simulate(call);
@@ -430,5 +461,82 @@ describe("the Soroban adapter", { concurrency: true }, () => {
     const sent = [...server.chain.landed.values()].map((transaction) => decode(transaction));
     assert.deepEqual(sent.map(({ fn }) => fn), ["request_close", "finalize_timeout_close"]);
     for (const { args } of sent) assert.equal(bytesToHex(scValToNative(args[0]!)), channelIdHex);
+  });
+});
+
+// After the others, which measure how long a call takes.
+describe("the seller's sequence numbers", () => {
+  const sequences = (chain: Chain) => [...chain.landed.values()].map((sent) => decode(sent).sequence);
+
+  test("a server that has not seen the last transaction does not spoil the next one", async (t) => {
+    const server = await new MockRpc().start(t);
+    server.staleSequence = 41n;
+    const adapter = adapterOn([server]);
+    await adapter.requestClose(channelIdHex);
+    await adapter.finalizeTimeoutClose(channelIdHex);
+    assert.deepEqual(sequences(server.chain), [42n, 43n]);
+
+    // Once it is ahead, because the account was used elsewhere, its answer counts.
+    server.staleSequence = null;
+    server.chain.sequence = 50n;
+    server.chain.channel = { status: 0, reserved: 5_000_000n };
+    await adapter.cancelChannel(channelIdHex);
+    assert.deepEqual(sequences(server.chain), [42n, 43n, 51n]);
+  });
+
+  test("nor those that are sent at the same time, as when a node settles many channels", async (t) => {
+    const server = await new MockRpc().start(t);
+    server.staleSequence = 41n;
+    const adapter = adapterOn([server]);
+    await Promise.all([adapter.requestClose(channelIdHex), adapter.finalizeTimeoutClose(channelIdHex)]);
+    assert.deepEqual(sequences(server.chain), [42n, 43n]);
+  });
+
+  test("nor does a server further behind that takes over after a failover", async (t) => {
+    const chain = new Chain();
+    const first = await new MockRpc(chain).start(t);
+    const second = await new MockRpc(chain).start(t);
+    second.staleSequence = 41n;
+    const adapter = adapterOn([first, second]);
+    await adapter.requestClose(channelIdHex);
+    first.trouble = () => ({ status: 503 });
+    await adapter.finalizeTimeoutClose(channelIdHex);
+    assert.deepEqual([sequences(chain), second.count("sendTransaction")], [[42n, 43n], 1]);
+  });
+
+  test("a transaction that failed on the ledger has used its sequence number too", async (t) => {
+    const server = await new MockRpc().start(t);
+    server.staleSequence = 41n;
+    server.chain.failing = true;
+    const adapter = adapterOn([server]);
+    await assert.rejects(adapter.cancelChannel(channelIdHex), failsWith("rejected"));
+    server.chain.failing = false;
+    await adapter.cancelChannel(channelIdHex);
+    assert.deepEqual(sequences(server.chain), [42n, 43n]);
+  });
+
+  test("a transaction that never landed has not, so the next one takes its number", async (t) => {
+    const server = await new MockRpc().start(t);
+    server.losesSends = true;
+    const adapter = adapterOn([server], { txDeadlineMs: 2_500 });
+    await assert.rejects(adapter.cancelChannel(channelIdHex), failsWith("unavailable"));
+    server.losesSends = false;
+    await adapter.cancelChannel(channelIdHex);
+    assert.deepEqual(sequences(server.chain), [42n]);
+  });
+
+  test("a used sequence number is a reason to try again, not a refusal", async (t) => {
+    const server = await new MockRpc().start(t);
+    // The account's last transaction is from before this adapter, so only the server can know of it.
+    server.chain.sequence = 42n;
+    server.staleSequence = 41n;
+    const adapter = adapterOn([server]);
+    await assert.rejects(
+      adapter.cancelChannel(channelIdHex),
+      (err) => err instanceof SettlementError && err.code === "unavailable" && err.retryable && err.txHash !== null,
+    );
+    assert.equal(server.chain.landed.size, 0);
+    server.staleSequence = null;
+    assert.ok((await adapter.cancelChannel(channelIdHex)).txHash);
   });
 });

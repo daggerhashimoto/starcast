@@ -126,6 +126,8 @@ interface Unconfirmed {
   reserve: SignedReserveAuth;
   /** The signal of the open that is running. Null if only the ledger can tell what became of it. */
   abandoned: AbortSignal | null;
+  /** The last ledger it is waited for, set when the ledger is first asked about it. */
+  waitUntil?: number;
 }
 
 export interface ChannelBookOptions {
@@ -143,6 +145,11 @@ const PAYMENT_POLL_MS = 25;
 const TOP_UP_SUGGESTED_PERCENT = 80n;
 /** An RPC server may be this many ledgers behind. */
 const LEDGER_LAG = 12;
+/**
+ * How far ahead the deadline of a reserve may be, about an hour. If its open is cut off, it holds a
+ * channel's place until then.
+ */
+const MAX_RESERVE_DEADLINE_AHEAD = 720;
 /** How long a buyer who left too many replies uncounted has to wait. */
 const UNCOUNTED_WAIT_MS = 10 * 60_000;
 
@@ -267,13 +274,16 @@ export class ChannelBook {
     this.#checkOpenQueue();
 
     try {
-      const account = await settlement.getBuyer(reserve.buyer);
+      const [account, ledger] = await Promise.all([settlement.getBuyer(reserve.buyer), settlement.getLedger()]);
       if (!account) return refuse("buyer_not_found", "This buyer has no deposit");
       if (!verifyReserveAuth(account.buyerPkHex, settlement.domain, reserve)) {
         refuse("bad_signature", "The reserve is not signed by the buyer's current key");
       }
       if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
         refuse("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
+      }
+      if (reserve.deadlineLedger > ledger + MAX_RESERVE_DEADLINE_AHEAD) {
+        refuse("deadline_too_far", `The deadline may be at most ${MAX_RESERVE_DEADLINE_AHEAD} ledgers ahead`);
       }
       if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
       this.#checkCancellations(reserve.buyer);
@@ -334,20 +344,24 @@ export class ChannelBook {
 
   /** Takes over a channel that the ledger shows as open. */
   async #adopt(record: ChannelRecord): Promise<Channel> {
-    const channel = this.#add({
-      channelIdHex: record.channelIdHex,
-      buyer: record.buyer,
-      buyerPkHex: record.buyerPkHex,
-      reservedStroops: record.reservedStroops,
-      expiryLedger: record.expiryLedger,
-      cumulativeNusd: 0n,
-      lastSeq: 0n,
-      unpaid: [],
-      voucher: null,
-      recentRequests: [],
-      lastUsedAt: this.#options.now(),
-      closing: false,
-    });
+    // A sweep and a retry can both find it. Its receipts must not start over at the second time.
+    const known = this.#channels.get(record.channelIdHex);
+    const channel =
+      known ??
+      this.#add({
+        channelIdHex: record.channelIdHex,
+        buyer: record.buyer,
+        buyerPkHex: record.buyerPkHex,
+        reservedStroops: record.reservedStroops,
+        expiryLedger: record.expiryLedger,
+        cumulativeNusd: 0n,
+        lastSeq: 0n,
+        unpaid: [],
+        voucher: null,
+        recentRequests: [],
+        lastUsedAt: this.#options.now(),
+        closing: false,
+      });
     this.#unconfirmed.delete(record.channelIdHex);
     // In this order, so that one of the two is on disk at any moment.
     if (await this.#save(channel)) await this.#forgetOpening(record.channelIdHex);
@@ -362,15 +376,18 @@ export class ChannelBook {
   /** Finds out what became of reserves whose open was cut off, by an RPC failure or a restart. */
   async #resolveOpenings(ledger: number): Promise<void> {
     const unresolved = [...this.#unconfirmed.values()].filter(({ abandoned }) => abandoned === null);
-    await this.#inBatches(unresolved, ({ reserve }) => reserve.channelIdHex, async ({ reserve }) => {
+    await this.#inBatches(unresolved, ({ reserve }) => reserve.channelIdHex, async (unconfirmed) => {
+      const { reserve } = unconfirmed;
       const id = reserve.channelIdHex;
+      // One that an earlier version left on disk may name any deadline. Its transaction is long over.
+      unconfirmed.waitUntil ??= Math.min(reserve.deadlineLedger, ledger + MAX_RESERVE_DEADLINE_AHEAD);
       const record = await this.#options.settlement.getChannel(id);
       // The buyer may have come back in the meantime, and then that request takes care of it.
       if (this.#unconfirmed.get(id)?.abandoned !== null) return;
       if (record && record.status !== "closed") {
         await this.#adopt(record);
         this.#options.log(`Channel ${id} was opened after all`);
-      } else if (record || ledger > reserve.deadlineLedger + LEDGER_LAG) {
+      } else if (record || ledger > unconfirmed.waitUntil + LEDGER_LAG) {
         await this.#forgetOpening(id);
       }
     });
@@ -597,6 +614,8 @@ export class ChannelBook {
    * the last receipts may have gone out a moment ago.
    */
   async settleAll(): Promise<void> {
+    // What is already sent may lock a buyer's money at any moment, and nobody else would free it.
+    await Promise.allSettled([...this.#opening.values()].map(({ channel }) => channel));
     await this.#waitForVouchers();
     if (this.#unconfirmed.size > 0) {
       await this.#options.settlement
