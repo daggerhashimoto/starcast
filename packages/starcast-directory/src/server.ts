@@ -3,6 +3,7 @@
  *
  *   POST /v1/manifests               a seller publishes its signed manifest
  *   GET  /v1/offerings               buyers find sellers
+ *   GET  /v1/telemetry/quality       what probes found, also about sellers that are not listed
  *   GET  /v1/health
  *   WSS  /v1/tunnel                  a seller connects from behind NAT
  *   POST /v1/route/:sellerId/infer   buyer requests, passed on through the seller's tunnel
@@ -43,7 +44,7 @@ import {
   sendJson,
   streamText,
 } from "@starcast/protocol";
-import { type QualityPolicy, QualityTracker } from "./quality.js";
+import { type OfferingTelemetry, type QualityPolicy, QualityTracker } from "./quality.js";
 import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
 import { SecretShopper, SellerBudgetError, ShopperError, type ShopperOptions } from "./shopper.js";
 import { StateFile } from "./state_file.js";
@@ -70,6 +71,14 @@ export interface DirectoryOptions {
   stateFile?: string;
   now?: () => number;
   log?: (message: string) => void;
+}
+
+/** The answer of `GET /v1/telemetry/quality`. */
+export interface QualityTelemetryResponse {
+  generated_at_unix: number;
+  /** Whether this directory probes at all. */
+  probing: boolean;
+  offerings: OfferingTelemetry[];
 }
 
 /** Room for `MAX_OFFERINGS` offerings of usual size. */
@@ -330,7 +339,7 @@ export class DirectoryServer {
         this.quality.recordBusy(sellerId, serviceId);
         return;
       }
-      this.quality.record(sellerId, serviceId, result);
+      this.quality.record(sellerId, serviceId, result, offering.verification_tier);
       if (result.failure) {
         this.#log(`Probe of ${serviceId} at ${sellerId} failed: ${result.failure} ${result.detail ?? ""}`.trim());
       }
@@ -382,6 +391,9 @@ export class DirectoryServer {
     } else if (path === "/v1/offerings") {
       requireMethod(request, "GET");
       sendJson(response, 200, this.#offerings(new URL(request.url!, "http://directory").searchParams));
+    } else if (path === "/v1/telemetry/quality") {
+      requireMethod(request, "GET");
+      sendJson(response, 200, this.#telemetry());
     } else if (path === "/v1/health") {
       requireMethod(request, "GET");
       sendJson(response, 200, this.#health());
@@ -397,7 +409,7 @@ export class DirectoryServer {
       expires_at_unix: manifest.issued_at_unix + manifest.ttl_sec,
       offerings: manifest.offerings.map((offering) => {
         const { service_id } = offering;
-        this.quality.seen(sellerId, service_id);
+        this.quality.seen(sellerId, service_id, offering.verification_tier);
         if (this.#shopper) this.#dropTooDear(this.#shopper, sellerId, offering);
         const { status, lastFailure } = this.quality.get(sellerId, service_id);
         return {
@@ -414,6 +426,14 @@ export class DirectoryServer {
     return {
       generated_at_unix: Math.floor(this.#now() / 1000),
       offerings: findOfferings(online, this.quality, readFilter(params)),
+    };
+  }
+
+  #telemetry(): QualityTelemetryResponse {
+    return {
+      generated_at_unix: Math.floor(this.#now() / 1000),
+      probing: this.#shopper !== null,
+      offerings: this.quality.telemetrySnapshot(),
     };
   }
 

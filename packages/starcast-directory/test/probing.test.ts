@@ -191,6 +191,54 @@ describe("probing", { concurrency: true }, () => {
     assert.equal(account().lockedStroops, 0n);
   });
 
+  test("telemetry says what the shopper found, also after an update from a version without it", async (t) => {
+    const stateFile = join(await stateFolder(t), "state.json");
+    const { directory, ledger, clock, publish, get, listed } = await startProbing(t, {}, { stateFile });
+    const [good, forging] = [new ScriptedSeller(ledger), new ScriptedSeller(ledger)];
+    forging.bills = (usage) => ({ ...usage, input_tokens: 4_200 });
+    const ports = await Promise.all([good.listen(t), forging.listen(t)]);
+    for (let i = 0; i < 3; i++) {
+      await publish(good, [offering("model-a")], ports[0]!);
+      await publish(forging, [offering("model-a")], ports[1]!);
+      await directory.runDueProbes();
+      clock.now += directory.quality.policy.cooldownMs;
+    }
+    assert.deepEqual(await listed(), [good.id]);
+    const before = await get("/v1/telemetry/quality");
+    assert.equal(before.probing, true);
+    const of = (seller: ScriptedSeller, rows: any[]) => rows.find((row) => row.seller_id === seller.id);
+    assert.equal(of(good, before.offerings).pass_rate, 1);
+    const { status, probes_total, pass_rate, uptime_ratio, fingerprint_failed, last_failure } = of(
+      forging,
+      before.offerings,
+    );
+    assert.deepEqual(
+      { status, probes_total, pass_rate, uptime_ratio, fingerprint_failed, last_failure },
+      {
+        status: "suspended",
+        probes_total: 3,
+        pass_rate: 0,
+        uptime_ratio: 1,
+        fingerprint_failed: true,
+        last_failure: "bad_receipt",
+      },
+    );
+
+    const restart = async () => {
+      const again = await startDirectory(t, { allowUnprobed: false, stateFile, now: () => clock.now });
+      return (await again.get("/v1/telemetry/quality")).offerings;
+    };
+    assert.deepEqual(await restart(), before.offerings);
+    // The file as the version before this one wrote it.
+    const state = JSON.parse(await readFile(stateFile, "utf8"));
+    for (const track of state.quality) {
+      delete track.outcomes;
+      delete track.verificationTier;
+    }
+    await writeFile(stateFile, JSON.stringify(state));
+    assert.deepEqual(await restart(), before.offerings);
+  });
+
   test("a run without a shopper does not forget locked reserves", async (t) => {
     const stateFile = join(await stateFolder(t), "state.json");
     const { directory, options, ledger, publish } = await startProbing(t, {}, { stateFile });

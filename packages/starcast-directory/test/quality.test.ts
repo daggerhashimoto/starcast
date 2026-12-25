@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_OFFERINGS } from "@starcast/protocol";
+import { Ed25519Signer, MAX_OFFERINGS } from "@starcast/protocol";
 import {
   DEFAULT_QUALITY_POLICY,
   type ProbeResult,
@@ -329,6 +329,152 @@ test("a state with too many entries is cut down to the latest instead of being r
   one.tracker.restore(crowded);
   assert.equal(one.tracker.size, DEFAULT_QUALITY_POLICY.maxTracksPerSeller);
   assert.deepEqual([0, 299].map((i) => one.tracker.get("seller", String(i)).status), ["pending", "listed"]);
+});
+
+// --- Telemetry ---------------------------------------------------------------
+
+const SELLER = Ed25519Signer.random();
+const ID = SELLER.publicKeyHex;
+
+test("telemetry counts the last 20 probes and remembers a wrong answer among them", () => {
+  const { tracker } = setup();
+  const row = () => tracker.telemetrySnapshot()[0]!;
+  const slow: ProbeResult = { score: 0.8, failure: "too_slow", ttftMs: 9_000, tokensPerSec: 1 };
+  for (const result of [PASS, FAIL, UNREACHABLE, slow]) tracker.record(ID, "org/model", result);
+  assert.deepEqual(row(), {
+    seller_id: ID,
+    seller_address: SELLER.stellarAddress,
+    service_id: "org/model",
+    verification_tier: "community",
+    status: "suspended",
+    quality_score: 0.45,
+    probes_total: 4,
+    probes_passed: 1,
+    pass_rate: 0.25,
+    uptime_ratio: 0.75,
+    fingerprint_failed: true,
+    last_failure: "too_slow",
+    last_probe_at_unix: 1_000_000,
+  });
+  for (let i = 0; i < 17; i++) tracker.record(ID, "org/model", PASS);
+  const { status, probes_total, probes_passed, pass_rate, fingerprint_failed, last_failure } = row();
+  assert.deepEqual(
+    { status, probes_total, probes_passed, pass_rate, fingerprint_failed, last_failure },
+    {
+      status: "listed",
+      probes_total: 20,
+      probes_passed: 17,
+      pass_rate: 0.85,
+      fingerprint_failed: true,
+      last_failure: null,
+    },
+    "passes do not clear it",
+  );
+  tracker.record(ID, "org/model", PASS);
+  assert.equal(row().fingerprint_failed, false, "until it is no longer among them");
+  assert.equal(row().uptime_ratio, 0.95);
+  tracker.record(ID, "org/model", { ...UNREACHABLE, failure: "bad_receipt" });
+  assert.equal(row().fingerprint_failed, true);
+});
+
+test("telemetry outlives a listing that gets too old or too dear", () => {
+  const { clock, tracker } = setup();
+  for (const name of ["old", "dear"]) {
+    for (const result of [PASS, FAIL, PASS]) tracker.record(ID, name, result);
+  }
+  tracker.unlist(ID, "dear");
+  assert.equal(tracker.get(ID, "dear").score, null);
+  clock.now += DEFAULT_QUALITY_POLICY.maxScoreAgeMs + 1;
+  const rows = tracker.telemetrySnapshot();
+  assert.deepEqual(rows.map(({ service_id }) => service_id), ["dear", "old"]);
+  for (const row of rows) {
+    assert.equal(row.status, "pending");
+    assert.equal(row.probes_total, 3);
+    assert.equal(row.pass_rate, 2 / 3);
+    assert.equal(row.quality_score, 0.667);
+    assert.equal(row.fingerprint_failed, true, "or a seller could clear its record that way");
+  }
+});
+
+test("telemetry has a fixed order and a limit, and leaves out what was never probed", () => {
+  const { tracker } = setup({ maxTracks: 3 });
+  const [low, high] = ["0a".repeat(32), "f0".repeat(32)] as const;
+  for (const [seller, name] of [[high, "b"], [low, "b"], [high, "a"], [low, "B"]] as const) {
+    tracker.record(seller, name, PASS);
+  }
+  tracker.dueAt(low, "A");
+  tracker.record("not a key", "a", PASS);
+  const rows = tracker.telemetrySnapshot().map(({ seller_id, service_id }) => [seller_id, service_id]);
+  assert.deepEqual(rows, [[low, "B"], [low, "b"], [high, "a"]]);
+});
+
+test("telemetry shows the tier last offered, also after a restart", () => {
+  const { tracker } = setup();
+  const tier = (from = tracker) => from.telemetrySnapshot()[0]!.verification_tier;
+  tracker.record(ID, "model", PASS);
+  assert.equal(tier(), "community");
+  tracker.record(ID, "model", PASS, "tee_e2ee");
+  tracker.record(ID, "model", PASS);
+  tracker.seen(ID, "model");
+  assert.equal(tier(), "tee_e2ee", "no news is no change");
+  const again = setup().tracker;
+  again.restore(JSON.parse(JSON.stringify(tracker.state())));
+  assert.equal(tier(again), "tee_e2ee");
+  again.seen(ID, "model", "community");
+  assert.equal(tier(again), "community");
+  assert.deepEqual(again.telemetrySnapshot(), [{ ...tracker.telemetrySnapshot()[0]!, verification_tier: "community" }]);
+});
+
+test("a state from before outcomes were kept is taken over, without guessing why probes failed", () => {
+  const { tracker } = setup();
+  const saved = {
+    status: "listed",
+    scores: [1, 0, 0.8, 1],
+    failuresInRow: 0,
+    passesInRow: 1,
+    ttftMs: 120,
+    tokensPerSec: 80,
+    lastFailure: null as string | null,
+    lastProbeAt: 999_999_000,
+    busySince: null,
+    freshUntil: 1_000_100_000,
+    lastSeenAt: 999_999_000,
+    nextProbeAt: 1_000_100_000,
+  };
+  const failing = { ...saved, failuresInRow: 3, passesInRow: 0, status: "suspended", scores: [1, 0, 0, 0] };
+  const old = [
+    { key: `${ID}/a`, ...saved },
+    { key: `${ID}/b`, ...failing, lastFailure: "wrong_answer" },
+    { key: `${ID}/c`, ...failing, lastFailure: "unreachable" },
+    // Its listing got too old, which wiped the scores.
+    { key: `${ID}/d`, ...saved, status: "pending", scores: [], freshUntil: null },
+  ];
+  tracker.restore(old);
+  assert.equal(tracker.size, 4);
+  assert.equal(tracker.get(ID, "a").score, 0.7);
+  assert.deepEqual(
+    tracker.telemetrySnapshot().map((row) => [
+      row.service_id,
+      row.status,
+      row.probes_total,
+      row.pass_rate,
+      row.uptime_ratio,
+      row.fingerprint_failed,
+      row.last_failure,
+    ]),
+    [
+      ["a", "listed", 4, 0.5, 1, false, null],
+      ["b", "suspended", 4, 0.25, 1, true, "wrong_answer"],
+      ["c", "suspended", 4, 0.25, 0.75, false, "unreachable"],
+    ],
+  );
+  tracker.record(ID, "d", PASS);
+  assert.equal(tracker.telemetrySnapshot().at(-1)!.probes_total, 1);
+
+  const [entry] = JSON.parse(JSON.stringify(tracker.state()));
+  for (const damage of [{ outcomes: [{ score: 1 }] }, { outcomes: "none" }, { verificationTier: "best" }]) {
+    assert.throws(() => setup().tracker.restore([{ ...entry, ...damage }]), /outcomes|verificationTier/);
+  }
 });
 
 test("similarity counts words that are right and in place", () => {
