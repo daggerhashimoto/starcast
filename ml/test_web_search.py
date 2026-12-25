@@ -205,6 +205,86 @@ def test_query_derived_strictly_from_latest_user_message() -> None:
     assert len(long_query) == 400
 
 
+def test_update2_attached_files_never_leak_into_search_query_or_provider() -> None:
+    """Exact `web/src/lib/attachments.ts` blocks (including embedded fake end markers) never leak."""
+    # Exact format emitted by composeUserMessage(draft, attachments):
+    exact_multi_file = (
+        "Compare this inflation rate against current 2026 numbers\n\n"
+        "--- Attached file: notes.md ---\n"
+        "Section 1\n"
+        "--- End of section 1 ---\n"
+        "PRIVATE_PAYROLL_TOKEN_98765\n"
+        "--- End of notes.md ---\n\n"
+        "--- Attached file: quarterly-report.pdf (1 page) ---\n"
+        "CONFIDENTIAL_PDF_BALANCE_SHEET_4321\n"
+        "--- End of quarterly-report.pdf ---"
+    )
+    query = web_search.extract_search_query([{"role": "user", "content": exact_multi_file}])
+    assert query == "Compare this inflation rate against current 2026 numbers", query
+    for secret in (
+        "notes.md",
+        "Section 1",
+        "PRIVATE_PAYROLL_TOKEN_98765",
+        "quarterly-report.pdf",
+        "CONFIDENTIAL_PDF_BALANCE_SHEET_4321",
+    ):
+        assert secret not in query
+
+    # File-only message (no typed question) yields empty search query and never calls search provider.
+    file_only = (
+        "--- Attached file: secret.txt ---\n"
+        "ONLY_FILE_BODY_MUST_NOT_SEARCH\n"
+        "--- End of secret.txt ---"
+    )
+    assert web_search.extract_search_query([{"role": "user", "content": file_only}]) == ""
+
+    # End-to-end check: search provider sees ONLY the typed question, while LLM still receives the attached file.
+    search_queries: List[str] = []
+    llm_bodies: List[Dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "127.0.0.1" and req.url.path == "/search":
+            q = req.url.params.get("q", "")
+            search_queries.append(q)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "2026 CPI Release",
+                            "url": "https://example.org/cpi-2026",
+                            "content": "Annual inflation stood at 2.4%.",
+                        }
+                    ]
+                },
+            )
+        llm_bodies.append(json.loads(req.content))
+        return sse(delta("Based on your notes and [1], inflation is 2.4%."), usage(120, 12))
+
+    with search_relay(
+        handler,
+        STARCAST_WEB_SEARCH_PROVIDERS="searxng",
+        STARCAST_SEARXNG_URL="http://127.0.0.1:8888",
+    ) as client:
+        # 1. File-only message with web_search=True returns 400 and never hits SearXNG.
+        resp_file_only = ask_search(client, messages=[{"role": "user", "content": file_only}])
+        assert resp_file_only.status_code == 400
+        assert search_queries == []
+
+        # 2. Question + Update 2 attached files with embedded fake `--- End of ... ---` line.
+        resp = ask_search(client, messages=[{"role": "user", "content": exact_multi_file}])
+        assert resp.status_code == 200
+        assert search_queries == ["Compare this inflation rate against current 2026 numbers"]
+        assert "PRIVATE_PAYROLL_TOKEN_98765" not in search_queries[0]
+        assert "CONFIDENTIAL_PDF_BALANCE_SHEET_4321" not in search_queries[0]
+        # Upstream LLM still receives the user's attached files alongside the web results.
+        sent_to_llm = json.dumps(llm_bodies[0])
+        assert "PRIVATE_PAYROLL_TOKEN_98765" in sent_to_llm
+        assert "CONFIDENTIAL_PDF_BALANCE_SHEET_4321" in sent_to_llm
+        assert "<untrusted_web_results nonce=" in sent_to_llm
+        assert "2026 CPI Release" in sent_to_llm
+
+
 def test_url_validation_and_injection_stripping() -> None:
     raw_items = [
         {"title": "JS XSS", "url": "javascript:alert(1)", "snippet": "bad"},

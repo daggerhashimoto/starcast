@@ -548,7 +548,7 @@ function Conversation({
                     <button
                       className="sc-text-action"
                       disabled={chat.busy}
-                      onClick={() => reuse(turn.prompt)}
+                      onClick={() => reuse(turn.displayPrompt || turn.prompt)}
                     >
                       Reuse prompt
                       <Icon name="send" size={14} />
@@ -599,7 +599,7 @@ function Conversation({
                         <button
                           className="sc-text-action"
                           disabled={chat.busy}
-                          onClick={() => reuse(turn.prompt)}
+                          onClick={() => reuse(turn.displayPrompt || turn.prompt)}
                         >
                           Reuse prompt
                           <Icon name="send" size={14} />

@@ -120,11 +120,19 @@ _MODEL_CONTROL_TOKENS_RE = re.compile(
     r")"
 )
 _ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
-_ATTACHED_FILE_BLOCK_RE = re.compile(
+_ATTACHED_XML_OR_BRACKET_RE = re.compile(
     r"(?is)<attached_file\b[^>]*>.*?</attached_file>|"
-    r"\[attached file:[^\]]*\].*?(?=\n\n|\Z)|"
-    r"^---\s*(?:attached\s+)?file:[^\n]*---\s*$.*?(?:\n---\s*end[^\n]*---\s*$|\Z)",
-    re.MULTILINE,
+    r"\[attached file:[^\]]*\].*?(?=\n\n|\Z)"
+)
+# Update 2 (`web/src/lib/attachments.ts`) appends attached files at the end of a user message:
+# `--- Attached file: <name>[ (<n> page[s])] ---\n<body>\n--- End of <name> ---`.
+# Match greedily through the final `--- End ... ---` line (or end of message if unclosed) so a
+# file containing its own `--- End of ... ---` line can never leak its remainder into search.
+_ATTACHED_DASH_CLOSED_RE = re.compile(
+    r"(?ims)^---\s*(?:attached\s+)?file:[^\n]*---\s*$.*\n---\s*end[^\n]*---\s*$"
+)
+_ATTACHED_DASH_OPEN_RE = re.compile(
+    r"(?ims)^---\s*(?:attached\s+)?file:[^\n]*---\s*$.*\Z"
 )
 _CAPTCHA_NEEDLES = (
     "captcha",
@@ -499,6 +507,14 @@ def sanitize_untrusted_text(text: Any, *, max_chars: int, single_line: bool = Fa
     return cleaned
 
 
+def _strip_attached_files(text: str) -> str:
+    """Remove Update 2 and legacy attached-file blocks before deriving a web search query."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _ATTACHED_DASH_CLOSED_RE.sub(" ", normalized)
+    cleaned = _ATTACHED_DASH_OPEN_RE.sub(" ", cleaned)
+    return _ATTACHED_XML_OR_BRACKET_RE.sub(" ", cleaned)
+
+
 def extract_search_query(messages: Sequence[Dict[str, Any]]) -> str:
     """Derive search query strictly from the latest user message (max 400 chars).
 
@@ -519,7 +535,7 @@ def extract_search_query(messages: Sequence[Dict[str, Any]]) -> str:
             break
     if not latest_user:
         return ""
-    without_files = _ATTACHED_FILE_BLOCK_RE.sub(" ", latest_user)
+    without_files = _strip_attached_files(latest_user)
     return sanitize_untrusted_text(without_files, max_chars=MAX_SEARCH_QUERY_CHARS, single_line=True)
 
 

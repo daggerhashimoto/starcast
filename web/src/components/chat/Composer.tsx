@@ -529,12 +529,12 @@ export function Composer({
                 : "Web search is temporarily unavailable"}
             </strong>
             <p>
-              {draft.trim()
+              {chat.hasUserInput
                 ? "Your message wasn’t sent and no free reply was used. You can send it without search."
                 : "No free reply was used. Turn off Search to ask normally."}
             </p>
             <div className="sc-row">
-              {draft.trim() && !free.blocked && (
+              {chat.hasUserInput && !free.blocked && (
                 <button
                   type="button"
                   className="sc-text-action"
@@ -573,8 +573,19 @@ export function Composer({
           <div className="sc-search-disclosure" role="status">
             <Icon name="search" size={15} />
             <p>
-              Web search is on for this message — your question will be sent to{" "}
-              <strong>{chat.webSearchInfo.providerName}</strong>.
+              {visibleAttachments.length > 0 && !draft.trim() ? (
+                <>
+                  Web search is on for this message — type a question to search{" "}
+                  <strong>{chat.webSearchInfo.providerName}</strong> (attached files aren’t sent to
+                  search).
+                </>
+              ) : (
+                <>
+                  Web search is on for this message — your question will be sent to{" "}
+                  <strong>{chat.webSearchInfo.providerName}</strong>.
+                  {visibleAttachments.length > 0 && " Attached files aren’t sent to search."}
+                </>
+              )}
               {chat.webSearchInfo.privacyUrl && (
                 <>
                   {" "}

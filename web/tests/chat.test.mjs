@@ -4079,3 +4079,274 @@ test("web search quota exhaustion or outage preserves draft and falls back clean
   assert.equal(server.state.freeStreams[3].web_search, undefined);
   await fits(page);
 });
+
+test("all 3 updates together: Home clears Orbit with recent chats + attachment + Search, and Reply stacks top-scroll, KaTeX math, sources, follow-ups, and keep-chats", async (t) => {
+  const openCombinedFreeRelay = () => async () => {
+    await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
+    server.state.webSearch = {
+      enabled: true,
+      provider_name: "SearXNG + Tavily",
+      privacy_url: "https://www.tavily.com/privacy",
+      max_results: 5,
+      guest_daily_searches: 5,
+      wallet_daily_searches: 20,
+    };
+    return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+  };
+
+  const page = await visitUrl(t, openCombinedFreeRelay(), 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const trigger = page.locator(".sc-model-trigger");
+  const toggle = page.locator(".sc-search-toggle");
+  await trigger.locator(".sc-model-name").getByText("Gemma 4 31B", { exact: true }).waitFor();
+  assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+  await toggle.waitFor();
+
+  // Fresh Home with Search ON + starter prompts visible clears Orbit at desktop & phone.
+  await toggle.click();
+  await page.locator(".sc-search-disclosure").waitFor();
+  for (const [width, height] of [
+    [1280, 800],
+    [1024, 768],
+    [390, 844],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+    const hits = await page.evaluate(() => {
+      const overlaps = (a, b) =>
+        a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      const content = [
+        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-starters"),
+      ].map((el) => ({ cls: el.className, rect: el.getBoundingClientRect() }));
+      const orbit = [
+        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+      return content.flatMap((c) => orbit.filter((o) => overlaps(c.rect, o.rect)).map((o) => `${c.cls} vs ${o.text}`));
+    });
+    assert.deepEqual(hits, [], `Fresh Home + Search ON overlap at ${width}x${height}: ${hits.join("; ")}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await toggle.click();
+
+  // Turn 1: attach a Markdown file + toggle Search ON -> verify disclosure mentions attached files aren't sent.
+  const fileInput = page.locator('input[type="file"][aria-label="Attach files input"]');
+  await fileInput.setInputFiles({
+    name: "budget.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("Quarter budget\n--- End of section ---\nLine item $5.\n"),
+  });
+  await page.locator(".sc-attachment-chip").getByText("budget.md", { exact: true }).waitFor();
+  await toggle.click();
+  await page
+    .locator(".sc-search-disclosure")
+    .getByText(/type a question to search SearXNG \+ Tavily \(attached files aren’t sent to search\)\./)
+    .waitFor();
+
+  // Send a long reply combining KaTeX block+inline math, plain prices ($5, $10-$20), numbered sources, and enough paragraphs to overflow.
+  server.state.reply = [
+    "Here is the quadratic formula:",
+    "",
+    "$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$",
+    "",
+    "Inline math $a^2 + b^2 = c^2$ renders cleanly, while prices $5 and $10-$20 stay plain text and `$x^2$` stays code [1].",
+    "",
+    ...Array.from({ length: 24 }, (_, i) => `Detailed note paragraph ${i + 1} referencing [1].`),
+  ].join("\n\n");
+  server.state.webSearchSources = [
+    {
+      index: 1,
+      title: "Stellar Protocol 30 Reference",
+      url: "https://developers.stellar.org/docs/protocol-30",
+      domain: "developers.stellar.org",
+      snippet: "MUST_NOT_PERSIST_SNIPPET",
+    },
+    {
+      index: 2,
+      title: "Blocked XSS",
+      url: "javascript:alert(1)",
+      domain: "bad.test",
+    },
+  ];
+  server.state.delay = 2;
+
+  await msgBox.fill("Check my budget math with live sources");
+  await page
+    .locator(".sc-search-disclosure")
+    .getByText(/your question will be sent to SearXNG \+ Tavily\. Attached files aren’t sent to search\./)
+    .waitFor();
+  await msgBox.press("Enter");
+  await received(page);
+
+  // Verify Reply view combines ALL 3 updates cleanly:
+  // 1. Top-anchored scroll (no auto-scroll while overflowing) & Jump to latest visible.
+  const scrollState = await page.evaluate(() => {
+    const el = document.querySelector(".sc-thread");
+    const user = el?.querySelector("article .sc-user");
+    return {
+      scrollTop: el ? el.scrollTop : -1,
+      overflows: el ? el.scrollHeight > el.clientHeight + 80 : false,
+      userTop: el && user ? user.getBoundingClientRect().top - el.getBoundingClientRect().top : -1,
+    };
+  });
+  assert.equal(scrollState.overflows, true, "Expected reply to overflow thread");
+  assert.ok(scrollState.scrollTop < 2, `Unexpected auto-scroll: ${scrollState.scrollTop}`);
+  assert.ok(scrollState.userTop >= 0 && scrollState.userTop <= 48, `Question not near top: ${scrollState.userTop}`);
+  await page.getByRole("button", { name: "Jump to latest" }).waitFor();
+
+  // 2. User bubble shows attached file chip + display text (never raw delimiter block).
+  const userBubble = page.locator("article .sc-user-bubble").first();
+  await userBubble.locator(".sc-user-attachment-name").getByText("budget.md", { exact: true }).waitFor();
+  assert.ok(!(await userBubble.innerText()).includes("--- Attached file:"));
+
+  // 3. Lazy KaTeX math rendered with local woff2 fonts, while $5 and $10-$20 stay plain text.
+  const prose = page.locator("article .sc-prose").first();
+  await prose.locator(".katex-display").waitFor();
+  assert.equal(await prose.locator(".katex").count(), 2);
+  await prose.getByText(/while prices \$5 and \$10-\$20 stay plain text/).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(requests.some((u) => u.includes("KaTeX_") && u.includes(".woff2")));
+  assert.ok(
+    !requests.some((u) => !u.startsWith(server.origin) && !u.startsWith("http://127.0.0.1") && !u.startsWith("data:")),
+    `Unexpected external request: ${requests.join(", ")}`,
+  );
+
+  // 4. Numbered safe sources + Shorter/Simpler/Example quick follow-ups + Keep chats all stacked cleanly.
+  await page.getByRole("button", { name: "Jump to latest" }).click();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 1);
+  assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).waitFor();
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Simpler", exact: true }).waitFor();
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Example", exact: true }).waitFor();
+  const keepBanner = page.locator(".sc-keep-chats");
+  await keepBanner.waitFor();
+  await fits(page);
+
+  // Phone layout check on Reply view with all elements stacked!
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Quick follow-up ("Shorter") preserves unsent draft + attachment chip in the composer.
+  await fileInput.setInputFiles({
+    name: "keep-draft.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Keep this unsent attachment.\n"),
+  });
+  await msgBox.fill("Unsent note");
+  server.state.reply = "Short version: $x = 2$ for $5.";
+  server.state.delay = 0;
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).click();
+  await received(page, 2);
+  assert.equal(await msgBox.inputValue(), "Unsent note");
+  await page.locator(".sc-attachment-chip").getByText("keep-draft.txt", { exact: true }).waitFor();
+
+  // Enable Keep chats and create 2 more chats so Home shows 3 recent chats.
+  await keepBanner.getByRole("button", { name: "Keep", exact: true }).click();
+  await keepBanner.waitFor({ state: "hidden" });
+
+  for (const q of ["Second saved chat", "Third saved chat"]) {
+    await button(page, "Start new chat").click();
+    await page.locator(".sc-home").waitFor();
+    const homeMsg = page.getByRole("textbox", { name: /^Message / });
+    await homeMsg.fill(q);
+    await homeMsg.press("Enter");
+    await received(page);
+  }
+
+  // Return to Home: now 3 recent chats are visible.
+  await button(page, "Start new chat").click();
+  await page.locator(".sc-home").waitFor();
+  await page.locator(".sc-recent-chats").waitFor();
+  assert.equal(await page.locator(".sc-recent-item").count(), 3);
+
+  async function assertHomeClearOfOrbit(stateLabel, viewports) {
+    for (const [width, height] of viewports) {
+      await page.setViewportSize({ width, height });
+      await fits(page);
+      const check = await page.evaluate(() => {
+        const overlaps = (a, b) =>
+          a.width > 0 &&
+          a.height > 0 &&
+          b.width > 0 &&
+          b.height > 0 &&
+          a.left < b.right &&
+          a.right > b.left &&
+          a.top < b.bottom &&
+          a.bottom > b.top;
+        const content = [
+          ...document.querySelectorAll(
+            ".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button, .sc-starters, .sc-recent-chats, .sc-recent-item",
+          ),
+        ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
+        const orbit = [
+          ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+        ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+        const hits = [];
+        for (const c of content) {
+          for (const o of orbit) {
+            if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+          }
+        }
+        const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
+        const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
+        const wrapped =
+          window.innerWidth >= 901 &&
+          modelBox &&
+          searchBox &&
+          Math.abs(modelBox.top - searchBox.top) > 6;
+        return { hits, wrapped: Boolean(wrapped) };
+      });
+      assert.deepEqual(
+        check.hits,
+        [],
+        `Home overlap (${stateLabel}) with Orbit at ${width}x${height}: ${check.hits.join("; ")}`,
+      );
+      assert.equal(check.wrapped, false, `Search toggle wrapped (${stateLabel}) at ${width}x${height}`);
+    }
+  }
+
+  const allViewports = [
+    [1280, 800],
+    [1024, 768],
+    [390, 844],
+  ];
+  await assertHomeClearOfOrbit("recent chats only", allViewports);
+
+  await page.locator('input[type="file"][aria-label="Attach files input"]').setInputFiles({
+    name: "home-notes.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("Notes on Home.\n"),
+  });
+  await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
+  await assertHomeClearOfOrbit("recent chats + attachment", allViewports);
+
+  await page.locator(".sc-search-toggle").click();
+  await page.locator(".sc-search-disclosure").waitFor();
+  await assertHomeClearOfOrbit("recent chats + attachment + Search ON", allViewports);
+
+  // Search outage with an attached file preserves the attachment and offers 1-click "Send without search".
+  await page.setViewportSize({ width: 1280, height: 800 });
+  server.state.webSearchError = "web_search_unavailable";
+  await page.getByRole("textbox", { name: /^Message / }).fill("Analyze attached notes");
+  await page.getByRole("textbox", { name: /^Message / }).press("Enter");
+  const fallback = page.locator(".sc-search-fallback");
+  await fallback.waitFor();
+  await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
+  await button(fallback, "Send without search").click();
+  await received(page);
+  await page.locator(".sc-user-attachment-name").getByText("home-notes.md", { exact: true }).waitFor();
+
+  // Reloading preserves the saved chat's attached file chip and sanitized sources without raw snippets.
+  await button(page, "Start new chat").click();
+  await page.reload();
+  await button(page, "Open chats").click();
+  await dialog(page).getByRole("button", { name: /Check my budget math with live sources/ }).click();
+  await page.locator(".sc-user-attachment-name").getByText("budget.md", { exact: true }).waitFor();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 1);
+  const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
+  assert.ok(!rawStorage.includes("MUST_NOT_PERSIST_SNIPPET"));
+});
