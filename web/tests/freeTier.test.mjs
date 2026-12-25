@@ -304,7 +304,7 @@ test("a free chat comes back after a reload with nothing to recover, and can go 
   await page.reload();
   await page.locator(".sc-receipt").getByText("This reply was free").waitFor();
   await bar(page).getByText("4 free replies left today").waitFor();
-  assert.equal(await page.getByText(/without a matching receipt|Checking your channel/).count(), 0);
+  assert.equal(await page.getByText(/didn’t finish|Checking your channel/).count(), 0);
   assert.equal(await holdsExit(page), false);
 
   await page.locator("article").first().hover();
@@ -326,7 +326,9 @@ test("a free reply can be stopped, and one that breaks off owes nothing", async 
   const page = await open(t, { guest: 5 });
   Object.assign(server.state, { reply: "word ".repeat(400), delay: 15 });
   await ask(page, "Talk for long");
-  await page.locator(".sc-token-count").getByText("Free", { exact: true }).waitFor();
+  await page.locator(".sc-prose").getByText(/^word word/).waitFor();
+  // No meter: nothing is adding up. The bar above still says what is left.
+  assert.equal(await page.locator(".sc-token-count").count(), 0);
   assert.equal(await page.getByText(/sign(ed|ing) |You pay as/).count(), 0);
   await button(page, "Stop").click();
   await received(page);
@@ -334,14 +336,16 @@ test("a free reply can be stopped, and one that breaks off owes nothing", async 
 
   Object.assign(server.state, { delay: 0, dropAfter: 3 });
   await ask(page, "Break off");
-  await page.getByText("This free reply ended without a matching receipt").waitFor();
+  await page.getByText("This free reply didn’t finish").waitFor();
   await page.getByText("You owe nothing for it.", { exact: false }).waitFor();
+  await page.getByText("The connection to the relay was lost.").waitFor();
   assert.equal(await page.getByText(/final payment|Channel details|metered/).count(), 0);
   assert.equal(await holdsExit(page), false);
 
   Object.assign(server.state, { dropAfter: undefined, reply: "Fine", wrongHash: true });
   await ask(page, "Lie about it");
-  await page.getByText("This free reply ended without a matching receipt").nth(1).waitFor();
+  await page.getByText("This free reply didn’t finish").nth(1).waitFor();
+  await page.getByText("The relay sent no receipt that matches this free reply.").waitFor();
   server.state.wrongHash = false;
   await ask(page, "Go on");
   await page.locator(".sc-prose").getByText("Fine", { exact: true }).last().waitFor();
@@ -403,6 +407,69 @@ test("a busy relay’s answer is shown, and the message can be sent again", asyn
   await message(page).press("Enter");
   await received(page);
   assert.equal(sent().length, 1);
+  nothingPaid();
+});
+
+test("a model that is too busy says so, and the message is kept to send again", async (t) => {
+  const page = await open(t, { guest: 5 });
+  const busy = page.getByText(
+    "Claude Sonnet 4.6 is busy right now. Try again in a moment, or choose another model.",
+  );
+  await ask(page, "First");
+  await received(page);
+  await bar(page).getByText("4 free replies left today").waitFor();
+
+  Object.assign(server.state, { freeOutage: "upstream_throttled", delay: 300 });
+  await ask(page, "Second");
+  await page.getByText("Waiting for the first word…").waitFor();
+  await busy.waitFor();
+  assert.equal(await message(page).inputValue(), "Second");
+  assert.equal(await page.locator("article").count(), 1);
+  assert.equal(await page.getByText(/didn’t finish|receipt that/).count(), 0);
+  await bar(page).getByText("4 free replies left today").waitFor();
+  await capture(page, "free-busy");
+  await button(page, "Retry").click();
+  await received(page, 2);
+  assert.equal(await busy.count(), 0);
+
+  // A new version of a reply that doesn't come leaves the reply there was.
+  server.state.freeOutage = "upstream_unavailable";
+  await page.locator("article").last().hover();
+  await button(page, "Regenerate").last().click();
+  await button(dialog(page), "Regenerate reply").click();
+  const silent = page.getByText("Claude Sonnet 4.6 isn’t answering right now.", { exact: false });
+  await silent.waitFor();
+  assert.equal(await page.locator("article").count(), 2);
+  assert.equal(await message(page).inputValue(), "");
+  // Another model is what it asked for, so that settles it.
+  await pickModel(page, /DeepSeek R1/);
+  await silent.waitFor({ state: "detached" });
+  await pickModel(page, /Claude Sonnet 4\.6/);
+
+  // Trying again can't help a chat that is too long for the model, but another model can.
+  server.state.freeOutage = "context_length_exceeded";
+  await ask(page, "Too long");
+  const tooLong = page.getByText("Context limit exceeded");
+  await tooLong.waitFor();
+  assert.equal(await page.locator("article").count(), 2);
+  assert.equal(await message(page).inputValue(), "Too long");
+  assert.equal(await button(page, "Retry").count(), 0);
+  await capture(page, "free-too-long");
+  await pickModel(page, /DeepSeek R1/);
+  await tooLong.waitFor({ state: "detached" });
+  assert.equal(await message(page).inputValue(), "Too long");
+  await pickModel(page, /Claude Sonnet 4\.6/);
+
+  // What was written in the meantime isn't overwritten.
+  Object.assign(server.state, { freeOutage: "upstream_throttled", delay: 900 });
+  await ask(page, "Third");
+  await page.getByText("Waiting for the first word…").waitFor();
+  await message(page).fill("Something else");
+  await busy.waitFor();
+  assert.equal(await message(page).inputValue(), "Something else");
+  await page.getByText("This free reply didn’t finish").waitFor();
+  assert.equal(await page.getByText("The reply stopped before the first word.").count(), 0);
+  await page.locator(".sc-user").getByText("Third", { exact: true }).waitFor();
   nothingPaid();
 });
 

@@ -87,9 +87,21 @@ function RepeatNote({
   );
 }
 
+/** The wait before a reply. It looks like the thinking line, which often takes its place. */
+function Waiting({ children }: { children: string }) {
+  return (
+    <p className="sc-progress">
+      <Icon name="spark" size={15} />
+      {children}
+    </p>
+  );
+}
+
 /** Before the first word, or in place of one: what happened, and what to do about it. */
 function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: boolean }) {
-  if (streaming) return turn.thinking ? null : <p className="sc-progress">Waiting for the first word…</p>;
+  // The notice below says that it didn't finish.
+  if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
+  if (streaming) return turn.thinking ? null : <Waiting>Waiting for the first word…</Waiting>;
   return (
     <p className="sc-no-text">
       {turn.receipt && !turn.receipt.stopped
@@ -352,7 +364,7 @@ function Conversation({
                   <div className="sc-recovery" role="alert">
                     <strong>
                       <Icon name="attention" size={17} />
-                      This free reply ended without a matching receipt
+                      This free reply didn’t finish
                     </strong>
                     <p>You owe nothing for it.</p>
                     <button
@@ -431,7 +443,7 @@ function Conversation({
                 </div>
               )}
               <Assistant working modelLabel={chat.activeModel.name} />
-              <div className="sc-progress">{chat.status || "Connecting…"}</div>
+              <Waiting>{chat.status || "Connecting…"}</Waiting>
             </article>
           )}
         </div>

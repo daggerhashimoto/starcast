@@ -149,7 +149,7 @@ export function FreePanel({ chat, nav }: Props) {
         own count.
       </p>
       {more > 0 && storage.ready && <Unlock chat={chat} free={free} done={close} />}
-      <Notice>Free replies can’t be disputed, and the relay can read the full conversation.</Notice>
+      <Notice>Free replies can’t be disputed, and the relay and its AI provider can read the full conversation.</Notice>
       <button
         className="sc-button"
         disabled={chat.busy}

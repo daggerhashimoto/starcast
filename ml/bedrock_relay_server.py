@@ -3050,7 +3050,7 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
                             "stream_failed",
                             sanitize_upstream_error(
                                 str(exc),
-                                fallback=f"Upstream provider '{spec.provider}' stream failed.",
+                                fallback=f"{spec.upstream_label} stream failed.",
                             ),
                         )
                         return

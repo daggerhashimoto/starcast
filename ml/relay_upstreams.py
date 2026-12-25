@@ -72,6 +72,8 @@ _BLOCKED_METADATA_HOSTS = frozenset(
     }
 )
 
+# The host of open models signs its errors, and buyers aren't told who it is.
+_HOST_NAME_PATTERN = re.compile(r"\S*featherless[\w./:-]*", re.IGNORECASE)
 _SECRET_PATTERN = re.compile(
     r"(?i)(bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{10,}|rc_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{16,})"
 )
@@ -223,10 +225,8 @@ def resolve_upstream_api_key(spec: BedrockModelSpec) -> Optional[str]:
         return None
     key = os.environ.get(env_name, "").strip()
     if not key:
-        raise UpstreamRequestError(
-            "upstream_auth_error",
-            f"Upstream provider '{spec.provider}' requires environment variable '{env_name}'.",
-        )
+        print(f"[starcast-relay] {env_name} is not set, so {spec.alias} can't answer.", file=sys.stderr, flush=True)
+        raise UpstreamRequestError("upstream_auth_error", f"{spec.upstream_label} has no API key on this relay.")
     return key
 
 
@@ -241,6 +241,7 @@ def sanitize_upstream_error(
     if secret and len(secret) >= 6:
         cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _SECRET_PATTERN.sub("[REDACTED]", cleaned)
+    cleaned = _HOST_NAME_PATTERN.sub("the provider", cleaned)
     return sanitize_public_error(cleaned, fallback=fallback)
 
 
@@ -288,7 +289,7 @@ def classify_upstream_http_error(
     safe_msg = sanitize_upstream_error(
         extracted,
         secret=secret,
-        fallback=f"Upstream provider '{spec.provider}' returned HTTP {status_code}.",
+        fallback=f"{spec.upstream_label} returned HTTP {status_code}.",
     )
     print(
         f"[starcast-relay] Upstream HTTP {status_code} provider={spec.upstream_provider_id} "
@@ -299,31 +300,31 @@ def classify_upstream_http_error(
     if 300 <= status_code < 400:
         return UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' returned an unexpected HTTP redirect ({status_code}).",
+            f"{spec.upstream_label} returned an unexpected HTTP redirect ({status_code}).",
             status_code=status_code,
         )
     if status_code in (401, 403):
         return UpstreamRequestError(
             "upstream_auth_error",
-            f"Upstream provider '{spec.provider}' rejected credentials or permissions (HTTP {status_code}).",
+            f"{spec.upstream_label} rejected credentials or permissions (HTTP {status_code}).",
             status_code=status_code,
         )
     if status_code == 402:
         return UpstreamRequestError(
             "upstream_billing_error",
-            f"Upstream provider '{spec.provider}' reported insufficient credit or billing required (HTTP 402).",
+            f"{spec.upstream_label} reported insufficient credit or billing required (HTTP 402).",
             status_code=status_code,
         )
     if status_code == 404:
         return UpstreamRequestError(
             "model_not_found",
-            f"Upstream model '{spec.upstream_model_id}' was not found on provider '{spec.provider}'.",
+            f"{spec.upstream_label} has no model '{spec.upstream_model_id}'.",
             status_code=status_code,
         )
     if status_code == 429:
         return UpstreamRequestError(
             "upstream_throttled",
-            f"Upstream provider '{spec.provider}' rate limit exceeded. Please retry shortly.",
+            f"{spec.upstream_label} is busy or limits requests. Please retry shortly.",
             status_code=status_code,
         )
     if status_code in (400, 422):
@@ -335,7 +336,7 @@ def classify_upstream_http_error(
     if status_code >= 500:
         return UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' is temporarily unavailable (HTTP {status_code}). Please retry.",
+            f"{spec.upstream_label} is temporarily unavailable (HTTP {status_code}). Please retry.",
             status_code=status_code,
         )
     return UpstreamRequestError("stream_failed", safe_msg, status_code=status_code)
@@ -571,7 +572,7 @@ async def stream_openai_compat_events(
                         sanitize_upstream_error(
                             err_msg,
                             secret=api_key,
-                            fallback=f"Upstream provider '{spec.provider}' stream error.",
+                            fallback=f"{spec.upstream_label} stream error.",
                         ),
                     )
 
@@ -660,7 +661,7 @@ async def stream_openai_compat_events(
                 finish_reason = choice0.get("finish_reason")
                 if finish_reason in _BROKEN_OFF:
                     raise UpstreamRequestError(
-                        "stream_failed", f"Upstream provider '{spec.provider}' broke off the reply ({finish_reason})."
+                        "stream_failed", f"{spec.upstream_label} broke off the reply ({finish_reason})."
                     )
                 if isinstance(finish_reason, str) and finish_reason:
                     yield UpstreamStreamEvent(
@@ -680,7 +681,7 @@ async def stream_openai_compat_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' timed out. Please retry.",
+            f"{spec.upstream_label} timed out. Please retry.",
         ) from exc
     except httpx.HTTPError as exc:
         print(
@@ -691,7 +692,7 @@ async def stream_openai_compat_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' network transport error. Please retry.",
+            f"{spec.upstream_label} network transport error. Please retry.",
         ) from exc
 
 
@@ -901,7 +902,7 @@ async def stream_openai_responses_events(
                 sanitize_upstream_error(
                     err_msg,
                     secret=api_key,
-                    fallback=f"Upstream provider '{spec.provider}' response failed.",
+                    fallback=f"{spec.upstream_label} response failed.",
                 ),
             )
 
@@ -1067,7 +1068,7 @@ async def stream_openai_responses_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' timed out. Please retry.",
+            f"{spec.upstream_label} timed out. Please retry.",
         ) from exc
     except httpx.HTTPError as exc:
         print(
@@ -1078,7 +1079,7 @@ async def stream_openai_responses_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' network transport error. Please retry.",
+            f"{spec.upstream_label} network transport error. Please retry.",
         ) from exc
 
 
@@ -1513,7 +1514,7 @@ async def stream_anthropic_messages_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' timed out. Please retry.",
+            f"{spec.upstream_label} timed out. Please retry.",
         ) from exc
     except httpx.HTTPError as exc:
         print(
@@ -1524,7 +1525,7 @@ async def stream_anthropic_messages_events(
         )
         raise UpstreamRequestError(
             "upstream_unavailable",
-            f"Upstream provider '{spec.provider}' network transport error. Please retry.",
+            f"{spec.upstream_label} network transport error. Please retry.",
         ) from exc
 
 

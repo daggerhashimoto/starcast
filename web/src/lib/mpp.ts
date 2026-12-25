@@ -932,7 +932,7 @@ interface StreamRequest {
   onToken?: (token: MppStreamTokenEvent) => void;
   onVoucherAck?: (ack: MppVoucherAckEvent) => void;
   onReceipt?: (receipt: MppStreamReceiptEvent) => void;
-  onErrorEvent?: (err: { error: string; detail: string }) => void;
+  onErrorEvent?: (err: { error: string; detail: string; freeQuota?: unknown }) => void;
 }
 
 /** Asks for a reply that the relay pays for. It names no payment, and a wallet only by its proof. */
@@ -1235,11 +1235,12 @@ export async function streamMppInference(
       finalReceipt = receipt;
       params.onReceipt?.(receipt);
     } else if (parsed.event === "error") {
-      const errObj = payload as { error?: string; detail?: string };
+      const errObj = payload as { error?: string; detail?: string; free_quota?: unknown };
       const detail = errObj.detail || errObj.error || "Unknown MPP stream error";
       params.onErrorEvent?.({
         error: errObj.error || "stream_error",
         detail,
+        freeQuota: errObj.free_quota,
       });
       if (errObj.error === "context_length_exceeded") {
         throw new ContextLengthError(detail);

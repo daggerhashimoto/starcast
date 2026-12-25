@@ -463,8 +463,11 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
             </button>
           </div>
         ) : (
-          // A broken-off reply says so itself, but a message that failed after it doesn't.
-          (!missing || retry || chat.current.chargeError) && <ChatError chat={chat} nav={nav} />
+          // A broken-off paid reply says so itself, but a message that failed after it doesn't. A free
+          // one leaves the reason to this.
+          (!missing || chat.lastTurn?.free || retry || chat.current.chargeError) && (
+            <ChatError chat={chat} nav={nav} />
+          )
         )}
         {free && <FreeLimit chat={chat} nav={nav} free={free} />}
         {chat.freeInstead && !chat.freeInstead.blocked && !chat.busy && (

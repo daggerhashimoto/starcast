@@ -340,7 +340,8 @@
 }
 @media (pointer: coarse), (width < 700px) {
   .sc-answer-tools .sc-icon-button,
-  .sc-think-toggle {
+  .sc-think-toggle,
+  .sc-app .sc-progress {
     min-height: 44px;
   }
 }
