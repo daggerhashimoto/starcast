@@ -804,7 +804,9 @@ class BedrockRelayRuntime:
         self.region = _configured_region()
         self.profile = _configured_profile()
         self.model_slot = _configured_model_slot()
-        self.catalog = load_catalog_from_env(region=self.region, model_slot=self.model_slot)
+        self.catalog = free_tier.offered(
+            load_catalog_from_env(region=self.region, model_slot=self.model_slot)
+        )
 
         if not self.mock_mode and self.catalog.has_bedrock_models:
             self._ensure_executor()
@@ -2002,6 +2004,9 @@ def _refuse_free_reply(
         detail = "This message is too long for what is left of today's free allowance."
     else:
         detail = "You have used today's free replies for this model."
+    if free_tier.is_only():  # no terms for a payment that would be refused
+        content = {"error": code, "error_code": code, "detail": detail, "free_quota": quota}
+        return JSONResponse(status_code=429, content=content)
     return refuse(code, detail=detail, free_quota=quota)
 
 
@@ -2270,6 +2275,16 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
             refuse=lambda code, **extra: _build_402_response(
                 catalog, spec, server_price_floor, cadence, req.max_new_tokens, code, **extra
             ),
+        )
+
+    if free_tier.is_only():
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "free_replies_only",
+                "error_code": "free_replies_only",
+                "detail": "This relay only gives free replies and takes no payment. Start a new chat to use them.",
+            },
         )
 
     strict_vouchers = _effective_strict_vouchers(req.strict_vouchers)

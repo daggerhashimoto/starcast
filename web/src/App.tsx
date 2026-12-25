@@ -1123,6 +1123,7 @@ export function App() {
           nav={nav}
           wallet={wallet}
           vault={chat.vault}
+          freeOnly={chat.free?.only}
           orbit={activeView !== "stream"}
           leaving={!!entrance.departure}
         />

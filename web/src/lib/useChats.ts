@@ -640,7 +640,8 @@ export function useChats(props: ChatOptions) {
     wallet: wallet.address ?? "",
     getKey: () => getVoucherKeypair().keypair,
   });
-  const free = chat.paid ? undefined : freeTier;
+  const pays = chat.paid && !freeTier?.only;
+  const free = pays ? undefined : freeTier;
   const vaultUsable =
     vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
   const fromVault =
@@ -2054,7 +2055,7 @@ export function useChats(props: ChatOptions) {
     free,
     freeMode,
     /** Free replies that this chat could have, but pays instead. */
-    freeInstead: chat.paid ? freeTier : undefined,
+    freeInstead: pays ? freeTier : undefined,
     payInstead: (paid: boolean) => patch({ paid, error: "", retry: false }),
     needsReview,
     /** False until the user approves settings that came from a link. */

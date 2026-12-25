@@ -101,6 +101,7 @@ A visitor starts as a guest, counted by address. Signing a message with a wallet
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `STARCAST_FREE_TIER_ENABLED` | off | `1` turns free replies on. |
+| `STARCAST_FREE_ONLY` | off | `1` turns free replies on and paid ones off, and lists only models with `free` limits. The daily cap then covers everything the relay can spend. Use it on Testnet, where anyone can get the test USDC that pays for replies. |
 | `STARCAST_CLIENT_IP_HEADER` | none | The header in which your proxy or tunnel passes on the visitor's address, such as `cf-connecting-ip`. **Set it behind any proxy.** Without it all visitors share the proxy's address and one guest allowance. Name only a header that your proxy always sets itself, as visitors can send any other. |
 | `STARCAST_FREE_DAILY_USD_CAP` | `3.00` | The most that all free replies of a UTC day may cost you. |
 | `STARCAST_FREE_GUEST_DAILY_USD_CAP`, `STARCAST_FREE_WALLET_DAILY_USD_CAP` | `0.03`, `0.12` | The same for one guest or wallet, over all models. |
@@ -113,6 +114,7 @@ In a JSON catalog, add all four limits to a direct-API model: `"free": {"guest_d
 
 Limits to plan for:
 
+- **The daily cap covers free replies only.** Paid ones cost you money at the provider too, and Testnet payments are worth nothing. Set `STARCAST_FREE_ONLY=1` if that isn't what you want.
 - **The daily cap is the real limit.** Making a new wallet key costs nothing, so the wallet allowance keeps honest people in bounds but not determined ones. Those are held back only by the rate per address and the daily cap.
 - **A proof names no relay.** A relay that receives one can use up that key’s free replies at other relays until the day ends. It can’t do anything else with it.
 - **Counts live in memory.** A restart starts the day's counts and the spending cap again. Run one relay process.

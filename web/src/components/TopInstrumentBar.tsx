@@ -14,10 +14,12 @@ interface TopInstrumentBarProps {
   nav: Navigation;
   wallet: WalletState;
   orbit: boolean;
+  freeOnly?: boolean;
   leaving?: boolean;
 }
 
-export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInstrumentBarProps) {
+export function TopInstrumentBar(props: TopInstrumentBarProps) {
+  const { nav, wallet, orbit, vault, freeOnly, leaving } = props;
   const toggle = (next: "history" | "activity" | "orbit") =>
     nav.show(nav.panel === next ? null : next);
   return (
@@ -59,7 +61,7 @@ export function TopInstrumentBar({ nav, wallet, orbit, vault, leaving }: TopInst
         </button>
         <i className="sc-divider sc-desktop-nav" />
         <NetworkButton nav={nav} wallet={wallet} />
-        <VaultPill vault={vault} nav={nav} />
+        <VaultPill vault={vault} nav={nav} freeOnly={freeOnly} />
         <WalletButton nav={nav} wallet={wallet} />
         <button
           className="sc-compact-nav sc-icon-button"

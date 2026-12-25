@@ -96,6 +96,8 @@ export function useFreeTier({
       : 0;
   const tier = {
     mode,
+    /** The relay sells no replies, so there is nothing to pay for once these are used up. */
+    only: info?.free_tier?.only === true,
     limit: offer[mode],
     /** Undefined until the relay has said. */
     left: closed ? 0 : quota?.left[mode],

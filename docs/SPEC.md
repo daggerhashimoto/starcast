@@ -165,12 +165,12 @@ Only one dispute can run at a time, so a challenger working with the worker coul
 
 ## Free replies (Tier B, optional)
 
-A relay may give away replies to models that it lists with `free_tier_enabled: true` in `/api/mpp/info` and `/v1/models`, next to `guest_daily_turns`, `guest_max_tokens`, `wallet_daily_turns` and `wallet_max_tokens`. `free_tier.enabled` in `/api/mpp/info` says whether it does so at all. No channel, lease, voucher or charge is involved, and nothing about a free reply counts toward a paid one.
+A relay may give away replies to models that it lists with `free_tier_enabled: true` in `/api/mpp/info` and `/v1/models`, next to `guest_daily_turns`, `guest_max_tokens`, `wallet_daily_turns` and `wallet_max_tokens`. `free_tier.enabled` in `/api/mpp/info` says whether it does so at all, and `free_tier.only` whether it sells no replies. No channel, lease, voucher or charge is involved, and nothing about a free reply counts toward a paid one.
 
 - **Asking:** `POST /api/mpp/stream` with `free_tier: true` and without `channel_id` or `vault_lease`. A request that names either is a paid one. The frames are the usual ones with `free_tier: true`, `free_tier_mode` (`guest` or `wallet`), `channel_id: 0`, a price of 0 and no voucher requests. `meta`, `receipt` and `error` carry `free_quota`, what is left afterwards.
 - **Wallet proof:** `free_wallet_pk_hex`, `free_wallet_day` (`YYYY-MM-DD`, UTC) and `free_wallet_sig_hex`, an Ed25519 signature over 65 bytes: `"STARCAST_FREE_QUOTA_V1" || 0x00 || public key (32) || day (10, ASCII)`. It authorizes no payment. The relay takes another day's proof only within 5 minutes of midnight.
 - **What is left:** `POST /api/mpp/free/quota` with `model` and, for a wallet, the same three proof fields.
-- **Refusals:** `402` with `free_tier_unavailable`, `free_guest_quota_exceeded`, `free_wallet_quota_exceeded` or `free_global_cap_reached`, each with the usual `mpp_challenge` so that the client can pay instead. `429` with `rate_limited` or `free_concurrent_limit`. All but the first carry `free_quota`.
+- **Refusals:** `402` with `free_tier_unavailable`, `free_guest_quota_exceeded`, `free_wallet_quota_exceeded` or `free_global_cap_reached`, each with the usual `mpp_challenge` so that the client can pay instead. `429` with `rate_limited` or `free_concurrent_limit`. All but the first carry `free_quota`. A relay with `free_tier.only` lists only models with free replies, answers `429` in place of `402` and without a challenge, and refuses every request for a paid reply with `403` `free_replies_only`.
 - **Counting:** a reply that fails before its first piece is given back. One that its reader stops or leaves is not, as the provider bills for it.
 
 ## Final charge for relay replies (Tier B)

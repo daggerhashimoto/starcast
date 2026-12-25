@@ -63,9 +63,17 @@ function fullLevel(vault: VaultController) {
   return vault.availableBalance > mark ? vault.availableBalance : mark;
 }
 
-export function VaultPill({ vault, nav }: { vault: VaultController; nav: Navigation }) {
+interface VaultPillProps {
+  vault: VaultController;
+  nav: Navigation;
+  /** The relay sells nothing, so there is no reason to ask for a first deposit. */
+  freeOnly?: boolean;
+}
+
+export function VaultPill({ vault, nav, freeOnly }: VaultPillProps) {
   if (!vault.enabled || !vault.loaded) return null;
   const closed = !vault.status || vault.status === "Closed";
+  if (closed && freeOnly && !vault.busy) return null;
   const warning = !closed && !vault.ready;
   const balance = `${shortUsdc(vault.balance)} USDC`;
   const [level] = strokes([vault.balance], fullLevel(vault), 4);
