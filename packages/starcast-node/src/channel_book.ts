@@ -4,6 +4,7 @@
  */
 
 import {
+  type BuyerAccount,
   type ChannelRecord,
   type CloseAck,
   type Ed25519Signer,
@@ -209,6 +210,37 @@ export class ChannelBook {
   // --- Opening and topping up ----------------------------------------------
 
   /**
+   * Checks that the buyer who will pay for this reserve also signed the request, before anything else
+   * is done for them. `open` checks it again, together with all the rest.
+   */
+  async checkBuyer(reserve: SignedReserveAuth, auth: SignedRequestAuth): Promise<void> {
+    const { settlement } = this.#options;
+    this.#checkSeller(reserve);
+    // A channel that is being opened has its place in the queue already.
+    if (!this.#opening.has(reserve.channelIdHex)) this.#checkOpenQueue();
+    const account = await settlement.getBuyer(reserve.buyer).catch(reserveFailed);
+    this.#checkSigner(account, reserve, auth);
+  }
+
+  #checkSeller(reserve: SignedReserveAuth): void {
+    if (reserve.seller !== this.#options.settlement.sellerAddress) {
+      throw reserveRejected("not_authorized", "The reserve names another seller");
+    }
+  }
+
+  /** The owner of the deposit must have signed both the reserve and the request. */
+  #checkSigner(account: BuyerAccount | null, reserve: SignedReserveAuth, auth: SignedRequestAuth): void {
+    if (!account) throw reserveRejected("buyer_not_found", "This buyer has no deposit");
+    if (!verifyReserveAuth(account.buyerPkHex, this.#options.settlement.domain, reserve)) {
+      throw reserveRejected("bad_signature", "The reserve is not signed by the buyer's current key");
+    }
+    if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
+      throw reserveRejected("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
+    }
+    if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
+  }
+
+  /**
    * Checks everything it can for free before it pays for a transaction. Nothing is sent any more once
    * the `signal` of every request that waits for this channel has aborted.
    */
@@ -257,35 +289,28 @@ export class ChannelBook {
     abandoned: AbortSignal,
   ): Promise<Channel> {
     const { settlement, policy, log } = this.#options;
-    const refuse = (reason: string, message: string, details = {}): never => {
-      throw new SellerError("reserve_rejected", message, { reason, ...details });
-    };
     const ceiling = nanodollarsToStroopsCeil(ceilingNusd);
     const minimum = ceiling > policy.minReserveStroops ? ceiling : policy.minReserveStroops;
-    if (reserve.seller !== settlement.sellerAddress) refuse("not_authorized", "The reserve names another seller");
+    this.#checkSeller(reserve);
     if (reserve.maxAmountStroops < minimum) {
-      refuse("below_minimum", `This request needs a reserve of ${minimum} stroops or more`, {
+      throw reserveRejected("below_minimum", `This request needs a reserve of ${minimum} stroops or more`, {
         min_reserve_stroops: minimum.toString(),
       });
     }
     if (reserve.sessionTtlLedgers < policy.minSessionTtlLedgers) {
-      refuse("ttl_too_short", `A session must last ${policy.minSessionTtlLedgers} ledgers or more`);
+      throw reserveRejected("ttl_too_short", `A session must last ${policy.minSessionTtlLedgers} ledgers or more`);
     }
     this.#checkOpenQueue();
 
     try {
       const [account, ledger] = await Promise.all([settlement.getBuyer(reserve.buyer), settlement.getLedger()]);
-      if (!account) return refuse("buyer_not_found", "This buyer has no deposit");
-      if (!verifyReserveAuth(account.buyerPkHex, settlement.domain, reserve)) {
-        refuse("bad_signature", "The reserve is not signed by the buyer's current key");
-      }
-      if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
-        refuse("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
-      }
+      this.#checkSigner(account, reserve, auth);
       if (reserve.deadlineLedger > ledger + MAX_RESERVE_DEADLINE_AHEAD) {
-        refuse("deadline_too_far", `The deadline may be at most ${MAX_RESERVE_DEADLINE_AHEAD} ledgers ahead`);
+        throw reserveRejected(
+          "deadline_too_far",
+          `The deadline may be at most ${MAX_RESERVE_DEADLINE_AHEAD} ledgers ahead`,
+        );
       }
-      if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
       this.#checkCancellations(reserve.buyer);
       // Only now, so that reserves nobody signed cannot take up the places.
       this.#checkOpenQueue();
@@ -300,9 +325,7 @@ export class ChannelBook {
       if (abandoned.aborted && err === abandoned.reason) {
         throw new SellerError("overloaded", "The request ended before its channel was opened");
       }
-      if (!(err instanceof SettlementError)) throw err;
-      if (err.retryable) throw settlementUnavailable();
-      return refuse(err.code, "The ledger refused the reserve");
+      return reserveFailed(err);
     }
   }
 
@@ -753,5 +776,12 @@ export function badAuth(message = "The request is not signed by the buyer's key"
 const channelClosed = () => new SellerError("channel_closed", "This channel is closed; open a new one");
 const settlementUnavailable = () =>
   new SellerError("settlement_unavailable", "The ledger did not confirm in time; try again");
+const reserveRejected = (reason: string, message: string, details = {}) =>
+  new SellerError("reserve_rejected", message, { reason, ...details });
+/** Tells the buyer what the ledger said. Everything else stays the error it is. */
+const reserveFailed = (err: unknown): never => {
+  if (!(err instanceof SettlementError)) throw err;
+  throw err.retryable ? settlementUnavailable() : reserveRejected(err.code, "The ledger refused the reserve");
+};
 const voucherRequired = (receipts: SignedReceipt[]) =>
   new SellerError("voucher_required", "Pay the last receipts first", { receipts });

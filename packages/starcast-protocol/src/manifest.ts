@@ -7,6 +7,7 @@
 
 import { StrKey } from "@stellar/stellar-sdk";
 import { bytesToHex, canonicalJson, sha256 } from "./bytes.js";
+import { readX25519PublicKey } from "./e2ee.js";
 import { type Ed25519Signer, verifyEd25519 } from "./keys.js";
 import { type PricingNusd, readPricing } from "./metering.js";
 import { readBaseUrl } from "./net_guard.js";
@@ -72,6 +73,11 @@ export interface OfferingManifest {
   tunnel_id: string | null;
   /** For `direct`: the https base URL that serves `/v1/infer`. */
   endpoint_url: string | null;
+  /**
+   * X25519 key that buyers encrypt requests to, as hex. It changes whenever the seller's process
+   * starts. Left out means the seller cannot decrypt.
+   */
+  encryption_x25519_pk?: string;
   offerings: OfferingSpec[];
   issued_at_unix: number;
   ttl_sec: number;
@@ -216,6 +222,11 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
     readOffering(offering, `offerings[${i}]`),
   );
   if (offerings.length === 0) throw new ValidationError("offerings must not be empty");
+  // Not `optional`: a null here would be signed, and yet read as a seller without encryption.
+  const encryptionPk =
+    raw.encryption_x25519_pk === undefined
+      ? undefined
+      : readX25519PublicKey(raw.encryption_x25519_pk, "encryption_x25519_pk");
   if (new Set(offerings.map((o) => o.service_id)).size !== offerings.length) {
     throw new ValidationError("offerings must not repeat a service_id");
   }
@@ -232,6 +243,7 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
       mode === "direct"
         ? readBaseUrl(readString(raw.endpoint_url, "endpoint_url", 512), "endpoint_url", { allowLocal })
         : null,
+    ...(encryptionPk === undefined ? {} : { encryption_x25519_pk: encryptionPk }),
     offerings,
     issued_at_unix: readInteger(raw.issued_at_unix, "issued_at_unix"),
     ttl_sec: readInteger(raw.ttl_sec, "ttl_sec", MIN_MANIFEST_TTL_SEC, MAX_MANIFEST_TTL_SEC),

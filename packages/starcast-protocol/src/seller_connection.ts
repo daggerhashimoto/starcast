@@ -1,5 +1,6 @@
 /** A buyer's connection to one seller, the same over a directory tunnel or straight to the seller. */
 
+import { E2EE_HEADER, E2EE_REPLY, E2eeError, type E2eeResponseDecryptor } from "./e2ee.js";
 import {
   type CloseAck,
   type PluginEvent,
@@ -16,6 +17,11 @@ export interface SellerRequest {
   headers: Record<string, string>;
   body: string;
   signal?: AbortSignal;
+}
+
+export interface InferRequest extends SellerRequest {
+  /** Reads the reply. Needed if, and only if, the request is encrypted. It never leaves the buyer. */
+  e2ee?: E2eeResponseDecryptor;
 }
 
 export interface SellerResponse {
@@ -113,14 +119,24 @@ function readStreamEvent(value: unknown): StreamEvent {
 export class SellerConnection {
   constructor(private readonly transport: SellerTransport) {}
 
-  /** Resolves once the seller has accepted the request, which on a new channel means opened it. */
-  async infer(request: SellerRequest): Promise<AsyncGenerator<StreamEvent>> {
+  /**
+   * Resolves once the seller has accepted the request, which on a new channel means opened it. The
+   * reply to an encrypted request must be encrypted as well, or it throws `E2eeError`.
+   */
+  async infer({ e2ee, ...request }: InferRequest): Promise<AsyncGenerator<StreamEvent>> {
+    if ((request.headers[E2EE_HEADER] !== undefined) !== (e2ee !== undefined)) {
+      throw new E2eeError("An encrypted request needs both its header and what decrypts its reply");
+    }
     const response = await this.transport.request("infer", {
       ...request,
       headers: { ...request.headers, accept: SSE_CONTENT_TYPE, "content-type": "application/json" },
     });
     if (response.status !== 200) throw await toError(response);
-    return readEvents(response);
+    if (e2ee && response.headers[E2EE_HEADER] !== E2EE_REPLY) {
+      void discard(response.body);
+      throw new E2eeError("The reply to an encrypted request is not encrypted");
+    }
+    return readEvents(response, e2ee);
   }
 
   async sendVoucher(
@@ -145,7 +161,22 @@ export class SellerConnection {
   }
 }
 
-async function* readEvents(response: SellerResponse): AsyncGenerator<StreamEvent> {
+async function* readEvents(
+  response: SellerResponse,
+  e2ee: E2eeResponseDecryptor | undefined,
+): AsyncGenerator<StreamEvent> {
   const contentType = response.headers["content-type"] ?? SSE_CONTENT_TYPE;
-  for await (const value of readJsonStream(response.body, contentType)) yield readStreamEvent(value);
+  for await (const value of readJsonStream(response.body, contentType)) {
+    yield readStreamEvent(e2ee ? e2ee.decrypt(value) : value);
+  }
+}
+
+/** Ends a stream that nobody will read, so that the seller stops working on it. */
+async function discard(body: AsyncIterable<string>): Promise<void> {
+  try {
+    // A stream only notices that it was left once somebody has begun to read it.
+    for await (const _ of body) return;
+  } catch {
+    // It is over either way.
+  }
 }
