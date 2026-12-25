@@ -9,7 +9,7 @@ Supports both:
      - xAI (`XAI_API_KEY`): `grok-4.7`
      - DeepSeek (`DEEPSEEK_API_KEY`): `deepseek-flash`, `deepseek-v4-pro`
      - Google Gemini (`GEMINI_API_KEY`): `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`
-     - Featherless.ai (`FEATHERLESS_API_KEY`): seven open models, which an operator can also offer for
+     - Hosted open models (`FEATHERLESS_API_KEY`): seven models, which an operator can also offer for
        free (`free_tier.py`)
      - Custom OpenAI-compatible (`STARCAST_CUSTOM_OPENAI_BASE_URL` + `STARCAST_CUSTOM_OPENAI_MODELS`):
        self-hosted vLLM/SGLang/Modal/RunPod or any OpenAI-compatible server
@@ -19,7 +19,7 @@ Supports both:
      with live `eu-north-1` AWS Pricing API rates.
 
 Operators can override or narrow the allowlist via:
-  - `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,featherless,custom`),
+  - `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,open-models,custom`),
     `all` (auto-detect from env keys), or `none` (disable direct-API auto-discovery)
   - `STARCAST_BEDROCK_ENABLED`: `1`/`true` (always include Bedrock), `0`/`false` (disable Bedrock),
     or `auto` (default: include Bedrock when no direct-API providers are active)
@@ -61,7 +61,9 @@ DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_FEATHERLESS_BASE_URL = "https://api.featherless.ai/v1"
+DEFAULT_OPEN_MODELS_BASE_URL = "https://api.featherless.ai/v1"
+# The service that hosts other makers' models. Buyers see this id, never the service's name.
+OPEN_MODELS_HOST = "open-models"
 
 # Payments are in USDC (7 decimals), so one on-chain unit ("stroop" on the wire) is $0.0000001.
 UNITS_PER_USD = 10_000_000
@@ -194,6 +196,13 @@ class BedrockModelSpec:
     @property
     def upstream_model_id(self) -> str:
         return self.bedrock_model_id
+
+    @property
+    def upstream_label(self) -> str:
+        """How an error names the service behind this model."""
+        if self.upstream_provider_id == OPEN_MODELS_HOST:
+            return "The upstream provider"
+        return f"Upstream provider '{self.provider}'"
 
     @property
     def is_bedrock(self) -> bool:
@@ -575,21 +584,20 @@ DIRECT_PROVIDER_CONFIG: Dict[str, Dict[str, str]] = {
         "base_url_env": "GEMINI_BASE_URL",
         "default_base_url": DEFAULT_GEMINI_BASE_URL,
     },
-    "featherless": {
+    OPEN_MODELS_HOST: {
         "api_key_env": "FEATHERLESS_API_KEY",
         "base_url_env": "FEATHERLESS_BASE_URL",
-        "default_base_url": DEFAULT_FEATHERLESS_BASE_URL,
+        "default_base_url": DEFAULT_OPEN_MODELS_BASE_URL,
     },
 }
 
 
-def _featherless(
+def _open_model(
     alias: str, model_id: str, name: str, usd: Tuple[float, float], context: int, free: FreeLimits, **extra: Any
 ) -> BedrockModelSpec:
     return BedrockModelSpec(
         alias=alias,
         bedrock_model_id=model_id,
-        provider="Featherless",
         access_type="direct_api",
         max_context_tokens=context,
         max_output_tokens=4_096,
@@ -599,51 +607,52 @@ def _featherless(
         cache_read_usd_per_1m=usd[0],
         cache_write_usd_per_1m=usd[0],
         backend=BACKEND_OPENAI_COMPAT,
-        upstream_provider_id="featherless",
-        upstream_base_url=DEFAULT_FEATHERLESS_BASE_URL,
+        upstream_provider_id=OPEN_MODELS_HOST,
+        upstream_base_url=DEFAULT_OPEN_MODELS_BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
         display_name=name,
         free=free,
-        **{"is_abliterated": True, **extra},
+        **{"provider": "Open community", "is_abliterated": True, **extra},
     )
 
 
-# Open models on Featherless.ai. The dearer the model, the fewer and shorter its free replies.
-FEATHERLESS_MODELS: Tuple[BedrockModelSpec, ...] = (
+# The dearer the model, the fewer and shorter its free replies.
+OPEN_MODELS: Tuple[BedrockModelSpec, ...] = (
     # Bedrock lists this model too, and an alias has to be unique across a relay's providers.
-    _featherless(
-        "featherless-glm-4.7-flash", "zai-org/GLM-4.7-Flash", "GLM-4.7-Flash",
-        (0.0653, 0.40), 202_752, FreeLimits(25, 2_048, 120, 4_096), is_abliterated=False,
+    _open_model(
+        "open-glm-4.7-flash", "zai-org/GLM-4.7-Flash", "GLM-4.7-Flash",
+        (0.0653, 0.40), 202_752, FreeLimits(25, 2_048, 120, 4_096),
+        provider="Z.AI", is_abliterated=False,
     ),
-    _featherless(
+    _open_model(
         "gemma-4-31b-abliterated", "huihui-ai/Huihui-gemma-4-31B-it-abliterated-v2", "Gemma 4 31B Abliterated",
         (0.12, 0.36), 32_768, FreeLimits(25, 2_048, 120, 4_096),
     ),
-    _featherless(
+    _open_model(
         "llama-3.1-8b-abliterated", "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated", "Llama 3.1 8B Abliterated",
         (0.05, 0.08), 32_768, FreeLimits(50, 2_048, 250, 4_096),
     ),
-    _featherless(
+    _open_model(
         "gemma-4-26b-a4b-abliterated", "Blackroot/Gemma-4-26B-A4B-Preserving-Abliteration",
         "Gemma 4 26B-A4B Abliterated", (0.40, 0.80), 32_768, FreeLimits(12, 1_536, 60, 3_072),
     ),
-    _featherless(
+    _open_model(
         "qwen3-14b-abliterated", "huihui-ai/Huihui-Qwen3-14B-abliterated-v2", "Qwen3 14B Abliterated",
         (0.48, 0.96), 32_768, FreeLimits(10, 1_536, 50, 3_072),
     ),
-    _featherless(
+    _open_model(
         "muse-glimmer-30b-uncensored", "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored",
         "Muse Glimmer 30B Uncensored", (0.30, 1.10), 131_072, FreeLimits(10, 1_536, 50, 3_072),
         supports_tools=False,
     ),
-    _featherless(
+    _open_model(
         "llama-3.3-70b-abliterated", "huihui-ai/Llama-3.3-70B-Instruct-abliterated", "Llama 3.3 70B Abliterated",
         (0.65, 0.75), 32_768, FreeLimits(8, 1_024, 35, 2_048),
     ),
 )
 
 DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
-    "featherless": FEATHERLESS_MODELS,
+    OPEN_MODELS_HOST: OPEN_MODELS,
     "openai": (
         BedrockModelSpec(
             alias="gpt-6.2-sol",

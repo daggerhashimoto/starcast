@@ -73,7 +73,7 @@ AWS_PROFILE=starcast STARCAST_BEDROCK_REGION=eu-north-1 \
 ```
 
 Optional environment variables:
-- `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,featherless,custom`), `all` (auto-detect from API keys), or `none` (disable direct-API auto-discovery)
+- `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,open-models,custom`), `all` (auto-detect from API keys), or `none` (disable direct-API auto-discovery)
 - `STARCAST_BEDROCK_ENABLED`: `1` (hybrid mode alongside direct APIs), `0` (disable Bedrock), or `auto` (default: include Bedrock only when no direct API keys are active)
 - `STARCAST_RELAY_DEFAULT_MODEL` / `STARCAST_BEDROCK_DEFAULT_MODEL`: default alias or upstream model ID
 - `STARCAST_RELAY_MODELS` / `STARCAST_BEDROCK_MODELS`: comma-separated subset of allowlisted aliases/IDs
@@ -86,7 +86,7 @@ Optional environment variables:
 
 ## Offer free replies
 
-A relay can give away a few replies a day, which its operator pays for. This is off unless you turn it on, and then only for models whose catalog entry has `free` limits. The seven Featherless models have them:
+A relay can give away a few replies a day, which its operator pays for. This is off unless you turn it on, and then only for models whose catalog entry has `free` limits. The seven hosted open models have them:
 
 ```bash
 FEATHERLESS_API_KEY=rc_... \

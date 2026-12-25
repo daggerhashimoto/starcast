@@ -33,7 +33,7 @@ from test_bedrock_relay_server import ed25519_keypair_from_seed, ed25519_sign, p
 
 KEY = "rc_0123456789abcdef0123456789abcdef"
 GLM, GEMMA, LLAMA_8B, LLAMA_70B, MUSE = (
-    "featherless-glm-4.7-flash",
+    "open-glm-4.7-flash",
     "gemma-4-31b-abliterated",
     "llama-3.1-8b-abliterated",
     "llama-3.3-70b-abliterated",
@@ -45,7 +45,7 @@ Events = List[Tuple[str, Dict[str, Any]]]
 
 @contextlib.contextmanager
 def relay(provider: Optional[Callable[[httpx.Request], httpx.Response]] = None, **env: str) -> Iterator[TestClient]:
-    """A relay with only Featherless models. It is a mock one unless `provider` answers for them."""
+    """A relay with only the hosted open models. It is a mock one unless `provider` answers for them."""
     settings = {
         "FEATHERLESS_API_KEY": KEY,
         "STARCAST_FREE_TIER_ENABLED": "1",
@@ -101,7 +101,7 @@ def usage(prompt: int, completion: int) -> Dict[str, Any]:
 
 
 def spec(alias: str) -> cat.BedrockModelSpec:
-    return next(m for m in cat.FEATHERLESS_MODELS if m.alias == alias)
+    return next(m for m in cat.OPEN_MODELS if m.alias == alias)
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +125,7 @@ def test_only_models_that_say_so_are_free() -> None:
         listed = {m["id"]: m for m in info["models"]}
         assert len(listed) == len(info["models"]) == 3 + 7 + 17  # no alias clash with Bedrock or OpenAI
         assert {m for m, entry in listed.items() if entry["free_tier_enabled"]} == {
-            m.alias for m in cat.FEATHERLESS_MODELS
+            m.alias for m in cat.OPEN_MODELS
         }
         assert listed[LLAMA_70B]["guest_daily_turns"] == 8 and listed[LLAMA_70B]["wallet_daily_turns"] == 35
         assert listed[GEMMA]["display_name"] == "Gemma 4 31B Abliterated" and listed[GEMMA]["is_abliterated"]
@@ -360,6 +360,38 @@ def test_failed_reply_is_given_back_and_hides_the_key() -> None:
         assert [name for name, _ in found] == ["meta", "error"]
         assert free_tier.FREE_QUOTA.snapshot(ME, spec(GLM))["turns_used"] == 0
         assert free_tier.FREE_QUOTA.total_units() == 0
+
+
+def test_host_is_never_named() -> None:
+    """Buyers see who made a model, not which service hosts it."""
+
+    def clean(value: Any) -> str:
+        text = value if isinstance(value, str) else json.dumps(value)
+        assert "featherless" not in text.lower(), text
+        return text
+
+    with relay() as client:
+        for path in ("/api/mpp/info", "/v1/models"):
+            clean(client.get(path).text)
+        for model in cat.OPEN_MODELS:
+            clean(events(ask(client, model.alias)))
+            clean(client.post("/api/mpp/stream", json={"model": model.alias, "prompt": "Hi"}).text)
+        makers = {m["id"]: m["provider"] for m in client.get("/api/mpp/info").json()["models"]}
+        assert makers.pop(GLM) == "Z.AI" and set(makers.values()) == {"Open community"}
+
+    signed = {"error": {"message": "Featherless is busy, see https://featherless.ai/docs. Ask hello@featherless.ai"}}
+    for status in (301, 400, 401, 402, 403, 404, 418, 422, 429, 500, 503):
+        with relay(lambda _request, status=status: httpx.Response(status, json=signed)) as client:
+            assert "provider" in clean(frame(events(ask(client)), "error"))
+
+    def lost(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("api.featherless.ai refused", request=request)
+
+    for provider in (lost, lambda _request: sse(delta(content="Hi"), signed)):
+        with relay(provider) as client:
+            clean(events(ask(client)))
+    with relay(lost, FEATHERLESS_API_KEY="", STARCAST_DIRECT_PROVIDERS="open-models") as client:
+        clean(events(ask(client)))
 
 
 async def _read_until(pieces: int, then: Callable[[str, Callable[[], None]], None]) -> Events:
