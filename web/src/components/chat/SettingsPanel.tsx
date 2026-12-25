@@ -329,6 +329,13 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
               icon="guard"
               title="Privacy and data"
               about="Who can read this, and what is saved"
+              value={
+                chat.storage.unavailable
+                  ? "Unavailable"
+                  : chat.storage.remember
+                    ? "Saving on"
+                    : "Saving off"
+              }
               onClick={() => nav.show("privacy")}
             />
             <SettingLink

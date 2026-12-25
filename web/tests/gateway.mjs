@@ -322,13 +322,20 @@ export async function launchTestServer() {
               return;
             }
             if (pathname.startsWith("/bedrock/api/") || pathname === "/bedrock/v1/models") {
+              const primary = state.bedrockModels[0];
               respond(
                 pathname.slice(8),
                 req,
                 res,
-                { ...BEDROCK_RELAY_MODEL, weights_root: state.catalogRoot },
-                state.bedrockModels[0].price_per_token_stroops,
-                state.bedrockModels[0].price_per_token_stroops,
+                {
+                  ...BEDROCK_RELAY_MODEL,
+                  model_id: primary.id,
+                  bedrock_model_id: primary.bedrock_model_id ?? BEDROCK_RELAY_MODEL.bedrock_model_id,
+                  bedrock_region: primary.region ?? BEDROCK_RELAY_MODEL.bedrock_region,
+                  weights_root: state.catalogRoot,
+                },
+                primary.price_per_token_stroops,
+                primary.price_per_token_stroops,
                 true,
                 "/bedrock",
               ).catch((e) => res.destroy(e));
@@ -437,6 +444,8 @@ export async function launchTestServer() {
             supports_reasoning_effort: m.supports_reasoning_effort,
             price_per_token_stroops: m.price_per_token_stroops,
             verification_mode: m.verification_mode,
+            ...(m.display_name ? { display_name: m.display_name } : {}),
+            ...(m.is_abliterated !== undefined ? { is_abliterated: m.is_abliterated } : {}),
             ...(m.usage_rates ? { usage_rates: m.usage_rates } : {}),
             ...freeFields(m),
           },

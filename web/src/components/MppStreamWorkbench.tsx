@@ -122,6 +122,12 @@ const ENDED = {
   lost: "The reply broke off. Its final cost is on its way.",
 };
 
+const QUICK_FOLLOWUPS = [
+  { label: "Shorter", prompt: "Make that shorter." },
+  { label: "Simpler", prompt: "Explain that more simply." },
+  { label: "Example", prompt: "Give me a concrete example." },
+] as const;
+
 function Conversation({
   chat,
   nav,
@@ -135,44 +141,90 @@ function Conversation({
   const { readingPositions } = chat;
   const thread = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const follow = useRef(!readingPositions.current.has(uid));
-  const lastAutoScroll = useRef(-1);
-  const frame = useRef(0);
+  const tail = useRef<HTMLDivElement>(null);
+  const anchored = useRef<number | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [menu, setMenu] = useState("");
-  function pin(el: HTMLDivElement) {
-    el.scrollTop = el.scrollHeight;
-    lastAutoScroll.current = el.scrollTop;
-    frame.current = el.clientHeight;
+  const hasJump = (el: HTMLDivElement) => el.scrollHeight - el.scrollTop - el.clientHeight >= 68;
+  function updateTail(el: HTMLDivElement, body: HTMLDivElement, spacer: HTMLDivElement) {
+    const idx = anchored.current;
+    if (idx === null) {
+      if (spacer.style.height && spacer.style.height !== "0px") spacer.style.height = "0px";
+      return 0;
+    }
+    const article = body.querySelectorAll<HTMLElement>("article")[idx];
+    if (!article) {
+      anchored.current = null;
+      spacer.style.height = "0px";
+      return 0;
+    }
+    const style = getComputedStyle(body);
+    const topPad = parseFloat(style.paddingTop) || 0;
+    const bottomPad = parseFloat(style.paddingBottom) || 0;
+    const bodyTop = body.getBoundingClientRect().top;
+    const articleTop = article.getBoundingClientRect().top - bodyTop;
+    const targetTop = Math.max(0, Math.round(articleTop - topPad));
+    const tailTop = spacer.getBoundingClientRect().top - bodyTop;
+    const needed =
+      targetTop > 0
+        ? Math.max(0, Math.ceil(targetTop + el.clientHeight - (tailTop + bottomPad)))
+        : 0;
+    const current = parseFloat(spacer.style.height || "0");
+    if (Math.abs(current - needed) >= 1) spacer.style.height = `${needed}px`;
+    return targetTop;
   }
   function jump() {
-    readingPositions.current.delete(uid);
-    follow.current = true;
     const el = thread.current;
-    if (el) pin(el);
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    readingPositions.current.set(uid, el.scrollTop);
     setShowJump(false);
   }
   useLayoutEffect(() => {
     const el = thread.current!;
     const body = content.current!;
+    const spacer = tail.current!;
     const offset = readingPositions.current.get(uid);
     if (offset !== undefined) {
       el.scrollTop = offset;
-      setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight >= 68);
     }
-    // Follow a live answer until the reader scrolls back to a previous message.
+    setShowJump(hasJump(el));
+    // Never auto-scroll while an answer streams: shrink the tail spacer as the
+    // newest reply fills the viewport, and update the jump button when it overflows.
     const observer = new ResizeObserver(() => {
-      if (follow.current) pin(el);
+      updateTail(el, body, spacer);
+      setShowJump(hasJump(el));
     });
     observer.observe(body);
     observer.observe(el);
     return () => observer.disconnect();
   }, [readingPositions, uid]);
   useLayoutEffect(() => {
-    if (chat.pendingPrompt) jump();
-  }, [chat.pendingPrompt]);
+    if (!chat.pendingPrompt) return;
+    const el = thread.current;
+    const body = content.current;
+    const spacer = tail.current;
+    if (!el || !body || !spacer) return;
+    const articles = body.querySelectorAll<HTMLElement>("article");
+    if (!articles.length) return;
+    anchored.current = articles.length - 1;
+    const targetTop = updateTail(el, body, spacer);
+    el.scrollTop = targetTop;
+    readingPositions.current.set(uid, el.scrollTop);
+    setShowJump(hasJump(el));
+  }, [chat.pendingPrompt, chat.pendingAction, readingPositions, uid]);
   const { reuse } = editor;
-  useSearchJump(nav.match, thread, follow);
+  useSearchJump(nav.match, thread, () => {
+    anchored.current = null;
+    if (tail.current) tail.current.style.height = "0px";
+  });
+  const firstCompletedFree = turns.findIndex((t) => Boolean(t.free && t.receipt));
+  const askKeepChats =
+    firstCompletedFree >= 0 &&
+    chat.storage.ready &&
+    !chat.storage.unavailable &&
+    !chat.storage.remember &&
+    !chat.storage.historyAsked;
   return (
     <div className="sc-log-frame">
       <div
@@ -184,17 +236,8 @@ function Conversation({
         aria-live="off"
         onScroll={(e) => {
           const el = e.currentTarget;
-          // A scroll event from the previous token can arrive after the next
-          // paragraph has grown. It isn't a request to stop following.
-          if (follow.current && Math.abs(el.scrollTop - lastAutoScroll.current) < 1) return;
-          // Nor is the jump when the footer grows. The observer pins the end again next.
-          if (follow.current && frame.current !== el.clientHeight) return;
-          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 68;
-          lastAutoScroll.current = -1;
-          frame.current = el.clientHeight;
-          if (follow.current) readingPositions.current.delete(uid);
-          else readingPositions.current.set(uid, el.scrollTop);
-          setShowJump(!follow.current);
+          readingPositions.current.set(uid, el.scrollTop);
+          setShowJump(hasJump(el));
         }}
       >
         <div className="sc-thread-content" ref={content}>
@@ -232,6 +275,13 @@ function Conversation({
             // A provider answers no one who owes it, so another tab has paid for this reply.
             const settledElsewhere = trusted && !!turn.open && !unpaid;
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
+            const showQuickFollowups =
+              i === turns.length - 1 &&
+              !chat.pendingPrompt &&
+              !streaming &&
+              chat.canQuickFollowup &&
+              Boolean(turn.free && turn.receipt && turn.answer.trim());
+            const showKeepChats = askKeepChats && i === firstCompletedFree;
             return (
               <article
                 key={turn.streamId}
@@ -315,6 +365,51 @@ function Conversation({
                         </div>
                       )}
                     </div>
+                    {showQuickFollowups && (
+                      <div className="sc-quick-followups" role="group" aria-label="Quick follow-ups">
+                        {QUICK_FOLLOWUPS.map(({ label, prompt }) => (
+                          <button
+                            key={label}
+                            type="button"
+                            className="sc-quick-chip"
+                            onClick={() => {
+                              nav.clearMatch();
+                              chat.sendPrompt(prompt);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {showKeepChats && (
+                      <div
+                        className="sc-keep-chats"
+                        role="region"
+                        aria-label="Keep chats on this device"
+                      >
+                        <Icon name="guard" size={16} />
+                        <p>Keep chats on this device? Anyone using this browser can read them.</p>
+                        <div className="sc-row">
+                          <button
+                            type="button"
+                            className="sc-button sc-keep-yes"
+                            disabled={chat.storage.saving}
+                            onClick={() => void chat.storage.setHistory(true)}
+                          >
+                            Keep
+                          </button>
+                          <button
+                            type="button"
+                            className="sc-text-action"
+                            disabled={chat.storage.saving}
+                            onClick={() => void chat.storage.setHistory(false)}
+                          >
+                            Don’t keep
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {ended && turn.open && (
                       <p className="sc-final-cost">
                         <strong>{ENDED[ended]}</strong> It can take up to 30 seconds. You still pay
@@ -446,6 +541,7 @@ function Conversation({
               <Waiting>{chat.status || "Connecting…"}</Waiting>
             </article>
           )}
+          <div className="sc-thread-tail" ref={tail} aria-hidden="true" />
         </div>
       </div>
       {showJump && (

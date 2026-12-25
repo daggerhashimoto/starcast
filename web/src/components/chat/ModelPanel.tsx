@@ -161,6 +161,12 @@ export function ModelPanel({ chat, nav, mppProbe, reprobe, wallet }: PanelProps)
             {PROOF[disputable ? "OpmlVerified" : "UnverifiedRelay"].label}.
           </strong>{" "}
           {PROOF[disputable ? "OpmlVerified" : "UnverifiedRelay"].detail}
+          {model.abliterated && (
+            <>
+              {" "}
+              <strong>Abliterated:</strong> trained not to refuse, so check its answers.
+            </>
+          )}
         </p>
       </section>
 

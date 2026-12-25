@@ -1,4 +1,4 @@
-import { useLayoutEffect, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 import { chatTitle, type Conversation } from "../../lib/useChats";
 import { scanPromptForSecrets } from "../../lib/mpp";
 
@@ -110,14 +110,16 @@ function locate(root: HTMLElement, query: string) {
 export function useSearchJump(
   match: Match | undefined,
   ref: RefObject<HTMLDivElement | null>,
-  follow: RefObject<boolean>,
+  onJump?: () => void,
 ) {
+  const onJumpRef = useRef(onJump);
+  onJumpRef.current = onJump;
   useLayoutEffect(() => {
     const log = ref.current;
     if (!log || !match || match.index < 0) return;
     const article = log.querySelectorAll<HTMLElement>("article")[match.index];
     if (!article) return;
-    follow.current = false;
+    onJumpRef.current?.();
     let located = false;
     let opening = true;
     const select = () => {
@@ -173,5 +175,5 @@ export function useSearchJump(
       CSS.highlights?.delete("starcast-match");
       article.querySelector(".sc-match-block")?.classList.remove("sc-match-block");
     };
-  }, [match, ref, follow]);
+  }, [match, ref]);
 }

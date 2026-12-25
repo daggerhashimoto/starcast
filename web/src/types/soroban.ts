@@ -188,6 +188,8 @@ export interface FinalCharge {
 export interface MppRelayModelInfo {
   id: string;
   alias?: string;
+  display_name?: string | null;
+  is_abliterated?: boolean;
   bedrock_model_id?: string;
   provider?: string;
   access_type?: string;

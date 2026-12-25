@@ -1,5 +1,6 @@
 import { useRef } from "react";
-import { hasOpenChannel, openBalances, type ChatController } from "../../lib/useChats";
+import { canSaveChatToHistory } from "../../lib/chatStorage";
+import { chatTitle, hasOpenChannel, openBalances, type ChatController } from "../../lib/useChats";
 import { Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
 import { describeOnChainModel } from "../../config/models";
@@ -24,6 +25,17 @@ export function Home({
 }) {
   const editor = useDraftActions(chat);
   const open = chat.chats.filter(hasOpenChannel);
+  const savedChats = chat.storage.remember
+    ? chat.chats
+        .filter(
+          (c) =>
+            c.id !== chat.current.id &&
+            canSaveChatToHistory(c) &&
+            (c.context.length > 0 || c.turns.length > 0),
+        )
+        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    : [];
+  const recentChats = savedChats.slice(0, 3);
   const entry = useRef<HTMLDivElement>(null);
   return (
     <section
@@ -114,6 +126,49 @@ export function Home({
                   ))}
                 </div>
               )
+            )}
+            {recentChats.length > 0 && (
+              <section className="sc-recent-chats" aria-label="Recent chats">
+                <div className="sc-split sc-recent-head">
+                  <h2>Recent chats</h2>
+                  {savedChats.length > recentChats.length && (
+                    <button className="sc-text-action" onClick={() => nav.show("history")}>
+                      All chats
+                      <Icon name="down" className="sc-next" size={12} />
+                    </button>
+                  )}
+                </div>
+                <ul className="sc-recent-list">
+                  {recentChats.map((item) => {
+                    const title = chatTitle(item);
+                    const count = item.context.length + item.turns.length;
+                    const meta = item.channel
+                      ? item.expiredRefund
+                        ? "Refunded"
+                        : "Settled"
+                      : item.turns.some((t) => t.free)
+                        ? "Free"
+                        : `${count} ${count === 1 ? "reply" : "replies"}`;
+                    return (
+                      <li key={item.uid}>
+                        <button
+                          type="button"
+                          className="sc-recent-item"
+                          disabled={chat.busy}
+                          onClick={() => nav.selectChat(item.id)}
+                          title={title}
+                        >
+                          <Icon name="history" size={15} />
+                          <span className="sc-recent-title" dir="auto">
+                            {title}
+                          </span>
+                          <small>{meta}</small>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
             )}
           </>
         )}

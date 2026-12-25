@@ -753,13 +753,11 @@ test("desktop shortcuts search inside replies and navigate without losing the dr
   assert.equal(await input(page).inputValue(), "My follow-up draft.");
 });
 
-test("reader can scroll back during a stream, navigate away and return to a single open channel", async (t) => {
+test("reader stays at the top during a stream, can jump to latest, navigate away and return to a single open channel", async (t) => {
   const page = await visit(t, 1024, 678);
   server.state.reply = "Read this paragraph.\n\n".repeat(145);
   server.state.delay = 6;
   await send(page, "Write something longer.");
-  await page.waitForFunction(() => document.querySelector(".sc-thread")?.scrollTop > 120);
-  await page.locator(".sc-thread").evaluate((el) => (el.scrollTop = 0));
   await button(page, "Jump to latest").waitFor();
   const tokens = await page.locator(".sc-token-count").innerText();
   await page.waitForFunction(
@@ -1879,6 +1877,7 @@ test("mobile search jumps to the matching answer and Back returns to the same re
     "Read the **exact phrase** about vouchers.\n\n" + "More details here.\n\n".repeat(35);
   await send(page, "How does the channel work?");
   await received(page);
+  await button(page, "Jump to latest").click();
   await page.waitForFunction(() => document.querySelector(".sc-thread").scrollTop > 120);
   await page.keyboard.press("Control+k");
   await dialog(page).getByLabel("Search chats").fill("exact phrase");
@@ -1930,10 +1929,7 @@ test("Soroban code keeps literal markup, toggles wrapping and copies every line"
   await received(page);
   const pre = page.locator(".sc-code pre");
   await pre.locator(".hljs-keyword").first().waitFor();
-  await page.waitForFunction(() => {
-    const thread = document.querySelector(".sc-thread");
-    return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 2;
-  });
+  assert.ok(await page.locator(".sc-thread").evaluate((el) => el.scrollTop < 5));
   assert.equal(await pre.textContent(), source);
   await page.keyboard.press("Control+k");
   await dialog(page).getByLabel("Search chats").fill("line 17");
@@ -2911,4 +2907,461 @@ test("reasoning effort switch appears for capable relay models, defaults to auto
   await received(page, 3);
   assert.equal(server.state.streams[2].reasoning_effort, "max");
   await fits(page);
+});
+
+/** Sets up `/bedrock` as a free-only relay serving Gemma 4 31B Abliterated and GLM-4.7-Flash. */
+function freeOnlyGemmaRelay({ guest = 5, wallet = 25, only = true } = {}) {
+  return async () => {
+    server.state.freeTier = {
+      enabled: true,
+      only,
+      turnstile_required: false,
+      global_cap_reached: false,
+    };
+    server.state.bedrockModels = [
+      {
+        id: "gemma-4-31b-abliterated",
+        alias: "gemma-4-31b-abliterated",
+        display_name: "Gemma 4 31B Abliterated",
+        is_abliterated: true,
+        bedrock_model_id: "huihui-ai/Huihui-gemma-4-31B-it-abliterated-v2",
+        provider: "Open community",
+        region: "open-models",
+        max_context_tokens: 32768,
+        max_output_tokens: 4096,
+        supports_tools: true,
+        supports_prompt_caching: false,
+        supports_reasoning_effort: false,
+        price_per_token_stroops: 4,
+        verification_mode: "unverified_relay",
+        free_tier_enabled: true,
+        guest_daily_turns: guest,
+        guest_max_tokens: 2048,
+        wallet_daily_turns: wallet,
+        wallet_max_tokens: 4096,
+      },
+      {
+        id: "open-glm-4.7-flash",
+        alias: "open-glm-4.7-flash",
+        display_name: "GLM-4.7-Flash",
+        is_abliterated: false,
+        bedrock_model_id: "zai-org/GLM-4.7-Flash",
+        provider: "Z.AI",
+        region: "open-models",
+        max_context_tokens: 202752,
+        max_output_tokens: 4096,
+        supports_tools: true,
+        supports_prompt_caching: false,
+        supports_reasoning_effort: false,
+        price_per_token_stroops: 4,
+        verification_mode: "unverified_relay",
+        free_tier_enabled: true,
+        guest_daily_turns: guest,
+        guest_max_tokens: 2048,
+        wallet_daily_turns: wallet,
+        wallet_max_tokens: 4096,
+      },
+    ];
+    return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+  };
+}
+
+test("sending anchors each question near the top and never auto-scrolls while the answer grows", async (t) => {
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), width, height);
+    const msg = page.getByRole("textbox", { name: /^Message / });
+    server.state.reply = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1} with text.`).join(
+      "\n\n",
+    );
+    server.state.delay = 4;
+    await msg.fill("First question at the top");
+    await msg.press("Enter");
+    // Wait until the answer overflows well below the fold while still streaming.
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".sc-thread");
+      return !!el && el.scrollHeight > el.clientHeight + 250;
+    });
+    const duringFirst = await page.evaluate(() => {
+      const el = document.querySelector(".sc-thread");
+      const user = el.querySelector("article .sc-user");
+      return {
+        scrollTop: el.scrollTop,
+        userOffset: user.getBoundingClientRect().top - el.getBoundingClientRect().top,
+      };
+    });
+    assert.ok(duringFirst.scrollTop < 2, `unexpected auto-scroll on Turn 1: ${duringFirst.scrollTop}`);
+    assert.ok(
+      duringFirst.userOffset >= 0 && duringFirst.userOffset <= 48,
+      `Turn 1 question not near top: ${duringFirst.userOffset}`,
+    );
+    await received(page);
+    assert.ok(await page.locator(".sc-thread").evaluate((el) => el.scrollTop < 2));
+
+    // Scroll-to-bottom button jumps straight to the newest line.
+    await button(page, "Jump to latest").click();
+    assert.ok(
+      await page
+        .locator(".sc-thread")
+        .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2),
+    );
+
+    // Follow-up Turn 2 places the second question near the top and never auto-scrolls below it.
+    server.state.reply = Array.from({ length: 40 }, (_, i) => `Second reply block ${i + 1}.`).join(
+      "\n\n",
+    );
+    server.state.delay = 4;
+    await msg.fill("Second question near top");
+    await msg.press("Enter");
+    await page.waitForFunction(() => {
+      const articles = document.querySelectorAll(".sc-thread article");
+      return articles.length === 2 && articles[1].scrollHeight > 400;
+    });
+    const onSecondStart = await page.evaluate(() => {
+      const el = document.querySelector(".sc-thread");
+      const secondUser = el.querySelectorAll("article")[1].querySelector(".sc-user");
+      return {
+        scrollTop: el.scrollTop,
+        userOffset: secondUser.getBoundingClientRect().top - el.getBoundingClientRect().top,
+      };
+    });
+    assert.ok(onSecondStart.scrollTop > 100, "Turn 2 should scroll Turn 1 above the viewport");
+    assert.ok(
+      onSecondStart.userOffset >= 0 && onSecondStart.userOffset <= 48,
+      `Turn 2 question not near top: ${onSecondStart.userOffset}`,
+    );
+    await received(page, 2);
+    const afterSecond = await page.evaluate(() => document.querySelector(".sc-thread").scrollTop);
+    assert.ok(
+      Math.abs(afterSecond - onSecondStart.scrollTop) < 3,
+      `Turn 2 auto-scrolled from ${onSecondStart.scrollTop} to ${afterSecond}`,
+    );
+    await button(page, "Jump to latest").click();
+    assert.ok(
+      await page
+        .locator(".sc-thread")
+        .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2),
+    );
+    await fits(page);
+  }
+});
+
+test("first free reply asks once inline to keep chats, defaults off, remembers answer, and Settings still toggles", async (t) => {
+  const promptText = "Keep chats on this device? Anyone using this browser can read them.";
+
+  // Path A: Decline with "Don’t keep" -> asks once, never again, and Settings can still turn saving on.
+  const pageDecline = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 1280, 800);
+  const msgA = pageDecline.getByRole("textbox", { name: /^Message / });
+  // No welcome popup on load.
+  assert.equal(await dialog(pageDecline).count(), 0);
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+  // While streaming, do not ask yet.
+  server.state.reply = "Streaming words for a moment. ".repeat(15);
+  server.state.delay = 15;
+  await msgA.fill("First free message");
+  await msgA.press("Enter");
+  await pageDecline.locator(".sc-prose").waitFor();
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+  await received(pageDecline);
+  // After first free reply finishes: inline non-blocking prompt appears (no modal dialog).
+  assert.equal(await dialog(pageDecline).count(), 0);
+  await pageDecline.getByText(promptText, { exact: true }).waitFor();
+  await fits(pageDecline);
+  await button(pageDecline, "Don’t keep").click();
+  await pageDecline.getByText(promptText).waitFor({ state: "detached" });
+
+  // Reload and start a new free chat: must NOT ask again.
+  server.state.delay = 0;
+  server.state.reply = "Another answer";
+  await pageDecline.reload();
+  await button(pageDecline, "Start new chat").click();
+  assert.equal(await pageDecline.getByRole("region", { name: "Recent chats" }).count(), 0);
+  await msgA.fill("Second chat after declining");
+  await msgA.press("Enter");
+  await received(pageDecline);
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+
+  // Settings can still turn chat saving ON afterward.
+  await button(pageDecline, "Chat settings").click();
+  await dialog(pageDecline).getByRole("button", { name: "Privacy and data" }).click();
+  const toggleA = dialog(pageDecline).getByRole("switch", { name: "Save history on this device" });
+  assert.equal(await toggleA.getAttribute("aria-checked"), "false");
+  await toggleA.click();
+  await dialog(pageDecline).locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(pageDecline), "Got it").click();
+  await button(pageDecline, "Start new chat").click();
+  await pageDecline.getByRole("region", { name: "Recent chats" }).getByText(/Second chat after declining/).waitFor();
+
+  // Path B: Accept with "Keep" on phone -> saves immediately, asks only once, Settings can turn it off.
+  const pageKeep = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 390, 844);
+  const msgB = pageKeep.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Saved free reply";
+  await msgB.fill("Remember this free chat");
+  await msgB.press("Enter");
+  await received(pageKeep);
+  await pageKeep.getByText(promptText, { exact: true }).waitFor();
+  await fits(pageKeep);
+  await button(pageKeep, "Keep").click();
+  await pageKeep.getByText(promptText).waitFor({ state: "detached" });
+
+  // Open a new tab: saved free chat appears on Home and Keep prompt does not reappear.
+  const nextTab = await pageKeep.context().newPage();
+  nextTab.setDefaultTimeout(6500);
+  try {
+    await nextTab.goto(pageKeep.url());
+    await nextTab.getByRole("region", { name: "Recent chats" }).getByText("Remember this free chat").waitFor();
+    await nextTab.getByRole("textbox", { name: /^Message / }).fill("New tab free chat");
+    await nextTab.getByRole("textbox", { name: /^Message / }).press("Enter");
+    await received(nextTab);
+    assert.equal(await nextTab.getByText(promptText).count(), 0);
+  } finally {
+    await nextTab.close();
+  }
+
+  // Settings can still turn chat saving back OFF afterward without re-prompting.
+  await button(pageKeep, "Chat settings").click();
+  await dialog(pageKeep).getByRole("button", { name: "Privacy and data" }).click();
+  const toggleB = dialog(pageKeep).getByRole("switch", { name: "Save history on this device" });
+  assert.equal(await toggleB.getAttribute("aria-checked"), "true");
+  await toggleB.click();
+  await button(dialog(pageKeep), "Erase and turn off").click();
+  await dialog(pageKeep).locator('[role="switch"][aria-checked="false"]').waitFor();
+  await button(dialog(pageKeep), "Got it").click();
+  assert.equal(await pageKeep.getByText(promptText).count(), 0);
+});
+
+test("home shows up to 3 recent chats only when saving is on, and paid chats save only after settlement without vouchers or keys", async (t) => {
+  // 1. Free chats: max 3 recent chats shown in recency order only when saving is on.
+  const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 10 }), 1280, 800);
+  const msg = page.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Short free answer";
+  await msg.fill("Chat one oldest");
+  await msg.press("Enter");
+  await received(page);
+  // Before answering "Keep", saving is off -> going Home shows NO Recent chats.
+  await button(page, "Start new chat").click();
+  assert.equal(await page.getByRole("region", { name: "Recent chats" }).count(), 0);
+
+  // Return to Chat one and accept Keep.
+  await button(page, "Open chats").click();
+  await dialog(page).getByRole("button", { name: /Chat one oldest/ }).click();
+  await button(page, "Keep").click();
+
+  for (const prompt of ["Chat two", "Chat three", "Chat four newest"]) {
+    await button(page, "Start new chat").click();
+    await msg.fill(prompt);
+    await msg.press("Enter");
+    await received(page);
+  }
+
+  await button(page, "Start new chat").click();
+  const recent = page.getByRole("region", { name: "Recent chats" });
+  await recent.waitFor();
+  const titles = await recent.locator(".sc-recent-title").allTextContents();
+  assert.deepEqual(titles, ["Chat four newest", "Chat three", "Chat two"]);
+  await recent.getByRole("button", { name: "All chats" }).waitFor();
+  await fits(page);
+
+  // Clicking a recent chat opens it directly.
+  await recent.getByRole("button", { name: /Chat three/ }).click();
+  await page.locator(".sc-user").getByText("Chat three", { exact: true }).waitFor();
+
+  // New tab preserves the same 3 most recent chats in order.
+  const secondTab = await page.context().newPage();
+  secondTab.setDefaultTimeout(6500);
+  try {
+    await secondTab.setViewportSize({ width: 390, height: 844 });
+    await secondTab.goto(page.url());
+    const tabRecent = secondTab.getByRole("region", { name: "Recent chats" });
+    await tabRecent.waitFor();
+    assert.deepEqual(await tabRecent.locator(".sc-recent-title").allTextContents(), [
+      "Chat four newest",
+      "Chat three",
+      "Chat two",
+    ]);
+    await fits(secondTab);
+  } finally {
+    await secondTab.close();
+  }
+
+  // 2. Paid channel chat: NOT saved before settlement, saved ONLY after settlement, never with vouchers/keys.
+  const paidPage = await visit(t, 1280, 800);
+  await openDataSettings(paidPage);
+  await paidPage.getByRole("switch", { name: "Save history on this device" }).click();
+  await paidPage.locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(paidPage), "Got it").click();
+  await button(paidPage, "Back to chat").click();
+
+  server.state.reply = "Paid answer content";
+  await send(paidPage, "Unsettled paid topic");
+  await received(paidPage);
+  const sigHex = server.state.vouchers.at(-1).client_sig_hex;
+
+  // Before settlement: NOT in Recent chats on Home and NOT in another tab's history.
+  await button(paidPage, "Start new chat").click();
+  assert.equal(await paidPage.getByRole("region", { name: "Recent chats" }).count(), 0);
+  const beforeSettleTab = await paidPage.context().newPage();
+  beforeSettleTab.setDefaultTimeout(6500);
+  try {
+    await beforeSettleTab.goto(paidPage.url());
+    assert.equal(await beforeSettleTab.getByRole("region", { name: "Recent chats" }).count(), 0);
+    await button(beforeSettleTab, "Open chats").click();
+    assert.equal(await dialog(beforeSettleTab).getByText("Unsettled paid topic").count(), 0);
+  } finally {
+    await beforeSettleTab.close();
+  }
+
+  // Now settle the paid channel.
+  await button(paidPage, "Resume chat").click();
+  await button(paidPage, "Settle").click();
+  await button(dialog(paidPage), "Settle channel").click();
+  await paidPage.getByText("Balance returned", { exact: true }).waitFor();
+  await button(paidPage, "New chat").click();
+
+  // After settlement: appears in Recent chats on Home AND in a new tab, with NO vouchers or keys saved.
+  const paidRecent = paidPage.getByRole("region", { name: "Recent chats" });
+  await paidRecent.getByText("Unsettled paid topic").waitFor();
+  const afterSettleTab = await paidPage.context().newPage();
+  afterSettleTab.setDefaultTimeout(6500);
+  try {
+    await afterSettleTab.goto(paidPage.url());
+    const tabRecent = afterSettleTab.getByRole("region", { name: "Recent chats" });
+    await tabRecent.getByText("Unsettled paid topic").waitFor();
+    await tabRecent.getByRole("button", { name: /Unsettled paid topic/ }).click();
+    await afterSettleTab.locator(".sc-origin").getByText("Saved conversation").waitFor();
+    await afterSettleTab.getByText("Paid answer content").waitFor();
+    // Restored prose-only chat has no channel, no settlement button, no vouchers, and no plaintext seeds.
+    assert.equal(await afterSettleTab.locator(".sc-receipt").count(), 0);
+    assert.equal(await button(afterSettleTab, "Settle").count(), 0);
+    const leaked = await afterSettleTab.evaluate(
+      (sig) =>
+        JSON.stringify({ ...localStorage, ...sessionStorage }).includes(sig) ||
+        /\bS[A-Z2-7]{55}\b/.test(JSON.stringify({ ...localStorage, ...sessionStorage })),
+      sigHex,
+    );
+    assert.equal(leaked, false);
+  } finally {
+    await afterSettleTab.close();
+  }
+});
+
+test("quick buttons Shorter, Simpler, Example appear only under the latest completed free reply and hide when free replies run out", async (t) => {
+  // Never shown on paid chats.
+  const paidPage = await visit(t, 1280, 800);
+  await send(paidPage, "Paid message");
+  await received(paidPage);
+  assert.equal(await paidPage.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+
+  // Shown on free replies on both desktop and phone, consuming 1 free reply each and hiding at 0 left.
+  const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 390, 844);
+  const msg = page.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Detailed first answer. ".repeat(10);
+  server.state.delay = 12;
+  await msg.fill("Explain photosynthesis");
+  await msg.press("Enter");
+  await page.locator(".sc-prose").waitFor();
+  // Hidden while still streaming.
+  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  await received(page);
+
+  const turn1 = page.locator('article[aria-label="Turn 1"]');
+  const group1 = turn1.getByRole("group", { name: "Quick follow-ups" });
+  await group1.waitFor();
+  assert.deepEqual(await group1.getByRole("button").allTextContents(), [
+    "Shorter",
+    "Simpler",
+    "Example",
+  ]);
+  await fits(page);
+
+  // Clicking "Shorter" sends a normal free message without wiping an unsent draft.
+  server.state.delay = 0;
+  server.state.reply = "Plants turn sunlight into sugar.";
+  await msg.fill("Keep my draft");
+  await button(group1, "Shorter").click();
+  await received(page, 2);
+  assert.equal(server.state.freeStreams.length, 2);
+  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Make that shorter.");
+  assert.equal(await msg.inputValue(), "Keep my draft");
+  // Quick buttons moved to Turn 2 only (never left under Turn 1).
+  assert.equal(await turn1.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  const turn2 = page.locator('article[aria-label="Turn 2"]');
+  const group2 = turn2.getByRole("group", { name: "Quick follow-ups" });
+  await group2.waitFor();
+  await turn2.locator(".sc-user").getByText("Make that shorter.", { exact: true }).waitFor();
+
+  // Clicking "Example" uses the final (3rd) free reply -> buttons hide when 0 free replies remain.
+  server.state.reply = "For example, an oak leaf in summer.";
+  await button(group2, "Example").click();
+  await received(page, 3);
+  assert.equal(server.state.freeStreams.length, 3);
+  assert.equal(server.state.freeStreams[2].messages.at(-1).content, "Give me a concrete example.");
+  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  await page.getByText("You’ve used today’s free replies", { exact: true }).waitFor();
+  await fits(page);
+
+  // Verify "Simpler" sends its normal message too.
+  const pageSimpler = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 1280, 800);
+  const msg2 = pageSimpler.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Complex explanation.";
+  await msg2.fill("How do engines work?");
+  await msg2.press("Enter");
+  await received(pageSimpler);
+  server.state.reply = "Fuel burns and pushes a piston.";
+  await button(pageSimpler.getByRole("group", { name: "Quick follow-ups" }), "Simpler").click();
+  await received(pageSimpler, 2);
+  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Explain that more simply.");
+  await fits(pageSimpler);
+});
+
+test("starter prompts use everyday topics without Poseidon2 or INT8 and place Soroban and payment channels last", async (t) => {
+  const page = await visitUrl(t, freeOnlyGemmaRelay(), 1280, 800);
+  const homeStarters = await page.locator(".sc-starters button").allTextContents();
+  assert.deepEqual(homeStarters, [
+    "Draft an email",
+    "Explain an eclipse",
+    "Plan a weekend trip",
+  ]);
+  await button(page, "Starter prompts").click();
+  const labels = await dialog(page).locator(".sc-prompt-row strong").allTextContents();
+  assert.ok(!labels.some((l) => /Poseidon2|INT8/i.test(l)), `Found old prompts: ${labels}`);
+  assert.ok(labels.includes("Draft an email"));
+  assert.ok(labels.includes("Plan a weekend trip"));
+  assert.ok(labels.includes("Rewrite in plain English"));
+  assert.deepEqual(labels.slice(-2), [
+    "Review a Soroban contract",
+    "Explain payment channels",
+  ]);
+  await fits(page);
+});
+
+test("free-only model button uses short Gemma 4 31B label without Relay and dropdown keeps full name and explains abliterated", async (t) => {
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeOnlyGemmaRelay(), width, height);
+    const trigger = page.locator(".sc-model-trigger");
+    await trigger.locator(".sc-model-name").getByText("Gemma 4 31B", { exact: true }).waitFor();
+    assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+    assert.equal(await trigger.getByText(/Abliterated/).count(), 0);
+    await fits(page);
+
+    await trigger.click();
+    const menu = page.getByRole("menu", { name: "Choose model" });
+    await menu.waitFor();
+    await menu.getByRole("menuitemradio", { name: /Gemma 4 31B Abliterated/ }).waitFor();
+    await menu
+      .getByText("Abliterated: trained not to refuse, so check its answers.", { exact: true })
+      .waitFor();
+    await fits(page);
+
+    // Switching to a non-abliterated model keeps the clean button without Relay.
+    await menu.getByRole("menuitemradio", { name: /GLM-4\.7-Flash/ }).click();
+    await menu.waitFor({ state: "hidden" });
+    await trigger.locator(".sc-model-name").getByText("GLM-4.7-Flash", { exact: true }).waitFor();
+    assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+  }
 });

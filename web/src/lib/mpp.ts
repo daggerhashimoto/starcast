@@ -672,6 +672,8 @@ export async function fetchRelayModels(
           price_per_token_stroops?: number;
           verification_mode?: string;
           usage_rates?: unknown;
+          display_name?: string | null;
+          is_abliterated?: boolean;
         } & Pick<
           MppRelayModelInfo,
           | "free_tier_enabled"
@@ -690,6 +692,8 @@ export async function fetchRelayModels(
       out.push({
         id: item.id,
         alias: item.id,
+        ...(sc?.display_name ? { display_name: sc.display_name } : {}),
+        ...(sc?.is_abliterated !== undefined ? { is_abliterated: sc.is_abliterated } : {}),
         bedrock_model_id: sc?.bedrock_model_id,
         provider: item.owned_by?.replace(/^starcast-(?:bedrock-)?/i, ""),
         access_type: sc?.access_type,

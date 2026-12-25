@@ -28,6 +28,7 @@ export interface ModelPreset {
   family: string;
   badge: string;
   compactBadge: string;
+  abliterated?: boolean;
   summary: string;
   /** Default Tier A gateway rate in units of 1e-7 USDC per token (10 = $1 per 1M tokens). Display only. */
   listPriceStroops: number;
@@ -68,6 +69,7 @@ export const MODEL_CATALOG: readonly ModelPreset[] = [
     family: "Qwen3",
     badge: "14B Abliterated",
     compactBadge: "14B",
+    abliterated: true,
     summary: "Open weights · 14B parameters · Refusals removed",
     listPriceStroops: 1,
     supportsPromptCaching: false,
@@ -131,6 +133,7 @@ export interface ModelDescriptor {
   family: string;
   badge: string;
   compactBadge: string;
+  abliterated?: boolean;
   summary: string;
   numLayers: number;
   dModel: number;
@@ -148,6 +151,8 @@ export interface ModelDescriptor {
 export function describeModel(params: {
   slot: number;
   modelId?: string | null;
+  displayName?: string | null;
+  isAbliterated?: boolean;
   numLayers?: number | null;
   dModel?: number | null;
   quantScheme?: number | null;
@@ -163,9 +168,12 @@ export function describeModel(params: {
   const rawId = params.modelId?.trim() || "";
   if (unverifiedRelay) {
     const modelId = rawId || `relay-slot-${params.slot}`;
-    const name = rawId ? modelName(rawId) : "Relay model";
+    const name = params.displayName?.trim() || (rawId ? modelName(rawId) : "Relay model");
+    const abliterated =
+      Boolean(params.isAbliterated) || /\b(?:abliterat\w*|uncensor\w*)\b/i.test(`${rawId} ${name}`);
     const family = params.provider?.trim() || name.split(" ")[0] || "Relay";
-    const shortName = name.length <= 22 ? name : `${name.slice(0, 21).trim()}…`;
+    const compactName = name.replace(/\s+(?:Abliterated|Uncensored)$/i, "").trim() || name;
+    const shortName = compactName.length <= 22 ? compactName : `${compactName.slice(0, 21).trim()}…`;
     const providerLabel = params.provider?.trim();
     const regionLabel = params.region?.trim();
     return {
@@ -176,6 +184,7 @@ export function describeModel(params: {
       family,
       badge: "Relay",
       compactBadge: "Relay",
+      ...(abliterated ? { abliterated: true } : {}),
       summary: providerLabel ?? "Relay model",
       numLayers: Math.max(0, params.numLayers ?? 0),
       dModel: Math.max(0, params.dModel ?? 0),
@@ -227,6 +236,7 @@ export function describeModel(params: {
     family,
     badge,
     compactBadge,
+    ...(abliterated ? { abliterated: true } : {}),
     summary: `${numLayers} layers`,
     numLayers,
     dModel,
@@ -262,6 +272,8 @@ export function describeGatewayInfo(info: MppInfoResponse): ModelDescriptor {
   return describeModel({
     slot: info.model_slot,
     modelId: info.model_id,
+    displayName: matchingRelay?.display_name,
+    isAbliterated: matchingRelay?.is_abliterated,
     numLayers: info.num_layers,
     dModel: info.d_model,
     quantScheme: info.quant_scheme,
@@ -282,6 +294,8 @@ export function describeRelayModel(
   return describeModel({
     slot: info.model_slot,
     modelId: spec.alias || spec.id,
+    displayName: spec.display_name,
+    isAbliterated: spec.is_abliterated,
     numLayers: 0,
     dModel: 0,
     quantScheme: 0,

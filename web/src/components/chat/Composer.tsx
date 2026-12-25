@@ -32,29 +32,39 @@ const starters: { label: string; icon: IconName; prompt: string }[] = [
     prompt: "Explain how a solar eclipse works in three short sentences.",
   },
   {
+    label: "Plan a weekend trip",
+    icon: "spark",
+    prompt:
+      "Plan a relaxed two-day weekend trip to a coastal town with good local food and a rainy-day backup.",
+  },
+  {
+    label: "Rewrite in plain English",
+    icon: "edit",
+    prompt:
+      "Rewrite a dense paragraph in plain, everyday English and cut it to three clear sentences.",
+  },
+  {
     label: "Write a unit test",
     icon: "unitTest",
     prompt:
       "Write a test for a CSV export job. A retry with the same job ID should create only one file.",
   },
-  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
   {
     label: "Draft a release note",
     icon: "compose",
     prompt:
       "Write a one-line release note for this fix. Retrying a timed-out CSV export now resumes the original job and avoids duplicate files.",
   },
+  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
   {
     label: "Explain payment channels",
     icon: "channel",
     prompt: "How do Stellar payment channels work?",
   },
-  { label: "Poseidon2", icon: "proof", prompt: MPP_STREAM_PRESETS[2].prompt },
-  { label: "INT8", icon: "math", prompt: MPP_STREAM_PRESETS[3].prompt },
 ];
 
 export { amount };
-export const quickPrompts = starters.slice(0, 2);
+export const quickPrompts = starters.slice(0, 3);
 export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   if (!chat.current.error) return null;
   return (
