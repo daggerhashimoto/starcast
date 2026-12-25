@@ -99,6 +99,8 @@ function Waiting({ children }: { children: string }) {
 
 /** Before the first word, or in place of one: what happened, and what to do about it. */
 function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: boolean }) {
+  // The notice below says that it didn't finish.
+  if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
   if (streaming) return turn.thinking ? null : <Waiting>Waiting for the first word…</Waiting>;
   return (
     <p className="sc-no-text">
@@ -362,7 +364,7 @@ function Conversation({
                   <div className="sc-recovery" role="alert">
                     <strong>
                       <Icon name="attention" size={17} />
-                      This free reply ended without a matching receipt
+                      This free reply didn’t finish
                     </strong>
                     <p>You owe nothing for it.</p>
                     <button

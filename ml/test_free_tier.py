@@ -358,6 +358,8 @@ def test_failed_reply_is_given_back_and_hides_the_key() -> None:
         found = events(ask(client))
         assert "rc_" not in json.dumps(found) and "internal.host" not in json.dumps(found)
         assert [name for name, _ in found] == ["meta", "error"]
+        assert frame(found, "meta")["free_quota"]["turns_used"] == 1
+        assert frame(found, "error")["free_quota"]["turns_used"] == 0
         assert free_tier.FREE_QUOTA.snapshot(ME, spec(GLM))["turns_used"] == 0
         assert free_tier.FREE_QUOTA.total_units() == 0
 

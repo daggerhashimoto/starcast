@@ -324,7 +324,7 @@ def classify_upstream_http_error(
     if status_code == 429:
         return UpstreamRequestError(
             "upstream_throttled",
-            f"{spec.upstream_label} rate limit exceeded. Please retry shortly.",
+            f"{spec.upstream_label} is busy or limits requests. Please retry shortly.",
             status_code=status_code,
         )
     if status_code in (400, 422):

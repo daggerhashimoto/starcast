@@ -947,6 +947,8 @@ export function useChats(props: ChatOptions) {
   }
   function selectRelayModel(modelId: string) {
     if (locked.current) return;
+    // What went wrong with a free reply was about the model it came from.
+    if (free && modelId !== selectedRelayModel) patch({ error: "", retry: false });
     onSelectRelayModel(modelId);
   }
   function newChatWithRelayModel(modelId: string) {
@@ -1587,6 +1589,7 @@ export function useChats(props: ChatOptions) {
     streamAbortRef.current = abortController;
     setStatus("Waiting for relay…");
     let started = false;
+    let latest: ChatTurn | undefined;
     try {
       await streamFreeTurn({
         workerUrl: activeWorkerUrl,
@@ -1601,6 +1604,7 @@ export function useChats(props: ChatOptions) {
         signal: abortController.signal,
         onQuota: allowance.note,
         update(turn) {
+          latest = turn;
           if (!started) {
             started = true;
             setPending(undefined);
@@ -1617,6 +1621,15 @@ export function useChats(props: ChatOptions) {
       });
     } catch (error) {
       if (!started && !action) patch({ retry: true });
+      // Without a word there is no reply to keep. The message goes back where it was written, unless
+      // the next one is there by now.
+      const { streamId, tokens, prompt } = latest ?? {};
+      if (streamId && !tokens)
+        patch((c) => {
+          if (!action && c.draft.trim()) return {};
+          const kept = c.turns.filter((turn) => turn.streamId !== streamId);
+          return { turns: kept, ...(!action && { draft: prompt, retry: true }) };
+        });
       throw error;
     } finally {
       if (streamAbortRef.current === abortController) streamAbortRef.current = null;

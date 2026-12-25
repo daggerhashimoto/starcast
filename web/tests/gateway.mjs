@@ -278,6 +278,8 @@ export async function launchTestServer() {
       freeQuotaRequests: [],
       // Refuses the next free message with this code.
       freeRefusal: undefined,
+      /** The error that the next free reply ends with before its first word. */
+      freeOutage: undefined,
       // Charges a finished reply again from `usage` as it now stands.
       rebills: new Map(),
       // Gives the next replies this stream id, as only a dishonest relay would.
@@ -1009,6 +1011,14 @@ export async function launchTestServer() {
       simulate_fraud: false,
       free_quota: quota(),
     });
+    if (state.freeOutage) {
+      const error = state.freeOutage;
+      state.freeOutage = undefined;
+      await delay(state.delay);
+      state.freeUsed.set(used, state.freeUsed.get(used) - 1);
+      emit("error", { stream_id, error, detail: "The upstream provider failed.", free_quota: quota() });
+      return res.end();
+    }
     let turn_tokens = 0;
     const text = { true: "", false: "" };
     let full_text = "";

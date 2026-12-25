@@ -121,6 +121,12 @@ export async function fetchFreeQuota(
  * Streams one free reply. Its frames are those of a paid one at a price of 0, so any amount, voucher
  * or channel in them is refused.
  */
+/** What is wrong when the relay can't get a model to answer. Trying again may help, and so may another. */
+const OUTAGES: Record<string, string> = {
+  upstream_throttled: "is busy right now",
+  upstream_unavailable: "isn’t answering right now",
+};
+
 export async function streamFreeTurn({
   workerUrl,
   model,
@@ -159,6 +165,7 @@ export async function streamFreeTurn({
     modelLabel,
     free: mode,
   };
+  let outage = "";
   const { receipt } = await streamMppInference({
     workerUrl,
     model,
@@ -195,6 +202,16 @@ export async function streamFreeTurn({
       Object.assign(turn, text.snapshot());
       update({ ...turn });
     },
+    onErrorEvent({ error, freeQuota }) {
+      onQuota(freeQuota);
+      outage = OUTAGES[error] ?? "";
+    },
+  }).catch((error: unknown) => {
+    // How every browser reports a connection that drops, each in its own words.
+    if (turn.streamId && error instanceof TypeError)
+      throw new Error("The connection to the relay was lost.");
+    if (!outage) throw error;
+    throw new Error(`${modelLabel} ${outage}. Try again in a moment, or choose another model.`);
   });
   if (
     !receipt ||
