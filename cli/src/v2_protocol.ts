@@ -665,6 +665,8 @@ export class SellerResponseError extends Error {
 const SSE_CONTENT_TYPE = "text/event-stream";
 /** A line longer than this is not a stream event but an attempt to fill our memory. */
 const MAX_LINE_CHARS = 8 * 1024 * 1024;
+/** Sellers send one. Empty ones would add up without end. */
+const MAX_EVENT_LINES = 10_000;
 const MAX_JSON_REPLY_CHARS = 1024 * 1024;
 
 async function* readLines(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<string> {
@@ -696,7 +698,7 @@ export async function* readSseData(chunks: AsyncIterable<Uint8Array>): AsyncGene
     } else if (line.startsWith("data:")) {
       const value = line.slice(line.startsWith("data: ") ? 6 : 5);
       size += value.length;
-      if (size > MAX_LINE_CHARS) throw new Error("An event in the stream is too long");
+      if (size > MAX_LINE_CHARS || data.length >= MAX_EVENT_LINES) throw new Error("An event in the stream is too long");
       data.push(value);
     }
   }
@@ -735,7 +737,7 @@ async function toResponseError(response: Response): Promise<SellerResponseError>
 export interface SellerConnectionOptions {
   /** How long a seller may take to accept a request. A new channel needs a ledger transaction. */
   acceptTimeoutMs?: number;
-  /** Longest silence in a reply. Sellers send keep-alives while a model thinks. */
+  /** Longest time between two events of a reply. Keep-alives do not count: they cost a seller nothing. */
   idleTimeoutMs?: number;
 }
 
@@ -812,20 +814,16 @@ export class SellerConnection {
 
   async *#readEvents(response: Response, timer: AbortController): AsyncGenerator<StreamEvent> {
     if (!response.body) return;
-    const idleMs = this.#idleTimeoutMs;
     const arm = () =>
-      setTimeout(() => timer.abort(new Error("The seller stopped sending")), idleMs);
+      setTimeout(() => timer.abort(new Error("The seller stopped sending")), this.#idleTimeoutMs);
     let idle = arm();
-    async function* watched(body: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
-      for await (const chunk of body) {
-        clearTimeout(idle);
-        yield chunk;
-        idle = arm();
-      }
-    }
     try {
-      for await (const data of readSseData(watched(response.body))) {
-        if (data.trim() !== "") yield readStreamEvent(JSON.parse(data));
+      for await (const data of readSseData(response.body)) {
+        if (data.trim() === "") continue;
+        // Off while the event is used: a client that reads slowly is not the seller's silence.
+        clearTimeout(idle);
+        yield readStreamEvent(JSON.parse(data));
+        idle = arm();
       }
     } finally {
       clearTimeout(idle);

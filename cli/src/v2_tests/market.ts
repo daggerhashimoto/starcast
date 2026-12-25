@@ -22,7 +22,14 @@ import {
   tunnelIdFor,
   verifyRequestAuth,
 } from "../v2_protocol.js";
-import { DirectoryDiscoveryAdapter, V2Router, type V2RouterOptions } from "../v2_router.js";
+import {
+  DirectoryDiscoveryAdapter,
+  RouteError,
+  type RouteRequest,
+  type RoutedReply,
+  V2Router,
+  type V2RouterOptions,
+} from "../v2_router.js";
 import {
   InMemoryV2Ledger,
   InMemoryV2SettlementAdapter,
@@ -32,13 +39,16 @@ import {
   Ed25519Signer,
   type PricingNusd,
   type ReserveAuthJson,
+  type SignedReserveAuth,
   type SignedSpendingAuth,
   type SpendingAuthJson,
   type TopUpAuthJson,
   type Usage,
   ZERO_USAGE,
   canonicalHashHex,
+  computeChannelId,
   createWireDomain,
+  fromHex,
   nanodollarsToStroopsCeil,
   reserveAuthFromJson,
   spendingAuthFromJson,
@@ -73,8 +83,13 @@ export interface Script {
   bill?: (receipt: ResponseReceipt) => ResponseReceipt;
   /** Changes the signed bill on the wire, as someone between seller and buyer could. */
   forge?: (receipt: SignedReceipt) => SignedReceipt;
-  /** Waits before the first delta. */
+  /** Waits before the first delta, or before number `holdBefore`. A client that leaves then is billed for `usage`. */
   hold?: Promise<void>;
+  holdBefore?: number;
+  /** Sends a comment this often during `hold`. */
+  keepAliveMs?: number;
+  /** Ends the reply after `done`, as if the bill was lost on its way. */
+  loseReceipt?: boolean;
   /** Waits before each delta. */
   pauseMs?: number;
   /** Splits the stream into pieces of this many bytes. */
@@ -101,6 +116,27 @@ class Refusal extends Error {
 }
 
 export const say = (...texts: string[]): DeltaEvent[] => texts.map((text) => ({ type: "delta", text }));
+
+export const REQUEST: RouteRequest = {
+  model: "qwen3-32b",
+  prompt: { messages: [{ role: "user", content: [{ type: "text", text: "Hi" }] }] },
+  maxOutputTokens: 100,
+};
+
+export async function read(reply: RoutedReply): Promise<string> {
+  let text = "";
+  for await (const event of reply.events) {
+    if (event.type === "delta" && "text" in event) text += event.text;
+  }
+  return text;
+}
+
+export const failsWith = (code: string, status?: number) => (err: unknown) => {
+  assert.ok(err instanceof RouteError, String(err));
+  assert.equal(err.code, code, err.message);
+  if (status !== undefined) assert.equal(err.status, status);
+  return true;
+};
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -153,6 +189,8 @@ export class MockSeller {
   /** Every call that came in, as "infer 200" or "voucher 402 voucher_rejected". */
   readonly calls: string[] = [];
   readonly topUps: bigint[] = [];
+  /** Each reserve that a buyer signed for this seller, by channel, whether it was used or not. */
+  readonly reserves = new Map<string, SignedReserveAuth>();
   script: (request: CanonicalInferRequest, n: number) => Script;
   offering: OfferingSpec;
   url = "";
@@ -182,6 +220,12 @@ export class MockSeller {
 
   get id(): string {
     return this.signer.publicKeyHex;
+  }
+
+  get offeredStroops(): bigint {
+    let offered = 0n;
+    for (const { maxAmountStroops } of this.reserves.values()) offered += maxAmountStroops;
+    return offered;
   }
 
   get paidStroops(): bigint {
@@ -293,6 +337,11 @@ export class MockSeller {
   ): Promise<void> {
     this.#inferCount += 1;
     const request = JSON.parse(body) as CanonicalInferRequest;
+    const offered = header("reserve");
+    if (offered) {
+      const reserve = reserveAuthFromJson(this.#ledger.domain, offered);
+      this.reserves.set(reserve.channelIdHex, reserve);
+    }
     const script = this.script(request, this.#inferCount);
     if (script.refuse) {
       throw new Refusal(script.refuse.status, script.refuse.code, script.refuse.details);
@@ -303,7 +352,7 @@ export class MockSeller {
     );
     let channel = this.channels.get(auth.channel_id);
     if (!channel) {
-      const reserve = header("reserve") as ReserveAuthJson | undefined;
+      const reserve = offered as ReserveAuthJson | undefined;
       const minimum = this.options.minReserve ?? 100_000n;
       if (!reserve) throw new Refusal(402, "reserve_required", { min_reserve_stroops: minimum.toString() });
       const signed = reserveAuthFromJson(this.#ledger.domain, reserve);
@@ -313,6 +362,12 @@ export class MockSeller {
           reason: "below_minimum",
           min_reserve_stroops: least.toString(),
         });
+      }
+      // The ledger checks this too, but a seller must not pay for a transaction that has to fail.
+      const buyer = await this.#ledger.getBuyerAccount(signed.buyer);
+      const salt = fromHex(signed.channelSaltHex, 16, "salt");
+      if (buyer && computeChannelId(buyer.buyerPkHex, signed.seller, salt) !== signed.channelIdHex) {
+        throw new Refusal(402, "reserve_rejected", { reason: "invalid_channel_id" });
       }
       const record = await this.#settle("reserve_rejected", () => this.#ledger.openChannel(signed));
       channel = {
@@ -368,10 +423,19 @@ export class MockSeller {
       }
     };
     res.write(": keep-alive\n\n");
-    await script.hold;
     const hasher = new ResponseHasher();
     const deltas = script.deltas ?? [];
     for (const [i, delta] of deltas.entries()) {
+      if (script.hold && i === (script.holdBefore ?? 0)) {
+        const keepAlive = setInterval(() => res.write(": keep-alive\n\n"), script.keepAliveMs ?? 60_000);
+        const left = new Promise<"left">((resolve) => res.once("close", () => resolve("left")));
+        const outcome = await Promise.race([script.hold, left]);
+        clearInterval(keepAlive);
+        if (outcome === "left") {
+          this.#bill(request, body, auth, channel, hasher, script, "cancelled");
+          return;
+        }
+      }
       if (script.dropAfter === i) {
         this.#bill(request, body, auth, channel, hasher, { ...script, usage: { output_tokens: i } }, "cancelled");
         await sleep(20);
@@ -395,7 +459,9 @@ export class MockSeller {
     const receipt = this.#bill(request, body, auth, channel, hasher, script, finish);
     await send({ type: "usage", ...receipt.usage } as { type: string });
     await send({ type: "done", finish_reason: finish } as { type: string });
-    await send({ type: "receipt", receipt: script.forge?.(receipt) ?? receipt } as { type: string });
+    if (!script.loseReceipt) {
+      await send({ type: "receipt", receipt: script.forge?.(receipt) ?? receipt } as { type: string });
+    }
     res.end();
   }
 
@@ -562,6 +628,7 @@ export class Market {
     const market = new Market();
     await market.directory.start();
     if (deposit > 0n) await market.buyer.deposit(deposit);
+    await market.buyer.approveModule();
     for (const options of sellers) {
       market.directory.sellers.push(await new MockSeller(market.ledger, options).start());
     }

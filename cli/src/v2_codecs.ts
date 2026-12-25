@@ -107,7 +107,7 @@ const EFFORTS: Record<string, ReasoningEffort | undefined> = {
 
 function readEffort(value: unknown, label: string): ReasoningEffort | undefined {
   const text = readString(value, label);
-  if (!(text in EFFORTS)) throw new ValidationError(`${label} must be one of: ${Object.keys(EFFORTS).join(", ")}`);
+  if (!Object.hasOwn(EFFORTS, text)) throw new ValidationError(`${label} must be one of: ${Object.keys(EFFORTS).join(", ")}`);
   return EFFORTS[text];
 }
 

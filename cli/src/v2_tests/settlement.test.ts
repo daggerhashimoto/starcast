@@ -34,6 +34,7 @@ function inMemory() {
 test("a channel opens, grows, settles, and returns what was not spent", async () => {
   const { ledger, buyer, seller } = inMemory();
   await buyer.deposit(10_000_000n);
+  await buyer.approveModule();
   const reserve = await buyer.signReserve({ seller: seller.address, maxAmountStroops: 4_000_000n });
   const { value: opened } = await seller.openChannel(reserve);
   assert.equal(opened.status, "active");
@@ -69,6 +70,7 @@ test("a channel opens, grows, settles, and returns what was not spent", async ()
 test("a buyer gets the reserve back from a seller that is gone", async () => {
   const { ledger, buyer, seller } = inMemory();
   await buyer.deposit(1_000_000n);
+  await buyer.approveModule();
   const reserve = await buyer.signReserve({ seller: seller.address, maxAmountStroops: 1_000_000n });
   const { value: channel } = await seller.openChannel(reserve);
   assert.equal(refundLedger(channel, 180), channel.expiryLedger + 1);
@@ -89,6 +91,7 @@ test("a reserve cannot be used late, twice, by another seller, or for more than 
     code("buyer_not_found"),
   );
   await buyer.deposit(1_000n);
+  await buyer.approveModule();
   await assert.rejects(
     buyer.signReserve({ seller: seller.address, maxAmountStroops: 1_001n }),
     code("insufficient_available"),
@@ -97,11 +100,64 @@ test("a reserve cannot be used late, twice, by another seller, or for more than 
   const reserve = await buyer.signReserve({ seller: seller.address, maxAmountStroops: 400n });
   await assert.rejects(other.openChannel(reserve), code("not_authorized"));
   await assert.rejects(seller.openChannel({ ...reserve, maxAmountStroops: 500n }), code("bad_signature"));
+  await assert.rejects(
+    seller.openChannel({ ...reserve, channelSaltHex: "00".repeat(16) }),
+    code("invalid_channel_id"),
+  );
   await seller.openChannel(reserve);
   await assert.rejects(seller.openChannel(reserve), code("channel_exists"));
   const late = await buyer.signReserve({ seller: seller.address, maxAmountStroops: 400n });
   ledger.sequence = late.deadlineLedger + 1;
   await assert.rejects(seller.openChannel(late), code("deadline_passed"));
+});
+
+test("nothing is reserved without the buyer's approval of the channels contract", async () => {
+  const { ledger, buyer, seller } = inMemory();
+  await buyer.deposit(1_000n);
+  const sign = () => buyer.signReserve({ seller: seller.address, maxAmountStroops: 100n });
+  assert.equal(await buyer.isModuleApproved(), false);
+  await assert.rejects(seller.openChannel(await sign()), code("module_not_approved"));
+  await buyer.approveModule(DEPOSITS);
+  assert.equal(await buyer.isModuleApproved(DEPOSITS), true);
+  await assert.rejects(seller.openChannel(await sign()), code("module_not_approved"), "approved another contract");
+
+  await buyer.approveModule();
+  const { value: channel } = await seller.openChannel(await sign());
+  await buyer.revokeModuleApproval();
+  assert.equal(await buyer.isModuleApproved(), false);
+  await assert.rejects(seller.openChannel(await sign()), code("module_not_approved"));
+  const topUp = { channelIdHex: channel.channelIdHex, seller: seller.address };
+  await seller.topUpChannel(await buyer.signTopUp({ ...topUp, newReservedStroops: 200n }));
+
+  ledger.isModuleFrozen = true;
+  await assert.rejects(
+    seller.topUpChannel(await buyer.signTopUp({ ...topUp, newReservedStroops: 300n })),
+    code("module_frozen"),
+  );
+  await buyer.approveModule();
+  await assert.rejects(seller.openChannel(await sign()), code("module_frozen"));
+  const voucher = { channelIdHex: channel.channelIdHex, seq: 1n, usageHashHex: HASH, receiptHashHex: HASH };
+  await seller.closeChannel(buyer.signSpending({ ...voucher, cumulativeAmountStroops: 50n }));
+  assert.equal((await buyer.getBuyerAccount())?.availableStroops, 950n, "what was open still settles");
+});
+
+test("a higher nonce floor voids the reserves that no seller has opened", async () => {
+  const { ledger, buyer, seller } = inMemory();
+  await buyer.deposit(1_000n);
+  await buyer.approveModule();
+  const sign = () => buyer.signReserve({ seller: seller.address, maxAmountStroops: 100n });
+  const [used, unused] = [await sign(), await sign()];
+  await seller.openChannel(used);
+  assert.equal((await buyer.bumpNonceFloor(1n)).value.reserveNonceFloor, 1n);
+  await assert.rejects(seller.openChannel(unused), code("nonce_too_low"));
+  await assert.rejects(buyer.bumpNonceFloor(1n), code("nonce_too_low"));
+  await seller.openChannel(await sign());
+
+  // A new signing key voids them too, or they would hold again if the buyer went back to the old one.
+  const [first, second] = [Ed25519Signer.random(), Ed25519Signer.random()];
+  assert.equal(ledger.deposit("GBUYER", first.publicKeyHex, 1n).value.reserveNonceFloor, 0n);
+  assert.equal(ledger.deposit("GBUYER", first.publicKeyHex, 1n).value.reserveNonceFloor, 0n);
+  assert.equal(ledger.deposit("GBUYER", second.publicKeyHex, 1n).value.reserveNonceFloor, 1n);
 });
 
 test("a top-up is planned from 80% on, with room to spare and within the limits", () => {
@@ -235,6 +291,91 @@ test("contract errors come back by name, and a missing record is null", async ()
   assert.equal(await adapter.getChannel(HASH), null);
   assert.equal(await adapter.getBuyerAccount(), null);
   await assert.rejects(adapter.signReserve({ seller: Keypair.random().publicKey(), maxAmountStroops: 1n }), code("buyer_not_found"));
+});
+
+test("the errors of each contract have their own numbers", async () => {
+  const failing = (method: string, error: number) =>
+    sorobanAdapter(
+      (call) =>
+        (call.method === method ? `HostError: Error(Contract, #${error})` : null) ??
+        configAnswer(call, new StarcastV2ContractClient().config.tokenContractId)!,
+    ).adapter;
+  const channels = { 23: "invalid_channel_id", 24: "module_not_approved", 25: "module_frozen", 22: "rejected" };
+  for (const [error, expected] of Object.entries(channels)) {
+    await assert.rejects(failing("get_channel", Number(error)).getChannel(HASH), code(expected), error);
+  }
+  const deposits = { 7: "nonce_too_low", 21: "rejected", 23: "rejected", 24: "module_frozen", 25: "module_not_approved" };
+  for (const [error, expected] of Object.entries(deposits)) {
+    await assert.rejects(failing("get_buyer", Number(error)).getBuyerAccount(), code(expected), error);
+  }
+});
+
+test("the Soroban adapter calls the new entrypoints as the contracts declare them", async () => {
+  const wallet = Keypair.random();
+  const account = struct({
+    buyer: [wallet.publicKey(), "address"],
+    buyer_ed25519_pk: [Buffer.from(wallet.rawPublicKey()), "bytes"],
+    available: [7_000_000n, "i128"],
+    locked: [0n, "i128"],
+    total_deposited: [7_000_000n, "i128"],
+    total_settled: [0n, "i128"],
+    total_withdrawn: [0n, "i128"],
+    active_channels: [0, "u32"],
+    reserve_nonce_floor: [5n, "u64"],
+  });
+  let approved = false;
+  const { adapter, client, calls } = sorobanAdapter(
+    (call) =>
+      configAnswer(call, client.config.tokenContractId) ??
+      (call.method === "is_module_approved" ? xdr.ScVal.scvBool(approved) : account),
+    wallet,
+  );
+  assert.equal(await adapter.isModuleApproved(), false);
+  approved = true;
+  assert.equal(await adapter.isModuleApproved(), true);
+  assert.deepEqual(calls.at(-1), {
+    contract: DEPOSITS,
+    method: "is_module_approved",
+    args: [wallet.publicKey(), CHANNELS],
+  });
+
+  const sent: Call[] = [];
+  let answer: xdr.ScVal = xdr.ScVal.scvVoid();
+  client.write = async (_label, contract, method, args, _signer, parser) => {
+    sent.push({ contract, method, args: args.map((arg) => scValToNative(arg) as unknown) });
+    return { value: parser(scValToNative(answer)), txHash: HASH } as never;
+  };
+  assert.deepEqual(await adapter.approveModule(), { value: undefined, txHash: HASH });
+  assert.deepEqual(await adapter.revokeModuleApproval(), { value: undefined, txHash: HASH });
+  answer = account;
+  assert.equal((await adapter.bumpNonceFloor(5n)).value.reserveNonceFloor, 5n);
+  assert.deepEqual(sent, [
+    { contract: DEPOSITS, method: "approve_module", args: [wallet.publicKey(), CHANNELS] },
+    { contract: DEPOSITS, method: "revoke_module_approval", args: [wallet.publicKey(), CHANNELS] },
+    { contract: DEPOSITS, method: "bump_nonce_floor", args: [wallet.publicKey(), 5n] },
+  ]);
+
+  const reserve = await adapter.signReserve({ seller: Keypair.random().publicKey(), maxAmountStroops: 1n });
+  answer = struct({
+    channel_id: [Buffer.from(reserve.channelIdHex, "hex"), "bytes"],
+    buyer: [wallet.publicKey(), "address"],
+    buyer_ed25519_pk: [Buffer.from(wallet.rawPublicKey()), "bytes"],
+    seller: [reserve.seller, "address"],
+    reserved_stroops: [1n, "i128"],
+    highest_seq: [0n, "u64"],
+    status: [0, "u32"],
+    opened_ledger: [1, "u32"],
+    expiry_ledger: [2, "u32"],
+    close_requested_ledger: [0, "u32"],
+  });
+  await adapter.openChannel(reserve);
+  const { contract, method, args } = sent.at(-1) as { contract: string; method: string; args: unknown[] };
+  assert.deepEqual([contract, method, args.length], [CHANNELS, "open_channel", 3]);
+  assert.ok(!("channel_salt" in (args[0] as object)), "the salt is an argument of its own");
+  assert.deepEqual(args.slice(1).map((arg) => Buffer.from(arg as Uint8Array).toString("hex")), [
+    reserve.channelSaltHex,
+    reserve.signatureHex,
+  ]);
 });
 
 test("a sent transaction with an unknown fate is not reported as failed", async () => {
