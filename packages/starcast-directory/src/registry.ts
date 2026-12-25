@@ -85,6 +85,9 @@ export class Registry {
   }
 }
 
+/** Most offerings of one seller in an answer, so that nobody can fill it alone. */
+const MAX_OFFERINGS_PER_SELLER = 16;
+
 const nullsLast = (value: number | null) => value ?? Number.POSITIVE_INFINITY;
 
 /** Typical chat traffic reads about three tokens for each one it writes. */
@@ -130,5 +133,13 @@ export function findOfferings(
       ];
     }),
   );
-  return candidates.sort(ORDER[filter.sort ?? "price"]).slice(0, filter.limit);
+  const shown = new Map<string, number>();
+  return candidates
+    .sort(ORDER[filter.sort ?? "price"])
+    .filter(({ seller_id: sellerId }) => {
+      const count = (shown.get(sellerId) ?? 0) + 1;
+      shown.set(sellerId, count);
+      return count <= MAX_OFFERINGS_PER_SELLER;
+    })
+    .slice(0, filter.limit);
 }

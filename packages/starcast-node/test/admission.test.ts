@@ -17,7 +17,9 @@ import {
   encodeHeaderJson,
   signRequestAuth,
   signSpendingAuth,
+  signTopUpAuth,
   spendingAuthToJson,
+  topUpAuthToJson,
 } from "@starcast/protocol";
 import type { SellerPolicy } from "../src/index.js";
 import { ask, domain, fundedBuyer, offering, openBuyerChannel, readAll, startMarket, waitFor } from "./support.js";
@@ -25,8 +27,16 @@ import { ask, domain, fundedBuyer, offering, openBuyerChannel, readAll, startMar
 const { pricing_nusd: pricing } = offering;
 const CONTRACT = "CDYN742LIOAUQW7VYQTE7SJS5EWTAW7GUJMT2MPUCI7VW5Y5VNQF5WDA";
 
-/** Takes a while to open a channel, as a real one does. */
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Takes a while for each transaction, as a real one does, and counts them. */
 class SlowLedger extends InMemoryLedger {
+  /** Opens that were asked for, and those that then reached the ledger. */
+  asked = 0;
+  opens = 0;
+  topUps = 0;
+  topUpMs = 0;
+
   constructor(private readonly openMs: number) {
     super({ domain });
   }
@@ -34,9 +44,18 @@ class SlowLedger extends InMemoryLedger {
   override adapterFor(...args: Parameters<InMemoryLedger["adapterFor"]>): SettlementAdapter {
     const adapter = super.adapterFor(...args);
     const open = adapter.openChannel.bind(adapter);
-    adapter.openChannel = async (reserve) => {
-      if (this.openMs > 0) await new Promise((resolve) => setTimeout(resolve, this.openMs));
-      return open(reserve);
+    adapter.openChannel = async (reserve, options) => {
+      this.asked += 1;
+      if (this.openMs > 0) await sleep(this.openMs);
+      options?.signal?.throwIfAborted();
+      this.opens += 1;
+      return open(reserve, options);
+    };
+    const topUp = adapter.topUpChannel.bind(adapter);
+    adapter.topUpChannel = async (auth) => {
+      this.topUps += 1;
+      if (this.topUpMs > 0) await sleep(this.topUpMs);
+      return topUp(auth);
     };
     return adapter;
   }
@@ -44,11 +63,12 @@ class SlowLedger extends InMemoryLedger {
 
 /** A direct node, one funded buyer, and an unopened channel between them. */
 async function setup(t: TestContext, policy: Partial<SellerPolicy> = {}, openMs = 0) {
+  const ledger = new SlowLedger(openMs);
   const market = await startMarket(t, {
     node: { endpoint: { mode: "direct" }, keepAliveMs: 20, policy },
-    ledger: new SlowLedger(openMs),
+    ledger,
   });
-  const { ledger, node, connection, clock } = market;
+  const { node, connection, clock } = market;
   const buyer = fundedBuyer(ledger);
   const open = (change = {}, signer = buyer) =>
     openBuyerChannel(ledger, signer, node.sellerId, node.sellerAddress, { now: () => clock.now, ...change });
@@ -59,7 +79,8 @@ async function setup(t: TestContext, policy: Partial<SellerPolicy> = {}, openMs 
       return true;
     });
   };
-  return { ...market, buyer, open, refused };
+  const transport = new HttpSellerTransport(`${node.publicUrl}/v1`);
+  return { ...market, ledger, buyer, open, refused, transport };
 }
 
 test("a request must be signed by the buyer, for this body, just now", async (t) => {
@@ -110,6 +131,127 @@ test("a reserve is refused with a reason before it costs a transaction", async (
 
   const elsewhere = createWireDomain("Public Global Stellar Network ; September 2015", CONTRACT);
   await refused(open({ domain: elsewhere }).prepareInfer(ask("Hi"), pricing), 403, "wrong_domain");
+});
+
+test("a channel ID that was not made from the reserve's salt costs no transaction", async (t) => {
+  const { ledger, open, refused } = await setup(t);
+  const channel = open();
+  const prepared = channel.prepareInfer(ask("Hi"), pricing);
+  const reserve = decodeHeaderJson(prepared.headers[RESERVE_HEADER]!, RESERVE_HEADER) as object;
+  // The salt is not covered by the signature, so this reserve is still signed correctly.
+  const header = encodeHeaderJson({ ...reserve, channel_salt: "00".repeat(16) });
+  await refused({ ...prepared, headers: { ...prepared.headers, [RESERVE_HEADER]: header } }, 402, "reserve_rejected", {
+    reason: "invalid_channel_id",
+  });
+  assert.equal(ledger.opens, 0);
+  assert.equal(ledger.getChannel(channel.channelIdHex), null);
+});
+
+test("the queue of channels to open is short, and the next buyer hears at once when to come back", async (t) => {
+  const { ledger, open, transport, connection } = await setup(t, { maxWaitingOpens: 2 }, 800);
+  const waiting = [open(), open()].map(async (channel) =>
+    readAll(await channel.infer(connection, ask("Hi"), pricing)),
+  );
+  await waitFor(() => ledger.asked === 2, "the queue is full");
+  const startedAt = performance.now();
+  const reply = await transport.request("infer", open().prepareInfer(ask("Hi"), pricing));
+  assert.ok(performance.now() - startedAt < 600, "it does not wait for its turn first");
+  assert.deepEqual([reply.status, reply.headers["retry-after"]], [429, "5"]);
+  let body = "";
+  for await (const chunk of reply.body) body += chunk;
+  assert.deepEqual([JSON.parse(body).error.code, JSON.parse(body).error.retryable], ["overloaded", true]);
+  await Promise.all(waiting);
+  assert.equal(ledger.opens, 2);
+  await readAll(await open().infer(connection, ask("Hi"), pricing));
+});
+
+test("no channel is opened for a buyer who has left, and their place is free at once", async (t) => {
+  const { ledger, open, connection, buyer, model } = await setup(t, { maxWaitingOpens: 1 }, 800);
+  const gone = open();
+  const leaving = new AbortController();
+  const lost = gone.infer(connection, ask("Hi"), pricing, leaving.signal);
+  await waitFor(() => ledger.asked === 1, "the open waits");
+  leaving.abort();
+  await assert.rejects(lost);
+  await sleep(200);
+  await readAll(await open().infer(connection, ask("Hi"), pricing));
+  assert.equal(ledger.getChannel(gone.channelIdHex), null);
+  assert.deepEqual([ledger.opens, model.requests.length], [1, 1]);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)!.lockedStroops, 1_000_000n);
+});
+
+test("a channel is opened as long as one of its requests still waits for it", async (t) => {
+  const { ledger, open, connection } = await setup(t, {}, 300);
+  const channel = open();
+  const leaving = new AbortController();
+  const lost = channel.infer(connection, ask("I will not wait"), pricing, leaving.signal);
+  const kept = channel.infer(connection, ask("I will"), pricing);
+  await sleep(50);
+  leaving.abort();
+  await assert.rejects(lost);
+  assert.equal((await readAll(await kept)).text, "You said: I will");
+
+  // All have left, and one comes back before the open has noticed.
+  const other = open();
+  const leavingToo = new AbortController();
+  const lostToo = other.infer(connection, ask("Hi"), pricing, leavingToo.signal);
+  await sleep(50);
+  leavingToo.abort();
+  await assert.rejects(lostToo);
+  await sleep(50);
+  assert.equal((await readAll(await other.infer(connection, ask("Back"), pricing))).text, "You said: Back");
+  assert.equal(ledger.opens, 2);
+});
+
+test("a top-up is checked in full before it costs a transaction", async (t) => {
+  const { ledger, open, connection, buyer, node } = await setup(t);
+  const channel = open();
+  await readAll(await channel.infer(connection, ask("Hi"), pricing));
+  const good = {
+    channelIdHex: channel.channelIdHex,
+    newReservedStroops: 2_000_000n,
+    deadlineLedger: ledger.sequence + 60,
+    seller: node.sellerAddress,
+  };
+  const send = (change: Partial<typeof good> = {}, signer = buyer) =>
+    connection.sendVoucher({ topup: topUpAuthToJson(domain, signTopUpAuth(signer, domain, { ...good, ...change })) });
+  const refused = (sent: Promise<unknown>, reason: string) =>
+    assert.rejects(sent, { status: 402, code: "top_up_rejected", details: { reason } });
+
+  await refused(send({}, Ed25519Signer.random()), "bad_signature");
+  await refused(send({ newReservedStroops: 1n }, Ed25519Signer.random()), "bad_signature");
+  await refused(send({ seller: Ed25519Signer.random().stellarAddress }), "not_authorized");
+  await refused(send({ deadlineLedger: ledger.sequence - 1 }), "deadline_passed");
+  assert.equal((await send({ newReservedStroops: 1_000_000n })).reserved_stroops, "1000000", "nothing to do");
+  assert.equal(ledger.topUps, 0);
+
+  assert.equal((await send({ deadlineLedger: ledger.sequence })).reserved_stroops, "2000000");
+  assert.equal((await send()).reserved_stroops, "2000000", "sending it again is harmless");
+  assert.equal(ledger.topUps, 1);
+
+  // Vouchers still need the channel's first key, but top-ups need the current one.
+  const rotated = Ed25519Signer.random();
+  ledger.rotateSigningKey(buyer.stellarAddress, rotated.publicKeyHex);
+  await refused(send({ newReservedStroops: 3_000_000n }), "bad_signature");
+  assert.equal((await send({ newReservedStroops: 3_000_000n }, rotated)).reserved_stroops, "3000000");
+  assert.equal(ledger.topUps, 2);
+});
+
+test("a channel has one top-up on its way at a time", async (t) => {
+  const { ledger, open, connection } = await setup(t);
+  const [channel, other] = [open(), open()];
+  for (const each of [channel, other]) await readAll(await each.infer(connection, ask("Hi"), pricing));
+  ledger.topUpMs = 150;
+  const topUp = (amount: bigint, at = channel) => at.topUp(connection, amount, ledger.sequence + 60);
+  const results = await Promise.allSettled([
+    ...[2n, 2n, 3n, 4n].map((millions) => topUp(millions * 1_000_000n)),
+    topUp(2_000_000n, other),
+  ]);
+  const failed = results.flatMap((r) => (r.status === "rejected" ? [`${r.reason.status} ${r.reason.code}`] : []));
+  assert.deepEqual(failed, Array(3).fill("429 overloaded"));
+  assert.equal(results[4]!.status, "fulfilled", "other channels do not wait for it");
+  assert.equal(ledger.topUps, 2);
+  assert.equal((await topUp(5_000_000n)).reserved_stroops, "5000000");
 });
 
 test("the first request of a channel must bring a reserve", async (t) => {
@@ -248,9 +390,8 @@ test("a bill never goes above what the buyer agreed to", async (t) => {
 });
 
 test("a waiting buyer gets keep-alives, as SSE comments or as empty lines", async (t) => {
-  const { open, node, model } = await setup(t);
+  const { open, model, transport } = await setup(t);
   model.behaviour = "hangs";
-  const transport = new HttpSellerTransport(`${node.publicUrl}/v1`);
   for (const [accept, blank] of [
     ["text/event-stream", ": keep-alive\n\n"],
     ["application/x-ndjson", "\n\n"],

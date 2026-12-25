@@ -4,11 +4,23 @@
  *   pending   --first pass-->                 listed
  *   listed    --3 failures in a row-->        suspended
  *   suspended --2 passes in a row-->          listed
+ *   listed    --no pass for too long-->       pending
  *
  * Results belong to seller and model, so sending a new manifest does not wipe them.
  */
 
-import type { OfferingStatus, ProbeFailure } from "@starcast/protocol";
+import {
+  OFFERING_STATUSES,
+  type OfferingStatus,
+  type ProbeFailure,
+  optional,
+  readArray,
+  readFinite,
+  readInteger,
+  readOneOf,
+  readRecord,
+  readString,
+} from "@starcast/protocol";
 
 export interface ProbeResult {
   /** 0 to 1. */
@@ -17,6 +29,8 @@ export interface ProbeResult {
   failure: ProbeFailure | null;
   ttftMs: number | null;
   tokensPerSec: number | null;
+  /** The seller used up all the time the probe had. */
+  timedOut?: boolean;
   /** More about a failure, for the directory's own log. */
   detail?: string;
 }
@@ -35,7 +49,22 @@ export interface QualityPolicy {
   cooldownMs: number;
   /** A seller that has been too busy for every probe during this time fails one. */
   maxBusyMs: number;
+  /** An offering that has not passed a probe for this long is no longer listed until it does. */
+  maxScoreAgeMs: number;
+  /**
+   * Longest rest of a seller whose probes time out. It starts at `retryMs`, doubles each time, and
+   * covers all its offerings, so that a hanging seller cannot keep the shopper from the others.
+   */
+  maxSellerRestMs: number;
 }
+
+const PROBE_FAILURES: readonly ProbeFailure[] = [
+  "unreachable",
+  "wrong_answer",
+  "bad_tool_call",
+  "bad_receipt",
+  "too_slow",
+];
 
 const MINUTE = 60_000;
 const KEEP_MS = 24 * 60 * MINUTE;
@@ -49,6 +78,8 @@ export const DEFAULT_QUALITY_POLICY: QualityPolicy = {
   retryMs: 2 * MINUTE,
   cooldownMs: 10 * MINUTE,
   maxBusyMs: 120 * MINUTE,
+  maxScoreAgeMs: 120 * MINUTE,
+  maxSellerRestMs: 30 * MINUTE,
 };
 
 export interface OfferingQuality {
@@ -71,8 +102,17 @@ interface Track {
   lastProbeAt: number | null;
   /** Since when the seller has been too busy for every probe. */
   busySince: number | null;
+  /** Until when its last pass counts. Null if it has none. */
+  freshUntil: number | null;
   lastSeenAt: number;
   nextProbeAt: number;
+}
+
+/** How a seller as a whole responds, whichever offering was probed. */
+interface SellerPace {
+  lastProbeAt: number;
+  timeoutsInRow: number;
+  restsUntil: number;
 }
 
 export interface QualityTrackerOptions {
@@ -86,13 +126,14 @@ export interface QualityTrackerOptions {
 export class QualityTracker {
   readonly policy: QualityPolicy;
   readonly #tracks = new Map<string, Track>();
+  readonly #sellers = new Map<string, SellerPace>();
 
   constructor(private readonly options: QualityTrackerOptions) {
     this.policy = { ...DEFAULT_QUALITY_POLICY, ...options.policy };
   }
 
   get(sellerId: string, serviceId: string): OfferingQuality {
-    const track = this.#tracks.get(trackKey(sellerId, serviceId));
+    const track = this.#find(sellerId, serviceId);
     if (!track) {
       return {
         status: this.options.initialStatus,
@@ -115,7 +156,22 @@ export class QualityTracker {
   }
 
   isDue(sellerId: string, serviceId: string): boolean {
-    return this.#track(sellerId, serviceId).nextProbeAt <= this.options.now();
+    return this.dueAt(sellerId, serviceId) <= this.options.now();
+  }
+
+  /** When the next probe is due. The oldest comes first, whoever offers it. */
+  dueAt(sellerId: string, serviceId: string): number {
+    return this.#track(sellerId, serviceId).nextProbeAt;
+  }
+
+  /** Whether the seller is left alone for now, because its last probe timed out. */
+  isResting(sellerId: string): boolean {
+    return (this.#sellers.get(sellerId)?.restsUntil ?? 0) > this.options.now();
+  }
+
+  /** When any offering of this seller was last probed. 0 if none ever was. */
+  sellerProbedAt(sellerId: string): number {
+    return this.#sellers.get(sellerId)?.lastProbeAt ?? 0;
   }
 
   record(sellerId: string, serviceId: string, result: ProbeResult): void {
@@ -127,12 +183,14 @@ export class QualityTracker {
     track.busySince = null;
     track.scores = [...track.scores, result.score].slice(-policy.window);
     track.lastFailure = result.failure;
+    this.#paceSeller(sellerId, result.timedOut ?? false);
 
     if (result.failure === null) {
       track.ttftMs = result.ttftMs;
       track.tokensPerSec = result.tokensPerSec;
       track.failuresInRow = 0;
       track.passesInRow += 1;
+      track.freshUntil = now + policy.maxScoreAgeMs;
       if (track.status === "pending" || track.passesInRow >= policy.passesToRecover) {
         track.status = "listed";
       }
@@ -160,14 +218,36 @@ export class QualityTracker {
       this.record(sellerId, serviceId, UNREACHABLE);
     } else {
       track.nextProbeAt = now + this.policy.retryMs;
+      this.#paceSeller(sellerId, false);
     }
   }
 
-  /** The probe could not be made, for reasons that have nothing to do with the seller. */
-  postpone(sellerId: string, serviceId: string): void {
+  /** The probe could not be made because this seller has used up what the shopper spends on it. */
+  skip(sellerId: string, serviceId: string): void {
     const track = this.#track(sellerId, serviceId);
     track.busySince = null;
     track.nextProbeAt = this.options.now() + this.policy.retryMs;
+  }
+
+  /**
+   * The probe could not be made, for reasons that have nothing to do with the seller. The shopper
+   * cannot buy from the others either, so nobody's last pass gets too old because of it.
+   */
+  postpone(sellerId: string, serviceId: string): void {
+    this.skip(sellerId, serviceId);
+    const freshUntil = this.options.now() + this.policy.maxScoreAgeMs;
+    for (const track of this.#tracks.values()) {
+      this.#expire(track);
+      if (track.freshUntil !== null) track.freshUntil = freshUntil;
+    }
+  }
+
+  /** It cannot be probed as it is offered now, so what earlier probes said no longer counts. */
+  unlist(sellerId: string, serviceId: string): void {
+    const track = this.#find(sellerId, serviceId);
+    if (track?.status !== "listed") return;
+    this.#startOver(track);
+    track.nextProbeAt = this.options.now();
   }
 
   /** Notes that a seller still offers it, so that `prune` keeps what is known about it. */
@@ -182,11 +262,58 @@ export class QualityTracker {
     for (const [key, track] of this.#tracks) {
       if (track.lastSeenAt < oldest) this.#tracks.delete(key);
     }
+    for (const [sellerId, pace] of this.#sellers) {
+      if (pace.lastProbeAt < oldest) this.#sellers.delete(sellerId);
+    }
+  }
+
+  /** Everything known about the offerings, as JSON for `restore`. */
+  state(): unknown {
+    return [...this.#tracks].map(([key, track]) => ({ key, ...track }));
+  }
+
+  /** While the directory was away no seller could show itself, so each has a day to do so. */
+  restore(state: unknown): void {
+    for (const [i, value] of readArray(state, "quality", 1_000_000).entries()) {
+      const { key, track } = readTrack(value, `quality[${i}]`);
+      // Without a pass it had the status that new offerings get, which may be another one by now.
+      if (track.freshUntil === null && track.status !== "suspended") track.status = this.options.initialStatus;
+      this.#tracks.set(key, { ...track, lastSeenAt: this.options.now() });
+    }
+  }
+
+  #paceSeller(sellerId: string, timedOut: boolean): void {
+    const now = this.options.now();
+    const { retryMs, maxSellerRestMs } = this.policy;
+    const timeoutsInRow = timedOut ? (this.#sellers.get(sellerId)?.timeoutsInRow ?? 0) + 1 : 0;
+    const rest = timedOut ? Math.min(retryMs * 2 ** (timeoutsInRow - 1), maxSellerRestMs) : 0;
+    this.#sellers.set(sellerId, { lastProbeAt: now, timeoutsInRow, restsUntil: now + rest });
+  }
+
+  /** Takes an offering off the list whose last pass is too old to say anything. */
+  #expire(track: Track): void {
+    const isStale = track.freshUntil !== null && this.options.now() > track.freshUntil;
+    if (track.status === "listed" && isStale) this.#startOver(track);
+  }
+
+  /** As before its first pass. Failures in a row still count towards a suspension. */
+  #startOver(track: Track): void {
+    track.status = this.options.initialStatus;
+    track.scores = [];
+    track.passesInRow = 0;
+    track.ttftMs = null;
+    track.tokensPerSec = null;
+    track.freshUntil = null;
+  }
+
+  #find(sellerId: string, serviceId: string): Track | undefined {
+    const track = this.#tracks.get(trackKey(sellerId, serviceId));
+    if (track) this.#expire(track);
+    return track;
   }
 
   #track(sellerId: string, serviceId: string): Track {
-    const key = trackKey(sellerId, serviceId);
-    let track = this.#tracks.get(key);
+    let track = this.#find(sellerId, serviceId);
     if (!track) {
       track = {
         status: this.options.initialStatus,
@@ -198,10 +325,11 @@ export class QualityTracker {
         lastFailure: null,
         lastProbeAt: null,
         busySince: null,
+        freshUntil: null,
         lastSeenAt: this.options.now(),
-        nextProbeAt: 0,
+        nextProbeAt: this.options.now(),
       };
-      this.#tracks.set(key, track);
+      this.#tracks.set(trackKey(sellerId, serviceId), track);
     }
     return track;
   }
@@ -220,3 +348,29 @@ export const UNREACHABLE: ProbeResult = {
 };
 
 const trackKey = (sellerId: string, serviceId: string) => `${sellerId}/${serviceId}`;
+
+function readTrack(value: unknown, label: string): { key: string; track: Track } {
+  const raw = readRecord(value, label);
+  const number = (name: string) => readFinite(raw[name], `${label}.${name}`, 0, Number.MAX_SAFE_INTEGER);
+  const maybe = (name: string) => optional(raw[name], () => number(name)) ?? null;
+  return {
+    key: readString(raw.key, `${label}.key`, 256),
+    track: {
+      status: readOneOf(raw.status, `${label}.status`, OFFERING_STATUSES),
+      scores: readArray(raw.scores, `${label}.scores`, 10_000).map((score) =>
+        readFinite(score, `${label}.scores`, 0, 1),
+      ),
+      failuresInRow: readInteger(raw.failuresInRow, `${label}.failuresInRow`),
+      passesInRow: readInteger(raw.passesInRow, `${label}.passesInRow`),
+      ttftMs: maybe("ttftMs"),
+      tokensPerSec: maybe("tokensPerSec"),
+      lastFailure:
+        optional(raw.lastFailure, (v) => readOneOf(v, `${label}.lastFailure`, PROBE_FAILURES)) ?? null,
+      lastProbeAt: maybe("lastProbeAt"),
+      busySince: maybe("busySince"),
+      freshUntil: maybe("freshUntil"),
+      lastSeenAt: number("lastSeenAt"),
+      nextProbeAt: number("nextProbeAt"),
+    },
+  };
+}

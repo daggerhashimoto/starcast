@@ -4,6 +4,7 @@
  */
 
 import {
+  type ChannelRecord,
   type CloseAck,
   type Ed25519Signer,
   type FinishReason,
@@ -19,6 +20,7 @@ import {
   type SignedTopUpAuth,
   type Usage,
   type VoucherAck,
+  hasOwnChannelId,
   limitUsage,
   maxBillableInputTokens,
   nanodollarsToStroopsCeil,
@@ -29,6 +31,7 @@ import {
   verifyRequestAuth,
   verifyReserveAuth,
   verifySpendingAuth,
+  verifyTopUpAuth,
 } from "@starcast/protocol";
 import { SellerError } from "./seller_error.js";
 import type { ChannelState, ChannelStore } from "./store.js";
@@ -54,6 +57,15 @@ export interface SellerPolicy {
    * waits this long for the last vouchers.
    */
   unpaidGraceSec: number;
+  /** Channels that may wait at the same time to be opened on the ledger. */
+  maxWaitingOpens: number;
+  /** How long a reply goes on without its buyer until the model server has counted its tokens. */
+  cancelDrainTimeoutMs: number;
+  /**
+   * Replies in a row that a buyer may leave before they are counted. After that they have to wait,
+   * because nobody can bill for such replies.
+   */
+  maxUncountedTurns: number;
 }
 
 export const DEFAULT_SELLER_POLICY: SellerPolicy = {
@@ -66,6 +78,9 @@ export const DEFAULT_SELLER_POLICY: SellerPolicy = {
   // At one transaction per ledger, well within the usual close timeout of 180 ledgers.
   maxOpenChannels: 100,
   unpaidGraceSec: 10,
+  maxWaitingOpens: 10,
+  cancelDrainTimeoutMs: 4_000,
+  maxUncountedTurns: 5,
 };
 
 export interface Turn {
@@ -85,15 +100,32 @@ export interface TurnResult {
   usage: Usage;
   finishReason: FinishReason;
   responseHash: string;
+  /** The buyer left, and `usage` does not cover all that the model server did for them. */
+  isUncounted?: boolean;
 }
 
 /** A channel's stored state, and what only matters while this process runs. */
 export interface Channel {
   state: ChannelState;
   turns: Map<string, Turn>;
-  /** The last top-up. They run one after another. */
-  topUps: Promise<void>;
+  /** The top-up that is on its way to the ledger. */
+  topUp: Promise<void> | null;
   settling: Promise<CloseAck> | null;
+}
+
+/** An open that every request for the same channel waits for. */
+interface Opening {
+  channel: Promise<Channel>;
+  waiting: number;
+  /** Fires when nobody waits any more. */
+  abandoned: AbortController;
+}
+
+/** A reserve that may become a channel at any moment. */
+interface Unconfirmed {
+  reserve: SignedReserveAuth;
+  /** The signal of the open that is running. Null if only the ledger can tell what became of it. */
+  abandoned: AbortSignal | null;
 }
 
 export interface ChannelBookOptions {
@@ -109,14 +141,20 @@ const MAX_REMEMBERED_CLOSED = 10_000;
 const SWEEP_BATCH = 8;
 const PAYMENT_POLL_MS = 25;
 const TOP_UP_SUGGESTED_PERCENT = 80n;
+/** An RPC server may be this many ledgers behind. */
+const LEDGER_LAG = 12;
+/** How long a buyer who left too many replies uncounted has to wait. */
+const UNCOUNTED_WAIT_MS = 10 * 60_000;
 
 export class ChannelBook {
   readonly #options: ChannelBookOptions;
   readonly #channels = new Map<string, Channel>();
   /** Channels being opened, so that parallel first requests share one transaction. */
-  readonly #opening = new Map<string, Promise<Channel>>();
-  /** Channels whose reserve passed every check and that are on their way to the ledger. */
-  #locking = 0;
+  readonly #opening = new Map<string, Opening>();
+  /** Reserves that passed every check, until it is certain what became of them on the ledger. */
+  readonly #unconfirmed = new Map<string, Unconfirmed>();
+  /** Replies in a row that a buyer left uncounted, and when the last one ended. */
+  readonly #uncounted = new Map<string, { turns: number; at: number }>();
   /** Answers for recently closed channels. */
   readonly #closed = new Map<string, CloseAck>();
 
@@ -137,7 +175,13 @@ export class ChannelBook {
   }
 
   async load(): Promise<void> {
-    for (const state of await this.#options.store.load()) this.#add(state);
+    const { store } = this.#options;
+    for (const state of await store.load()) this.#add(state);
+    for (const reserve of await store.loadOpenings()) {
+      const id = reserve.channelIdHex;
+      if (this.#channels.has(id)) await store.deleteOpening(id);
+      else this.#unconfirmed.set(id, { reserve, abandoned: null });
+    }
   }
 
   find(channelIdHex: string): Channel | undefined {
@@ -157,22 +201,53 @@ export class ChannelBook {
 
   // --- Opening and topping up ----------------------------------------------
 
-  /** Checks everything it can for free before it pays for a transaction. */
-  open(reserve: SignedReserveAuth, auth: SignedRequestAuth, ceilingNusd: bigint): Promise<Channel> {
+  /**
+   * Checks everything it can for free before it pays for a transaction. Nothing is sent any more once
+   * the `signal` of every request that waits for this channel has aborted.
+   */
+  async open(
+    reserve: SignedReserveAuth,
+    auth: SignedRequestAuth,
+    ceilingNusd: bigint,
+    signal?: AbortSignal,
+  ): Promise<Channel> {
     const id = reserve.channelIdHex;
-    if (this.#closed.has(id)) throw channelClosed();
     let opening = this.#opening.get(id);
+    // Everybody else has left it, but perhaps too late to stop it.
+    while (opening?.abandoned.signal.aborted) {
+      await opening.channel.catch(() => {});
+      opening = this.#opening.get(id);
+    }
+    if (this.#closed.has(id)) throw channelClosed();
+    const channel = this.#channels.get(id);
+    if (channel) return channel;
     if (!opening) {
-      opening = this.#open(reserve, auth, ceilingNusd).finally(() => this.#opening.delete(id));
+      const abandoned = new AbortController();
+      const opened = this.#open(reserve, auth, ceilingNusd, abandoned.signal);
+      opening = { channel: opened.finally(() => this.#opening.delete(id)), waiting: 0, abandoned };
       this.#opening.set(id, opening);
     }
-    return opening;
+
+    const { abandoned } = opening;
+    opening.waiting += 1;
+    const leave = () => {
+      opening.waiting -= 1;
+      if (opening.waiting === 0) abandoned.abort();
+    };
+    signal?.addEventListener("abort", leave, { once: true });
+    if (signal?.aborted) leave();
+    try {
+      return await opening.channel;
+    } finally {
+      signal?.removeEventListener("abort", leave);
+    }
   }
 
   async #open(
     reserve: SignedReserveAuth,
     auth: SignedRequestAuth,
     ceilingNusd: bigint,
+    abandoned: AbortSignal,
   ): Promise<Channel> {
     const { settlement, policy, log } = this.#options;
     const refuse = (reason: string, message: string, details = {}): never => {
@@ -189,6 +264,7 @@ export class ChannelBook {
     if (reserve.sessionTtlLedgers < policy.minSessionTtlLedgers) {
       refuse("ttl_too_short", `A session must last ${policy.minSessionTtlLedgers} ledgers or more`);
     }
+    this.#checkOpenQueue();
 
     try {
       const account = await settlement.getBuyer(reserve.buyer);
@@ -196,64 +272,147 @@ export class ChannelBook {
       if (!verifyReserveAuth(account.buyerPkHex, settlement.domain, reserve)) {
         refuse("bad_signature", "The reserve is not signed by the buyer's current key");
       }
+      if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
+        refuse("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
+      }
       if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
+      this.#checkCancellations(reserve.buyer);
       // Only now, so that reserves nobody signed cannot take up the places.
-      if (this.#channels.size + this.#locking >= policy.maxOpenChannels) {
+      this.#checkOpenQueue();
+      if (this.#channels.size + this.#expectedChannels(reserve.channelIdHex) >= policy.maxOpenChannels) {
         throw new SellerError("too_many_channels", "This seller has no room for another channel; try again later");
       }
-      const { channel, txHash } = await this.#lock(reserve);
-      await this.#save(channel);
+      const { channel, txHash } = await this.#lock(reserve, abandoned);
       const { channelIdHex, reservedStroops } = channel.state;
       log(`Opened channel ${channelIdHex} with ${reservedStroops} stroops (${txHash ?? "found open"})`);
       return channel;
     } catch (err) {
+      if (abandoned.aborted && err === abandoned.reason) {
+        throw new SellerError("overloaded", "The request ended before its channel was opened");
+      }
       if (!(err instanceof SettlementError)) throw err;
       if (err.retryable) throw settlementUnavailable();
       return refuse(err.code, "The ledger refused the reserve");
     }
   }
 
-  async #lock(reserve: SignedReserveAuth): Promise<{ channel: Channel; txHash: string | null }> {
-    this.#locking += 1;
-    try {
-      const { value: record, txHash } = await this.#options.settlement.openChannel(reserve);
-      const channel = this.#add({
-        channelIdHex: record.channelIdHex,
-        buyer: record.buyer,
-        buyerPkHex: record.buyerPkHex,
-        reservedStroops: record.reservedStroops,
-        expiryLedger: record.expiryLedger,
-        cumulativeNusd: 0n,
-        lastSeq: 0n,
-        unpaid: [],
-        voucher: null,
-        recentRequests: [],
-        lastUsedAt: this.#options.now(),
-        closing: false,
-      });
-      return { channel, txHash };
-    } finally {
-      this.#locking -= 1;
+  /** Opens go to the ledger one after another, so a longer queue would only outlast its buyers. */
+  #checkOpenQueue(): void {
+    const waiting = [...this.#unconfirmed.values()].filter(({ abandoned }) => abandoned && !abandoned.aborted);
+    if (waiting.length >= this.#options.policy.maxWaitingOpens) {
+      throw new SellerError("overloaded", "Too many channels are being opened; try again soon");
     }
   }
 
-  async topUp(channel: Channel, topUp: SignedTopUpAuth): Promise<void> {
-    const { settlement } = this.#options;
-    const run = channel.topUps.then(async () => {
-      if (topUp.newReservedStroops <= channel.state.reservedStroops) return;
-      if (channel.state.closing) throw channelClosed();
-      try {
-        const { value } = await settlement.topUpChannel(topUp);
-        channel.state.reservedStroops = value.reservedStroops;
-        await this.#save(channel);
-      } catch (err) {
-        if (!(err instanceof SettlementError)) throw err;
-        if (err.retryable) throw settlementUnavailable();
-        throw new SellerError("top_up_rejected", "The ledger refused the top-up", { reason: err.code });
+  /** Reserves other than this one that will be channels unless the ledger refuses them. */
+  #expectedChannels(channelIdHex: string): number {
+    const others = [...this.#unconfirmed].filter(([id]) => id !== channelIdHex);
+    return others.filter(([, { abandoned }]) => !abandoned?.aborted).length;
+  }
+
+  async #lock(
+    reserve: SignedReserveAuth,
+    abandoned: AbortSignal,
+  ): Promise<{ channel: Channel; txHash: string | null }> {
+    const id = reserve.channelIdHex;
+    /** An earlier transaction for it may still land, whatever becomes of this one. */
+    const isRepeated = this.#unconfirmed.has(id);
+    this.#unconfirmed.set(id, { reserve, abandoned });
+    try {
+      await this.#store(id, (store) => store.saveOpening(reserve));
+      const { value, txHash } = await this.#options.settlement.openChannel(reserve, { signal: abandoned });
+      return { channel: await this.#adopt(value), txHash };
+    } catch (err) {
+      const isUnsent = abandoned.aborted && err === abandoned.reason;
+      const isRefused = err instanceof SettlementError && !err.retryable;
+      if (!isRepeated && (isRefused || isUnsent)) await this.#forgetOpening(id);
+      // `sweep` finds out what the ledger made of it.
+      else this.#unconfirmed.set(id, { reserve, abandoned: null });
+      throw err;
+    }
+  }
+
+  /** Takes over a channel that the ledger shows as open. */
+  async #adopt(record: ChannelRecord): Promise<Channel> {
+    const channel = this.#add({
+      channelIdHex: record.channelIdHex,
+      buyer: record.buyer,
+      buyerPkHex: record.buyerPkHex,
+      reservedStroops: record.reservedStroops,
+      expiryLedger: record.expiryLedger,
+      cumulativeNusd: 0n,
+      lastSeq: 0n,
+      unpaid: [],
+      voucher: null,
+      recentRequests: [],
+      lastUsedAt: this.#options.now(),
+      closing: false,
+    });
+    this.#unconfirmed.delete(record.channelIdHex);
+    // In this order, so that one of the two is on disk at any moment.
+    if (await this.#save(channel)) await this.#forgetOpening(record.channelIdHex);
+    return channel;
+  }
+
+  async #forgetOpening(channelIdHex: string): Promise<void> {
+    this.#unconfirmed.delete(channelIdHex);
+    await this.#store(channelIdHex, (store) => store.deleteOpening(channelIdHex));
+  }
+
+  /** Finds out what became of reserves whose open was cut off, by an RPC failure or a restart. */
+  async #resolveOpenings(ledger: number): Promise<void> {
+    const unresolved = [...this.#unconfirmed.values()].filter(({ abandoned }) => abandoned === null);
+    await this.#inBatches(unresolved, ({ reserve }) => reserve.channelIdHex, async ({ reserve }) => {
+      const id = reserve.channelIdHex;
+      const record = await this.#options.settlement.getChannel(id);
+      // The buyer may have come back in the meantime, and then that request takes care of it.
+      if (this.#unconfirmed.get(id)?.abandoned !== null) return;
+      if (record && record.status !== "closed") {
+        await this.#adopt(record);
+        this.#options.log(`Channel ${id} was opened after all`);
+      } else if (record || ledger > reserve.deadlineLedger + LEDGER_LAG) {
+        await this.#forgetOpening(id);
       }
     });
-    channel.topUps = run.catch(() => {});
-    return run;
+  }
+
+  /** Checks everything it can for free before it takes the channel's only place in the queue. */
+  async topUp(channel: Channel, topUp: SignedTopUpAuth): Promise<void> {
+    const { settlement } = this.#options;
+    const { state } = channel;
+    const refuse = (reason: string, message: string): never => {
+      throw new SellerError("top_up_rejected", message, { reason });
+    };
+    const checkPlace = () => {
+      if (state.closing) throw channelClosed();
+      if (channel.topUp) throw new SellerError("overloaded", "Another top-up of this channel is still running");
+    };
+    checkPlace();
+    if (topUp.seller !== settlement.sellerAddress) refuse("not_authorized", "The top-up names another seller");
+    try {
+      const [account, ledger] = await Promise.all([settlement.getBuyer(state.buyer), settlement.getLedger()]);
+      if (!account) return refuse("buyer_not_found", "This buyer has no deposit");
+      if (!verifyTopUpAuth(account.buyerPkHex, settlement.domain, topUp)) {
+        refuse("bad_signature", "The top-up is not signed by the buyer's current key");
+      }
+      // Most likely sent again because the first answer got lost.
+      if (topUp.newReservedStroops <= state.reservedStroops) return;
+      if (topUp.deadlineLedger < ledger) refuse("deadline_passed", "The top-up can no longer be used");
+
+      checkPlace();
+      const sent = settlement.topUpChannel(topUp).then(async ({ value }) => {
+        state.reservedStroops = value.reservedStroops;
+        await this.#save(channel);
+      });
+      channel.topUp = sent.finally(() => {
+        channel.topUp = null;
+      });
+      await channel.topUp;
+    } catch (err) {
+      if (!(err instanceof SettlementError)) throw err;
+      if (err.retryable) throw settlementUnavailable();
+      refuse(err.code, "The ledger refused the top-up");
+    }
   }
 
   // --- Turns ---------------------------------------------------------------
@@ -264,6 +423,7 @@ export class ChannelBook {
     const { state, turns } = channel;
     const nowUnix = Math.floor(now() / 1000);
     if (state.closing) throw channelClosed();
+    this.#checkCancellations(state.buyer);
     if (state.recentRequests.some(([id]) => id === turn.requestId)) {
       throw new SellerError("duplicate_request", "This request_id was already used in this channel");
     }
@@ -293,6 +453,27 @@ export class ChannelBook {
     await this.#save(channel);
   }
 
+  #checkCancellations(buyer: string): void {
+    const uncounted = this.#uncounted.get(buyer);
+    if (!uncounted || uncounted.turns < this.#options.policy.maxUncountedTurns) return;
+    const waitMs = uncounted.at + UNCOUNTED_WAIT_MS - this.#options.now();
+    if (waitMs <= 0) return void this.#uncounted.delete(buyer);
+    throw new SellerError(
+      "too_many_cancellations",
+      "Too many replies in a row were cancelled before they could be billed; try again later",
+      {},
+      Math.ceil(waitMs / 1_000),
+    );
+  }
+
+  #noteCancellation(buyer: string): void {
+    const at = this.#options.now();
+    for (const [id, uncounted] of this.#uncounted) {
+      if (at - uncounted.at >= UNCOUNTED_WAIT_MS) this.#uncounted.delete(id);
+    }
+    this.#uncounted.set(buyer, { turns: (this.#uncounted.get(buyer)?.turns ?? 0) + 1, at });
+  }
+
   /** Ends a turn that is not billed. */
   dropTurn(channel: Channel, requestId: string): void {
     channel.turns.delete(requestId);
@@ -314,6 +495,8 @@ export class ChannelBook {
     if (measuredNusd > turnNusd) {
       log(`Waived ${measuredNusd - turnNusd} nanodollars of ${turn.requestId}: above what the buyer agreed to`);
     }
+    if (result.isUncounted) this.#noteCancellation(state.buyer);
+    else if (turnNusd > 0n) this.#uncounted.delete(state.buyer);
     if (turnNusd === 0n && result.finishReason === "cancelled") return null;
 
     state.cumulativeNusd += turnNusd;
@@ -403,8 +586,9 @@ export class ChannelBook {
    * Tries again those that could not be settled before.
    */
   async sweep(): Promise<void> {
-    if (this.#channels.size === 0) return;
+    if (this.#channels.size === 0 && this.#unconfirmed.size === 0) return;
     const ledger = await this.#options.settlement.getLedger();
+    await this.#resolveOpenings(ledger);
     await this.#forEachChannel((channel) => this.#review(channel, ledger));
   }
 
@@ -414,6 +598,12 @@ export class ChannelBook {
    */
   async settleAll(): Promise<void> {
     await this.#waitForVouchers();
+    if (this.#unconfirmed.size > 0) {
+      await this.#options.settlement
+        .getLedger()
+        .then((ledger) => this.#resolveOpenings(ledger))
+        .catch((err: unknown) => this.#options.log(`Could not check the last openings: ${reasonOf(err)}`));
+    }
     await this.#forEachChannel(async (channel) => void (await this.#settle(channel)));
   }
 
@@ -432,14 +622,16 @@ export class ChannelBook {
     return state.unpaid.some((r) => nowUnix - r.issued_at_unix <= this.#options.policy.unpaidGraceSec);
   }
 
-  async #forEachChannel(run: (channel: Channel) => Promise<void>): Promise<void> {
-    const channels = [...this.#channels.values()];
-    for (let i = 0; i < channels.length; i += SWEEP_BATCH) {
+  #forEachChannel(run: (channel: Channel) => Promise<void>): Promise<void> {
+    return this.#inBatches([...this.#channels.values()], ({ state }) => state.channelIdHex, run);
+  }
+
+  async #inBatches<T>(items: T[], idOf: (item: T) => string, run: (item: T) => Promise<void>): Promise<void> {
+    for (let i = 0; i < items.length; i += SWEEP_BATCH) {
       await Promise.all(
-        channels.slice(i, i + SWEEP_BATCH).map((channel) =>
-          run(channel).catch((err: unknown) => {
-            const reason = err instanceof Error ? err.message : String(err);
-            this.#options.log(`Channel ${channel.state.channelIdHex} is not settled yet: ${reason}`);
+        items.slice(i, i + SWEEP_BATCH).map((item) =>
+          run(item).catch((err: unknown) => {
+            this.#options.log(`Channel ${idOf(item)} is not settled yet: ${reasonOf(err)}`);
           }),
         ),
       );
@@ -476,7 +668,7 @@ export class ChannelBook {
     const { state } = channel;
     const id = state.channelIdHex;
     state.closing = true;
-    await channel.topUps;
+    await channel.topUp?.catch(() => {});
     await this.#save(channel);
     const { voucher } = state;
     const owed = voucher?.cumulativeAmountStroops ?? 0n;
@@ -509,23 +701,31 @@ export class ChannelBook {
   }
 
   #add(state: ChannelState): Channel {
-    const channel: Channel = { state, turns: new Map(), topUps: Promise.resolve(), settling: null };
+    const channel: Channel = { state, turns: new Map(), topUp: null, settling: null };
     this.#channels.set(state.channelIdHex, channel);
     return channel;
   }
 
-  /** A full disk must not stop the sale: the channel stays right in memory. */
-  async #save(channel: Channel): Promise<void> {
+  async #save(channel: Channel): Promise<boolean> {
+    const id = channel.state.channelIdHex;
     // A turn that was cut short may end after its channel closed, and must not bring the file back.
-    if (this.#channels.get(channel.state.channelIdHex) !== channel) return;
+    if (this.#channels.get(id) !== channel) return false;
+    return this.#store(id, (store) => store.save(channel.state));
+  }
+
+  /** A full disk must not stop the sale: the channel stays right in memory. */
+  async #store(channelIdHex: string, write: (store: ChannelStore) => Promise<void>): Promise<boolean> {
     try {
-      await this.#options.store.save(channel.state);
+      await write(this.#options.store);
+      return true;
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      this.#options.log(`WARNING: channel ${channel.state.channelIdHex} is not on disk: ${reason}`);
+      this.#options.log(`WARNING: channel ${channelIdHex} is not right on disk: ${reasonOf(err)}`);
+      return false;
     }
   }
 }
+
+const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function badAuth(message = "The request is not signed by the buyer's key"): SellerError {
   return new SellerError("invalid_auth", message);

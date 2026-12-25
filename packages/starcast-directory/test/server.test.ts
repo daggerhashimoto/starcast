@@ -9,73 +9,15 @@ import {
   type HelloFrame,
   InMemoryLedger,
   type NodeFrame,
-  type OfferingManifest,
-  type OfferingSpec,
   SellerConnection,
   TUNNEL_CLOSE,
   createWireDomain,
   signHello,
-  signManifest,
   tunnelIdFor,
 } from "@starcast/protocol";
 import { WebSocket } from "ws";
-import { type DirectoryOptions, DirectoryServer, SecretShopper, TunnelError } from "../src/index.js";
-
-const offering = (serviceId: string, output = 400, extra: Partial<OfferingSpec> = {}): OfferingSpec => ({
-  service_id: serviceId,
-  aliases: [],
-  protocols: ["openai-chat"],
-  modality: "text",
-  verification_tier: "community",
-  context_length: 32_768,
-  max_output_tokens: 8_192,
-  pricing_nusd: { input: 100, cache_read: 20, cache_write: 100, output, long_context_threshold: 0 },
-  tee_attestation_url: null,
-  ...extra,
-});
-
-function manifest(signer: Ed25519Signer, offerings: OfferingSpec[], extra: Partial<OfferingManifest> = {}) {
-  return signManifest(signer, {
-    manifest_version: 2,
-    seller_address: signer.stellarAddress,
-    seller_ed25519_pk: signer.publicKeyHex,
-    settlement_chains: ["stellar-testnet"],
-    endpoint_mode: "tunnel",
-    tunnel_id: tunnelIdFor(signer.publicKeyHex),
-    endpoint_url: null,
-    offerings,
-    issued_at_unix: Math.floor(Date.now() / 1000),
-    ttl_sec: 300,
-    ...extra,
-  });
-}
-
-const direct = (port: number): Partial<OfferingManifest> => ({
-  endpoint_mode: "direct",
-  tunnel_id: null,
-  endpoint_url: `http://127.0.0.1:${port}`,
-});
-
-async function startDirectory(t: TestContext, options: Partial<DirectoryOptions> = {}) {
-  const directory = new DirectoryServer({
-    chain: "stellar-testnet",
-    allowUnprobed: true,
-    allowLocalEndpoints: true,
-    ...options,
-  });
-  const url = await directory.listen();
-  t.after(() => directory.close());
-  const post = async (path: string, body: unknown, headers: Record<string, string> = {}) => {
-    const response = await fetch(url + path, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: typeof body === "string" ? body : JSON.stringify(body),
-    });
-    return { status: response.status, body: (await response.json()) as any };
-  };
-  const get = async (path: string) => (await (await fetch(url + path)).json()) as any;
-  return { directory, url, post, get };
-}
+import { SecretShopper, TunnelError } from "../src/index.js";
+import { direct, manifest, offering, startDirectory } from "./support.js";
 
 /** The node's end of a tunnel, driven by hand. */
 class FakeNode {
@@ -146,7 +88,7 @@ test("publishing checks signature, age, chain and tier", async (t) => {
       409,
       "tier_not_supported",
     ],
-    ["x".repeat(300_000), 413, "body_too_large"],
+    ["x".repeat(64 * 1024 + 1), 413, "body_too_large"],
   ];
   for (const [body, status, code] of cases) {
     const reply = await post("/v1/manifests", body);
@@ -194,6 +136,31 @@ test("offerings can be filtered and sorted, and candidates verify at the buyer",
   const candidates = await adapter.query({ model: "other" });
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0]!.offering.pricing_nusd.output, 50);
+});
+
+test("one seller cannot fill an answer alone", async (t) => {
+  const { post, get } = await startDirectory(t);
+  const [large, small] = [Ed25519Signer.random(), Ed25519Signer.random()];
+  // As many offerings as a manifest may have, each of them cheaper than the other seller's.
+  const many = Array.from({ length: 64 }, (_, i) =>
+    offering(`org/a-model-with-quite-a-long-name-${i}`, 100 + i, {
+      aliases: [`model-${i}`, "any"],
+      hardware_hint: { gpu: "RTX PRO 6000", vram_gb: 96, quantization: "fp8" },
+    }),
+  );
+  assert.equal((await post("/v1/manifests", manifest(large, many, direct(1)))).status, 200, "it fits in 64 KiB");
+  await post("/v1/manifests", manifest(small, [offering("model-z", 900, { aliases: ["any"] })], direct(2)));
+
+  const found = (await get("/v1/offerings?limit=1000")).offerings;
+  assert.equal(found.length, 17);
+  assert.deepEqual(
+    found.slice(0, 16).map((o: any) => o.offering.pricing_nusd.output),
+    Array.from({ length: 16 }, (_, i) => 100 + i),
+    "its best ones by the order that was asked for",
+  );
+  assert.equal(found[16].seller_id, small.publicKeyHex);
+  assert.equal((await get("/v1/offerings?model=any")).offerings.at(-1).seller_id, small.publicKeyHex);
+  assert.equal((await get("/v1/offerings?model=model-63")).offerings.length, 1, "each one can still be found");
 });
 
 test("a seller disappears when its manifest expires or its circuit opens", async (t) => {

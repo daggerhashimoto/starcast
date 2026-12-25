@@ -27,6 +27,7 @@ export interface OfferingConfig {
   context_length?: number;
   max_output_tokens?: number;
   supports_tools?: boolean;
+  supports_reasoning?: boolean;
   hardware_hint?: HardwareHint;
 }
 
@@ -94,6 +95,7 @@ export class ModelServerPlugin implements SellerPlugin {
           max_output_tokens: config.max_output_tokens ?? Math.min(DEFAULT_MAX_OUTPUT_TOKENS, context),
           pricing_nusd: config.pricing_nusd,
           ...(config.supports_tools === undefined ? {} : { supports_tools: config.supports_tools }),
+          ...(config.supports_reasoning === undefined ? {} : { supports_reasoning: config.supports_reasoning }),
           ...(hardware ? { hardware_hint: hardware } : {}),
           tee_attestation_url: null,
         },

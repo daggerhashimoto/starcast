@@ -15,7 +15,7 @@
  *   200  reserve_nonce u64
  */
 
-import { Address } from "@stellar/stellar-sdk";
+import { Address, StrKey } from "@stellar/stellar-sdk";
 import {
   MAX_I128,
   MAX_U32,
@@ -59,6 +59,11 @@ export interface ReserveAuthFields {
   buyer: string;
   seller: string;
   channelIdHex: string;
+  /**
+   * The 16 bytes that `channelIdHex` was made from, as hex. They are not signed themselves: the
+   * contract gets them beside the reserve and computes the signed ID from them.
+   */
+  channelSaltHex: string;
   maxAmountStroops: bigint;
   deadlineLedger: number;
   sessionTtlLedgers: number;
@@ -121,6 +126,12 @@ export function computeChannelId(buyerPkHex: string, seller: string, salt: Uint8
     throw new RangeError(`Channel salt must be ${CHANNEL_SALT_LEN} bytes, got ${salt.length}`);
   }
   return bytesToHex(sha256(hexToBytes(buyerPkHex, 32, "buyer key"), addrXdrHash(seller), salt));
+}
+
+/** Whether a reserve's channel ID was made from its own salt, for its seller, by the owner of this key. */
+export function hasOwnChannelId(buyerPkHex: string, reserve: ReserveAuthFields): boolean {
+  const salt = hexToBytes(reserve.channelSaltHex, CHANNEL_SALT_LEN, "channel_salt");
+  return computeChannelId(buyerPkHex, reserve.seller, salt) === reserve.channelIdHex;
 }
 
 function startPreimage(tag: string, length: number, domain: WireDomain): Uint8Array {
@@ -223,6 +234,7 @@ export interface ReserveAuthJson extends DomainJson {
   buyer: string;
   seller: string;
   channel_id: string;
+  channel_salt: string;
   max_amount_stroops: string;
   deadline_ledger: number;
   session_ttl_ledgers: number;
@@ -260,12 +272,11 @@ function checkDomain(domain: WireDomain, raw: Record<string, unknown>): void {
   }
 }
 
+/** An account (`G...`) or a contract (`C...`). Nothing else can hold a deposit or be paid. */
 export function readAddress(value: unknown, label: string): string {
   const address = readString(value, label, 64);
-  try {
-    addressXdr(address);
-  } catch {
-    throw new ValidationError(`${label} is not a valid Stellar address`);
+  if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
+    throw new ValidationError(`${label} is not a valid Stellar account (G...) or contract (C...)`);
   }
   return address;
 }
@@ -276,6 +287,7 @@ export function reserveAuthToJson(domain: WireDomain, auth: SignedReserveAuth): 
     buyer: auth.buyer,
     seller: auth.seller,
     channel_id: auth.channelIdHex,
+    channel_salt: auth.channelSaltHex,
     max_amount_stroops: auth.maxAmountStroops.toString(),
     deadline_ledger: auth.deadlineLedger,
     session_ttl_ledgers: auth.sessionTtlLedgers,
@@ -291,6 +303,7 @@ export function reserveAuthFromJson(domain: WireDomain, value: unknown): SignedR
     buyer: readAddress(raw.buyer, "reserve.buyer"),
     seller: readAddress(raw.seller, "reserve.seller"),
     channelIdHex: readHex(raw.channel_id, "reserve.channel_id", 32),
+    channelSaltHex: readHex(raw.channel_salt, "reserve.channel_salt", CHANNEL_SALT_LEN),
     maxAmountStroops: readDecimal(raw.max_amount_stroops, "reserve.max_amount_stroops", MAX_I128),
     deadlineLedger: readInteger(raw.deadline_ledger, "reserve.deadline_ledger", 0, MAX_U32),
     sessionTtlLedgers: readInteger(raw.session_ttl_ledgers, "reserve.session_ttl_ledgers", 0, MAX_U32),

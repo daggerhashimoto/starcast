@@ -45,10 +45,11 @@ const pk = signer.publicKeyHex;
 const cases = Object.entries(vectors.cases as Record<string, Case>);
 
 const text = (v: Vector, name: string) => String(v.inputs[name]);
-const reserve = (v: Vector): ReserveAuthFields => ({
+const reserve = (v: Vector, channelSaltHex: string): ReserveAuthFields => ({
   buyer: text(v, "buyer"),
   seller: text(v, "seller"),
   channelIdHex: text(v, "channel_id_hex"),
+  channelSaltHex,
   maxAmountStroops: BigInt(text(v, "max_amount_stroops")),
   deadlineLedger: Number(v.inputs.deadline_ledger),
   sessionTtlLedgers: Number(v.inputs.session_ttl_ledgers),
@@ -70,12 +71,15 @@ const spending = (v: Vector): SpendingAuthFields => ({
 
 const formats: Record<
   string,
-  (v: Vector) => { preimage: Uint8Array; signature: string; verified: boolean; scVal: Uint8Array }
+  (
+    v: Vector,
+    saltHex: string,
+  ) => { preimage: Uint8Array; signature: string; verified: boolean; scVal: Uint8Array }
 > = {
-  STARCAST_V2_RSV1: (v) => {
-    const signed = signReserveAuth(signer, domain, reserve(v));
+  STARCAST_V2_RSV1: (v, saltHex) => {
+    const signed = signReserveAuth(signer, domain, reserve(v, saltHex));
     return {
-      preimage: buildReserveAuthPreimage(domain, reserve(v)),
+      preimage: buildReserveAuthPreimage(domain, reserve(v, saltHex)),
       signature: signed.signatureHex,
       verified: verifyReserveAuth(pk, domain, { ...signed, signatureHex: v.signature_hex }),
       scVal: reserveScVal(signed).toXDR(),
@@ -124,7 +128,7 @@ for (const [name, vectorCase] of cases) {
     assert.deepEqual(tags.sort(), Object.keys(formats).sort(), "every message kind has a vector");
     for (const tag of tags) {
       const vector = vectorCase[tag] as Vector;
-      const actual = formats[tag]!(vector);
+      const actual = formats[tag]!(vector, String(vectorCase.salt_hex));
       assert.equal(actual.preimage.length, vector.length, `${tag} length`);
       assert.equal(bytesToHex(actual.preimage), vector.preimage_hex, `${tag} preimage`);
       assert.equal(actual.signature, vector.signature_hex, `${tag} signature`);

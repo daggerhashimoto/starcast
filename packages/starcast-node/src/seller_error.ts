@@ -19,6 +19,7 @@ const STATUS = {
   turns_in_flight: 409,
   overloaded: 429,
   too_many_channels: 429,
+  too_many_cancellations: 429,
   internal_error: 500,
   settlement_unavailable: 503,
 } as const;
@@ -29,15 +30,20 @@ export type SellerErrorCode = keyof typeof STATUS;
 const RETRYABLE: readonly SellerErrorCode[] = [
   "overloaded",
   "too_many_channels",
+  "too_many_cancellations",
   "internal_error",
   "settlement_unavailable",
 ];
+
+/** About one ledger, in which the node can send one transaction. */
+const DEFAULT_RETRY_AFTER_SEC = 5;
 
 export class SellerError extends Error {
   constructor(
     readonly code: SellerErrorCode,
     message: string,
     readonly details: Record<string, unknown> = {},
+    private readonly retryAfterSec = DEFAULT_RETRY_AFTER_SEC,
   ) {
     super(message);
     this.name = "SellerError";
@@ -45,6 +51,11 @@ export class SellerError extends Error {
 
   get status(): number {
     return STATUS[this.code];
+  }
+
+  /** Headers that belong to the status. */
+  get headers(): Record<string, string> {
+    return this.status === 429 ? { "retry-after": String(this.retryAfterSec) } : {};
   }
 
   toBody(): ErrorBody {

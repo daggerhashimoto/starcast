@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import {
   type CanonicalInferRequest,
   ChannelMeter,
@@ -18,13 +18,20 @@ import {
   ReceiptError,
   WrongDomainError,
   ZERO_USAGE,
+  SellerConnection,
+  type SellerOp,
+  type SellerRequest,
   canonicalJson,
   classifyHost,
+  computeChannelId,
   contractError,
   createWireDomain,
+  decodeHeaderJson,
   extractContractId32,
+  hasOwnChannelId,
   limitUsage,
   nanodollarsToStroopsCeil,
+  readAddress,
   readBaseUrl,
   readChannelRecord,
   readInferRequest,
@@ -151,10 +158,12 @@ test("only contracts have a contract ID", () => {
 
 const buyer = Ed25519Signer.fromSeedHex("11".repeat(32));
 const seller = Ed25519Signer.fromSeedHex("33".repeat(32));
+const saltHex = "5a".repeat(16);
 const reserveFields = {
   buyer: buyer.stellarAddress,
   seller: seller.stellarAddress,
-  channelIdHex: "ab".repeat(32),
+  channelIdHex: computeChannelId(buyer.publicKeyHex, seller.stellarAddress, Buffer.from(saltHex, "hex")),
+  channelSaltHex: saltHex,
   maxAmountStroops: 5_000_000n,
   deadlineLedger: 1_060,
   sessionTtlLedgers: 17_280,
@@ -165,10 +174,34 @@ test("a reserve survives JSON and is refused for another network or contract", (
   const json = reserveAuthToJson(domain, signReserveAuth(buyer, domain, reserveFields));
   const parsed = reserveAuthFromJson(domain, JSON.parse(JSON.stringify(json)));
   assert.equal(parsed.maxAmountStroops, 5_000_000n);
+  assert.equal(json.channel_salt, saltHex);
+  assert.equal(parsed.channelSaltHex, saltHex);
+  for (const channel_salt of [undefined, "5a".repeat(15), "5A".repeat(16)]) {
+    assert.throws(() => reserveAuthFromJson(domain, { ...json, channel_salt }), /reserve\.channel_salt/);
+  }
   const mainnet = createWireDomain("Public Global Stellar Network ; September 2015", CONTRACT);
   assert.throws(() => reserveAuthFromJson(mainnet, json), WrongDomainError);
   assert.throws(() => reserveAuthFromJson(domain, { ...json, max_amount_stroops: "-1" }), /decimal/);
   assert.throws(() => reserveAuthFromJson(domain, { ...json, deadline_ledger: 2 ** 32 }), /integer/);
+});
+
+test("only accounts and contracts are addresses of buyers and sellers", () => {
+  const key = Buffer.alloc(32, 9);
+  for (const address of [StrKey.encodeEd25519PublicKey(key), StrKey.encodeContract(key)]) {
+    assert.equal(readAddress(address, "buyer"), address);
+  }
+  const others = {
+    "liquidity pool": StrKey.encodeLiquidityPool(key),
+    "claimable balance": StrKey.encodeClaimableBalance(Buffer.concat([Buffer.alloc(1), key])),
+    "muxed account": StrKey.encodeMed25519PublicKey(Buffer.concat([key, Buffer.alloc(8)])),
+    "secret seed": StrKey.encodeEd25519SecretSeed(key),
+    "contract with a wrong checksum": `${StrKey.encodeContract(key).slice(0, -1)}A`,
+  };
+  const json = reserveAuthToJson(domain, signReserveAuth(buyer, domain, reserveFields));
+  for (const [kind, address] of Object.entries(others)) {
+    assert.throws(() => readAddress(address, "buyer"), { name: "ValidationError" }, kind);
+    assert.throws(() => reserveAuthFromJson(domain, { ...json, seller: address }), /reserve\.seller/, kind);
+  }
 });
 
 test("changing any field of a voucher breaks its signature", () => {
@@ -227,6 +260,15 @@ test("a manifest verifies until it expires", () => {
   assert.equal(verifyManifest(signed, { nowUnix: NOW + 299 }).offerings[0]!.pricing_nusd.input, 80);
   rejects(signed, "expired", NOW + 300);
   rejects(signed, "from_the_future", NOW - 61);
+});
+
+test("a manifest says whether a model bills reasoning, and an older one says nothing", () => {
+  const read = (change: { supports_reasoning?: boolean }) => {
+    const offerings = [{ ...manifest.offerings[0]!, ...change }];
+    return verifyManifest(signManifest(seller, { ...manifest, offerings }), { nowUnix: NOW }).offerings[0]!;
+  };
+  assert.equal(read({ supports_reasoning: true }).supports_reasoning, true);
+  assert.equal("supports_reasoning" in read({}), false);
 });
 
 test("a manifest cannot be changed or signed by someone else", () => {
@@ -318,6 +360,38 @@ function openBuyerChannel(maxAmountStroops = 5_000_000n): BuyerChannel {
     reserveNonce: 0n,
   });
 }
+
+test("a buyer's channel sends the salt that its ID was made from", () => {
+  const channel = openBuyerChannel();
+  const { headers } = channel.prepareInfer(request("request-1"), pricing);
+  const reserve = reserveAuthFromJson(domain, decodeHeaderJson(headers["x-starcast-reserve"]!, "reserve"));
+  assert.equal(reserve.channelIdHex, channel.channelIdHex);
+  assert.ok(hasOwnChannelId(buyer.publicKeyHex, reserve));
+  assert.equal(hasOwnChannelId(seller.publicKeyHex, reserve), false, "another buyer's key");
+  assert.equal(hasOwnChannelId(buyer.publicKeyHex, { ...reserve, channelSaltHex: saltHex }), false);
+});
+
+test("one signal ends every kind of call to a seller", async () => {
+  const seen: [SellerOp, AbortSignal | undefined][] = [];
+  const connection = new SellerConnection({
+    async request(op: SellerOp, sent: SellerRequest) {
+      seen.push([op, sent.signal]);
+      sent.signal?.throwIfAborted();
+      return { status: 200, headers: {}, body: (async function* () { yield "{}"; })() };
+    },
+  });
+  const channel = openBuyerChannel();
+  channel.acceptReceipt(bill(channel, "request-1", 1, 0n), RESPONSE_HASH);
+  const signal = AbortSignal.abort();
+  const calls = [
+    () => channel.pay(connection, signal),
+    () => channel.topUp(connection, 6_000_000n, 1_060, signal),
+    () => channel.close(connection, signal),
+  ];
+  for (const call of calls) await assert.rejects(call, { name: "AbortError" });
+  assert.deepEqual(seen, [["voucher", signal], ["voucher", signal], ["close", signal]]);
+  assert.equal(channel.reservedStroops, 5_000_000n, "a top-up that did not arrive does not count");
+});
 
 const RESPONSE_HASH = new ResponseHasher().digestHex();
 
@@ -425,6 +499,8 @@ test("the in-memory ledger enforces the contract's checks on open", async () => 
   await refuses(() => open({ seller: buyer.stellarAddress }), "not_authorized");
   const asOwnBuyer = signReserveAuth(buyer, domain, { ...reserveFields, seller: buyer.stellarAddress });
   await refuses(() => ledger.adapterFor(buyer.stellarAddress).openChannel(asOwnBuyer), "self_channel");
+  await refuses(() => open({ channelIdHex: "ab".repeat(32) }), "invalid_channel_id");
+  await refuses(() => open({ channelSaltHex: "00".repeat(16) }), "invalid_channel_id");
   ledger.bumpNonceFloor(buyer.stellarAddress, 5n);
   await refuses(() => open({ reserveNonce: 4n }), "nonce_too_low");
 
@@ -432,6 +508,55 @@ test("the in-memory ledger enforces the contract's checks on open", async () => 
   assert.equal(opened.value.expiryLedger, 1_000 + 17_280);
   assert.equal((await open({ reserveNonce: 5n })).txHash, null, "opening again is harmless");
   assert.equal((await adapter.getBuyer(buyer.stellarAddress))?.lockedStroops, 5_000_000n);
+});
+
+test("the in-memory ledger locks deposits only for an approved contract that is not frozen", async () => {
+  const ledger = fundedLedger();
+  const adapter = ledger.adapterFor(seller.stellarAddress);
+  const reserve = signReserveAuth(buyer, domain, reserveFields);
+  ledger.revokeModuleApproval(buyer.stellarAddress);
+  assert.equal(await adapter.isModuleApproved!(buyer.stellarAddress), false);
+  await refuses(() => adapter.openChannel(reserve), "module_not_approved");
+  ledger.approveModule(buyer.stellarAddress);
+  assert.equal(await adapter.isModuleApproved!(buyer.stellarAddress), true);
+  ledger.moduleFrozen = true;
+  await refuses(() => adapter.openChannel(reserve), "module_frozen");
+  ledger.moduleFrozen = false;
+  await adapter.openChannel(reserve);
+
+  ledger.moduleFrozen = true;
+  const { channelIdHex } = reserveFields;
+  const topUp = { channelIdHex, newReservedStroops: 6_000_000n, deadlineLedger: 1_060, seller: seller.stellarAddress };
+  await refuses(() => adapter.topUpChannel(signTopUpAuth(buyer, domain, topUp)), "module_frozen");
+  await adapter.cancelChannel(channelIdHex);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)?.availableStroops, 10_000_000n, "money still gets out");
+});
+
+test("a new signing key voids the reserves of the old one for good", async () => {
+  const ledger = fundedLedger();
+  const reserve = signReserveAuth(buyer, domain, reserveFields);
+  ledger.rotateSigningKey(buyer.stellarAddress, buyer.publicKeyHex);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)?.reserveNonceFloor, 0n, "the same key changes nothing");
+  ledger.rotateSigningKey(buyer.stellarAddress, seller.publicKeyHex);
+  ledger.rotateSigningKey(buyer.stellarAddress, buyer.publicKeyHex);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)?.reserveNonceFloor, 2n);
+  await refuses(() => ledger.adapterFor(seller.stellarAddress).openChannel(reserve), "nonce_too_low");
+});
+
+test("a buyer's adapter gets a reserve back, and repeating a step is harmless", async () => {
+  const ledger = fundedLedger();
+  const sellers = ledger.adapterFor(seller.stellarAddress);
+  const buyers = ledger.adapterFor(buyer.stellarAddress);
+  const { channelIdHex } = reserveFields;
+  await sellers.openChannel(signReserveAuth(buyer, domain, reserveFields));
+  await refuses(() => sellers.requestClose!(channelIdHex), "not_authorized");
+  assert.ok((await buyers.requestClose!(channelIdHex)).txHash);
+  assert.equal((await buyers.requestClose!(channelIdHex)).txHash, null);
+  await refuses(() => buyers.finalizeTimeoutClose!(channelIdHex), "rejected");
+  ledger.sequence += 180;
+  assert.ok((await buyers.finalizeTimeoutClose!(channelIdHex)).txHash);
+  assert.equal((await buyers.finalizeTimeoutClose!(channelIdHex)).txHash, null);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)?.availableStroops, 10_000_000n);
 });
 
 test("closing splits the reserve between seller, treasury and buyer", async () => {
@@ -566,6 +691,11 @@ test("contract failures get the code of the contract that raised them", () => {
   assert.equal(code("HostError: Error(Contract, #5)"), "invalid_ttl");
   assert.equal(code("HostError: Error(Contract, #21)"), "unavailable");
   assert.equal(code("HostError: Error(Contract, #22)"), "payout_refused");
+  assert.equal(code("HostError: Error(Contract, #23)"), "invalid_channel_id");
+  assert.equal(code("HostError: Error(Contract, #24)"), "module_not_approved");
+  assert.equal(code("HostError: Error(Contract, #25)"), "module_frozen");
+  assert.equal(code("HostError: Error(Contract, #24)", "deposits"), "module_frozen");
+  assert.equal(code("HostError: Error(Contract, #25)", "deposits"), "module_not_approved");
   assert.equal(code("HostError: Error(Contract, #5)", "deposits"), "buyer_not_found");
   assert.equal(code("HostError: Error(Crypto, InvalidInput)"), "bad_signature");
   assert.equal(code("HostError: Error(Context, InvalidAction)"), "rejected");

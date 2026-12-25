@@ -5,17 +5,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import { Keypair } from "@stellar/stellar-sdk";
-import { Ed25519Signer, type SettlementAdapter, ZERO_USAGE } from "@starcast/protocol";
+import {
+  AUTH_HEADER,
+  Ed25519Signer,
+  RESERVE_HEADER,
+  type SettlementAdapter,
+  SettlementError,
+  ZERO_USAGE,
+  decodeHeaderJson,
+  readRequestAuth,
+  reserveAuthFromJson,
+} from "@starcast/protocol";
 import {
   ChannelBook,
   type ChannelState,
   DEFAULT_SELLER_POLICY,
   FileChannelStore,
+  type SellerPolicy,
   type Turn,
   readNodeConfig,
   readSellerSecret,
 } from "../src/index.js";
-import { offering } from "./support.js";
+import { ask, createLedger, domain, fundedBuyer, offering, openBuyerChannel } from "./support.js";
 
 async function folder(t: TestContext): Promise<string> {
   const path = await mkdtemp(join(tmpdir(), "starcast-store-"));
@@ -113,6 +124,127 @@ test("a turn that ends after its channel closed does not bring the channel back"
   assert.deepEqual(await readdir(path), []);
 });
 
+/** A ledger, and a seller whose process can be replaced while its folder stays. */
+async function openings(t: TestContext, policy: Partial<SellerPolicy> = {}) {
+  const path = await folder(t);
+  const ledger = createLedger();
+  const seller = Ed25519Signer.random();
+  const buyer = fundedBuyer(ledger);
+  const clock = { now: Date.now() };
+  const start = async (change: (adapter: SettlementAdapter) => void = () => {}) => {
+    const settlement = ledger.adapterFor(seller.stellarAddress);
+    change(settlement);
+    const store = new FileChannelStore(path);
+    const options = { signer: seller, settlement, store, now: () => clock.now, log: () => {} };
+    const book = new ChannelBook({ ...options, policy: { ...DEFAULT_SELLER_POLICY, ...policy } });
+    await book.load();
+    return book;
+  };
+  const request = () => {
+    const channel = openBuyerChannel(ledger, buyer, seller.publicKeyHex, seller.stellarAddress);
+    const { headers } = channel.prepareInfer(ask("Hi"), offering.pricing_nusd);
+    const reserve = reserveAuthFromJson(domain, decodeHeaderJson(headers[RESERVE_HEADER]!, "reserve"));
+    const auth = readRequestAuth(decodeHeaderJson(headers[AUTH_HEADER]!, "auth"));
+    return { id: channel.channelIdHex, open: (book: ChannelBook) => book.open(reserve, auth, 1n) };
+  };
+  const files = async () => (await readdir(path)).sort();
+  const locked = () => ledger.getBuyer(buyer.stellarAddress)!.lockedStroops;
+  return { ledger, clock, start, request, files, locked };
+}
+
+const unavailable = async (): Promise<never> => {
+  throw new SettlementError("unavailable", "The connection broke");
+};
+
+test("a channel that opened just before the node stopped is found again and settled", async (t) => {
+  const { ledger, clock, start, request, files, locked } = await openings(t);
+  const { id, open } = request();
+  let onDisk: string[] = [];
+  const first = await start((adapter) => {
+    const send = adapter.openChannel.bind(adapter);
+    adapter.openChannel = async (reserve) => {
+      onDisk = await files();
+      await send(reserve);
+      // The node never hears of it.
+      return new Promise<never>(() => {});
+    };
+  });
+  void open(first);
+  while (locked() === 0n) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(onDisk, [`${id}.opening.json`], "written before the transaction is sent");
+
+  const second = await start();
+  assert.equal(second.size, 0, "not taken for an open channel before the ledger says so");
+  await second.sweep();
+  assert.equal(second.size, 1);
+  assert.equal(second.require(id).state.reservedStroops, 1_000_000n);
+  assert.deepEqual(await files(), [`${id}.json`]);
+  clock.now += DEFAULT_SELLER_POLICY.idleCloseMs;
+  await second.sweep();
+  assert.deepEqual([second.size, locked(), ledger.getChannel(id)!.status], [0, 0n, "closed"]);
+  assert.deepEqual(await files(), []);
+});
+
+test("an open that the ledger did not confirm is kept until it can no longer land", async (t) => {
+  const { ledger, start, request, files, locked } = await openings(t, { maxOpenChannels: 1 });
+  const lost = request();
+  const book = await start((adapter) => {
+    const send = adapter.openChannel.bind(adapter);
+    adapter.openChannel = (reserve) => (reserve.channelIdHex === lost.id ? unavailable() : send(reserve));
+  });
+  await assert.rejects(lost.open(book), { code: "settlement_unavailable" });
+  assert.deepEqual(await files(), [`${lost.id}.opening.json`]);
+  const next = request();
+  await assert.rejects(next.open(book), { code: "too_many_channels" }, "it may still need its place");
+  await assert.rejects(lost.open(book), { code: "settlement_unavailable" }, "but not a second one");
+
+  // The deadline is 60 ledgers away, and an RPC server may lag behind by 12.
+  ledger.sequence += 60 + 12;
+  await book.sweep();
+  assert.equal((await files()).length, 1);
+  ledger.sequence += 1;
+  await book.sweep();
+  assert.deepEqual(await files(), []);
+  await request().open(book);
+  assert.deepEqual([book.size, locked()], [1, 1_000_000n]);
+});
+
+test("a refused open leaves nothing behind, unless an earlier one may still land", async (t) => {
+  const { ledger, start, request, files } = await openings(t);
+  let answer: () => Promise<never> = unavailable;
+  const refusal = async (): Promise<never> => {
+    throw new SettlementError("insufficient_available", "The deposit is too small");
+  };
+  const book = await start((adapter) => {
+    adapter.openChannel = () => answer();
+  });
+  const earlier = request();
+  await assert.rejects(earlier.open(book), { code: "settlement_unavailable" });
+  answer = refusal;
+  await assert.rejects(earlier.open(book), { code: "reserve_rejected" });
+  await assert.rejects(request().open(book), { code: "reserve_rejected" });
+  assert.deepEqual(await files(), [`${earlier.id}.opening.json`]);
+  ledger.sequence += 100;
+  await book.sweep();
+  assert.deepEqual(await files(), []);
+});
+
+test("a node that settles everything before it stops looks for unconfirmed channels too", async (t) => {
+  const { start, request, locked, files } = await openings(t);
+  const { open } = request();
+  const book = await start((adapter) => {
+    const send = adapter.openChannel.bind(adapter);
+    adapter.openChannel = async (reserve) => {
+      await send(reserve);
+      return unavailable();
+    };
+  });
+  await assert.rejects(open(book), { code: "settlement_unavailable" });
+  assert.equal(locked(), 1_000_000n);
+  await book.settleAll();
+  assert.deepEqual([locked(), await files()], [0n, []]);
+});
+
 test("the last of many writes at once is the one that stays", async (t) => {
   const path = await folder(t);
   const store = new FileChannelStore(path);
@@ -141,6 +273,14 @@ test("the seller's key comes from the environment or a private file only", async
   const options = readNodeConfig(config, secret);
   assert.equal(options.signer.stellarAddress, Keypair.fromSecret(secret).publicKey());
   assert.deepEqual(options.policy, { minReserveStroops: 250_000n, idleCloseMs: 60_000, maxOpenChannels: 20 });
+  const guards = { max_waiting_opens: 4, cancel_drain_ms: 3_000, max_uncounted_turns: 2 };
+  assert.deepEqual(readNodeConfig({ ...config, policy: guards }, secret).policy, {
+    maxWaitingOpens: 4,
+    cancelDrainTimeoutMs: 3_000,
+    maxUncountedTurns: 2,
+  });
+  readNodeConfig({ ...config, fallback_rpc_urls: ["https://rpc.example.com"] }, secret);
+  assert.throws(() => readNodeConfig({ ...config, fallback_rpc_urls: "https://rpc.example.com" }, secret), /fallback_rpc/);
   assert.throws(() => readNodeConfig({ ...config, policy: { max_open_channels: 721 } }, secret), /max_open_channels/);
   assert.throws(() => readNodeConfig({ ...config, seller_secret: secret }, secret), /does not belong/);
   assert.throws(() => readNodeConfig({ ...config, directory_url: "http://127.0.0.1:1" }, secret), /directory_url/);

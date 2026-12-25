@@ -1,13 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_QUALITY_POLICY, type ProbeResult, QualityTracker, similarity } from "../src/index.js";
+import {
+  DEFAULT_QUALITY_POLICY,
+  type ProbeResult,
+  type QualityPolicy,
+  QualityTracker,
+  UNREACHABLE,
+  similarity,
+} from "../src/index.js";
 
 const PASS: ProbeResult = { score: 1, failure: null, ttftMs: 120, tokensPerSec: 80 };
 const FAIL: ProbeResult = { score: 0, failure: "wrong_answer", ttftMs: null, tokensPerSec: null };
 
-function setup() {
+/** For tests in which much time passes and the age of a score is not the point. */
+const AGELESS: Partial<QualityPolicy> = { maxScoreAgeMs: Number.MAX_SAFE_INTEGER / 2 };
+
+function setup(policy: Partial<QualityPolicy> = {}, initialStatus: "pending" | "listed" = "pending") {
   const clock = { now: 1_000_000_000 };
-  const tracker = new QualityTracker({ initialStatus: "pending", now: () => clock.now, random: () => 0.5 });
+  const tracker = new QualityTracker({ policy, initialStatus, now: () => clock.now, random: () => 0.5 });
   const status = () => tracker.get("seller", "model").status;
   return { clock, tracker, status, record: (result: ProbeResult) => tracker.record("seller", "model", result) };
 }
@@ -86,7 +96,7 @@ test("the next probe comes at a random time, sooner after a failure", () => {
 });
 
 test("being busy is no failure, unless it never ends", () => {
-  const { clock, tracker, status, record } = setup();
+  const { clock, tracker, status, record } = setup(AGELESS);
   const lastFailure = () => tracker.get("seller", "model").lastFailure;
   record(PASS);
   tracker.recordBusy("seller", "model");
@@ -101,7 +111,7 @@ test("being busy is no failure, unless it never ends", () => {
 });
 
 test("offerings are forgotten a day after they were last offered", () => {
-  const { clock, tracker, status, record } = setup();
+  const { clock, tracker, status, record } = setup(AGELESS);
   const day = 24 * 60 * 60_000;
   record(PASS);
   clock.now += day;
@@ -112,6 +122,102 @@ test("offerings are forgotten a day after they were last offered", () => {
   clock.now += 1;
   tracker.prune();
   assert.equal(status(), "pending");
+});
+
+test("an offering without a recent pass is not listed until it passes again", () => {
+  const { clock, tracker, status, record } = setup();
+  const { maxScoreAgeMs } = DEFAULT_QUALITY_POLICY;
+  record(PASS);
+  clock.now += maxScoreAgeMs;
+  assert.equal(status(), "listed");
+  clock.now += 1;
+  assert.deepEqual(tracker.get("seller", "model"), {
+    status: "pending",
+    score: null,
+    ttftMs: null,
+    tokensPerSec: null,
+    lastProbeAtUnix: 1_000_000,
+    lastFailure: null,
+  });
+  record(PASS);
+  assert.equal(status(), "listed");
+  // Neither failures nor a busy seller make the last pass any younger.
+  clock.now += maxScoreAgeMs - 1;
+  record(FAIL);
+  record(FAIL);
+  tracker.recordBusy("seller", "model");
+  assert.equal(status(), "listed");
+  clock.now += 2;
+  assert.equal(status(), "pending");
+  record(FAIL);
+  assert.equal(status(), "suspended", "going stale does not wipe the failures before it");
+});
+
+test("no score gets too old while the shopper itself cannot buy", () => {
+  const { clock, tracker } = setup();
+  const statuses = () => ["model", "other"].map((name) => tracker.get("seller", name).status);
+  tracker.record("seller", "model", PASS);
+  tracker.record("seller", "other", PASS);
+  for (let hours = 0; hours < 30; hours++) {
+    clock.now += 60 * 60_000;
+    tracker.postpone("seller", "model");
+  }
+  assert.deepEqual(statuses(), ["listed", "listed"], "also of offerings whose turn never came");
+  for (let hours = 0; hours < 3; hours++) {
+    clock.now += 60 * 60_000;
+    tracker.skip("seller", "model");
+  }
+  assert.deepEqual(statuses(), ["pending", "pending"], "a seller at its own limit gets no such grace");
+});
+
+test("where untested offerings are listed, an old score is dropped but the offering stays", () => {
+  const { clock, tracker, status, record } = setup({}, "listed");
+  clock.now += 10 * DEFAULT_QUALITY_POLICY.maxScoreAgeMs;
+  assert.equal(status(), "listed");
+  record(PASS);
+  clock.now += DEFAULT_QUALITY_POLICY.maxScoreAgeMs + 1;
+  assert.deepEqual([status(), tracker.get("seller", "model").score], ["listed", null]);
+});
+
+test("a seller whose probes time out rests longer each time, until it answers", () => {
+  const { clock, tracker } = setup();
+  const { retryMs, maxSellerRestMs } = DEFAULT_QUALITY_POLICY;
+  const restsFor = (ms: number) => {
+    clock.now += ms - 1;
+    assert.equal(tracker.isResting("seller"), true);
+    clock.now += 1;
+    assert.equal(tracker.isResting("seller"), false);
+  };
+  const timeOut = () => tracker.record("seller", "model", { ...UNREACHABLE, timedOut: true });
+  for (const factor of [1, 2, 4, 8]) {
+    timeOut();
+    restsFor(retryMs * factor);
+  }
+  timeOut();
+  restsFor(maxSellerRestMs);
+  tracker.record("seller", "other", UNREACHABLE);
+  assert.equal(tracker.isResting("seller"), false, "a quick error costs no time");
+  timeOut();
+  restsFor(retryMs);
+  assert.equal(tracker.isResting("another seller"), false);
+});
+
+test("what is known survives as JSON, but not a listing that no probe backs", () => {
+  const { clock, tracker, record } = setup({}, "listed");
+  record(PASS);
+  record(FAIL);
+  tracker.isDue("seller", "never probed");
+  for (let i = 0; i < 3; i++) tracker.record("seller", "bad", FAIL);
+  const saved = JSON.parse(JSON.stringify(tracker.state()));
+  const again = setup().tracker;
+  again.restore(saved);
+  for (const name of ["model", "bad"]) {
+    assert.deepEqual(again.get("seller", name), tracker.get("seller", name));
+    assert.equal(again.dueAt("seller", name), tracker.dueAt("seller", name));
+  }
+  assert.equal(again.get("seller", "never probed").status, "pending");
+  assert.throws(() => again.restore([{ ...saved[0], status: "best" }]), /status/);
+  assert.equal(clock.now, 1_000_000_000);
 });
 
 test("similarity counts words that are right and in place", () => {
