@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
@@ -15,6 +15,7 @@ import {
   decodeHeaderJson,
   readRequestAuth,
   reserveAuthFromJson,
+  signReceipt,
 } from "@starcast/protocol";
 import {
   type Channel,
@@ -27,6 +28,7 @@ import {
   readNodeConfig,
   readSellerSecret,
 } from "../src/index.js";
+import { SellerError } from "../src/seller_error.js";
 import { ask, createLedger, domain, fundedBuyer, offering, openBuyerChannel } from "./support.js";
 
 async function folder(t: TestContext): Promise<string> {
@@ -73,6 +75,51 @@ test("channels come back from disk as they were", async (t) => {
   assert.deepEqual(await readdir(path), [`${"b".repeat(64)}.json`]);
 });
 
+test("what may only be said encrypted is still known after a restart, and older files still load", async (t) => {
+  const path = await folder(t);
+  const signer = Ed25519Signer.random();
+  const receipt = (seq: string) =>
+    signReceipt(signer, {
+      receipt_version: 1,
+      request_id: `request-${seq}`,
+      channel_id: "a".repeat(64),
+      seller_ed25519_pk: signer.publicKeyHex,
+      service_id: offering.service_id,
+      seq,
+      usage: ZERO_USAGE,
+      pricing_nusd: offering.pricing_nusd,
+      turn_nusd: "0",
+      cumulative_nusd: "0",
+      cumulative_amount_stroops: "0",
+      request_hash: "00".repeat(32),
+      response_hash: "00".repeat(32),
+      finish_reason: "stop",
+      issued_at_unix: 1_798_140_000,
+    });
+  const [plain, secret] = [receipt("4"), receipt("5")];
+  const saved = state("a", { unpaid: [{ receipt: plain, encrypted: false }, { receipt: secret, encrypted: true }] });
+  await new FileChannelStore(path).save(saved);
+
+  const load = async () => {
+    const options = { signer, settlement: createLedger().adapterFor(signer.stellarAddress), now: () => 1_798_140_000_000 };
+    const book = new ChannelBook({ ...options, store: new FileChannelStore(path), policy: DEFAULT_SELLER_POLICY, log: () => {} });
+    await book.load();
+    const refusal = async (encrypted: boolean) => {
+      const err = await book.closeForBuyer(book.require("a".repeat(64)), encrypted).catch((err: unknown) => err);
+      assert.ok(err instanceof SellerError && err.code === "voucher_required");
+      return err.details;
+    };
+    return { asPlain: await refusal(false), asEncrypted: await refusal(true) };
+  };
+  assert.deepEqual((await new FileChannelStore(path).load())[0], saved);
+  assert.deepEqual(await load(), { asPlain: {}, asEncrypted: { receipts: [plain, secret] } });
+
+  const file = join(path, `${"a".repeat(64)}.json`);
+  const older = { ...JSON.parse(await readFile(file, "utf8")), unpaid: [plain] };
+  await writeFile(file, JSON.stringify(older));
+  assert.deepEqual(await load(), { asPlain: { receipts: [plain] }, asEncrypted: { receipts: [plain] } });
+});
+
 test("a refunded channel is kept under a name that is not loaded again", async (t) => {
   const path = await folder(t);
   const store = new FileChannelStore(path);
@@ -108,6 +155,7 @@ test("a turn that ends after its channel closed does not bring the channel back"
   const turn: Turn = {
     requestId: "request-1",
     requestHash: "00".repeat(32),
+    encrypted: false,
     serviceId: offering.service_id,
     bodyBytes: 100,
     maxOutputTokens: 100,
@@ -160,6 +208,7 @@ async function serveTurn(book: ChannelBook, channel: Channel, requestId: string)
   const turn: Turn = {
     requestId,
     requestHash: "00".repeat(32),
+    encrypted: false,
     serviceId: offering.service_id,
     bodyBytes: 100,
     maxOutputTokens: 100,

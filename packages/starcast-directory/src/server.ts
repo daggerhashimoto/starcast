@@ -14,7 +14,6 @@
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
-  AUTH_HEADER,
   BodyTooLargeError,
   E2EE_HEADER,
   type ErrorBody,
@@ -26,15 +25,12 @@ import {
   type OfferingSpec,
   type OfferingsResponse,
   type PublishResponse,
-  RESERVE_HEADER,
   SELLER_OPS,
   SellerConnection,
   type SellerOp,
   type SettlementChain,
-  TOP_UP_HEADER,
   TUNNEL_PATH,
   VERIFICATION_TIERS,
-  VOUCHER_HEADER,
   ValidationError,
   parseJsonBody,
   readFinite,
@@ -49,7 +45,13 @@ import { type OfferingTelemetry, type QualityPolicy, QualityTracker } from "./qu
 import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
 import { SecretShopper, SellerBudgetError, ShopperError, type ShopperOptions } from "./shopper.js";
 import { StateFile } from "./state_file.js";
-import { TunnelBroker, type TunnelBrokerOptions, TunnelError, type TunnelErrorCode } from "./tunnel_broker.js";
+import {
+  TunnelBroker,
+  type TunnelBrokerOptions,
+  TunnelError,
+  type TunnelErrorCode,
+  pickHeaders,
+} from "./tunnel_broker.js";
 
 export interface DirectoryOptions {
   chain: SettlementChain;
@@ -88,15 +90,6 @@ const STATE_VERSION = 1;
 const MAX_CONCURRENT_PROBES = 4;
 const DEFAULT_LIMIT = 100;
 
-const FORWARDED_REQUEST_HEADERS = [
-  "accept",
-  "content-type",
-  E2EE_HEADER,
-  AUTH_HEADER,
-  RESERVE_HEADER,
-  TOP_UP_HEADER,
-  VOUCHER_HEADER,
-];
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", E2EE_HEADER];
 
 const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
@@ -478,7 +471,7 @@ export class DirectoryServer {
     response.once("close", () => buyerLeft.abort());
 
     const reply = await this.#broker.request(sellerId, op, {
-      headers: pickHeaders(request.headers, FORWARDED_REQUEST_HEADERS),
+      headers: request.headers,
       body,
       signal: buyerLeft.signal,
     });
@@ -523,16 +516,4 @@ function pathOf(request: IncomingMessage): string {
 
 function requireMethod(request: IncomingMessage, method: string): void {
   if (request.method !== method) throw new HttpError(405, "method_not_allowed", `Use ${method}`);
-}
-
-function pickHeaders(
-  headers: Record<string, string | string[] | undefined>,
-  names: readonly string[],
-): Record<string, string> {
-  return Object.fromEntries(
-    names.flatMap((name) => {
-      const value = headers[name];
-      return typeof value === "string" ? [[name, value]] : [];
-    }),
-  );
 }

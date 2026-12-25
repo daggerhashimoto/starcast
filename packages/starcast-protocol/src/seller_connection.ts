@@ -1,6 +1,13 @@
 /** A buyer's connection to one seller, the same over a directory tunnel or straight to the seller. */
 
-import { E2EE_HEADER, E2EE_REPLY, E2eeError, type E2eeResponseDecryptor } from "./e2ee.js";
+import {
+  E2EE_HEADER,
+  E2EE_REPLY,
+  E2eeError,
+  E2eeResponseDecryptor,
+  type E2eeTurn,
+  decryptErrorDetails,
+} from "./e2ee.js";
 import {
   type CloseAck,
   type PluginEvent,
@@ -19,9 +26,10 @@ export interface SellerRequest {
   signal?: AbortSignal;
 }
 
-export interface InferRequest extends SellerRequest {
-  /** Reads the reply. Needed if, and only if, the request is encrypted. It never leaves the buyer. */
-  e2ee?: E2eeResponseDecryptor;
+/** An `infer` or a `close`. */
+export interface BuyerRequest extends SellerRequest {
+  /** Reads the answer. Needed if, and only if, `headers` hold an `E2EE_HEADER`. It is not sent. */
+  e2ee?: E2eeTurn;
 }
 
 export interface SellerResponse {
@@ -82,20 +90,38 @@ async function readJsonBody(response: SellerResponse): Promise<JsonRecord> {
   return readRecord(JSON.parse(text), "reply");
 }
 
-async function toError(response: SellerResponse): Promise<SellerResponseError> {
+/**
+ * Throws `E2eeError` if the details are encrypted, but not by the seller for this request and code.
+ * Without `error.e2ee` nobody vouches for any of it: the seller may not have had the keys yet, or
+ * someone on the way made the error up.
+ */
+async function toError(response: SellerResponse, e2ee?: E2eeTurn): Promise<SellerResponseError> {
   const fallback = `The seller answered with HTTP ${response.status}`;
+  let error: JsonRecord;
   try {
-    const error = readRecord((await readJsonBody(response)).error, "error");
-    const { code, message, retryable, ...details } = error;
-    return new SellerResponseError(
-      response.status,
-      typeof code === "string" ? code : "unknown",
-      typeof message === "string" ? message : fallback,
-      retryable === true,
-      details,
-    );
+    error = readRecord((await readJsonBody(response)).error, "error");
   } catch {
     return new SellerResponseError(response.status, "unknown", fallback, response.status >= 500, {});
+  }
+  const { code: rawCode, retryable, ...plain } = error;
+  const code = typeof rawCode === "string" ? rawCode : "unknown";
+  // The message in plain text says no more than the code. The exact one is among the details.
+  const { message = plain.message, ...details } =
+    e2ee && plain.e2ee !== undefined
+      ? decryptErrorDetails(e2ee.keys.errKey, e2ee.context, code, plain.e2ee)
+      : plain;
+  return new SellerResponseError(
+    response.status,
+    code,
+    typeof message === "string" ? message : fallback,
+    retryable === true,
+    details,
+  );
+}
+
+function checkE2ee({ headers, e2ee }: BuyerRequest): void {
+  if ((headers[E2EE_HEADER] !== undefined) !== (e2ee !== undefined)) {
+    throw new E2eeError("An encrypted request needs both its header and the keys that read its answer");
   }
 }
 
@@ -123,20 +149,18 @@ export class SellerConnection {
    * Resolves once the seller has accepted the request, which on a new channel means opened it. The
    * reply to an encrypted request must be encrypted as well, or it throws `E2eeError`.
    */
-  async infer({ e2ee, ...request }: InferRequest): Promise<AsyncGenerator<StreamEvent>> {
-    if ((request.headers[E2EE_HEADER] !== undefined) !== (e2ee !== undefined)) {
-      throw new E2eeError("An encrypted request needs both its header and what decrypts its reply");
-    }
+  async infer({ e2ee, ...request }: BuyerRequest): Promise<AsyncGenerator<StreamEvent>> {
+    checkE2ee({ e2ee, ...request });
     const response = await this.transport.request("infer", {
       ...request,
       headers: { ...request.headers, accept: SSE_CONTENT_TYPE, "content-type": "application/json" },
     });
-    if (response.status !== 200) throw await toError(response);
+    if (response.status !== 200) throw await toError(response, e2ee);
     if (e2ee && response.headers[E2EE_HEADER] !== E2EE_REPLY) {
       void discard(response.body);
       throw new E2eeError("The reply to an encrypted request is not encrypted");
     }
-    return readEvents(response, e2ee);
+    return readEvents(response, e2ee && new E2eeResponseDecryptor(e2ee.keys.resKey, e2ee.context));
   }
 
   async sendVoucher(
@@ -147,27 +171,28 @@ export class SellerConnection {
     return (await this.#call("voucher", request)) as VoucherAck;
   }
 
-  async close(request: SellerRequest): Promise<CloseAck> {
+  async close(request: BuyerRequest): Promise<CloseAck> {
+    checkE2ee(request);
     return (await this.#call("close", request)) as CloseAck;
   }
 
-  async #call(op: "voucher" | "close", request: SellerRequest): Promise<unknown> {
+  async #call(op: "voucher" | "close", { e2ee, ...request }: BuyerRequest): Promise<unknown> {
     const response = await this.transport.request(op, {
       ...request,
       headers: { ...request.headers, "content-type": "application/json" },
     });
-    if (response.status !== 200) throw await toError(response);
+    if (response.status !== 200) throw await toError(response, e2ee);
     return readJsonBody(response);
   }
 }
 
 async function* readEvents(
   response: SellerResponse,
-  e2ee: E2eeResponseDecryptor | undefined,
+  decryptor: E2eeResponseDecryptor | undefined,
 ): AsyncGenerator<StreamEvent> {
   const contentType = response.headers["content-type"] ?? SSE_CONTENT_TYPE;
   for await (const value of readJsonStream(response.body, contentType)) {
-    yield readStreamEvent(e2ee ? e2ee.decrypt(value) : value);
+    yield readStreamEvent(decryptor ? decryptor.decrypt(value) : value);
   }
 }
 

@@ -5,10 +5,13 @@
 
 import {
   AUTH_HEADER,
+  type BuyerAccount,
   type CanonicalInferRequest,
   E2EE_HEADER,
   E2EE_REPLY,
+  type E2eeHeader,
   E2eeResponseEncryptor,
+  type E2eeTurn,
   type FinishReason,
   MAX_CLOCK_SKEW_SEC,
   MAX_REQUEST_AGE_SEC,
@@ -76,6 +79,12 @@ export interface SellerHandlerOptions {
   log: (message: string) => void;
 }
 
+/** What is known of a request by the time it is answered, or refused. */
+interface Exchange {
+  /** Set once the buyer of an encrypted request can read what is encrypted with it. */
+  e2ee?: E2eeTurn;
+}
+
 export class SellerHandler implements SellerTransport {
   /** Turns that are still being served, so that a stopping node can wait for them. */
   readonly #running = new Set<Promise<void>>();
@@ -85,12 +94,16 @@ export class SellerHandler implements SellerTransport {
   constructor(private readonly options: SellerHandlerOptions) {}
 
   async request(op: SellerOp, request: SellerRequest): Promise<SellerResponse> {
+    const exchange: Exchange = {};
     try {
-      if (op === "infer") return await this.#infer(request);
-      return jsonResponse(200, op === "voucher" ? await this.#voucher(request) : await this.#close(request));
+      if (op === "infer") return await this.#infer(request, exchange);
+      return jsonResponse(
+        200,
+        op === "voucher" ? await this.#voucher(request) : await this.#close(request, exchange),
+      );
     } catch (err) {
       const error = this.#toSellerError(err);
-      return jsonResponse(error.status, error.toBody(), error.headers);
+      return jsonResponse(error.status, error.toBody(exchange.e2ee), error.headers);
     }
   }
 
@@ -114,23 +127,22 @@ export class SellerHandler implements SellerTransport {
 
   // --- infer ---------------------------------------------------------------
 
-  async #infer(request: SellerRequest): Promise<SellerResponse> {
+  async #infer(request: SellerRequest, exchange: Exchange): Promise<SellerResponse> {
     if (!this.#accepting) throw new SellerError("overloaded", "This seller is shutting down");
     const { book, domain } = this.options;
     const { headers } = request;
     const auth = this.#readAuth(request, "infer");
-    const { body, encryptor } = await this.#decrypt(request, auth);
+    const { body, e2ee, account } = await this.#decrypt(request, auth);
+    exchange.e2ee = e2ee;
     const inferRequest = readInferRequest(parseJsonBody(body));
     if (inferRequest.request_id !== auth.request_id) throw badAuth("The signature is for another request_id");
 
     const served = this.options.offerings().get(inferRequest.service_id);
     if (!served) {
-      // Errors travel in plain text, so they must not repeat anything that came encrypted.
-      const name = encryptor ? "this model" : inferRequest.service_id;
-      throw new SellerError("unknown_service", `This seller does not serve ${name}`);
+      throw new SellerError("unknown_service", `This seller does not serve ${inferRequest.service_id}`);
     }
     const { offering } = served;
-    if (auth.pricing_hash !== pricingHashHex(offering.pricing_nusd)) {
+    if (auth.pricing_hash !== pricingHashHex(offering.pricing_nusd, e2ee?.keys.hashKey)) {
       throw new SellerError("price_changed", "The buyer agreed to other prices than the current ones", {
         pricing_nusd: offering.pricing_nusd,
       });
@@ -142,7 +154,7 @@ export class SellerHandler implements SellerTransport {
     const bodyBytes = Buffer.byteLength(body, "utf8");
     const maxOutputTokens = inferRequest.max_output_tokens;
     const ceilingNusd = turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd);
-    const channel = book.find(auth.channel_id) ?? (await this.#open(request, auth, ceilingNusd));
+    const channel = book.find(auth.channel_id) ?? (await this.#open(request, auth, ceilingNusd, account));
     if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
     const topUp = headers[TOP_UP_HEADER];
     if (topUp) await this.#topUp(channel, decodeHeaderJson(topUp, TOP_UP_HEADER), domain);
@@ -152,6 +164,7 @@ export class SellerHandler implements SellerTransport {
     const turn: Turn = {
       requestId: inferRequest.request_id,
       requestHash: auth.request_hash,
+      encrypted: e2ee !== undefined,
       serviceId: inferRequest.service_id,
       bodyBytes,
       maxOutputTokens,
@@ -163,7 +176,9 @@ export class SellerHandler implements SellerTransport {
 
     const contentType = headers.accept?.includes(NDJSON_CONTENT_TYPE) ? NDJSON_CONTENT_TYPE : SSE_CONTENT_TYPE;
     const reply = new TextQueue();
-    const running = this.#serve(channel, turn, served.plugin, inferRequest, request.signal, (event) =>
+    const encryptor = e2ee && new E2eeResponseEncryptor(e2ee.keys.resKey, e2ee.context);
+    const hasher = new ResponseHasher(e2ee?.keys.hashKey);
+    const running = this.#serve(channel, turn, served.plugin, inferRequest, hasher, request.signal, (event) =>
       reply.push(formatStreamEvent(encryptor ? encryptor.encrypt(event) : event, contentType)),
     );
     const keepAlive = setInterval(
@@ -186,46 +201,73 @@ export class SellerHandler implements SellerTransport {
   }
 
   /**
-   * The request's body in plain text and, if the buyer encrypted it, what encrypts the reply. Anyone
-   * can send something to decrypt, so the buyer's signature is checked first.
+   * The request's body in plain text and, if the buyer encrypted it, the keys for the answer. Anyone can
+   * send something to decrypt, also something that a buyer has sent before, so all that can be checked
+   * without the body is checked first.
    */
   async #decrypt(
     request: SellerRequest,
     auth: SignedRequestAuth,
-  ): Promise<{ body: string; encryptor?: E2eeResponseEncryptor }> {
-    const { book, e2ee, sellerEd25519PkHex } = this.options;
-    const header = request.headers[E2EE_HEADER];
-    if (header === undefined) return { body: request.body };
-    const { buyer_x25519_pk: buyerPkHex, seller_x25519_pk: sellerPkHex } = readE2eeHeader(header);
-    if (sellerPkHex !== e2ee?.publicKeyHex) {
+  ): Promise<{ body: string; e2ee?: E2eeTurn; account?: BuyerAccount }> {
+    const { book } = this.options;
+    const header = this.#readE2eeHeader(request);
+    if (!header) return { body: request.body };
+    const channel = book.find(auth.channel_id);
+    let account: BuyerAccount | undefined;
+    if (channel) {
+      if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
+      book.checkNew(channel, auth.request_id);
+    } else {
+      account = await book.checkBuyer(this.#readReserve(request, auth), auth);
+    }
+    try {
+      const e2ee = this.#deriveKeys(header, auth);
+      return { body: decryptInferRequest(e2ee.keys.reqKey, e2ee.context, request.body), e2ee, account };
+    } catch {
+      throw new ValidationError("Could not decrypt the request body");
+    }
+  }
+
+  /** Undefined for a request that is not encrypted. */
+  #readE2eeHeader({ headers }: SellerRequest): E2eeHeader | undefined {
+    const { e2ee } = this.options;
+    const value = headers[E2EE_HEADER];
+    if (value === undefined) return undefined;
+    const header = readE2eeHeader(value);
+    // No newer manifest will help with that, so it is not the error below.
+    if (!e2ee) throw new ValidationError("This seller does not take encrypted requests");
+    if (header.seller_x25519_pk !== e2ee.publicKeyHex) {
       // The new key is not in here: nobody signed this error, so a buyer could not trust it.
       throw new SellerError(
         "encryption_key_rotated",
         "The seller rotated its encryption key; refresh the manifest and retry",
       );
     }
-    const channel = book.find(auth.channel_id);
-    if (!channel) await book.checkBuyer(this.#readReserve(request, auth), auth);
-    else if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
-
-    const { channel_id: channelIdHex, request_id: requestId } = auth;
-    const context = { channelIdHex, requestId, sellerEd25519Pk: sellerEd25519PkHex };
-    try {
-      const sharedSecret = e2ee.deriveSharedSecret(buyerPkHex);
-      const { reqKey, resKey } = deriveE2eeKeys({ sharedSecret, buyerPkHex, sellerPkHex, channelIdHex, requestId });
-      return {
-        body: decryptInferRequest(reqKey, context, request.body),
-        encryptor: new E2eeResponseEncryptor(resKey, context),
-      };
-    } catch {
-      throw new ValidationError("Could not decrypt the request body");
-    }
+    return header;
   }
 
-  #open(request: SellerRequest, auth: SignedRequestAuth, ceilingNusd: bigint): Promise<Channel> {
+  #deriveKeys(header: E2eeHeader, auth: SignedRequestAuth): E2eeTurn {
+    const { e2ee, sellerEd25519PkHex } = this.options;
+    const { channel_id: channelIdHex, request_id: requestId } = auth;
+    const keys = deriveE2eeKeys({
+      sharedSecret: e2ee!.deriveSharedSecret(header.buyer_x25519_pk),
+      buyerPkHex: header.buyer_x25519_pk,
+      sellerPkHex: header.seller_x25519_pk,
+      channelIdHex,
+      requestId,
+    });
+    return { keys, context: { channelIdHex, requestId, sellerEd25519Pk: sellerEd25519PkHex } };
+  }
+
+  #open(
+    request: SellerRequest,
+    auth: SignedRequestAuth,
+    ceilingNusd: bigint,
+    account?: BuyerAccount,
+  ): Promise<Channel> {
     const reserve = this.#readReserve(request, auth);
     const ends = AbortSignal.any([this.#stop.signal, ...(request.signal ? [request.signal] : [])]);
-    return this.options.book.open(reserve, auth, ceilingNusd, ends);
+    return this.options.book.open(reserve, auth, ceilingNusd, ends, account);
   }
 
   /** The reserve that opens this request's channel. Its signature is not checked yet. */
@@ -254,11 +296,11 @@ export class SellerHandler implements SellerTransport {
     turn: Turn,
     plugin: SellerPlugin,
     request: CanonicalInferRequest,
+    hasher: ResponseHasher,
     buyerLeft: AbortSignal | undefined,
     send: (event: StreamEvent) => void,
   ): Promise<void> {
     const { book, log, cancelDrainTimeoutMs } = this.options;
-    const hasher = new ResponseHasher();
     let usage: Usage | null = null;
     let finishReason: FinishReason | null = null;
     /** Whether `usage` covers everything that the model server has done so far. */
@@ -344,7 +386,7 @@ export class SellerHandler implements SellerTransport {
     return book.ack(channel);
   }
 
-  async #close(request: SellerRequest): Promise<unknown> {
+  async #close(request: SellerRequest, exchange: Exchange): Promise<unknown> {
     const { book } = this.options;
     const auth = this.#readAuth(request, "close");
     const { channel_id: id } = readRecord(parseJsonBody(request.body), "body");
@@ -353,7 +395,18 @@ export class SellerHandler implements SellerTransport {
     if (closed) return closed;
     const channel = book.require(auth.channel_id);
     if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
-    return book.closeForBuyer(channel);
+    const header = this.#readE2eeHeader(request);
+    if (header) {
+      // The buyer's signature does not cover this header, and unlike an `infer` body nothing here proves
+      // that its key is the buyer's. This hides a refusal from whoever only listens, but not from those
+      // who put a key of their own in its place. Only a new field in `RequestAuth` can change that.
+      try {
+        exchange.e2ee = this.#deriveKeys(header, auth);
+      } catch {
+        throw new ValidationError(`The key in ${E2EE_HEADER} cannot be used`);
+      }
+    }
+    return book.closeForBuyer(channel, header !== undefined);
   }
 
   async #topUp(channel: Channel, value: unknown, domain: WireDomain): Promise<void> {

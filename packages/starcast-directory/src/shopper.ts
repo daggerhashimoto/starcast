@@ -95,6 +95,13 @@ const BODY_OVERHEAD_BYTES = 1_024;
 const UNSEEN_TOKEN_ALLOWANCE = 64;
 /** What a chat template, a default system prompt and tool instructions may add to a prompt. */
 const TEMPLATE_TOKEN_ALLOWANCE = 1_024;
+/**
+ * A seller that has restarted needs a moment to publish its new key. One that still refuses the key of
+ * its own manifest after this long, which is the lifetime of a node's manifest, serves no buyer.
+ */
+const KEY_ROTATION_GRACE_MS = 5 * 60_000;
+/** After that a seller is most likely gone, and is forgotten. */
+const KEEP_KEY_REFUSAL_MS = 24 * 60 * 60_000;
 /** An RPC server may be this many ledgers behind. */
 const LEDGER_LAG = 12;
 
@@ -183,6 +190,8 @@ export class SecretShopper {
   readonly #funds: ProbeFunds;
   /** Channels of probes that are still running. */
   readonly #inUse = new Set<string>();
+  /** By seller: since when it has refused the key in its manifest. A probe that gets through ends it. */
+  readonly #keyRefusedSince = new Map<string, number>();
   #reclaiming: Promise<void> | null = null;
 
   constructor(
@@ -250,7 +259,9 @@ export class SecretShopper {
         const events = await channel.infer(connection, full, offering.pricing_nusd, signal);
         return collect(events, startedAt, request, offering);
       };
-      return await unlessAborted(this.#test(buy, offering), signal);
+      const result = await unlessAborted(this.#test(buy, offering), signal);
+      this.#keyRefusedSince.delete(held.sellerId);
+      return result;
     } catch (err) {
       const detail = errorText(err);
       if (err instanceof ReceiptError) {
@@ -258,8 +269,9 @@ export class SecretShopper {
         return { ...UNREACHABLE, failure: "bad_receipt", detail };
       }
       if (err instanceof SellerResponseError && err.status === 429) return "busy";
-      // The seller has just restarted, and its new manifest is not here yet.
-      if (err instanceof SellerResponseError && err.code === "encryption_key_rotated") return "busy";
+      if (err instanceof SellerResponseError && err.code === "encryption_key_rotated") {
+        return this.#isKeyOverdue(held.sellerId) ? { ...UNREACHABLE, detail } : "busy";
+      }
       if (err instanceof TunnelError && err.code === "too_many_streams") return "busy";
       const timedOut = signal.aborted || (err instanceof TunnelError && err.code === "seller_timeout");
       return { ...UNREACHABLE, timedOut, detail };
@@ -269,6 +281,17 @@ export class SecretShopper {
       this.#inUse.delete(held.channelIdHex);
       await this.#save();
     }
+  }
+
+  /** Counts from the first refusal, so that a new manifest with another useless key wins no time. */
+  #isKeyOverdue(sellerId: string): boolean {
+    const now = (this.options.now ?? Date.now)();
+    for (const [id, since] of this.#keyRefusedSince) {
+      if (now - since > KEEP_KEY_REFUSAL_MS) this.#keyRefusedSince.delete(id);
+    }
+    const since = this.#keyRefusedSince.get(sellerId) ?? now;
+    this.#keyRefusedSince.set(sellerId, since);
+    return now - since > KEY_ROTATION_GRACE_MS;
   }
 
   async #test(buy: (request: ProbeRequest) => Promise<Reply>, offering: OfferingSpec): Promise<ProbeResult> {

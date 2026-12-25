@@ -7,18 +7,25 @@ import { join } from "node:path";
 import { type TestContext, test } from "node:test";
 import {
   AUTH_HEADER,
+  type BuyerRequest,
   type CanonicalInferRequest,
+  E2EE_EVENT_PAD_BLOCK,
   E2EE_HEADER,
+  E2eeError,
+  E2eeResponseDecryptor,
   Ed25519Signer,
   HttpSellerTransport,
-  type InferRequest,
   type InMemoryLedger,
   NDJSON_CONTENT_TYPE,
+  type OfferingSpec,
   RESERVE_HEADER,
   type RequestAuth,
+  ResponseHasher,
   SSE_CONTENT_TYPE,
+  SellerConnection,
+  type SellerOp,
   type SellerRequest,
-  type SellerResponseError,
+  SellerResponseError,
   type StreamEvent,
   type X25519KeyPair,
   decodeHeaderJson,
@@ -26,16 +33,26 @@ import {
   encodeHeaderJson,
   generateX25519KeyPair,
   maxBillableInputTokens,
+  pricingHashHex,
   readE2eeHeader,
   readJsonStream,
   sha256Hex,
   signRequestAuth,
 } from "@starcast/protocol";
-import { FileChannelStore, StarcastNode, type StarcastNodeOptions } from "../src/index.js";
+import {
+  ChannelBook,
+  DEFAULT_SELLER_POLICY,
+  FileChannelStore,
+  MemoryChannelStore,
+  SellerHandler,
+  StarcastNode,
+  type StarcastNodeOptions,
+} from "../src/index.js";
 import {
   MODEL,
   type Market,
   ask,
+  createLedger,
   fundedBuyer,
   offering,
   openBuyerChannel,
@@ -67,9 +84,12 @@ const keysOf = (node: StarcastNode, encryptionX25519PkHex: string) => ({
 });
 
 /** A node that buyers reach directly, and one funded buyer. */
-async function setup(t: TestContext, node: Partial<StarcastNodeOptions> = {}) {
+async function setup(t: TestContext, node: Partial<StarcastNodeOptions> = {}, known?: InMemoryLedger) {
   const e2ee = new CountingKeys();
-  const market = await startMarket(t, { node: { endpoint: { mode: "direct" }, keepAliveMs: 20, e2ee, ...node } });
+  const market = await startMarket(t, {
+    node: { endpoint: { mode: "direct" }, keepAliveMs: 20, e2ee, ...node },
+    ...(known ? { ledger: known } : {}),
+  });
   const { ledger, clock } = market;
   const buyer = fundedBuyer(ledger);
   const open = (change = {}, signer = buyer) =>
@@ -78,7 +98,7 @@ async function setup(t: TestContext, node: Partial<StarcastNodeOptions> = {}) {
       ...keysOf(market.node, e2ee.publicKeyHex),
       ...change,
     });
-  const refused = async (request: InferRequest, status: number, code: string): Promise<SellerResponseError> => {
+  const refused = async (request: BuyerRequest, status: number, code: string): Promise<SellerResponseError> => {
     let refusal: SellerResponseError | undefined;
     await assert.rejects(market.connection.infer(request), (err: SellerResponseError) => {
       assert.equal(`${err.status} ${err.code}`, `${status} ${code}`, err.message);
@@ -91,14 +111,55 @@ async function setup(t: TestContext, node: Partial<StarcastNodeOptions> = {}) {
   return { ...market, e2ee, buyer, open, refused, transport };
 }
 
+/** The same, and how often the seller has read a buyer's account. */
+async function countingReads(t: TestContext) {
+  const reads = { count: 0 };
+  const ledger = createLedger();
+  const seller = Ed25519Signer.random();
+  const settlement = ledger.adapterFor(seller.stellarAddress);
+  const getBuyer = settlement.getBuyer.bind(settlement);
+  settlement.getBuyer = (buyer) => {
+    reads.count += 1;
+    return getBuyer(buyer);
+  };
+  return { ...(await setup(t, { signer: seller, settlement }, ledger)), reads };
+}
+
+/** A connection that keeps what went to the seller and what came back, as they were on the way. */
+function tapped(transport: HttpSellerTransport) {
+  const calls: { op: SellerOp; request: SellerRequest; status: number; text: string }[] = [];
+  const connection = new SellerConnection({
+    async request(op, request) {
+      const reply = await transport.request(op, request);
+      const text = await readText(reply.body);
+      calls.push({ op, request, status: reply.status, text });
+      return { ...reply, body: (async function* () { yield text; })() };
+    },
+  });
+  return { connection, calls };
+}
+
+/** A refusal without its encrypted part, whose random letters could spell anything. */
+function readable(text: string): string {
+  const { error } = JSON.parse(text);
+  return JSON.stringify({ ...error, e2ee: undefined });
+}
+
+/** What the buyer makes of a refusal. */
+async function refusalOf(call: Promise<unknown>): Promise<SellerResponseError> {
+  const err = await call.then(() => null, (err: unknown) => err);
+  assert.ok(err instanceof SellerResponseError, String(err));
+  return err;
+}
+
 /** The same request with another body, signed again by `signer`. */
-function resign(signer: Ed25519Signer, request: InferRequest, body: string, change: Partial<RequestAuth> = {}) {
+function resign(signer: Ed25519Signer, request: BuyerRequest, body: string, change: Partial<RequestAuth> = {}) {
   const auth = decodeHeaderJson(request.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
   const signed = signRequestAuth(signer, { ...auth, request_hash: sha256Hex(body), ...change });
   return { ...request, body, headers: { ...request.headers, [AUTH_HEADER]: encodeHeaderJson(signed) } };
 }
 
-const withHeader = (request: InferRequest, name: string, value: string): InferRequest => ({
+const withHeader = (request: BuyerRequest, name: string, value: string): BuyerRequest => ({
   ...request,
   headers: { ...request.headers, [name]: value },
 });
@@ -123,15 +184,21 @@ test("an encrypted turn costs, streams and settles exactly like a plain one, tun
       const first = await readAll(await channel.infer(connection, request, pricing));
       const second = await readAll(await channel.infer(connection, ask("Again é👋"), pricing));
       const { spent_stroops: spent, status } = await channel.close(connection);
-      const bills = [first, second].map(({ text, types, receipt }) => {
+      const bills = [first, second].map(({ all, text, types, receipt }) => {
         const { usage, turn_nusd, cumulative_nusd, response_hash, seq, finish_reason } = receipt!;
-        return { text, types, usage, turn_nusd, cumulative_nusd, response_hash, seq, finish_reason };
+        const hasher = new ResponseHasher();
+        for (const event of all) if (event.type === "delta") hasher.add(event);
+        const hasPlainHash = response_hash === hasher.digestHex();
+        return { hasPlainHash, bill: { text, types, usage, turn_nusd, cumulative_nusd, seq, finish_reason } };
       });
-      return { request, requestHash: first.receipt!.request_hash, outcome: { bills, spent, status } };
+      const outcome = { bills: bills.map(({ bill }) => bill), spent, status };
+      const hasPlainHashes = bills.map(({ hasPlainHash }) => hasPlainHash);
+      return { request, requestHash: first.receipt!.request_hash, hasPlainHashes, outcome };
     };
     const plain = await buy({});
     const encrypted = await buy(keysOf(node, key));
     assert.deepEqual(encrypted.outcome, plain.outcome, mode);
+    assert.deepEqual([plain.hasPlainHashes, encrypted.hasPlainHashes], [[true, true], [false, false]], "keyed or not");
     assert.equal(encrypted.outcome.bills[0]!.text, `You said: ${SECRET}`);
     assert.equal(plain.requestHash, sha256Hex(JSON.stringify(plain.request)));
     assert.notEqual(encrypted.requestHash, sha256Hex(JSON.stringify(encrypted.request)), "it is that of the encrypted body");
@@ -160,7 +227,8 @@ test("everything in an encrypted reply is encrypted but the keep-alives, in both
     assert.match(text, accept === SSE_CONTENT_TYPE ? /^event: e2ee\ndata: \{"type":"e2ee","seq":0,/ : /^\{"type":"e2ee","seq":0,/);
     assert.doesNotMatch(text, /You|said|delta|usage|tokens/);
     const events: unknown[] = [];
-    for await (const event of readJsonStream((async function* () { yield text; })(), accept)) events.push(e2ee!.decrypt(event));
+    const decryptor = new E2eeResponseDecryptor(e2ee!.keys.resKey, e2ee!.context);
+    for await (const event of readJsonStream((async function* () { yield text; })(), accept)) events.push(decryptor.decrypt(event));
     assert.deepEqual(events.slice(0, 2).map((event) => (event as StreamEvent).type), ["delta", "usage"]);
     assert.deepEqual(events[0], { type: "delta", text: "You " });
   }
@@ -252,7 +320,7 @@ test("a reply that was left is paid before the next one, though both requests we
 test("nothing is decrypted before the buyer's signature is checked", async (t) => {
   const { open, refused, connection, e2ee, ledger, buyer, clock, model } = await setup(t);
   const stranger = Ed25519Signer.random();
-  const without = (request: InferRequest, name: string): InferRequest => {
+  const without = (request: BuyerRequest, name: string): BuyerRequest => {
     const { [name]: _dropped, ...headers } = request.headers;
     return { ...request, headers };
   };
@@ -283,7 +351,58 @@ test("nothing is decrypted before the buyer's signature is checked", async (t) =
   await refused(next, 401, "invalid_auth");
   await channel.close(connection);
   await refused(channel.prepareInfer(ask("Hi"), pricing), 409, "channel_closed");
+  assert.deepEqual([e2ee.derived, model.requests.length], [2, 1], "one of them for the answer to `close`");
+});
+
+test("a request that was seen before, or comes after the end, is refused before it costs a decryption", async (t) => {
+  const { open, connection, refused, e2ee, model } = await setup(t);
+  const channel = open();
+  const first = channel.prepareInfer(ask(SECRET), pricing);
+  const { receipt } = await readAll(await connection.infer(first));
+  assert.equal(e2ee.derived, 1);
+  await refused(first, 409, "duplicate_request");
+  // Also with another key and body, which only the buyer can sign.
+  const { request_id } = decodeHeaderJson(first.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
+  await refused(channel.prepareInfer(ask("Hi", { request_id }), pricing), 409, "duplicate_request");
   assert.deepEqual([e2ee.derived, model.requests.length], [1, 1]);
+  assert.equal(receipt!.seq, "1");
+
+  const closed = open();
+  await readAll(await closed.infer(connection, ask("Hi"), pricing));
+  const late = closed.prepareInfer(ask("Hi"), pricing);
+  await closed.close(connection);
+  const before = e2ee.derived;
+  await refused(late, 409, "channel_closed");
+  assert.equal(e2ee.derived, before);
+});
+
+test("the first request of a channel reads the buyer's account once, encrypted or not", async (t) => {
+  const { open, connection, node, ledger, reads } = await countingReads(t);
+  for (const change of [{}, { seller: { address: node.sellerAddress, ed25519PkHex: node.sellerId } }]) {
+    const before = reads.count;
+    const channel = open(change);
+    await readAll(await channel.infer(connection, ask("Hi"), pricing));
+    assert.equal(reads.count - before, 1);
+    assert.equal(ledger.getChannel(channel.channelIdHex)!.status, "active");
+  }
+});
+
+test("a seller without a key does not send buyers after a newer manifest", async (t) => {
+  const { ledger, seller, open } = await setup(t);
+  const settlement = ledger.adapterFor(seller.stellarAddress);
+  const options = { settlement, now: Date.now, log: () => {} };
+  const handler = new SellerHandler({
+    ...options,
+    book: new ChannelBook({ ...options, signer: seller, store: new MemoryChannelStore(), policy: DEFAULT_SELLER_POLICY }),
+    domain: settlement.domain,
+    sellerEd25519PkHex: seller.publicKeyHex,
+    offerings: () => new Map(),
+    keepAliveMs: 1_000,
+    cancelDrainTimeoutMs: 1_000,
+  });
+  const reply = await handler.request("infer", open({ now: Date.now }).prepareInfer(ask(SECRET), pricing));
+  const { error } = JSON.parse(await readText(reply.body));
+  assert.deepEqual([reply.status, error.code, error.retryable], [400, "invalid_request", false]);
 });
 
 test("a buyer whose key was rotated on the ledger is known by the new one", async (t) => {
@@ -311,7 +430,7 @@ test("a body that does not decrypt is refused before a channel is opened", async
     JSON.stringify(ask(SECRET)),
     "not json",
   ];
-  const undecryptable: InferRequest[] = bodies.map((body) => resign(buyer, good, body));
+  const undecryptable: BuyerRequest[] = bodies.map((body) => resign(buyer, good, body));
   // The directory can change this header, since the buyer does not sign it.
   const { seller_x25519_pk: sellerPk } = readE2eeHeader(good.headers[E2EE_HEADER]!);
   for (const buyerPk of [generateX25519KeyPair().publicKeyHex, `01${"00".repeat(31)}`]) {
@@ -350,9 +469,150 @@ test("an error in plain text repeats nothing that came encrypted", async (t) => 
   assert.doesNotMatch(unknown.text, /secret/);
   const tooMuch = await send({}, { max_output_tokens: 9_000 });
   assert.equal(tooMuch.status, 400);
-  assert.doesNotMatch(tooMuch.text, /vault|Qwen/);
+  assert.doesNotMatch(tooMuch.text, /vault|Qwen|8192|max_output/);
   const plain = { seller: { address: node.sellerAddress, ed25519PkHex: node.sellerId } };
   assert.match((await send(plain, { service_id: "secret/model" })).text, /does not serve secret\/model/);
+});
+
+test("unpaid receipts of encrypted turns are never sent in plain text, with or without the header", async (t) => {
+  const { open, transport, clock, buyer, node } = await setup(t);
+  const leaks = /"receipts"|service_id|usage|tokens|_hash|nusd|seq|Qwen|stroops|\d/;
+  const { connection, calls } = tapped(transport);
+  const leaveUnpaid = async (change = {}) => {
+    const channel = open(change);
+    const { receipt } = await readAll(await connection.infer(channel.prepareInfer(ask(SECRET), pricing)));
+    clock.now += 11_000;
+    return { channel, receipt };
+  };
+  const { channel, receipt } = await leaveUnpaid();
+
+  for (const refuse of [
+    () => connection.infer(channel.prepareInfer(ask("Hi"), pricing)),
+    () => channel.close(connection),
+  ]) {
+    const refusal = await refusalOf(refuse());
+    assert.equal(refusal.code, "voucher_required");
+    assert.deepEqual(refusal.details, { receipts: [receipt] });
+    const { status, text, op, request } = calls.at(-1)!;
+    const { error } = JSON.parse(text);
+    assert.deepEqual([status, Object.keys(error).sort()], [402, ["code", "e2ee", "message", "retryable"]]);
+    assert.doesNotMatch(readable(text), leaks);
+
+    // The directory takes the header off, which the buyer does not sign.
+    const { [E2EE_HEADER]: _stripped, ...headers } = request.headers;
+    const bare = await transport.request(op, { headers, body: request.body });
+    const bareText = await readText(bare.body);
+    assert.doesNotMatch(readable(bareText), leaks);
+    if (op === "close") {
+      assert.deepEqual(JSON.parse(bareText).error, {
+        code: "voucher_required",
+        message: "Send an encrypted request to retrieve unpaid receipts",
+        retryable: false,
+      });
+    }
+  }
+
+  // Not even the buyer gets them without encryption.
+  const plainBody = JSON.stringify(ask("Hi"));
+  const { [E2EE_HEADER]: _none, ...rest } = channel.prepareInfer(ask("Hi"), pricing).headers;
+  const plainRequest = resign(buyer, { headers: rest, body: plainBody }, plainBody, {
+    request_id: (JSON.parse(plainBody) as CanonicalInferRequest).request_id,
+    pricing_hash: pricingHashHex(pricing),
+  });
+  const plainRefusal = await refusalOf(connection.infer(plainRequest));
+  assert.deepEqual([plainRefusal.code, plainRefusal.details], ["voucher_required", {}]);
+
+  // With it, the next turn finds, checks and pays them by itself.
+  assert.equal((await readAll(await channel.infer(connection, ask("Hi"), pricing))).receipt!.seq, "2");
+  assert.equal((await channel.close(connection)).status, "settled");
+
+  // The pattern does find a leak: this is what a plain turn shows.
+  await leaveUnpaid({ seller: { address: node.sellerAddress, ed25519PkHex: node.sellerId } }).then(({ channel }) =>
+    refusalOf(channel.close(connection)),
+  );
+  assert.match(readable(calls.at(-1)!.text), leaks);
+});
+
+test("a refusal that was changed on its way is no refusal", async (t) => {
+  const { open, connection, clock, transport } = await setup(t);
+  const channel = open();
+  await readAll(await connection.infer(channel.prepareInfer(ask(SECRET), pricing)));
+  clock.now += 11_000;
+  const relabelling = new SellerConnection({
+    async request(op, request) {
+      const reply = await transport.request(op, request);
+      const text = (await readText(reply.body)).replace("voucher_required", "price_changed");
+      return { ...reply, body: (async function* () { yield text; })() };
+    },
+  });
+  await assert.rejects(channel.infer(relabelling, ask("Hi"), pricing), E2eeError);
+  await assert.rejects(channel.close(relabelling), E2eeError);
+  assert.equal((await readAll(await channel.infer(connection, ask("Hi"), pricing))).receipt!.seq, "2");
+});
+
+test("neither headers nor refusals tell which of two models an encrypted request is for", async (t) => {
+  const { open, model, node, transport } = await setup(t);
+  const cheap = { input: 7, cache_read: 1, cache_write: 9, output: 30, long_context_threshold: 0 };
+  const other: OfferingSpec = {
+    ...offering,
+    service_id: "Tiny/Model-1B",
+    aliases: [],
+    max_output_tokens: 512,
+    pricing_nusd: { ...cheap, input: 98_765 },
+  };
+  model.offered = [offering, other];
+  await node.heartbeat();
+  const { connection, calls } = tapped(transport);
+
+  /** Everything that somebody on the way sees of one refusal, and what the buyer gets. */
+  const observe = async ({ service_id, pricing_nusd }: OfferingSpec, what: string) => {
+    const buy = (channel: ReturnType<typeof open>, prices = pricing_nusd, change = {}, text = SECRET) =>
+      channel.infer(connection, ask(text, { service_id, ...change }), prices);
+    const refusal = await refusalOf(
+      what === "price_changed" ? buy(open(), { ...pricing_nusd, output: 1 })
+      : what === "invalid_request" ? buy(open(), pricing_nusd, { max_output_tokens: 9_999 })
+      : what === "reserve_rejected" ? buy(open({ maxAmountStroops: 100_001n }), pricing_nusd, {}, "x".repeat(400_000))
+      : (async () => {
+          const channel = open({ maxAmountStroops: 400_000n });
+          await readAll(await buy(channel));
+          return buy(channel, pricing_nusd, {}, "x".repeat(1_300_000));
+        })(),
+    );
+    assert.equal(refusal.code, what);
+    const { request, text, status } = calls.at(-1)!;
+    const { error } = JSON.parse(text);
+    const { pricing_hash } = decodeHeaderJson(request.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
+    for (const known of [offering, other]) assert.notEqual(pricing_hash, pricingHashHex(known.pricing_nusd), what);
+    assert.doesNotMatch(readable(text), /\d|Tiny|Qwen|max_output|tokens/, what);
+    const seen = { status, ...error, e2ee: { ...error.e2ee, nonce: error.e2ee.nonce.length, ct: error.e2ee.ct.length } };
+    return { seen, read: { message: refusal.message, details: refusal.details } };
+  };
+
+  const expected: Record<string, [RegExp | object, RegExp | object]> = {
+    price_changed: [{ pricing_nusd: offering.pricing_nusd }, { pricing_nusd: other.pricing_nusd }],
+    invalid_request: [/at most 8192/, /at most 512/],
+    reserve_rejected: [/reserve of \d+/, /reserve of \d+/],
+    top_up_required: [{ reserved_stroops: "400000" }, { reserved_stroops: "400000" }],
+  };
+  for (const [what, wants] of Object.entries(expected)) {
+    const [a, b] = [await observe(offering, what), await observe(other, what)];
+    assert.deepEqual(a.seen, b.seen, what);
+    assert.notDeepEqual(a.read, b.read, `the buyer does see the difference: ${what}`);
+    for (const [i, { read }] of [a, b].entries()) {
+      const want = wants[i]!;
+      if (want instanceof RegExp) assert.match(read.message, want);
+      else assert.deepEqual({ ...read.details, ...want }, read.details);
+    }
+  }
+});
+
+test("the size of each encrypted event is a whole number of blocks", async (t) => {
+  const { open, transport } = await setup(t);
+  const { connection, calls } = tapped(transport);
+  await readAll(await open().infer(connection, ask("a bcde fghijklm nopqrstuvw"), pricing));
+  const sizes = [...calls[0]!.text.matchAll(/"ct":"([^"]+)"/g)].map(([, ct]) => Buffer.from(ct!, "base64").length - 16);
+  assert.ok(sizes.length > 8);
+  assert.ok(sizes.every((size) => size > 0 && size % E2EE_EVENT_PAD_BLOCK === 0), sizes.join());
 });
 
 // --- Keys ------------------------------------------------------------------------
@@ -403,9 +663,10 @@ test("a restarted node has a new key, says so, and goes on with the same channel
       retryable: true,
     },
   });
-  const request = ask("Hi");
-  await assert.rejects(channel.infer(connection, request, pricing), { code: "encryption_key_rotated", retryable: true });
-  const next = await readAll(await channel.infer(connection, request, pricing, undefined, newKey));
+  await assert.rejects(channel.infer(connection, ask("Hi"), pricing), { code: "encryption_key_rotated", retryable: true });
+  const next = await readAll(await channel.infer(connection, ask("Hi"), pricing, undefined, newKey));
   assert.deepEqual([next.text, next.receipt!.seq, channel.voucher!.seq], ["You said: Hi", "2", 2n]);
   assert.equal(model.requests.length, 2);
+  await assert.rejects(channel.close(connection), { status: 409, code: "encryption_key_rotated" });
+  assert.equal((await channel.close(connection, undefined, newKey)).status, "settled");
 });

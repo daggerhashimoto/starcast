@@ -19,14 +19,23 @@ import {
   type NodeFrame,
   type OfferingSpec,
   type PluginEvent,
+  ResponseHasher,
   type SellerCandidate,
+  SellerResponseError,
+  type SignedReceipt,
   type StreamEvent,
+  type Usage,
+  ZERO_USAGE,
   generateX25519KeyPair,
+  nanodollarsToStroopsCeil,
   readTextBody,
+  receiptHashHex,
+  turnNanodollars,
+  usageHashHex,
   verifyReceipt,
 } from "@starcast/protocol";
 import { WebSocket, WebSocketServer } from "ws";
-import { type SellerPlugin, StarcastNode } from "../../starcast-node/src/index.js";
+import { type SellerPlugin, StarcastNode, type StarcastNodeOptions } from "../../starcast-node/src/index.js";
 import { DirectoryServer, SecretShopper } from "../src/index.js";
 import { domain, fundedShopper, manifest, offering, sleep } from "./support.js";
 
@@ -73,11 +82,15 @@ class Tap {
     return `http://127.0.0.1:${(this.#http.address() as AddressInfo).port}`;
   }
 
-  /** The requests for a reply that were seen. */
-  get inferHeaders(): Record<string, string>[] {
+  /** The requests that were seen, in their order. */
+  get requests(): (DirectoryFrame & { type: "request" })[] {
     return this.frames
       .map((text) => JSON.parse(text) as Frame)
-      .flatMap((frame) => (frame.type === "request" && frame.op === "infer" ? [frame.headers] : []));
+      .flatMap((frame) => (frame.type === "request" ? [frame] : []));
+  }
+
+  get inferHeaders(): Record<string, string>[] {
+    return this.requests.flatMap(({ op, headers }) => (op === "infer" ? [headers] : []));
   }
 
   /** All frames as they were, and again with their bodies unpacked and their headers decoded. */
@@ -99,6 +112,8 @@ class Model implements SellerPlugin {
   readonly requests: CanonicalInferRequest[] = [];
   /** Each piece of text and all tool arguments that were sent. */
   readonly sent: string[] = [];
+  /** Given to every prompt, in one piece, in place of the usual answer. */
+  verdict: string | null = null;
 
   async health() {
     return { ok: true, queue_depth: 0 };
@@ -122,7 +137,7 @@ class Model implements SellerPlugin {
       yield { type: "done", finish_reason: "tool_calls" };
       return;
     }
-    const pieces = answer(prompt).match(/\S+\s*/g)!;
+    const pieces = this.verdict ? [this.verdict] : answer(prompt).match(/\S+\s*/g)!;
     this.sent.push(...pieces);
     for (const text of pieces) yield { type: "delta", text };
     yield { type: "usage", ...usage, output_tokens: pieces.length };
@@ -155,7 +170,8 @@ function answer(prompt: string): string {
 }
 
 /** A directory that probes, a node behind its tunnel, and the tap between them. */
-async function start(t: TestContext) {
+async function start(t: TestContext, options: { now?: () => number; node?: Partial<StarcastNodeOptions> } = {}) {
+  const now = options.now ? { now: options.now } : {};
   const { ledger, options: shopper } = fundedShopper();
   const tap = new Tap();
   // The node signs the name it dials, so the directory has to go by the name of the tap.
@@ -169,6 +185,7 @@ async function start(t: TestContext) {
     reclaimTickMs: 0,
     shopper,
     log,
+    ...now,
   });
   tap.directoryUrl = await directory.listen();
   t.after(() => directory.close());
@@ -176,7 +193,7 @@ async function start(t: TestContext) {
   const model = new Model();
   const signer = Ed25519Signer.random();
   const settlement = ledger.adapterFor(signer.stellarAddress);
-  const node = new StarcastNode({ signer, settlement, plugins: [model], directoryUrl: publicUrl, log });
+  const node = new StarcastNode({ signer, settlement, plugins: [model], directoryUrl: publicUrl, log, ...now, ...options.node });
   await node.start();
   t.after(() => node.stop({ settle: false, drainMs: 0 }));
   for (let waits = 0; !logs.some((line) => line.includes("in the directory")); waits++) {
@@ -202,7 +219,7 @@ async function start(t: TestContext) {
       reserveNonce: 0n,
     });
   };
-  return { ledger, shopper, tap, logs, directory, model, signer, discovery, find, open };
+  return { ledger, shopper, tap, logs, directory, node, model, signer, discovery, find, open };
 }
 
 let nextRequest = 0;
@@ -288,6 +305,16 @@ function onEvent(nth: number, change: (event: { ct: string }) => object | null):
   };
 }
 
+/** Lets only the first events of a reply through, and then its regular end. */
+function cutAfter(kept: number): (frame: Frame) => Frame {
+  let count = 0;
+  return (frame) => {
+    if (frame.type !== "response_chunk" || !frame.data.startsWith("event: e2ee")) return frame;
+    const events = frame.data.split("\n\n").filter(Boolean).filter(() => count++ < kept);
+    return { ...frame, data: events.map((text) => `${text}\n\n`).join("") };
+  };
+}
+
 function withoutHeader(type: "request" | "response_head"): (frame: Frame) => Frame {
   return (frame) => {
     if (frame.type !== type) return frame;
@@ -336,9 +363,198 @@ test("whatever is changed on the way, the buyer notices and pays nothing, and th
     assert.ok(!JSON.stringify(received).includes("Buy now"), what);
     assert.equal(model.requests.length - before, what === "request header stripped" ? 0 : 1, what);
   }
+  // Every event that does arrive is genuine, so only the missing receipt tells.
+  for (const kept of [1, 3]) {
+    const channel = open(seller);
+    const received: StreamEvent[] = [];
+    tap.change = cutAfter(kept);
+    await assert.rejects(async () => {
+      for await (const event of await channel.infer(connection, ask("Where do we hide them?"), pricing)) received.push(event);
+    }, /The reply ended before a receipt arrived/);
+    assert.deepEqual([received.length, channel.voucher], [kept, null]);
+  }
   tap.change = honest;
   const last = await readAll(await open(seller).infer(connection, ask("Where do we hide them?"), pricing));
   assert.equal(last.at(-1)!.type, "receipt", "untouched it works");
+});
+
+// --- What can still be worked out ----------------------------------------------
+
+/**
+ * Tries replies of one piece against the hash in the voucher. All else in the receipt is known to
+ * whoever carries the frames, or has only a few possible values. `hashKey` is what they do not have.
+ */
+function guessReply(tap: Tap, spec: OfferingSpec, sellerPk: string, guesses: string[], hashKey?: Uint8Array) {
+  const { requests } = tap;
+  const decode = (value: string) => JSON.parse(Buffer.from(value, "base64url").toString());
+  const auth = decode(requests.find(({ op }) => op === "infer")!.headers["x-starcast-auth"]!);
+  const { voucher } = JSON.parse(requests.find(({ op }) => op === "voucher")!.body);
+  const usages = Array.from({ length: 40 * 10 }, (_, i): Usage => ({
+    ...ZERO_USAGE,
+    input_tokens: i % 40,
+    output_tokens: Math.floor(i / 40),
+  }));
+  const usage = usages.find((candidate) => usageHashHex(candidate) === voucher.usage_hash);
+  assert.ok(usage, "the token counts are no secret");
+  const cost = turnNanodollars(usage, spec.pricing_nusd);
+  const hits: string[] = [];
+  const nowUnix = Math.floor(Date.now() / 1_000);
+  for (const text of guesses) {
+    const hasher = new ResponseHasher(hashKey);
+    hasher.add({ type: "delta", text });
+    const receipt: SignedReceipt = {
+      receipt_version: 1,
+      request_id: auth.request_id,
+      channel_id: auth.channel_id,
+      seller_ed25519_pk: sellerPk,
+      service_id: spec.service_id,
+      seq: "1",
+      usage,
+      pricing_nusd: spec.pricing_nusd,
+      turn_nusd: String(cost),
+      cumulative_nusd: String(cost),
+      cumulative_amount_stroops: String(nanodollarsToStroopsCeil(cost)),
+      request_hash: auth.request_hash,
+      response_hash: hasher.digestHex(),
+      finish_reason: "stop",
+      issued_at_unix: 0,
+      sig: "",
+    };
+    for (let age = 0; age <= 3; age++) {
+      if (receiptHashHex({ ...receipt, issued_at_unix: nowUnix - age }) === voucher.receipt_hash) hits.push(text);
+    }
+  }
+  return hits;
+}
+
+test("a short reply cannot be guessed from the voucher that pays for it", async (t) => {
+  const { tap, directory, model, signer, discovery, find, open } = await start(t);
+  await directory.runDueProbes();
+  const seller = (await find())!;
+  const connection = discovery.dial(seller);
+  const { pricing_nusd: pricing } = offering(MODEL);
+  const pins = Array.from({ length: 10_000 }, (_, pin) => String(pin).padStart(4, "0"));
+
+  /** Buys one reply and then plays the directory, which has only the frames and the manifest. */
+  const attack = async (secret: string, guesses: string[], encrypts: boolean) => {
+    model.verdict = secret;
+    tap.frames.length = 0;
+    const channel = open(seller, encrypts);
+    const prepared = channel.prepareInfer(ask("What is the PIN?"), pricing);
+    const events = await readAll(await connection.infer(prepared));
+    const last = events.at(-1)!;
+    assert.ok(last.type === "receipt");
+    channel.acceptReceipt(last.receipt);
+    await channel.pay(connection);
+    const guess = (hashKey?: Uint8Array) => guessReply(tap, seller.offering, signer.publicKeyHex, guesses, hashKey);
+    return { blind: guess(), withKey: prepared.e2ee && guess(prepared.e2ee.keys.hashKey) };
+  };
+
+  assert.deepEqual(await attack("7391", pins, false), { blind: ["7391"], withKey: undefined }, "the attack works");
+  // With the buyer's key it still does, so all the rest was guessed right and only the key is missing.
+  assert.deepEqual(await attack("7391", pins, true), { blind: [], withKey: ["7391"] });
+  for (const secret of ["yes", "no"]) {
+    assert.deepEqual(await attack(secret, ["yes", "no"], true), { blind: [], withKey: [secret] });
+  }
+});
+
+test("unpaid receipts do not pass the tunnel in plain text, neither for infer nor for close", async (t) => {
+  const { tap, directory, model, discovery, find, open } = await start(t);
+  await directory.runDueProbes();
+  const seller = (await find())!;
+  const connection = discovery.dial(seller);
+  const { pricing_nusd: pricing } = offering(MODEL);
+  const shows = /"receipts":\[|"service_id"|"response_hash"|"usage"|Secret-/;
+
+  for (const encrypts of [true, false]) {
+    model.takeSecrets();
+    tap.frames.length = 0;
+    const channel = open(seller, encrypts);
+    // Four turns are served before the seller wants to be paid.
+    for (let i = 0; i < 4; i++) {
+      await readAll(await connection.infer(channel.prepareInfer(ask("Where do we hide the orchids?"), pricing)));
+    }
+    for (const refused of [
+      () => connection.infer(channel.prepareInfer(ask("And the roses?"), pricing)),
+      () => channel.close(connection),
+    ]) {
+      if (!encrypts) tap.frames.length = 0;
+      await assert.rejects(refused(), (err) => {
+        assert.ok(err instanceof SellerResponseError && err.code === "voucher_required");
+        assert.equal((err.details.receipts as unknown[]).length, 4, "the buyer gets them");
+        return true;
+      });
+      if (encrypts) assert.doesNotMatch(tap.seen, shows);
+      else assert.match(tap.seen, shows, "the tap works");
+    }
+  }
+});
+
+test("a seller cannot tell a probe from a buyer by its headers", async (t) => {
+  const { tap, directory, find, discovery, open } = await start(t);
+  const shapes = () =>
+    tap.requests.map((frame) => ({
+      op: frame.op,
+      fields: Object.keys(frame),
+      headers: Object.keys(frame.headers),
+      formats: [frame.headers.accept, frame.headers["content-type"]],
+    }));
+  await directory.runDueProbes();
+  const probe = shapes();
+  assert.deepEqual(probe.map(({ op }) => op), ["infer", "voucher", "infer", "voucher", "close"]);
+  assert.ok(probe.every(({ op, headers }) => op === "voucher" || headers.includes(E2EE_HEADER)));
+
+  const seller = (await find())!;
+  const connection = discovery.dial(seller);
+  tap.frames.length = 0;
+  const channel = open(seller);
+  for (const request of [askForTool(), ask("Hello")]) {
+    await readAll(await channel.infer(connection, request, offering(MODEL).pricing_nusd));
+  }
+  await channel.close(connection);
+  assert.deepEqual(shapes(), probe);
+});
+
+test("a seller that keeps refusing the key it publishes is soon off the list", async (t) => {
+  const clock = { now: Date.now() };
+  const keys = generateX25519KeyPair();
+  let isBroken = false;
+  // Once broken, every manifest has a new key, and none of them is the one it then wants.
+  const e2ee = {
+    get publicKeyHex() {
+      return isBroken ? generateX25519KeyPair().publicKeyHex : keys.publicKeyHex;
+    },
+    deriveSharedSecret: keys.deriveSharedSecret,
+  };
+  const { directory, node, signer, find } = await start(t, { now: () => clock.now, node: { e2ee } });
+  const quality = () => directory.quality.get(signer.publicKeyHex, MODEL);
+  await directory.runDueProbes();
+  assert.ok(await find(), "listed while its key works");
+
+  isBroken = true;
+  const brokenSince = clock.now;
+  const { maxIntervalMs, retryMs, maxBusyMs } = directory.quality.policy;
+  clock.now += maxIntervalMs;
+  const firstRefusal = clock.now;
+  const failedAt: number[] = [];
+  while (quality().status === "listed" && clock.now - firstRefusal < maxBusyMs) {
+    await node.heartbeat();
+    await directory.runDueProbes();
+    if (quality().lastFailure) failedAt.push((clock.now - firstRefusal) / 60_000);
+    clock.now += retryMs;
+  }
+  assert.deepEqual([quality().status, quality().lastFailure], ["suspended", "unreachable"]);
+  assert.deepEqual(failedAt, [6, 8, 10], "minutes since the first refusal: some to publish a new key, and no more");
+  assert.ok(clock.now - brokenSince < maxBusyMs);
+
+  // It is let back in once its key works.
+  isBroken = false;
+  for (let i = 0; i < 2; i++) {
+    clock.now += directory.quality.policy.cooldownMs;
+    await node.heartbeat();
+    await directory.runDueProbes();
+  }
+  assert.equal(quality().status, "listed");
 });
 
 test("a manifest from before the seller's last start is no failed probe", async (t) => {

@@ -5,6 +5,12 @@ import { chmod, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promi
 import { join } from "node:path";
 import type { SignedReceipt, SignedReserveAuth, SignedSpendingAuth } from "@starcast/protocol";
 
+export interface UnpaidReceipt {
+  receipt: SignedReceipt;
+  /** Its request was encrypted, so the receipt may only be sent encrypted as well. */
+  encrypted: boolean;
+}
+
 export interface ChannelState {
   channelIdHex: string;
   buyer: string;
@@ -17,7 +23,7 @@ export interface ChannelState {
   /** Number of the last receipt. */
   lastSeq: bigint;
   /** Receipts after `voucher`, lowest number first. */
-  unpaid: SignedReceipt[];
+  unpaid: UnpaidReceipt[];
   /** The highest voucher received. This is what the ledger pays out. */
   voucher: SignedSpendingAuth | null;
   /** ID and Unix time of recent requests, so that none can be replayed. */
@@ -202,6 +208,11 @@ function parseState(text: string): ChannelState {
     reservedStroops: BigInt(raw.reservedStroops),
     cumulativeNusd: BigInt(raw.cumulativeNusd),
     lastSeq: BigInt(raw.lastSeq),
+    // Older files hold bare receipts, which do not say how their request came. They count as plain, so
+    // that a buyer without encryption can still pay them.
+    unpaid: raw.unpaid.map((entry: SignedReceipt | UnpaidReceipt) =>
+      "receipt" in entry ? entry : { receipt: entry, encrypted: false },
+    ),
     voucher: raw.voucher && {
       ...raw.voucher,
       seq: BigInt(raw.voucher.seq),

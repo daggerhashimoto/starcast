@@ -1,4 +1,4 @@
-import type { ErrorBody } from "@starcast/protocol";
+import { type E2eeTurn, type ErrorBody, encryptErrorDetails } from "@starcast/protocol";
 
 /** Status of each error a buyer can get from a seller. */
 const STATUS = {
@@ -26,6 +26,37 @@ const STATUS = {
 } as const;
 
 export type SellerErrorCode = keyof typeof STATUS;
+
+/**
+ * What an error says in plain text about an encrypted request: no more than its code does, so that no
+ * model, price, limit or reserve gets out with it.
+ */
+const PUBLIC_MESSAGE: Record<SellerErrorCode, string> = {
+  invalid_request: "The request is not valid",
+  invalid_auth: "The request is not signed correctly",
+  reserve_required: "Send a signed reserve to open this channel",
+  reserve_rejected: "The reserve was refused",
+  voucher_required: "Pay the last receipts first",
+  voucher_rejected: "The voucher was refused",
+  top_up_required: "The reserve does not cover this request",
+  top_up_rejected: "The top-up was refused",
+  wrong_domain: "The payment is for another network or contract",
+  unknown_service: "This seller does not serve this model",
+  unknown_channel: "This seller has no such channel",
+  price_changed: "The buyer agreed to other prices than the current ones",
+  duplicate_request: "This request_id was already used in this channel",
+  encryption_key_rotated: "The seller rotated its encryption key; refresh the manifest and retry",
+  channel_closed: "This channel is closed; open a new one",
+  turns_in_flight: "Requests are still running in this channel",
+  overloaded: "The seller is busy; try again soon",
+  too_many_channels: "This seller has no room for another channel; try again later",
+  too_many_cancellations: "Too many replies in a row were cancelled; try again later",
+  internal_error: "The seller hit an internal error",
+  settlement_unavailable: "The ledger did not confirm in time; try again",
+};
+
+/** Encrypted details are padded to this, so that their size does not tell prices or models apart. */
+const DETAILS_PAD_BLOCK = 2_048;
 
 /** The same request may work later without any change, or with the key of the seller's new manifest. */
 const RETRYABLE: readonly SellerErrorCode[] = [
@@ -60,8 +91,14 @@ export class SellerError extends Error {
     return this.status === 429 ? { "retry-after": String(this.retryAfterSec) } : {};
   }
 
-  toBody(): ErrorBody {
+  /** With the keys of an encrypted request, all but the code is for its buyer only. */
+  toBody(e2ee?: E2eeTurn): ErrorBody {
     const { code, message, details } = this;
-    return { error: { code, message, retryable: RETRYABLE.includes(code), ...details } };
+    const retryable = RETRYABLE.includes(code);
+    if (!e2ee) return { error: { code, message, retryable, ...details } };
+    const { keys, context } = e2ee;
+    const all = { ...details, message };
+    const sealed = encryptErrorDetails(keys.errKey, context, code, all, undefined, DETAILS_PAD_BLOCK);
+    return { error: { code, message: PUBLIC_MESSAGE[code], retryable, e2ee: sealed } };
   }
 }
