@@ -41,6 +41,9 @@ export const MAX_U32 = 0xffff_ffff;
 export const MAX_U64 = (1n << 64n) - 1n;
 export const MAX_I128 = (1n << 127n) - 1n;
 
+/** Largest request body that a seller or a directory reads. */
+export const MAX_BODY_BYTES = 16 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Readers for untrusted JSON
 // ---------------------------------------------------------------------------

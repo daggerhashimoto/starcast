@@ -146,6 +146,7 @@ const BOOLEAN_FLAGS = new Set([
   "exit-if-unreachable",
   "force",
   "allow-local-sellers",
+  "require-e2ee",
   "no-approve-module",
   "no-color",
   "version",
