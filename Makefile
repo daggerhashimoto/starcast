@@ -8,9 +8,11 @@ COLAB_GPU ?= L4
 COLAB_SESSION ?= qwen30b
 E2E_PHASES ?= all
 E2E_TIER_B ?= auto
+# In dependency order: each package links to the built files of the ones before it.
+V2_PACKAGES := starcast-protocol starcast-directory starcast-node starcast-points
 
-.PHONY: test build-wasm audit-wasm check-typecheck check-cli check-web check-ml check-scripts check-all \
-        deploy-testnet colab-up colab-reload colab-stop e2e-live
+.PHONY: test build-wasm audit-wasm check-contracts check-typecheck check-cli check-web check-ml check-scripts \
+        check-packages check-v2-scripts check-all deploy-testnet colab-up colab-reload colab-stop e2e-live
 
 test:
 	cargo test -- --nocapture
@@ -22,7 +24,13 @@ audit-wasm: build-wasm
 	python3 scripts/audit_wasm_no_floats.py \
 		$(WASM_DIR)/mpp_stream_channel.wasm \
 		$(WASM_DIR)/opml_judge.wasm \
-		$(WASM_DIR)/mpp_vault.wasm
+		$(WASM_DIR)/mpp_vault.wasm \
+		$(WASM_DIR)/starcast_deposits.wasm \
+		$(WASM_DIR)/starcast_channels.wasm
+
+# `test` skips the tests of the compiled v2 contracts when they are not built. Here they must run.
+check-contracts: audit-wasm
+	STARCAST_REQUIRE_WASM=1 cargo test -- --nocapture
 
 check-typecheck:
 	cd cli && npm run typecheck
@@ -42,7 +50,21 @@ check-scripts:
 	node --check scripts/soroban_multiauth.mjs
 	cd ml && uv run --frozen python ../scripts/test_live_scripts.py
 
-check-all: test audit-wasm check-cli check-ml check-scripts check-web
+# `npm ci` builds a package too, through its `prepare` script.
+check-packages:
+	@set -e; for name in $(V2_PACKAGES); do \
+		if [ ! -d "packages/$$name" ]; then echo "[packages] $$name is not here yet, skipped"; continue; fi; \
+		echo "[packages] $$name"; \
+		if [ -d "packages/$$name/node_modules" ]; then (cd "packages/$$name" && npm run build); \
+		else (cd "packages/$$name" && npm ci --no-audit --no-fund); fi; \
+		(cd "packages/$$name" && npm run typecheck && npm test); \
+	done
+
+check-v2-scripts:
+	python3 -m py_compile scripts/deploy_testnet_v2.py scripts/colab_v2_node.py
+	python3 -m unittest scripts/test_v2_scripts.py
+
+check-all: check-contracts check-packages check-cli check-ml check-scripts check-v2-scripts check-web
 
 # Replicable Live GPU + Stellar Testnet E2E Workflow
 deploy-testnet: audit-wasm
