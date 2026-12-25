@@ -1,0 +1,38 @@
+{
+  "name": "@starcast/points",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Weekly loyalty points for Starcast sellers and buyers, from protocol fees paid on-chain, with an anti-wash-trade audit and a read-only leaderboard API",
+  "type": "module",
+  "bin": {
+    "starcast-points": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/.test"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test 'dist/.test/test/*.test.js'",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "17.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "~5.8.3"
+  }
+}
