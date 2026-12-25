@@ -24,9 +24,9 @@ import {
   parseChatRequest,
   parseResponsesRequest,
 } from "./v2_codecs.js";
-import { MAX_BODY_BYTES, type FinishReason, type SellerCandidate } from "./v2_protocol.js";
+import type { FinishReason, SellerCandidate } from "./v2_protocol.js";
 import { ROUTE_MODES, RouteError, type RouteMode, type V2Router, promptBytes } from "./v2_router.js";
-import { type Usage, ValidationError, readOneOf } from "./v2_wire.js";
+import { MAX_BODY_BYTES, type Usage, ValidationError, readOneOf } from "./v2_wire.js";
 
 export const DEFAULT_V2_PORT = 8377;
 const KEEP_ALIVE_MS = 15_000;

@@ -12,11 +12,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatUsdc } from "./config.js";
 import { resolveStateRootDir, writeJsonAtomicStrict } from "./pending_open_store.js";
+import { E2EE_HEADER, encryptTurn } from "./v2_e2ee.js";
 import {
   AUTH_HEADER,
   type CanonicalInferRequest,
   type CloseAck,
   type DeltaEvent,
+  type InferCall,
   RESERVE_HEADER,
   SellerConnection,
   SellerResponseError,
@@ -155,7 +157,9 @@ function suspicionsAbout(usage: Usage, bodyBytes: number, delivered?: DeliveredB
 /** A request that was sent and not yet billed. It holds no part of the prompt. */
 interface TurnState {
   request_id: string;
+  /** Of the body as it was sent, so of the ciphertext if it was encrypted. */
   request_hash: string;
+  /** Of the body before it was encrypted, which is what tokens are counted by. */
   body_bytes: number;
   service_id: string;
   max_output_tokens: number;
@@ -348,14 +352,31 @@ export class BuyerChannel {
     if (this.#slots > 0) await new Promise<void>((resolve) => this.#whenIdle.push(resolve));
   }
 
-  /** Signs one request. The turn is saved first, so that its bill is known after a crash. */
+  /**
+   * Signs one request. The turn is saved first, so that its bill is known after a crash.
+   *
+   * `sellerEncryptionX25519PkHex` encrypts the request and its reply. It comes from the seller's
+   * current manifest each time and is not part of the channel, because sellers change it whenever
+   * they restart. Left out, the request goes out as plaintext.
+   */
   prepare(
     request: CanonicalInferRequest,
     pricing: PricingNusd,
     topUp: SignedTopUpAuth | null,
-  ): { headers: Record<string, string>; body: string } {
-    const body = JSON.stringify(request);
-    const bodyBytes = Buffer.byteLength(body);
+    sellerEncryptionX25519PkHex?: string,
+  ): InferCall {
+    const plaintextBody = JSON.stringify(request);
+    const bodyBytes = Buffer.byteLength(plaintextBody, "utf8");
+    // Comes first, because it throws if the seller's key is of no use, and then nothing is sent.
+    const encrypted =
+      sellerEncryptionX25519PkHex === undefined
+        ? null
+        : encryptTurn(plaintextBody, sellerEncryptionX25519PkHex, {
+            channelIdHex: this.id,
+            requestId: request.request_id,
+            sellerEd25519Pk: this.state.seller_id,
+          });
+    const body = encrypted?.wireBody ?? plaintextBody;
     const requestHash = hashHex(body);
     this.#running.set(
       request.request_id,
@@ -378,7 +399,9 @@ export class BuyerChannel {
     if (topUp) headers[TOP_UP_HEADER] = encodeHeaderJson(topUpAuthToJson(this.settlement.domain, topUp));
     const voucher = this.unpaidVoucher;
     if (voucher) headers[VOUCHER_HEADER] = encodeHeaderJson(voucher);
-    return { headers, body };
+    if (!encrypted) return { headers, body };
+    headers[E2EE_HEADER] = encodeHeaderJson(encrypted.header);
+    return { headers, body, e2ee: encrypted.decryptor };
   }
 
   markOpened(): void {

@@ -7,6 +7,13 @@
 import { createHash } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { StrKey } from "@stellar/stellar-sdk";
+import {
+  E2EE_HEADER,
+  E2EE_RESPONSE_VALUE,
+  E2eeError,
+  type E2eeResponseDecryptor,
+  readX25519PublicKey,
+} from "./v2_e2ee.js";
 import type { SettlementChain } from "./v2_settlement.js";
 import {
   type Ed25519Signer,
@@ -156,6 +163,11 @@ export interface OfferingManifest {
   /** For `direct`: the https base URL that serves `/v1/infer`. */
   endpoint_url: string | null;
   offerings: OfferingSpec[];
+  /**
+   * Encrypts requests to this seller. It changes whenever the seller restarts. Left out by sellers
+   * that only take plaintext.
+   */
+  encryption_x25519_pk?: string;
   issued_at_unix: number;
   ttl_sec: number;
 }
@@ -277,6 +289,7 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
   if (new Set(offerings.map((o) => o.service_id)).size !== offerings.length) {
     throw new ValidationError("offerings must not repeat a service_id");
   }
+  const encryptionPk = optional(raw.encryption_x25519_pk, (v) => readX25519PublicKey(v, "encryption_x25519_pk"));
   return {
     manifest_version: MANIFEST_VERSION,
     seller_address: sellerAddress,
@@ -291,6 +304,7 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
         ? readBaseUrl(readString(raw.endpoint_url, "endpoint_url", 512), "endpoint_url", { allowLocal })
         : null,
     offerings,
+    ...(encryptionPk === undefined ? {} : { encryption_x25519_pk: encryptionPk }),
     issued_at_unix: readInteger(raw.issued_at_unix, "issued_at_unix"),
     ttl_sec: readInteger(raw.ttl_sec, "ttl_sec", MIN_MANIFEST_TTL_SEC, MAX_MANIFEST_TTL_SEC),
     sig: readHex(raw.sig, "sig", 64),
@@ -300,9 +314,6 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
 // ---------------------------------------------------------------------------
 // Inference request
 // ---------------------------------------------------------------------------
-
-/** Largest request body that a seller or a directory reads. */
-export const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 export type ContentBlock =
   | { type: "text"; text: string; cache_breakpoint?: true }
@@ -744,6 +755,8 @@ export interface SellerConnectionOptions {
 export interface InferCall {
   headers: Record<string, string>;
   body: string;
+  /** Set if the body is encrypted. The reply then has to be, too. */
+  e2ee?: E2eeResponseDecryptor;
   signal?: AbortSignal;
 }
 
@@ -780,7 +793,13 @@ export class SellerConnection {
     } finally {
       clearTimeout(accept);
     }
-    return this.#readEvents(response, timer);
+    if (call.e2ee && response.headers.get(E2EE_HEADER) !== E2EE_RESPONSE_VALUE) {
+      // Not a refusal: the seller may have taken the turn, and may bill it.
+      const error = new E2eeError("e2ee_downgraded", "The request was encrypted, but the reply is not");
+      timer.abort(error);
+      throw error;
+    }
+    return this.#readEvents(response, timer, call.e2ee);
   }
 
   async sendVoucher(body: { voucher?: SpendingAuthJson; topup?: TopUpAuthJson }): Promise<VoucherAck> {
@@ -812,7 +831,11 @@ export class SellerConnection {
     });
   }
 
-  async *#readEvents(response: Response, timer: AbortController): AsyncGenerator<StreamEvent> {
+  async *#readEvents(
+    response: Response,
+    timer: AbortController,
+    e2ee: E2eeResponseDecryptor | undefined,
+  ): AsyncGenerator<StreamEvent> {
     if (!response.body) return;
     const arm = () =>
       setTimeout(() => timer.abort(new Error("The seller stopped sending")), this.#idleTimeoutMs);
@@ -822,7 +845,8 @@ export class SellerConnection {
         if (data.trim() === "") continue;
         // Off while the event is used: a client that reads slowly is not the seller's silence.
         clearTimeout(idle);
-        yield readStreamEvent(JSON.parse(data));
+        const value: unknown = JSON.parse(data);
+        yield readStreamEvent(e2ee ? e2ee.decrypt(value) : value);
         idle = arm();
       }
     } finally {

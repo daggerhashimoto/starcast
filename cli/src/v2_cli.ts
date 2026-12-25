@@ -49,6 +49,7 @@ const PROXY_FLAGS = [
   "reserve-usdc",
   "max-reserve-usdc",
   "allow-local-sellers",
+  "require-e2ee",
   "host",
   "port",
   "api-key",
@@ -88,6 +89,9 @@ export const V2_HELP = `  starcast v2-vault deposit <usdc>          Add to the d
                               or reading them from it; also --max-price-output
   --reserve-usdc <usdc>       Reserved for a seller at a time (default: ${formatUsdc(DEFAULT_RESERVE_STROOPS)})
   --max-reserve-usdc <usdc>   Most reserved for one seller (default: ${formatUsdc(DEFAULT_MAX_RESERVE_STROOPS)})
+  --require-e2ee              Use only sellers that take end-to-end encrypted requests. Without it,
+                              requests are encrypted for each seller that supports it, and the
+                              directory can read those to the others
   --allow-local-sellers       Accept sellers on local addresses (development only)
   Also --host, --port, --api-key, --cors-origin, --wallet, --rpc-url and --token-contract as above`;
 
@@ -101,6 +105,13 @@ function checkFlags(flags: Flags, known: string[], command: string): void {
 function text(flags: Flags, name: string, env?: string): string | undefined {
   const value = flags.get(name);
   return (typeof value === "string" ? value.trim() : "") || (env && process.env[env]?.trim()) || undefined;
+}
+
+/** Written as `--name`, `--name=true` or `--name=false`. Anything else is an error, not "off". */
+function isOn(flags: Flags, name: string): boolean {
+  const value = flags.get(name) ?? false;
+  if (typeof value === "boolean") return value;
+  return readOneOf(value, `--${name}`, ["true", "false"]) === "true";
 }
 
 function amount(raw: string, label: string): bigint {
@@ -223,6 +234,7 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
   const directoryUrl = readBaseUrl(directory, "--directory", { allowLocal: true });
   const mode = readOneOf(text(flags, "mode") ?? "balanced", "--mode", ROUTE_MODES);
   const secretMode = readOneOf(text(flags, "secrets") ?? "mask", "--secrets", SECRET_MODES);
+  const requireE2ee = isOn(flags, "require-e2ee");
   const defaultModel = text(flags, "model");
   const maxPriceInput = text(flags, "max-price-input");
   const maxPriceOutput = text(flags, "max-price-output");
@@ -247,6 +259,7 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
       channels,
       chain: settlement.chain,
       mode,
+      requireE2ee,
       log,
       ...(defaultModel ? { defaultModel } : {}),
       ...(maxPriceInput ? { maxPriceInputNusd: parsePrice(maxPriceInput, "--max-price-input") } : {}),
@@ -265,6 +278,9 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
     logAccount(await settlement.getBuyerAccount().catch(() => null), log);
     await logMissingApproval(settlement, log);
     log(`Routing:  ${mode}, sellers from ${directoryUrl}`);
+    log(
+      `E2EE:     ${requireE2ee ? "required (X25519+AES-256-GCM)" : "auto (X25519+AES-256-GCM when seller supports it)"}`,
+    );
     log(`Secrets:  ${secretMode}`);
     log(`OpenAI:   OPENAI_BASE_URL=${proxy.baseUrl}/v1`);
     log(`Claude:   ANTHROPIC_BASE_URL=${proxy.baseUrl} ANTHROPIC_AUTH_TOKEN=${http.apiKey ? "<your key>" : "local"} claude`);

@@ -6,6 +6,17 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { BuyerChannels, type BuyerChannelsOptions } from "../v2_channel.js";
 import {
+  E2EE_HEADER,
+  E2eeError,
+  type E2eeRequestHeader,
+  E2eeResponseEncryptor,
+  type X25519KeyPair,
+  decryptInferRequest,
+  deriveE2eeKeys,
+  deriveSharedSecret,
+  generateX25519KeyPair,
+} from "../v2_e2ee.js";
+import {
   type CanonicalInferRequest,
   type DeltaEvent,
   type FinishReason,
@@ -117,6 +128,9 @@ class Refusal extends Error {
   }
 }
 
+/** What a mock seller names in its refusals, and what no manifest holds. */
+export const UNSIGNED_KEY = generateX25519KeyPair();
+
 export const say = (...texts: string[]): DeltaEvent[] => texts.map((text) => ({ type: "delta", text }));
 
 export const REQUEST: RouteRequest = {
@@ -183,6 +197,8 @@ export interface SellerOptions {
   topUpTakes?: () => Promise<void>;
   /** Acknowledges each close, but never sends it to the ledger. */
   fakesClose?: boolean;
+  /** Signs an encryption key into its manifest and takes encrypted requests. */
+  e2ee?: boolean;
   /** Answers one request. `n` counts from 1. */
   script?: (request: CanonicalInferRequest, n: number) => Script;
 }
@@ -190,8 +206,11 @@ export interface SellerOptions {
 export class MockSeller {
   readonly signer = Ed25519Signer.random();
   readonly channels = new Map<string, SellerChannel>();
-  /** Bodies of all accepted requests. */
+  /** Bodies of all accepted requests, decrypted. */
   readonly requests: CanonicalInferRequest[] = [];
+  /** What came with each encrypted request, accepted or not. */
+  readonly e2eeHeaders: E2eeRequestHeader[] = [];
+  readonly receipts: SignedReceipt[] = [];
   /** Every call that came in, as "infer 200" or "voucher 402 voucher_rejected". */
   readonly calls: string[] = [];
   readonly topUps: bigint[] = [];
@@ -199,6 +218,8 @@ export class MockSeller {
   readonly reserves = new Map<string, SignedReserveAuth>();
   script: (request: CanonicalInferRequest, n: number) => Script;
   offering: OfferingSpec;
+  /** Null if the seller only takes plaintext. */
+  encryption: X25519KeyPair | null;
   url = "";
   close: () => Promise<void> = async () => {};
   readonly #ledger: InMemoryV2SettlementAdapter;
@@ -210,6 +231,7 @@ export class MockSeller {
   ) {
     this.#ledger = new InMemoryV2SettlementAdapter(ledger, this.signer);
     this.script = options.script ?? (() => ({ deltas: say("Hello", " there") }));
+    this.encryption = options.e2ee ? generateX25519KeyPair() : null;
     this.offering = {
       service_id: "qwen3-32b",
       aliases: ["qwen"],
@@ -251,6 +273,7 @@ export class MockSeller {
       tunnel_id: direct ? null : tunnelIdFor(this.id),
       endpoint_url: direct ? this.url : null,
       offerings: [this.offering],
+      ...(this.encryption ? { encryption_x25519_pk: this.encryption.publicKeyHex } : {}),
       issued_at_unix: Math.floor(Date.now() / 1000),
       ttl_sec: 300,
       ...changes,
@@ -343,13 +366,45 @@ export class MockSeller {
     }
   }
 
+  /** The body as the buyer wrote it, and what encrypts the reply if the buyer asked for that. */
+  #decrypt(body: string, header: (name: string) => unknown): { text: string; encryptor: E2eeResponseEncryptor | null } {
+    const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
+    if (!e2ee) return { text: body, encryptor: null };
+    this.e2eeHeaders.push(e2ee);
+    if (e2ee.v !== 1 || e2ee.seller_x25519_pk !== this.encryption?.publicKeyHex) {
+      // A key in here has no signature, so a buyer must not use it.
+      throw new Refusal(409, "encryption_key_rotated", {
+        encryption_x25519_pk: UNSIGNED_KEY.publicKeyHex,
+        seller_x25519_pk: UNSIGNED_KEY.publicKeyHex,
+      });
+    }
+    const auth = header("auth") as SignedRequestAuth;
+    const turn = { channelIdHex: auth.channel_id, requestId: auth.request_id, sellerEd25519Pk: this.id };
+    const { reqKey, resKey } = deriveE2eeKeys({
+      sharedSecret: deriveSharedSecret(this.encryption.privateKey, e2ee.buyer_x25519_pk),
+      buyerPkHex: e2ee.buyer_x25519_pk,
+      sellerPkHex: e2ee.seller_x25519_pk,
+      channelIdHex: auth.channel_id,
+      requestId: auth.request_id,
+    });
+    try {
+      return { text: decryptInferRequest(body, reqKey, turn), encryptor: new E2eeResponseEncryptor(resKey, turn) };
+    } catch (err) {
+      if (err instanceof E2eeError) throw new Refusal(400, "invalid_request");
+      throw err;
+    }
+  }
+
   async #infer(
     body: string,
     header: (name: string) => unknown,
     res: http.ServerResponse,
   ): Promise<void> {
     this.#inferCount += 1;
-    const request = JSON.parse(body) as CanonicalInferRequest;
+    const { text, encryptor } = this.#decrypt(body, header);
+    const request = JSON.parse(text) as CanonicalInferRequest;
+    // What a directory that takes the header away leaves is no request.
+    if (!Array.isArray(request.messages)) throw new Refusal(400, "invalid_request");
     const offered = header("reserve");
     if (offered) {
       const reserve = reserveAuthFromJson(this.#ledger.domain, offered);
@@ -361,7 +416,7 @@ export class MockSeller {
     }
     const auth = header("auth") as SignedRequestAuth;
     const ceiling = nanodollarsToStroopsCeil(
-      turnCeilingNanodollars(Buffer.byteLength(body), request.max_output_tokens, this.offering.pricing_nusd),
+      turnCeilingNanodollars(Buffer.byteLength(text), request.max_output_tokens, this.offering.pricing_nusd),
     );
     let channel = this.channels.get(auth.channel_id);
     if (!channel) {
@@ -415,7 +470,7 @@ export class MockSeller {
     }
     channel.requestIds.add(request.request_id);
     this.requests.push(request);
-    await this.#stream(request, body, auth, channel, script, res);
+    await this.#stream(request, body, auth, channel, script, res, encryptor);
   }
 
   async #stream(
@@ -425,10 +480,12 @@ export class MockSeller {
     channel: SellerChannel,
     script: Script,
     res: http.ServerResponse,
+    encryptor: E2eeResponseEncryptor | null,
   ): Promise<void> {
-    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.writeHead(200, { "content-type": "text/event-stream", ...(encryptor ? { [E2EE_HEADER]: "1" } : {}) });
     res.flushHeaders();
-    const send = async (event: { type: string }) => {
+    const send = async (plain: { type: string }) => {
+      const event = encryptor?.encrypt(plain) ?? plain;
       const bytes = Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       const size = script.chunkBytes ?? bytes.length;
       for (let at = 0; at < bytes.length; at += size) {
@@ -511,6 +568,7 @@ export class MockSeller {
     const signed = signReceipt(this.signer, script.bill ? script.bill(receipt) : receipt);
     channel.cumulativeNusd = total;
     channel.receipts.push(signed);
+    this.receipts.push(signed);
     return signed;
   }
 
@@ -563,8 +621,20 @@ function reply(res: http.ServerResponse, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
+/** One request that went through a directory, as the directory saw it. */
+export interface Tapped {
+  op: string;
+  request: { headers: http.IncomingHttpHeaders; body: string };
+  response: { status: number; headers: http.IncomingHttpHeaders; body: string };
+}
+
 /** A directory that lists sellers and passes requests on to those behind a tunnel. */
 export class MockDirectory {
+  readonly tapped: Tapped[] = [];
+  /** Takes `x-starcast-e2ee` away on this way. */
+  strips: "request" | "response" | null = null;
+  /** Changes the events of a reply on their way to the buyer. */
+  meddle: ((events: Record<string, any>[]) => object[]) | null = null;
   readonly sellers: MockSeller[] = [];
   /** Changes an entry on its way to the buyer, as a dishonest directory would. */
   tamper: (entry: Record<string, unknown>) => Record<string, unknown> = (entry) => entry;
@@ -612,10 +682,31 @@ export class MockDirectory {
       res.end(JSON.stringify({ error: { code: "seller_not_found", message: "No such seller", retryable: false } }));
       return;
     }
-    const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers: req.headers }, (from) => {
-      res.writeHead(from.statusCode!, from.headers);
+    const without = (headers: http.IncomingHttpHeaders, way: "request" | "response") => {
+      const { [E2EE_HEADER]: _taken, ...rest } = headers;
+      return this.strips === way ? rest : headers;
+    };
+    const tap: Tapped = {
+      op,
+      request: { headers: req.headers, body: "" },
+      response: { status: 0, headers: {}, body: "" },
+    };
+    this.tapped.push(tap);
+    req.on("data", (chunk: Buffer) => (tap.request.body += chunk.toString("latin1")));
+    const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers: without(req.headers, "request") }, (from) => {
+      Object.assign(tap.response, { status: from.statusCode!, headers: from.headers });
+      from.on("data", (chunk: Buffer) => (tap.response.body += chunk.toString("latin1")));
       from.on("error", () => res.destroy());
-      from.pipe(res);
+      res.writeHead(from.statusCode!, without(from.headers, "response"));
+      const { meddle } = this;
+      if (!meddle || !from.headers["content-type"]?.startsWith("text/event-stream")) {
+        from.pipe(res);
+        return;
+      }
+      from.on("end", () => {
+        const events = [...tap.response.body.matchAll(/^data: (.*)$/gm)].map(([, data]) => JSON.parse(data));
+        res.end(meddle(events).map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      });
     });
     passed.on("error", () => {
       if (res.headersSent) {
