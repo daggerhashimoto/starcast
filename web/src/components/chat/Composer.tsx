@@ -242,7 +242,7 @@ export function Composer({
     <span className="is-cost">
       At most{" "}
       <b>
-        {chat.money.amount(most)} {chat.money.unit}
+        {chat.money.meter(most)} {chat.money.unit}
       </b>
       <span> for this reply</span>
     </span>
