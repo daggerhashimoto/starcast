@@ -18,7 +18,7 @@ import {
 } from "./v2_channel.js";
 import { SellerConnection, readBaseUrl } from "./v2_protocol.js";
 import { type RunningV2Proxy, parsePrice, startV2Proxy } from "./v2_proxy.js";
-import { DirectoryDiscoveryAdapter, ROUTE_MODES, V2Router } from "./v2_router.js";
+import { DirectoryDiscoveryAdapter, ROUTE_MODES, V2Router, findEncryptionKey } from "./v2_router.js";
 import {
   type BuyerAccount,
   SorobanV2SettlementAdapter,
@@ -56,9 +56,13 @@ const PROXY_FLAGS = [
   "cors-origin",
   "allow-origin",
 ];
-const VAULT_FLAGS = [...NETWORK_FLAGS, "amount", "channel", "force", "floor", "no-approve-module"];
+const VAULT_FLAGS = [...NETWORK_FLAGS, "amount", "channel", "force", "floor", "no-approve-module", "directory"];
 /** Options that only one command knows. With another one they would do nothing. */
-const VAULT_FLAG_OF: Record<string, string> = { floor: "bump-nonce", "no-approve-module": "deposit" };
+const VAULT_FLAG_OF: Record<string, string> = {
+  floor: "bump-nonce",
+  "no-approve-module": "deposit",
+  directory: "close",
+};
 /** How long a stopping proxy waits for replaced channels to settle. The next start tries again. */
 const SHUTDOWN_CLOSE_MS = 15_000;
 
@@ -80,7 +84,8 @@ export const V2_HELP = `  starcast v2-vault deposit <usdc>          Add to the d
   --deposits-contract <C...>  Also check that it uses this starcast-deposits contract
   --channel <id>              With close or finalize: only this channel
   --no-approve-module         With deposit: do not allow the channels contract anything
-  --directory <url>           Where to find sellers (or set STARCAST_DIRECTORY_URL)
+  --directory <url>           Where to find sellers (or set STARCAST_DIRECTORY_URL). With close: where
+                              to look up the keys that keep sellers' lists of unpaid receipts private
   --mode <mode>               cheapest, fastest, balanced or tee_only (default: balanced)
   --model <id>                Used when a client asks for a model that nobody sells
   --secrets <mode>            mask: swap API keys and other secrets for placeholders and put them
@@ -91,7 +96,10 @@ export const V2_HELP = `  starcast v2-vault deposit <usdc>          Add to the d
   --max-reserve-usdc <usdc>   Most reserved for one seller (default: ${formatUsdc(DEFAULT_MAX_RESERVE_STROOPS)})
   --require-e2ee              Use only sellers that take end-to-end encrypted requests. Without it,
                               requests are encrypted for each seller that supports it, and the
-                              directory can read those to the others
+                              directory can read those to the others. A request that was tried
+                              encrypted is not sent in the clear, nor is a repeat of it for 10
+                              minutes. Only this option also covers the next message of a chat, and
+                              a directory that hides the sellers that encrypt
   --allow-local-sellers       Accept sellers on local addresses (development only)
   Also --host, --port, --api-key, --cors-origin, --wallet, --rpc-url and --token-contract as above`;
 
@@ -118,6 +126,11 @@ function amount(raw: string, label: string): bigint {
   const units = usdcToUnits(raw);
   if (units <= 0n) throw new Error(`${label} must be above 0 USDC.`);
   return units;
+}
+
+function readDirectoryUrl(flags: Flags): string | undefined {
+  const url = text(flags, "directory", "STARCAST_DIRECTORY_URL");
+  return url && readBaseUrl(url, "--directory", { allowLocal: true });
 }
 
 function buildClient(flags: Flags): StarcastV2ContractClient {
@@ -183,14 +196,30 @@ async function withWallet<T>(
 /** Opens the saved channels for this process alone: two would sign different vouchers. */
 async function openChannels(
   settlement: SorobanV2SettlementAdapter,
-  options: { reserveStroops?: bigint; maxReserveStroops?: bigint; log: Log },
+  { directoryUrl, ...options }: {
+    /** For sellers that are not reached through a directory. */
+    directoryUrl?: string;
+    reserveStroops?: bigint;
+    maxReserveStroops?: bigint;
+    log: Log;
+  },
 ): Promise<{ channels: BuyerChannels; release: () => void }> {
   const key = `v2:${channelStoreKey(settlement)}`;
   const session = randomUUID();
   await claimLiveChannel(key, session, 0n, null, "The channel state of this wallet");
   const release = () => releaseLiveChannel(key, session);
   try {
-    const channels = new BuyerChannels({ settlement, store: new FileChannelStore(settlement), ...options });
+    const channels = new BuyerChannels({
+      settlement,
+      store: new FileChannelStore(settlement),
+      findEncryptionKey: async ({ sellerId, baseUrl }) => {
+        const route = `/v1/route/${sellerId}`;
+        const url = baseUrl.endsWith(route) ? baseUrl.slice(0, -route.length) : directoryUrl;
+        // Only a signed key is read here, so it does not matter where the manifest's own URL points.
+        return url && findEncryptionKey(new DirectoryDiscoveryAdapter(url, { allowLocalEndpoints: true }), sellerId);
+      },
+      ...options,
+    });
     await channels.load();
     return { channels, release };
   } catch (err) {
@@ -229,9 +258,8 @@ async function approveModule(settlement: SorobanV2SettlementAdapter, log: Log): 
 
 export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log): Promise<RunningV2Proxy> {
   checkFlags(flags, PROXY_FLAGS, "v2-proxy");
-  const directory = text(flags, "directory", "STARCAST_DIRECTORY_URL");
-  if (!directory) throw new Error("Pass --directory <url> or set STARCAST_DIRECTORY_URL.");
-  const directoryUrl = readBaseUrl(directory, "--directory", { allowLocal: true });
+  const directoryUrl = readDirectoryUrl(flags);
+  if (!directoryUrl) throw new Error("Pass --directory <url> or set STARCAST_DIRECTORY_URL.");
   const mode = readOneOf(text(flags, "mode") ?? "balanced", "--mode", ROUTE_MODES);
   const secretMode = readOneOf(text(flags, "secrets") ?? "mask", "--secrets", SECRET_MODES);
   const requireE2ee = isOn(flags, "require-e2ee");
@@ -250,7 +278,12 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
   const settlement = buildSettlement(flags, readWallet(flags), buildClient(flags));
   // Fails now, and not at the first request, if the contracts are not the ones this client pays in.
   await settlement.getConfig();
-  const { channels, release } = await openChannels(settlement, { reserveStroops, maxReserveStroops, log });
+  const { channels, release } = await openChannels(settlement, {
+    directoryUrl,
+    reserveStroops,
+    maxReserveStroops,
+    log,
+  });
   try {
     const router = new V2Router({
       discovery: new DirectoryDiscoveryAdapter(directoryUrl, {
@@ -455,8 +488,9 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
 
 async function closeChannels(flags: Flags, log: Log): Promise<number> {
   const wanted = text(flags, "channel");
+  const directoryUrl = readDirectoryUrl(flags);
   return withWallet(flags, log, async (settlement) => {
-    const { channels, release } = await openChannels(settlement, { log });
+    const { channels, release } = await openChannels(settlement, { log, ...(directoryUrl ? { directoryUrl } : {}) });
     try {
       // Loading has compared them with the ledger. What is not on it holds no reserve.
       const chosen = channels.all.filter(({ id, state }) => state.opened && (!wanted || id === wanted));

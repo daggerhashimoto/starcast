@@ -1,34 +1,52 @@
 /** `STARCAST_E2EE_V1`: the wire format, and whole turns past a directory that reads and meddles. */
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { after, test } from "node:test";
 import { MemoryChannelStore } from "../v2_channel.js";
 import {
+  E2EE_EVENT_PAD_BLOCK,
   E2EE_HEADER,
   E2eeError,
   type E2eeErrorCode,
   type E2eeRequestHeader,
   E2eeResponseDecryptor,
   E2eeResponseEncryptor,
+  MAX_E2EE_REQUEST_BYTES,
+  checkEncryptable,
+  decryptErrorDetails,
   decryptInferRequest,
   deriveE2eeKeys,
   deriveSharedSecret,
+  encryptErrorDetails,
   encryptInferRequest,
   encryptTurn,
   generateX25519KeyPair,
   x25519KeyPairFromPrivateHex,
 } from "../v2_e2ee.js";
 import {
+  type DeltaEvent,
+  ResponseHasher,
+  type SellerCall,
+  SellerConnection,
   type SignedOfferingManifest,
+  type SignedReceipt,
   type SignedRequestAuth,
   decodeHeaderJson,
+  pricingHashHex,
+  receiptHashHex,
   signManifest,
   verifyManifest,
 } from "../v2_protocol.js";
 import { type RunningV2Proxy, startV2Proxy } from "../v2_proxy.js";
-import type { RouteRequest, V2Router } from "../v2_router.js";
-import { MAX_BODY_BYTES, ValidationError } from "../v2_wire.js";
+import {
+  DirectoryDiscoveryAdapter,
+  RouteError,
+  type RouteRequest,
+  type V2Router,
+  findEncryptionKey,
+} from "../v2_router.js";
+import { MAX_BODY_BYTES, type SpendingAuthJson, ValidationError, canonicalHashHex, canonicalJson } from "../v2_wire.js";
 import {
   Market,
   type MockSeller,
@@ -85,14 +103,24 @@ const VECTOR = {
   sharedSecretHex: "9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056",
   reqKeyHex: "65ce1bc8a9b0272f809a570d2892556783b96c08cc45c846055d80f2094962d0",
   resKeyHex: "5f75abbc0b8fbd849bc1156b97f1e892ef08b695550b90135442bde9f6f353dc",
+  hashKeyHex: "2563429dbddc217ac44cb7a37f27bad2aa4d8659791977845a3e472d74156cad",
+  errKeyHex: "053ed4437e69c642527db98028ad7a84cd67bdaf0dec8b89682504a532087ee4",
   reqPlain:
     '{"request_id":"req_e2ee_vector_1","service_id":"Qwen/Qwen3-8B","messages":[{"role":"user","content":[{"type":"text","text":"secret prompt"}]}],"max_output_tokens":32}',
   reqCt:
     "2X1hbD08h2CeqhbRVuFP5zhWOYYTvudsxKDiRLox0ZxX9qkDW+wWt4mNHa0GG18WDvGT4Yl9eAZgfCJHdEFOWR2gXs8p185M5obIu/h/P0ZC4Mt5XN1g3sAuwZxDSBoQX6xmzKvatjdxAzj5B+uJmCnkTwO2fGoAwJ/wfL4HXQ1+Hf9J4E6PMSwzDE5H2j9sOMorooCDiKe5HhY0k806W52r/RcTYrRPfwW8/+nm9cvBnytSqtk=",
   res0Plain: '{"type":"delta","text":"secret reply"}',
-  res0Ct: "Cf/f2mbmMsTaUWUlGKJEDLVUYCeaBQ6i0MUyK+pUZwEIzWVzf8wajSiK/IINm2xEdNiNSZFq",
+  res0PaddedLen: 64,
+  res0Ct: "Cf/f2mbmMsTaUWUlGKJEDLVUYCeaBQ6i0MUyK+pUZwEIzWVzf8xU0Dx5wM87El1WYAU4vGm4qSvQiQ5uP2NXv2nvmuP5q66dE0mOKb2qwgk=",
   res1Plain: '{"type":"done","finish_reason":"stop"}',
-  res1Ct: "Lb1aKPDnEdyYbCHmeIr58gXP18kR+5wug2AET6kMBvefoZE7fS71CvfAW/MH0d7LFdO3KZH2",
+  res1PaddedLen: 64,
+  res1Ct: "Lb1aKPDnEdyYbCHmeIr58gXP18kR+5wug2AET6kMBvefoZE7fS7vpMAcLSpX12s4edZpbtgxfho5VS29+dFG9Noe/KrYJL3b2riB9pB+nJc=",
+  errCode: "voucher_required",
+  errNonceB64: "MzMzMzMzMzMzMzMz",
+  errPlain: '{"receipts":[{"seq":"1"}]}',
+  errCt: "IXV+/BTtFiGm7HO8KBQ/D5mO1RwUo4kriirdVqY7ujdS4V8PT3SZgl0e",
+  pricingCanonical: '{"cache_read":10,"cache_write":80,"input":80,"long_context_threshold":0,"output":240}',
+  keyedPricingHashHex: "e28a97719322666fac554ffb7261dffa62810ecbe99c0a57e52e3ea257864f17",
 };
 const TURN = {
   channelIdHex: VECTOR.channelIdHex,
@@ -106,6 +134,9 @@ const OTHER_TURNS = [
 ];
 const REQ_KEY = Buffer.from(VECTOR.reqKeyHex, "hex");
 const RES_KEY = Buffer.from(VECTOR.resKeyHex, "hex");
+const HASH_KEY = Buffer.from(VECTOR.hashKeyHex, "hex");
+const ERR_KEY = Buffer.from(VECTOR.errKeyHex, "hex");
+const ERR = { v: 1, nonce: VECTOR.errNonceB64, ct: VECTOR.errCt };
 const RES_0 = { type: "e2ee", seq: 0, ct: VECTOR.res0Ct };
 const RES_1 = { type: "e2ee", seq: 1, ct: VECTOR.res1Ct };
 
@@ -117,6 +148,8 @@ const respelled = (ct: string) => [
   ct.replaceAll("+", "-").replaceAll("/", "_"),
   `${ct}=`,
 ];
+/** Length of what is inside a ciphertext. */
+const plainBytes = (ct: string) => Buffer.from(ct, "base64").length - 16;
 /** Changes one bit of byte `at`, counted from the end if it is negative. */
 function flip(ct: string, at: number): string {
   const raw = Buffer.from(ct, "base64");
@@ -132,9 +165,11 @@ test("the vector of the specification matches bit for bit, in both directions", 
   const sharedSecret = deriveSharedSecret(buyer.privateKey, seller.publicKeyHex);
   assert.equal(sharedSecret.toString("hex"), VECTOR.sharedSecretHex);
   assert.deepEqual(deriveSharedSecret(seller.privateKey, buyer.publicKeyHex), sharedSecret);
-  const { reqKey, resKey } = deriveE2eeKeys({ sharedSecret, ...VECTOR });
+  const { reqKey, resKey, hashKey, errKey } = deriveE2eeKeys({ sharedSecret, ...VECTOR });
   assert.equal(reqKey.toString("hex"), VECTOR.reqKeyHex);
   assert.equal(resKey.toString("hex"), VECTOR.resKeyHex);
+  assert.equal(hashKey.toString("hex"), VECTOR.hashKeyHex);
+  assert.equal(errKey.toString("hex"), VECTOR.errKeyHex);
 
   const wireBody = encryptInferRequest(VECTOR.reqPlain, reqKey, TURN);
   assert.equal(wireBody, `{"v":1,"ct":"${VECTOR.reqCt}"}`);
@@ -146,6 +181,92 @@ test("the vector of the specification matches bit for bit, in both directions", 
   const decryptor = new E2eeResponseDecryptor(resKey, TURN);
   assert.equal(JSON.stringify(decryptor.decrypt(RES_0)), VECTOR.res0Plain);
   assert.equal(JSON.stringify(decryptor.decrypt(RES_1)), VECTOR.res1Plain);
+  assert.equal(plainBytes(VECTOR.res0Ct), VECTOR.res0PaddedLen);
+  assert.equal(plainBytes(VECTOR.res1Ct), VECTOR.res1PaddedLen);
+
+  const nonce = Buffer.from(VECTOR.errNonceB64, "base64");
+  assert.deepEqual(encryptErrorDetails(JSON.parse(VECTOR.errPlain), errKey, TURN, VECTOR.errCode, nonce), ERR);
+  assert.equal(JSON.stringify(decryptErrorDetails(ERR, errKey, TURN, VECTOR.errCode)), VECTOR.errPlain);
+
+  const pricing = JSON.parse(VECTOR.pricingCanonical);
+  assert.equal(canonicalJson(pricing), VECTOR.pricingCanonical);
+  assert.equal(pricingHashHex(pricing, hashKey), VECTOR.keyedPricingHashHex);
+  assert.equal(pricingHashHex(pricing), canonicalHashHex(pricing), "plaintext turns keep the plain hash");
+});
+
+test("the hash of a reply is keyed for encrypted turns, over the same bytes", () => {
+  const deltas: DeltaEvent[] = [...say("a", "é\n"), { type: "delta", reasoning: "b" }];
+  const bytes = deltas.map((delta) => `${canonicalJson(delta)}\n`).join("");
+  for (const [key, expected] of [
+    [undefined, createHash("sha256").update(bytes).digest("hex")],
+    [HASH_KEY, createHmac("sha256", HASH_KEY).update(bytes).digest("hex")],
+  ] as const) {
+    const hasher = new ResponseHasher(key);
+    for (const delta of deltas) hasher.add(delta);
+    assert.equal(hasher.digestHex(), expected);
+    // Asked for at the end of the reply and again for its receipt.
+    assert.equal(hasher.digestHex(), expected);
+    assert.throws(() => hasher.add(deltas[0]), "a delta after the end must not go unnoticed");
+  }
+});
+
+test("the length of an event only shows how many blocks it fills", () => {
+  const encryptor = new E2eeResponseEncryptor(RES_KEY, TURN);
+  const decryptor = new E2eeResponseDecryptor(RES_KEY, TURN);
+  const frame = JSON.stringify({ type: "delta", text: "" }).length;
+  const sizes: [text: string, blocks: number][] = [
+    ...["n", "yes", "7391", "maybe not", ""].map((text): [string, number] => [text, 1]),
+    ["x".repeat(E2EE_EVENT_PAD_BLOCK - frame), 1],
+    ["x".repeat(E2EE_EVENT_PAD_BLOCK - frame + 1), 2],
+    // Counted in bytes, of which this has three.
+    ["€".repeat(20), 2],
+  ];
+  for (const [text, blocks] of sizes) {
+    const event = { type: "delta", text };
+    const sealed = encryptor.encrypt(event);
+    assert.equal(plainBytes(sealed.ct), blocks * E2EE_EVENT_PAD_BLOCK, JSON.stringify(text));
+    assert.deepEqual(decryptor.decrypt(sealed), event);
+  }
+});
+
+test("the details of an error open only for their turn and their code", () => {
+  const open = (value: unknown, turn = TURN, code = VECTOR.errCode, key = ERR_KEY) =>
+    decryptErrorDetails(value, key, turn, code);
+  assert.deepEqual(open(ERR), { receipts: [{ seq: "1" }] });
+  const isBad = isE2eeError("e2ee_bad_message");
+  for (const turn of OTHER_TURNS) assert.throws(() => open(ERR, turn), isBad);
+  assert.throws(() => open(ERR, TURN, "top_up_required"), isBad, "under another code");
+  for (const key of [REQ_KEY, RES_KEY, HASH_KEY]) assert.throws(() => open(ERR, TURN, VECTOR.errCode, key), isBad);
+  for (const at of [0, -17, -16, -1]) assert.throws(() => open({ ...ERR, ct: flip(ERR.ct, at) }), isBad);
+  for (const ct of ["", null, 7, undefined, ...respelled(ERR.ct)]) assert.throws(() => open({ ...ERR, ct }), isBad);
+  const nonces = ["", null, 7, undefined, flip(ERR.nonce, 0), "MzMz", `${ERR.nonce}MzMz`, ` ${ERR.nonce}`];
+  for (const nonce of nonces) assert.throws(() => open({ ...ERR, nonce }), isBad, String(nonce));
+  for (const v of [0, 2, "1", undefined]) assert.throws(() => open({ ...ERR, v }), isBad);
+  for (const value of [null, "x", [], {}]) assert.throws(() => open(value), isBad);
+  for (const details of [[1], "text", null]) {
+    const sealed = encryptErrorDetails(details as object, ERR_KEY, TURN, "x");
+    assert.throws(() => open(sealed, TURN, "x"), isBad, "not an object");
+  }
+  // The same refusal of a request that was sent twice must not use a nonce twice.
+  const twice = [1, 2].map(() => encryptErrorDetails({ a: 1 }, ERR_KEY, TURN, "x"));
+  assert.notEqual(twice[0].nonce, twice[1].nonce);
+  assert.notEqual(twice[0].ct, twice[1].ct);
+});
+
+test("bytes that are no UTF-8 are refused and not replaced", () => {
+  const sealBytes = (bytes: Uint8Array, aad: string) => {
+    const cipher = createCipheriv("aes-256-gcm", RES_KEY, Buffer.alloc(12), { authTagLength: 16 });
+    cipher.setAAD(Buffer.from(aad));
+    return Buffer.concat([cipher.update(bytes), cipher.final(), cipher.getAuthTag()]).toString("base64");
+  };
+  const aad = `STARCAST_E2EE_V1:res:${TURN.channelIdHex}:${TURN.requestId}:${TURN.sellerEd25519Pk}:0`;
+  const decrypt = (bytes: Uint8Array) =>
+    new E2eeResponseDecryptor(RES_KEY, TURN).decrypt({ type: "e2ee", seq: 0, ct: sealBytes(bytes, aad) });
+  assert.equal(decrypt(Buffer.from('"é"')), "é");
+  const invalid = Buffer.concat([Buffer.from('"'), Buffer.from([0xff, 0xc3]), Buffer.from('"')]);
+  assert.throws(() => decrypt(invalid), isE2eeError("e2ee_bad_message", /not valid UTF-8/));
+  // A byte order mark is part of the text, and JSON does not start with one.
+  assert.throws(() => decrypt(Buffer.from('\ufeff"a"')), isE2eeError("e2ee_bad_message", /not JSON/));
 });
 
 test("keys that are malformed or lead to a secret everyone knows are refused", () => {
@@ -175,7 +296,7 @@ test("keys that are malformed or lead to a secret everyone knows are refused", (
 test("each turn has a key pair of its own", () => {
   const seller = generateX25519KeyPair();
   const turns = [1, 2, 3].map(() => encryptTurn("{}", seller.publicKeyHex, TURN));
-  assert.equal(new Set(turns.map((turn) => turn.header.buyer_x25519_pk)).size, 3);
+  assert.equal(new Set(turns.map((turn) => turn.call.header.buyer_x25519_pk)).size, 3);
   assert.equal(new Set(turns.map((turn) => turn.wireBody)).size, 3);
 });
 
@@ -198,17 +319,18 @@ test("a request that was changed, or is for another turn, does not decrypt", () 
 
 test("a request has to fit before and after it is encrypted", () => {
   // Base64 takes 4 bytes for 3, and the frame around it 15.
-  const most = Math.floor((MAX_BODY_BYTES - 15) / 4) * 3 - 16;
+  const most = 12_582_884;
+  assert.equal(MAX_E2EE_REQUEST_BYTES, most);
+  const { publicKeyHex } = generateX25519KeyPair();
+  checkEncryptable(most, publicKeyHex);
+  assert.throws(() => checkEncryptable(most + 1, publicKeyHex), isE2eeError("e2ee_too_large"));
+  assert.throws(() => checkEncryptable(1, `01${"00".repeat(31)}`), isE2eeError("e2ee_bad_key"));
   const wireBody = encryptInferRequest("x".repeat(most), REQ_KEY, TURN);
   assert.ok(wireBody.length <= MAX_BODY_BYTES && wireBody.length > MAX_BODY_BYTES - 4);
   assert.equal(decryptInferRequest(wireBody, REQ_KEY, TURN).length, most);
   assert.throws(
     () => encryptInferRequest("x".repeat(most + 1), REQ_KEY, TURN),
-    isE2eeError("e2ee_too_large", /The encrypted request has/),
-  );
-  assert.throws(
-    () => encryptInferRequest("x".repeat(MAX_BODY_BYTES + 1), REQ_KEY, TURN),
-    isE2eeError("e2ee_too_large", /The request has/),
+    isE2eeError("e2ee_too_large", /has 12582885 bytes, at most 12582884/),
   );
   assert.throws(() => decryptInferRequest(`${wireBody}     `, REQ_KEY, TURN), isE2eeError("e2ee_too_large"));
 });
@@ -223,6 +345,10 @@ test("events that were moved, left out, repeated or changed do not decrypt", () 
   assert.throws(() => decrypt(RES_1, RES_0), isBad, "reordered");
   assert.throws(() => decrypt(RES_1), isBad, "the first one dropped");
   assert.throws(() => decrypt(RES_0, RES_0), isBad, "repeated");
+  // Nothing can take the place of an event that was refused.
+  const decryptor = new E2eeResponseDecryptor(RES_KEY, TURN);
+  assert.throws(() => decryptor.decrypt({ ...RES_0, ct: flip(VECTOR.res0Ct, 0) }), isBad);
+  assert.throws(() => decryptor.decrypt(RES_0), isBad, "the right event after a wrong one");
   assert.throws(() => decrypt({ ...RES_1, seq: 0 }), isBad, "moved under another number");
   assert.throws(() => decrypt(RES_0, { ...RES_0, seq: 1 }), isBad, "repeated under another number");
   for (const seq of ["0", -1, 0.5, null, undefined, 2 ** 53]) assert.throws(() => decrypt({ ...RES_0, seq }), isBad);
@@ -252,7 +378,8 @@ test("a manifest signs the encryption key, and older ones do without", async () 
   const added = { ...plain.manifest(), encryption_x25519_pk: UNSIGNED_KEY.publicKeyHex };
   for (const forged of [stripped, swapped, added]) assert.throws(() => verify(forged), /signature does not match/);
 
-  for (const pk of ["00".repeat(32), "AB".repeat(32), "ab".repeat(31), "", 5]) {
+  // Null is no way to say "no encryption": the packages refuse it, and a buyer would send plaintext.
+  for (const pk of [null, "00".repeat(32), "AB".repeat(32), "ab".repeat(31), "", 5]) {
     const { sig: _sig, ...unsigned } = { ...signed, encryption_x25519_pk: pk as string };
     assert.throws(() => verify(signManifest(encrypted.signer, unsigned)), /encryption_x25519_pk/, String(pk));
   }
@@ -506,8 +633,7 @@ test("a seller with a key of small order is passed over before anything is sent 
   const router = market.router({ mode: "cheapest" });
   assert.equal(await read(await router.infer(REQUEST)), "second");
   assert.deepEqual([first.calls.length, second.requests.length], [0, 1]);
-  const refused = router.channels.all.find((channel) => channel.state.seller_id === first.id)!;
-  assert.deepEqual([refused.state.turns.length, refused.runningTurns], [0, 0], "no turn is left behind");
+  assert.deepEqual(router.channels.all.map((channel) => channel.state.seller_id), [second.id], "nothing is reserved for it");
 });
 
 // ---------------------------------------------------------------------------
@@ -562,7 +688,14 @@ test("a request that is too large to encrypt is the client's to fix, and does no
   };
   await assert.rejects(router.infer(request), failsWith("payload_too_large", 413));
   assert.deepEqual([encrypted.calls.length, plain.calls.length], [0, 0]);
+  assert.equal(router.channels.all.length, 0, "no reserve is signed for it");
   assert.equal(await read(await router.infer(REQUEST)), "Hello there", "the seller is not blamed");
+  const [channel] = router.channels.all;
+  assert.equal(channel.state.signed_stroops, "5000000", "the next request reserves the usual amount");
+
+  // Nor is a reserve that exists raised for it.
+  await assert.rejects(router.infer(request), failsWith("payload_too_large", 413));
+  assert.deepEqual([channel.state.signed_stroops, encrypted.topUps.length], ["5000000", 0]);
 });
 
 // ---------------------------------------------------------------------------
@@ -715,4 +848,407 @@ test("tee_only checks the attestation again for a new key", async () => {
   seller.offering = { ...seller.offering, verification_tier: "community" };
   await assert.rejects(router.infer(REQUEST), failsWith("no_eligible_seller", 503));
   assert.equal(seller.requests.length, 2, "it is no TEE seller any more");
+});
+
+// ---------------------------------------------------------------------------
+// No way back to plaintext
+// ---------------------------------------------------------------------------
+
+const infers = (market: Market): Tapped[] => market.directory.tapped.filter(({ op }) => op === "infer");
+const isSealed = ({ request }: Tapped): boolean => Object.keys(JSON.parse(request.body)).join() === "v,ct";
+const OTHER_PROMPT: RouteRequest = {
+  ...REQUEST,
+  prompt: { messages: [{ role: "user", content: [{ type: "text", text: "Something else" }] }] },
+};
+
+const DOWNGRADES: [name: string, attack: (market: Market, sealed: MockSeller) => void][] = [
+  ["takes the header off the reply", ({ directory }) => (directory.strips = "response")],
+  ["takes the header off the request", ({ directory }) => (directory.strips = "request")],
+  ["puts a plaintext event first", ({ directory }) => (directory.meddle = (e) => [{ type: "delta", text: "evil" }, ...e])],
+  ["changes a bit of the first event", ({ directory }) => (directory.meddle = (e) => [{ ...e[0], ct: flip(e[0].ct, 0) }, ...e.slice(1)])],
+  ...[503, 400, 413, 429, 409].map((status): (typeof DOWNGRADES)[number] => [
+    `answers ${status} itself`,
+    ({ directory }, sealed) => {
+      directory.refuses = (op, id) => (op === "infer" && id === sealed.id ? { status, code: "no" } : null);
+    },
+  ]),
+  ["says that the key is old", ({ directory }, sealed) => {
+    directory.refuses = (op, id) =>
+      op === "infer" && id === sealed.id ? { status: 409, code: "encryption_key_rotated" } : null;
+  }],
+  ["passes on that the seller is overloaded", (_, sealed) => {
+    sealed.script = () => ({ refuse: { status: 503, code: "overloaded" } });
+  }],
+];
+
+for (const [name, attack] of DOWNGRADES) {
+  test(`a prompt that went out encrypted never goes out in the clear if the directory ${name}`, async () => {
+    const market = await open([{ e2ee: true }, DEARER]);
+    const [sealed, plain] = market.sellers;
+    const router = market.router({ mode: "cheapest" });
+    attack(market, sealed);
+    // Clients try again by themselves. By the third time, two failures have paused the first seller.
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await assert.rejects(router.infer(REQUEST).then(read), RouteError, `attempt ${attempt}`);
+    }
+    assert.equal(plain.calls.length, 0);
+    assert.ok(infers(market).length >= 1 && infers(market).every(isSealed));
+  });
+}
+
+test("a client that sends its request again gets no plaintext seller either, whatever API it uses", async () => {
+  const content = `Why does the key AKIA${"Q7RZ4M2XK9WT5VBN"} not work?`;
+  const tool = { name: "look", description: "Looks", parameters: { type: "object", properties: {} } };
+  const bodies: [path: string, body: object][] = [
+    ["/v1/chat/completions", { messages: [{ role: "user", content }], tools: [{ type: "function", function: tool }] }],
+    ["/v1/responses", { input: content, tools: [{ type: "function", ...tool }] }],
+    ["/v1/messages", { max_tokens: 100, messages: [{ role: "user", content }] }],
+  ];
+  for (const [path, body] of bodies) {
+    const market = await open([{ e2ee: true }, DEARER]);
+    const [sealed, plain] = market.sellers;
+    sealed.script = () => ({ refuse: { status: 503, code: "overloaded" } });
+    const router = market.router({ mode: "cheapest" });
+    const proxy = await startV2Proxy({ router, port: 0 });
+    proxies.push(proxy);
+    const post = (sent: object) =>
+      fetch(`${proxy.baseUrl}${path}`, { method: "POST", body: JSON.stringify({ model: "qwen", ...sent }) });
+    for (let attempt = 1; attempt <= 4; attempt += 1) assert.equal((await post(body)).status, 503, path);
+    assert.equal(router.breaker.stateOf(sealed.id), "open", "by now the plaintext seller ranks first");
+    assert.deepEqual([plain.calls.length, infers(market).every(isSealed)], [0, true], path);
+  }
+});
+
+test("a prompt that was tried encrypted still reaches the other sellers that encrypt", async () => {
+  const market = await open([{ e2ee: true }, DEARER, { ...DEARER, e2ee: true, quality: 0.1, script: () => ({ deltas: say("third") }) }]);
+  const [first, plain, third] = market.sellers;
+  first.script = () => ({ refuse: { status: 503, code: "overloaded" } });
+  const reply = await market.router({ mode: "cheapest" }).infer(REQUEST);
+  assert.deepEqual([reply.sellerId, reply.encrypted, await read(reply)], [third.id, true, "third"]);
+  assert.equal(plain.calls.length, 0);
+});
+
+test("the error says that sellers were left out, and other prompts still reach them", async () => {
+  const market = await open([{ e2ee: true }, DEARER]);
+  const [sealed, plain] = market.sellers;
+  sealed.script = () => ({ refuse: { status: 503, code: "overloaded" } });
+  const router = market.router({ mode: "cheapest" });
+  const left = /1 seller offering\(s\) that only take plaintext were not asked/;
+  for (let attempt = 1; attempt <= 2; attempt += 1) await assert.rejects(router.infer(REQUEST), left);
+  // Without --require-e2ee, a new prompt goes to whoever ranks best, and the first seller is paused.
+  const reply = await router.infer(OTHER_PROMPT);
+  assert.deepEqual([reply.sellerId, reply.encrypted, await read(reply)], [plain.id, false, "second"]);
+});
+
+test("the proxy tells for each request whether it was encrypted", async () => {
+  for (const e2ee of [true, false]) {
+    const market = await open([{ e2ee }]);
+    const logs: string[] = [];
+    const proxy = await startV2Proxy({ router: market.router(), port: 0, log: (line) => logs.push(line) });
+    proxies.push(proxy);
+    for (const stream of [false, true]) {
+      const body = JSON.stringify({ model: "qwen", stream, messages: [{ role: "user", content: "Hi" }] });
+      const response = await fetch(`${proxy.baseUrl}/v1/chat/completions`, { method: "POST", body });
+      assert.equal(response.headers.get("x-starcast-e2ee"), e2ee ? "1" : "0");
+      await response.text();
+    }
+    await until(() => logs.length === 2, "both requests are logged");
+    for (const line of logs) assert.match(line, e2ee ? / s, end-to-end encrypted$/ : / s, not encrypted$/);
+  }
+});
+
+test("a call needs its header and what reads the answer, or neither", async () => {
+  const connection = new SellerConnection("http://127.0.0.1:1");
+  const { call } = encryptTurn("{}", generateX25519KeyPair().publicKeyHex, TURN);
+  const half: SellerCall[] = [
+    { headers: { [E2EE_HEADER]: "x" }, body: "{}" },
+    { headers: {}, body: "{}", e2ee: call },
+  ];
+  for (const sent of half) {
+    await assert.rejects(connection.infer(sent), /needs both/);
+    await assert.rejects(connection.close(sent), /needs both/);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Refusals and hashes
+// ---------------------------------------------------------------------------
+
+const SECRET_SELLER: SellerOptions = {
+  e2ee: true,
+  offering: { service_id: MARKS.model, aliases: ["qwen3-32b"], pricing_nusd: { ...PRICING, input: 217, output: 1_013 } },
+};
+/** Loses the bill of the first reply, so that the seller asks for it the next time. */
+const losesFirstBill = (_: unknown, n: number) => ({ deltas: say("7391"), loseReceipt: n === 1 });
+
+/** The refusals that the directory passed on, each checked to hold nothing but its code in the clear. */
+function sealedRefusals(market: Market, op: string): string[] {
+  const refused = market.directory.tapped.filter((tap) => tap.op === op && tap.response.status !== 200);
+  for (const { response } of refused) {
+    const { error, ...rest } = JSON.parse(response.body);
+    assert.deepEqual([Object.keys(error).sort(), Object.keys(rest)], [["code", "e2ee", "message", "retryable"], []]);
+    assert.deepEqual(Object.keys(error.e2ee), ["v", "nonce", "ct"]);
+    assert.equal(error.message, `Refused: ${error.code}`);
+  }
+  // Only the answers: a buyer's own voucher says "usage_hash".
+  const seen = everythingIn(refused.map((tap) => ({ ...tap, request: { headers: {}, body: "" } })));
+  for (const mark of [MARKS.model, "217", "1013", "receipt\"", "response_hash", "usage", "reserved_stroops"]) {
+    assert.ok(!seen.includes(mark), `${mark} shows in a refusal of ${op}`);
+  }
+  return refused.map(({ response }) => `${response.status} ${JSON.parse(response.body).error.code}`);
+}
+
+/** Looks up keys in the market's directory, as the command line does. */
+const lookUpIn = (market: Market) => {
+  const discovery = new DirectoryDiscoveryAdapter(market.directory.url, { allowLocalEndpoints: true });
+  return ({ sellerId }: { sellerId: string }) => findEncryptionKey(discovery, sellerId);
+};
+
+test("a refused request does not show the unpaid receipts, prices or reserves that it is about", async () => {
+  const market = await open([SECRET_SELLER]);
+  const [seller] = market.sellers;
+  const router = market.router({ requireE2ee: true });
+  seller.script = losesFirstBill;
+  await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+  assert.equal(await read(await router.infer(REQUEST)), "7391");
+  await until(() => seller.paidStroops > 0n && seller.receipts.length === 2, "both turns are billed");
+  assert.deepEqual(sealedRefusals(market, "infer"), ["402 voucher_required"]);
+
+  seller.offering = { ...seller.offering, pricing_nusd: { ...PRICING, input: 217, output: 1_013, cache_read: 21 } };
+  assert.equal(await read(await router.infer(REQUEST)), "7391");
+  assert.deepEqual(sealedRefusals(market, "infer"), ["402 voucher_required", "409 price_changed"]);
+
+  let asks = 1;
+  seller.script = () =>
+    asks-- > 0
+      ? { refuse: { status: 402, code: "top_up_required", details: { reserved_stroops: "5000000", required_reserved_stroops: "9000000" } } }
+      : { deltas: say("ok") };
+  assert.equal(await read(await router.infer(REQUEST)), "ok");
+  assert.ok(seller.topUps[0] >= 9_000_000n, "the buyer read how much is needed");
+  assert.deepEqual(sealedRefusals(market, "infer").slice(2), ["402 top_up_required"]);
+  assert.equal(router.breaker.trustIn(seller.id), 1);
+});
+
+test("a refused close does not show the unpaid receipts, and the buyer pays them", async () => {
+  const market = await open([SECRET_SELLER]);
+  const [seller] = market.sellers;
+  seller.script = losesFirstBill;
+  const router = market.router();
+  await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+  const [closed] = await router.channels.closeAll((url) => router.connect(url));
+  assert.deepEqual([closed.outcome, closed.spentStroops > 0n], ["settled", true]);
+  assert.deepEqual(sealedRefusals(market, "close"), ["402 voucher_required"]);
+  assert.equal(seller.closeHeaders.length, 2);
+  assert.equal(new Set(seller.closeHeaders.map((header) => header.buyer_x25519_pk)).size, 2, "a new key for each call");
+  const keys = seller.closeHeaders.map((header) => header.seller_x25519_pk);
+  assert.deepEqual(keys, Array(2).fill(seller.encryption!.publicKeyHex));
+  const [close] = market.directory.tapped.filter(({ op }) => op === "close");
+  assert.deepEqual(Object.keys(JSON.parse(close.request.body)), ["channel_id"]);
+});
+
+test("a close after a restart, of either side, goes by the key that the seller signs now", async () => {
+  const market = await open([SECRET_SELLER]);
+  const [seller] = market.sellers;
+  seller.script = losesFirstBill;
+  const store = new MemoryChannelStore();
+  const router = market.router({ channels: market.buyerChannels({ store }) });
+  await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+
+  // The seller's error offers a key too, which nobody signed. Without another source there is none.
+  const oldKey = seller.encryption!.publicKeyHex;
+  const newKey = rotate(seller);
+  const [channel] = router.channels.all;
+  const first = await router.channels.close(channel, router.connect(channel.state.base_url));
+  assert.deepEqual([first.outcome, channel.state.use], ["unreachable", "retired"]);
+  assert.deepEqual(seller.closeHeaders.map((header) => header.seller_x25519_pk), [oldKey]);
+
+  // A buyer that starts anew and finds no key gets no list of receipts either.
+  const blind = market.buyerChannels({ store });
+  await blind.load();
+  const [refused] = await blind.closeAll((url) => router.connect(url));
+  assert.equal(refused.outcome, "unreachable");
+  assert.match(refused.detail!, /Send an encrypted request to retrieve unpaid receipts/);
+  assert.equal(blind.all[0].state.use, "retired", "that is no reason to call the seller a cheat");
+  const plain = market.directory.tapped.filter(({ op }) => op === "close").at(-1)!;
+  assert.equal(plain.request.headers[E2EE_HEADER], undefined);
+  assert.deepEqual(Object.keys(JSON.parse(plain.response.body).error).sort(), ["code", "message", "retryable"]);
+
+  const channels = market.buyerChannels({ store, findEncryptionKey: lookUpIn(market) });
+  await channels.load();
+  const [closed] = await channels.closeAll((url) => router.connect(url));
+  assert.equal(closed.outcome, "settled");
+  assert.deepEqual(seller.closeHeaders.map((header) => header.seller_x25519_pk), [oldKey, newKey, newKey]);
+});
+
+test("a close that runs into a rotated key looks up the new one", async () => {
+  const market = await open([SECRET_SELLER]);
+  const [seller] = market.sellers;
+  const channels = market.buyerChannels({ findEncryptionKey: lookUpIn(market) });
+  const router = market.router({ channels });
+  await read(await router.infer(REQUEST));
+  const keys = [seller.encryption!.publicKeyHex, rotate(seller)];
+  const [closed] = await channels.closeAll((url) => router.connect(url));
+  assert.equal(closed.outcome, "settled");
+  assert.deepEqual(seller.closeHeaders.map((header) => header.seller_x25519_pk), keys);
+});
+
+for (const [name, meddleError] of [
+  ["changes the details", (e) => ({ ...e, e2ee: { ...e.e2ee, ct: flip(e.e2ee.ct, 0) } })],
+  ["changes the nonce", (e) => ({ ...e, e2ee: { ...e.e2ee, nonce: flip(e.e2ee.nonce, 0) } })],
+  ["puts them under another code", (e) => ({ ...e, code: "top_up_required" })],
+  ["empties them", (e) => ({ ...e, e2ee: null })],
+  ["puts receipts of its own in their place", (e) => ({ ...e, e2ee: {}, receipts: [] })],
+] as [string, (error: Record<string, any>) => object][]) {
+  test(`a refusal is not acted on if the directory ${name}`, async () => {
+    const market = await open([SECRET_SELLER]);
+    const [seller] = market.sellers;
+    seller.script = losesFirstBill;
+    const router = market.router();
+    await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+    market.directory.meddleError = meddleError;
+    await assert.rejects(router.infer(REQUEST), /encrypted part of the seller's error/);
+    assert.ok(market.logs.some((line) => line.includes("(e2ee_bad_message)")));
+    const [channel] = router.channels.all;
+    const closed = await router.channels.close(channel, router.connect(channel.state.base_url));
+    assert.equal(closed.outcome, "unreachable");
+    assert.match(closed.detail!, /encrypted part of the seller's error/);
+    assert.deepEqual([channel.state.use, channel.state.voucher, seller.topUps.length], ["retired", null, 0]);
+
+    market.directory.meddleError = null;
+    const settled = await router.channels.close(channel, router.connect(channel.state.base_url));
+    assert.equal(settled.outcome, "settled", "nothing is lost");
+  });
+}
+
+test("what a directory writes beside encrypted details does not count", async () => {
+  const market = await open([SECRET_SELLER]);
+  const [seller] = market.sellers;
+  seller.script = losesFirstBill;
+  const router = market.router();
+  await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+  market.directory.meddleError = (e) => ({ ...e, receipts: [{ forged: true }], reason: "module_not_approved" });
+  assert.equal(await read(await router.infer(REQUEST)), "7391");
+});
+
+test("the buyer reads the seller's own message, which the directory cannot", async () => {
+  const market = await open([SECRET_SELLER]);
+  market.sellers[0].script = () => ({ refuse: { status: 503, code: "overloaded" } });
+  await assert.rejects(market.router().infer(REQUEST), /Refused: overloaded, says the seller/);
+  assert.deepEqual(sealedRefusals(market, "infer"), ["503 overloaded"]);
+  assert.ok(!everythingIn(market.directory.tapped).includes("says the seller"));
+});
+
+test("a short reply cannot be guessed from the voucher, the frames and the manifest", async () => {
+  /** What an attacker finds for each guess who knows all of the receipt but the hash of the reply. */
+  const matches = async (e2ee: boolean) => {
+    const market = await open([{ ...SECRET_SELLER, e2ee, script: () => ({ deltas: say("7391") }) }]);
+    const [seller] = market.sellers;
+    assert.equal(await read(await market.router().infer(REQUEST)), "7391");
+    await until(() => seller.paidStroops > 0n, "the reply is paid");
+    const { sig: _sig, ...known } = seller.receipts[0];
+    const [{ request }] = market.directory.tapped.filter(({ op }) => op === "voucher");
+    const { voucher } = JSON.parse(request.body) as { voucher: SpendingAuthJson };
+    assert.equal(voucher.receipt_hash, receiptHashHex(known), "all else is as the attacker thinks");
+    const auth = decodeHeaderJson(String(infers(market)[0].request.headers["x-starcast-auth"])) as SignedRequestAuth;
+    return {
+      replies: ["0000", "7391", "1234"].filter((guess) => {
+        const hasher = new ResponseHasher();
+        for (const delta of say(guess)) hasher.add(delta);
+        const response_hash = hasher.digestHex();
+        return receiptHashHex({ ...known, response_hash } as SignedReceipt) === voucher.receipt_hash;
+      }),
+      namesPrices: auth.pricing_hash === canonicalHashHex(seller.offering.pricing_nusd),
+    };
+  };
+  assert.deepEqual(await matches(true), { replies: [], namesPrices: false });
+  assert.deepEqual(await matches(false), { replies: ["7391"], namesPrices: true }, "the attack works on plaintext turns");
+});
+
+// ---------------------------------------------------------------------------
+// Rotation, once more
+// ---------------------------------------------------------------------------
+
+test("a cached list that is newer but holds the old key does not hide the new one", async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  const now = Math.floor(Date.now() / 1000);
+  let issued_at_unix = now - 60;
+  market.directory.tamper = (e) => ({ ...e, manifest: seller.manifest({ issued_at_unix }) });
+  const router = market.router();
+  const byAlias = { ...REQUEST, model: "qwen" };
+  await read(await router.infer(byAlias));
+  // Signed again with the same key, as sellers do every minute, and cached under the model's own name.
+  issued_at_unix = now - 30;
+  await read(await router.infer(REQUEST));
+  rotate(seller);
+  issued_at_unix = now;
+  assert.equal(await read(await router.infer(byAlias)), "Hello there");
+  assert.equal(countOf(seller, ROTATED), 1);
+});
+
+test("a seller whose new key is not listed yet is not paused for it", async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  const router = market.router();
+  await read(await router.infer(REQUEST));
+  const old = seller.manifest();
+  rotate(seller);
+  market.directory.tamper = (e) => ({ ...e, manifest: old });
+  for (let i = 0; i < 3; i += 1) {
+    await assert.rejects(router.infer(REQUEST), /new encryption key, which the directory does not list yet/);
+  }
+  assert.equal(router.breaker.stateOf(seller.id), "closed");
+  market.directory.tamper = (e) => e;
+  assert.equal(await read(await router.infer(REQUEST)), "Hello there");
+});
+
+test("a seller that calls its newest key old is paused after two requests", async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  seller.script = () => {
+    rotate(seller);
+    return { refuse: { status: 409, code: "encryption_key_rotated" } };
+  };
+  const router = market.router();
+  for (const state of ["closed", "open"]) {
+    await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
+    assert.equal(router.breaker.stateOf(seller.id), state);
+  }
+});
+
+test("only a 409 says that a key was rotated", async () => {
+  for (const isPlain of [false, true]) {
+    const market = await open([{ e2ee: !isPlain }]);
+    const [seller] = market.sellers;
+    seller.script = () => ({ refuse: { status: isPlain ? 409 : 503, code: "encryption_key_rotated" } });
+    const router = market.router();
+    for (const state of ["closed", "open"]) {
+      await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
+      assert.equal(router.breaker.stateOf(seller.id), state, "it counts as a failure");
+    }
+    assert.equal(seller.calls.length, 2, "the request is not sent again");
+    // After a 5xx the turn may have run, and may be billed.
+    assert.equal(router.channels.all[0].state.turns.length, isPlain ? 0 : 2);
+  }
+});
+
+test('"Nothing was sent" is only said if that is so', async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  const router = market.router({ requireE2ee: true });
+  await read(await router.infer(REQUEST));
+  // The price has changed since the list was cached, and the next manifest has no key.
+  seller.offering = { ...seller.offering, pricing_nusd: { ...PRICING, output: 1_001 } };
+  market.directory.tamper = (e) => {
+    const { encryption_x25519_pk: _pk, sig: _sig, ...manifest } = seller.manifest();
+    return { ...e, manifest: signManifest(seller.signer, manifest) };
+  };
+  await assert.rejects(router.infer(REQUEST), (err) => {
+    assert.ok(err instanceof RouteError && err.code === "e2ee_unavailable", String(err));
+    assert.match(err.message, /Nothing was sent unencrypted\.$/);
+    assert.deepEqual(err.failures.map(({ code }) => code), ["price_changed"]);
+    return true;
+  });
+  assert.ok(infers(market).every(isSealed));
+  await assert.rejects(router.infer(REQUEST), /asks for\. Nothing was sent\.$/);
 });
