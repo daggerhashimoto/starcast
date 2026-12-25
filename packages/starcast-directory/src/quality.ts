@@ -14,14 +14,18 @@ import {
   OFFERING_STATUSES,
   type OfferingStatus,
   type ProbeFailure,
+  VERIFICATION_TIERS,
+  type VerificationTier,
   optional,
   readArray,
+  readBoolean,
   readFinite,
   readInteger,
   readOneOf,
   readRecord,
   readString,
 } from "@starcast/protocol";
+import { StrKey } from "@stellar/stellar-sdk";
 
 export interface ProbeResult {
   /** 0 to 1. */
@@ -101,9 +105,43 @@ export interface OfferingQuality {
   lastFailure: ProbeFailure | null;
 }
 
+/** One offering in `GET /v1/telemetry/quality`. All numbers cover the last `window` probes. */
+export interface OfferingTelemetry {
+  seller_id: string;
+  /** The same key as a Stellar account (`G...`). */
+  seller_address: string;
+  service_id: string;
+  verification_tier: VerificationTier;
+  status: OfferingStatus;
+  /** Mean score, 0 to 1. */
+  quality_score: number;
+  probes_total: number;
+  probes_passed: number;
+  /** `probes_passed / probes_total`, not rounded. */
+  pass_rate: number;
+  /** Share of the probes that reached the seller, not rounded. */
+  uptime_ratio: number;
+  /** Whether any of the probes got a wrong answer or a bad receipt. */
+  fingerprint_failed: boolean;
+  /** Null if the last probe passed. */
+  last_failure: ProbeFailure | null;
+  last_probe_at_unix: number;
+}
+
+interface ProbeOutcome {
+  score: number;
+  passed: boolean;
+  /** Also null for a failure of unknown kind, from a state file that did not say. */
+  failure: ProbeFailure | null;
+}
+
 interface Track {
   status: OfferingStatus;
+  verificationTier: VerificationTier;
+  /** What the listing is based on. Starts over when the offering drops off the list. */
   scores: number[];
+  /** What telemetry is based on. Never starts over, or a seller could clear its record by a dear price. */
+  outcomes: ProbeOutcome[];
   failuresInRow: number;
   passesInRow: number;
   ttftMs: number | null;
@@ -161,10 +199,9 @@ export class QualityTracker {
         lastFailure: null,
       };
     }
-    const sum = track.scores.reduce((total, score) => total + score, 0);
     return {
       status: track.status,
-      score: track.scores.length > 0 ? Math.round((sum / track.scores.length) * 1_000) / 1_000 : null,
+      score: track.scores.length > 0 ? meanScore(track.scores) : null,
       ttftMs: track.ttftMs,
       tokensPerSec: track.tokensPerSec,
       lastProbeAtUnix: track.lastProbeAt === null ? null : Math.floor(track.lastProbeAt / 1_000),
@@ -198,15 +235,55 @@ export class QualityTracker {
     return this.#sellers.get(sellerId)?.lastProbeAt ?? 0;
   }
 
-  record(sellerId: string, serviceId: string, result: ProbeResult): void {
+  /** Every offering that a probe is remembered of, whatever its status and whether or not it is still offered. */
+  telemetrySnapshot(): OfferingTelemetry[] {
+    return [...this.#tracks]
+      .filter(([sellerId]) => SELLER_ID.test(sellerId))
+      .sort(byKey)
+      .flatMap(([sellerId, tracks]) => {
+        const address = StrKey.encodeEd25519PublicKey(Buffer.from(sellerId, "hex"));
+        return [...tracks].sort(byKey).flatMap(([serviceId, track]): OfferingTelemetry[] => {
+          const { outcomes, lastProbeAt } = track;
+          if (lastProbeAt === null || outcomes.length === 0) return [];
+          this.#expire(track);
+          const share = (matches: (outcome: ProbeOutcome) => boolean) =>
+            outcomes.filter(matches).length / outcomes.length;
+          return [
+            {
+              seller_id: sellerId,
+              seller_address: address,
+              service_id: serviceId,
+              verification_tier: track.verificationTier,
+              status: track.status,
+              quality_score: meanScore(outcomes.map(({ score }) => score)),
+              probes_total: outcomes.length,
+              probes_passed: outcomes.filter(({ passed }) => passed).length,
+              pass_rate: share(({ passed }) => passed),
+              uptime_ratio: share(({ failure }) => failure !== "unreachable"),
+              fingerprint_failed: outcomes.some(
+                ({ failure }) => failure === "wrong_answer" || failure === "bad_receipt",
+              ),
+              last_failure: track.lastFailure,
+              last_probe_at_unix: Math.floor(lastProbeAt / 1_000),
+            },
+          ];
+        });
+      })
+      .slice(0, this.policy.maxTracks);
+  }
+
+  record(sellerId: string, serviceId: string, result: ProbeResult, tier?: VerificationTier): void {
     const { policy } = this;
     const track = this.#track(sellerId, serviceId);
     const now = this.options.now();
     track.lastProbeAt = now;
     track.lastSeenAt = now;
     track.busySince = null;
+    track.verificationTier = tier ?? track.verificationTier;
     track.scores = [...track.scores, result.score].slice(-policy.window);
-    track.lastFailure = result.failure;
+    const { score, failure } = result;
+    track.outcomes = [...track.outcomes, { score, passed: failure === null, failure }].slice(-policy.window);
+    track.lastFailure = failure;
     this.#paceSeller(sellerId, result.timedOut ?? false);
 
     if (result.failure === null) {
@@ -281,9 +358,11 @@ export class QualityTracker {
   }
 
   /** Notes that a seller still offers it, so that `prune` keeps what is known about it. */
-  seen(sellerId: string, serviceId: string): void {
+  seen(sellerId: string, serviceId: string, tier?: VerificationTier): void {
     const track = this.#tracks.get(sellerId)?.get(serviceId);
-    if (track) track.lastSeenAt = this.options.now();
+    if (!track) return;
+    track.lastSeenAt = this.options.now();
+    track.verificationTier = tier ?? track.verificationTier;
   }
 
   /**
@@ -326,7 +405,8 @@ export class QualityTracker {
     for (const { sellerId, serviceId, track } of saved.slice(-this.policy.maxTracks)) {
       // Without a pass it had the status that new offerings get, which may be another one by now.
       if (track.freshUntil === null && track.status !== "suspended") track.status = this.options.initialStatus;
-      this.#add(sellerId, serviceId, { ...track, lastSeenAt: this.options.now() });
+      const outcomes = track.outcomes.slice(-this.policy.window);
+      this.#add(sellerId, serviceId, { ...track, outcomes, lastSeenAt: this.options.now() });
     }
   }
 
@@ -376,7 +456,9 @@ export class QualityTracker {
     if (!track) {
       track = {
         status: this.options.initialStatus,
+        verificationTier: "community",
         scores: [],
+        outcomes: [],
         failuresInRow: 0,
         passesInRow: 0,
         ttftMs: null,
@@ -406,6 +488,15 @@ export const UNREACHABLE: ProbeResult = {
   tokensPerSec: null,
 };
 
+/** Only such an ID has a Stellar address. */
+const SELLER_ID = /^[0-9a-f]{64}$/;
+
+/** The same order on every machine, unlike `localeCompare`. */
+const byKey = ([a]: [string, unknown], [b]: [string, unknown]) => (a < b ? -1 : a > b ? 1 : 0);
+
+const meanScore = (scores: number[]) =>
+  Math.round((scores.reduce((total, score) => total + score, 0) / scores.length) * 1_000) / 1_000;
+
 /**
  * What to forget first: offerings that were never probed, and then those not seen for longest.
  * Suspended ones come last, or a seller could end a suspension by offering many other names.
@@ -421,20 +512,37 @@ function readTrack(value: unknown, label: string): { sellerId: string; serviceId
   const maybe = (name: string) => optional(raw[name], () => number(name)) ?? null;
   // Only the part after the first slash may contain more of them.
   const [sellerId, ...rest] = readString(raw.key, `${label}.key`, 256).split("/");
+  const failure = (value: unknown, name: string) =>
+    optional(value, (v) => readOneOf(v, `${label}.${name}`, PROBE_FAILURES)) ?? null;
+  const scores = readArray(raw.scores, `${label}.scores`, 10_000).map((score) =>
+    readFinite(score, `${label}.scores`, 0, 1),
+  );
+  const lastFailure = failure(raw.lastFailure, "lastFailure");
+  const outcomes = optional(raw.outcomes, (value) =>
+    readArray(value, `${label}.outcomes`, 10_000).map((entry): ProbeOutcome => {
+      const outcome = readRecord(entry, `${label}.outcomes`);
+      return {
+        score: readFinite(outcome.score, `${label}.outcomes.score`, 0, 1),
+        passed: readBoolean(outcome.passed, `${label}.outcomes.passed`),
+        failure: failure(outcome.failure, "outcomes.failure"),
+      };
+    }),
+  );
   return {
     sellerId: sellerId!,
     serviceId: rest.join("/"),
     track: {
       status: readOneOf(raw.status, `${label}.status`, OFFERING_STATUSES),
-      scores: readArray(raw.scores, `${label}.scores`, 10_000).map((score) =>
-        readFinite(score, `${label}.scores`, 0, 1),
-      ),
+      verificationTier:
+        optional(raw.verificationTier, (v) => readOneOf(v, `${label}.verificationTier`, VERIFICATION_TIERS)) ??
+        "community",
+      scores,
+      outcomes: outcomes ?? outcomesFromScores(scores, lastFailure),
       failuresInRow: readInteger(raw.failuresInRow, `${label}.failuresInRow`),
       passesInRow: readInteger(raw.passesInRow, `${label}.passesInRow`),
       ttftMs: maybe("ttftMs"),
       tokensPerSec: maybe("tokensPerSec"),
-      lastFailure:
-        optional(raw.lastFailure, (v) => readOneOf(v, `${label}.lastFailure`, PROBE_FAILURES)) ?? null,
+      lastFailure,
       lastProbeAt: maybe("lastProbeAt"),
       busySince: maybe("busySince"),
       freshUntil: maybe("freshUntil"),
@@ -442,4 +550,12 @@ function readTrack(value: unknown, label: string): { sellerId: string; serviceId
       nextProbeAt: number("nextProbeAt"),
     },
   };
+}
+
+/** For state files from before outcomes were kept. They only say how the last probe failed. */
+function outcomesFromScores(scores: number[], lastFailure: ProbeFailure | null): ProbeOutcome[] {
+  return scores.map((score, i) => {
+    const passed = score >= 1;
+    return { score, passed, failure: !passed && i === scores.length - 1 ? lastFailure : null };
+  });
 }

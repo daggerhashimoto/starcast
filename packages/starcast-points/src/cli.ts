@@ -5,34 +5,53 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { Networks } from "@stellar/stellar-sdk";
+import { DEFAULT_MIN_LINK_SHARE_BPS, DEFAULT_MIN_LINK_STROOPS } from "./audit.js";
 import { PointsEngine } from "./engine.js";
 import { HttpDirectoryTelemetrySource, SorobanEventSource } from "./indexer.js";
-import { ValidationError, readAddress, readInteger } from "./json.js";
-import { DEFAULT_PORT, PointsServer } from "./server.js";
+import { ValidationError, readAddress, readInteger, readString } from "./json.js";
+import { DEFAULT_MAX_STALE_SEC, DEFAULT_PORT, PointsServer } from "./server.js";
 import { PointsStore } from "./store.js";
 import { HorizonTransferGraphSource } from "./transfers.js";
 
-const TESTNET_USDC = "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+const TESTNET = {
+  rpcUrl: "https://soroban-testnet.stellar.org",
+  horizonUrl: "https://horizon-testnet.stellar.org",
+  usdcAsset: "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+};
 
 const USAGE = `Usage: starcast-points --channels-contract <C...> --deposits-contract <C...> [options]
 
-  --channels-contract <C...>    starcast-channels, whose settlements are counted (required)
-  --deposits-contract <C...>    starcast-deposits, which pays every seller (required)
+  --channels-contract <C...>    starcast-channels, whose settlements are counted (required). Repeat it
+                                for every version still in use, and for all that --data-dir has seen
+  --deposits-contract <C...>    starcast-deposits, which pays every seller (required). Repeat it for
+                                every version that still pays anybody
+  --start-ledger <number>       Ledger in which starcast-channels was deployed. With several of them,
+                                give one for each, in the same order
   --treasury <address>          Receiver of the protocol fees
   --exchange-allowlist <file>   Wallets that pay unrelated people, such as exchanges, faucets and
                                 liquidity pools. One address per line, # starts a comment
   --directory-url <url>         starcast-directory, for the quality of sellers
-  --rpc-url <url>               Soroban RPC (https://soroban-testnet.stellar.org)
-  --horizon-url <url>           Horizon (https://horizon-testnet.stellar.org)
+  --network-passphrase <text>   Network of the contracts (${Networks.TESTNET}).
+                                On any other, the next three options are required
+  --rpc-url <url>               Soroban RPC (${TESTNET.rpcUrl})
+  --horizon-url <url>           Horizon (${TESTNET.horizonUrl})
   --usdc-asset <code:issuer>    The asset behind the USDC contract (Circle's Testnet USDC)
-  --start-ledger <number>       Ledger in which starcast-channels was deployed
   --host <address>              Address to listen on (127.0.0.1)
   --port <number>               Port to listen on (${DEFAULT_PORT})
   --data-dir <path>             Where to keep state (~/.starcast/points)
   --poll-interval-sec <number>  Pause between two looks at the chain (15)
+  --max-stale-sec <number>      Age of the index at which /v1/health stops being ok (${DEFAULT_MAX_STALE_SEC}, or
+                                three polls if that is longer)
   --audit-interval-sec <number> Pause between two audits of the running epoch (900)
-  --min-link-stroops <number>   The least USDC between two wallets that counts as a link (1)
+  --min-link-stroops <number>   The least USDC between two wallets that counts as a link
+                                (${DEFAULT_MIN_LINK_STROOPS}, which is $1)
+  --min-link-share-bps <number> The same as a share of what buyer and seller settled in the epoch, in
+                                hundredths of a percent (${DEFAULT_MIN_LINK_SHARE_BPS}). A link needs both
   --horizon-max-pages <number>  Pages of 200 payments to read per account (200)
+  --allow-incomplete-finalization
+                                Also finalize epochs with gaps in the settlements, or in which the
+                                directory measured nobody. They cannot be corrected later
 `;
 
 function readNumber(value: string, label: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
@@ -47,6 +66,11 @@ function readAsset(value: string): { code: string; issuer: string } {
   return { code, issuer: readAddress(issuer, "The issuer in --usdc-asset") };
 }
 
+function readAddresses(values: readonly string[], option: string): string[] {
+  if (values.length === 0) throw new ValidationError(`${option} is required`);
+  return values.map((value) => readAddress(value, option));
+}
+
 function readAllowlist(path: string): string[] {
   return readFileSync(path, "utf8")
     .split("\n")
@@ -58,22 +82,26 @@ function readAllowlist(path: string): string[] {
 async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
-      "channels-contract": { type: "string" },
-      "deposits-contract": { type: "string" },
+      "channels-contract": { type: "string", multiple: true, default: [] },
+      "deposits-contract": { type: "string", multiple: true, default: [] },
+      "start-ledger": { type: "string", multiple: true, default: [] },
       treasury: { type: "string" },
       "exchange-allowlist": { type: "string" },
       "directory-url": { type: "string" },
-      "rpc-url": { type: "string", default: "https://soroban-testnet.stellar.org" },
-      "horizon-url": { type: "string", default: "https://horizon-testnet.stellar.org" },
-      "usdc-asset": { type: "string", default: TESTNET_USDC },
-      "start-ledger": { type: "string", default: "0" },
+      "network-passphrase": { type: "string", default: Networks.TESTNET },
+      "rpc-url": { type: "string" },
+      "horizon-url": { type: "string" },
+      "usdc-asset": { type: "string" },
       host: { type: "string", default: "127.0.0.1" },
       port: { type: "string", default: String(DEFAULT_PORT) },
       "data-dir": { type: "string", default: join(homedir(), ".starcast", "points") },
       "poll-interval-sec": { type: "string", default: "15" },
       "audit-interval-sec": { type: "string", default: "900" },
-      "min-link-stroops": { type: "string", default: "1" },
+      "max-stale-sec": { type: "string" },
+      "min-link-stroops": { type: "string", default: String(DEFAULT_MIN_LINK_STROOPS) },
+      "min-link-share-bps": { type: "string", default: String(DEFAULT_MIN_LINK_SHARE_BPS) },
       "horizon-max-pages": { type: "string", default: "200" },
+      "allow-incomplete-finalization": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
   });
@@ -83,40 +111,59 @@ async function main(): Promise<void> {
   }
   const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
   const port = readNumber(values.port, "--port", 0, 65_535);
-  const pollMs = readNumber(values["poll-interval-sec"], "--poll-interval-sec", 1, 86_400) * 1_000;
-  const usdc = readAsset(values["usdc-asset"]);
+  const pollSec = readNumber(values["poll-interval-sec"], "--poll-interval-sec", 1, 86_400);
+  const maxStaleSec =
+    values["max-stale-sec"] === undefined
+      ? Math.max(DEFAULT_MAX_STALE_SEC, 3 * pollSec)
+      : readNumber(values["max-stale-sec"], "--max-stale-sec", 1);
+  const networkPassphrase = readString(values["network-passphrase"], "--network-passphrase");
+  // The issuer of Testnet's USDC on another network would just look as if nobody ever paid anybody.
+  const onNetwork = (name: "rpc-url" | "horizon-url" | "usdc-asset", testnet: string): string => {
+    const value = values[name] ?? (networkPassphrase === Networks.TESTNET ? testnet : undefined);
+    if (value === undefined) throw new ValidationError(`--${name} is required on "${networkPassphrase}"`);
+    return value;
+  };
+  const rpcUrl = onNetwork("rpc-url", TESTNET.rpcUrl);
+  const usdc = readAsset(onNetwork("usdc-asset", TESTNET.usdcAsset));
   const allowlist = values["exchange-allowlist"] ? readAllowlist(values["exchange-allowlist"]) : [];
 
-  const events = new SorobanEventSource({
-    rpcUrl: values["rpc-url"],
-    channelsContractId: readAddress(values["channels-contract"], "--channels-contract"),
-    startLedger: readNumber(values["start-ledger"], "--start-ledger", 0),
-  });
+  const channelsContracts = readAddresses(values["channels-contract"], "--channels-contract");
+  const startLedgers = values["start-ledger"].map((ledger) => readNumber(ledger, "--start-ledger", 0));
+  // One for all would skip the settlements that an older contract made before it.
+  if (startLedgers.length > 0 && startLedgers.length !== channelsContracts.length) {
+    throw new ValidationError("Give one --start-ledger for each --channels-contract, or none at all");
+  }
+  const events = channelsContracts.map(
+    (channelsContractId, i) =>
+      new SorobanEventSource({ rpcUrl, channelsContractId, startLedger: startLedgers[i] ?? 0 }),
+  );
   const transfers = new HorizonTransferGraphSource({
-    horizonUrl: values["horizon-url"],
+    horizonUrl: onNetwork("horizon-url", TESTNET.horizonUrl),
     usdc,
     maxPagesPerAccount: readNumber(values["horizon-max-pages"], "--horizon-max-pages", 1),
   });
   const audit = {
     // A payment from the issuer is new USDC, which says nothing about who else got some.
     exchangeAllowlist: new Set([...allowlist, usdc.issuer]),
-    depositsContract: readAddress(values["deposits-contract"], "--deposits-contract"),
+    depositsContracts: readAddresses(values["deposits-contract"], "--deposits-contract"),
     treasury: values.treasury ? readAddress(values.treasury, "--treasury") : null,
     minLinkStroops: BigInt(readNumber(values["min-link-stroops"], "--min-link-stroops", 1)),
+    minLinkShareBps: readNumber(values["min-link-share-bps"], "--min-link-share-bps", 0, 10_000),
   };
-  const store = new PointsStore(values["data-dir"]);
+  const store = new PointsStore(values["data-dir"], networkPassphrase);
   const engine = new PointsEngine({
     store,
     events,
     transfers,
     audit,
+    allowIncompleteFinalization: values["allow-incomplete-finalization"],
     auditIntervalSec: readNumber(values["audit-interval-sec"], "--audit-interval-sec", 1),
     log,
     ...(values["directory-url"]
       ? { telemetry: new HttpDirectoryTelemetrySource(values["directory-url"]) }
       : {}),
   });
-  const server = new PointsServer(store, log);
+  const server = new PointsServer(store, { log, maxStaleSec, status: () => engine.status });
   log(`Listening on ${await server.listen(port, values.host)}`);
   if (allowlist.length === 0) {
     log("No --exchange-allowlist: people who withdraw from the same exchange will look linked");
@@ -135,12 +182,15 @@ async function main(): Promise<void> {
   }
   const run = async () => {
     await engine.tick();
-    if (!stopped) timer = setTimeout(() => void run(), pollMs);
+    if (!stopped) timer = setTimeout(() => void run().catch(fail), pollSec * 1_000);
   };
   await run();
 }
 
-main().catch((err: unknown) => {
+/** The server may be listening by now, which would keep the process alive. */
+function fail(err: unknown): void {
   console.error(err instanceof Error ? err.message : String(err));
-  process.exitCode = 1;
-});
+  process.exit(1);
+}
+
+main().catch(fail);

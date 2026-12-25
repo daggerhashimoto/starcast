@@ -31,6 +31,7 @@
   },
   "dependencies": {
     "@starcast/protocol": "file:../starcast-protocol",
+    "@stellar/stellar-sdk": "17.4.0",
     "ws": "^8.23.4"
   },
   "devDependencies": {

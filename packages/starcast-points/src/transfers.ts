@@ -1,5 +1,6 @@
 /** Where the audit learns which wallets sent USDC to each other. */
 
+import { Networks } from "@stellar/stellar-sdk";
 import {
   HttpStatusError,
   fetchJson,
@@ -16,22 +17,46 @@ export interface TransferGraph {
   transfers: UsdcTransfer[];
   /** Addresses whose own history the source cannot list. Others may still name them. */
   unreadable: string[];
+  /** Addresses with more payments than the source is willing to read. Others may still name them. */
+  tooBusy: string[];
+}
+
+export interface NetworkHealth {
+  networkPassphrase: string;
+  /** When the newest ledger closed that the source has taken in. */
+  latestLedgerClosedAtUnix: number;
 }
 
 export interface TransferGraphSource {
   /**
-   * Every USDC transfer from or to one of `addresses`, both times included. Must throw rather than
-   * leave something out, because a missing transfer looks like an honest pair.
+   * Every USDC transfer from or to one of `addresses`, both times included. What it cannot read
+   * whole it must name in the reply, and anything else it must throw rather than leave something
+   * out, because a missing transfer looks like an honest pair.
+   *
+   * Throws if it has never heard of an address in `mustExist`: then it is not the right source.
    */
   getRecentUsdcTransfers(
     addresses: readonly string[],
     startUnix: number,
     endUnix: number,
+    mustExist?: ReadonlySet<string>,
   ): Promise<TransferGraph>;
+
+  /** Which network it is on, and how far it has got. */
+  getNetworkHealth(): Promise<NetworkHealth>;
 }
 
 export class MemoryTransferGraphSource implements TransferGraphSource {
+  health: NetworkHealth = {
+    networkPassphrase: Networks.TESTNET,
+    latestLedgerClosedAtUnix: Number.MAX_SAFE_INTEGER,
+  };
+
   constructor(readonly transfers: UsdcTransfer[] = []) {}
+
+  async getNetworkHealth(): Promise<NetworkHealth> {
+    return this.health;
+  }
 
   async getRecentUsdcTransfers(
     addresses: readonly string[],
@@ -45,6 +70,7 @@ export class MemoryTransferGraphSource implements TransferGraphSource {
           (wanted.has(from) || wanted.has(to)) && timestampUnix >= startUnix && timestampUnix <= endUnix,
       ),
       unreadable: [],
+      tooBusy: [],
     };
   }
 }
@@ -55,7 +81,7 @@ export interface HorizonOptions {
   usdc: { code: string; issuer: string };
   /** For each request. */
   timeoutMs?: number;
-  /** Pages of 200 payments to read per account before giving up on the audit. */
+  /** Pages of 200 payments to read per account before giving up on that account. */
   maxPagesPerAccount?: number;
   concurrency?: number;
   /** Tries per request, when Horizon is busy or unreachable. */
@@ -95,15 +121,19 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
     addresses: readonly string[],
     startUnix: number,
     endUnix: number,
+    mustExist: ReadonlySet<string> = new Set(),
   ): Promise<TransferGraph> {
     const accounts = addresses.filter((address) => address.startsWith("G"));
     const transfers: UsdcTransfer[] = [];
+    const tooBusy: string[] = [];
     let next = 0;
     const worker = async () => {
       while (next < accounts.length) {
         const account = accounts[next++]!;
         try {
-          for (const transfer of await this.#readAccount(account, startUnix, endUnix)) transfers.push(transfer);
+          const own = await this.#readAccount(account, startUnix, endUnix, mustExist.has(account));
+          if (own === "too_busy") tooBusy.push(account);
+          else for (const transfer of own) transfers.push(transfer);
         } catch (err) {
           // The audit fails, so the other workers need not go on.
           next = accounts.length;
@@ -112,18 +142,41 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
       }
     };
     await Promise.all(Array.from({ length: this.#options.concurrency }, worker));
-    return { transfers, unreadable: addresses.filter((address) => !address.startsWith("G")) };
+    return { transfers, unreadable: addresses.filter((address) => !address.startsWith("G")), tooBusy };
+  }
+
+  async getNetworkHealth(): Promise<NetworkHealth> {
+    const root = readRecord(await this.#fetch(`${this.#options.horizonUrl}/`), "Horizon root");
+    return {
+      networkPassphrase: readString(root.network_passphrase, "network_passphrase"),
+      latestLedgerClosedAtUnix: readTime(
+        root.history_latest_ledger_closed_at,
+        "history_latest_ledger_closed_at",
+      ),
+    };
   }
 
   /** Newest first, until a payment is older than the window. */
-  async #readAccount(account: string, startUnix: number, endUnix: number): Promise<UsdcTransfer[]> {
+  async #readAccount(
+    account: string,
+    startUnix: number,
+    endUnix: number,
+    mustExist: boolean,
+  ): Promise<UsdcTransfer[] | "too_busy"> {
     const { horizonUrl, maxPagesPerAccount } = this.#options;
     const found: UsdcTransfer[] = [];
     let cursor = "";
     for (let page = 0; page < maxPagesPerAccount; page++) {
       const query = `order=desc&limit=${PAGE_SIZE}${cursor && `&cursor=${encodeURIComponent(cursor)}`}`;
-      const body = await this.#fetch(`${horizonUrl}/accounts/${account}/payments?${query}`);
-      if (body === null) return found;
+      let body: unknown;
+      try {
+        body = await this.#fetch(`${horizonUrl}/accounts/${account}/payments?${query}`);
+      } catch (err) {
+        const isUnknown = page === 0 && err instanceof HttpStatusError && err.status === 404;
+        if (!isUnknown) throw err;
+        if (!mustExist) return found;
+        throw new Error(`Horizon has never seen ${account}, which traded in this epoch. Is it the right Horizon?`);
+      }
       const embedded = readRecord(readRecord(body, "Horizon reply")._embedded, "Horizon reply._embedded");
       const records = readArray(embedded.records, "Horizon records").map((r) => readRecord(r, "payment"));
       for (const record of records) {
@@ -134,13 +187,10 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
       if (records.length < PAGE_SIZE) return found;
       cursor = readString(records.at(-1)!.paging_token, "payment.paging_token");
     }
-    throw new Error(
-      `${account} has more than ${maxPagesPerAccount * PAGE_SIZE} payments since the epoch began. ` +
-        "Raise the page limit to audit it",
-    );
+    // What was read is dropped: how far it goes back depends on the moment, and an audit must not.
+    return "too_busy";
   }
 
-  /** Null for an account that Horizon has never seen. */
   async #fetch(url: string): Promise<unknown> {
     const { attempts, retryDelayMs, timeoutMs } = this.#options;
     for (let attempt = 1; ; attempt++) {
@@ -148,7 +198,6 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
         return await fetchJson(url, timeoutMs);
       } catch (err) {
         const status = err instanceof HttpStatusError ? err.status : null;
-        if (status === 404) return null;
         const worthRetrying = status === null || status === 429 || status >= 500;
         if (!worthRetrying || attempt >= attempts) throw err;
         const asked = err instanceof HttpStatusError ? err.retryAfterSec : null;
@@ -161,12 +210,15 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
   #usdcTransfers(record: JsonRecord, timestampUnix: number): UsdcTransfer[] {
     if (record.transaction_successful === false) return [];
     const txHash = readString(record.transaction_hash, "payment.transaction_hash");
-    const transfer = (from: unknown, to: unknown, amount: unknown): UsdcTransfer => ({
+    const operationId = readString(record.id ?? record.paging_token, "payment.id");
+    const transfer = (from: unknown, to: unknown, amount: unknown, changeIndex = 0): UsdcTransfer => ({
       from: readString(from, "payment.from"),
       to: readString(to, "payment.to"),
       amountStroops: parseAmount(amount),
       timestampUnix,
       txHash,
+      operationId,
+      changeIndex,
     });
     switch (record.type) {
       case "payment":
@@ -181,9 +233,10 @@ export class HorizonTransferGraphSource implements TransferGraphSource {
           : [];
       case "invoke_host_function":
         return readArray(record.asset_balance_changes ?? [], "payment.asset_balance_changes")
-          .map((change) => readRecord(change, "asset_balance_change"))
-          .filter((c) => c.type === "transfer" && this.#isUsdc(c.asset_code, c.asset_issuer))
-          .map((c) => transfer(c.from, c.to, c.amount));
+          // Numbered before anything is left out, so that both ends give a transfer the same number.
+          .map((change, i) => ({ change: readRecord(change, "asset_balance_change"), i }))
+          .filter(({ change: c }) => c.type === "transfer" && this.#isUsdc(c.asset_code, c.asset_issuer))
+          .map(({ change: c, i }) => transfer(c.from, c.to, c.amount, i));
       default:
         return [];
     }

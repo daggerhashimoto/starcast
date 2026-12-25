@@ -9,6 +9,7 @@ import {
   type HelloFrame,
   InMemoryLedger,
   type NodeFrame,
+  type ProbeFailure,
   SellerConnection,
   TUNNEL_CLOSE,
   createWireDomain,
@@ -193,6 +194,74 @@ test("a seller disappears when its manifest expires or its circuit opens", async
 
   clock.now += 301_000;
   assert.deepEqual(await listed(), []);
+});
+
+test("telemetry still shows sellers that are suspended, never passed or are gone", async (t) => {
+  const clock = { now: Date.now() };
+  const { directory, url, post, get } = await startDirectory(t, { allowUnprobed: false, now: () => clock.now });
+  const [swapped, forged, offline, broken] = Array.from({ length: 4 }, () => Ed25519Signer.random()) as [
+    Ed25519Signer,
+    Ed25519Signer,
+    Ed25519Signer,
+    Ed25519Signer,
+  ];
+  const all = [swapped, forged, offline, broken];
+  for (const signer of all) await post("/v1/manifests", manifest(signer, [offering("org/model")], direct(1)));
+  const telemetry = () => get("/v1/telemetry/quality");
+  assert.deepEqual((await telemetry()).offerings, [], "nothing was probed yet");
+
+  const record = (signer: Ed25519Signer, failure: ProbeFailure | null) => {
+    const result = { score: failure ? 0 : 1, failure, ttftMs: null, tokensPerSec: null };
+    directory.quality.record(signer.publicKeyHex, "org/model", result);
+  };
+  for (const signer of [swapped, forged, offline]) record(signer, null);
+  assert.equal((await get("/v1/offerings")).offerings.length, 3);
+  record(broken, "bad_tool_call");
+  const statusOf = async (signer: Ed25519Signer) =>
+    (await telemetry()).offerings.find((o: any) => o.seller_id === signer.publicKeyHex).status;
+  assert.deepEqual([await statusOf(swapped), await statusOf(broken)], ["listed", "pending"]);
+  for (let i = 0; i < 3; i++) {
+    record(swapped, "wrong_answer");
+    record(forged, "bad_receipt");
+    record(offline, "unreachable");
+    if (i < 2) record(broken, "bad_tool_call");
+  }
+  assert.deepEqual((await get("/v1/offerings")).offerings, []);
+
+  const probedAt = Math.floor(clock.now / 1000);
+  const row = (signer: Ed25519Signer, passed: number, total: number, uptime: number, failure: ProbeFailure) => ({
+    seller_id: signer.publicKeyHex,
+    seller_address: signer.stellarAddress,
+    service_id: "org/model",
+    verification_tier: "community",
+    status: "suspended",
+    quality_score: passed / total,
+    probes_total: total,
+    probes_passed: passed,
+    pass_rate: passed / total,
+    uptime_ratio: uptime,
+    fingerprint_failed: failure === "wrong_answer" || failure === "bad_receipt",
+    last_failure: failure,
+    last_probe_at_unix: probedAt,
+  });
+  const rows = [
+    row(swapped, 1, 4, 1, "wrong_answer"),
+    row(forged, 1, 4, 1, "bad_receipt"),
+    row(offline, 1, 4, 0.25, "unreachable"),
+    row(broken, 0, 3, 1, "bad_tool_call"),
+  ].sort((a, b) => (a.seller_id < b.seller_id ? -1 : 1));
+  // As text, because the order of the fields is part of the contract.
+  const expected = (now: number) =>
+    JSON.stringify({ generated_at_unix: Math.floor(now / 1000), probing: false, offerings: rows });
+  const response = await fetch(`${url}/v1/telemetry/quality`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "application/json");
+  assert.equal(await response.text(), expected(clock.now));
+
+  clock.now += 301_000;
+  assert.equal((await get("/v1/health")).sellers, 0);
+  assert.equal(JSON.stringify(await telemetry()), expected(clock.now), "also after their manifests ran out");
+  assert.equal((await post("/v1/telemetry/quality", {})).status, 405);
 });
 
 test("without --allow-unprobed nothing is listed before a probe", async (t) => {

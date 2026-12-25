@@ -10,6 +10,7 @@
 
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { SyncStatus } from "./engine.js";
 import { epochById } from "./epochs.js";
 import { ValidationError, readAddress, readInteger } from "./json.js";
 import type { PointsStore } from "./store.js";
@@ -18,6 +19,12 @@ import type { EpochAudit, EpochRecord, ExclusionReason, ForfeitReason } from "./
 export const DEFAULT_PORT = 8395;
 export const NOTICE =
   "Protocol loyalty and reputation score only; no monetary value or redemption guarantee.";
+
+/** A ledger closes every few seconds, so ten minutes without a new one mean that something is broken. */
+export const DEFAULT_MAX_STALE_SEC = 600;
+/** One failed try says little, as the next one is only seconds away. */
+const MAX_SYNC_ERRORS = 3;
+const HEALTHY: SyncStatus = { hasTried: true, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] };
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 1_000;
@@ -42,13 +49,26 @@ export interface AccountFlag {
   channels: number | null;
 }
 
+export interface PointsServerOptions {
+  /** How old the newest indexed ledger may be before the service calls itself unhealthy. */
+  maxStaleSec?: number;
+  /** How the engine that fills the store is doing. */
+  status?: () => Readonly<SyncStatus>;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
 export class PointsServer {
   readonly #http: Server;
+  readonly #now: () => number;
+  readonly #startedAtUnix: number;
 
   constructor(
     private readonly store: PointsStore,
-    private readonly log: (message: string) => void = () => {},
+    private readonly options: PointsServerOptions = {},
   ) {
+    this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
+    this.#startedAtUnix = this.#now();
     this.#http = createServer({ maxHeaderSize: 8_192, requestTimeout: 10_000, headersTimeout: 10_000 });
     this.#http.keepAliveTimeout = 5_000;
     this.#http.setTimeout(30_000);
@@ -87,7 +107,9 @@ export class PointsServer {
       sendJson(response, 200, this.#route(request));
     } catch (err) {
       const error = toHttpError(err);
-      if (error.status === 500) this.log(`Internal error: ${err instanceof Error ? err.stack : String(err)}`);
+      if (error.status === 500) {
+        this.options.log?.(`Internal error: ${err instanceof Error ? err.stack : String(err)}`);
+      }
       if (error.status === 405) response.setHeader("allow", "GET");
       const { status, code, message } = error;
       sendJson(response, status, { error: { code, message, retryable: status >= 500 } });
@@ -111,14 +133,34 @@ export class PointsServer {
     throw new HttpError(404, "not_found", "No such route");
   }
 
+  /** Always 200, as it is the index that is unwell and not this server. Look at `ok`. */
   #health() {
+    const { maxStaleSec = DEFAULT_MAX_STALE_SEC, status } = this.options;
     const { cursor, indexed_through_unix } = this.store.cursor;
+    const sync = status?.() ?? HEALTHY;
+    const now = this.#now();
+    // After a long stop the index is old until the first round has caught up.
+    const isStarting = !sync.hasTried && now - this.#startedAtUnix <= maxStaleSec;
+    const isOld = !isStarting && now - indexed_through_unix > maxStaleSec;
+    const stale = isOld || sync.consecutiveSyncErrors >= MAX_SYNC_ERRORS;
+    const epochs = this.store.epochs();
+    const provisional = epochs.filter((epoch) => epoch.status === "provisional");
+    const failed = sync.failedAudits.filter((id) => !provisional.some((epoch) => epoch.epoch_id === id));
     return {
-      ok: true,
+      ok: !stale,
+      stale,
+      last_sync_error: sync.lastSyncError === null ? null : withoutUrls(sync.lastSyncError),
       indexer_cursor: cursor,
       indexed_through_unix,
       indexed_events: this.store.eventCount,
-      finalized_epochs: this.store.epochs().filter((epoch) => epoch.status === "finalized").length,
+      finalized_epochs: epochs.filter((epoch) => epoch.status === "finalized").length,
+      blocked_epochs: [
+        ...provisional.map(({ epoch_id, finalization_blocked_reason }) => ({
+          epoch_id,
+          finalization_blocked_reason,
+        })),
+        ...failed.map((epoch_id) => ({ epoch_id, finalization_blocked_reason: "audit_failed" })),
+      ],
     };
   }
 
@@ -142,6 +184,7 @@ export class PointsServer {
       notice: NOTICE,
       epoch_id: epochId,
       status: epoch.status,
+      history_complete: epoch.history_complete,
       audit_hash: epoch.audit_hash,
       role,
       total: ranked.length,
@@ -161,10 +204,11 @@ export class PointsServer {
       const buyer = epoch.buyers.find((score) => score.address === address) ?? null;
       if (!seller && !buyer) return [];
       const flags = accountFlags(address, this.store.audit(epoch.epoch_id));
-      return [{ epoch_id: epoch.epoch_id, status: epoch.status, seller, buyer, flags }];
+      const { epoch_id, status, history_complete } = epoch;
+      return [{ epoch_id, status, history_complete, seller, buyer, flags }];
     });
-    const totals = (status: EpochRecord["status"]) => {
-      const counted = epochs.filter((epoch) => epoch.status === status);
+    const totals = (isFinal: boolean) => {
+      const counted = epochs.filter((epoch) => (epoch.status === "finalized") === isFinal);
       return {
         seller_points: counted.reduce((total, { seller }) => total + (seller?.points ?? 0), 0),
         buyer_points: counted.reduce((total, { buyer }) => total + (buyer?.points ?? 0), 0),
@@ -174,9 +218,9 @@ export class PointsServer {
       notice: NOTICE,
       address,
       /** Of finalized epochs. */
-      cumulative: totals("finalized"),
+      cumulative: totals(true),
       /** Of epochs that can still change. */
-      provisional: totals("active"),
+      provisional: totals(false),
       epochs,
     };
   }
@@ -205,6 +249,9 @@ function accountFlags(address: string, audit: EpochAudit | undefined): AccountFl
   }
   return [...forfeits, ...excluded.values()];
 }
+
+/** The API is public, and the URL of an RPC often has a key in it. */
+const withoutUrls = (message: string) => message.replace(/\b[a-z]+:\/\/\S+/gi, "<url>").slice(0, 300);
 
 function toHttpError(err: unknown): HttpError {
   if (err instanceof HttpError) return err;

@@ -3,6 +3,7 @@ export * from "./engine.js";
 export * from "./epochs.js";
 export * from "./indexer.js";
 export * from "./json.js";
+export * from "./quality.js";
 export * from "./scoring.js";
 export * from "./server.js";
 export * from "./store.js";
