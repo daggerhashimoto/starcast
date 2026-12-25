@@ -11,10 +11,13 @@ export function useChatRecovery(
   walletsReady = true,
 ) {
   const store = useRef<ChatStore | undefined>(undefined);
+  const latestChats = useRef(chats);
+  latestChats.current = chats;
   const initial = useRef(hydrate);
   initial.current = hydrate;
   const [ready, setReady] = useState(false);
   const [remember, setRemember] = useState(false);
+  const [historyAsked, setHistoryAsked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [unavailable, setUnavailable] = useState(false);
@@ -26,12 +29,16 @@ export function useChatRecovery(
     let cancelled = false;
     async function open() {
       try {
-        const db = await openChatStore(() => setRemember(false));
+        const db = await openChatStore((enabled) => {
+          setRemember(enabled);
+          setHistoryAsked(true);
+        });
         if (cancelled) return db.close();
         store.current = db;
         initial.current(db);
         setVaults(db.vaults);
         setRemember(db.remember);
+        setHistoryAsked(db.historyAsked);
         if (db.duplicate)
           setNotice("This is a copy of another tab. Continue open channels in the original tab.");
       } catch (error) {
@@ -90,7 +97,9 @@ export function useChatRecovery(
     setSaving(true);
     try {
       await store.current.persist(enabled);
+      if (enabled) await store.current.save(latestChats.current);
       setRemember(enabled);
+      setHistoryAsked(true);
     } catch {
       setNotice("Couldn’t change local history. Check your browser’s storage settings.");
     } finally {
@@ -102,6 +111,7 @@ export function useChatRecovery(
     vaults,
     store: store.current,
     remember,
+    historyAsked,
     saving,
     setHistory,
     unavailable,

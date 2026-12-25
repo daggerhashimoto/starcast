@@ -152,6 +152,7 @@ const initialSettings = { maxTokens: 4096, fraud: false, layer: 29, row: 412 };
 export interface Conversation {
   id: number;
   uid: string;
+  updatedAt?: number;
   name: string;
   context: Pick<ChatTurn, "prompt" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel">[];
   source?: string;
@@ -460,11 +461,19 @@ export function useChats(props: ChatOptions) {
       if (fromInfo.length === 0) return fromV1;
       const infoById = new Map(fromInfo.map((m) => [m.id, m]));
       return fromV1.map((m) => {
-        if (m.supports_reasoning_effort !== undefined) return m;
         const fallback = infoById.get(m.id);
-        return fallback?.supports_reasoning_effort !== undefined
-          ? { ...m, supports_reasoning_effort: fallback.supports_reasoning_effort }
-          : m;
+        if (!fallback) return m;
+        return {
+          ...m,
+          ...(m.supports_reasoning_effort === undefined &&
+          fallback.supports_reasoning_effort !== undefined
+            ? { supports_reasoning_effort: fallback.supports_reasoning_effort }
+            : {}),
+          ...(!m.display_name && fallback.display_name ? { display_name: fallback.display_name } : {}),
+          ...(m.is_abliterated === undefined && fallback.is_abliterated !== undefined
+            ? { is_abliterated: fallback.is_abliterated }
+            : {}),
+        };
       });
     }
     if (fromInfo.length > 0) return fromInfo;
@@ -831,6 +840,13 @@ export function useChats(props: ChatOptions) {
         settings.row < maxDim));
 
   const canSend = available && !guarded && !!draft.trim();
+  const canQuickFollowup =
+    available &&
+    !needsReview &&
+    !!free &&
+    !free.blocked &&
+    free.left !== 0 &&
+    !inHistory;
   const canRepeat =
     available &&
     !needsReview &&
@@ -853,9 +869,20 @@ export function useChats(props: ChatOptions) {
 
   function patch(changes: Partial<Conversation> | ((c: Conversation) => Partial<Conversation>)) {
     setChats((prev) =>
-      prev.map((c) =>
-        c.id === chat.id ? { ...c, ...(typeof changes === "function" ? changes(c) : changes) } : c,
-      ),
+      prev.map((c) => {
+        if (c.id !== chat.id) return c;
+        const next = typeof changes === "function" ? changes(c) : changes;
+        const touchesContent =
+          "turns" in next ||
+          "settlement" in next ||
+          "expiredRefund" in next ||
+          ("draft" in next && Boolean(next.draft?.trim()));
+        return {
+          ...c,
+          ...next,
+          ...(touchesContent && !("updatedAt" in next) ? { updatedAt: Date.now() } : {}),
+        };
+      }),
     );
   }
   const modelId = isRelay ? selectedRelayModel : activeModel.modelId;
@@ -922,6 +949,7 @@ export function useChats(props: ChatOptions) {
   function branch(through: number) {
     if (locked.current || through < 1 || through > turns.length) return;
     const next = blank(nextId.current++);
+    next.updatedAt = Date.now();
     next.context = transcript(chat, through);
     next.source = chatTitle(chat);
     next.settings = { ...chosen, fraud: false };
@@ -973,7 +1001,9 @@ export function useChats(props: ChatOptions) {
   }
   function renameChat(id: number, name: string) {
     setChats((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, name: name.trim().slice(0, 80) } : c)),
+      prev.map((c) =>
+        c.id === id ? { ...c, name: name.trim().slice(0, 80), updatedAt: Date.now() } : c,
+      ),
     );
   }
 
@@ -1580,12 +1610,30 @@ export function useChats(props: ChatOptions) {
     });
   }
 
+  /** Sends a quick follow-up prompt as a normal free message without touching any draft. */
+  function sendPrompt(customPrompt: string) {
+    const prompt = customPrompt.trim();
+    if (!prompt || !canQuickFollowup || !free) return;
+    const outgoing = [
+      ...messages.slice(0, -1),
+      { role: "user" as const, content: prompt },
+    ];
+    if (scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
+    void run(async () => {
+      patch({ retry: false, contextExceeded: false });
+      setPending({ prompt });
+      return replyForFree(free, outgoing, undefined, { keepDraft: true });
+    });
+  }
+
   /** The relay pays. Nothing is opened, signed or counted here but the proof of a key's allowance. */
   async function replyForFree(
     allowance: FreeTier,
     outgoing: MppChatMessage[],
     action?: ChatTurn["action"],
+    options?: { keepDraft?: boolean },
   ) {
+    const keepDraft = Boolean(options?.keepDraft);
     setMayMessage(true);
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
@@ -1610,7 +1658,7 @@ export function useChats(props: ChatOptions) {
           if (!started) {
             started = true;
             setPending(undefined);
-            if (!action) edit("");
+            if (!action && !keepDraft) edit("");
             activeStream.current = turn.streamId;
             setStreamId(turn.streamId);
           }
@@ -1624,15 +1672,15 @@ export function useChats(props: ChatOptions) {
     } catch (error) {
       // A chat that is too long for the model stays too long.
       const retry = !(error instanceof ContextLengthError);
-      if (!started && !action) patch({ retry });
+      if (!started && !action && !keepDraft) patch({ retry });
       // Without a word there is no reply to keep. The message goes back where it was written, unless
       // the next one is there by now.
       const { streamId, tokens, prompt } = latest ?? {};
       if (streamId && !tokens)
         patch((c) => {
-          if (!action && c.draft.trim()) return {};
+          if (!action && !keepDraft && c.draft.trim()) return {};
           const kept = c.turns.filter((turn) => turn.streamId !== streamId);
-          return { turns: kept, ...(!action && { draft: prompt, retry }) };
+          return { turns: kept, ...(!action && !keepDraft && { draft: prompt, retry }) };
         });
       throw error;
     } finally {
@@ -2114,6 +2162,7 @@ export function useChats(props: ChatOptions) {
     closed,
     open,
     canSend,
+    canQuickFollowup,
     canRepeat,
     guarded,
     findings,
@@ -2139,6 +2188,7 @@ export function useChats(props: ChatOptions) {
     waiting,
     stopWaiting,
     send,
+    sendPrompt,
     stop,
     topUp,
     syncBalance,

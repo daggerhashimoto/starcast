@@ -95,6 +95,66 @@
   color: #9fadaa;
   margin-top: 3px;
 }
+.sc-recent-chats {
+  margin-top: 22px;
+  padding-top: 15px;
+  border-top: 1px solid var(--line);
+}
+@media (min-width: 901px) {
+  /* Keep recent chats cleanly to the left of the diagonal Orbit FAQ label. */
+  .sc-recent-chats {
+    max-width: min(100%, calc(58.4vw - var(--start) - 108px));
+  }
+}
+.sc-recent-head {
+  margin-bottom: 6px;
+}
+.sc-recent-head h2 {
+  font-size: var(--t-2);
+  font-weight: 500;
+  color: var(--secondary);
+  letter-spacing: -0.012em;
+}
+.sc-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sc-recent-item {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  color: var(--main);
+  font-size: var(--t-3);
+  text-align: left;
+}
+.sc-recent-item .sc-icon {
+  color: var(--muted);
+}
+.sc-recent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sc-recent-item small {
+  flex-shrink: 0;
+  font-size: var(--t-1);
+  color: var(--muted);
+}
+@media (hover: hover) {
+  .sc-recent-item:enabled:hover {
+    background: #98f7d50e;
+    color: #effff9;
+  }
+  .sc-recent-item:enabled:hover .sc-icon {
+    color: var(--mint);
+  }
+}
 @media (max-width: 1190px) and (min-width: 901px) {
   .sc-home {
     --start: 5.5vw;
@@ -165,6 +225,29 @@
     gap: 18px;
     margin-top: 24px;
     width: fit-content;
+  }
+  .sc-home:has(.sc-recent-chats) {
+    padding-top: clamp(14px, calc(6svh - 16px), 22px);
+  }
+  .sc-home:has(.sc-recent-chats) .sc-copy {
+    margin-bottom: 14px;
+  }
+  .sc-home:has(.sc-recent-chats) .sc-copy p {
+    margin-top: 8px;
+  }
+  .sc-recent-chats {
+    margin-top: 12px;
+    padding-top: 10px;
+  }
+  .sc-recent-head {
+    margin-bottom: 4px;
+  }
+  .sc-recent-item {
+    min-height: 38px;
+    padding: 4px 8px;
+  }
+  .sc-home:has(.sc-recent-chats) .sc-art-slot {
+    min-height: 185px;
   }
 }
 @media (max-width: 387px) {
