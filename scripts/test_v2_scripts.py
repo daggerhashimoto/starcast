@@ -39,6 +39,7 @@ OWN_ENV = (
     "STARCAST_NODE_SECRET", "STARCAST_NODE_SECRET_FILE", "STARCAST_DIRECTORY_URL",
     "STARCAST_V2_DEPLOYMENT_FILE", "STARCAST_V2_STATE_DIR", "STELLAR_IDENTITY", "CARGO_TARGET_DIR",
     "STELLAR_NETWORK", "STELLAR_NETWORK_PASSPHRASE", "STELLAR_RPC_URL",
+    "SOROBAN_NETWORK", "SOROBAN_NETWORK_PASSPHRASE", "SOROBAN_RPC_URL",
 )
 
 
@@ -104,7 +105,7 @@ class FakeLedger:
 
     def run(self, args: List[str], **_kw: Any) -> str:
         self.calls.append(args)
-        self.environments.append({k: v for k, v in os.environ.items() if k.startswith("STELLAR_")})
+        self.environments.append({k: v for k, v in os.environ.items() if k.startswith(("STELLAR_", "SOROBAN_"))})
         if args[:2] == ["keys", "address"]:
             return ADMIN if args[2] != "seller" else "G" + "S" * 55
         if args[:2] == ["keys", "show"]:
@@ -323,8 +324,9 @@ class DeployTest(ScriptTest):
         self.assertEqual(self.ledger.configs, {})
 
     def test_the_shells_network_settings_cannot_redirect_a_run(self) -> None:
-        os.environ.update(STELLAR_NETWORK="mainnet", STELLAR_RPC_URL="https://rpc.example.com",
-                          STELLAR_NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015")
+        for prefix in ("STELLAR", "SOROBAN"):  # the CLI reads the older names as well
+            os.environ.update({f"{prefix}_NETWORK": "mainnet", f"{prefix}_RPC_URL": "https://rpc.example.com",
+                               f"{prefix}_NETWORK_PASSPHRASE": "Public Global Stellar Network ; September 2015"})
         self.assertEqual(self.main()["network"], "stellar-testnet")
         for environment in self.ledger.environments:
             self.assertLessEqual(set(environment), {"STELLAR_INCLUSION_FEE"})
@@ -342,11 +344,13 @@ class DeployTest(ScriptTest):
 
     def test_settings_that_the_contract_refuses_are_refused_first(self) -> None:
         for flags in (["--protocol-fee-bps", "501"], ["--close-timeout-ledgers", "59"], ["--close-timeout-ledgers", "721"],
-                      ["--max-session-ttl-ledgers", "0"], ["--max-session-ttl-ledgers", "51841"], ["--pending-module-delay", "-1"]):
+                      ["--max-session-ttl-ledgers", "0"], ["--max-session-ttl-ledgers", "51841"], ["--pending-module-delay", "-1"],
+                      ["--pending-module-delay", "518401"], ["--pending-module-delay", "4294967295"]):
             with self.subTest(flags), self.assertRaises(SystemExit):
                 deploy.parse_args(flags)
         for flags in (["--close-timeout-ledgers", "60"], ["--close-timeout-ledgers", "720"],
-                      ["--max-session-ttl-ledgers", "1"], ["--max-session-ttl-ledgers", "51840"]):
+                      ["--max-session-ttl-ledgers", "1"], ["--max-session-ttl-ledgers", "51840"],
+                      ["--pending-module-delay", "0"], ["--pending-module-delay", "518400"]):
             with self.subTest(flags):
                 deploy.parse_args(flags)
 

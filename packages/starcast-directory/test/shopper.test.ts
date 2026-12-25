@@ -246,3 +246,27 @@ describe("the secret shopper", { concurrency: true }, () => {
     assert.equal(outcomes.filter((outcome) => typeof outcome === "object" && outcome.failure === null).length, 1);
   });
 });
+
+test("reasoning that was streamed may be billed as output, but is no part of the speed", async () => {
+  // Some model servers count what they stream as reasoning, but do not say how much of it was.
+  const thoughts = "thinking ".repeat(100);
+  const billed = async (extraTokens: number, change: Partial<Usage> = {}, extra: Partial<OfferingSpec> = {}) => {
+    const { seller, probe } = setup();
+    seller.reasoning = thoughts;
+    seller.bills = (usage) => ({ ...usage, output_tokens: usage.output_tokens + extraTokens, ...change });
+    return (await probe(extra)).failure;
+  };
+  assert.equal(await billed(800), null);
+  for (const supports_reasoning of [true, false]) assert.equal(await billed(800, {}, { supports_reasoning }), null);
+  assert.equal(await billed(1_600), "bad_receipt", "more than both together can hold");
+  assert.equal(await billed(800, { reasoning_tokens: 100 }), "bad_receipt", "a seller that tells them apart");
+
+  const { seller, probe } = setup();
+  seller.reasoning = thoughts;
+  seller.pieceDelayMs = 10;
+  // As many characters per token as in the answer: some 40 tokens in 400 ms can be read.
+  seller.bills = (usage) => ({ ...usage, output_tokens: usage.output_tokens + 180 });
+  const { failure, tokensPerSec } = await probe();
+  assert.equal(failure, null);
+  assert.ok(tokensPerSec! > 20 && tokensPerSec! < 200, `${tokensPerSec} tokens per second`);
+});

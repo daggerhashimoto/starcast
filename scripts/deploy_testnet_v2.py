@@ -47,12 +47,12 @@ DEPLOYMENT_FILE = "deployment_v2.json"
 SECRETS_FILE = "secrets_v2.json"
 CONTRACTS = ("starcast-deposits", "starcast-channels")
 
-# The limits that the `starcast-channels` constructor enforces.
+# The limits that the two constructors enforce.
+MAX_PENDING_MODULE_DELAY = 518_400  # about 30 days
 MAX_PROTOCOL_FEE_BPS = 500
 MIN_CLOSE_TIMEOUT_LEDGERS = 60
 MAX_CLOSE_TIMEOUT_LEDGERS = 720
 MAX_SESSION_TTL_CAP_LEDGERS = 51_840
-MAX_U32 = 2**32 - 1
 # Buyers need time to look at a proposed module. About a day.
 MIN_MAINNET_MODULE_DELAY = 17_280
 
@@ -362,9 +362,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--wasm-dir", default=None, help="Use the compiled *.wasm files in this directory instead of building")
     p.add_argument(
-        "--pending-module-delay", type=int_between(0, MAX_U32), default=0,
+        "--pending-module-delay", type=int_between(0, MAX_PENDING_MODULE_DELAY), default=0,
         help="Ledgers between proposing and activating a channel module; 0 is for test deployments only "
-        f"(default: 0; Mainnet needs at least {MIN_MAINNET_MODULE_DELAY}, about 24 hours)",
+        f"(default: 0; Mainnet needs at least {MIN_MAINNET_MODULE_DELAY}, about 24 hours; at most {MAX_PENDING_MODULE_DELAY}, "
+        "about 30 days)",
     )
     p.add_argument(
         "--protocol-fee-bps", type=int_between(0, MAX_PROTOCOL_FEE_BPS), default=250,
@@ -407,8 +408,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     # The CLI lets these win over `--network testnet`, so a shell set up for Mainnet would deploy there.
-    for name in ("STELLAR_NETWORK", "STELLAR_NETWORK_PASSPHRASE", "STELLAR_RPC_URL"):
-        os.environ.pop(name, None)
+    # It reads the older `SOROBAN_*` names as well.
+    for prefix in ("STELLAR", "SOROBAN"):
+        for name in ("NETWORK", "NETWORK_PASSPHRASE", "RPC_URL"):
+            os.environ.pop(f"{prefix}_{name}", None)
     os.environ.setdefault("STELLAR_INCLUSION_FEE", str(stack.MAX_FEE_PER_OP))  # every `stellar` call below
 
     state_dir = pathlib.Path(args.state_dir).expanduser().resolve()

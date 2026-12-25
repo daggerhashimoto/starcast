@@ -17,6 +17,7 @@ import {
   reserveAuthFromJson,
 } from "@starcast/protocol";
 import {
+  type Channel,
   ChannelBook,
   type ChannelState,
   DEFAULT_SELLER_POLICY,
@@ -140,16 +141,36 @@ async function openings(t: TestContext, policy: Partial<SellerPolicy> = {}) {
     await book.load();
     return book;
   };
-  const request = () => {
-    const channel = openBuyerChannel(ledger, buyer, seller.publicKeyHex, seller.stellarAddress);
+  const request = (change: Parameters<typeof openBuyerChannel>[4] = {}) => {
+    const channel = openBuyerChannel(ledger, buyer, seller.publicKeyHex, seller.stellarAddress, change);
     const { headers } = channel.prepareInfer(ask("Hi"), offering.pricing_nusd);
     const reserve = reserveAuthFromJson(domain, decodeHeaderJson(headers[RESERVE_HEADER]!, "reserve"));
     const auth = readRequestAuth(decodeHeaderJson(headers[AUTH_HEADER]!, "auth"));
-    return { id: channel.channelIdHex, open: (book: ChannelBook) => book.open(reserve, auth, 1n) };
+    return { id: channel.channelIdHex, reserve, open: (book: ChannelBook) => book.open(reserve, auth, 1n) };
   };
   const files = async () => (await readdir(path)).sort();
   const locked = () => ledger.getBuyer(buyer.stellarAddress)!.lockedStroops;
-  return { ledger, clock, start, request, files, locked };
+  return { path, ledger, clock, start, request, files, locked };
+}
+
+const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Runs one turn to its end and returns the number of its receipt. */
+async function serveTurn(book: ChannelBook, channel: Channel, requestId: string): Promise<string> {
+  const turn: Turn = {
+    requestId,
+    requestHash: "00".repeat(32),
+    serviceId: offering.service_id,
+    bodyBytes: 100,
+    maxOutputTokens: 100,
+    pricing: offering.pricing_nusd,
+    ceilingNusd: 1n,
+    cancel: new AbortController(),
+  };
+  await book.beginTurn(channel, turn);
+  const usage = { ...ZERO_USAGE, output_tokens: 5 };
+  const receipt = await book.finishTurn(channel, turn, { usage, finishReason: "stop", responseHash: "00".repeat(32) });
+  return receipt!.seq;
 }
 
 const unavailable = async (): Promise<never> => {
@@ -209,6 +230,96 @@ test("an open that the ledger did not confirm is kept until it can no longer lan
   assert.deepEqual([book.size, locked()], [1, 1_000_000n]);
 });
 
+test("a reserve that stays open for too long is refused, so it cannot hold a place for good", async (t) => {
+  const { ledger, start, request, files } = await openings(t, { maxOpenChannels: 1 });
+  let sent = 0;
+  const book = await start((adapter) => {
+    adapter.openChannel = () => {
+      sent += 1;
+      return unavailable();
+    };
+  });
+  for (const deadlineLedger of [4_000_000_000, ledger.sequence + 721]) {
+    await assert.rejects(request({ deadlineLedger }).open(book), {
+      code: "reserve_rejected",
+      details: { reason: "deadline_too_far" },
+    });
+  }
+  assert.deepEqual([sent, await files()], [0, []]);
+
+  // The longest that is taken holds its place for that long, and no longer.
+  const last = request({ deadlineLedger: ledger.sequence + 720 });
+  await assert.rejects(last.open(book), { code: "settlement_unavailable" });
+  await assert.rejects(request().open(book), { code: "too_many_channels" });
+  ledger.sequence += 720 + 12 + 1;
+  await book.sweep();
+  assert.deepEqual([sent, await files()], [1, []]);
+  await assert.rejects(request().open(book), { code: "settlement_unavailable" }, "its place is free");
+});
+
+test("a reserve with a far deadline that an earlier version left on disk runs out too", async (t) => {
+  const { path, ledger, start, request, files, locked } = await openings(t, { maxOpenChannels: 1 });
+  const { id, reserve } = request({ deadlineLedger: 4_000_000_000 });
+  await new FileChannelStore(path).saveOpening(reserve);
+  let isDown = true;
+  const book = await start((adapter) => {
+    const ask = adapter.getLedger.bind(adapter);
+    adapter.getLedger = () => (isDown ? unavailable() : ask());
+  });
+  await assert.rejects(book.sweep(), SettlementError);
+  isDown = false;
+  // Counted from the first look at the ledger.
+  await book.sweep();
+  await assert.rejects(request().open(book), { code: "too_many_channels" });
+  ledger.sequence += 720 + 12;
+  await book.sweep();
+  assert.deepEqual(await files(), [`${id}.opening.json`]);
+  ledger.sequence += 1;
+  await book.sweep();
+  assert.deepEqual(await files(), []);
+  await request().open(book);
+  assert.deepEqual([book.size, locked()], [1, 1_000_000n]);
+});
+
+test("a retry of an open that a sweep has already found goes on with the same channel", async (t) => {
+  const { start, request, files } = await openings(t, { maxOpenChannels: 2 });
+  const { id, open } = request();
+  let answers = false;
+  let release = () => {};
+  let gate: Promise<void> | null = null;
+  const book = await start((adapter) => {
+    const send = adapter.openChannel.bind(adapter);
+    adapter.openChannel = async (reserve, options) => {
+      const opened = await send(reserve, options);
+      return answers ? opened : unavailable();
+    };
+    const getBuyer = adapter.getBuyer.bind(adapter);
+    adapter.getBuyer = async (buyer) => {
+      await gate;
+      return getBuyer(buyer);
+    };
+  });
+  await assert.rejects(open(book), { code: "settlement_unavailable" });
+
+  answers = true;
+  gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const retry = open(book);
+  await book.sweep();
+  const found = book.require(id);
+  assert.equal(await serveTurn(book, found, "request-1"), "1");
+  release();
+  const channel = await retry;
+  assert.equal(channel, found);
+  assert.equal(await serveTurn(book, channel, "request-2"), "2", "no two receipts have the same number");
+
+  // Nothing is left that would take a second place for it.
+  assert.deepEqual(await files(), [`${id}.json`]);
+  await request().open(book);
+  assert.equal(book.size, 2);
+});
+
 test("a refused open leaves nothing behind, unless an earlier one may still land", async (t) => {
   const { ledger, start, request, files } = await openings(t);
   let answer: () => Promise<never> = unavailable;
@@ -243,6 +354,30 @@ test("a node that settles everything before it stops looks for unconfirmed chann
   assert.equal(locked(), 1_000_000n);
   await book.settleAll();
   assert.deepEqual([locked(), await files()], [0n, []]);
+});
+
+test("a node that settles everything waits for an open that is already on its way", async (t) => {
+  const { ledger, start, request, locked, files } = await openings(t);
+  const [sent, refused] = [request(), request()];
+  const book = await start((adapter) => {
+    const send = adapter.openChannel.bind(adapter);
+    adapter.openChannel = async (reserve) => {
+      if (reserve.channelIdHex === refused.id) {
+        await wait(50);
+        throw new SettlementError("insufficient_available", "The deposit is too small");
+      }
+      const opened = await send(reserve);
+      // On the ledger already, but not confirmed yet.
+      await wait(200);
+      return opened;
+    };
+  });
+  const outcomes = Promise.allSettled([sent.open(book), refused.open(book)]);
+  while (locked() === 0n) await wait(5);
+  await book.settleAll();
+  assert.deepEqual([locked(), ledger.getChannel(sent.id)!.status, book.size], [0n, "closed", 0]);
+  assert.deepEqual(await files(), []);
+  assert.deepEqual((await outcomes).map(({ status }) => status), ["fulfilled", "rejected"]);
 });
 
 test("the last of many writes at once is the one that stays", async (t) => {

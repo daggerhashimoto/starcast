@@ -96,6 +96,13 @@ const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
   tunnel_error: 502,
 };
 
+interface DueProbe {
+  seller: SellerEntry;
+  serviceId: string;
+  dueAt: number;
+  isExpiring: boolean;
+}
+
 class HttpError extends Error {
   constructor(
     readonly status: number,
@@ -117,6 +124,8 @@ export class DirectoryServer {
   readonly #log: (message: string) => void;
   /** Sellers that are being probed right now. */
   readonly #probing = new Set<string>();
+  /** The one of them that got the place kept for offerings about to drop off the list. */
+  #renewing: string | null = null;
   readonly #state: StateFile | null;
   #audiences: string[] = [];
   readonly #ticks: NodeJS.Timeout[] = [];
@@ -234,22 +243,29 @@ export class DirectoryServer {
   }
 
   /**
-   * Probes what is due, the longest waiting first and one offering per seller at a time. Resolves
-   * when those probes are done.
+   * Probes what is due, one offering per seller at a time. Sellers take turns, but one place goes
+   * first to an offering that is about to drop off the list: new sellers would otherwise always come
+   * before it. Resolves when those probes are done.
    */
   async runDueProbes(): Promise<void> {
     const shopper = this.#shopper;
     if (!shopper) return;
     this.quality.prune();
     const free = Math.max(MAX_CONCURRENT_PROBES - this.#probing.size, 0);
-    const started = this.#dueProbes(shopper)
+    if (free === 0) return;
+    const due = this.#dueProbes(shopper);
+    const renewal = this.#renewing === null ? due.find(({ isExpiring }) => isExpiring) : undefined;
+    if (renewal) this.#renewing = renewal.seller.sellerId;
+    const started = [...(renewal ? [renewal] : []), ...due.filter((probe) => probe !== renewal)]
       .slice(0, free)
       .map(async ({ seller, serviceId }) => {
-        this.#probing.add(seller.sellerId);
+        const { sellerId } = seller;
+        this.#probing.add(sellerId);
         try {
           await this.#probe(shopper, seller, serviceId);
         } finally {
-          this.#probing.delete(seller.sellerId);
+          this.#probing.delete(sellerId);
+          if (this.#renewing === sellerId) this.#renewing = null;
         }
       });
     if (started.length === 0) return;
@@ -257,8 +273,11 @@ export class DirectoryServer {
     await this.#saveState();
   }
 
-  /** The most overdue offering of each seller that can be probed now, most overdue first. */
-  #dueProbes(shopper: SecretShopper): { seller: SellerEntry; serviceId: string; dueAt: number }[] {
+  /**
+   * One offering of each seller that can be probed now: one that is about to drop off the list, or
+   * else the most overdue. The seller whose last turn is longest ago comes first.
+   */
+  #dueProbes(shopper: SecretShopper): DueProbe[] {
     const now = this.#now();
     const { quality } = this;
     return this.#registry
@@ -268,15 +287,20 @@ export class DirectoryServer {
         if (this.#probing.has(sellerId) || quality.isResting(sellerId) || !this.#isOnline(seller)) return [];
         const due = manifest.offerings
           .filter((offering) => !this.#dropTooDear(shopper, sellerId, offering))
-          .map(({ service_id }) => ({ seller, serviceId: service_id, dueAt: quality.dueAt(sellerId, service_id) }))
+          .map(({ service_id }) => ({
+            seller,
+            serviceId: service_id,
+            dueAt: quality.dueAt(sellerId, service_id),
+            isExpiring: quality.isExpiring(sellerId, service_id),
+          }))
           .filter(({ dueAt }) => dueAt <= now)
-          .sort((a, b) => a.dueAt - b.dueAt);
+          .sort((a, b) => Number(b.isExpiring) - Number(a.isExpiring) || a.dueAt - b.dueAt);
         return due.slice(0, 1);
       })
       .sort(
         (a, b) =>
-          a.dueAt - b.dueAt ||
-          quality.sellerProbedAt(a.seller.sellerId) - quality.sellerProbedAt(b.seller.sellerId),
+          quality.sellerProbedAt(a.seller.sellerId) - quality.sellerProbedAt(b.seller.sellerId) ||
+          a.dueAt - b.dueAt,
       );
   }
 

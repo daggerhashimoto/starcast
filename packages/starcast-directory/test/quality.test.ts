@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { MAX_OFFERINGS } from "@starcast/protocol";
 import {
   DEFAULT_QUALITY_POLICY,
   type ProbeResult,
@@ -209,6 +210,7 @@ test("what is known survives as JSON, but not a listing that no probe backs", ()
   tracker.isDue("seller", "never probed");
   for (let i = 0; i < 3; i++) tracker.record("seller", "bad", FAIL);
   const saved = JSON.parse(JSON.stringify(tracker.state()));
+  assert.deepEqual(saved.map(({ key }: { key: string }) => key), ["seller/model", "seller/bad"]);
   const again = setup().tracker;
   again.restore(saved);
   for (const name of ["model", "bad"]) {
@@ -218,6 +220,115 @@ test("what is known survives as JSON, but not a listing that no probe backs", ()
   assert.equal(again.get("seller", "never probed").status, "pending");
   assert.throws(() => again.restore([{ ...saved[0], status: "best" }]), /status/);
   assert.equal(clock.now, 1_000_000_000);
+});
+
+test("a skipped probe counts as the seller's turn, but does not end its rest", () => {
+  const { clock, tracker } = setup();
+  tracker.record("seller", "model", { ...UNREACHABLE, timedOut: true });
+  const { retryMs } = DEFAULT_QUALITY_POLICY;
+  for (const step of [tracker.skip, tracker.postpone]) {
+    clock.now += 1;
+    step.call(tracker, "seller", "other");
+    assert.equal(tracker.sellerProbedAt("seller"), clock.now);
+    assert.equal(tracker.isResting("seller"), true);
+  }
+  clock.now += retryMs;
+  tracker.record("seller", "model", { ...UNREACHABLE, timedOut: true });
+  clock.now += 2 * retryMs - 1;
+  assert.equal(tracker.isResting("seller"), true, "nor does the next rest start over");
+});
+
+test("a listed offering is expiring once three quarters of its last pass are used up", () => {
+  const { clock, tracker, record } = setup();
+  const isExpiring = () => tracker.isExpiring("seller", "model");
+  const { maxScoreAgeMs } = DEFAULT_QUALITY_POLICY;
+  assert.equal(isExpiring(), false, "nothing to lose yet");
+  record(PASS);
+  clock.now += (maxScoreAgeMs * 3) / 4 - 1;
+  assert.equal(isExpiring(), false);
+  clock.now += 1;
+  assert.equal(isExpiring(), true);
+  clock.now += maxScoreAgeMs / 4 + 1;
+  assert.equal(isExpiring(), false, "too late");
+  record(PASS);
+  for (let i = 0; i < 3; i++) record(FAIL);
+  clock.now += (maxScoreAgeMs * 3) / 4;
+  assert.equal(isExpiring(), false, "suspended ones are not on the list");
+});
+
+// --- How much is remembered --------------------------------------------------
+
+/** What a seller does who makes up new names all the time. */
+const offerNew = (tracker: QualityTracker, count: number, from = 0, seller = "seller") => {
+  for (let i = from; i < from + count; i++) tracker.dueAt(seller, `org/new-${i}`);
+};
+
+test("an offering that was never probed is forgotten soon after nobody offers it", () => {
+  const { clock, tracker } = setup();
+  const firstDueAt = tracker.dueAt("seller", "org/model");
+  offerNew(tracker, 10);
+  tracker.record("seller", "probed", FAIL);
+  for (let minutes = 0; minutes < 60; minutes += 10) {
+    clock.now += 10 * 60_000;
+    tracker.seen("seller", "org/model");
+    tracker.prune();
+  }
+  assert.equal(tracker.size, 2);
+  assert.equal(tracker.dueAt("seller", "org/model"), firstDueAt, "it keeps its place in the queue");
+  assert.equal(tracker.get("seller", "probed").lastFailure, "wrong_answer");
+});
+
+test("one seller fills no more than its own share, and cannot push out what counts against it", () => {
+  const { clock, tracker } = setup();
+  const { maxTracksPerSeller } = DEFAULT_QUALITY_POLICY;
+  assert.ok(maxTracksPerSeller >= MAX_OFFERINGS, "a full manifest has to fit");
+  offerNew(tracker, 5, 0, "another seller");
+  for (let i = 0; i < 3; i++) tracker.record("seller", "org/bad", FAIL);
+  clock.now += 1;
+  tracker.record("seller", "org/good", PASS);
+  for (let tick = 0; tick < 20; tick++) {
+    clock.now += 5_000;
+    offerNew(tracker, MAX_OFFERINGS, tick * MAX_OFFERINGS);
+    tracker.prune();
+  }
+  assert.equal(tracker.size, maxTracksPerSeller + 5);
+  assert.deepEqual(["org/bad", "org/good"].map((id) => tracker.get("seller", id).status), ["suspended", "listed"]);
+
+  // Names that it did have probed go in the order of their age, and a suspension goes last.
+  for (let i = 0; i < maxTracksPerSeller; i++) {
+    clock.now += 1;
+    tracker.record("seller", `org/probed-${i}`, PASS);
+  }
+  assert.equal(tracker.size, maxTracksPerSeller + 5);
+  assert.deepEqual(["org/bad", "org/good"].map((id) => tracker.get("seller", id).status), ["suspended", "pending"]);
+  assert.equal(tracker.get("seller", `org/probed-${maxTracksPerSeller - 1}`).status, "listed");
+});
+
+test("a state with too many entries is cut down to the latest instead of being refused", () => {
+  const { clock, tracker } = setup(AGELESS);
+  for (let i = 0; i < 3; i++) tracker.record("seller-0", "org/bad", FAIL);
+  for (let i = 1; i <= 5; i++) {
+    clock.now += 1_000;
+    tracker.record(`seller-${i}`, "org/model", PASS);
+  }
+  const saved = JSON.parse(JSON.stringify(tracker.state()));
+  // As an earlier version wrote it, with offerings that were never probed.
+  const unprobed = { ...saved[1], status: "pending", scores: [], lastProbeAt: null, freshUntil: null };
+  const bloated = [...saved, ...Array.from({ length: 50 }, (_, i) => ({ ...unprobed, key: `seller-9/${i}` }))];
+  const again = setup({ ...AGELESS, maxTracks: 3 });
+  again.clock.now = clock.now;
+  again.tracker.restore(bloated.reverse());
+  assert.equal(again.tracker.size, 3);
+  const statuses = [1, 2, 3, 4, 5].map((i) => again.tracker.get(`seller-${i}`, "org/model").status);
+  assert.deepEqual(statuses, ["pending", "pending", "pending", "listed", "listed"]);
+  assert.equal(again.tracker.get("seller-0", "org/bad").status, "suspended", "a restart clears nobody");
+  assert.throws(() => again.tracker.restore([...saved, { key: "a" }]), /quality\[6\]/, "damage is still noticed");
+
+  const crowded = Array.from({ length: 300 }, (_, i) => ({ ...saved[1], key: `seller/${i}`, lastSeenAt: i }));
+  const one = setup(AGELESS);
+  one.tracker.restore(crowded);
+  assert.equal(one.tracker.size, DEFAULT_QUALITY_POLICY.maxTracksPerSeller);
+  assert.deepEqual([0, 299].map((i) => one.tracker.get("seller", String(i)).status), ["pending", "listed"]);
 });
 
 test("similarity counts words that are right and in place", () => {

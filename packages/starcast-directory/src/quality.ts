@@ -10,6 +10,7 @@
  */
 
 import {
+  MAX_OFFERINGS,
   OFFERING_STATUSES,
   type OfferingStatus,
   type ProbeFailure,
@@ -56,6 +57,10 @@ export interface QualityPolicy {
    * covers all its offerings, so that a hanging seller cannot keep the shopper from the others.
    */
   maxSellerRestMs: number;
+  /** Offerings remembered of one seller. A full manifest has to fit in. */
+  maxTracksPerSeller: number;
+  /** Offerings taken over from an earlier run. */
+  maxTracks: number;
 }
 
 const PROBE_FAILURES: readonly ProbeFailure[] = [
@@ -67,7 +72,10 @@ const PROBE_FAILURES: readonly ProbeFailure[] = [
 ];
 
 const MINUTE = 60_000;
+/** How long an offering is remembered after a seller last offered it. */
 const KEEP_MS = 24 * 60 * MINUTE;
+/** The same if it was never probed. A seller can make up any number of those for free. */
+const KEEP_UNPROBED_MS = 15 * MINUTE;
 
 export const DEFAULT_QUALITY_POLICY: QualityPolicy = {
   window: 20,
@@ -80,6 +88,8 @@ export const DEFAULT_QUALITY_POLICY: QualityPolicy = {
   maxBusyMs: 120 * MINUTE,
   maxScoreAgeMs: 120 * MINUTE,
   maxSellerRestMs: 30 * MINUTE,
+  maxTracksPerSeller: 4 * MAX_OFFERINGS,
+  maxTracks: 1_000_000,
 };
 
 export interface OfferingQuality {
@@ -110,6 +120,7 @@ interface Track {
 
 /** How a seller as a whole responds, whichever offering was probed. */
 interface SellerPace {
+  /** Its last turn, also if the probe could then not be made. */
   lastProbeAt: number;
   timeoutsInRow: number;
   restsUntil: number;
@@ -125,11 +136,17 @@ export interface QualityTrackerOptions {
 
 export class QualityTracker {
   readonly policy: QualityPolicy;
-  readonly #tracks = new Map<string, Track>();
+  /** By seller, and then by `service_id`. */
+  readonly #tracks = new Map<string, Map<string, Track>>();
   readonly #sellers = new Map<string, SellerPace>();
 
   constructor(private readonly options: QualityTrackerOptions) {
     this.policy = { ...DEFAULT_QUALITY_POLICY, ...options.policy };
+  }
+
+  /** Offerings that something is remembered of. */
+  get size(): number {
+    return [...this.#tracks.values()].reduce((total, tracks) => total + tracks.size, 0);
   }
 
   get(sellerId: string, serviceId: string): OfferingQuality {
@@ -159,9 +176,16 @@ export class QualityTracker {
     return this.dueAt(sellerId, serviceId) <= this.options.now();
   }
 
-  /** When the next probe is due. The oldest comes first, whoever offers it. */
+  /** When the next probe is due. */
   dueAt(sellerId: string, serviceId: string): number {
     return this.#track(sellerId, serviceId).nextProbeAt;
+  }
+
+  /** Whether it is on the list and will soon drop off it, unless it passes a probe before that. */
+  isExpiring(sellerId: string, serviceId: string): boolean {
+    const track = this.#find(sellerId, serviceId);
+    if (track?.status !== "listed" || track.freshUntil === null) return false;
+    return track.freshUntil - this.options.now() <= this.policy.maxScoreAgeMs / 4;
   }
 
   /** Whether the seller is left alone for now, because its last probe timed out. */
@@ -169,7 +193,7 @@ export class QualityTracker {
     return (this.#sellers.get(sellerId)?.restsUntil ?? 0) > this.options.now();
   }
 
-  /** When any offering of this seller was last probed. 0 if none ever was. */
+  /** When it was last this seller's turn, for any of its offerings. 0 if it never was. */
   sellerProbedAt(sellerId: string): number {
     return this.#sellers.get(sellerId)?.lastProbeAt ?? 0;
   }
@@ -225,8 +249,12 @@ export class QualityTracker {
   /** The probe could not be made because this seller has used up what the shopper spends on it. */
   skip(sellerId: string, serviceId: string): void {
     const track = this.#track(sellerId, serviceId);
+    const now = this.options.now();
     track.busySince = null;
-    track.nextProbeAt = this.options.now() + this.policy.retryMs;
+    track.nextProbeAt = now + this.policy.retryMs;
+    // It had its turn. Otherwise all its offerings would come before those of the next seller.
+    const pace = this.#sellers.get(sellerId) ?? { timeoutsInRow: 0, restsUntil: 0 };
+    this.#sellers.set(sellerId, { ...pace, lastProbeAt: now });
   }
 
   /**
@@ -236,9 +264,11 @@ export class QualityTracker {
   postpone(sellerId: string, serviceId: string): void {
     this.skip(sellerId, serviceId);
     const freshUntil = this.options.now() + this.policy.maxScoreAgeMs;
-    for (const track of this.#tracks.values()) {
-      this.#expire(track);
-      if (track.freshUntil !== null) track.freshUntil = freshUntil;
+    for (const tracks of this.#tracks.values()) {
+      for (const track of tracks.values()) {
+        this.#expire(track);
+        if (track.freshUntil !== null) track.freshUntil = freshUntil;
+      }
     }
   }
 
@@ -252,33 +282,51 @@ export class QualityTracker {
 
   /** Notes that a seller still offers it, so that `prune` keeps what is known about it. */
   seen(sellerId: string, serviceId: string): void {
-    const track = this.#tracks.get(trackKey(sellerId, serviceId));
+    const track = this.#tracks.get(sellerId)?.get(serviceId);
     if (track) track.lastSeenAt = this.options.now();
   }
 
-  /** Drops offerings that no seller has offered for a day. If they return, they start over. */
+  /**
+   * Drops offerings that no seller has offered for a day, or for minutes if they were never probed.
+   * If they return, they start over.
+   */
   prune(): void {
-    const oldest = this.options.now() - KEEP_MS;
-    for (const [key, track] of this.#tracks) {
-      if (track.lastSeenAt < oldest) this.#tracks.delete(key);
+    const now = this.options.now();
+    for (const [sellerId, tracks] of this.#tracks) {
+      for (const [serviceId, track] of tracks) {
+        const keepMs = track.lastProbeAt === null ? KEEP_UNPROBED_MS : KEEP_MS;
+        if (track.lastSeenAt < now - keepMs) tracks.delete(serviceId);
+      }
+      if (tracks.size === 0) this.#tracks.delete(sellerId);
     }
     for (const [sellerId, pace] of this.#sellers) {
-      if (pace.lastProbeAt < oldest) this.#sellers.delete(sellerId);
+      if (pace.lastProbeAt < now - KEEP_MS) this.#sellers.delete(sellerId);
     }
   }
 
-  /** Everything known about the offerings, as JSON for `restore`. */
+  /** Everything that probes have shown about the offerings, as JSON for `restore`. */
   state(): unknown {
-    return [...this.#tracks].map(([key, track]) => ({ key, ...track }));
+    return [...this.#tracks].flatMap(([sellerId, tracks]) =>
+      [...tracks]
+        .filter(([, track]) => track.lastProbeAt !== null)
+        .map(([serviceId, track]) => ({ key: `${sellerId}/${serviceId}`, ...track })),
+    );
   }
 
-  /** While the directory was away no seller could show itself, so each has a day to do so. */
+  /**
+   * While the directory was away no seller could show itself, so each has a day to do so. Of too many
+   * entries it takes the latest, because a directory that does not start helps nobody.
+   */
   restore(state: unknown): void {
-    for (const [i, value] of readArray(state, "quality", 1_000_000).entries()) {
-      const { key, track } = readTrack(value, `quality[${i}]`);
+    const saved = readArray(state, "quality", Number.POSITIVE_INFINITY)
+      .map((value, i) => readTrack(value, `quality[${i}]`))
+      .filter(({ track }) => track.lastProbeAt !== null)
+      .sort((a, b) => byWorth(a.track, b.track));
+    // In this order, so that a seller with too many loses its oldest as well.
+    for (const { sellerId, serviceId, track } of saved.slice(-this.policy.maxTracks)) {
       // Without a pass it had the status that new offerings get, which may be another one by now.
       if (track.freshUntil === null && track.status !== "suspended") track.status = this.options.initialStatus;
-      this.#tracks.set(key, { ...track, lastSeenAt: this.options.now() });
+      this.#add(sellerId, serviceId, { ...track, lastSeenAt: this.options.now() });
     }
   }
 
@@ -307,9 +355,20 @@ export class QualityTracker {
   }
 
   #find(sellerId: string, serviceId: string): Track | undefined {
-    const track = this.#tracks.get(trackKey(sellerId, serviceId));
+    const track = this.#tracks.get(sellerId)?.get(serviceId);
     if (track) this.#expire(track);
     return track;
+  }
+
+  /** Makes room for it if the seller has too many. */
+  #add(sellerId: string, serviceId: string, track: Track): void {
+    const tracks = this.#tracks.get(sellerId) ?? new Map<string, Track>();
+    this.#tracks.set(sellerId, tracks);
+    if (!tracks.has(serviceId) && tracks.size >= this.policy.maxTracksPerSeller) {
+      const [least] = [...tracks].reduce((a, b) => (byWorth(b[1], a[1]) < 0 ? b : a));
+      tracks.delete(least);
+    }
+    tracks.set(serviceId, track);
   }
 
   #track(sellerId: string, serviceId: string): Track {
@@ -329,7 +388,7 @@ export class QualityTracker {
         lastSeenAt: this.options.now(),
         nextProbeAt: this.options.now(),
       };
-      this.#tracks.set(trackKey(sellerId, serviceId), track);
+      this.#add(sellerId, serviceId, track);
     }
     return track;
   }
@@ -347,14 +406,24 @@ export const UNREACHABLE: ProbeResult = {
   tokensPerSec: null,
 };
 
-const trackKey = (sellerId: string, serviceId: string) => `${sellerId}/${serviceId}`;
+/**
+ * What to forget first: offerings that were never probed, and then those not seen for longest.
+ * Suspended ones come last, or a seller could end a suspension by offering many other names.
+ */
+function byWorth(a: Track, b: Track): number {
+  const rank = ({ status, lastProbeAt }: Track) => (lastProbeAt === null ? 0 : status === "suspended" ? 2 : 1);
+  return rank(a) - rank(b) || a.lastSeenAt - b.lastSeenAt;
+}
 
-function readTrack(value: unknown, label: string): { key: string; track: Track } {
+function readTrack(value: unknown, label: string): { sellerId: string; serviceId: string; track: Track } {
   const raw = readRecord(value, label);
   const number = (name: string) => readFinite(raw[name], `${label}.${name}`, 0, Number.MAX_SAFE_INTEGER);
   const maybe = (name: string) => optional(raw[name], () => number(name)) ?? null;
+  // Only the part after the first slash may contain more of them.
+  const [sellerId, ...rest] = readString(raw.key, `${label}.key`, 256).split("/");
   return {
-    key: readString(raw.key, `${label}.key`, 256),
+    sellerId: sellerId!,
+    serviceId: rest.join("/"),
     track: {
       status: readOneOf(raw.status, `${label}.status`, OFFERING_STATUSES),
       scores: readArray(raw.scores, `${label}.scores`, 10_000).map((score) =>

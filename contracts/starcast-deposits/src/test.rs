@@ -2,7 +2,7 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, IssuerFlags, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Events as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     ContractExecutable, Event, InvokeError, String as SorobanString,
 };
@@ -349,6 +349,31 @@ fn only_a_changed_signing_key_raises_the_nonce_floor() {
 
 // ---- Modules -------------------------------------------------------------------------------
 
+/// Without an upper bound, a delay could make every proposal overflow and lock all modules out.
+#[test]
+fn the_constructor_bounds_the_module_delay() {
+    let h = Harness::new();
+    let construct = |delay: u32| {
+        h.env.as_contract(&h.contract, || {
+            let (admin, token) = (h.admin.clone(), h.token.address.clone());
+            StarcastDeposits::__constructor(h.env.clone(), admin, token, delay)
+        })
+    };
+    for delay in [0, DELAY, 518_400] {
+        assert_eq!(construct(delay), Ok(()));
+        assert_eq!(h.deposits.get_config().pending_module_delay, delay);
+    }
+    for delay in [518_401, u32::MAX] {
+        assert_eq!(construct(delay), Err(DepositsError::InvalidConfig));
+    }
+
+    // The longest delay still admits a module.
+    let h = Harness::with_delay(MAX_PENDING_MODULE_DELAY_LEDGERS);
+    assert_eq!(h.propose(&h.module), Ok(START_LEDGER + 518_400));
+    h.advance(518_400);
+    assert_eq!(h.activate(), Ok(()));
+}
+
 #[test]
 fn modules_are_admitted_only_after_the_timelock() {
     let h = Harness::with_delay(DELAY);
@@ -527,6 +552,44 @@ fn a_module_locks_only_the_funds_of_buyers_who_approved_it() {
 
     h.deposits.approve_module(&h.buyer, &h.module);
     h.lock(3, USDC).unwrap();
+}
+
+/// An approval that is in use must not be archived, however long ago the buyer gave it.
+#[test]
+fn opening_channels_keeps_the_approval_alive() {
+    let h = Harness::new();
+    h.deposit(10 * USDC).unwrap();
+    let approval_ttl = || {
+        h.env.as_contract(&h.contract, || {
+            let key = DepositKey::BuyerApprovedModule(h.buyer.clone(), h.module.clone());
+            h.env.storage().persistent().get_ttl(&key)
+        })
+    };
+    let given = approval_ttl();
+    assert_eq!(given, 518_400);
+
+    // Nothing to extend yet, and a refused lock extends nothing.
+    h.advance(DELAY);
+    h.lock(1, USDC).unwrap();
+    assert_eq!(approval_ttl(), given - DELAY);
+    h.advance(given - DELAY - TTL_THRESHOLD + 1);
+    assert_eq!(approval_ttl(), TTL_THRESHOLD - 1);
+    assert_eq!(
+        h.lock(2, 100 * USDC),
+        fails_with(DepositsError::InsufficientAvailable)
+    );
+    assert_eq!(approval_ttl(), TTL_THRESHOLD - 1);
+
+    h.lock(2, USDC).unwrap();
+    assert_eq!(approval_ttl(), given);
+
+    // A channel a day for a hundred days, after a single approval.
+    for day in 0..100 {
+        h.advance(DELAY);
+        h.lock(3 + day, 1).unwrap();
+        h.release(3 + day).unwrap();
+        assert!(approval_ttl() >= TTL_THRESHOLD);
+    }
 }
 
 #[test]

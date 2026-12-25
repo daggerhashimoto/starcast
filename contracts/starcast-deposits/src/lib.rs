@@ -27,6 +27,9 @@ const TTL_THRESHOLD: u32 = 100_000;
 const TTL_EXTEND_TO: u32 = 518_400;
 /// Ledgers a proposed module stays activatable after its timelock (~24 hours at ~5s/ledger).
 pub const MODULE_PROPOSAL_WINDOW_LEDGERS: u32 = 17_280;
+/// Upper bound on `pending_module_delay` (~30 days at ~5s/ledger). A delay near `u32::MAX` would
+/// overflow every proposal, so that no module could ever be admitted.
+pub const MAX_PENDING_MODULE_DELAY_LEDGERS: u32 = 518_400;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -64,6 +67,7 @@ pub enum DepositsError {
     ModuleFrozen = 24,
     ModuleNotApprovedByBuyer = 25,
     NoUnpaidFee = 26,
+    InvalidConfig = 27,
 }
 
 #[contracttype]
@@ -307,15 +311,19 @@ fn bump_instance(env: &Env) {
     env.storage().instance().extend_ttl(threshold, extend_to);
 }
 
+fn bump_persistent(env: &Env, key: &DepositKey) {
+    let (threshold, extend_to) = ttl_bounds(env);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
 fn save_persistent<V>(env: &Env, key: &DepositKey, value: &V)
 where
     V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let (threshold, extend_to) = ttl_bounds(env);
     env.storage().persistent().set(key, value);
-    env.storage()
-        .persistent()
-        .extend_ttl(key, threshold, extend_to);
+    bump_persistent(env, key);
 }
 
 fn check_signing_key(pk: &BytesN<32>) -> Result<(), DepositsError> {
@@ -452,8 +460,17 @@ pub struct StarcastDeposits;
 #[contractimpl]
 impl StarcastDeposits {
     /// Atomically initialize custody at deployment time. A `pending_module_delay` of zero lets
-    /// the admin admit modules at once, and is meant for test deployments only.
-    pub fn __constructor(env: Env, admin: Address, token: Address, pending_module_delay: u32) {
+    /// the admin admit modules at once, and is meant for test deployments only. It may be at most
+    /// [`MAX_PENDING_MODULE_DELAY_LEDGERS`].
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        token: Address,
+        pending_module_delay: u32,
+    ) -> Result<(), DepositsError> {
+        if pending_module_delay > MAX_PENDING_MODULE_DELAY_LEDGERS {
+            return Err(DepositsError::InvalidConfig);
+        }
         env.storage().instance().set(
             &DepositKey::Config,
             &DepositConfig {
@@ -463,6 +480,7 @@ impl StarcastDeposits {
             },
         );
         bump_instance(&env);
+        Ok(())
     }
 
     /// Add `amount` USDC to the buyer's `available` balance, creating the account if needed.
@@ -737,9 +755,12 @@ impl StarcastDeposits {
         amount: i128,
     ) -> Result<(), DepositsError> {
         require_unfrozen_module(&env, &channel_mod)?;
-        if !Self::is_module_approved(env.clone(), buyer.clone(), channel_mod.clone()) {
+        let approval = DepositKey::BuyerApprovedModule(buyer.clone(), channel_mod.clone());
+        if !env.storage().persistent().has(&approval) {
             return Err(DepositsError::ModuleNotApprovedByBuyer);
         }
+        // Or it would be archived about a month after it was given, however often it is used.
+        bump_persistent(&env, &approval);
         let key = DepositKey::ChannelLock(channel_mod, channel_id);
         if env.storage().persistent().has(&key) {
             return Err(DepositsError::LockAlreadyExists);

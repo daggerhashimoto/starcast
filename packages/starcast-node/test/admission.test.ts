@@ -36,6 +36,8 @@ class SlowLedger extends InMemoryLedger {
   opens = 0;
   topUps = 0;
   topUpMs = 0;
+  /** How long the seller takes to hear of a channel that is open on the ledger. */
+  confirmMs = 0;
 
   constructor(private readonly openMs: number) {
     super({ domain });
@@ -49,7 +51,9 @@ class SlowLedger extends InMemoryLedger {
       if (this.openMs > 0) await sleep(this.openMs);
       options?.signal?.throwIfAborted();
       this.opens += 1;
-      return open(reserve, options);
+      const opened = await open(reserve, options);
+      if (this.confirmMs > 0) await sleep(this.confirmMs);
+      return opened;
     };
     const topUp = adapter.topUpChannel.bind(adapter);
     adapter.topUpChannel = async (auth) => {
@@ -122,6 +126,7 @@ test("a reserve is refused with a reason before it costs a transaction", async (
   await attempt({ sessionTtlLedgers: 100 }, "ttl_too_short");
   await attempt({ maxAmountStroops: 60_000_000n }, "insufficient_available");
   await attempt({ deadlineLedger: ledger.sequence - 1 }, "deadline_passed");
+  await attempt({ deadlineLedger: ledger.sequence + 721 }, "deadline_too_far");
   await attempt({}, "buyer_not_found", Ed25519Signer.random());
   await attempt({ seller: { address: Ed25519Signer.random().stellarAddress, ed25519PkHex: "" } }, "not_authorized");
   ledger.bumpNonceFloor(buyer.stellarAddress, 5n);
@@ -432,6 +437,20 @@ test("a stopping node lets running replies finish and then settles", async (t) =
   await stopping;
   await reading.catch(() => {});
   assert.equal(ledger.getChannel(paid.channelIdHex)!.status, "closed");
+});
+
+test("a stopping node does not leave a buyer's money locked in a channel that is just opening", async (t) => {
+  const { ledger, open, connection, node, buyer, model } = await setup(t);
+  ledger.confirmMs = 300;
+  const channel = open();
+  const lost = channel.infer(connection, ask("Hi"), pricing).then(readAll);
+  lost.catch(() => {});
+  await waitFor(() => ledger.getChannel(channel.channelIdHex) !== null, "the channel is on the ledger");
+  await node.stop({ drainMs: 0 });
+  assert.equal(ledger.getChannel(channel.channelIdHex)!.status, "closed");
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)!.lockedStroops, 0n);
+  assert.equal(model.requests.length, 0);
+  await lost.catch(() => {});
 });
 
 test("a stopping node waits for the voucher of a reply that has just ended", async (t) => {

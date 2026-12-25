@@ -386,10 +386,13 @@ fn constructor_enforces_its_bounds() {
             Err(ChannelsError::InvalidConfig)
         );
     }
-    assert_eq!(
-        construct(&h.custody, &h.custody, 250, 180, 1),
-        Err(ChannelsError::InvalidConfig)
-    );
+    // Neither contract could ever pay out a fee that it was sent.
+    for treasury in [&h.custody, &h.contract] {
+        assert_eq!(
+            construct(&h.custody, treasury, 250, 180, 1),
+            Err(ChannelsError::InvalidConfig)
+        );
+    }
     let account = Address::from_string(&SorobanString::from_str(&h.env, UNFUNDED_ACCOUNT));
     assert_eq!(
         construct(&account, &h.treasury, 250, 180, 1),
