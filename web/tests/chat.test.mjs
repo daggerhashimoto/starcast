@@ -3806,3 +3806,276 @@ test("lazy-loads KaTeX only when math is present, renders block and inline math 
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 });
+
+test("free chat web search toggle defaults off, discloses provider, filters unsafe URLs, resets after send, and fits desktop & phone", async (t) => {
+  // Hidden on paid/Tier A chats.
+  const paidPage = await visit(t);
+  assert.equal(await paidPage.locator(".sc-search-toggle").count(), 0);
+
+  const openFreeWithSearch = (width, height) =>
+    visitUrl(
+      t,
+      async () => {
+        server.state.freeTier = {
+          enabled: true,
+          turnstile_required: false,
+          global_cap_reached: false,
+        };
+        server.state.webSearch = {
+          enabled: true,
+          provider_name: "SearXNG + Tavily",
+          privacy_url: "https://www.tavily.com/privacy",
+          max_results: 5,
+          guest_daily_searches: 5,
+          wallet_daily_searches: 20,
+        };
+        Object.assign(server.state.bedrockModels[0], {
+          free_tier_enabled: true,
+          guest_daily_turns: 6,
+          guest_max_tokens: 1024,
+          wallet_daily_turns: 20,
+          wallet_max_tokens: 2048,
+        });
+        return `/?worker=${encodeURIComponent(server.origin + "/bedrock")}`;
+      },
+      width,
+      height,
+    );
+
+  const page = await openFreeWithSearch(1280, 800);
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const toggle = page.locator(".sc-search-toggle");
+  await toggle.waitFor();
+
+  // Off by default; disclosure is hidden until toggled on.
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
+
+  // Toggle ON -> shows honest provider disclosure + privacy link.
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+  const disclosure = page.locator(".sc-search-disclosure");
+  await disclosure.waitFor();
+  await disclosure
+    .getByText(/Web search is on for this message — your question will be sent to SearXNG \+ Tavily\./)
+    .waitFor();
+  const privacyLink = disclosure.getByRole("link", { name: "Privacy policy" });
+  assert.equal(await privacyLink.getAttribute("href"), "https://www.tavily.com/privacy");
+  assert.equal(await privacyLink.getAttribute("target"), "_blank");
+  assert.equal(await privacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
+
+  // Verify Home composer + disclosure + terms stay on a single row & clear every Orbit orb/label on desktop & phone.
+  async function checkHomeClearOfOrbit(width, height) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+    const collisions = await page.evaluate(() => {
+      const overlaps = (a, b) =>
+        a.width > 0 &&
+        a.height > 0 &&
+        b.width > 0 &&
+        b.height > 0 &&
+        a.left < b.right &&
+        a.right > b.left &&
+        a.top < b.bottom &&
+        a.bottom > b.top;
+      const composerParts = [
+        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button"),
+      ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
+      const orbitParts = [
+        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+      const hits = [];
+      for (const c of composerParts) {
+        for (const o of orbitParts) {
+          if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+        }
+      }
+      // On desktop, model trigger and Search toggle stay on the same row.
+      const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
+      const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
+      const wrapped =
+        window.innerWidth >= 901 &&
+        modelBox &&
+        searchBox &&
+        Math.abs(modelBox.top - searchBox.top) > 6;
+      return { hits, wrapped: Boolean(wrapped) };
+    });
+    assert.deepEqual(collisions.hits, [], `Orbit overlap at ${width}x${height}`);
+    assert.equal(collisions.wrapped, false, `Search toggle wrapped onto 2nd row at ${width}x${height}`);
+  }
+  await checkHomeClearOfOrbit(1280, 800);
+  await checkHomeClearOfOrbit(1024, 768);
+  await checkHomeClearOfOrbit(390, 844);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Configure mixed safe + unsafe sources + raw snippet to verify strict sanitization & zero external images.
+  server.state.webSearchDelay = 250;
+  server.state.reply = "Stellar Protocol 30 adds native payment channel improvements [1].";
+  server.state.webSearchSources = [
+    {
+      index: 1,
+      title: "Stellar Protocol 30 Docs",
+      url: "https://developers.stellar.org/docs/protocol-30",
+      domain: "developers.stellar.org",
+      snippet: "RAW_SNIPPET_MUST_NOT_BE_SAVED",
+    },
+    {
+      index: 2,
+      title: "XSS Scheme",
+      url: "javascript:alert(1)",
+      domain: "evil.test",
+    },
+    {
+      index: 3,
+      title: "Loopback SSRF",
+      url: "http://127.0.0.1:8888/admin",
+      domain: "127.0.0.1",
+    },
+    {
+      index: 4,
+      title: "Data URI",
+      url: "data:text/html,<h1>bad</h1>",
+      domain: "data",
+    },
+    {
+      index: 5,
+      title: "Soroban Specification",
+      url: "https://example.org/soroban-spec",
+      domain: "example.org",
+    },
+  ];
+
+  await msgBox.fill("What is new in Stellar Protocol 30?");
+  await msgBox.press("Enter");
+
+  // Shows "Searching the web…" before token 1 arrives.
+  await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
+  await received(page);
+
+  // Toggle automatically resets OFF after sending, and request carried web_search: true.
+  assert.equal(server.state.freeStreams[0].web_search, true);
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
+
+  // Only the 2 safe https:// sources render as numbered clickable links with zero images/favicons.
+  const sourceLinks = page.locator("ol.sc-sources a");
+  assert.equal(await sourceLinks.count(), 2);
+  assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+  assert.equal(
+    await sourceLinks.nth(0).getAttribute("href"),
+    "https://developers.stellar.org/docs/protocol-30",
+  );
+  assert.equal(await sourceLinks.nth(0).getAttribute("target"), "_blank");
+  assert.equal(await sourceLinks.nth(0).getAttribute("rel"), "noopener noreferrer nofollow");
+  assert.match((await sourceLinks.nth(0).textContent()) ?? "", /\[1\].*Stellar Protocol 30 Docs.*developers\.stellar\.org/);
+  assert.equal(await sourceLinks.nth(1).getAttribute("href"), "https://example.org/soroban-spec");
+  assert.match((await sourceLinks.nth(1).textContent()) ?? "", /\[5\].*Soroban Specification.*example\.org/);
+
+  // Receipt shows web search provider and source count.
+  await page.locator(".sc-receipt").first().click();
+  await dialog(page).getByText("Technical details").click();
+  await dialog(page).getByText("SearXNG + Tavily · 2 sources").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  // Follow-up without toggling Search omits web_search.
+  server.state.webSearchDelay = 0;
+  server.state.reply = "Plain follow-up answer.";
+  await msgBox.fill("Plain follow-up");
+  await msgBox.press("Enter");
+  await received(page, 2);
+  assert.equal(server.state.freeStreams[1].web_search, undefined);
+  assert.equal(await page.locator("ol.sc-sources").count(), 1);
+
+  // Reloading preserves sanitized source links and never stores raw snippets.
+  await page.reload();
+  await page.locator("ol.sc-sources a").first().waitFor();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 2);
+  const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
+  assert.ok(!rawStorage.includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
+  assert.ok(!(await page.locator("body").innerText()).includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
+
+  await fits(page);
+
+  // Phone layout check (390x844): toggle on + disclosure + numbered sources fit cleanly.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await toggle.click();
+  await disclosure.waitFor();
+  await fits(page);
+});
+
+test("web search quota exhaustion or outage preserves draft and falls back cleanly with Send without search", async (t) => {
+  const page = await visitUrl(t, async () => {
+    server.state.freeTier = {
+      enabled: true,
+      turnstile_required: false,
+      global_cap_reached: false,
+    };
+    server.state.webSearch = {
+      enabled: true,
+      provider_name: "Self-hosted search (SearXNG)",
+      privacy_url: "",
+      max_results: 5,
+      guest_daily_searches: 1,
+      wallet_daily_searches: 5,
+    };
+    Object.assign(server.state.bedrockModels[0], {
+      free_tier_enabled: true,
+      guest_daily_turns: 4,
+      guest_max_tokens: 1024,
+      wallet_daily_turns: 10,
+      wallet_max_tokens: 2048,
+    });
+    return `/?worker=${encodeURIComponent(server.origin + "/bedrock")}`;
+  });
+
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const toggle = page.locator(".sc-search-toggle");
+  await toggle.waitFor();
+
+  // 1. Mid-flight search outage (503 web_search_unavailable) -> draft preserved, 0 turns used, 1-click fallback works.
+  server.state.webSearchError = "web_search_unavailable";
+  await toggle.click();
+  await msgBox.fill("Check graceful outage fallback");
+  await msgBox.press("Enter");
+
+  const fallback = page.locator(".sc-search-fallback");
+  await fallback.waitFor();
+  await fallback.getByText("Web search is temporarily unavailable").waitFor();
+  assert.equal(await msgBox.inputValue(), "Check graceful outage fallback");
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(server.state.freeStreams.length, 0);
+
+  await button(fallback, "Send without search").click();
+  await received(page);
+  assert.equal(server.state.freeStreams.length, 1);
+  assert.equal(server.state.freeStreams[0].web_search, undefined);
+  await page.locator(".sc-channel-key").getByText("3 free replies left today").waitFor();
+
+  // 2. Mid-flight search quota exhausted (429 free_search_quota_exceeded) -> draft preserved, 1-click fallback works.
+  server.state.webSearchError = "free_search_quota_exceeded";
+  await toggle.click();
+  await msgBox.fill("Check quota fallback");
+  await msgBox.press("Enter");
+  await fallback.getByText("Free web search is out of quota for now").waitFor();
+  assert.equal(await msgBox.inputValue(), "Check quota fallback");
+  assert.equal(server.state.freeStreams.length, 1);
+
+  await button(fallback, "Send without search").click();
+  await received(page, 2);
+  assert.equal(server.state.freeStreams.length, 2);
+  assert.equal(server.state.freeStreams[1].web_search, undefined);
+
+  // 3. Exhaust the 1 daily search cleanly -> Search toggle disables, while normal non-search chat keeps working!
+  await toggle.click();
+  await msgBox.fill("Use my one daily search");
+  await msgBox.press("Enter");
+  await received(page, 3);
+  assert.equal(server.state.freeStreams[2].web_search, true);
+  assert.equal(await toggle.isDisabled(), true);
+
+  await msgBox.fill("Normal chat still works");
+  await msgBox.press("Enter");
+  await received(page, 4);
+  assert.equal(server.state.freeStreams[3].web_search, undefined);
+  await fits(page);
+});

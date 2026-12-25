@@ -49,6 +49,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 import free_tier
+import web_search
 from bedrock_catalog import (
     BedrockModelCatalog,
     BedrockModelSpec,
@@ -1173,6 +1174,7 @@ class MppStreamRequest(MppPaymentFields):
     system_prompt: Optional[str] = None
     # Asks for a free reply. Ignored when the request also names a channel or lease to pay from.
     free_tier: bool = False
+    web_search: bool = False
     free_wallet_pk_hex: Optional[str] = Field(default=None, max_length=66)
     free_wallet_sig_hex: Optional[str] = Field(default=None, max_length=130)
     free_wallet_day: Optional[str] = Field(default=None, max_length=10)
@@ -1562,6 +1564,7 @@ def mpp_info() -> Dict[str, Any]:
             )
         ],
         "free_tier": free_tier.public_info(),
+        "web_search": web_search.public_info(),
         "num_layers": 0,
         "d_model": 0,
         "quant_scheme": 0,
@@ -2035,6 +2038,7 @@ async def _free_reply(
         await free_tier.check_turnstile(runtime.ensure_http_client(), req.cf_turnstile_token, caller.ip)
     max_tokens = min(max_tokens, free_tier.limits(spec, caller.mode)[1])
 
+    # Validate model request shape before spending any web-search budget.
     try:
         payload = prepare_direct_upstream_payload(
             spec=spec,
@@ -2052,15 +2056,164 @@ async def _free_reply(
         content = {"error": "invalid_request", "error_code": "invalid_request", "detail": str(exc)}
         return JSONResponse(status_code=400, content=content)
 
+    use_web_search = bool(req.web_search)
+    search_query = ""
+    if use_web_search:
+        if not web_search.is_enabled():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "web_search_unavailable",
+                    "error_code": "web_search_unavailable",
+                    "detail": "Web search is not enabled on this relay.",
+                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
+                },
+            )
+        search_query = web_search.extract_search_query(messages)
+        if not search_query:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "error_code": "invalid_request",
+                    "detail": "A non-empty user message is required for web search.",
+                },
+            )
+
     sent = json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
-    most_input = ceil_div(len(sent.encode("utf-8")), 3)
-    prompt_hash = _prompt_hash(req, spec, messages, tools, tool_choice)
-    hold, code = free_tier.FREE_QUOTA.reserve(caller, spec, free_tier.cost_units(spec, most_input, max_tokens))
+    sent_bytes = len(sent.encode("utf-8"))
+    plain_most_input = ceil_div(sent_bytes, 3)
+    if use_web_search:
+        search_most_input = ceil_div(sent_bytes + web_search.max_context_chars() + 600, 3)
+        est_search_cost = web_search.max_configured_search_cost_units()
+        hold, code = free_tier.FREE_QUOTA.reserve(
+            caller,
+            spec,
+            free_tier.cost_units(spec, search_most_input, max_tokens),
+            web_search_enabled=True,
+            search_cost_units=est_search_cost,
+            plain_most_units=free_tier.cost_units(spec, plain_most_input, max_tokens),
+        )
+    else:
+        hold, code = free_tier.FREE_QUOTA.reserve(
+            caller, spec, free_tier.cost_units(spec, plain_most_input, max_tokens)
+        )
     if hold is None:
+        if code == "free_search_quota_exceeded":
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": code,
+                    "error_code": code,
+                    "detail": "Free web search is out of quota for now. Turn off Search to ask normally.",
+                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
+                },
+            )
         return _refuse_free_reply(code, free_tier.FREE_QUOTA.snapshot(caller, spec), refuse)
 
+    model_messages = messages
+    search_sources: List[Dict[str, Any]] = []
+    search_provider_label = ""
+    search_billed_units = 0
+    if use_web_search:
+        try:
+            if runtime.mock_mode:
+                search_resp = web_search.mock_search_response(search_query)
+            else:
+                search_resp = await web_search.WEB_SEARCH.search(runtime.ensure_http_client(), search_query)
+        except web_search.WebSearchError as exc:
+            free_tier.FREE_QUOTA.settle(hold, 0, give_back=True, give_back_search=True)
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "error": exc.error_code,
+                    "error_code": exc.error_code,
+                    "detail": exc.detail,
+                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
+                },
+            )
+        except Exception:
+            free_tier.FREE_QUOTA.settle(hold, 0, give_back=True, give_back_search=True)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "web_search_unavailable",
+                    "error_code": "web_search_unavailable",
+                    "detail": "Web search is temporarily unavailable. Turn off Search to ask normally.",
+                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
+                },
+            )
+
+        search_sources = search_resp.public_sources
+        search_provider_label = search_resp.provider_label
+        search_billed_units = search_resp.billed_units
+
+        avail_tokens = spec.max_context_tokens - prompt_tokens - min(max_tokens, MIN_COMPLETION_HEADROOM)
+        if avail_tokens < 120:
+            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "context_length_exceeded",
+                    "error_code": "context_length_exceeded",
+                    "detail": (
+                        f"Model '{spec.alias}' does not have enough context headroom for web search results."
+                    ),
+                    "prompt_tokens": prompt_tokens,
+                    "max_model_len": spec.max_context_tokens,
+                },
+            )
+
+        effective_context_chars = min(web_search.max_context_chars(), avail_tokens * 3)
+        model_messages = web_search.build_search_augmented_messages(
+            messages, search_resp.results, max_chars=effective_context_chars
+        )
+        prompt_tokens = runtime.estimate_prompt_tokens(model_messages, tools)
+        headroom = spec.max_context_tokens - prompt_tokens
+        if headroom < 1:
+            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "context_length_exceeded",
+                    "error_code": "context_length_exceeded",
+                    "detail": f"Model '{spec.alias}' context limit exceeded after adding web search results.",
+                    "prompt_tokens": prompt_tokens,
+                    "max_model_len": spec.max_context_tokens,
+                },
+            )
+        max_tokens = min(max_tokens, headroom)
+        try:
+            payload = prepare_direct_upstream_payload(
+                spec=spec,
+                messages=model_messages,
+                max_tokens=max(1, max_tokens),
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                enable_prompt_caching=_prompt_caching_enabled(),
+                reasoning_effort=req.reasoning_effort,
+            )
+        except UpstreamTranslationError as exc:
+            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
+            content = {"error": "invalid_request", "error_code": "invalid_request", "detail": str(exc)}
+            return JSONResponse(status_code=400, content=content)
+
+    prompt_hash = _prompt_hash(req, spec, model_messages, tools, tool_choice)
     stream_id = uuid.uuid4().hex[:16]
-    reply = free_tier.FreeReply(stream_id, spec, hold, prompt_tokens, max_tokens)
+    reply = free_tier.FreeReply(
+        stream_id,
+        spec,
+        hold,
+        prompt_tokens,
+        max_tokens,
+        web_search_used=use_web_search,
+        sources=search_sources,
+        search_provider=search_provider_label,
+        search_billed_units=search_billed_units,
+    )
 
     async def ask_provider() -> AsyncGenerator[UpstreamStreamEvent, None]:
         client, slots = runtime.ensure_http_client(), runtime.http_slots
@@ -2275,6 +2428,16 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
             refuse=lambda code, **extra: _build_402_response(
                 catalog, spec, server_price_floor, cadence, req.max_new_tokens, code, **extra
             ),
+        )
+
+    if req.web_search:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": "web_search_free_only",
+                "error_code": "web_search_free_only",
+                "detail": "Web search is currently only available on free replies.",
+            },
         )
 
     if free_tier.is_only():

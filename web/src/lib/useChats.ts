@@ -163,7 +163,7 @@ export interface Conversation {
   name: string;
   context: Pick<
     ChatTurn,
-    "prompt" | "displayPrompt" | "attachments" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel"
+    "prompt" | "displayPrompt" | "attachments" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel" | "sources"
   >[];
   source?: string;
   recovery?: "check" | "failed";
@@ -191,6 +191,11 @@ export interface Conversation {
   retry: boolean;
   /** The error is about a charge, which no other notice explains. */
   chargeError?: boolean;
+  /** Set when free web search is out of quota or unavailable so the user can send without search. */
+  searchError?: {
+    code: "free_search_quota_exceeded" | "web_search_unavailable";
+    detail: string;
+  };
   syncPending: boolean;
   /** `advertised` is the rate the provider listed when it asked for a different one. */
   quote?: { provider: string; change: PriceChange; reviewed: boolean; advertised?: bigint };
@@ -339,6 +344,7 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
       ...(turn.thinkingMs !== undefined ? { thinkingMs: turn.thinkingMs } : {}),
       ...(turn.modelSlot !== undefined ? { modelSlot: turn.modelSlot } : {}),
       ...(turn.modelLabel ? { modelLabel: turn.modelLabel } : {}),
+      ...(turn.sources?.length ? { sources: turn.sources } : {}),
     });
   }
   return context;
@@ -396,6 +402,7 @@ export function useChats(props: ChatOptions) {
   const { channel, depositInput, settings: chosen, draft, turns, vouchers, settlement } = chat;
   const attachments = chat.attachments ?? [];
   const [override, setOverride] = useState(false);
+  const [webSearch, setWebSearchState] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [streamId, setStreamId] = useState("");
@@ -671,6 +678,11 @@ export function useChats(props: ChatOptions) {
   });
   const pays = chat.paid && !freeTier?.only;
   const free = pays ? undefined : freeTier;
+  const webSearchInfo = free?.webSearch;
+  const searchExhausted = Boolean(free && webSearchInfo && free.searchLeft === 0);
+  useEffect(() => {
+    if (!free || !webSearchInfo || searchExhausted) setWebSearchState(false);
+  }, [Boolean(free), Boolean(webSearchInfo), searchExhausted]);
   const vaultUsable =
     vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
   const fromVault =
@@ -933,7 +945,15 @@ export function useChats(props: ChatOptions) {
   }, [chats, config.opmlWorkerUrl, modelId]);
   function edit(draft: string) {
     setOverride(false);
-    patch({ draft, error: "", retry: false, contextExceeded: false });
+    patch({ draft, error: "", retry: false, contextExceeded: false, searchError: undefined });
+  }
+  function setWebSearch(enabled: boolean) {
+    if (!free || !webSearchInfo || searchExhausted) {
+      setWebSearchState(false);
+      return;
+    }
+    setWebSearchState(enabled);
+    patch({ searchError: undefined });
   }
   function attachFiles(files: AttachedFile[]) {
     if (!files.length) return;
@@ -1005,12 +1025,14 @@ export function useChats(props: ChatOptions) {
     const found = chats.find((c) => c.id === id);
     if (locked.current || !found || found === chat) return;
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => [found, ...prev.filter((c) => c.id !== id)]);
   }
   const newChat = useCallback(() => {
     if (locked.current) return;
     const id = nextId.current++;
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => {
       const empty = prev.find(
         (c) =>
@@ -1033,6 +1055,7 @@ export function useChats(props: ChatOptions) {
     next.source = chatTitle(chat);
     next.settings = { ...chosen, fraud: false };
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => [next, ...prev]);
   }
   function selectModel(slot: number) {
@@ -1111,7 +1134,13 @@ export function useChats(props: ChatOptions) {
     if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
-    patch({ error: "", chargeError: false, contextExceeded: false, fundsNeeded: undefined });
+    patch({
+      error: "",
+      chargeError: false,
+      contextExceeded: false,
+      searchError: undefined,
+      fundsNeeded: undefined,
+    });
     try {
       await action();
       return true;
@@ -1130,6 +1159,16 @@ export function useChats(props: ChatOptions) {
         return false;
       }
       if (free && e instanceof StreamRejected) {
+        if (e.code === "free_search_quota_exceeded" || e.code === "web_search_unavailable") {
+          free.note(e.freeQuota);
+          setWebSearchState(false);
+          patch({
+            searchError: { code: e.code, detail: e.message },
+            error: "",
+            retry: false,
+          });
+          return false;
+        }
         // The notice for a used-up allowance says all there is to say about that.
         const quota = free.note(e.freeQuota);
         patch({ error: quota && !quota.left[quota.mode] ? "" : e.message });
@@ -1542,7 +1581,11 @@ export function useChats(props: ChatOptions) {
     return { tokens, cost: most < available ? most : available };
   }
 
-  function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
+  function send(
+    approvedPrice?: bigint,
+    action?: ChatTurn["action"],
+    options?: { skipSearch?: boolean },
+  ) {
     // A follow-up can never implicitly authorize a new deposit.
     if (
       action
@@ -1564,10 +1607,21 @@ export function useChats(props: ChatOptions) {
       ...(attachmentsMeta?.length ? { attachments: attachmentsMeta } : {}),
     };
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
+    const useWebSearch = Boolean(
+      !action && free && webSearchInfo && !searchExhausted && webSearch && !options?.skipSearch,
+    );
+    // Web search is strictly per-message and resets to OFF after each send.
+    if (webSearch) setWebSearchState(false);
     void run(async () => {
-      patch({ retry: false, contextExceeded: false });
+      patch({ retry: false, contextExceeded: false, searchError: undefined });
       setPending({ prompt, ...turnMeta, action });
-      if (free) return replyForFree(free, outgoing, action, { turnMeta, sentAttachments });
+      if (free) {
+        return replyForFree(free, outgoing, action, {
+          turnMeta,
+          sentAttachments,
+          useWebSearch,
+        });
+      }
       offeredFree.current.delete(quoteKey);
       const declinedHost = refusedHost(
         normalizeWorkerUrl(config.opmlWorkerUrl),
@@ -1720,7 +1774,7 @@ export function useChats(props: ChatOptions) {
     ];
     if (scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
-      patch({ retry: false, contextExceeded: false });
+      patch({ retry: false, contextExceeded: false, searchError: undefined });
       setPending({ prompt });
       return replyForFree(free, outgoing, undefined, { keepDraft: true });
     });
@@ -1735,15 +1789,17 @@ export function useChats(props: ChatOptions) {
       keepDraft?: boolean;
       turnMeta?: Pick<ChatTurn, "displayPrompt" | "attachments">;
       sentAttachments?: AttachedFile[];
+      useWebSearch?: boolean;
     },
   ) {
     const keepDraft = Boolean(options?.keepDraft);
     const turnMeta = options?.turnMeta;
     const sentAttachments = options?.sentAttachments ?? [];
+    const useWebSearch = Boolean(options?.useWebSearch);
     setMayMessage(true);
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
-    setStatus("Waiting for relay…");
+    setStatus(useWebSearch ? "Searching the web…" : "Waiting for relay…");
     let started = false;
     let latest: ChatTurn | undefined;
     try {
@@ -1756,6 +1812,7 @@ export function useChats(props: ChatOptions) {
         proof: allowance.prove(),
         maxTokens: settings.maxTokens,
         effort: settings.reasoningEffort,
+        webSearch: useWebSearch || undefined,
         messages: outgoing,
         signal: abortController.signal,
         onQuota: allowance.note,
@@ -2220,6 +2277,17 @@ export function useChats(props: ChatOptions) {
     /** The relay pays for the next message, up to today's allowance. No vault or channel is used. */
     free,
     freeMode,
+    /** Opt-in web search metadata when the relay enables search for free replies. */
+    webSearchInfo,
+    webSearch: Boolean(free && webSearchInfo && !searchExhausted && webSearch),
+    searchExhausted,
+    setWebSearch,
+    sendWithoutSearch: () => {
+      setWebSearchState(false);
+      patch({ searchError: undefined, error: "" });
+      send(needsReview ? price : undefined, undefined, { skipSearch: true });
+    },
+    clearSearchError: () => patch({ searchError: undefined }),
     /** Free replies that this chat could have, but pays instead. */
     freeInstead: pays ? freeTier : undefined,
     payInstead: (paid: boolean) => patch({ paid, error: "", retry: false }),

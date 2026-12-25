@@ -19,6 +19,7 @@ import {
 import { formatFileMeta, type AttachmentMeta } from "../lib/attachments";
 import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
+import type { WebSearchSource } from "../types/soroban";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
@@ -133,7 +134,14 @@ function Waiting({ children }: { children: string }) {
 function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: boolean }) {
   // The notice below says that it didn't finish.
   if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
-  if (streaming) return turn.thinking ? null : <Waiting>Waiting for the first word…</Waiting>;
+  if (streaming) {
+    if (turn.thinking) return null;
+    return (
+      <Waiting>
+        {turn.webSearch && !turn.sources?.length ? "Searching the web…" : "Waiting for the first word…"}
+      </Waiting>
+    );
+  }
   return (
     <p className="sc-no-text">
       {turn.receipt && !turn.receipt.stopped
@@ -146,6 +154,34 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
           ? "The reply stopped while the model was still thinking."
           : "The reply stopped before the first word."}
     </p>
+  );
+}
+
+/** Compact numbered web sources rendered below a searched reply. Never fetches external images/favicons. */
+function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
+  const safe = (sources ?? []).filter(
+    (item) => typeof item.url === "string" && /^https?:\/\//i.test(item.url),
+  );
+  if (!safe.length) return null;
+  return (
+    <section className="sc-sources-wrap" aria-label="Web sources">
+      <span className="sc-sources-label">Sources</span>
+      <ol className="sc-sources" aria-label="Sources">
+        {safe.map((source) => (
+          <li key={`${source.index}-${source.url}`}>
+            <a
+              href={source.url}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+            >
+              <span className="sc-source-index">[{source.index}]</span>
+              <span className="sc-source-title">{source.title}</span>
+              <span className="sc-source-domain">{source.domain}</span>
+            </a>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 
@@ -295,6 +331,7 @@ function Conversation({
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
+              <SourcesList sources={turn.sources} />
             </article>
           ))}
           {context.length > 0 && (
@@ -383,6 +420,7 @@ function Conversation({
                 ) : (
                   <ReplyWithoutText turn={turn} streaming={live} />
                 )}
+                <SourcesList sources={turn.sources} />
                 {turn.receipt || streaming ? (
                   <>
                     <div className="sc-answer-tools">

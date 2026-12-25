@@ -6,6 +6,7 @@ import {
   fetchFreeQuota,
   freeOffer,
   parseFreeQuota,
+  parseWebSearchInfo,
   signFreeProof,
   utcDay,
   type FreeMode,
@@ -85,6 +86,7 @@ export function useFreeTier({
   }, [asks, quota, round]);
 
   if (!offer) return { mode, tier: undefined };
+  const webSearch = parseWebSearchInfo(info);
   const closed = quota?.closed ?? info?.free_tier?.global_cap_reached === true;
   const guestsBarred = !offer.guest.replies || info?.free_tier?.turnstile_required === true;
   const more =
@@ -101,6 +103,11 @@ export function useFreeTier({
     limit: offer[mode],
     /** Undefined until the relay has said. */
     left: closed ? 0 : quota?.left[mode],
+    /** Opt-in web search metadata when the relay enables search for free replies. */
+    webSearch,
+    /** Remaining free web searches today (undefined until quota is fetched or when search is off). */
+    searchLeft: webSearch ? (closed ? 0 : quota?.searchLeft?.[mode]) : undefined,
+    searchLimit: webSearch ? quota?.searchLimit?.[mode] : undefined,
     resetsAt: dayEnd(today()),
     /** Replies a day once the relay may count by this browser's key, when that would help. */
     more,

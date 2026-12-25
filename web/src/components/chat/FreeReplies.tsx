@@ -145,6 +145,14 @@ export function FreePanel({ chat, nav }: Props) {
             <dd className="sc-plate-note">
               Up to {limit.tokens.toLocaleString("en-US")} tokens each · Resets at{" "}
               {clock.format(resetsAt)}
+              {chat.webSearchInfo?.enabled && free.searchLimit !== undefined && (
+                <>
+                  <br />
+                  {(free.searchLeft ?? free.searchLimit).toLocaleString("en-US")} of{" "}
+                  {free.searchLimit.toLocaleString("en-US")} free web{" "}
+                  {free.searchLimit === 1 ? "search" : "searches"} left today
+                </>
+              )}
             </dd>
           </dl>
         </div>
@@ -193,6 +201,14 @@ export function FreeReceipt({ chat, nav, turn }: Props & { turn: ChatTurn }) {
             {turn.free === "wallet" ? "This browser’s key" : "Your network address"}
           </Fact>
           <Fact label="Relay">{formatHostLabel(chat.activeWorkerUrl)}</Fact>
+          {(turn.searchProvider || turn.sources?.length) && (
+            <Fact label="Web search">
+              {turn.searchProvider || "Enabled"}
+              {turn.sources?.length
+                ? ` · ${turn.sources.length} ${turn.sources.length === 1 ? "source" : "sources"}`
+                : ""}
+            </Fact>
+          )}
           <ReceiptHashes
             receipt={receipt}
             traceRoot={receipt.trace_root}

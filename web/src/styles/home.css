@@ -41,6 +41,14 @@
 .sc-copy {
   margin-bottom: clamp(26px, 2.4vw, 42px);
 }
+@media (min-width: 901px) {
+  .sc-home:has(.sc-search-disclosure) {
+    padding-block: clamp(18px, 3svh, 40px) clamp(84px, 13svh, 152px);
+  }
+  .sc-home:has(.sc-search-disclosure) .sc-copy {
+    margin-bottom: clamp(14px, 1.4vw, 24px);
+  }
+}
 .sc-copy h1 {
   font-size: var(--d-1);
   line-height: 1.02;

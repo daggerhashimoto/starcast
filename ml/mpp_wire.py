@@ -131,14 +131,26 @@ _SENSITIVE_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"https?://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])(?::\d+)?[^\s\"']*", re.IGNORECASE), "[internal-endpoint]"),
     (re.compile(r"(?:/Users/|/home/|/root/|/content/|/tmp/|/var/)[^\s\"',;]+"), "[internal-path]"),
     (re.compile(r"\b\d{12}\b"), "[redacted-project-id]"),
+    (re.compile(r"(?i)\b(?:tvly-[A-Za-z0-9_\-]{8,}|BSA[A-Za-z0-9_\-]{12,})"), "[REDACTED]"),
+)
+
+_PUBLIC_ERROR_SECRET_ENVS: Tuple[str, ...] = (
+    "STARCAST_TAVILY_API_KEY",
+    "STARCAST_EXA_API_KEY",
+    "STARCAST_BRAVE_API_KEY",
+    "STARCAST_WEB_SEARCH_API_KEY",
 )
 
 
 def sanitize_public_error(detail: str, fallback: str = "Upstream provider request failed") -> str:
-    """Strip internal paths, AWS ARNs, loopback URLs, and 12-digit project IDs from client errors."""
+    """Strip internal paths, AWS ARNs, loopback URLs, search keys, and 12-digit project IDs from client errors."""
     cleaned = str(detail or "").strip()
     if not cleaned:
         return fallback
+    for env_name in _PUBLIC_ERROR_SECRET_ENVS:
+        secret_val = os.environ.get(env_name, "").strip()
+        if secret_val and len(secret_val) >= 6:
+            cleaned = cleaned.replace(secret_val, "[REDACTED]")
     for pat, repl in _SENSITIVE_PATTERNS:
         cleaned = pat.sub(repl, cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()

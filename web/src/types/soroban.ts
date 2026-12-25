@@ -212,6 +212,21 @@ export interface MppRelayModelInfo {
   wallet_max_tokens?: number;
 }
 
+export interface WebSearchInfo {
+  enabled: boolean;
+  provider_name: string;
+  privacy_url?: string;
+  max_results?: number;
+}
+
+export interface WebSearchSource {
+  index: number;
+  title: string;
+  url: string;
+  domain: string;
+  published_at?: string;
+}
+
 export interface MppInfoResponse {
   protocol: string;
   protocol_version: number;
@@ -228,6 +243,8 @@ export interface MppInfoResponse {
   final_charge?: string;
   /** Set by a relay that can answer some messages at its own cost (docs/SPEC.md, "Free replies"). */
   free_tier?: { enabled?: boolean; only?: boolean; turnstile_required?: boolean; global_cap_reached?: boolean };
+  /** Set by a relay that offers opt-in web search for free replies. */
+  web_search?: WebSearchInfo;
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;
@@ -370,6 +387,14 @@ export interface MppStreamMetaEvent extends VaultFrameFields {
   free_tier?: boolean;
   /** What is left of today's free replies. `parseFreeQuota` checks it. */
   free_quota?: unknown;
+  web_search?: boolean;
+  search_provider?: string;
+}
+
+export interface MppStreamSourcesEvent {
+  stream_id: string;
+  provider?: string;
+  sources: WebSearchSource[];
 }
 
 export interface MppStreamTokenEvent {
@@ -432,6 +457,8 @@ export interface MppStreamReceiptEvent extends VaultFrameFields {
   final_charge?: FinalCharge | null;
   free_tier?: boolean;
   free_quota?: unknown;
+  sources?: WebSearchSource[];
+  search_provider?: string;
 }
 
 export interface MppDisputeBundle {

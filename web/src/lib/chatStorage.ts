@@ -8,6 +8,7 @@ import type {
   WalletSigner,
 } from "../types/soroban";
 import { fetchMppReceipt, scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
+import { sanitizeWebSearchSources } from "./freeTier";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { normalizeWorkerUrl } from "../config/models";
@@ -83,7 +84,7 @@ type SavedChannel = Omit<ChatChannel, "key" | "buyer" | "provider"> & {
 };
 type Snapshot = Omit<
   Conversation,
-  "channel" | "quote" | "error" | "recovery" | "contextExceeded"
+  "channel" | "quote" | "error" | "recovery" | "contextExceeded" | "searchError"
 > & {
   channel: SavedChannel | null;
 };
@@ -112,12 +113,16 @@ const debtKey = ({ config, channelId }: Pick<SavedChannel, "config" | "channelId
 
 // Receipts also contain copies of the model output. They are unnecessary
 // for signing or settlement, which use the original hashes.
-const withoutText = <T extends { full_text: string }>(receipt: T) => ({
-  ...receipt,
-  full_text: "",
-  think_text: "",
-  answer_text: "",
-});
+const withoutText = <T extends { full_text: string; sources?: unknown }>(receipt: T) => {
+  const safeSources = receipt.sources ? sanitizeWebSearchSources(receipt.sources) : [];
+  return {
+    ...receipt,
+    full_text: "",
+    think_text: "",
+    answer_text: "",
+    ...(receipt.sources !== undefined ? { sources: safeSources } : {}),
+  };
+};
 
 type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source" | "updatedAt">;
 type Sealed = { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
@@ -319,6 +324,7 @@ function snapshot(chat: Conversation): Snapshot {
     : (attachments ?? []);
   const turn = (t: ChatTurn): ChatTurn => {
     const promptHidden = protectedText(t.prompt);
+    const safeSources = t.sources ? sanitizeWebSearchSources(t.sources) : [];
     return {
       ...t,
       prompt: promptHidden ? hidden : t.prompt,
@@ -329,6 +335,7 @@ function snapshot(chat: Conversation): Snapshot {
       answer: clean(t.answer),
       ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
       isThinking: false,
+      sources: safeSources.length ? safeSources : undefined,
       receipt: t.receipt && withoutText(t.receipt),
       // Without the text that arrived, a later receipt is checked on its numbers alone.
       ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
@@ -347,6 +354,7 @@ function snapshot(chat: Conversation): Snapshot {
     source: source && clean(source),
     context: context.map((t) => {
       const promptHidden = protectedText(t.prompt);
+      const safeSources = t.sources ? sanitizeWebSearchSources(t.sources) : [];
       return {
         prompt: promptHidden ? hidden : t.prompt,
         ...(t.displayPrompt !== undefined
@@ -358,6 +366,7 @@ function snapshot(chat: Conversation): Snapshot {
         ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
         ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
         ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
+        ...(safeSources.length ? { sources: safeSources } : {}),
       };
     }),
     turns: turns.map(turn),
@@ -396,8 +405,10 @@ function libraryItem(chat: Snapshot): LibraryItem | undefined {
     action,
     modelSlot,
     modelLabel,
+    sources,
   } of chat.turns) {
     if (action === "regenerate" && context.at(-1)?.prompt === prompt) context.pop();
+    const safeSources = sources ? sanitizeWebSearchSources(sources) : [];
     context.push({
       prompt,
       ...(displayPrompt !== undefined ? { displayPrompt } : {}),
@@ -407,6 +418,7 @@ function libraryItem(chat: Snapshot): LibraryItem | undefined {
       ...(thinkingMs !== undefined ? { thinkingMs } : {}),
       ...(modelSlot !== undefined ? { modelSlot } : {}),
       ...(modelLabel ? { modelLabel } : {}),
+      ...(safeSources.length ? { sources: safeSources } : {}),
     });
   }
   if (!context.length && !draft.trim()) return;

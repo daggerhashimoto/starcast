@@ -246,6 +246,9 @@ export function FreeReview({ chat, onClose, confirm, retiring, onSwitchModel }: 
         <Fact label="This reply costs">
           <strong>Nothing</strong>
         </Fact>
+        {chat.webSearch && chat.webSearchInfo && (
+          <Fact label="Web search">{chat.webSearchInfo.providerName}</Fact>
+        )}
         <div className="sc-fact">
           <dt>
             <span className="sr-only">Model </span>
