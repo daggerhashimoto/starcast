@@ -223,7 +223,7 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
           <section className="sc-setting">
             <label htmlFor={limitId}>Reply limit</label>
             <p id={limitId + "-about"}>
-              The longest a reply can get, which also sets the most it can cost.
+              The longest a reply can get{!chat.free && ", which also sets the most it can cost"}.
             </p>
             <div className="sc-limit">
               <span className="sc-control">
@@ -243,7 +243,9 @@ export function SettingsPanel({ chat, nav, panel }: PanelProps) {
               </span>
               <p className={validLimit ? undefined : "sc-gold"} aria-live="polite">
                 {validLimit &&
-                  (!chat.price ? (
+                  (chat.free ? (
+                    <strong>Free</strong>
+                  ) : !chat.price ? (
                     <strong>Cost available when the provider connects.</strong>
                   ) : (
                     // Measuring reads the whole conversation, so not on every token of a reply.

@@ -23,6 +23,7 @@ import { useBackLayer } from "./useBackLayer";
 function chatStatus(c: Conversation, config: ContractConfig) {
   if (!c.channel) {
     if (paidFromVault(c)) return `Vault · ${usdc(chatCost(c))} USDC`;
+    if (c.turns.some((t) => t.free)) return "Free";
     if (c.draft) return "Draft";
     if (c.context.length) return c.source ? "Branch" : "Saved conversation";
     return "Empty";
@@ -45,7 +46,7 @@ function chatModel(c: Conversation) {
       region: c.channel.bedrockRegion,
     }).shortName;
   const last = c.turns.at(-1);
-  if (!last?.payment) return undefined;
+  if (!last?.payment) return last?.modelLabel;
   // A relay serves many models under one registry entry, so only the reply knows its name.
   return last.payment.tier === "UnverifiedRelay"
     ? last.modelLabel
@@ -361,7 +362,9 @@ export function ChatList({
   );
   // A first send stays in the same row while the provider opens the channel.
   const opening =
-    chat.pendingPrompt && !chat.fromVault && !chat.current.channel ? chat.current.id : null;
+    chat.pendingPrompt && !chat.free && !chat.fromVault && !chat.current.channel
+      ? chat.current.id
+      : null;
   const replying =
     !opening && chat.busy && !chat.stopping && (chat.pendingPrompt || chat.streamId);
   const activityOf = (c: Conversation): Activity =>

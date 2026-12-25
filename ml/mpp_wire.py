@@ -2297,6 +2297,16 @@ class VaultLeaseGate:
 # ---------------------------------------------------------------------------
 
 
+def add_tool_call_delta(calls: Dict[int, Dict[str, Any]], delta: Dict[str, Any]) -> None:
+    """Assemble streamed tool-call deltas the way a client does."""
+    call = calls.setdefault(
+        int(delta["index"]), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+    )
+    call["id"] = delta.get("id") or call["id"]
+    for key, value in (delta.get("function") or {}).items():
+        call["function"][key] = call["function"].get(key, "") + (value or "")
+
+
 def synthesize_mock_tool_args(tool_def: Dict[str, Any]) -> str:
     fn = tool_def.get("function") if isinstance(tool_def.get("function"), dict) else {}
     params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}

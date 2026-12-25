@@ -226,6 +226,7 @@ export function ModelsAndPricing({ chat, nav, onUse }: Props) {
                   <small>
                     Output {choicePrice(active)} · Input{" "}
                     {publishedRate(active.usageRates?.input_stroops_per_1m ?? 0)}
+                    {active.freeReplies && ` · ${active.freeReplies} free replies a day`}
                   </small>
                 </>
               ) : (

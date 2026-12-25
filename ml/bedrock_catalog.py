@@ -9,6 +9,8 @@ Supports both:
      - xAI (`XAI_API_KEY`): `grok-4.7`
      - DeepSeek (`DEEPSEEK_API_KEY`): `deepseek-flash`, `deepseek-v4-pro`
      - Google Gemini (`GEMINI_API_KEY`): `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`
+     - Featherless.ai (`FEATHERLESS_API_KEY`): seven open models, which an operator can also offer for
+       free (`free_tier.py`)
      - Custom OpenAI-compatible (`STARCAST_CUSTOM_OPENAI_BASE_URL` + `STARCAST_CUSTOM_OPENAI_MODELS`):
        self-hosted vLLM/SGLang/Modal/RunPod or any OpenAI-compatible server
   2. **Amazon Bedrock ConverseStream** (default when no direct-API keys are set, or hybrid when
@@ -17,7 +19,7 @@ Supports both:
      with live `eu-north-1` AWS Pricing API rates.
 
 Operators can override or narrow the allowlist via:
-  - `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,custom`),
+  - `STARCAST_DIRECT_PROVIDERS`: comma-separated subset (`openai,anthropic,xai,deepseek,gemini,featherless,custom`),
     `all` (auto-detect from env keys), or `none` (disable direct-API auto-discovery)
   - `STARCAST_BEDROCK_ENABLED`: `1`/`true` (always include Bedrock), `0`/`false` (disable Bedrock),
     or `auto` (default: include Bedrock when no direct-API providers are active)
@@ -35,7 +37,7 @@ import json
 import math
 import os
 import pathlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from decimal import Decimal, ROUND_CEILING
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -59,6 +61,7 @@ DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
 DEFAULT_XAI_BASE_URL = "https://api.x.ai/v1"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_FEATHERLESS_BASE_URL = "https://api.featherless.ai/v1"
 
 # Payments are in USDC (7 decimals), so one on-chain unit ("stroop" on the wire) is $0.0000001.
 UNITS_PER_USD = 10_000_000
@@ -142,6 +145,16 @@ class UnknownBedrockModelError(ValueError):
 
 
 @dataclass(frozen=True)
+class FreeLimits:
+    """How many free replies a model gives each person a day, and how long each may be."""
+
+    guest_daily_turns: int
+    guest_max_tokens: int
+    wallet_daily_turns: int
+    wallet_max_tokens: int
+
+
+@dataclass(frozen=True)
 class BedrockModelSpec:
     alias: str
     bedrock_model_id: str
@@ -173,6 +186,10 @@ class BedrockModelSpec:
     uses_max_completion_tokens: bool = False
     supports_stream_options: bool = True
     supports_reasoning_effort: bool = False
+    display_name: Optional[str] = None
+    is_abliterated: bool = False
+    # None means that every reply is paid, which has to stay the default.
+    free: Optional[FreeLimits] = None
 
     @property
     def upstream_model_id(self) -> str:
@@ -274,6 +291,8 @@ class BedrockModelSpec:
         return {
             "id": self.alias,
             "alias": self.alias,
+            "display_name": self.display_name,
+            "is_abliterated": self.is_abliterated,
             "bedrock_model_id": self.bedrock_model_id,
             "upstream_model_id": self.bedrock_model_id,
             "backend": self.backend,
@@ -556,9 +575,75 @@ DIRECT_PROVIDER_CONFIG: Dict[str, Dict[str, str]] = {
         "base_url_env": "GEMINI_BASE_URL",
         "default_base_url": DEFAULT_GEMINI_BASE_URL,
     },
+    "featherless": {
+        "api_key_env": "FEATHERLESS_API_KEY",
+        "base_url_env": "FEATHERLESS_BASE_URL",
+        "default_base_url": DEFAULT_FEATHERLESS_BASE_URL,
+    },
 }
 
+
+def _featherless(
+    alias: str, model_id: str, name: str, usd: Tuple[float, float], context: int, free: FreeLimits, **extra: Any
+) -> BedrockModelSpec:
+    return BedrockModelSpec(
+        alias=alias,
+        bedrock_model_id=model_id,
+        provider="Featherless",
+        access_type="direct_api",
+        max_context_tokens=context,
+        max_output_tokens=4_096,
+        input_usd_per_1m=usd[0],
+        output_usd_per_1m=usd[1],
+        # One input price, cached or not. The defaults would add a surcharge for storing it.
+        cache_read_usd_per_1m=usd[0],
+        cache_write_usd_per_1m=usd[0],
+        backend=BACKEND_OPENAI_COMPAT,
+        upstream_provider_id="featherless",
+        upstream_base_url=DEFAULT_FEATHERLESS_BASE_URL,
+        api_key_env="FEATHERLESS_API_KEY",
+        display_name=name,
+        free=free,
+        **{"is_abliterated": True, **extra},
+    )
+
+
+# Open models on Featherless.ai. The dearer the model, the fewer and shorter its free replies.
+FEATHERLESS_MODELS: Tuple[BedrockModelSpec, ...] = (
+    # Bedrock lists this model too, and an alias has to be unique across a relay's providers.
+    _featherless(
+        "featherless-glm-4.7-flash", "zai-org/GLM-4.7-Flash", "GLM-4.7-Flash",
+        (0.0653, 0.40), 202_752, FreeLimits(25, 2_048, 120, 4_096), is_abliterated=False,
+    ),
+    _featherless(
+        "gemma-4-31b-abliterated", "huihui-ai/Huihui-gemma-4-31B-it-abliterated-v2", "Gemma 4 31B Abliterated",
+        (0.12, 0.36), 32_768, FreeLimits(25, 2_048, 120, 4_096),
+    ),
+    _featherless(
+        "llama-3.1-8b-abliterated", "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated", "Llama 3.1 8B Abliterated",
+        (0.05, 0.08), 32_768, FreeLimits(50, 2_048, 250, 4_096),
+    ),
+    _featherless(
+        "gemma-4-26b-a4b-abliterated", "Blackroot/Gemma-4-26B-A4B-Preserving-Abliteration",
+        "Gemma 4 26B-A4B Abliterated", (0.40, 0.80), 32_768, FreeLimits(12, 1_536, 60, 3_072),
+    ),
+    _featherless(
+        "qwen3-14b-abliterated", "huihui-ai/Huihui-Qwen3-14B-abliterated-v2", "Qwen3 14B Abliterated",
+        (0.48, 0.96), 32_768, FreeLimits(10, 1_536, 50, 3_072),
+    ),
+    _featherless(
+        "muse-glimmer-30b-uncensored", "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored",
+        "Muse Glimmer 30B Uncensored", (0.30, 1.10), 131_072, FreeLimits(10, 1_536, 50, 3_072),
+        supports_tools=False,
+    ),
+    _featherless(
+        "llama-3.3-70b-abliterated", "huihui-ai/Llama-3.3-70B-Instruct-abliterated", "Llama 3.3 70B Abliterated",
+        (0.65, 0.75), 32_768, FreeLimits(8, 1_024, 35, 2_048),
+    ),
+)
+
 DIRECT_PROVIDER_CATALOGS: Dict[str, Tuple[BedrockModelSpec, ...]] = {
+    "featherless": FEATHERLESS_MODELS,
     "openai": (
         BedrockModelSpec(
             alias="gpt-6.2-sol",
@@ -953,6 +1038,20 @@ def _load_direct_models_from_env() -> List[BedrockModelSpec]:
     return specs
 
 
+def _free_limits_from_json(raw: Any, alias: str, backend: str) -> Optional[FreeLimits]:
+    if raw is None:
+        return None
+    names = [f.name for f in fields(FreeLimits)]
+    # A boolean is an int in Python, and `"free": true` would leave the limits unsaid.
+    if not isinstance(raw, dict) or set(raw) != set(names) or not all(
+        type(raw[name]) is int and raw[name] >= 1 for name in names
+    ):
+        raise ValueError(f"'free' for model '{alias}' needs a whole number of at least 1 for each of: {', '.join(names)}.")
+    if backend == BACKEND_BEDROCK:
+        raise ValueError(f"Model '{alias}' runs on Bedrock, and free replies need a direct-API backend.")
+    return FreeLimits(**raw)
+
+
 def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
     if "api_key" in raw and raw.get("api_key"):
         raise ValueError(
@@ -1048,6 +1147,9 @@ def _spec_from_json(raw: Dict[str, Any]) -> BedrockModelSpec:
         uses_max_completion_tokens=bool(raw.get("uses_max_completion_tokens", False)),
         supports_stream_options=bool(raw.get("supports_stream_options", True)),
         supports_reasoning_effort=bool(raw.get("supports_reasoning_effort", False)),
+        display_name=str(raw["display_name"]).strip()[:80] if raw.get("display_name") else None,
+        is_abliterated=bool(raw.get("is_abliterated", False)),
+        free=_free_limits_from_json(raw.get("free"), alias, backend),
     )
 
 
@@ -1195,7 +1297,7 @@ def load_catalog_from_env(
     Discovery rules:
       - If `STARCAST_RELAY_MODELS_FILE` or `STARCAST_BEDROCK_MODELS_FILE` is set, loads from JSON.
       - Otherwise loads direct-API models for any configured lab API key (`OPENAI_API_KEY`,
-        `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, or
+        `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `FEATHERLESS_API_KEY`, or
         `STARCAST_CUSTOM_OPENAI_BASE_URL` + `STARCAST_CUSTOM_OPENAI_MODELS`).
       - Bedrock models are included when `STARCAST_BEDROCK_ENABLED=1`, OR in `auto` mode when no
         direct-API models are active (100% backward compatible with Bedrock-only deployments).

@@ -31,6 +31,8 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
   // A reply that ended without a receipt is metered, but settling doesn't pay for it.
   const { remaining, spent } = settles ?? chat;
   const unpaid = chat.spent - spent;
+  // A chat can begin with free replies, before it opens a channel.
+  const paid = turns.filter((t) => !t.free);
   // No provider's answer holds a refund up.
   const busy = chat.busy && !chat.waiting;
   const refund = (
@@ -181,7 +183,7 @@ export function ChannelPanel({ chat, nav, wallet }: PanelProps) {
         )}
         <Fact label="Price">{priceLabel(chat.price, chat.money)}</Fact>
         <Fact label="Conversation">
-          {turns.length} replies · {turns.reduce((n, t) => n + t.tokens, 0)} tokens
+          {paid.length} replies · {paid.reduce((n, t) => n + t.tokens, 0)} tokens
         </Fact>
         {!chat.closed && (
           <Fact label="Available tokens">

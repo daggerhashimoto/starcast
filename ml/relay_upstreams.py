@@ -73,7 +73,7 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 )
 
 _SECRET_PATTERN = re.compile(
-    r"(?i)(bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{10,}|AIza[A-Za-z0-9_\-]{16,})"
+    r"(?i)(bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{10,}|rc_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{16,})"
 )
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)

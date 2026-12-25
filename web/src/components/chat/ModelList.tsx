@@ -258,6 +258,7 @@ export function PriceRibbon({ choice, scale }: { choice: ModelChoice; scale: Pri
 
 export function choiceFacts(choice: ModelChoice) {
   return [
+    choice.freeReplies && `${choice.freeReplies} free a day`,
     choice.summary,
     choice.context && `${choice.context} context`,
     choice.thinks && "thinks",
@@ -303,7 +304,7 @@ const ModelRow = memo(function ModelRow({
   disabled,
   onPick,
 }: RowProps) {
-  const { model, selected, bound, status, context, thinks, maker } = choice;
+  const { model, selected, bound, status, context, thinks, maker, freeReplies } = choice;
   const price = status === "Ready" ? choicePrice(choice) : null;
   // The name takes over the space that another row uses for "thinks".
   const wide = dense && (bound || !thinks);
@@ -313,7 +314,7 @@ const ModelRow = memo(function ModelRow({
       role={role === "button" ? undefined : role}
       aria-checked={role === "button" ? undefined : selected}
       aria-pressed={role === "button" ? selected : undefined}
-      className={`sc-pick${dense ? " is-dense" : ""}${wide ? " is-wide" : ""}${first ? " is-first" : ""}`}
+      className={`sc-pick${dense ? " is-dense" : ""}${wide ? " is-wide" : ""}${freeReplies ? " is-free" : ""}${first ? " is-first" : ""}`}
       data-pending={pending || undefined}
       tabIndex={tabbable ? 0 : -1}
       disabled={disabled}
@@ -331,8 +332,16 @@ const ModelRow = memo(function ModelRow({
       {dense && !wide && <span className="sc-pick-thinks">thinks</span>}{" "}
       {dense && (
         <span className="sc-pick-context">
-          {context}
-          {context && <span> context</span>}
+          {freeReplies ? (
+            <b>
+              {freeReplies} free<span> a day</span>
+            </b>
+          ) : (
+            <>
+              {context}
+              {context && <span> context</span>}
+            </>
+          )}
         </span>
       )}{" "}
       <span className={`sc-pick-price${price ? "" : TONE[status]}`}>

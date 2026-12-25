@@ -119,6 +119,10 @@
   text-align: right;
   white-space: nowrap;
 }
+.sc-pick-context b {
+  color: var(--mint);
+  font-weight: 480;
+}
 .sc-pick-price {
   font-weight: 540;
   text-align: right;
@@ -717,6 +721,9 @@
     gap: 0 7px;
     min-height: 46px;
   }
+  .sc-app .sc-pick.is-dense.is-free {
+    grid-template-columns: var(--pick-gutter) minmax(0, 1fr) 25px 54px 60px;
+  }
   .sc-pick.is-dense :is(.sc-pick-name small, .sc-pick-context span) {
     display: none;
   }
@@ -804,6 +811,9 @@
 @media (max-width: 350px) {
   .sc-app .sc-pick.is-dense {
     grid-template-columns: var(--pick-gutter) minmax(0, 1fr) 38px 58px;
+  }
+  .sc-app .sc-pick.is-dense.is-free {
+    grid-template-columns: var(--pick-gutter) minmax(0, 1fr) 54px 58px;
   }
   .sc-pick.is-dense .sc-pick-thinks,
   .sc-pick-label small {

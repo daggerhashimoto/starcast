@@ -163,6 +163,16 @@ Only one dispute can run at a time, so a challenger working with the worker coul
 - **Plain-text turns (`tool_calls` empty):** `response_hash = SHA-256(utf8(strip(concat(token_text))))`, unchanged from v1.
 - **Tool-call turns (`tool_calls` non-empty):** `response_hash = SHA-256(0xff || "STARCAST_RESP_V2" || 0x00 || u32_be(len(text)) || utf8(text) || u32_be(len(tool_calls)) || for each call: u32_be(len(id)) || utf8(id) || u32_be(len(type)) || utf8(type) || u32_be(len(name)) || utf8(name) || u32_be(len(arguments)) || utf8(arguments))`, where `text` is stripped like v1 and tool-call fields are exact raw UTF-8 strings. The non-UTF-8 `0xff` prefix prevents any valid UTF-8 plain-text response from colliding with a tool-call commitment.
 
+## Free replies (Tier B, optional)
+
+A relay may give away replies to models that it lists with `free_tier_enabled: true` in `/api/mpp/info` and `/v1/models`, next to `guest_daily_turns`, `guest_max_tokens`, `wallet_daily_turns` and `wallet_max_tokens`. `free_tier.enabled` in `/api/mpp/info` says whether it does so at all. No channel, lease, voucher or charge is involved, and nothing about a free reply counts toward a paid one.
+
+- **Asking:** `POST /api/mpp/stream` with `free_tier: true` and without `channel_id` or `vault_lease`. A request that names either is a paid one. The frames are the usual ones with `free_tier: true`, `free_tier_mode` (`guest` or `wallet`), `channel_id: 0`, a price of 0 and no voucher requests. `meta` and `receipt` carry `free_quota`, what is left afterwards.
+- **Wallet proof:** `free_wallet_pk_hex`, `free_wallet_day` (`YYYY-MM-DD`, UTC) and `free_wallet_sig_hex`, an Ed25519 signature over 65 bytes: `"STARCAST_FREE_QUOTA_V1" || 0x00 || public key (32) || day (10, ASCII)`. It authorizes no payment. The relay takes another day's proof only within 5 minutes of midnight.
+- **What is left:** `POST /api/mpp/free/quota` with `model` and, for a wallet, the same three proof fields.
+- **Refusals:** `402` with `free_tier_unavailable`, `free_guest_quota_exceeded`, `free_wallet_quota_exceeded` or `free_global_cap_reached`, each with the usual `mpp_challenge` so that the client can pay instead. `429` with `rate_limited` or `free_concurrent_limit`. All but the first carry `free_quota`.
+- **Counting:** a reply that fails before its first piece is given back. One that its reader stops or leaves is not, as the provider bills for it.
+
 ## Final charge for relay replies (Tier B)
 
 A relay pays its provider for input, cached input and thinking the buyer never sees, but streamed vouchers cover only the pieces of text that arrive. The final charge closes that gap: one extra amount at the end of a reply, equal to its full cost minus what was already paid while streaming. It is counted in whole output-token units, so voucher preimages, the exact `amount == tokens * price` math and the contracts are unchanged. Verified hosts (Tier A) never send one, and clients refuse one from them.
