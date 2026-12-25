@@ -118,16 +118,21 @@ body:has(.sc-sheet:modal) {
   --outline: #ffffff28;
   --sans: Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif;
   --mono: Plex, monospace;
-  /* Type scale. Use a step for every size below a headline. */
-  --t-1: 12px;
-  --t-2: 13px;
-  --t-3: 14px;
-  --t-4: 15px;
-  --t-5: 16px;
-  --t-6: 18px;
-  --t-7: 21px;
-  --t-8: 25px;
-  --t-9: 30px;
+  /*
+   * Type scale. Everything below a headline uses a step, and no step changes with the window.
+   * In rem, so the browser's own text size counts. At its default:
+   */
+  --t-1: 0.75rem; /* 12: small print, shortcuts */
+  --t-2: 0.8125rem; /* 13: labels, details, the controls around a chat */
+  --t-3: 0.875rem; /* 14: buttons, the text of panels */
+  --t-4: 0.9375rem; /* 15: replies, reading text, fields */
+  --t-5: 1rem; /* 16 */
+  --t-6: 1.125rem; /* 18: introductions */
+  --t-7: 1.3125rem; /* 21: titles of dialogs */
+  --t-8: 1.5625rem; /* 25: titles inside pages */
+  /* Headlines and the amounts that lead a page: one size for a page, one inside it. */
+  --d-1: clamp(2.75rem, 4.2vw, 4.5rem);
+  --d-2: clamp(2rem, 2.6vw, 2.5rem);
   --margin: clamp(26px, 3.125vw, 72px);
   --home-header: 88px;
   --header: 76px;
@@ -139,11 +144,23 @@ body:has(.sc-sheet:modal) {
   isolation: isolate;
   overflow: clip;
   min-height: var(--screen);
-  font: 400 var(--t-5)/1.52 var(--sans);
+  font: 400 var(--t-4)/1.52 var(--sans);
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   color: var(--main);
   background: #060909;
+}
+@media (max-width: 900px) {
+  .sc-app {
+    --d-1: clamp(2.125rem, 9.7vw, 2.75rem);
+    --d-2: clamp(1.625rem, 7.7vw, 2rem);
+  }
+}
+/* Read closer to 16px in the hand. Safari on a phone also zooms into any field with smaller text. */
+@media (pointer: coarse) {
+  .sc-app {
+    --t-4: 1rem;
+  }
 }
 .sc-app.view-stream:has(.sc-live) {
   top: var(--keyboard-top, 0px);
@@ -269,7 +286,7 @@ body:has(.sc-sheet:modal) {
   border-radius: 10px;
   background: #191917;
   color: var(--warm);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-storage-warning button {
   margin-left: auto;
@@ -322,17 +339,17 @@ body:has(.sc-sheet:modal) {
 .sc-sheet code,
 .sc-main code,
 .sc-page code {
-  font: 400 var(--t-2)/1.45 var(--mono);
+  font: 400 var(--t-1)/1.45 var(--mono);
   letter-spacing: -0.02em;
   overflow-wrap: anywhere;
 }
 .sc-small {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.54;
   color: var(--secondary);
 }
 .sc-caption {
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   line-height: 1.5;
   color: #9fadaa;
 }
@@ -364,7 +381,7 @@ body:has(.sc-sheet:modal) {
 .sc-text-action,
 .sc-icon-button {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   gap: 7px;
   position: relative;
   line-height: 1.35;
@@ -412,7 +429,7 @@ body:has(.sc-sheet:modal) {
   gap: 10px;
   border-radius: 7px;
   font-weight: 500;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   letter-spacing: -0.022em;
   background: linear-gradient(160deg, #1b2221, #0e1413);
   border: 1px solid #35403e;
@@ -462,7 +479,7 @@ body:has(.sc-sheet:modal) {
   border: 0;
 }
 .sc-fact dt {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--secondary);
 }
 .sc-fact dd {
@@ -470,7 +487,7 @@ body:has(.sc-sheet:modal) {
   align-items: center;
   gap: 8px;
   text-align: right;
-  font: 400 var(--t-3)/1.35 var(--mono);
+  font: 400 var(--t-2)/1.35 var(--mono);
   letter-spacing: -0.012em;
   overflow-wrap: anywhere;
   min-width: 0;
@@ -487,7 +504,7 @@ body:has(.sc-sheet:modal) {
   align-items: flex-start;
   gap: 10px;
   color: #bfcdc8;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.52;
 }
 .sc-error {
@@ -529,7 +546,7 @@ body:has(.sc-sheet:modal) {
   position: relative;
   z-index: 4;
   justify-content: space-between;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--secondary);
   border-bottom: 1px solid var(--line);
   background: #070a0ad9;
@@ -552,7 +569,7 @@ body:has(.sc-sheet:modal) {
   gap: 9px;
 }
 .sc-header .sc-brand {
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   line-height: 1;
   letter-spacing: -0.053em;
   color: #f5f8f7;
@@ -638,19 +655,19 @@ body:has(.sc-sheet:modal) {
     min-height: 44px;
   }
   .sc-header .sc-brand {
-    font-size: var(--t-7);
+    font-size: var(--t-6);
     gap: 6px;
   }
   .sc-brand .sc-star {
     width: 27px;
   }
   .sc-header .sc-orbit-trigger {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
     padding: 0 9px;
     gap: 6px;
   }
   .sc-header .sc-network {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
     gap: 6px;
   }
   .sc-network .sc-led {
@@ -691,7 +708,7 @@ body:has(.sc-sheet:modal) {
     margin-right: 3px;
   }
   .sc-header .sc-brand {
-    font-size: var(--t-6);
+    font-size: var(--t-5);
   }
   .sc-brand .sc-star {
     width: 23px;

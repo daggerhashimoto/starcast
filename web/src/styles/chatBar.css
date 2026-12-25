@@ -24,7 +24,7 @@
   min-width: 0;
   min-height: 40px;
   color: var(--main);
-  font-size: var(--t-5);
+  font-size: var(--t-3);
   font-weight: 540;
   letter-spacing: -0.018em;
 }
@@ -44,7 +44,7 @@
   flex-shrink: 0;
   gap: clamp(14px, 1.4vw, 22px);
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   letter-spacing: -0.012em;
 }
 .sc-channel-key {
@@ -113,7 +113,7 @@
 .sc-channel-actions .sc-settle {
   min-height: 38px;
   padding: 0 18px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 560;
   color: #c9ffec;
   border-color: #79d8b780;
@@ -131,7 +131,7 @@
   background: none;
 }
 .sc-chat-bar .sc-vault-pill {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 /* This chat pays from its own deposit, so the offer of a vault stays in the background. */
 .sc-chat-bar.is-channel .sc-vault-pill:not(.is-warning) {
@@ -140,7 +140,7 @@
   background: none;
   box-shadow: none;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 /* The title keeps its room. What was spent is also in the payment details. */
 @container conversation (width < 900px) {
@@ -171,9 +171,6 @@
   .sc-chat-heading {
     justify-content: space-between;
     gap: 6px;
-  }
-  .sc-thread-title {
-    font-size: var(--t-5);
   }
   .sc-channel-actions {
     padding-inline: 2px;
@@ -220,11 +217,11 @@
 }
 @media (width < 368px) {
   .sc-thread-title {
-    font-size: var(--t-4);
+    font-size: var(--t-3);
     gap: 5px;
   }
   .sc-channel-actions {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
     letter-spacing: -0.025em;
     gap: 7px;
   }

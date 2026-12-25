@@ -317,6 +317,50 @@ test("blocks sensitive text and mismatched pricing before signing, with draft re
   assert.equal(await input(page).inputValue(), "Review this rate");
 });
 
+test("text keeps its size in any window, stays readable, and phones never zoom into a field", async (t) => {
+  /** Sizes of the visible text and fields, in px. */
+  const sizes = (page) =>
+    page.evaluate(() => {
+      const size = (el) => parseFloat(getComputedStyle(el).fontSize);
+      const visible = [...document.querySelectorAll(".sc-app *")].filter((el) =>
+        el.checkVisibility({ visibilityProperty: true }),
+      );
+      return {
+        reply: size(document.querySelector(".sc-prose p")),
+        controls: size(document.querySelector(".sc-chat-foot .sc-model-trigger")),
+        fields: visible.filter((el) => el.matches("textarea, input[type=text]")).map(size),
+        smallest: Math.min(
+          ...visible
+            .filter((el) => [...el.childNodes].some((n) => n.nodeType === 3 && n.data.trim()))
+            .filter((el) => !el.closest(".sr-only"))
+            .map(size),
+        ),
+      };
+    });
+  const chat = async (width, height) => {
+    const page = await visit(t, width, height);
+    await send(page, "Hello");
+    await received(page);
+    return page;
+  };
+  const laptop = await chat(1280, 800);
+  const before = await sizes(laptop);
+  assert.deepEqual([before.reply, before.controls], [15, 13]);
+  assert.ok(before.smallest >= 12, `${before.smallest}px text`);
+  await laptop.setViewportSize({ width: 1920, height: 1080 });
+  assert.deepEqual(await sizes(laptop), before);
+  // The browser's own text size counts.
+  await laptop.evaluate(() => (document.documentElement.style.fontSize = "20px"));
+  assert.equal((await sizes(laptop)).reply, 18.75);
+  await fits(laptop);
+
+  const phone = await sizes(await chat(390, 844));
+  assert.equal(phone.reply, 16);
+  assert.ok(phone.smallest >= 12, `${phone.smallest}px text`);
+  // Safari zooms the page when a field with smaller text is tapped.
+  assert.ok(phone.fields.length > 0 && phone.fields.every((px) => px >= 16), String(phone.fields));
+});
+
 test("answer markdown is inert and a long answer stays inside the transcript", async (t) => {
   const page = await visit(t, 320, 682);
   server.state.reply = [

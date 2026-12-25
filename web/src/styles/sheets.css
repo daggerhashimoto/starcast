@@ -121,7 +121,7 @@
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   letter-spacing: -0.026em;
   font-weight: 530;
 }
@@ -148,10 +148,10 @@
 }
 .sc-sheet-body :where(p) {
   color: var(--secondary);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-sheet-body :where(h3) {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   letter-spacing: -0.023em;
 }
 .sc-sheet-body :is(.sc-link, .sc-text-action) {
@@ -173,7 +173,7 @@
   align-items: center;
 }
 .sc-modal .sc-sheet-inner > header h2 {
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   line-height: 1.2;
   letter-spacing: -0.042em;
 }
@@ -193,7 +193,7 @@
 .sc-sheet-body .sc-disclosure,
 .sc-sheet-body details:not(.sc-voucher) {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-sheet-body details:not(.sc-voucher) > summary,
 .sc-page .sc-disclosure > summary {
@@ -212,7 +212,7 @@
 }
 .sc-disclosure code {
   display: block;
-  font: 400 var(--t-2)/1.55 var(--mono);
+  font: 400 var(--t-1)/1.55 var(--mono);
   overflow-wrap: anywhere;
 }
 .sc-cli {
@@ -221,11 +221,11 @@
 }
 .sc-cli summary {
   color: var(--main);
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   font-weight: 550;
 }
 .sc-cli p {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.5;
 }
 .sc-cli code {
@@ -239,12 +239,12 @@
   border-radius: 7px;
 }
 .sc-cli .sc-small {
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-actions .sc-link {
   align-self: center;
   min-height: 44px;
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-modal .sc-actions .sc-link + .sc-primary {
   flex: 1;
@@ -257,7 +257,7 @@
   justify-content: flex-start;
   gap: 9px;
   min-height: 53px;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: #d3dddb;
   text-align: left;
   border-block: 1px solid var(--line);
@@ -265,7 +265,7 @@
 .sc-panel-link > span {
   margin-left: auto;
   color: #9eb2ac;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-panel-link + .sc-panel-link {
   border-top: none;
@@ -277,7 +277,7 @@
   display: flex;
   flex-direction: column;
   gap: 11px;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: var(--main);
   font-weight: 485;
 }
@@ -285,7 +285,7 @@
   flex-wrap: wrap;
 }
 .sc-field .sc-split .sc-link {
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-sheet input:not([type="checkbox"]),
 .sc-control,
@@ -298,7 +298,7 @@
   padding: 0 13px;
   min-width: 0;
   width: 100%;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: var(--main);
   font-weight: 400;
 }
@@ -313,7 +313,7 @@
   background: #070e0c;
   border: 1px solid #35413e;
   border-radius: 7px;
-  font: 400 var(--t-3)/1.55 var(--sans);
+  font: 400 var(--t-2)/1.55 var(--sans);
   color: var(--main);
   resize: vertical;
 }
@@ -331,7 +331,7 @@
   background: #070e0c;
   border: 1px solid var(--line);
   border-radius: 7px;
-  font: 400 var(--t-2)/1.55 var(--mono);
+  font: 400 var(--t-1)/1.55 var(--mono);
   color: var(--secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -361,7 +361,7 @@
 }
 .sc-control > span {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-choices {
   padding: 3px;
@@ -374,7 +374,7 @@
   color: var(--secondary);
   flex: 1;
   height: 100%;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   letter-spacing: -0.018em;
   border-radius: 4px;
 }
@@ -390,10 +390,10 @@
   background-color: #91ffdb0d;
 }
 .sc-sheet .sc-stack > p {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-sheet .sc-stack strong {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 .sc-prompt-list {
   display: grid;
@@ -402,7 +402,7 @@
 .sc-prompt-row {
   position: relative;
   padding: 14px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--secondary);
   border-radius: 8px;
 }
@@ -435,7 +435,7 @@
   outline: none;
 }
 .sc-prompt-list strong {
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: var(--main);
 }
 .sc-quote {
@@ -444,7 +444,7 @@
   background: #080f0ec9;
   padding: 14px 16px;
   color: #d2e1dd;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   white-space: pre-wrap;
   max-height: min(19dvh, 164px);
   overflow: auto;
@@ -465,7 +465,7 @@
 }
 .sc-message-preview button {
   min-height: 31px;
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-message-preview button[aria-expanded="true"] svg {
   rotate: 180deg;

@@ -18,7 +18,7 @@
   background: none;
   color: var(--main);
   text-align: left;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   line-height: 1.35;
 }
 .sc-app .sc-pick.is-dense {
@@ -90,14 +90,14 @@
 .sc-pick-name small {
   display: block;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.4;
 }
 .sc-pick.is-dense small {
   display: inline;
   margin-left: 5px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 /* A narrow menu has no room for makers. Search and the maker order still find them. */
 .sc-model-menu .sc-pick.is-dense small {
@@ -106,7 +106,7 @@
 .sc-pick-name em {
   margin-left: 4px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-style: normal;
 }
 .sc-pick.is-dense.is-wide .sc-pick-name {
@@ -115,7 +115,7 @@
 .sc-pick-thinks,
 .sc-pick-context {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   text-align: right;
   white-space: nowrap;
 }
@@ -134,11 +134,11 @@
 }
 .sc-pick-price small {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 400;
 }
 .sc-pick .sc-pick-price:is(.is-warn, .is-off) {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 450;
 }
 .sc-pick .sc-pick-price.is-warn {
@@ -185,7 +185,7 @@
   gap: 2px 9px;
   min-height: 32px;
   padding: 6px 12px 5px 7px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--main);
 }
 .sc-pick-label .sc-icon {
@@ -201,12 +201,12 @@
 }
 .sc-pick-label small {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-pick-label .sc-pick-unit {
   margin-left: auto;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   white-space: nowrap;
 }
 .is-disputable > .sc-pick-label > span:first-child {
@@ -239,7 +239,7 @@
   display: block;
   padding: 6px 12px 1px 7px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-pick-empty {
   display: flex;
@@ -248,7 +248,7 @@
   gap: 6px;
   padding: 18px 10px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   overflow-wrap: anywhere;
 }
 
@@ -285,7 +285,7 @@
   box-shadow: none;
   background: none;
   color: var(--main);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-pick-search input::placeholder {
   color: var(--muted);
@@ -310,7 +310,7 @@
   padding: 0 11px;
   border-radius: 4px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 /* The whole height of the switch takes the tap. */
 .sc-pick-sort button::after {
@@ -381,7 +381,7 @@
 }
 .sc-menu-handoff p {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.45;
 }
 .sc-menu-handoff strong {
@@ -406,7 +406,7 @@
   padding: 0 12px 0 7px;
   border-radius: 6px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-menu-action span {
   flex: 1;
@@ -438,11 +438,11 @@
 .sc-rate-cards .sc-pick-label small {
   display: inline;
   margin: 0;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.4;
 }
 .sc-home-pane .sc-rate-unit .sc-text-action {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-rate-cards .sc-rate-card[aria-pressed] {
   --cut: 13px;
@@ -509,7 +509,7 @@
 }
 .sc-rate-card .sc-rate-name strong {
   display: inline;
-  font-size: var(--t-6);
+  font-size: var(--t-5);
   line-height: 1.35;
   letter-spacing: -0.028em;
 }
@@ -519,7 +519,7 @@
   align-items: center;
   gap: 6px;
   color: #e7cb98;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 450;
   letter-spacing: -0.01em;
 }
@@ -540,7 +540,7 @@
   grid-area: 2 / 1 / auto / -1;
   margin: 1px 0 0;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.4;
 }
 /* Only the price is compared, so it alone stays on the cards that are not selected. */
@@ -550,7 +550,7 @@
 }
 .sc-rate-cards .sc-rate-card :is(.sc-rates, .sc-rate-details) > span {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 400;
   letter-spacing: -0.01em;
 }
@@ -558,7 +558,7 @@
   display: inline;
   margin: 0;
   color: var(--main);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 520;
   line-height: inherit;
   letter-spacing: -0.02em;
@@ -568,7 +568,7 @@
 }
 .sc-rate-cards .sc-rate-card[aria-pressed] .sc-rates > span:nth-child(2) b {
   margin-left: 5px;
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   line-height: 1;
   letter-spacing: -0.045em;
 }
@@ -617,7 +617,7 @@
   grid-area: 3 / 1 / auto / -1;
   margin-top: 8px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 
 /* Many models: one list to compare, and what the budget buys from the one that is picked */
@@ -693,20 +693,20 @@
 .sc-rate-chosen p {
   min-width: 0;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.4;
 }
 .sc-rate-chosen strong {
   display: block;
   color: var(--main);
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   line-height: 1.22;
   letter-spacing: -0.04em;
 }
 .sc-rate-chosen small {
   display: block;
   margin-top: 2px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-rate-chosen .sc-primary {
   flex-shrink: 0;
@@ -740,7 +740,7 @@
   }
   .sc-app .sc-pick-tools .sc-pick-search input[type="text"] {
     /* Smaller text makes iOS zoom the page when the field is tapped. */
-    font-size: 16px;
+    font-size: 1rem;
   }
   .sc-app .sc-menu-action {
     min-height: 46px;
@@ -767,7 +767,7 @@
     scrollbar-width: thin;
   }
   .sc-rate-card .sc-rate-name strong {
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .sc-rate-card[aria-pressed="true"] .sc-rates > span:last-child {
     margin-left: 90px;
@@ -826,7 +826,7 @@
     gap: 8px;
   }
   .sc-home-pane .sc-rate-unit .sc-text-action {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
   }
   .sc-pick-search {
     gap: 7px;

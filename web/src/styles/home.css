@@ -42,7 +42,7 @@
   margin-bottom: clamp(26px, 2.4vw, 42px);
 }
 .sc-copy h1 {
-  font-size: clamp(51px, 5.1vw, 104px);
+  font-size: var(--d-1);
   line-height: 1.02;
   letter-spacing: -0.062em;
   font-weight: 560;
@@ -59,7 +59,7 @@
 .sc-intro {
   margin-top: clamp(16px, 1.35vw, 24px);
   color: #bccac6;
-  font-size: clamp(18px, 1.28vw, 24px);
+  font-size: var(--t-6);
   letter-spacing: -0.023em;
   line-height: 1.52;
   max-width: 28em;
@@ -87,11 +87,11 @@
   padding: 18px 1px;
   border-top: 1px solid var(--line);
   margin-top: 28px;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   letter-spacing: -0.01em;
 }
 .sc-resume p {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: #9fadaa;
   margin-top: 3px;
 }
@@ -110,7 +110,7 @@
 }
 @media (min-width: 2000px) and (min-height: 1100px) {
   .sc-app .is-home .sc-writing textarea {
-    font-size: 23px;
+    font-size: var(--t-6);
   }
   .is-home .sc-writing {
     min-height: 92px;
@@ -120,11 +120,11 @@
   }
   .is-home :is(.sc-options button, .sc-send, .sc-tune) {
     min-height: 46px;
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .is-home :is(.sc-prompts, .sc-terms),
   .sc-starters .sc-text-action {
-    font-size: var(--t-4);
+    font-size: var(--t-3);
   }
 }
 @media (max-height: 740px) and (min-width: 901px) {
@@ -135,7 +135,7 @@
     min-height: 44px;
   }
   .sc-copy h1 {
-    font-size: 54px;
+    font-size: min(var(--d-1), 3rem);
   }
   .sc-copy {
     margin-bottom: 27px;
@@ -156,12 +156,9 @@
   .sc-copy {
     margin-bottom: 25px;
   }
-  .sc-copy h1 {
-    font-size: clamp(39px, 10.77vw, 55px);
-  }
   .sc-copy p,
   .sc-intro {
-    font-size: var(--t-5);
+    font-size: var(--t-4);
     margin-top: 14px;
   }
   .sc-starters {
@@ -172,7 +169,7 @@
 }
 @media (max-width: 387px) {
   .sc-starters .sc-text-action {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
     gap: 5px;
   }
 }
@@ -182,11 +179,11 @@
     padding-top: 25px;
   }
   .sc-copy h1 {
-    font-size: clamp(33px, 10vw, 40px);
+    font-size: clamp(1.875rem, 8.8vw, 2.25rem);
   }
   .sc-copy p,
   .sc-intro {
-    font-size: var(--t-4);
+    font-size: var(--t-3);
     margin-top: 10px;
   }
   .sc-copy {
@@ -235,6 +232,6 @@
 }
 @media (min-width: 540px) and (max-width: 900px) and (max-height: 815px) {
   .sc-copy h1 {
-    font-size: 44px;
+    font-size: 2.5rem;
   }
 }

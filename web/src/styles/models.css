@@ -8,7 +8,7 @@
   border-bottom: 1px solid var(--line);
 }
 .sc-model-modal .sc-sheet-inner > header h2 {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   letter-spacing: -0.024em;
 }
 .sc-model-modal .sc-sheet-body {
@@ -26,32 +26,32 @@
 }
 .sc-model-modal .sc-model-lead h3 {
   color: var(--main);
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   font-weight: 560;
   line-height: 1.25;
   letter-spacing: -0.04em;
 }
 .sc-model-modal .sc-model-price {
   color: var(--main);
-  font-size: var(--t-8);
+  font-size: var(--t-7);
   font-weight: 540;
   line-height: 1.25;
   letter-spacing: -0.045em;
 }
 .sc-model-price small {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 400;
   letter-spacing: -0.01em;
 }
 .sc-model-modal .sc-model-price.is-off {
   color: var(--secondary);
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 .sc-model-modal .sc-model-lead > p {
   margin-top: 8px;
   color: var(--secondary);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   line-height: 1.5;
 }
 .sc-model-lead > p strong {
@@ -81,7 +81,7 @@
 .sc-model-modal .sc-model-locked {
   margin-top: 10px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.5;
 }
 
@@ -94,7 +94,7 @@
 .sc-model-modal .sc-disclosure > summary {
   min-height: 28px;
   color: var(--main);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   font-weight: 500;
 }
 .sc-model-code p {
@@ -114,7 +114,7 @@
 }
 .sc-model-url > .sc-mono {
   color: var(--main);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   overflow-wrap: anywhere;
 }
 .sc-model-facts > div {
@@ -145,7 +145,7 @@
   color: var(--mint);
 }
 .sc-model-facts :is(.sc-mono, .sc-link) {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-model-facts .sc-icon-button {
   width: 32px;
@@ -189,7 +189,7 @@
   gap: 10px;
 }
 .sc-model-endpoint input {
-  font: 400 var(--t-2) var(--mono);
+  font: 400 var(--t-1) var(--mono);
 }
 .sc-model-endpoint .sc-row {
   flex-wrap: wrap;

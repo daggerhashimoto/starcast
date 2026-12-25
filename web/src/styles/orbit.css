@@ -170,7 +170,7 @@
   right: calc(100% + 18px);
   text-align: right;
   color: #d7e3df;
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   line-height: 1.25;
   letter-spacing: -0.02em;
   font-weight: 450;
@@ -181,7 +181,7 @@
 }
 .sc-orbit-label small {
   display: block;
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   font-weight: 400;
   color: #a0b0ac;
   margin-top: 5px;
@@ -219,13 +219,13 @@
   align-items: center;
   gap: 10px;
   color: var(--mint);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   font-weight: 510;
   margin-bottom: clamp(12px, 1.4vw, 20px);
 }
 .sc-orbit-heading button {
   margin-left: auto;
-  font-size: var(--pane-small);
+  font-size: var(--t-1);
 }
 .sc-orbit-art {
   display: block;
@@ -236,16 +236,16 @@
   margin: 0 auto 22px;
 }
 .sc-orbit-detail .sc-split {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 .sc-orbit-detail h2 {
   margin: 10px 0 8px;
-  font-size: var(--t-9);
+  font-size: var(--t-8);
   letter-spacing: -0.045em;
   line-height: 1.2;
 }
 .sc-orbit-detail p {
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: var(--secondary);
 }
 .sc-orbit-detail dl {
@@ -316,14 +316,14 @@
   height: var(--orb);
 }
 .is-chat .sc-mini-orbit .sc-orbit-label {
-  font-size: clamp(12px, 0.84vw, 13px);
+  font-size: var(--t-1);
 }
 .is-chat .sc-orbit-art {
   height: clamp(96px, 16.5dvh, 165px);
   margin-bottom: clamp(13px, 2.45dvh, 27px);
 }
 .is-chat .sc-orbit-detail .sc-split {
-  font-size: 1.08em;
+  font-size: var(--t-3);
 }
 .is-chat .sc-orbit-caption {
   font-weight: 520;
@@ -332,7 +332,7 @@
   color: var(--mint);
 }
 .is-chat .sc-orbit-detail h2 {
-  font-size: 2.15em;
+  font-size: var(--t-8);
 }
 .is-chat .sc-orbit-detail p {
   font-size: inherit;
@@ -342,7 +342,7 @@
   margin-block: 1.5em;
 }
 .is-chat .sc-orbit-actions :is(.sc-primary, .sc-button) {
-  font-size: 0.97em;
+  font-size: var(--t-2);
   gap: 0.8em;
   padding-inline: 1em;
 }
@@ -364,9 +364,6 @@
   .is-chat .sc-orbit-sheet {
     --orb: clamp(30px, 9.3vw, 40px);
   }
-  .is-chat .sc-mini-orbit .sc-orbit-label {
-    font-size: clamp(11px, 3vw, 12px);
-  }
   .is-chat .sc-orbit-art {
     height: clamp(85px, 14dvh, 128px);
     margin-bottom: 14px;
@@ -386,7 +383,7 @@
   }
   .sc-orbit .sc-orbit-label {
     right: calc(100% + 22px);
-    font-size: clamp(18px, 0.96vw, 24px);
+    font-size: var(--t-5);
   }
 }
 @media (min-width: 901px) and (max-width: 1250px) {
@@ -400,7 +397,7 @@
     height: 50px;
   }
   .sc-orbit-label {
-    font-size: var(--t-4);
+    font-size: var(--t-3);
     right: calc(100% + 14px);
   }
   .sc-rim {
@@ -509,7 +506,7 @@
     height: 138px;
   }
   .sc-orbit-detail h2 {
-    font-size: var(--t-9);
+    font-size: var(--t-8);
   }
   .sc-orbit-actions .sc-primary {
     padding: 0 12px;
@@ -530,7 +527,7 @@
     height: 50px;
   }
   .sc-orbit-label {
-    font-size: var(--t-3);
+    font-size: var(--t-2);
   }
 }
 @media (max-width: 350px), (max-width: 900px) and (max-height: 739px) {

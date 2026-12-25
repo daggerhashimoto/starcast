@@ -6,7 +6,7 @@
   gap: 0 18px;
   min-height: 50px;
   margin-top: 14px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   letter-spacing: -0.012em;
 }
 /* The cost stays in view when the reader scrolls back during a reply. */
@@ -60,13 +60,13 @@
   color: var(--muted);
 }
 .sc-token-count .sc-turn-cost {
-  font-size: 27px;
+  font-size: var(--t-7);
   font-weight: 500;
   line-height: 30px;
   letter-spacing: -0.035em;
 }
 .sc-token-count .sc-turn-cost small {
-  font-size: 0.56em;
+  font-size: var(--t-1);
   line-height: 1;
   font-weight: 460;
   letter-spacing: -0.015em;
@@ -199,7 +199,7 @@
     background: #15211f;
     box-shadow: 0 4px 12px #0005;
     color: var(--main);
-    font-size: var(--t-2);
+    font-size: var(--t-1);
     white-space: nowrap;
     pointer-events: none;
     opacity: 0;
@@ -228,7 +228,7 @@
   max-width: 100%;
   min-height: 32px;
   color: var(--secondary);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   text-align: left;
 }
 .sc-think-toggle:hover {
@@ -248,7 +248,7 @@
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -266,7 +266,7 @@
 }
 .sc-think-body p {
   color: var(--secondary);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   line-height: 1.62;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -378,7 +378,7 @@
     margin-left: 10px;
   }
   .sc-receipt .sc-turn-cost {
-    font-size: var(--t-4);
+    font-size: var(--t-3);
     line-height: 20px;
   }
   .sc-receipt .sc-meter-note {
@@ -392,9 +392,6 @@
   .sc-answer-tools {
     gap: 0 8px;
     margin-top: 10px;
-  }
-  .sc-token-count .sc-turn-cost {
-    font-size: 25px;
   }
   .sc-reply-buttons .sc-icon-button {
     width: 40px;

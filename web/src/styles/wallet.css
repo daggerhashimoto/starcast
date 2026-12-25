@@ -13,13 +13,13 @@
   display: block;
   margin: 0;
   padding-right: 34px;
-  font-size: 42px;
+  font-size: var(--d-2);
   font-weight: 520;
   line-height: 1.08;
   letter-spacing: -0.055em;
 }
 .sc-wallet-sheet .sc-wallet-balance > strong.is-text {
-  font-size: var(--t-9);
+  font-size: var(--t-8);
   letter-spacing: -0.045em;
 }
 .sc-wallet-sheet .sc-wallet-balance strong small {
@@ -30,7 +30,7 @@
 .sc-sheet.sc-wallet-sheet .sc-wallet-balance p {
   margin-top: 8px;
   color: #d3dfdb;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.5;
 }
 .sc-wallet-facts {
@@ -39,7 +39,7 @@
   gap: 2px 18px;
   margin-top: 26px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-wallet-facts > span {
   display: inline-flex;
@@ -57,7 +57,7 @@
   gap: 12px;
 }
 .sc-sheet .sc-wallet-kind p {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.54;
 }
 .sc-wallet-kind .sc-note strong {
@@ -71,7 +71,7 @@
 .sc-wallet-address .sc-link {
   align-self: center;
   color: #c5efe1;
-  font: 400 var(--t-3) var(--mono);
+  font: 400 var(--t-2) var(--mono);
 }
 .sc-wallet-kind > .sc-text-action {
   min-height: 34px;
@@ -96,7 +96,7 @@
   margin-top: 10px;
 }
 .sc-connections input:not([type="checkbox"]) {
-  font: 400 var(--t-2) var(--mono);
+  font: 400 var(--t-1) var(--mono);
 }
 .sc-connections .sc-disclosure {
   padding-bottom: 15px;
@@ -120,7 +120,7 @@
   gap: 24px;
 }
 .sc-probes h3 {
-  font-size: var(--t-7);
+  font-size: var(--t-6);
   line-height: 1.24;
   letter-spacing: -0.036em;
 }
@@ -132,7 +132,7 @@
   align-items: baseline;
   gap: 13px;
   min-height: 34px;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-probes li .sc-led {
   align-self: baseline;
@@ -150,11 +150,11 @@
 .sc-probes small {
   margin-left: 9px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-probe-state {
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-probes p {
   margin-top: 8px;
@@ -166,18 +166,18 @@
 }
 .sc-config-group h4 {
   color: var(--main);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-config-group + .sc-config-group {
   padding-top: 22px;
 }
 .sc-config-group .sc-field {
   gap: 8px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 460;
 }
 .sc-connections input:not([type="checkbox"]) {
-  font: 400 var(--t-2) var(--mono);
+  font: 400 var(--t-1) var(--mono);
 }
 .sc-connections .sc-disclosure {
   padding-bottom: 14px;
@@ -185,7 +185,7 @@
 }
 .sc-connections .sc-disclosure > summary {
   color: var(--main);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-connections .sc-disclosure + .sc-disclosure {
   margin-top: -10px;
@@ -217,12 +217,7 @@
 }
 @media (max-width: 900px) {
   .sc-connections input:not([type="checkbox"]) {
-    font-size: var(--t-5);
-  }
-}
-@media (max-width: 360px) {
-  .sc-wallet-sheet .sc-wallet-balance > strong:not(.is-text) {
-    font-size: 36px;
+    font-size: var(--t-4);
   }
 }
 /* Thumbs: every choice and every disclosure is a full 44px tall. */
