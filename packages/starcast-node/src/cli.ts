@@ -37,8 +37,12 @@ Config file:
 
 Prices are in nanodollars per token: 100 is $0.10 per million tokens.
 Plugins: ${PLUGIN_NAMES.join(", ")}
-Optional: rpc_url, data_dir,
-policy { min_reserve_stroops, idle_close_sec, max_concurrent_turns, max_open_channels },
+A plugin that speaks chat completions can set "continuous_usage": true if its server supports
+continuous_usage_stats, as vLLM does. Replies that a buyer cancels are then billed at once. Set
+"supports_reasoning": true on an offering whose reasoning tokens are billed but not shown.
+Optional: rpc_url, fallback_rpc_urls [ ... ], data_dir,
+policy { min_reserve_stroops, idle_close_sec, max_concurrent_turns, max_open_channels,
+         max_waiting_opens, cancel_drain_ms, max_uncounted_turns },
 endpoint { "mode": "direct", "host", "port", "public_url" }, allow_local_directory
 `;
 

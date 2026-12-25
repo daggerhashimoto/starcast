@@ -50,7 +50,13 @@ export type SettlementErrorCode =
   | "deadline_passed"
   | "insufficient_available"
   | "invalid_amount"
+  /** The channel ID was not made from the reserve's salt, its seller and the buyer's key. */
+  | "invalid_channel_id"
   | "invalid_ttl"
+  /** The buyer has not allowed this channels contract to lock their deposit. */
+  | "module_not_approved"
+  /** This channels contract may not lock deposits any more. Open channels still settle. */
+  | "module_frozen"
   | "nonce_too_low"
   | "not_authorized"
   /** The token would not pay the seller, for example without a trustline. Fix that and try again. */
@@ -85,6 +91,11 @@ export interface Settled<T> {
   txHash: string | null;
 }
 
+export interface OpenOptions {
+  /** Drops the open while it waits for its turn. Once the transaction is out it has no effect. */
+  signal?: AbortSignal;
+}
+
 /**
  * One seller's view of `starcast-channels`. `openChannel`, `topUpChannel` and `closeChannel` are
  * safe to repeat after an error: each one succeeds if the ledger already shows its result. A channel
@@ -97,10 +108,20 @@ export interface SettlementAdapter {
   getLedger(): Promise<number>;
   getBuyer(buyer: string): Promise<BuyerAccount | null>;
   getChannel(channelIdHex: string): Promise<ChannelRecord | null>;
-  openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>>;
+  openChannel(reserve: SignedReserveAuth, options?: OpenOptions): Promise<Settled<ChannelRecord>>;
   topUpChannel(topUp: SignedTopUpAuth): Promise<Settled<ChannelRecord>>;
   /** Pays the seller the voucher's amount, less the protocol fee, and frees the rest for the buyer. */
   closeChannel(spending: SignedSpendingAuth): Promise<Settled<CloseOutcome>>;
   /** Closes without payment and frees the whole reserve. */
   cancelChannel(channelIdHex: string): Promise<Settled<void>>;
+
+  /** Whether this buyer lets the channels contract lock their deposit. */
+  isModuleApproved?(buyer: string): Promise<boolean>;
+  /**
+   * Starts the refund of a channel whose seller will not close it. Only its buyer may, so the
+   * adapter's own account has to be that buyer.
+   */
+  requestClose?(channelIdHex: string): Promise<Settled<void>>;
+  /** Ends such a refund. Anyone may, but only after the close timeout or the channel's expiry. */
+  finalizeTimeoutClose?(channelIdHex: string): Promise<Settled<void>>;
 }

@@ -3,7 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { SignedReceipt, SignedSpendingAuth } from "@starcast/protocol";
+import type { SignedReceipt, SignedReserveAuth, SignedSpendingAuth } from "@starcast/protocol";
 
 export interface ChannelState {
   channelIdHex: string;
@@ -33,11 +33,20 @@ export interface ChannelStore {
   delete(channelIdHex: string): Promise<void>;
   /** Puts away a channel whose voucher was never paid. `load` no longer returns it. */
   archiveRefunded(state: ChannelState): Promise<void>;
+
+  /**
+   * Reserves that may be on their way to the ledger. Each is written before its transaction is sent,
+   * so that a channel is found again if the node stops before it hears of it.
+   */
+  loadOpenings(): Promise<SignedReserveAuth[]>;
+  saveOpening(reserve: SignedReserveAuth): Promise<void>;
+  deleteOpening(channelIdHex: string): Promise<void>;
 }
 
 /** For tests and for sellers who accept losing open vouchers on a restart. */
 export class MemoryChannelStore implements ChannelStore {
   readonly #channels = new Map<string, string>();
+  readonly #openings = new Map<string, string>();
 
   async load(): Promise<ChannelState[]> {
     return [...this.#channels.values()].map(parseState);
@@ -54,6 +63,18 @@ export class MemoryChannelStore implements ChannelStore {
   async archiveRefunded(state: ChannelState): Promise<void> {
     this.#channels.delete(state.channelIdHex);
   }
+
+  async loadOpenings(): Promise<SignedReserveAuth[]> {
+    return [...this.#openings.values()].map(parseOpening);
+  }
+
+  async saveOpening(reserve: SignedReserveAuth): Promise<void> {
+    this.#openings.set(reserve.channelIdHex, formatOpening(reserve));
+  }
+
+  async deleteOpening(channelIdHex: string): Promise<void> {
+    this.#openings.delete(channelIdHex);
+  }
 }
 
 /** One JSON file per channel. Each write goes to a new file that then takes the old one's place. */
@@ -64,11 +85,27 @@ export class FileChannelStore implements ChannelStore {
   constructor(private readonly directory: string) {}
 
   async load(): Promise<ChannelState[]> {
+    return (await this.#read(/^[0-9a-f]{64}\.json$/)).map(parseState);
+  }
+
+  async loadOpenings(): Promise<SignedReserveAuth[]> {
+    return (await this.#read(/^[0-9a-f]{64}\.opening\.json$/)).map(parseOpening);
+  }
+
+  async #read(pattern: RegExp): Promise<string[]> {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     await chmod(this.directory, 0o700);
-    const names = await readdir(this.directory);
-    const files = names.filter((name) => /^[0-9a-f]{64}\.json$/.test(name));
-    return Promise.all(files.map(async (name) => parseState(await readFile(join(this.directory, name), "utf8"))));
+    const names = (await readdir(this.directory)).filter((name) => pattern.test(name));
+    return Promise.all(names.map((name) => readFile(join(this.directory, name), "utf8")));
+  }
+
+  saveOpening(reserve: SignedReserveAuth): Promise<void> {
+    const text = formatOpening(reserve);
+    return this.#inOrder(reserve.channelIdHex, () => this.#write(this.#openingPath(reserve.channelIdHex), text));
+  }
+
+  deleteOpening(channelIdHex: string): Promise<void> {
+    return this.#inOrder(channelIdHex, () => rm(this.#openingPath(channelIdHex), { force: true }));
   }
 
   save(state: ChannelState): Promise<void> {
@@ -94,6 +131,11 @@ export class FileChannelStore implements ChannelStore {
     return join(this.directory, `${channelIdHex}.json`);
   }
 
+  /** A file of its own, which an older node leaves alone. */
+  #openingPath(channelIdHex: string): string {
+    return join(this.directory, `${channelIdHex}.opening.json`);
+  }
+
   #inOrder(channelIdHex: string, write: () => Promise<void>): Promise<void> {
     const previous = this.#writes.get(channelIdHex) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(write);
@@ -116,6 +158,26 @@ export class FileChannelStore implements ChannelStore {
     }
     await rename(temporary, path);
   }
+}
+
+function formatOpening(reserve: SignedReserveAuth): string {
+  return JSON.stringify({
+    status: "opening",
+    reserve: {
+      ...reserve,
+      maxAmountStroops: reserve.maxAmountStroops.toString(),
+      reserveNonce: reserve.reserveNonce.toString(),
+    },
+  });
+}
+
+function parseOpening(text: string): SignedReserveAuth {
+  const { reserve } = JSON.parse(text);
+  return {
+    ...reserve,
+    maxAmountStroops: BigInt(reserve.maxAmountStroops),
+    reserveNonce: BigInt(reserve.reserveNonce),
+  };
 }
 
 function formatState(state: ChannelState): string {

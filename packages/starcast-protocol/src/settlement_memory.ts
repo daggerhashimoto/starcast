@@ -8,6 +8,7 @@ import {
   type BuyerAccount,
   type ChannelRecord,
   type CloseOutcome,
+  type OpenOptions,
   type Settled,
   type SettlementAdapter,
   SettlementError,
@@ -18,6 +19,7 @@ import {
   type SignedSpendingAuth,
   type SignedTopUpAuth,
   type WireDomain,
+  hasOwnChannelId,
   verifyReserveAuth,
   verifySpendingAuth,
   verifyTopUpAuth,
@@ -43,11 +45,15 @@ export class InMemoryLedger {
   /** USDC paid out so far, by address. */
   readonly payouts = new Map<string, bigint>();
   treasury = 0n;
+  /** Set when the channels contract may not lock deposits any more. */
+  moduleFrozen = false;
   readonly #feeBps: bigint;
   readonly #closeTimeout: number;
   readonly #maxTtl: number;
   readonly #buyers = new Map<string, Buyer>();
   readonly #channels = new Map<string, ChannelRecord>();
+  /** Buyers who took back their approval. A real wallet approves the contract along with its first deposit. */
+  readonly #unapproved = new Set<string>();
   #transactions = 0;
 
   constructor(options: InMemoryLedgerOptions) {
@@ -104,11 +110,27 @@ export class InMemoryLedger {
     account.reserveNonceFloor = floor;
   }
 
+  /** Reserves signed with the old key are void, also if that key ever comes back. */
   rotateSigningKey(buyer: string, buyerPkHex: string): void {
-    this.#requireBuyer(buyer).buyerPkHex = buyerPkHex;
+    const account = this.#requireBuyer(buyer);
+    if (account.buyerPkHex === buyerPkHex) return;
+    account.buyerPkHex = buyerPkHex;
+    account.reserveNonceFloor += 1n;
   }
 
-  requestClose(buyer: string, channelIdHex: string): void {
+  approveModule(buyer: string): void {
+    this.#unapproved.delete(buyer);
+  }
+
+  revokeModuleApproval(buyer: string): void {
+    this.#unapproved.add(buyer);
+  }
+
+  isModuleApproved(buyer: string): boolean {
+    return !this.#unapproved.has(buyer);
+  }
+
+  requestClose(buyer: string, channelIdHex: string): string {
     const channel = this.#requireChannel(channelIdHex);
     if (channel.buyer !== buyer) throw new SettlementError("not_authorized", "Not this buyer's channel");
     if (channel.status !== "active") {
@@ -116,10 +138,11 @@ export class InMemoryLedger {
     }
     channel.status = "close_requested";
     channel.closeRequestedLedger = this.sequence;
+    return this.#nextTxHash();
   }
 
   /** Anyone may call it. Returns the whole reserve to the buyer. */
-  finalizeTimeoutClose(channelIdHex: string): void {
+  finalizeTimeoutClose(channelIdHex: string): string {
     const channel = this.#requireOpen(channelIdHex);
     const timedOut =
       channel.closeRequestedLedger !== null &&
@@ -128,6 +151,7 @@ export class InMemoryLedger {
       throw new SettlementError("rejected", "The seller still has time to settle");
     }
     this.#release(channel, 0n);
+    return this.#nextTxHash();
   }
 
   // --- Seller calls, used through `adapterFor` -----------------------------
@@ -167,6 +191,12 @@ export class InMemoryLedger {
     }
     if (!verifyReserveAuth(account.buyerPkHex, this.domain, reserve)) {
       throw new SettlementError("bad_signature", "The reserve signature is not valid");
+    }
+    if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
+      throw new SettlementError("invalid_channel_id", "The channel ID does not belong to this salt");
+    }
+    if (!this.isModuleApproved(reserve.buyer)) {
+      throw new SettlementError("module_not_approved", "The buyer has not approved this contract");
     }
     this.#lock(account, reserve.maxAmountStroops);
     account.activeChannels += 1;
@@ -261,6 +291,9 @@ export class InMemoryLedger {
   }
 
   #lock(account: Buyer, amount: bigint): void {
+    if (this.moduleFrozen) {
+      throw new SettlementError("module_frozen", "This contract may not lock deposits any more");
+    }
     if (account.availableStroops < amount) {
       throw new SettlementError("insufficient_available", "The buyer's deposit is too small");
     }
@@ -318,7 +351,11 @@ export class InMemorySettlementAdapter implements SettlementAdapter {
     return this.ledger.getChannel(channelIdHex);
   }
 
-  async openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>> {
+  async openChannel(
+    reserve: SignedReserveAuth,
+    options: OpenOptions = {},
+  ): Promise<Settled<ChannelRecord>> {
+    options.signal?.throwIfAborted();
     const existing = this.ledger.getChannel(reserve.channelIdHex);
     if (existing?.status === "active" && existing.buyer === reserve.buyer) {
       return { value: existing, txHash: null };
@@ -345,5 +382,22 @@ export class InMemorySettlementAdapter implements SettlementAdapter {
       return { value: undefined, txHash: null };
     }
     return { value: undefined, txHash: this.ledger.cancelChannel(this.sellerAddress, channelIdHex) };
+  }
+
+  async isModuleApproved(buyer: string): Promise<boolean> {
+    return this.ledger.isModuleApproved(buyer);
+  }
+
+  async requestClose(channelIdHex: string): Promise<Settled<void>> {
+    const status = this.ledger.getChannel(channelIdHex)?.status ?? "active";
+    if (status !== "active") return { value: undefined, txHash: null };
+    return { value: undefined, txHash: this.ledger.requestClose(this.sellerAddress, channelIdHex) };
+  }
+
+  async finalizeTimeoutClose(channelIdHex: string): Promise<Settled<void>> {
+    if (this.ledger.getChannel(channelIdHex)?.status === "closed") {
+      return { value: undefined, txHash: null };
+    }
+    return { value: undefined, txHash: this.ledger.finalizeTimeoutClose(channelIdHex) };
   }
 }

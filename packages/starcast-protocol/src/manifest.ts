@@ -53,6 +53,11 @@ export interface OfferingSpec {
   pricing_nusd: PricingNusd;
   /** Left out means tools work. */
   supports_tools?: boolean;
+  /**
+   * The model may bill reasoning tokens that the buyer never sees as text. Left out means it does
+   * not, and secret shoppers then fail an offering that bills many of them.
+   */
+  supports_reasoning?: boolean;
   hardware_hint?: HardwareHint;
   tee_attestation_url: string | null;
 }
@@ -100,6 +105,9 @@ export function readOffering(value: unknown, label = "offering"): OfferingSpec {
     throw new ValidationError(`${label} is tee_e2ee and so needs a tee_attestation_url`);
   }
   const supportsTools = optional(raw.supports_tools, (v) => readBoolean(v, `${label}.supports_tools`));
+  const supportsReasoning = optional(raw.supports_reasoning, (v) =>
+    readBoolean(v, `${label}.supports_reasoning`),
+  );
   const hardware = optional(raw.hardware_hint, (v): HardwareHint => {
     const hint = readRecord(v, `${label}.hardware_hint`);
     const quantization = optional(hint.quantization, (q) =>
@@ -125,6 +133,7 @@ export function readOffering(value: unknown, label = "offering"): OfferingSpec {
     max_output_tokens: readInteger(raw.max_output_tokens, `${label}.max_output_tokens`, 1, 10_000_000),
     pricing_nusd: readPricing(raw.pricing_nusd, `${label}.pricing_nusd`),
     ...(supportsTools === undefined ? {} : { supports_tools: supportsTools }),
+    ...(supportsReasoning === undefined ? {} : { supports_reasoning: supportsReasoning }),
     ...(hardware ? { hardware_hint: hardware } : {}),
     tee_attestation_url: attestationUrl ?? null,
   };

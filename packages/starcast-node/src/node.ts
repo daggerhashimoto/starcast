@@ -88,11 +88,12 @@ export class StarcastNode {
       throw new Error("Tunnel mode needs a directory URL");
     }
     this.#discovery = options.directoryUrl ? new DirectoryDiscoveryAdapter(options.directoryUrl) : null;
+    const policy = { ...DEFAULT_SELLER_POLICY, ...options.policy };
     this.#book = new ChannelBook({
       signer,
       settlement,
       store: options.store ?? new MemoryChannelStore(),
-      policy: { ...DEFAULT_SELLER_POLICY, ...options.policy },
+      policy,
       now: this.#now,
       log: this.#log,
     });
@@ -101,6 +102,7 @@ export class StarcastNode {
       domain: settlement.domain,
       offerings: () => this.#offerings,
       keepAliveMs: options.keepAliveMs ?? 15_000,
+      cancelDrainTimeoutMs: policy.cancelDrainTimeoutMs,
       now: this.#now,
       log: this.#log,
     });

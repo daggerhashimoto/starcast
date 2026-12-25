@@ -123,8 +123,12 @@ export class SellerConnection {
     return readEvents(response);
   }
 
-  async sendVoucher(body: { voucher?: unknown; topup?: unknown }): Promise<VoucherAck> {
-    return (await this.#call("voucher", { headers: {}, body: JSON.stringify(body) })) as VoucherAck;
+  async sendVoucher(
+    body: { voucher?: unknown; topup?: unknown },
+    signal?: AbortSignal,
+  ): Promise<VoucherAck> {
+    const request = { headers: {}, body: JSON.stringify(body), ...(signal ? { signal } : {}) };
+    return (await this.#call("voucher", request)) as VoucherAck;
   }
 
   async close(request: SellerRequest): Promise<CloseAck> {

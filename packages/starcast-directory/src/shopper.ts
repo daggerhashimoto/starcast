@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import {
   BuyerChannel,
   type CanonicalInferRequest,
+  type ChannelRecord,
   type Ed25519Signer,
   type OfferingSpec,
   type ProbeFailure,
@@ -14,13 +15,16 @@ import {
   type SellerConnection,
   SellerResponseError,
   type SettlementAdapter,
+  SettlementError,
   type SignedOfferingManifest,
   type StreamEvent,
   type ToolSpec,
   type Usage,
   nanodollarsToStroopsCeil,
+  totalInputTokens,
   turnCeilingNanodollars,
 } from "@starcast/protocol";
+import { type ProbeChannel, ProbeFunds } from "./probe_funds.js";
 import { type ProbeResult, UNREACHABLE } from "./quality.js";
 import { TunnelError } from "./tunnel_broker.js";
 
@@ -35,14 +39,24 @@ export interface ReferenceProbe {
 export interface ShopperOptions {
   /** Funded buyer accounts. Several make the shopper harder to recognise. */
   identities: Ed25519Signer[];
-  ledger: Pick<SettlementAdapter, "domain" | "getLedger" | "getBuyer">;
+  ledger: Pick<SettlementAdapter, "domain" | "getLedger" | "getBuyer" | "getChannel" | "isModuleApproved">;
+  /**
+   * Gets back reserves that a seller will not release. Only a channel's own buyer may ask for that,
+   * so each identity needs an adapter with its own key. Without one they stay locked.
+   */
+  refunds?: (buyer: string) => Pick<SettlementAdapter, "requestClose" | "finalizeTimeoutClose"> | undefined;
   /** By `service_id`. Models without an entry only get the generated prompts. */
   references?: Record<string, ReferenceProbe[]>;
   maxTtftMs?: number;
   minTokensPerSec?: number;
+  /** For a whole probe: opening the channel, every reply, paying and closing. */
   timeoutMs?: number;
   /** Most one channel may lock. Dearer offerings are not probed. */
   maxReserveStroops?: bigint;
+  /** Most that may be paid to one seller in a day (UTC) and be locked with it. */
+  maxDailyStroopsPerSeller?: bigint;
+  /** The same for all sellers together. */
+  maxDailyStroopsTotal?: bigint;
   now?: () => number;
 }
 
@@ -54,18 +68,39 @@ export class ShopperError extends Error {
   }
 }
 
+/** This one seller has used up what the shopper spends on a seller in a day. */
+export class SellerBudgetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SellerBudgetError";
+  }
+}
+
+export interface ShopperHooks {
+  /** Puts `SecretShopper.state` on disk. A reserve is only sent out after that. */
+  save: () => Promise<void>;
+  log: (message: string) => void;
+}
+
 const MIN_RESERVE_STROOPS = 200_000n;
 const OPEN_WINDOW_LEDGERS = 60;
 const SESSION_TTL_LEDGERS = 17_280;
 const MAX_OUTPUT_TOKENS = 2_048;
 const PROMPT_BYTES = 4_096;
-/** Turns that a new channel can pay for in the worst case. */
-const TURNS_PER_CHANNEL = 4n;
+/** Turns of one probe, each of which its channel can pay for in the worst case. */
+const TURNS_PER_PROBE = 3n;
+/** Everything in a request's body but the text of its prompt. */
+const BODY_OVERHEAD_BYTES = 1_024;
 /** A token can be empty text or part of a character, but not hundreds of them. */
 const UNSEEN_TOKEN_ALLOWANCE = 64;
+/** What a chat template, a default system prompt and tool instructions may add to a prompt. */
+const TEMPLATE_TOKEN_ALLOWANCE = 1_024;
+/** An RPC server may be this many ledgers behind. */
+const LEDGER_LAG = 12;
 
 const pick = <T>(items: readonly T[]): T => items[Math.floor(Math.random() * items.length)]!;
 const between = (min: number, max: number) => min + Math.floor(Math.random() * (max - min + 1));
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "");
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const words = (text: string) => text.trim().split(/\s+/);
 
@@ -124,6 +159,8 @@ const ORDER_TOOL: ToolSpec = {
   },
 };
 
+type ProbeRequest = Omit<CanonicalInferRequest, "request_id" | "service_id" | "max_output_tokens">;
+
 interface Reply {
   text: string;
   toolCalls: { name: string; arguments: string }[];
@@ -142,44 +179,119 @@ class ProbeFailed extends Error {
 }
 
 export class SecretShopper {
-  /** By seller. Reused until the seller closes it or its reserve runs out. */
-  readonly #channels = new Map<string, BuyerChannel>();
   readonly #limits: { maxTtftMs: number; minTokensPerSec: number; timeoutMs: number; maxReserve: bigint };
+  readonly #funds: ProbeFunds;
+  /** Channels of probes that are still running. */
+  readonly #inUse = new Set<string>();
+  #reclaiming: Promise<void> | null = null;
 
-  constructor(private readonly options: ShopperOptions) {
+  constructor(
+    private readonly options: ShopperOptions,
+    private readonly hooks: ShopperHooks = { save: async () => {}, log: () => {} },
+  ) {
     if (options.identities.length === 0) throw new Error("The shopper needs at least one identity");
+    const maxReserve = options.maxReserveStroops ?? 10_000_000n;
+    const perSeller = options.maxDailyStroopsPerSeller ?? 20_000_000n;
+    const total = options.maxDailyStroopsTotal ?? 200_000_000n;
     this.#limits = {
       maxTtftMs: options.maxTtftMs ?? 20_000,
       minTokensPerSec: options.minTokensPerSec ?? 5,
       timeoutMs: options.timeoutMs ?? 120_000,
-      maxReserve: options.maxReserveStroops ?? 10_000_000n,
+      // A reserve above a daily limit could never be locked, so it is too dear as well.
+      maxReserve: [perSeller, total].reduce((least, limit) => (limit < least ? limit : least), maxReserve),
     };
+    this.#funds = new ProbeFunds({ perSeller, total }, options.now ?? Date.now);
   }
 
-  /** Throws `ShopperError` if the probe could not be made. */
+  /** Channels whose reserve may still be locked. */
+  get openChannels(): number {
+    return this.#funds.channels.length;
+  }
+
+  /** Spending of today and open channels, as JSON for `restore`. */
+  state(): unknown {
+    return this.#funds.state();
+  }
+
+  restore(state: unknown): void {
+    this.#funds.restore(state);
+  }
+
+  /** Whether one probe of it would lock more than the shopper may. */
+  isTooDear(offering: OfferingSpec): boolean {
+    return this.#reserveFor(offering) > this.#limits.maxReserve;
+  }
+
+  // --- Probing -------------------------------------------------------------
+
+  /**
+   * Opens a channel, tests the offering through it and closes it again, all within one deadline.
+   * Throws `ShopperError` or `SellerBudgetError` if the probe could not be made.
+   */
   async probe(
     connection: SellerConnection,
     manifest: SignedOfferingManifest,
     offering: OfferingSpec,
   ): Promise<ProbeResult | "busy"> {
-    const run = (request: Omit<CanonicalInferRequest, "request_id" | "service_id" | "max_output_tokens">) =>
-      this.#buy(connection, manifest, offering, request);
+    const signal = AbortSignal.timeout(this.#limits.timeoutMs);
+    const { channel, held } = await this.#prepareChannel(manifest, offering, signal);
+    /** The seller will not close a channel in which a receipt stays unpaid. */
+    let refusedBill = false;
+    try {
+      const buy = async (request: ProbeRequest): Promise<Reply> => {
+        // On an open channel nothing but the reply can take time, so the wait for its head counts.
+        const startedAt = performance.now();
+        const full: CanonicalInferRequest = {
+          ...request,
+          request_id: randomBytes(12).toString("hex"),
+          service_id: offering.service_id,
+          max_output_tokens: Math.min(MAX_OUTPUT_TOKENS, offering.max_output_tokens),
+        };
+        const events = await channel.infer(connection, full, offering.pricing_nusd, signal);
+        return collect(events, startedAt, request, offering);
+      };
+      return await unlessAborted(this.#test(buy, offering), signal);
+    } catch (err) {
+      const detail = errorText(err);
+      if (err instanceof ReceiptError) {
+        refusedBill = true;
+        return { ...UNREACHABLE, failure: "bad_receipt", detail };
+      }
+      if (err instanceof SellerResponseError && err.status === 429) return "busy";
+      if (err instanceof TunnelError && err.code === "too_many_streams") return "busy";
+      const timedOut = signal.aborted || (err instanceof TunnelError && err.code === "seller_timeout");
+      return { ...UNREACHABLE, timedOut, detail };
+    } finally {
+      held.owedStroops = channel.voucher?.cumulativeAmountStroops ?? 0n;
+      if (!refusedBill && !signal.aborted) await this.#close(connection, channel, held, signal);
+      this.#inUse.delete(held.channelIdHex);
+      await this.#save();
+    }
+  }
+
+  async #test(buy: (request: ProbeRequest) => Promise<Reply>, offering: OfferingSpec): Promise<ProbeResult> {
     let score = 0;
     let ttftMs: number | null = null;
     let tokensPerSec: number | null = null;
+    const answer = async ({ prompt, expected, min_similarity }: ReferenceProbe): Promise<Reply> => {
+      const reply = await buy({
+        messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+        temperature: 0,
+        seed: 42,
+      });
+      if (similarity(expected, reply.text) < min_similarity) throw new ProbeFailed("wrong_answer");
+      return reply;
+    };
     try {
-      // First, because opening the channel must not count towards the time to the first token.
-      const toolsOk = offering.supports_tools === false || (await this.#checkToolCall(run));
+      // The first turn also opens the channel on the ledger, so it says nothing about speed.
+      let toolsOk = true;
+      if (offering.supports_tools === false) await answer(pick(GENERATED_PROMPTS)());
+      else toolsOk = await this.#checkToolCall(buy);
 
       const references = this.options.references?.[offering.service_id] ?? [];
       const prompts = [pick(GENERATED_PROMPTS)(), ...(references.length > 0 ? [pick(references)] : [])];
-      for (const { prompt, expected, min_similarity } of prompts) {
-        const reply = await run({
-          messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
-          temperature: 0,
-          seed: 42,
-        });
-        if (similarity(expected, reply.text) < min_similarity) throw new ProbeFailed("wrong_answer");
+      for (const prompt of prompts) {
+        const reply = await answer(prompt);
         ttftMs ??= Math.round(reply.ttftMs);
         tokensPerSec ??= Math.round(reply.tokensPerSec * 10) / 10;
       }
@@ -190,31 +302,19 @@ export class SecretShopper {
       if (!fast) throw new ProbeFailed("too_slow");
       return { score: 1, failure: null, ttftMs, tokensPerSec };
     } catch (err) {
-      if (err instanceof ShopperError) throw err;
-      if (err instanceof ProbeFailed) {
-        return { score, failure: err.failure, ttftMs, tokensPerSec, detail: err.message };
-      }
-      if (err instanceof ReceiptError) {
-        // Its running totals can no longer be trusted.
-        this.#channels.delete(manifest.seller_ed25519_pk);
-        return { score: 0, failure: "bad_receipt", ttftMs, tokensPerSec, detail: err.message };
-      }
-      if (err instanceof SellerResponseError && err.status === 429) return "busy";
-      if (err instanceof TunnelError && err.code === "too_many_streams") return "busy";
-      return { ...UNREACHABLE, detail: errorText(err) };
+      if (!(err instanceof ProbeFailed)) throw err;
+      return { score, failure: err.failure, ttftMs, tokensPerSec, detail: err.message };
     }
   }
 
-  async #checkToolCall(
-    run: (request: Pick<CanonicalInferRequest, "messages" | "tools" | "tool_choice" | "temperature" | "seed">) => Promise<Reply>,
-  ): Promise<boolean> {
+  async #checkToolCall(buy: (request: ProbeRequest) => Promise<Reply>): Promise<boolean> {
     const order = {
       sku: `${pick(["AX", "BR", "KT", "ZM"])}-${between(1_000, 9_999)}`,
       quantity: between(2, 60),
       express: Math.random() < 0.5,
     };
     const prompt = `A customer wants ${order.quantity} of item ${order.sku} ${order.express ? "with" : "without"} express shipping. Record the order.`;
-    const reply = await run({
+    const reply = await buy({
       messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
       tools: [ORDER_TOOL],
       tool_choice: { name: ORDER_TOOL.name },
@@ -236,61 +336,62 @@ export class SecretShopper {
     }
   }
 
-  async #buy(
-    connection: SellerConnection,
-    manifest: SignedOfferingManifest,
-    offering: OfferingSpec,
-    request: Omit<CanonicalInferRequest, "request_id" | "service_id" | "max_output_tokens">,
-  ): Promise<Reply> {
-    const full = (): CanonicalInferRequest => ({
-      ...request,
-      request_id: randomBytes(12).toString("hex"),
-      service_id: offering.service_id,
-      max_output_tokens: Math.min(MAX_OUTPUT_TOKENS, offering.max_output_tokens),
-    });
-    const signal = AbortSignal.timeout(this.#limits.timeoutMs);
-    const sellerId = manifest.seller_ed25519_pk;
-    const known = this.#channels.get(sellerId);
-    if (known) {
-      try {
-        return await collect(await known.infer(connection, full(), offering.pricing_nusd, signal));
-      } catch (err) {
-        const spent = ["channel_closed", "reserve_required", "top_up_required"];
-        if (!(err instanceof SellerResponseError) || !spent.includes(err.code)) throw err;
-        this.#channels.delete(sellerId);
-      }
-    }
-    const channel = await this.#openChannel(manifest, offering);
-    const events = await channel.infer(connection, full(), offering.pricing_nusd, signal);
-    this.#channels.set(sellerId, channel);
-    return collect(events);
+  // --- Channels ------------------------------------------------------------
+
+  /** Enough for every turn of a probe, whatever its replies turn out to cost. */
+  #reserveFor(offering: OfferingSpec): bigint {
+    const references = this.options.references?.[offering.service_id] ?? [];
+    const bodyBytes = references.reduce(
+      (most, { prompt }) => Math.max(most, jsonBytes(prompt) + BODY_OVERHEAD_BYTES),
+      PROMPT_BYTES,
+    );
+    const turn = turnCeilingNanodollars(bodyBytes, MAX_OUTPUT_TOKENS, offering.pricing_nusd);
+    const wanted = nanodollarsToStroopsCeil(turn * TURNS_PER_PROBE);
+    return wanted > MIN_RESERVE_STROOPS ? wanted : MIN_RESERVE_STROOPS;
   }
 
-  async #openChannel(manifest: SignedOfferingManifest, offering: OfferingSpec): Promise<BuyerChannel> {
-    const turn = turnCeilingNanodollars(PROMPT_BYTES, MAX_OUTPUT_TOKENS, offering.pricing_nusd);
-    const wanted = nanodollarsToStroopsCeil(turn * TURNS_PER_CHANNEL);
-    const reserve = wanted > MIN_RESERVE_STROOPS ? wanted : MIN_RESERVE_STROOPS;
+  /** Signs a reserve and puts it on record. The seller opens the channel with the first request. */
+  async #prepareChannel(
+    manifest: SignedOfferingManifest,
+    offering: OfferingSpec,
+    signal: AbortSignal,
+  ): Promise<{ channel: BuyerChannel; held: ProbeChannel }> {
+    const reserve = this.#reserveFor(offering);
     if (reserve > this.#limits.maxReserve) {
       throw new ShopperError(`${offering.service_id} costs more to probe than the shopper may spend`);
     }
     const signer = pick(this.options.identities);
     const buyer = signer.stellarAddress;
+    const sellerId = manifest.seller_ed25519_pk;
     const { ledger } = this.options;
-    let currentLedger: number;
-    let account: Awaited<ReturnType<typeof ledger.getBuyer>>;
-    try {
-      [currentLedger, account] = await Promise.all([ledger.getLedger(), ledger.getBuyer(buyer)]);
-    } catch (err) {
+    const ask = async () => {
+      const approval = ledger.isModuleApproved?.(buyer) ?? true;
+      return Promise.all([ledger.getLedger(), ledger.getBuyer(buyer), approval]);
+    };
+    const [currentLedger, account, approved] = await unlessAborted(ask(), signal).catch((err: unknown) => {
       throw new ShopperError(`The ledger did not answer: ${errorText(err)}`);
-    }
+    });
     // Checked here, so that a seller who claims the deposit is empty cannot get out of a probe.
-    if (!account || account.availableStroops < reserve) {
-      throw new ShopperError(`Shopper ${buyer} needs a deposit of at least ${reserve} stroops`);
+    // Probes that run at the same time may still have to lock their part.
+    const promised = this.#funds.channels
+      .filter((held) => held.buyer === buyer && this.#inUse.has(held.channelIdHex))
+      .reduce((sum, held) => sum + held.reserveStroops, 0n);
+    if (!account || account.availableStroops < reserve + promised) {
+      throw new ShopperError(`Shopper ${buyer} needs a deposit of at least ${reserve + promised} stroops`);
     }
-    return new BuyerChannel({
+    if (!approved) {
+      throw new ShopperError(`Shopper ${buyer} has not approved ${ledger.domain.channelsContractId}`);
+    }
+    const exhausted = this.#funds.exhausted(sellerId, reserve);
+    if (exhausted === "seller") {
+      throw new SellerBudgetError("The shopper has spent or locked its daily limit at this seller");
+    }
+    if (exhausted) throw new ShopperError("The shopper has spent or locked its daily limit");
+
+    const channel = new BuyerChannel({
       signer,
       buyer,
-      seller: { address: manifest.seller_address, ed25519PkHex: manifest.seller_ed25519_pk },
+      seller: { address: manifest.seller_address, ed25519PkHex: sellerId },
       domain: ledger.domain,
       maxAmountStroops: reserve,
       deadlineLedger: currentLedger + OPEN_WINDOW_LEDGERS,
@@ -298,22 +399,145 @@ export class SecretShopper {
       reserveNonce: account.reserveNonceFloor,
       ...(this.options.now ? { now: this.options.now } : {}),
     });
+    const held: ProbeChannel = {
+      channelIdHex: channel.channelIdHex,
+      sellerId,
+      buyer,
+      reserveStroops: reserve,
+      owedStroops: reserve,
+      deadlineLedger: currentLedger + OPEN_WINDOW_LEDGERS,
+    };
+    this.#funds.lock(held);
+    this.#inUse.add(held.channelIdHex);
+    try {
+      await this.hooks.save();
+    } catch (err) {
+      this.#funds.release(held, 0n);
+      this.#inUse.delete(held.channelIdHex);
+      throw new ShopperError(`The channel could not be put on record: ${errorText(err)}`);
+    }
+    return { channel, held };
+  }
+
+  /** What does not work out here is left to `reclaim`. */
+  async #close(
+    connection: SellerConnection,
+    channel: BuyerChannel,
+    held: ProbeChannel,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      await unlessAborted(channel.close(connection, signal), signal);
+      // The seller's word alone does not free the reserve.
+      await unlessAborted(this.#look(held), signal);
+    } catch (err) {
+      this.hooks.log(`Probe channel ${held.channelIdHex} is not closed yet: ${errorText(err)}`);
+    }
+  }
+
+  /** Reads a channel from the ledger. Returns null and forgets it if it no longer holds any money. */
+  async #look(held: ProbeChannel): Promise<{ record: ChannelRecord; ledger: number } | null> {
+    const [ledger, record] = await Promise.all([
+      this.options.ledger.getLedger(),
+      this.options.ledger.getChannel(held.channelIdHex),
+    ]);
+    if (record && record.status !== "closed") return { record, ledger };
+    // A missing channel may only be missing on an RPC server that lags behind.
+    if (record || ledger > held.deadlineLedger + LEDGER_LAG) {
+      this.#funds.release(held, record && record.highestSeq > 0n ? held.owedStroops : 0n);
+    }
+    return null;
+  }
+
+  /**
+   * Gets reserves back from sellers who did not close their channel. That takes more than one call:
+   * the first asks for a refund, and the seller then has the close timeout to settle.
+   */
+  reclaim(): Promise<void> {
+    this.#reclaiming ??= this.#reclaimAll().finally(() => {
+      this.#reclaiming = null;
+    });
+    return this.#reclaiming;
+  }
+
+  async #reclaimAll(): Promise<void> {
+    const abandoned = this.#funds.channels.filter((held) => !this.#inUse.has(held.channelIdHex));
+    if (abandoned.length === 0) return;
+    for (const held of abandoned) {
+      try {
+        await this.#reclaimOne(held);
+      } catch (err) {
+        // The usual refusal: the seller still has time.
+        if (err instanceof SettlementError && err.code === "rejected") continue;
+        this.hooks.log(`Probe channel ${held.channelIdHex} is not refunded yet: ${errorText(err)}`);
+      }
+    }
+    await this.#save();
+  }
+
+  async #reclaimOne(held: ProbeChannel): Promise<void> {
+    const open = await this.#look(held);
+    const account = this.options.refunds?.(held.buyer);
+    if (!open || !account?.requestClose || !account.finalizeTimeoutClose) return;
+    const { record, ledger } = open;
+    if (record.status === "active" && ledger <= record.expiryLedger) {
+      await account.requestClose(held.channelIdHex);
+      return;
+    }
+    const { txHash } = await account.finalizeTimeoutClose(held.channelIdHex);
+    // The seller settled it at the last moment.
+    if (txHash === null) return void (await this.#look(held));
+    this.#funds.release(held, 0n);
+    this.hooks.log(`Got ${held.reserveStroops} stroops back from probe channel ${held.channelIdHex}`);
+  }
+
+  async #save(): Promise<void> {
+    await this.hooks.save().catch((err: unknown) => {
+      this.hooks.log(`WARNING: the shopper's channels are not on disk: ${errorText(err)}`);
+    });
   }
 }
 
-async function collect(events: AsyncIterable<StreamEvent>): Promise<Reply> {
-  const startedAt = performance.now();
+/** Rejects as soon as `signal` aborts, also if the work itself does not listen to it. */
+async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+  });
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+/** Reads a reply to its end, and checks its bill against what was sent and what came back. */
+async function collect(
+  events: AsyncIterable<StreamEvent>,
+  startedAt: number,
+  request: ProbeRequest,
+  offering: OfferingSpec,
+): Promise<Reply> {
   let firstAt = 0;
-  let lastAt = 0;
+  let firstVisibleAt = 0;
+  let lastVisibleAt = 0;
   let usage: Usage | null = null;
   let sentChars = 0;
+  let reasoningChars = 0;
   let text = "";
   const toolCalls: Reply["toolCalls"] = [];
 
   for await (const event of events) {
     if (event.type === "delta") {
-      lastAt = performance.now();
-      firstAt ||= lastAt;
+      const now = performance.now();
+      firstAt ||= now;
+      if ("reasoning" in event) reasoningChars += event.reasoning.length;
+      if ("text" in event || "tool_call" in event) {
+        firstVisibleAt ||= now;
+        lastVisibleAt = now;
+      }
       if ("text" in event) {
         text += event.text;
         sentChars += event.text.length;
@@ -331,20 +555,30 @@ async function collect(events: AsyncIterable<StreamEvent>): Promise<Reply> {
     }
   }
   if (!usage || firstAt === 0) throw new ProbeFailed("unreachable", "The reply was empty or cut off");
-  // Reasoning may be hidden, so only the visible part can be held against the text.
+
+  const refuse = (tokens: number, what: string): never => {
+    throw new ProbeFailed("bad_receipt", `Billed ${tokens} tokens for ${what}`);
+  };
   if (usage.output_tokens > sentChars + UNSEEN_TOKEN_ALLOWANCE) {
-    throw new ProbeFailed("bad_receipt", `Billed ${usage.output_tokens} tokens for ${sentChars} characters`);
+    refuse(usage.output_tokens, `${sentChars} characters`);
+  }
+  if (!offering.supports_reasoning && usage.reasoning_tokens > reasoningChars + UNSEEN_TOKEN_ALLOWANCE) {
+    refuse(usage.reasoning_tokens, `${reasoningChars} characters of reasoning, which is not in the manifest`);
+  }
+  // No tokenizer makes more tokens than there are bytes.
+  const promptBytes = jsonBytes(request.messages) + jsonBytes(request.tools);
+  if (totalInputTokens(usage) > promptBytes + TEMPLATE_TOKEN_ALLOWANCE) {
+    refuse(totalInputTokens(usage), `a prompt of ${promptBytes} bytes`);
   }
 
-  const ttftMs = firstAt - startedAt;
-  // A server that sends the reply in one piece has no gap to measure, so its whole time counts.
-  const streamedMs = lastAt - firstAt;
-  const generationMs = streamedMs > 50 ? streamedMs : lastAt - startedAt;
-  const tokens = usage.output_tokens + usage.reasoning_tokens;
+  // Only what the buyer can read counts as speed, and only the time in which it came. A server that
+  // sends the reply in one piece has no such time to measure, so its whole time counts.
+  const streamedMs = lastVisibleAt - firstVisibleAt;
+  const generationMs = streamedMs > 50 ? streamedMs : lastVisibleAt - startedAt;
   return {
     text,
     toolCalls: toolCalls.filter(Boolean),
-    ttftMs,
-    tokensPerSec: (tokens * 1_000) / Math.max(generationMs, 1),
+    ttftMs: firstAt - startedAt,
+    tokensPerSec: lastVisibleAt === 0 ? 0 : (usage.output_tokens * 1_000) / Math.max(generationMs, 1),
   };
 }

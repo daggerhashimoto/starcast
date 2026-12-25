@@ -20,6 +20,7 @@ import {
   type ChannelRecord,
   type ChannelStatus,
   type CloseOutcome,
+  type OpenOptions,
   type Settled,
   type SettlementAdapter,
   SettlementError,
@@ -27,6 +28,7 @@ import {
   closeOutcome,
 } from "./settlement.js";
 import {
+  CHANNEL_SALT_LEN,
   type ReserveAuthFields,
   type SignedReserveAuth,
   type SignedSpendingAuth,
@@ -39,11 +41,17 @@ import {
 
 /** Most we offer to pay per operation, in stroops of XLM. The network charges the going rate. */
 const MAX_FEE_PER_OPERATION = "100000";
-const TX_TIMEOUT_SEC = 60;
-/** A little past the transaction's own deadline, after which it can no longer land. */
-const CONFIRM_TIMEOUT_MS = (TX_TIMEOUT_SEC + 15) * 1_000;
+const DEFAULT_RPC_TIMEOUT_MS = 10_000;
+const DEFAULT_TX_DEADLINE_MS = 60_000;
+/** How long before the deadline a transaction expires, so that its fate is known by then. */
+const MAX_CONFIRM_MARGIN_MS = 15_000;
+/** Validity of a transaction that is only simulated. */
+const SIMULATION_VALIDITY_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
 const MAX_BUSY_RETRIES = 5;
+/** How long an RPC server may take to show what a confirmed transaction did. */
+const READ_AFTER_CONFIRM_MS = 4_000;
+const READ_AGAIN_MS = 500;
 
 // ---------------------------------------------------------------------------
 // Contract arguments. A `#[contracttype]` struct is a map with its field names in ASCII order.
@@ -102,6 +110,7 @@ const signatureScVal = (hex: string) => bytesScVal(hex, 64, "signature");
 // ---------------------------------------------------------------------------
 
 type NativeStruct = Record<string, unknown>;
+type SignedTransaction = ReturnType<TransactionBuilder["build"]>;
 
 const CHANNEL_STATUSES: readonly ChannelStatus[] = ["active", "close_requested", "closed"];
 
@@ -136,7 +145,54 @@ function readBuyerAccount(value: unknown): BuyerAccount {
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+// ---------------------------------------------------------------------------
+// RPC failures
+// ---------------------------------------------------------------------------
+
+/** The SDK throws a JSON-RPC error as the plain object the server sent. */
+interface JsonRpcError {
+  code: number;
+  message?: string;
+}
+
+function isJsonRpcError(err: unknown): err is JsonRpcError {
+  return !(err instanceof Error) && typeof (err as JsonRpcError | null)?.code === "number";
+}
+
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return isJsonRpcError(err) ? `${err.message ?? "RPC error"} (${err.code})` : String(err);
+}
+
+/**
+ * - `final`: the server understood the call and refused it. Asking again changes nothing.
+ * - `endpoint`: this server is of no use, but another one may be.
+ * - `transient`: busy, too slow or not reachable right now.
+ */
+function rpcFailure(err: unknown): "final" | "endpoint" | "transient" {
+  if (isJsonRpcError(err)) {
+    // -32004 is "preflight queue full". JSON-RPC leaves this whole range to the server's own state.
+    if (err.code >= -32_099 && err.code <= -32_000) return "transient";
+    return err.code === -32_603 ? "endpoint" : "final"; // -32603 is an internal error
+  }
+  const status = (err as { response?: { status?: number } } | null)?.response?.status;
+  if (status === undefined) return "transient"; // timed out, refused, or cut off half way
+  return status === 408 || status === 429 || status >= 500 ? "transient" : "endpoint";
+}
+
+/** The SDK's own timeout is per call; this one also ends a call when the time for all of them is up. */
+async function within<T>(answer: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("no answer in time")), Math.max(ms, 0));
+  });
+  try {
+    return await Promise.race([answer, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Adapter
@@ -145,10 +201,22 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
 export interface SorobanSettlementOptions {
   chain: SettlementChain;
   rpcUrl: string;
+  /** Used in this order when the RPC server before does not answer. */
+  fallbackRpcUrls?: string[];
+  /** Longest wait for one answer from an RPC server. */
+  rpcTimeoutMs?: number;
+  /**
+   * Longest time for one transaction, from the start of its turn to its confirmation. The next one
+   * waits for it, so this also bounds how long a hung RPC server can hold up the others.
+   */
+  txDeadlineMs?: number;
   networkPassphrase: string;
   channelsContractId: string;
   depositsContractId: string;
-  /** Stellar secret of the seller account. It authorizes every call and pays the network fees. */
+  /**
+   * Stellar secret of the seller account. It authorizes every call and pays the network fees. For
+   * `requestClose` it has to be the buyer's.
+   */
   sellerSecret: string;
 }
 
@@ -157,7 +225,10 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
   readonly domain: WireDomain;
   readonly sellerAddress: string;
   readonly #options: SorobanSettlementOptions;
-  readonly #server: rpc.Server;
+  readonly #servers: rpc.Server[];
+  /** Index of the server that answered last. */
+  #answering = 0;
+  readonly #txDeadlineMs: number;
   readonly #seller: Keypair;
   /** Transactions of one account must go out one at a time, in the order of their sequence number. */
   #lastSend: Promise<unknown> = Promise.resolve();
@@ -168,17 +239,18 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     this.chain = options.chain;
     this.domain = createWireDomain(options.networkPassphrase, options.channelsContractId);
     this.sellerAddress = this.#seller.publicKey();
-    this.#server = new rpc.Server(options.rpcUrl, {
-      allowHttp: classifyHost(new URL(options.rpcUrl).hostname) === "local",
-    });
+    this.#txDeadlineMs = options.txDeadlineMs ?? DEFAULT_TX_DEADLINE_MS;
+    this.#servers = [options.rpcUrl, ...(options.fallbackRpcUrls ?? [])].map(
+      (url) =>
+        new rpc.Server(url, {
+          allowHttp: classifyHost(new URL(url).hostname) === "local",
+          timeout: options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
+        }),
+    );
   }
 
   async getLedger(): Promise<number> {
-    try {
-      return (await this.#server.getLatestLedger()).sequence;
-    } catch (err) {
-      throw new SettlementError("unavailable", `Soroban RPC did not answer: ${errorText(err)}`);
-    }
+    return (await this.#ask("The latest ledger", (server) => server.getLatestLedger())).sequence;
   }
 
   async getBuyer(buyer: string): Promise<BuyerAccount | null> {
@@ -201,7 +273,10 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     return value ? readChannelRecord(value) : null;
   }
 
-  async openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>> {
+  async openChannel(
+    reserve: SignedReserveAuth,
+    options: OpenOptions = {},
+  ): Promise<Settled<ChannelRecord>> {
     const existing = await this.getChannel(reserve.channelIdHex);
     if (existing) {
       const ours =
@@ -212,11 +287,16 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
       if (ours) return { value: existing, txHash: null };
       throw new SettlementError("channel_exists", "This channel ID is already in use");
     }
-    const txHash = await this.#send("open_channel", [
-      reserveScVal(reserve),
-      signatureScVal(reserve.signatureHex),
-    ]);
-    return { value: await this.#requireChannel(reserve.channelIdHex), txHash };
+    const txHash = await this.#send(
+      "open_channel",
+      [
+        reserveScVal(reserve),
+        bytesScVal(reserve.channelSaltHex, CHANNEL_SALT_LEN, "channel_salt"),
+        signatureScVal(reserve.signatureHex),
+      ],
+      options.signal,
+    );
+    return { value: await this.#readConfirmed(reserve.channelIdHex, txHash), txHash };
   }
 
   async topUpChannel(topUp: SignedTopUpAuth): Promise<Settled<ChannelRecord>> {
@@ -228,7 +308,8 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
       topUpScVal(topUp),
       signatureScVal(topUp.signatureHex),
     ]);
-    return { value: await this.#requireChannel(topUp.channelIdHex), txHash };
+    const value = await this.#readConfirmed(topUp.channelIdHex, txHash, topUp.newReservedStroops);
+    return { value, txHash };
   }
 
   async closeChannel(spending: SignedSpendingAuth): Promise<Settled<CloseOutcome>> {
@@ -247,7 +328,31 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     if ((await this.#requireChannel(channelIdHex)).status === "closed") {
       return { value: undefined, txHash: null };
     }
-    const txHash = await this.#send("cancel_channel", [bytesScVal(channelIdHex, 32, "channel_id")]);
+    return this.#sendForChannel("cancel_channel", channelIdHex);
+  }
+
+  async isModuleApproved(buyer: string): Promise<boolean> {
+    const { depositsContractId, channelsContractId } = this.#options;
+    const args = [addressScVal(buyer), addressScVal(channelsContractId)];
+    return (await this.#read(depositsContractId, "is_module_approved", args, "buyer_not_found")) === true;
+  }
+
+  async requestClose(channelIdHex: string): Promise<Settled<void>> {
+    if ((await this.#requireChannel(channelIdHex)).status !== "active") {
+      return { value: undefined, txHash: null };
+    }
+    return this.#sendForChannel("request_close", channelIdHex);
+  }
+
+  async finalizeTimeoutClose(channelIdHex: string): Promise<Settled<void>> {
+    if ((await this.#requireChannel(channelIdHex)).status === "closed") {
+      return { value: undefined, txHash: null };
+    }
+    return this.#sendForChannel("finalize_timeout_close", channelIdHex);
+  }
+
+  async #sendForChannel(method: string, channelIdHex: string): Promise<Settled<void>> {
+    const txHash = await this.#send(method, [bytesScVal(channelIdHex, 32, "channel_id")]);
     return { value: undefined, txHash };
   }
 
@@ -257,13 +362,68 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     return record;
   }
 
-  #transaction(source: Account, contractId: string, method: string, args: xdr.ScVal[]) {
+  /** Reads what a confirmed transaction wrote. The server asked may be a few ledgers behind. */
+  async #readConfirmed(channelIdHex: string, txHash: string, reserved = 0n): Promise<ChannelRecord> {
+    const giveUpAt = Date.now() + READ_AFTER_CONFIRM_MS;
+    for (;;) {
+      const record = await this.getChannel(channelIdHex);
+      if (record && record.reservedStroops >= reserved) return record;
+      if (Date.now() >= giveUpAt) {
+        const message = "The transaction is confirmed, but the RPC server does not show its result yet";
+        throw new SettlementError("unavailable", message, txHash);
+      }
+      await sleep(READ_AGAIN_MS);
+    }
+  }
+
+  /**
+   * Asks the RPC servers one after another, first the one that answered last. Waits a little longer
+   * after each full round, and never past `giveUpAt`.
+   */
+  async #ask<T>(
+    what: string,
+    ask: (server: rpc.Server) => Promise<T>,
+    giveUpAt = Date.now() + this.#txDeadlineMs,
+  ): Promise<T> {
+    const count = this.#servers.length;
+    const first = this.#answering;
+    for (let tries = 1; ; tries++) {
+      const index = (first + tries - 1) % count;
+      try {
+        const answer = await within(ask(this.#servers[index]!), giveUpAt - Date.now());
+        this.#answering = index;
+        return answer;
+      } catch (err) {
+        const failure = rpcFailure(err);
+        const message = `${what} could not be had from Soroban RPC: ${errorText(err)}`;
+        if (failure === "final") throw new SettlementError("rejected", message);
+        const rounds = Math.floor(tries / count);
+        const pause = tries % count === 0 ? 500 * 2 ** (rounds - 1) : 0;
+        if (
+          (failure === "endpoint" && rounds > 0) ||
+          rounds > MAX_BUSY_RETRIES ||
+          Date.now() + pause >= giveUpAt
+        ) {
+          throw new SettlementError("unavailable", message);
+        }
+        await sleep(pause);
+      }
+    }
+  }
+
+  #transaction(
+    source: Account,
+    contractId: string,
+    method: string,
+    args: xdr.ScVal[],
+    validUntilUnix: number,
+  ) {
     return new TransactionBuilder(source, {
       fee: MAX_FEE_PER_OPERATION,
       networkPassphrase: this.#options.networkPassphrase,
     })
       .addOperation(new Contract(contractId).call(method, ...args))
-      .setTimeout(TX_TIMEOUT_SEC)
+      .setTimebounds(0, validUntilUnix)
       .build();
   }
 
@@ -273,8 +433,10 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     args: xdr.ScVal[],
     missing: SettlementErrorCode,
   ): Promise<unknown> {
-    const tx = this.#transaction(new Account(this.sellerAddress, "0"), contractId, method, args);
-    const simulated = await this.#simulate(tx, method);
+    const validUntil = Math.floor((Date.now() + SIMULATION_VALIDITY_MS) / 1_000);
+    const source = new Account(this.sellerAddress, "0");
+    const tx = this.#transaction(source, contractId, method, args, validUntil);
+    const simulated = await this.#ask(method, (server) => server.simulateTransaction(tx));
     if (rpc.Api.isSimulationError(simulated)) {
       const fromDeposits = contractId === this.#options.depositsContractId;
       const error = contractError(simulated.error, method, fromDeposits ? "deposits" : "channels");
@@ -284,41 +446,27 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     return simulated.result ? (scValToNative(simulated.result.retval) ?? null) : null;
   }
 
-  async #simulate(tx: ReturnType<TransactionBuilder["build"]>, method: string) {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.#server.simulateTransaction(tx);
-      } catch (err) {
-        // Testnet RPC answers -32004 "preflight queue full" when it is busy.
-        if (attempt === MAX_BUSY_RETRIES) {
-          throw new SettlementError("unavailable", `${method} could not be simulated: ${errorText(err)}`);
-        }
-        await sleep(500 * 2 ** attempt);
-      }
-    }
-  }
-
-  #send(method: string, args: xdr.ScVal[]): Promise<string> {
-    const sent = this.#lastSend.then(
-      () => this.#sendNow(method, args),
-      () => this.#sendNow(method, args),
-    );
+  /** `signal` drops the call as long as nothing is sent. */
+  #send(method: string, args: xdr.ScVal[], signal?: AbortSignal): Promise<string> {
+    const run = () => this.#sendNow(method, args, signal);
+    const sent = this.#lastSend.then(run, run);
     this.#lastSend = sent;
     return sent;
   }
 
-  async #sendNow(method: string, args: xdr.ScVal[]): Promise<string> {
-    let source: Account;
-    try {
-      source = await this.#server.getAccount(this.sellerAddress);
-    } catch (err) {
-      throw new SettlementError(
-        "unavailable",
-        `Could not load seller account ${this.sellerAddress}; it needs some XLM for fees: ${errorText(err)}`,
-      );
-    }
-    const draft = this.#transaction(source, this.#options.channelsContractId, method, args);
-    const simulated = await this.#simulate(draft, method);
+  async #sendNow(method: string, args: xdr.ScVal[], signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
+    const giveUpAt = Date.now() + this.#txDeadlineMs;
+    // The next transaction reuses this one's sequence number if it does not land, so by the time we
+    // give up on it, it must have expired.
+    const margin = Math.min(MAX_CONFIRM_MARGIN_MS, this.#txDeadlineMs / 4);
+    const validUntilUnix = Math.floor((giveUpAt - margin) / 1_000);
+    const validUntil = validUntilUnix * 1_000;
+
+    const source = await this.#sellerAccount(validUntil);
+    const channels = this.#options.channelsContractId;
+    const draft = this.#transaction(source, channels, method, args, validUntilUnix);
+    const simulated = await this.#ask(method, (server) => server.simulateTransaction(draft), validUntil);
     if (rpc.Api.isSimulationError(simulated)) throw contractError(simulated.error, method, "channels");
     if (rpc.Api.isSimulationRestore(simulated)) {
       throw new SettlementError("rejected", `${method} needs archived ledger entries restored first`);
@@ -327,41 +475,88 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     const tx = rpc.assembleTransaction(draft, simulated).build();
     tx.sign(this.#seller);
     const txHash = bytesToHex(tx.hash());
-    for (let attempt = 0; ; attempt++) {
-      let status: string;
-      try {
-        status = (await this.#server.sendTransaction(tx)).status;
-      } catch {
-        // It may have arrived all the same. The ledger tells below.
-        break;
-      }
-      if (status === "ERROR") throw new SettlementError("rejected", `${method} was refused`, txHash);
-      if (status !== "TRY_AGAIN_LATER") break;
-      if (attempt === MAX_BUSY_RETRIES) {
-        throw new SettlementError("unavailable", `The network is busy, ${method} was not sent`, txHash);
-      }
-      await sleep(1_000 * 2 ** attempt);
-    }
-    await this.#confirm(method, txHash);
+    signal?.throwIfAborted();
+    await this.#submit(method, tx, txHash, validUntil);
+    await this.#confirm(method, txHash, giveUpAt);
     return txHash;
   }
 
-  async #confirm(method: string, txHash: string): Promise<void> {
-    const giveUpAt = Date.now() + CONFIRM_TIMEOUT_MS;
+  /** Not `server.getAccount`, which reports a dead RPC server as a missing account. */
+  async #sellerAccount(giveUpAt: number): Promise<Account> {
+    const accountId = this.#seller.xdrPublicKey();
+    const key = xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId }));
+    const what = `Seller account ${this.sellerAddress}`;
+    const { entries } = await this.#ask(what, (server) => server.getLedgerEntries(key), giveUpAt);
+    const entry = entries[0]?.val;
+    if (entry?.type !== "account") {
+      throw new SettlementError("unavailable", `${what} does not exist; it needs some XLM for fees`);
+    }
+    return new Account(this.sellerAddress, entry.value.seqNum.toString());
+  }
+
+  /**
+   * Sends one signed transaction until a server takes it. To send the same one twice is harmless:
+   * its sequence number is good for one. Returns when it is, or may be, on its way to the ledger.
+   */
+  async #submit(method: string, tx: SignedTransaction, txHash: string, giveUpAt: number): Promise<void> {
+    /** A server got it, or may have, and did not say what became of it. */
+    let unsure = false;
+    const send = async (server: rpc.Server) => {
+      const before = unsure;
+      unsure = true;
+      try {
+        const { status } = await server.sendTransaction(tx);
+        unsure = before;
+        return status;
+      } catch (err) {
+        if (isJsonRpcError(err)) unsure = before;
+        throw err;
+      }
+    };
+    for (let attempt = 0; ; attempt++) {
+      let status: string;
+      try {
+        status = await this.#ask(method, send, giveUpAt);
+      } catch (err) {
+        // The ledger tells whether it arrived all the same.
+        if (unsure) return;
+        throw err;
+      }
+      // After it landed, a second copy is refused for its used sequence number.
+      if (status === "ERROR" && !unsure) {
+        throw new SettlementError("rejected", `${method} was refused`, txHash);
+      }
+      if (status !== "TRY_AGAIN_LATER") return;
+      const pause = 1_000 * 2 ** attempt;
+      if (attempt === MAX_BUSY_RETRIES || Date.now() + pause >= giveUpAt) {
+        if (unsure) return;
+        throw new SettlementError("unavailable", `The network is busy, ${method} was not sent`, txHash);
+      }
+      await sleep(pause);
+    }
+  }
+
+  async #confirm(method: string, txHash: string, giveUpAt: number): Promise<void> {
     while (Date.now() < giveUpAt) {
-      const result = await this.#server.getTransaction(txHash).catch(() => null);
+      const result = await this.#ask(method, (server) => server.getTransaction(txHash), giveUpAt).catch(
+        () => null,
+      );
       if (result?.status === rpc.Api.GetTransactionStatus.SUCCESS) return;
       if (result?.status === rpc.Api.GetTransactionStatus.FAILED) {
         throw new SettlementError("rejected", `${method} failed on the ledger`, txHash);
       }
-      await sleep(POLL_INTERVAL_MS);
+      await sleep(Math.min(POLL_INTERVAL_MS, Math.max(giveUpAt - Date.now(), 0)));
     }
     throw new SettlementError("unavailable", `${method} was sent but not confirmed in time`, txHash);
   }
 }
 
 /** Codes of `DepositsError` in `contracts/starcast-deposits`. */
-const DEPOSITS_ERRORS: Record<number, SettlementErrorCode> = { 5: "buyer_not_found" };
+const DEPOSITS_ERRORS: Record<number, SettlementErrorCode> = {
+  5: "buyer_not_found",
+  24: "module_frozen",
+  25: "module_not_approved",
+};
 /** Codes of `ChannelsError` in `contracts/starcast-channels`. */
 const CHANNELS_ERRORS: Record<number, SettlementErrorCode> = {
   4: "invalid_amount",
@@ -379,6 +574,9 @@ const CHANNELS_ERRORS: Record<number, SettlementErrorCode> = {
   17: "invalid_amount",
   21: "unavailable",
   22: "payout_refused",
+  23: "invalid_channel_id",
+  24: "module_not_approved",
+  25: "module_frozen",
 };
 
 /** Only the first line is the call's own error. The event log after it may name inner calls. */
