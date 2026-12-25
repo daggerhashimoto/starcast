@@ -2808,7 +2808,8 @@ test("system prompt defaults to Starcast identity, supports custom instructions,
   assert.match(firstSys.content, /Qwen3 30B-A3B/);
   assert.match(firstSys.content, /Starcast/);
   assert.match(firstSys.content, /Today's date is /);
-  assert.match(firstSys.content, /does not render LaTeX/);
+  assert.doesNotMatch(firstSys.content, /does not render LaTeX/);
+  assert.match(firstSys.content, /Use LaTeX for mathematical notation/);
   assert.match(firstSys.content, /without filler openers/);
 
   // 2. Custom mode sends user-edited system instructions.
@@ -2910,5 +2911,398 @@ test("reasoning effort switch appears for capable relay models, defaults to auto
   await button(page, "Send").click();
   await received(page, 3);
   assert.equal(server.state.streams[2].reasoning_effort, "max");
+  await fits(page);
+});
+
+/** Build a valid single- or multi-page PDF 1.4 buffer with real selectable text (or drawing-only if empty). */
+function buildTestPdf(pages) {
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const catalogId = addObj("");
+  const pagesId = addObj("");
+  const fontId = addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+  const pageIds = [];
+
+  for (const text of pages) {
+    const stream = text
+      ? `BT\n/F1 12 Tf\n72 720 Td\n(${text.replace(/([\\()])/g, "\\$1")}) Tj\nET`
+      : "q\n0.5 0.5 0.5 rg\n72 700 200 100 re\nf\nQ";
+    const contentId = addObj(
+      `<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`,
+    );
+    const pageId = addObj(
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`,
+    );
+    pageIds.push(pageId);
+  }
+
+  objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
+
+  const chunks = [Buffer.from("%PDF-1.4\n", "latin1")];
+  const offsets = [0];
+  let pos = chunks[0].length;
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pos);
+    const part = Buffer.from(`${i + 1} 0 obj\n${objects[i]}\nendobj\n`, "latin1");
+    chunks.push(part);
+    pos += part.length;
+  }
+  const xrefPos = pos;
+  const xrefLines = [`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`];
+  for (let i = 1; i <= objects.length; i++) {
+    xrefLines.push(`${String(offsets[i]).padStart(10, "0")} 00000 n \n`);
+  }
+  xrefLines.push(
+    `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`,
+  );
+  chunks.push(Buffer.from(xrefLines.join(""), "latin1"));
+  return Buffer.concat(chunks);
+}
+
+/** Dispatch a synthetic browser drag-and-drop of one or more in-memory files onto `selector`. */
+async function dropFiles(page, selector, files) {
+  await page.evaluate(
+    async ({ sel, entries }) => {
+      const target = document.querySelector(sel);
+      if (!target) throw new Error(`Drop target not found: ${sel}`);
+      const dt = new DataTransfer();
+      for (const entry of entries) {
+        const bytes = new Uint8Array(entry.bytes);
+        dt.items.add(new File([bytes], entry.name, { type: entry.type }));
+      }
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+        target.dispatchEvent(event);
+      }
+    },
+    {
+      sel: selector,
+      entries: files.map((f) => ({
+        name: f.name,
+        type: f.mimeType,
+        bytes: Array.from(f.buffer),
+      })),
+    },
+  );
+}
+
+test("attaches text, Markdown, CSV, and code files via button and drag-and-drop without loading PDF parser", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const fileInput = page.locator('input[type="file"]');
+
+  // Attach Markdown + CSV via file picker button.
+  await fileInput.setInputFiles([
+    {
+      name: "notes.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("# Q4 Notes\nLaunch checklist ready.\n"),
+    },
+    {
+      name: "metrics.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("metric,value\nlatency_ms,42\n"),
+    },
+  ]);
+
+  const chips = page.locator(".sc-attachments .sc-attachment-chip");
+  await chips.first().waitFor();
+  assert.equal(await chips.count(), 2);
+  await chips.nth(0).getByText("notes.md").waitFor();
+  await chips.nth(1).getByText("metrics.csv").waitFor();
+
+  // Remove CSV chip cleanly before sending.
+  await button(page, "Remove metrics.csv").click();
+  assert.equal(await chips.count(), 1);
+
+  // Drag-and-drop a Python code file onto the home composer area.
+  await dropFiles(page, ".sc-home", [
+    {
+      name: "calc.py",
+      mimeType: "text/x-python",
+      buffer: Buffer.from("def add(a, b):\n    return a + b\n"),
+    },
+  ]);
+  await chips.nth(1).getByText("calc.py").waitFor();
+  assert.equal(await chips.count(), 2);
+  await fits(page);
+
+  // Send with a note and verify extracted file text is included in the message sent to the model.
+  await input(page).fill("Review these files.");
+  await input(page).press("Enter");
+  await dialog(page).getByText("notes.md").waitFor();
+  await dialog(page).getByText("calc.py").waitFor();
+  await approve(page);
+  await received(page);
+
+  const sentTurn1 = server.state.streams[0].messages.at(-1).content;
+  assert.match(sentTurn1, /Review these files\./);
+  assert.match(sentTurn1, /--- Attached file: notes\.md ---/);
+  assert.match(sentTurn1, /Launch checklist ready\./);
+  assert.match(sentTurn1, /def add\(a, b\):/);
+
+  // User bubble shows file badges cleanly without dumping raw file delimiters.
+  const userBubble = page.locator(".sc-user-bubble").first();
+  await userBubble.getByText("notes.md").waitFor();
+  await userBubble.getByText("calc.py").waitFor();
+  assert.ok(!(await userBubble.innerText()).includes("--- Attached file:"));
+
+  // Drag-and-drop a plain text file onto the chat thread area for a follow-up (with no typed text).
+  await dropFiles(page, ".sc-live", [
+    {
+      name: "todo.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("Ship Update 2 cleanly."),
+    },
+  ]);
+  await page.locator(".sc-attachments .sc-attachment-chip").getByText("todo.txt").waitFor();
+  await button(page, "Send").click();
+  await received(page, 2);
+
+  const sentTurn2 = server.state.streams[1].messages;
+  assert.match(sentTurn2.at(-1).content, /Ship Update 2 cleanly\./);
+  // Prior turn's attached file text stays in conversation history.
+  assert.ok(sentTurn2.some((m) => m.role === "user" && m.content.includes("Launch checklist ready.")));
+
+  // Verify PDF parser was NEVER loaded for text/code/CSV/MD files.
+  assert.equal(
+    requests.some((u) => u.includes("pdfExtract") || u.includes("pdfjs") || u.includes("pdf.worker")),
+    false,
+  );
+  await fits(page);
+
+  // Verify phone layout too.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+});
+
+test("lazy-loads PDF parser on demand, extracts selectable-text PDFs, and rejects scanned PDFs & images", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const fileInput = page.locator('input[type="file"]');
+
+  // Reject image files clearly.
+  await fileInput.setInputFiles({
+    name: "photo.png",
+    mimeType: "image/png",
+    buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  });
+  await page.locator(".sc-attachment-error").getByText(/Images aren’t supported/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // Reject unsupported binary files clearly.
+  await fileInput.setInputFiles({
+    name: "archive.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]),
+  });
+  await page.locator(".sc-attachment-error").getByText(/isn’t a supported file type/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // Still zero PDF parser loads before any PDF is attached.
+  assert.equal(
+    requests.some((u) => u.includes("pdfExtract") || u.includes("pdf.worker")),
+    false,
+  );
+
+  // Reject scanned / image-only PDF with a clear message.
+  const scannedPdf = buildTestPdf([""]);
+  await fileInput.setInputFiles({
+    name: "scanned-receipt.pdf",
+    mimeType: "application/pdf",
+    buffer: scannedPdf,
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/Scanned or image-only PDFs aren’t supported/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // PDF parser WAS lazily loaded now (strictly same-origin; helpers.mjs asserts zero external URLs).
+  assert.ok(requests.some((u) => u.includes("pdfExtract") || u.includes("pdf.worker")));
+
+  // Extract real selectable text from a multi-page PDF.
+  const textPdf = buildTestPdf([
+    "Starcast PDF page one summary.",
+    "Second page has quarterly figures.",
+  ]);
+  await fileInput.setInputFiles({
+    name: "report.pdf",
+    mimeType: "application/pdf",
+    buffer: textPdf,
+  });
+  const chip = page.locator(".sc-attachment-chip").first();
+  await chip.getByText("report.pdf").waitFor();
+  await chip.getByText(/PDF · 2 pages/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-error").count(), 0);
+
+  await input(page).fill("Summarize this PDF.");
+  await input(page).press("Enter");
+  await approve(page);
+  await received(page);
+
+  const sent = server.state.streams[0].messages.at(-1).content;
+  assert.match(sent, /Starcast PDF page one summary\./);
+  assert.match(sent, /Second page has quarterly figures\./);
+  await fits(page);
+});
+
+test("secret-key check catches secrets inside attached files and rejects oversized files without truncation", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const fileInput = page.locator('input[type="file"]');
+
+  // 1. Oversized single file (> 48,000 chars) is clearly rejected and NEVER silently truncated.
+  const oversized = "a".repeat(48_001);
+  await fileInput.setInputFiles({
+    name: "huge.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(oversized),
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/too large \(48,001 characters\).*48,000 characters/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // 2. Combined attachments exceeding 48,000 chars reject the extra file cleanly without truncation.
+  await fileInput.setInputFiles({
+    name: "part1.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("x".repeat(30_000)),
+  });
+  await page.locator(".sc-attachment-chip").getByText("part1.txt").waitFor();
+
+  await fileInput.setInputFiles({
+    name: "part2.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("y".repeat(20_000)),
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/exceeds the 48,000-character limit/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 1);
+  await button(page, "Remove part1.txt").click();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // 3. Secret inside an attached file is caught by the secret-key check before anything is sent.
+  const stellarSecret = "S" + "B".repeat(55);
+  await fileInput.setInputFiles({
+    name: "wallet-backup.env",
+    mimeType: "text/plain",
+    buffer: Buffer.from(`STELLAR_SECRET=${stellarSecret}\nNETWORK=testnet\n`),
+  });
+  await page.locator(".sc-attachment-chip.is-sensitive").getByText("wallet-backup.env").waitFor();
+  await page.getByText(/Possible sensitive data/).waitFor();
+
+  await input(page).fill("Check my config.");
+  await input(page).press("Enter");
+  await dialog(page).getByText("Review sensitive text").waitFor();
+  await dialog(page).getByText(/wallet-backup\.env/).waitFor();
+  // Raw secret value must never be displayed in the warning dialog.
+  assert.ok(!(await dialog(page).innerText()).includes(stellarSecret.slice(0, 8)));
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal(server.state.streams.length, 0);
+
+  // Removing the offending file clears the block and keeps the safe typed draft intact.
+  await button(dialog(page), "Remove file and review").click();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+  assert.equal(await input(page).inputValue(), "Check my config.");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  assert.ok(!server.state.streams[0].messages.at(-1).content.includes(stellarSecret));
+  await fits(page);
+});
+
+test("lazy-loads KaTeX only when math is present, renders block and inline math with local fonts, and keeps prices and code plain", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  // Turn 1: Prices only, no math -> KaTeX chunk & fonts must NOT load.
+  server.state.reply =
+    "Plans start at $5 per seat, or $10-$20 for teams, plus a $1.50 fee ($5 and $10 examples).";
+  await send(page, "What does it cost?");
+  await received(page);
+  const firstProse = page.locator(".sc-prose").first();
+  await firstProse.getByText(/\$5 per seat, or \$10-\$20 for teams, plus a \$1\.50 fee/).waitFor();
+  assert.equal(await firstProse.locator(".katex").count(), 0);
+  assert.equal(
+    requests.some((u) => u.includes("MathExpr") || u.includes("katex") || u.includes("KaTeX")),
+    false,
+  );
+
+  // Turn 2: Real math ($$...$$, \[...\], $...$, \(...\)) mixed with prices and code blocks.
+  server.state.reply = [
+    "Inline energy is $E = mc^2$ and subscript sum $a_1 + b_2 = c_3$, plus \\(\\alpha + \\beta = \\gamma\\).",
+    "",
+    "$$",
+    "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+    "$$",
+    "",
+    "\\[",
+    "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}",
+    "\\]",
+    "",
+    "Tickets stay $5, $10-$20, and $1.50 even when $x = 2$.",
+    "",
+    "Inline code stays literal: `$x^2$` and `\\(a + b\\)` and `$$E = mc^2$$`.",
+    "",
+    "```js",
+    'const price = "$10-$20";',
+    'const raw = "$x^2$ and $$E = mc^2$$ and \\[a + b\\]";',
+    "```",
+  ].join("\n");
+
+  await send(page, "Show math, prices, and code.");
+  await received(page, 2);
+
+  const mathProse = page.locator(".sc-prose").nth(1);
+  // Wait for lazy KaTeX chunk to render all 6 math expressions (4 inline + 2 display).
+  await mathProse.locator(".katex").first().waitFor();
+  await page.waitForFunction(
+    () => document.querySelectorAll(".sc-prose")[1]?.querySelectorAll(".katex").length === 6,
+  );
+  assert.equal(await mathProse.locator(".sc-math-block .katex-display").count(), 2);
+  assert.equal(await mathProse.locator(".sc-math-fallback").count(), 0);
+
+  // Local KaTeX assets loaded strictly from same-origin (helpers.mjs asserts zero external URLs).
+  assert.ok(requests.some((u) => u.includes("MathExpr") || u.includes("katex")));
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(
+    requests.some((u) => u.includes("KaTeX_") && u.includes(".woff2")),
+    `Expected local KaTeX woff2 font request, saw: ${requests.filter((u) => u.includes("font") || u.includes("KaTeX")).join(", ")}`,
+  );
+
+  // Prices stayed plain text (not turned into KaTeX nodes).
+  const priceParagraph = mathProse.locator("p", { hasText: "Tickets stay" });
+  await priceParagraph.getByText(/Tickets stay \$5, \$10-\$20, and \$1\.50 even when/).waitFor();
+  assert.equal(await priceParagraph.locator(".katex").count(), 1); // only $x = 2$
+
+  // Inline code and fenced code blocks were NEVER parsed as math.
+  const codeParagraph = mathProse.locator("p", { hasText: "Inline code stays literal" });
+  assert.equal(await codeParagraph.locator(".katex").count(), 0);
+  assert.deepEqual(await codeParagraph.locator("code").allTextContents(), [
+    "$x^2$",
+    "\\(a + b\\)",
+    "$$E = mc^2$$",
+  ]);
+  const codeBlock = mathProse.locator(".sc-code pre");
+  assert.equal(await codeBlock.locator(".katex").count(), 0);
+  const codeText = (await codeBlock.textContent()) ?? "";
+  assert.match(codeText, /\$10-\$20/);
+  assert.match(codeText, /\$x\^2\$ and \$\$E = mc\^2\$\$ and \\\[a \+ b\\\]/);
+
+  await fits(page);
+  await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
 });

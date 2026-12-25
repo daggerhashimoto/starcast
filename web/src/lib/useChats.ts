@@ -22,6 +22,12 @@ import {
   resolveModelWorkerUrl,
   type ModelDescriptor,
 } from "../config/models";
+import {
+  composeUserMessage,
+  toAttachmentMeta,
+  type AttachedFile,
+  type AttachmentMeta,
+} from "./attachments";
 import { resolveSystemPrompt } from "./systemPrompt";
 import {
   assertHostPaymentToken,
@@ -31,6 +37,7 @@ import {
   getKeypairEd25519PkHex,
   getNetworkIdHex,
   providerRate,
+  removeSensitiveText,
   scanPromptForSecrets,
   stopMppStream,
   StreamRejected,
@@ -153,7 +160,10 @@ export interface Conversation {
   id: number;
   uid: string;
   name: string;
-  context: Pick<ChatTurn, "prompt" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel">[];
+  context: Pick<
+    ChatTurn,
+    "prompt" | "displayPrompt" | "attachments" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel"
+  >[];
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
@@ -176,6 +186,7 @@ export interface Conversation {
   depositInput: string;
   settings: TurnSettings;
   draft: string;
+  attachments: AttachedFile[];
   retry: boolean;
   /** The error is about a charge, which no other notice explains. */
   chargeError?: boolean;
@@ -228,6 +239,7 @@ function blank(id: number): Conversation {
     depositInput: "2",
     settings: initialSettings,
     draft: "",
+    attachments: [],
     retry: false,
     syncPending: false,
     error: "",
@@ -287,8 +299,12 @@ export function openBalances(chats: Conversation[], config: ContractConfig) {
 
 export function chatTitle(chat: Conversation) {
   if (chat.name) return chat.name;
-  const subject = chat.turns[0]?.prompt ?? (chat.draft || chat.context[0]?.prompt || "");
-  if (scanPromptForSecrets(subject).length) return "Private conversation";
+  const first = chat.turns[0] ?? chat.context[0];
+  const rawCheck = first ? first.prompt : composeUserMessage(chat.draft, chat.attachments ?? []);
+  if (scanPromptForSecrets(rawCheck).length) return "Private conversation";
+  const subject = first
+    ? first.displayPrompt?.trim() || first.attachments?.[0]?.name || first.prompt
+    : chat.draft.trim() || chat.attachments?.[0]?.name || "";
   // Generate a title locally. Never bill a turn or send a second prompt for a title.
   const intro = subject
     .trim()
@@ -315,6 +331,8 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
     if (turn.action === "regenerate" && context.at(-1)?.prompt === turn.prompt) context.pop();
     context.push({
       prompt: turn.prompt,
+      ...(turn.displayPrompt !== undefined ? { displayPrompt: turn.displayPrompt } : {}),
+      ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       answer: turn.answer,
       ...(turn.thinking ? { thinking: turn.thinking } : {}),
       ...(turn.thinkingMs !== undefined ? { thinkingMs: turn.thinkingMs } : {}),
@@ -375,13 +393,15 @@ export function useChats(props: ChatOptions) {
   );
   const chat = chats[0];
   const { channel, depositInput, settings: chosen, draft, turns, vouchers, settlement } = chat;
+  const attachments = chat.attachments ?? [];
   const [override, setOverride] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [streamId, setStreamId] = useState("");
   /** The text is over, stopped here or cut off on the way, and the reply's receipt is still due. */
   const [stopping, setStopping] = useState<"" | "stopped" | "lost">("");
-  const [pending, setPending] = useState<Pick<ChatTurn, "prompt" | "action">>();
+  const [pending, setPending] =
+    useState<Pick<ChatTurn, "prompt" | "displayPrompt" | "attachments" | "action">>();
   const [leaving, setLeaving] = useState(false);
   const locked = useRef(false);
   const activeStream = useRef("");
@@ -758,6 +778,11 @@ export function useChats(props: ChatOptions) {
       activeModel.name,
     ],
   );
+  const composedDraft = useMemo(
+    () => composeUserMessage(draft, attachments),
+    [draft, attachments],
+  );
+  const hasUserInput = Boolean(draft.trim() || attachments.length);
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
     if (systemPrompt) history.push({ role: "system", content: systemPrompt });
@@ -767,11 +792,24 @@ export function useChats(props: ChatOptions) {
         { role: "assistant", content: turn.answer },
       );
     }
-    return [...history, { role: "user" as const, content: draft.trim() }];
-  }, [systemPrompt, turns, chat.context, draft]);
+    return [...history, { role: "user" as const, content: composedDraft }];
+  }, [systemPrompt, turns, chat.context, composedDraft]);
   const findings = useMemo(
     () => (busy ? [] : scanPromptForSecrets(messages.map((m) => m.content).join("\n"))),
     [messages, busy],
+  );
+  const sensitiveAttachmentIds = useMemo(
+    () =>
+      busy
+        ? []
+        : attachments
+            .filter((file) => scanPromptForSecrets(file.text).length > 0)
+            .map((file) => file.id),
+    [attachments, busy],
+  );
+  const draftHasSecrets = useMemo(
+    () => (busy ? false : scanPromptForSecrets(draft).length > 0),
+    [draft, busy],
   );
   const inHistory = useMemo(
     () =>
@@ -830,7 +868,7 @@ export function useChats(props: ChatOptions) {
         settings.row >= 0 &&
         settings.row < maxDim));
 
-  const canSend = available && !guarded && !!draft.trim();
+  const canSend = available && !guarded && hasUserInput;
   const canRepeat =
     available &&
     !needsReview &&
@@ -869,6 +907,41 @@ export function useChats(props: ChatOptions) {
   function edit(draft: string) {
     setOverride(false);
     patch({ draft, error: "", retry: false, contextExceeded: false });
+  }
+  function attachFiles(files: AttachedFile[]) {
+    if (!files.length) return;
+    setOverride(false);
+    patch((c) => ({
+      attachments: [...(c.attachments ?? []), ...files],
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
+  }
+  function removeAttachment(id: string) {
+    setOverride(false);
+    patch((c) => ({
+      attachments: (c.attachments ?? []).filter((f) => f.id !== id),
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
+  }
+  function clearComposer() {
+    setOverride(false);
+    patch({ draft: "", attachments: [], error: "", retry: false, contextExceeded: false });
+  }
+  function removeSensitiveItems() {
+    const bad = new Set(sensitiveAttachmentIds);
+    const cleanedDraft = draftHasSecrets ? removeSensitiveText(draft) : draft;
+    setOverride(false);
+    patch((c) => ({
+      draft: cleanedDraft,
+      attachments: (c.attachments ?? []).filter((f) => !bad.has(f.id)),
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
   }
   useEffect(() => {
     if (chat.recovery !== "check" || !channel) return;
@@ -913,7 +986,13 @@ export function useChats(props: ChatOptions) {
     setOverride(false);
     setChats((prev) => {
       const empty = prev.find(
-        (c) => !c.channel && !c.turns.length && !c.context.length && !c.draft.trim() && !c.name,
+        (c) =>
+          !c.channel &&
+          !c.turns.length &&
+          !c.context.length &&
+          !c.draft.trim() &&
+          !(c.attachments?.length) &&
+          !c.name,
       );
       if (!empty) return [blank(id), ...prev];
       return [empty, ...prev.filter((c) => c.id !== empty.id)];
@@ -1390,14 +1469,30 @@ export function useChats(props: ChatOptions) {
         ? lastTurn!.prompt
         : action === "continue"
           ? continuePrompt
-          : draft.trim();
+          : composedDraft;
+    const displayPrompt =
+      action === "regenerate"
+        ? lastTurn!.displayPrompt
+        : action === "continue"
+          ? undefined
+          : attachments.length
+            ? draft.trim()
+            : undefined;
+    const attachmentsMeta: AttachmentMeta[] | undefined =
+      action === "regenerate"
+        ? lastTurn!.attachments
+        : action === "continue"
+          ? undefined
+          : attachments.length
+            ? toAttachmentMeta(attachments)
+            : undefined;
     const outgoing = action
       ? [
           ...messages.slice(0, action === "regenerate" ? -3 : -1),
           { role: "user" as const, content: prompt },
         ]
       : messages;
-    return { prompt, outgoing };
+    return { prompt, displayPrompt, attachmentsMeta, outgoing };
   }
 
   /** The longest next reply that fits in `available`, and the most it can cost with its input. */
@@ -1432,19 +1527,24 @@ export function useChats(props: ChatOptions) {
       patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
       return;
     }
-    const { prompt, outgoing } = nextMessage(action);
+    const { prompt, displayPrompt, attachmentsMeta, outgoing } = nextMessage(action);
+    const sentAttachments = action ? [] : attachments;
+    const turnMeta = {
+      ...(displayPrompt !== undefined ? { displayPrompt } : {}),
+      ...(attachmentsMeta?.length ? { attachments: attachmentsMeta } : {}),
+    };
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
     void run(async () => {
       patch({ retry: false, contextExceeded: false });
-      setPending({ prompt, action });
-      if (free) return replyForFree(free, outgoing, action);
+      setPending({ prompt, ...turnMeta, action });
+      if (free) return replyForFree(free, outgoing, action, turnMeta, sentAttachments);
       offeredFree.current.delete(quoteKey);
       const declinedHost = refusedHost(
         normalizeWorkerUrl(config.opmlWorkerUrl),
         fromVault ? host?.provider : undefined,
       );
       if (declinedHost) throw new ChargeError(declinedHost);
-      if (fromVault) return replyFromVault(outgoing, action);
+      if (fromVault) return replyFromVault(outgoing, action, turnMeta);
       const offer = finalChargeOffer(
         channel ? channel.channelTier === "UnverifiedRelay" : isRelay,
       );
@@ -1540,7 +1640,7 @@ export function useChats(props: ChatOptions) {
             if (!started) {
               started = true;
               setPending(undefined);
-              if (!action) edit("");
+              if (!action) clearComposer();
               activeStream.current = turn.streamId;
               setStreamId(turn.streamId);
               change({ fraud: false });
@@ -1549,7 +1649,7 @@ export function useChats(props: ChatOptions) {
               activeStream.current = "";
               setStreamId("");
             }
-            patch({ turns: [...replies, { ...turn, action }], asked: undefined });
+            patch({ turns: [...replies, { ...turn, ...turnMeta, action }], asked: undefined });
           },
         });
       };
@@ -1567,7 +1667,7 @@ export function useChats(props: ChatOptions) {
           const found = replies[before];
           if (found?.prompt !== prompt || found.action !== action || found.receipt?.stopped)
             await attempt();
-          else if (!action) edit("");
+          else if (!action) clearComposer();
         });
       } catch (error) {
         if (!started && !action) patch({ retry: true });
@@ -1585,6 +1685,8 @@ export function useChats(props: ChatOptions) {
     allowance: FreeTier,
     outgoing: MppChatMessage[],
     action?: ChatTurn["action"],
+    turnMeta?: Pick<ChatTurn, "displayPrompt" | "attachments">,
+    sentAttachments: AttachedFile[] = [],
   ) {
     setMayMessage(true);
     const abortController = new AbortController();
@@ -1610,7 +1712,7 @@ export function useChats(props: ChatOptions) {
           if (!started) {
             started = true;
             setPending(undefined);
-            if (!action) edit("");
+            if (!action) clearComposer();
             activeStream.current = turn.streamId;
             setStreamId(turn.streamId);
           }
@@ -1618,7 +1720,7 @@ export function useChats(props: ChatOptions) {
             activeStream.current = "";
             setStreamId("");
           }
-          patch({ turns: [...turns, { ...turn, action }] });
+          patch({ turns: [...turns, { ...turn, ...turnMeta, action }] });
         },
       });
     } catch (error) {
@@ -1630,9 +1732,16 @@ export function useChats(props: ChatOptions) {
       const { streamId, tokens, prompt } = latest ?? {};
       if (streamId && !tokens)
         patch((c) => {
-          if (!action && c.draft.trim()) return {};
+          if (!action && (c.draft.trim() || c.attachments?.length)) return {};
           const kept = c.turns.filter((turn) => turn.streamId !== streamId);
-          return { turns: kept, ...(!action && { draft: prompt, retry }) };
+          return {
+            turns: kept,
+            ...(!action && {
+              draft: turnMeta?.displayPrompt ?? prompt,
+              attachments: sentAttachments,
+              retry,
+            }),
+          };
         });
       throw error;
     } finally {
@@ -1667,7 +1776,11 @@ export function useChats(props: ChatOptions) {
   }
 
   /** Funds the vault if this is its first message. After that it needs no wallet or transaction. */
-  async function replyFromVault(outgoing: MppChatMessage[], action?: ChatTurn["action"]) {
+  async function replyFromVault(
+    outgoing: MppChatMessage[],
+    action?: ChatTurn["action"],
+    turnMeta?: Pick<ChatTurn, "displayPrompt" | "attachments">,
+  ) {
     if (!host || !info) throw new Error("This provider doesn’t accept vault payments.");
     assertHostPaymentToken(
       formatHostLabel(config.opmlWorkerUrl),
@@ -1717,7 +1830,7 @@ export function useChats(props: ChatOptions) {
           if (!started) {
             started = true;
             setPending(undefined);
-            if (!action) edit("");
+            if (!action) clearComposer();
             activeStream.current = turn.streamId;
             setStreamId(turn.streamId);
             change({ fraud: false });
@@ -1726,7 +1839,7 @@ export function useChats(props: ChatOptions) {
             activeStream.current = "";
             setStreamId("");
           }
-          patch({ turns: [...replies, { ...turn, action }] });
+          patch({ turns: [...replies, { ...turn, ...turnMeta, action }] });
         },
       });
     };
@@ -2118,6 +2231,13 @@ export function useChats(props: ChatOptions) {
     guarded,
     findings,
     inHistory,
+    attachments,
+    hasUserInput,
+    sensitiveAttachmentIds,
+    draftHasSecrets,
+    attachFiles,
+    removeAttachment,
+    removeSensitiveItems,
     checking,
     offline,
     refresh: props.onReprobeAll,
@@ -2133,6 +2253,8 @@ export function useChats(props: ChatOptions) {
     busy: busy || !!vault.busy,
     status: status || vault.busy,
     pendingPrompt: pending?.prompt ?? "",
+    pendingDisplayPrompt: pending?.displayPrompt,
+    pendingAttachments: pending?.attachments,
     pendingAction: pending?.action,
     streamId,
     stopping,

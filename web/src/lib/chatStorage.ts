@@ -300,18 +300,28 @@ const isClosed = (chat: Pick<Conversation, "settlement" | "expiredRefund">) =>
   Boolean(chat.settlement?.result || chat.expiredRefund);
 
 function snapshot(chat: Conversation): Snapshot {
-  const { channel, name, draft, turns, context, settlement, settings, source } = chat;
+  const { channel, name, draft, attachments, turns, context, settlement, settings, source } = chat;
   const clean = (text: string) => (protectedText(text) ? hidden : text);
-  const turn = (t: ChatTurn): ChatTurn => ({
-    ...t,
-    prompt: clean(t.prompt),
-    answer: clean(t.answer),
-    ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
-    isThinking: false,
-    receipt: t.receipt && withoutText(t.receipt),
-    // Without the text that arrived, a later receipt is checked on its numbers alone.
-    ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
-  });
+  const safeAttachments = (attachments ?? []).some((file) => protectedText(file.text))
+    ? []
+    : (attachments ?? []);
+  const turn = (t: ChatTurn): ChatTurn => {
+    const promptHidden = protectedText(t.prompt);
+    return {
+      ...t,
+      prompt: promptHidden ? hidden : t.prompt,
+      ...(t.displayPrompt !== undefined
+        ? { displayPrompt: promptHidden ? hidden : clean(t.displayPrompt) }
+        : {}),
+      ...(t.attachments?.length && !promptHidden ? { attachments: t.attachments } : { attachments: undefined }),
+      answer: clean(t.answer),
+      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+      isThinking: false,
+      receipt: t.receipt && withoutText(t.receipt),
+      // Without the text that arrived, a later receipt is checked on its numbers alone.
+      ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
+    };
+  };
   return {
     id: chat.id,
     uid: chat.uid,
@@ -320,15 +330,23 @@ function snapshot(chat: Conversation): Snapshot {
     channel: channel && serializeChannel(channel),
     name: clean(name),
     draft: protectedText(draft) ? "" : draft,
+    attachments: safeAttachments,
     source: source && clean(source),
-    context: context.map((t) => ({
-      prompt: clean(t.prompt),
-      answer: clean(t.answer),
-      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
-      ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
-      ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
-      ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
-    })),
+    context: context.map((t) => {
+      const promptHidden = protectedText(t.prompt);
+      return {
+        prompt: promptHidden ? hidden : t.prompt,
+        ...(t.displayPrompt !== undefined
+          ? { displayPrompt: promptHidden ? hidden : clean(t.displayPrompt) }
+          : {}),
+        ...(t.attachments?.length && !promptHidden ? { attachments: t.attachments } : {}),
+        answer: clean(t.answer),
+        ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+        ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
+        ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
+        ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
+      };
+    }),
     turns: turns.map(turn),
     asked: chat.asked && turn(chat.asked),
     transactions: chat.transactions,
@@ -355,10 +373,22 @@ function libraryItem(chat: Snapshot): LibraryItem | undefined {
   if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return;
   const { uid, name, draft, source } = chat;
   const context = [...chat.context];
-  for (const { prompt, answer, thinking, thinkingMs, action, modelSlot, modelLabel } of chat.turns) {
+  for (const {
+    prompt,
+    displayPrompt,
+    attachments,
+    answer,
+    thinking,
+    thinkingMs,
+    action,
+    modelSlot,
+    modelLabel,
+  } of chat.turns) {
     if (action === "regenerate" && context.at(-1)?.prompt === prompt) context.pop();
     context.push({
       prompt,
+      ...(displayPrompt !== undefined ? { displayPrompt } : {}),
+      ...(attachments?.length ? { attachments } : {}),
       answer,
       ...(thinking ? { thinking } : {}),
       ...(thinkingMs !== undefined ? { thinkingMs } : {}),
@@ -487,6 +517,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
       const channel = c.channel && bindChannel(c.channel, wallets, closed);
       return {
         ...c,
+        attachments: Array.isArray(c.attachments) ? c.attachments : [],
         id: i + 1,
         channel,
         error: "",
@@ -525,7 +556,15 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
       return value;
     });
     if (
-      snapshots.some((c) => c.channel || c.turns.length || c.context.length || c.draft || c.name)
+      snapshots.some(
+        (c) =>
+          c.channel ||
+          c.turns.length ||
+          c.context.length ||
+          c.draft ||
+          c.attachments?.length ||
+          c.name,
+      )
     ) {
       const { iv, data } = await encrypt(snapshots, sessionKey);
       if (revision !== version) return;

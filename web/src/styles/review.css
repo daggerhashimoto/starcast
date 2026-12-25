@@ -340,6 +340,38 @@ dl.sc-plate-foot > div:last-child dd {
   font-weight: 540;
 }
 /* What the sensitive-text check found. It names the kind of secret, never the text. */
+.sc-preview-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.sc-preview-files li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid #dcfff226;
+  border-radius: 7px;
+  background: #dcfff20d;
+  font-size: var(--t-1);
+  color: var(--main);
+}
+.sc-preview-files li > .sc-icon {
+  color: var(--mint);
+  flex-shrink: 0;
+}
+.sc-preview-files li > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+.sc-preview-files li > small {
+  color: var(--muted);
+  white-space: nowrap;
+}
 .sc-sheet .sc-found {
   display: flex;
   align-items: flex-start;

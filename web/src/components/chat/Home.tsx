@@ -2,6 +2,7 @@ import { useRef } from "react";
 import { hasOpenChannel, openBalances, type ChatController } from "../../lib/useChats";
 import { Composer, quickPrompts } from "./Composer";
 import { useDraftActions } from "./useDraftActions";
+import { useFileAttachments } from "./useFileAttachments";
 import { describeOnChainModel } from "../../config/models";
 import { Icon } from "../Icon";
 import { Orbit } from "./Orbit";
@@ -23,14 +24,16 @@ export function Home({
   onDepart: (entry: HTMLDivElement) => void;
 }) {
   const editor = useDraftActions(chat);
+  const files = useFileAttachments(chat, !!departure);
   const open = chat.chats.filter(hasOpenChannel);
   const entry = useRef<HTMLDivElement>(null);
   return (
     <section
-      className={`sc-home${departure ? " is-leaving" : ""}`}
+      className={`sc-home${departure ? " is-leaving" : ""}${files.dragging ? " is-dropping" : ""}`}
       inert={!!departure}
       aria-hidden={departure ? true : undefined}
       style={departure?.scene}
+      {...files.dragProps}
     >
       <Orbit
         chat={chat}
@@ -59,6 +62,7 @@ export function Home({
             <div ref={entry} className="sc-home-entry">
               <Composer
                 editor={editor}
+                files={files}
                 chat={chat}
                 nav={nav}
                 onExplore={select}
@@ -97,7 +101,7 @@ export function Home({
               !chat.checking &&
               !chat.slotMismatch &&
               !chat.current.error &&
-              !chat.current.draft && (
+              !chat.hasUserInput && (
                 <div className="sc-starters">
                   {quickPrompts.map(({ label, prompt }) => (
                     <button

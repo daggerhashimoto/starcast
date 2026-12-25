@@ -40,6 +40,7 @@ import {
   isUnverifiedRelay,
   resolveModelWorkerUrl,
 } from "../config/models";
+import type { AttachmentMeta } from "./attachments";
 import type { FreeMode } from "./freeTier";
 import { ensureSpendable } from "./payment";
 import { fetchAccountBalance, fetchPaymentBalance, fundWithFriendbot } from "./wallet";
@@ -108,6 +109,10 @@ export interface ChatTurn {
   dispute?: LeaseDispute;
   action?: "regenerate" | "continue";
   prompt: string;
+  /** Typed user message without serialized attachment contents, when files were attached. */
+  displayPrompt?: string;
+  /** Metadata for files attached to this turn (their extracted text lives in `prompt`). */
+  attachments?: AttachmentMeta[];
   streamId: string;
   answer: string;
   thinking?: string;

@@ -16,6 +16,7 @@ import {
   paidFromVault,
   type ChatController,
 } from "../lib/useChats";
+import { formatFileMeta, type AttachmentMeta } from "../lib/attachments";
 import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
 import { CopyButton } from "./Controls";
@@ -23,6 +24,7 @@ import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
 import ThinkingBlock from "./chat/ThinkingBlock";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
+import { useFileAttachments } from "./chat/useFileAttachments";
 import type { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
 import { FreeBar } from "./chat/FreeReplies";
@@ -55,6 +57,36 @@ function Balance({ value, format = usdc }: { value: bigint; format?: (units: big
         <span key={`${digits.length - index}-${digit}`}>{digit}</span>
       ))}
     </span>
+  );
+}
+
+function UserMessageBody({
+  prompt,
+  displayPrompt,
+  attachments,
+}: {
+  prompt: string;
+  displayPrompt?: string;
+  attachments?: readonly AttachmentMeta[];
+}) {
+  const text = attachments?.length ? (displayPrompt ?? "") : prompt;
+  return (
+    <>
+      {!!attachments?.length && (
+        <span className="sc-user-attachments" role="list" aria-label="Attached files">
+          {attachments.map((file, idx) => (
+            <span className="sc-user-attachment" role="listitem" key={`${file.name}-${idx}`}>
+              <Icon name="file" size={14} />
+              <span className="sc-user-attachment-name" title={file.name}>
+                {file.name}
+              </span>
+              <small>{formatFileMeta(file)}</small>
+            </span>
+          ))}
+        </span>
+      )}
+      {text && <span className="sc-user-text">{text}</span>}
+    </>
   );
 }
 
@@ -201,7 +233,13 @@ function Conversation({
           {context.map((turn, i) => (
             <article className="sc-context" key={i} aria-label={`Earlier turn ${i + 1}`}>
               <div className="sc-user">
-                <p dir="auto">{turn.prompt}</p>
+                <div className="sc-user-static" dir="auto">
+                  <UserMessageBody
+                    prompt={turn.prompt}
+                    displayPrompt={turn.displayPrompt}
+                    attachments={turn.attachments}
+                  />
+                </div>
               </div>
               <Assistant modelLabel={turn.modelLabel ?? chat.activeModel.shortName} />
               {turn.thinking && (
@@ -250,14 +288,21 @@ function Conversation({
                       onClick={() => setMenu(menu === turn.streamId ? "" : turn.streamId)}
                       onBlur={() => setMenu("")}
                     >
-                      {turn.prompt}
+                      <UserMessageBody
+                        prompt={turn.prompt}
+                        displayPrompt={turn.displayPrompt}
+                        attachments={turn.attachments}
+                      />
                     </button>
                     <div className="sc-user-tools">
-                      <CopyButton value={turn.prompt} label="Copy prompt" />
-                      {chat.open && (
+                      <CopyButton
+                        value={turn.displayPrompt || turn.prompt}
+                        label="Copy prompt"
+                      />
+                      {chat.open && (turn.displayPrompt ?? turn.prompt).length <= 12000 && (
                         <button
                           className="sc-icon-button"
-                          onClick={() => reuse(turn.prompt)}
+                          onClick={() => reuse(turn.displayPrompt ?? turn.prompt)}
                           title="Edit as a new message"
                           aria-label="Edit as a new message"
                           disabled={chat.busy}
@@ -439,7 +484,13 @@ function Conversation({
                 <RepeatNote action={chat.pendingAction} previous={turns.length} />
               ) : (
                 <div className="sc-user">
-                  <p dir="auto">{chat.pendingPrompt}</p>
+                  <div className="sc-user-static" dir="auto">
+                    <UserMessageBody
+                      prompt={chat.pendingPrompt}
+                      displayPrompt={chat.pendingDisplayPrompt}
+                      attachments={chat.pendingAttachments}
+                    />
+                  </div>
                 </div>
               )}
               <Assistant working modelLabel={chat.activeModel.name} />
@@ -610,6 +661,8 @@ function Thread({
     chat.remaining < chat.price &&
     !chat.current.syncPending &&
     !chat.busy;
+  const canCompose = !chat.current.recovery && !expiredRefund && !settlement && !depleted;
+  const files = useFileAttachments(chat, !canCompose);
   const title = chatTitle(chat.current);
   // The receipt line shows this moment. A line of text here would push the thread as it lands.
   const signingReceipt = !!chat.lastTurn?.receipt && /^Confirming /.test(chat.status);
@@ -645,7 +698,11 @@ function Thread({
     nav.show("history");
   }
   return (
-    <section className="sc-live" aria-busy={chat.busy}>
+    <section
+      className={`sc-live${files.dragging ? " is-dropping" : ""}`}
+      aria-busy={chat.busy}
+      {...files.dragProps}
+    >
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
       <header className={`sc-chat-bar${chat.fromVault ? "" : " is-channel"}`}>
         <div className="sc-chat-heading">
@@ -817,7 +874,7 @@ function Thread({
             </div>
           </div>
         ) : (
-          <Composer chat={chat} nav={nav} editor={editor} offline={offline} />
+          <Composer chat={chat} nav={nav} editor={editor} files={files} offline={offline} />
         )}
         {nav.mobileChat && paymentActions}
       </div>
