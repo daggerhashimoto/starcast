@@ -4,6 +4,8 @@ import {
   type SellerQuality,
   creditPairFees,
   diversityMultiplierPpm,
+  effectiveBuyersPpm,
+  pairFeeCap,
   qualityMultiplierPpm,
   summarizeQuality,
 } from "../src/index.js";
@@ -21,6 +23,7 @@ test("an honest seller with ten buyers gets full points", async () => {
     points: 100_000,
     channels: 10,
     distinct_buyers: 10,
+    effective_buyers_ppm: 10_000_000,
     protocol_fee_stroops: "100000000",
     credited_fee_stroops: "100000000",
     quality_multiplier_ppm: 1_000_000,
@@ -88,14 +91,32 @@ test("splitting one buyer's fees over many channels does not get around the cap"
   assert.equal(split.seller(SELLER).points, once.seller(SELLER).points);
 });
 
-test("one colluding buyer is credited with at most 15% of a seller's fees", async () => {
-  const honest = sellTo(buyers(10));
-  const mallory = channel(wallet("mallory"), SELLER, { protocolFeeStroops: 90n * USD });
-  const { seller } = await evaluate({ events: [...honest, mallory] });
+test("one large buyer among ten is at most 15% of what the seller is credited", async () => {
+  const whale = channel(wallet("whale"), SELLER, { protocolFeeStroops: 1_000n * USD });
+  const { seller } = await evaluate({ events: [...sellTo(buyers(10)), whale] });
   const score = seller(SELLER);
-  assert.equal(score.protocol_fee_stroops, String(100n * USD));
-  // $10 from the honest ten, and $15 of Mallory's $90.
-  assert.equal(score.credited_fee_stroops, String(25n * USD));
+  assert.equal(score.protocol_fee_stroops, String(1_010n * USD));
+  // $10 from the honest ten, and c = 15% x ($10 + c), which is $1.7647058, from the large one.
+  assert.equal(score.credited_fee_stroops, "117647058");
+  const ofWhale = BigInt(score.credited_fee_stroops) - 10n * USD;
+  assert.ok(ofWhale * 100n <= 15n * BigInt(score.credited_fee_stroops));
+  // One stroop more would be too much.
+  assert.ok((ofWhale + 1n) * 100n > 15n * (BigInt(score.credited_fee_stroops) + 1n));
+  // (1_010^2) / (1_000^2 + 10): the ten hardly count as buyers next to it.
+  assert.equal(score.effective_buyers_ppm, 1_020_089);
+  assert.ok(score.points < 100_000, `${score.points}`);
+});
+
+test("49 tiny buyers do not make one large buyer look like fifty", async () => {
+  const whale = channel(wallet("whale"), SELLER, { protocolFeeStroops: 1_000n * USD });
+  // The smallest channels that count: $0.005 spent.
+  const dust = buyers(49).map((buyer) => channel(buyer, SELLER, { spentStroops: 50_000n, protocolFeeStroops: 1_250n }));
+  const alone = (await evaluate({ events: [whale] })).seller(SELLER);
+  const padded = (await evaluate({ events: [whale, ...dust] })).seller(SELLER);
+  assert.equal(padded.distinct_buyers, 50);
+  assert.equal(padded.effective_buyers_ppm, 1_000_012);
+  assert.ok(padded.diversity_multiplier_ppm < 200_100, `${padded.diversity_multiplier_ppm}`);
+  assert.ok(padded.points < alone.points);
 });
 
 test("the cap per buyer", () => {
@@ -106,12 +127,50 @@ test("the cap per buyer", () => {
   assert.equal(credited(...Array<number>(6).fill(10)), 54n * USD);
   assert.equal(credited(...Array<number>(7).fill(10)), 70n * USD);
   assert.equal(creditPairFees([1n]), 0n);
+  // Buyers who paid nothing do not lift a seller over the seven.
+  assert.equal(credited(100, 0, 0, 0, 0, 0, 0), 15n * USD);
+});
 
-  // No buyer can lower a seller's credit by turning up, however small or large.
-  for (let extra = 0; extra < 40; extra++) {
-    const before = [900, 1, 2, 3, 5, 8, ...Array<number>(extra).fill(1)];
-    for (const amount of [0, 1, 1_000]) assert.ok(credited(...before, amount) >= credited(...before));
+test("with seven buyers or more, nobody is more than 15% of the credit, and it is the most that allows", () => {
+  let seed = 1n;
+  const random = (max: bigint) => {
+    seed = (seed * 6_364_136_223_846_793_005n + 1_442_695_040_888_963_407n) % (1n << 64n);
+    return (seed >> 11n) % max;
+  };
+  for (let round = 0; round < 2_000; round++) {
+    // From even fees to ones that differ by a factor of 10^15.
+    const pairFees = Array.from({ length: 7 + Number(random(20n)) }, () => 1n + random(10n ** (1n + random(15n))));
+    const cap = pairFeeCap(pairFees);
+    const credit = creditPairFees(pairFees);
+    const creditAt = (c: bigint) => pairFees.reduce((total, fee) => total + (fee < c ? fee : c), 0n);
+    assert.ok(cap * 100n <= 15n * credit || pairFees.every((fee) => fee <= cap), `${pairFees}`);
+    assert.ok(pairFees.every((fee) => (fee < cap ? fee : cap) * 100n <= 15n * credit), `${pairFees}`);
+    if (credit < creditAt(cap + 1n)) assert.ok((cap + 1n) * 100n > 15n * creditAt(cap + 1n), `${pairFees}`);
+    assert.equal(pairFeeCap([...pairFees].reverse()), cap);
   }
+});
+
+test("another buyer never lowers the credit, except the seventh", () => {
+  const grows = (before: number[]) => {
+    for (const amount of [0, 1, 1_000]) {
+      assert.ok(creditPairFees(fees(...before, amount)) >= creditPairFees(fees(...before)), `${before} + ${amount}`);
+    }
+  };
+  for (let count = 0; count < 6; count++) grows([900, 1, 2, 3, 5].slice(0, count));
+  for (let extra = 1; extra < 40; extra++) grows([900, 1, 2, 3, 5, 8, ...Array<number>(extra).fill(1)]);
+  // From there on nobody may be more than 15%, which six buyers cannot be without a seventh like them.
+  assert.equal(creditPairFees(fees(10, 10, 10, 10, 10, 10)), 54n * USD);
+  assert.equal(creditPairFees(fees(10, 10, 10, 10, 10, 10, 1)), 10n * USD);
+});
+
+test("effective buyers are as many as would be as spread out if all paid the same", () => {
+  assert.equal(effectiveBuyersPpm([]), 0);
+  assert.equal(effectiveBuyersPpm([0n, 0n]), 0);
+  assert.equal(effectiveBuyersPpm([5n]), 1_000_000);
+  for (const count of [2, 7, 10, 50]) {
+    assert.equal(effectiveBuyersPpm(Array<bigint>(count).fill(9_007_199_254_740_993n)), count * 1_000_000);
+  }
+  assert.equal(effectiveBuyersPpm(fees(3, 1)), 1_600_000);
 });
 
 test("fees far beyond 2^53 stroops stay exact", () => {
@@ -123,6 +182,7 @@ test("diversity grows from 0.2 to 1.0 at ten buyers and 1.5 at fifty", () => {
   assert.deepEqual([0, 1, 10, 50, 5_000].map(diversityMultiplierPpm), [0, 200_000, 1_000_000, 1_500_000, 1_500_000]);
   assert.equal(diversityMultiplierPpm(2), 440_824);
   assert.equal(diversityMultiplierPpm(25), 1_284_662);
+  assert.equal(diversityMultiplierPpm(1.000012), 200_004);
   for (let n = 0; n < 50; n++) {
     assert.ok(Number.isInteger(diversityMultiplierPpm(n)));
     assert.ok(diversityMultiplierPpm(n + 1) > diversityMultiplierPpm(n), `${n}`);
@@ -187,6 +247,15 @@ test("staying out of the directory pays less than being measured in it", async (
   assert.equal(seller(hidden).points, 20_000);
   // If the directory measured nobody, that says nothing about anybody.
   assert.equal((await evaluate({ events })).seller(hidden).points, 100_000);
+});
+
+test("a channel ID that two versions of the contract share is judged once for each", async () => {
+  const buyer = buyers(1)[0]!;
+  const old = channel(buyer, SELLER, { spentStroops: 100n, protocolFeeStroops: 2n });
+  const current = channel(buyer, SELLER, { n: 1, channelIdHex: old.channelIdHex });
+  const { report, buyer: buyerScore } = await evaluate({ events: [old, current] });
+  assert.equal(report.excluded_channels.length, 1);
+  assert.equal(buyerScore(buyer).points, 10_000);
 });
 
 test("scores are ranked by points, then fees, then address", async () => {

@@ -1,7 +1,7 @@
 /**
  * Files of the points service, all JSON:
  *
- *   cursor.json              how far the chain has been read
+ *   cursor.json              the network, and how far each channels contract has been read
  *   events/<epoch>.json      settled channels
  *   quality/<epoch>.json     what the directory measured
  *   audits/<epoch>.json      the audit report and its hash
@@ -24,9 +24,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { Networks } from "@stellar/stellar-sdk";
 import { epochAt, epochById } from "./epochs.js";
 import type { EventPage } from "./indexer.js";
-import { canonicalHashHex, readArray, readRecord } from "./json.js";
+import {
+  ValidationError,
+  canonicalHashHex,
+  readArray,
+  readInteger,
+  readRecord,
+  readString,
+} from "./json.js";
 import {
   type EpochAudit,
   type EpochAuditReport,
@@ -47,9 +55,21 @@ export interface IndexerCursor {
   history_start_unix: number | null;
 }
 
+const NOTHING_READ: IndexerCursor = { cursor: null, indexed_through_unix: 0, history_start_unix: null };
+
+/** The directory belongs to another network or contract. Going on would mix up or lose settlements. */
+export class DataDirError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DataDirError";
+  }
+}
+
 /** A channel settles at most once per transaction, so this names one settlement. */
 const eventKey = (event: SettledChannelEvent) => `${event.txHash}:${event.channelIdHex}`;
-const sampleKey = (sample: SellerQualitySample) => JSON.stringify(qualitySampleToJson(sample));
+/** Without the status, which can change between two probes. */
+const sampleKey = (sample: SellerQualitySample) =>
+  JSON.stringify({ ...qualitySampleToJson(sample), status: undefined });
 
 const DIRECTORIES = ["events", "quality", "audits", "epochs"] as const;
 type Directory = (typeof DIRECTORIES)[number];
@@ -59,14 +79,22 @@ export class PointsStore {
   readonly #samples = new Map<string, Map<string, SellerQualitySample>>();
   readonly #audits = new Map<string, EpochAudit>();
   readonly #epochs = new Map<string, EpochRecord>();
-  #cursor: IndexerCursor = { cursor: null, indexed_through_unix: 0, history_start_unix: null };
+  /** By channels contract. */
+  #cursors = new Map<string, IndexerCursor>();
+  #contracts: readonly string[] = [];
+  /** From a version that kept one cursor and did not write down which contract and network it was for. */
+  #legacyCursor: IndexerCursor | null = null;
 
-  /** Reads everything that is there. Throws if a file is damaged. */
-  constructor(private readonly dataDir: string) {
+  /** Reads everything that is there. Throws if a file is damaged or the directory is another network's. */
+  constructor(
+    private readonly dataDir: string,
+    readonly networkPassphrase: string = Networks.TESTNET,
+  ) {
     for (const path of [dataDir, ...DIRECTORIES.map((name) => join(dataDir, name))]) {
       mkdirSync(path, { recursive: true, mode: 0o700 });
       chmodSync(path, 0o700);
     }
+    this.#loadCursors();
     this.#load("events", (epochId, value) => {
       const events = readArray(value, "events").map(settledEventFromJson);
       this.#events.set(epochId, new Map(events.map((event) => [eventKey(event), event])));
@@ -81,19 +109,53 @@ export class PointsStore {
       this.#audits.set(epochId, { report: report as EpochAuditReport, auditHashHex });
     });
     this.#load("epochs", (epochId, value) => {
-      this.#epochs.set(epochId, readRecord(value, "epoch") as unknown as EpochRecord);
+      const record = readRecord(value, "epoch") as unknown as EpochRecord;
+      // Older files do not have the field.
+      const finalization_blocked_reason = record.finalization_blocked_reason ?? null;
+      this.#epochs.set(epochId, { ...record, finalization_blocked_reason });
     });
-    const cursorPath = join(dataDir, "cursor.json");
-    if (existsSync(cursorPath)) {
-      this.#cursor = readRecord(readJson(cursorPath), "cursor") as unknown as IndexerCursor;
+  }
+
+  // --- Cursors ---------------------------------------------------------------
+
+  /**
+   * Names every channels contract that is going to be read. One that was read before cannot be left
+   * out: its settlements would stay, but the later ones of the same epoch would be missing.
+   */
+  useContracts(contractIds: readonly string[]): void {
+    if (contractIds.length === 0) throw new ValidationError("There must be a channels contract to read");
+    if (new Set(contractIds).size < contractIds.length) {
+      throw new ValidationError("A channels contract is named twice");
     }
+    const left = [...this.#cursors.keys()].filter((id) => !contractIds.includes(id));
+    if (left.length > 0) {
+      throw new DataDirError(
+        `${this.dataDir} holds settlements of the channels contract ${left.join(" and ")}. ` +
+          "Name it as well, or use another data directory",
+      );
+    }
+    this.#contracts = [...contractIds];
+  }
+
+  contractCursor(contractId: string): Readonly<IndexerCursor> {
+    return this.#cursors.get(contractId) ?? NOTHING_READ;
+  }
+
+  /** What holds for all contracts together, with the `cursor` of the one furthest behind. */
+  get cursor(): Readonly<IndexerCursor> {
+    const all = [...new Set([...this.#contracts, ...this.#cursors.keys()])].map((id) => this.contractCursor(id));
+    if (all.length === 0) return NOTHING_READ;
+    const behind = all.reduce((a, b) => (b.indexed_through_unix < a.indexed_through_unix ? b : a));
+    const starts = all.map((cursor) => cursor.history_start_unix).filter((start) => start !== null);
+    return { ...behind, history_start_unix: starts.length < all.length ? null : Math.max(...starts) };
+  }
+
+  /** Whether everything must be read again with `adoptLegacy`, because `cursor.json` is of the old kind. */
+  get hasLegacyCursor(): boolean {
+    return this.#legacyCursor !== null;
   }
 
   // --- Events and quality ----------------------------------------------------
-
-  get cursor(): Readonly<IndexerCursor> {
-    return this.#cursor;
-  }
 
   get eventCount(): number {
     return [...this.#events.values()].reduce((total, events) => total + events.size, 0);
@@ -111,24 +173,80 @@ export class PointsStore {
    * Adds a page of events, skipping those already here, and then moves the cursor. After a crash in
    * between, the same page comes again and changes nothing. Returns how many events were new.
    */
-  commitPage(page: EventPage): number {
+  commitPage(contractId: string, page: EventPage): number {
+    if (this.#legacyCursor) throw new Error("The old cursor.json has to be replaced first");
+    return this.#commit(new Map([[contractId, page]]));
+  }
+
+  /**
+   * Replaces an old `cursor.json`. It may belong to another contract than the ones read now, so its
+   * position is not used. Instead `scans` has all that the RPC remembers of each contract, from the
+   * oldest event to the newest. An event that is here, but that none of the contracts emitted, shows
+   * that the directory is not theirs. Returns how many events were new.
+   */
+  adoptLegacy(scans: ReadonlyMap<string, EventPage>): number {
+    const legacy = this.#legacyCursor;
+    if (!legacy) throw new Error("There is no old cursor.json to replace");
+    const known = new Map([...this.#events.values()].flatMap((events) => [...events]));
+    const emitted = new Set([...scans.values()].flatMap((page) => page.events.map(eventKey)));
+    const spans = [...scans.values()].map((page) => ({
+      startUnix: readInteger(page.historyStartUnix, "historyStartUnix"),
+      endUnix: readInteger(page.indexedThroughUnix, "indexedThroughUnix"),
+    }));
+    const startUnix = Math.max(...spans.map((span) => span.startUnix));
+    const endUnix = Math.min(...spans.map((span) => span.endUnix));
+    const isForeign = ([key, { ledgerClosedAtUnix: at }]: [string, SettledChannelEvent]) =>
+      at > startUnix && at <= endUnix && !emitted.has(key);
+    const foreign = [...known].find(isForeign);
+    if (foreign) {
+      throw new DataDirError(
+        `${this.dataDir} holds settlements that ${[...scans.keys()].join(" and ")} did not make, such as ` +
+          `the one in transaction ${foreign[1].txHash}. Name their channels contract as well, or use ` +
+          "another data directory",
+      );
+    }
+    const pages = [...scans].map(([contractId, page]): [string, EventPage] => {
+      // Only for the contract that the old cursor was for does its history go back further.
+      const isSame = page.events.some((event) => known.has(eventKey(event)));
+      const start = page.historyStartUnix!;
+      const isSeamless = isSame && legacy.history_start_unix !== null && start <= legacy.indexed_through_unix;
+      return [
+        contractId,
+        { ...page, historyStartUnix: isSeamless ? Math.min(start, legacy.history_start_unix!) : start },
+      ];
+    });
+    return this.#commit(new Map(pages));
+  }
+
+  #commit(pages: ReadonlyMap<string, EventPage>): number {
     const before = this.eventCount;
-    for (const [id, events] of mergeByEpoch(this.#events, page.events, eventKey, (e) => e.ledgerClosedAtUnix)) {
+    const added = [...pages.values()].flatMap((page) => page.events);
+    for (const [id, events] of mergeByEpoch(this.#events, added, eventKey, (e) => e.ledgerClosedAtUnix)) {
       this.#write("events", id, [...events.values()].map(settledEventToJson));
       this.#events.set(id, events);
     }
-    const next: IndexerCursor = {
-      cursor: page.cursor,
-      indexed_through_unix: page.indexedThroughUnix ?? this.#cursor.indexed_through_unix,
-      history_start_unix: page.historyStartUnix ?? this.#cursor.history_start_unix,
-    };
-    writeJson(join(this.dataDir, "cursor.json"), next);
-    this.#cursor = next;
+    const cursors = new Map(this.#cursors);
+    for (const [contractId, page] of pages) {
+      const last = this.contractCursor(contractId);
+      cursors.set(contractId, {
+        cursor: page.cursor,
+        indexed_through_unix: page.indexedThroughUnix ?? last.indexed_through_unix,
+        history_start_unix: page.historyStartUnix ?? last.history_start_unix,
+      });
+    }
+    writeJson(join(this.dataDir, "cursor.json"), {
+      network_passphrase: this.networkPassphrase,
+      cursors: Object.fromEntries(cursors),
+    });
+    this.#cursors = cursors;
+    this.#legacyCursor = null;
     return this.eventCount - before;
   }
 
+  /** Skips samples of finalized epochs, or the stored ones would no longer match the audit's hash. */
   addQualitySamples(samples: readonly SellerQualitySample[]): void {
-    for (const [id, merged] of mergeByEpoch(this.#samples, samples, sampleKey, (s) => s.timestampUnix)) {
+    const open = samples.filter((s) => this.#epochs.get(epochAt(s.timestampUnix).id)?.status !== "finalized");
+    for (const [id, merged] of mergeByEpoch(this.#samples, open, sampleKey, (s) => s.timestampUnix)) {
       this.#write("quality", id, [...merged.values()].map(qualitySampleToJson));
       this.#samples.set(id, merged);
     }
@@ -169,6 +287,27 @@ export class PointsStore {
 
   // --- Files -----------------------------------------------------------------
 
+  #loadCursors(): void {
+    const path = join(this.dataDir, "cursor.json");
+    if (!existsSync(path)) return;
+    try {
+      const file = readRecord(readJson(path), "cursor.json");
+      if (file.cursors === undefined) {
+        this.#legacyCursor = readCursor(file);
+        return;
+      }
+      const network = readString(file.network_passphrase, "network_passphrase");
+      if (network !== this.networkPassphrase) {
+        throw new DataDirError(`It is for the network "${network}", not "${this.networkPassphrase}"`);
+      }
+      const cursors = Object.entries(readRecord(file.cursors, "cursors"));
+      this.#cursors = new Map(cursors.map(([contractId, cursor]) => [contractId, readCursor(cursor)]));
+    } catch (err) {
+      const message = `Cannot use ${path}: ${err instanceof Error ? err.message : String(err)}`;
+      throw err instanceof DataDirError ? new DataDirError(message) : new Error(message);
+    }
+  }
+
   #load(directory: Directory, accept: (epochId: string, value: unknown) => void): void {
     for (const name of readdirSync(join(this.dataDir, directory))) {
       // Anything else is what a crash left behind.
@@ -206,6 +345,16 @@ function mergeByEpoch<T>(
     changed.set(id, merged.set(key, item));
   }
   return changed;
+}
+
+function readCursor(value: unknown): IndexerCursor {
+  const raw = readRecord(value, "cursor");
+  const { cursor, history_start_unix: start } = raw;
+  return {
+    cursor: cursor === null ? null : readString(cursor, "cursor"),
+    indexed_through_unix: readInteger(raw.indexed_through_unix, "indexed_through_unix"),
+    history_start_unix: start === null ? null : readInteger(start, "history_start_unix"),
+  };
 }
 
 function readJson(path: string): unknown {

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
-import { StrKey, rpc } from "@stellar/stellar-sdk";
+import { type TestContext, test } from "node:test";
+import { Networks, StrKey, rpc } from "@stellar/stellar-sdk";
 import {
+  DataDirError,
   type EventPage,
   type EventSource,
   HttpDirectoryTelemetrySource,
@@ -17,15 +18,19 @@ import {
   SorobanEventSource,
   decodeChannelSettled,
   epochAt,
+  summarizeQuality,
 } from "../src/index.js";
 import {
   AUDIT_OPTIONS,
   CHANNELS,
+  DEPOSITS,
   EPOCH,
   type MockRpc,
   NOON,
+  TREASURY,
   buyers,
   channel,
+  contract,
   hash,
   sample,
   serve,
@@ -170,12 +175,12 @@ test("the same event is counted once, however often it comes", async (t) => {
     indexedThroughUnix: NOON,
     historyStartUnix: 0,
   });
-  assert.equal(store.commitPage(page([...EVENTS, ...EVENTS], "1")), 10);
-  assert.equal(store.commitPage(page(EVENTS, "2")), 0);
+  assert.equal(store.commitPage("memory", page([...EVENTS, ...EVENTS], "1")), 10);
+  assert.equal(store.commitPage("memory", page(EVENTS, "2")), 0);
   assert.equal(store.eventCount, 10);
   // Two channels settled in one transaction are two events.
   const sibling = { ...EVENTS[0]!, channelIdHex: hash("another channel") };
-  assert.equal(store.commitPage(page([sibling], "3")), 1);
+  assert.equal(store.commitPage("memory", page([sibling], "3")), 1);
 });
 
 test("a restart goes on where the last run stopped", async (t) => {
@@ -186,6 +191,7 @@ test("a restart goes on where the last run stopped", async (t) => {
   source.events.push(channel(wallet("late"), SELLER));
   const asked: (string | null)[] = [];
   const spy: EventSource = {
+    contractId: source.contractId,
     fetchEvents: (cursor) => {
       asked.push(cursor);
       return source.fetchEvents(cursor);
@@ -218,12 +224,157 @@ test("events that could not be written are not taken for written", async (t) => 
   // A directory in the place of the temporary file makes the write fail.
   const obstacle = join(dir, "events", "2026-W52.json.tmp");
   mkdirSync(obstacle);
-  assert.throws(() => store.commitPage(page));
+  assert.throws(() => store.commitPage("memory", page));
   assert.equal(store.eventCount, 0);
   assert.equal(store.cursor.cursor, null);
   rmdirSync(obstacle);
-  assert.equal(store.commitPage(page), 10);
+  assert.equal(store.commitPage("memory", page), 10);
   assert.equal(new PointsStore(dir).eventCount, 10);
+});
+
+// --- Networks and contracts -------------------------------------------------------
+
+const OLD_CHANNELS = contract("starcast-channels v2.0");
+
+test("a data directory stays with its network and its contracts", async (t) => {
+  const dir = tempDir(t);
+  const from = (contractId: string) => new MemoryEventSource([...EVENTS], { contractId });
+  await new Indexer(new PointsStore(dir, Networks.TESTNET), from(OLD_CHANNELS)).syncEvents();
+  const saved = JSON.parse(readFileSync(join(dir, "cursor.json"), "utf8"));
+  assert.equal(saved.network_passphrase, Networks.TESTNET);
+  assert.deepEqual(Object.keys(saved.cursors), [OLD_CHANNELS]);
+
+  assert.throws(() => new PointsStore(dir, Networks.PUBLIC), (err: Error) => {
+    assert.ok(err instanceof DataDirError);
+    return /Test SDF Network.*not "Public Global/.test(err.message);
+  });
+  // Without the old one, its settlements of the running epoch would only be half there.
+  assert.throws(() => new Indexer(new PointsStore(dir), from(CHANNELS)), new RegExp(`DataDirError.*${OLD_CHANNELS}`));
+  assert.throws(() => new Indexer(new PointsStore(dir), [from(OLD_CHANNELS), from(OLD_CHANNELS)]), /twice/);
+  assert.throws(() => new Indexer(new PointsStore(dir), []), /channels contract/);
+  assert.doesNotThrow(() => new Indexer(new PointsStore(dir), [from(OLD_CHANNELS), from(CHANNELS)]));
+});
+
+test("a new contract is read from its beginning, next to the old one", async (t) => {
+  const dir = tempDir(t);
+  const at = (from: number, count: number, who: string) =>
+    Array.from({ length: count }, (_, n) => channel(wallet(`${who} ${n}`), SELLER, { ledger: from + n }));
+  const mock = mockRpc({ latestLedger: 140_000, others: { [OLD_CHANNELS]: at(110_000, 3, "early") } });
+  const rpcUrl = await serveRpc(t, mock);
+  const source = (channelsContractId: string, startLedger: number) =>
+    new SorobanEventSource({ rpcUrl, channelsContractId, startLedger });
+  const old = source(OLD_CHANNELS, 101_000);
+  await new Indexer(new PointsStore(dir), old).syncEvents();
+
+  // Before the switch the new contract had settled four channels already, and then both go on.
+  mock.latestLedger = 145_000;
+  mock.events = [...at(130_000, 4, "new"), ...at(141_000, 1, "newest")];
+  mock.others![OLD_CHANNELS]!.push(...at(142_000, 2, "late"));
+  const store = new PointsStore(dir);
+  assert.equal(await new Indexer(store, [old, source(CHANNELS, 125_000)]).syncEvents(), 7);
+  assert.equal(store.eventCount, 10);
+  assert.equal(store.cursor.history_start_unix, 0);
+  assert.notEqual(store.contractCursor(CHANNELS).cursor, null);
+
+  // After a restart each goes on from its own place.
+  mock.calls.length = 0;
+  const restarted = new PointsStore(dir);
+  assert.equal(await new Indexer(restarted, [old, source(CHANNELS, 125_000)]).syncEvents(), 0);
+  assert.deepEqual(
+    mock.calls.map(({ params }) => [params.filters[0].contractIds[0], params.pagination.cursor]),
+    [OLD_CHANNELS, CHANNELS].map((id) => [id, store.contractCursor(id).cursor]),
+  );
+});
+
+test("the index is only as far, and as complete, as that of the contract furthest behind", async (t) => {
+  const store = new PointsStore(tempDir(t));
+  const first = new MemoryEventSource([], { contractId: OLD_CHANNELS, indexedThroughUnix: NOON + 50 });
+  const second = new MemoryEventSource([...EVENTS], {
+    ...{ contractId: CHANNELS, indexedThroughUnix: NOON, historyStartUnix: NOON - 100 },
+  });
+  let isUp = false;
+  const flaky: EventSource = {
+    contractId: OLD_CHANNELS,
+    fetchEvents: (cursor) => (isUp ? first.fetchEvents(cursor) : Promise.reject(new Error("no answer"))),
+  };
+  const indexer = new Indexer(store, [flaky, second]);
+  await assert.rejects(indexer.syncEvents(), /no answer/);
+  // The other one was read all the same.
+  assert.equal(store.eventCount, 10);
+  assert.deepEqual(store.cursor, { cursor: null, indexed_through_unix: 0, history_start_unix: null });
+  isUp = true;
+  await indexer.syncEvents();
+  assert.deepEqual(store.cursor, { cursor: "10", indexed_through_unix: NOON, history_start_unix: NOON - 100 });
+});
+
+/** As the version before contracts were written down left it: six events, and a cursor for one contract. */
+async function legacyDir(t: TestContext, cursor: object = {}): Promise<string> {
+  const dir = tempDir(t);
+  await new Indexer(new PointsStore(dir), new MemoryEventSource(EVENTS.slice(0, 6))).syncEvents();
+  const old = { cursor: "6", indexed_through_unix: NOON + 60, history_start_unix: 0, ...cursor };
+  writeFileSync(join(dir, "cursor.json"), JSON.stringify(old));
+  return dir;
+}
+
+test("an old cursor.json is replaced if the events are those of the contract", async (t) => {
+  const dir = await legacyDir(t);
+  // The RPC only goes back to a moment before the events, but the old index went back all the way.
+  const source = new MemoryEventSource([...EVENTS], {
+    ...{ contractId: CHANNELS, pageSize: 4, indexedThroughUnix: NOON + 90, historyStartUnix: NOON - 100 },
+  });
+  const store = new PointsStore(dir);
+  assert.equal(await new Indexer(store, source).syncEvents(), 4);
+  assert.deepEqual(store.cursor, { cursor: "10", indexed_through_unix: NOON + 90, history_start_unix: 0 });
+  assert.deepEqual(new PointsStore(dir).contractCursor(CHANNELS), store.cursor);
+  assert.throws(() => new PointsStore(dir, Networks.PUBLIC), DataDirError);
+});
+
+test("an old cursor.json does not vouch for what a contract did before the RPC's memory", async (t) => {
+  const seen = { contractId: CHANNELS, indexedThroughUnix: NOON + 90 };
+  // Nothing was read between the old index and what the RPC remembers.
+  const gap = new PointsStore(await legacyDir(t, { indexed_through_unix: NOON - 200 }));
+  await new Indexer(gap, new MemoryEventSource([...EVENTS], { ...seen, historyStartUnix: NOON - 100 })).syncEvents();
+  assert.equal(gap.cursor.history_start_unix, NOON - 100);
+  // The events are too old to tell whose they are.
+  const unknown = new PointsStore(await legacyDir(t));
+  await new Indexer(unknown, new MemoryEventSource([], { ...seen, historyStartUnix: NOON + 10 })).syncEvents();
+  assert.equal(unknown.cursor.history_start_unix, NOON + 10);
+});
+
+test("an old data directory of another contract is refused, and left as it was", async (t) => {
+  const dir = await legacyDir(t);
+  const before = readFileSync(join(dir, "cursor.json"), "utf8");
+  const events = EVENTS.slice(6);
+  const other = new MemoryEventSource(events, { contractId: CHANNELS, indexedThroughUnix: NOON + 90 });
+  const { engine } = engineFor({ store: new PointsStore(dir), events: other });
+  // The engine goes on after other errors, but not after this one.
+  await assert.rejects(engine.tick(), (err) => err instanceof DataDirError && /did not make/.test(err.message));
+  assert.equal(readFileSync(join(dir, "cursor.json"), "utf8"), before);
+  assert.equal(new PointsStore(dir).eventCount, 6);
+
+  // An RPC that is behind the old index has not seen those events yet, which proves nothing.
+  const behind = new MemoryEventSource([], { contractId: CHANNELS, indexedThroughUnix: NOON - 1 });
+  await new Indexer(new PointsStore(await legacyDir(t)), behind).syncEvents();
+
+  // Together with the contract that they came from, nothing is missing.
+  const old = new MemoryEventSource(EVENTS.slice(0, 6), { contractId: OLD_CHANNELS, indexedThroughUnix: NOON + 90 });
+  const store = new PointsStore(dir);
+  assert.equal(await new Indexer(store, [old, other]).syncEvents(), 4);
+  assert.equal(store.eventCount, 10);
+});
+
+test("several deposits contracts pay the same people without linking them", async (t) => {
+  const [oldDeposits, newDeposits] = [contract("deposits v2.0"), DEPOSITS];
+  const payouts = [oldDeposits, newDeposits].flatMap((from) => [SELLER, ...buyers(10)].map((to) => transfer(from, to)));
+  const points = async (depositsContracts: string[]) => {
+    const store = new PointsStore(tempDir(t));
+    const transfers = new MemoryTransferGraphSource(payouts);
+    await engineFor({ store, transfers, audit: { ...AUDIT_OPTIONS, depositsContracts } }).engine.tick();
+    const { report } = store.audit("2026-W52")!;
+    return [store.epoch("2026-W52")!.summary.seller_points, report.excluded_pairs.length, report.rules.protocol_addresses];
+  };
+  assert.deepEqual(await points([oldDeposits, newDeposits]), [100_000, 0, [oldDeposits, newDeposits, TREASURY].sort()]);
+  assert.deepEqual((await points([newDeposits])).slice(0, 2), [0, 10]);
 });
 
 test("files are private, whole, and refused when damaged", async (t) => {
@@ -245,38 +396,202 @@ test("files are private, whole, and refused when damaged", async (t) => {
 
 // --- Directory -------------------------------------------------------------------
 
-test("reads what the directory measured", async (t) => {
-  const key = (name: string) => Buffer.from(StrKey.decodeEd25519PublicKey(wallet(name))).toString("hex");
-  const listed = (name: string, extra: object = {}, tier = "community") => ({
-    seller_id: key(name),
-    offering: { service_id: "qwen3", verification_tier: tier },
-    quality_score: 0.97,
-    last_probe_at_unix: NOON,
-    ...extra,
-  });
+const sellerId = (name: string) => Buffer.from(StrKey.decodeEd25519PublicKey(wallet(name))).toString("hex");
+
+/** An entry of `GET /v1/telemetry/quality`, of a seller that passes everything unless told otherwise. */
+const telemetryOf = (name: string, extra: object = {}) => ({
+  seller_id: sellerId(name),
+  seller_address: wallet(name),
+  service_id: "qwen3",
+  verification_tier: "community",
+  status: "listed",
+  quality_score: 1,
+  probes_total: 20,
+  probes_passed: 20,
+  pass_rate: 1,
+  uptime_ratio: 1,
+  fingerprint_failed: false,
+  last_failure: null,
+  last_probe_at_unix: NOON,
+  ...extra,
+});
+
+/** An entry of `GET /v1/offerings`. */
+const listed = (name: string, extra: object = {}, tier = "community") => ({
+  seller_id: sellerId(name),
+  offering: { service_id: "qwen3", verification_tier: tier },
+  quality_score: 0.97,
+  last_probe_at_unix: NOON,
+  ...extra,
+});
+
+const SUSPENDED = {
+  ...{ status: "suspended", quality_score: 0.3, probes_passed: 6, pass_rate: 0.3, uptime_ratio: 0.3 },
+  last_failure: "unreachable",
+};
+
+test("reads what the directory measured of sellers of every status", async (t) => {
   const requests: (string | undefined)[] = [];
   const url = await serve(t, (request) => {
     requests.push(request.url, request.headers["user-agent"]);
-    return {
-      body: {
-        generated_at_unix: NOON,
-        offerings: [
-          listed("plain"),
-          listed("tee", {}, "tee_e2ee"),
-          listed("detailed", { pass_rate: 0.9, uptime_ratio: 0.5, fingerprint_failed: true }),
-          listed("never probed", { quality_score: null, last_probe_at_unix: null }),
-        ],
-      },
-    };
+    const offerings = [
+      telemetryOf("good"),
+      telemetryOf("gone", SUSPENDED),
+      telemetryOf("new", { status: "pending", probes_total: 1, probes_passed: 0, pass_rate: 0, quality_score: 0 }),
+      telemetryOf("fake", { verification_tier: "tee_e2ee", probes_passed: 19, pass_rate: 0.95, fingerprint_failed: true }),
+    ];
+    return { body: { generated_at_unix: NOON, probing: true, offerings } };
   });
+  const measured = { probesTotal: 20, probesPassed: 20, uptimeRatio: 1 };
+  assert.deepEqual(await new HttpDirectoryTelemetrySource(url).fetchSamples(), [
+    sample(wallet("good"), measured),
+    sample(wallet("gone"), {
+      ...measured,
+      ...{ status: "suspended", probesPassed: 6, passRate: 0.3, qualityScore: 0.3, uptimeRatio: 0.3 },
+    }),
+    sample(wallet("new"), { ...measured, status: "pending", probesTotal: 1, probesPassed: 0, passRate: 0, qualityScore: 0 }),
+    sample(wallet("fake"), {
+      ...measured,
+      ...{ verificationTier: "tee_e2ee", probesPassed: 19, passRate: 0.95, fingerprintFailed: true },
+    }),
+  ]);
+  assert.deepEqual(requests, ["/v1/telemetry/quality", "starcast-points/1.0"]);
+});
+
+test("telemetry that is not what was agreed on is refused as a whole", async (t) => {
+  for (const [bad, message] of [
+    [{ seller_address: wallet("somebody else") }, /seller_address/],
+    [{ status: "banned" }, /status/],
+    [{ probes_total: -1 }, /probes_total/],
+    [{ probes_passed: 21 }, /probes_passed/],
+    [{ pass_rate: 1.01 }, /pass_rate/],
+    [{ fingerprint_failed: "no" }, /fingerprint_failed/],
+    [{ seller_id: "ab" }, /seller_id/],
+  ] as const) {
+    const url = await serve(t, () => ({ body: { offerings: [telemetryOf("good"), telemetryOf("bad", bad)] } }));
+    await assert.rejects(new HttpDirectoryTelemetrySource(url).fetchSamples(), message);
+  }
+});
+
+test("a seller that was not probed yet does not keep the others from being read", async (t) => {
+  const unprobed = { status: "pending", probes_total: 0, probes_passed: 0, last_probe_at_unix: null };
+  const nothing = { quality_score: null, pass_rate: null, uptime_ratio: null };
+  const offerings = [telemetryOf("new", { ...unprobed, ...nothing }), telemetryOf("good")];
+  const url = await serve(t, () => ({ body: { offerings } }));
   const samples = await new HttpDirectoryTelemetrySource(url).fetchSamples();
+  assert.deepEqual(samples.map(({ seller }) => seller), [wallet("good")]);
+});
+
+test("falls back to the list for buyers only where there is no telemetry", async (t) => {
+  const directory = async (status: number) => {
+    const requests: string[] = [];
+    const url = await serve(t, (request) => {
+      requests.push(request.url!);
+      if (request.url === "/v1/telemetry/quality") return { status };
+      const offerings = [
+        listed("plain"),
+        listed("tee", {}, "tee_e2ee"),
+        listed("detailed", { pass_rate: 0.9, uptime_ratio: 0.5, fingerprint_failed: true }),
+        listed("never probed", { quality_score: null, last_probe_at_unix: null }),
+      ];
+      return { body: { generated_at_unix: NOON, offerings } };
+    });
+    return { requests, source: new HttpDirectoryTelemetrySource(url) };
+  };
+  const old = await directory(404);
   const measured = { qualityScore: 0.97, passRate: 0.97 };
-  assert.deepEqual(samples, [
+  assert.deepEqual(await old.source.fetchSamples(), [
     sample(wallet("plain"), measured),
     sample(wallet("tee"), { ...measured, verificationTier: "tee_e2ee" }),
     sample(wallet("detailed"), { ...measured, passRate: 0.9, uptimeRatio: 0.5, fingerprintFailed: true }),
   ]);
-  assert.deepEqual(requests, ["/v1/offerings?limit=1000", "starcast-points/1.0"]);
+  assert.deepEqual(old.requests, ["/v1/telemetry/quality", "/v1/offerings?limit=1000"]);
+
+  // The list leaves out who fails, so trouble with the telemetry is no reason to believe it.
+  for (const status of [500, 503, 403, 429]) {
+    const broken = await directory(status);
+    await assert.rejects(broken.source.fetchSamples(), new RegExp(`HTTP ${status}`));
+    assert.deepEqual(broken.requests, ["/v1/telemetry/quality"]);
+  }
+});
+
+test("a seller that fails, and one with the wrong model, forfeit the epoch while suspended", async (t) => {
+  const url = await serve(t, () => ({
+    body: {
+      offerings: [
+        telemetryOf("seller"),
+        telemetryOf("failing", SUSPENDED),
+        telemetryOf("fake", { status: "suspended", probes_passed: 19, pass_rate: 0.95, fingerprint_failed: true }),
+      ],
+    },
+  }));
+  const store = new PointsStore(tempDir(t));
+  const names = ["seller", "failing", "fake"];
+  const events = new MemoryEventSource(names.flatMap((name) => buyers(10).map((buyer) => channel(buyer, wallet(name)))));
+  await engineFor({ store, events, telemetry: new HttpDirectoryTelemetrySource(url) }).engine.tick();
+  const score = (name: string) => store.epoch("2026-W52")!.sellers.find(({ address }) => address === wallet(name))!;
+  assert.equal(score("seller").forfeited, false);
+  // 0.8 + 0.4 x 1.0 x 1.0, as the directory measured the uptime too.
+  assert.equal(score("seller").points, 120_000);
+  for (const [name, reason] of [["failing", "quality_below_minimum"], ["fake", "fingerprint_failed"]] as const) {
+    assert.deepEqual(score(name).forfeit_reasons, [reason]);
+    assert.equal(score(name).points, 0);
+    assert.equal(score(name).quality_multiplier_ppm, 0);
+  }
+});
+
+test("a seller that drops off the list for buyers counts as failing from then on", async (t) => {
+  const directory = { now: NOON, offerings: [listed("seller"), listed("other")] as object[] };
+  const url = await serve(t, (request) =>
+    request.url === "/v1/telemetry/quality"
+      ? { status: 404 }
+      : { body: { generated_at_unix: directory.now, offerings: directory.offerings } },
+  );
+  const dir = tempDir(t);
+  const collect = async () => {
+    // A new store each time, as this must not depend on what is in memory.
+    const store = new PointsStore(dir);
+    await new Indexer(store, new MemoryEventSource(), new HttpDirectoryTelemetrySource(url)).collectTelemetry();
+    return store.qualitySamples("2026-W52").filter(({ seller }) => seller === SELLER);
+  };
+  assert.equal((await collect()).length, 1);
+
+  // Nobody at all says that the directory is in trouble, and not its sellers.
+  directory.offerings = [];
+  assert.equal((await collect()).length, 1);
+  // Listed again, but not probed yet, is not gone either.
+  directory.offerings = [listed("other"), listed("seller", { quality_score: null, last_probe_at_unix: null })];
+  assert.equal((await collect()).length, 1);
+
+  directory.offerings = [listed("other")];
+  for (let polls = 0; polls < 12; polls++, directory.now += 300) await collect();
+  const samples = await collect();
+  // An hour of polls is as much as two or three failed probes.
+  assert.equal(samples.length, 1 + 3);
+  assert.deepEqual(samples.at(-1), {
+    ...sample(SELLER, { timestampUnix: directory.now, status: "missing", passRate: 0, qualityScore: 0 }),
+    serviceId: null,
+  });
+  assert.equal(summarizeQuality(samples).get(SELLER)!.passRatePpm, 242_500);
+
+  // In the next epoch it has not been measured yet, so there is nothing that it could be missing from.
+  directory.now = EPOCH.endUnix + 10;
+  await collect();
+  assert.equal(new PointsStore(dir).qualitySamples("2026-W53").length, 0);
+});
+
+test("quality samples from before the counts were kept can still be read", async (t) => {
+  const dir = tempDir(t);
+  new PointsStore(dir);
+  const { serviceId: _, status: __, probesTotal: ___, probesPassed: ____, ...old } = sample(SELLER);
+  const stored = {
+    ...{ seller: old.seller, timestamp_unix: old.timestampUnix, quality_score: 1, pass_rate: 1, uptime_ratio: null },
+    ...{ fingerprint_failed: false, verification_tier: "community" },
+  };
+  writeFileSync(join(dir, "quality", "2026-W52.json"), JSON.stringify([stored]));
+  assert.deepEqual(new PointsStore(dir).qualitySamples("2026-W52"), [
+    { ...old, serviceId: null, status: null, probesTotal: null, probesPassed: null },
+  ]);
 });
 
 test("a measurement counts once, in the epoch it was made in, and survives a restart", async (t) => {
@@ -378,10 +693,11 @@ test("an epoch is not finalized while its transfers cannot be read", async (t) =
   const { engine, clock, events, logs } = engineFor({
     store,
     transfers: {
+      getNetworkHealth: () => new MemoryTransferGraphSource().getNetworkHealth(),
       async getRecentUsdcTransfers() {
         calls += 1;
         if (!isUp) throw new Error("Horizon is down");
-        return { transfers: [], unreadable: [] };
+        return { transfers: [], unreadable: [], tooBusy: [] };
       },
     },
   });

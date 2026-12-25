@@ -12,7 +12,9 @@ import {
   NOTICE,
   PointsEngine,
   PointsServer,
+  type PointsServerOptions,
   PointsStore,
+  type SyncStatus,
   canonicalHashHex,
   epochAt,
 } from "../src/index.js";
@@ -21,8 +23,10 @@ import {
   CHANNELS,
   DEPOSITS,
   EPOCH,
+  USD,
   buyers,
   channel,
+  contract,
   serve,
   serveRpc,
   tempDir,
@@ -34,7 +38,7 @@ const [HONEST, WASHER, MALLORY] = [wallet("honest seller"), wallet("wash seller"
 const NEXT_WEEK = EPOCH.endUnix + 4_000;
 
 /** One finalized week with an honest and a wash-trading seller, and one channel in the week after. */
-async function startServer(t: TestContext) {
+async function startServer(t: TestContext, options: PointsServerOptions = {}) {
   const events = new MemoryEventSource(
     [
       ...buyers(10).map((buyer) => channel(buyer, HONEST)),
@@ -48,11 +52,11 @@ async function startServer(t: TestContext) {
   await new PointsEngine({
     store,
     events,
-    transfers: new MemoryTransferGraphSource([transfer(WASHER, MALLORY)]),
+    transfers: new MemoryTransferGraphSource([transfer(WASHER, MALLORY, { amountStroops: 40n * USD })]),
     audit: AUDIT_OPTIONS,
     now: () => NEXT_WEEK,
   }).tick();
-  const server = new PointsServer(store);
+  const server = new PointsServer(store, { now: () => NEXT_WEEK, ...options });
   const url = await server.listen(0);
   t.after(() => server.close());
   const get = async (path: string, init: RequestInit = {}) => {
@@ -66,11 +70,76 @@ test("GET /v1/health", async (t) => {
   const { get } = await startServer(t);
   assert.deepEqual((await get("/v1/health")).body, {
     ok: true,
+    stale: false,
+    last_sync_error: null,
     indexer_cursor: "13",
     indexed_through_unix: NEXT_WEEK,
     indexed_events: 13,
     finalized_epochs: 1,
+    blocked_epochs: [],
   });
+});
+
+test("the service says when its index is old", async (t) => {
+  const clock = { now: NEXT_WEEK };
+  const sync: SyncStatus = { hasTried: true, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] };
+  const { get } = await startServer(t, { now: () => clock.now, status: () => sync, maxStaleSec: 300 });
+  const health = async () => {
+    const { status, body } = await get("/v1/health");
+    // Still an answer, with all that there is to know.
+    assert.equal(status, 200);
+    assert.equal(body.indexed_through_unix, NEXT_WEEK);
+    return [body.ok, body.stale, body.last_sync_error];
+  };
+  assert.deepEqual(await health(), [true, false, null]);
+  clock.now += 300;
+  assert.deepEqual(await health(), [true, false, null]);
+  clock.now += 1;
+  assert.deepEqual(await health(), [false, true, null]);
+
+  // One failed try is no news, but a few in a row are, however new the index still is.
+  clock.now = NEXT_WEEK;
+  sync.lastSyncError = "Request to https://rpc.example.com/v1/secret-key?x=1 failed";
+  sync.consecutiveSyncErrors = 1;
+  const shown = "Request to <url> failed";
+  assert.deepEqual(await health(), [true, false, shown]);
+  sync.consecutiveSyncErrors = 3;
+  assert.deepEqual(await health(), [false, true, shown]);
+});
+
+test("a service that has just started gets time to catch up, but not forever", async (t) => {
+  const clock = { now: NEXT_WEEK + 86_400 };
+  const sync: SyncStatus = { hasTried: false, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] };
+  const { get } = await startServer(t, { now: () => clock.now, status: () => sync });
+  const isOk = async () => (await get("/v1/health")).body.ok;
+  assert.equal(await isOk(), true);
+  clock.now += 601;
+  assert.equal(await isOk(), false);
+  clock.now -= 601;
+  sync.hasTried = true;
+  assert.equal(await isOk(), false);
+});
+
+test("the engine counts how often the events could not be read", async (t) => {
+  let isUp = false;
+  const events = new MemoryEventSource();
+  const engine = new PointsEngine({
+    store: new PointsStore(tempDir(t)),
+    events: {
+      contractId: CHANNELS,
+      fetchEvents: (cursor) => (isUp ? events.fetchEvents(cursor) : Promise.reject(new Error("no answer"))),
+    },
+    transfers: new MemoryTransferGraphSource(),
+    audit: AUDIT_OPTIONS,
+    now: () => NEXT_WEEK,
+  });
+  assert.deepEqual(engine.status, { hasTried: false, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] });
+  await engine.tick();
+  await engine.tick();
+  assert.deepEqual(engine.status, { hasTried: true, lastSyncError: "no answer", consecutiveSyncErrors: 2, failedAudits: [] });
+  isUp = true;
+  await engine.tick();
+  assert.deepEqual(engine.status, { hasTried: true, lastSyncError: null, consecutiveSyncErrors: 0, failedAudits: [] });
 });
 
 test("GET /v1/epochs lists finished and running epochs, newest first", async (t) => {
@@ -95,6 +164,7 @@ test("GET /v1/epochs/:epochId/leaderboard ranks accounts with points", async (t)
   const sellers = (await get("/v1/epochs/2026-W52/leaderboard?role=seller")).body;
   assert.equal(sellers.notice, NOTICE);
   assert.equal(sellers.status, "finalized");
+  assert.equal(sellers.history_complete, true);
   assert.match(sellers.audit_hash, /^[0-9a-f]{64}$/);
   assert.equal(sellers.total, 1);
   assert.deepEqual(
@@ -128,6 +198,7 @@ test("GET /v1/accounts/:address/points", async (t) => {
   // One buyer: 10_000 x 15% x 0.2.
   assert.deepEqual(honest.provisional, { seller_points: 300, buyer_points: 0 });
   assert.deepEqual(honest.epochs.map((epoch: any) => epoch.epoch_id), ["2026-W53", "2026-W52"]);
+  assert.deepEqual(honest.epochs.map((epoch: any) => epoch.history_complete), [true, true]);
   assert.deepEqual(honest.epochs[1].flags, [
     { role: "seller", reason: "micro_channel_spam", effect: "excluded", counterparty: MALLORY, channels: 1 },
   ]);
@@ -219,20 +290,24 @@ function runCli(t: TestContext, args: string[]) {
 test("starcast-points indexes, audits and serves, and stops on SIGTERM", async (t) => {
   const now = Math.floor(Date.now() / 1_000);
   const seller = wallet("seller");
-  const [exchange, alice] = [wallet("exchange"), wallet("alice")];
+  const [exchange, alice, bob] = [wallet("exchange"), wallet("alice"), wallet("bob")];
+  const [oldChannels, oldDeposits] = [contract("starcast-channels v2.0"), contract("starcast-deposits v2.0")];
   const rpcUrl = await serveRpc(t, {
     oldestLedger: 1,
     latestLedger: 9_000,
     latestCloseUnix: now,
     events: [channel(alice, seller, { ledger: 5_000, ledgerClosedAtUnix: now })],
+    others: { [oldChannels]: [channel(bob, seller, { ledger: 4_000, ledgerClosedAtUnix: now })] },
     calls: [],
   });
   const usdc = { asset_code: "USDC", asset_issuer: wallet("issuer"), amount: "5.0000000" };
   const horizonUrl = await serve(t, (request) => {
     const account = request.url!.split("/")[2]!;
-    const paid = { from: exchange, to: account, ...usdc, type: "payment" };
-    const record = { ...paid, created_at: new Date(now * 1_000).toISOString(), transaction_hash: "ab", paging_token: "1" };
-    return { body: { _embedded: { records: [record] } } };
+    const records = [exchange, oldDeposits].map((from, i) => ({
+      ...{ from, to: account, ...usdc, type: "payment", transaction_hash: "ab", id: String(i), paging_token: String(i) },
+      created_at: new Date(now * 1_000).toISOString(),
+    }));
+    return { body: { _embedded: { records } } };
   });
   const directoryUrl = await serve(t, () => ({ body: { offerings: [] } }));
   const dir = tempDir(t);
@@ -240,7 +315,8 @@ test("starcast-points indexes, audits and serves, and stops on SIGTERM", async (
   writeFileSync(allowlist, `# Exchanges\n\n${exchange}  # hot wallet\n`);
 
   const { child, output } = runCli(t, [
-    ...["--channels-contract", CHANNELS, "--deposits-contract", DEPOSITS, "--port", "0"],
+    ...["--channels-contract", oldChannels, "--start-ledger", "3000", "--deposits-contract", oldDeposits],
+    ...["--channels-contract", CHANNELS, "--start-ledger", "4500", "--deposits-contract", DEPOSITS, "--port", "0"],
     ...["--rpc-url", rpcUrl, "--horizon-url", horizonUrl, "--directory-url", directoryUrl],
     ...["--usdc-asset", `USDC:${wallet("issuer")}`, "--exchange-allowlist", allowlist],
     ...["--data-dir", join(dir, "state"), "--poll-interval-sec", "1"],
@@ -258,17 +334,53 @@ test("starcast-points indexes, audits and serves, and stops on SIGTERM", async (
     const response = await fetch(`${url}/v1/epochs/${epochAt(now).id}/leaderboard?role=buyer`);
     return response.ok && ((await response.json()) as any);
   });
-  // The exchange paid both sides, and is on the allowlist.
-  assert.deepEqual(board.entries.map((entry: any) => [entry.address, entry.points]), [[alice, 10_000]]);
+  // The exchange and the old deposits contract paid both sides, and both are known.
+  assert.deepEqual(
+    board.entries.map((entry: any) => [entry.address, entry.points]),
+    [alice, bob].sort().map((address) => [address, 10_000]),
+  );
+  assert.equal(board.history_complete, true);
+  const health = (await (await fetch(`${url}/v1/health`)).json()) as any;
+  assert.deepEqual([health.ok, health.stale, health.last_sync_error], [true, false, null]);
 
   child.kill("SIGTERM");
   assert.deepEqual(await once(child, "exit"), [0, null]);
   assert.doesNotMatch(output.text, /failed/);
 });
 
+test("starcast-points does not start on the data of another network or contract", async (t) => {
+  const now = Math.floor(Date.now() / 1_000);
+  const rpcUrl = await serveRpc(t, { oldestLedger: 1, latestLedger: 9_000, latestCloseUnix: now, events: [], calls: [] });
+  const page = { events: [channel(wallet("alice"), HONEST, { ledgerClosedAtUnix: now - 1_000 })], cursor: "1", caughtUp: true };
+  const used = tempDir(t);
+  new PointsStore(used).commitPage(contract("other"), { ...page, indexedThroughUnix: now - 900, historyStartUnix: 0 });
+  const legacy = tempDir(t);
+  new PointsStore(legacy).commitPage("any", { ...page, indexedThroughUnix: now - 900, historyStartUnix: 0 });
+  const cursor = { cursor: "1", indexed_through_unix: now - 900, history_start_unix: 0 };
+  writeFileSync(join(legacy, "cursor.json"), JSON.stringify(cursor));
+
+  const contracts = ["--channels-contract", CHANNELS, "--deposits-contract", DEPOSITS];
+  const services = ["--rpc-url", rpcUrl, "--horizon-url", "http://127.0.0.1:1", "--port", "0"];
+  const mainnet = ["--network-passphrase", "Public Global Stellar Network ; September 2015"];
+  const runs = [
+    [["--data-dir", used], /holds settlements of the channels contract C/],
+    [["--data-dir", used, ...mainnet, "--usdc-asset", `USDC:${wallet("issuer")}`], /for the network "Test SDF Network/],
+    [["--data-dir", legacy], /did not make/],
+  ] as const;
+  await Promise.all(
+    runs.map(async ([args, message]) => {
+      const { child, output } = runCli(t, [...contracts, ...services, ...args]);
+      assert.deepEqual(await once(child, "close"), [1, null], output.text);
+      assert.match(output.text, message);
+    }),
+  );
+});
+
 test("starcast-points explains bad options", async (t) => {
   const contracts = ["--channels-contract", CHANNELS, "--deposits-contract", DEPOSITS];
-  for (const [args, message] of [
+  const mainnet = ["--network-passphrase", "Public Global Stellar Network ; September 2015"];
+  const urls = ["--rpc-url", "https://rpc.example.com", "--horizon-url", "https://horizon.example.com"];
+  const cases = [
     [[], /--channels-contract/],
     [["--channels-contract", CHANNELS], /--deposits-contract/],
     [[...contracts, "--port", "70000"], /--port/],
@@ -276,9 +388,18 @@ test("starcast-points explains bad options", async (t) => {
     [[...contracts, "--rpc-url", "http://example.com"], /https/],
     [[...contracts, "--usdc-asset", "USDC"], /--usdc-asset/],
     [[...contracts, "--exchange-allowlist", "/does/not/exist"], /does\/not\/exist/],
-  ] as const) {
-    const { child, output } = runCli(t, ["--data-dir", tempDir(t), ...args]);
-    assert.deepEqual(await once(child, "close"), [1, null], output.text);
-    assert.match(output.text, message);
-  }
+    [[...contracts, "--channels-contract", CHANNELS], /twice/],
+    [[...contracts, "--channels-contract", contract("other"), "--start-ledger", "5"], /one --start-ledger for each/],
+    [[...contracts, "--min-link-share-bps", "10001"], /--min-link-share-bps/],
+    // Testnet's defaults would be wrong there.
+    [[...contracts, ...mainnet], /--rpc-url is required/],
+    [[...contracts, ...mainnet, ...urls], /--usdc-asset is required/],
+  ] as const;
+  await Promise.all(
+    cases.map(async ([args, message]) => {
+      const { child, output } = runCli(t, ["--data-dir", tempDir(t), ...args]);
+      assert.deepEqual(await once(child, "close"), [1, null], output.text);
+      assert.match(output.text, message);
+    }),
+  );
 });
