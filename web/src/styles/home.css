@@ -100,6 +100,12 @@
   padding-top: 15px;
   border-top: 1px solid var(--line);
 }
+@media (min-width: 901px) {
+  /* Keep recent chats cleanly to the left of the diagonal Orbit FAQ label. */
+  .sc-recent-chats {
+    max-width: min(100%, calc(58.4vw - var(--start) - 108px));
+  }
+}
 .sc-recent-head {
   margin-bottom: 6px;
 }
@@ -220,12 +226,28 @@
     margin-top: 24px;
     width: fit-content;
   }
+  .sc-home:has(.sc-recent-chats) {
+    padding-top: clamp(14px, calc(6svh - 16px), 22px);
+  }
+  .sc-home:has(.sc-recent-chats) .sc-copy {
+    margin-bottom: 14px;
+  }
+  .sc-home:has(.sc-recent-chats) .sc-copy p {
+    margin-top: 8px;
+  }
   .sc-recent-chats {
-    margin-top: 18px;
-    padding-top: 12px;
+    margin-top: 12px;
+    padding-top: 10px;
+  }
+  .sc-recent-head {
+    margin-bottom: 4px;
   }
   .sc-recent-item {
-    min-height: 44px;
+    min-height: 38px;
+    padding: 4px 8px;
+  }
+  .sc-home:has(.sc-recent-chats) .sc-art-slot {
+    min-height: 185px;
   }
 }
 @media (max-width: 387px) {

@@ -3164,11 +3164,57 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
   await recent.getByRole("button", { name: "All chats" }).waitFor();
   await fits(page);
 
+  // Desktop: Recent chats must stay clear of every Orbit button and label at 1280x800 and 1024x768.
+  const checkRecentVsOrbit = async (p, { mustFitViewport = false } = {}) => {
+    const geometry = await p.evaluate(() => {
+      const recentBox = document.querySelector(".sc-recent-chats")?.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const overlaps = (a, b) =>
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      const collisions = [];
+      const clipped = [];
+      for (const point of document.querySelectorAll(".sc-orbit .sc-point")) {
+        const name = point.getAttribute("aria-label") || "";
+        for (const el of [point.querySelector(".sc-orb"), point.querySelector(".sc-orbit-label")]) {
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (recentBox && overlaps(recentBox, r)) {
+            collisions.push({
+              name,
+              el: el.className,
+              recentRight: Math.round(recentBox.right),
+              recentBottom: Math.round(recentBox.bottom),
+              elLeft: Math.round(r.left),
+              elTop: Math.round(r.top),
+            });
+          }
+          if (r.top < 0 || r.bottom > vh + 1 || r.left < -1 || r.right > vw + 1) {
+            clipped.push({
+              name,
+              el: el.className,
+              top: Math.round(r.top),
+              bottom: Math.round(r.bottom),
+              vh,
+            });
+          }
+        }
+      }
+      return { collisions, clipped };
+    });
+    assert.deepEqual(geometry.collisions, []);
+    if (mustFitViewport) assert.deepEqual(geometry.clipped, []);
+  };
+  await checkRecentVsOrbit(page);
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await checkRecentVsOrbit(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
   // Clicking a recent chat opens it directly.
   await recent.getByRole("button", { name: /Chat three/ }).click();
   await page.locator(".sc-user").getByText("Chat three", { exact: true }).waitFor();
 
-  // New tab preserves the same 3 most recent chats in order.
+  // New tab preserves the same 3 most recent chats in order and keeps Orbit fully in view on phone.
   const secondTab = await page.context().newPage();
   secondTab.setDefaultTimeout(6500);
   try {
@@ -3181,6 +3227,7 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
       "Chat three",
       "Chat two",
     ]);
+    await checkRecentVsOrbit(secondTab, { mustFitViewport: true });
     await fits(secondTab);
   } finally {
     await secondTab.close();

@@ -104,7 +104,7 @@ export function Home({
                   <Icon name="send" size={16} />
                 </button>
               </div>
-            ) : (
+            ) : recentChats.length ? null : (
               !offline &&
               !chat.checking &&
               !chat.slotMismatch &&
