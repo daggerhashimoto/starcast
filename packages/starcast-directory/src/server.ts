@@ -16,6 +16,7 @@ import type { AddressInfo } from "node:net";
 import {
   AUTH_HEADER,
   BodyTooLargeError,
+  E2EE_HEADER,
   type ErrorBody,
   HttpSellerTransport,
   MAX_BODY_BYTES,
@@ -90,12 +91,13 @@ const DEFAULT_LIMIT = 100;
 const FORWARDED_REQUEST_HEADERS = [
   "accept",
   "content-type",
+  E2EE_HEADER,
   AUTH_HEADER,
   RESERVE_HEADER,
   TOP_UP_HEADER,
   VOUCHER_HEADER,
 ];
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after"];
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", E2EE_HEADER];
 
 const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
   body_too_large: 413,

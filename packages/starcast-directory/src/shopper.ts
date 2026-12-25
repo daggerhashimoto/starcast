@@ -258,6 +258,8 @@ export class SecretShopper {
         return { ...UNREACHABLE, failure: "bad_receipt", detail };
       }
       if (err instanceof SellerResponseError && err.status === 429) return "busy";
+      // The seller has just restarted, and its new manifest is not here yet.
+      if (err instanceof SellerResponseError && err.code === "encryption_key_rotated") return "busy";
       if (err instanceof TunnelError && err.code === "too_many_streams") return "busy";
       const timedOut = signal.aborted || (err instanceof TunnelError && err.code === "seller_timeout");
       return { ...UNREACHABLE, timedOut, detail };
@@ -391,7 +393,11 @@ export class SecretShopper {
     const channel = new BuyerChannel({
       signer,
       buyer,
-      seller: { address: manifest.seller_address, ed25519PkHex: sellerId },
+      seller: {
+        address: manifest.seller_address,
+        ed25519PkHex: sellerId,
+        encryptionX25519PkHex: manifest.encryption_x25519_pk,
+      },
       domain: ledger.domain,
       maxAmountStroops: reserve,
       deadlineLedger: currentLedger + OPEN_WINDOW_LEDGERS,

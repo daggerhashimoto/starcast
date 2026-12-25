@@ -15,6 +15,7 @@ const STATUS = {
   unknown_channel: 404,
   price_changed: 409,
   duplicate_request: 409,
+  encryption_key_rotated: 409,
   channel_closed: 409,
   turns_in_flight: 409,
   overloaded: 429,
@@ -26,8 +27,9 @@ const STATUS = {
 
 export type SellerErrorCode = keyof typeof STATUS;
 
-/** The same request may work later without any change. */
+/** The same request may work later without any change, or with the key of the seller's new manifest. */
 const RETRYABLE: readonly SellerErrorCode[] = [
+  "encryption_key_rotated",
   "overloaded",
   "too_many_channels",
   "too_many_cancellations",
