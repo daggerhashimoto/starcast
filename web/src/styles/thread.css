@@ -135,6 +135,7 @@
   position: relative;
 }
 .sc-user > p,
+.sc-user-static,
 .sc-user-bubble {
   display: block;
   width: max-content;
@@ -150,6 +151,49 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-align: start;
+}
+.sc-user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+.sc-user-attachments + .sc-user-text {
+  display: block;
+  margin-top: 8px;
+}
+.sc-user-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 9px;
+  border: 1px solid #98f7d538;
+  border-radius: 8px;
+  background: #0d1614c4;
+  color: var(--main);
+  font-size: var(--t-1);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.sc-user-attachment > .sc-icon {
+  color: var(--mint);
+  flex-shrink: 0;
+}
+.sc-user-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  font-weight: 480;
+}
+.sc-user-attachment > small {
+  color: var(--muted);
+  font-size: var(--t-1);
+  flex-shrink: 0;
+}
+.sc-user-text {
+  display: block;
 }
 .sc-user-tools {
   order: -1;
@@ -502,6 +546,7 @@
     margin-bottom: clamp(16px, 2.56dvh, 26px);
   }
   .sc-user > p,
+  .sc-user-static,
   .sc-user-bubble {
     padding: 0.62em 0.95em;
     max-width: 90%;

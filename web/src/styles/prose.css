@@ -50,8 +50,37 @@
 .sc-prose :where(p, ul, ol, blockquote) {
   margin-block: 0.95em;
 }
-.sc-prose :where(pre, .sc-code, .sc-table-wrap) {
+.sc-prose :where(pre, .sc-code, .sc-table-wrap, .sc-math-block) {
   margin-block: 1.3em;
+}
+.sc-prose .sc-math-block,
+.sc-prose .sc-math-inline.is-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.25em;
+  text-align: center;
+  scrollbar-width: thin;
+}
+.sc-prose .sc-math-inline.is-display {
+  margin-block: 1.15em;
+}
+.sc-prose .sc-math-block .katex-display,
+.sc-prose .sc-math-inline.is-display .katex-display {
+  margin: 0;
+}
+.sc-prose .sc-math-inline {
+  display: inline;
+  max-width: 100%;
+}
+.sc-prose .katex {
+  font-size: 1.06em;
+  color: #f6fbf9;
+}
+.sc-prose .sc-math-fallback {
+  font: 450 0.88em/1.5 var(--mono);
+  color: var(--secondary);
 }
 .sc-prose :where(h1, h2, h3, h4, h5, h6) + * {
   margin-top: 0;
