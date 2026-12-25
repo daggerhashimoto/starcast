@@ -132,6 +132,9 @@ describe("probing", { concurrency: true }, () => {
     const { directory, ledger, clock, publish, listed } = await startProbing(t, {
       maxDailyStroopsPerSeller: RESERVE,
     });
+    // The limit is one of a UTC day, and what follows takes more than two hours.
+    const dayMs = 24 * 60 * 60_000;
+    clock.now = Math.ceil(clock.now / dayMs) * dayMs;
     const seller = new ScriptedSeller(ledger);
     const port = await seller.listen(t);
     await publish(seller, [offering("model-a")], port);

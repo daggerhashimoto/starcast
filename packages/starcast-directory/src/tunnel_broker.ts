@@ -4,19 +4,24 @@
  */
 
 import { randomBytes } from "node:crypto";
-import type { IncomingMessage } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import {
+  AUTH_HEADER,
   type DirectoryFrame,
+  E2EE_HEADER,
   MAX_CLOCK_SKEW_SEC,
   MAX_DIRECTORY_FRAME_BYTES,
   MAX_NODE_FRAME_BYTES,
   type NodeFrame,
+  RESERVE_HEADER,
   type SellerOp,
   type SellerRequest,
   type SellerResponse,
   type SellerTransport,
+  TOP_UP_HEADER,
   TUNNEL_CLOSE,
+  VOUCHER_HEADER,
   parseNodeFrame,
   tunnelIdFor,
   verifyHello,
@@ -54,6 +59,31 @@ export interface TunnelBrokerOptions {
   headTimeoutMs?: number;
   /** Nodes send a keep-alive every 15 seconds. */
   idleTimeoutMs?: number;
+}
+
+/**
+ * What a seller gets to see of a request's headers, always in this order. The shopper's requests do not
+ * come in over HTTP like those of buyers, and nothing may tell the two apart.
+ */
+const FORWARDED_REQUEST_HEADERS = [
+  "content-type",
+  E2EE_HEADER,
+  AUTH_HEADER,
+  RESERVE_HEADER,
+  TOP_UP_HEADER,
+  VOUCHER_HEADER,
+];
+/** Only a reply comes in more than one format. HTTP clients add an `accept` of their own to the rest. */
+const FORWARDED_INFER_HEADERS = ["accept", ...FORWARDED_REQUEST_HEADERS];
+
+/** The `headers` that are in `names`, in the order of `names`. */
+export function pickHeaders(headers: IncomingHttpHeaders, names: readonly string[]): Record<string, string> {
+  return Object.fromEntries(
+    names.flatMap((name) => {
+      const value = headers[name];
+      return typeof value === "string" ? [[name, value]] : [];
+    }),
+  );
 }
 
 /** Unread reply text held for one slow buyer. */
@@ -213,7 +243,11 @@ export class TunnelBroker {
     return { request: (op, request) => this.request(sellerId, op, request) };
   }
 
-  async request(sellerId: string, op: SellerOp, request: SellerRequest): Promise<SellerResponse> {
+  async request(
+    sellerId: string,
+    op: SellerOp,
+    request: Omit<SellerRequest, "headers"> & { headers: IncomingHttpHeaders },
+  ): Promise<SellerResponse> {
     const tunnel = this.#tunnels.get(sellerId);
     if (!tunnel) throw new TunnelError("seller_offline", "The seller is not connected");
     if (tunnel.streams.size >= this.#options.maxStreamsPerSeller) {
@@ -222,7 +256,9 @@ export class TunnelBroker {
     request.signal?.throwIfAborted();
 
     const id = tunnel.nextId();
-    const frame = encodeFrame({ type: "request", id, op, headers: request.headers, body: request.body });
+    const names = op === "infer" ? FORWARDED_INFER_HEADERS : FORWARDED_REQUEST_HEADERS;
+    const headers = pickHeaders(request.headers, names);
+    const frame = encodeFrame({ type: "request", id, op, headers, body: request.body });
     const abort = () => stream.fail(new TunnelError("tunnel_error", "The buyer went away"));
     const stream = new ReplyStream(
       this.#options.headTimeoutMs,

@@ -4,10 +4,10 @@
  * connection and through a directory tunnel.
  */
 
-import { createHash } from "node:crypto";
-import { canonicalHashHex, canonicalJson, sha256 } from "./bytes.js";
+import { type Hash, createHash, createHmac } from "node:crypto";
+import { canonicalHashHex, canonicalJson, sha256, sha256Hex } from "./bytes.js";
 import { type Ed25519Signer, verifyEd25519 } from "./keys.js";
-import { type Usage, readUsage } from "./metering.js";
+import { type PricingNusd, type Usage, readUsage } from "./metering.js";
 import type { SignedReceipt } from "./receipt.js";
 import {
   type JsonRecord,
@@ -325,19 +325,38 @@ export function readPluginEvent(value: unknown): PluginEvent {
   }
 }
 
+const HMAC_BLOCK_LEN = 64;
+
 /**
  * SHA-256 over `canonicalJson(event) + "\n"` of every `delta` event in the order it was streamed.
  * The seller signs it in the receipt, so nothing between seller and buyer can change a reply.
+ *
+ * With the `hashKey` of an encrypted turn it is HMAC-SHA256 over the same bytes. The voucher shows a
+ * hash of the receipt to everybody on the way, who could otherwise test guesses of a short reply.
  */
 export class ResponseHasher {
-  readonly #hash = createHash("sha256");
+  readonly #hash: Hash;
+  readonly #outerPad: Uint8Array | null;
+
+  constructor(hashKey?: Uint8Array) {
+    this.#hash = createHash("sha256");
+    this.#outerPad = null;
+    if (!hashKey) return;
+    // HMAC in its two steps (RFC 2104), because Node cannot copy an `Hmac` to read it halfway.
+    if (hashKey.length > HMAC_BLOCK_LEN) throw new RangeError("The hash key is too long");
+    const block = Buffer.alloc(HMAC_BLOCK_LEN);
+    block.set(hashKey);
+    this.#hash.update(block.map((byte) => byte ^ 0x36));
+    this.#outerPad = block.map((byte) => byte ^ 0x5c);
+  }
 
   add(event: DeltaEvent): void {
     this.#hash.update(`${canonicalJson(event)}\n`);
   }
 
   digestHex(): string {
-    return this.#hash.copy().digest("hex");
+    const digest = this.#hash.copy().digest();
+    return this.#outerPad ? sha256Hex(this.#outerPad, digest) : digest.toString("hex");
   }
 }
 
@@ -378,7 +397,7 @@ export interface RequestAuth {
   request_id: string;
   /** SHA-256 of the exact body bytes. */
   request_hash: string;
-  /** `infer` only: hash of the `pricing_nusd` the buyer agreed to. */
+  /** `infer` only: `pricingHashHex` of the `pricing_nusd` the buyer agreed to. */
   pricing_hash?: string;
   issued_at_unix: number;
 }
@@ -417,7 +436,14 @@ export function readRequestAuth(value: unknown): SignedRequestAuth {
   };
 }
 
-export const pricingHashHex = canonicalHashHex;
+/**
+ * Prices are public, so their plain hash names the model to everybody who sees the header. An
+ * encrypted request uses HMAC-SHA256 with its `hashKey` instead.
+ */
+export function pricingHashHex(pricing: PricingNusd, hashKey?: Uint8Array): string {
+  if (!hashKey) return canonicalHashHex(pricing);
+  return createHmac("sha256", hashKey).update(canonicalJson(pricing), "utf8").digest("hex");
+}
 
 // ---------------------------------------------------------------------------
 // Voucher and close replies, and errors
@@ -444,7 +470,10 @@ export interface CloseAck {
   tx_hash: string | null;
 }
 
-/** Every failed operation answers with this body and a matching HTTP status. */
+/**
+ * Every failed operation answers with this body and a matching HTTP status. Once the seller has the
+ * keys of an encrypted request, all details are in `e2ee` (see `encryptErrorDetails`).
+ */
 export interface ErrorBody {
   error: { code: string; message: string; retryable: boolean; [detail: string]: unknown };
 }
