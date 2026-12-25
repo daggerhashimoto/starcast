@@ -370,6 +370,19 @@
   z-index: 1;
   background: var(--sticky, #0d1513);
 }
+.sc-menu-note {
+  flex-shrink: 0;
+  margin: 6px 2px 0;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--secondary);
+  font-size: var(--t-2);
+  line-height: 1.42;
+}
+.sc-menu-note strong {
+  color: var(--main);
+  font-weight: 520;
+}
 .sc-menu-handoff {
   display: flex;
   flex-direction: column;

@@ -54,6 +54,12 @@ export default defineConfig({
     target: "es2022",
     sourcemap: false,
     chunkSizeWarningLimit: 1200,
+    // Keep fonts and worker scripts as separate `'self'` files so strict CSP
+    // (`font-src 'self'`, `script-src 'self'`) never blocks inlined `data:` URIs.
+    assetsInlineLimit(filePath) {
+      if (/\.(?:woff2?|ttf|otf|mjs)$/i.test(filePath)) return false;
+      return undefined;
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {

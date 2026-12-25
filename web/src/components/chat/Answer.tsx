@@ -6,20 +6,50 @@ import {
   Suspense,
   useContext,
   useId,
+  useMemo,
   useState,
   type ReactNode,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { createRemarkMathPlugin, extractMathTokens, type MathToken } from "../../lib/math";
 import { CopyButton } from "../Controls";
 import { Icon } from "../Icon";
 
 const Streaming = createContext(0);
+const MathTokens = createContext<readonly MathToken[]>([]);
 const HighlightedCode = lazy(() =>
   import("./HighlightedCode").catch(() => ({
     default: memo(({ value }: { language: string; value: string }) => value),
   })),
 );
+const MathExpr = lazy(() =>
+  import("./MathExpr").catch(() => ({
+    default: memo(
+      ({ block, raw }: { tex: string; display: boolean; block: boolean; raw: string }) =>
+        block ? (
+          <div className="sc-math-block sc-math-fallback">{raw}</div>
+        ) : (
+          <span className="sc-math-inline sc-math-fallback">{raw}</span>
+        ),
+    ),
+  })),
+);
+
+function MathSlot({ index, block }: { index: number; block: boolean }) {
+  const token = useContext(MathTokens)[index];
+  if (!token) return null;
+  const fallback = block ? (
+    <div className="sc-math-block sc-math-fallback">{token.raw}</div>
+  ) : (
+    <span className="sc-math-inline sc-math-fallback">{token.raw}</span>
+  );
+  return (
+    <Suspense fallback={fallback}>
+      <MathExpr tex={token.tex} display={token.display} block={block} raw={token.raw} />
+    </Suspense>
+  );
+}
 
 const LANGUAGES: Record<string, string> = {
   bash: "Shell",
@@ -154,6 +184,16 @@ const components: Components = {
       <table>{children}</table>
     </div>
   ),
+  div: ({ node: _node, children, ...props }) => {
+    const idx = (props as Record<string, unknown>)["data-math-idx"];
+    if (typeof idx === "string") return <MathSlot index={Number(idx)} block />;
+    return <div {...props}>{children}</div>;
+  },
+  span: ({ node: _node, children, ...props }) => {
+    const idx = (props as Record<string, unknown>)["data-math-idx"];
+    if (typeof idx === "string") return <MathSlot index={Number(idx)} block={false} />;
+    return <span {...props}>{children}</span>;
+  },
   pre: ({ node, children }) => {
     const code = node?.children[0];
     if (code?.type !== "element") return <pre>{children}</pre>;
@@ -165,7 +205,7 @@ const components: Components = {
     return <CodeBlock language={language} value={value} />;
   },
 };
-const plugins = [remarkGfm];
+const basePlugins = [remarkGfm];
 export default memo(function Answer({
   text,
   streaming = false,
@@ -173,13 +213,20 @@ export default memo(function Answer({
   text: string;
   streaming?: boolean;
 }) {
+  const { text: body, tokens, sentinel } = useMemo(() => extractMathTokens(text), [text]);
+  const remarkPlugins = useMemo(
+    () => (tokens.length ? [remarkGfm, createRemarkMathPlugin(tokens, sentinel)] : basePlugins),
+    [tokens, sentinel],
+  );
   return (
     <div className="sc-prose">
-      <Streaming.Provider value={streaming ? text.trimEnd().length : 0}>
-        <Markdown components={components} remarkPlugins={plugins} skipHtml>
-          {text}
-        </Markdown>
-      </Streaming.Provider>
+      <MathTokens.Provider value={tokens}>
+        <Streaming.Provider value={streaming ? body.trimEnd().length : 0}>
+          <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
+            {body}
+          </Markdown>
+        </Streaming.Provider>
+      </MathTokens.Provider>
     </div>
   );
 });

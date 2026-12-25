@@ -11,6 +11,7 @@ FastAPI streaming gateways for:
 - `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
 - `bedrock_catalog.py`: Curated allowlist and USDC margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
 - `free_tier.py`: Free replies on the Tier B relay: daily counts for guests and wallets, spending caps, and the reply stream itself, which has no channel, lease or voucher.
+- `web_search.py`: Pluggable Option B web search engine for free replies (self-hosted SearXNG primary + Tavily / Exa / optional Brave fallback, bounded in-memory query cache, circuit breakers, URL validation, and nonce-fenced prompt-injection hardening).
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
@@ -20,6 +21,7 @@ FastAPI streaming gateways for:
 - `test_relay_upstreams.py`: Offline unit and live local HTTP/SSE integration test suite for direct-API upstreams (OpenAI-compat, Anthropic `2026-10-21`, mixed-lab Unified Vault leases, SSRF/redirect/secret hardening).
 - `test_final_charge.py`: Offline tests for the relay's final charge (input and hidden thinking), in channel and vault mode, using the vectors in `testdata/final-charge-vectors.json`.
 - `test_free_tier.py`: Offline tests for free replies.
+- `test_web_search.py`: Offline tests for web search provider failover, circuit breakers, query cache, daily cap/search accounting, and untrusted-page prompt-injection stripping.
 - `test_vault_coordinator.py`: Offline tests for the vault wire formats and Coordinator, and the vault scenario that both gateway suites run.
 - `verify_qwen_mpp_chat.py`: Live multi-turn gateway verification script for a running GPU provider URL.
 
@@ -35,6 +37,7 @@ uv run python test_relay_upstreams.py
 uv run python test_vault_coordinator.py
 uv run python test_final_charge.py
 uv run python test_free_tier.py
+uv run python test_web_search.py
 ```
 
 ## Run the Tier B multi-provider relay (Direct APIs & Bedrock)
@@ -117,8 +120,36 @@ Limits to plan for:
 - **The daily cap covers free replies only.** Paid ones cost you money at the provider too, and Testnet payments are worth nothing. Set `STARCAST_FREE_ONLY=1` if that isn't what you want.
 - **The daily cap is the real limit.** Making a new wallet key costs nothing, so the wallet allowance keeps honest people in bounds but not determined ones. Those are held back only by the rate per address and the daily cap.
 - **A proof names no relay.** A relay that receives one can use up that key’s free replies at other relays until the day ends. It can’t do anything else with it.
-- **Counts live in memory.** A restart starts the day's counts and the spending cap again. Run one relay process.
+- **Counts live in memory.** Updating or restarting the relay process resets every guest/wallet daily reply count, daily search count, the global daily USD spending cap (`STARCAST_FREE_DAILY_USD_CAP`), and the in-memory web-search query cache (active streams also disconnect). A mid-day restart therefore allows up to another full daily cap until midnight UTC. Run one relay process and schedule deploys during low-traffic windows.
 - **Costs come from the catalog's prices.** Before a reply starts, its highest estimated cost is set aside, so replies at the same time can't overshoot a cap. It is replaced by the usage that the provider reports. Keep the prices current, and set a limit at the provider too.
+
+### Optional web search for free replies (Option B: SearXNG + free API fallback)
+
+Free replies support opt-in per-message web search (`web_search: true`, max 1 search call per reply; paid turns reject `web_search: true` with `400 web_search_free_only`). The recommended `$0/month` setup runs a locked-down SearXNG Docker sidecar on loopback (`127.0.0.1:8888`, Google disabled, zero query logging) with free monthly API fallback (Tavily / Exa / optional Brave) and a 20-minute bounded in-memory query cache:
+
+```bash
+# 1. Start the locked-down SearXNG sidecar (127.0.0.1:8888, Google disabled, zero query logging)
+export SEARXNG_SECRET="$(openssl rand -hex 32)"
+docker compose -f ../deploy/searxng/docker-compose.yml up -d
+
+# 2. Start the relay with SearXNG primary + free API fallback
+STARCAST_FREE_TIER_ENABLED=1 \
+STARCAST_WEB_SEARCH_PROVIDERS=searxng,tavily,exa \
+STARCAST_SEARXNG_URL=http://127.0.0.1:8888 \
+STARCAST_TAVILY_API_KEY=tvly-... \
+STARCAST_EXA_API_KEY=... \
+  uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
+```
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `STARCAST_WEB_SEARCH_PROVIDERS` | unset (off) | Ordered failover chain (`searxng,tavily,exa` and optional `brave`). Automatic failover + circuit breaker on `429`/`402`/timeout/CAPTCHA/empty results. |
+| `STARCAST_SEARXNG_URL` | `http://127.0.0.1:8888` | Loopback URL of the SearXNG sidecar (`/search?format=json`). |
+| `STARCAST_TAVILY_API_KEY`, `STARCAST_EXA_API_KEY`, `STARCAST_BRAVE_API_KEY` | none | Server-side API keys for fallback providers (never sent to browsers and scrubbed from error text). |
+| `STARCAST_WEB_SEARCH_COST_USD` | `0` | Per-call search cost in USD counted toward `STARCAST_FREE_DAILY_USD_CAP` and guest/wallet daily caps (cached hits bill `$0`; once a billable search succeeds, its cost is never refunded even if the LLM fails). |
+| `STARCAST_FREE_GUEST_DAILY_SEARCHES`, `STARCAST_FREE_WALLET_DAILY_SEARCHES` | `5`, `20` | Daily per-guest and per-wallet web search sub-limits (plain non-search chat keeps working when these reach `0`). |
+| `STARCAST_WEB_SEARCH_MAX_RESULTS`, `STARCAST_WEB_SEARCH_MAX_CONTEXT_CHARS` | `5`, `8000` | Max sanitized sources (`1..8`) and max injected untrusted context chars (`500..16000`). |
+| `STARCAST_WEB_SEARCH_CACHE_TTL_SEC` | `1200` | In-memory query cache TTL in seconds (`sha256(normalized_query)` only; zero user IPs or chat history). |
 
 ## Accept unified vault payments
 

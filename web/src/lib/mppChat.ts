@@ -13,6 +13,7 @@ import type {
   ReasoningEffort,
   UsageRates,
   WalletSigner,
+  WebSearchSource,
 } from "../types/soroban";
 import {
   declinedReceipt,
@@ -40,6 +41,7 @@ import {
   isUnverifiedRelay,
   resolveModelWorkerUrl,
 } from "../config/models";
+import type { AttachmentMeta } from "./attachments";
 import type { FreeMode } from "./freeTier";
 import { ensureSpendable } from "./payment";
 import { fetchAccountBalance, fetchPaymentBalance, fundWithFriendbot } from "./wallet";
@@ -108,6 +110,10 @@ export interface ChatTurn {
   dispute?: LeaseDispute;
   action?: "regenerate" | "continue";
   prompt: string;
+  /** Typed user message without serialized attachment contents, when files were attached. */
+  displayPrompt?: string;
+  /** Metadata for files attached to this turn (their extracted text lives in `prompt`). */
+  attachments?: AttachmentMeta[];
   streamId: string;
   answer: string;
   thinking?: string;
@@ -121,6 +127,11 @@ export interface ChatTurn {
   modelLabel?: string;
   /** The relay paid for this reply and counted it for a guest or a wallet key. It costs nothing. */
   free?: FreeMode;
+  /** Opt-in web search was used for this reply. */
+  webSearch?: boolean;
+  /** Sanitized numbered sources returned by the relay (never raw snippets). */
+  sources?: WebSearchSource[];
+  searchProvider?: string;
   receipt?: MppStreamReceiptEvent;
   /** A relay's final charge: the units paid on top of `tokens`, or why the app declined it. */
   charge?: { units: number; declined?: string };

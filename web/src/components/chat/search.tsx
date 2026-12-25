@@ -1,4 +1,4 @@
-import { useLayoutEffect, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 import { chatTitle, type Conversation } from "../../lib/useChats";
 import { scanPromptForSecrets } from "../../lib/mpp";
 
@@ -26,14 +26,23 @@ function excerpt(text: string, field: Match["field"]) {
     .replace(/\s+/g, " ");
 }
 
+function promptLabel(
+  turn: Pick<Conversation["turns"][number], "prompt" | "displayPrompt" | "attachments">,
+) {
+  if (turn.displayPrompt?.trim()) return turn.displayPrompt;
+  if (turn.attachments?.length) return turn.attachments.map((f) => f.name).join(", ");
+  return turn.prompt;
+}
+
 export function findMessage(chat: Conversation, query: string): Match | undefined {
   const base = { uid: chat.uid, query };
   const messages = [...chat.context, ...chat.turns];
   for (let index = 0; index < messages.length; index++) {
     for (const field of ["prompt", "answer"] as const) {
       if (field === "prompt" && chat.turns[index - chat.context.length]?.action) continue;
-      const text = messages[index][field];
-      if (find(excerpt(text, field), query) >= 0 && !scanPromptForSecrets(text).length)
+      const raw = messages[index][field];
+      const shown = field === "prompt" ? promptLabel(messages[index]) : raw;
+      if (find(excerpt(shown, field), query) >= 0 && !scanPromptForSecrets(raw).length)
         return { ...base, index, field };
     }
   }
@@ -57,8 +66,11 @@ function around(text: string, pos: number, end: number) {
 export function SearchExcerpt({ chat, match }: { chat: Conversation; match: Match }) {
   const { field, index, query } = match;
   if (field === "title") return null;
+  const entry = [...chat.context, ...chat.turns][index];
   const text =
-    field === "draft" ? chat.draft : excerpt([...chat.context, ...chat.turns][index][field], field);
+    field === "draft"
+      ? chat.draft
+      : excerpt(field === "prompt" ? promptLabel(entry) : entry.answer, field);
   const pos = find(text, query);
   const end = pos + query.length;
   const { before, after } = around(text, pos, end);
@@ -110,19 +122,21 @@ function locate(root: HTMLElement, query: string) {
 export function useSearchJump(
   match: Match | undefined,
   ref: RefObject<HTMLDivElement | null>,
-  follow: RefObject<boolean>,
+  onJump?: () => void,
 ) {
+  const onJumpRef = useRef(onJump);
+  onJumpRef.current = onJump;
   useLayoutEffect(() => {
     const log = ref.current;
     if (!log || !match || match.index < 0) return;
     const article = log.querySelectorAll<HTMLElement>("article")[match.index];
     if (!article) return;
-    follow.current = false;
+    onJumpRef.current?.();
     let located = false;
     let opening = true;
     const select = () => {
       const block = article.querySelector<HTMLElement>(
-        match.field === "prompt" ? ".sc-user-bubble, .sc-user > p" : ".sc-prose",
+        match.field === "prompt" ? ".sc-user-bubble, .sc-user-static, .sc-user > p" : ".sc-prose",
       );
       if (!block) return;
       const range = locate(block, match.query);
@@ -173,5 +187,5 @@ export function useSearchJump(
       CSS.highlights?.delete("starcast-match");
       article.querySelector(".sc-match-block")?.classList.remove("sc-match-block");
     };
-  }, [match, ref, follow]);
+  }, [match, ref]);
 }

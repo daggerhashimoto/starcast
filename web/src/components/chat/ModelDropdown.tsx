@@ -38,6 +38,9 @@ export function ModelDropdown({
     }
   }, [open, nav.panel, chat.busy, close]);
 
+  const freeOnly = Boolean(chat.free?.only || chat.info?.free_tier?.only);
+  const showRelay = chat.isRelay && !freeOnly;
+
   return (
     <>
       <button
@@ -63,7 +66,7 @@ export function ModelDropdown({
       >
         <Icon name="model" size={19} />
         <span className="sc-model-name">{chat.activeModel.shortName}</span>
-        {(chat.slotMismatch || offline || chat.isRelay || (!home && chat.checking)) && (
+        {(chat.slotMismatch || offline || showRelay || (!home && chat.checking)) && (
           <small
             className={
               home && offline ? "sr-only" : offline || chat.slotMismatch ? "sc-offline" : undefined
@@ -175,6 +178,9 @@ function ModelMenu({
   const { channel } = chat.current;
   const long = filter.searchable;
   const pending = channel ? choices.find((choice) => choice.key === pendingKey) : undefined;
+  const hasAbliterated = filter.groups.some((group) =>
+    group.rows.some((choice) => choice.model.abliterated),
+  );
 
   useLayoutEffect(() => {
     const update = () => {
@@ -292,6 +298,11 @@ function ModelMenu({
             onPick={pick}
           />
         </div>
+        {hasAbliterated && (
+          <p className="sc-menu-note" role="note">
+            <strong>Abliterated:</strong> trained not to refuse, so check its answers.
+          </p>
+        )}
         {channel && pending && (
           <div className="sc-menu-handoff" role="region" aria-label="Switch model for new chat">
             <p>

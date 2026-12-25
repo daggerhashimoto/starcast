@@ -75,7 +75,14 @@ _BLOCKED_METADATA_HOSTS = frozenset(
 # The host of open models signs its errors, and buyers aren't told who it is.
 _HOST_NAME_PATTERN = re.compile(r"\S*featherless[\w./:-]*", re.IGNORECASE)
 _SECRET_PATTERN = re.compile(
-    r"(?i)(bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{10,}|rc_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{16,})"
+    r"(?i)(bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{10,}|xai-[A-Za-z0-9_\-]{10,}|rc_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{16,}|tvly-[A-Za-z0-9_\-]{8,}|BSA[A-Za-z0-9_\-]{12,})"
+)
+
+_SEARCH_SECRET_ENV_VARS: Tuple[str, ...] = (
+    "STARCAST_TAVILY_API_KEY",
+    "STARCAST_EXA_API_KEY",
+    "STARCAST_BRAVE_API_KEY",
+    "STARCAST_WEB_SEARCH_API_KEY",
 )
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)
@@ -240,6 +247,10 @@ def sanitize_upstream_error(
     cleaned = raw_text or ""
     if secret and len(secret) >= 6:
         cleaned = cleaned.replace(secret, "[REDACTED]")
+    for env_name in _SEARCH_SECRET_ENV_VARS:
+        env_secret = os.environ.get(env_name, "").strip()
+        if env_secret and len(env_secret) >= 6:
+            cleaned = cleaned.replace(env_secret, "[REDACTED]")
     cleaned = _SECRET_PATTERN.sub("[REDACTED]", cleaned)
     cleaned = _HOST_NAME_PATTERN.sub("the provider", cleaned)
     return sanitize_public_error(cleaned, fallback=fallback)

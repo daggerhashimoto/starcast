@@ -753,13 +753,11 @@ test("desktop shortcuts search inside replies and navigate without losing the dr
   assert.equal(await input(page).inputValue(), "My follow-up draft.");
 });
 
-test("reader can scroll back during a stream, navigate away and return to a single open channel", async (t) => {
+test("reader stays at the top during a stream, can jump to latest, navigate away and return to a single open channel", async (t) => {
   const page = await visit(t, 1024, 678);
   server.state.reply = "Read this paragraph.\n\n".repeat(145);
   server.state.delay = 6;
   await send(page, "Write something longer.");
-  await page.waitForFunction(() => document.querySelector(".sc-thread")?.scrollTop > 120);
-  await page.locator(".sc-thread").evaluate((el) => (el.scrollTop = 0));
   await button(page, "Jump to latest").waitFor();
   const tokens = await page.locator(".sc-token-count").innerText();
   await page.waitForFunction(
@@ -1879,6 +1877,7 @@ test("mobile search jumps to the matching answer and Back returns to the same re
     "Read the **exact phrase** about vouchers.\n\n" + "More details here.\n\n".repeat(35);
   await send(page, "How does the channel work?");
   await received(page);
+  await button(page, "Jump to latest").click();
   await page.waitForFunction(() => document.querySelector(".sc-thread").scrollTop > 120);
   await page.keyboard.press("Control+k");
   await dialog(page).getByLabel("Search chats").fill("exact phrase");
@@ -1930,10 +1929,7 @@ test("Soroban code keeps literal markup, toggles wrapping and copies every line"
   await received(page);
   const pre = page.locator(".sc-code pre");
   await pre.locator(".hljs-keyword").first().waitFor();
-  await page.waitForFunction(() => {
-    const thread = document.querySelector(".sc-thread");
-    return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 2;
-  });
+  assert.ok(await page.locator(".sc-thread").evaluate((el) => el.scrollTop < 5));
   assert.equal(await pre.textContent(), source);
   await page.keyboard.press("Control+k");
   await dialog(page).getByLabel("Search chats").fill("line 17");
@@ -2808,7 +2804,8 @@ test("system prompt defaults to Starcast identity, supports custom instructions,
   assert.match(firstSys.content, /Qwen3 30B-A3B/);
   assert.match(firstSys.content, /Starcast/);
   assert.match(firstSys.content, /Today's date is /);
-  assert.match(firstSys.content, /does not render LaTeX/);
+  assert.doesNotMatch(firstSys.content, /does not render LaTeX/);
+  assert.match(firstSys.content, /Use LaTeX for mathematical notation/);
   assert.match(firstSys.content, /without filler openers/);
 
   // 2. Custom mode sends user-edited system instructions.
@@ -2911,4 +2908,1445 @@ test("reasoning effort switch appears for capable relay models, defaults to auto
   await received(page, 3);
   assert.equal(server.state.streams[2].reasoning_effort, "max");
   await fits(page);
+});
+
+/** Sets up `/bedrock` as a free-only relay serving Gemma 4 31B Abliterated and GLM-4.7-Flash. */
+function freeOnlyGemmaRelay({ guest = 5, wallet = 25, only = true } = {}) {
+  return async () => {
+    server.state.freeTier = {
+      enabled: true,
+      only,
+      turnstile_required: false,
+      global_cap_reached: false,
+    };
+    server.state.bedrockModels = [
+      {
+        id: "gemma-4-31b-abliterated",
+        alias: "gemma-4-31b-abliterated",
+        display_name: "Gemma 4 31B Abliterated",
+        is_abliterated: true,
+        bedrock_model_id: "huihui-ai/Huihui-gemma-4-31B-it-abliterated-v2",
+        provider: "Open community",
+        region: "open-models",
+        max_context_tokens: 32768,
+        max_output_tokens: 4096,
+        supports_tools: true,
+        supports_prompt_caching: false,
+        supports_reasoning_effort: false,
+        price_per_token_stroops: 4,
+        verification_mode: "unverified_relay",
+        free_tier_enabled: true,
+        guest_daily_turns: guest,
+        guest_max_tokens: 2048,
+        wallet_daily_turns: wallet,
+        wallet_max_tokens: 4096,
+      },
+      {
+        id: "open-glm-4.7-flash",
+        alias: "open-glm-4.7-flash",
+        display_name: "GLM-4.7-Flash",
+        is_abliterated: false,
+        bedrock_model_id: "zai-org/GLM-4.7-Flash",
+        provider: "Z.AI",
+        region: "open-models",
+        max_context_tokens: 202752,
+        max_output_tokens: 4096,
+        supports_tools: true,
+        supports_prompt_caching: false,
+        supports_reasoning_effort: false,
+        price_per_token_stroops: 4,
+        verification_mode: "unverified_relay",
+        free_tier_enabled: true,
+        guest_daily_turns: guest,
+        guest_max_tokens: 2048,
+        wallet_daily_turns: wallet,
+        wallet_max_tokens: 4096,
+      },
+    ];
+    return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+  };
+}
+
+test("sending anchors each question near the top and never auto-scrolls while the answer grows", async (t) => {
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), width, height);
+    const msg = page.getByRole("textbox", { name: /^Message / });
+    server.state.reply = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1} with text.`).join(
+      "\n\n",
+    );
+    server.state.delay = 4;
+    await msg.fill("First question at the top");
+    await msg.press("Enter");
+    // Wait until the answer overflows well below the fold while still streaming.
+    await page.waitForFunction(() => {
+      const el = document.querySelector(".sc-thread");
+      return !!el && el.scrollHeight > el.clientHeight + 250;
+    });
+    const duringFirst = await page.evaluate(() => {
+      const el = document.querySelector(".sc-thread");
+      const user = el.querySelector("article .sc-user");
+      return {
+        scrollTop: el.scrollTop,
+        userOffset: user.getBoundingClientRect().top - el.getBoundingClientRect().top,
+      };
+    });
+    assert.ok(duringFirst.scrollTop < 2, `unexpected auto-scroll on Turn 1: ${duringFirst.scrollTop}`);
+    assert.ok(
+      duringFirst.userOffset >= 0 && duringFirst.userOffset <= 48,
+      `Turn 1 question not near top: ${duringFirst.userOffset}`,
+    );
+    await received(page);
+    assert.ok(await page.locator(".sc-thread").evaluate((el) => el.scrollTop < 2));
+
+    // Scroll-to-bottom button jumps straight to the newest line.
+    await button(page, "Jump to latest").click();
+    assert.ok(
+      await page
+        .locator(".sc-thread")
+        .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2),
+    );
+
+    // Follow-up Turn 2 places the second question near the top and never auto-scrolls below it.
+    server.state.reply = Array.from({ length: 40 }, (_, i) => `Second reply block ${i + 1}.`).join(
+      "\n\n",
+    );
+    server.state.delay = 4;
+    await msg.fill("Second question near top");
+    await msg.press("Enter");
+    await page.waitForFunction(() => {
+      const articles = document.querySelectorAll(".sc-thread article");
+      return articles.length === 2 && articles[1].scrollHeight > 400;
+    });
+    const onSecondStart = await page.evaluate(() => {
+      const el = document.querySelector(".sc-thread");
+      const secondUser = el.querySelectorAll("article")[1].querySelector(".sc-user");
+      return {
+        scrollTop: el.scrollTop,
+        userOffset: secondUser.getBoundingClientRect().top - el.getBoundingClientRect().top,
+      };
+    });
+    assert.ok(onSecondStart.scrollTop > 100, "Turn 2 should scroll Turn 1 above the viewport");
+    assert.ok(
+      onSecondStart.userOffset >= 0 && onSecondStart.userOffset <= 48,
+      `Turn 2 question not near top: ${onSecondStart.userOffset}`,
+    );
+    await received(page, 2);
+    const afterSecond = await page.evaluate(() => document.querySelector(".sc-thread").scrollTop);
+    assert.ok(
+      Math.abs(afterSecond - onSecondStart.scrollTop) < 3,
+      `Turn 2 auto-scrolled from ${onSecondStart.scrollTop} to ${afterSecond}`,
+    );
+    await button(page, "Jump to latest").click();
+    assert.ok(
+      await page
+        .locator(".sc-thread")
+        .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop < 2),
+    );
+    await fits(page);
+  }
+});
+
+test("first free reply asks once inline to keep chats, defaults off, remembers answer, and Settings still toggles", async (t) => {
+  const promptText = "Keep chats on this device? Anyone using this browser can read them.";
+
+  // Path A: Decline with "Don’t keep" -> asks once, never again, and Settings can still turn saving on.
+  const pageDecline = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 1280, 800);
+  const msgA = pageDecline.getByRole("textbox", { name: /^Message / });
+  // No welcome popup on load.
+  assert.equal(await dialog(pageDecline).count(), 0);
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+  // While streaming, do not ask yet.
+  server.state.reply = "Streaming words for a moment. ".repeat(15);
+  server.state.delay = 15;
+  await msgA.fill("First free message");
+  await msgA.press("Enter");
+  await pageDecline.locator(".sc-prose").waitFor();
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+  await received(pageDecline);
+  // After first free reply finishes: inline non-blocking prompt appears (no modal dialog).
+  assert.equal(await dialog(pageDecline).count(), 0);
+  await pageDecline.getByText(promptText, { exact: true }).waitFor();
+  await fits(pageDecline);
+  await button(pageDecline, "Don’t keep").click();
+  await pageDecline.getByText(promptText).waitFor({ state: "detached" });
+
+  // Reload and start a new free chat: must NOT ask again.
+  server.state.delay = 0;
+  server.state.reply = "Another answer";
+  await pageDecline.reload();
+  await button(pageDecline, "Start new chat").click();
+  assert.equal(await pageDecline.getByRole("region", { name: "Recent chats" }).count(), 0);
+  await msgA.fill("Second chat after declining");
+  await msgA.press("Enter");
+  await received(pageDecline);
+  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+
+  // Settings can still turn chat saving ON afterward.
+  await button(pageDecline, "Chat settings").click();
+  await dialog(pageDecline).getByRole("button", { name: "Privacy and data" }).click();
+  const toggleA = dialog(pageDecline).getByRole("switch", { name: "Save history on this device" });
+  assert.equal(await toggleA.getAttribute("aria-checked"), "false");
+  await toggleA.click();
+  await dialog(pageDecline).locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(pageDecline), "Got it").click();
+  await button(pageDecline, "Start new chat").click();
+  await pageDecline.getByRole("region", { name: "Recent chats" }).getByText(/Second chat after declining/).waitFor();
+
+  // Path B: Accept with "Keep" on phone -> saves immediately, asks only once, Settings can turn it off.
+  const pageKeep = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 390, 844);
+  const msgB = pageKeep.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Saved free reply";
+  await msgB.fill("Remember this free chat");
+  await msgB.press("Enter");
+  await received(pageKeep);
+  await pageKeep.getByText(promptText, { exact: true }).waitFor();
+  await fits(pageKeep);
+  await button(pageKeep, "Keep").click();
+  await pageKeep.getByText(promptText).waitFor({ state: "detached" });
+
+  // Open a new tab: saved free chat appears on Home and Keep prompt does not reappear.
+  const nextTab = await pageKeep.context().newPage();
+  nextTab.setDefaultTimeout(6500);
+  try {
+    await nextTab.goto(pageKeep.url());
+    await nextTab.getByRole("region", { name: "Recent chats" }).getByText("Remember this free chat").waitFor();
+    await nextTab.getByRole("textbox", { name: /^Message / }).fill("New tab free chat");
+    await nextTab.getByRole("textbox", { name: /^Message / }).press("Enter");
+    await received(nextTab);
+    assert.equal(await nextTab.getByText(promptText).count(), 0);
+  } finally {
+    await nextTab.close();
+  }
+
+  // Settings can still turn chat saving back OFF afterward without re-prompting.
+  await button(pageKeep, "Chat settings").click();
+  await dialog(pageKeep).getByRole("button", { name: "Privacy and data" }).click();
+  const toggleB = dialog(pageKeep).getByRole("switch", { name: "Save history on this device" });
+  assert.equal(await toggleB.getAttribute("aria-checked"), "true");
+  await toggleB.click();
+  await button(dialog(pageKeep), "Erase and turn off").click();
+  await dialog(pageKeep).locator('[role="switch"][aria-checked="false"]').waitFor();
+  await button(dialog(pageKeep), "Got it").click();
+  assert.equal(await pageKeep.getByText(promptText).count(), 0);
+});
+
+test("home shows up to 3 recent chats only when saving is on, and paid chats save only after settlement without vouchers or keys", async (t) => {
+  // 1. Free chats: max 3 recent chats shown in recency order only when saving is on.
+  const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 10 }), 1280, 800);
+  const msg = page.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Short free answer";
+  await msg.fill("Chat one oldest");
+  await msg.press("Enter");
+  await received(page);
+  // Before answering "Keep", saving is off -> going Home shows NO Recent chats.
+  await button(page, "Start new chat").click();
+  assert.equal(await page.getByRole("region", { name: "Recent chats" }).count(), 0);
+
+  // Return to Chat one and accept Keep.
+  await button(page, "Open chats").click();
+  await dialog(page).getByRole("button", { name: /Chat one oldest/ }).click();
+  await button(page, "Keep").click();
+
+  for (const prompt of ["Chat two", "Chat three", "Chat four newest"]) {
+    await button(page, "Start new chat").click();
+    await msg.fill(prompt);
+    await msg.press("Enter");
+    await received(page);
+  }
+
+  await button(page, "Start new chat").click();
+  const recent = page.getByRole("region", { name: "Recent chats" });
+  await recent.waitFor();
+  const titles = await recent.locator(".sc-recent-title").allTextContents();
+  assert.deepEqual(titles, ["Chat four newest", "Chat three", "Chat two"]);
+  await recent.getByRole("button", { name: "All chats" }).waitFor();
+  await fits(page);
+
+  // Desktop: Recent chats must stay clear of every Orbit button and label at 1280x800 and 1024x768.
+  const checkRecentVsOrbit = async (p, { mustFitViewport = false } = {}) => {
+    const geometry = await p.evaluate(() => {
+      const recentBox = document.querySelector(".sc-recent-chats")?.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const overlaps = (a, b) =>
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      const collisions = [];
+      const clipped = [];
+      for (const point of document.querySelectorAll(".sc-orbit .sc-point")) {
+        const name = point.getAttribute("aria-label") || "";
+        for (const el of [point.querySelector(".sc-orb"), point.querySelector(".sc-orbit-label")]) {
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (recentBox && overlaps(recentBox, r)) {
+            collisions.push({
+              name,
+              el: el.className,
+              recentRight: Math.round(recentBox.right),
+              recentBottom: Math.round(recentBox.bottom),
+              elLeft: Math.round(r.left),
+              elTop: Math.round(r.top),
+            });
+          }
+          if (r.top < 0 || r.bottom > vh + 1 || r.left < -1 || r.right > vw + 1) {
+            clipped.push({
+              name,
+              el: el.className,
+              top: Math.round(r.top),
+              bottom: Math.round(r.bottom),
+              vh,
+            });
+          }
+        }
+      }
+      return { collisions, clipped };
+    });
+    assert.deepEqual(geometry.collisions, []);
+    if (mustFitViewport) assert.deepEqual(geometry.clipped, []);
+  };
+  await checkRecentVsOrbit(page);
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await checkRecentVsOrbit(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Clicking a recent chat opens it directly.
+  await recent.getByRole("button", { name: /Chat three/ }).click();
+  await page.locator(".sc-user").getByText("Chat three", { exact: true }).waitFor();
+
+  // New tab preserves the same 3 most recent chats in order and keeps Orbit fully in view on phone.
+  const secondTab = await page.context().newPage();
+  secondTab.setDefaultTimeout(6500);
+  try {
+    await secondTab.setViewportSize({ width: 390, height: 844 });
+    await secondTab.goto(page.url());
+    const tabRecent = secondTab.getByRole("region", { name: "Recent chats" });
+    await tabRecent.waitFor();
+    assert.deepEqual(await tabRecent.locator(".sc-recent-title").allTextContents(), [
+      "Chat four newest",
+      "Chat three",
+      "Chat two",
+    ]);
+    await checkRecentVsOrbit(secondTab, { mustFitViewport: true });
+    await fits(secondTab);
+  } finally {
+    await secondTab.close();
+  }
+
+  // 2. Paid channel chat: NOT saved before settlement, saved ONLY after settlement, never with vouchers/keys.
+  const paidPage = await visit(t, 1280, 800);
+  await openDataSettings(paidPage);
+  await paidPage.getByRole("switch", { name: "Save history on this device" }).click();
+  await paidPage.locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(dialog(paidPage), "Got it").click();
+  await button(paidPage, "Back to chat").click();
+
+  server.state.reply = "Paid answer content";
+  await send(paidPage, "Unsettled paid topic");
+  await received(paidPage);
+  const sigHex = server.state.vouchers.at(-1).client_sig_hex;
+
+  // Before settlement: NOT in Recent chats on Home and NOT in another tab's history.
+  await button(paidPage, "Start new chat").click();
+  assert.equal(await paidPage.getByRole("region", { name: "Recent chats" }).count(), 0);
+  const beforeSettleTab = await paidPage.context().newPage();
+  beforeSettleTab.setDefaultTimeout(6500);
+  try {
+    await beforeSettleTab.goto(paidPage.url());
+    assert.equal(await beforeSettleTab.getByRole("region", { name: "Recent chats" }).count(), 0);
+    await button(beforeSettleTab, "Open chats").click();
+    assert.equal(await dialog(beforeSettleTab).getByText("Unsettled paid topic").count(), 0);
+  } finally {
+    await beforeSettleTab.close();
+  }
+
+  // Now settle the paid channel.
+  await button(paidPage, "Resume chat").click();
+  await button(paidPage, "Settle").click();
+  await button(dialog(paidPage), "Settle channel").click();
+  await paidPage.getByText("Balance returned", { exact: true }).waitFor();
+  await button(paidPage, "New chat").click();
+
+  // After settlement: appears in Recent chats on Home AND in a new tab, with NO vouchers or keys saved.
+  const paidRecent = paidPage.getByRole("region", { name: "Recent chats" });
+  await paidRecent.getByText("Unsettled paid topic").waitFor();
+  const afterSettleTab = await paidPage.context().newPage();
+  afterSettleTab.setDefaultTimeout(6500);
+  try {
+    await afterSettleTab.goto(paidPage.url());
+    const tabRecent = afterSettleTab.getByRole("region", { name: "Recent chats" });
+    await tabRecent.getByText("Unsettled paid topic").waitFor();
+    await tabRecent.getByRole("button", { name: /Unsettled paid topic/ }).click();
+    await afterSettleTab.locator(".sc-origin").getByText("Saved conversation").waitFor();
+    await afterSettleTab.getByText("Paid answer content").waitFor();
+    // Restored prose-only chat has no channel, no settlement button, no vouchers, and no plaintext seeds.
+    assert.equal(await afterSettleTab.locator(".sc-receipt").count(), 0);
+    assert.equal(await button(afterSettleTab, "Settle").count(), 0);
+    const leaked = await afterSettleTab.evaluate(
+      (sig) =>
+        JSON.stringify({ ...localStorage, ...sessionStorage }).includes(sig) ||
+        /\bS[A-Z2-7]{55}\b/.test(JSON.stringify({ ...localStorage, ...sessionStorage })),
+      sigHex,
+    );
+    assert.equal(leaked, false);
+  } finally {
+    await afterSettleTab.close();
+  }
+});
+
+test("quick buttons Shorter, Simpler, Example appear only under the latest completed free reply and hide when free replies run out", async (t) => {
+  // Never shown on paid chats.
+  const paidPage = await visit(t, 1280, 800);
+  await send(paidPage, "Paid message");
+  await received(paidPage);
+  assert.equal(await paidPage.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+
+  // Shown on free replies on both desktop and phone, consuming 1 free reply each and hiding at 0 left.
+  const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 390, 844);
+  const msg = page.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Detailed first answer. ".repeat(10);
+  server.state.delay = 12;
+  await msg.fill("Explain photosynthesis");
+  await msg.press("Enter");
+  await page.locator(".sc-prose").waitFor();
+  // Hidden while still streaming.
+  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  await received(page);
+
+  const turn1 = page.locator('article[aria-label="Turn 1"]');
+  const group1 = turn1.getByRole("group", { name: "Quick follow-ups" });
+  await group1.waitFor();
+  assert.deepEqual(await group1.getByRole("button").allTextContents(), [
+    "Shorter",
+    "Simpler",
+    "Example",
+  ]);
+  await fits(page);
+
+  // Clicking "Shorter" sends a normal free message without wiping an unsent draft.
+  server.state.delay = 0;
+  server.state.reply = "Plants turn sunlight into sugar.";
+  await msg.fill("Keep my draft");
+  await button(group1, "Shorter").click();
+  await received(page, 2);
+  assert.equal(server.state.freeStreams.length, 2);
+  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Make that shorter.");
+  assert.equal(await msg.inputValue(), "Keep my draft");
+  // Quick buttons moved to Turn 2 only (never left under Turn 1).
+  assert.equal(await turn1.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  const turn2 = page.locator('article[aria-label="Turn 2"]');
+  const group2 = turn2.getByRole("group", { name: "Quick follow-ups" });
+  await group2.waitFor();
+  await turn2.locator(".sc-user").getByText("Make that shorter.", { exact: true }).waitFor();
+
+  // Clicking "Example" uses the final (3rd) free reply -> buttons hide when 0 free replies remain.
+  server.state.reply = "For example, an oak leaf in summer.";
+  await button(group2, "Example").click();
+  await received(page, 3);
+  assert.equal(server.state.freeStreams.length, 3);
+  assert.equal(server.state.freeStreams[2].messages.at(-1).content, "Give me a concrete example.");
+  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  await page.getByText("You’ve used today’s free replies", { exact: true }).waitFor();
+  await fits(page);
+
+  // Verify "Simpler" sends its normal message too.
+  const pageSimpler = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 1280, 800);
+  const msg2 = pageSimpler.getByRole("textbox", { name: /^Message / });
+  server.state.reply = "Complex explanation.";
+  await msg2.fill("How do engines work?");
+  await msg2.press("Enter");
+  await received(pageSimpler);
+  server.state.reply = "Fuel burns and pushes a piston.";
+  await button(pageSimpler.getByRole("group", { name: "Quick follow-ups" }), "Simpler").click();
+  await received(pageSimpler, 2);
+  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Explain that more simply.");
+  await fits(pageSimpler);
+});
+
+test("starter prompts use everyday topics without Poseidon2 or INT8 and place Soroban and payment channels last", async (t) => {
+  const page = await visitUrl(t, freeOnlyGemmaRelay(), 1280, 800);
+  const homeStarters = await page.locator(".sc-starters button").allTextContents();
+  assert.deepEqual(homeStarters, [
+    "Draft an email",
+    "Explain an eclipse",
+    "Plan a weekend trip",
+  ]);
+  await button(page, "Starter prompts").click();
+  const labels = await dialog(page).locator(".sc-prompt-row strong").allTextContents();
+  assert.ok(!labels.some((l) => /Poseidon2|INT8/i.test(l)), `Found old prompts: ${labels}`);
+  assert.ok(labels.includes("Draft an email"));
+  assert.ok(labels.includes("Plan a weekend trip"));
+  assert.ok(labels.includes("Rewrite in plain English"));
+  assert.deepEqual(labels.slice(-2), [
+    "Review a Soroban contract",
+    "Explain payment channels",
+  ]);
+  await fits(page);
+});
+
+test("free-only model button uses short Gemma 4 31B label without Relay and dropdown keeps full name and explains abliterated", async (t) => {
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeOnlyGemmaRelay(), width, height);
+    const trigger = page.locator(".sc-model-trigger");
+    await trigger.locator(".sc-model-name").getByText("Gemma 4 31B", { exact: true }).waitFor();
+    assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+    assert.equal(await trigger.getByText(/Abliterated/).count(), 0);
+    await fits(page);
+
+    await trigger.click();
+    const menu = page.getByRole("menu", { name: "Choose model" });
+    await menu.waitFor();
+    await menu.getByRole("menuitemradio", { name: /Gemma 4 31B Abliterated/ }).waitFor();
+    await menu
+      .getByText("Abliterated: trained not to refuse, so check its answers.", { exact: true })
+      .waitFor();
+    await fits(page);
+
+    // Switching to a non-abliterated model keeps the clean button without Relay.
+    await menu.getByRole("menuitemradio", { name: /GLM-4\.7-Flash/ }).click();
+    await menu.waitFor({ state: "hidden" });
+    await trigger.locator(".sc-model-name").getByText("GLM-4.7-Flash", { exact: true }).waitFor();
+    assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+  }
+});
+
+/** Build a valid single- or multi-page PDF 1.4 buffer with real selectable text (or drawing-only if empty). */
+function buildTestPdf(pages) {
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const catalogId = addObj("");
+  const pagesId = addObj("");
+  const fontId = addObj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+  const pageIds = [];
+
+  for (const text of pages) {
+    const stream = text
+      ? `BT\n/F1 12 Tf\n72 720 Td\n(${text.replace(/([\\()])/g, "\\$1")}) Tj\nET`
+      : "q\n0.5 0.5 0.5 rg\n72 700 200 100 re\nf\nQ";
+    const contentId = addObj(
+      `<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`,
+    );
+    const pageId = addObj(
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`,
+    );
+    pageIds.push(pageId);
+  }
+
+  objects[catalogId - 1] = `<< /Type /Catalog /Pages ${pagesId} 0 R >>`;
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
+
+  const chunks = [Buffer.from("%PDF-1.4\n", "latin1")];
+  const offsets = [0];
+  let pos = chunks[0].length;
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(pos);
+    const part = Buffer.from(`${i + 1} 0 obj\n${objects[i]}\nendobj\n`, "latin1");
+    chunks.push(part);
+    pos += part.length;
+  }
+  const xrefPos = pos;
+  const xrefLines = [`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`];
+  for (let i = 1; i <= objects.length; i++) {
+    xrefLines.push(`${String(offsets[i]).padStart(10, "0")} 00000 n \n`);
+  }
+  xrefLines.push(
+    `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`,
+  );
+  chunks.push(Buffer.from(xrefLines.join(""), "latin1"));
+  return Buffer.concat(chunks);
+}
+
+/** Dispatch a synthetic browser drag-and-drop of one or more in-memory files onto `selector`. */
+async function dropFiles(page, selector, files) {
+  await page.evaluate(
+    async ({ sel, entries }) => {
+      const target = document.querySelector(sel);
+      if (!target) throw new Error(`Drop target not found: ${sel}`);
+      const dt = new DataTransfer();
+      for (const entry of entries) {
+        const bytes = new Uint8Array(entry.bytes);
+        dt.items.add(new File([bytes], entry.name, { type: entry.type }));
+      }
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt });
+        target.dispatchEvent(event);
+      }
+    },
+    {
+      sel: selector,
+      entries: files.map((f) => ({
+        name: f.name,
+        type: f.mimeType,
+        bytes: Array.from(f.buffer),
+      })),
+    },
+  );
+}
+
+test("attaches text, Markdown, CSV, and code files via button and drag-and-drop without loading PDF parser", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const fileInput = page.locator('input[type="file"]');
+
+  // Attach Markdown + CSV via file picker button.
+  await fileInput.setInputFiles([
+    {
+      name: "notes.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("# Q4 Notes\nLaunch checklist ready.\n"),
+    },
+    {
+      name: "metrics.csv",
+      mimeType: "text/csv",
+      buffer: Buffer.from("metric,value\nlatency_ms,42\n"),
+    },
+  ]);
+
+  const chips = page.locator(".sc-attachments .sc-attachment-chip");
+  await chips.first().waitFor();
+  assert.equal(await chips.count(), 2);
+  await chips.nth(0).getByText("notes.md").waitFor();
+  await chips.nth(1).getByText("metrics.csv").waitFor();
+
+  // Remove CSV chip cleanly before sending.
+  await button(page, "Remove metrics.csv").click();
+  assert.equal(await chips.count(), 1);
+
+  // Drag-and-drop a Python code file onto the home composer area.
+  await dropFiles(page, ".sc-home", [
+    {
+      name: "calc.py",
+      mimeType: "text/x-python",
+      buffer: Buffer.from("def add(a, b):\n    return a + b\n"),
+    },
+  ]);
+  await chips.nth(1).getByText("calc.py").waitFor();
+  assert.equal(await chips.count(), 2);
+  await fits(page);
+
+  // Send with a note and verify extracted file text is included in the message sent to the model.
+  await input(page).fill("Review these files.");
+  await input(page).press("Enter");
+  await dialog(page).getByText("notes.md").waitFor();
+  await dialog(page).getByText("calc.py").waitFor();
+  await approve(page);
+  await received(page);
+
+  const sentTurn1 = server.state.streams[0].messages.at(-1).content;
+  assert.match(sentTurn1, /Review these files\./);
+  assert.match(sentTurn1, /--- Attached file: notes\.md ---/);
+  assert.match(sentTurn1, /Launch checklist ready\./);
+  assert.match(sentTurn1, /def add\(a, b\):/);
+
+  // User bubble shows file badges cleanly without dumping raw file delimiters.
+  const userBubble = page.locator(".sc-user-bubble").first();
+  await userBubble.getByText("notes.md").waitFor();
+  await userBubble.getByText("calc.py").waitFor();
+  assert.ok(!(await userBubble.innerText()).includes("--- Attached file:"));
+
+  // Drag-and-drop a plain text file onto the chat thread area for a follow-up (with no typed text).
+  await dropFiles(page, ".sc-live", [
+    {
+      name: "todo.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("Ship Update 2 cleanly."),
+    },
+  ]);
+  await page.locator(".sc-attachments .sc-attachment-chip").getByText("todo.txt").waitFor();
+  await button(page, "Send").click();
+  await received(page, 2);
+
+  const sentTurn2 = server.state.streams[1].messages;
+  assert.match(sentTurn2.at(-1).content, /Ship Update 2 cleanly\./);
+  // Prior turn's attached file text stays in conversation history.
+  assert.ok(sentTurn2.some((m) => m.role === "user" && m.content.includes("Launch checklist ready.")));
+
+  // Verify PDF parser was NEVER loaded for text/code/CSV/MD files.
+  assert.equal(
+    requests.some((u) => u.includes("pdfExtract") || u.includes("pdfjs") || u.includes("pdf.worker")),
+    false,
+  );
+  await fits(page);
+
+  // Verify phone layout too.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+});
+
+test("lazy-loads PDF parser on demand, extracts selectable-text PDFs, and rejects scanned PDFs & images", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const fileInput = page.locator('input[type="file"]');
+
+  // Reject image files clearly.
+  await fileInput.setInputFiles({
+    name: "photo.png",
+    mimeType: "image/png",
+    buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  });
+  await page.locator(".sc-attachment-error").getByText(/Images aren’t supported/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // Reject unsupported binary files clearly.
+  await fileInput.setInputFiles({
+    name: "archive.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]),
+  });
+  await page.locator(".sc-attachment-error").getByText(/isn’t a supported file type/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // Still zero PDF parser loads before any PDF is attached.
+  assert.equal(
+    requests.some((u) => u.includes("pdfExtract") || u.includes("pdf.worker")),
+    false,
+  );
+
+  // Reject scanned / image-only PDF with a clear message.
+  const scannedPdf = buildTestPdf([""]);
+  await fileInput.setInputFiles({
+    name: "scanned-receipt.pdf",
+    mimeType: "application/pdf",
+    buffer: scannedPdf,
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/Scanned or image-only PDFs aren’t supported/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // PDF parser WAS lazily loaded now (strictly same-origin; helpers.mjs asserts zero external URLs).
+  assert.ok(requests.some((u) => u.includes("pdfExtract") || u.includes("pdf.worker")));
+
+  // Extract real selectable text from a multi-page PDF.
+  const textPdf = buildTestPdf([
+    "Starcast PDF page one summary.",
+    "Second page has quarterly figures.",
+  ]);
+  await fileInput.setInputFiles({
+    name: "report.pdf",
+    mimeType: "application/pdf",
+    buffer: textPdf,
+  });
+  const chip = page.locator(".sc-attachment-chip").first();
+  await chip.getByText("report.pdf").waitFor();
+  await chip.getByText(/PDF · 2 pages/).waitFor();
+  assert.equal(await page.locator(".sc-attachment-error").count(), 0);
+
+  await input(page).fill("Summarize this PDF.");
+  await input(page).press("Enter");
+  await approve(page);
+  await received(page);
+
+  const sent = server.state.streams[0].messages.at(-1).content;
+  assert.match(sent, /Starcast PDF page one summary\./);
+  assert.match(sent, /Second page has quarterly figures\./);
+  await fits(page);
+});
+
+test("secret-key check catches secrets inside attached files and rejects oversized files without truncation", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const fileInput = page.locator('input[type="file"]');
+
+  // 1. Oversized single file (> 48,000 chars) is clearly rejected and NEVER silently truncated.
+  const oversized = "a".repeat(48_001);
+  await fileInput.setInputFiles({
+    name: "huge.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(oversized),
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/too large \(48,001 characters\).*48,000 characters/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // 2. Combined attachments exceeding 48,000 chars reject the extra file cleanly without truncation.
+  await fileInput.setInputFiles({
+    name: "part1.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("x".repeat(30_000)),
+  });
+  await page.locator(".sc-attachment-chip").getByText("part1.txt").waitFor();
+
+  await fileInput.setInputFiles({
+    name: "part2.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("y".repeat(20_000)),
+  });
+  await page
+    .locator(".sc-attachment-error")
+    .getByText(/exceeds the 48,000-character limit/)
+    .waitFor();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 1);
+  await button(page, "Remove part1.txt").click();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+
+  // 3. Secret inside an attached file is caught by the secret-key check before anything is sent.
+  const stellarSecret = "S" + "B".repeat(55);
+  await fileInput.setInputFiles({
+    name: "wallet-backup.env",
+    mimeType: "text/plain",
+    buffer: Buffer.from(`STELLAR_SECRET=${stellarSecret}\nNETWORK=testnet\n`),
+  });
+  await page.locator(".sc-attachment-chip.is-sensitive").getByText("wallet-backup.env").waitFor();
+  await page.getByText(/Possible sensitive data/).waitFor();
+
+  await input(page).fill("Check my config.");
+  await input(page).press("Enter");
+  await dialog(page).getByText("Review sensitive text").waitFor();
+  await dialog(page).getByText(/wallet-backup\.env/).waitFor();
+  // Raw secret value must never be displayed in the warning dialog.
+  assert.ok(!(await dialog(page).innerText()).includes(stellarSecret.slice(0, 8)));
+  assert.equal(server.state.challenges.length, 0);
+  assert.equal(server.state.streams.length, 0);
+
+  // Removing the offending file clears the block and keeps the safe typed draft intact.
+  await button(dialog(page), "Remove file and review").click();
+  assert.equal(await page.locator(".sc-attachment-chip").count(), 0);
+  assert.equal(await input(page).inputValue(), "Check my config.");
+  await button(page, "Review cost").click();
+  await approve(page);
+  await received(page);
+  assert.ok(!server.state.streams[0].messages.at(-1).content.includes(stellarSecret));
+  await fits(page);
+});
+
+test("lazy-loads KaTeX only when math is present, renders block and inline math with local fonts, and keeps prices and code plain", async (t) => {
+  const page = await visit(t, 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  // Turn 1: Prices only, no math -> KaTeX chunk & fonts must NOT load.
+  server.state.reply =
+    "Plans start at $5 per seat, or $10-$20 for teams, plus a $1.50 fee ($5 and $10 examples).";
+  await send(page, "What does it cost?");
+  await received(page);
+  const firstProse = page.locator(".sc-prose").first();
+  await firstProse.getByText(/\$5 per seat, or \$10-\$20 for teams, plus a \$1\.50 fee/).waitFor();
+  assert.equal(await firstProse.locator(".katex").count(), 0);
+  assert.equal(
+    requests.some((u) => u.includes("MathExpr") || u.includes("katex") || u.includes("KaTeX")),
+    false,
+  );
+
+  // Turn 2: Real math ($$...$$, \[...\], $...$, \(...\)) mixed with prices and code blocks.
+  server.state.reply = [
+    "Inline energy is $E = mc^2$ and subscript sum $a_1 + b_2 = c_3$, plus \\(\\alpha + \\beta = \\gamma\\).",
+    "",
+    "$$",
+    "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+    "$$",
+    "",
+    "\\[",
+    "\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}",
+    "\\]",
+    "",
+    "Tickets stay $5, $10-$20, and $1.50 even when $x = 2$.",
+    "",
+    "Inline code stays literal: `$x^2$` and `\\(a + b\\)` and `$$E = mc^2$$`.",
+    "",
+    "```js",
+    'const price = "$10-$20";',
+    'const raw = "$x^2$ and $$E = mc^2$$ and \\[a + b\\]";',
+    "```",
+  ].join("\n");
+
+  await send(page, "Show math, prices, and code.");
+  await received(page, 2);
+
+  const mathProse = page.locator(".sc-prose").nth(1);
+  // Wait for lazy KaTeX chunk to render all 6 math expressions (4 inline + 2 display).
+  await mathProse.locator(".katex").first().waitFor();
+  await page.waitForFunction(
+    () => document.querySelectorAll(".sc-prose")[1]?.querySelectorAll(".katex").length === 6,
+  );
+  assert.equal(await mathProse.locator(".sc-math-block .katex-display").count(), 2);
+  assert.equal(await mathProse.locator(".sc-math-fallback").count(), 0);
+
+  // Local KaTeX assets loaded strictly from same-origin (helpers.mjs asserts zero external URLs).
+  assert.ok(requests.some((u) => u.includes("MathExpr") || u.includes("katex")));
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(
+    requests.some((u) => u.includes("KaTeX_") && u.includes(".woff2")),
+    `Expected local KaTeX woff2 font request, saw: ${requests.filter((u) => u.includes("font") || u.includes("KaTeX")).join(", ")}`,
+  );
+
+  // Prices stayed plain text (not turned into KaTeX nodes).
+  const priceParagraph = mathProse.locator("p", { hasText: "Tickets stay" });
+  await priceParagraph.getByText(/Tickets stay \$5, \$10-\$20, and \$1\.50 even when/).waitFor();
+  assert.equal(await priceParagraph.locator(".katex").count(), 1); // only $x = 2$
+
+  // Inline code and fenced code blocks were NEVER parsed as math.
+  const codeParagraph = mathProse.locator("p", { hasText: "Inline code stays literal" });
+  assert.equal(await codeParagraph.locator(".katex").count(), 0);
+  assert.deepEqual(await codeParagraph.locator("code").allTextContents(), [
+    "$x^2$",
+    "\\(a + b\\)",
+    "$$E = mc^2$$",
+  ]);
+  const codeBlock = mathProse.locator(".sc-code pre");
+  assert.equal(await codeBlock.locator(".katex").count(), 0);
+  const codeText = (await codeBlock.textContent()) ?? "";
+  assert.match(codeText, /\$10-\$20/);
+  assert.match(codeText, /\$x\^2\$ and \$\$E = mc\^2\$\$ and \\\[a \+ b\\\]/);
+
+  await fits(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+});
+
+test("free chat web search toggle defaults off, discloses provider, filters unsafe URLs, resets after send, and fits desktop & phone", async (t) => {
+  // Hidden on paid/Tier A chats.
+  const paidPage = await visit(t);
+  assert.equal(await paidPage.locator(".sc-search-toggle").count(), 0);
+
+  const openFreeWithSearch = (width, height) =>
+    visitUrl(
+      t,
+      async () => {
+        server.state.freeTier = {
+          enabled: true,
+          turnstile_required: false,
+          global_cap_reached: false,
+        };
+        server.state.webSearch = {
+          enabled: true,
+          provider_name: "SearXNG + Tavily",
+          privacy_url: "https://www.tavily.com/privacy",
+          max_results: 5,
+          guest_daily_searches: 5,
+          wallet_daily_searches: 20,
+        };
+        Object.assign(server.state.bedrockModels[0], {
+          free_tier_enabled: true,
+          guest_daily_turns: 6,
+          guest_max_tokens: 1024,
+          wallet_daily_turns: 20,
+          wallet_max_tokens: 2048,
+        });
+        return `/?worker=${encodeURIComponent(server.origin + "/bedrock")}`;
+      },
+      width,
+      height,
+    );
+
+  const page = await openFreeWithSearch(1280, 800);
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const toggle = page.locator(".sc-search-toggle");
+  await toggle.waitFor();
+
+  // Off by default; disclosure is hidden until toggled on.
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
+
+  // Toggle ON -> shows honest provider disclosure + privacy link.
+  await toggle.click();
+  assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+  const disclosure = page.locator(".sc-search-disclosure");
+  await disclosure.waitFor();
+  await disclosure
+    .getByText(/Web search is on for this message — your question will be sent to SearXNG \+ Tavily\./)
+    .waitFor();
+  const privacyLink = disclosure.getByRole("link", { name: "Privacy policy" });
+  assert.equal(await privacyLink.getAttribute("href"), "https://www.tavily.com/privacy");
+  assert.equal(await privacyLink.getAttribute("target"), "_blank");
+  assert.equal(await privacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
+
+  // Verify Home composer + disclosure + terms stay on a single row & clear every Orbit orb/label on desktop & phone.
+  async function checkHomeClearOfOrbit(width, height) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+    const collisions = await page.evaluate(() => {
+      const overlaps = (a, b) =>
+        a.width > 0 &&
+        a.height > 0 &&
+        b.width > 0 &&
+        b.height > 0 &&
+        a.left < b.right &&
+        a.right > b.left &&
+        a.top < b.bottom &&
+        a.bottom > b.top;
+      const composerParts = [
+        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button"),
+      ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
+      const orbitParts = [
+        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+      const hits = [];
+      for (const c of composerParts) {
+        for (const o of orbitParts) {
+          if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+        }
+      }
+      // On desktop, model trigger and Search toggle stay on the same row.
+      const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
+      const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
+      const wrapped =
+        window.innerWidth >= 901 &&
+        modelBox &&
+        searchBox &&
+        Math.abs(modelBox.top - searchBox.top) > 6;
+      return { hits, wrapped: Boolean(wrapped) };
+    });
+    assert.deepEqual(collisions.hits, [], `Orbit overlap at ${width}x${height}`);
+    assert.equal(collisions.wrapped, false, `Search toggle wrapped onto 2nd row at ${width}x${height}`);
+  }
+  await checkHomeClearOfOrbit(1280, 800);
+  await checkHomeClearOfOrbit(1024, 768);
+  await checkHomeClearOfOrbit(390, 844);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Configure mixed safe + unsafe sources + raw snippet to verify strict sanitization & zero external images.
+  server.state.webSearchDelay = 250;
+  server.state.reply = "Stellar Protocol 30 adds native payment channel improvements [1].";
+  server.state.webSearchSources = [
+    {
+      index: 1,
+      title: "Stellar Protocol 30 Docs",
+      url: "https://developers.stellar.org/docs/protocol-30",
+      domain: "developers.stellar.org",
+      snippet: "RAW_SNIPPET_MUST_NOT_BE_SAVED",
+    },
+    {
+      index: 2,
+      title: "XSS Scheme",
+      url: "javascript:alert(1)",
+      domain: "evil.test",
+    },
+    {
+      index: 3,
+      title: "Loopback SSRF",
+      url: "http://127.0.0.1:8888/admin",
+      domain: "127.0.0.1",
+    },
+    {
+      index: 4,
+      title: "Data URI",
+      url: "data:text/html,<h1>bad</h1>",
+      domain: "data",
+    },
+    {
+      index: 5,
+      title: "Soroban Specification",
+      url: "https://example.org/soroban-spec",
+      domain: "example.org",
+    },
+  ];
+
+  await msgBox.fill("What is new in Stellar Protocol 30?");
+  await msgBox.press("Enter");
+
+  // Shows "Searching the web…" before token 1 arrives.
+  await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
+  await received(page);
+
+  // Toggle automatically resets OFF after sending, and request carried web_search: true.
+  assert.equal(server.state.freeStreams[0].web_search, true);
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
+
+  // Only the 2 safe https:// sources render as numbered clickable links with zero images/favicons.
+  const sourceLinks = page.locator("ol.sc-sources a");
+  assert.equal(await sourceLinks.count(), 2);
+  assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+  assert.equal(
+    await sourceLinks.nth(0).getAttribute("href"),
+    "https://developers.stellar.org/docs/protocol-30",
+  );
+  assert.equal(await sourceLinks.nth(0).getAttribute("target"), "_blank");
+  assert.equal(await sourceLinks.nth(0).getAttribute("rel"), "noopener noreferrer nofollow");
+  assert.match((await sourceLinks.nth(0).textContent()) ?? "", /\[1\].*Stellar Protocol 30 Docs.*developers\.stellar\.org/);
+  assert.equal(await sourceLinks.nth(1).getAttribute("href"), "https://example.org/soroban-spec");
+  assert.match((await sourceLinks.nth(1).textContent()) ?? "", /\[5\].*Soroban Specification.*example\.org/);
+
+  // Receipt shows web search provider and source count.
+  await page.locator(".sc-receipt").first().click();
+  await dialog(page).getByText("Technical details").click();
+  await dialog(page).getByText("SearXNG + Tavily · 2 sources").waitFor();
+  await button(dialog(page), "Close panel").click();
+
+  // Follow-up without toggling Search omits web_search.
+  server.state.webSearchDelay = 0;
+  server.state.reply = "Plain follow-up answer.";
+  await msgBox.fill("Plain follow-up");
+  await msgBox.press("Enter");
+  await received(page, 2);
+  assert.equal(server.state.freeStreams[1].web_search, undefined);
+  assert.equal(await page.locator("ol.sc-sources").count(), 1);
+
+  // Reloading preserves sanitized source links and never stores raw snippets.
+  await page.reload();
+  await page.locator("ol.sc-sources a").first().waitFor();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 2);
+  const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
+  assert.ok(!rawStorage.includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
+  assert.ok(!(await page.locator("body").innerText()).includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
+
+  await fits(page);
+
+  // Phone layout check (390x844): toggle on + disclosure + numbered sources fit cleanly.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await toggle.click();
+  await disclosure.waitFor();
+  await fits(page);
+});
+
+test("web search quota exhaustion or outage preserves draft and falls back cleanly with Send without search", async (t) => {
+  const page = await visitUrl(t, async () => {
+    server.state.freeTier = {
+      enabled: true,
+      turnstile_required: false,
+      global_cap_reached: false,
+    };
+    server.state.webSearch = {
+      enabled: true,
+      provider_name: "Self-hosted search (SearXNG)",
+      privacy_url: "",
+      max_results: 5,
+      guest_daily_searches: 1,
+      wallet_daily_searches: 5,
+    };
+    Object.assign(server.state.bedrockModels[0], {
+      free_tier_enabled: true,
+      guest_daily_turns: 4,
+      guest_max_tokens: 1024,
+      wallet_daily_turns: 10,
+      wallet_max_tokens: 2048,
+    });
+    return `/?worker=${encodeURIComponent(server.origin + "/bedrock")}`;
+  });
+
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const toggle = page.locator(".sc-search-toggle");
+  await toggle.waitFor();
+
+  // 1. Mid-flight search outage (503 web_search_unavailable) -> draft preserved, 0 turns used, 1-click fallback works.
+  server.state.webSearchError = "web_search_unavailable";
+  await toggle.click();
+  await msgBox.fill("Check graceful outage fallback");
+  await msgBox.press("Enter");
+
+  const fallback = page.locator(".sc-search-fallback");
+  await fallback.waitFor();
+  await fallback.getByText("Web search is temporarily unavailable").waitFor();
+  assert.equal(await msgBox.inputValue(), "Check graceful outage fallback");
+  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(server.state.freeStreams.length, 0);
+
+  await button(fallback, "Send without search").click();
+  await received(page);
+  assert.equal(server.state.freeStreams.length, 1);
+  assert.equal(server.state.freeStreams[0].web_search, undefined);
+  await page.locator(".sc-channel-key").getByText("3 free replies left today").waitFor();
+
+  // 2. Mid-flight search quota exhausted (429 free_search_quota_exceeded) -> draft preserved, 1-click fallback works.
+  server.state.webSearchError = "free_search_quota_exceeded";
+  await toggle.click();
+  await msgBox.fill("Check quota fallback");
+  await msgBox.press("Enter");
+  await fallback.getByText("Free web search is out of quota for now").waitFor();
+  assert.equal(await msgBox.inputValue(), "Check quota fallback");
+  assert.equal(server.state.freeStreams.length, 1);
+
+  await button(fallback, "Send without search").click();
+  await received(page, 2);
+  assert.equal(server.state.freeStreams.length, 2);
+  assert.equal(server.state.freeStreams[1].web_search, undefined);
+
+  // 3. Exhaust the 1 daily search cleanly -> Search toggle disables, while normal non-search chat keeps working!
+  await toggle.click();
+  await msgBox.fill("Use my one daily search");
+  await msgBox.press("Enter");
+  await received(page, 3);
+  assert.equal(server.state.freeStreams[2].web_search, true);
+  assert.equal(await toggle.isDisabled(), true);
+
+  await msgBox.fill("Normal chat still works");
+  await msgBox.press("Enter");
+  await received(page, 4);
+  assert.equal(server.state.freeStreams[3].web_search, undefined);
+  await fits(page);
+});
+
+test("all 3 updates together: Home clears Orbit with recent chats + attachment + Search, and Reply stacks top-scroll, KaTeX math, sources, follow-ups, and keep-chats", async (t) => {
+  const openCombinedFreeRelay = () => async () => {
+    await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
+    server.state.webSearch = {
+      enabled: true,
+      provider_name: "SearXNG + Tavily",
+      privacy_url: "https://www.tavily.com/privacy",
+      max_results: 5,
+      guest_daily_searches: 5,
+      wallet_daily_searches: 20,
+    };
+    return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+  };
+
+  const page = await visitUrl(t, openCombinedFreeRelay(), 1280, 800);
+  const requests = [];
+  page.on("request", (req) => requests.push(req.url()));
+
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+  const trigger = page.locator(".sc-model-trigger");
+  const toggle = page.locator(".sc-search-toggle");
+  await trigger.locator(".sc-model-name").getByText("Gemma 4 31B", { exact: true }).waitFor();
+  assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
+  await toggle.waitFor();
+
+  // Fresh Home with Search ON + starter prompts visible clears Orbit at desktop & phone.
+  await toggle.click();
+  await page.locator(".sc-search-disclosure").waitFor();
+  for (const [width, height] of [
+    [1280, 800],
+    [1024, 768],
+    [390, 844],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await fits(page);
+    const hits = await page.evaluate(() => {
+      const overlaps = (a, b) =>
+        a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      const content = [
+        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-starters"),
+      ].map((el) => ({ cls: el.className, rect: el.getBoundingClientRect() }));
+      const orbit = [
+        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+      return content.flatMap((c) => orbit.filter((o) => overlaps(c.rect, o.rect)).map((o) => `${c.cls} vs ${o.text}`));
+    });
+    assert.deepEqual(hits, [], `Fresh Home + Search ON overlap at ${width}x${height}: ${hits.join("; ")}`);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await toggle.click();
+
+  // Turn 1: attach a Markdown file + toggle Search ON -> verify disclosure mentions attached files aren't sent.
+  const fileInput = page.locator('input[type="file"][aria-label="Attach files input"]');
+  await fileInput.setInputFiles({
+    name: "budget.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("Quarter budget\n--- End of section ---\nLine item $5.\n"),
+  });
+  await page.locator(".sc-attachment-chip").getByText("budget.md", { exact: true }).waitFor();
+  await toggle.click();
+  await page
+    .locator(".sc-search-disclosure")
+    .getByText(/type a question to search SearXNG \+ Tavily \(attached files aren’t sent to search\)\./)
+    .waitFor();
+
+  // Send a long reply combining KaTeX block+inline math, plain prices ($5, $10-$20), numbered sources, and enough paragraphs to overflow.
+  server.state.reply = [
+    "Here is the quadratic formula:",
+    "",
+    "$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$",
+    "",
+    "Inline math $a^2 + b^2 = c^2$ renders cleanly, while prices $5 and $10-$20 stay plain text and `$x^2$` stays code [1].",
+    "",
+    ...Array.from({ length: 24 }, (_, i) => `Detailed note paragraph ${i + 1} referencing [1].`),
+  ].join("\n\n");
+  server.state.webSearchSources = [
+    {
+      index: 1,
+      title: "Stellar Protocol 30 Reference",
+      url: "https://developers.stellar.org/docs/protocol-30",
+      domain: "developers.stellar.org",
+      snippet: "MUST_NOT_PERSIST_SNIPPET",
+    },
+    {
+      index: 2,
+      title: "Blocked XSS",
+      url: "javascript:alert(1)",
+      domain: "bad.test",
+    },
+  ];
+  server.state.delay = 2;
+
+  await msgBox.fill("Check my budget math with live sources");
+  await page
+    .locator(".sc-search-disclosure")
+    .getByText(/your question will be sent to SearXNG \+ Tavily\. Attached files aren’t sent to search\./)
+    .waitFor();
+  await msgBox.press("Enter");
+  await received(page);
+
+  // Verify Reply view combines ALL 3 updates cleanly:
+  // 1. Top-anchored scroll (no auto-scroll while overflowing) & Jump to latest visible.
+  const scrollState = await page.evaluate(() => {
+    const el = document.querySelector(".sc-thread");
+    const user = el?.querySelector("article .sc-user");
+    return {
+      scrollTop: el ? el.scrollTop : -1,
+      overflows: el ? el.scrollHeight > el.clientHeight + 80 : false,
+      userTop: el && user ? user.getBoundingClientRect().top - el.getBoundingClientRect().top : -1,
+    };
+  });
+  assert.equal(scrollState.overflows, true, "Expected reply to overflow thread");
+  assert.ok(scrollState.scrollTop < 2, `Unexpected auto-scroll: ${scrollState.scrollTop}`);
+  assert.ok(scrollState.userTop >= 0 && scrollState.userTop <= 48, `Question not near top: ${scrollState.userTop}`);
+  await page.getByRole("button", { name: "Jump to latest" }).waitFor();
+
+  // 2. User bubble shows attached file chip + display text (never raw delimiter block).
+  const userBubble = page.locator("article .sc-user-bubble").first();
+  await userBubble.locator(".sc-user-attachment-name").getByText("budget.md", { exact: true }).waitFor();
+  assert.ok(!(await userBubble.innerText()).includes("--- Attached file:"));
+
+  // 3. Lazy KaTeX math rendered with local woff2 fonts, while $5 and $10-$20 stay plain text.
+  const prose = page.locator("article .sc-prose").first();
+  await prose.locator(".katex-display").waitFor();
+  assert.equal(await prose.locator(".katex").count(), 2);
+  await prose.getByText(/while prices \$5 and \$10-\$20 stay plain text/).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(requests.some((u) => u.includes("KaTeX_") && u.includes(".woff2")));
+  assert.ok(
+    !requests.some((u) => !u.startsWith(server.origin) && !u.startsWith("http://127.0.0.1") && !u.startsWith("data:")),
+    `Unexpected external request: ${requests.join(", ")}`,
+  );
+
+  // 4. Numbered safe sources + Shorter/Simpler/Example quick follow-ups + Keep chats all stacked cleanly.
+  await page.getByRole("button", { name: "Jump to latest" }).click();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 1);
+  assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).waitFor();
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Simpler", exact: true }).waitFor();
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Example", exact: true }).waitFor();
+  const keepBanner = page.locator(".sc-keep-chats");
+  await keepBanner.waitFor();
+  await fits(page);
+
+  // Phone layout check on Reply view with all elements stacked!
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Quick follow-up ("Shorter") preserves unsent draft + attachment chip in the composer.
+  await fileInput.setInputFiles({
+    name: "keep-draft.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Keep this unsent attachment.\n"),
+  });
+  await msgBox.fill("Unsent note");
+  server.state.reply = "Short version: $x = 2$ for $5.";
+  server.state.delay = 0;
+  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).click();
+  await received(page, 2);
+  assert.equal(await msgBox.inputValue(), "Unsent note");
+  await page.locator(".sc-attachment-chip").getByText("keep-draft.txt", { exact: true }).waitFor();
+
+  // Enable Keep chats and create 2 more chats so Home shows 3 recent chats.
+  await keepBanner.getByRole("button", { name: "Keep", exact: true }).click();
+  await keepBanner.waitFor({ state: "hidden" });
+
+  for (const q of ["Second saved chat", "Third saved chat"]) {
+    await button(page, "Start new chat").click();
+    await page.locator(".sc-home").waitFor();
+    const homeMsg = page.getByRole("textbox", { name: /^Message / });
+    await homeMsg.fill(q);
+    await homeMsg.press("Enter");
+    await received(page);
+  }
+
+  // Return to Home: now 3 recent chats are visible.
+  await button(page, "Start new chat").click();
+  await page.locator(".sc-home").waitFor();
+  await page.locator(".sc-recent-chats").waitFor();
+  assert.equal(await page.locator(".sc-recent-item").count(), 3);
+
+  async function assertHomeClearOfOrbit(stateLabel, viewports) {
+    for (const [width, height] of viewports) {
+      await page.setViewportSize({ width, height });
+      await fits(page);
+      const check = await page.evaluate(() => {
+        const overlaps = (a, b) =>
+          a.width > 0 &&
+          a.height > 0 &&
+          b.width > 0 &&
+          b.height > 0 &&
+          a.left < b.right &&
+          a.right > b.left &&
+          a.top < b.bottom &&
+          a.bottom > b.top;
+        const content = [
+          ...document.querySelectorAll(
+            ".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button, .sc-starters, .sc-recent-chats, .sc-recent-item",
+          ),
+        ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
+        const orbit = [
+          ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
+        ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
+        const hits = [];
+        for (const c of content) {
+          for (const o of orbit) {
+            if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+          }
+        }
+        const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
+        const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
+        const wrapped =
+          window.innerWidth >= 901 &&
+          modelBox &&
+          searchBox &&
+          Math.abs(modelBox.top - searchBox.top) > 6;
+        return { hits, wrapped: Boolean(wrapped) };
+      });
+      assert.deepEqual(
+        check.hits,
+        [],
+        `Home overlap (${stateLabel}) with Orbit at ${width}x${height}: ${check.hits.join("; ")}`,
+      );
+      assert.equal(check.wrapped, false, `Search toggle wrapped (${stateLabel}) at ${width}x${height}`);
+    }
+  }
+
+  const allViewports = [
+    [1280, 800],
+    [1024, 768],
+    [390, 844],
+  ];
+  await assertHomeClearOfOrbit("recent chats only", allViewports);
+
+  await page.locator('input[type="file"][aria-label="Attach files input"]').setInputFiles({
+    name: "home-notes.md",
+    mimeType: "text/markdown",
+    buffer: Buffer.from("Notes on Home.\n"),
+  });
+  await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
+  await assertHomeClearOfOrbit("recent chats + attachment", allViewports);
+
+  await page.locator(".sc-search-toggle").click();
+  await page.locator(".sc-search-disclosure").waitFor();
+  await assertHomeClearOfOrbit("recent chats + attachment + Search ON", allViewports);
+
+  // Search outage with an attached file preserves the attachment and offers 1-click "Send without search".
+  await page.setViewportSize({ width: 1280, height: 800 });
+  server.state.webSearchError = "web_search_unavailable";
+  await page.getByRole("textbox", { name: /^Message / }).fill("Analyze attached notes");
+  await page.getByRole("textbox", { name: /^Message / }).press("Enter");
+  const fallback = page.locator(".sc-search-fallback");
+  await fallback.waitFor();
+  await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
+  await button(fallback, "Send without search").click();
+  await received(page);
+  await page.locator(".sc-user-attachment-name").getByText("home-notes.md", { exact: true }).waitFor();
+
+  // Reloading preserves the saved chat's attached file chip and sanitized sources without raw snippets.
+  await button(page, "Start new chat").click();
+  await page.reload();
+  await button(page, "Open chats").click();
+  await dialog(page).getByRole("button", { name: /Check my budget math with live sources/ }).click();
+  await page.locator(".sc-user-attachment-name").getByText("budget.md", { exact: true }).waitFor();
+  assert.equal(await page.locator("ol.sc-sources a").count(), 1);
+  const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
+  assert.ok(!rawStorage.includes("MUST_NOT_PERSIST_SNIPPET"));
 });

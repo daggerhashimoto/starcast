@@ -22,6 +22,12 @@ import {
   resolveModelWorkerUrl,
   type ModelDescriptor,
 } from "../config/models";
+import {
+  composeUserMessage,
+  toAttachmentMeta,
+  type AttachedFile,
+  type AttachmentMeta,
+} from "./attachments";
 import { resolveSystemPrompt } from "./systemPrompt";
 import {
   assertHostPaymentToken,
@@ -31,6 +37,7 @@ import {
   getKeypairEd25519PkHex,
   getNetworkIdHex,
   providerRate,
+  removeSensitiveText,
   scanPromptForSecrets,
   stopMppStream,
   StreamRejected,
@@ -152,8 +159,12 @@ const initialSettings = { maxTokens: 4096, fraud: false, layer: 29, row: 412 };
 export interface Conversation {
   id: number;
   uid: string;
+  updatedAt?: number;
   name: string;
-  context: Pick<ChatTurn, "prompt" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel">[];
+  context: Pick<
+    ChatTurn,
+    "prompt" | "displayPrompt" | "attachments" | "answer" | "thinking" | "thinkingMs" | "modelSlot" | "modelLabel" | "sources"
+  >[];
   source?: string;
   recovery?: "check" | "failed";
   channel: ChatChannel | null;
@@ -176,9 +187,15 @@ export interface Conversation {
   depositInput: string;
   settings: TurnSettings;
   draft: string;
+  attachments: AttachedFile[];
   retry: boolean;
   /** The error is about a charge, which no other notice explains. */
   chargeError?: boolean;
+  /** Set when free web search is out of quota or unavailable so the user can send without search. */
+  searchError?: {
+    code: "free_search_quota_exceeded" | "web_search_unavailable";
+    detail: string;
+  };
   syncPending: boolean;
   /** `advertised` is the rate the provider listed when it asked for a different one. */
   quote?: { provider: string; change: PriceChange; reviewed: boolean; advertised?: bigint };
@@ -228,6 +245,7 @@ function blank(id: number): Conversation {
     depositInput: "2",
     settings: initialSettings,
     draft: "",
+    attachments: [],
     retry: false,
     syncPending: false,
     error: "",
@@ -287,8 +305,12 @@ export function openBalances(chats: Conversation[], config: ContractConfig) {
 
 export function chatTitle(chat: Conversation) {
   if (chat.name) return chat.name;
-  const subject = chat.turns[0]?.prompt ?? (chat.draft || chat.context[0]?.prompt || "");
-  if (scanPromptForSecrets(subject).length) return "Private conversation";
+  const first = chat.turns[0] ?? chat.context[0];
+  const rawCheck = first ? first.prompt : composeUserMessage(chat.draft, chat.attachments ?? []);
+  if (scanPromptForSecrets(rawCheck).length) return "Private conversation";
+  const subject = first
+    ? first.displayPrompt?.trim() || first.attachments?.[0]?.name || first.prompt
+    : chat.draft.trim() || chat.attachments?.[0]?.name || "";
   // Generate a title locally. Never bill a turn or send a second prompt for a title.
   const intro = subject
     .trim()
@@ -315,11 +337,14 @@ export function transcript(chat: Conversation, count = chat.turns.length) {
     if (turn.action === "regenerate" && context.at(-1)?.prompt === turn.prompt) context.pop();
     context.push({
       prompt: turn.prompt,
+      ...(turn.displayPrompt !== undefined ? { displayPrompt: turn.displayPrompt } : {}),
+      ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
       answer: turn.answer,
       ...(turn.thinking ? { thinking: turn.thinking } : {}),
       ...(turn.thinkingMs !== undefined ? { thinkingMs: turn.thinkingMs } : {}),
       ...(turn.modelSlot !== undefined ? { modelSlot: turn.modelSlot } : {}),
       ...(turn.modelLabel ? { modelLabel: turn.modelLabel } : {}),
+      ...(turn.sources?.length ? { sources: turn.sources } : {}),
     });
   }
   return context;
@@ -375,13 +400,16 @@ export function useChats(props: ChatOptions) {
   );
   const chat = chats[0];
   const { channel, depositInput, settings: chosen, draft, turns, vouchers, settlement } = chat;
+  const attachments = chat.attachments ?? [];
   const [override, setOverride] = useState(false);
+  const [webSearch, setWebSearchState] = useState(false);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [streamId, setStreamId] = useState("");
   /** The text is over, stopped here or cut off on the way, and the reply's receipt is still due. */
   const [stopping, setStopping] = useState<"" | "stopped" | "lost">("");
-  const [pending, setPending] = useState<Pick<ChatTurn, "prompt" | "action">>();
+  const [pending, setPending] =
+    useState<Pick<ChatTurn, "prompt" | "displayPrompt" | "attachments" | "action">>();
   const [leaving, setLeaving] = useState(false);
   const locked = useRef(false);
   const activeStream = useRef("");
@@ -460,11 +488,19 @@ export function useChats(props: ChatOptions) {
       if (fromInfo.length === 0) return fromV1;
       const infoById = new Map(fromInfo.map((m) => [m.id, m]));
       return fromV1.map((m) => {
-        if (m.supports_reasoning_effort !== undefined) return m;
         const fallback = infoById.get(m.id);
-        return fallback?.supports_reasoning_effort !== undefined
-          ? { ...m, supports_reasoning_effort: fallback.supports_reasoning_effort }
-          : m;
+        if (!fallback) return m;
+        return {
+          ...m,
+          ...(m.supports_reasoning_effort === undefined &&
+          fallback.supports_reasoning_effort !== undefined
+            ? { supports_reasoning_effort: fallback.supports_reasoning_effort }
+            : {}),
+          ...(!m.display_name && fallback.display_name ? { display_name: fallback.display_name } : {}),
+          ...(m.is_abliterated === undefined && fallback.is_abliterated !== undefined
+            ? { is_abliterated: fallback.is_abliterated }
+            : {}),
+        };
       });
     }
     if (fromInfo.length > 0) return fromInfo;
@@ -642,6 +678,11 @@ export function useChats(props: ChatOptions) {
   });
   const pays = chat.paid && !freeTier?.only;
   const free = pays ? undefined : freeTier;
+  const webSearchInfo = free?.webSearch;
+  const searchExhausted = Boolean(free && webSearchInfo && free.searchLeft === 0);
+  useEffect(() => {
+    if (!free || !webSearchInfo || searchExhausted) setWebSearchState(false);
+  }, [Boolean(free), Boolean(webSearchInfo), searchExhausted]);
   const vaultUsable =
     vault.mode === "vault" && (vault.ready || !vault.status || vault.status === "Closed");
   const fromVault =
@@ -758,6 +799,11 @@ export function useChats(props: ChatOptions) {
       activeModel.name,
     ],
   );
+  const composedDraft = useMemo(
+    () => composeUserMessage(draft, attachments),
+    [draft, attachments],
+  );
+  const hasUserInput = Boolean(draft.trim() || attachments.length);
   const messages = useMemo(() => {
     const history: MppChatMessage[] = [];
     if (systemPrompt) history.push({ role: "system", content: systemPrompt });
@@ -767,11 +813,24 @@ export function useChats(props: ChatOptions) {
         { role: "assistant", content: turn.answer },
       );
     }
-    return [...history, { role: "user" as const, content: draft.trim() }];
-  }, [systemPrompt, turns, chat.context, draft]);
+    return [...history, { role: "user" as const, content: composedDraft }];
+  }, [systemPrompt, turns, chat.context, composedDraft]);
   const findings = useMemo(
     () => (busy ? [] : scanPromptForSecrets(messages.map((m) => m.content).join("\n"))),
     [messages, busy],
+  );
+  const sensitiveAttachmentIds = useMemo(
+    () =>
+      busy
+        ? []
+        : attachments
+            .filter((file) => scanPromptForSecrets(file.text).length > 0)
+            .map((file) => file.id),
+    [attachments, busy],
+  );
+  const draftHasSecrets = useMemo(
+    () => (busy ? false : scanPromptForSecrets(draft).length > 0),
+    [draft, busy],
   );
   const inHistory = useMemo(
     () =>
@@ -830,7 +889,14 @@ export function useChats(props: ChatOptions) {
         settings.row >= 0 &&
         settings.row < maxDim));
 
-  const canSend = available && !guarded && !!draft.trim();
+  const canSend = available && !guarded && hasUserInput;
+  const canQuickFollowup =
+    available &&
+    !needsReview &&
+    !!free &&
+    !free.blocked &&
+    free.left !== 0 &&
+    !inHistory;
   const canRepeat =
     available &&
     !needsReview &&
@@ -853,9 +919,20 @@ export function useChats(props: ChatOptions) {
 
   function patch(changes: Partial<Conversation> | ((c: Conversation) => Partial<Conversation>)) {
     setChats((prev) =>
-      prev.map((c) =>
-        c.id === chat.id ? { ...c, ...(typeof changes === "function" ? changes(c) : changes) } : c,
-      ),
+      prev.map((c) => {
+        if (c.id !== chat.id) return c;
+        const next = typeof changes === "function" ? changes(c) : changes;
+        const touchesContent =
+          "turns" in next ||
+          "settlement" in next ||
+          "expiredRefund" in next ||
+          ("draft" in next && Boolean(next.draft?.trim()));
+        return {
+          ...c,
+          ...next,
+          ...(touchesContent && !("updatedAt" in next) ? { updatedAt: Date.now() } : {}),
+        };
+      }),
     );
   }
   const modelId = isRelay ? selectedRelayModel : activeModel.modelId;
@@ -868,7 +945,50 @@ export function useChats(props: ChatOptions) {
   }, [chats, config.opmlWorkerUrl, modelId]);
   function edit(draft: string) {
     setOverride(false);
-    patch({ draft, error: "", retry: false, contextExceeded: false });
+    patch({ draft, error: "", retry: false, contextExceeded: false, searchError: undefined });
+  }
+  function setWebSearch(enabled: boolean) {
+    if (!free || !webSearchInfo || searchExhausted) {
+      setWebSearchState(false);
+      return;
+    }
+    setWebSearchState(enabled);
+    patch({ searchError: undefined });
+  }
+  function attachFiles(files: AttachedFile[]) {
+    if (!files.length) return;
+    setOverride(false);
+    patch((c) => ({
+      attachments: [...(c.attachments ?? []), ...files],
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
+  }
+  function removeAttachment(id: string) {
+    setOverride(false);
+    patch((c) => ({
+      attachments: (c.attachments ?? []).filter((f) => f.id !== id),
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
+  }
+  function clearComposer() {
+    setOverride(false);
+    patch({ draft: "", attachments: [], error: "", retry: false, contextExceeded: false });
+  }
+  function removeSensitiveItems() {
+    const bad = new Set(sensitiveAttachmentIds);
+    const cleanedDraft = draftHasSecrets ? removeSensitiveText(draft) : draft;
+    setOverride(false);
+    patch((c) => ({
+      draft: cleanedDraft,
+      attachments: (c.attachments ?? []).filter((f) => !bad.has(f.id)),
+      error: "",
+      retry: false,
+      contextExceeded: false,
+    }));
   }
   useEffect(() => {
     if (chat.recovery !== "check" || !channel) return;
@@ -905,15 +1025,23 @@ export function useChats(props: ChatOptions) {
     const found = chats.find((c) => c.id === id);
     if (locked.current || !found || found === chat) return;
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => [found, ...prev.filter((c) => c.id !== id)]);
   }
   const newChat = useCallback(() => {
     if (locked.current) return;
     const id = nextId.current++;
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => {
       const empty = prev.find(
-        (c) => !c.channel && !c.turns.length && !c.context.length && !c.draft.trim() && !c.name,
+        (c) =>
+          !c.channel &&
+          !c.turns.length &&
+          !c.context.length &&
+          !c.draft.trim() &&
+          !(c.attachments?.length) &&
+          !c.name,
       );
       if (!empty) return [blank(id), ...prev];
       return [empty, ...prev.filter((c) => c.id !== empty.id)];
@@ -922,10 +1050,12 @@ export function useChats(props: ChatOptions) {
   function branch(through: number) {
     if (locked.current || through < 1 || through > turns.length) return;
     const next = blank(nextId.current++);
+    next.updatedAt = Date.now();
     next.context = transcript(chat, through);
     next.source = chatTitle(chat);
     next.settings = { ...chosen, fraud: false };
     setOverride(false);
+    setWebSearchState(false);
     setChats((prev) => [next, ...prev]);
   }
   function selectModel(slot: number) {
@@ -973,7 +1103,9 @@ export function useChats(props: ChatOptions) {
   }
   function renameChat(id: number, name: string) {
     setChats((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, name: name.trim().slice(0, 80) } : c)),
+      prev.map((c) =>
+        c.id === id ? { ...c, name: name.trim().slice(0, 80), updatedAt: Date.now() } : c,
+      ),
     );
   }
 
@@ -1002,7 +1134,13 @@ export function useChats(props: ChatOptions) {
     if (locked.current || wallet.busy || chat.recovery || storage.blocked) return false;
     locked.current = true;
     setBusy(true);
-    patch({ error: "", chargeError: false, contextExceeded: false, fundsNeeded: undefined });
+    patch({
+      error: "",
+      chargeError: false,
+      contextExceeded: false,
+      searchError: undefined,
+      fundsNeeded: undefined,
+    });
     try {
       await action();
       return true;
@@ -1021,6 +1159,16 @@ export function useChats(props: ChatOptions) {
         return false;
       }
       if (free && e instanceof StreamRejected) {
+        if (e.code === "free_search_quota_exceeded" || e.code === "web_search_unavailable") {
+          free.note(e.freeQuota);
+          setWebSearchState(false);
+          patch({
+            searchError: { code: e.code, detail: e.message },
+            error: "",
+            retry: false,
+          });
+          return false;
+        }
         // The notice for a used-up allowance says all there is to say about that.
         const quota = free.note(e.freeQuota);
         patch({ error: quota && !quota.left[quota.mode] ? "" : e.message });
@@ -1390,14 +1538,30 @@ export function useChats(props: ChatOptions) {
         ? lastTurn!.prompt
         : action === "continue"
           ? continuePrompt
-          : draft.trim();
+          : composedDraft;
+    const displayPrompt =
+      action === "regenerate"
+        ? lastTurn!.displayPrompt
+        : action === "continue"
+          ? undefined
+          : attachments.length
+            ? draft.trim()
+            : undefined;
+    const attachmentsMeta: AttachmentMeta[] | undefined =
+      action === "regenerate"
+        ? lastTurn!.attachments
+        : action === "continue"
+          ? undefined
+          : attachments.length
+            ? toAttachmentMeta(attachments)
+            : undefined;
     const outgoing = action
       ? [
           ...messages.slice(0, action === "regenerate" ? -3 : -1),
           { role: "user" as const, content: prompt },
         ]
       : messages;
-    return { prompt, outgoing };
+    return { prompt, displayPrompt, attachmentsMeta, outgoing };
   }
 
   /** The longest next reply that fits in `available`, and the most it can cost with its input. */
@@ -1417,7 +1581,11 @@ export function useChats(props: ChatOptions) {
     return { tokens, cost: most < available ? most : available };
   }
 
-  function send(approvedPrice?: bigint, action?: ChatTurn["action"]) {
+  function send(
+    approvedPrice?: bigint,
+    action?: ChatTurn["action"],
+    options?: { skipSearch?: boolean },
+  ) {
     // A follow-up can never implicitly authorize a new deposit.
     if (
       action
@@ -1432,19 +1600,35 @@ export function useChats(props: ChatOptions) {
       patch({ quote: { provider: quoteKey, change, reviewed: false, advertised } });
       return;
     }
-    const { prompt, outgoing } = nextMessage(action);
+    const { prompt, displayPrompt, attachmentsMeta, outgoing } = nextMessage(action);
+    const sentAttachments = action ? [] : attachments;
+    const turnMeta = {
+      ...(displayPrompt !== undefined ? { displayPrompt } : {}),
+      ...(attachmentsMeta?.length ? { attachments: attachmentsMeta } : {}),
+    };
     if (action && scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
+    const useWebSearch = Boolean(
+      !action && free && webSearchInfo && !searchExhausted && webSearch && !options?.skipSearch,
+    );
+    // Web search is strictly per-message and resets to OFF after each send.
+    if (webSearch) setWebSearchState(false);
     void run(async () => {
-      patch({ retry: false, contextExceeded: false });
-      setPending({ prompt, action });
-      if (free) return replyForFree(free, outgoing, action);
+      patch({ retry: false, contextExceeded: false, searchError: undefined });
+      setPending({ prompt, ...turnMeta, action });
+      if (free) {
+        return replyForFree(free, outgoing, action, {
+          turnMeta,
+          sentAttachments,
+          useWebSearch,
+        });
+      }
       offeredFree.current.delete(quoteKey);
       const declinedHost = refusedHost(
         normalizeWorkerUrl(config.opmlWorkerUrl),
         fromVault ? host?.provider : undefined,
       );
       if (declinedHost) throw new ChargeError(declinedHost);
-      if (fromVault) return replyFromVault(outgoing, action);
+      if (fromVault) return replyFromVault(outgoing, action, turnMeta);
       const offer = finalChargeOffer(
         channel ? channel.channelTier === "UnverifiedRelay" : isRelay,
       );
@@ -1540,7 +1724,7 @@ export function useChats(props: ChatOptions) {
             if (!started) {
               started = true;
               setPending(undefined);
-              if (!action) edit("");
+              if (!action) clearComposer();
               activeStream.current = turn.streamId;
               setStreamId(turn.streamId);
               change({ fraud: false });
@@ -1549,7 +1733,7 @@ export function useChats(props: ChatOptions) {
               activeStream.current = "";
               setStreamId("");
             }
-            patch({ turns: [...replies, { ...turn, action }], asked: undefined });
+            patch({ turns: [...replies, { ...turn, ...turnMeta, action }], asked: undefined });
           },
         });
       };
@@ -1567,7 +1751,7 @@ export function useChats(props: ChatOptions) {
           const found = replies[before];
           if (found?.prompt !== prompt || found.action !== action || found.receipt?.stopped)
             await attempt();
-          else if (!action) edit("");
+          else if (!action) clearComposer();
         });
       } catch (error) {
         if (!started && !action) patch({ retry: true });
@@ -1580,16 +1764,42 @@ export function useChats(props: ChatOptions) {
     });
   }
 
+  /** Sends a quick follow-up prompt as a normal free message without touching any draft. */
+  function sendPrompt(customPrompt: string) {
+    const prompt = customPrompt.trim();
+    if (!prompt || !canQuickFollowup || !free) return;
+    const outgoing = [
+      ...messages.slice(0, -1),
+      { role: "user" as const, content: prompt },
+    ];
+    if (scanPromptForSecrets(outgoing.map((m) => m.content).join("\n")).length) return;
+    void run(async () => {
+      patch({ retry: false, contextExceeded: false, searchError: undefined });
+      setPending({ prompt });
+      return replyForFree(free, outgoing, undefined, { keepDraft: true });
+    });
+  }
+
   /** The relay pays. Nothing is opened, signed or counted here but the proof of a key's allowance. */
   async function replyForFree(
     allowance: FreeTier,
     outgoing: MppChatMessage[],
     action?: ChatTurn["action"],
+    options?: {
+      keepDraft?: boolean;
+      turnMeta?: Pick<ChatTurn, "displayPrompt" | "attachments">;
+      sentAttachments?: AttachedFile[];
+      useWebSearch?: boolean;
+    },
   ) {
+    const keepDraft = Boolean(options?.keepDraft);
+    const turnMeta = options?.turnMeta;
+    const sentAttachments = options?.sentAttachments ?? [];
+    const useWebSearch = Boolean(options?.useWebSearch);
     setMayMessage(true);
     const abortController = new AbortController();
     streamAbortRef.current = abortController;
-    setStatus("Waiting for relay…");
+    setStatus(useWebSearch ? "Searching the web…" : "Waiting for relay…");
     let started = false;
     let latest: ChatTurn | undefined;
     try {
@@ -1602,6 +1812,7 @@ export function useChats(props: ChatOptions) {
         proof: allowance.prove(),
         maxTokens: settings.maxTokens,
         effort: settings.reasoningEffort,
+        webSearch: useWebSearch || undefined,
         messages: outgoing,
         signal: abortController.signal,
         onQuota: allowance.note,
@@ -1610,7 +1821,7 @@ export function useChats(props: ChatOptions) {
           if (!started) {
             started = true;
             setPending(undefined);
-            if (!action) edit("");
+            if (!action && !keepDraft) clearComposer();
             activeStream.current = turn.streamId;
             setStreamId(turn.streamId);
           }
@@ -1618,21 +1829,29 @@ export function useChats(props: ChatOptions) {
             activeStream.current = "";
             setStreamId("");
           }
-          patch({ turns: [...turns, { ...turn, action }] });
+          patch({ turns: [...turns, { ...turn, ...turnMeta, action }] });
         },
       });
     } catch (error) {
       // A chat that is too long for the model stays too long.
       const retry = !(error instanceof ContextLengthError);
-      if (!started && !action) patch({ retry });
+      if (!started && !action && !keepDraft) patch({ retry });
       // Without a word there is no reply to keep. The message goes back where it was written, unless
       // the next one is there by now.
       const { streamId, tokens, prompt } = latest ?? {};
       if (streamId && !tokens)
         patch((c) => {
-          if (!action && c.draft.trim()) return {};
+          if (!action && !keepDraft && (c.draft.trim() || c.attachments?.length)) return {};
           const kept = c.turns.filter((turn) => turn.streamId !== streamId);
-          return { turns: kept, ...(!action && { draft: prompt, retry }) };
+          return {
+            turns: kept,
+            ...(!action &&
+              !keepDraft && {
+                draft: turnMeta?.displayPrompt ?? prompt,
+                attachments: sentAttachments,
+                retry,
+              }),
+          };
         });
       throw error;
     } finally {
@@ -1667,7 +1886,11 @@ export function useChats(props: ChatOptions) {
   }
 
   /** Funds the vault if this is its first message. After that it needs no wallet or transaction. */
-  async function replyFromVault(outgoing: MppChatMessage[], action?: ChatTurn["action"]) {
+  async function replyFromVault(
+    outgoing: MppChatMessage[],
+    action?: ChatTurn["action"],
+    turnMeta?: Pick<ChatTurn, "displayPrompt" | "attachments">,
+  ) {
     if (!host || !info) throw new Error("This provider doesn’t accept vault payments.");
     assertHostPaymentToken(
       formatHostLabel(config.opmlWorkerUrl),
@@ -1717,7 +1940,7 @@ export function useChats(props: ChatOptions) {
           if (!started) {
             started = true;
             setPending(undefined);
-            if (!action) edit("");
+            if (!action) clearComposer();
             activeStream.current = turn.streamId;
             setStreamId(turn.streamId);
             change({ fraud: false });
@@ -1726,7 +1949,7 @@ export function useChats(props: ChatOptions) {
             activeStream.current = "";
             setStreamId("");
           }
-          patch({ turns: [...replies, { ...turn, action }] });
+          patch({ turns: [...replies, { ...turn, ...turnMeta, action }] });
         },
       });
     };
@@ -2054,6 +2277,17 @@ export function useChats(props: ChatOptions) {
     /** The relay pays for the next message, up to today's allowance. No vault or channel is used. */
     free,
     freeMode,
+    /** Opt-in web search metadata when the relay enables search for free replies. */
+    webSearchInfo,
+    webSearch: Boolean(free && webSearchInfo && !searchExhausted && webSearch),
+    searchExhausted,
+    setWebSearch,
+    sendWithoutSearch: () => {
+      setWebSearchState(false);
+      patch({ searchError: undefined, error: "" });
+      send(needsReview ? price : undefined, undefined, { skipSearch: true });
+    },
+    clearSearchError: () => patch({ searchError: undefined }),
     /** Free replies that this chat could have, but pays instead. */
     freeInstead: pays ? freeTier : undefined,
     payInstead: (paid: boolean) => patch({ paid, error: "", retry: false }),
@@ -2114,10 +2348,18 @@ export function useChats(props: ChatOptions) {
     closed,
     open,
     canSend,
+    canQuickFollowup,
     canRepeat,
     guarded,
     findings,
     inHistory,
+    attachments,
+    hasUserInput,
+    sensitiveAttachmentIds,
+    draftHasSecrets,
+    attachFiles,
+    removeAttachment,
+    removeSensitiveItems,
     checking,
     offline,
     refresh: props.onReprobeAll,
@@ -2133,12 +2375,15 @@ export function useChats(props: ChatOptions) {
     busy: busy || !!vault.busy,
     status: status || vault.busy,
     pendingPrompt: pending?.prompt ?? "",
+    pendingDisplayPrompt: pending?.displayPrompt,
+    pendingAttachments: pending?.attachments,
     pendingAction: pending?.action,
     streamId,
     stopping,
     waiting,
     stopWaiting,
     send,
+    sendPrompt,
     stop,
     topUp,
     syncBalance,

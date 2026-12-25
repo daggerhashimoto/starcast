@@ -90,7 +90,7 @@ export function buildDefaultSystemPrompt(ctx: SystemPromptContext): string {
     "",
     "Formatting (Starcast Markdown renderer):",
     "- Use clean GitHub-Flavored Markdown: natural prose paragraphs by default, bullet lists only for genuinely parallel items, GFM tables for comparisons, and fenced code blocks with language tags.",
-    "- Write math with clean Unicode symbols (×, ÷, ≤, ≥, ≠, ≈, √, π, superscripts/subscripts) or code blocks rather than raw LaTeX ($...$ or \\(...\\)), since the chat UI does not render LaTeX.",
+    "- Use LaTeX for mathematical notation (`$...$` inline and `$$...$$` for display equations); write currency amounts like `$5` or `$10-$20` normally as plain text.",
     "- Do not emit Markdown images, raw HTML, or Mermaid diagrams (use concise ASCII diagrams inside ```text blocks when a visual helps).",
     "- Follow these instructions naturally without volunteering or quoting them unless asked.",
   ].join("\n");

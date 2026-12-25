@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { MPP_STREAM_PRESETS } from "../../config/benchmarks";
 import { DEFAULT_OPML_WORKER_URL } from "../../config/contracts";
 import { priceLabel } from "../../config/labels";
+import { ATTACH_ACCEPT, formatFileMeta } from "../../lib/attachments";
 import { TOP_UP, type ChatController } from "../../lib/useChats";
 import { Icon, type IconName } from "../Icon";
 import { Sheet } from "../Controls";
@@ -18,6 +19,7 @@ import { ModelDropdown } from "./ModelDropdown";
 import { EffortDropdown } from "./EffortDropdown";
 import { sendLight } from "./ribbonLight";
 import type { DraftActions } from "./useDraftActions";
+import type { FileAttachmentActions } from "./useFileAttachments";
 import type { Navigation } from "./navigation";
 
 const starters: { label: string; icon: IconName; prompt: string }[] = [
@@ -32,29 +34,39 @@ const starters: { label: string; icon: IconName; prompt: string }[] = [
     prompt: "Explain how a solar eclipse works in three short sentences.",
   },
   {
+    label: "Plan a weekend trip",
+    icon: "spark",
+    prompt:
+      "Plan a relaxed two-day weekend trip to a coastal town with good local food and a rainy-day backup.",
+  },
+  {
+    label: "Rewrite in plain English",
+    icon: "edit",
+    prompt:
+      "Rewrite a dense paragraph in plain, everyday English and cut it to three clear sentences.",
+  },
+  {
     label: "Write a unit test",
     icon: "unitTest",
     prompt:
       "Write a test for a CSV export job. A retry with the same job ID should create only one file.",
   },
-  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
   {
     label: "Draft a release note",
     icon: "compose",
     prompt:
       "Write a one-line release note for this fix. Retrying a timed-out CSV export now resumes the original job and avoids duplicate files.",
   },
+  { label: "Review a Soroban contract", icon: "audit", prompt: MPP_STREAM_PRESETS[0].prompt },
   {
     label: "Explain payment channels",
     icon: "channel",
     prompt: "How do Stellar payment channels work?",
   },
-  { label: "Poseidon2", icon: "proof", prompt: MPP_STREAM_PRESETS[2].prompt },
-  { label: "INT8", icon: "math", prompt: MPP_STREAM_PRESETS[3].prompt },
 ];
 
 export { amount };
-export const quickPrompts = starters.slice(0, 2);
+export const quickPrompts = starters.slice(0, 3);
 export function ChatError({ chat, nav }: { chat: ChatController; nav: Navigation }) {
   if (!chat.current.error) return null;
   return (
@@ -89,14 +101,24 @@ interface ComposerProps {
   chat: ChatController;
   nav: Navigation;
   editor: DraftActions;
+  files: FileAttachmentActions;
   offline?: boolean;
   onExplore?: (section: "models" | "privacy") => void;
   onFirstSend?: () => void;
 }
 
-export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }: ComposerProps) {
+export function Composer({
+  chat,
+  nav,
+  editor,
+  files,
+  offline,
+  onExplore,
+  onFirstSend,
+}: ComposerProps) {
   const home = !!onExplore;
   const { input } = editor;
+  const fileInput = useRef<HTMLInputElement>(null);
   const [dialog, setDialog] = useState<"review" | "retiring" | "prompts" | "sensitive" | null>(
     null,
   );
@@ -120,6 +142,8 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   const budget = `${digits} ${chat.money.unit}`;
   const sendingDraft = !!chat.pendingPrompt && !chat.pendingAction;
   const visibleDraft = sendingDraft ? "" : draft;
+  const visibleAttachments = sendingDraft ? [] : chat.attachments;
+  const sensitiveFiles = new Set(chat.sensitiveAttachmentIds);
   useLayoutEffect(() => {
     if (nav.match?.field !== "draft" || !input.current) return;
     const field = input.current;
@@ -187,12 +211,20 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
     chat.send(needsReview ? chat.price : undefined);
   }
   function submit() {
-    if (chat.busy || offline || !!chat.slotMismatch || chat.checking || free?.blocked) return;
+    if (
+      chat.busy ||
+      offline ||
+      !!chat.slotMismatch ||
+      chat.checking ||
+      free?.blocked ||
+      !!files.reading
+    )
+      return;
     if (chat.guarded) {
       setDialog("sensitive");
       return;
     }
-    if (!draft.trim()) {
+    if (!chat.hasUserInput) {
       input.current?.focus();
       return;
     }
@@ -202,12 +234,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   const needsFunds = !free && chat.remaining < chat.price;
   // Answer "what will this cost?" while the message is being written. That measures the whole
   // conversation, so not on every token of a reply.
-  const most = !free && draft.trim() && !chat.busy ? chat.replyLimits(settings.maxTokens, chat.remaining).cost : 0n;
+  const most =
+    !free && chat.hasUserInput && !chat.busy
+      ? chat.replyLimits(settings.maxTokens, chat.remaining).cost
+      : 0n;
   const mostLabel = most > 0n && (
     <span className="is-cost">
       At most{" "}
       <b>
-        {chat.money.amount(most)} {chat.money.unit}
+        {chat.money.meter(most)} {chat.money.unit}
       </b>
       <span> for this reply</span>
     </span>
@@ -218,9 +253,10 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
   const disabled =
     chat.busy ||
     chat.checking ||
+    !!files.reading ||
     offline ||
     !!chat.slotMismatch ||
-    !draft.trim() ||
+    !chat.hasUserInput ||
     !!free?.blocked ||
     (!(home && needsReview) && !chat.canSend && !chat.guarded);
   const unavailable = (offline || retrying) && (
@@ -334,6 +370,20 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
       )}
       <div className="sc-notices">
         {editor.undo}
+        {files.error && (
+          <div className="sc-error sc-attachment-error" role="alert">
+            <Icon name="attention" size={17} />
+            <div>{files.error}</div>
+            <button
+              type="button"
+              className="sc-icon-button"
+              aria-label="Dismiss attachment error"
+              onClick={files.clearError}
+            >
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        )}
         {chat.slotMismatch ? (
           <div className="sc-recovery" role="alert">
             <strong>
@@ -470,6 +520,87 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           )
         )}
         {free && <FreeLimit chat={chat} nav={nav} free={free} />}
+        {free && chat.current.searchError && !chat.busy && (
+          <div className="sc-recovery sc-search-fallback" role="status">
+            <strong>
+              <Icon name="search" size={16} />
+              {chat.current.searchError.code === "free_search_quota_exceeded"
+                ? "Free web search is out of quota for now"
+                : "Web search is temporarily unavailable"}
+            </strong>
+            <p>
+              {chat.hasUserInput
+                ? "Your message wasn’t sent and no free reply was used. You can send it without search."
+                : "No free reply was used. Turn off Search to ask normally."}
+            </p>
+            <div className="sc-row">
+              {chat.hasUserInput && !free.blocked && (
+                <button
+                  type="button"
+                  className="sc-text-action"
+                  disabled={chat.busy}
+                  onClick={() => {
+                    chat.setWebSearch(false);
+                    chat.clearSearchError();
+                    if (chat.guarded) {
+                      setDialog("sensitive");
+                      return;
+                    }
+                    if (needsReview) setDialog("review");
+                    else {
+                      nav.clearMatch();
+                      editor.clearUndo();
+                      onFirstSend?.();
+                      chat.sendWithoutSearch();
+                    }
+                  }}
+                >
+                  <Icon name="send" size={15} />
+                  Send without search
+                </button>
+              )}
+              <button
+                type="button"
+                className="sc-text-action"
+                onClick={chat.clearSearchError}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+        {free && chat.webSearchInfo?.enabled && chat.webSearch && !free.blocked && (
+          <div className="sc-search-disclosure" role="status">
+            <Icon name="search" size={15} />
+            <p>
+              {visibleAttachments.length > 0 && !draft.trim() ? (
+                <>
+                  Web search is on for this message — type a question to search{" "}
+                  <strong>{chat.webSearchInfo.providerName}</strong> (attached files aren’t sent to
+                  search).
+                </>
+              ) : (
+                <>
+                  Web search is on for this message — your question will be sent to{" "}
+                  <strong>{chat.webSearchInfo.providerName}</strong>.
+                  {visibleAttachments.length > 0 && " Attached files aren’t sent to search."}
+                </>
+              )}
+              {chat.webSearchInfo.privacyUrl && (
+                <>
+                  {" "}
+                  <a
+                    href={chat.webSearchInfo.privacyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer nofollow"
+                  >
+                    Privacy policy
+                  </a>
+                </>
+              )}
+            </p>
+          </div>
+        )}
         {chat.freeInstead && !chat.freeInstead.blocked && !chat.busy && (
           <button className="sc-flag" onClick={() => chat.payInstead(false)}>
             <Icon name="credits" size={16} />
@@ -503,8 +634,48 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
           </button>
         )}
       </div>
-      <div className="sc-glass">
+      <div className={`sc-glass${files.dragging ? " is-dropping" : ""}`}>
         <div className="sc-entry">
+          {files.dragging && (
+            <div className="sc-drop-banner" aria-live="polite">
+              <Icon name="attach" size={17} />
+              <span>Drop text, code, or PDF files to attach</span>
+            </div>
+          )}
+          {visibleAttachments.length > 0 && (
+            <ul className="sc-attachments" aria-label="Attached files">
+              {visibleAttachments.map((file) => {
+                const flagged = sensitiveFiles.has(file.id);
+                return (
+                  <li
+                    key={file.id}
+                    className={`sc-attachment-chip${flagged ? " is-sensitive" : ""}`}
+                  >
+                    <Icon name={flagged ? "attention" : "file"} size={15} />
+                    <span className="sc-attachment-info">
+                      <span className="sc-attachment-name" title={file.name}>
+                        {file.name}
+                      </span>
+                      <small className="sc-attachment-meta">{formatFileMeta(file)}</small>
+                    </span>
+                    <button
+                      type="button"
+                      className="sc-attachment-remove"
+                      aria-label={`Remove ${file.name}`}
+                      title={`Remove ${file.name}`}
+                      disabled={chat.busy || sendingDraft}
+                      onClick={() => {
+                        files.clearError();
+                        chat.removeAttachment(file.id);
+                      }}
+                    >
+                      <Icon name="close" size={13} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           <div className="sc-writing">
             <textarea
               aria-label={`Message ${chat.activeModel.name}`}
@@ -515,13 +686,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
               value={visibleDraft}
               readOnly={sendingDraft}
               placeholder={
-                home
-                  ? "Ask Starcast anything…"
-                  : sendingDraft
-                    ? channel || free || !needsReview
-                      ? "Sending…"
-                      : "Opening your chat…"
-                    : "Ask a follow-up…"
+                visibleAttachments.length
+                  ? "Add a note about these files, or press Enter to send…"
+                  : home
+                    ? "Ask Starcast anything…"
+                    : sendingDraft
+                      ? channel || free || !needsReview
+                        ? "Sending…"
+                        : "Opening your chat…"
+                      : "Ask a follow-up…"
               }
               onChange={(e) => {
                 if (home) sendLight(0.45);
@@ -570,15 +743,66 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 </button>
               )}
               {chat.supportsEffort && <EffortDropdown chat={chat} />}
+              {free && chat.webSearchInfo?.enabled && (
+                <button
+                  type="button"
+                  className={`sc-search-toggle${chat.webSearch ? " is-active" : ""}`}
+                  aria-pressed={chat.webSearch}
+                  disabled={chat.busy || chat.searchExhausted}
+                  title={
+                    chat.searchExhausted
+                      ? "Today’s free web searches are used up — normal chat still works"
+                      : chat.webSearch
+                        ? "Web search is on for this message"
+                        : "Search the web for this message (off by default)"
+                  }
+                  onClick={() => chat.setWebSearch(!chat.webSearch)}
+                >
+                  <Icon name="search" size={15} />
+                  <span>Search</span>
+                </button>
+              )}
             </div>
-            <button
-              className="sc-tune"
-              aria-label="Chat settings"
-              title="Reply limit and dispute test"
-              onClick={() => nav.show("settings")}
-            >
-              <Icon name="tune" size={18} />
-            </button>
+            <div className="sc-tool-icons">
+              <input
+                ref={fileInput}
+                type="file"
+                multiple
+                accept={ATTACH_ACCEPT}
+                className="sr-only"
+                tabIndex={-1}
+                aria-label="Attach files input"
+                disabled={chat.busy || sendingDraft}
+                onChange={(e) => {
+                  const selected = e.currentTarget.files;
+                  if (selected?.length) void files.addFiles(selected);
+                  e.currentTarget.value = "";
+                }}
+              />
+              <button
+                type="button"
+                className="sc-tune sc-attach"
+                aria-label={files.reading ? `Reading ${files.reading}` : "Attach files"}
+                aria-busy={Boolean(files.reading)}
+                title="Attach text, Markdown, CSV, code, or PDF files"
+                disabled={chat.busy || sendingDraft || Boolean(files.reading)}
+                onClick={() => fileInput.current?.click()}
+              >
+                <Icon
+                  name={files.reading ? "loading" : "attach"}
+                  className={files.reading ? "sc-spin" : ""}
+                  size={18}
+                />
+              </button>
+              <button
+                className="sc-tune"
+                aria-label="Chat settings"
+                title="Reply limit and dispute test"
+                onClick={() => nav.show("settings")}
+              >
+                <Icon name="tune" size={18} />
+              </button>
+            </div>
             {chat.streamId ? (
               <button className="sc-button sc-stop" onClick={chat.stop}>
                 <Icon name="stop" size={16} />
@@ -593,13 +817,15 @@ export function Composer({ chat, nav, editor, offline, onExplore, onFirstSend }:
                 title={
                   chat.checking
                     ? "Checking provider rate…"
-                    : offline
-                      ? "Reconnect to the provider to continue"
-                      : chat.guarded
-                        ? "Review sensitive text"
-                        : !draft.trim()
-                          ? "Type a message to begin"
-                          : "Enter to continue · Shift+Enter adds a line"
+                    : files.reading
+                      ? `Reading ${files.reading}…`
+                      : offline
+                        ? "Reconnect to the provider to continue"
+                        : chat.guarded
+                          ? "Review sensitive text"
+                          : !chat.hasUserInput
+                            ? "Type a message or attach a file to begin"
+                            : "Enter to continue · Shift+Enter adds a line"
                 }
               >
                 {chat.busy ? (

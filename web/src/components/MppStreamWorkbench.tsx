@@ -16,13 +16,16 @@ import {
   paidFromVault,
   type ChatController,
 } from "../lib/useChats";
+import { formatFileMeta, type AttachmentMeta } from "../lib/attachments";
 import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
+import type { WebSearchSource } from "../types/soroban";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
 import ThinkingBlock from "./chat/ThinkingBlock";
 import { useDraftActions, type DraftActions } from "./chat/useDraftActions";
+import { useFileAttachments } from "./chat/useFileAttachments";
 import type { useChatEntrance } from "./chat/useChatEntrance";
 import { ChatError, Composer } from "./chat/Composer";
 import { FreeBar } from "./chat/FreeReplies";
@@ -55,6 +58,36 @@ function Balance({ value, format = usdc }: { value: bigint; format?: (units: big
         <span key={`${digits.length - index}-${digit}`}>{digit}</span>
       ))}
     </span>
+  );
+}
+
+function UserMessageBody({
+  prompt,
+  displayPrompt,
+  attachments,
+}: {
+  prompt: string;
+  displayPrompt?: string;
+  attachments?: readonly AttachmentMeta[];
+}) {
+  const text = attachments?.length ? (displayPrompt ?? "") : prompt;
+  return (
+    <>
+      {!!attachments?.length && (
+        <span className="sc-user-attachments" role="list" aria-label="Attached files">
+          {attachments.map((file, idx) => (
+            <span className="sc-user-attachment" role="listitem" key={`${file.name}-${idx}`}>
+              <Icon name="file" size={14} />
+              <span className="sc-user-attachment-name" title={file.name}>
+                {file.name}
+              </span>
+              <small>{formatFileMeta(file)}</small>
+            </span>
+          ))}
+        </span>
+      )}
+      {text && <span className="sc-user-text">{text}</span>}
+    </>
   );
 }
 
@@ -101,7 +134,14 @@ function Waiting({ children }: { children: string }) {
 function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: boolean }) {
   // The notice below says that it didn't finish.
   if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
-  if (streaming) return turn.thinking ? null : <Waiting>Waiting for the first word…</Waiting>;
+  if (streaming) {
+    if (turn.thinking) return null;
+    return (
+      <Waiting>
+        {turn.webSearch && !turn.sources?.length ? "Searching the web…" : "Waiting for the first word…"}
+      </Waiting>
+    );
+  }
   return (
     <p className="sc-no-text">
       {turn.receipt && !turn.receipt.stopped
@@ -117,10 +157,44 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
   );
 }
 
+/** Compact numbered web sources rendered below a searched reply. Never fetches external images/favicons. */
+function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
+  const safe = (sources ?? []).filter(
+    (item) => typeof item.url === "string" && /^https?:\/\//i.test(item.url),
+  );
+  if (!safe.length) return null;
+  return (
+    <section className="sc-sources-wrap" aria-label="Web sources">
+      <span className="sc-sources-label">Sources</span>
+      <ol className="sc-sources" aria-label="Sources">
+        {safe.map((source) => (
+          <li key={`${source.index}-${source.url}`}>
+            <a
+              href={source.url}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+            >
+              <span className="sc-source-index">[{source.index}]</span>
+              <span className="sc-source-title">{source.title}</span>
+              <span className="sc-source-domain">{source.domain}</span>
+            </a>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
 const ENDED = {
   stopped: "Reply stopped. Its final cost is on its way.",
   lost: "The reply broke off. Its final cost is on its way.",
 };
+
+const QUICK_FOLLOWUPS = [
+  { label: "Shorter", prompt: "Make that shorter." },
+  { label: "Simpler", prompt: "Explain that more simply." },
+  { label: "Example", prompt: "Give me a concrete example." },
+] as const;
 
 function Conversation({
   chat,
@@ -135,44 +209,90 @@ function Conversation({
   const { readingPositions } = chat;
   const thread = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  const follow = useRef(!readingPositions.current.has(uid));
-  const lastAutoScroll = useRef(-1);
-  const frame = useRef(0);
+  const tail = useRef<HTMLDivElement>(null);
+  const anchored = useRef<number | null>(null);
   const [showJump, setShowJump] = useState(false);
   const [menu, setMenu] = useState("");
-  function pin(el: HTMLDivElement) {
-    el.scrollTop = el.scrollHeight;
-    lastAutoScroll.current = el.scrollTop;
-    frame.current = el.clientHeight;
+  const hasJump = (el: HTMLDivElement) => el.scrollHeight - el.scrollTop - el.clientHeight >= 68;
+  function updateTail(el: HTMLDivElement, body: HTMLDivElement, spacer: HTMLDivElement) {
+    const idx = anchored.current;
+    if (idx === null) {
+      if (spacer.style.height && spacer.style.height !== "0px") spacer.style.height = "0px";
+      return 0;
+    }
+    const article = body.querySelectorAll<HTMLElement>("article")[idx];
+    if (!article) {
+      anchored.current = null;
+      spacer.style.height = "0px";
+      return 0;
+    }
+    const style = getComputedStyle(body);
+    const topPad = parseFloat(style.paddingTop) || 0;
+    const bottomPad = parseFloat(style.paddingBottom) || 0;
+    const bodyTop = body.getBoundingClientRect().top;
+    const articleTop = article.getBoundingClientRect().top - bodyTop;
+    const targetTop = Math.max(0, Math.round(articleTop - topPad));
+    const tailTop = spacer.getBoundingClientRect().top - bodyTop;
+    const needed =
+      targetTop > 0
+        ? Math.max(0, Math.ceil(targetTop + el.clientHeight - (tailTop + bottomPad)))
+        : 0;
+    const current = parseFloat(spacer.style.height || "0");
+    if (Math.abs(current - needed) >= 1) spacer.style.height = `${needed}px`;
+    return targetTop;
   }
   function jump() {
-    readingPositions.current.delete(uid);
-    follow.current = true;
     const el = thread.current;
-    if (el) pin(el);
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    readingPositions.current.set(uid, el.scrollTop);
     setShowJump(false);
   }
   useLayoutEffect(() => {
     const el = thread.current!;
     const body = content.current!;
+    const spacer = tail.current!;
     const offset = readingPositions.current.get(uid);
     if (offset !== undefined) {
       el.scrollTop = offset;
-      setShowJump(el.scrollHeight - el.scrollTop - el.clientHeight >= 68);
     }
-    // Follow a live answer until the reader scrolls back to a previous message.
+    setShowJump(hasJump(el));
+    // Never auto-scroll while an answer streams: shrink the tail spacer as the
+    // newest reply fills the viewport, and update the jump button when it overflows.
     const observer = new ResizeObserver(() => {
-      if (follow.current) pin(el);
+      updateTail(el, body, spacer);
+      setShowJump(hasJump(el));
     });
     observer.observe(body);
     observer.observe(el);
     return () => observer.disconnect();
   }, [readingPositions, uid]);
   useLayoutEffect(() => {
-    if (chat.pendingPrompt) jump();
-  }, [chat.pendingPrompt]);
+    if (!chat.pendingPrompt) return;
+    const el = thread.current;
+    const body = content.current;
+    const spacer = tail.current;
+    if (!el || !body || !spacer) return;
+    const articles = body.querySelectorAll<HTMLElement>("article");
+    if (!articles.length) return;
+    anchored.current = articles.length - 1;
+    const targetTop = updateTail(el, body, spacer);
+    el.scrollTop = targetTop;
+    readingPositions.current.set(uid, el.scrollTop);
+    setShowJump(hasJump(el));
+  }, [chat.pendingPrompt, chat.pendingAction, readingPositions, uid]);
   const { reuse } = editor;
-  useSearchJump(nav.match, thread, follow);
+  useSearchJump(nav.match, thread, () => {
+    anchored.current = null;
+    if (tail.current) tail.current.style.height = "0px";
+  });
+  const firstCompletedFree = turns.findIndex((t) => Boolean(t.free && t.receipt));
+  const askKeepChats =
+    firstCompletedFree >= 0 &&
+    chat.storage.ready &&
+    !chat.storage.unavailable &&
+    !chat.storage.remember &&
+    !chat.storage.historyAsked;
   return (
     <div className="sc-log-frame">
       <div
@@ -184,24 +304,21 @@ function Conversation({
         aria-live="off"
         onScroll={(e) => {
           const el = e.currentTarget;
-          // A scroll event from the previous token can arrive after the next
-          // paragraph has grown. It isn't a request to stop following.
-          if (follow.current && Math.abs(el.scrollTop - lastAutoScroll.current) < 1) return;
-          // Nor is the jump when the footer grows. The observer pins the end again next.
-          if (follow.current && frame.current !== el.clientHeight) return;
-          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 68;
-          lastAutoScroll.current = -1;
-          frame.current = el.clientHeight;
-          if (follow.current) readingPositions.current.delete(uid);
-          else readingPositions.current.set(uid, el.scrollTop);
-          setShowJump(!follow.current);
+          readingPositions.current.set(uid, el.scrollTop);
+          setShowJump(hasJump(el));
         }}
       >
         <div className="sc-thread-content" ref={content}>
           {context.map((turn, i) => (
             <article className="sc-context" key={i} aria-label={`Earlier turn ${i + 1}`}>
               <div className="sc-user">
-                <p dir="auto">{turn.prompt}</p>
+                <div className="sc-user-static" dir="auto">
+                  <UserMessageBody
+                    prompt={turn.prompt}
+                    displayPrompt={turn.displayPrompt}
+                    attachments={turn.attachments}
+                  />
+                </div>
               </div>
               <Assistant modelLabel={turn.modelLabel ?? chat.activeModel.shortName} />
               {turn.thinking && (
@@ -214,6 +331,7 @@ function Conversation({
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
                 <Answer text={turn.answer} />
               </Suspense>
+              <SourcesList sources={turn.sources} />
             </article>
           ))}
           {context.length > 0 && (
@@ -232,6 +350,13 @@ function Conversation({
             // A provider answers no one who owes it, so another tab has paid for this reply.
             const settledElsewhere = trusted && !!turn.open && !unpaid;
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
+            const showQuickFollowups =
+              i === turns.length - 1 &&
+              !chat.pendingPrompt &&
+              !streaming &&
+              chat.canQuickFollowup &&
+              Boolean(turn.free && turn.receipt && turn.answer.trim());
+            const showKeepChats = askKeepChats && i === firstCompletedFree;
             return (
               <article
                 key={turn.streamId}
@@ -250,14 +375,21 @@ function Conversation({
                       onClick={() => setMenu(menu === turn.streamId ? "" : turn.streamId)}
                       onBlur={() => setMenu("")}
                     >
-                      {turn.prompt}
+                      <UserMessageBody
+                        prompt={turn.prompt}
+                        displayPrompt={turn.displayPrompt}
+                        attachments={turn.attachments}
+                      />
                     </button>
                     <div className="sc-user-tools">
-                      <CopyButton value={turn.prompt} label="Copy prompt" />
-                      {chat.open && (
+                      <CopyButton
+                        value={turn.displayPrompt || turn.prompt}
+                        label="Copy prompt"
+                      />
+                      {chat.open && (turn.displayPrompt ?? turn.prompt).length <= 12000 && (
                         <button
                           className="sc-icon-button"
-                          onClick={() => reuse(turn.prompt)}
+                          onClick={() => reuse(turn.displayPrompt ?? turn.prompt)}
                           title="Edit as a new message"
                           aria-label="Edit as a new message"
                           disabled={chat.busy}
@@ -288,6 +420,7 @@ function Conversation({
                 ) : (
                   <ReplyWithoutText turn={turn} streaming={live} />
                 )}
+                <SourcesList sources={turn.sources} />
                 {turn.receipt || streaming ? (
                   <>
                     <div className="sc-answer-tools">
@@ -315,6 +448,51 @@ function Conversation({
                         </div>
                       )}
                     </div>
+                    {showQuickFollowups && (
+                      <div className="sc-quick-followups" role="group" aria-label="Quick follow-ups">
+                        {QUICK_FOLLOWUPS.map(({ label, prompt }) => (
+                          <button
+                            key={label}
+                            type="button"
+                            className="sc-quick-chip"
+                            onClick={() => {
+                              nav.clearMatch();
+                              chat.sendPrompt(prompt);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {showKeepChats && (
+                      <div
+                        className="sc-keep-chats"
+                        role="region"
+                        aria-label="Keep chats on this device"
+                      >
+                        <Icon name="guard" size={16} />
+                        <p>Keep chats on this device? Anyone using this browser can read them.</p>
+                        <div className="sc-row">
+                          <button
+                            type="button"
+                            className="sc-button sc-keep-yes"
+                            disabled={chat.storage.saving}
+                            onClick={() => void chat.storage.setHistory(true)}
+                          >
+                            Keep
+                          </button>
+                          <button
+                            type="button"
+                            className="sc-text-action"
+                            disabled={chat.storage.saving}
+                            onClick={() => void chat.storage.setHistory(false)}
+                          >
+                            Don’t keep
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {ended && turn.open && (
                       <p className="sc-final-cost">
                         <strong>{ENDED[ended]}</strong> It can take up to 30 seconds. You still pay
@@ -370,7 +548,7 @@ function Conversation({
                     <button
                       className="sc-text-action"
                       disabled={chat.busy}
-                      onClick={() => reuse(turn.prompt)}
+                      onClick={() => reuse(turn.displayPrompt || turn.prompt)}
                     >
                       Reuse prompt
                       <Icon name="send" size={14} />
@@ -421,7 +599,7 @@ function Conversation({
                         <button
                           className="sc-text-action"
                           disabled={chat.busy}
-                          onClick={() => reuse(turn.prompt)}
+                          onClick={() => reuse(turn.displayPrompt || turn.prompt)}
                         >
                           Reuse prompt
                           <Icon name="send" size={14} />
@@ -439,13 +617,20 @@ function Conversation({
                 <RepeatNote action={chat.pendingAction} previous={turns.length} />
               ) : (
                 <div className="sc-user">
-                  <p dir="auto">{chat.pendingPrompt}</p>
+                  <div className="sc-user-static" dir="auto">
+                    <UserMessageBody
+                      prompt={chat.pendingPrompt}
+                      displayPrompt={chat.pendingDisplayPrompt}
+                      attachments={chat.pendingAttachments}
+                    />
+                  </div>
                 </div>
               )}
               <Assistant working modelLabel={chat.activeModel.name} />
               <Waiting>{chat.status || "Connecting…"}</Waiting>
             </article>
           )}
+          <div className="sc-thread-tail" ref={tail} aria-hidden="true" />
         </div>
       </div>
       {showJump && (
@@ -610,6 +795,8 @@ function Thread({
     chat.remaining < chat.price &&
     !chat.current.syncPending &&
     !chat.busy;
+  const canCompose = !chat.current.recovery && !expiredRefund && !settlement && !depleted;
+  const files = useFileAttachments(chat, !canCompose);
   const title = chatTitle(chat.current);
   // The receipt line shows this moment. A line of text here would push the thread as it lands.
   const signingReceipt = !!chat.lastTurn?.receipt && /^Confirming /.test(chat.status);
@@ -645,7 +832,11 @@ function Thread({
     nav.show("history");
   }
   return (
-    <section className="sc-live" aria-busy={chat.busy}>
+    <section
+      className={`sc-live${files.dragging ? " is-dropping" : ""}`}
+      aria-busy={chat.busy}
+      {...files.dragProps}
+    >
       <h1 className="sr-only">Chat with {chat.activeModel.name}</h1>
       <header className={`sc-chat-bar${chat.fromVault ? "" : " is-channel"}`}>
         <div className="sc-chat-heading">
@@ -817,7 +1008,7 @@ function Thread({
             </div>
           </div>
         ) : (
-          <Composer chat={chat} nav={nav} editor={editor} offline={offline} />
+          <Composer chat={chat} nav={nav} editor={editor} files={files} offline={offline} />
         )}
         {nav.mobileChat && paymentActions}
       </div>

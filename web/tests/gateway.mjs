@@ -272,6 +272,20 @@ export async function launchTestServer() {
       owing: new Map(),
       // What a relay with free replies says about them. A model takes part with its own limits.
       freeTier: null,
+      // Opt-in web search config for free replies on the `/bedrock` relay fixture.
+      webSearch: null,
+      webSearchUsed: new Map(),
+      webSearchSources: [
+        {
+          index: 1,
+          title: "Stellar Protocol 30 Docs",
+          url: "https://developers.stellar.org/docs",
+          domain: "developers.stellar.org",
+          published_at: "2026-12-01",
+        },
+      ],
+      webSearchError: undefined,
+      webSearchDelay: 0,
       /** By model and person: how many of today's free replies are used. */
       freeUsed: new Map(),
       freeStreams: [],
@@ -322,13 +336,20 @@ export async function launchTestServer() {
               return;
             }
             if (pathname.startsWith("/bedrock/api/") || pathname === "/bedrock/v1/models") {
+              const primary = state.bedrockModels[0];
               respond(
                 pathname.slice(8),
                 req,
                 res,
-                { ...BEDROCK_RELAY_MODEL, weights_root: state.catalogRoot },
-                state.bedrockModels[0].price_per_token_stroops,
-                state.bedrockModels[0].price_per_token_stroops,
+                {
+                  ...BEDROCK_RELAY_MODEL,
+                  model_id: primary.id,
+                  bedrock_model_id: primary.bedrock_model_id ?? BEDROCK_RELAY_MODEL.bedrock_model_id,
+                  bedrock_region: primary.region ?? BEDROCK_RELAY_MODEL.bedrock_region,
+                  weights_root: state.catalogRoot,
+                },
+                primary.price_per_token_stroops,
+                primary.price_per_token_stroops,
                 true,
                 "/bedrock",
               ).catch((e) => res.destroy(e));
@@ -437,6 +458,8 @@ export async function launchTestServer() {
             supports_reasoning_effort: m.supports_reasoning_effort,
             price_per_token_stroops: m.price_per_token_stroops,
             verification_mode: m.verification_mode,
+            ...(m.display_name ? { display_name: m.display_name } : {}),
+            ...(m.is_abliterated !== undefined ? { is_abliterated: m.is_abliterated } : {}),
             ...(m.usage_rates ? { usage_rates: m.usage_rates } : {}),
             ...freeFields(m),
           },
@@ -452,6 +475,16 @@ export async function launchTestServer() {
         ...(state.maxNewTokensCap ? { max_new_tokens_cap: state.maxNewTokensCap } : {}),
         ...(isRelay ? { models: state.bedrockModels } : {}),
         ...(isRelay && state.freeTier ? { free_tier: state.freeTier } : {}),
+        ...(isRelay && state.webSearch
+          ? {
+              web_search: {
+                enabled: !!state.webSearch.enabled,
+                provider_name: state.webSearch.provider_name ?? "",
+                privacy_url: state.webSearch.privacy_url ?? "",
+                max_results: state.webSearch.max_results ?? 5,
+              },
+            }
+          : {}),
         ...(isRelay && state.finalCharge !== "off" ? { final_charge: state.finalCharge } : {}),
         ...activeModel,
         ...proto,
@@ -599,6 +632,13 @@ export async function launchTestServer() {
     const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
     if (p.free_tier && isRelay && p.channel_id === undefined && !p.vault_lease)
       return freeReply(p, res, json, relaySpec, effectiveModel);
+    if (p.web_search) {
+      const code = "web_search_free_only";
+      return json(
+        { error: code, error_code: code, detail: "Web search is currently only available on free replies." },
+        400,
+      );
+    }
     if (isRelay && state.freeTier?.only) {
       const code = "free_replies_only";
       const detail = "This relay only gives free replies and takes no payment. Start a new chat to use them.";
@@ -932,16 +972,30 @@ export async function launchTestServer() {
 
   /** What `/api/mpp/free/quota` and every free frame say, in the relay's own words. */
   function freeQuota(caller, model) {
+    const searchEnabled = !!state.webSearch?.enabled;
     const left = (mode) => {
       const [turns, max_tokens] = [model[`${mode}_daily_turns`] ?? 0, model[`${mode}_max_tokens`] ?? 0];
       const turns_used =
         mode === caller.mode ? (state.freeUsed.get(`${model.id} ${caller.key}`) ?? 0) : 0;
       const closed = state.freeTier?.global_cap_reached;
+      const turns_remaining = closed ? 0 : Math.max(0, turns - turns_used);
+      const search_turns_limit = searchEnabled
+        ? (state.webSearch[`${mode}_daily_searches`] ?? (mode === "wallet" ? 20 : 5))
+        : 0;
+      const search_turns_used =
+        mode === caller.mode ? (state.webSearchUsed.get(caller.key) ?? 0) : 0;
+      const search_turns_remaining =
+        !searchEnabled || closed || turns_remaining <= 0
+          ? 0
+          : Math.max(0, search_turns_limit - search_turns_used);
       return {
         turns_used,
         turns_limit: turns,
-        turns_remaining: closed ? 0 : Math.max(0, turns - turns_used),
+        turns_remaining,
         max_tokens,
+        ...(searchEnabled
+          ? { search_turns_used, search_turns_limit, search_turns_remaining }
+          : {}),
       };
     };
     const [guest, wallet] = [left("guest"), left("wallet")];
@@ -989,6 +1043,36 @@ export async function launchTestServer() {
         "You have used today's free replies for this model.",
         { free_quota: quota(), ...(state.freeTier.only ? {} : offer) },
       );
+    const useSearch = p.web_search === true;
+    if (useSearch) {
+      if (!state.webSearch?.enabled)
+        return refuse(503, "web_search_unavailable", "Web search is not enabled on this relay.", {
+          free_quota: quota(),
+        });
+      if (state.webSearchError) {
+        const code = state.webSearchError;
+        state.webSearchError = undefined;
+        const status = code === "free_search_quota_exceeded" ? 429 : 503;
+        return refuse(
+          status,
+          code,
+          code === "free_search_quota_exceeded"
+            ? "Free web search is out of quota for now."
+            : "Web search is temporarily unavailable.",
+          { free_quota: quota() },
+        );
+      }
+      if (!quota().search_turns_remaining)
+        return refuse(
+          429,
+          "free_search_quota_exceeded",
+          "Free web search is out of quota for today.",
+          { free_quota: quota() },
+        );
+      if (state.webSearchDelay) await delay(state.webSearchDelay);
+      if (res.destroyed) return;
+      state.webSearchUsed.set(caller.key, (state.webSearchUsed.get(caller.key) ?? 0) + 1);
+    }
     const used = `${model.id} ${caller.key}`;
     state.freeUsed.set(used, (state.freeUsed.get(used) ?? 0) + 1);
     state.freeStreams.push(p);
@@ -1006,6 +1090,7 @@ export async function launchTestServer() {
     const emit = (event, data) =>
       res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
     const max_new_tokens = Math.min(p.max_new_tokens, model[`${caller.mode}_max_tokens`]);
+    const searchProvider = useSearch ? (state.webSearch.provider_name ?? "SearXNG") : undefined;
     emit("meta", {
       ...turn,
       price_per_token_stroops: 0,
@@ -1015,7 +1100,15 @@ export async function launchTestServer() {
       max_new_tokens,
       simulate_fraud: false,
       free_quota: quota(),
+      ...(useSearch ? { web_search: true, search_provider: searchProvider } : {}),
     });
+    if (useSearch) {
+      emit("sources", {
+        stream_id,
+        provider: searchProvider,
+        sources: state.webSearchSources,
+      });
+    }
     if (state.freeOutage) {
       const error = state.freeOutage;
       state.freeOutage = undefined;
@@ -1078,6 +1171,7 @@ export async function launchTestServer() {
       think_text: text.true.trim(),
       answer_text: text.false.trim(),
       free_quota: quota(),
+      ...(useSearch ? { sources: state.webSearchSources, search_provider: searchProvider } : {}),
     });
     res.end();
   }

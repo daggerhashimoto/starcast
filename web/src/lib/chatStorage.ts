@@ -8,6 +8,7 @@ import type {
   WalletSigner,
 } from "../types/soroban";
 import { fetchMppReceipt, scanPromptForSecrets, getKeypairEd25519PkHex } from "./mpp";
+import { sanitizeWebSearchSources } from "./freeTier";
 import { createFreighterSigner, createSessionSigner } from "./wallet";
 import { DEFAULT_NETWORK_PASSPHRASE, openedToken } from "../config/contracts";
 import { normalizeWorkerUrl } from "../config/models";
@@ -83,7 +84,7 @@ type SavedChannel = Omit<ChatChannel, "key" | "buyer" | "provider"> & {
 };
 type Snapshot = Omit<
   Conversation,
-  "channel" | "quote" | "error" | "recovery" | "contextExceeded"
+  "channel" | "quote" | "error" | "recovery" | "contextExceeded" | "searchError"
 > & {
   channel: SavedChannel | null;
 };
@@ -112,16 +113,32 @@ const debtKey = ({ config, channelId }: Pick<SavedChannel, "config" | "channelId
 
 // Receipts also contain copies of the model output. They are unnecessary
 // for signing or settlement, which use the original hashes.
-const withoutText = <T extends { full_text: string }>(receipt: T) => ({
-  ...receipt,
-  full_text: "",
-  think_text: "",
-  answer_text: "",
-});
+const withoutText = <T extends { full_text: string; sources?: unknown }>(receipt: T) => {
+  const safeSources = receipt.sources ? sanitizeWebSearchSources(receipt.sources) : [];
+  return {
+    ...receipt,
+    full_text: "",
+    think_text: "",
+    answer_text: "",
+    ...(receipt.sources !== undefined ? { sources: safeSources } : {}),
+  };
+};
 
-type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source">;
+type LibraryItem = Pick<Conversation, "uid" | "name" | "draft" | "context" | "source" | "updatedAt">;
 type Sealed = { iv: Uint8Array<ArrayBuffer>; data: ArrayBuffer };
 export type RecoveryWallets = { session: Keypair; extension: Keypair; provider: WalletSigner };
+
+/**
+ * Cross-session history holds prose only and saves paid chats only after they settle
+ * (never with vouchers, keys, or open channels/unsettled vault charges).
+ */
+export function canSaveChatToHistory(
+  chat: Pick<Conversation, "settlement" | "expiredRefund" | "turns"> & { channel: unknown },
+): boolean {
+  if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return false;
+  if (chat.turns.some((t) => t.payment && (!t.receipt || t.open))) return false;
+  return true;
+}
 
 function serializeChannel(channel: ChatChannel): SavedChannel {
   const { key, buyer, provider, ...facts } = channel;
@@ -300,35 +317,58 @@ const isClosed = (chat: Pick<Conversation, "settlement" | "expiredRefund">) =>
   Boolean(chat.settlement?.result || chat.expiredRefund);
 
 function snapshot(chat: Conversation): Snapshot {
-  const { channel, name, draft, turns, context, settlement, settings, source } = chat;
+  const { channel, name, draft, attachments, turns, context, settlement, settings, source } = chat;
   const clean = (text: string) => (protectedText(text) ? hidden : text);
-  const turn = (t: ChatTurn): ChatTurn => ({
-    ...t,
-    prompt: clean(t.prompt),
-    answer: clean(t.answer),
-    ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
-    isThinking: false,
-    receipt: t.receipt && withoutText(t.receipt),
-    // Without the text that arrived, a later receipt is checked on its numbers alone.
-    ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
-  });
+  const safeAttachments = (attachments ?? []).some((file) => protectedText(file.text))
+    ? []
+    : (attachments ?? []);
+  const turn = (t: ChatTurn): ChatTurn => {
+    const promptHidden = protectedText(t.prompt);
+    const safeSources = t.sources ? sanitizeWebSearchSources(t.sources) : [];
+    return {
+      ...t,
+      prompt: promptHidden ? hidden : t.prompt,
+      ...(t.displayPrompt !== undefined
+        ? { displayPrompt: promptHidden ? hidden : clean(t.displayPrompt) }
+        : {}),
+      ...(t.attachments?.length && !promptHidden ? { attachments: t.attachments } : { attachments: undefined }),
+      answer: clean(t.answer),
+      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+      isThinking: false,
+      sources: safeSources.length ? safeSources : undefined,
+      receipt: t.receipt && withoutText(t.receipt),
+      // Without the text that arrived, a later receipt is checked on its numbers alone.
+      ...(t.open && protectedText(t.open.text) ? { open: { ...t.open, text: "" } } : {}),
+    };
+  };
   return {
     id: chat.id,
     uid: chat.uid,
+    updatedAt: chat.updatedAt,
     depositInput: chat.depositInput,
     paid: chat.paid,
     channel: channel && serializeChannel(channel),
     name: clean(name),
     draft: protectedText(draft) ? "" : draft,
+    attachments: safeAttachments,
     source: source && clean(source),
-    context: context.map((t) => ({
-      prompt: clean(t.prompt),
-      answer: clean(t.answer),
-      ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
-      ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
-      ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
-      ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
-    })),
+    context: context.map((t) => {
+      const promptHidden = protectedText(t.prompt);
+      const safeSources = t.sources ? sanitizeWebSearchSources(t.sources) : [];
+      return {
+        prompt: promptHidden ? hidden : t.prompt,
+        ...(t.displayPrompt !== undefined
+          ? { displayPrompt: promptHidden ? hidden : clean(t.displayPrompt) }
+          : {}),
+        ...(t.attachments?.length && !promptHidden ? { attachments: t.attachments } : {}),
+        answer: clean(t.answer),
+        ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
+        ...(t.thinkingMs !== undefined ? { thinkingMs: t.thinkingMs } : {}),
+        ...(t.modelSlot !== undefined ? { modelSlot: t.modelSlot } : {}),
+        ...(t.modelLabel ? { modelLabel: t.modelLabel } : {}),
+        ...(safeSources.length ? { sources: safeSources } : {}),
+      };
+    }),
     turns: turns.map(turn),
     asked: chat.asked && turn(chat.asked),
     transactions: chat.transactions,
@@ -352,22 +392,37 @@ function snapshot(chat: Conversation): Snapshot {
 function libraryItem(chat: Snapshot): LibraryItem | undefined {
   // Cross-session history holds prose only. Never expose another tab's
   // channel, settlement or signed authorizations to a second conversation.
-  if (chat.channel && !chat.settlement?.result && !chat.expiredRefund) return;
-  const { uid, name, draft, source } = chat;
+  if (!canSaveChatToHistory(chat)) return;
+  const { uid, name, draft, source, updatedAt } = chat;
   const context = [...chat.context];
-  for (const { prompt, answer, thinking, thinkingMs, action, modelSlot, modelLabel } of chat.turns) {
+  for (const {
+    prompt,
+    displayPrompt,
+    attachments,
+    answer,
+    thinking,
+    thinkingMs,
+    action,
+    modelSlot,
+    modelLabel,
+    sources,
+  } of chat.turns) {
     if (action === "regenerate" && context.at(-1)?.prompt === prompt) context.pop();
+    const safeSources = sources ? sanitizeWebSearchSources(sources) : [];
     context.push({
       prompt,
+      ...(displayPrompt !== undefined ? { displayPrompt } : {}),
+      ...(attachments?.length ? { attachments } : {}),
       answer,
       ...(thinking ? { thinking } : {}),
       ...(thinkingMs !== undefined ? { thinkingMs } : {}),
       ...(modelSlot !== undefined ? { modelSlot } : {}),
       ...(modelLabel ? { modelLabel } : {}),
+      ...(safeSources.length ? { sources: safeSources } : {}),
     });
   }
   if (!context.length && !draft.trim()) return;
-  return { uid, name, draft, context, source };
+  return { uid, name, draft, context, source, ...(updatedAt ? { updatedAt } : {}) };
 }
 
 function request<T>(r: IDBRequest<T>) {
@@ -399,12 +454,12 @@ function bytes(text: string) {
   return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 }
 
-export async function openChatStore(onErase: () => void) {
+export async function openChatStore(onHistoryChange: (remember: boolean) => void) {
   const owner = await ownTab();
   let db: IDBDatabase | undefined;
   try {
     db = await openDatabase();
-    const store = await load(db, owner.id, onErase);
+    const store = await load(db, owner.id, onHistoryChange);
     return {
       ...store,
       duplicate: owner.duplicate,
@@ -420,7 +475,7 @@ export async function openChatStore(onErase: () => void) {
   }
 }
 
-async function load(db: IDBDatabase, owner: string, onErase: () => void) {
+async function load(db: IDBDatabase, owner: string, onHistoryChange: (remember: boolean) => void) {
   // Generate outside the transaction, then get-or-create atomically across tabs.
   const candidate = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, [
     "encrypt",
@@ -430,9 +485,11 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
   const existing = await request<CryptoKey | undefined>(settings.get("key"));
   const key = existing ?? candidate;
   if (!existing) await request(settings.add(key, "key"));
-  let remember = !!(await request(
+  const storedRemember = await request<boolean | undefined>(
     db.transaction("settings").objectStore("settings").get("remember"),
-  ));
+  );
+  let remember = storedRemember === true;
+  const historyAsked = storedRemember !== undefined;
 
   const toJson = (value: unknown) =>
     JSON.stringify(value, (_, v) => (typeof v === "bigint" ? { $integer: String(v) } : v));
@@ -480,6 +537,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
   for (const res of historyResults) {
     if (res.status === "fulfilled" && res.value) saved.push(res.value);
   }
+  saved.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 
   function restore(wallets: RecoveryWallets, blank: (id: number) => Conversation) {
     const chats: Conversation[] = tab.map((c, i) => {
@@ -487,6 +545,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
       const channel = c.channel && bindChannel(c.channel, wallets, closed);
       return {
         ...c,
+        attachments: Array.isArray(c.attachments) ? c.attachments : [],
         id: i + 1,
         channel,
         error: "",
@@ -510,10 +569,14 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
   const notifications =
     typeof BroadcastChannel === "function" ? new BroadcastChannel("starcast.history") : null;
   notifications?.addEventListener("message", (event) => {
-    if (event.data !== "erased") return;
-    remember = false;
-    last.clear();
-    onErase();
+    if (event.data === "erased") {
+      remember = false;
+      last.clear();
+      onHistoryChange(false);
+    } else if (event.data === "remembered") {
+      remember = true;
+      onHistoryChange(true);
+    }
   });
   async function save(chats: Conversation[]) {
     const revision = ++version;
@@ -525,7 +588,15 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
       return value;
     });
     if (
-      snapshots.some((c) => c.channel || c.turns.length || c.context.length || c.draft || c.name)
+      snapshots.some(
+        (c) =>
+          c.channel ||
+          c.turns.length ||
+          c.context.length ||
+          c.draft ||
+          c.attachments?.length ||
+          c.name,
+      )
     ) {
       const { iv, data } = await encrypt(snapshots, sessionKey);
       if (revision !== version) return;
@@ -571,7 +642,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
     await setting;
     remember = enabled;
     last.clear();
-    if (!enabled) notifications?.postMessage("erased");
+    notifications?.postMessage(enabled ? "remembered" : "erased");
   }
 
   /** The rows whose key starts with `prefix`, without those that can't be read. */
@@ -773,6 +844,7 @@ async function load(db: IDBDatabase, owner: string, onErase: () => void) {
     releaseDebt,
     reclaim,
     remember,
+    historyAsked,
     close() {
       ++version;
       notifications?.close();

@@ -19,6 +19,7 @@ import type {
   MppRelayModelInfo,
   MppStreamMetaEvent,
   MppStreamReceiptEvent,
+  MppStreamSourcesEvent,
   MppStreamTokenEvent,
   MppVoucherAckEvent,
   UsageRates,
@@ -473,9 +474,9 @@ function scanSingleLayer(
     });
   }
 
-  // 2. OpenAI / Anthropic / Stripe / Google / Slack-style API keys
+  // 2. OpenAI / Anthropic / Stripe / Google / Slack / SendGrid / package registry API keys
   const apiKeyRegex =
-    /\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{12,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+    /(?<![A-Za-z0-9])(?:sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9+/]{16,}|AIza[0-9A-Za-z_-]{35}|ya29\.[A-Za-z0-9._-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-(?=[A-Za-z-]{0,32}\d)[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{32,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|glpat-[A-Za-z0-9_-]{20,})\b/g;
   for (const m of text.matchAll(apiKeyRegex)) {
     pushFinding(m, {
       id: "api-key",
@@ -488,7 +489,7 @@ function scanSingleLayer(
 
   // 3. GitHub Personal Access Tokens
   const githubRegex =
-    /\b(?:ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,})\b/g;
+    /(?<![A-Za-z0-9])(?:ghp_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,})\b/g;
   for (const m of text.matchAll(githubRegex)) {
     pushFinding(m, {
       id: "github-token",
@@ -500,7 +501,7 @@ function scanSingleLayer(
   }
 
   // 4. AWS Access Key IDs
-  const awsRegex = /\bAKIA[0-9A-Z]{16}\b/g;
+  const awsRegex = /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
   for (const m of text.matchAll(awsRegex)) {
     pushFinding(m, {
       id: "aws-key",
@@ -524,7 +525,7 @@ function scanSingleLayer(
   }
 
   // 6. PEM Private Key Block
-  const pemRegex = /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g;
+  const pemRegex = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
   for (const m of text.matchAll(pemRegex)) {
     pushFinding(m, {
       id: "pem-key",
@@ -548,8 +549,8 @@ function scanSingleLayer(
     });
   }
 
-  // 8. Email addresses (PII)
-  const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+  // 8. Email addresses (PII). Bound local part to 64 chars to avoid quadratic backtracking on large files.
+  const emailRegex = /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
   for (const m of text.matchAll(emailRegex)) {
     pushFinding(m, {
       id: "email-pii",
@@ -672,6 +673,8 @@ export async function fetchRelayModels(
           price_per_token_stroops?: number;
           verification_mode?: string;
           usage_rates?: unknown;
+          display_name?: string | null;
+          is_abliterated?: boolean;
         } & Pick<
           MppRelayModelInfo,
           | "free_tier_enabled"
@@ -690,6 +693,8 @@ export async function fetchRelayModels(
       out.push({
         id: item.id,
         alias: item.id,
+        ...(sc?.display_name ? { display_name: sc.display_name } : {}),
+        ...(sc?.is_abliterated !== undefined ? { is_abliterated: sc.is_abliterated } : {}),
         bedrock_model_id: sc?.bedrock_model_id,
         provider: item.owned_by?.replace(/^starcast-(?:bedrock-)?/i, ""),
         access_type: sc?.access_type,
@@ -929,6 +934,7 @@ interface StreamRequest {
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
+  onSources?: (sources: MppStreamSourcesEvent) => void;
   onToken?: (token: MppStreamTokenEvent) => void;
   onVoucherAck?: (ack: MppVoucherAckEvent) => void;
   onReceipt?: (receipt: MppStreamReceiptEvent) => void;
@@ -938,6 +944,7 @@ interface StreamRequest {
 /** Asks for a reply that the relay pays for. It names no payment, and a wallet only by its proof. */
 interface FreeStream extends StreamRequest {
   free: Partial<FreeProof>;
+  webSearch?: boolean;
 }
 
 interface PaidStream extends StreamRequest {
@@ -1122,7 +1129,13 @@ export async function streamMppInference(
         messages: params.messages,
         max_new_tokens: params.maxNewTokens,
         ...(params.reasoningEffort ? { reasoning_effort: params.reasoningEffort } : {}),
-        ...(paid ? paymentTerms(paid) : { free_tier: true, ...params.free }),
+        ...(params.free
+          ? {
+              free_tier: true,
+              ...params.free,
+              ...(params.webSearch ? { web_search: true } : {}),
+            }
+          : paymentTerms(params)),
       }),
       signal: controller.signal,
     });
@@ -1226,6 +1239,8 @@ export async function streamMppInference(
       const meta = payload as MppStreamMetaEvent;
       finalMeta = meta;
       params.onMeta?.(meta);
+    } else if (parsed.event === "sources") {
+      params.onSources?.(payload as MppStreamSourcesEvent);
     } else if (parsed.event === "token") {
       params.onToken?.(payload as MppStreamTokenEvent);
     } else if (parsed.event === "voucher_ack") {

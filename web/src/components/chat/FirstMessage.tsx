@@ -8,6 +8,7 @@ import {
   truncateId,
 } from "../../config/contracts";
 import { PROOF, inputRate, priceLabel, publishedRate } from "../../config/labels";
+import { formatFileMeta, type AttachmentMeta } from "../../lib/attachments";
 import { parseDeposit } from "../../lib/mppChat";
 import { removeSensitiveText } from "../../lib/mpp";
 import type { ChatController } from "../../lib/useChats";
@@ -128,12 +129,24 @@ export function PriceReview({ chat, onClose, onReview }: ReviewProps & { onRevie
   );
 }
 
-function MessagePreview({ text }: { text: string }) {
+function MessagePreview({
+  text,
+  attachments,
+  hidden,
+}: {
+  text: string;
+  attachments?: readonly AttachmentMeta[];
+  hidden?: boolean;
+}) {
   const content = useRef<HTMLSpanElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
+  const displayText = hidden
+    ? "Sensitive message hidden"
+    : text || (attachments?.length ? "" : "");
   useLayoutEffect(() => {
-    const el = content.current!;
+    const el = content.current;
+    if (!el) return;
     const measure = () => {
       if (!expanded) setClipped(el.scrollHeight > el.clientHeight + 1);
     };
@@ -141,21 +154,36 @@ function MessagePreview({ text }: { text: string }) {
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [text, expanded]);
+  }, [displayText, expanded]);
   return (
     <div className="sc-message-preview">
-      <span ref={content} dir="auto" className={expanded ? "" : "is-clamped"}>
-        {text}
-      </span>
-      {clipped && (
-        <button
-          className="sc-text-action sc-mint"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          {expanded ? "Show less" : "Show full message"}
-          <Icon name="down" size={13} />
-        </button>
+      {!hidden && !!attachments?.length && (
+        <ul className="sc-preview-files" aria-label="Attached files">
+          {attachments.map((file, idx) => (
+            <li key={`${file.name}-${idx}`}>
+              <Icon name="file" size={14} />
+              <span>{file.name}</span>
+              <small>{formatFileMeta(file)}</small>
+            </li>
+          ))}
+        </ul>
+      )}
+      {displayText && (
+        <>
+          <span ref={content} dir="auto" className={expanded ? "" : "is-clamped"}>
+            {displayText}
+          </span>
+          {clipped && (
+            <button
+              className="sc-text-action sc-mint"
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? "Show less" : "Show full message"}
+              <Icon name="down" size={13} />
+            </button>
+          )}
+        </>
       )}
     </div>
   );
@@ -210,12 +238,17 @@ export function FreeReview({ chat, onClose, confirm, retiring, onSwitchModel }: 
       onClose={onClose}
     >
       <MessagePreview
-        text={chat.findings.length ? "Sensitive message hidden" : chat.current.draft.trim()}
+        text={chat.current.draft.trim()}
+        attachments={chat.attachments}
+        hidden={chat.findings.length > 0}
       />
       <dl className="sc-lines">
         <Fact label="This reply costs">
           <strong>Nothing</strong>
         </Fact>
+        {chat.webSearch && chat.webSearchInfo && (
+          <Fact label="Web search">{chat.webSearchInfo.providerName}</Fact>
+        )}
         <div className="sc-fact">
           <dt>
             <span className="sr-only">Model </span>
@@ -267,7 +300,11 @@ export function VaultReview({
       compact
       onClose={onClose}
     >
-      <MessagePreview text={chat.findings.length ? "Sensitive message hidden" : draft.trim()} />
+      <MessagePreview
+        text={draft.trim()}
+        attachments={chat.attachments}
+        hidden={chat.findings.length > 0}
+      />
       {!vault.ready && (
         <section className="sc-fund">
           <VaultAmount
@@ -389,7 +426,11 @@ export function FirstMessage({
       compact
       onClose={onClose}
     >
-      <MessagePreview text={chat.findings.length ? "Sensitive message hidden" : draft.trim()} />
+      <MessagePreview
+        text={draft.trim()}
+        attachments={chat.attachments}
+        hidden={chat.findings.length > 0}
+      />
       {chat.current.context.length > 0 && (
         <p className="sc-small sc-context-info">
           This opens a separate channel. The provider will see {chat.current.context.length} earlier{" "}
@@ -517,13 +558,31 @@ export function FirstMessage({
 export function SensitiveReview({ chat, onClose, newChat }: ReviewProps & { newChat: () => void }) {
   const [options, setOptions] = useState(false);
   const cleaned = removeSensitiveText(chat.current.draft);
+  const sensitiveIds = new Set(chat.sensitiveAttachmentIds);
+  const sensitiveFiles = chat.attachments.filter((f) => sensitiveIds.has(f.id));
   const labels = [...new Set(chat.findings.map((f) => f.label))].join(", ");
+  const fileNames = sensitiveFiles.map((f) => `“${f.name}”`).join(", ");
+  const primaryLabel = chat.inHistory
+    ? "New chat"
+    : sensitiveFiles.length > 0 && chat.draftHasSecrets
+      ? "Remove sensitive items"
+      : sensitiveFiles.length > 0
+        ? sensitiveFiles.length === 1
+          ? "Remove file and review"
+          : "Remove files and review"
+        : cleaned
+          ? "Remove and review"
+          : "Clear draft";
   return (
     <Sheet title="Review sensitive text" compact onClose={onClose}>
       <p>
         {chat.inHistory
           ? "An earlier message appears to contain sensitive text. Start a new chat to leave that history behind."
-          : "This message may contain private information."}{" "}
+          : sensitiveFiles.length > 0 && chat.draftHasSecrets
+            ? `Your message and attached ${sensitiveFiles.length === 1 ? "file" : "files"} (${fileNames}) may contain private information.`
+            : sensitiveFiles.length > 0
+              ? `Attached ${sensitiveFiles.length === 1 ? "file" : "files"} ${fileNames} may contain private information.`
+              : "This message may contain private information."}{" "}
         The provider can read the full chat.
       </p>
       <p className="sc-found">
@@ -532,7 +591,7 @@ export function SensitiveReview({ chat, onClose, newChat }: ReviewProps & { newC
           <strong>{labels}</strong> found and hidden here
         </span>
       </p>
-      {!cleaned && !chat.inHistory && (
+      {!cleaned && chat.draftHasSecrets && !chat.inHistory && (
         <p className="sc-small">
           The end of the secret is unclear. Removing it will clear this draft.
         </p>
@@ -564,12 +623,13 @@ export function SensitiveReview({ chat, onClose, newChat }: ReviewProps & { newC
             chat.inHistory
               ? newChat
               : () => {
-                  chat.edit(cleaned);
+                  if (sensitiveFiles.length > 0) chat.removeSensitiveItems();
+                  else chat.edit(cleaned);
                   onClose();
                 }
           }
         >
-          {chat.inHistory ? "New chat" : cleaned ? "Remove and review" : "Clear draft"}
+          {primaryLabel}
           <Icon name="send" size={16} />
         </button>
       </div>

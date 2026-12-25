@@ -67,6 +67,7 @@
   position: absolute;
   inset: 0;
   overflow: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   scrollbar-width: none;
   outline-offset: -2px;
@@ -79,9 +80,13 @@
   outline: 1px solid #8ceecd45;
   outline-offset: -1px;
 }
-/* A short chat starts part of the way down, nearer to the composer. */
+/* Start near the top of the viewport so answers grow naturally below each question. */
 .sc-thread-content {
-  padding-block: clamp(20px, 11dvh - 34px, 104px) 12px;
+  padding-block: clamp(16px, 2.8dvh, 28px) 12px;
+}
+.sc-thread-tail {
+  height: 0;
+  pointer-events: none;
 }
 .sc-thread article + article {
   margin-top: clamp(30px, 5.4dvh, 56px);
@@ -130,6 +135,7 @@
   position: relative;
 }
 .sc-user > p,
+.sc-user-static,
 .sc-user-bubble {
   display: block;
   width: max-content;
@@ -145,6 +151,49 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-align: start;
+}
+.sc-user-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+.sc-user-attachments + .sc-user-text {
+  display: block;
+  margin-top: 8px;
+}
+.sc-user-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 4px 9px;
+  border: 1px solid #98f7d538;
+  border-radius: 8px;
+  background: #0d1614c4;
+  color: var(--main);
+  font-size: var(--t-1);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.sc-user-attachment > .sc-icon {
+  color: var(--mint);
+  flex-shrink: 0;
+}
+.sc-user-attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  font-weight: 480;
+}
+.sc-user-attachment > small {
+  color: var(--muted);
+  font-size: var(--t-1);
+  flex-shrink: 0;
+}
+.sc-user-text {
+  display: block;
 }
 .sc-user-tools {
   order: -1;
@@ -207,6 +256,76 @@
   max-width: var(--measure);
   color: var(--secondary);
   text-wrap: pretty;
+}
+.sc-sources-wrap {
+  margin-top: 12px;
+  max-width: var(--measure);
+}
+.sc-sources-label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: var(--t-1);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+.sc-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.sc-sources li {
+  min-width: 0;
+}
+.sc-sources a {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 7px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid #dcfff21a;
+  border-radius: 8px;
+  background: #dcfff207;
+  color: var(--main);
+  font-size: var(--t-2);
+  line-height: 1.4;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  transition:
+    border-color 0.16s,
+    background 0.16s;
+}
+@media (hover: hover) {
+  .sc-sources a:hover {
+    border-color: #98f3d355;
+    background: #98f3d310;
+  }
+}
+.sc-sources a:focus-visible {
+  outline: 1px solid var(--mint);
+  outline-offset: 1px;
+}
+.sc-source-index {
+  flex: none;
+  color: var(--mint);
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+}
+.sc-source-title {
+  min-width: 0;
+  color: #e4efec;
+}
+.sc-source-domain {
+  color: var(--muted);
+  font-size: var(--t-1);
+}
+.sc-source-domain::before {
+  content: "· ";
 }
 .sc-status {
   margin-bottom: 10px;
@@ -290,6 +409,45 @@
 .sc-final-cost strong {
   color: var(--main);
 }
+.sc-keep-chats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  max-width: var(--measure);
+  margin-top: 14px;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-left: 2px solid #98f7d566;
+  border-radius: 9px;
+  background: #0d1614;
+  font-size: var(--t-2);
+  line-height: 1.45;
+}
+.sc-keep-chats > .sc-icon {
+  color: var(--mint);
+  align-self: flex-start;
+  margin-top: 2px;
+}
+.sc-keep-chats p {
+  flex: 1 1 16em;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+.sc-keep-chats .sc-row {
+  gap: 12px;
+  flex-shrink: 0;
+}
+.sc-keep-chats .sc-keep-yes {
+  min-height: 34px;
+  padding: 0 13px;
+  border-color: #98f7d554;
+  background: #98f7d50e;
+  color: var(--mint);
+}
+.sc-keep-chats .sc-text-action {
+  min-height: 34px;
+}
 .sc-thread .sc-tamper {
   gap: 10px 14px;
   margin-top: 12px;
@@ -341,11 +499,8 @@
   display: none;
 }
 @media (max-width: 900px) {
-  .sc-thread:has(+ .sc-jump) {
-    bottom: 44px;
-  }
   .sc-jump {
-    bottom: 5px;
+    bottom: 10px;
     right: 50%;
     translate: 50% 0;
     font-size: var(--t-1);
@@ -461,6 +616,7 @@
     margin-bottom: clamp(16px, 2.56dvh, 26px);
   }
   .sc-user > p,
+  .sc-user-static,
   .sc-user-bubble {
     padding: 0.62em 0.95em;
     max-width: 90%;
@@ -479,6 +635,10 @@
   .sc-chat-foot {
     font-size: var(--t-1);
     padding-bottom: calc(4px + env(safe-area-inset-bottom));
+  }
+  .sc-keep-chats .sc-keep-yes,
+  .sc-keep-chats .sc-text-action {
+    min-height: 40px;
   }
 }
 /* The software keyboard can shrink the visible area without changing dvh. */
