@@ -47,11 +47,13 @@ export function Home({
                 <span className="sc-kite" />
               </h1>
               <p>
-                {chat.free
-                  ? "Start with free replies from this relay. After that, pay as you go, with any model."
-                  : chat.fromVault
-                    ? "Fund one vault and pay as you go with any model. Withdraw what you don’t use."
-                    : "Set a budget and pay as you go. Get your unused credits back when you finish the chat."}
+                {chat.free?.only
+                  ? "Chat with open models for free. No card, no account and no deposit."
+                  : chat.free
+                    ? "Start with free replies from this relay. After that, pay as you go, with any model."
+                    : chat.fromVault
+                      ? "Fund one vault and pay as you go with any model. Withdraw what you don’t use."
+                      : "Set a budget and pay as you go. Get your unused credits back when you finish the chat."}
               </p>
             </div>
             <div ref={entry} className="sc-home-entry">

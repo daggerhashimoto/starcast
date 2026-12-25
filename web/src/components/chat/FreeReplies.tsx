@@ -43,12 +43,15 @@ export function FreeBar({ free, nav }: { free: FreeTier; nav: Navigation }) {
 
 /** Why the next message can't be free. Only a click here moves the chat on to paid replies. */
 export function FreeLimit({ chat, nav, free }: Props & { free: FreeTier }) {
-  const { blocked, more, resetsAt } = free;
+  const { blocked, more, only, resetsAt } = free;
   if (!blocked || chat.busy) return null;
   const unlock = more > 0 && `Sign with this browser’s key to get ${more} a day. It costs nothing.`;
   const [title, detail] = {
     used: ["You’ve used today’s free replies", unlock || `You get more at ${clock.format(resetsAt)}.`],
-    guests: ["Guests can’t send free replies here", unlock || "You can pay for this model instead."],
+    guests: [
+      "Guests can’t send free replies here",
+      unlock || (only ? "Try another relay in Settings." : "You can pay for this model instead."),
+    ],
     closed: [
       "This relay has no free replies left today",
       `It gives out more at ${clock.format(resetsAt)}.`,
@@ -68,10 +71,12 @@ export function FreeLimit({ chat, nav, free }: Props & { free: FreeTier }) {
             Get {more} a day
           </button>
         )}
-        <button className="sc-text-action" onClick={() => chat.payInstead(true)}>
-          <Icon name="price" size={15} />
-          Pay for replies
-        </button>
+        {!only && (
+          <button className="sc-text-action" onClick={() => chat.payInstead(true)}>
+            <Icon name="price" size={15} />
+            Pay for replies
+          </button>
+        )}
       </div>
     </div>
   );
@@ -150,17 +155,19 @@ export function FreePanel({ chat, nav }: Props) {
       </p>
       {more > 0 && storage.ready && <Unlock chat={chat} free={free} done={close} />}
       <Notice>Free replies can’t be disputed, and the relay and its AI provider can read the full conversation.</Notice>
-      <button
-        className="sc-button"
-        disabled={chat.busy}
-        onClick={() => {
-          chat.payInstead(true);
-          close();
-        }}
-      >
-        <Icon name="price" size={16} />
-        Pay for replies in this chat
-      </button>
+      {!free.only && (
+        <button
+          className="sc-button"
+          disabled={chat.busy}
+          onClick={() => {
+            chat.payInstead(true);
+            close();
+          }}
+        >
+          <Icon name="price" size={16} />
+          Pay for replies in this chat
+        </button>
+      )}
     </Sheet>
   );
 }

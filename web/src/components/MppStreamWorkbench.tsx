@@ -636,7 +636,7 @@ function Thread({
       )}
     </div>
   );
-  const vaultPill = <VaultPill vault={chat.vault} nav={nav} />;
+  const vaultPill = <VaultPill vault={chat.vault} nav={nav} freeOnly={chat.free?.only} />;
   function toggleChats(event: MouseEvent<HTMLButtonElement>) {
     if (nav.togglePin) return nav.togglePin();
     // WebKit doesn't focus a tapped button. Give the dialog a focus target

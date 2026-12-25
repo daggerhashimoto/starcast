@@ -225,7 +225,7 @@ export interface MppInfoResponse {
   /** `off` (default), `optional` or `required`. */
   final_charge?: string;
   /** Set by a relay that can answer some messages at its own cost (docs/SPEC.md, "Free replies"). */
-  free_tier?: { enabled?: boolean; turnstile_required?: boolean; global_cap_reached?: boolean };
+  free_tier?: { enabled?: boolean; only?: boolean; turnstile_required?: boolean; global_cap_reached?: boolean };
   bedrock_region?: string;
   bedrock_model_id?: string;
   prompt_caching_enabled?: boolean;

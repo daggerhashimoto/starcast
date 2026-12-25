@@ -599,6 +599,11 @@ export async function launchTestServer() {
     const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
     if (p.free_tier && isRelay && p.channel_id === undefined && !p.vault_lease)
       return freeReply(p, res, json, relaySpec, effectiveModel);
+    if (isRelay && state.freeTier?.only) {
+      const code = "free_replies_only";
+      const detail = "This relay only gives free replies and takes no payment. Start a new chat to use them.";
+      return json({ error: code, error_code: code, detail }, 403);
+    }
     if (p.channel_id === undefined && !p.vault_lease) {
       state.challenges.push(p);
       res.setHeader("WWW-Authenticate", "MPP fixture");
@@ -961,7 +966,7 @@ export async function launchTestServer() {
   async function freeReply(p, res, json, model, served) {
     const refuse = (status, error_code, detail, extra = {}) =>
       json({ error: error_code, error_code, detail, ...extra }, status);
-    // Every 402 of the relay carries its offer to sell the reply instead.
+    // Every 402 of the relay carries its offer to sell the reply instead, if it sells any.
     const offer = { mpp_challenge: { price_per_token_stroops: model.price_per_token_stroops } };
     if (!state.freeTier?.enabled || !model.free_tier_enabled)
       return refuse(402, "free_tier_unavailable", `${model.id} has no free replies on this relay.`, offer);
@@ -979,10 +984,10 @@ export async function launchTestServer() {
     }
     if (!quota().turns_remaining)
       return refuse(
-        402,
+        state.freeTier.only ? 429 : 402,
         state.freeTier.global_cap_reached ? "free_global_cap_reached" : `free_${caller.mode}_quota_exceeded`,
         "You have used today's free replies for this model.",
-        { free_quota: quota(), ...offer },
+        { free_quota: quota(), ...(state.freeTier.only ? {} : offer) },
       );
     const used = `${model.id} ${caller.key}`;
     state.freeUsed.set(used, (state.freeUsed.get(used) ?? 0) + 1);

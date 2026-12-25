@@ -24,7 +24,7 @@ from typing import Any, AsyncGenerator, Callable, Deque, Dict, Iterator, Optiona
 import httpx
 from fastapi import HTTPException, Request
 
-from bedrock_catalog import BedrockModelSpec, ceil_div
+from bedrock_catalog import BedrockModelCatalog, BedrockModelSpec, ceil_div
 from mpp_wire import (
     BoundedRegistry,
     add_tool_call_delta,
@@ -52,12 +52,32 @@ _UTC_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 Piece = Tuple[str, Optional[Dict[str, Any]], bool]  # text, tool-call delta, whether it is thinking
 
 
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def is_only() -> bool:
+    """Whether the relay gives free replies and sells none, so that the daily cap bounds all it spends."""
+    return _env_on("STARCAST_FREE_ONLY")
+
+
 def is_enabled() -> bool:
-    return os.environ.get("STARCAST_FREE_TIER_ENABLED", "").strip().lower() in ("1", "true", "yes")
+    return is_only() or _env_on("STARCAST_FREE_TIER_ENABLED")
 
 
 def is_free(spec: BedrockModelSpec) -> bool:
     return is_enabled() and spec.free is not None
+
+
+def offered(catalog: BedrockModelCatalog) -> BedrockModelCatalog:
+    """The models that can be used here. Without paid replies, those are the ones with free limits."""
+    if not is_only():
+        return catalog
+    models = [model for model in catalog.models if is_free(model)]
+    if not models:
+        raise RuntimeError("STARCAST_FREE_ONLY needs at least one model with `free` limits")
+    default = catalog.default_spec.alias if catalog.default_spec in models else None
+    return BedrockModelCatalog(models, default, catalog.region, catalog.model_slot)
 
 
 def _env_int(name: str, default: int, low: int, high: int) -> int:
@@ -366,6 +386,7 @@ def public_info() -> Dict[str, Any]:
     """The `free_tier` part of `/api/mpp/info`. Each model carries its own limits."""
     return {
         "enabled": is_enabled(),
+        "only": is_only(),
         "turnstile_required": bool(_turnstile_secret()),
         "global_cap_reached": FREE_QUOTA.total_units() >= _total_cap(),
     }

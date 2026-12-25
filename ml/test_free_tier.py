@@ -137,6 +137,58 @@ def test_only_models_that_say_so_are_free() -> None:
             assert ask(client, paid).json()["error_code"] == "free_tier_unavailable"
 
 
+def test_free_only_relay_sells_nothing() -> None:
+    paid_only = {
+        "alias": "paid-only",
+        "upstream_model_id": "example/paid-only",
+        "display_name": "Paid only",
+        "provider": "Example",
+        "backend": "openai_compat",
+        "api_key_env": "FEATHERLESS_API_KEY",
+        "base_url": "https://api.example.com/v1",
+        "input_usd_per_million": 1,
+        "output_usd_per_million": 1,
+        "max_context_tokens": 8192,
+        "max_output_tokens": 1024,
+    }
+    limits = {"guest_daily_turns": 1, "guest_max_tokens": 256, "wallet_daily_turns": 2, "wallet_max_tokens": 512}
+    free_too = {**paid_only, "alias": "free-too", "upstream_model_id": "example/free-too", "free": limits}
+    with tempfile.TemporaryDirectory() as directory:
+        path = pathlib.Path(directory) / "models.json"
+        only = {"STARCAST_FREE_ONLY": "1", "STARCAST_FREE_TIER_ENABLED": "", "STARCAST_RELAY_MODELS_FILE": str(path)}
+        path.write_text(json.dumps([paid_only, free_too]))
+        with relay(**only) as client:
+            info = client.get("/api/mpp/info").json()
+            assert info["free_tier"]["enabled"] and info["free_tier"]["only"]
+            assert [m["id"] for m in info["models"]] == ["free-too"] and info["model_id"] == "free-too"
+            assert ask(client, "paid-only").status_code == 400
+
+            # Neither asking for terms, nor a channel, nor a lease gets to a provider.
+            pk = "11" * 32
+            for body in (
+                {"free_tier": False},
+                {"free_tier": False, "channel_id": 7, "client_ed25519_pk_hex": pk},
+                {"channel_id": 7, "client_ed25519_pk_hex": pk},
+                {"vault_lease": {}, "client_ed25519_pk_hex": pk},
+            ):
+                refused = ask(client, "free-too", **body)
+                assert (refused.status_code, refused.json()["error"]) == (403, "free_replies_only"), refused.text
+                assert "mpp_challenge" not in refused.json()
+            assert not brs.MPP_CHANNELS and not brs.VAULT_LEASES
+
+            assert ask(client, "free-too").status_code == 200
+            used_up = ask(client, "free-too")
+            assert (used_up.status_code, used_up.json()["error"]) == (429, "free_guest_quota_exceeded")
+            assert "mpp_challenge" not in used_up.json() and used_up.json()["free_quota"]["turns_remaining"] == 0
+
+        path.write_text(json.dumps([paid_only]))
+        try:
+            with relay(**only):
+                raise AssertionError("a relay with nothing to offer must not start")
+        except RuntimeError as exc:
+            assert "STARCAST_FREE_ONLY" in str(exc)
+
+
 def test_json_catalog_needs_complete_limits() -> None:
     limits = {"guest_daily_turns": 1, "guest_max_tokens": 64, "wallet_daily_turns": 2, "wallet_max_tokens": 128}
     entry = {

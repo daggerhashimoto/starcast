@@ -503,6 +503,47 @@ test("the model list says which models have free replies, on a phone too", async
   nothingPaid();
 });
 
+test("a relay that only gives free replies never asks for a deposit", async (t) => {
+  const page = await open(t, { guest: 1, wallet: 1, tier: { only: true } }, 390, 844);
+  await page.getByText("Chat with open models for free.", { exact: false }).waitFor();
+  await page.getByText("1 free reply left today. No card needed.").waitFor();
+  assert.equal(await button(page, "Fund Vault").count(), 0);
+  await ask(page, "First");
+  await received(page);
+  await limit(page).waitFor();
+  await page.getByText(/^You get more at /).waitFor();
+  await capture(page, "free-only-used");
+  await bar(page).click();
+  await dialog(page).getByRole("heading", { name: "Free replies" }).waitFor();
+  assert.equal(await page.getByText(/Pay for replies/).count(), 0);
+  assert.equal(await page.getByText("Fund Vault").count(), 0);
+  nothingPaid();
+});
+
+test("a chat that paid is told when its relay only gives free replies, and isn’t charged", async (t) => {
+  const page = await openWithVault(t, { guest: 2 });
+  await ask(page, "Free");
+  await received(page);
+  await bar(page).click();
+  await button(dialog(page), "Pay for replies in this chat").click();
+  await button(page, "1 free reply left today · Use them instead").waitFor();
+
+  // That yes was to this relay's prices. It has none now.
+  server.state.freeTier.only = true;
+  await page.reload();
+  await bar(page).getByText("1 free reply left today").waitFor();
+  assert.equal(await page.getByText(/Use them instead/).count(), 0);
+  await ask(page, "Free too");
+  await received(page, 2);
+  assert.deepEqual([paid(), sent().length], [1, 2]);
+
+  await page.getByRole("button", { name: /^Paid/ }).first().click();
+  await ask(page, "Again");
+  await page.getByText("This relay only gives free replies and takes no payment.", { exact: false }).waitFor();
+  assert.equal(await message(page).inputValue(), "Again");
+  assert.deepEqual([paid(), sent().length], [1, 2]);
+});
+
 test("a relay without free replies is never asked about them", async (t) => {
   const page = await visitUrl(t, "/?worker=" + encodeURIComponent(server.origin + "/bedrock"));
   await page.getByTitle(/USDC \/ token/).waitFor();
