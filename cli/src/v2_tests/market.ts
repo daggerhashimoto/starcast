@@ -8,12 +8,15 @@ import { BuyerChannels, type BuyerChannelsOptions } from "../v2_channel.js";
 import {
   E2EE_HEADER,
   E2eeError,
+  type E2eeKeys,
   type E2eeRequestHeader,
   E2eeResponseEncryptor,
+  type E2eeTurnId,
   type X25519KeyPair,
   decryptInferRequest,
   deriveE2eeKeys,
   deriveSharedSecret,
+  encryptErrorDetails,
   generateX25519KeyPair,
 } from "../v2_e2ee.js";
 import {
@@ -27,6 +30,7 @@ import {
   type SignedReceipt,
   type SignedRequestAuth,
   decodeHeaderJson,
+  pricingHashHex,
   receiptHashHex,
   signManifest,
   signReceipt,
@@ -112,6 +116,8 @@ interface SellerChannel {
   reserved: bigint;
   cumulativeNusd: bigint;
   receipts: SignedReceipt[];
+  /** Numbers of the receipts for encrypted turns. No plaintext answer may hold one of them. */
+  encryptedSeqs: Set<string>;
   voucher: SignedSpendingAuth | null;
   requestIds: Set<string>;
   /** A top-up is on its way to the ledger. Until it is there, the seller takes no other one. */
@@ -119,13 +125,32 @@ interface SellerChannel {
 }
 
 class Refusal extends Error {
+  /** Set once the seller has keys for the call. The details then go out encrypted. */
+  secret: Secret | null = null;
+
   constructor(
     readonly status: number,
     readonly code: string,
     readonly details: Record<string, unknown> = {},
+    message = `Refused: ${code}`,
   ) {
-    super(code);
+    super(message);
   }
+
+  toBody(): object {
+    const { code, message, status, details, secret } = this;
+    const error = { code, message, retryable: status === 429 || status >= 500 };
+    if (!secret) return { error: { ...error, ...details } };
+    // Like the seller node: what goes out in the clear says no more than the code.
+    const all = { ...details, message: `${message}, says the seller` };
+    return { error: { ...error, e2ee: encryptErrorDetails(all, secret.keys.errKey, secret.turn, code) } };
+  }
+}
+
+/** What a seller derived for one encrypted call. */
+interface Secret {
+  keys: E2eeKeys;
+  turn: E2eeTurnId;
 }
 
 /** What a mock seller names in its refusals, and what no manifest holds. */
@@ -210,6 +235,8 @@ export class MockSeller {
   readonly requests: CanonicalInferRequest[] = [];
   /** What came with each encrypted request, accepted or not. */
   readonly e2eeHeaders: E2eeRequestHeader[] = [];
+  /** The same for each close. */
+  readonly closeHeaders: E2eeRequestHeader[] = [];
   readonly receipts: SignedReceipt[] = [];
   /** Every call that came in, as "infer 200" or "voucher 402 voucher_rejected". */
   readonly calls: string[] = [];
@@ -292,14 +319,8 @@ export class MockSeller {
             return;
           }
           this.calls.push(`${op} ${err.status} ${err.code}`);
-          const error = {
-            code: err.code,
-            message: `Refused: ${err.code}`,
-            retryable: err.status === 429 || err.status >= 500,
-            ...err.details,
-          };
           res.writeHead(err.status, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error }));
+          res.end(JSON.stringify(err.toBody()));
         },
       );
     });
@@ -338,9 +359,10 @@ export class MockSeller {
     const channel = this.channels.get(auth.channel_id);
     if (!channel) throw new Refusal(404, "unknown_channel");
     this.#checkAuth("close", auth, channel.buyerPk, body);
-    if (this.#unpaid(channel).length > 0) {
-      throw new Refusal(402, "voucher_required", { receipts: this.#unpaid(channel) });
-    }
+    const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
+    if (e2ee) this.closeHeaders.push(e2ee);
+    const secret = e2ee ? this.#derive(e2ee, auth) : null;
+    await this.#answer(secret, () => this.#checkPaid(channel, secret));
     const { voucher } = channel;
     let txHash: string | null = null;
     if (!this.options.fakesClose) {
@@ -366,11 +388,7 @@ export class MockSeller {
     }
   }
 
-  /** The body as the buyer wrote it, and what encrypts the reply if the buyer asked for that. */
-  #decrypt(body: string, header: (name: string) => unknown): { text: string; encryptor: E2eeResponseEncryptor | null } {
-    const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
-    if (!e2ee) return { text: body, encryptor: null };
-    this.e2eeHeaders.push(e2ee);
+  #derive(e2ee: E2eeRequestHeader, auth: SignedRequestAuth): Secret {
     if (e2ee.v !== 1 || e2ee.seller_x25519_pk !== this.encryption?.publicKeyHex) {
       // A key in here has no signature, so a buyer must not use it.
       throw new Refusal(409, "encryption_key_rotated", {
@@ -378,21 +396,35 @@ export class MockSeller {
         seller_x25519_pk: UNSIGNED_KEY.publicKeyHex,
       });
     }
-    const auth = header("auth") as SignedRequestAuth;
     const turn = { channelIdHex: auth.channel_id, requestId: auth.request_id, sellerEd25519Pk: this.id };
-    const { reqKey, resKey } = deriveE2eeKeys({
+    const keys = deriveE2eeKeys({
       sharedSecret: deriveSharedSecret(this.encryption.privateKey, e2ee.buyer_x25519_pk),
       buyerPkHex: e2ee.buyer_x25519_pk,
       sellerPkHex: e2ee.seller_x25519_pk,
       channelIdHex: auth.channel_id,
       requestId: auth.request_id,
     });
+    return { keys, turn };
+  }
+
+  /** Runs something whose refusals only the buyer may read, if it encrypted its call. */
+  async #answer(secret: Secret | null, run: () => void | Promise<void>): Promise<void> {
     try {
-      return { text: decryptInferRequest(body, reqKey, turn), encryptor: new E2eeResponseEncryptor(resKey, turn) };
+      await run();
     } catch (err) {
-      if (err instanceof E2eeError) throw new Refusal(400, "invalid_request");
+      if (err instanceof Refusal) err.secret = secret;
       throw err;
     }
+  }
+
+  /** Lists what is unpaid, but receipts of encrypted turns only to a buyer that encrypted its call. */
+  #checkPaid(channel: SellerChannel, secret: Secret | null): void {
+    const receipts = this.#unpaid(channel);
+    if (receipts.length === 0) return;
+    if (!secret && receipts.some(({ seq }) => channel.encryptedSeqs.has(seq))) {
+      throw new Refusal(402, "voucher_required", {}, "Send an encrypted request to retrieve unpaid receipts");
+    }
+    throw new Refusal(402, "voucher_required", { receipts });
   }
 
   async #infer(
@@ -401,7 +433,25 @@ export class MockSeller {
     res: http.ServerResponse,
   ): Promise<void> {
     this.#inferCount += 1;
-    const { text, encryptor } = this.#decrypt(body, header);
+    const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
+    if (e2ee) this.e2eeHeaders.push(e2ee);
+    const secret = e2ee ? this.#derive(e2ee, header("auth") as SignedRequestAuth) : null;
+    return this.#answer(secret, () => this.#run(body, secret, header, res));
+  }
+
+  async #run(
+    body: string,
+    secret: Secret | null,
+    header: (name: string) => unknown,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    let text = body;
+    try {
+      if (secret) text = decryptInferRequest(body, secret.keys.reqKey, secret.turn);
+    } catch (err) {
+      if (err instanceof E2eeError) throw new Refusal(400, "invalid_request");
+      throw err;
+    }
     const request = JSON.parse(text) as CanonicalInferRequest;
     // What a directory that takes the header away leaves is no request.
     if (!Array.isArray(request.messages)) throw new Refusal(400, "invalid_request");
@@ -443,6 +493,7 @@ export class MockSeller {
         reserved: record.reservedStroops,
         cumulativeNusd: 0n,
         receipts: [],
+        encryptedSeqs: new Set(),
         voucher: null,
         requestIds: new Set(),
         isToppingUp: false,
@@ -451,7 +502,7 @@ export class MockSeller {
     }
     this.#checkAuth("infer", auth, channel.buyerPk, body);
     if (auth.request_id !== request.request_id) throw new Refusal(401, "invalid_auth");
-    if (auth.pricing_hash !== canonicalHashHex(this.offering.pricing_nusd)) {
+    if (auth.pricing_hash !== pricingHashHex(this.offering.pricing_nusd, secret?.keys.hashKey)) {
       throw new Refusal(409, "price_changed", { pricing_nusd: this.offering.pricing_nusd });
     }
     if (channel.requestIds.has(request.request_id)) throw new Refusal(409, "duplicate_request");
@@ -459,8 +510,7 @@ export class MockSeller {
     if (topup) await this.#topUp(channel, topup);
     const voucher = header("voucher") as SpendingAuthJson | undefined;
     if (voucher) this.#acceptVoucher(channel, voucher);
-    const unpaid = this.#unpaid(channel);
-    if (unpaid.length > 0) throw new Refusal(402, "voucher_required", { receipts: unpaid });
+    this.#checkPaid(channel, secret);
     const required = nanodollarsToStroopsCeil(channel.cumulativeNusd) + ceiling;
     if (required > channel.reserved) {
       throw new Refusal(402, "top_up_required", {
@@ -470,7 +520,7 @@ export class MockSeller {
     }
     channel.requestIds.add(request.request_id);
     this.requests.push(request);
-    await this.#stream(request, body, auth, channel, script, res, encryptor);
+    await this.#stream(request, body, auth, channel, script, res, secret);
   }
 
   async #stream(
@@ -480,8 +530,14 @@ export class MockSeller {
     channel: SellerChannel,
     script: Script,
     res: http.ServerResponse,
-    encryptor: E2eeResponseEncryptor | null,
+    secret: Secret | null,
   ): Promise<void> {
+    const encryptor = secret && new E2eeResponseEncryptor(secret.keys.resKey, secret.turn);
+    /** Marks the receipt of an encrypted turn, so that it never shows up in the clear. */
+    const bill = (more: Script, end: FinishReason): SignedReceipt => {
+      if (secret) channel.encryptedSeqs.add(String(channel.receipts.length + 1));
+      return this.#bill(request, body, auth, channel, hasher, more, end);
+    };
     res.writeHead(200, { "content-type": "text/event-stream", ...(encryptor ? { [E2EE_HEADER]: "1" } : {}) });
     res.flushHeaders();
     const send = async (plain: { type: string }) => {
@@ -494,7 +550,7 @@ export class MockSeller {
       }
     };
     res.write(": keep-alive\n\n");
-    const hasher = new ResponseHasher();
+    const hasher = new ResponseHasher(secret?.keys.hashKey);
     const deltas = script.deltas ?? [];
     for (const [i, delta] of deltas.entries()) {
       if (script.hold && i === (script.holdBefore ?? 0)) {
@@ -503,12 +559,12 @@ export class MockSeller {
         const outcome = await Promise.race([script.hold, left]);
         clearInterval(keepAlive);
         if (outcome === "left") {
-          this.#bill(request, body, auth, channel, hasher, script, "cancelled");
+          bill(script, "cancelled");
           return;
         }
       }
       if (script.dropAfter === i) {
-        this.#bill(request, body, auth, channel, hasher, { ...script, usage: { output_tokens: i } }, "cancelled");
+        bill({ ...script, usage: { output_tokens: i } }, "cancelled");
         await sleep(20);
         res.destroy();
         return;
@@ -527,7 +583,7 @@ export class MockSeller {
       return;
     }
     const finish = script.finish ?? "stop";
-    const receipt = this.#bill(request, body, auth, channel, hasher, script, finish);
+    const receipt = bill(script, finish);
     await send({ type: "usage", ...receipt.usage } as { type: string });
     await send({ type: "done", finish_reason: finish } as { type: string });
     if (!script.loseReceipt) {
@@ -635,6 +691,10 @@ export class MockDirectory {
   strips: "request" | "response" | null = null;
   /** Changes the events of a reply on their way to the buyer. */
   meddle: ((events: Record<string, any>[]) => object[]) | null = null;
+  /** The same for the error of a refusal. */
+  meddleError: ((error: Record<string, any>, op: string) => object) | null = null;
+  /** Answers in place of a seller. */
+  refuses: ((op: string, sellerId: string) => { status: number; code: string } | null) | null = null;
   readonly sellers: MockSeller[] = [];
   /** Changes an entry on its way to the buyer, as a dishonest directory would. */
   tamper: (entry: Record<string, unknown>) => Record<string, unknown> = (entry) => entry;
@@ -693,12 +753,28 @@ export class MockDirectory {
     };
     this.tapped.push(tap);
     req.on("data", (chunk: Buffer) => (tap.request.body += chunk.toString("latin1")));
+    const refused = this.refuses?.(op, id);
+    if (refused) {
+      req.on("end", () => {
+        res.writeHead(refused.status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: refused.code, message: "Refused on the way", retryable: true } }));
+      });
+      return;
+    }
     const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers: without(req.headers, "request") }, (from) => {
       Object.assign(tap.response, { status: from.statusCode!, headers: from.headers });
       from.on("data", (chunk: Buffer) => (tap.response.body += chunk.toString("latin1")));
       from.on("error", () => res.destroy());
+      const { meddle, meddleError } = this;
+      if (meddleError && from.statusCode !== 200) {
+        from.on("end", () => {
+          const { error } = JSON.parse(tap.response.body) as { error: Record<string, any> };
+          res.writeHead(from.statusCode!, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: meddleError(error, op) }));
+        });
+        return;
+      }
       res.writeHead(from.statusCode!, without(from.headers, "response"));
-      const { meddle } = this;
       if (!meddle || !from.headers["content-type"]?.startsWith("text/event-stream")) {
         from.pipe(res);
         return;

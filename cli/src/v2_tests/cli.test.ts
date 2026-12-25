@@ -339,6 +339,40 @@ test("--require-e2ee uses only sellers that take encrypted requests, and the ban
   market.directory.sellers.push(sealed);
 });
 
+test("v2-vault close pays an encrypted turn whose bill was lost, and shows the bill to nobody", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  await vault(["deposit", "2"], buyer);
+  for (const mode of ["tunnel", "direct"] as const) {
+    const offering = { service_id: `lossy-${mode}`, aliases: [] };
+    const seller = await new MockSeller(market.ledger, { offering, mode, e2ee: true }).start();
+    market.directory.sellers.push(seller);
+    seller.script = () => ({ deltas: [{ type: "delta", text: "ok" }], loseReceipt: true });
+    const proxy = await openV2Proxy(
+      flags({ directory: market.directory.url, "allow-local-sellers": true, ...buyer }),
+      { host: "127.0.0.1", port: 0 },
+      () => {},
+    );
+    const reply = await fetch(`${proxy.baseUrl}/v1/responses`, {
+      method: "POST",
+      body: JSON.stringify({ model: offering.service_id, input: "Hi", max_output_tokens: 50 }),
+    });
+    assert.equal(reply.status, 502, await reply.text());
+    await proxy.shutdown();
+
+    if (mode === "direct") {
+      // This seller's address does not say which directory lists it.
+      const blind = await vault(["close"], buyer);
+      assert.equal(blind.code, 1);
+      assert.match(blind.out, /did not settle \(Send an encrypted request to retrieve unpaid receipts\)/);
+      assert.equal(seller.closeHeaders.length, 0);
+    }
+    const closed = await vault(["close"], mode === "direct" ? { directory: market.directory.url, ...buyer } : buyer);
+    assert.equal(closed.code, 0, closed.out);
+    assert.match(closed.out, /settled, 0\.\d+ USDC paid/);
+    assert.deepEqual([seller.receipts.length, seller.closeHeaders.length], [1, 2]);
+  }
+});
+
 test("a deposit approves the channels contract once, and the approval can be taken back", async () => {
   const buyer = Keypair.random();
   const { ledger } = market;
@@ -420,6 +454,8 @@ test("mistakes are refused before anything is signed or sent", async () => {
   await assert.rejects(vault(["approve-module", "5"]), /takes no amount/);
   await assert.rejects(vault(["withdraw", "1"], { "no-approve-module": true }), /only with "v2-vault deposit"/);
   await assert.rejects(vault(["deposit", "1"], { floor: "3" }), /only with "v2-vault bump-nonce"/);
+  await assert.rejects(vault(["status"], { directory: "http://127.0.0.1:1" }), /only with "v2-vault close"/);
+  await assert.rejects(vault(["close"], { directory: "ftp://example.com" }), /--directory/);
   await assert.rejects(vault(["status"], { budget: "5" }), /no option --budget/);
   await assert.rejects(vault(["status"], { "channels-contract": "CABC" }), /Invalid starcast-channels/);
   await assert.rejects(
@@ -476,4 +512,25 @@ test("the command line knows the v2 commands beside the old ones", async () => {
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
   assert.deepEqual([noWallet.code, /no wallet yet/.test(noWallet.text)], [1, true], noWallet.text);
   assert.deepEqual([unknown.code, /no option --budget/.test(unknown.text)], [1, true], unknown.text);
+});
+
+test("--require-e2ee is never taken without effect", async () => {
+  const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "index.js");
+  const run = (...args: string[]) =>
+    new Promise<{ code: number; text: string }>((resolve) => {
+      execFile(process.execPath, [entry, ...args], { env: { ...process.env, NO_COLOR: "1" } }, (err, stdout, stderr) =>
+        resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
+      );
+    });
+  const others = ["proxy", "info", "stream", "vault", "v2-vault", "channel", "refund", "check-voucher"];
+  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["proxy", "--require-e2ee=false"]];
+  // The dashes forgotten, or a value after a blank. Both would start in another mode than was asked for.
+  const stray = [["v2-proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];
+  const refusals = await Promise.all([...misplaced, ...stray].map((args) => run(...args)));
+  refusals.forEach(({ code, text }, i) => {
+    const args = [...misplaced, ...stray][i];
+    const message = i < misplaced.length ? /has no option --require-e2ee\. Only v2-proxy/ : /Unexpected "(require-e2ee|false)"/;
+    assert.equal(code, 1, args.join(" "));
+    assert.match(text, message, args.join(" "));
+  });
 });

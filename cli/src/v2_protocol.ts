@@ -4,12 +4,13 @@
  * (`infer`, `voucher`, `close`) run through a directory tunnel or straight to the seller.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { StrKey } from "@stellar/stellar-sdk";
 import {
   E2EE_HEADER,
   E2EE_RESPONSE_VALUE,
+  type E2eeCall,
   E2eeError,
   type E2eeResponseDecryptor,
   readX25519PublicKey,
@@ -289,7 +290,11 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
   if (new Set(offerings.map((o) => o.service_id)).size !== offerings.length) {
     throw new ValidationError("offerings must not repeat a service_id");
   }
-  const encryptionPk = optional(raw.encryption_x25519_pk, (v) => readX25519PublicKey(v, "encryption_x25519_pk"));
+  // Not `optional`: a null must not pass for a seller that only takes plaintext.
+  const encryptionPk =
+    raw.encryption_x25519_pk === undefined
+      ? undefined
+      : readX25519PublicKey(raw.encryption_x25519_pk, "encryption_x25519_pk");
   return {
     manifest_version: MANIFEST_VERSION,
     seller_address: sellerAddress,
@@ -489,16 +494,25 @@ export function readStreamEvent(value: unknown): StreamEvent {
 /**
  * SHA-256 over `canonicalJson(event) + "\n"` of every `delta` event in the order it was streamed.
  * The seller signs it in the receipt, so nothing between seller and buyer can change a reply.
+ *
+ * With the `hashKey` of an encrypted turn it is HMAC-SHA256 over the same bytes: whoever sees a
+ * plain hash could try short replies until one fits.
  */
 export class ResponseHasher {
-  readonly #hash = createHash("sha256");
+  readonly #hash: { update(text: string): unknown; digest(encoding: "hex"): string };
+  #digest: string | null = null;
 
+  constructor(hashKey?: Uint8Array) {
+    this.#hash = hashKey ? createHmac("sha256", hashKey) : createHash("sha256");
+  }
+
+  /** Throws after `digestHex`: a HMAC cannot be copied, so it ends there. */
   add(event: DeltaEvent): void {
     this.#hash.update(`${canonicalJson(event)}\n`);
   }
 
   digestHex(): string {
-    return this.#hash.copy().digest("hex");
+    return (this.#digest ??= this.#hash.digest("hex"));
   }
 }
 
@@ -605,13 +619,19 @@ export interface RequestAuth {
   request_id: string;
   /** SHA-256 of the exact body bytes. */
   request_hash: string;
-  /** `infer` only: hash of the `pricing_nusd` the buyer agreed to. */
+  /** `infer` only: `pricingHashHex` of the `pricing_nusd` the buyer agreed to. */
   pricing_hash?: string;
   issued_at_unix: number;
 }
 
 export interface SignedRequestAuth extends RequestAuth {
   sig: string;
+}
+
+/** Keyed for an encrypted turn. Prices are public, so a plain hash of them would name the model. */
+export function pricingHashHex(pricing: PricingNusd, hashKey?: Uint8Array): string {
+  if (!hashKey) return canonicalHashHex(pricing);
+  return createHmac("sha256", hashKey).update(canonicalJson(pricing), "utf8").digest("hex");
 }
 
 export function signRequestAuth(signer: Ed25519Signer, auth: RequestAuth): SignedRequestAuth {
@@ -728,21 +748,30 @@ async function readJsonReply(response: Response): Promise<JsonRecord> {
   return readRecord(JSON.parse(text), "reply");
 }
 
-async function toResponseError(response: Response): Promise<SellerResponseError> {
+/**
+ * Reads a refusal. After an encrypted call its details may be encrypted too, and then nothing beside
+ * them counts. Throws `E2eeError` if they are not from the seller, or not for this call.
+ */
+async function toResponseError(response: Response, e2ee?: E2eeCall): Promise<SellerResponseError> {
   const fallback = `The seller answered with HTTP ${response.status}`;
+  let error: JsonRecord;
   try {
-    const error = readRecord((await readJsonReply(response)).error, "error");
-    const { code, message, retryable, ...details } = error;
-    return new SellerResponseError(
-      response.status,
-      typeof code === "string" ? code : "unknown",
-      typeof message === "string" ? message.slice(0, 500) : fallback,
-      retryable === true,
-      details,
-    );
+    error = readRecord((await readJsonReply(response)).error, "error");
   } catch {
     return new SellerResponseError(response.status, "unknown", fallback, response.status >= 500, {});
   }
+  const { code: rawCode, retryable, ...plain } = error;
+  const code = typeof rawCode === "string" ? rawCode : "unknown";
+  // In plain text the message may say no more than the code. The exact one is then among the details.
+  const { message = plain.message, ...details } =
+    e2ee && plain.e2ee !== undefined ? e2ee.readErrorDetails(code, plain.e2ee) : plain;
+  return new SellerResponseError(
+    response.status,
+    code,
+    typeof message === "string" ? message.slice(0, 500) : fallback,
+    retryable === true,
+    details,
+  );
 }
 
 export interface SellerConnectionOptions {
@@ -752,12 +781,22 @@ export interface SellerConnectionOptions {
   idleTimeoutMs?: number;
 }
 
-export interface InferCall {
+export interface SellerCall {
   headers: Record<string, string>;
   body: string;
-  /** Set if the body is encrypted. The reply then has to be, too. */
-  e2ee?: E2eeResponseDecryptor;
+  /** Belongs to the `E2EE_HEADER` among the headers. An encrypted `infer` needs an encrypted reply. */
+  e2ee?: E2eeCall;
+}
+
+export interface InferCall extends SellerCall {
   signal?: AbortSignal;
+}
+
+/** One without the other would lose the answer, or take a plain one for an encrypted one. */
+function checkE2eeCall({ headers, e2ee }: SellerCall): void {
+  if ((headers[E2EE_HEADER] !== undefined) !== (e2ee !== undefined)) {
+    throw new Error(`An encrypted call needs both the ${E2EE_HEADER} header and what reads its answer`);
+  }
 }
 
 /** One seller's three operations, as `POST <baseUrl>/<operation>`. */
@@ -775,6 +814,7 @@ export class SellerConnection {
 
   /** Resolves once the seller has accepted the request, which on a new channel means opened it. */
   async infer(call: InferCall): Promise<AsyncGenerator<StreamEvent>> {
+    checkE2eeCall(call);
     const timer = new AbortController();
     const signal = call.signal ? AbortSignal.any([call.signal, timer.signal]) : timer.signal;
     const accept = setTimeout(
@@ -789,7 +829,7 @@ export class SellerConnection {
         call.body,
         signal,
       );
-      if (response.status !== 200) throw await toResponseError(response);
+      if (response.status !== 200) throw await toResponseError(response, call.e2ee);
     } finally {
       clearTimeout(accept);
     }
@@ -799,20 +839,21 @@ export class SellerConnection {
       timer.abort(error);
       throw error;
     }
-    return this.#readEvents(response, timer, call.e2ee);
+    return this.#readEvents(response, timer, call.e2ee?.decryptor);
   }
 
   async sendVoucher(body: { voucher?: SpendingAuthJson; topup?: TopUpAuthJson }): Promise<VoucherAck> {
-    return readVoucherAck(await this.#call("voucher", {}, JSON.stringify(body)));
+    return readVoucherAck(await this.#call("voucher", { headers: {}, body: JSON.stringify(body) }));
   }
 
-  async close(headers: Record<string, string>, body: string): Promise<CloseAck> {
-    return readCloseAck(await this.#call("close", headers, body));
+  async close(call: SellerCall): Promise<CloseAck> {
+    checkE2eeCall(call);
+    return readCloseAck(await this.#call("close", call));
   }
 
-  async #call(op: string, headers: Record<string, string>, body: string): Promise<JsonRecord> {
+  async #call(op: string, { headers, body, e2ee }: SellerCall): Promise<JsonRecord> {
     const response = await this.#post(op, headers, body, AbortSignal.timeout(this.#acceptTimeoutMs));
-    if (response.status !== 200) throw await toResponseError(response);
+    if (response.status !== 200) throw await toResponseError(response, e2ee);
     return readJsonReply(response);
   }
 
