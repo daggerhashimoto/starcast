@@ -20,10 +20,12 @@ import {
   plausibleInputTokens,
   readAmount,
 } from "./v2_channel.js";
+import { E2eeError, checkEncryptable } from "./v2_e2ee.js";
 import {
   type CanonicalInferRequest,
   type DeltaEvent,
   type DoneEvent,
+  type InferCall,
   ResponseHasher,
   SellerConnection,
   type SellerConnectionOptions,
@@ -42,6 +44,7 @@ import {
   type TokenRates,
   type Usage,
   ZERO_USAGE,
+  canonicalJson,
   maxBillableInputTokens,
   nanodollarsToStroopsCeil,
   readArray,
@@ -128,6 +131,22 @@ export class DirectoryDiscoveryAdapter implements DiscoveryAdapter {
     const direct = candidate.manifest.endpoint_url;
     return direct ? `${direct}/v1` : `${this.#baseUrl}/v1/route/${candidate.seller_id}`;
   }
+}
+
+/** The most that a directory lists at once. */
+const MAX_LISTED_OFFERINGS = 1_000;
+
+/** The encryption key in the newest manifest that a seller signed, if the directory lists one. */
+export async function findEncryptionKey(
+  discovery: DiscoveryAdapter,
+  sellerId: string,
+): Promise<string | undefined> {
+  const found = await discovery.query({ limit: MAX_LISTED_OFFERINGS });
+  const newest = found
+    .filter((candidate) => candidate.seller_id === sellerId)
+    .sort((a, b) => b.manifest.issued_at_unix - a.manifest.issued_at_unix)
+    .at(0);
+  return newest?.manifest.encryption_x25519_pk;
 }
 
 // ---------------------------------------------------------------------------
@@ -351,11 +370,24 @@ export class ReplyError extends Error {
   }
 }
 
+/**
+ * The seller has a new encryption key that the directory does not list yet. A seller that restarts
+ * takes requests a moment before its new manifest is out, so this is no failure.
+ */
+class KeyNotListedError extends Error {
+  constructor() {
+    super("The seller has a new encryption key, which the directory does not list yet");
+    this.name = "KeyNotListedError";
+  }
+}
+
 export type ReplyEvent = DeltaEvent | UsageEvent | DoneEvent;
 
 export interface RoutedReply {
   sellerId: string;
   serviceId: string;
+  /** Whether the request and this reply were encrypted between buyer and seller. */
+  encrypted: boolean;
   /** Usage known when the first token came, for formats that report input first. */
   usage: Usage;
   /**
@@ -381,6 +413,11 @@ export interface V2RouterOptions {
    * seller's own word is no reason to send it a private prompt.
    */
   verifyAttestation?: (candidate: SellerCandidate) => Promise<boolean>;
+  /**
+   * Uses only sellers that take encrypted requests. Without it, requests are encrypted for each
+   * seller that can, and go to the others as plaintext, unless an encrypting one was tried before.
+   */
+  requireE2ee?: boolean;
   breaker?: CircuitBreaker;
   connection?: SellerConnectionOptions;
   /** How long a seller may take from accepting a request to its first token. */
@@ -413,12 +450,27 @@ export const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 const BYTES_PER_TOKEN = 4;
 const EXPECTED_OUTPUT_TOKENS = 1_024;
 
+/** How long a prompt that was tried encrypted is kept from going out in the clear, and how many are. */
+const SEALED_PROMPT_MS = 10 * 60_000;
+const MAX_SEALED_PROMPTS = 10_000;
+
+/** What has happened to one client request so far. */
+interface Progress {
+  /** A seller, or the directory on the way to it, was sent the request at least once. */
+  sent: boolean;
+  failures: SellerFailure[];
+}
+
+const canEncrypt = ({ manifest }: SellerCandidate): boolean => manifest.encryption_x25519_pk !== undefined;
+
 export class V2Router {
   readonly channels: BuyerChannels;
   readonly breaker: CircuitBreaker;
   readonly #options: V2RouterOptions;
   readonly #log: (line: string) => void;
   readonly #cache = new Map<string, { readAtMs: number; candidates: SellerCandidate[] }>();
+  /** Hashes of the prompts that were tried encrypted, and when. The oldest come first. */
+  readonly #sealedPrompts = new Map<string, number>();
 
   constructor(options: V2RouterOptions) {
     this.#options = options;
@@ -433,7 +485,12 @@ export class V2Router {
 
   /** Every offering that this buyer could pay for. */
   async offerings(): Promise<SellerCandidate[]> {
-    return this.#lookUp(undefined);
+    return this.#encryptable(await this.#lookUp(undefined));
+  }
+
+  /** All of them, unless requests may only go out encrypted. */
+  #encryptable(candidates: SellerCandidate[]): SellerCandidate[] {
+    return this.#options.requireE2ee ? candidates.filter(canEncrypt) : candidates;
   }
 
   async #lookUp(model: string | undefined, fresh = false): Promise<SellerCandidate[]> {
@@ -462,7 +519,12 @@ export class V2Router {
     }
   }
 
-  async #ranked(request: RouteRequest, expected: Usage, fresh: boolean): Promise<SellerCandidate[]> {
+  async #ranked(
+    request: RouteRequest,
+    expected: Usage,
+    fresh: boolean,
+    progress: Progress,
+  ): Promise<SellerCandidate[]> {
     const mode = request.mode ?? this.#options.mode ?? "balanced";
     let found = await this.#lookUp(request.model, fresh);
     if (found.length === 0 && this.#options.defaultModel) {
@@ -471,6 +533,18 @@ export class V2Router {
     if (found.length === 0) {
       throw new RouteError(404, "model_not_found", `No seller offers the model "${request.model}" right now.`);
     }
+    const encryptable = this.#encryptable(found);
+    if (encryptable.length === 0) {
+      throw new RouteError(
+        503,
+        "e2ee_unavailable",
+        `None of the ${found.length} seller offering(s) for "${request.model}" supports end-to-end encryption, which --require-e2ee asks for. ${
+          progress.sent ? "Nothing was sent unencrypted." : "Nothing was sent."
+        }`,
+        progress.failures,
+      );
+    }
+    found = encryptable;
     const maxPriceInputNusd = lowest(request.maxPriceInputNusd, this.#options.maxPriceInputNusd);
     const maxPriceOutputNusd = lowest(request.maxPriceOutputNusd, this.#options.maxPriceOutputNusd);
     let ranked = rankCandidates(found, {
@@ -513,6 +587,15 @@ export class V2Router {
     return candidates.filter((_, i) => checked[i]);
   }
 
+  #sealPrompt(promptHash: string): void {
+    this.#sealedPrompts.delete(promptHash);
+    this.#sealedPrompts.set(promptHash, Date.now());
+    if (this.#sealedPrompts.size > MAX_SEALED_PROMPTS) {
+      const [oldest] = this.#sealedPrompts.keys();
+      this.#sealedPrompts.delete(oldest);
+    }
+  }
+
   /**
    * Resolves with the first token of the first seller that delivers one. Until then a failure moves
    * on to the next seller; after it, the client has part of a reply, so a failure is reported.
@@ -523,22 +606,40 @@ export class V2Router {
       input_tokens: Math.ceil(promptBytes(request.prompt) / BYTES_PER_TOKEN),
       output_tokens: Math.min(request.maxOutputTokens ?? Infinity, EXPECTED_OUTPUT_TOKENS),
     };
-    const failures: SellerFailure[] = [];
+    const progress: Progress = { sent: false, failures: [] };
+    const { failures } = progress;
     const tried = new Set<string>();
+    /**
+     * An encrypting seller was tried, so the prompt may go to no other kind any more. The directory
+     * carries the traffic and can make any seller fail, so it could ask for the prompt in the clear.
+     * That also holds when the client sends it again, which most do by themselves after an error: by
+     * then the encrypting seller may be paused, and rank behind the others.
+     */
+    const promptHash = hashHex(JSON.stringify(request.prompt));
+    let sealed = Date.now() - (this.#sealedPrompts.get(promptHash) ?? -Infinity) < SEALED_PROMPT_MS;
+    let unasked = 0;
     let fresh = false;
     let repriced = false;
     let lastError: unknown = null;
     /** The first seller that called the request itself wrong. */
     let refusal: { sellerId: string; error: RouteError } | null = null;
     while (tried.size < MAX_SELLERS_PER_REQUEST) {
-      const ranked = await this.#ranked(request, expected, fresh);
+      const ranked = await this.#ranked(request, expected, fresh, progress);
       fresh = false;
-      const left = ranked.filter((c) => !tried.has(offeringKey(c)) && c.seller_id !== refusal?.sellerId);
-      const [next] = left;
-      if (!next) break;
+      const untried = ranked.filter((c) => !tried.has(offeringKey(c)) && c.seller_id !== refusal?.sellerId);
+      const next = untried.find((c) => !sealed || canEncrypt(c));
+      if (!next) {
+        unasked = untried.length;
+        break;
+      }
       tried.add(offeringKey(next));
+      if (canEncrypt(next)) {
+        sealed = true;
+        this.#sealPrompt(promptHash);
+      }
+      const left = untried.filter((c) => !sealed || canEncrypt(c));
       try {
-        const reply = await this.#tryDelivery(next, request, {
+        const reply = await this.#tryDelivery(next, request, progress, {
           signal,
           isLast: left.every((c) => c.seller_id === next.seller_id),
         });
@@ -551,6 +652,10 @@ export class V2Router {
           // Our own ledger access or deposit, not the seller.
           const canPay = err.code !== "buyer_not_found" && err.code !== "module_not_approved";
           throw new RouteError(canPay ? 503 : 402, err.code, err.message);
+        }
+        if (err instanceof E2eeError && err.code === "e2ee_too_large") {
+          // No seller's fault, and no reason to send it to one that takes plaintext.
+          throw new RouteError(413, "payload_too_large", err.message);
         }
         if (err instanceof SellerResponseError && [400, 413].includes(err.status)) {
           const error = new RouteError(err.status, err.code, err.message);
@@ -576,14 +681,15 @@ export class V2Router {
     if (failures.length > 0 && failures.every((f) => f.code === "insufficient_funds")) {
       throw new RouteError(402, "insufficient_funds", errorText(lastError), failures);
     }
-    throw new RouteError(
-      503,
-      "all_sellers_failed",
+    const outcome =
       failures.length === 0
         ? `No trusted seller is left for "${request.model}".`
-        : `${failures.length} seller(s) failed. The last one: ${errorText(lastError)}`,
-      failures,
-    );
+        : `${failures.length} seller(s) failed. The last one: ${errorText(lastError)}`;
+    const spared =
+      unasked === 0
+        ? ""
+        : ` ${unasked} seller offering(s) that only take plaintext were not asked, because this prompt was tried encrypted.`;
+    throw new RouteError(503, "all_sellers_failed", outcome + spared, failures);
   }
 
   /** Counts a failure against the seller if it was the seller's, and names it. */
@@ -591,12 +697,15 @@ export class V2Router {
     if (err instanceof InsufficientFundsError) return "insufficient_funds";
     // Our own requests keep the seller busy.
     if (err instanceof ChannelBusyError) return "channel_busy";
+    if (err instanceof KeyNotListedError) return "encryption_key_rotated";
     if (err instanceof ReceiptError) {
       this.breaker.ban(sellerId);
       return "wrong_receipt";
     }
     const code =
-      err instanceof SellerResponseError || err instanceof ReplyError ? err.code : "connection_failed";
+      err instanceof SellerResponseError || err instanceof ReplyError || err instanceof E2eeError
+        ? err.code
+        : "connection_failed";
     if (code !== "price_changed") this.breaker.recordFailure(sellerId);
     return code;
   }
@@ -604,13 +713,15 @@ export class V2Router {
   async #tryDelivery(
     candidate: SellerCandidate,
     request: RouteRequest,
+    progress: Progress,
     options: { signal: AbortSignal | undefined; isLast: boolean },
   ): Promise<RoutedReply> {
     const { signal, isLast } = options;
     const late = new AbortController();
-    const events = await this.#open(
+    const { events, encrypted } = await this.#open(
       candidate,
       request,
+      progress,
       signal ? AbortSignal.any([signal, late.signal]) : late.signal,
       isLast ? LAST_SELLER_QUEUE_TIMEOUT_MS : (this.#options.queueTimeoutMs ?? QUEUE_TIMEOUT_MS),
     );
@@ -636,6 +747,7 @@ export class V2Router {
     return {
       sellerId: candidate.seller_id,
       serviceId: candidate.offering.service_id,
+      encrypted,
       usage,
       events: this.#rest(candidate.seller_id, early, events, signal),
       cancel: async () => {
@@ -664,17 +776,47 @@ export class V2Router {
     }
   }
 
+  /**
+   * The same offering in a manifest that the seller signed with a new encryption key, or null if the
+   * directory has none. A key that comes with an error is never used: nobody signed it.
+   */
+  async #withNewKey(stale: SellerCandidate, request: RouteRequest): Promise<SellerCandidate | null> {
+    const { seller_id: sellerId, offering } = stale;
+    const oldKey = stale.manifest.encryption_x25519_pk;
+    // Lists with a later manifest and another key stay: another request that ran into this has fetched
+    // them. Sellers sign the same key again and again, so a later manifest alone may hold the old one.
+    // Stale lists are not deleted, because their other sellers still count if the directory is down.
+    for (const cached of this.#cache.values()) {
+      const isStale = cached.candidates.some(
+        (c) =>
+          c.seller_id === sellerId &&
+          (c.manifest.encryption_x25519_pk === oldKey ||
+            c.manifest.issued_at_unix <= stale.manifest.issued_at_unix),
+      );
+      if (isStale) cached.readAtMs = 0;
+    }
+    const found = await this.#lookUp(offering.service_id).catch(() => []);
+    const renewed = found.find((c) => offeringKey(c) === offeringKey(stale));
+    const newKey = renewed?.manifest.encryption_x25519_pk;
+    if (!renewed || newKey === undefined || newKey === oldKey) return null;
+    // The attestation was checked for the old manifest.
+    const mode = request.mode ?? this.#options.mode;
+    if (mode === "tee_only" && (await this.#attested([renewed])).length === 0) return null;
+    return renewed;
+  }
+
   /** Agrees on payment with one seller and starts the reply. */
   async #open(
-    candidate: SellerCandidate,
+    chosen: SellerCandidate,
     request: RouteRequest,
+    progress: Progress,
     signal: AbortSignal,
     queueTimeoutMs: number,
-  ): Promise<AsyncGenerator<ReplyEvent>> {
-    const { offering, manifest } = candidate;
-    const baseUrl = this.#options.discovery.endpointOf(candidate);
-    const connection = this.connect(baseUrl);
-    const seller = { sellerId: candidate.seller_id, sellerAddress: manifest.seller_address, baseUrl };
+  ): Promise<{ events: AsyncGenerator<ReplyEvent>; encrypted: boolean }> {
+    /** Replaced once, if the seller has a new encryption key. Its offering stays the same. */
+    let candidate = chosen;
+    let hasNewKey = false;
+    const { offering } = chosen;
     const maxOutputTokens = Math.min(
       request.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       offering.max_output_tokens,
@@ -690,18 +832,21 @@ export class V2Router {
       if (reserves.size >= MAX_RESERVES_PER_REQUEST) throw reason;
     };
     for (let step = 1; ; step += 1) {
+      const { manifest } = candidate;
+      const baseUrl = this.#options.discovery.endpointOf(candidate);
+      const connection = this.connect(baseUrl);
+      const seller = { sellerId: candidate.seller_id, sellerAddress: manifest.seller_address, baseUrl };
       const canonical: CanonicalInferRequest = {
         request_id: newRequestId(),
         service_id: offering.service_id,
         ...request.prompt,
         max_output_tokens: maxOutputTokens,
       };
+      const bodyBytes = Buffer.byteLength(JSON.stringify(canonical));
+      // Before a reserve or a top-up is signed: a request that cannot be sent must not lock any.
+      if (manifest.encryption_x25519_pk !== undefined) checkEncryptable(bodyBytes, manifest.encryption_x25519_pk);
       const ceiling = nanodollarsToStroopsCeil(
-        turnCeilingNanodollars(
-          Buffer.byteLength(JSON.stringify(canonical)),
-          maxOutputTokens,
-          offering.pricing_nusd,
-        ),
+        turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd),
       );
       const channel = await this.channels.acquire(seller, ceiling, minReserve);
       // What the seller asked for was about the channel it had then.
@@ -722,21 +867,42 @@ export class V2Router {
       let topUp: SignedTopUpAuth | null = null;
       try {
         topUp = await this.channels.topUpToFit(channel, ceiling, requiredReserve, signal);
-        const call = channel.prepare(canonical, offering.pricing_nusd, topUp);
+        const call = channel.prepare(canonical, offering.pricing_nusd, topUp, manifest.encryption_x25519_pk);
+        progress.sent = true;
         const events = await connection.infer({ ...call, signal });
         channel.markOpened();
         if (topUp) channel.endTopUp(topUp);
         topUp = null;
         running = true;
-        return this.#follow(channel, connection, canonical, hashHex(call.body), events);
+        return {
+          events: this.#follow(channel, connection, canonical, call, events),
+          encrypted: call.e2ee !== undefined,
+        };
       } catch (err) {
         if (!(err instanceof SellerResponseError)) throw err;
         // After a 5xx or a dropped connection, the turn may have run and may still be billed.
         if (err.status < 500) channel.forgetTurn(canonical.request_id);
+        if (err.code === "encryption_key_rotated" && err.status === 409 && canEncrypt(candidate)) {
+          // A seller that calls the key it has just published old as well is at fault.
+          if (hasNewKey) throw err;
+          const renewed = await this.#withNewKey(chosen, request);
+          if (!renewed) throw new KeyNotListedError();
+          if (canonicalJson(renewed.offering) !== canonicalJson(offering)) {
+            // It was picked for the old terms, so it has to be ranked again.
+            throw new ReplyError("price_changed", "The seller changed its offer along with its encryption key");
+          }
+          candidate = renewed;
+          hasNewKey = true;
+          // This was no step towards a payment.
+          step -= 1;
+          continue;
+        }
         if (step === MAX_PAYMENT_STEPS) throw err;
         const { details } = err;
         switch (err.code) {
           case "voucher_required":
+            // Lists none to a request in the clear if some are of encrypted turns.
+            if (details.receipts === undefined) throw err;
             this.#acceptUnpaid(channel, details.receipts);
             break;
           case "top_up_required":
@@ -816,11 +982,12 @@ export class V2Router {
     channel: BuyerChannel,
     connection: SellerConnection,
     request: CanonicalInferRequest,
-    requestHash: string,
+    call: InferCall,
     events: AsyncGenerator<StreamEvent>,
   ): AsyncGenerator<ReplyEvent> {
     const requestId = request.request_id;
-    const hasher = new ResponseHasher();
+    const requestHash = hashHex(call.body);
+    const hasher = new ResponseHasher(call.e2ee?.hashKey);
     const delivered = { visible: 0, reasoning: 0 };
     const toolCalls = new Set<number>();
     // Whoever reads this may keep all of it until the end.

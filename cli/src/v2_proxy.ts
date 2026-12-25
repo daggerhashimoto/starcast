@@ -24,9 +24,9 @@ import {
   parseChatRequest,
   parseResponsesRequest,
 } from "./v2_codecs.js";
-import { MAX_BODY_BYTES, type FinishReason, type SellerCandidate } from "./v2_protocol.js";
+import type { FinishReason, SellerCandidate } from "./v2_protocol.js";
 import { ROUTE_MODES, RouteError, type RouteMode, type V2Router, promptBytes } from "./v2_router.js";
-import { type Usage, ValidationError, readOneOf } from "./v2_wire.js";
+import { MAX_BODY_BYTES, type Usage, ValidationError, readOneOf } from "./v2_wire.js";
 
 export const DEFAULT_V2_PORT = 8377;
 const KEEP_ALIVE_MS = 15_000;
@@ -269,6 +269,7 @@ class V2Proxy {
     const headers = {
       "X-Starcast-Seller": reply.sellerId,
       "X-Starcast-Model": encodeURI(reply.serviceId),
+      "X-Starcast-E2EE": reply.encrypted ? "1" : "0",
     };
     // Headers go out with the first token, so an earlier failure still has its own status.
     let stream: ClientStream | null = null;
@@ -298,7 +299,7 @@ class V2Proxy {
         sendJson(res, 200, encoder.json(blocks.finished, finish, usage), headers);
       }
       this.#log(
-        `${request.model} -> ${reply.serviceId} at ${reply.sellerId.slice(0, 12)}: ${usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens} in, ${usage.output_tokens + usage.reasoning_tokens} out, ${((Date.now() - startedAt) / 1000).toFixed(1)} s`,
+        `${request.model} -> ${reply.serviceId} at ${reply.sellerId.slice(0, 12)}: ${usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens} in, ${usage.output_tokens + usage.reasoning_tokens} out, ${((Date.now() - startedAt) / 1000).toFixed(1)} s, ${reply.encrypted ? "end-to-end encrypted" : "not encrypted"}`,
       );
     } catch (err) {
       if (!stream) throw err;

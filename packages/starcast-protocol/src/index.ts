@@ -1,6 +1,7 @@
 export * from "./buyer_channel.js";
 export * from "./bytes.js";
 export * from "./discovery.js";
+export * from "./e2ee.js";
 export * from "./http_io.js";
 export * from "./keys.js";
 export * from "./manifest.js";

@@ -4,9 +4,17 @@
  * (`infer`, `voucher`, `close`) run through a directory tunnel or straight to the seller.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { StrKey } from "@stellar/stellar-sdk";
+import {
+  E2EE_HEADER,
+  E2EE_RESPONSE_VALUE,
+  type E2eeCall,
+  E2eeError,
+  type E2eeResponseDecryptor,
+  readX25519PublicKey,
+} from "./v2_e2ee.js";
 import type { SettlementChain } from "./v2_settlement.js";
 import {
   type Ed25519Signer,
@@ -156,6 +164,11 @@ export interface OfferingManifest {
   /** For `direct`: the https base URL that serves `/v1/infer`. */
   endpoint_url: string | null;
   offerings: OfferingSpec[];
+  /**
+   * Encrypts requests to this seller. It changes whenever the seller restarts. Left out by sellers
+   * that only take plaintext.
+   */
+  encryption_x25519_pk?: string;
   issued_at_unix: number;
   ttl_sec: number;
 }
@@ -277,6 +290,11 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
   if (new Set(offerings.map((o) => o.service_id)).size !== offerings.length) {
     throw new ValidationError("offerings must not repeat a service_id");
   }
+  // Not `optional`: a null must not pass for a seller that only takes plaintext.
+  const encryptionPk =
+    raw.encryption_x25519_pk === undefined
+      ? undefined
+      : readX25519PublicKey(raw.encryption_x25519_pk, "encryption_x25519_pk");
   return {
     manifest_version: MANIFEST_VERSION,
     seller_address: sellerAddress,
@@ -291,6 +309,7 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
         ? readBaseUrl(readString(raw.endpoint_url, "endpoint_url", 512), "endpoint_url", { allowLocal })
         : null,
     offerings,
+    ...(encryptionPk === undefined ? {} : { encryption_x25519_pk: encryptionPk }),
     issued_at_unix: readInteger(raw.issued_at_unix, "issued_at_unix"),
     ttl_sec: readInteger(raw.ttl_sec, "ttl_sec", MIN_MANIFEST_TTL_SEC, MAX_MANIFEST_TTL_SEC),
     sig: readHex(raw.sig, "sig", 64),
@@ -300,9 +319,6 @@ function readManifest(value: unknown, allowLocal: boolean): SignedOfferingManife
 // ---------------------------------------------------------------------------
 // Inference request
 // ---------------------------------------------------------------------------
-
-/** Largest request body that a seller or a directory reads. */
-export const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 export type ContentBlock =
   | { type: "text"; text: string; cache_breakpoint?: true }
@@ -478,16 +494,25 @@ export function readStreamEvent(value: unknown): StreamEvent {
 /**
  * SHA-256 over `canonicalJson(event) + "\n"` of every `delta` event in the order it was streamed.
  * The seller signs it in the receipt, so nothing between seller and buyer can change a reply.
+ *
+ * With the `hashKey` of an encrypted turn it is HMAC-SHA256 over the same bytes: whoever sees a
+ * plain hash could try short replies until one fits.
  */
 export class ResponseHasher {
-  readonly #hash = createHash("sha256");
+  readonly #hash: { update(text: string): unknown; digest(encoding: "hex"): string };
+  #digest: string | null = null;
 
+  constructor(hashKey?: Uint8Array) {
+    this.#hash = hashKey ? createHmac("sha256", hashKey) : createHash("sha256");
+  }
+
+  /** Throws after `digestHex`: a HMAC cannot be copied, so it ends there. */
   add(event: DeltaEvent): void {
     this.#hash.update(`${canonicalJson(event)}\n`);
   }
 
   digestHex(): string {
-    return this.#hash.copy().digest("hex");
+    return (this.#digest ??= this.#hash.digest("hex"));
   }
 }
 
@@ -585,8 +610,8 @@ export function decodeHeaderJson(value: string): unknown {
 }
 
 /**
- * Proves that the buyer sent this exact body. Channel IDs are public on the ledger, so without it
- * anyone could run up a buyer's channel.
+ * Proves that the buyer sent this exact body, encrypted with these keys if at all. Channel IDs are
+ * public on the ledger, so without it anyone could run up a buyer's channel.
  */
 export interface RequestAuth {
   op: "infer" | "close";
@@ -594,13 +619,24 @@ export interface RequestAuth {
   request_id: string;
   /** SHA-256 of the exact body bytes. */
   request_hash: string;
-  /** `infer` only: hash of the `pricing_nusd` the buyer agreed to. */
+  /** `infer` only: `pricingHashHex` of the `pricing_nusd` the buyer agreed to. */
   pricing_hash?: string;
+  /**
+   * SHA-256 of the exact `x-starcast-e2ee` value, if and only if the request has one. The seller encrypts
+   * its answer to the key in there, so without this anyone on the way could put in a key of their own.
+   */
+  e2ee_hash?: string;
   issued_at_unix: number;
 }
 
 export interface SignedRequestAuth extends RequestAuth {
   sig: string;
+}
+
+/** Keyed for an encrypted turn. Prices are public, so a plain hash of them would name the model. */
+export function pricingHashHex(pricing: PricingNusd, hashKey?: Uint8Array): string {
+  if (!hashKey) return canonicalHashHex(pricing);
+  return createHmac("sha256", hashKey).update(canonicalJson(pricing), "utf8").digest("hex");
 }
 
 export function signRequestAuth(signer: Ed25519Signer, auth: RequestAuth): SignedRequestAuth {
@@ -609,6 +645,22 @@ export function signRequestAuth(signer: Ed25519Signer, auth: RequestAuth): Signe
 
 export function verifyRequestAuth(buyerPkHex: string, auth: SignedRequestAuth): boolean {
   return verifyEd25519(buyerPkHex, signedJsonBytes(REQUEST_AUTH_TAG, auth), auth.sig);
+}
+
+export function readRequestAuth(value: unknown): SignedRequestAuth {
+  const raw = readRecord(value, "auth");
+  const op = readOneOf(raw.op, "auth.op", ["infer", "close"]);
+  return {
+    op,
+    channel_id: readHex(raw.channel_id, "auth.channel_id", 32),
+    request_id: readRequestId(raw.request_id, "auth.request_id"),
+    request_hash: readHex(raw.request_hash, "auth.request_hash", 32),
+    ...(op === "infer" ? { pricing_hash: readHex(raw.pricing_hash, "auth.pricing_hash", 32) } : {}),
+    // Not `optional`: a null must not pass for a request that is not encrypted.
+    ...(raw.e2ee_hash === undefined ? {} : { e2ee_hash: readHex(raw.e2ee_hash, "auth.e2ee_hash", 32) }),
+    issued_at_unix: readInteger(raw.issued_at_unix, "auth.issued_at_unix"),
+    sig: readHex(raw.sig, "auth.sig", 64),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -717,21 +769,30 @@ async function readJsonReply(response: Response): Promise<JsonRecord> {
   return readRecord(JSON.parse(text), "reply");
 }
 
-async function toResponseError(response: Response): Promise<SellerResponseError> {
+/**
+ * Reads a refusal. After an encrypted call its details may be encrypted too, and then nothing beside
+ * them counts. Throws `E2eeError` if they are not from the seller, or not for this call.
+ */
+async function toResponseError(response: Response, e2ee?: E2eeCall): Promise<SellerResponseError> {
   const fallback = `The seller answered with HTTP ${response.status}`;
+  let error: JsonRecord;
   try {
-    const error = readRecord((await readJsonReply(response)).error, "error");
-    const { code, message, retryable, ...details } = error;
-    return new SellerResponseError(
-      response.status,
-      typeof code === "string" ? code : "unknown",
-      typeof message === "string" ? message.slice(0, 500) : fallback,
-      retryable === true,
-      details,
-    );
+    error = readRecord((await readJsonReply(response)).error, "error");
   } catch {
     return new SellerResponseError(response.status, "unknown", fallback, response.status >= 500, {});
   }
+  const { code: rawCode, retryable, ...plain } = error;
+  const code = typeof rawCode === "string" ? rawCode : "unknown";
+  // In plain text the message may say no more than the code. The exact one is then among the details.
+  const { message = plain.message, ...details } =
+    e2ee && plain.e2ee !== undefined ? e2ee.readErrorDetails(code, plain.e2ee) : plain;
+  return new SellerResponseError(
+    response.status,
+    code,
+    typeof message === "string" ? message.slice(0, 500) : fallback,
+    retryable === true,
+    details,
+  );
 }
 
 export interface SellerConnectionOptions {
@@ -741,10 +802,22 @@ export interface SellerConnectionOptions {
   idleTimeoutMs?: number;
 }
 
-export interface InferCall {
+export interface SellerCall {
   headers: Record<string, string>;
   body: string;
+  /** Belongs to the `E2EE_HEADER` among the headers. An encrypted `infer` needs an encrypted reply. */
+  e2ee?: E2eeCall;
+}
+
+export interface InferCall extends SellerCall {
   signal?: AbortSignal;
+}
+
+/** One without the other would lose the answer, or take a plain one for an encrypted one. */
+function checkE2eeCall({ headers, e2ee }: SellerCall): void {
+  if ((headers[E2EE_HEADER] !== undefined) !== (e2ee !== undefined)) {
+    throw new Error(`An encrypted call needs both the ${E2EE_HEADER} header and what reads its answer`);
+  }
 }
 
 /** One seller's three operations, as `POST <baseUrl>/<operation>`. */
@@ -762,6 +835,7 @@ export class SellerConnection {
 
   /** Resolves once the seller has accepted the request, which on a new channel means opened it. */
   async infer(call: InferCall): Promise<AsyncGenerator<StreamEvent>> {
+    checkE2eeCall(call);
     const timer = new AbortController();
     const signal = call.signal ? AbortSignal.any([call.signal, timer.signal]) : timer.signal;
     const accept = setTimeout(
@@ -776,24 +850,31 @@ export class SellerConnection {
         call.body,
         signal,
       );
-      if (response.status !== 200) throw await toResponseError(response);
+      if (response.status !== 200) throw await toResponseError(response, call.e2ee);
     } finally {
       clearTimeout(accept);
     }
-    return this.#readEvents(response, timer);
+    if (call.e2ee && response.headers.get(E2EE_HEADER) !== E2EE_RESPONSE_VALUE) {
+      // Not a refusal: the seller may have taken the turn, and may bill it.
+      const error = new E2eeError("e2ee_downgraded", "The request was encrypted, but the reply is not");
+      timer.abort(error);
+      throw error;
+    }
+    return this.#readEvents(response, timer, call.e2ee?.decryptor);
   }
 
   async sendVoucher(body: { voucher?: SpendingAuthJson; topup?: TopUpAuthJson }): Promise<VoucherAck> {
-    return readVoucherAck(await this.#call("voucher", {}, JSON.stringify(body)));
+    return readVoucherAck(await this.#call("voucher", { headers: {}, body: JSON.stringify(body) }));
   }
 
-  async close(headers: Record<string, string>, body: string): Promise<CloseAck> {
-    return readCloseAck(await this.#call("close", headers, body));
+  async close(call: SellerCall): Promise<CloseAck> {
+    checkE2eeCall(call);
+    return readCloseAck(await this.#call("close", call));
   }
 
-  async #call(op: string, headers: Record<string, string>, body: string): Promise<JsonRecord> {
+  async #call(op: string, { headers, body, e2ee }: SellerCall): Promise<JsonRecord> {
     const response = await this.#post(op, headers, body, AbortSignal.timeout(this.#acceptTimeoutMs));
-    if (response.status !== 200) throw await toResponseError(response);
+    if (response.status !== 200) throw await toResponseError(response, e2ee);
     return readJsonReply(response);
   }
 
@@ -812,7 +893,11 @@ export class SellerConnection {
     });
   }
 
-  async *#readEvents(response: Response, timer: AbortController): AsyncGenerator<StreamEvent> {
+  async *#readEvents(
+    response: Response,
+    timer: AbortController,
+    e2ee: E2eeResponseDecryptor | undefined,
+  ): AsyncGenerator<StreamEvent> {
     if (!response.body) return;
     const arm = () =>
       setTimeout(() => timer.abort(new Error("The seller stopped sending")), this.#idleTimeoutMs);
@@ -822,7 +907,8 @@ export class SellerConnection {
         if (data.trim() === "") continue;
         // Off while the event is used: a client that reads slowly is not the seller's silence.
         clearTimeout(idle);
-        yield readStreamEvent(JSON.parse(data));
+        const value: unknown = JSON.parse(data);
+        yield readStreamEvent(e2ee ? e2ee.decrypt(value) : value);
         idle = arm();
       }
     } finally {

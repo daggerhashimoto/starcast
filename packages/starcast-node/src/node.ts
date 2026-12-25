@@ -10,6 +10,8 @@ import {
   type OfferingManifest,
   type SettlementAdapter,
   type SignedOfferingManifest,
+  type X25519KeyPair,
+  generateX25519KeyPair,
   readOffering,
   signManifest,
   tunnelIdFor,
@@ -35,6 +37,11 @@ export interface StarcastNodeOptions {
   /** Needed for `tunnel`. A direct node without one serves only buyers who know its address. */
   directoryUrl?: string;
   endpoint?: NodeEndpoint;
+  /**
+   * Decrypts requests. A new one is made for every node and never leaves its memory, so that nobody
+   * can read old requests with a key they get hold of later. For tests only.
+   */
+  e2ee?: X25519KeyPair;
   /** Without a store, open vouchers are lost when the process ends. */
   store?: ChannelStore;
   policy?: Partial<SellerPolicy>;
@@ -61,6 +68,7 @@ const MANIFEST_TTL_SEC = 300;
 export class StarcastNode {
   readonly #options: StarcastNodeOptions;
   readonly #endpoint: NodeEndpoint;
+  readonly #e2ee: X25519KeyPair;
   readonly #book: ChannelBook;
   readonly #handler: SellerHandler;
   readonly #discovery: DiscoveryAdapter | null;
@@ -79,6 +87,7 @@ export class StarcastNode {
     const { signer, settlement } = options;
     this.#options = options;
     this.#endpoint = options.endpoint ?? { mode: "tunnel" };
+    this.#e2ee = options.e2ee ?? generateX25519KeyPair();
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
     if (settlement.sellerAddress !== signer.stellarAddress) {
@@ -100,6 +109,8 @@ export class StarcastNode {
     this.#handler = new SellerHandler({
       book: this.#book,
       domain: settlement.domain,
+      sellerEd25519PkHex: signer.publicKeyHex,
+      e2ee: this.#e2ee,
       offerings: () => this.#offerings,
       keepAliveMs: options.keepAliveMs ?? 15_000,
       cancelDrainTimeoutMs: policy.cancelDrainTimeoutMs,
@@ -218,6 +229,7 @@ export class StarcastNode {
       endpoint_mode: this.#endpoint.mode,
       tunnel_id: direct ? null : tunnelIdFor(signer.publicKeyHex),
       endpoint_url: direct ? this.#publicUrl : null,
+      encryption_x25519_pk: this.#e2ee.publicKeyHex,
       offerings: [...this.#offerings.values()].map(({ offering }) => offering),
       issued_at_unix: Math.floor(this.#now() / 1000),
       ttl_sec: MANIFEST_TTL_SEC,

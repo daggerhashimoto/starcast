@@ -285,6 +285,94 @@ test("close --force goes to the ledger if the seller only says that it closed", 
   assert.match((await vault(["finalize"], buyer)).out, /0\.5 USDC is free again/);
 });
 
+test("--require-e2ee uses only sellers that take encrypted requests, and the banner says which mode is on", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  const offering = { service_id: "sealed", aliases: [] };
+  const plain = await new MockSeller(market.ledger, { offering }).start();
+  market.directory.sellers.push(plain);
+  await vault(["deposit", "2"], buyer);
+  const serve = async (more: Record<string, string | boolean>, use: (ask: () => Promise<Response>) => Promise<void>) => {
+    const logs: string[] = [];
+    const proxy = await openV2Proxy(
+      flags({ directory: market.directory.url, "allow-local-sellers": true, mode: "cheapest", ...buyer, ...more }),
+      { host: "127.0.0.1", port: 0 },
+      (line = "") => logs.push(line),
+    );
+    try {
+      await use(() =>
+        fetch(`${proxy.baseUrl}/v1/responses`, {
+          method: "POST",
+          body: JSON.stringify({ model: "sealed", input: "Hi", max_output_tokens: 50 }),
+        }),
+      );
+    } finally {
+      await proxy.shutdown();
+    }
+    return logs.find((line) => line.startsWith("E2EE:"));
+  };
+  const required = "E2EE:     required (X25519+AES-256-GCM)";
+  const auto = "E2EE:     auto (X25519+AES-256-GCM when seller supports it)";
+
+  const refuses = async (ask: () => Promise<Response>) => {
+    const reply = await ask();
+    assert.equal(reply.status, 503);
+    assert.match(await reply.text(), /e2ee_unavailable|--require-e2ee asks for/);
+  };
+  assert.equal(await serve({ "require-e2ee": true }, refuses), required);
+  assert.equal(plain.calls.length, 0);
+
+  const sealed = await new MockSeller(market.ledger, { offering, e2ee: true }).start();
+  market.directory.sellers.push(sealed);
+  const answers = async (ask: () => Promise<Response>) => {
+    const reply = await ask();
+    assert.equal(reply.status, 200);
+    assert.match(await reply.text(), /Hello there/);
+  };
+  // Written with a value, it must not count as left out.
+  assert.equal(await serve({ "require-e2ee": "true" }, answers), required);
+  assert.deepEqual([plain.calls.length, sealed.e2eeHeaders.length], [0, 1]);
+
+  market.directory.sellers.splice(market.directory.sellers.indexOf(sealed), 1);
+  assert.equal(await serve({}, answers), auto);
+  assert.equal(await serve({ "require-e2ee": "false" }, answers), auto);
+  assert.equal(plain.requests.length, 2);
+  market.directory.sellers.push(sealed);
+});
+
+test("v2-vault close pays an encrypted turn whose bill was lost, and shows the bill to nobody", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  await vault(["deposit", "2"], buyer);
+  for (const mode of ["tunnel", "direct"] as const) {
+    const offering = { service_id: `lossy-${mode}`, aliases: [] };
+    const seller = await new MockSeller(market.ledger, { offering, mode, e2ee: true }).start();
+    market.directory.sellers.push(seller);
+    seller.script = () => ({ deltas: [{ type: "delta", text: "ok" }], loseReceipt: true });
+    const proxy = await openV2Proxy(
+      flags({ directory: market.directory.url, "allow-local-sellers": true, ...buyer }),
+      { host: "127.0.0.1", port: 0 },
+      () => {},
+    );
+    const reply = await fetch(`${proxy.baseUrl}/v1/responses`, {
+      method: "POST",
+      body: JSON.stringify({ model: offering.service_id, input: "Hi", max_output_tokens: 50 }),
+    });
+    assert.equal(reply.status, 502, await reply.text());
+    await proxy.shutdown();
+
+    if (mode === "direct") {
+      // This seller's address does not say which directory lists it.
+      const blind = await vault(["close"], buyer);
+      assert.equal(blind.code, 1);
+      assert.match(blind.out, /did not settle \(Send an encrypted request to retrieve unpaid receipts\)/);
+      assert.equal(seller.closeHeaders.length, 0);
+    }
+    const closed = await vault(["close"], mode === "direct" ? { directory: market.directory.url, ...buyer } : buyer);
+    assert.equal(closed.code, 0, closed.out);
+    assert.match(closed.out, /settled, 0\.\d+ USDC paid/);
+    assert.deepEqual([seller.receipts.length, seller.closeHeaders.length], [1, 2]);
+  }
+});
+
 test("a deposit approves the channels contract once, and the approval can be taken back", async () => {
   const buyer = Keypair.random();
   const { ledger } = market;
@@ -366,6 +454,8 @@ test("mistakes are refused before anything is signed or sent", async () => {
   await assert.rejects(vault(["approve-module", "5"]), /takes no amount/);
   await assert.rejects(vault(["withdraw", "1"], { "no-approve-module": true }), /only with "v2-vault deposit"/);
   await assert.rejects(vault(["deposit", "1"], { floor: "3" }), /only with "v2-vault bump-nonce"/);
+  await assert.rejects(vault(["status"], { directory: "http://127.0.0.1:1" }), /only with "v2-vault close"/);
+  await assert.rejects(vault(["close"], { directory: "ftp://example.com" }), /--directory/);
   await assert.rejects(vault(["status"], { budget: "5" }), /no option --budget/);
   await assert.rejects(vault(["status"], { "channels-contract": "CABC" }), /Invalid starcast-channels/);
   await assert.rejects(
@@ -376,6 +466,7 @@ test("mistakes are refused before anything is signed or sent", async () => {
     openV2Proxy(flags({ directory: market.directory.url, ...more }), { port: 0 }, () => {});
   await assert.rejects(start({ mode: "best" }), /--mode/);
   await assert.rejects(start({ secrets: "maybe" }), /--secrets/);
+  await assert.rejects(start({ "require-e2ee": "maybe" }), /--require-e2ee must be/);
   await assert.rejects(start({ directory: "ftp://example.com" }), /--directory/);
   await assert.rejects(start({ budget: "5" }), /no option --budget/);
 });
@@ -393,6 +484,8 @@ test("the command line knows the v2 commands beside the old ones", async () => {
   const all = [
     ...["--wallet", wallet.secret(), "--channels-contract", contractId(), "--deposits-contract", DEPOSITS],
     ...["--rpc-url", "https://127.0.0.1:1", "--directory", "http://127.0.0.1:1", "--allow-local-sellers"],
+    // Takes no value, so the option after it is still an option.
+    "--require-e2ee",
     ...["--mode", "cheapest", "--model", "qwen", "--secrets", "off", "--max-price-input", "1"],
     ...["--max-price-output", "2", "--reserve-usdc", "0.2", "--max-reserve-usdc", "3", "--no-color"],
     ...["--host", "127.0.0.1", "--port", "0", "--api-key", "k", "--cors-origin", "https://a.example.com"],
@@ -403,8 +496,9 @@ test("the command line knows the v2 commands beside the old ones", async () => {
   assert.match(everything.text, /ledger|RPC|fetch|connect/i);
   assert.doesNotMatch(everything.text, /no option|must be|Pass --/);
   assert.match(badPort.text, /--port must be/);
-  const [help, noDirectory, noWallet, unknown, noApproval] = await Promise.all([
+  const [help, proxyHelp, noDirectory, noWallet, unknown, noApproval] = await Promise.all([
     run("--help"),
+    run("v2-proxy", "--help"),
     run("v2-proxy"),
     run("v2-vault", "status"),
     run("v2-vault", "status", "--budget", "1"),
@@ -413,7 +507,30 @@ test("the command line knows the v2 commands beside the old ones", async () => {
   ]);
   assert.match(noApproval.text, /above 0 USDC/);
   for (const word of ["check-voucher", "v2-proxy", "v2-vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
+  assert.equal(proxyHelp.code, 0);
+  assert.match(proxyHelp.text, /--require-e2ee +Use only sellers that take end-to-end encrypted requests/);
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
   assert.deepEqual([noWallet.code, /no wallet yet/.test(noWallet.text)], [1, true], noWallet.text);
   assert.deepEqual([unknown.code, /no option --budget/.test(unknown.text)], [1, true], unknown.text);
+});
+
+test("--require-e2ee is never taken without effect", async () => {
+  const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "index.js");
+  const run = (...args: string[]) =>
+    new Promise<{ code: number; text: string }>((resolve) => {
+      execFile(process.execPath, [entry, ...args], { env: { ...process.env, NO_COLOR: "1" } }, (err, stdout, stderr) =>
+        resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
+      );
+    });
+  const others = ["proxy", "info", "stream", "vault", "v2-vault", "channel", "refund", "check-voucher"];
+  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["proxy", "--require-e2ee=false"]];
+  // The dashes forgotten, or a value after a blank. Both would start in another mode than was asked for.
+  const stray = [["v2-proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];
+  const refusals = await Promise.all([...misplaced, ...stray].map((args) => run(...args)));
+  refusals.forEach(({ code, text }, i) => {
+    const args = [...misplaced, ...stray][i];
+    const message = i < misplaced.length ? /has no option --require-e2ee\. Only v2-proxy/ : /Unexpected "(require-e2ee|false)"/;
+    assert.equal(code, 1, args.join(" "));
+    assert.match(text, message, args.join(" "));
+  });
 });

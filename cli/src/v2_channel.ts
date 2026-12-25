@@ -12,11 +12,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatUsdc } from "./config.js";
 import { resolveStateRootDir, writeJsonAtomicStrict } from "./pending_open_store.js";
+import { E2EE_HEADER, type E2eeCall, encryptAnswers, encryptTurn } from "./v2_e2ee.js";
 import {
   AUTH_HEADER,
   type CanonicalInferRequest,
   type CloseAck,
   type DeltaEvent,
+  type InferCall,
   RESERVE_HEADER,
   SellerConnection,
   SellerResponseError,
@@ -25,6 +27,7 @@ import {
   VOUCHER_HEADER,
   type VoucherAck,
   encodeHeaderJson,
+  pricingHashHex,
   readReceipt,
   receiptHashHex,
   signRequestAuth,
@@ -155,7 +158,9 @@ function suspicionsAbout(usage: Usage, bodyBytes: number, delivered?: DeliveredB
 /** A request that was sent and not yet billed. It holds no part of the prompt. */
 interface TurnState {
   request_id: string;
+  /** Of the body as it was sent, so of the ciphertext if it was encrypted. */
   request_hash: string;
+  /** Of the body before it was encrypted, which is what tokens are counted by. */
   body_bytes: number;
   service_id: string;
   max_output_tokens: number;
@@ -269,6 +274,11 @@ export class BuyerChannel {
   readonly #whenIdle: (() => void)[] = [];
   #slots = 0;
   #topUp: { ended: Promise<void>; end: () => void } | null = null;
+  /**
+   * From the signed manifest that the last encrypted request went by, for a `close`. Not saved: the
+   * seller has another one once it restarts.
+   */
+  #sellerEncryptionPk: string | undefined;
   /** Payments go out one after the other, so an older voucher never follows a newer one. */
   payments: Promise<void> = Promise.resolve();
 
@@ -280,6 +290,10 @@ export class BuyerChannel {
 
   get id(): string {
     return this.state.channel_id;
+  }
+
+  get sellerEncryptionX25519PkHex(): string | undefined {
+    return this.#sellerEncryptionPk;
   }
 
   get spentStroops(): bigint {
@@ -348,14 +362,32 @@ export class BuyerChannel {
     if (this.#slots > 0) await new Promise<void>((resolve) => this.#whenIdle.push(resolve));
   }
 
-  /** Signs one request. The turn is saved first, so that its bill is known after a crash. */
+  /**
+   * Signs one request. The turn is saved first, so that its bill is known after a crash.
+   *
+   * `sellerEncryptionX25519PkHex` encrypts the request and its reply. It comes from the seller's
+   * current manifest each time and is not part of the channel, because sellers change it whenever
+   * they restart. Left out, the request goes out as plaintext.
+   */
   prepare(
     request: CanonicalInferRequest,
     pricing: PricingNusd,
     topUp: SignedTopUpAuth | null,
-  ): { headers: Record<string, string>; body: string } {
-    const body = JSON.stringify(request);
-    const bodyBytes = Buffer.byteLength(body);
+    sellerEncryptionX25519PkHex?: string,
+  ): InferCall {
+    const plaintextBody = JSON.stringify(request);
+    const bodyBytes = Buffer.byteLength(plaintextBody, "utf8");
+    // Comes first, because it throws if the seller's key is of no use, and then nothing is sent.
+    const encrypted =
+      sellerEncryptionX25519PkHex === undefined
+        ? null
+        : encryptTurn(plaintextBody, sellerEncryptionX25519PkHex, {
+            channelIdHex: this.id,
+            requestId: request.request_id,
+            sellerEd25519Pk: this.state.seller_id,
+          });
+    if (encrypted) this.#sellerEncryptionPk = sellerEncryptionX25519PkHex;
+    const body = encrypted?.wireBody ?? plaintextBody;
     const requestHash = hashHex(body);
     this.#running.set(
       request.request_id,
@@ -373,12 +405,13 @@ export class BuyerChannel {
     this.state.turns.splice(0, this.state.turns.length - MAX_SAVED_TURNS);
     this.persist();
 
-    const headers = this.#authHeaders("infer", request.request_id, requestHash, pricing);
+    const pricingHash = pricingHashHex(pricing, encrypted?.call.hashKey);
+    const headers = this.#signedHeaders("infer", request.request_id, requestHash, encrypted?.call, pricingHash);
     if (!this.state.opened) headers[RESERVE_HEADER] = encodeHeaderJson(this.state.reserve);
     if (topUp) headers[TOP_UP_HEADER] = encodeHeaderJson(topUpAuthToJson(this.settlement.domain, topUp));
     const voucher = this.unpaidVoucher;
     if (voucher) headers[VOUCHER_HEADER] = encodeHeaderJson(voucher);
-    return { headers, body };
+    return { headers, body, ...(encrypted ? { e2ee: encrypted.call } : {}) };
   }
 
   markOpened(): void {
@@ -616,27 +649,47 @@ export class BuyerChannel {
     return ack;
   }
 
-  /** Asks the seller to settle now instead of when the channel has been idle for a while. */
-  requestSettlement(connection: SellerConnection): Promise<CloseAck> {
+  /**
+   * Asks the seller to settle now instead of when the channel has been idle for a while. With its
+   * encryption key, a refusal that lists unpaid receipts comes back encrypted.
+   */
+  requestSettlement(connection: SellerConnection, sellerEncryptionX25519PkHex?: string): Promise<CloseAck> {
     const body = JSON.stringify({ channel_id: this.id });
-    return connection.close(this.#authHeaders("close", newRequestId(), hashHex(body)), body);
+    const requestId = newRequestId();
+    const e2ee =
+      sellerEncryptionX25519PkHex === undefined
+        ? undefined
+        : encryptAnswers(sellerEncryptionX25519PkHex, {
+            channelIdHex: this.id,
+            requestId,
+            sellerEd25519Pk: this.state.seller_id,
+          });
+    const headers = this.#signedHeaders("close", requestId, hashHex(body), e2ee);
+    return connection.close({ headers, body, ...(e2ee ? { e2ee } : {}) });
   }
 
-  #authHeaders(
+  /** The buyer's signature and, for an encrypted call, the `E2EE_HEADER` that it covers. */
+  #signedHeaders(
     op: "infer" | "close",
     requestId: string,
     requestHash: string,
-    pricing?: PricingNusd,
+    e2ee: E2eeCall | undefined,
+    pricingHash?: string,
   ): Record<string, string> {
+    const e2eeHeader = e2ee && encodeHeaderJson(e2ee.header);
     const auth = signRequestAuth(this.settlement.signer, {
       op,
       channel_id: this.id,
       request_id: requestId,
       request_hash: requestHash,
-      ...(pricing ? { pricing_hash: canonicalHashHex(pricing) } : {}),
+      ...(pricingHash === undefined ? {} : { pricing_hash: pricingHash }),
+      ...(e2eeHeader === undefined ? {} : { e2ee_hash: hashHex(e2eeHeader) }),
       issued_at_unix: Math.floor(Date.now() / 1000),
     });
-    return { [AUTH_HEADER]: encodeHeaderJson(auth) };
+    return {
+      [AUTH_HEADER]: encodeHeaderJson(auth),
+      ...(e2eeHeader === undefined ? {} : { [E2EE_HEADER]: e2eeHeader }),
+    };
   }
 }
 
@@ -661,6 +714,12 @@ export interface BuyerChannelsOptions {
   maxReserveStroops?: bigint;
   /** Reaches the seller of a channel that was replaced, to have it settled. */
   connect?: (baseUrl: string) => SellerConnection;
+  /**
+   * The encryption key in a seller's current signed manifest, or undefined if it has none or cannot
+   * be found. Asked for a `close` on a channel that has sent no encrypted request since it was
+   * loaded, or whose seller has a new key.
+   */
+  findEncryptionKey?: (seller: Pick<SellerRef, "sellerId" | "baseUrl">) => Promise<string | undefined>;
   /** How long the ledger may take to show a close that a seller has acknowledged. */
   closeConfirmMs?: number;
   log?: (line: string) => void;
@@ -702,6 +761,7 @@ export class BuyerChannels {
   readonly #reserveStroops: bigint;
   readonly #maxReserveStroops: bigint;
   readonly #connect: (baseUrl: string) => SellerConnection;
+  readonly #findEncryptionKey: NonNullable<BuyerChannelsOptions["findEncryptionKey"]>;
   readonly #closeConfirmMs: number;
   readonly #log: (line: string) => void;
   readonly #channels: BuyerChannel[] = [];
@@ -717,6 +777,7 @@ export class BuyerChannels {
     this.#reserveStroops = options.reserveStroops ?? DEFAULT_RESERVE_STROOPS;
     this.#maxReserveStroops = options.maxReserveStroops ?? DEFAULT_MAX_RESERVE_STROOPS;
     this.#connect = options.connect ?? ((baseUrl) => new SellerConnection(baseUrl));
+    this.#findEncryptionKey = options.findEncryptionKey ?? (async () => undefined);
     this.#closeConfirmMs = options.closeConfirmMs ?? CLOSE_CONFIRM_MS;
     this.#log = options.log ?? (() => {});
     if (this.#reserveStroops <= 0n || this.#maxReserveStroops < this.#reserveStroops) {
@@ -1074,10 +1135,13 @@ export class BuyerChannels {
     channel.retire("retired");
     await channel.idle();
     await channel.payments;
+    const { seller_id: sellerId, base_url: baseUrl } = channel.state;
+    const findKey = () => this.#findEncryptionKey({ sellerId, baseUrl }).catch(() => undefined);
+    let encryptionPk = channel.sellerEncryptionX25519PkHex ?? (await findKey());
     for (let attempt = 1; ; attempt += 1) {
       try {
         await channel.send(connection, null);
-        const ack = await channel.requestSettlement(connection);
+        const ack = await channel.requestSettlement(connection, encryptionPk);
         if (await this.#isReleased(channel)) {
           this.#drop(channel);
           return { ...base, outcome: ack.status, spentStroops: ack.spentStroops };
@@ -1085,10 +1149,19 @@ export class BuyerChannels {
         const detail = `it says ${ack.status}, but the ledger does not show the channel as closed`;
         return { ...base, outcome: "unreachable", spentStroops: channel.spentStroops, detail };
       } catch (err) {
-        const code = err instanceof SellerResponseError ? err.code : null;
-        if (attempt < CLOSE_ATTEMPTS && code === "voucher_required") {
+        const { code = null, status = 0, details = {} } = err instanceof SellerResponseError ? err : {};
+        if (attempt < CLOSE_ATTEMPTS && code === "encryption_key_rotated" && status === 409) {
+          const renewed = await findKey();
+          // Without one it is not asked again in the clear: the answer could then be read on its way.
+          if (renewed !== undefined && renewed !== encryptionPk) {
+            encryptionPk = renewed;
+            continue;
+          }
+        }
+        // A seller lists no receipts of encrypted turns to a buyer that did not encrypt its call.
+        if (attempt < CLOSE_ATTEMPTS && code === "voucher_required" && details.receipts !== undefined) {
           try {
-            channel.acceptUnpaid((err as SellerResponseError).details.receipts);
+            channel.acceptUnpaid(details.receipts);
             continue;
           } catch (receiptErr) {
             channel.retire("disputed");

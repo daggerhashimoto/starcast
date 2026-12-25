@@ -26,7 +26,7 @@
     "build": "tsc && chmod +x dist/cli.js",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test 'dist/.test/test/*.test.js'",
+    "test": "tsc -p tsconfig.test.json && node --test 'dist/.test/starcast-directory/test/*.test.js'",
     "start": "node dist/cli.js"
   },
   "dependencies": {

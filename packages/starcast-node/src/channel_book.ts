@@ -4,6 +4,7 @@
  */
 
 import {
+  type BuyerAccount,
   type ChannelRecord,
   type CloseAck,
   type Ed25519Signer,
@@ -34,7 +35,7 @@ import {
   verifyTopUpAuth,
 } from "@starcast/protocol";
 import { SellerError } from "./seller_error.js";
-import type { ChannelState, ChannelStore } from "./store.js";
+import type { ChannelState, ChannelStore, UnpaidReceipt } from "./store.js";
 
 export interface SellerPolicy {
   minReserveStroops: bigint;
@@ -86,6 +87,8 @@ export const DEFAULT_SELLER_POLICY: SellerPolicy = {
 export interface Turn {
   requestId: string;
   requestHash: string;
+  /** Whether the request came encrypted. */
+  encrypted: boolean;
   serviceId: string;
   bodyBytes: number;
   maxOutputTokens: number;
@@ -209,14 +212,53 @@ export class ChannelBook {
   // --- Opening and topping up ----------------------------------------------
 
   /**
+   * Checks that the buyer who will pay for this reserve also signed the request, before anything else
+   * is done for them. `open` checks it again, together with all the rest, and takes the account from
+   * here so that the ledger is not read twice.
+   */
+  async checkBuyer(reserve: SignedReserveAuth, auth: SignedRequestAuth): Promise<BuyerAccount> {
+    const { settlement } = this.#options;
+    this.#checkSeller(reserve);
+    // A channel that is being opened has its place in the queue already.
+    if (!this.#opening.has(reserve.channelIdHex)) this.#checkOpenQueue();
+    const account = await settlement.getBuyer(reserve.buyer).catch(reserveFailed);
+    return this.#checkSigner(account, reserve, auth);
+  }
+
+  #checkSeller(reserve: SignedReserveAuth): void {
+    if (reserve.seller !== this.#options.settlement.sellerAddress) {
+      throw reserveRejected("not_authorized", "The reserve names another seller");
+    }
+  }
+
+  /** The owner of the deposit must have signed both the reserve and the request. */
+  #checkSigner(
+    account: BuyerAccount | null,
+    reserve: SignedReserveAuth,
+    auth: SignedRequestAuth,
+  ): BuyerAccount {
+    if (!account) throw reserveRejected("buyer_not_found", "This buyer has no deposit");
+    if (!verifyReserveAuth(account.buyerPkHex, this.#options.settlement.domain, reserve)) {
+      throw reserveRejected("bad_signature", "The reserve is not signed by the buyer's current key");
+    }
+    if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
+      throw reserveRejected("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
+    }
+    if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
+    return account;
+  }
+
+  /**
    * Checks everything it can for free before it pays for a transaction. Nothing is sent any more once
-   * the `signal` of every request that waits for this channel has aborted.
+   * the `signal` of every request that waits for this channel has aborted. `account` is what
+   * `checkBuyer` has just returned, if it was called.
    */
   async open(
     reserve: SignedReserveAuth,
     auth: SignedRequestAuth,
     ceilingNusd: bigint,
     signal?: AbortSignal,
+    account?: BuyerAccount,
   ): Promise<Channel> {
     const id = reserve.channelIdHex;
     let opening = this.#opening.get(id);
@@ -230,7 +272,7 @@ export class ChannelBook {
     if (channel) return channel;
     if (!opening) {
       const abandoned = new AbortController();
-      const opened = this.#open(reserve, auth, ceilingNusd, abandoned.signal);
+      const opened = this.#open(reserve, auth, ceilingNusd, abandoned.signal, account);
       opening = { channel: opened.finally(() => this.#opening.delete(id)), waiting: 0, abandoned };
       this.#opening.set(id, opening);
     }
@@ -255,37 +297,34 @@ export class ChannelBook {
     auth: SignedRequestAuth,
     ceilingNusd: bigint,
     abandoned: AbortSignal,
+    known?: BuyerAccount,
   ): Promise<Channel> {
     const { settlement, policy, log } = this.#options;
-    const refuse = (reason: string, message: string, details = {}): never => {
-      throw new SellerError("reserve_rejected", message, { reason, ...details });
-    };
     const ceiling = nanodollarsToStroopsCeil(ceilingNusd);
     const minimum = ceiling > policy.minReserveStroops ? ceiling : policy.minReserveStroops;
-    if (reserve.seller !== settlement.sellerAddress) refuse("not_authorized", "The reserve names another seller");
+    this.#checkSeller(reserve);
     if (reserve.maxAmountStroops < minimum) {
-      refuse("below_minimum", `This request needs a reserve of ${minimum} stroops or more`, {
+      throw reserveRejected("below_minimum", `This request needs a reserve of ${minimum} stroops or more`, {
         min_reserve_stroops: minimum.toString(),
       });
     }
     if (reserve.sessionTtlLedgers < policy.minSessionTtlLedgers) {
-      refuse("ttl_too_short", `A session must last ${policy.minSessionTtlLedgers} ledgers or more`);
+      throw reserveRejected("ttl_too_short", `A session must last ${policy.minSessionTtlLedgers} ledgers or more`);
     }
     this.#checkOpenQueue();
 
     try {
-      const [account, ledger] = await Promise.all([settlement.getBuyer(reserve.buyer), settlement.getLedger()]);
-      if (!account) return refuse("buyer_not_found", "This buyer has no deposit");
-      if (!verifyReserveAuth(account.buyerPkHex, settlement.domain, reserve)) {
-        refuse("bad_signature", "The reserve is not signed by the buyer's current key");
-      }
-      if (!hasOwnChannelId(account.buyerPkHex, reserve)) {
-        refuse("invalid_channel_id", "The channel ID was not made from this salt, buyer and seller");
-      }
+      const [account, ledger] = await Promise.all([
+        known ?? settlement.getBuyer(reserve.buyer),
+        settlement.getLedger(),
+      ]);
+      this.#checkSigner(account, reserve, auth);
       if (reserve.deadlineLedger > ledger + MAX_RESERVE_DEADLINE_AHEAD) {
-        refuse("deadline_too_far", `The deadline may be at most ${MAX_RESERVE_DEADLINE_AHEAD} ledgers ahead`);
+        throw reserveRejected(
+          "deadline_too_far",
+          `The deadline may be at most ${MAX_RESERVE_DEADLINE_AHEAD} ledgers ahead`,
+        );
       }
-      if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
       this.#checkCancellations(reserve.buyer);
       // Only now, so that reserves nobody signed cannot take up the places.
       this.#checkOpenQueue();
@@ -300,9 +339,7 @@ export class ChannelBook {
       if (abandoned.aborted && err === abandoned.reason) {
         throw new SellerError("overloaded", "The request ended before its channel was opened");
       }
-      if (!(err instanceof SettlementError)) throw err;
-      if (err.retryable) throw settlementUnavailable();
-      return refuse(err.code, "The ledger refused the reserve");
+      return reserveFailed(err);
     }
   }
 
@@ -434,20 +471,25 @@ export class ChannelBook {
 
   // --- Turns ---------------------------------------------------------------
 
+  /** Refuses a request that can never run in this channel. It costs nothing, so it comes first. */
+  checkNew({ state }: Channel, requestId: string): void {
+    if (state.closing) throw channelClosed();
+    if (state.recentRequests.some(([id]) => id === requestId)) {
+      throw new SellerError("duplicate_request", "This request_id was already used in this channel");
+    }
+  }
+
   /** Throws unless the buyer has paid what is due and the reserve covers this turn. */
   async beginTurn(channel: Channel, turn: Turn): Promise<void> {
     const { policy, now } = this.#options;
     const { state, turns } = channel;
     const nowUnix = Math.floor(now() / 1000);
-    if (state.closing) throw channelClosed();
+    this.checkNew(channel, turn.requestId);
     this.#checkCancellations(state.buyer);
-    if (state.recentRequests.some(([id]) => id === turn.requestId)) {
-      throw new SellerError("duplicate_request", "This request_id was already used in this channel");
-    }
     const openTurns = turns.size + state.unpaid.length;
-    const overdue = state.unpaid.some((r) => nowUnix - r.issued_at_unix > policy.unpaidGraceSec);
+    const overdue = state.unpaid.some(({ receipt: r }) => nowUnix - r.issued_at_unix > policy.unpaidGraceSec);
     if (overdue || (state.unpaid.length > 0 && openTurns >= policy.maxOpenTurnsPerChannel)) {
-      throw voucherRequired(state.unpaid);
+      throw voucherRequired(state.unpaid, turn.encrypted);
     }
     if (openTurns >= policy.maxOpenTurnsPerChannel || this.turnsInFlight >= policy.maxConcurrentTurns) {
       throw new SellerError("overloaded", "Too many requests are running; try again soon");
@@ -535,7 +577,7 @@ export class ChannelBook {
       finish_reason: result.finishReason,
       issued_at_unix: Math.floor(now() / 1000),
     });
-    state.unpaid.push(receipt);
+    state.unpaid.push({ receipt, encrypted: turn.encrypted });
     await this.#save(channel);
     return receipt;
   }
@@ -555,7 +597,7 @@ export class ChannelBook {
       refuse("The voucher is not signed by this channel's buyer key");
     }
     if (voucher.seq <= (state.voucher?.seq ?? 0n)) return;
-    const receipt = state.unpaid.find((r) => BigInt(r.seq) === voucher.seq);
+    const receipt = state.unpaid.find(({ receipt: r }) => BigInt(r.seq) === voucher.seq)?.receipt;
     if (!receipt) return refuse("No receipt has this voucher's seq");
     if (
       BigInt(receipt.cumulative_amount_stroops) !== voucher.cumulativeAmountStroops ||
@@ -565,7 +607,7 @@ export class ChannelBook {
       refuse("The voucher does not match the receipt with its seq");
     }
     state.voucher = voucher;
-    state.unpaid = state.unpaid.filter((r) => BigInt(r.seq) > voucher.seq);
+    state.unpaid = state.unpaid.filter(({ receipt: r }) => BigInt(r.seq) > voucher.seq);
     await this.#save(channel);
   }
 
@@ -584,12 +626,12 @@ export class ChannelBook {
 
   // --- Settling ------------------------------------------------------------
 
-  /** Closes a channel because its buyer asked for it. */
-  async closeForBuyer(channel: Channel): Promise<CloseAck> {
+  /** Closes a channel because its buyer asked for it. `encrypted` says whether a refusal will be. */
+  async closeForBuyer(channel: Channel, encrypted: boolean): Promise<CloseAck> {
     if (channel.turns.size > 0) {
       throw new SellerError("turns_in_flight", "Requests are still running in this channel");
     }
-    if (channel.state.unpaid.length > 0) throw voucherRequired(channel.state.unpaid);
+    if (channel.state.unpaid.length > 0) throw voucherRequired(channel.state.unpaid, encrypted);
     try {
       return await this.#settle(channel);
     } catch (err) {
@@ -638,7 +680,8 @@ export class ChannelBook {
 
   #mayStillPay({ state }: Channel): boolean {
     const nowUnix = Math.floor(this.#options.now() / 1000);
-    return state.unpaid.some((r) => nowUnix - r.issued_at_unix <= this.#options.policy.unpaidGraceSec);
+    const { unpaidGraceSec } = this.#options.policy;
+    return state.unpaid.some(({ receipt: r }) => nowUnix - r.issued_at_unix <= unpaidGraceSec);
   }
 
   #forEachChannel(run: (channel: Channel) => Promise<void>): Promise<void> {
@@ -753,5 +796,17 @@ export function badAuth(message = "The request is not signed by the buyer's key"
 const channelClosed = () => new SellerError("channel_closed", "This channel is closed; open a new one");
 const settlementUnavailable = () =>
   new SellerError("settlement_unavailable", "The ledger did not confirm in time; try again");
-const voucherRequired = (receipts: SignedReceipt[]) =>
-  new SellerError("voucher_required", "Pay the last receipts first", { receipts });
+const reserveRejected = (reason: string, message: string, details = {}) =>
+  new SellerError("reserve_rejected", message, { reason, ...details });
+/** Tells the buyer what the ledger said. Everything else stays the error it is. */
+const reserveFailed = (err: unknown): never => {
+  if (!(err instanceof SettlementError)) throw err;
+  throw err.retryable ? settlementUnavailable() : reserveRejected(err.code, "The ledger refused the reserve");
+};
+/** A receipt names the model, its usage and a hash of the reply, all of which came encrypted. */
+const voucherRequired = (unpaid: UnpaidReceipt[], encrypted: boolean) =>
+  encrypted || !unpaid.some((entry) => entry.encrypted)
+    ? new SellerError("voucher_required", "Pay the last receipts first", {
+        receipts: unpaid.map(({ receipt }) => receipt),
+      })
+    : new SellerError("voucher_required", "Send an encrypted request to retrieve unpaid receipts");

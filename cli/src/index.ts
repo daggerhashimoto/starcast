@@ -146,6 +146,7 @@ const BOOLEAN_FLAGS = new Set([
   "exit-if-unreachable",
   "force",
   "allow-local-sellers",
+  "require-e2ee",
   "no-approve-module",
   "no-color",
   "version",
@@ -2036,6 +2037,13 @@ async function main(): Promise<void> {
     throw new Error("--max-topup-xlm was renamed to --max-topup-usdc: amounts are now in USDC.");
   }
 
+  if (parsed.flags.has("require-e2ee") && parsed.command !== "v2-proxy") {
+    // Ignored, it would look as if the request was encrypted.
+    throw new Error(
+      `"starcast ${parsed.command}" has no option --require-e2ee. Only v2-proxy can encrypt requests end to end.`,
+    );
+  }
+
   let exitCode = 0;
   switch (parsed.command) {
     case "info":
@@ -2051,6 +2059,12 @@ async function main(): Promise<void> {
       exitCode = await cmdVault(parsed.flags, parsed.positionals);
       break;
     case "v2-proxy": {
+      if (parsed.positionals.length > 0) {
+        // Most likely an option without its dashes, which must not be taken for left out.
+        throw new Error(
+          `Unexpected "${parsed.positionals.join(" ")}". "starcast v2-proxy" takes only options, which start with "--".`,
+        );
+      }
       const proxy = await openV2Proxy(
         parsed.flags,
         parseProxyHttpOptions(parsed.flags, DEFAULT_V2_PORT),

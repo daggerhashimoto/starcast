@@ -1,9 +1,16 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "rootDir": ".",
+    // The wire-tap test runs a real node. It is compiled from its sources, because `@starcast/node`
+    // needs this package for its own tests and so cannot be a dependency of it. The packages it
+    // imports are taken from here, since its own may not be installed yet.
+    "rootDir": "..",
     "outDir": "./dist/.test",
-    "declaration": false
+    "declaration": false,
+    "paths": {
+      "@starcast/protocol": ["./node_modules/@starcast/protocol/dist/index.d.ts"],
+      "ws": ["./node_modules/@types/ws/index.d.mts"]
+    }
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

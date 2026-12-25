@@ -5,6 +5,14 @@
 
 import { randomBytes } from "node:crypto";
 import { bytesToHex, canonicalJson, sha256Hex } from "./bytes.js";
+import {
+  E2EE_HEADER,
+  type E2eeTurn,
+  deriveE2eeKeys,
+  encodeE2eeHeader,
+  encryptInferRequest,
+  generateX25519KeyPair,
+} from "./e2ee.js";
 import type { Ed25519Signer } from "./keys.js";
 import {
   AUTH_HEADER,
@@ -27,11 +35,7 @@ import {
   turnNanodollars,
 } from "./metering.js";
 import { type SignedReceipt, readReceipt, receiptHashHex, usageHashHex, verifyReceipt } from "./receipt.js";
-import {
-  type SellerConnection,
-  type SellerRequest,
-  SellerResponseError,
-} from "./seller_connection.js";
+import { type BuyerRequest, type SellerConnection, SellerResponseError } from "./seller_connection.js";
 import { readArray } from "./validate.js";
 import {
   CHANNEL_SALT_LEN,
@@ -59,7 +63,15 @@ export interface BuyerChannelOptions {
   signer: Ed25519Signer;
   /** The buyer's address in `starcast-deposits`. */
   buyer: string;
-  seller: { address: string; ed25519PkHex: string };
+  seller: {
+    address: string;
+    ed25519PkHex: string;
+    /**
+     * `encryption_x25519_pk` of the seller's signed manifest. With it, every request is encrypted, and
+     * so is what the seller refuses it for.
+     */
+    encryptionX25519PkHex?: string;
+  };
   domain: WireDomain;
   maxAmountStroops: bigint;
   /** The seller must open the channel by this ledger. */
@@ -70,7 +82,14 @@ export interface BuyerChannelOptions {
 }
 
 interface PendingTurn {
-  requestHash: string;
+  /** Hash of the request as it is before encryption. */
+  plaintextHash: string;
+  /**
+   * Hash of each body the request went out as. A request that is sent again is encrypted anew, and
+   * the receipt may be for any of them.
+   */
+  requestHashes: string[];
+  /** Before encryption, since that is what the model reads and the seller bills. */
   bodyBytes: number;
   serviceId: string;
   maxOutputTokens: number;
@@ -120,68 +139,117 @@ export class BuyerChannel {
     return this.#voucher;
   }
 
-  prepareInfer(request: CanonicalInferRequest, pricing: PricingNusd): SellerRequest {
-    const body = JSON.stringify(request);
+  /** `encryptionPkHex` takes the place of the seller's key in the options, which a restart changes. */
+  prepareInfer(
+    request: CanonicalInferRequest,
+    pricing: PricingNusd,
+    encryptionPkHex = this.#options.seller.encryptionX25519PkHex,
+  ): BuyerRequest {
+    const plaintextBody = JSON.stringify(request);
+    const encryption = this.#startEncryption(request.request_id, encryptionPkHex);
+    const e2ee = encryption?.e2ee;
+    const body = e2ee ? encryptInferRequest(e2ee.keys.reqKey, e2ee.context, plaintextBody) : plaintextBody;
     const requestHash = sha256Hex(body);
+    const plaintextHash = sha256Hex(plaintextBody);
+    const earlier = this.#turns.get(request.request_id);
     this.#turns.set(request.request_id, {
-      requestHash,
-      bodyBytes: Buffer.byteLength(body),
+      plaintextHash,
+      requestHashes: [
+        ...(earlier?.plaintextHash === plaintextHash ? earlier.requestHashes : []),
+        requestHash,
+      ],
+      bodyBytes: Buffer.byteLength(plaintextBody, "utf8"),
       serviceId: request.service_id,
       maxOutputTokens: request.max_output_tokens,
       pricing,
     });
-    const headers: Record<string, string> = {
-      [AUTH_HEADER]: this.#authHeader("infer", request.request_id, requestHash, pricing),
-    };
+    const pricingHash = pricingHashHex(pricing, e2ee?.keys.hashKey);
+    const headers = this.#signedHeaders("infer", request.request_id, requestHash, encryption?.header, pricingHash);
     if (!this.#opened) {
       headers[RESERVE_HEADER] = encodeHeaderJson(reserveAuthToJson(this.#options.domain, this.#reserve));
     }
-    return { headers, body };
+    return { headers, body, ...(e2ee ? { e2ee } : {}) };
+  }
+
+  /** Makes a new key every time, also when the same request is sent again. */
+  #startEncryption(
+    requestId: string,
+    sellerPkHex: string | undefined,
+  ): { header: string; e2ee: E2eeTurn } | undefined {
+    if (sellerPkHex === undefined) return undefined;
+    const { channelIdHex } = this;
+    const ephemeral = generateX25519KeyPair();
+    const keys = deriveE2eeKeys({
+      sharedSecret: ephemeral.deriveSharedSecret(sellerPkHex),
+      buyerPkHex: ephemeral.publicKeyHex,
+      sellerPkHex,
+      channelIdHex,
+      requestId,
+    });
+    return {
+      header: encodeE2eeHeader(ephemeral.publicKeyHex, sellerPkHex),
+      e2ee: { keys, context: { channelIdHex, requestId, sellerEd25519Pk: this.#options.seller.ed25519PkHex } },
+    };
   }
 
   /**
    * Runs one turn and pays for it. `signal` covers all of it, payment included. The generator checks
-   * the receipt before it yields it, and throws `ReceiptError` instead of paying a wrong one.
+   * the receipt before it yields it, and throws `ReceiptError` instead of paying a wrong one. It also
+   * throws if the reply ends without a receipt or an error, since the rest of it may be missing.
+   *
+   * After `encryption_key_rotated`, get the seller's new manifest and pass its key as
+   * `encryptionPkHex`. Without it the key in the options is used. Nobody signs that refusal, so the
+   * seller may have taken the request all the same: ask again with a new `request_id`.
    */
   async infer(
     connection: SellerConnection,
     request: CanonicalInferRequest,
     pricing: PricingNusd,
     signal?: AbortSignal,
+    encryptionPkHex?: string,
   ): Promise<AsyncGenerator<StreamEvent>> {
-    const send = () => {
-      const prepared = this.prepareInfer(request, pricing);
-      return connection.infer(signal ? { ...prepared, signal } : prepared);
+    const send = async () => {
+      const prepared = this.prepareInfer(request, pricing, encryptionPkHex);
+      const events = await connection.infer(signal ? { ...prepared, signal } : prepared);
+      this.#opened = true;
+      return this.#follow(connection, request.request_id, events, prepared.e2ee?.keys.hashKey, signal);
     };
-    let events: AsyncGenerator<StreamEvent>;
     try {
-      events = await send();
+      return await send();
     } catch (err) {
-      if (!(err instanceof SellerResponseError)) throw err;
-      // After a 5xx or a broken connection the turn may have run, and its receipt may still come.
-      if (err.status < 500) this.#turns.delete(request.request_id);
-      if (err.code !== "voucher_required") throw err;
+      // Whatever the error says, the turn stays in `#turns`: it may have run, and its receipt may still
+      // come. A buyer who had forgotten it could not pay it, nor anything after it.
+      if (!(err instanceof SellerResponseError) || err.code !== "voucher_required") throw err;
+      // Left out if they are for encrypted requests, and this was a plain one.
+      if (err.details.receipts === undefined) throw err;
       for (const receipt of readArray(err.details.receipts, "receipts", 1_000)) {
         this.acceptReceipt(readReceipt(receipt));
       }
       await this.pay(connection, signal);
-      events = await send();
+      // With the same ID on purpose: should the refusal be made up, or the first copy be sent once more
+      // by someone else, then the seller still runs, and bills, only one of them.
+      return send();
     }
-    this.#opened = true;
-    return this.#follow(connection, request.request_id, events, signal);
   }
 
   async *#follow(
     connection: SellerConnection,
     requestId: string,
     events: AsyncGenerator<StreamEvent>,
+    hashKey?: Uint8Array,
     signal?: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
-    const hasher = new ResponseHasher();
+    const hasher = new ResponseHasher(hashKey);
+    let isComplete = false;
     for await (const event of events) {
       if (event.type === "delta") hasher.add(event);
-      if (event.type === "error") this.#turns.delete(requestId);
+      if (event.type === "error") {
+        isComplete = true;
+        // Only an encrypted one is certain to be the seller's, who does not bill for such a turn.
+        if (hashKey) this.#turns.delete(requestId);
+      }
       if (event.type === "receipt") {
+        isComplete = true;
         if (event.receipt.request_id !== requestId) {
           throw new ReceiptError("The receipt is for another request");
         }
@@ -190,6 +258,7 @@ export class BuyerChannel {
       }
       yield event;
     }
+    if (!isComplete) throw new Error("The reply ended before a receipt arrived");
   }
 
   /**
@@ -221,7 +290,9 @@ export class BuyerChannel {
     }
     if (receipt.channel_id !== this.channelIdHex) refuse("The receipt is for another channel");
     if (receipt.service_id !== turn.serviceId) refuse("The receipt is for another model");
-    if (receipt.request_hash !== turn.requestHash) refuse("The receipt is for another request body");
+    if (!turn.requestHashes.includes(receipt.request_hash)) {
+      refuse("The receipt is for another request body");
+    }
     if (responseHash !== undefined && receipt.response_hash !== responseHash) {
       refuse("The reply was changed on its way here");
     }
@@ -289,32 +360,47 @@ export class BuyerChannel {
     return ack;
   }
 
-  /** Asks the seller to settle now instead of when the channel has been idle for a while. */
-  close(connection: SellerConnection, signal?: AbortSignal): Promise<CloseAck> {
+  /**
+   * Asks the seller to settle now instead of when the channel has been idle for a while. The body is
+   * not encrypted, but a refusal is, because it may list unpaid receipts. `encryptionPkHex` is the same
+   * as for `infer`.
+   */
+  async close(
+    connection: SellerConnection,
+    signal?: AbortSignal,
+    encryptionPkHex = this.#options.seller.encryptionX25519PkHex,
+  ): Promise<CloseAck> {
     const body = JSON.stringify({ channel_id: this.channelIdHex });
     const requestId = randomBytes(12).toString("hex");
+    const encryption = this.#startEncryption(requestId, encryptionPkHex);
     return connection.close({
-      headers: { [AUTH_HEADER]: this.#authHeader("close", requestId, sha256Hex(body)) },
+      headers: this.#signedHeaders("close", requestId, sha256Hex(body), encryption?.header),
       body,
+      ...(encryption ? { e2ee: encryption.e2ee } : {}),
       ...(signal ? { signal } : {}),
     });
   }
 
-  #authHeader(
+  /** The buyer's signature and, for an encrypted request, the `E2EE_HEADER` that it covers. */
+  #signedHeaders(
     op: "infer" | "close",
     requestId: string,
     requestHash: string,
-    pricing?: PricingNusd,
-  ): string {
-    return encodeHeaderJson(
-      signRequestAuth(this.#options.signer, {
-        op,
-        channel_id: this.channelIdHex,
-        request_id: requestId,
-        request_hash: requestHash,
-        ...(pricing ? { pricing_hash: pricingHashHex(pricing) } : {}),
-        issued_at_unix: Math.floor((this.#options.now ?? Date.now)() / 1000),
-      }),
-    );
+    e2eeHeader: string | undefined,
+    pricingHash?: string,
+  ): Record<string, string> {
+    const auth = signRequestAuth(this.#options.signer, {
+      op,
+      channel_id: this.channelIdHex,
+      request_id: requestId,
+      request_hash: requestHash,
+      ...(pricingHash === undefined ? {} : { pricing_hash: pricingHash }),
+      ...(e2eeHeader === undefined ? {} : { e2ee_hash: sha256Hex(e2eeHeader) }),
+      issued_at_unix: Math.floor((this.#options.now ?? Date.now)() / 1000),
+    });
+    return {
+      [AUTH_HEADER]: encodeHeaderJson(auth),
+      ...(e2eeHeader === undefined ? {} : { [E2EE_HEADER]: e2eeHeader }),
+    };
   }
 }
