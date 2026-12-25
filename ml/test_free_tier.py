@@ -145,7 +145,7 @@ def test_free_only_relay_sells_nothing() -> None:
         "provider": "Example",
         "backend": "openai_compat",
         "api_key_env": "FEATHERLESS_API_KEY",
-        "base_url": "https://api.example.com/v1",
+        "upstream_base_url": "https://api.example.com/v1",
         "input_usd_per_million": 1,
         "output_usd_per_million": 1,
         "max_context_tokens": 8192,
@@ -165,11 +165,22 @@ def test_free_only_relay_sells_nothing() -> None:
 
             # Neither asking for terms, nor a channel, nor a lease gets to a provider.
             pk = "11" * 32
+            lease = {
+                "vault_id": 1,
+                "vault_contract_id": wire.DEFAULT_MPP_CHANNEL_ID,
+                "provider": wire.DEFAULT_PROVIDER_ADDRESS,
+                "lease_id": 1,
+                "tier": "unverified_relay",
+                "cap_stroops": 5_000_000,
+                "expiry_ledger": 1000,
+                "router_signer_pk_hex": pk,
+                "router_sig_hex": "22" * 64,
+            }
             for body in (
                 {"free_tier": False},
                 {"free_tier": False, "channel_id": 7, "client_ed25519_pk_hex": pk},
                 {"channel_id": 7, "client_ed25519_pk_hex": pk},
-                {"vault_lease": {}, "client_ed25519_pk_hex": pk},
+                {"vault_lease": lease, "client_ed25519_pk_hex": pk},
             ):
                 refused = ask(client, "free-too", **body)
                 assert (refused.status_code, refused.json()["error"]) == (403, "free_replies_only"), refused.text
