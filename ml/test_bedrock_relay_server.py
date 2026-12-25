@@ -1810,16 +1810,46 @@ def test_reply_cap_and_sse_keepalive() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_web_search_rejected_on_paid_relay_turns(client: TestClient) -> None:
+def test_web_search_info_and_paid_turns_do_not_inject_tool(client: TestClient) -> None:
     info = client.get("/api/mpp/info").json()
     assert "web_search" in info
     assert isinstance(info["web_search"]["enabled"], bool)
-    resp = client.post(
-        "/api/mpp/stream",
-        json={"model": info["model_id"], "prompt": "Paid search attempt", "web_search": True},
-    )
-    assert resp.status_code == 400, resp.text
-    assert resp.json()["error_code"] == "web_search_free_only"
+    assert info["web_search"]["mode"] in ("tool", "off")
+
+    # Even if search providers are configured and a legacy client sends `web_search: true`,
+    # paid turns never inject a server-side `web_search` tool and stay unaffected (HTTP 402
+    # without channel/lease, or clean paid stream with channel).
+    with patch.dict(os.environ, {"STARCAST_WEB_SEARCH_PROVIDERS": "searxng"}):
+        info_on = client.get("/api/mpp/info").json()
+        assert info_on["web_search"]["enabled"] is True
+        assert info_on["web_search"]["mode"] == "tool"
+        resp = client.post(
+            "/api/mpp/stream",
+            json={"model": info["model_id"], "prompt": "Paid legacy search field", "web_search": True},
+        )
+        assert resp.status_code == 402, resp.text
+        assert "mpp_challenge" in resp.json()
+
+        # Paid stream on an open channel completes normally with zero search tool injection or sources.
+        _, pk = ed25519_keypair_from_seed(b"\x55" * 32)
+        paid = client.post(
+            "/api/mpp/stream",
+            json={
+                "model": info["model_id"],
+                "prompt": "What is the latest version right now?",
+                "channel_id": 9991,
+                "client_ed25519_pk_hex": pk.hex(),
+                "deposit_stroops": 5_000_000,
+                "price_per_token_stroops": info["price_per_token_stroops"],
+                "web_search": True,
+            },
+        )
+        assert paid.status_code == 200, paid.text
+        ev = parse_sse_events(paid)
+        ev_names = [n for n, _ in ev]
+        assert "status" not in ev_names and "sources" not in ev_names
+        rec = next(p for n, p in ev if n == "receipt")
+        assert "sources" not in rec and not rec.get("tool_calls")
 
 
 def main() -> int:
@@ -1840,7 +1870,7 @@ def main() -> int:
         ("Wave 2 v2 vouchers, domain separation & Tier B settlement", test_v2_voucher_domain_separation_and_tier_b_settlement),
         ("Vault rolling lease across chats, vouchers & release", test_vault_rolling_lease_across_chats),
         ("Vault lease on the live ConverseStream path", test_vault_live_mode),
-        ("Web search info contract & paid turn 400 rejection", test_web_search_rejected_on_paid_relay_turns),
+        ("Web search info contract & paid turn non-injection", test_web_search_info_and_paid_turns_do_not_inject_tool),
     ]
 
     passed = 0

@@ -2013,6 +2013,89 @@ def _refuse_free_reply(
     return refuse(code, detail=detail, free_quota=quota)
 
 
+async def _iter_bedrock_as_upstream_events(
+    converse_kwargs: Dict[str, Any],
+    spec: BedrockModelSpec,
+    stream_id: str,
+    cancel_event: threading.Event,
+) -> AsyncGenerator[UpstreamStreamEvent, None]:
+    """Normalize Bedrock `converse_stream` events into `UpstreamStreamEvent` for unified streaming."""
+    block_to_tool: Dict[int, bool] = {}
+    next_tool_idx = 0
+    try:
+        async for ev in runtime.iter_converse_stream_events(converse_kwargs, cancel_event):
+            if cancel_event.is_set():
+                break
+            if "contentBlockStart" in ev:
+                cbs = ev["contentBlockStart"]
+                b_idx = int(cbs.get("contentBlockIndex", 0))
+                tu = (cbs.get("start") or {}).get("toolUse")
+                if isinstance(tu, dict):
+                    tc_name = str(tu.get("name") or "").strip() or "tool"
+                    tc_id = str(tu.get("toolUseId") or "").strip() or f"call_{stream_id}_{next_tool_idx}"
+                    next_tool_idx += 1
+                    block_to_tool[b_idx] = True
+                    yield UpstreamStreamEvent(
+                        kind="tool_start",
+                        block_key=b_idx,
+                        tool_id=tc_id,
+                        tool_name=tc_name,
+                        arguments_delta="",
+                    )
+            elif "contentBlockDelta" in ev:
+                cbd = ev["contentBlockDelta"]
+                b_idx = int(cbd.get("contentBlockIndex", 0))
+                delta = cbd.get("delta") or {}
+                reasoning = delta.get("reasoningContent")
+                if isinstance(reasoning, dict):
+                    r_text = reasoning.get("text")
+                    if isinstance(r_text, str) and r_text:
+                        yield UpstreamStreamEvent(kind="reasoning", text=r_text)
+                    elif reasoning.get("redactedContent"):
+                        yield UpstreamStreamEvent(kind="redacted_reasoning")
+                text_chunk = delta.get("text")
+                if isinstance(text_chunk, str) and text_chunk:
+                    yield UpstreamStreamEvent(kind="text", text=text_chunk)
+                tu_delta = delta.get("toolUse")
+                if isinstance(tu_delta, dict):
+                    arg_chunk = tu_delta.get("input")
+                    if isinstance(arg_chunk, str) and arg_chunk:
+                        yield UpstreamStreamEvent(
+                            kind="tool_args",
+                            block_key=b_idx,
+                            arguments_delta=arg_chunk,
+                        )
+            elif "contentBlockStop" in ev:
+                b_idx = int(ev["contentBlockStop"].get("contentBlockIndex", 0))
+                if b_idx in block_to_tool:
+                    yield UpstreamStreamEvent(kind="tool_stop", block_key=b_idx)
+            elif "messageStop" in ev:
+                raw_sr = ev["messageStop"].get("stopReason")
+                if isinstance(raw_sr, str) and raw_sr:
+                    yield UpstreamStreamEvent(
+                        kind="stop",
+                        raw_stop_reason=raw_sr,
+                        finish_reason=_map_bedrock_stop_reason(raw_sr, bool(block_to_tool)),
+                    )
+            elif "metadata" in ev:
+                usage = ev["metadata"].get("usage")
+                if isinstance(usage, dict):
+                    in_tok = usage.get("inputTokens")
+                    out_tok = usage.get("outputTokens")
+                    tot_tok = usage.get("totalTokens")
+                    yield UpstreamStreamEvent(
+                        kind="usage",
+                        input_tokens=int(in_tok) if in_tok is not None else None,
+                        output_tokens=int(out_tok) if out_tok is not None else None,
+                        total_tokens=int(tot_tok) if tot_tok is not None else None,
+                        cache_read_input_tokens=int(usage.get("cacheReadInputTokens") or 0),
+                        cache_write_input_tokens=int(usage.get("cacheWriteInputTokens") or 0),
+                    )
+    except Exception as exc:
+        code, detail = _classify_bedrock_exception(exc, spec, runtime.region)
+        raise UpstreamRequestError(code, detail) from exc
+
+
 async def _free_reply(
     req: MppStreamRequest,
     request: Request,
@@ -2038,170 +2121,105 @@ async def _free_reply(
         await free_tier.check_turnstile(runtime.ensure_http_client(), req.cf_turnstile_token, caller.ip)
     max_tokens = min(max_tokens, free_tier.limits(spec, caller.mode)[1])
 
-    # Validate model request shape before spending any web-search budget.
-    try:
-        payload = prepare_direct_upstream_payload(
+    def _build_upstream_payload(
+        msg_list: List[Dict[str, Any]],
+        max_out: int,
+        req_tools: Optional[List[Dict[str, Any]]],
+        req_tool_choice: Any,
+    ) -> Dict[str, Any]:
+        if spec.is_bedrock:
+            return translate_openai_to_bedrock_converse(
+                spec=spec,
+                messages=msg_list,
+                max_tokens=max(1, max_out),
+                tools=req_tools,
+                tool_choice=req_tool_choice,
+                temperature=temperature,
+                top_p=top_p,
+                stop=stop,
+                enable_prompt_caching=_prompt_caching_enabled(),
+            )
+        return prepare_direct_upstream_payload(
             spec=spec,
-            messages=messages,
-            max_tokens=max(1, max_tokens),
-            tools=tools,
-            tool_choice=tool_choice,
+            messages=msg_list,
+            max_tokens=max(1, max_out),
+            tools=req_tools,
+            tool_choice=req_tool_choice,
             temperature=temperature,
             top_p=top_p,
             stop=stop,
             enable_prompt_caching=_prompt_caching_enabled(),
             reasoning_effort=req.reasoning_effort,
         )
-    except UpstreamTranslationError as exc:
+
+    # Validate client-supplied request shape before touching quotas.
+    try:
+        plain_payload = _build_upstream_payload(messages, max_tokens, tools, tool_choice)
+    except (ConverseTranslationError, UpstreamTranslationError) as exc:
         content = {"error": "invalid_request", "error_code": "invalid_request", "detail": str(exc)}
         return JSONResponse(status_code=400, content=content)
 
-    use_web_search = bool(req.web_search)
-    search_query = ""
-    if use_web_search:
-        if not web_search.is_enabled():
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "web_search_unavailable",
-                    "error_code": "web_search_unavailable",
-                    "detail": "Web search is not enabled on this relay.",
-                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
-                },
-            )
-        search_query = web_search.extract_search_query(messages)
-        if not search_query:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": "invalid_request",
-                    "error_code": "invalid_request",
-                    "detail": "A non-empty user message is required for web search.",
-                },
-            )
-
+    # Automatically expose the `web_search` tool on free turns when enabled, supported by the model,
+    # and no conflicting client tools were provided. Legacy `req.web_search` is ignored gracefully.
+    search_eligible = bool(
+        web_search.is_enabled()
+        and spec.supports_tools
+        and not tools
+        and tool_choice != "none"
+    )
     sent = json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
     sent_bytes = len(sent.encode("utf-8"))
     plain_most_input = ceil_div(sent_bytes, 3)
-    if use_web_search:
-        search_most_input = ceil_div(sent_bytes + web_search.max_context_chars() + 600, 3)
+    plain_most_units = free_tier.cost_units(spec, plain_most_input, max_tokens)
+
+    auto_search_most_units: Optional[int] = None
+    if search_eligible:
+        tool_spec_bytes = len(
+            json.dumps([web_search.WEB_SEARCH_TOOL_SPEC], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        pass1_most_input = ceil_div(sent_bytes + tool_spec_bytes, 3)
+        pass2_most_input = ceil_div(sent_bytes + web_search.max_context_chars() + 900, 3)
         est_search_cost = web_search.max_configured_search_cost_units()
-        hold, code = free_tier.FREE_QUOTA.reserve(
-            caller,
-            spec,
-            free_tier.cost_units(spec, search_most_input, max_tokens),
-            web_search_enabled=True,
-            search_cost_units=est_search_cost,
-            plain_most_units=free_tier.cost_units(spec, plain_most_input, max_tokens),
+        auto_search_most_units = (
+            free_tier.cost_units(spec, pass1_most_input + pass2_most_input, max_tokens + 128)
+            + est_search_cost
         )
-    else:
-        hold, code = free_tier.FREE_QUOTA.reserve(
-            caller, spec, free_tier.cost_units(spec, plain_most_input, max_tokens)
-        )
+
+    hold, code = free_tier.FREE_QUOTA.reserve(
+        caller,
+        spec,
+        plain_most_units,
+        auto_search_most_units=auto_search_most_units,
+    )
     if hold is None:
-        if code == "free_search_quota_exceeded":
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "error": code,
-                    "error_code": code,
-                    "detail": "Free web search is out of quota for now. Turn off Search to ask normally.",
-                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
-                },
-            )
         return _refuse_free_reply(code, free_tier.FREE_QUOTA.snapshot(caller, spec), refuse)
 
-    model_messages = messages
-    search_sources: List[Dict[str, Any]] = []
-    search_provider_label = ""
-    search_billed_units = 0
-    if use_web_search:
-        try:
-            if runtime.mock_mode:
-                search_resp = web_search.mock_search_response(search_query)
-            else:
-                search_resp = await web_search.WEB_SEARCH.search(runtime.ensure_http_client(), search_query)
-        except web_search.WebSearchError as exc:
-            free_tier.FREE_QUOTA.settle(hold, 0, give_back=True, give_back_search=True)
-            return JSONResponse(
-                status_code=exc.status_code,
-                content={
-                    "error": exc.error_code,
-                    "error_code": exc.error_code,
-                    "detail": exc.detail,
-                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
-                },
-            )
-        except Exception:
-            free_tier.FREE_QUOTA.settle(hold, 0, give_back=True, give_back_search=True)
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "web_search_unavailable",
-                    "error_code": "web_search_unavailable",
-                    "detail": "Web search is temporarily unavailable. Turn off Search to ask normally.",
-                    "free_quota": free_tier.FREE_QUOTA.snapshot(caller, spec),
-                },
-            )
+    offer_web_search = search_eligible and hold.search_offered
+    pass1_tools = [web_search.WEB_SEARCH_TOOL_SPEC] if offer_web_search else tools
+    pass1_tool_choice = "auto" if offer_web_search else tool_choice
+    if offer_web_search:
+        pass1_prompt_tokens = runtime.estimate_prompt_tokens(messages, pass1_tools)
+        pass1_headroom = spec.max_context_tokens - pass1_prompt_tokens
+        if pass1_headroom < min(max_tokens, MIN_COMPLETION_HEADROOM) or pass1_headroom < 1:
+            # Prompt is already near context limit; skip tool schema overhead and answer directly.
+            offer_web_search = False
+            pass1_tools = tools
+            pass1_tool_choice = tool_choice
+            payload = plain_payload
+        else:
+            max_tokens = min(max_tokens, pass1_headroom)
+            prompt_tokens = pass1_prompt_tokens
+            try:
+                payload = _build_upstream_payload(messages, max_tokens, pass1_tools, pass1_tool_choice)
+            except (ConverseTranslationError, UpstreamTranslationError):
+                offer_web_search = False
+                pass1_tools = tools
+                pass1_tool_choice = tool_choice
+                payload = plain_payload
+    else:
+        payload = plain_payload
 
-        search_sources = search_resp.public_sources
-        search_provider_label = search_resp.provider_label
-        search_billed_units = search_resp.billed_units
-
-        avail_tokens = spec.max_context_tokens - prompt_tokens - min(max_tokens, MIN_COMPLETION_HEADROOM)
-        if avail_tokens < 120:
-            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": "context_length_exceeded",
-                    "error_code": "context_length_exceeded",
-                    "detail": (
-                        f"Model '{spec.alias}' does not have enough context headroom for web search results."
-                    ),
-                    "prompt_tokens": prompt_tokens,
-                    "max_model_len": spec.max_context_tokens,
-                },
-            )
-
-        effective_context_chars = min(web_search.max_context_chars(), avail_tokens * 3)
-        model_messages = web_search.build_search_augmented_messages(
-            messages, search_resp.results, max_chars=effective_context_chars
-        )
-        prompt_tokens = runtime.estimate_prompt_tokens(model_messages, tools)
-        headroom = spec.max_context_tokens - prompt_tokens
-        if headroom < 1:
-            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": "context_length_exceeded",
-                    "error_code": "context_length_exceeded",
-                    "detail": f"Model '{spec.alias}' context limit exceeded after adding web search results.",
-                    "prompt_tokens": prompt_tokens,
-                    "max_model_len": spec.max_context_tokens,
-                },
-            )
-        max_tokens = min(max_tokens, headroom)
-        try:
-            payload = prepare_direct_upstream_payload(
-                spec=spec,
-                messages=model_messages,
-                max_tokens=max(1, max_tokens),
-                tools=tools,
-                tool_choice=tool_choice,
-                temperature=temperature,
-                top_p=top_p,
-                stop=stop,
-                enable_prompt_caching=_prompt_caching_enabled(),
-                reasoning_effort=req.reasoning_effort,
-            )
-        except UpstreamTranslationError as exc:
-            free_tier.FREE_QUOTA.settle(hold, search_billed_units, give_back=True, give_back_search=False)
-            content = {"error": "invalid_request", "error_code": "invalid_request", "detail": str(exc)}
-            return JSONResponse(status_code=400, content=content)
-
-    prompt_hash = _prompt_hash(req, spec, model_messages, tools, tool_choice)
+    prompt_hash = _prompt_hash(req, spec, messages, tools, tool_choice)
     stream_id = uuid.uuid4().hex[:16]
     reply = free_tier.FreeReply(
         stream_id,
@@ -2209,13 +2227,25 @@ async def _free_reply(
         hold,
         prompt_tokens,
         max_tokens,
-        web_search_used=use_web_search,
-        sources=search_sources,
-        search_provider=search_provider_label,
-        search_billed_units=search_billed_units,
+        auto_web_search=offer_web_search,
     )
 
-    async def ask_provider() -> AsyncGenerator[UpstreamStreamEvent, None]:
+    async def ask_provider(
+        req_payload: Dict[str, Any], *, is_pass2: bool = False
+    ) -> AsyncGenerator[UpstreamStreamEvent, None]:
+        if spec.is_bedrock:
+            if reply.stopped:
+                return
+            if is_pass2:
+                reply._pass2_sent = True
+            else:
+                reply.sent = True
+            async for event in _iter_bedrock_as_upstream_events(
+                req_payload, spec, stream_id, reply.cancel_event
+            ):
+                yield event
+            return
+
         client, slots = runtime.ensure_http_client(), runtime.http_slots
         try:
             await asyncio.wait_for(slots.acquire(), HTTP_SLOT_WAIT_SEC)
@@ -2224,17 +2254,47 @@ async def _free_reply(
         try:
             if reply.stopped:
                 return
-            reply.sent = True
+            if is_pass2:
+                reply._pass2_sent = True
+            else:
+                reply.sent = True
             async for event in iter_direct_upstream_events(
-                client=client, spec=spec, payload=payload, stream_id=stream_id, cancel_event=reply.cancel_event
+                client=client, spec=spec, payload=req_payload, stream_id=stream_id, cancel_event=reply.cancel_event
             ):
                 yield event
         finally:
             slots.release()
 
-    async def pretend() -> AsyncGenerator[UpstreamStreamEvent, None]:
+    async def pretend_pass1() -> AsyncGenerator[UpstreamStreamEvent, None]:
         reply.sent = True
         delay_sec = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2")) / 1000
+        if offer_web_search:
+            if web_search.should_mock_web_search(messages, legacy_flag=bool(req.web_search)):
+                mock_query = web_search.extract_search_query(messages) or "latest news"
+                args_json = json.dumps({"query": mock_query}, ensure_ascii=False)
+                await asyncio.sleep(delay_sec)
+                yield UpstreamStreamEvent(
+                    kind="tool_start",
+                    block_key=0,
+                    tool_id=f"call_{stream_id}_ws",
+                    tool_name=web_search.WEB_SEARCH_TOOL_NAME,
+                    arguments_delta=args_json,
+                )
+                yield UpstreamStreamEvent(kind="stop", finish_reason="tool_calls")
+                yield UpstreamStreamEvent(
+                    kind="usage",
+                    input_tokens=prompt_tokens,
+                    output_tokens=max(4, ceil_div(len(args_json), 4)),
+                )
+                return
+            texts, finish = _mock_stream_tokens(spec, max_tokens)
+            for text in texts:
+                await asyncio.sleep(delay_sec)
+                yield UpstreamStreamEvent(kind="text", text=text)
+            yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
+            yield UpstreamStreamEvent(kind="usage", input_tokens=prompt_tokens, output_tokens=len(texts))
+            return
+
         tool = should_mock_tool_call(messages, tools, tool_choice)
         if tool is None:
             texts, finish = _mock_stream_tokens(spec, max_tokens)
@@ -2257,6 +2317,146 @@ async def _free_reply(
         yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
         yield UpstreamStreamEvent(kind="usage", input_tokens=prompt_tokens, output_tokens=len(events))
 
+    async def pretend_pass2(p2_prompt_tokens: int, p2_max_tokens: int) -> AsyncGenerator[UpstreamStreamEvent, None]:
+        reply._pass2_sent = True
+        delay_sec = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2")) / 1000
+        texts, finish = _mock_stream_tokens(spec, p2_max_tokens)
+        for text in texts:
+            await asyncio.sleep(delay_sec)
+            yield UpstreamStreamEvent(kind="text", text=text)
+        yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
+        yield UpstreamStreamEvent(kind="usage", input_tokens=p2_prompt_tokens, output_tokens=len(texts))
+
+    async def run_search_tool(raw_query: str) -> free_tier.SearchToolResult:
+        clean_query, block_reason = web_search.sanitize_model_search_query(raw_query, messages=messages)
+        if block_reason or not clean_query:
+            return free_tier.SearchToolResult(
+                tool_result_text=(
+                    "Web search was skipped because the query was empty or contained private/sensitive "
+                    "information. Answer the user directly from your own knowledge without repeating any "
+                    "private details or fabricating live sources."
+                ),
+                safe_query="[redacted]" if block_reason and block_reason != "empty_query" else "",
+                used_search=False,
+            )
+
+        if not free_tier.FREE_QUOTA.try_claim_search(caller):
+            return free_tier.SearchToolResult(
+                tool_result_text=(
+                    "Web search quota is reached for today. Answer the user directly from your own "
+                    "knowledge without live web results."
+                ),
+                safe_query=clean_query,
+                used_search=False,
+            )
+
+        hold.web_search = True
+        try:
+            if runtime.mock_mode:
+                search_resp = web_search.mock_search_response(clean_query)
+            else:
+                search_resp = await web_search.WEB_SEARCH.search(runtime.ensure_http_client(), clean_query)
+        except Exception:
+            free_tier.FREE_QUOTA.release_search(caller)
+            hold.web_search = False
+            return free_tier.SearchToolResult(
+                tool_result_text=(
+                    "Web search is temporarily unavailable right now. Answer the user directly from "
+                    "your own knowledge without fabricating live sources."
+                ),
+                safe_query=clean_query,
+                used_search=False,
+            )
+
+        if not search_resp.results:
+            free_tier.FREE_QUOTA.release_search(caller)
+            hold.web_search = False
+            return free_tier.SearchToolResult(
+                tool_result_text=(
+                    "Web search returned no usable results. Answer the user directly from your own "
+                    "knowledge without fabricating live sources."
+                ),
+                safe_query=clean_query,
+                used_search=False,
+            )
+
+        base_tokens = runtime.estimate_prompt_tokens(messages) + 96
+        avail_tokens = spec.max_context_tokens - base_tokens - min(max_tokens, MIN_COMPLETION_HEADROOM)
+        if avail_tokens < 120:
+            tool_text = (
+                "Web search results could not fit within the model's remaining context window. "
+                "Answer briefly from your own knowledge."
+            )
+            return free_tier.SearchToolResult(
+                tool_result_text=tool_text,
+                safe_query=clean_query,
+                used_search=True,
+                sources=(),
+                provider_label=search_resp.provider_label,
+                billed_units=search_resp.billed_units,
+            )
+
+        effective_context_chars = min(web_search.max_context_chars(), avail_tokens * 3)
+        formatted = web_search.format_untrusted_results_block(
+            search_resp.results, max_chars=effective_context_chars
+        )
+        return free_tier.SearchToolResult(
+            tool_result_text=formatted or "Web search returned no usable results. Answer from your own knowledge.",
+            safe_query=clean_query,
+            used_search=True,
+            sources=tuple(search_resp.public_sources),
+            provider_label=search_resp.provider_label,
+            billed_units=search_resp.billed_units,
+        )
+
+    def start_pass2(
+        call_id: str,
+        safe_query: str,
+        pass1_visible_text: str,
+        tool_result_text: str,
+        remaining_tokens: int,
+    ) -> Tuple[int, AsyncGenerator[UpstreamStreamEvent, None]]:
+        def _make_p2_messages(result_content: str) -> List[Dict[str, Any]]:
+            return [
+                *messages,
+                {
+                    "role": "assistant",
+                    "content": pass1_visible_text or None,
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": web_search.WEB_SEARCH_TOOL_NAME,
+                                "arguments": json.dumps({"query": safe_query}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": web_search.WEB_SEARCH_TOOL_NAME,
+                    "content": result_content,
+                },
+            ]
+
+        pass2_messages = _make_p2_messages(tool_result_text)
+        p2_prompt_tokens = runtime.estimate_prompt_tokens(pass2_messages)
+        p2_headroom = spec.max_context_tokens - p2_prompt_tokens
+        if p2_headroom < 1:
+            pass2_messages = _make_p2_messages(
+                "Web search results exceeded context headroom. Answer concisely from your own knowledge."
+            )
+            p2_prompt_tokens = runtime.estimate_prompt_tokens(pass2_messages)
+            p2_headroom = max(1, spec.max_context_tokens - p2_prompt_tokens)
+        p2_max_tokens = max(1, min(remaining_tokens, p2_headroom))
+        if runtime.mock_mode:
+            return p2_prompt_tokens, pretend_pass2(p2_prompt_tokens, p2_max_tokens)
+        # Omit `tools` on Pass 2 so the model can invoke `web_search` at most once per reply.
+        p2_payload = _build_upstream_payload(pass2_messages, p2_max_tokens, None, None)
+        return p2_prompt_tokens, ask_provider(p2_payload, is_pass2=True)
+
     class FreeResponse(StreamingResponse):
         async def __call__(self, scope, receive, send):
             FREE_REPLIES[stream_id] = reply
@@ -2267,8 +2467,9 @@ async def _free_reply(
                 reply.cancel_event.set()
                 reply.settle()
 
+    region_label = runtime.region if spec.is_bedrock else "direct"
     frames = reply.frames(
-        pretend() if runtime.mock_mode else ask_provider(),
+        pretend_pass1() if runtime.mock_mode else ask_provider(payload, is_pass2=False),
         {
             "protocol": MPP_PROTOCOL_NAME,
             "model_slot": runtime.model_slot,
@@ -2277,7 +2478,7 @@ async def _free_reply(
             "upstream_model_id": spec.upstream_model_id,
             "backend": spec.backend,
             "upstream_provider_id": spec.upstream_provider_id,
-            "bedrock_region": "direct",
+            "bedrock_region": region_label,
             "weights_root": runtime.require_catalog().weights_root,
             "verification_mode": MPP_VERIFICATION_MODE,
             "privacy_tier": MPP_PRIVACY_TIER,
@@ -2285,7 +2486,7 @@ async def _free_reply(
         },
         prompt_hash,
         lambda response_hash, pieces, usage: _compute_relay_trace_root(
-            region="direct",
+            region=region_label,
             bedrock_model_id=spec.bedrock_model_id,
             stream_id=stream_id,
             prompt_hash=prompt_hash,
@@ -2293,6 +2494,8 @@ async def _free_reply(
             turn_tokens=pieces,
             bedrock_usage=usage,
         ),
+        run_search=run_search_tool if offer_web_search else None,
+        start_pass2=start_pass2 if offer_web_search else None,
     )
     return FreeResponse(
         _with_keepalive(frames, _sse_keepalive_sec()),
@@ -2430,15 +2633,8 @@ async def mpp_stream(req: MppStreamRequest, request: Request):
             ),
         )
 
-    if req.web_search:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": "web_search_free_only",
-                "error_code": "web_search_free_only",
-                "detail": "Web search is currently only available on free replies.",
-            },
-        )
+    # Paid turns never inject server-side `web_search` tools so byte-bound receipts stay untouched;
+    # any legacy `web_search` request field is gracefully ignored.
 
     if free_tier.is_only():
         return JSONResponse(

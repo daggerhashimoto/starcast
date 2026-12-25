@@ -179,32 +179,6 @@
 .sc-more-actions {
   display: none;
 }
-.sc-quick-followups {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-.sc-quick-chip {
-  min-height: 32px;
-  padding: 0 12px;
-  border: 1px solid #dcfff21f;
-  border-radius: 9px;
-  background: #dcfff208;
-  color: #dbe5e2;
-  font-size: var(--t-2);
-  font-weight: 450;
-  line-height: 1.3;
-  letter-spacing: -0.012em;
-}
-@media (hover: hover) {
-  .sc-quick-chip:enabled:hover {
-    color: var(--mint);
-    border-color: #98f7d555;
-    background: #98f7d514;
-  }
-}
 @media (hover: hover) and (min-width: 901px) {
   article:not(.is-latest) .sc-reply-buttons {
     opacity: 0;
@@ -369,10 +343,6 @@
   .sc-think-toggle,
   .sc-app .sc-progress {
     min-height: 44px;
-  }
-  .sc-quick-chip {
-    min-height: 40px;
-    padding-inline: 14px;
   }
 }
 /* No room for a sentence beside the actions: the amount leads and the rest goes under it. */

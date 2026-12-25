@@ -1,4 +1,4 @@
-"""Pluggable web search engine for Starcast Tier B free replies (Option B: SearXNG + free API fallback).
+"""Pluggable model-driven web search engine for Starcast Tier B free replies (Option B: SearXNG + free API fallback).
 
 Provider chain (`STARCAST_WEB_SEARCH_PROVIDERS`, e.g. `searxng,tavily,exa` with optional `brave`):
   - SearXNG sidecar (`STARCAST_SEARXNG_URL`, default `http://127.0.0.1:8888`, `/search?format=json`)
@@ -7,8 +7,11 @@ Provider chain (`STARCAST_WEB_SEARCH_PROVIDERS`, e.g. `searxng,tavily,exa` with 
   - Brave Search API (`STARCAST_BRAVE_API_KEY`, optional, server-side only)
 
 Security & privacy invariants:
-  - Queries are derived ONLY from the latest user message (capped to 400 chars) — never
-    conversation history, system prompts, attached files, client IPs, or wallet keys.
+  - Free turns automatically expose the `web_search` tool (`tool_choice="auto"`, max 1 search per
+    reply) when enabled and quota remains; the model decides when fresh external facts are needed.
+  - Every model-generated query passes a server-side secret/PII & attached-file exfiltration guard
+    (blocking Stellar `S...` seeds, API keys, JWTs, emails, SSNs, cards, and verbatim attached file
+    excerpts, capped to 300 chars) before hitting any search provider.
   - Bounded in-memory query cache is keyed strictly by `sha256(normalized_query)` and stores
     only sanitized public search results (zero user IPs or chat history).
   - Every returned URL is validated (`http://` or `https://` only, no credentials, no loopback/
@@ -75,6 +78,7 @@ PROVIDER_KEY_ENVS: Dict[str, str] = {
 }
 
 MAX_SEARCH_QUERY_CHARS = 400
+MAX_MODEL_QUERY_CHARS = 300
 MAX_RESULT_URL_CHARS = 2048
 MAX_RESULT_TITLE_CHARS = 160
 MAX_RESULT_SNIPPET_CHARS = 1200
@@ -86,6 +90,107 @@ DEFAULT_CACHE_MAX_ENTRIES = 512
 DEFAULT_CIRCUIT_COOLDOWN_SEC = 300.0
 DEFAULT_EMPTY_CIRCUIT_COOLDOWN_SEC = 30.0
 MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
+
+WEB_SEARCH_TOOL_NAME = "web_search"
+WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": WEB_SEARCH_TOOL_NAME,
+        "description": (
+            "Search the public web for up-to-date facts, current events, recent software releases, "
+            "live documentation, or current prices. Call this ONLY when fresh external information "
+            "is needed — answer timeless, creative, coding, or everyday questions directly without "
+            "searching. Privacy rule: NEVER include user secrets, API keys, wallet seeds, emails, "
+            "personal details, or attached file contents in the query."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Concise public web search query (under 200 characters) containing only "
+                        "public factual keywords — never private user data or attached file text."
+                    ),
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+# Gemma 4 checkpoints hosted without a server-side Gemma-4 tool parser emit native tool calls
+# as plain text starting with `call:web_search{...}` (or `<|call|>call:web_search{...}`).
+INLINE_WEB_SEARCH_PREFIXES: Tuple[str, ...] = (
+    "call:web_search{",
+    "<|call|>call:web_search{",
+)
+_INLINE_CALL_RE = re.compile(
+    r"^\s*(?:<\|call\|>\s*)?call:web_search\{(.*)\}\s*(?:<call\|>|<\|call\|>)?\s*$",
+    re.DOTALL,
+)
+_INLINE_QUERY_KV_RE = re.compile(
+    r'^\s*(?:"query"|\'query\'|query)\s*:\s*(.*)$',
+    re.DOTALL,
+)
+
+# Server-side exfiltration & secret/PII patterns blocked in model-generated queries.
+_QUERY_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("stellar_secret", re.compile(r"\bS[A-Z2-7]{55}\b")),
+    (
+        "api_key",
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            r"sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{12,}|"
+            r"sk-[A-Za-z0-9_-]{12,}|"
+            r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|"
+            r"whsec_[A-Za-z0-9+/]{12,}|"
+            r"AIza[0-9A-Za-z_-]{20,}|"
+            r"ya29\.[A-Za-z0-9._-]{16,}|"
+            r"GOCSPX-[A-Za-z0-9_-]{16,}|"
+            r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+            r"SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}|"
+            r"npm_[A-Za-z0-9]{20,}|"
+            r"hf_[A-Za-z0-9]{20,}|"
+            r"glpat-[A-Za-z0-9_-]{16,}|"
+            r"ghp_[A-Za-z0-9_]{12,}|"
+            r"github_pat_[A-Za-z0-9_]{16,}|"
+            r"gh[ousr]_[A-Za-z0-9]{16,}|"
+            r"xai-[A-Za-z0-9_-]{10,}|"
+            r"rc_[A-Za-z0-9]{16,}|"
+            r"tvly-[A-Za-z0-9_-]{8,}|"
+            r"BSA[A-Za-z0-9_-]{12,}|"
+            r"(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+            r")"
+        ),
+    ),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{8,}")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("pem_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("email_pii", re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("ssn_pii", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    (
+        "attached_file_marker",
+        re.compile(r"(?i)(?:---\s*(?:attached\s+)?file:|<attached_file\b|\[attached file:)"),
+    ),
+)
+_CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){14,15}\d\b")
+_SERVER_SECRET_ENV_VARS: Tuple[str, ...] = (
+    "FEATHERLESS_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "STARCAST_CUSTOM_OPENAI_API_KEY",
+    "STARCAST_TAVILY_API_KEY",
+    "STARCAST_EXA_API_KEY",
+    "STARCAST_BRAVE_API_KEY",
+    "STARCAST_WEB_SEARCH_API_KEY",
+)
+_MOCK_SEARCH_CUE_RE = re.compile(
+    r"(?i)\b(?:latest|today|current(?:ly)?|right now|news|weather|price|release|version|search)\b"
+)
 
 _SEARCH_TIMEOUT = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
 
@@ -477,6 +582,7 @@ def public_info() -> Dict[str, Any]:
     enabled = bool(providers)
     return {
         "enabled": enabled,
+        "mode": "tool" if enabled else "off",
         "provider_name": provider_display_name(providers) if enabled else "",
         "privacy_url": provider_privacy_url(providers) if enabled else "",
         "max_results": max_results(),
@@ -537,6 +643,243 @@ def extract_search_query(messages: Sequence[Dict[str, Any]]) -> str:
         return ""
     without_files = _strip_attached_files(latest_user)
     return sanitize_untrusted_text(without_files, max_chars=MAX_SEARCH_QUERY_CHARS, single_line=True)
+
+
+def _passes_luhn(digits: str) -> bool:
+    total = 0
+    double = False
+    for ch in reversed(digits):
+        d = ord(ch) - 48
+        if d < 0 or d > 9:
+            return False
+        if double:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+        double = not double
+    return total % 10 == 0
+
+
+def _extract_attached_file_bodies(messages: Optional[Sequence[Dict[str, Any]]]) -> Tuple[List[str], str]:
+    """Return `(attached_bodies, plain_user_text)` from `messages` for exfiltration detection."""
+    if not messages:
+        return [], ""
+    bodies: List[str] = []
+    plain_parts: List[str] = []
+    for msg in messages:
+        if str(msg.get("role") or "").strip().lower() != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = " ".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        elif isinstance(content, str):
+            text = content
+        else:
+            continue
+        norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        plain = _strip_attached_files(norm)
+        if plain.strip():
+            plain_parts.append(re.sub(r"\s+", " ", plain).strip().lower())
+        for pattern in (_ATTACHED_DASH_CLOSED_RE, _ATTACHED_DASH_OPEN_RE, _ATTACHED_XML_OR_BRACKET_RE):
+            for match in pattern.finditer(norm):
+                raw_block = match.group(0)
+                # Strip the first/last delimiter lines to inspect file body text.
+                lines = [ln.strip() for ln in raw_block.splitlines()]
+                if len(lines) >= 2 and lines[0].startswith("---"):
+                    lines = lines[1:]
+                if lines and lines[-1].lower().startswith("--- end"):
+                    lines = lines[:-1]
+                body_norm = re.sub(r"\s+", " ", " ".join(lines)).strip().lower()
+                if len(body_norm) >= 40:
+                    bodies.append(body_norm)
+    return bodies, " ".join(plain_parts)
+
+
+def sanitize_model_search_query(
+    raw_query: Any,
+    *,
+    messages: Optional[Sequence[Dict[str, Any]]] = None,
+    max_chars: int = MAX_MODEL_QUERY_CHARS,
+) -> Tuple[str, Optional[str]]:
+    """Validate and sanitize a model-generated `web_search(query)` argument before calling search.
+
+    Returns `(clean_query, None)` when safe, or `("", block_reason)` when empty or rejected
+    by the secret/PII/attached-file exfiltration guard.
+    """
+    if not isinstance(raw_query, str):
+        return "", "empty_query"
+    # Scan full raw text (and unescaped JSON-like whitespace) before truncation so secrets at the tail are caught.
+    raw_unescaped = re.sub(r"\\(?:[nrt\"\\])", " ", raw_query)
+    for text_variant in (raw_query, raw_unescaped):
+        for reason, pattern in _QUERY_SECRET_PATTERNS:
+            if pattern.search(text_variant):
+                return "", reason
+        for m in _CARD_CANDIDATE_RE.finditer(text_variant):
+            digits = re.sub(r"\D", "", m.group(0))
+            if (len(digits) == 16 or (len(digits) == 15 and digits[:2] in ("34", "37"))) and _passes_luhn(digits):
+                return "", "payment_card"
+        for env_name in _SERVER_SECRET_ENV_VARS:
+            env_val = os.environ.get(env_name, "").strip()
+            if env_val and len(env_val) >= 6 and env_val in text_variant:
+                return "", "server_secret"
+
+    cap = max(64, min(int(max_chars), MAX_SEARCH_QUERY_CHARS))
+    clean = sanitize_untrusted_text(raw_query, max_chars=cap, single_line=True)
+    if not clean:
+        return "", "empty_query"
+
+    # Re-run secret patterns after control-char/bidi stripping (prevents invisible char splitting).
+    for reason, pattern in _QUERY_SECRET_PATTERNS:
+        if pattern.search(clean):
+            return "", reason
+
+    # Block verbatim excerpts (>= 40 chars) copied from attached files that were not typed by the user.
+    attached_bodies, plain_user_text = _extract_attached_file_bodies(messages)
+    if attached_bodies:
+        q_norm = re.sub(r"\s+", " ", clean).strip().lower()
+        if len(q_norm) >= 40:
+            for body in attached_bodies:
+                # Slide 40-char windows across query words to catch verbatim file copy without false positives.
+                for idx in range(0, len(q_norm) - 39, 8):
+                    window = q_norm[idx : idx + 40]
+                    if window in body and window not in plain_user_text:
+                        return "", "attached_file_exfiltration"
+                if q_norm in body and q_norm not in plain_user_text:
+                    return "", "attached_file_exfiltration"
+
+    return clean, None
+
+
+def classify_inline_tool_prefix(buffer: str) -> str:
+    """Classify Pass 1 prefix text for Gemma-4 inline tool syntax (`call:web_search{...}`).
+
+    Returns:
+      - `"matched"`: buffer definitely starts an inline `call:web_search{...}` call
+      - `"pending"`: buffer could still become `call:web_search{...}` with more characters
+      - `"none"`: buffer is normal assistant prose (flush immediately with zero overhead)
+    """
+    stripped = buffer.lstrip()
+    if not stripped:
+        return "none" if len(buffer) > 16 else "pending"
+    for prefix in INLINE_WEB_SEARCH_PREFIXES:
+        if stripped.startswith(prefix):
+            return "matched"
+    for prefix in INLINE_WEB_SEARCH_PREFIXES:
+        if prefix.startswith(stripped):
+            return "pending"
+    return "none"
+
+
+def parse_inline_web_search_call(text: str) -> Optional[str]:
+    """Extract the `query` argument from a Gemma-4 inline `call:web_search{...}` string.
+
+    Returns the extracted query string (possibly empty), or `None` if `text` is not a valid call.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    stripped = text.strip()
+    if stripped.startswith("<|call|>"):
+        stripped = stripped[len("<|call|>") :].lstrip()
+    if not stripped.startswith("call:web_search{"):
+        return None
+    start = stripped.find("{")
+    # Find the matching closing brace of the first `call:web_search{...}` call.
+    depth = 0
+    end = -1
+    in_quote: Optional[str] = None
+    escaped = False
+    for idx in range(start, len(stripped)):
+        ch = stripped[idx]
+        if escaped:
+            escaped = False
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = idx
+                break
+    if end == -1:
+        end = stripped.rfind("}")
+    if end <= start:
+        return None
+
+    inner = stripped[start + 1 : end].strip()
+    if not inner:
+        return ""
+    # 1. Valid JSON object body (`{"query": "..."}`).
+    try:
+        parsed_obj = json.loads("{" + inner + "}")
+        if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("query"), str):
+            return parsed_obj["query"]
+    except json.JSONDecodeError:
+        pass
+    # 2. Gemma-4 unquoted key/value syntax (`query:latest Soroban SDK` or `query:<|"|>...<|"|>`).
+    m = _INLINE_QUERY_KV_RE.match(inner)
+    if not m:
+        return None
+    val = m.group(1).strip()
+    if val.startswith('<|"|>') and val.endswith('<|"|>') and len(val) >= 10:
+        return val[5:-5]
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        if val[0] == '"':
+            try:
+                decoded = json.loads(val)
+                if isinstance(decoded, str):
+                    return decoded
+            except json.JSONDecodeError:
+                pass
+        return val[1:-1]
+    return val
+
+
+def parse_tool_call_query(raw_arguments: Any) -> str:
+    """Extract `query` string from OpenAI/Bedrock `web_search` tool call arguments."""
+    if isinstance(raw_arguments, dict):
+        q = raw_arguments.get("query")
+        return q if isinstance(q, str) else ""
+    if not isinstance(raw_arguments, str):
+        return ""
+    stripped = raw_arguments.strip()
+    if not stripped:
+        return ""
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            q = parsed.get("query")
+            return q if isinstance(q, str) else ""
+        if isinstance(parsed, str):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # Fallback for partially-formatted JSON/Gemma args.
+    inner = stripped.strip("{}").strip()
+    m = _INLINE_QUERY_KV_RE.match(inner)
+    if m:
+        return m.group(1).strip().strip('"\'')
+    return ""
+
+
+def should_mock_web_search(messages: Sequence[Dict[str, Any]], *, legacy_flag: bool = False) -> bool:
+    """Deterministic mock-mode decision for whether the simulated model calls `web_search`."""
+    if legacy_flag:
+        return True
+    query = extract_search_query(messages)
+    return bool(query and _MOCK_SEARCH_CUE_RE.search(query))
 
 
 def normalize_query_cache_key(query: str) -> str:

@@ -84,10 +84,15 @@ test("a guest gets free replies without a review, a deposit or a signature", asy
   server.state.thinking = "Let me think.";
   await page.getByText("2 free replies left today. No card needed.").waitFor();
   assert.equal(await page.locator(".sc-deposit").count(), 0);
+  assert.equal(await page.locator(".sc-search-toggle").count(), 0);
 
   await ask(page, "Hello there");
   await received(page);
   assert.equal(await dialog(page).count(), 0);
+  assert.equal(await page.locator(".sc-quick-followups").count(), 0);
+  for (const label of ["Shorter", "Simpler", "Example"]) {
+    assert.equal(await page.getByRole("button", { name: label, exact: true }).count(), 0);
+  }
   await bar(page).getByText("1 free reply left today").waitFor();
   await page.locator(".sc-receipt").getByText("This reply was free").waitFor();
   const [first] = sent();

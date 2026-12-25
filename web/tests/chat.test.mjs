@@ -3295,73 +3295,32 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
   }
 });
 
-test("quick buttons Shorter, Simpler, Example appear only under the latest completed free reply and hide when free replies run out", async (t) => {
-  // Never shown on paid chats.
+test("Shorter, Simpler, and Example quick follow-up buttons are removed from replies", async (t) => {
   const paidPage = await visit(t, 1280, 800);
   await send(paidPage, "Paid message");
   await received(paidPage);
-  assert.equal(await paidPage.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+  assert.equal(await paidPage.locator(".sc-quick-followups").count(), 0);
+  for (const label of ["Shorter", "Simpler", "Example"]) {
+    assert.equal(await paidPage.getByRole("button", { name: label, exact: true }).count(), 0);
+  }
 
-  // Shown on free replies on both desktop and phone, consuming 1 free reply each and hiding at 0 left.
-  const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 390, 844);
-  const msg = page.getByRole("textbox", { name: /^Message / });
-  server.state.reply = "Detailed first answer. ".repeat(10);
-  server.state.delay = 12;
-  await msg.fill("Explain photosynthesis");
-  await msg.press("Enter");
-  await page.locator(".sc-prose").waitFor();
-  // Hidden while still streaming.
-  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
-  await received(page);
-
-  const turn1 = page.locator('article[aria-label="Turn 1"]');
-  const group1 = turn1.getByRole("group", { name: "Quick follow-ups" });
-  await group1.waitFor();
-  assert.deepEqual(await group1.getByRole("button").allTextContents(), [
-    "Shorter",
-    "Simpler",
-    "Example",
-  ]);
-  await fits(page);
-
-  // Clicking "Shorter" sends a normal free message without wiping an unsent draft.
-  server.state.delay = 0;
-  server.state.reply = "Plants turn sunlight into sugar.";
-  await msg.fill("Keep my draft");
-  await button(group1, "Shorter").click();
-  await received(page, 2);
-  assert.equal(server.state.freeStreams.length, 2);
-  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Make that shorter.");
-  assert.equal(await msg.inputValue(), "Keep my draft");
-  // Quick buttons moved to Turn 2 only (never left under Turn 1).
-  assert.equal(await turn1.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
-  const turn2 = page.locator('article[aria-label="Turn 2"]');
-  const group2 = turn2.getByRole("group", { name: "Quick follow-ups" });
-  await group2.waitFor();
-  await turn2.locator(".sc-user").getByText("Make that shorter.", { exact: true }).waitFor();
-
-  // Clicking "Example" uses the final (3rd) free reply -> buttons hide when 0 free replies remain.
-  server.state.reply = "For example, an oak leaf in summer.";
-  await button(group2, "Example").click();
-  await received(page, 3);
-  assert.equal(server.state.freeStreams.length, 3);
-  assert.equal(server.state.freeStreams[2].messages.at(-1).content, "Give me a concrete example.");
-  assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
-  await page.getByText("You’ve used today’s free replies", { exact: true }).waitFor();
-  await fits(page);
-
-  // Verify "Simpler" sends its normal message too.
-  const pageSimpler = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), 1280, 800);
-  const msg2 = pageSimpler.getByRole("textbox", { name: /^Message / });
-  server.state.reply = "Complex explanation.";
-  await msg2.fill("How do engines work?");
-  await msg2.press("Enter");
-  await received(pageSimpler);
-  server.state.reply = "Fuel burns and pushes a piston.";
-  await button(pageSimpler.getByRole("group", { name: "Quick follow-ups" }), "Simpler").click();
-  await received(pageSimpler, 2);
-  assert.equal(server.state.freeStreams[1].messages.at(-1).content, "Explain that more simply.");
-  await fits(pageSimpler);
+  for (const [width, height] of [
+    [1280, 800],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 3 }), width, height);
+    const msg = page.getByRole("textbox", { name: /^Message / });
+    server.state.reply = "Photosynthesis converts sunlight into chemical energy.";
+    await msg.fill("Explain photosynthesis");
+    await msg.press("Enter");
+    await received(page);
+    assert.equal(await page.locator(".sc-quick-followups").count(), 0);
+    assert.equal(await page.getByRole("group", { name: "Quick follow-ups" }).count(), 0);
+    for (const label of ["Shorter", "Simpler", "Example"]) {
+      assert.equal(await page.getByRole("button", { name: label, exact: true }).count(), 0);
+    }
+    await fits(page);
+  }
 });
 
 test("starter prompts use everyday topics without Poseidon2 or INT8 and place Soroban and payment channels last", async (t) => {
@@ -3807,10 +3766,11 @@ test("lazy-loads KaTeX only when math is present, renders block and inline math 
   await fits(page);
 });
 
-test("free chat web search toggle defaults off, discloses provider, filters unsafe URLs, resets after send, and fits desktop & phone", async (t) => {
-  // Hidden on paid/Tier A chats.
+test("model-driven web search has no composer button, shows live Searching status and safe numbered sources, discloses in Privacy, and persists across reload", async (t) => {
+  // No manual Search button on paid/Tier A chats.
   const paidPage = await visit(t);
   assert.equal(await paidPage.locator(".sc-search-toggle").count(), 0);
+  assert.equal(await paidPage.locator(".sc-composer").getByRole("button", { name: "Search", exact: true }).count(), 0);
 
   const openFreeWithSearch = (width, height) =>
     visitUrl(
@@ -3844,71 +3804,47 @@ test("free chat web search toggle defaults off, discloses provider, filters unsa
 
   const page = await openFreeWithSearch(1280, 800);
   const msgBox = page.getByRole("textbox", { name: /^Message / });
-  const toggle = page.locator(".sc-search-toggle");
-  await toggle.waitFor();
 
-  // Off by default; disclosure is hidden until toggled on.
-  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+  // No manual Search button, disclosure banner, or fallback wall in the composer.
+  assert.equal(await page.locator(".sc-search-toggle").count(), 0);
+  assert.equal(await page.locator(".sc-composer").getByRole("button", { name: "Search", exact: true }).count(), 0);
   assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
+  assert.equal(await page.locator(".sc-search-fallback").count(), 0);
 
-  // Toggle ON -> shows honest provider disclosure + privacy link.
-  await toggle.click();
-  assert.equal(await toggle.getAttribute("aria-pressed"), "true");
-  const disclosure = page.locator(".sc-search-disclosure");
-  await disclosure.waitFor();
-  await disclosure
-    .getByText(/Web search is on for this message — your question will be sent to SearXNG \+ Tavily\./)
+  // "Who can read this?" on Home honestly discloses automatic web search without cluttering the composer.
+  await button(page, "Who can read this?").click();
+  const privacyPane = page.getByRole("region", { name: "Privacy" });
+  await privacyPane
+    .getByText(/When a free model needs current facts, it may send a short search query to SearXNG \+ Tavily\./)
     .waitFor();
-  const privacyLink = disclosure.getByRole("link", { name: "Privacy policy" });
-  assert.equal(await privacyLink.getAttribute("href"), "https://www.tavily.com/privacy");
-  assert.equal(await privacyLink.getAttribute("target"), "_blank");
-  assert.equal(await privacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
+  const homePrivacyLink = privacyPane.getByRole("link", { name: "Privacy policy" });
+  assert.equal(await homePrivacyLink.getAttribute("href"), "https://www.tavily.com/privacy");
+  assert.equal(await homePrivacyLink.getAttribute("target"), "_blank");
+  assert.equal(await homePrivacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
+  await button(privacyPane, "Back to chat").click();
 
-  // Verify Home composer + disclosure + terms stay on a single row & clear every Orbit orb/label on desktop & phone.
-  async function checkHomeClearOfOrbit(width, height) {
-    await page.setViewportSize({ width, height });
-    await fits(page);
-    const collisions = await page.evaluate(() => {
-      const overlaps = (a, b) =>
-        a.width > 0 &&
-        a.height > 0 &&
-        b.width > 0 &&
-        b.height > 0 &&
-        a.left < b.right &&
-        a.right > b.left &&
-        a.top < b.bottom &&
-        a.bottom > b.top;
-      const composerParts = [
-        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button"),
-      ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
-      const orbitParts = [
-        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
-      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
-      const hits = [];
-      for (const c of composerParts) {
-        for (const o of orbitParts) {
-          if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
-        }
-      }
-      // On desktop, model trigger and Search toggle stay on the same row.
-      const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
-      const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
-      const wrapped =
-        window.innerWidth >= 901 &&
-        modelBox &&
-        searchBox &&
-        Math.abs(modelBox.top - searchBox.top) > 6;
-      return { hits, wrapped: Boolean(wrapped) };
-    });
-    assert.deepEqual(collisions.hits, [], `Orbit overlap at ${width}x${height}`);
-    assert.equal(collisions.wrapped, false, `Search toggle wrapped onto 2nd row at ${width}x${height}`);
-  }
-  await checkHomeClearOfOrbit(1280, 800);
-  await checkHomeClearOfOrbit(1024, 768);
-  await checkHomeClearOfOrbit(390, 844);
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // 1. Plain reply (model answers directly without calling web_search): zero sources, zero web_search flag sent.
+  server.state.webSearchTrigger = false;
+  server.state.reply = "Soft rain falls gently.";
+  await msgBox.fill("Write a haiku about rain");
+  await msgBox.press("Enter");
+  await received(page);
+  assert.equal(server.state.freeStreams[0].web_search, undefined);
+  assert.equal(await page.locator("ol.sc-sources").count(), 0);
 
-  // Configure mixed safe + unsafe sources + raw snippet to verify strict sanitization & zero external images.
+  // In-chat "Privacy and data" sheet also discloses automatic web search cleanly.
+  await button(page, "Privacy and data").click();
+  await dialog(page)
+    .getByText(/When a free model needs current facts, it may query SearXNG \+ Tavily automatically without sending attached files or chat history\./)
+    .waitFor();
+  const sheetPrivacyLink = dialog(page).getByRole("link", { name: "Privacy policy" });
+  assert.equal(await sheetPrivacyLink.getAttribute("href"), "https://www.tavily.com/privacy");
+  assert.equal(await sheetPrivacyLink.getAttribute("rel"), "noopener noreferrer nofollow");
+  await button(dialog(page), "Got it").click();
+
+  // 2. Model-triggered search reply: streams `event: status` ("Searching the web…") -> safe numbered sources -> reply.
+  server.state.webSearchTrigger = (p) =>
+    /Protocol 30|latest/i.test(p.messages.at(-1)?.content ?? "");
   server.state.webSearchDelay = 250;
   server.state.reply = "Stellar Protocol 30 adds native payment channel improvements [1].";
   server.state.webSearchSources = [
@@ -3948,16 +3884,12 @@ test("free chat web search toggle defaults off, discloses provider, filters unsa
   await msgBox.fill("What is new in Stellar Protocol 30?");
   await msgBox.press("Enter");
 
-  // Shows "Searching the web…" before token 1 arrives.
+  // Live SSE `event: status` (`stage: "searching"`) displays "Searching the web…" before tokens start.
   await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
-  await received(page);
+  await received(page, 2);
 
-  // Toggle automatically resets OFF after sending, and request carried web_search: true.
-  assert.equal(server.state.freeStreams[0].web_search, true);
-  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
-  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
-
-  // Only the 2 safe https:// sources render as numbered clickable links with zero images/favicons.
+  // Client never sent a manual `web_search` flag; only the 2 safe https:// sources render with zero images/favicons.
+  assert.equal(server.state.freeStreams[1].web_search, undefined);
   const sourceLinks = page.locator("ol.sc-sources a");
   assert.equal(await sourceLinks.count(), 2);
   assert.equal(await page.locator("ol.sc-sources img").count(), 0);
@@ -3967,24 +3899,21 @@ test("free chat web search toggle defaults off, discloses provider, filters unsa
   );
   assert.equal(await sourceLinks.nth(0).getAttribute("target"), "_blank");
   assert.equal(await sourceLinks.nth(0).getAttribute("rel"), "noopener noreferrer nofollow");
-  assert.match((await sourceLinks.nth(0).textContent()) ?? "", /\[1\].*Stellar Protocol 30 Docs.*developers\.stellar\.org/);
+  assert.match(
+    (await sourceLinks.nth(0).textContent()) ?? "",
+    /\[1\].*Stellar Protocol 30 Docs.*developers\.stellar\.org/,
+  );
   assert.equal(await sourceLinks.nth(1).getAttribute("href"), "https://example.org/soroban-spec");
-  assert.match((await sourceLinks.nth(1).textContent()) ?? "", /\[5\].*Soroban Specification.*example\.org/);
+  assert.match(
+    (await sourceLinks.nth(1).textContent()) ?? "",
+    /\[5\].*Soroban Specification.*example\.org/,
+  );
 
   // Receipt shows web search provider and source count.
-  await page.locator(".sc-receipt").first().click();
+  await page.locator(".sc-receipt").nth(1).click();
   await dialog(page).getByText("Technical details").click();
   await dialog(page).getByText("SearXNG + Tavily · 2 sources").waitFor();
   await button(dialog(page), "Close panel").click();
-
-  // Follow-up without toggling Search omits web_search.
-  server.state.webSearchDelay = 0;
-  server.state.reply = "Plain follow-up answer.";
-  await msgBox.fill("Plain follow-up");
-  await msgBox.press("Enter");
-  await received(page, 2);
-  assert.equal(server.state.freeStreams[1].web_search, undefined);
-  assert.equal(await page.locator("ol.sc-sources").count(), 1);
 
   // Reloading preserves sanitized source links and never stores raw snippets.
   await page.reload();
@@ -3995,15 +3924,11 @@ test("free chat web search toggle defaults off, discloses provider, filters unsa
   assert.ok(!(await page.locator("body").innerText()).includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
 
   await fits(page);
-
-  // Phone layout check (390x844): toggle on + disclosure + numbered sources fit cleanly.
   await page.setViewportSize({ width: 390, height: 844 });
-  await toggle.click();
-  await disclosure.waitFor();
   await fits(page);
 });
 
-test("web search quota exhaustion or outage preserves draft and falls back cleanly with Send without search", async (t) => {
+test("model-driven web search outage or quota exhaustion falls back cleanly to a normal answer without an error wall", async (t) => {
   const page = await visitUrl(t, async () => {
     server.state.freeTier = {
       enabled: true,
@@ -4029,58 +3954,40 @@ test("web search quota exhaustion or outage preserves draft and falls back clean
   });
 
   const msgBox = page.getByRole("textbox", { name: /^Message / });
-  const toggle = page.locator(".sc-search-toggle");
-  await toggle.waitFor();
+  assert.equal(await page.locator(".sc-search-toggle").count(), 0);
 
-  // 1. Mid-flight search outage (503 web_search_unavailable) -> draft preserved, 0 turns used, 1-click fallback works.
+  // 1. Mid-flight search outage -> model still answers gracefully, zero error wall, zero sources.
+  server.state.webSearchTrigger = true;
   server.state.webSearchError = "web_search_unavailable";
-  await toggle.click();
-  await msgBox.fill("Check graceful outage fallback");
+  server.state.reply = "Answering from knowledge while web search is unavailable.";
+  await msgBox.fill("What is the latest release?");
   await msgBox.press("Enter");
-
-  const fallback = page.locator(".sc-search-fallback");
-  await fallback.waitFor();
-  await fallback.getByText("Web search is temporarily unavailable").waitFor();
-  assert.equal(await msgBox.inputValue(), "Check graceful outage fallback");
-  assert.equal(await toggle.getAttribute("aria-pressed"), "false");
-  assert.equal(server.state.freeStreams.length, 0);
-
-  await button(fallback, "Send without search").click();
   await received(page);
-  assert.equal(server.state.freeStreams.length, 1);
-  assert.equal(server.state.freeStreams[0].web_search, undefined);
-  await page.locator(".sc-channel-key").getByText("3 free replies left today").waitFor();
+  assert.equal(await page.locator(".sc-search-fallback").count(), 0);
+  assert.equal(await page.locator(".sc-error").count(), 0);
+  assert.equal(await page.locator("ol.sc-sources").count(), 0);
+  await page.locator(".sc-prose").getByText("Answering from knowledge while web search is unavailable.").waitFor();
 
-  // 2. Mid-flight search quota exhausted (429 free_search_quota_exceeded) -> draft preserved, 1-click fallback works.
-  server.state.webSearchError = "free_search_quota_exceeded";
-  await toggle.click();
-  await msgBox.fill("Check quota fallback");
+  // 2. Search succeeds once (uses the 1 daily search) -> shows sources.
+  server.state.reply = "Grounded answer from live search [1].";
+  await msgBox.fill("Check live status");
   await msgBox.press("Enter");
-  await fallback.getByText("Free web search is out of quota for now").waitFor();
-  assert.equal(await msgBox.inputValue(), "Check quota fallback");
-  assert.equal(server.state.freeStreams.length, 1);
-
-  await button(fallback, "Send without search").click();
   await received(page, 2);
-  assert.equal(server.state.freeStreams.length, 2);
-  assert.equal(server.state.freeStreams[1].web_search, undefined);
+  assert.equal(await page.locator("ol.sc-sources a").count(), 1);
 
-  // 3. Exhaust the 1 daily search cleanly -> Search toggle disables, while normal non-search chat keeps working!
-  await toggle.click();
-  await msgBox.fill("Use my one daily search");
+  // 3. Daily search quota now 0 -> next reply still completes cleanly with zero error wall!
+  server.state.reply = "Normal answer after search quota reached zero.";
+  await msgBox.fill("Another live question");
   await msgBox.press("Enter");
   await received(page, 3);
-  assert.equal(server.state.freeStreams[2].web_search, true);
-  assert.equal(await toggle.isDisabled(), true);
-
-  await msgBox.fill("Normal chat still works");
-  await msgBox.press("Enter");
-  await received(page, 4);
-  assert.equal(server.state.freeStreams[3].web_search, undefined);
+  assert.equal(await page.locator(".sc-search-fallback").count(), 0);
+  assert.equal(await page.locator(".sc-error").count(), 0);
+  assert.equal(await page.locator("ol.sc-sources").count(), 1);
+  await page.locator(".sc-prose").last().getByText("Normal answer after search quota reached zero.").waitFor();
   await fits(page);
 });
 
-test("all 3 updates together: Home clears Orbit with recent chats + attachment + Search, and Reply stacks top-scroll, KaTeX math, sources, follow-ups, and keep-chats", async (t) => {
+test("all updates together: clean Home clears Orbit with recent chats + attachment (no Search button), and grounded Reply stacks top-scroll, KaTeX math, sources, keep-chats (no Shorter/Simpler/Example)", async (t) => {
   const openCombinedFreeRelay = () => async () => {
     await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
     server.state.webSearch = {
@@ -4100,39 +4007,12 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
 
   const msgBox = page.getByRole("textbox", { name: /^Message / });
   const trigger = page.locator(".sc-model-trigger");
-  const toggle = page.locator(".sc-search-toggle");
   await trigger.locator(".sc-model-name").getByText("Gemma 4 31B", { exact: true }).waitFor();
   assert.equal(await trigger.getByText("Relay", { exact: true }).count(), 0);
-  await toggle.waitFor();
+  assert.equal(await page.locator(".sc-search-toggle").count(), 0);
+  assert.equal(await page.locator(".sc-search-disclosure").count(), 0);
 
-  // Fresh Home with Search ON + starter prompts visible clears Orbit at desktop & phone.
-  await toggle.click();
-  await page.locator(".sc-search-disclosure").waitFor();
-  for (const [width, height] of [
-    [1280, 800],
-    [1024, 768],
-    [390, 844],
-  ]) {
-    await page.setViewportSize({ width, height });
-    await fits(page);
-    const hits = await page.evaluate(() => {
-      const overlaps = (a, b) =>
-        a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
-        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
-      const content = [
-        ...document.querySelectorAll(".sc-search-disclosure, .sc-glass, .sc-terms, .sc-starters"),
-      ].map((el) => ({ cls: el.className, rect: el.getBoundingClientRect() }));
-      const orbit = [
-        ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
-      ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
-      return content.flatMap((c) => orbit.filter((o) => overlaps(c.rect, o.rect)).map((o) => `${c.cls} vs ${o.text}`));
-    });
-    assert.deepEqual(hits, [], `Fresh Home + Search ON overlap at ${width}x${height}: ${hits.join("; ")}`);
-  }
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await toggle.click();
-
-  // Turn 1: attach a Markdown file + toggle Search ON -> verify disclosure mentions attached files aren't sent.
+  // Turn 1: attach a Markdown file and send a prompt that triggers autonomous model web_search.
   const fileInput = page.locator('input[type="file"][aria-label="Attach files input"]');
   await fileInput.setInputFiles({
     name: "budget.md",
@@ -4140,13 +4020,9 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
     buffer: Buffer.from("Quarter budget\n--- End of section ---\nLine item $5.\n"),
   });
   await page.locator(".sc-attachment-chip").getByText("budget.md", { exact: true }).waitFor();
-  await toggle.click();
-  await page
-    .locator(".sc-search-disclosure")
-    .getByText(/type a question to search SearXNG \+ Tavily \(attached files aren’t sent to search\)\./)
-    .waitFor();
 
-  // Send a long reply combining KaTeX block+inline math, plain prices ($5, $10-$20), numbered sources, and enough paragraphs to overflow.
+  server.state.webSearchTrigger = (p) => /live sources/i.test(p.messages.at(-1)?.content ?? "");
+  server.state.webSearchDelay = 80;
   server.state.reply = [
     "Here is the quadratic formula:",
     "",
@@ -4174,14 +4050,10 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
   server.state.delay = 2;
 
   await msgBox.fill("Check my budget math with live sources");
-  await page
-    .locator(".sc-search-disclosure")
-    .getByText(/your question will be sent to SearXNG \+ Tavily\. Attached files aren’t sent to search\./)
-    .waitFor();
   await msgBox.press("Enter");
+  await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
   await received(page);
 
-  // Verify Reply view combines ALL 3 updates cleanly:
   // 1. Top-anchored scroll (no auto-scroll while overflowing) & Jump to latest visible.
   const scrollState = await page.evaluate(() => {
     const el = document.querySelector(".sc-thread");
@@ -4214,40 +4086,29 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
     `Unexpected external request: ${requests.join(", ")}`,
   );
 
-  // 4. Numbered safe sources + Shorter/Simpler/Example quick follow-ups + Keep chats all stacked cleanly.
+  // 4. Numbered safe sources + Keep chats stacked cleanly, and ZERO Shorter/Simpler/Example buttons.
   await page.getByRole("button", { name: "Jump to latest" }).click();
   assert.equal(await page.locator("ol.sc-sources a").count(), 1);
   assert.equal(await page.locator("ol.sc-sources img").count(), 0);
-  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).waitFor();
-  await page.locator(".sc-quick-followups").getByRole("button", { name: "Simpler", exact: true }).waitFor();
-  await page.locator(".sc-quick-followups").getByRole("button", { name: "Example", exact: true }).waitFor();
+  assert.equal(await page.locator(".sc-quick-followups").count(), 0);
+  for (const label of ["Shorter", "Simpler", "Example"]) {
+    assert.equal(await page.getByRole("button", { name: label, exact: true }).count(), 0);
+  }
   const keepBanner = page.locator(".sc-keep-chats");
   await keepBanner.waitFor();
   await fits(page);
 
-  // Phone layout check on Reply view with all elements stacked!
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
   await page.setViewportSize({ width: 1280, height: 800 });
-
-  // Quick follow-up ("Shorter") preserves unsent draft + attachment chip in the composer.
-  await fileInput.setInputFiles({
-    name: "keep-draft.txt",
-    mimeType: "text/plain",
-    buffer: Buffer.from("Keep this unsent attachment.\n"),
-  });
-  await msgBox.fill("Unsent note");
-  server.state.reply = "Short version: $x = 2$ for $5.";
-  server.state.delay = 0;
-  await page.locator(".sc-quick-followups").getByRole("button", { name: "Shorter", exact: true }).click();
-  await received(page, 2);
-  assert.equal(await msgBox.inputValue(), "Unsent note");
-  await page.locator(".sc-attachment-chip").getByText("keep-draft.txt", { exact: true }).waitFor();
 
   // Enable Keep chats and create 2 more chats so Home shows 3 recent chats.
   await keepBanner.getByRole("button", { name: "Keep", exact: true }).click();
   await keepBanner.waitFor({ state: "hidden" });
 
+  server.state.delay = 0;
+  server.state.webSearchTrigger = false;
+  server.state.reply = "Short plain answer.";
   for (const q of ["Second saved chat", "Third saved chat"]) {
     await button(page, "Start new chat").click();
     await page.locator(".sc-home").waitFor();
@@ -4257,17 +4118,18 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
     await received(page);
   }
 
-  // Return to Home: now 3 recent chats are visible.
+  // Return to Home: 3 recent chats visible, zero overlap with Orbit across desktop & phone.
   await button(page, "Start new chat").click();
   await page.locator(".sc-home").waitFor();
   await page.locator(".sc-recent-chats").waitFor();
   assert.equal(await page.locator(".sc-recent-item").count(), 3);
+  assert.equal(await page.locator(".sc-search-toggle").count(), 0);
 
   async function assertHomeClearOfOrbit(stateLabel, viewports) {
     for (const [width, height] of viewports) {
       await page.setViewportSize({ width, height });
       await fits(page);
-      const check = await page.evaluate(() => {
+      const hits = await page.evaluate(() => {
         const overlaps = (a, b) =>
           a.width > 0 &&
           a.height > 0 &&
@@ -4279,33 +4141,25 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
           a.bottom > b.top;
         const content = [
           ...document.querySelectorAll(
-            ".sc-search-disclosure, .sc-glass, .sc-terms, .sc-terms button, .sc-starters, .sc-recent-chats, .sc-recent-item",
+            ".sc-glass, .sc-terms, .sc-terms button, .sc-starters, .sc-recent-chats, .sc-recent-item",
           ),
         ].map((el) => ({ cls: el.className || el.tagName, rect: el.getBoundingClientRect() }));
         const orbit = [
           ...document.querySelectorAll(".sc-orbit .sc-orb, .sc-orbit .sc-orbit-label"),
         ].map((el) => ({ text: (el.textContent || "").trim(), rect: el.getBoundingClientRect() }));
-        const hits = [];
+        const found = [];
         for (const c of content) {
           for (const o of orbit) {
-            if (overlaps(c.rect, o.rect)) hits.push(`${c.cls} vs ${o.text}`);
+            if (overlaps(c.rect, o.rect)) found.push(`${c.cls} vs ${o.text}`);
           }
         }
-        const modelBox = document.querySelector(".sc-model-trigger")?.getBoundingClientRect();
-        const searchBox = document.querySelector(".sc-search-toggle")?.getBoundingClientRect();
-        const wrapped =
-          window.innerWidth >= 901 &&
-          modelBox &&
-          searchBox &&
-          Math.abs(modelBox.top - searchBox.top) > 6;
-        return { hits, wrapped: Boolean(wrapped) };
+        return found;
       });
       assert.deepEqual(
-        check.hits,
+        hits,
         [],
-        `Home overlap (${stateLabel}) with Orbit at ${width}x${height}: ${check.hits.join("; ")}`,
+        `Home overlap (${stateLabel}) with Orbit at ${width}x${height}: ${hits.join("; ")}`,
       );
-      assert.equal(check.wrapped, false, `Search toggle wrapped (${stateLabel}) at ${width}x${height}`);
     }
   }
 
@@ -4324,24 +4178,8 @@ test("all 3 updates together: Home clears Orbit with recent chats + attachment +
   await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
   await assertHomeClearOfOrbit("recent chats + attachment", allViewports);
 
-  await page.locator(".sc-search-toggle").click();
-  await page.locator(".sc-search-disclosure").waitFor();
-  await assertHomeClearOfOrbit("recent chats + attachment + Search ON", allViewports);
-
-  // Search outage with an attached file preserves the attachment and offers 1-click "Send without search".
-  await page.setViewportSize({ width: 1280, height: 800 });
-  server.state.webSearchError = "web_search_unavailable";
-  await page.getByRole("textbox", { name: /^Message / }).fill("Analyze attached notes");
-  await page.getByRole("textbox", { name: /^Message / }).press("Enter");
-  const fallback = page.locator(".sc-search-fallback");
-  await fallback.waitFor();
-  await page.locator(".sc-attachment-chip").getByText("home-notes.md", { exact: true }).waitFor();
-  await button(fallback, "Send without search").click();
-  await received(page);
-  await page.locator(".sc-user-attachment-name").getByText("home-notes.md", { exact: true }).waitFor();
-
   // Reloading preserves the saved chat's attached file chip and sanitized sources without raw snippets.
-  await button(page, "Start new chat").click();
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.reload();
   await button(page, "Open chats").click();
   await dialog(page).getByRole("button", { name: /Check my budget math with live sources/ }).click();

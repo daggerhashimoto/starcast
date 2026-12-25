@@ -135,12 +135,9 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
   // The notice below says that it didn't finish.
   if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
   if (streaming) {
+    if (turn.searching) return <Waiting>Searching the web…</Waiting>;
     if (turn.thinking) return null;
-    return (
-      <Waiting>
-        {turn.webSearch && !turn.sources?.length ? "Searching the web…" : "Waiting for the first word…"}
-      </Waiting>
-    );
+    return <Waiting>Waiting for the first word…</Waiting>;
   }
   return (
     <p className="sc-no-text">
@@ -189,12 +186,6 @@ const ENDED = {
   stopped: "Reply stopped. Its final cost is on its way.",
   lost: "The reply broke off. Its final cost is on its way.",
 };
-
-const QUICK_FOLLOWUPS = [
-  { label: "Shorter", prompt: "Make that shorter." },
-  { label: "Simpler", prompt: "Explain that more simply." },
-  { label: "Example", prompt: "Give me a concrete example." },
-] as const;
 
 function Conversation({
   chat,
@@ -350,12 +341,6 @@ function Conversation({
             // A provider answers no one who owes it, so another tab has paid for this reply.
             const settledElsewhere = trusted && !!turn.open && !unpaid;
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
-            const showQuickFollowups =
-              i === turns.length - 1 &&
-              !chat.pendingPrompt &&
-              !streaming &&
-              chat.canQuickFollowup &&
-              Boolean(turn.free && turn.receipt && turn.answer.trim());
             const showKeepChats = askKeepChats && i === firstCompletedFree;
             return (
               <article
@@ -448,23 +433,6 @@ function Conversation({
                         </div>
                       )}
                     </div>
-                    {showQuickFollowups && (
-                      <div className="sc-quick-followups" role="group" aria-label="Quick follow-ups">
-                        {QUICK_FOLLOWUPS.map(({ label, prompt }) => (
-                          <button
-                            key={label}
-                            type="button"
-                            className="sc-quick-chip"
-                            onClick={() => {
-                              nav.clearMatch();
-                              chat.sendPrompt(prompt);
-                            }}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                    )}
                     {showKeepChats && (
                       <div
                         className="sc-keep-chats"

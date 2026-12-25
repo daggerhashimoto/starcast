@@ -83,6 +83,25 @@ export function ChatPanels(props: PanelProps) {
             Starcast checks drafts for common secrets and omits detected sensitive text from saved
             chats. This check can miss sensitive data.
           </p>
+          {chat.webSearchInfo?.enabled && (
+            <p>
+              When a free model needs current facts, it may query {chat.webSearchInfo.providerName}{" "}
+              automatically without sending attached files or chat history.
+              {chat.webSearchInfo.privacyUrl && (
+                <>
+                  {" "}
+                  <a
+                    className="sc-mint"
+                    href={chat.webSearchInfo.privacyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer nofollow"
+                  >
+                    Privacy policy
+                  </a>
+                </>
+              )}
+            </p>
+          )}
           <HistoryPreference chat={chat} />
           <Notice>
             {chat.storage.unavailable

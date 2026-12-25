@@ -245,7 +245,6 @@ export async function streamFreeTurn({
   proof,
   maxTokens,
   effort,
-  webSearch,
   messages,
   signal,
   update,
@@ -259,7 +258,6 @@ export async function streamFreeTurn({
   proof: Partial<FreeProof>;
   maxTokens: number;
   effort?: ReasoningEffort;
-  webSearch?: boolean;
   messages: MppChatMessage[];
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
@@ -275,7 +273,6 @@ export async function streamFreeTurn({
     modelSlot,
     modelLabel,
     free: mode,
-    ...(webSearch ? { webSearch: true } : {}),
   };
   let outage = "";
   const { receipt } = await streamMppInference({
@@ -285,7 +282,6 @@ export async function streamFreeTurn({
     maxNewTokens: maxTokens,
     reasoningEffort: effort === "auto" ? undefined : effort,
     free: proof,
-    webSearch,
     signal,
     onMeta(meta) {
       if (
@@ -302,12 +298,18 @@ export async function streamFreeTurn({
       onQuota(meta.free_quota);
       update({ ...turn });
     },
+    onStatus(frame) {
+      if (turn.streamId && frame.stream_id && frame.stream_id !== turn.streamId) return;
+      turn.searching = frame.stage === "searching";
+      update({ ...turn });
+    },
     onSources(frame) {
       if (turn.streamId && frame.stream_id && frame.stream_id !== turn.streamId) return;
       const safe = sanitizeWebSearchSources(frame.sources);
       if (safe.length) turn.sources = safe;
       if (typeof frame.provider === "string" && frame.provider.trim())
         turn.searchProvider = frame.provider.trim().slice(0, 80);
+      turn.searching = false;
       update({ ...turn });
     },
     onToken(frame) {
@@ -319,6 +321,7 @@ export async function streamFreeTurn({
         frame.cumulative_amount_stroops !== 0
       )
         throw new Error("The relay miscounted this free reply, so it was cut short.");
+      turn.searching = false;
       text.push(frame.token_text, frame.in_think, frame.elapsed_ms);
       turn.tokens++;
       turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
@@ -360,6 +363,7 @@ export async function streamFreeTurn({
   const { thinking, thinkingMs, answer } = text.finalize(receipt);
   update({
     ...turn,
+    searching: undefined,
     receipt,
     answer,
     thinking: thinking || undefined,

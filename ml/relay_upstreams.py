@@ -1150,6 +1150,7 @@ def translate_openai_to_anthropic_messages(
         else:
             anth_messages.append({"role": role, "content": list(blocks)})
 
+    include_tools = bool(tools) and tool_choice != "none" and spec.supports_tools
     for idx, raw in enumerate(messages):
         role = str(raw.get("role") or "user").strip().lower()
         text = _content_to_plain_text(raw.get("content"))
@@ -1161,20 +1162,24 @@ def translate_openai_to_anthropic_messages(
 
         if role == "tool":
             call_id = str(raw.get("tool_call_id") or "").strip()
-            if not call_id:
-                raise UpstreamTranslationError(
-                    f"Message {idx} with role='tool' is missing required 'tool_call_id'."
+            if include_tools:
+                if not call_id:
+                    raise UpstreamTranslationError(
+                        f"Message {idx} with role='tool' is missing required 'tool_call_id'."
+                    )
+                _append_turn(
+                    "user",
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": call_id,
+                            "content": text or "",
+                        }
+                    ],
                 )
-            _append_turn(
-                "user",
-                [
-                    {
-                        "type": "tool_result",
-                        "tool_use_id": call_id,
-                        "content": text or "",
-                    }
-                ],
-            )
+            else:
+                name_label = str(raw.get("name") or call_id or "tool")
+                _append_turn("user", [{"type": "text", "text": f"[Tool result {name_label}]: {text or '(empty)'}"}])
             continue
 
         if role == "assistant":
@@ -1189,14 +1194,19 @@ def translate_openai_to_anthropic_messages(
                     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
                     tc_name = str(fn.get("name") or "").strip() or "tool"
                     tc_id = str(tc.get("id") or "").strip() or f"toolu_{idx}_{tc_idx}"
-                    blocks.append(
-                        {
-                            "type": "tool_use",
-                            "id": tc_id,
-                            "name": tc_name,
-                            "input": _parse_tool_arguments_object(fn.get("arguments")),
-                        }
-                    )
+                    tc_input = _parse_tool_arguments_object(fn.get("arguments"))
+                    if include_tools:
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc_id,
+                                "name": tc_name,
+                                "input": tc_input,
+                            }
+                        )
+                    else:
+                        args_str = json.dumps(tc_input, separators=(",", ":"), ensure_ascii=False)
+                        blocks.append({"type": "text", "text": f"[Tool call {tc_name}({tc_id}): {args_str}]"})
             if not blocks:
                 blocks.append({"type": "text", "text": " "})
             _append_turn("assistant", blocks)

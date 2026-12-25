@@ -214,6 +214,7 @@ export interface MppRelayModelInfo {
 
 export interface WebSearchInfo {
   enabled: boolean;
+  mode?: "tool" | "off";
   provider_name: string;
   privacy_url?: string;
   max_results?: number;
@@ -389,6 +390,12 @@ export interface MppStreamMetaEvent extends VaultFrameFields {
   free_quota?: unknown;
   web_search?: boolean;
   search_provider?: string;
+}
+
+export interface MppStreamStatusEvent {
+  stream_id?: string;
+  stage: string;
+  detail?: string;
 }
 
 export interface MppStreamSourcesEvent {

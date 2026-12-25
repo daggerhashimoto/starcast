@@ -127,8 +127,8 @@ export interface ChatTurn {
   modelLabel?: string;
   /** The relay paid for this reply and counted it for a guest or a wallet key. It costs nothing. */
   free?: FreeMode;
-  /** Opt-in web search was used for this reply. */
-  webSearch?: boolean;
+  /** Transient live status while the model is running a server-side `web_search` tool call. */
+  searching?: boolean;
   /** Sanitized numbered sources returned by the relay (never raw snippets). */
   sources?: WebSearchSource[];
   searchProvider?: string;

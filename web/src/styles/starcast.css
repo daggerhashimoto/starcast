@@ -250,6 +250,10 @@ body:has(.sc-sheet:modal) {
 .sc-success {
   color: var(--mint);
 }
+a.sc-mint {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .sc-loading {
   display: grid;
   place-items: center;

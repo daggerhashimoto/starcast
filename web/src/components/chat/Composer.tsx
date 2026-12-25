@@ -520,87 +520,6 @@ export function Composer({
           )
         )}
         {free && <FreeLimit chat={chat} nav={nav} free={free} />}
-        {free && chat.current.searchError && !chat.busy && (
-          <div className="sc-recovery sc-search-fallback" role="status">
-            <strong>
-              <Icon name="search" size={16} />
-              {chat.current.searchError.code === "free_search_quota_exceeded"
-                ? "Free web search is out of quota for now"
-                : "Web search is temporarily unavailable"}
-            </strong>
-            <p>
-              {chat.hasUserInput
-                ? "Your message wasn’t sent and no free reply was used. You can send it without search."
-                : "No free reply was used. Turn off Search to ask normally."}
-            </p>
-            <div className="sc-row">
-              {chat.hasUserInput && !free.blocked && (
-                <button
-                  type="button"
-                  className="sc-text-action"
-                  disabled={chat.busy}
-                  onClick={() => {
-                    chat.setWebSearch(false);
-                    chat.clearSearchError();
-                    if (chat.guarded) {
-                      setDialog("sensitive");
-                      return;
-                    }
-                    if (needsReview) setDialog("review");
-                    else {
-                      nav.clearMatch();
-                      editor.clearUndo();
-                      onFirstSend?.();
-                      chat.sendWithoutSearch();
-                    }
-                  }}
-                >
-                  <Icon name="send" size={15} />
-                  Send without search
-                </button>
-              )}
-              <button
-                type="button"
-                className="sc-text-action"
-                onClick={chat.clearSearchError}
-              >
-                Dismiss
-              </button>
-            </div>
-          </div>
-        )}
-        {free && chat.webSearchInfo?.enabled && chat.webSearch && !free.blocked && (
-          <div className="sc-search-disclosure" role="status">
-            <Icon name="search" size={15} />
-            <p>
-              {visibleAttachments.length > 0 && !draft.trim() ? (
-                <>
-                  Web search is on for this message — type a question to search{" "}
-                  <strong>{chat.webSearchInfo.providerName}</strong> (attached files aren’t sent to
-                  search).
-                </>
-              ) : (
-                <>
-                  Web search is on for this message — your question will be sent to{" "}
-                  <strong>{chat.webSearchInfo.providerName}</strong>.
-                  {visibleAttachments.length > 0 && " Attached files aren’t sent to search."}
-                </>
-              )}
-              {chat.webSearchInfo.privacyUrl && (
-                <>
-                  {" "}
-                  <a
-                    href={chat.webSearchInfo.privacyUrl}
-                    target="_blank"
-                    rel="noopener noreferrer nofollow"
-                  >
-                    Privacy policy
-                  </a>
-                </>
-              )}
-            </p>
-          </div>
-        )}
         {chat.freeInstead && !chat.freeInstead.blocked && !chat.busy && (
           <button className="sc-flag" onClick={() => chat.payInstead(false)}>
             <Icon name="credits" size={16} />
@@ -743,25 +662,6 @@ export function Composer({
                 </button>
               )}
               {chat.supportsEffort && <EffortDropdown chat={chat} />}
-              {free && chat.webSearchInfo?.enabled && (
-                <button
-                  type="button"
-                  className={`sc-search-toggle${chat.webSearch ? " is-active" : ""}`}
-                  aria-pressed={chat.webSearch}
-                  disabled={chat.busy || chat.searchExhausted}
-                  title={
-                    chat.searchExhausted
-                      ? "Today’s free web searches are used up — normal chat still works"
-                      : chat.webSearch
-                        ? "Web search is on for this message"
-                        : "Search the web for this message (off by default)"
-                  }
-                  onClick={() => chat.setWebSearch(!chat.webSearch)}
-                >
-                  <Icon name="search" size={15} />
-                  <span>Search</span>
-                </button>
-              )}
             </div>
             <div className="sc-tool-icons">
               <input

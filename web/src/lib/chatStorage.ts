@@ -84,7 +84,7 @@ type SavedChannel = Omit<ChatChannel, "key" | "buyer" | "provider"> & {
 };
 type Snapshot = Omit<
   Conversation,
-  "channel" | "quote" | "error" | "recovery" | "contextExceeded" | "searchError"
+  "channel" | "quote" | "error" | "recovery" | "contextExceeded"
 > & {
   channel: SavedChannel | null;
 };
@@ -335,6 +335,7 @@ function snapshot(chat: Conversation): Snapshot {
       answer: clean(t.answer),
       ...(t.thinking ? { thinking: clean(t.thinking) } : {}),
       isThinking: false,
+      searching: undefined,
       sources: safeSources.length ? safeSources : undefined,
       receipt: t.receipt && withoutText(t.receipt),
       // Without the text that arrived, a later receipt is checked on its numbers alone.

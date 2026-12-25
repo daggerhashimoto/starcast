@@ -126,6 +126,30 @@ function Privacy({ chat }: { chat: ChatController }) {
             Payment records are public. The text of your conversation stays off the public ledger.
           </p>
         </li>
+        {chat.webSearchInfo?.enabled && (
+          <li>
+            <Icon name="search" size={22} />
+            <strong>Web search</strong>
+            <p>
+              When a free model needs current facts, it may send a short search query to{" "}
+              {chat.webSearchInfo.providerName}. Attached files and chat history aren’t sent to
+              search.
+              {chat.webSearchInfo.privacyUrl && (
+                <>
+                  {" "}
+                  <a
+                    className="sc-mint"
+                    href={chat.webSearchInfo.privacyUrl}
+                    target="_blank"
+                    rel="noopener noreferrer nofollow"
+                  >
+                    Privacy policy
+                  </a>
+                </>
+              )}
+            </p>
+          </li>
+        )}
       </ul>
     </>
   );

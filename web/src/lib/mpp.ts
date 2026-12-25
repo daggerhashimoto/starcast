@@ -20,6 +20,7 @@ import type {
   MppStreamMetaEvent,
   MppStreamReceiptEvent,
   MppStreamSourcesEvent,
+  MppStreamStatusEvent,
   MppStreamTokenEvent,
   MppVoucherAckEvent,
   UsageRates,
@@ -934,6 +935,7 @@ interface StreamRequest {
   idleTimeoutMs?: number;
   signal?: AbortSignal;
   onMeta?: (meta: MppStreamMetaEvent) => void;
+  onStatus?: (status: MppStreamStatusEvent) => void;
   onSources?: (sources: MppStreamSourcesEvent) => void;
   onToken?: (token: MppStreamTokenEvent) => void;
   onVoucherAck?: (ack: MppVoucherAckEvent) => void;
@@ -944,7 +946,6 @@ interface StreamRequest {
 /** Asks for a reply that the relay pays for. It names no payment, and a wallet only by its proof. */
 interface FreeStream extends StreamRequest {
   free: Partial<FreeProof>;
-  webSearch?: boolean;
 }
 
 interface PaidStream extends StreamRequest {
@@ -1133,7 +1134,6 @@ export async function streamMppInference(
           ? {
               free_tier: true,
               ...params.free,
-              ...(params.webSearch ? { web_search: true } : {}),
             }
           : paymentTerms(params)),
       }),
@@ -1239,6 +1239,8 @@ export async function streamMppInference(
       const meta = payload as MppStreamMetaEvent;
       finalMeta = meta;
       params.onMeta?.(meta);
+    } else if (parsed.event === "status") {
+      params.onStatus?.(payload as MppStreamStatusEvent);
     } else if (parsed.event === "sources") {
       params.onSources?.(payload as MppStreamSourcesEvent);
     } else if (parsed.event === "token") {

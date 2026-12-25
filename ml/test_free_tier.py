@@ -576,10 +576,17 @@ def test_quota_snapshot_exposes_search_sublimits() -> None:
     ) as client:
         info = client.get("/api/mpp/info").json()
         assert info["web_search"]["enabled"] is True
+        assert info["web_search"]["mode"] == "tool"
         quota = client.post("/api/mpp/free/quota", json={"model": GLM}).json()
         assert quota["search_turns_limit"] == 4
         assert quota["search_turns_remaining"] == 4
         assert quota["wallet_search_turns_limit"] == 15
+
+        # Direct non-search reply spends 0 search quota even when search is enabled.
+        direct = events(ask(client, GLM, prompt="Write a haiku about rain"))
+        assert "status" not in [n for n, _ in direct]
+        assert "sources" not in [n for n, _ in direct]
+        assert frame(direct, "receipt")["free_quota"]["search_turns_remaining"] == 4
 
 
 def main() -> None:

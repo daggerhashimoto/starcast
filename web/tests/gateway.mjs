@@ -272,9 +272,11 @@ export async function launchTestServer() {
       owing: new Map(),
       // What a relay with free replies says about them. A model takes part with its own limits.
       freeTier: null,
-      // Opt-in web search config for free replies on the `/bedrock` relay fixture.
+      // Automatic model-driven web search config for free replies on the `/bedrock` relay fixture.
       webSearch: null,
       webSearchUsed: new Map(),
+      // Boolean or `(reqBody) => boolean`: whether the mock model calls `web_search` on this turn.
+      webSearchTrigger: false,
       webSearchSources: [
         {
           index: 1,
@@ -479,6 +481,7 @@ export async function launchTestServer() {
           ? {
               web_search: {
                 enabled: !!state.webSearch.enabled,
+                mode: state.webSearch.enabled ? "tool" : "off",
                 provider_name: state.webSearch.provider_name ?? "",
                 privacy_url: state.webSearch.privacy_url ?? "",
                 max_results: state.webSearch.max_results ?? 5,
@@ -632,13 +635,6 @@ export async function launchTestServer() {
     const effectiveChallengePrice = relaySpec ? relaySpec.price_per_token_stroops : challengePrice;
     if (p.free_tier && isRelay && p.channel_id === undefined && !p.vault_lease)
       return freeReply(p, res, json, relaySpec, effectiveModel);
-    if (p.web_search) {
-      const code = "web_search_free_only";
-      return json(
-        { error: code, error_code: code, detail: "Web search is currently only available on free replies." },
-        400,
-      );
-    }
     if (isRelay && state.freeTier?.only) {
       const code = "free_replies_only";
       const detail = "This relay only gives free replies and takes no payment. Start a new chat to use them.";
@@ -1043,36 +1039,11 @@ export async function launchTestServer() {
         "You have used today's free replies for this model.",
         { free_quota: quota(), ...(state.freeTier.only ? {} : offer) },
       );
-    const useSearch = p.web_search === true;
-    if (useSearch) {
-      if (!state.webSearch?.enabled)
-        return refuse(503, "web_search_unavailable", "Web search is not enabled on this relay.", {
-          free_quota: quota(),
-        });
-      if (state.webSearchError) {
-        const code = state.webSearchError;
-        state.webSearchError = undefined;
-        const status = code === "free_search_quota_exceeded" ? 429 : 503;
-        return refuse(
-          status,
-          code,
-          code === "free_search_quota_exceeded"
-            ? "Free web search is out of quota for now."
-            : "Web search is temporarily unavailable.",
-          { free_quota: quota() },
-        );
-      }
-      if (!quota().search_turns_remaining)
-        return refuse(
-          429,
-          "free_search_quota_exceeded",
-          "Free web search is out of quota for today.",
-          { free_quota: quota() },
-        );
-      if (state.webSearchDelay) await delay(state.webSearchDelay);
-      if (res.destroyed) return;
-      state.webSearchUsed.set(caller.key, (state.webSearchUsed.get(caller.key) ?? 0) + 1);
-    }
+    const modelTriggeredSearch =
+      !!state.webSearch?.enabled &&
+      (typeof state.webSearchTrigger === "function"
+        ? Boolean(state.webSearchTrigger(p))
+        : Boolean(state.webSearchTrigger));
     const used = `${model.id} ${caller.key}`;
     state.freeUsed.set(used, (state.freeUsed.get(used) ?? 0) + 1);
     state.freeStreams.push(p);
@@ -1090,7 +1061,6 @@ export async function launchTestServer() {
     const emit = (event, data) =>
       res.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
     const max_new_tokens = Math.min(p.max_new_tokens, model[`${caller.mode}_max_tokens`]);
-    const searchProvider = useSearch ? (state.webSearch.provider_name ?? "SearXNG") : undefined;
     emit("meta", {
       ...turn,
       price_per_token_stroops: 0,
@@ -1100,15 +1070,7 @@ export async function launchTestServer() {
       max_new_tokens,
       simulate_fraud: false,
       free_quota: quota(),
-      ...(useSearch ? { web_search: true, search_provider: searchProvider } : {}),
     });
-    if (useSearch) {
-      emit("sources", {
-        stream_id,
-        provider: searchProvider,
-        sources: state.webSearchSources,
-      });
-    }
     if (state.freeOutage) {
       const error = state.freeOutage;
       state.freeOutage = undefined;
@@ -1116,6 +1078,26 @@ export async function launchTestServer() {
       state.freeUsed.set(used, state.freeUsed.get(used) - 1);
       emit("error", { stream_id, error, detail: "The upstream provider failed.", free_quota: quota() });
       return res.end();
+    }
+    let didSearch = false;
+    let searchProvider;
+    if (modelTriggeredSearch) {
+      emit("status", { stream_id, stage: "searching" });
+      if (state.webSearchDelay) await delay(state.webSearchDelay);
+      if (res.destroyed) return;
+      const searchErr = state.webSearchError;
+      state.webSearchError = undefined;
+      // On search outage or exhausted daily search quota, fall back gracefully without failing the reply.
+      if (!searchErr && quota().search_turns_remaining > 0) {
+        state.webSearchUsed.set(caller.key, (state.webSearchUsed.get(caller.key) ?? 0) + 1);
+        didSearch = true;
+        searchProvider = state.webSearch.provider_name ?? "SearXNG";
+        emit("sources", {
+          stream_id,
+          provider: searchProvider,
+          sources: state.webSearchSources,
+        });
+      }
     }
     let turn_tokens = 0;
     const text = { true: "", false: "" };
@@ -1171,7 +1153,7 @@ export async function launchTestServer() {
       think_text: text.true.trim(),
       answer_text: text.false.trim(),
       free_quota: quota(),
-      ...(useSearch ? { sources: state.webSearchSources, search_provider: searchProvider } : {}),
+      ...(didSearch ? { sources: state.webSearchSources, search_provider: searchProvider } : {}),
     });
     res.end();
   }
