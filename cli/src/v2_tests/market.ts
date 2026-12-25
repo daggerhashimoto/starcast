@@ -71,6 +71,8 @@ export interface Script {
   tamper?: (delta: DeltaEvent) => DeltaEvent;
   /** Changes the bill before it is signed. */
   bill?: (receipt: ResponseReceipt) => ResponseReceipt;
+  /** Changes the signed bill on the wire, as someone between seller and buyer could. */
+  forge?: (receipt: SignedReceipt) => SignedReceipt;
   /** Waits before the first delta. */
   hold?: Promise<void>;
   /** Waits before each delta. */
@@ -393,7 +395,7 @@ export class MockSeller {
     const receipt = this.#bill(request, body, auth, channel, hasher, script, finish);
     await send({ type: "usage", ...receipt.usage } as { type: string });
     await send({ type: "done", finish_reason: finish } as { type: string });
-    await send({ type: "receipt", receipt } as { type: string });
+    await send({ type: "receipt", receipt: script.forge?.(receipt) ?? receipt } as { type: string });
     res.end();
   }
 

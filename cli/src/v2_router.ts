@@ -12,6 +12,7 @@ import {
   InsufficientFundsError,
   ReceiptError,
   errorText,
+  hashHex,
   newRequestId,
   readAmount,
 } from "./v2_channel.js";
@@ -600,7 +601,7 @@ export class V2Router {
         const events = await connection.infer({ ...call, ...(signal ? { signal } : {}) });
         channel.markOpened();
         running = true;
-        return this.#follow(channel, connection, canonical.request_id, events);
+        return this.#follow(channel, connection, canonical.request_id, hashHex(call.body), events);
       } catch (err) {
         if (!(err instanceof SellerResponseError)) throw err;
         // After a 5xx or a dropped connection, the turn may have run and may still be billed.
@@ -668,6 +669,7 @@ export class V2Router {
     channel: BuyerChannel,
     connection: SellerConnection,
     requestId: string,
+    requestHash: string,
     events: AsyncGenerator<StreamEvent>,
   ): AsyncGenerator<ReplyEvent> {
     const hasher = new ResponseHasher();
@@ -697,6 +699,7 @@ export class V2Router {
             if (!done || receipt.request_id !== requestId) {
               throw new ReceiptError("The receipt does not belong to this reply");
             }
+            channel.checkReply(receipt, requestHash, hasher.digestHex());
             channel.acceptReceipt(receipt);
             this.channels.pay(channel, connection);
             if (receipt.finish_reason === "error" || receipt.finish_reason === "cancelled") {

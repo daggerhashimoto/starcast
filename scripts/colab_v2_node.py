@@ -16,10 +16,11 @@ Drives the `colab` CLI (`google-colab-cli`):
 The seller's key comes from `STARCAST_NODE_SECRET`, `STARCAST_NODE_SECRET_FILE`, or `secrets_v2.json`
 beside `--deployment-file`. There is no flag for it, because command lines are visible to other
 processes. It is never printed or put in code sent to Colab. On the VM it is a mode-0600 file in a
-mode-0700 directory, and it is removed when the launch fails.
+mode-0700 directory, and it is removed when the launch fails, unless channels are left to settle.
 
 `--stop` lets the node settle its channels before the VM goes away. Vouchers that were not settled
-are lost with the VM's disk, so prefer it to `colab stop`.
+are lost with the VM's disk, so prefer it to `colab stop`. While any channel is left, it keeps the VM
+and the key: launch the node again so that it can settle, then run `--stop` once more.
 """
 from __future__ import annotations
 
@@ -86,7 +87,7 @@ class LaunchError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 REMOTE_COMMON = r'''
-import hashlib, importlib, importlib.util, json, os, shutil, signal, subprocess, sys, tarfile, time, urllib.request
+import hashlib, importlib, importlib.util, json, os, re, shutil, signal, subprocess, sys, tarfile, time, urllib.request
 
 def in_run_dir(name):
     return os.path.join(CFG["run_dir"], name)
@@ -306,9 +307,24 @@ open(in_run_dir("stopping"), "w").close()  # tells a supervisor to leave the nod
 if alive("node"):
     print("[stop] Waiting for the node to settle its channels...", flush=True)
 clean = stop("node", CFG["node_grace_sec"])
+print(tail("node", 10), flush=True)
+
+def refuse(error):
+    raise error  # a folder that cannot be read may hold channels
+
+# The node deletes a channel's file once it is settled. Whatever is left, however the node ended,
+# holds vouchers that only this disk has and only this key can cash.
+data_dir = CFG["node_config"]["data_dir"]
+left = [
+    name
+    for _, _, names in (os.walk(data_dir, onerror=refuse) if os.path.exists(data_dir) else ())
+    for name in names
+    if re.fullmatch(r"[0-9a-f]{64}\.json", name)
+]
+if left:
+    raise RuntimeError(f"{len(left)} channel(s) are not settled yet. The seller key and the VM are kept")
 if os.path.exists(CFG["secret_path"]):
     os.remove(CFG["secret_path"])
-print(tail("node", 10), flush=True)
 if not clean:
     raise RuntimeError("The node did not finish in time and was killed; some channels may not be settled")
 print("[stop] The node is stopped and the seller's key is removed", flush=True)
@@ -619,7 +635,8 @@ def stage_secret(colab: str, session: str, secret: str, settings: Dict[str, Any]
 
 
 def stop_node(colab: str, session: str, settings: Dict[str, Any]) -> bool:
-    """Let the node settle and end, and remove the seller's key from the VM."""
+    """Let the node settle and end, and remove the seller's key from the VM. False, with the key
+    kept, if channels are left."""
     free_kernel(colab, session)
     return run_remote(colab, session, REMOTE_STOP, settings, timeout=NODE_GRACE_SEC + 60) == 0
 
@@ -770,8 +787,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
         return 0
     if not stop_node(colab, args.session, remote_settings(args)):
         raise LaunchError(
-            "Could not confirm that the node settled its channels, so the VM is STILL RUNNING. Run --stop again, or "
-            f"`colab stop -s {shlex.quote(args.session)}` to end it anyway; vouchers that were not settled are then lost"
+            "Could not confirm that the node settled its channels, so the VM is STILL RUNNING. A node that has ended "
+            "cannot settle, so start it again first, with the same seller key, contracts and directory as before: "
+            f"{own_command(args, '--no-supervise')} ... It loads the channels that are left. Then run --stop again. "
+            f"`colab stop -s {shlex.quote(args.session)}` ends the VM anyway; vouchers that were not settled are then lost"
         )
     code = gateway._run([colab, "stop", "-s", args.session], check=False).returncode
     gateway._run([colab, "usage"], check=False)
@@ -855,6 +874,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     os.environ.pop("COLAB_CLI_PUBLIC_API", None)  # `colab exec` loses its connection with it
+    if args.stop or args.status:
+        os.environ.pop("STARCAST_NODE_SECRET", None)  # not needed here, and `colab` would inherit it
     try:
         if args.stop:
             return cmd_stop(args)

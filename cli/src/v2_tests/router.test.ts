@@ -6,7 +6,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, test } from "node:test";
 import { BuyerChannels, FileChannelStore, MemoryChannelStore } from "../v2_channel.js";
-import type { CanonicalInferRequest, SellerCandidate } from "../v2_protocol.js";
+import {
+  type CanonicalInferRequest,
+  type SellerCandidate,
+  type SignedReceipt,
+  signReceipt,
+} from "../v2_protocol.js";
 import {
   CircuitBreaker,
   type RouteRequest,
@@ -14,7 +19,7 @@ import {
   RouteError,
   rankCandidates,
 } from "../v2_router.js";
-import { Ed25519Signer, ZERO_USAGE } from "../v2_wire.js";
+import { Ed25519Signer, ZERO_USAGE, nanodollarsToStroopsCeil } from "../v2_wire.js";
 import { Market, type MockSeller, PRICING, type SellerOptions, say, sleep, until } from "./market.js";
 
 const REQUEST: RouteRequest = {
@@ -381,6 +386,120 @@ for (const [name, script, message] of [
     await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
   });
 }
+
+/** A channel with two turns that ran together and broke off, so both bills are still open. */
+async function openUnpaidPair() {
+  const market = await open();
+  const [seller] = market.sellers;
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => (release = resolve));
+  seller.script = () => ({ deltas: say("a", "b"), dropAfter: 1, hold });
+  const router = market.router();
+  const replies = [1, 2].map(() => router.infer(REQUEST).then(read));
+  await until(() => seller.requests.length === 2, "both turns run");
+  release();
+  for (const { status } of await Promise.allSettled(replies)) assert.equal(status, "rejected");
+  const [{ receipts }] = seller.channels.values();
+  const [channel] = router.channels.all;
+  assert.equal(receipts.length, 2);
+  assert.equal(channel.state.turns.length, 2);
+  /** Has the seller answer the next request with these bills, and the ones after it as usual. */
+  const listOnce = (listed: SignedReceipt[]) => {
+    let asked = false;
+    seller.script = () => {
+      if (asked) return { deltas: say("ok") };
+      asked = true;
+      return { refuse: { status: 402, code: "voucher_required", details: { receipts: listed } } };
+    };
+  };
+  return { market, seller, router, channel, receipts, listOnce };
+}
+
+test("a seller that numbers one turn twice, highest first, is not paid for it at all", async () => {
+  const { market, seller, router, channel, receipts, listOnce } = await openUnpaidPair();
+  const [first, second] = receipts;
+  // The same turn once more, with a running total that would fit after the real one.
+  const total = BigInt(second.turn_nusd) * 3n;
+  const again = signReceipt(seller.signer, {
+    ...second,
+    seq: "3",
+    cumulative_nusd: total.toString(),
+    cumulative_amount_stroops: nanodollarsToStroopsCeil(total).toString(),
+  });
+  listOnce([again, second, first]);
+  await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
+  assert.equal(channel.state.voucher, null);
+  assert.equal(channel.spentStroops, 0n);
+  assert.ok(market.logs.some((line) => line.includes("(wrong_receipt): The seller sent two receipts for one request")));
+  assert.equal(channel.state.use, "disputed");
+  assert.equal(router.breaker.stateOf(seller.id), "banned");
+});
+
+test("bills of different turns are taken in any order, and a repeated one counts once", async () => {
+  const { seller, router, channel, receipts, listOnce } = await openUnpaidPair();
+  const [first, second] = receipts;
+  listOnce([second, second, first, first]);
+  assert.equal(await read(await router.infer(REQUEST)), "ok");
+  assert.equal(channel.state.use, "open");
+  // Two turns of 10 in and 1 out, and one of 10 in and 5 out.
+  await until(() => seller.paidStroops === 30n + 30n + 70n, "each turn is paid once");
+});
+
+const UNSIGNED = "00".repeat(64);
+for (const [name, forge, message] of [
+  ["number zero and no signature", (r) => ({ ...r, seq: "0", sig: UNSIGNED }), /not signed by this seller/],
+  ["a paid number and no signature", (r) => ({ ...r, seq: "1", sig: UNSIGNED }), /not signed by this seller/],
+  ["a paid number and a good signature", (r, seller) => signReceipt(seller.signer, { ...r, seq: "1" }), /changed on its way/],
+  [
+    "a paid number and another request's hash",
+    (r, seller) => signReceipt(seller.signer, { ...r, seq: "1", request_hash: "ab".repeat(32) }),
+    /another request body/,
+  ],
+] as [string, (receipt: SignedReceipt, seller: MockSeller) => SignedReceipt, RegExp][]) {
+  test(`a changed reply is caught when its bill has ${name}`, async () => {
+    const market = await open();
+    const [seller] = market.sellers;
+    const router = market.router();
+    await read(await router.infer(REQUEST));
+    const [channel] = router.channels.all;
+    assert.equal(channel.state.seq, "1");
+
+    seller.script = () => ({
+      deltas: say("safe"),
+      tamper: () => say("evil")[0],
+      forge: (receipt) => forge(receipt, seller),
+    });
+    const seen: string[] = [];
+    const reply = await router.infer(REQUEST);
+    await assert.rejects(async () => {
+      for await (const event of reply.events) seen.push(event.type);
+    }, message);
+    assert.ok(!seen.includes("done"), "the reply must not end as if it had been checked");
+    assert.equal(channel.state.seq, "1", "nothing more is signed");
+    assert.equal(channel.state.use, "disputed");
+    assert.equal(router.breaker.stateOf(seller.id), "banned");
+  });
+}
+
+test("a changed reply is caught even if another request has paid its bill already", async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  const router = market.router();
+  seller.script = (_, n) =>
+    n === 1 ? { deltas: say("safe", " reply"), tamper: () => say("evil")[0] } : { deltas: say("ok") };
+  const changed = await router.infer(REQUEST);
+  await until(() => [...seller.channels.values()].some((c) => c.receipts.length === 1), "the first turn is billed");
+  // The seller wants the first bill paid before it takes the second request. Until the first reply
+  // has been read to its end, nobody can tell that it was changed.
+  assert.equal(await read(await router.infer(REQUEST)), "ok");
+  assert.ok(seller.calls.includes("infer 402 voucher_required"));
+  const [channel] = router.channels.all;
+  assert.equal(channel.state.seq, "2");
+
+  await assert.rejects(read(changed), /changed on its way/);
+  assert.equal(channel.state.use, "disputed");
+  assert.equal(router.breaker.stateOf(seller.id), "banned");
+});
 
 test("a directory cannot change a price, a seller or where the money goes", async () => {
   const market = await open();

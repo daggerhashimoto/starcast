@@ -379,6 +379,10 @@ export class BuyerChannel {
     if (seq <= BigInt(this.state.seq) || this.#waiting.has(seq)) return;
     const turn = this.state.turns.find((t) => t.request_id === receipt.request_id);
     if (!turn) throw new ReceiptError("The receipt is for a request that was never sent");
+    // A turn stays open until its receipt is signed for, so this one could be billed twice.
+    if ([...this.#waiting.values()].some((r) => r.request_id === receipt.request_id)) {
+      throw new ReceiptError("The seller sent two receipts for one request");
+    }
     this.#check(receipt, turn);
     this.#waiting.set(seq, receipt);
     for (;;) {
@@ -389,28 +393,43 @@ export class BuyerChannel {
     }
   }
 
+  /**
+   * Checks that the seller signed for this request and this reply. `acceptReceipt` cannot tell: it
+   * passes over a number that was signed for before, whatever else the receipt says.
+   */
+  checkReply(receipt: SignedReceipt, requestHash: string, responseHash: string): void {
+    const problem = this.#replyProblem(receipt, requestHash, responseHash);
+    if (problem) throw new ReceiptError(problem);
+  }
+
+  /** `responseHash` is left out while the reply is still being read. */
+  #replyProblem(receipt: SignedReceipt, requestHash: string, responseHash?: string): string | null {
+    return receipt.seller_ed25519_pk !== this.state.seller_id || !verifyReceipt(receipt)
+      ? "The receipt is not signed by this seller"
+      : receipt.channel_id !== this.id
+        ? "The receipt is for another channel"
+        : receipt.request_hash !== requestHash
+          ? "The receipt is for another request body"
+          : responseHash !== undefined && receipt.response_hash !== responseHash
+            ? "The reply was changed on its way here"
+            : null;
+  }
+
   #check(receipt: SignedReceipt, turn: TurnState): void {
     const { usage } = receipt;
     const problem =
-      receipt.seller_ed25519_pk !== this.state.seller_id || !verifyReceipt(receipt)
-        ? "The receipt is not signed by this seller"
-        : receipt.channel_id !== this.id
-          ? "The receipt is for another channel"
-          : receipt.service_id !== turn.service_id
-            ? "The receipt is for another model"
-            : receipt.request_hash !== turn.request_hash
-              ? "The receipt is for another request body"
-              : turn.response_hash !== undefined && receipt.response_hash !== turn.response_hash
-                ? "The reply was changed on its way here"
-                : canonicalJson(receipt.pricing_nusd) !== canonicalJson(turn.pricing)
-                  ? "The receipt uses other prices than the seller's manifest"
-                  : BigInt(receipt.turn_nusd) !== turnNanodollars(usage, turn.pricing)
-                    ? "The receipt's cost does not match its token counts"
-                    : totalOutputTokens(usage) > turn.max_output_tokens
-                      ? "The receipt bills more output than was asked for"
-                      : totalInputTokens(usage) > maxBillableInputTokens(turn.body_bytes)
-                        ? "The receipt bills more input than was sent"
-                        : null;
+      this.#replyProblem(receipt, turn.request_hash, turn.response_hash) ??
+      (receipt.service_id !== turn.service_id
+        ? "The receipt is for another model"
+        : canonicalJson(receipt.pricing_nusd) !== canonicalJson(turn.pricing)
+          ? "The receipt uses other prices than the seller's manifest"
+          : BigInt(receipt.turn_nusd) !== turnNanodollars(usage, turn.pricing)
+            ? "The receipt's cost does not match its token counts"
+            : totalOutputTokens(usage) > turn.max_output_tokens
+              ? "The receipt bills more output than was asked for"
+              : totalInputTokens(usage) > maxBillableInputTokens(turn.body_bytes)
+                ? "The receipt bills more input than was sent"
+                : null);
     if (problem) throw new ReceiptError(problem);
   }
 
@@ -486,7 +505,7 @@ export function newRequestId(): string {
   return randomBytes(12).toString("hex");
 }
 
-function hashHex(body: string): string {
+export function hashHex(body: string): string {
   return Buffer.from(sha256(body)).toString("hex");
 }
 

@@ -397,7 +397,7 @@ class PackagingTest(ScriptTest):
 
 
 FAKE_COLAB = """
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, shutil, subprocess, sys
 home = pathlib.Path(os.environ["FAKE_COLAB"])
 command, args = sys.argv[1], sys.argv[2:]
 entry = {"argv": sys.argv[1:], "code": sys.stdin.read() if command == "exec" else "", "env": dict(os.environ)}
@@ -412,7 +412,124 @@ if command == "status" and not (home / "session").exists():
     sys.exit("[colab] Session not found.")
 if command == "exec" and os.environ.get("FAKE_COLAB_FAILS", "\\0") in entry["code"]:
     sys.exit(1)
+if command == "exec" and "FAKE_COLAB_RUNS" in os.environ:
+    sys.exit(subprocess.run([sys.executable, "-"], input=entry["code"], text=True, stdout=sys.stderr).returncode)
 """
+
+
+class WithFakeColab(ScriptTest):
+    """Tests with a stand-in for `colab` that writes down everything it is given."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home = self.tmp / "colab"
+        bin_dir = self.tmp / "bin"
+        self.home.mkdir()
+        bin_dir.mkdir()
+        (bin_dir / "colab").write_text(f"#!{sys.executable}\n{FAKE_COLAB}", encoding="utf-8")
+        (bin_dir / "colab").chmod(0o755)
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        os.environ["FAKE_COLAB"] = str(self.home)
+
+    def calls(self) -> List[Dict[str, Any]]:
+        path = self.home / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def commands(self) -> List[str]:
+        return [call["argv"][0] for call in self.calls()]
+
+
+# Ends well when it is told to, whatever became of its channels, as `starcast-node` does.
+FAKE_NODE = "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('up', flush=True); signal.pause()"
+
+
+class StopTest(WithFakeColab):
+    """`--stop`, with the script for the Colab kernel running here in a folder of its own."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ["FAKE_COLAB_RUNS"] = "1"
+        (self.home / "session").touch()
+        self.root, self.run_dir, self.secret_file = self.tmp / "root", self.tmp / "run", self.tmp / "sec" / "seller.secret"
+        for name, value in (("REMOTE_ROOT", self.root), ("REMOTE_RUN_DIR", self.run_dir), ("REMOTE_SECRET_PATH", self.secret_file)):
+            self.enterContext(patch.object(colab, name, str(value)))
+        self.enterContext(patch.object(colab, "NODE_GRACE_SEC", 20))
+        self.secret_file.parent.mkdir()
+        self.secret_file.write_text(new_secret(), encoding="utf-8")
+        # `starcast-node` gives each contract and seller a folder of their own.
+        self.channels = self.root / "data" / colab.DEFAULT_CHANNELS_CONTRACT / ADMIN
+        self.out = self.quiet()
+
+    def add_channel(self, suffix: str = ".json") -> None:
+        self.channels.mkdir(parents=True, exist_ok=True)
+        (self.channels / f"{secrets.token_hex(32)}{suffix}").write_text("{}", encoding="utf-8")
+
+    def start_node(self) -> int:
+        """Starts the stand-in from a script of its own, as on the VM, so that it is no child of this process."""
+        body = f"spawn('node', [sys.executable, '-c', {FAKE_NODE!r}])\nwhile 'up' not in tail('node'):\n    time.sleep(0.02)"
+        settings = colab.remote_settings(colab.parse_args(["--stop"]))
+        subprocess.run([sys.executable, "-"], input=colab.remote_script(body, settings), text=True, check=True)
+        return int((self.run_dir / "node.pid").read_text(encoding="utf-8"))
+
+    def stop(self) -> tuple[int, str]:
+        """The exit code of `--stop`, and what the script on the VM said."""
+        said = io.StringIO()
+        run = subprocess.run
+
+        def run_and_listen(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[1] != "exec":
+                return run(cmd, **kwargs)
+            done = run(cmd, **{**kwargs, "capture_output": True})
+            said.write(done.stderr)
+            return done
+
+        with patch.object(colab.gateway.subprocess, "run", run_and_listen):
+            code = colab.main(["--stop"])
+        return code, said.getvalue()
+
+    def assert_kept(self, channels: int) -> None:
+        code, said = self.stop()
+        self.assertEqual(code, 1)
+        self.assertIn(f"{channels} channel(s) are not settled yet", said)
+        self.assertTrue(self.secret_file.exists(), "the node needs its key to settle")
+        self.assertNotIn("stop", self.commands(), "the vouchers would go with the VM's disk")
+
+    def test_a_node_that_ended_with_open_channels_keeps_its_key_and_the_vm(self) -> None:
+        self.add_channel()
+        self.add_channel()
+        self.assert_kept(2)  # it never ran, or its pid file is gone
+        os.kill(self.start_node(), 9)
+        self.assert_kept(2)
+        self.assert_kept(2)  # another --stop is no way around it
+        for text in ("STILL RUNNING", "--no-supervise -s starcast-v2", "same seller key"):
+            self.assertIn(text, self.out.getvalue())
+
+    def test_a_node_that_ends_well_without_settling_keeps_its_key_and_the_vm(self) -> None:
+        self.add_channel()
+        node = self.start_node()
+        self.assert_kept(1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(node, 0)
+
+    def test_a_stop_with_every_channel_settled_removes_the_key_and_ends_the_vm(self) -> None:
+        self.add_channel(".refunded.json")
+        self.add_channel(".json.0a1b2c3d4e5f.tmp")
+        self.start_node()
+        code, said = self.stop()
+        self.assertEqual(code, 0, said)
+        self.assertIn("the seller's key is removed", said)
+        self.assertFalse(self.secret_file.exists())
+        self.assertEqual(self.commands(), ["status", "restart-kernel", "exec", "stop", "usage"])
+
+        shutil.rmtree(self.root)
+        self.assertEqual(self.stop()[0], 0, "a node that never had a channel has no folder for them")
+
+    def test_colab_does_not_inherit_the_sellers_key(self) -> None:
+        for flag in ("--stop", "--status"):
+            os.environ["STARCAST_NODE_SECRET"] = new_secret()
+            colab.main([flag])
+        self.assertGreater(len(self.calls()), 2)
+        self.assertEqual([call["argv"] for call in self.calls() if "STARCAST_NODE_SECRET" in call["env"]], [])
 
 
 class WithPackages(ScriptTest):
@@ -461,8 +578,8 @@ class NodeConfigTest(WithPackages):
         self.assertNotIn("4711", str(caught.exception))
 
 
-class LaunchTest(WithPackages):
-    """The whole command, with a stand-in for `colab` that writes down everything it is given."""
+class LaunchTest(WithPackages, WithFakeColab):
+    """The whole command."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -470,14 +587,6 @@ class LaunchTest(WithPackages):
         self.dep_file = self.write_state(
             secret=self.secret, deposits_contract=colab.DEFAULT_DEPOSITS_CONTRACT, channels_contract=colab.DEFAULT_CHANNELS_CONTRACT
         )
-        self.home = self.tmp / "colab"
-        bin_dir = self.tmp / "bin"
-        self.home.mkdir()
-        bin_dir.mkdir()
-        (bin_dir / "colab").write_text(f"#!{sys.executable}\n{FAKE_COLAB}", encoding="utf-8")
-        (bin_dir / "colab").chmod(0o755)
-        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-        os.environ["FAKE_COLAB"] = str(self.home)
         self.argv = ["--directory-url", DIRECTORY, "--deployment-file", str(self.dep_file), "--no-supervise", "--list-timeout", "0"]
         args = colab.parse_args(self.argv)
         self.seller = colab.identify_seller(colab.build_node_config(args), self.secret)
@@ -494,13 +603,6 @@ class LaunchTest(WithPackages):
         offering = {"service_id": colab.DEFAULT_DISPLAY_MODEL, "context_length": 24576, "pricing_nusd": prices}
         other = {"seller_id": "00" * 32, "offering": offering}
         return {"offerings": [other, {"seller_id": self.seller["id"], "offering": offering}] if self.listed else [other]}
-
-    def calls(self) -> List[Dict[str, Any]]:
-        path = self.home / "calls.jsonl"
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
-
-    def commands(self) -> List[str]:
-        return [call["argv"][0] for call in self.calls()]
 
     def assert_secret_kept(self) -> None:
         for call in self.calls():
