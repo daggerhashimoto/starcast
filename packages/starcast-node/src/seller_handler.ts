@@ -395,11 +395,9 @@ export class SellerHandler implements SellerTransport {
     if (closed) return closed;
     const channel = book.require(auth.channel_id);
     if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
+    // The signature covers this header, so its key is the buyer's, and nobody else can read a refusal.
     const header = this.#readE2eeHeader(request);
     if (header) {
-      // The buyer's signature does not cover this header, and unlike an `infer` body nothing here proves
-      // that its key is the buyer's. This hides a refusal from whoever only listens, but not from those
-      // who put a key of their own in its place. Only a new field in `RequestAuth` can change that.
       try {
         exchange.e2ee = this.#deriveKeys(header, auth);
       } catch {
@@ -425,7 +423,10 @@ export class SellerHandler implements SellerTransport {
     await this.options.book.acceptVoucher(channel, voucher);
   }
 
-  /** Checks everything about the signed header but the signature, which needs the channel's key. */
+  /**
+   * Checks everything about the signed header but the signature, which needs the channel's key. No key
+   * may be derived from the encryption header before both are done.
+   */
   #readAuth(request: SellerRequest, op: SignedRequestAuth["op"]): SignedRequestAuth {
     const header = request.headers[AUTH_HEADER];
     if (!header) throw badAuth(`The ${AUTH_HEADER} header is missing`);
@@ -441,6 +442,12 @@ export class SellerHandler implements SellerTransport {
       throw badAuth("The signature is too old, or the buyer's clock is wrong");
     }
     if (auth.request_hash !== sha256Hex(request.body)) throw badAuth("The signature is for another body");
+    const e2eeHeader = request.headers[E2EE_HEADER];
+    if (auth.e2ee_hash === undefined) {
+      if (e2eeHeader !== undefined) throw badAuth("The encryption header is not covered by the signature");
+    } else if (e2eeHeader === undefined || sha256Hex(e2eeHeader) !== auth.e2ee_hash) {
+      throw badAuth("The signature does not match the encryption header");
+    }
     return auth;
   }
 }

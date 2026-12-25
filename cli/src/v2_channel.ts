@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatUsdc } from "./config.js";
 import { resolveStateRootDir, writeJsonAtomicStrict } from "./pending_open_store.js";
-import { E2EE_HEADER, encryptAnswers, encryptTurn } from "./v2_e2ee.js";
+import { E2EE_HEADER, type E2eeCall, encryptAnswers, encryptTurn } from "./v2_e2ee.js";
 import {
   AUTH_HEADER,
   type CanonicalInferRequest,
@@ -406,14 +406,12 @@ export class BuyerChannel {
     this.persist();
 
     const pricingHash = pricingHashHex(pricing, encrypted?.call.hashKey);
-    const headers = this.#authHeaders("infer", request.request_id, requestHash, pricingHash);
+    const headers = this.#signedHeaders("infer", request.request_id, requestHash, encrypted?.call, pricingHash);
     if (!this.state.opened) headers[RESERVE_HEADER] = encodeHeaderJson(this.state.reserve);
     if (topUp) headers[TOP_UP_HEADER] = encodeHeaderJson(topUpAuthToJson(this.settlement.domain, topUp));
     const voucher = this.unpaidVoucher;
     if (voucher) headers[VOUCHER_HEADER] = encodeHeaderJson(voucher);
-    if (!encrypted) return { headers, body };
-    headers[E2EE_HEADER] = encodeHeaderJson(encrypted.call.header);
-    return { headers, body, e2ee: encrypted.call };
+    return { headers, body, ...(encrypted ? { e2ee: encrypted.call } : {}) };
   }
 
   markOpened(): void {
@@ -658,32 +656,40 @@ export class BuyerChannel {
   requestSettlement(connection: SellerConnection, sellerEncryptionX25519PkHex?: string): Promise<CloseAck> {
     const body = JSON.stringify({ channel_id: this.id });
     const requestId = newRequestId();
-    const headers = this.#authHeaders("close", requestId, hashHex(body));
-    if (sellerEncryptionX25519PkHex === undefined) return connection.close({ headers, body });
-    const e2ee = encryptAnswers(sellerEncryptionX25519PkHex, {
-      channelIdHex: this.id,
-      requestId,
-      sellerEd25519Pk: this.state.seller_id,
-    });
-    headers[E2EE_HEADER] = encodeHeaderJson(e2ee.header);
-    return connection.close({ headers, body, e2ee });
+    const e2ee =
+      sellerEncryptionX25519PkHex === undefined
+        ? undefined
+        : encryptAnswers(sellerEncryptionX25519PkHex, {
+            channelIdHex: this.id,
+            requestId,
+            sellerEd25519Pk: this.state.seller_id,
+          });
+    const headers = this.#signedHeaders("close", requestId, hashHex(body), e2ee);
+    return connection.close({ headers, body, ...(e2ee ? { e2ee } : {}) });
   }
 
-  #authHeaders(
+  /** The buyer's signature and, for an encrypted call, the `E2EE_HEADER` that it covers. */
+  #signedHeaders(
     op: "infer" | "close",
     requestId: string,
     requestHash: string,
+    e2ee: E2eeCall | undefined,
     pricingHash?: string,
   ): Record<string, string> {
+    const e2eeHeader = e2ee && encodeHeaderJson(e2ee.header);
     const auth = signRequestAuth(this.settlement.signer, {
       op,
       channel_id: this.id,
       request_id: requestId,
       request_hash: requestHash,
       ...(pricingHash === undefined ? {} : { pricing_hash: pricingHash }),
+      ...(e2eeHeader === undefined ? {} : { e2ee_hash: hashHex(e2eeHeader) }),
       issued_at_unix: Math.floor(Date.now() / 1000),
     });
-    return { [AUTH_HEADER]: encodeHeaderJson(auth) };
+    return {
+      [AUTH_HEADER]: encodeHeaderJson(auth),
+      ...(e2eeHeader === undefined ? {} : { [E2EE_HEADER]: e2eeHeader }),
+    };
   }
 }
 

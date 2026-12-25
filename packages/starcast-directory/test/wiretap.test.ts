@@ -9,6 +9,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { type TestContext, test } from "node:test";
 import {
+  AUTH_HEADER,
   BuyerChannel,
   type CanonicalInferRequest,
   DirectoryDiscoveryAdapter,
@@ -19,17 +20,25 @@ import {
   type NodeFrame,
   type OfferingSpec,
   type PluginEvent,
+  type RequestAuth,
   ResponseHasher,
   type SellerCandidate,
   SellerResponseError,
   type SignedReceipt,
   type StreamEvent,
   type Usage,
+  type X25519KeyPair,
   ZERO_USAGE,
+  decodeHeaderJson,
+  decryptErrorDetails,
+  deriveE2eeKeys,
+  encodeE2eeHeader,
+  encodeHeaderJson,
   generateX25519KeyPair,
   nanodollarsToStroopsCeil,
   readTextBody,
   receiptHashHex,
+  sha256Hex,
   turnNanodollars,
   usageHashHex,
   verifyReceipt,
@@ -91,6 +100,13 @@ class Tap {
 
   get inferHeaders(): Record<string, string>[] {
     return this.requests.flatMap(({ op, headers }) => (op === "infer" ? [headers] : []));
+  }
+
+  /** The body of the node's last answer, as the node sent it. */
+  get lastReply(): string {
+    const frames = this.frames.map((text) => JSON.parse(text) as Frame);
+    const { id } = frames.filter((frame) => frame.type === "response_head").at(-1)!;
+    return frames.flatMap((frame) => (frame.type === "response_chunk" && frame.id === id ? [frame.data] : [])).join("");
   }
 
   /** All frames as they were, and again with their bodies unpacked and their headers decoded. */
@@ -349,7 +365,7 @@ test("whatever is changed on the way, the buyer notices and pays nothing, and th
     ["later event changed", onEvent(3, (event) => ({ ...event, ct: flipBit(event.ct) })), E2eeError],
     ["event taken out", onEvent(1, () => null), E2eeError],
     ["event replaced by plain text", onEvent(2, () => ({ type: "delta", text: "Buy now" })), E2eeError],
-    ["request header stripped", withoutHeader("request"), { status: 400, code: "invalid_request" }],
+    ["request header stripped", withoutHeader("request"), { status: 401, code: "invalid_auth" }],
   ];
   for (const [what, change, error] of cases) {
     const channel = open(seller);
@@ -487,6 +503,98 @@ test("unpaid receipts do not pass the tunnel in plain text, neither for infer no
       if (encrypts) assert.doesNotMatch(tap.seen, shows);
       else assert.match(tap.seen, shows, "the tap works");
     }
+  }
+});
+
+test("a key that the buyer did not sign for gets nothing out of the seller, neither for close nor for infer", async (t) => {
+  const sellerKeys = generateX25519KeyPair();
+  let derived = 0;
+  const e2ee: X25519KeyPair = {
+    publicKeyHex: sellerKeys.publicKeyHex,
+    deriveSharedSecret(peer) {
+      derived += 1;
+      return sellerKeys.deriveSharedSecret(peer);
+    },
+  };
+  const { tap, directory, model, signer, discovery, find, open } = await start(t, { node: { e2ee } });
+  await directory.runDueProbes();
+  const seller = (await find())!;
+  const connection = discovery.dial(seller);
+  const { pricing_nusd: pricing } = offering(MODEL);
+  const honest = tap.change;
+
+  const thief = generateX25519KeyPair();
+  const thiefHeader = encodeE2eeHeader(thief.publicKeyHex, sellerKeys.publicKeyHex);
+  /** What the thief reads of the seller's last answer. Null if none of it was encrypted for anybody. */
+  const loot = (): object | null => {
+    const { error } = JSON.parse(tap.lastReply);
+    if (!error.e2ee) return null;
+    const auth = decodeHeaderJson(tap.requests.at(-1)!.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
+    const turn = { channelIdHex: auth.channel_id, requestId: auth.request_id };
+    const { errKey } = deriveE2eeKeys({
+      sharedSecret: thief.deriveSharedSecret(sellerKeys.publicKeyHex),
+      buyerPkHex: thief.publicKeyHex,
+      sellerPkHex: sellerKeys.publicKeyHex,
+      ...turn,
+    });
+    return decryptErrorDetails(errKey, { ...turn, sellerEd25519Pk: signer.publicKeyHex }, error.code, error.e2ee);
+  };
+
+  /** Puts `value` in place of the encryption header, or takes it off, and makes the hash fit if asked to. */
+  const meddle = (value: string | undefined, fixesHash: boolean) => (frame: Frame): Frame => {
+    if (frame.type !== "request") return frame;
+    const { [E2EE_HEADER]: _original, ...headers } = frame.headers;
+    if (value !== undefined) headers[E2EE_HEADER] = value;
+    if (fixesHash) {
+      const { e2ee_hash: _hash, ...auth } = decodeHeaderJson(headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
+      const hash = value === undefined ? {} : { e2ee_hash: sha256Hex(value) };
+      headers[AUTH_HEADER] = encodeHeaderJson({ ...auth, ...hash });
+    }
+    return { ...frame, headers };
+  };
+
+  for (const encrypts of [true, false]) {
+    const channel = open(seller, encrypts);
+    // Four turns are served before the seller wants to be paid, so that a refusal lists their receipts.
+    for (let i = 0; i < 4; i++) {
+      await readAll(await connection.infer(channel.prepareInfer(ask("Where do we hide the orchids?"), pricing)));
+    }
+    const close = () => channel.close(connection);
+    const infer = () => connection.infer(channel.prepareInfer(ask("And the roses?"), pricing));
+    const attacks: [what: string, value: string | undefined][] = encrypts
+      ? [["swapped", thiefHeader], ["stripped", undefined]]
+      : [["injected", thiefHeader]];
+    for (const [what, value] of attacks) {
+      for (const fixesHash of [false, true]) {
+        for (const call of [close, infer]) {
+          const label = `${what} on ${call.name}${fixesHash ? ", and the hash with it" : ""}`;
+          const before = [derived, model.requests.length];
+          tap.change = meddle(value, fixesHash);
+          const refusal = await call().then(() => null, (err: unknown) => err);
+          assert.equal(loot(), null, label);
+          assert.ok(refusal instanceof SellerResponseError, `${label}: ${refusal}`);
+          // Without header and hash, what is left of an encrypted `infer` is a plain one with a bad body.
+          const isBadBody = value === undefined && fixesHash && call === infer;
+          const expected = isBadBody ? [400, "invalid_request"] : [401, "invalid_auth"];
+          assert.deepEqual([refusal.status, refusal.code], expected, label);
+          assert.doesNotMatch(tap.lastReply, /receipt|e2ee"/, label);
+          assert.deepEqual([derived, model.requests.length], before, `${label}: nothing is decrypted or served`);
+        }
+      }
+    }
+
+    // Left alone, the same call gets the receipts to the buyer, who pays them.
+    tap.change = honest;
+    await assert.rejects(close(), (err) => {
+      assert.ok(err instanceof SellerResponseError && err.code === "voucher_required", String(err));
+      const receipts = err.details.receipts as SignedReceipt[];
+      assert.equal(receipts.length, 4);
+      for (const receipt of receipts) channel.acceptReceipt(receipt);
+      return true;
+    });
+    if (encrypts) assert.throws(loot, E2eeError, "they are not for the thief");
+    await channel.pay(connection);
+    assert.equal((await close()).status, "settled");
   }
 });
 

@@ -152,7 +152,7 @@ async function refusalOf(call: Promise<unknown>): Promise<SellerResponseError> {
   return err;
 }
 
-/** The same request with another body, signed again by `signer`. */
+/** The same request with another body, signed again by `signer`. A `change` to undefined takes a field out. */
 function resign(signer: Ed25519Signer, request: BuyerRequest, body: string, change: Partial<RequestAuth> = {}) {
   const auth = decodeHeaderJson(request.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
   const signed = signRequestAuth(signer, { ...auth, request_hash: sha256Hex(body), ...change });
@@ -163,6 +163,15 @@ const withHeader = (request: BuyerRequest, name: string, value: string): BuyerRe
   ...request,
   headers: { ...request.headers, [name]: value },
 });
+
+const without = (request: BuyerRequest, name: string): BuyerRequest => {
+  const { [name]: _dropped, ...headers } = request.headers;
+  return { ...request, headers };
+};
+
+/** The same request with another encryption header, which `signer` signs as well. */
+const encryptedBy = (signer: Ed25519Signer, request: BuyerRequest, header: string): BuyerRequest =>
+  resign(signer, withHeader(request, E2EE_HEADER, header), request.body, { e2ee_hash: sha256Hex(header) });
 
 async function readText(body: AsyncIterable<string>): Promise<string> {
   let text = "";
@@ -320,10 +329,6 @@ test("a reply that was left is paid before the next one, though both requests we
 test("nothing is decrypted before the buyer's signature is checked", async (t) => {
   const { open, refused, connection, e2ee, ledger, buyer, clock, model } = await setup(t);
   const stranger = Ed25519Signer.random();
-  const without = (request: BuyerRequest, name: string): BuyerRequest => {
-    const { [name]: _dropped, ...headers } = request.headers;
-    return { ...request, headers };
-  };
 
   // On a channel that does not exist yet.
   const fresh = open().prepareInfer(ask(SECRET), pricing);
@@ -431,10 +436,10 @@ test("a body that does not decrypt is refused before a channel is opened", async
     "not json",
   ];
   const undecryptable: BuyerRequest[] = bodies.map((body) => resign(buyer, good, body));
-  // The directory can change this header, since the buyer does not sign it.
+  // Keys that the buyer signed for, but did not encrypt with.
   const { seller_x25519_pk: sellerPk } = readE2eeHeader(good.headers[E2EE_HEADER]!);
   for (const buyerPk of [generateX25519KeyPair().publicKeyHex, `01${"00".repeat(31)}`]) {
-    undecryptable.push(withHeader(good, E2EE_HEADER, encodeE2eeHeader(buyerPk, sellerPk)));
+    undecryptable.push(encryptedBy(buyer, good, encodeE2eeHeader(buyerPk, sellerPk)));
   }
   // The buyer signed it for one request ID, and encrypted it for another.
   undecryptable.push(resign(buyer, good, good.body, { request_id: "another-request" }));
@@ -442,7 +447,7 @@ test("a body that does not decrypt is refused before a channel is opened", async
     assert.equal((await refused(request, 400, "invalid_request")).message, "Could not decrypt the request body");
   }
   for (const header of ["", "1", encodeHeaderJson({ v: 1 }), encodeE2eeHeader("00".repeat(32), sellerPk)]) {
-    await refused(withHeader(good, E2EE_HEADER, header), 400, "invalid_request");
+    await refused(encryptedBy(buyer, good, header), 400, "invalid_request");
   }
   assert.deepEqual([ledger.getBuyer(buyer.stellarAddress)!.activeChannels, model.requests.length], [0, 0]);
 });
@@ -452,9 +457,74 @@ test("a request whose header was stripped is not taken for a plain one", async (
   const { headers, body } = open().prepareInfer(ask(SECRET), pricing);
   const { [E2EE_HEADER]: _stripped, ...rest } = headers;
   const reply = await transport.request("infer", { headers: rest, body });
-  assert.equal(reply.status, 400);
-  assert.equal(JSON.parse(await readText(reply.body)).error.code, "invalid_request");
+  assert.equal(reply.status, 401);
+  assert.equal(JSON.parse(await readText(reply.body)).error.code, "invalid_auth");
   assert.deepEqual([e2ee.derived, model.requests.length], [0, 0]);
+});
+
+test("the encryption header counts only as the buyer signed it, for infer as for close", async (t) => {
+  const { open, node, buyer, transport, clock, e2ee, model } = await setup(t);
+  const { connection, calls } = tapped(transport);
+  const thief = encodeE2eeHeader(generateX25519KeyPair().publicKeyHex, e2ee.publicKeyHex);
+  const stranger = Ed25519Signer.random();
+  const plain = { seller: { address: node.sellerAddress, ed25519PkHex: node.sellerId } };
+
+  for (const change of [{}, plain]) {
+    const encrypts = change !== plain;
+    // On a channel that is not open yet, and on one with a receipt that a refusal would list.
+    const fresh = open(change).prepareInfer(ask(SECRET), pricing);
+    const channel = open(change);
+    await readAll(await connection.infer(channel.prepareInfer(ask("Hi"), pricing)));
+    clock.now += 11_000;
+    assert.equal((await refusalOf(channel.close(connection))).code, "voucher_required");
+    const targets: [SellerOp, BuyerRequest][] = [
+      ["infer", fresh],
+      ["infer", channel.prepareInfer(ask(SECRET), pricing)],
+      ["close", calls.at(-1)!.request],
+    ];
+    for (const [op, sent] of targets) {
+      const { e2ee: _keys, ...request } = sent as BuyerRequest;
+      const auth = decodeHeaderJson(request.headers[AUTH_HEADER]!, AUTH_HEADER) as RequestAuth;
+      const header = request.headers[E2EE_HEADER];
+      assert.equal(auth.e2ee_hash, header && sha256Hex(header));
+      const claim = (e2ee_hash: unknown, from: BuyerRequest = request): BuyerRequest =>
+        withHeader(from, AUTH_HEADER, encodeHeaderJson({ ...auth, e2ee_hash }));
+      /** Even with the buyer's own signature, such a field is no hash. */
+      const signed = (e2ee_hash: unknown) => resign(buyer, request, request.body, { e2ee_hash } as Partial<RequestAuth>);
+      const swapped = withHeader(request, E2EE_HEADER, thief);
+      const attacks: [what: string, request: BuyerRequest, message: RegExp][] = [
+        [encrypts ? "swapped" : "injected", swapped, encrypts ? /does not match/ : /not covered/],
+        ["another header and its hash", claim(sha256Hex(thief), swapped), /not signed by the buyer/],
+        ["another header, signed by a stranger", encryptedBy(stranger, request, thief), /not signed by the buyer/],
+        ["null for a hash", signed(null), /e2ee_hash must be 64 lowercase hex/],
+        ["a short hash", signed("ab".repeat(31)), /e2ee_hash must be 64 lowercase hex/],
+        ["a hash in capitals", signed(sha256Hex(thief).toUpperCase()), /e2ee_hash must be 64 lowercase hex/],
+        ...(encrypts
+          ? ([
+              ["stripped", without(request, E2EE_HEADER), /does not match/],
+              ["hash taken out", claim(undefined), /not covered/],
+              ["one more character", withHeader(request, E2EE_HEADER, `${header}A`), /does not match/],
+              // An `infer` without both is a plain one, whose body then is no request.
+              ...(op === "close" ? [["both taken out", claim(undefined, without(request, E2EE_HEADER)), /not signed by the buyer/]] : []),
+            ] as [string, BuyerRequest, RegExp][])
+          : ([["a hash and no header", signed(sha256Hex(thief)), /does not match/]] as [string, BuyerRequest, RegExp][])),
+      ];
+      for (const [what, attack, message] of attacks) {
+        const before = [e2ee.derived, model.requests.length];
+        const reply = await transport.request(op, attack);
+        const { error, ...rest } = JSON.parse(await readText(reply.body));
+        assert.deepEqual([reply.status, error.code], [401, "invalid_auth"], `${op}: ${what}`);
+        assert.match(error.message, message, `${op}: ${what}`);
+        assert.deepEqual([Object.keys(error), Object.keys(rest)], [["code", "message", "retryable"], []], `${op}: ${what}`);
+        assert.deepEqual([e2ee.derived, model.requests.length], before, `${op}: ${what}, before any key is derived`);
+      }
+    }
+    // None of that was held against the buyer: the same signed requests still count.
+    const [, , [, close]] = targets;
+    assert.equal((await transport.request("close", close)).status, 402);
+    await channel.infer(connection, ask("Hi"), pricing).then(readAll);
+    assert.equal((await channel.close(connection)).status, "settled");
+  }
 });
 
 test("an error in plain text repeats nothing that came encrypted", async (t) => {
@@ -498,26 +568,30 @@ test("unpaid receipts of encrypted turns are never sent in plain text, with or w
     assert.deepEqual([status, Object.keys(error).sort()], [402, ["code", "e2ee", "message", "retryable"]]);
     assert.doesNotMatch(readable(text), leaks);
 
-    // The directory takes the header off, which the buyer does not sign.
-    const { [E2EE_HEADER]: _stripped, ...headers } = request.headers;
-    const bare = await transport.request(op, { headers, body: request.body });
-    const bareText = await readText(bare.body);
-    assert.doesNotMatch(readable(bareText), leaks);
-    if (op === "close") {
-      assert.deepEqual(JSON.parse(bareText).error, {
-        code: "voucher_required",
-        message: "Send an encrypted request to retrieve unpaid receipts",
-        retryable: false,
-      });
-    }
-  }
+    // The directory takes the header off, but the buyer has signed that there is one.
+    const bare = await transport.request(op, without(request, E2EE_HEADER));
+    assert.deepEqual([bare.status, JSON.parse(await readText(bare.body)).error], [401, {
+      code: "invalid_auth",
+      message: "The signature does not match the encryption header",
+      retryable: false,
+    }]);
 
-  // Not even the buyer gets them without encryption.
+    // Not even the buyer gets them without encryption.
+    if (op !== "close") continue;
+    const plainClose = resign(buyer, without(request, E2EE_HEADER), request.body, { e2ee_hash: undefined });
+    const plainReply = await transport.request(op, plainClose);
+    assert.deepEqual(JSON.parse(await readText(plainReply.body)).error, {
+      code: "voucher_required",
+      message: "Send an encrypted request to retrieve unpaid receipts",
+      retryable: false,
+    });
+  }
   const plainBody = JSON.stringify(ask("Hi"));
-  const { [E2EE_HEADER]: _none, ...rest } = channel.prepareInfer(ask("Hi"), pricing).headers;
+  const { headers: rest } = without(channel.prepareInfer(ask("Hi"), pricing), E2EE_HEADER);
   const plainRequest = resign(buyer, { headers: rest, body: plainBody }, plainBody, {
     request_id: (JSON.parse(plainBody) as CanonicalInferRequest).request_id,
     pricing_hash: pricingHashHex(pricing),
+    e2ee_hash: undefined,
   });
   const plainRefusal = await refusalOf(connection.infer(plainRequest));
   assert.deepEqual([plainRefusal.code, plainRefusal.details], ["voucher_required", {}]);

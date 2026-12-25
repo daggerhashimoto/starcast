@@ -386,8 +386,8 @@ export function decodeHeaderJson(value: string, header: string): unknown {
 }
 
 /**
- * Proves that the buyer sent this exact body. Channel IDs are public on the ledger, so without it
- * anyone could run up a buyer's channel.
+ * Proves that the buyer sent this exact body, encrypted with these keys if at all. Channel IDs are
+ * public on the ledger, so without it anyone could run up a buyer's channel.
  *
  * Signature: Ed25519 over `"STARCAST_V2_REQ1" || SHA-256(canonicalJson(auth without "sig"))`.
  */
@@ -399,6 +399,11 @@ export interface RequestAuth {
   request_hash: string;
   /** `infer` only: `pricingHashHex` of the `pricing_nusd` the buyer agreed to. */
   pricing_hash?: string;
+  /**
+   * SHA-256 of the exact `x-starcast-e2ee` value, if and only if the request has one. The seller encrypts
+   * its answer to the key in there, so without this anyone on the way could put in a key of their own.
+   */
+  e2ee_hash?: string;
   issued_at_unix: number;
 }
 
@@ -431,6 +436,8 @@ export function readRequestAuth(value: unknown): SignedRequestAuth {
     request_id: readRequestId(raw.request_id, "auth.request_id"),
     request_hash: readHex(raw.request_hash, "auth.request_hash", 32),
     ...(op === "infer" ? { pricing_hash: readHex(raw.pricing_hash, "auth.pricing_hash", 32) } : {}),
+    // Not `optional`: a null must not pass for a request that is not encrypted.
+    ...(raw.e2ee_hash === undefined ? {} : { e2ee_hash: readHex(raw.e2ee_hash, "auth.e2ee_hash", 32) }),
     issued_at_unix: readInteger(raw.issued_at_unix, "auth.issued_at_unix"),
     sig: readHex(raw.sig, "auth.sig", 64),
   };

@@ -163,15 +163,8 @@ export class BuyerChannel {
       maxOutputTokens: request.max_output_tokens,
       pricing,
     });
-    const headers: Record<string, string> = {
-      [AUTH_HEADER]: this.#authHeader(
-        "infer",
-        request.request_id,
-        requestHash,
-        pricingHashHex(pricing, e2ee?.keys.hashKey),
-      ),
-      ...encryption?.headers,
-    };
+    const pricingHash = pricingHashHex(pricing, e2ee?.keys.hashKey);
+    const headers = this.#signedHeaders("infer", request.request_id, requestHash, encryption?.header, pricingHash);
     if (!this.#opened) {
       headers[RESERVE_HEADER] = encodeHeaderJson(reserveAuthToJson(this.#options.domain, this.#reserve));
     }
@@ -182,7 +175,7 @@ export class BuyerChannel {
   #startEncryption(
     requestId: string,
     sellerPkHex: string | undefined,
-  ): { headers: Record<string, string>; e2ee: E2eeTurn } | undefined {
+  ): { header: string; e2ee: E2eeTurn } | undefined {
     if (sellerPkHex === undefined) return undefined;
     const { channelIdHex } = this;
     const ephemeral = generateX25519KeyPair();
@@ -194,7 +187,7 @@ export class BuyerChannel {
       requestId,
     });
     return {
-      headers: { [E2EE_HEADER]: encodeE2eeHeader(ephemeral.publicKeyHex, sellerPkHex) },
+      header: encodeE2eeHeader(ephemeral.publicKeyHex, sellerPkHex),
       e2ee: { keys, context: { channelIdHex, requestId, sellerEd25519Pk: this.#options.seller.ed25519PkHex } },
     };
   }
@@ -381,31 +374,33 @@ export class BuyerChannel {
     const requestId = randomBytes(12).toString("hex");
     const encryption = this.#startEncryption(requestId, encryptionPkHex);
     return connection.close({
-      headers: {
-        [AUTH_HEADER]: this.#authHeader("close", requestId, sha256Hex(body)),
-        ...encryption?.headers,
-      },
+      headers: this.#signedHeaders("close", requestId, sha256Hex(body), encryption?.header),
       body,
       ...(encryption ? { e2ee: encryption.e2ee } : {}),
       ...(signal ? { signal } : {}),
     });
   }
 
-  #authHeader(
+  /** The buyer's signature and, for an encrypted request, the `E2EE_HEADER` that it covers. */
+  #signedHeaders(
     op: "infer" | "close",
     requestId: string,
     requestHash: string,
+    e2eeHeader: string | undefined,
     pricingHash?: string,
-  ): string {
-    return encodeHeaderJson(
-      signRequestAuth(this.#options.signer, {
-        op,
-        channel_id: this.channelIdHex,
-        request_id: requestId,
-        request_hash: requestHash,
-        ...(pricingHash ? { pricing_hash: pricingHash } : {}),
-        issued_at_unix: Math.floor((this.#options.now ?? Date.now)() / 1000),
-      }),
-    );
+  ): Record<string, string> {
+    const auth = signRequestAuth(this.#options.signer, {
+      op,
+      channel_id: this.channelIdHex,
+      request_id: requestId,
+      request_hash: requestHash,
+      ...(pricingHash === undefined ? {} : { pricing_hash: pricingHash }),
+      ...(e2eeHeader === undefined ? {} : { e2ee_hash: sha256Hex(e2eeHeader) }),
+      issued_at_unix: Math.floor((this.#options.now ?? Date.now)() / 1000),
+    });
+    return {
+      [AUTH_HEADER]: encodeHeaderJson(auth),
+      ...(e2eeHeader === undefined ? {} : { [E2EE_HEADER]: e2eeHeader }),
+    };
   }
 }

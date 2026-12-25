@@ -373,7 +373,7 @@ export function decryptErrorDetails(
 // The buyer's side of one call
 // ---------------------------------------------------------------------------
 
-/** Value of `E2EE_HEADER` on a request, before it is encoded. */
+/** Value of `E2EE_HEADER` on a request, before it is encoded. The buyer signs it as `e2ee_hash`. */
 export interface E2eeRequestHeader {
   v: typeof E2EE_VERSION;
   buyer_x25519_pk: string;

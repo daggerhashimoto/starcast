@@ -50,12 +50,14 @@ import {
   nanodollarsToStroopsCeil,
   pricingHashHex,
   readE2eeHeader,
+  readRequestAuth,
   sha256Hex,
   signManifest,
   signReceipt,
   tunnelIdFor,
   turnNanodollars,
   verifyManifest,
+  verifyRequestAuth,
   x25519KeyPairFromPrivateHex,
 } from "../src/index.js";
 
@@ -520,11 +522,16 @@ const buyer = Ed25519Signer.fromSeedHex("07".repeat(32));
 const seller = Ed25519Signer.fromSeedHex("08".repeat(32));
 const sellerKeys = x25519KeyPairFromPrivateHex(VECTOR.sellerPrivHex);
 
-const openChannel = (encryptionX25519PkHex: string | undefined = sellerKeys.publicKeyHex) =>
+/** Null for a seller that has no key. */
+const openChannel = (key: string | null = sellerKeys.publicKeyHex) =>
   new BuyerChannel({
     signer: buyer,
     buyer: buyer.stellarAddress,
-    seller: { address: seller.stellarAddress, ed25519PkHex: seller.publicKeyHex, encryptionX25519PkHex },
+    seller: {
+      address: seller.stellarAddress,
+      ed25519PkHex: seller.publicKeyHex,
+      ...(key === null ? {} : { encryptionX25519PkHex: key }),
+    },
     domain,
     maxAmountStroops: 5_000_000n,
     deadlineLedger: 1_060,
@@ -608,17 +615,36 @@ test("a buyer encrypts with a new key each time and signs what is sent", () => {
   assert.notEqual(first.e2ee, again.e2ee);
 });
 
+test("the buyer signs the encryption header of every infer and close, and none where there is none", async () => {
+  const sent: SellerRequest[] = [];
+  const connection = new SellerConnection({
+    async request(_op, request) {
+      sent.push(request);
+      return { status: 200, headers: {}, body: (async function* () { yield "{}"; })() };
+    },
+  });
+  for (const key of [sellerKeys.publicKeyHex, null]) {
+    const channel = openChannel(key);
+    sent.push(channel.prepareInfer(ask(), pricing));
+    await channel.close(connection);
+    for (const { headers } of sent.splice(0)) {
+      const auth = readRequestAuth(decodeHeaderJson(headers[AUTH_HEADER]!, AUTH_HEADER));
+      const header = headers[E2EE_HEADER];
+      assert.deepEqual([header !== undefined, "e2ee_hash" in auth], [key !== null, key !== null], auth.op);
+      assert.equal(auth.e2ee_hash, header && sha256Hex(header), auth.op);
+      assert.ok(verifyRequestAuth(buyer.publicKeyHex, auth), auth.op);
+      const { e2ee_hash: _hash, ...bare } = auth;
+      assert.equal(verifyRequestAuth(buyer.publicKeyHex, bare), key === null, "it cannot be taken out");
+      assert.ok(!verifyRequestAuth(buyer.publicKeyHex, { ...auth, e2ee_hash: "ab".repeat(32) }), auth.op);
+      for (const bad of [null, "", 1, "ab".repeat(31), "AB".repeat(32), ["ab".repeat(32)]]) {
+        assert.throws(() => readRequestAuth({ ...auth, e2ee_hash: bad }), /auth\.e2ee_hash must be 64 lowercase hex/);
+      }
+    }
+  }
+});
+
 test("a seller without a key gets plain requests, and one with a bad key gets none", () => {
-  const plain = new BuyerChannel({
-    signer: buyer,
-    buyer: buyer.stellarAddress,
-    seller: { address: seller.stellarAddress, ed25519PkHex: seller.publicKeyHex },
-    domain,
-    maxAmountStroops: 5_000_000n,
-    deadlineLedger: 1_060,
-    sessionTtlLedgers: 17_280,
-    reserveNonce: 0n,
-  }).prepareInfer(ask(), pricing);
+  const plain = openChannel(null).prepareInfer(ask(), pricing);
   assert.equal(plain.body, JSON.stringify(ask()));
   assert.ok(!(E2EE_HEADER in plain.headers) && !("e2ee" in plain));
   for (const key of ["", "00".repeat(32), `01${"00".repeat(31)}`]) {

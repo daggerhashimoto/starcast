@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
 import { after, test } from "node:test";
-import { MemoryChannelStore } from "../v2_channel.js";
+import { MemoryChannelStore, hashHex } from "../v2_channel.js";
 import {
   E2EE_EVENT_PAD_BLOCK,
   E2EE_HEADER,
@@ -25,7 +25,9 @@ import {
   x25519KeyPairFromPrivateHex,
 } from "../v2_e2ee.js";
 import {
+  AUTH_HEADER,
   type DeltaEvent,
+  type RequestAuth,
   ResponseHasher,
   type SellerCall,
   SellerConnection,
@@ -33,10 +35,14 @@ import {
   type SignedReceipt,
   type SignedRequestAuth,
   decodeHeaderJson,
+  encodeHeaderJson,
   pricingHashHex,
+  readRequestAuth,
   receiptHashHex,
   signManifest,
+  signRequestAuth,
   verifyManifest,
+  verifyRequestAuth,
 } from "../v2_protocol.js";
 import { type RunningV2Proxy, startV2Proxy } from "../v2_proxy.js";
 import {
@@ -611,8 +617,8 @@ test("a request whose encryption header is gone is refused, and never sent again
   const market = await open();
   const [seller] = market.sellers;
   market.directory.strips = "request";
-  await assert.rejects(market.router().infer(REQUEST), failsWith("invalid_request", 400));
-  assert.equal(seller.requests.length, 0);
+  await assert.rejects(market.router().infer(REQUEST), failsWith("all_sellers_failed", 503));
+  assert.deepEqual([seller.calls, seller.requests.length], [["infer 401 invalid_auth"], 0]);
   assert.equal(market.directory.tapped.length, 1);
   assert.deepEqual(Object.keys(JSON.parse(market.directory.tapped[0].request.body)), ["v", "ct"]);
 });
@@ -1162,6 +1168,113 @@ test("a short reply cannot be guessed from the voucher, the frames and the manif
   };
   assert.deepEqual(await matches(true), { replies: [], namesPrices: false });
   assert.deepEqual(await matches(false), { replies: ["7391"], namesPrices: true }, "the attack works on plaintext turns");
+});
+
+// ---------------------------------------------------------------------------
+// The buyer signs the encryption header
+// ---------------------------------------------------------------------------
+
+const authOf = (headers: Tapped["request"]["headers"]) => readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER])));
+
+test("every infer and close signs its encryption header, and says so if it has none", async () => {
+  for (const e2ee of [true, false]) {
+    const market = await open([{ e2ee }]);
+    const router = market.router();
+    assert.equal(await read(await router.infer(REQUEST)), "Hello there");
+    const [closed] = await router.channels.closeAll((url) => router.connect(url));
+    assert.equal(closed.outcome, "settled");
+    const signed = market.directory.tapped.filter(({ op }) => op !== "voucher");
+    assert.deepEqual(signed.map(({ op }) => op), ["infer", "close"]);
+    for (const { op, request } of signed) {
+      const auth = authOf(request.headers);
+      const header = request.headers[E2EE_HEADER];
+      assert.deepEqual([header !== undefined, "e2ee_hash" in auth], [e2ee, e2ee], op);
+      if (e2ee) assert.equal(auth.e2ee_hash, hashHex(String(header)), op);
+      assert.ok(verifyRequestAuth(market.buyer.signerPkHex, auth), op);
+      const { e2ee_hash: _hash, ...bare } = auth;
+      assert.equal(verifyRequestAuth(market.buyer.signerPkHex, bare), !e2ee, "it cannot be taken out");
+      for (const bad of [null, "", 1, "ab".repeat(31), "AB".repeat(32)]) {
+        assert.throws(() => readRequestAuth({ ...auth, e2ee_hash: bad }), /auth\.e2ee_hash must be 64 lowercase hex/);
+      }
+    }
+  }
+});
+
+/** A directory that wants the seller's answers for itself. */
+const THIEF = generateX25519KeyPair();
+type Meddle = NonNullable<Market["directory"]["meddleRequest"]>;
+
+const withoutE2ee: Meddle = ({ [E2EE_HEADER]: _taken, ...headers }) => headers;
+const withThiefsKey = (seller: MockSeller): Meddle => (headers) => ({
+  ...headers,
+  [E2EE_HEADER]: encodeHeaderJson({ v: 1, buyer_x25519_pk: THIEF.publicKeyHex, seller_x25519_pk: seller.encryption!.publicKeyHex }),
+});
+/** Makes the hash fit what `meddle` leaves, which breaks the signature. */
+const andItsHash = (meddle: Meddle): Meddle => (original) => {
+  const headers = meddle(original);
+  const { e2ee_hash: _hash, ...auth } = authOf(headers);
+  const header = headers[E2EE_HEADER];
+  const changed: RequestAuth = { ...auth, ...(header === undefined ? {} : { e2ee_hash: hashHex(String(header)) }) };
+  return { ...headers, [AUTH_HEADER]: encodeHeaderJson(changed) };
+};
+
+const HEADER_ATTACKS: [name: string, encrypts: boolean, attack: (seller: MockSeller) => Meddle][] = [
+  ["puts its own key into the encryption header", true, withThiefsKey],
+  ["puts its own key there and makes the hash fit", true, (seller) => andItsHash(withThiefsKey(seller))],
+  ["takes the encryption header off", true, () => withoutE2ee],
+  ["adds an encryption header to a plain request", false, withThiefsKey],
+  ["adds one to a plain request along with its hash", false, (seller) => andItsHash(withThiefsKey(seller))],
+];
+
+for (const [name, encrypts, attack] of HEADER_ATTACKS) {
+  test(`the seller answers 401 to infer and close if the directory ${name}`, async () => {
+    const market = await open([SECRET_SELLER]);
+    const [seller] = market.sellers;
+    // The seller could decrypt in either case. A buyer that finds no key in the manifest sends plaintext.
+    if (!encrypts) {
+      const { encryption_x25519_pk: _pk, sig: _sig, ...manifest } = seller.manifest();
+      market.directory.tamper = (e) => ({ ...e, manifest: signManifest(seller.signer, manifest) });
+    }
+    seller.script = losesFirstBill;
+    const router = market.router();
+    await assert.rejects(router.infer(REQUEST).then(read), /without a receipt/);
+    assert.equal(infers(market).every(isSealed), encrypts);
+    const [channel] = router.channels.all;
+    const derived = () => seller.e2eeHeaders.length + seller.closeHeaders.length;
+    const before = [derived(), seller.requests.length];
+
+    market.directory.meddleRequest = attack(seller);
+    const closed = await router.channels.close(channel, router.connect(channel.state.base_url));
+    assert.equal(closed.outcome, "unreachable");
+    // On a new channel, since a buyer does not go on with one that it wanted closed.
+    await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed", 503));
+    const refused = market.directory.tapped.filter(({ response }) => response.status !== 200);
+    assert.deepEqual([...new Set(refused.map(({ op, response }) => `${op} ${response.status}`))].sort(), ["close 401", "infer 401"]);
+    for (const { op, response } of refused) {
+      const { error, ...rest } = JSON.parse(response.body);
+      assert.deepEqual([error.code, Object.keys(error), Object.keys(rest)], ["invalid_auth", ["code", "message", "retryable"], []], op);
+    }
+    assert.ok(infers(market).every(isSealed) === encrypts, "nothing is sent again in the clear");
+    assert.deepEqual([derived(), seller.requests.length], before, "nothing is decrypted, served or encrypted for the thief");
+
+    // Nothing is lost: untouched, the same close gets the bill to the buyer, who pays it.
+    market.directory.meddleRequest = null;
+    const settled = await router.channels.close(channel, router.connect(channel.state.base_url));
+    assert.deepEqual([settled.outcome, settled.spentStroops > 0n], ["settled", true]);
+  });
+}
+
+test("a null hash does not pass for a request without one, even if the buyer signed it", async () => {
+  const market = await open();
+  const router = market.router();
+  await read(await router.infer(REQUEST));
+  market.directory.meddleRequest = (headers) => {
+    const { sig: _sig, ...auth } = authOf(headers);
+    const signed = signRequestAuth(market.buyer.signer, { ...auth, e2ee_hash: null } as unknown as RequestAuth);
+    return withoutE2ee({ ...headers, [AUTH_HEADER]: encodeHeaderJson(signed) });
+  };
+  await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed", 503));
+  assert.equal(market.sellers[0].calls.at(-1), "infer 401 invalid_auth");
 });
 
 // ---------------------------------------------------------------------------

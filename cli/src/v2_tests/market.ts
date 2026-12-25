@@ -1,10 +1,9 @@
 /** Sellers and a directory for tests. They keep to the frozen v2 protocol and check every signature. */
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
-import { BuyerChannels, type BuyerChannelsOptions } from "../v2_channel.js";
+import { BuyerChannels, type BuyerChannelsOptions, hashHex } from "../v2_channel.js";
 import {
   E2EE_HEADER,
   E2eeError,
@@ -20,6 +19,7 @@ import {
   generateX25519KeyPair,
 } from "../v2_e2ee.js";
 import {
+  AUTH_HEADER,
   type CanonicalInferRequest,
   type DeltaEvent,
   type FinishReason,
@@ -31,6 +31,7 @@ import {
   type SignedRequestAuth,
   decodeHeaderJson,
   pricingHashHex,
+  readRequestAuth,
   receiptHashHex,
   signManifest,
   signReceipt,
@@ -233,7 +234,7 @@ export class MockSeller {
   readonly channels = new Map<string, SellerChannel>();
   /** Bodies of all accepted requests, decrypted. */
   readonly requests: CanonicalInferRequest[] = [];
-  /** What came with each encrypted request, accepted or not. */
+  /** What came with each encrypted request that was signed along with it, accepted or not. */
   readonly e2eeHeaders: E2eeRequestHeader[] = [];
   /** The same for each close. */
   readonly closeHeaders: E2eeRequestHeader[] = [];
@@ -335,7 +336,7 @@ export class MockSeller {
       const value = req.headers[`x-starcast-${name}`];
       return typeof value === "string" ? decodeHeaderJson(value) : undefined;
     };
-    if (op === "infer") return this.#infer(body, header, res);
+    if (op === "infer") return this.#infer(body, this.#readAuth("infer", req.headers, body), header, res);
     if (op === "voucher") {
       const { voucher, topup } = JSON.parse(body) as { voucher?: SpendingAuthJson; topup?: TopUpAuthJson };
       const id = voucher?.channel_id ?? topup!.channel_id;
@@ -355,10 +356,10 @@ export class MockSeller {
       });
       return;
     }
-    const auth = header("auth") as SignedRequestAuth;
+    const auth = this.#readAuth("close", req.headers, body);
     const channel = this.channels.get(auth.channel_id);
     if (!channel) throw new Refusal(404, "unknown_channel");
-    this.#checkAuth("close", auth, channel.buyerPk, body);
+    this.#checkSignature(auth, channel.buyerPk);
     const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
     if (e2ee) this.closeHeaders.push(e2ee);
     const secret = e2ee ? this.#derive(e2ee, auth) : null;
@@ -381,11 +382,35 @@ export class MockSeller {
     });
   }
 
-  #checkAuth(op: "infer" | "close", auth: SignedRequestAuth, buyerPk: string, body: string): void {
-    const hash = createHash("sha256").update(body).digest("hex");
-    if (auth.op !== op || auth.request_hash !== hash || !verifyRequestAuth(buyerPk, auth)) {
-      throw new Refusal(401, "invalid_auth");
+  /** Checks all of the signed header but its signature, before any key is derived. */
+  #readAuth(op: "infer" | "close", headers: http.IncomingHttpHeaders, body: string): SignedRequestAuth {
+    const refuse = (message: string) => new Refusal(401, "invalid_auth", {}, message);
+    let auth: SignedRequestAuth;
+    try {
+      auth = readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER])));
+    } catch (err) {
+      throw refuse(String(err));
     }
+    if (auth.op !== op || auth.request_hash !== hashHex(body)) throw refuse("The signature is for another request");
+    const e2eeHeader = headers[E2EE_HEADER];
+    if (auth.e2ee_hash === undefined) {
+      if (e2eeHeader !== undefined) throw refuse("The encryption header is not covered by the signature");
+    } else if (e2eeHeader === undefined || hashHex(String(e2eeHeader)) !== auth.e2ee_hash) {
+      throw refuse("The signature does not match the encryption header");
+    }
+    return auth;
+  }
+
+  #checkSignature(auth: SignedRequestAuth, buyerPk: string): void {
+    if (!verifyRequestAuth(buyerPk, auth)) throw new Refusal(401, "invalid_auth");
+  }
+
+  /** The key of a channel's buyer, also before it is open. Undefined if the ledger will not open it. */
+  async #buyerPkOf(auth: SignedRequestAuth, reserve: unknown): Promise<string | undefined> {
+    const channel = this.channels.get(auth.channel_id);
+    if (channel || !reserve) return channel?.buyerPk;
+    const { buyer } = reserveAuthFromJson(this.#ledger.domain, reserve);
+    return (await this.#ledger.getBuyerAccount(buyer))?.buyerPkHex;
   }
 
   #derive(e2ee: E2eeRequestHeader, auth: SignedRequestAuth): Secret {
@@ -429,18 +454,22 @@ export class MockSeller {
 
   async #infer(
     body: string,
+    auth: SignedRequestAuth,
     header: (name: string) => unknown,
     res: http.ServerResponse,
   ): Promise<void> {
+    const buyerPk = await this.#buyerPkOf(auth, header("reserve"));
+    if (buyerPk) this.#checkSignature(auth, buyerPk);
     this.#inferCount += 1;
     const e2ee = header("e2ee") as E2eeRequestHeader | undefined;
     if (e2ee) this.e2eeHeaders.push(e2ee);
-    const secret = e2ee ? this.#derive(e2ee, header("auth") as SignedRequestAuth) : null;
-    return this.#answer(secret, () => this.#run(body, secret, header, res));
+    const secret = e2ee ? this.#derive(e2ee, auth) : null;
+    return this.#answer(secret, () => this.#run(body, auth, secret, header, res));
   }
 
   async #run(
     body: string,
+    auth: SignedRequestAuth,
     secret: Secret | null,
     header: (name: string) => unknown,
     res: http.ServerResponse,
@@ -453,7 +482,7 @@ export class MockSeller {
       throw err;
     }
     const request = JSON.parse(text) as CanonicalInferRequest;
-    // What a directory that takes the header away leaves is no request.
+    // What is left of an encrypted request without its header is none.
     if (!Array.isArray(request.messages)) throw new Refusal(400, "invalid_request");
     const offered = header("reserve");
     if (offered) {
@@ -464,7 +493,6 @@ export class MockSeller {
     if (script.refuse) {
       throw new Refusal(script.refuse.status, script.refuse.code, script.refuse.details);
     }
-    const auth = header("auth") as SignedRequestAuth;
     const ceiling = nanodollarsToStroopsCeil(
       turnCeilingNanodollars(Buffer.byteLength(text), request.max_output_tokens, this.offering.pricing_nusd),
     );
@@ -500,7 +528,6 @@ export class MockSeller {
       };
       this.channels.set(auth.channel_id, channel);
     }
-    this.#checkAuth("infer", auth, channel.buyerPk, body);
     if (auth.request_id !== request.request_id) throw new Refusal(401, "invalid_auth");
     if (auth.pricing_hash !== pricingHashHex(this.offering.pricing_nusd, secret?.keys.hashKey)) {
       throw new Refusal(409, "price_changed", { pricing_nusd: this.offering.pricing_nusd });
@@ -616,7 +643,7 @@ export class MockSeller {
       turn_nusd: turnNusd.toString(),
       cumulative_nusd: total.toString(),
       cumulative_amount_stroops: nanodollarsToStroopsCeil(total).toString(),
-      request_hash: createHash("sha256").update(body).digest("hex"),
+      request_hash: hashHex(body),
       response_hash: hasher.digestHex(),
       finish_reason: finish,
       issued_at_unix: Math.floor(Date.now() / 1000),
@@ -689,6 +716,8 @@ export class MockDirectory {
   readonly tapped: Tapped[] = [];
   /** Takes `x-starcast-e2ee` away on this way. */
   strips: "request" | "response" | null = null;
+  /** Changes the headers of an `infer` or a `close` on their way to the seller. */
+  meddleRequest: ((headers: http.IncomingHttpHeaders) => http.IncomingHttpHeaders) | null = null;
   /** Changes the events of a reply on their way to the buyer. */
   meddle: ((events: Record<string, any>[]) => object[]) | null = null;
   /** The same for the error of a refusal. */
@@ -761,7 +790,9 @@ export class MockDirectory {
       });
       return;
     }
-    const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers: without(req.headers, "request") }, (from) => {
+    const sent = without(req.headers, "request");
+    const headers = op === "voucher" || !this.meddleRequest ? sent : this.meddleRequest(sent);
+    const passed = http.request(`${seller.url}/v1/${op}`, { method: "POST", headers }, (from) => {
       Object.assign(tap.response, { status: from.statusCode!, headers: from.headers });
       from.on("data", (chunk: Buffer) => (tap.response.body += chunk.toString("latin1")));
       from.on("error", () => res.destroy());

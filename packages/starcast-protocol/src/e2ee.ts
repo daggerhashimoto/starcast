@@ -215,7 +215,7 @@ function open(key: Uint8Array, nonce: Uint8Array, aad: string, ct: unknown): str
 // Request
 // ---------------------------------------------------------------------------
 
-/** Tells the seller which keys the request is encrypted with. */
+/** Tells the seller which keys the request is encrypted with. The buyer signs it as `e2ee_hash`. */
 export interface E2eeHeader {
   v: typeof E2EE_VERSION;
   buyer_x25519_pk: string;
