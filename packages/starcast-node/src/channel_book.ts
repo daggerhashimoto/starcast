@@ -44,7 +44,15 @@ export interface SellerPolicy {
   /** Turns of one channel that may run or wait for payment at the same time. */
   maxOpenTurnsPerChannel: number;
   maxConcurrentTurns: number;
-  /** How long a buyer may take to pay a receipt before the next request is refused. */
+  /**
+   * Channels held open at the same time. Each one needs a transaction of its own to settle, and all
+   * of them must fit into the contract's close timeout if their buyers ask to close at once.
+   */
+  maxOpenChannels: number;
+  /**
+   * How long a buyer may take to pay a receipt before the next request is refused. A stopping node
+   * waits this long for the last vouchers.
+   */
   unpaidGraceSec: number;
 }
 
@@ -55,6 +63,8 @@ export const DEFAULT_SELLER_POLICY: SellerPolicy = {
   idleCloseMs: 10 * 60_000,
   maxOpenTurnsPerChannel: 4,
   maxConcurrentTurns: 32,
+  // At one transaction per ledger, well within the usual close timeout of 180 ledgers.
+  maxOpenChannels: 100,
   unpaidGraceSec: 10,
 };
 
@@ -67,6 +77,8 @@ export interface Turn {
   pricing: PricingNusd;
   /** Held free in the reserve while the turn runs. */
   ceilingNusd: bigint;
+  /** Cuts the reply short when the channel has to settle now. */
+  cancel: AbortController;
 }
 
 export interface TurnResult {
@@ -95,6 +107,7 @@ export interface ChannelBookOptions {
 
 const MAX_REMEMBERED_CLOSED = 10_000;
 const SWEEP_BATCH = 8;
+const PAYMENT_POLL_MS = 25;
 const TOP_UP_SUGGESTED_PERCENT = 80n;
 
 export class ChannelBook {
@@ -102,6 +115,8 @@ export class ChannelBook {
   readonly #channels = new Map<string, Channel>();
   /** Channels being opened, so that parallel first requests share one transaction. */
   readonly #opening = new Map<string, Promise<Channel>>();
+  /** Channels whose reserve passed every check and that are on their way to the ledger. */
+  #locking = 0;
   /** Answers for recently closed channels. */
   readonly #closed = new Map<string, CloseAck>();
 
@@ -159,7 +174,7 @@ export class ChannelBook {
     auth: SignedRequestAuth,
     ceilingNusd: bigint,
   ): Promise<Channel> {
-    const { settlement, policy, now, log } = this.#options;
+    const { settlement, policy, log } = this.#options;
     const refuse = (reason: string, message: string, details = {}): never => {
       throw new SellerError("reserve_rejected", message, { reason, ...details });
     };
@@ -182,7 +197,26 @@ export class ChannelBook {
         refuse("bad_signature", "The reserve is not signed by the buyer's current key");
       }
       if (!verifyRequestAuth(account.buyerPkHex, auth)) throw badAuth();
-      const { value: record, txHash } = await settlement.openChannel(reserve);
+      // Only now, so that reserves nobody signed cannot take up the places.
+      if (this.#channels.size + this.#locking >= policy.maxOpenChannels) {
+        throw new SellerError("too_many_channels", "This seller has no room for another channel; try again later");
+      }
+      const { channel, txHash } = await this.#lock(reserve);
+      await this.#save(channel);
+      const { channelIdHex, reservedStroops } = channel.state;
+      log(`Opened channel ${channelIdHex} with ${reservedStroops} stroops (${txHash ?? "found open"})`);
+      return channel;
+    } catch (err) {
+      if (!(err instanceof SettlementError)) throw err;
+      if (err.retryable) throw settlementUnavailable();
+      return refuse(err.code, "The ledger refused the reserve");
+    }
+  }
+
+  async #lock(reserve: SignedReserveAuth): Promise<{ channel: Channel; txHash: string | null }> {
+    this.#locking += 1;
+    try {
+      const { value: record, txHash } = await this.#options.settlement.openChannel(reserve);
       const channel = this.#add({
         channelIdHex: record.channelIdHex,
         buyer: record.buyer,
@@ -194,16 +228,12 @@ export class ChannelBook {
         unpaid: [],
         voucher: null,
         recentRequests: [],
-        lastUsedAt: now(),
+        lastUsedAt: this.#options.now(),
         closing: false,
       });
-      await this.#save(channel);
-      log(`Opened channel ${record.channelIdHex} with ${record.reservedStroops} stroops (${txHash ?? "found open"})`);
-      return channel;
-    } catch (err) {
-      if (!(err instanceof SettlementError)) throw err;
-      if (err.retryable) throw settlementUnavailable();
-      return refuse(err.code, "The ledger refused the reserve");
+      return { channel, txHash };
+    } finally {
+      this.#locking -= 1;
     }
   }
 
@@ -378,9 +408,28 @@ export class ChannelBook {
     await this.#forEachChannel((channel) => this.#review(channel, ledger));
   }
 
-  /** Settles everything, for example before the node stops. */
+  /**
+   * Settles everything, for example before the node stops. Call it while vouchers can still come in:
+   * the last receipts may have gone out a moment ago.
+   */
   async settleAll(): Promise<void> {
+    await this.#waitForVouchers();
     await this.#forEachChannel(async (channel) => void (await this.#settle(channel)));
+  }
+
+  /** Returns as soon as no recent receipt is unpaid, and after the grace period in any case. */
+  async #waitForVouchers(): Promise<void> {
+    const giveUpAt = performance.now() + this.#options.policy.unpaidGraceSec * 1_000;
+    while ([...this.#channels.values()].some((channel) => this.#mayStillPay(channel))) {
+      const left = giveUpAt - performance.now();
+      if (left <= 0) return;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(left, PAYMENT_POLL_MS)));
+    }
+  }
+
+  #mayStillPay({ state }: Channel): boolean {
+    const nowUnix = Math.floor(this.#options.now() / 1000);
+    return state.unpaid.some((r) => nowUnix - r.issued_at_unix <= this.#options.policy.unpaidGraceSec);
   }
 
   async #forEachChannel(run: (channel: Channel) => Promise<void>): Promise<void> {
@@ -402,15 +451,17 @@ export class ChannelBook {
     const { state, turns } = channel;
     if (!state.closing) {
       const record = await settlement.getChannel(state.channelIdHex);
-      const idle = turns.size === 0 && now() - state.lastUsedAt >= policy.idleCloseMs;
       const expiring = ledger >= state.expiryLedger - policy.expiryMarginLedgers;
       // A missing record can mean an RPC node that lags behind, so it is no reason to act.
-      if (!idle && !expiring && (record?.status ?? "active") === "active") return;
+      const urgent = expiring || (record?.status ?? "active") !== "active";
+      const idle = turns.size === 0 && now() - state.lastUsedAt >= policy.idleCloseMs;
+      if (!urgent && (!idle || this.#mayStillPay(channel))) return;
       state.closing = true;
+      // Once the deadline passes the buyer gets everything back, also what earlier vouchers paid for.
+      // No reply still running is worth that, so it is cut short.
+      for (const turn of turns.values()) turn.cancel.abort();
     }
-    const nowUnix = Math.floor(now() / 1000);
-    const mayStillPay = state.unpaid.some((r) => nowUnix - r.issued_at_unix <= policy.unpaidGraceSec);
-    if (turns.size === 0 && !mayStillPay) await this.#settle(channel);
+    await this.#settle(channel);
   }
 
   #settle(channel: Channel): Promise<CloseAck> {
@@ -428,9 +479,10 @@ export class ChannelBook {
     await channel.topUps;
     await this.#save(channel);
     const { voucher } = state;
-    const spent = voucher?.cumulativeAmountStroops ?? 0n;
-    const { txHash } =
-      voucher && spent > 0n ? await settlement.closeChannel(voucher) : await settlement.cancelChannel(id);
+    const owed = voucher?.cumulativeAmountStroops ?? 0n;
+    const { value: outcome, txHash } =
+      voucher && owed > 0n ? await settlement.closeChannel(voucher) : await settlement.cancelChannel(id);
+    const spent = outcome === "refunded" ? 0n : owed;
 
     const ack: CloseAck = {
       type: "close_ack",
@@ -442,6 +494,11 @@ export class ChannelBook {
     this.#channels.delete(id);
     this.#closed.set(id, ack);
     if (this.#closed.size > MAX_REMEMBERED_CLOSED) this.#closed.delete(this.#closed.keys().next().value!);
+    if (voucher && outcome === "refunded") {
+      log(`Channel ${id} was refunded before voucher seq ${voucher.seq} (${owed} stroops) could settle`);
+      await store.archiveRefunded(state);
+      return ack;
+    }
     await store.delete(id);
     const missed = nanodollarsToStroopsCeil(state.cumulativeNusd) - spent;
     log(
@@ -459,6 +516,8 @@ export class ChannelBook {
 
   /** A full disk must not stop the sale: the channel stays right in memory. */
   async #save(channel: Channel): Promise<void> {
+    // A turn that was cut short may end after its channel closed, and must not bring the file back.
+    if (this.#channels.get(channel.state.channelIdHex) !== channel) return;
     try {
       await this.#options.store.save(channel.state);
     } catch (err) {

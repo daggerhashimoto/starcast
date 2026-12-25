@@ -22,6 +22,7 @@ import {
   turnCeilingNanodollars,
 } from "@starcast/protocol";
 import { type ProbeResult, UNREACHABLE } from "./quality.js";
+import { TunnelError } from "./tunnel_broker.js";
 
 /** A prompt whose answer at temperature 0 is known from a trusted copy of the model. */
 export interface ReferenceProbe {
@@ -199,6 +200,7 @@ export class SecretShopper {
         return { score: 0, failure: "bad_receipt", ttftMs, tokensPerSec, detail: err.message };
       }
       if (err instanceof SellerResponseError && err.status === 429) return "busy";
+      if (err instanceof TunnelError && err.code === "too_many_streams") return "busy";
       return { ...UNREACHABLE, detail: errorText(err) };
     }
   }

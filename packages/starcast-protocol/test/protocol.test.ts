@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Keypair } from "@stellar/stellar-sdk";
 import {
   type CanonicalInferRequest,
   ChannelMeter,
@@ -11,6 +12,7 @@ import {
   ResponseHasher,
   SettlementError,
   type SignedReceipt,
+  SorobanSettlementAdapter,
   type Usage,
   BuyerChannel,
   ReceiptError,
@@ -24,6 +26,7 @@ import {
   limitUsage,
   nanodollarsToStroopsCeil,
   readBaseUrl,
+  readChannelRecord,
   readInferRequest,
   readJsonStream,
   readPricing,
@@ -465,6 +468,94 @@ test("a buyer gets the whole reserve back from a seller who vanished", async () 
   ledger.sequence += 1;
   ledger.finalizeTimeoutClose(reserveFields.channelIdHex);
   assert.equal(ledger.getBuyer(buyer.stellarAddress)?.availableStroops, 10_000_000n);
+});
+
+test("a voucher counts as settled only if the closed channel paid it", async () => {
+  const { channelIdHex } = reserveFields;
+  const voucher = (seq: bigint) =>
+    signSpendingAuth(buyer, domain, {
+      channelIdHex,
+      seq,
+      cumulativeAmountStroops: 1_000n * seq,
+      usageHashHex: "00".repeat(32),
+      receiptHashHex: "00".repeat(32),
+    });
+  const open = async () => {
+    const ledger = fundedLedger();
+    const adapter = ledger.adapterFor(seller.stellarAddress);
+    const { value } = await adapter.openChannel(signReserveAuth(buyer, domain, reserveFields));
+    assert.deepEqual([value.highestSeq, value.closeRequestedLedger], [0n, null]);
+    return { ledger, adapter };
+  };
+
+  const paid = await open();
+  assert.equal((await paid.adapter.closeChannel(voucher(2n))).value, "settled");
+  assert.equal((await paid.adapter.getChannel(channelIdHex))!.highestSeq, 2n);
+  assert.deepEqual(await paid.adapter.closeChannel(voucher(2n)), { value: "settled", txHash: null });
+  assert.deepEqual(await paid.adapter.closeChannel(voucher(3n)), { value: "refunded", txHash: null });
+
+  const late = await open();
+  late.ledger.requestClose(buyer.stellarAddress, channelIdHex);
+  assert.equal((await late.adapter.getChannel(channelIdHex))!.closeRequestedLedger, 1_000);
+  late.ledger.sequence += 180;
+  late.ledger.finalizeTimeoutClose(channelIdHex);
+  assert.deepEqual(await late.adapter.closeChannel(voucher(1n)), { value: "refunded", txHash: null });
+  assert.equal(late.ledger.payouts.get(seller.stellarAddress), 0n);
+});
+
+test("the Soroban adapter reads a channel in full and tells a refund from a settlement", async () => {
+  const { channelIdHex } = reserveFields;
+  // What `scValToNative` makes of the contract's `ChannelRecord`.
+  const closed = {
+    channel_id: Buffer.from(channelIdHex, "hex"),
+    buyer: buyer.stellarAddress,
+    buyer_ed25519_pk: Buffer.from(buyer.publicKeyHex, "hex"),
+    seller: seller.stellarAddress,
+    reserved_stroops: 5_000_000n,
+    highest_seq: 0n,
+    status: 2,
+    opened_ledger: 1_000,
+    expiry_ledger: 18_280,
+    close_requested_ledger: 1_200,
+  };
+  assert.deepEqual(readChannelRecord(closed), {
+    channelIdHex,
+    buyer: buyer.stellarAddress,
+    buyerPkHex: buyer.publicKeyHex,
+    seller: seller.stellarAddress,
+    reservedStroops: 5_000_000n,
+    status: "closed",
+    openedLedger: 1_000,
+    expiryLedger: 18_280,
+    highestSeq: 0n,
+    closeRequestedLedger: 1_200,
+  });
+  assert.equal(readChannelRecord({ ...closed, close_requested_ledger: 0 }).closeRequestedLedger, null);
+
+  class ClosedChannel extends SorobanSettlementAdapter {
+    highestSeq = 0n;
+    override async getChannel() {
+      return readChannelRecord({ ...closed, highest_seq: this.highestSeq });
+    }
+  }
+  const adapter = new ClosedChannel({
+    chain: "stellar-testnet",
+    rpcUrl: "http://127.0.0.1:1",
+    networkPassphrase: PASSPHRASE,
+    channelsContractId: CONTRACT,
+    depositsContractId: CONTRACT,
+    sellerSecret: Keypair.random().secret(),
+  });
+  const voucher = signSpendingAuth(buyer, domain, {
+    channelIdHex,
+    seq: 3n,
+    cumulativeAmountStroops: 124n,
+    usageHashHex: "00".repeat(32),
+    receiptHashHex: "00".repeat(32),
+  });
+  assert.deepEqual(await adapter.closeChannel(voucher), { value: "refunded", txHash: null });
+  adapter.highestSeq = 3n;
+  assert.deepEqual(await adapter.closeChannel(voucher), { value: "settled", txHash: null });
 });
 
 test("contract failures get the code of the contract that raised them", () => {

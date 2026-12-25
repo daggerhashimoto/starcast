@@ -7,9 +7,11 @@ import type { SettlementChain } from "./manifest.js";
 import {
   type BuyerAccount,
   type ChannelRecord,
+  type CloseOutcome,
   type Settled,
   type SettlementAdapter,
   SettlementError,
+  closeOutcome,
 } from "./settlement.js";
 import {
   type SignedReserveAuth,
@@ -35,8 +37,6 @@ interface Buyer extends BuyerAccount {
   totalWithdrawn: bigint;
 }
 
-type Channel = ChannelRecord & { highestSeq: bigint; closeRequestedLedger: number };
-
 export class InMemoryLedger {
   readonly domain: WireDomain;
   sequence: number;
@@ -47,7 +47,7 @@ export class InMemoryLedger {
   readonly #closeTimeout: number;
   readonly #maxTtl: number;
   readonly #buyers = new Map<string, Buyer>();
-  readonly #channels = new Map<string, Channel>();
+  readonly #channels = new Map<string, ChannelRecord>();
   #transactions = 0;
 
   constructor(options: InMemoryLedgerOptions) {
@@ -122,7 +122,7 @@ export class InMemoryLedger {
   finalizeTimeoutClose(channelIdHex: string): void {
     const channel = this.#requireOpen(channelIdHex);
     const timedOut =
-      channel.status === "close_requested" &&
+      channel.closeRequestedLedger !== null &&
       this.sequence >= channel.closeRequestedLedger + this.#closeTimeout;
     if (!timedOut && this.sequence <= channel.expiryLedger) {
       throw new SettlementError("rejected", "The seller still has time to settle");
@@ -141,9 +141,7 @@ export class InMemoryLedger {
 
   getChannel(channelIdHex: string): ChannelRecord | null {
     const channel = this.#channels.get(channelIdHex);
-    if (!channel) return null;
-    const { highestSeq: _s, closeRequestedLedger: _r, ...visible } = channel;
-    return visible;
+    return channel ? { ...channel } : null;
   }
 
   openChannel(caller: string, reserve: SignedReserveAuth): string {
@@ -183,7 +181,7 @@ export class InMemoryLedger {
       openedLedger: this.sequence,
       expiryLedger: this.sequence + reserve.sessionTtlLedgers,
       highestSeq: 0n,
-      closeRequestedLedger: 0,
+      closeRequestedLedger: null,
     });
     return this.#nextTxHash();
   }
@@ -248,13 +246,13 @@ export class InMemoryLedger {
     return account;
   }
 
-  #requireChannel(channelIdHex: string): Channel {
+  #requireChannel(channelIdHex: string): ChannelRecord {
     const channel = this.#channels.get(channelIdHex);
     if (!channel) throw new SettlementError("channel_not_found", "No such channel");
     return channel;
   }
 
-  #requireOpen(channelIdHex: string): Channel {
+  #requireOpen(channelIdHex: string): ChannelRecord {
     const channel = this.#requireChannel(channelIdHex);
     if (channel.status === "closed") {
       throw new SettlementError("channel_not_active", "The channel is closed");
@@ -270,7 +268,7 @@ export class InMemoryLedger {
     account.lockedStroops += amount;
   }
 
-  #release(channel: Channel, spent: bigint): void {
+  #release(channel: ChannelRecord, spent: bigint): void {
     const account = this.#requireBuyer(channel.buyer);
     account.lockedStroops -= channel.reservedStroops;
     account.availableStroops += channel.reservedStroops - spent;
@@ -334,11 +332,12 @@ export class InMemorySettlementAdapter implements SettlementAdapter {
     return { value: this.ledger.getChannel(topUp.channelIdHex)!, txHash };
   }
 
-  async closeChannel(spending: SignedSpendingAuth): Promise<Settled<void>> {
-    if (this.ledger.getChannel(spending.channelIdHex)?.status === "closed") {
-      return { value: undefined, txHash: null };
+  async closeChannel(spending: SignedSpendingAuth): Promise<Settled<CloseOutcome>> {
+    const record = this.ledger.getChannel(spending.channelIdHex);
+    if (record?.status === "closed") {
+      return { value: closeOutcome(record, spending.seq), txHash: null };
     }
-    return { value: undefined, txHash: this.ledger.closeChannel(this.sellerAddress, spending) };
+    return { value: "settled", txHash: this.ledger.closeChannel(this.sellerAddress, spending) };
   }
 
   async cancelChannel(channelIdHex: string): Promise<Settled<void>> {

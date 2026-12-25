@@ -26,6 +26,18 @@ export interface ChannelRecord {
   openedLedger: number;
   /** From the next ledger on, anyone may refund the whole reserve to the buyer. */
   expiryLedger: number;
+  /** Number of the voucher that was paid out. 0 until then, and for good after a refund. */
+  highestSeq: bigint;
+  /** When the buyer asked to close. The refund unlocks one close timeout later. */
+  closeRequestedLedger: number | null;
+}
+
+/** `refunded`: the channel closed before this voucher was paid, so it is worth nothing any more. */
+export type CloseOutcome = "settled" | "refunded";
+
+/** What became of a voucher whose channel is closed. */
+export function closeOutcome(closed: ChannelRecord, voucherSeq: bigint): CloseOutcome {
+  return closed.highestSeq >= voucherSeq ? "settled" : "refunded";
 }
 
 export type SettlementErrorCode =
@@ -75,7 +87,8 @@ export interface Settled<T> {
 
 /**
  * One seller's view of `starcast-channels`. `openChannel`, `topUpChannel` and `closeChannel` are
- * safe to repeat after an error: each one succeeds if the ledger already shows its result.
+ * safe to repeat after an error: each one succeeds if the ledger already shows its result. A channel
+ * that was refunded in the meantime is no error for `closeChannel` either, but it says so.
  */
 export interface SettlementAdapter {
   readonly chain: SettlementChain;
@@ -87,7 +100,7 @@ export interface SettlementAdapter {
   openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>>;
   topUpChannel(topUp: SignedTopUpAuth): Promise<Settled<ChannelRecord>>;
   /** Pays the seller the voucher's amount, less the protocol fee, and frees the rest for the buyer. */
-  closeChannel(spending: SignedSpendingAuth): Promise<Settled<void>>;
+  closeChannel(spending: SignedSpendingAuth): Promise<Settled<CloseOutcome>>;
   /** Closes without payment and frees the whole reserve. */
   cancelChannel(channelIdHex: string): Promise<Settled<void>>;
 }

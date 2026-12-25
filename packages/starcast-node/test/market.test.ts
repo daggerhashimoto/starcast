@@ -257,6 +257,59 @@ test("channels settle when idle, when the buyer closes on the ledger, and before
   assert.equal(node.openChannels, 0);
 });
 
+for (const [reason, makeUrgent] of [
+  ["the buyer closes on the ledger", (ledger, buyer, id) => ledger.requestClose(buyer, id)],
+  ["the channel is about to expire", (ledger) => void (ledger.sequence += 5_000 - 360)],
+] satisfies [string, (ledger: InMemoryLedger, buyer: string, id: string) => void][]) {
+  test(`a running reply cannot hold up the settlement when ${reason}`, async (t) => {
+    const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
+    t.after(() => rm(folder, { recursive: true }));
+    const { ledger, node, model, connection } = await startMarket(t, { node: { store: new FileChannelStore(folder) } });
+    const buyer = fundedBuyer(ledger);
+    const channel = openBuyerChannel(ledger, buyer, node.sellerId, node.sellerAddress);
+    await readAll(await channel.infer(connection, ask("Hi"), pricing));
+    model.behaviour = "hangs";
+    // It fails at the end, because the receipt for the part that was sent comes too late to be paid.
+    const reading = readAll(await channel.infer(connection, ask("Hi"), pricing)).catch(() => {});
+    await waitFor(() => model.requests.length === 2, "the second reply has begun");
+    await node.sweep();
+    assert.equal(ledger.getChannel(channel.channelIdHex)!.status, "active", "nothing is urgent yet");
+
+    makeUrgent(ledger, buyer.stellarAddress, channel.channelIdHex);
+    await node.sweep();
+    const { status, highestSeq } = ledger.getChannel(channel.channelIdHex)!;
+    assert.deepEqual({ status, highestSeq }, { status: "closed", highestSeq: 1n });
+    assert.equal(ledger.payouts.get(node.sellerAddress)! + ledger.treasury, 13n, "the first reply is paid for");
+    await waitFor(() => model.aborted === 1, "the model stops working");
+    await reading;
+    assert.equal(node.openChannels, 0);
+    assert.deepEqual(await readdir(folder), []);
+  });
+}
+
+test("a channel that was refunded before it settled is reported and kept as a loss", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "starcast-node-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const store = new FileChannelStore(folder);
+  const { ledger, node, connection, logs } = await startMarket(t, { node: { store } });
+  const buyer = fundedBuyer(ledger);
+  const channel = openBuyerChannel(ledger, buyer, node.sellerId, node.sellerAddress);
+  await readAll(await channel.infer(connection, ask("Hi"), pricing));
+  const id = channel.channelIdHex;
+  ledger.requestClose(buyer.stellarAddress, id);
+  ledger.sequence += 180;
+  ledger.finalizeTimeoutClose(id);
+
+  await node.sweep();
+  assert.ok(logs.includes(`Channel ${id} was refunded before voucher seq 1 (13 stroops) could settle`), logs.join("\n"));
+  assert.ok(!logs.some((line) => line.startsWith("Closed channel")));
+  assert.equal(node.openChannels, 0);
+  assert.deepEqual(await readdir(folder), [`${id}.refunded.json`]);
+  assert.deepEqual(await store.load(), []);
+  const ack = await channel.close(connection);
+  assert.deepEqual([ack.status, ack.spent_stroops, ack.tx_hash], ["cancelled", "0", null]);
+});
+
 test("a channel in which nothing was paid is cancelled, so the buyer's money is free again", async (t) => {
   const { ledger, node, model, connection, clock } = await startMarket(t);
   const buyer = fundedBuyer(ledger);

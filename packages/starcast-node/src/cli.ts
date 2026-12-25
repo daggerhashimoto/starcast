@@ -37,7 +37,8 @@ Config file:
 
 Prices are in nanodollars per token: 100 is $0.10 per million tokens.
 Plugins: ${PLUGIN_NAMES.join(", ")}
-Optional: rpc_url, data_dir, policy { min_reserve_stroops, idle_close_sec, max_concurrent_turns },
+Optional: rpc_url, data_dir,
+policy { min_reserve_stroops, idle_close_sec, max_concurrent_turns, max_open_channels },
 endpoint { "mode": "direct", "host", "port", "public_url" }, allow_local_directory
 `;
 

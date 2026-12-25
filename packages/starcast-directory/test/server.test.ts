@@ -1,20 +1,25 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { connect } from "node:net";
 import { type TestContext, test } from "node:test";
 import {
   type DirectoryFrame,
   DirectoryDiscoveryAdapter,
   Ed25519Signer,
   type HelloFrame,
+  InMemoryLedger,
   type NodeFrame,
   type OfferingManifest,
   type OfferingSpec,
+  SellerConnection,
   TUNNEL_CLOSE,
+  createWireDomain,
   signHello,
   signManifest,
   tunnelIdFor,
 } from "@starcast/protocol";
 import { WebSocket } from "ws";
-import { type DirectoryOptions, DirectoryServer } from "../src/index.js";
+import { type DirectoryOptions, DirectoryServer, SecretShopper, TunnelError } from "../src/index.js";
 
 const offering = (serviceId: string, output = 400, extra: Partial<OfferingSpec> = {}): OfferingSpec => ({
   service_id: serviceId,
@@ -338,6 +343,64 @@ test("a silent seller times out, and too many requests are refused", async (t) =
     retryable: true,
   });
   assert.equal((await node.next("cancel")).id, id);
+});
+
+test("a client that resets a refused upgrade does not take the directory down", async (t) => {
+  const { url, get } = await startDirectory(t);
+  const { hostname, port } = new URL(url);
+  const upgrade =
+    `GET /not-a-tunnel HTTP/1.1\r\nHost: ${hostname}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
+  for (let i = 0; i < 20; i++) {
+    const socket = connect({ port: Number(port), host: hostname, allowHalfOpen: true });
+    socket.on("error", () => {});
+    await once(socket, "connect");
+    socket.write(upgrade);
+    // Half of them leave before the answer, the others right after it.
+    if (i % 2) assert.match(String((await once(socket, "data"))[0]), /^HTTP\/1\.1 404 /);
+    else await new Promise((resolve) => setImmediate(resolve));
+    socket.resetAndDestroy();
+    await once(socket, "close");
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await get("/v1/health")).ok, true);
+});
+
+test("a seller whose tunnel is full is busy, not unreachable", async (t) => {
+  const ledger = new InMemoryLedger({
+    domain: createWireDomain(
+      "Test SDF Network ; September 2015",
+      "CDYN742LIOAUQW7VYQTE7SJS5EWTAW7GUJMT2MPUCI7VW5Y5VNQF5WDA",
+    ),
+  });
+  const identity = Ed25519Signer.random();
+  ledger.deposit(identity.stellarAddress, identity.publicKeyHex, 50_000_000n);
+  const options = { identities: [identity], ledger: ledger.adapterFor("unused") };
+  const signer = Ed25519Signer.random();
+  const signed = manifest(signer, [offering("a")]);
+
+  const probe = (code: "too_many_streams" | "seller_timeout") => {
+    const request = async () => {
+      throw new TunnelError(code, "No");
+    };
+    return new SecretShopper(options).probe(new SellerConnection({ request }), signed, offering("a"));
+  };
+  assert.equal(await probe("too_many_streams"), "busy");
+  const offline = await probe("seller_timeout");
+  assert.ok(offline !== "busy" && offline.failure === "unreachable", "other tunnel errors still count");
+
+  // The same through a real tunnel that takes no more requests.
+  const { directory, url, post } = await startDirectory(t, {
+    allowUnprobed: false,
+    shopper: options,
+    probeTickMs: 0,
+    tunnel: { maxStreamsPerSeller: 0 },
+  });
+  await (await dial(t, url, signer)).next("welcome");
+  await post("/v1/manifests", signed);
+  await directory.runDueProbes();
+  const { status, score, lastFailure } = directory.quality.get(signer.publicKeyHex, "a");
+  assert.deepEqual({ status, score, lastFailure }, { status: "pending", score: null, lastFailure: null });
 });
 
 test("a request that is too large for a frame is refused, and the tunnel stays up", async (t) => {

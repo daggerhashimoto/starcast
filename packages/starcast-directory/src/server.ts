@@ -133,6 +133,8 @@ export class DirectoryServer {
     });
     this.#http = createServer((request, response) => void this.#handle(request, response));
     this.#http.on("upgrade", (request, socket, head) => {
+      // Node takes its own listener off an upgraded socket, and an error nobody hears ends the process.
+      socket.on("error", () => socket.destroy());
       if (pathOf(request) === TUNNEL_PATH) {
         this.#broker.handleUpgrade(request, socket, head);
       } else {

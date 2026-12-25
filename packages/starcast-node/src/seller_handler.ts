@@ -136,12 +136,17 @@ export class SellerHandler implements SellerTransport {
       maxOutputTokens,
       pricing: offering.pricing_nusd,
       ceilingNusd,
+      cancel: new AbortController(),
     };
     await book.beginTurn(channel, turn);
 
     const contentType = headers.accept?.includes(NDJSON_CONTENT_TYPE) ? NDJSON_CONTENT_TYPE : SSE_CONTENT_TYPE;
     const reply = new TextQueue();
-    const signal = AbortSignal.any([this.#stop.signal, ...(request.signal ? [request.signal] : [])]);
+    const signal = AbortSignal.any([
+      this.#stop.signal,
+      turn.cancel.signal,
+      ...(request.signal ? [request.signal] : []),
+    ]);
     const running = this.#serve(channel, turn, served.plugin, inferRequest, signal, (event) =>
       reply.push(formatStreamEvent(event, contentType)),
     );

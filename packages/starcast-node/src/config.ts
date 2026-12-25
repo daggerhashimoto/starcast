@@ -25,6 +25,9 @@ import type { NodeEndpoint, StarcastNodeOptions } from "./node.js";
 import { createPlugin } from "./plugins/index.js";
 import { FileChannelStore } from "./store.js";
 
+/** The contract's longest close timeout. More channels than this could never all settle in time. */
+const MAX_OPEN_CHANNELS = 720;
+
 const NETWORKS: Record<SettlementChain, { passphrase: string; rpcUrl: string | null }> = {
   "stellar-testnet": {
     passphrase: "Test SDF Network ; September 2015",
@@ -110,9 +113,13 @@ function readPolicy(value: unknown): Partial<SellerPolicy> {
   const maxTurns = optional(raw.max_concurrent_turns, (v) =>
     readInteger(v, "policy.max_concurrent_turns", 1, 10_000),
   );
+  const maxChannels = optional(raw.max_open_channels, (v) =>
+    readInteger(v, "policy.max_open_channels", 1, MAX_OPEN_CHANNELS),
+  );
   return {
     ...(minReserve === undefined ? {} : { minReserveStroops: minReserve }),
     ...(idleSec === undefined ? {} : { idleCloseMs: idleSec * 1_000 }),
     ...(maxTurns === undefined ? {} : { maxConcurrentTurns: maxTurns }),
+    ...(maxChannels === undefined ? {} : { maxOpenChannels: maxChannels }),
   };
 }

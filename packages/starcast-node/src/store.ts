@@ -31,6 +31,8 @@ export interface ChannelStore {
   load(): Promise<ChannelState[]>;
   save(state: ChannelState): Promise<void>;
   delete(channelIdHex: string): Promise<void>;
+  /** Puts away a channel whose voucher was never paid. `load` no longer returns it. */
+  archiveRefunded(state: ChannelState): Promise<void>;
 }
 
 /** For tests and for sellers who accept losing open vouchers on a restart. */
@@ -47,6 +49,10 @@ export class MemoryChannelStore implements ChannelStore {
 
   async delete(channelIdHex: string): Promise<void> {
     this.#channels.delete(channelIdHex);
+  }
+
+  async archiveRefunded(state: ChannelState): Promise<void> {
+    this.#channels.delete(state.channelIdHex);
   }
 }
 
@@ -67,11 +73,21 @@ export class FileChannelStore implements ChannelStore {
 
   save(state: ChannelState): Promise<void> {
     const text = formatState(state);
-    return this.#inOrder(state.channelIdHex, () => this.#write(state.channelIdHex, text));
+    return this.#inOrder(state.channelIdHex, () => this.#write(this.#path(state.channelIdHex), text));
   }
 
   delete(channelIdHex: string): Promise<void> {
     return this.#inOrder(channelIdHex, () => rm(this.#path(channelIdHex), { force: true }));
+  }
+
+  /** Keeps the voucher as `<id>.refunded.json`, a name that no open channel has. */
+  archiveRefunded(state: ChannelState): Promise<void> {
+    const text = formatState(state);
+    const path = this.#path(state.channelIdHex);
+    return this.#inOrder(state.channelIdHex, async () => {
+      await this.#write(path.replace(/\.json$/, ".refunded.json"), text);
+      await rm(path, { force: true });
+    });
   }
 
   #path(channelIdHex: string): string {
@@ -89,8 +105,8 @@ export class FileChannelStore implements ChannelStore {
     return next;
   }
 
-  async #write(channelIdHex: string, text: string): Promise<void> {
-    const temporary = `${this.#path(channelIdHex)}.${randomBytes(6).toString("hex")}.tmp`;
+  async #write(path: string, text: string): Promise<void> {
+    const temporary = `${path}.${randomBytes(6).toString("hex")}.tmp`;
     const file = await open(temporary, "wx", 0o600);
     try {
       await file.writeFile(text);
@@ -98,7 +114,7 @@ export class FileChannelStore implements ChannelStore {
     } finally {
       await file.close();
     }
-    await rename(temporary, this.#path(channelIdHex));
+    await rename(temporary, path);
   }
 }
 

@@ -6,9 +6,11 @@ import {
   AUTH_HEADER,
   Ed25519Signer,
   HttpSellerTransport,
+  InMemoryLedger,
   RESERVE_HEADER,
   type SellerRequest,
   type SellerResponseError,
+  type SettlementAdapter,
   type StreamEvent,
   createWireDomain,
   decodeHeaderJson,
@@ -17,14 +19,35 @@ import {
   signSpendingAuth,
   spendingAuthToJson,
 } from "@starcast/protocol";
+import type { SellerPolicy } from "../src/index.js";
 import { ask, domain, fundedBuyer, offering, openBuyerChannel, readAll, startMarket, waitFor } from "./support.js";
 
 const { pricing_nusd: pricing } = offering;
 const CONTRACT = "CDYN742LIOAUQW7VYQTE7SJS5EWTAW7GUJMT2MPUCI7VW5Y5VNQF5WDA";
 
+/** Takes a while to open a channel, as a real one does. */
+class SlowLedger extends InMemoryLedger {
+  constructor(private readonly openMs: number) {
+    super({ domain });
+  }
+
+  override adapterFor(...args: Parameters<InMemoryLedger["adapterFor"]>): SettlementAdapter {
+    const adapter = super.adapterFor(...args);
+    const open = adapter.openChannel.bind(adapter);
+    adapter.openChannel = async (reserve) => {
+      if (this.openMs > 0) await new Promise((resolve) => setTimeout(resolve, this.openMs));
+      return open(reserve);
+    };
+    return adapter;
+  }
+}
+
 /** A direct node, one funded buyer, and an unopened channel between them. */
-async function setup(t: TestContext) {
-  const market = await startMarket(t, { node: { endpoint: { mode: "direct" }, keepAliveMs: 20 } });
+async function setup(t: TestContext, policy: Partial<SellerPolicy> = {}, openMs = 0) {
+  const market = await startMarket(t, {
+    node: { endpoint: { mode: "direct" }, keepAliveMs: 20, policy },
+    ledger: new SlowLedger(openMs),
+  });
   const { ledger, node, connection, clock } = market;
   const buyer = fundedBuyer(ledger);
   const open = (change = {}, signer = buyer) =>
@@ -106,6 +129,27 @@ test("parallel first requests share one channel and are billed one after another
   assert.equal(ledger.getBuyer(buyer.stellarAddress)!.activeChannels, 1);
   assert.equal(channel.voucher!.seq, 3n);
   assert.equal(channel.cumulativeNusd, 3n * (100n + 3n * 400n));
+});
+
+test("a seller with all its channels open takes no more, and locks nothing for them", async (t) => {
+  const { ledger, open, connection, refused, buyer, node } = await setup(t, { maxOpenChannels: 2 }, 100);
+  // All three ask before the first one is open.
+  const channels = [open(), open(), open()];
+  const replies = await Promise.allSettled(
+    channels.map(async (channel) => readAll(await channel.infer(connection, ask("Hi"), pricing))),
+  );
+  assert.deepEqual(replies.map(({ status }) => status).sort(), ["fulfilled", "fulfilled", "rejected"]);
+  const extra = channels[replies.findIndex(({ status }) => status === "rejected")]!;
+  await refused(extra.prepareInfer(ask("Hi"), pricing), 429, "too_many_channels");
+  await assert.rejects(extra.infer(connection, ask("Hi"), pricing), { status: 429, retryable: true });
+  assert.equal(ledger.getChannel(extra.channelIdHex), null);
+  assert.equal(ledger.getBuyer(buyer.stellarAddress)!.lockedStroops, 2n * 1_000_000n);
+
+  const [first, second] = channels.filter((channel) => channel !== extra);
+  await readAll(await first!.infer(connection, ask("Open channels still work"), pricing));
+  await second!.close(connection);
+  await readAll(await extra.infer(connection, ask("Now there is room"), pricing));
+  assert.equal(node.openChannels, 2);
 });
 
 test("a request cannot be replayed", async (t) => {
@@ -247,4 +291,33 @@ test("a stopping node lets running replies finish and then settles", async (t) =
   await stopping;
   await reading.catch(() => {});
   assert.equal(ledger.getChannel(paid.channelIdHex)!.status, "closed");
+});
+
+test("a stopping node waits for the voucher of a reply that has just ended", async (t) => {
+  const { ledger, open, connection, node, model } = await setup(t);
+  const channel = open();
+  model.behaviour = "hangs";
+  const reading = readAll(await channel.infer(connection, ask("Hi"), pricing));
+  await waitFor(() => model.requests.length === 1, "the reply has begun");
+  // The reply is cut off after 50 ms. Its receipt is the only one there is, and it is paid at once.
+  const startedAt = performance.now();
+  await node.stop({ drainMs: 50 });
+  assert.ok(performance.now() - startedAt < 5_000, "it does not sit out the grace period");
+  const { receipt } = await reading;
+  const owed = BigInt(receipt!.cumulative_amount_stroops);
+  assert.ok(owed > 0n);
+  assert.equal(ledger.getChannel(channel.channelIdHex)!.highestSeq, 1n);
+  assert.equal(ledger.payouts.get(node.sellerAddress)! + ledger.treasury, owed);
+});
+
+test("a stopping node does not wait for ever for a buyer who never pays", async (t) => {
+  const { ledger, open, connection, node } = await setup(t, { unpaidGraceSec: 0.3 });
+  const channel = open();
+  // Reads the receipt and keeps silent. The test clock stands still, so the receipt never gets old.
+  await readAll(await connection.infer(channel.prepareInfer(ask("Hi"), pricing)));
+  const startedAt = performance.now();
+  await node.stop();
+  const waited = performance.now() - startedAt;
+  assert.ok(waited >= 290 && waited < 5_000, `waited ${waited} ms`);
+  assert.equal(ledger.getChannel(channel.channelIdHex)!.status, "closed");
 });

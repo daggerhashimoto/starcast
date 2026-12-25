@@ -19,10 +19,12 @@ import {
   type BuyerAccount,
   type ChannelRecord,
   type ChannelStatus,
+  type CloseOutcome,
   type Settled,
   type SettlementAdapter,
   SettlementError,
   type SettlementErrorCode,
+  closeOutcome,
 } from "./settlement.js";
 import {
   type ReserveAuthFields,
@@ -103,7 +105,7 @@ type NativeStruct = Record<string, unknown>;
 
 const CHANNEL_STATUSES: readonly ChannelStatus[] = ["active", "close_requested", "closed"];
 
-function readChannelRecord(value: unknown): ChannelRecord {
+export function readChannelRecord(value: unknown): ChannelRecord {
   const raw = value as NativeStruct;
   const status = CHANNEL_STATUSES[Number(raw.status)];
   if (!status) throw new SettlementError("rejected", `Unknown channel status ${String(raw.status)}`);
@@ -116,6 +118,8 @@ function readChannelRecord(value: unknown): ChannelRecord {
     status,
     openedLedger: Number(raw.opened_ledger),
     expiryLedger: Number(raw.expiry_ledger),
+    highestSeq: BigInt(raw.highest_seq as bigint),
+    closeRequestedLedger: Number(raw.close_requested_ledger) || null,
   };
 }
 
@@ -227,15 +231,16 @@ export class SorobanSettlementAdapter implements SettlementAdapter {
     return { value: await this.#requireChannel(topUp.channelIdHex), txHash };
   }
 
-  async closeChannel(spending: SignedSpendingAuth): Promise<Settled<void>> {
-    if ((await this.#requireChannel(spending.channelIdHex)).status === "closed") {
-      return { value: undefined, txHash: null };
+  async closeChannel(spending: SignedSpendingAuth): Promise<Settled<CloseOutcome>> {
+    const record = await this.#requireChannel(spending.channelIdHex);
+    if (record.status === "closed") {
+      return { value: closeOutcome(record, spending.seq), txHash: null };
     }
     const txHash = await this.#send("close_channel", [
       spendingScVal(spending),
       signatureScVal(spending.signatureHex),
     ]);
-    return { value: undefined, txHash };
+    return { value: "settled", txHash };
   }
 
   async cancelChannel(channelIdHex: string): Promise<Settled<void>> {

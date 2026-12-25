@@ -18,6 +18,7 @@ const STATUS = {
   channel_closed: 409,
   turns_in_flight: 409,
   overloaded: 429,
+  too_many_channels: 429,
   internal_error: 500,
   settlement_unavailable: 503,
 } as const;
@@ -25,7 +26,12 @@ const STATUS = {
 export type SellerErrorCode = keyof typeof STATUS;
 
 /** The same request may work later without any change. */
-const RETRYABLE: readonly SellerErrorCode[] = ["overloaded", "internal_error", "settlement_unavailable"];
+const RETRYABLE: readonly SellerErrorCode[] = [
+  "overloaded",
+  "too_many_channels",
+  "internal_error",
+  "settlement_unavailable",
+];
 
 export class SellerError extends Error {
   constructor(
