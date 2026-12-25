@@ -446,6 +446,20 @@ test("a model that is too busy says so, and the message is kept to send again", 
   await silent.waitFor({ state: "detached" });
   await pickModel(page, /Claude Sonnet 4\.6/);
 
+  // Trying again can't help a chat that is too long for the model, but another model can.
+  server.state.freeOutage = "context_length_exceeded";
+  await ask(page, "Too long");
+  const tooLong = page.getByText("Context limit exceeded");
+  await tooLong.waitFor();
+  assert.equal(await page.locator("article").count(), 2);
+  assert.equal(await message(page).inputValue(), "Too long");
+  assert.equal(await button(page, "Retry").count(), 0);
+  await capture(page, "free-too-long");
+  await pickModel(page, /DeepSeek R1/);
+  await tooLong.waitFor({ state: "detached" });
+  assert.equal(await message(page).inputValue(), "Too long");
+  await pickModel(page, /Claude Sonnet 4\.6/);
+
   // What was written in the meantime isn't overwritten.
   Object.assign(server.state, { freeOutage: "upstream_throttled", delay: 900 });
   await ask(page, "Third");

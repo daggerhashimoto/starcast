@@ -539,8 +539,15 @@ class FreeReply:
             detail = exc.detail if known else sanitize_upstream_error(str(exc), fallback="The reply failed.")
             code = exc.error_code if known else "stream_failed"
             self.settle()  # first, so that the count already has a reply without a word back
-            error = {"stream_id": self.stream_id, "error": code, "detail": detail, "free_quota": FREE_QUOTA.snapshot(caller, spec)}
-            yield format_sse("error", error)
+            yield format_sse(
+                "error",
+                {
+                    "stream_id": self.stream_id,
+                    "error": code,
+                    "detail": detail,
+                    "free_quota": FREE_QUOTA.snapshot(caller, spec),
+                },
+            )
             return
 
         self.settle()  # before the receipt, so the next message can go out as soon as it arrives

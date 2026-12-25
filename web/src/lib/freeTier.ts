@@ -117,16 +117,16 @@ export async function fetchFreeQuota(
   return quota;
 }
 
-/**
- * Streams one free reply. Its frames are those of a paid one at a price of 0, so any amount, voucher
- * or channel in them is refused.
- */
 /** What is wrong when the relay can't get a model to answer. Trying again may help, and so may another. */
 const OUTAGES: Record<string, string> = {
   upstream_throttled: "is busy right now",
   upstream_unavailable: "isn’t answering right now",
 };
 
+/**
+ * Streams one free reply. Its frames are those of a paid one at a price of 0, so any amount, voucher
+ * or channel in them is refused.
+ */
 export async function streamFreeTurn({
   workerUrl,
   model,

@@ -948,7 +948,8 @@ export function useChats(props: ChatOptions) {
   function selectRelayModel(modelId: string) {
     if (locked.current) return;
     // What went wrong with a free reply was about the model it came from.
-    if (free && modelId !== selectedRelayModel) patch({ error: "", retry: false });
+    if (free && modelId !== selectedRelayModel)
+      patch({ error: "", retry: false, contextExceeded: false });
     onSelectRelayModel(modelId);
   }
   function newChatWithRelayModel(modelId: string) {
@@ -1620,7 +1621,9 @@ export function useChats(props: ChatOptions) {
         },
       });
     } catch (error) {
-      if (!started && !action) patch({ retry: true });
+      // A chat that is too long for the model stays too long.
+      const retry = !(error instanceof ContextLengthError);
+      if (!started && !action) patch({ retry });
       // Without a word there is no reply to keep. The message goes back where it was written, unless
       // the next one is there by now.
       const { streamId, tokens, prompt } = latest ?? {};
@@ -1628,7 +1631,7 @@ export function useChats(props: ChatOptions) {
         patch((c) => {
           if (!action && c.draft.trim()) return {};
           const kept = c.turns.filter((turn) => turn.streamId !== streamId);
-          return { turns: kept, ...(!action && { draft: prompt, retry: true }) };
+          return { turns: kept, ...(!action && { draft: prompt, retry }) };
         });
       throw error;
     } finally {
