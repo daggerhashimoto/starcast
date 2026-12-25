@@ -103,6 +103,8 @@ interface SellerChannel {
   receipts: SignedReceipt[];
   voucher: SignedSpendingAuth | null;
   requestIds: Set<string>;
+  /** A top-up is on its way to the ledger. Until it is there, the seller takes no other one. */
+  isToppingUp: boolean;
 }
 
 class Refusal extends Error {
@@ -177,6 +179,10 @@ export interface SellerOptions {
   ttftMs?: number | null;
   tokensPerSec?: number | null;
   minReserve?: bigint;
+  /** What the ledger takes for a top-up, before it is through. */
+  topUpTakes?: () => Promise<void>;
+  /** Acknowledges each close, but never sends it to the ledger. */
+  fakesClose?: boolean;
   /** Answers one request. `n` counts from 1. */
   script?: (request: CanonicalInferRequest, n: number) => Script;
 }
@@ -312,14 +318,21 @@ export class MockSeller {
     if (this.#unpaid(channel).length > 0) {
       throw new Refusal(402, "voucher_required", { receipts: this.#unpaid(channel) });
     }
-    const closed = channel.voucher ? await this.#ledger.closeChannel(channel.voucher) : null;
+    const { voucher } = channel;
+    let txHash: string | null = null;
+    if (!this.options.fakesClose) {
+      const closed = voucher
+        ? await this.#ledger.closeChannel(voucher)
+        : this.#ledger.ledger.cancelChannel(this.#ledger.address, auth.channel_id);
+      txHash = closed.txHash;
+    }
     this.channels.delete(auth.channel_id);
     reply(res, {
       type: "close_ack",
       channel_id: auth.channel_id,
-      status: closed ? "settled" : "cancelled",
-      spent_stroops: (channel.voucher?.cumulativeAmountStroops ?? 0n).toString(),
-      tx_hash: closed?.txHash ?? null,
+      status: voucher ? "settled" : "cancelled",
+      spent_stroops: (voucher?.cumulativeAmountStroops ?? 0n).toString(),
+      tx_hash: txHash,
     });
   }
 
@@ -377,6 +390,7 @@ export class MockSeller {
         receipts: [],
         voucher: null,
         requestIds: new Set(),
+        isToppingUp: false,
       };
       this.channels.set(auth.channel_id, channel);
     }
@@ -520,11 +534,18 @@ export class MockSeller {
   }
 
   async #topUp(channel: SellerChannel, json: TopUpAuthJson): Promise<void> {
+    if (channel.isToppingUp) throw new Refusal(429, "overloaded");
     const topUp = topUpAuthFromJson(this.#ledger.domain, json);
     if (topUp.newReservedStroops <= channel.reserved) return;
-    const record = await this.#settle("top_up_rejected", () => this.#ledger.topUpChannel(topUp));
-    channel.reserved = record.reservedStroops;
-    this.topUps.push(record.reservedStroops);
+    channel.isToppingUp = true;
+    try {
+      await this.options.topUpTakes?.();
+      const record = await this.#settle("top_up_rejected", () => this.#ledger.topUpChannel(topUp));
+      channel.reserved = record.reservedStroops;
+      this.topUps.push(record.reservedStroops);
+    } finally {
+      channel.isToppingUp = false;
+    }
   }
 
   async #settle<T>(code: string, send: () => Promise<{ value: T }>): Promise<T> {

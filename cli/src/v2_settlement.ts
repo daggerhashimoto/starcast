@@ -958,6 +958,13 @@ export class InMemoryV2Ledger {
     return this.#release(channel, spent);
   }
 
+  /** Seller only. Refunds the whole reserve of a channel on which nothing was spent. */
+  cancelChannel(caller: string, channelIdHex: string): Settled<ChannelRecord> {
+    const channel = this.#requireOpen(channelIdHex);
+    if (channel.seller !== caller) throw new SettlementError("not_authorized", "Not the seller");
+    return this.#release(channel, 0n);
+  }
+
   requestClose(caller: string, channelIdHex: string): Settled<ChannelRecord> {
     const channel = this.#requireOpen(channelIdHex);
     if (channel.buyer !== caller) {

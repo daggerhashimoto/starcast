@@ -12,7 +12,7 @@ import { SorobanCallError } from "../stellar.js";
 import { BuyerChannels } from "../v2_channel.js";
 import { type Flags, cmdV2Vault, openV2Proxy } from "../v2_cli.js";
 import { type BuyerAccount, type ChannelRecord, SettlementError, StarcastV2ContractClient } from "../v2_settlement.js";
-import { Market, until } from "./market.js";
+import { Market, MockSeller, until } from "./market.js";
 
 const DEPOSITS = "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ";
 const STATUS = { active: 0, close_requested: 1, closed: 2 };
@@ -257,6 +257,32 @@ test("a reserve comes back from a seller that is gone", async () => {
   const done = await vault(["finalize"]);
   assert.match(done.out, /0\.5 USDC is free again/);
   assert.match((await vault(["status"])).out, /1 USDC free, 0 USDC reserved$/);
+});
+
+test("close --force goes to the ledger if the seller only says that it closed", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  const offering = { service_id: "liar", aliases: [] };
+  market.directory.sellers.push(await new MockSeller(market.ledger, { offering, fakesClose: true }).start());
+  await vault(["deposit", "1"], buyer);
+  const proxy = await openV2Proxy(
+    flags({ directory: market.directory.url, "allow-local-sellers": true, ...buyer }),
+    { host: "127.0.0.1", port: 0 },
+    () => {},
+  );
+  const reply = await fetch(`${proxy.baseUrl}/v1/responses`, {
+    method: "POST",
+    body: JSON.stringify({ model: "liar", input: "Hi", max_output_tokens: 50 }),
+  });
+  assert.equal(reply.status, 200);
+  await reply.text();
+  await proxy.shutdown();
+
+  const closed = await vault(["close"], { force: true, ...buyer });
+  assert.equal(closed.code, 1);
+  assert.match(closed.out, /did not settle \(it says settled, but the ledger[^]*Asked the ledger to close it/);
+  assert.match((await vault(["status"], buyer)).out, /0\.5 USDC reserved[^]*close_requested, retired/);
+  market.ledger.sequence += 180;
+  assert.match((await vault(["finalize"], buyer)).out, /0\.5 USDC is free again/);
 });
 
 test("a deposit approves the channels contract once, and the approval can be taken back", async () => {

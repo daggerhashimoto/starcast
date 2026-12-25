@@ -943,13 +943,16 @@ interface ExecuteCallParams<T> {
   parser: (nativeVal: unknown) => T;
 }
 
+/** The SDK sets no limit of its own, so a server that stalls would hold a call for good. */
+const RPC_TIMEOUT_MS = 15_000;
+
 export class StellarMppClient {
   readonly config: StellarNetworkConfig;
   readonly server: rpc.Server;
 
   constructor(overrides: Partial<StellarNetworkConfig> = {}) {
     this.config = createNetworkConfig(overrides);
-    this.server = new rpc.Server(this.config.rpcUrl);
+    this.server = new rpc.Server(this.config.rpcUrl, { timeout: RPC_TIMEOUT_MS });
   }
 
   protected async simulateCall<T>(params: {

@@ -1,6 +1,8 @@
 /** The two contracts: the in-memory ledger that other tests use, and the calls of the real client. */
 
 import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import * as net from "node:net";
 import { test } from "node:test";
 import { Account, Keypair, nativeToScVal, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { SorobanCallError } from "../stellar.js";
@@ -392,4 +394,21 @@ test("a sent transaction with an unknown fate is not reported as failed", async 
     adapter.deposit(1_000n),
     (err) => err instanceof SettlementError && err.code === "outcome_unknown" && err.txHash === HASH,
   );
+});
+
+test("an RPC server that never answers is given up after 15 seconds", { timeout: 10_000 }, async (t) => {
+  const sockets: net.Socket[] = [];
+  const server = net.createServer((socket) => void sockets.push(socket.on("error", () => {})));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+  });
+  // The same wait, only shorter.
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const waits = t.mock.method(AbortSignal, "timeout", () => timeout(50));
+  const { port } = server.address() as AddressInfo;
+  const client = new StarcastV2ContractClient({ rpcUrl: `https://127.0.0.1:${port}` });
+  await assert.rejects(client.getLatestLedgerSequence(), /timeout of 15000 ?ms exceeded/);
+  assert.deepEqual(waits.mock.calls.map((call) => call.arguments), [[15_000]]);
 });

@@ -5,7 +5,7 @@ import { after, test } from "node:test";
 import { type BuyerChannel, ChannelBusyError, MemoryChannelStore } from "../v2_channel.js";
 import { type DeltaEvent, SellerConnection, type SellerCandidate, readSseData } from "../v2_protocol.js";
 import { CircuitBreaker, rankCandidates } from "../v2_router.js";
-import { InMemoryV2SettlementAdapter } from "../v2_settlement.js";
+import { InMemoryV2SettlementAdapter, SettlementError } from "../v2_settlement.js";
 import { type PricingNusd, type Usage, ZERO_USAGE } from "../v2_wire.js";
 import {
   Market,
@@ -83,6 +83,33 @@ test("a price limit holds on both sides of the long-context threshold", () => {
   // And it could count few enough tokens to stay on the dear side of a threshold that lowers the price.
   const dearShort = { input: 9_000, long_context_threshold: 500, long_context: PRICING };
   assert.equal(ids(dearShort, { maxPriceInputNusd: 250, maxInputTokens: 5_000 }), 0);
+});
+
+test("a dear long-context rate counts in the ranking as far as a bill could reach it unnoticed", () => {
+  const long_context = { input: 150_000, cache_read: 150_000, cache_write: 150_000, output: 150_000 };
+  const cheap = { input: 190, cache_read: 19, cache_write: 237, output: 950 };
+  const first = (mode: "cheapest" | "balanced", long_context_threshold: number) => {
+    const hidden = priced("a-hidden", { ...cheap, long_context_threshold, long_context });
+    return rankCandidates([hidden, priced("honest", {})], { mode, expected: EXPECTED })[0].seller_id;
+  };
+  for (const mode of ["cheapest", "balanced"] as const) {
+    // 1,000 tokens are expected. Up to 2 * 1,000 + 1,024 are billed without a doubt.
+    assert.equal(first(mode, 1_000), "honest");
+    assert.equal(first(mode, 3_023), "honest");
+    assert.equal(first(mode, 3_024), "a-hidden", "out of reach, so its lower prices count");
+  }
+});
+
+test("without a price limit, a short request does not go to a seller with hidden long-context prices", async () => {
+  const long_context = { input: 150_000, cache_read: 150_000, cache_write: 150_000, output: 150_000 };
+  const market = await open([
+    { offering: { pricing_nusd: { ...PRICING, input: 190, cache_write: 237, output: 950, long_context_threshold: 1_000, long_context } } },
+    { script: () => ({ deltas: say("honest") }) },
+  ]);
+  for (const mode of ["balanced", "cheapest"] as const) {
+    assert.equal(await read(await market.router({ mode }).infer(REQUEST)), "honest");
+  }
+  assert.equal(market.sellers[0].calls.length, 0);
 });
 
 test("a seller with a hidden price is never asked under a price limit", async () => {
@@ -239,6 +266,84 @@ test("a replaced channel whose seller cannot be reached is kept, and blocks noth
   await channels.closings();
   assert.deepEqual(channels.all.map(({ state }) => state.use), ["retired", "open"]);
   assert.ok(market.logs.some((line) => line.includes("did not settle it yet")));
+});
+
+test("a seller that only says it closed a channel frees no room for another one", async () => {
+  // It calls each channel closed at its second request, and acknowledges the close.
+  const market = await open([
+    {
+      fakesClose: true,
+      script: (_, n) => (n % 2 === 0 ? { refuse: { status: 409, code: "channel_closed" } } : { deltas: say("ok") }),
+    },
+  ]);
+  const [seller] = market.sellers;
+  const limits = { reserveStroops: 1_000_000n, maxReserveStroops: 1_000_000n, closeConfirmMs: 0 };
+  const router = market.router({ channels: market.buyerChannels(limits) });
+  assert.equal(await read(await router.infer(REQUEST)), "ok");
+  for (let i = 0; i < 5; i += 1) await assert.rejects(router.infer(REQUEST), failsWith("insufficient_funds", 402));
+  await router.channels.closings();
+  assert.ok(seller.calls.includes("close 200"));
+  const account = await market.buyer.getBuyerAccount();
+  assert.deepEqual([account?.activeChannels, account?.lockedStroops], [1, 1_000_000n]);
+  assert.equal(seller.offeredStroops, 1_000_000n, "nothing more was signed for");
+  const [channel, ...others] = router.channels.all;
+  assert.deepEqual([channel.state.use, others.length], ["retired", 0], "the channel is not forgotten");
+  assert.ok(market.logs.some((line) => /did not settle it yet: .*settled.*ledger/.test(line)));
+
+  // It counts until the ledger has released it.
+  await market.buyer.requestClose(channel.id);
+  market.ledger.sequence += market.ledger.config.closeTimeoutLedgers;
+  await market.buyer.finalizeTimeoutClose(channel.id);
+  assert.equal(await read(await router.infer(REQUEST)), "ok");
+  assert.deepEqual(router.channels.all.map(({ state }) => state.use), ["open"]);
+});
+
+test("a seller that only says it cancelled an unused channel does not get it forgotten", async () => {
+  const market = await open([{ fakesClose: true, script: () => ({ deltas: say("x"), errorAfter: 0 }) }]);
+  const [seller] = market.sellers;
+  const limits = { reserveStroops: 1_000_000n, maxReserveStroops: 1_000_000n, closeConfirmMs: 0 };
+  const router = market.router({ channels: market.buyerChannels(limits) });
+  await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
+  const [channel] = router.channels.all;
+  const closed = await router.channels.close(channel, router.connect(channel.state.base_url));
+  assert.equal(closed.outcome, "unreachable");
+  assert.match(closed.detail ?? "", /it says cancelled, but the ledger/);
+  assert.deepEqual(router.channels.all.map(({ id, state }) => [id, state.use]), [[channel.id, "retired"]]);
+  await assert.rejects(router.infer(REQUEST), failsWith("insufficient_funds", 402));
+  assert.equal(seller.offeredStroops, 1_000_000n, "its reserve still takes up the limit");
+  assert.equal((await market.buyer.getBuyerAccount())?.lockedStroops, 1_000_000n);
+});
+
+test("a channel that its seller never opened is kept for as long as it still could", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const market = await open();
+  const [seller] = market.sellers;
+  const channels = market.buyerChannels({ closeConfirmMs: 0 });
+  const ref = { sellerId: seller.id, sellerAddress: seller.signer.stellarAddress, baseUrl: seller.url };
+  const channel = await channels.acquire(ref, 1n, 0n);
+  channel.markOpened();
+  const connection = new SellerConnection(seller.url);
+  t.mock.method(connection, "close", async () => ({ status: "cancelled", spentStroops: 0n, txHash: null }));
+  assert.equal((await channels.close(channel, connection)).outcome, "unreachable");
+  assert.equal(channels.all.length, 1);
+  market.ledger.sequence += 200;
+  t.mock.timers.tick(60_000);
+  assert.equal((await channels.close(channel, connection)).outcome, "cancelled");
+  assert.equal(channels.all.length, 0);
+});
+
+test("a close is looked up again if the ledger could not be read", async (t) => {
+  const market = await open();
+  const router = market.router();
+  await read(await router.infer(REQUEST));
+  const fail = async () => {
+    throw new SettlementError("unavailable", "The RPC server is down");
+  };
+  const reads = t.mock.method(market.buyer, "getChannel", fail, { times: 1 });
+  const results = await router.channels.closeAll((url) => router.connect(url));
+  assert.equal(reads.mock.callCount(), 1);
+  assert.deepEqual(results.map(({ outcome }) => outcome), ["settled"]);
+  assert.equal(router.channels.all.length, 0);
 });
 
 test("a replaced channel is closed only after its running reply", async () => {

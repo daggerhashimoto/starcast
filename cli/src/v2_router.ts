@@ -17,6 +17,7 @@ import {
   errorText,
   hashHex,
   newRequestId,
+  plausibleInputTokens,
   readAmount,
 } from "./v2_channel.js";
 import {
@@ -37,6 +38,7 @@ import {
 import { type SettlementChain, SettlementError } from "./v2_settlement.js";
 import {
   type PricingNusd,
+  type SignedTopUpAuth,
   type TokenRates,
   type Usage,
   ZERO_USAGE,
@@ -45,7 +47,6 @@ import {
   readArray,
   readRecord,
   turnCeilingNanodollars,
-  turnNanodollars,
 } from "./v2_wire.js";
 
 // ---------------------------------------------------------------------------
@@ -171,14 +172,15 @@ function possibleRates(pricing: PricingNusd, maxInputTokens: number): TokenRates
   return long && threshold > 0 && maxInputTokens > threshold ? [pricing, long] : [pricing];
 }
 
-/** Nanodollars if all input is billed at its dearest rate. Nobody but the seller knows which applies. */
+/**
+ * Nanodollars if all input is billed at its dearest rate. Nobody but the seller knows which applies,
+ * so long-context rates count too if a bill could reach them without looking unlikely.
+ */
 function worstCost(expected: Usage, pricing: PricingNusd): number {
-  const { input_tokens: tokens } = expected;
-  const costs = [
-    expected,
-    { ...expected, input_tokens: 0, cache_write_tokens: tokens },
-    { ...expected, input_tokens: 0, cache_read_tokens: tokens },
-  ].map((usage) => Number(turnNanodollars(usage, pricing)));
+  const plausibleTokens = plausibleInputTokens(expected.input_tokens * BYTES_PER_TOKEN);
+  const costs = possibleRates(pricing, plausibleTokens).map(
+    (rates) => expected.input_tokens * dearestInput(rates) + expected.output_tokens * rates.output,
+  );
   return Math.max(...costs);
 }
 
@@ -716,11 +718,15 @@ export class V2Router {
         continue;
       }
       let running = false;
+      /** Ours to end, until it is null again. */
+      let topUp: SignedTopUpAuth | null = null;
       try {
-        const topUp = await this.channels.topUpToFit(channel, ceiling, requiredReserve);
+        topUp = await this.channels.topUpToFit(channel, ceiling, requiredReserve, signal);
         const call = channel.prepare(canonical, offering.pricing_nusd, topUp);
         const events = await connection.infer({ ...call, signal });
         channel.markOpened();
+        if (topUp) channel.endTopUp(topUp);
+        topUp = null;
         running = true;
         return this.#follow(channel, connection, canonical, hashHex(call.body), events);
       } catch (err) {
@@ -775,6 +781,7 @@ export class V2Router {
             throw err;
         }
       } finally {
+        if (topUp) channel.endTopUp(null);
         if (!running) {
           channel.turnEnded(canonical.request_id);
           channel.leave();

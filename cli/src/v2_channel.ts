@@ -129,11 +129,16 @@ const TEMPLATE_TOKENS = 1_024;
 const HIDDEN_REASONING_TOKENS = 1_024;
 const HIDDEN_REASONING_RATIO = 8;
 
+/** The most input that a seller can bill for a body without being marked for it. */
+export function plausibleInputTokens(bodyBytes: number): number {
+  return bodyBytes / SUSPICIOUS_BYTES_PER_TOKEN + TEMPLATE_TOKENS;
+}
+
 /** What in a bill is possible, so that it is paid, but unlikely. */
 function suspicionsAbout(usage: Usage, bodyBytes: number, delivered?: DeliveredBytes): string[] {
   const found: string[] = [];
   const input = totalInputTokens(usage);
-  if (input > bodyBytes / SUSPICIOUS_BYTES_PER_TOKEN + TEMPLATE_TOKENS) {
+  if (input > plausibleInputTokens(bodyBytes)) {
     found.push(`${input} input tokens for a request of ${bodyBytes} bytes`);
   }
   const hidden = usage.reasoning_tokens - (delivered?.reasoning ?? Infinity);
@@ -263,6 +268,7 @@ export class BuyerChannel {
   readonly #queue: (() => void)[] = [];
   readonly #whenIdle: (() => void)[] = [];
   #slots = 0;
+  #topUp: { ended: Promise<void>; end: () => void } | null = null;
   /** Payments go out one after the other, so an older voucher never follows a newer one. */
   payments: Promise<void> = Promise.resolve();
 
@@ -439,6 +445,30 @@ export class BuyerChannel {
       this.state.signed_stroops = topUp.newReservedStroops.toString();
       this.persist();
     }
+  }
+
+  /** Resolves once the top-up on its way has ended, well or not. Null if there is none. */
+  get toppingUp(): Promise<void> | null {
+    return this.#topUp?.ended ?? null;
+  }
+
+  /**
+   * Takes the channel's only place for a top-up: a seller refuses a second one while the first is on
+   * its way to the ledger. Whoever takes the place gives it back with `endTopUp`.
+   */
+  startTopUp(): void {
+    if (this.#topUp) throw new Error("Another top-up of this channel is still on its way");
+    let end = () => {};
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    this.#topUp = { ended, end };
+  }
+
+  /** `applied` is the top-up if the seller took it, and null if it did not or if nobody knows. */
+  endTopUp(applied: SignedTopUpAuth | null): void {
+    if (applied) this.noteReserved(applied.newReservedStroops);
+    this.#topUp?.end();
+    this.#topUp = null;
+    if (applied) this.persist();
   }
 
   /** Takes over what the ledger says about the channel. */
@@ -631,6 +661,8 @@ export interface BuyerChannelsOptions {
   maxReserveStroops?: bigint;
   /** Reaches the seller of a channel that was replaced, to have it settled. */
   connect?: (baseUrl: string) => SellerConnection;
+  /** How long the ledger may take to show a close that a seller has acknowledged. */
+  closeConfirmMs?: number;
   log?: (line: string) => void;
 }
 
@@ -643,6 +675,7 @@ export interface SellerRef {
 export interface CloseResult {
   channelIdHex: string;
   sellerId: string;
+  /** `unreachable` also stands for a seller that says it closed the channel when the ledger does not. */
   outcome: "settled" | "cancelled" | "unreachable";
   spentStroops: bigint;
   detail?: string;
@@ -659,6 +692,9 @@ const LEDGER_MS = 5_000;
 const CLOSE_ATTEMPTS = 4;
 /** How long a request waits for old channels to settle when their reserves leave it no room. */
 const SETTLE_WAIT_MS = 15_000;
+/** Sellers answer once their transaction is through, but our RPC server may be a ledger behind. */
+const CLOSE_CONFIRM_MS = 5_000;
+const CLOSE_POLL_MS = 1_000;
 
 export class BuyerChannels {
   readonly #settlement: SettlementAdapter;
@@ -666,6 +702,7 @@ export class BuyerChannels {
   readonly #reserveStroops: bigint;
   readonly #maxReserveStroops: bigint;
   readonly #connect: (baseUrl: string) => SellerConnection;
+  readonly #closeConfirmMs: number;
   readonly #log: (line: string) => void;
   readonly #channels: BuyerChannel[] = [];
   readonly #closing = new Map<BuyerChannel, Promise<CloseResult>>();
@@ -680,6 +717,7 @@ export class BuyerChannels {
     this.#reserveStroops = options.reserveStroops ?? DEFAULT_RESERVE_STROOPS;
     this.#maxReserveStroops = options.maxReserveStroops ?? DEFAULT_MAX_RESERVE_STROOPS;
     this.#connect = options.connect ?? ((baseUrl) => new SellerConnection(baseUrl));
+    this.#closeConfirmMs = options.closeConfirmMs ?? CLOSE_CONFIRM_MS;
     this.#log = options.log ?? (() => {});
     if (this.#reserveStroops <= 0n || this.#maxReserveStroops < this.#reserveStroops) {
       throw new Error("The reserve must be above zero and not above the most allowed per seller");
@@ -862,15 +900,32 @@ export class BuyerChannels {
   /**
    * A signature that raises the reserve so that `ceilingStroops` more fits, or null if it already
    * does. `requiredStroops` is what the seller asked for, if it did.
+   *
+   * Waits for a top-up that is on its way, which may make enough room. The caller sends the one it
+   * gets, and then calls `endTopUp`.
    */
   async topUpToFit(
     channel: BuyerChannel,
     ceilingStroops: bigint,
     requiredStroops = 0n,
+    signal?: AbortSignal,
   ): Promise<SignedTopUpAuth | null> {
-    const needed = max(channel.committedStroops + ceilingStroops, requiredStroops);
-    if (needed <= channel.reservedStroops) return null;
-    return this.#oneByOne(channel.state.seller_id, () => this.#raiseTo(channel, needed));
+    let needed: bigint;
+    for (;;) {
+      needed = max(channel.committedStroops + ceilingStroops, requiredStroops);
+      if (needed <= channel.reservedStroops) return null;
+      if (!channel.toppingUp) break;
+      await unlessAborted(channel.toppingUp, signal);
+      // Given up in the meantime. The seller's answer leads to a new channel, without a top-up here.
+      if (channel.state.use !== "open") return null;
+    }
+    channel.startTopUp();
+    try {
+      return await this.#oneByOne(channel.state.seller_id, () => this.#raiseTo(channel, needed));
+    } catch (err) {
+      channel.endTopUp(null);
+      throw err;
+    }
   }
 
   async #raiseTo(channel: BuyerChannel, needed: bigint): Promise<SignedTopUpAuth> {
@@ -912,9 +967,12 @@ export class BuyerChannels {
     return topUp;
   }
 
-  /** The proactive top-up at 80%, so that a conversation does not stall. Null if there is no need. */
+  /**
+   * The proactive top-up at 80%, so that a conversation does not stall. Null if there is no need, or
+   * if one is on its way. The caller sends the one it gets, and then calls `endTopUp`.
+   */
   async #proactiveTopUp(channel: BuyerChannel): Promise<SignedTopUpAuth | null> {
-    if (channel.state.use !== "open") return null;
+    if (channel.state.use !== "open" || channel.toppingUp) return null;
     const committed = channel.committedStroops;
     if (committed * 10_000n < channel.reservedStroops * TOP_UP_THRESHOLD_BPS) return null;
     return this.#oneByOne(channel.state.seller_id, async () => {
@@ -923,7 +981,15 @@ export class BuyerChannels {
       const target = this.#planTopUp(channel, committed, account.availableStroops, held);
       // The last crumbs of a deposit are not worth a transaction.
       if (target === null || (target - channel.reservedStroops) * 10n < this.#reserveStroops) return null;
-      return this.#signTopUp(channel, target);
+      // A request may have started one since.
+      if (channel.toppingUp) return null;
+      channel.startTopUp();
+      try {
+        return await this.#signTopUp(channel, target);
+      } catch (err) {
+        channel.endTopUp(null);
+        throw err;
+      }
     });
   }
 
@@ -933,20 +999,26 @@ export class BuyerChannels {
    */
   pay(channel: BuyerChannel, connection: SellerConnection): void {
     channel.payments = channel.payments.then(async () => {
+      let topUp: SignedTopUpAuth | null = null;
       try {
-        const topUp = await this.#proactiveTopUp(channel).catch((err: unknown) => {
+        topUp = await this.#proactiveTopUp(channel).catch((err: unknown) => {
           this.#log(`The reserve could not be raised: ${errorText(err)}`);
           return null;
         });
         try {
           await channel.send(connection, topUp);
         } catch (err) {
-          if (!topUp || !(err instanceof SellerResponseError) || err.code !== "top_up_rejected") throw err;
+          const isRefused =
+            err instanceof SellerResponseError && ["top_up_rejected", "overloaded"].includes(err.code);
+          if (!topUp || !isRefused) throw err;
           this.#log(`The seller could not raise the reserve: ${err.message}`);
           await channel.send(connection, null);
         }
       } catch (err) {
         this.#log(`A payment to ${channel.state.seller_id.slice(0, 12)} goes out with the next request: ${errorText(err)}`);
+      } finally {
+        // If the seller took it, its answer said so, and what is reserved now.
+        if (topUp) channel.endTopUp(null);
       }
     });
   }
@@ -1006,8 +1078,12 @@ export class BuyerChannels {
       try {
         await channel.send(connection, null);
         const ack = await channel.requestSettlement(connection);
-        this.#drop(channel);
-        return { ...base, outcome: ack.status, spentStroops: ack.spentStroops };
+        if (await this.#isReleased(channel)) {
+          this.#drop(channel);
+          return { ...base, outcome: ack.status, spentStroops: ack.spentStroops };
+        }
+        const detail = `it says ${ack.status}, but the ledger does not show the channel as closed`;
+        return { ...base, outcome: "unreachable", spentStroops: channel.spentStroops, detail };
       } catch (err) {
         const code = err instanceof SellerResponseError ? err.code : null;
         if (attempt < CLOSE_ATTEMPTS && code === "voucher_required") {
@@ -1026,6 +1102,27 @@ export class BuyerChannels {
         return { ...base, outcome: "unreachable", spentStroops: channel.spentStroops, detail: errorText(err) };
       }
     }
+  }
+
+  /**
+   * Whether the ledger has released the reserve of a channel that its seller says is closed. Until it
+   * has, the channel keeps counting towards the seller's limit and can still be closed by force.
+   */
+  async #isReleased(channel: BuyerChannel): Promise<boolean> {
+    const giveUpAt = Date.now() + this.#closeConfirmMs;
+    for (;;) {
+      const record = await this.#settlement.getChannel(channel.id).catch(() => undefined);
+      if (record?.status === "closed") return true;
+      // The seller never opened it. As long as it still could, that is no reason to forget it.
+      if (record === null && (await this.#isTooLateToOpen(channel))) return true;
+      if (Date.now() >= giveUpAt) return false;
+      await new Promise((resolve) => setTimeout(resolve, CLOSE_POLL_MS));
+    }
+  }
+
+  async #isTooLateToOpen({ state }: BuyerChannel): Promise<boolean> {
+    const ledger = await this.#currentLedger().catch(() => 0);
+    return ledger > state.reserve.deadline_ledger;
   }
 
   /** Forgets a channel whose reserve the ledger has released. */
@@ -1093,6 +1190,22 @@ export function readAmount(value: unknown): bigint {
 
 export function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Waits for `work`, which goes on for others, and throws the signal's reason if that fires first. */
+async function unlessAborted(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return work;
+  signal.throwIfAborted();
+  let stop = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 /** Waits until all are settled, but no longer than `ms`. */
