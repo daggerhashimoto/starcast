@@ -1,0 +1,65 @@
+# Locked-down SearXNG sidecar configuration for Starcast (Option B).
+# - JSON output enabled for `/search?format=json`
+# - Bound to 127.0.0.1:8888 via docker-compose.yml (not a public instance)
+# - Google disabled to avoid cloud-VPS CAPTCHAs
+# - VPS-friendly engines enabled: Bing, Qwant, Mojeek, Wikipedia, GitHub, arXiv
+# - Zero query logging
+
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "Starcast Local Search"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  formats:
+    - json
+
+server:
+  bind_address: "0.0.0.0"
+  port: 8080
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  http_protocol_version: "1.1"
+  method: "GET"
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 7.0
+  pool_connections: 32
+  pool_maxsize: 10
+  enable_http2: true
+
+engines:
+  # Disable Google engines (cloud-VPS IPs routinely hit CAPTCHAs / blocks).
+  - name: google
+    disabled: true
+  - name: google news
+    disabled: true
+  - name: google images
+    disabled: true
+  - name: google videos
+    disabled: true
+  - name: google scholar
+    disabled: true
+  - name: startpage
+    disabled: true
+
+  # Enable VPS-friendly general + reference engines.
+  - name: bing
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: github
+    disabled: false
+  - name: arxiv
+    disabled: false

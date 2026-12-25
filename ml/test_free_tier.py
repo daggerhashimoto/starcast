@@ -568,6 +568,20 @@ def test_turnstile_is_asked_about_guests_only() -> None:
         assert frame(events(ask(client, **proof())), "receipt")["free_tier_mode"] == "wallet"
 
 
+def test_quota_snapshot_exposes_search_sublimits() -> None:
+    with relay(
+        STARCAST_WEB_SEARCH_PROVIDERS="searxng",
+        STARCAST_FREE_GUEST_DAILY_SEARCHES="4",
+        STARCAST_FREE_WALLET_DAILY_SEARCHES="15",
+    ) as client:
+        info = client.get("/api/mpp/info").json()
+        assert info["web_search"]["enabled"] is True
+        quota = client.post("/api/mpp/free/quota", json={"model": GLM}).json()
+        assert quota["search_turns_limit"] == 4
+        assert quota["search_turns_remaining"] == 4
+        assert quota["wallet_search_turns_limit"] == 15
+
+
 def main() -> None:
     tests = [fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
     failed = 0

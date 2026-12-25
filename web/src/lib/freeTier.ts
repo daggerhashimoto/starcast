@@ -4,6 +4,7 @@ import type {
   MppInfoResponse,
   MppRelayModelInfo,
   ReasoningEffort,
+  WebSearchSource,
 } from "../types/soroban";
 import { streamMppInference } from "./mpp";
 import type { ChatTurn } from "./mppChat";
@@ -35,8 +36,100 @@ export interface FreeQuota {
   day: string;
   mode: FreeMode;
   left: Record<FreeMode, number>;
+  /** Remaining free web searches today (when the relay advertises search sub-limits). */
+  searchLeft?: Record<FreeMode, number>;
+  searchLimit?: Record<FreeMode, number>;
   /** The relay has given out everything it gives away in a day. */
   closed: boolean;
+}
+
+export interface ParsedWebSearchInfo {
+  enabled: true;
+  providerName: string;
+  privacyUrl: string;
+  maxResults: number;
+}
+
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const PRIVATE_IPV4_RE =
+  /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+const OBFUSCATED_IP_RE = /^(?:(?:0x[0-9a-f]+|\d+)\.)*(?:0x[0-9a-f]+|\d+)$/i;
+
+/** Validates an external HTTP(S) URL for display as a clickable link (no credentials, loopback, or private hosts). */
+export function parseSafeHttpUrl(raw: unknown): URL | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || CONTROL_CHARS_RE.test(trimmed) || /\s/.test(trimmed))
+    return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal"))
+    return null;
+  if (host.startsWith("[") || host.includes(":")) {
+    const bare = host.replace(/^\[|\]$/g, "");
+    if (bare === "::1" || bare === "::" || bare.startsWith("fe80:") || bare.startsWith("fc") || bare.startsWith("fd") || bare.includes("127."))
+      return null;
+  } else {
+    if (PRIVATE_IPV4_RE.test(host)) return null;
+    if (!host.includes(".")) return null;
+    if (OBFUSCATED_IP_RE.test(host) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
+  }
+  return parsed;
+}
+
+export function parseWebSearchInfo(
+  info: Pick<MppInfoResponse, "web_search"> | null | undefined,
+): ParsedWebSearchInfo | undefined {
+  const ws = info?.web_search;
+  if (!ws || ws.enabled !== true) return undefined;
+  const providerName =
+    (typeof ws.provider_name === "string"
+      ? ws.provider_name.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim().slice(0, 80)
+      : "") || "Web search";
+  const privacyParsed = parseSafeHttpUrl(ws.privacy_url);
+  const privacyUrl = privacyParsed && privacyParsed.protocol === "https:" ? privacyParsed.href : "";
+  const rawMax = ws.max_results;
+  const maxResults =
+    Number.isSafeInteger(rawMax) && (rawMax as number) >= 1 && (rawMax as number) <= 8
+      ? (rawMax as number)
+      : 5;
+  return { enabled: true, providerName, privacyUrl, maxResults };
+}
+
+/** Filters and strips web search sources to safe `{index, title, url, domain}` metadata (never raw snippets). */
+export function sanitizeWebSearchSources(raw: unknown): WebSearchSource[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: WebSearchSource[] = [];
+  for (const item of raw) {
+    if (out.length >= 8) break;
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const parsed = parseSafeHttpUrl(rec.url);
+    if (!parsed) continue;
+    const dedup = parsed.href.replace(/\/+$/, "").toLowerCase();
+    if (seen.has(dedup)) continue;
+    seen.add(dedup);
+    const domain = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    const rawTitle = typeof rec.title === "string" ? rec.title : domain;
+    const title =
+      rawTitle.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim().slice(0, 160) || domain;
+    const rawIdx = rec.index;
+    const index =
+      Number.isSafeInteger(rawIdx) && (rawIdx as number) >= 1 && (rawIdx as number) <= 20
+        ? (rawIdx as number)
+        : out.length + 1;
+    out.push({ index, title, url: parsed.href, domain });
+  }
+  return out;
 }
 
 const PROOF_TAG = "STARCAST_FREE_QUOTA_V1\0";
@@ -85,6 +178,10 @@ export function parseFreeQuota(value: unknown): FreeQuota | undefined {
   const mode = quota?.mode;
   if (!quota || Number.isNaN(dayEnd(day)) || (mode !== "guest" && mode !== "wallet"))
     return undefined;
+  const hasSearch =
+    quota.guest_search_turns_limit !== undefined ||
+    quota.wallet_search_turns_limit !== undefined ||
+    quota.search_turns_limit !== undefined;
   return {
     day,
     mode,
@@ -92,6 +189,18 @@ export function parseFreeQuota(value: unknown): FreeQuota | undefined {
       guest: count(quota.guest_turns_remaining),
       wallet: count(quota.wallet_turns_remaining),
     },
+    ...(hasSearch
+      ? {
+          searchLeft: {
+            guest: count(quota.guest_search_turns_remaining),
+            wallet: count(quota.wallet_search_turns_remaining),
+          },
+          searchLimit: {
+            guest: count(quota.guest_search_turns_limit),
+            wallet: count(quota.wallet_search_turns_limit),
+          },
+        }
+      : {}),
     closed: quota.global_cap_reached === true,
   };
 }
@@ -136,6 +245,7 @@ export async function streamFreeTurn({
   proof,
   maxTokens,
   effort,
+  webSearch,
   messages,
   signal,
   update,
@@ -149,6 +259,7 @@ export async function streamFreeTurn({
   proof: Partial<FreeProof>;
   maxTokens: number;
   effort?: ReasoningEffort;
+  webSearch?: boolean;
   messages: MppChatMessage[];
   signal: AbortSignal;
   update: (turn: ChatTurn) => void;
@@ -164,6 +275,7 @@ export async function streamFreeTurn({
     modelSlot,
     modelLabel,
     free: mode,
+    ...(webSearch ? { webSearch: true } : {}),
   };
   let outage = "";
   const { receipt } = await streamMppInference({
@@ -173,6 +285,7 @@ export async function streamFreeTurn({
     maxNewTokens: maxTokens,
     reasoningEffort: effort === "auto" ? undefined : effort,
     free: proof,
+    webSearch,
     signal,
     onMeta(meta) {
       if (
@@ -184,7 +297,17 @@ export async function streamFreeTurn({
       )
         throw new Error("The relay didn’t answer this as a free reply. Nothing was paid.");
       turn.streamId = meta.stream_id;
+      if (typeof meta.search_provider === "string" && meta.search_provider.trim())
+        turn.searchProvider = meta.search_provider.trim().slice(0, 80);
       onQuota(meta.free_quota);
+      update({ ...turn });
+    },
+    onSources(frame) {
+      if (turn.streamId && frame.stream_id && frame.stream_id !== turn.streamId) return;
+      const safe = sanitizeWebSearchSources(frame.sources);
+      if (safe.length) turn.sources = safe;
+      if (typeof frame.provider === "string" && frame.provider.trim())
+        turn.searchProvider = frame.provider.trim().slice(0, 80);
       update({ ...turn });
     },
     onToken(frame) {
@@ -228,6 +351,12 @@ export async function streamFreeTurn({
   )
     throw new Error("The relay sent no receipt that matches this free reply.");
   onQuota(receipt.free_quota);
+  const receiptSources = sanitizeWebSearchSources(receipt.sources);
+  const finalSources = receiptSources.length ? receiptSources : turn.sources;
+  const finalProvider =
+    typeof receipt.search_provider === "string" && receipt.search_provider.trim()
+      ? receipt.search_provider.trim().slice(0, 80)
+      : turn.searchProvider;
   const { thinking, thinkingMs, answer } = text.finalize(receipt);
   update({
     ...turn,
@@ -237,5 +366,7 @@ export async function streamFreeTurn({
     thinkingMs,
     isThinking: false,
     rate: receipt.tok_per_sec,
+    ...(finalSources?.length ? { sources: finalSources } : {}),
+    ...(finalProvider ? { searchProvider: finalProvider } : {}),
   });
 }

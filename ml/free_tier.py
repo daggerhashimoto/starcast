@@ -19,11 +19,12 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, AsyncGenerator, Callable, Deque, Dict, Iterator, Optional, Tuple
+from typing import Any, AsyncGenerator, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 import httpx
 from fastapi import HTTPException, Request
 
+import web_search
 from bedrock_catalog import BedrockModelCatalog, BedrockModelSpec, ceil_div
 from mpp_wire import (
     BoundedRegistry,
@@ -110,6 +111,12 @@ def _personal_cap(mode: str) -> int:
 
 def _replies_per_minute() -> int:
     return _env_int("STARCAST_FREE_RPM_PER_IP", 12, 1, 10_000)
+
+
+def search_daily_limit(mode: str) -> int:
+    if mode == "wallet":
+        return _env_int("STARCAST_FREE_WALLET_DAILY_SEARCHES", 20, 0, 100_000)
+    return _env_int("STARCAST_FREE_GUEST_DAILY_SEARCHES", 5, 0, 10_000)
 
 
 def _turnstile_secret() -> str:
@@ -264,6 +271,7 @@ class Hold:
     alias: str
     turn: int
     units: int
+    web_search: bool = False
     settled: bool = False
 
 
@@ -275,6 +283,7 @@ class FreeQuota:
     def reset(self) -> None:
         with self._lock:
             self._turns: BoundedRegistry[Tuple[str, str, str], int] = BoundedRegistry(MAX_PEOPLE * 4, KEEP_COUNTS_SEC)
+            self._searches: BoundedRegistry[Tuple[str, str], int] = BoundedRegistry(MAX_PEOPLE, KEEP_COUNTS_SEC)
             self._spent: BoundedRegistry[Tuple[str, str], int] = BoundedRegistry(MAX_PEOPLE, KEEP_COUNTS_SEC)
             self._starts: BoundedRegistry[str, Deque[float]] = BoundedRegistry(MAX_PEOPLE, 180)
             self._running: Dict[str, int] = {}
@@ -288,6 +297,10 @@ class FreeQuota:
         with self._lock:
             return self._spent.get((caller.day, caller.key), 0)
 
+    def searches_used(self, caller: Caller) -> int:
+        with self._lock:
+            return self._searches.get((caller.day, caller.key), 0)
+
     def _add(self, caller: Caller, units: int) -> None:
         self._spent[(caller.day, caller.key)] = max(0, self._spent.get((caller.day, caller.key), 0) + units)
         self._total[caller.day] = max(0, self._total.get(caller.day, 0) + units)
@@ -296,6 +309,8 @@ class FreeQuota:
 
     def snapshot(self, caller: Caller, spec: BedrockModelSpec) -> Dict[str, Any]:
         """What the app shows. Nothing is left once a reply of full length no longer fits a cap."""
+        search_on = web_search.is_enabled()
+        search_cost = web_search.max_configured_search_cost_units() if search_on else 0
         with self._lock:
             total = self._total.get(caller.day, 0)
 
@@ -303,14 +318,29 @@ class FreeQuota:
                 turns, tokens = limits(spec, person.mode)
                 least = cost_units(spec, 0, tokens)
                 used = self._turns.get((person.day, person.key, spec.alias), 0)
-                capped = self._spent.get((person.day, person.key), 0) + least > _personal_cap(person.mode)
+                spent = self._spent.get((person.day, person.key), 0)
+                capped = spent + least > _personal_cap(person.mode)
                 closed = total + least > _total_cap()
+                turns_remaining = 0 if capped or closed else max(0, turns - used)
+
+                search_limit = search_daily_limit(person.mode) if search_on else 0
+                search_used = self._searches.get((person.day, person.key), 0)
+                search_capped = spent + least + search_cost > _personal_cap(person.mode)
+                search_closed = total + least + search_cost > _total_cap()
+                search_remaining = (
+                    0
+                    if not search_on or turns_remaining <= 0 or search_capped or search_closed
+                    else max(0, search_limit - search_used)
+                )
                 return (
                     {
                         "turns_used": used,
                         "turns_limit": turns,
-                        "turns_remaining": 0 if capped or closed else max(0, turns - used),
+                        "turns_remaining": turns_remaining,
                         "max_tokens": tokens,
+                        "search_turns_used": search_used,
+                        "search_turns_limit": search_limit,
+                        "search_turns_remaining": search_remaining,
                     },
                     capped,
                     closed,
@@ -336,10 +366,21 @@ class FreeQuota:
             "global_cap_reached": closed,
         }
 
-    def reserve(self, caller: Caller, spec: BedrockModelSpec, most_units: int) -> Tuple[Optional[Hold], str]:
+    def reserve(
+        self,
+        caller: Caller,
+        spec: BedrockModelSpec,
+        most_units: int,
+        *,
+        web_search_enabled: bool = False,
+        search_cost_units: int = 0,
+        plain_most_units: Optional[int] = None,
+    ) -> Tuple[Optional[Hold], str]:
         """Take one reply and set its highest cost aside, or say which limit is in the way."""
         turns, _ = limits(spec, caller.mode)
         now = time.monotonic()
+        plain_units = most_units if plain_most_units is None else plain_most_units
+        total_reserve = most_units + (search_cost_units if web_search_enabled else 0)
         with self._lock:
             starts = self._starts.get(caller.ip)
             if starts is None:
@@ -350,21 +391,40 @@ class FreeQuota:
                 return None, "rate_limited"
             if self._running.get(caller.key, 0) >= MAX_RUNNING_PER_PERSON:
                 return None, "free_concurrent_limit"
-            if self._total.get(caller.day, 0) + most_units > _total_cap():
+            total_so_far = self._total.get(caller.day, 0)
+            spent_so_far = self._spent.get((caller.day, caller.key), 0)
+            if total_so_far + plain_units > _total_cap():
                 return None, "free_global_cap_reached"
             count = (caller.day, caller.key, spec.alias)
             turn = self._turns.get(count, 0) + 1
-            over = self._spent.get((caller.day, caller.key), 0) + most_units > _personal_cap(caller.mode)
+            over = spent_so_far + plain_units > _personal_cap(caller.mode)
             if turn > turns or over:
                 return None, f"free_{caller.mode}_quota_exceeded"
+            if web_search_enabled:
+                search_key = (caller.day, caller.key)
+                search_used = self._searches.get(search_key, 0)
+                if search_used + 1 > search_daily_limit(caller.mode):
+                    return None, "free_search_quota_exceeded"
+                if total_so_far + total_reserve > _total_cap():
+                    return None, "free_search_quota_exceeded"
+                if spent_so_far + total_reserve > _personal_cap(caller.mode):
+                    return None, "free_search_quota_exceeded"
+                self._searches[search_key] = search_used + 1
             starts.append(now)
             self._starts[caller.ip] = starts
             self._running[caller.key] = self._running.get(caller.key, 0) + 1
             self._turns[count] = turn
-            self._add(caller, most_units)
-        return Hold(caller, spec.alias, turn, most_units), ""
+            self._add(caller, total_reserve)
+        return Hold(caller, spec.alias, turn, total_reserve, web_search=web_search_enabled), ""
 
-    def settle(self, hold: Hold, units: int, *, give_back: bool) -> None:
+    def settle(
+        self,
+        hold: Hold,
+        units: int,
+        *,
+        give_back: bool,
+        give_back_search: Optional[bool] = None,
+    ) -> None:
         """Replace what was set aside with the real cost, and give the reply back if there was none."""
         with self._lock:
             if hold.settled:
@@ -377,6 +437,10 @@ class FreeQuota:
             count = (hold.caller.day, hold.caller.key, hold.alias)
             if give_back and self._turns.get(count, 0) > 0:
                 self._turns[count] -= 1
+            refund_search = give_back if give_back_search is None else give_back_search
+            search_key = (hold.caller.day, hold.caller.key)
+            if hold.web_search and refund_search and self._searches.get(search_key, 0) > 0:
+                self._searches[search_key] -= 1
 
 
 FREE_QUOTA = FreeQuota()
@@ -403,11 +467,27 @@ class FreeReply:
     The frames are those of a paid reply with a price of 0 and no vouchers.
     """
 
-    def __init__(self, stream_id: str, spec: BedrockModelSpec, hold: Hold, prompt_tokens: int, max_tokens: int) -> None:
+    def __init__(
+        self,
+        stream_id: str,
+        spec: BedrockModelSpec,
+        hold: Hold,
+        prompt_tokens: int,
+        max_tokens: int,
+        *,
+        web_search_used: bool = False,
+        sources: Optional[List[Dict[str, Any]]] = None,
+        search_provider: Optional[str] = None,
+        search_billed_units: int = 0,
+    ) -> None:
         self.stream_id = stream_id
         self.spec = spec
         self.hold = hold
         self.max_tokens = max_tokens
+        self.web_search_used = web_search_used
+        self.sources: List[Dict[str, Any]] = list(sources) if sources else []
+        self.search_provider = search_provider or ""
+        self.search_billed_units = max(0, int(search_billed_units))
         self.cancel_event = threading.Event()
         self.stopped = False
         self.sent = False  # the provider has the request, so it can bill for it
@@ -439,15 +519,22 @@ class FreeReply:
             arguments = "".join(call["function"]["arguments"] for call in self.calls.values())
             size = len(f"{self.full_text}{arguments}".encode("utf-8", "replace"))
             usage["output_tokens"] = max(self.pieces, ceil_div(size, 4))
-        units = cost_units(
+        llm_units = cost_units(
             self.spec,
             usage["input_tokens"],
             usage["output_tokens"],
             usage["cache_read_input_tokens"],
             usage["cache_write_input_tokens"],
         )
-        free_of_cost = nothing and not usage["metadata_usage_received"]
-        FREE_QUOTA.settle(self.hold, 0 if free_of_cost else units, give_back=nothing)
+        free_of_llm_cost = nothing and not usage["metadata_usage_received"]
+        total_units = (0 if free_of_llm_cost else llm_units) + self.search_billed_units
+        # Once a web search succeeded, never refund its billed cost or daily search count.
+        FREE_QUOTA.settle(
+            self.hold,
+            total_units,
+            give_back=nothing,
+            give_back_search=False if self.web_search_used else nothing,
+        )
 
     def _read(self, event: UpstreamStreamEvent) -> Iterator[Piece]:
         if event.kind in ("text", "reasoning") and event.text:
@@ -527,8 +614,22 @@ class FreeReply:
                 "max_new_tokens": self.max_tokens,
                 "simulate_fraud": False,
                 "free_quota": FREE_QUOTA.snapshot(caller, spec),
+                **(
+                    {"web_search": True, "search_provider": self.search_provider}
+                    if self.web_search_used
+                    else {}
+                ),
             },
         )
+        if self.web_search_used:
+            yield format_sse(
+                "sources",
+                {
+                    "stream_id": self.stream_id,
+                    "provider": self.search_provider,
+                    "sources": list(self.sources),
+                },
+            )
         try:
             # Closed here and not by the garbage collector: a reader who leaves must not keep the
             # provider's connection.
@@ -606,6 +707,11 @@ class FreeReply:
                 "answer_text": self.text[False].strip(),
                 "bedrock_usage": self.usage,
                 "free_quota": FREE_QUOTA.snapshot(caller, spec),
+                **(
+                    {"sources": list(self.sources), "search_provider": self.search_provider}
+                    if self.web_search_used
+                    else {}
+                ),
                 **({"tool_calls": calls} if calls else {}),
             },
         )

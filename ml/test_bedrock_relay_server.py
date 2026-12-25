@@ -1810,6 +1810,18 @@ def test_reply_cap_and_sse_keepalive() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_web_search_rejected_on_paid_relay_turns(client: TestClient) -> None:
+    info = client.get("/api/mpp/info").json()
+    assert "web_search" in info
+    assert isinstance(info["web_search"]["enabled"], bool)
+    resp = client.post(
+        "/api/mpp/stream",
+        json={"model": info["model_id"], "prompt": "Paid search attempt", "web_search": True},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error_code"] == "web_search_free_only"
+
+
 def main() -> int:
     tests = [
         ("Wire parity with Tier A gateway", test_wire_parity_with_tier_a),
@@ -1828,6 +1840,7 @@ def main() -> int:
         ("Wave 2 v2 vouchers, domain separation & Tier B settlement", test_v2_voucher_domain_separation_and_tier_b_settlement),
         ("Vault rolling lease across chats, vouchers & release", test_vault_rolling_lease_across_chats),
         ("Vault lease on the live ConverseStream path", test_vault_live_mode),
+        ("Web search info contract & paid turn 400 rejection", test_web_search_rejected_on_paid_relay_turns),
     ]
 
     passed = 0

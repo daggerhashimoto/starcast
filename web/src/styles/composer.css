@@ -199,6 +199,14 @@
 .sc-options :is(.is-open, .is-active) {
   color: var(--mint);
 }
+.sc-options .sc-search-toggle.is-active {
+  border-color: #98f3d375;
+  background: #98f3d318;
+}
+.sc-options .sc-search-toggle:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 .sc-options .is-open .sc-model-caret {
   rotate: 180deg;
 }
@@ -306,6 +314,37 @@
 }
 .sc-undo {
   color: var(--secondary);
+}
+.sc-search-disclosure {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid #98f3d330;
+  border-radius: 9px;
+  background: #98f3d30a;
+  color: var(--secondary);
+  font-size: var(--t-1);
+  line-height: 1.45;
+  text-align: left;
+}
+.sc-search-disclosure > .sc-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--mint);
+}
+.sc-search-disclosure p {
+  margin: 0;
+  min-width: 0;
+}
+.sc-search-disclosure strong {
+  color: var(--main);
+  font-weight: 500;
+}
+.sc-search-disclosure a {
+  color: var(--mint);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sc-recovery {
   border-left: 2px solid #f2b074;
