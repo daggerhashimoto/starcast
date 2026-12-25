@@ -153,6 +153,8 @@ export function TurnMeter({
   const cadence = turn.cadence ?? VOUCHER_CADENCE;
   const signatures = Math.floor(tokens / cadence);
   const { free } = turn;
+  // Nothing is adding up, so there is nothing to show until the receipt.
+  if (free && !receipt) return null;
   const cost = receipt ? BigInt(receipt.turn_amount_stroops) : BigInt(tokens) * price;
   const count = `${tokens.toLocaleString()} ${tokens === 1 ? "token" : "tokens"}`;
   const cents = money.isPayment ? inCents(cost) : "";
@@ -178,11 +180,7 @@ export function TurnMeter({
           )}
           <span className="sc-turn-cost">
             {free ? (
-              receipt ? (
-                "free"
-              ) : (
-                "Free"
-              )
+              "free"
             ) : (
               <Figure
                 value={receipt ? money.meter(cost) : steady(money.meter(cost), price)}
@@ -193,9 +191,7 @@ export function TurnMeter({
         </span>
         <span className="sc-meter-note">
           {free
-            ? tokens
-              ? count
-              : "The relay pays for this reply"
+            ? tokens > 0 && count
             : receipt
               ? turn.charge?.units
                 ? `${count} + final charge`
@@ -220,7 +216,7 @@ export function TurnMeter({
           <span className="sr-only">{label}</span>
         </>
       ) : (
-        !free && signatures > 0 && <i className="sc-signing" key={signatures} aria-hidden="true" />
+        signatures > 0 && <i className="sc-signing" key={signatures} aria-hidden="true" />
       )}
     </Condensing>
   );

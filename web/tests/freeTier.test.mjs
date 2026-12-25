@@ -326,7 +326,9 @@ test("a free reply can be stopped, and one that breaks off owes nothing", async 
   const page = await open(t, { guest: 5 });
   Object.assign(server.state, { reply: "word ".repeat(400), delay: 15 });
   await ask(page, "Talk for long");
-  await page.locator(".sc-token-count").getByText("Free", { exact: true }).waitFor();
+  await page.locator(".sc-prose").getByText(/^word word/).waitFor();
+  // No meter: nothing is adding up. The bar above still says what is left.
+  assert.equal(await page.locator(".sc-token-count").count(), 0);
   assert.equal(await page.getByText(/sign(ed|ing) |You pay as/).count(), 0);
   await button(page, "Stop").click();
   await received(page);

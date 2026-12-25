@@ -193,7 +193,15 @@
   font-size: var(--t-4);
   color: var(--secondary);
 }
-.sc-progress,
+/* The same line as `.sc-think-toggle`, so a wait turns into a thought without a jump. */
+.sc-progress {
+  gap: 8px;
+  min-height: 32px;
+  font-weight: 460;
+}
+.sc-progress .sc-icon {
+  color: var(--mint);
+}
 .sc-no-text {
   min-height: 1.6em;
   font-size: 1em;
@@ -243,13 +251,8 @@
     ):after {
     animation: sc-breathe 1s ease-in-out infinite;
   }
-  .sc-progress {
-    animation: sc-wait 1.9s ease-in-out infinite;
-  }
-}
-@keyframes sc-wait {
-  50% {
-    opacity: 0.6;
+  .sc-progress .sc-icon {
+    animation: sc-breathe 1.6s ease-in-out infinite;
   }
 }
 /* What happened to a reply, in plain words hung from one warm mark, and the way on from there. */
