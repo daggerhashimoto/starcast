@@ -46,7 +46,7 @@
 }
 .sc-sidebar-top .sc-brand,
 .sc-drawer .sc-sheet-inner > header h2 {
-  font-size: clamp(18px, 1.52vw, 22px);
+  font-size: var(--t-6);
   font-weight: 576;
   letter-spacing: -0.054em;
   line-height: 1;
@@ -165,7 +165,7 @@
 }
 .sc-keys kbd {
   color: #8fa39c;
-  font: 450 var(--t-2)/1 var(--sans);
+  font: 450 var(--t-1)/1 var(--sans);
   letter-spacing: 0;
 }
 .sc-keys kbd::before {
@@ -194,7 +194,7 @@
 .sc-empty-chats p {
   margin-top: 4px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: 1.5;
 }
 .sc-chat-nav .sc-storage-link {
@@ -217,14 +217,14 @@
   margin: 0 0 4px;
   padding-inline: 11px;
   color: #a2b4ae;
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   font-weight: 460;
   letter-spacing: -0.006em;
 }
 .sc-chat-nav .sc-reminder {
   margin: 6px 11px 0;
   color: var(--secondary);
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   line-height: 1.45;
   letter-spacing: -0.01em;
 }
@@ -257,7 +257,7 @@
 .sc-chat-title {
   max-width: calc(100% - var(--clear) + 11px);
   overflow: hidden;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   font-weight: 470;
   line-height: 1.42;
   letter-spacing: -0.017em;
@@ -276,7 +276,7 @@
   padding-left: 3px;
   min-width: 0;
   color: #a5b6b0;
-  font: 420 var(--t-2)/1.5 var(--sans);
+  font: 420 var(--t-1)/1.5 var(--sans);
   letter-spacing: -0.012em;
 }
 .sc-conversation-name small > span {
@@ -375,7 +375,7 @@
   width: 100%;
   height: 36px;
   font: inherit;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   padding: 0 8px;
   background: #080f0e;
   border: 1px solid var(--mint);
@@ -390,7 +390,7 @@
 .sc-delete-chat p {
   padding: 0 5px 4px;
   color: var(--main);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-row-tools {
   flex-basis: 100%;
@@ -406,7 +406,7 @@
   min-height: 34px;
   gap: 6px;
   border-radius: 5px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 470;
 }
 .sc-row-tools .sc-danger {
@@ -431,7 +431,7 @@
   padding-inline: 11px 4px;
   border: none;
   border-radius: 7px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   font-weight: 430;
   line-height: 1.36;
   color: #c3cfcb;
@@ -466,7 +466,7 @@
   gap: 9px;
   border-radius: 7px;
   padding: 0 10px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   white-space: nowrap;
 }
 .sc-account .sc-account-wallet {
@@ -512,7 +512,7 @@
 }
 .sc-sheet.sc-drawer {
   --bar: 56px;
-  --chat-nav: 15px;
+  --chat-nav: var(--t-3);
   --item: 46px;
   --inset: 13px;
   width: min(88vw, 336px);
@@ -569,13 +569,13 @@
   padding-block: 10px;
 }
 .sc-drawer .sc-chat-title {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 .sc-drawer .sc-conversation-name small:not(.sr-only) {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-drawer .sc-sidebar-tools .sc-search input:focus {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 @media (max-height: 650px) {
   .sc-sidebar-tools {
@@ -623,7 +623,7 @@
   }
   .sc-chat-nav .sc-conversation form input {
     height: 44px;
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
 }
 @media (hover: none) {

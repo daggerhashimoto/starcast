@@ -64,7 +64,7 @@
     padding-top: 23px;
   }
   .sc-modal .sc-sheet-inner > header h2 {
-    font-size: var(--t-8);
+    font-size: var(--t-7);
   }
   .sc-sheet .sc-actions .sc-primary {
     min-height: 45px;
@@ -88,14 +88,14 @@
   }
   .sc-review .sc-sheet-inner > header h2,
   .sc-model-modal .sc-sheet-inner > header h2 {
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .sc-review .sc-sheet-body,
   .sc-model-modal .sc-sheet-body {
     padding-bottom: calc(24px + env(safe-area-inset-bottom));
   }
   .sc-quote {
-    font-size: var(--t-3);
+    font-size: var(--t-2);
   }
   .sc-review .sc-actions {
     padding-left: 6px;
@@ -105,17 +105,14 @@
     min-width: min(221px, 74%);
     min-height: 46px;
   }
-  .sc-ticket h3 {
-    font-size: 39px;
-  }
   .sc-ticket {
     margin: 13px 0 22px;
   }
   .sc-sheet input:not([type="checkbox"]) {
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .sc-choices button {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
   }
   .sc-history > p {
     margin-bottom: 12px;
@@ -147,13 +144,13 @@
     gap: 7px;
   }
   .sc-fact dd {
-    font-size: var(--t-2);
+    font-size: var(--t-1);
   }
   .sc-modal .sc-sheet-inner > header h2 {
-    font-size: var(--t-7);
+    font-size: var(--t-6);
   }
   .sc-review .sc-sheet-inner > header h2 {
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .sc-voucher-head,
   .sc-voucher summary {
@@ -163,7 +160,7 @@
 @media (max-width: 440px) {
   .sc-long-deposit .sc-actions .sc-primary {
     padding-inline: 9px;
-    font-size: var(--t-2);
+    font-size: var(--t-1);
   }
   .sc-long-deposit .sc-actions .sc-primary .sc-icon {
     display: none;
@@ -186,7 +183,7 @@
 }
 @media (max-height: 620px), (max-width: 350px) {
   .sc-review .sc-context-info {
-    font-size: var(--t-3);
+    font-size: var(--t-2);
     line-height: 1.4;
   }
   .sc-review .sc-quote {
@@ -235,7 +232,7 @@
   .is-chat :is(.sc-reply, .sc-orbit-sheet) {
     --rail: clamp(16px, 5vw, 24px);
     max-width: 518px;
-    font-size: clamp(13px, 3.6vw, 15px);
+    font-size: var(--t-3);
     border-top-color: #4f675e;
   }
   .is-chat :is(.sc-reply, .sc-orbit-sheet) .sc-sheet-inner > header {

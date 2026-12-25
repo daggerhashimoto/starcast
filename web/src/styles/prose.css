@@ -120,7 +120,7 @@
   text-decoration-color: currentColor;
 }
 .sc-prose code {
-  font-size: 0.86em;
+  font-size: 0.8667em;
   font-weight: 450;
   letter-spacing: -0.01em;
 }
@@ -143,7 +143,7 @@
   gap: 8px;
   border-bottom: 1px solid var(--line);
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   letter-spacing: -0.01em;
 }
 .sc-code > .sc-split > span {
@@ -177,12 +177,12 @@
   padding: 18px 20px 20px;
   overflow: auto;
   color: #dbe8e3;
-  font: 450 var(--t-5)/1.62 var(--mono);
+  font: 450 var(--t-4)/1.62 var(--mono);
   white-space: pre;
   tab-size: 2;
 }
 .sc-prose pre > code {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   line-height: inherit;
 }
 .sc-code pre.is-folded {
@@ -221,7 +221,7 @@
   width: 100%;
   border-collapse: collapse;
   color: var(--main);
-  font-size: 0.92em;
+  font-size: 0.9333em;
   line-height: 1.5;
   text-align: start;
 }

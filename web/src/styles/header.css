@@ -8,12 +8,12 @@
     padding-inline: 12px;
     border-radius: 7px;
     color: #d3dedb;
-    font-size: var(--t-4);
+    font-size: var(--t-3);
     font-weight: 440;
   }
   .sc-app .sc-header .sc-network {
     color: var(--secondary);
-    font-size: var(--t-3);
+    font-size: var(--t-2);
   }
   .sc-app .sc-header .sc-divider {
     margin-inline: 12px;
@@ -49,7 +49,7 @@
   .sc-app .sc-header .sc-network {
     padding: 0;
     color: var(--secondary);
-    font-size: var(--t-2);
+    font-size: var(--t-1);
   }
 }
 @media (max-width: 355px) {

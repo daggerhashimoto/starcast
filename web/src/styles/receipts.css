@@ -3,7 +3,7 @@
   margin: 18px 0 28px;
 }
 .sc-ticket h3 {
-  font-size: 46px;
+  font-size: var(--d-2);
   font-weight: 490;
   line-height: 1.18;
   letter-spacing: -0.06em;
@@ -16,7 +16,7 @@
 }
 .sc-ticket p {
   margin-top: 6px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-ticket progress {
   width: 100%;
@@ -48,7 +48,7 @@
   opacity: 0;
 }
 .sc-trace figcaption {
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   color: var(--secondary);
 }
 .sc-trace-ends {
@@ -72,7 +72,7 @@
   gap: 10px;
   min-height: 44px;
   margin-top: 6px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-readout code {
   white-space: nowrap;
@@ -139,18 +139,18 @@
 }
 .sc-reply .sc-slip .sc-ticket h3 {
   margin: 4px 0 16px -2px;
-  font-size: clamp(38px, 13.4cqi, 54px);
+  font-size: clamp(2rem, 11cqi, 2.5rem);
   font-weight: 500;
   line-height: 1.12;
 }
 .sc-reply .sc-slip .sc-ticket p {
   margin-top: 3px;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   color: var(--secondary);
 }
 .sc-reply .sc-slip .sc-ticket .sc-ticket-model {
   color: var(--main);
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   font-weight: 540;
 }
 .sc-ticket-when {
@@ -174,14 +174,14 @@
   background: repeating-linear-gradient(107deg, #a6f5da5c 0 1.5px, transparent 1.5px 7px);
 }
 .sc-reply h4 {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
 }
 .sc-record .sc-trace {
   margin-top: 2px;
 }
 .sc-record > p {
   margin: 0 0 8px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 /* A relay's final charge, line by line. */
 .sc-bill dl {
@@ -198,17 +198,17 @@
 .sc-bill dl > .sc-bill-total {
   border: 0;
   color: var(--main);
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   font-weight: 620;
 }
 .sc-bill dt {
   min-width: 0;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-bill dd {
   flex: none;
   text-align: right;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   font-variant-numeric: tabular-nums;
 }
 .sc-bill .sc-bill-total :is(dt, dd) {
@@ -218,7 +218,7 @@
   display: block;
   margin-top: 2px;
   color: var(--secondary);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
 }
 .sc-reply .sc-sheet-body {
   container-type: inline-size;
@@ -227,7 +227,7 @@
 .sc-reply section > p {
   margin-top: 6px;
   color: var(--secondary);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   line-height: 1.52;
   text-wrap: pretty;
 }
@@ -263,7 +263,7 @@
   stroke-width: 1.9;
 }
 .sc-valid strong {
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }
 .sc-technical {
   border-top: 1px solid var(--line);
@@ -283,7 +283,7 @@
   margin: 12px 0 12px;
 }
 .sc-reply-hash > .sc-split {
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--secondary);
 }
 .sc-reply-hash code {
@@ -303,7 +303,7 @@
 
 /* The payment growing, one step per signature. */
 .sc-steps-now strong {
-  font-size: var(--t-9);
+  font-size: var(--t-8);
   font-weight: 500;
   letter-spacing: -0.045em;
 }
@@ -385,20 +385,20 @@
   gap: 9px;
 }
 .sc-voucher-head {
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   color: var(--secondary);
   padding-block: 0 11px;
 }
 .sc-voucher {
   border-top: 1px solid var(--line);
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   color: var(--secondary);
 }
 .sc-voucher summary {
   min-height: 46px;
 }
 .sc-voucher summary > span:not(:first-child) {
-  font: 400 var(--t-2) var(--mono);
+  font: 400 var(--t-1) var(--mono);
   color: var(--main);
 }
 :is(.sc-voucher-head, .sc-voucher summary) > span:is(:nth-child(2), :nth-child(3)) {
@@ -450,7 +450,7 @@
 .is-chat .sc-orbit-sheet {
   --rail: clamp(19px, 1.96vw, 30px);
   background: radial-gradient(ellipse 95% 85% at -20% -20%, #1c302b, transparent), #0c1211;
-  font-size: clamp(13px, 0.98vw, 15px);
+  font-size: var(--t-2);
   font-weight: 419;
   letter-spacing: -0.013em;
 }
@@ -462,7 +462,7 @@
   min-height: var(--bar);
 }
 .is-chat .sc-orbit-sheet .sc-sheet-inner > header h2 {
-  font-size: 1.18em;
+  font-size: var(--t-4);
 }
 .is-chat .sc-orbit-sheet .sc-sheet-body {
   padding-top: clamp(11px, 1.3dvh, 15px);
@@ -480,7 +480,7 @@
 @media (width < 700px) {
   .is-chat .sc-sheet.sc-reply {
     --rail: 16px;
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .is-chat .sc-sheet.sc-reply .sc-sheet-body {
     padding-top: 6px;
@@ -494,5 +494,5 @@
 /* Mono is for hashes, which are the values with a copy button. */
 .sc-technical .sc-fact:not(:has(.sc-icon-button)) dd {
   font-family: inherit;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
 }

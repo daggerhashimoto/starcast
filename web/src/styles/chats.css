@@ -7,7 +7,7 @@
 .sc-result-back {
   margin: 0 16px;
   min-height: 40px;
-  font-size: var(--t-3);
+  font-size: var(--t-2);
   border-bottom: 1px solid var(--line);
 }
 .sc-result-back > span {
@@ -65,7 +65,7 @@
   display: -webkit-box;
   overflow: hidden;
   color: var(--main);
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   font-weight: 420;
   line-height: 1.5;
   letter-spacing: -0.014em;
@@ -76,7 +76,7 @@
 .sc-history.is-filtered .sc-excerpt ~ small:not(.sr-only),
 .sc-history.is-filtered .sc-chat-title:has(~ .sc-excerpt) {
   color: #a5b6b0;
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-history.is-filtered .sc-chat-title {
   max-width: 100%;
@@ -112,7 +112,7 @@
   padding-top: 18px;
 }
 .sc-sheet.sc-commands .sc-sheet-inner > header h2 {
-  font-size: var(--t-5);
+  font-size: var(--t-4);
   letter-spacing: -0.026em;
 }
 .sc-commands .sc-sheet-body {
@@ -128,7 +128,7 @@
   padding-inline: 15px 12px;
 }
 .sc-sheet.sc-commands .sc-search input:not([type="checkbox"]) {
-  font-size: var(--t-6);
+  font-size: var(--t-5);
   letter-spacing: -0.022em;
 }
 .sc-commands .sc-search input::-webkit-search-cancel-button {
@@ -150,7 +150,7 @@
 .sc-command-list h3 {
   padding: 0 13px 5px;
   color: var(--muted);
-  font-size: var(--t-2);
+  font-size: var(--t-1);
   font-weight: 450;
   letter-spacing: -0.006em;
 }
@@ -166,7 +166,7 @@
   gap: 13px;
   border-radius: 7px;
   color: #cfdad6;
-  font-size: var(--t-4);
+  font-size: var(--t-3);
   text-align: left;
   transition: none;
 }
@@ -177,7 +177,7 @@
   flex-shrink: 0;
   margin-left: auto;
   color: var(--secondary);
-  font-size: var(--t-2);
+  font-size: var(--t-1);
 }
 .sc-command-list button[aria-selected="true"] {
   background: linear-gradient(100deg, #28463b, #1c2f29);
@@ -232,7 +232,7 @@
   }
   .sc-command-list button {
     min-height: 48px;
-    font-size: var(--t-5);
+    font-size: var(--t-4);
   }
   .sc-commands .sc-keys {
     display: none;
