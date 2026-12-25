@@ -38,6 +38,8 @@ DIRECTORY = "https://directory.example.com"
 OWN_ENV = (
     "STARCAST_NODE_SECRET", "STARCAST_NODE_SECRET_FILE", "STARCAST_DIRECTORY_URL",
     "STARCAST_V2_DEPLOYMENT_FILE", "STARCAST_V2_STATE_DIR", "STELLAR_IDENTITY", "CARGO_TARGET_DIR",
+    "STELLAR_NETWORK", "STELLAR_NETWORK_PASSPHRASE", "STELLAR_RPC_URL",
+    "SOROBAN_NETWORK", "SOROBAN_NETWORK_PASSPHRASE", "SOROBAN_RPC_URL",
 )
 
 
@@ -94,12 +96,16 @@ class FakeLedger:
         self.seller_secret = seller_secret
         self.calls: List[List[str]] = []
         self.configs: Dict[str, Dict[str, Any]] = {}
-        self.pending: Optional[int] = None
+        self.pending: Optional[Dict[str, Any]] = None
         self.authorized = False
         self.locked_tries = 0  # how many activations the timelock still refuses
+        self.refuse_with: Optional[int] = None  # the `DepositsError` of the next activation
+        self.trustline = True
+        self.environments: List[Dict[str, str]] = []
 
     def run(self, args: List[str], **_kw: Any) -> str:
         self.calls.append(args)
+        self.environments.append({k: v for k, v in os.environ.items() if k.startswith(("STELLAR_", "SOROBAN_"))})
         if args[:2] == ["keys", "address"]:
             return ADMIN if args[2] != "seller" else "G" + "S" * 55
         if args[:2] == ["keys", "show"]:
@@ -115,7 +121,7 @@ class FakeLedger:
             return contract_id
         assert args[:2] == ["contract", "invoke"], args
         name = call[0]
-        if name in ("get_config", "is_authorized_module", "get_pending_module"):
+        if name in ("get_config", "is_authorized_module", "get_pending_module", "balance"):
             assert "--send=no" in args, f"{name} must not send a transaction"
         if name == "get_config":
             return json.dumps(self.configs[args[args.index("--id") + 1]])
@@ -123,10 +129,17 @@ class FakeLedger:
             return json.dumps(self.authorized)
         if name == "get_pending_module":
             return json.dumps(self.pending)
+        if name == "balance":
+            if not self.trustline:
+                raise RuntimeError("stellar contract invoke failed:\nHostError: Error(Contract, #13)")
+            return json.dumps("0")
         if name == "propose_channel_module":
-            self.pending = 1_000
+            self.pending = {"activate_at_ledger": 1_000, "expires_at_ledger": 18_280, "wasm_hash": "ab" * 32}
             return "1000"
         assert name == "activate_channel_module" and self.pending is not None
+        if self.refuse_with is not None:
+            code, self.refuse_with = self.refuse_with, None
+            raise RuntimeError(f"stellar contract invoke failed:\nHostError: Error(Contract, #{code})")
         if self.locked_tries > 0:
             self.locked_tries -= 1
             raise RuntimeError("stellar contract invoke failed:\nHostError: Error(Contract, #11)")
@@ -182,7 +195,9 @@ class DeployTest(ScriptTest):
             "get_config", "get_config", "is_authorized_module",
         ])
         self.assertIs(dep["channel_module_active"], True)
-        self.assertEqual(self.trustlines, [(ADMIN, "bitsoroban-deployer", 0)])  # or its fee blocks settlements
+        self.assertEqual(self.trustlines, [(ADMIN, "bitsoroban-deployer", 0)])  # or its fees stay in custody
+        self.assertEqual((dep["schema"], dep["network"], dep["rpc_url"]),
+                         ("starcast-testnet-v2/1", "stellar-testnet", "https://soroban-testnet.stellar.org"))
         self.assertEqual([pathlib.Path(p).name for p in self.audited[0][1:]],
                          ["audit_wasm_no_floats.py", "starcast_deposits.wasm", "starcast_channels.wasm"])
         self.assertNotIn("seller_public_key", dep)
@@ -222,6 +237,7 @@ class DeployTest(ScriptTest):
         dep = self.main("--pending-module-delay", "17280")
         self.assertIs(dep["channel_module_active"], False)
         self.assertIn("--resume", self.out.getvalue())
+        self.assertIn("from ledger 1000 to 18280", self.out.getvalue())
         with self.assertRaisesRegex(SystemExit, "not active yet"):
             colab.deployment_defaults(str(self.state_dir / "deployment_v2.json"))
 
@@ -235,6 +251,89 @@ class DeployTest(ScriptTest):
         self.assertIs(self.main("--pending-module-delay", "5")["channel_module_active"], True)
         self.assertEqual(self.ledger.called().count("activate_channel_module"), 4)
 
+    def test_an_expired_proposal_is_made_again(self) -> None:
+        self.ledger.locked_tries = 1
+        self.main("--pending-module-delay", "17280")
+        self.ledger.calls.clear()
+        self.ledger.refuse_with = 21
+        self.ledger.locked_tries = 1  # the timelock starts over
+        self.assertIs(self.main("--resume")["channel_module_active"], False)
+        self.assertEqual(self.ledger.called()[:6], [
+            "is_authorized_module", "get_pending_module", "activate_channel_module",
+            "propose_channel_module", "activate_channel_module", "get_pending_module",
+        ])
+        self.assertIn("expired", self.out.getvalue())
+        self.assertIs(self.main("--resume")["channel_module_active"], True)
+
+    def test_a_module_whose_code_changed_is_not_proposed_again(self) -> None:
+        self.ledger.refuse_with = 22
+        with self.assertRaisesRegex(SystemExit, "changed after it was proposed"):
+            self.main()
+        self.assertEqual(self.ledger.called().count("propose_channel_module"), 1)
+        self.assertFalse(self.ledger.authorized)
+
+    MAINNET = ("--network", "mainnet", "--pending-module-delay", "17280")
+
+    def test_mainnet_needs_a_real_timelock_an_rpc_server_and_no_friendbot(self) -> None:
+        rpc = ("--rpc-url", "https://rpc.example.com")
+        for flags, message in (
+            (("--network", "mainnet", *rpc), "at least 17280"),
+            (("--network", "mainnet", "--pending-module-delay", "0", *rpc), "at least 17280"),
+            (("--network", "mainnet", "--pending-module-delay", "17279", *rpc), "at least 17280"),
+            (self.MAINNET, "needs --rpc-url"),
+            ((*self.MAINNET, *rpc, "--with-seller"), "Friendbot"),
+            (rpc, "is for --network mainnet"),
+            (("--network", "futurenet"), "invalid choice"),
+        ):
+            with self.subTest(flags), self.assertRaises(SystemExit):
+                self.main(*flags)
+            self.assertIn(message, self.out.getvalue().splitlines()[-1])
+        self.assertEqual(self.ledger.calls, [])
+        self.assertFalse(self.state_dir.exists())
+
+    def test_mainnet_never_touches_testnet(self) -> None:
+        self.main("--with-seller")
+        self.ledger.__init__(self.secret)
+        self.trustlines.clear()
+        self.funded.clear()
+        self.ledger.locked_tries = 1
+        os.environ["STELLAR_RPC_URL"] = "https://rpc.example.com"
+        dep = self.main(*self.MAINNET)
+        usdc = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
+        passphrase = "Public Global Stellar Network ; September 2015"
+        self.assertEqual((dep["schema"], dep["network"], dep["network_passphrase"], dep["rpc_url"], dep["token_contract_id"]),
+                         ("starcast-mainnet-v2/1", "stellar-mainnet", passphrase, "https://rpc.example.com", usdc))
+        self.assertEqual(self.ledger.configs[dep["deposits_contract"]],
+                         {"admin": ADMIN, "token": usdc, "pending_module_delay": 17_280})
+        self.assertIs(dep["channel_module_active"], False)
+        self.assertEqual((self.trustlines, self.funded), ([], []), "nothing is signed for the treasury on Mainnet")
+        self.assertNotIn("seller_public_key", dep, "the seller in this folder is a Testnet one")
+
+        self.assertIs(self.main("--resume")["channel_module_active"], True)
+        on_chain = [c[:c.index("--")] for c in self.ledger.calls if c[0] == "contract"]
+        self.assertGreater(len(on_chain), 10)
+        for call in on_chain:
+            self.assertNotIn("--network", call)
+            self.assertEqual(call[call.index("--rpc-url") + 1], "https://rpc.example.com")
+            self.assertEqual(call[call.index("--network-passphrase") + 1], passphrase)
+
+    def test_mainnet_stops_before_deploying_without_a_trustline(self) -> None:
+        self.ledger.trustline = False
+        with self.assertRaisesRegex(SystemExit, "needs a USDC trustline"):
+            self.main(*self.MAINNET, "--rpc-url", "https://rpc.example.com")
+        self.assertEqual(self.ledger.configs, {})
+
+    def test_the_shells_network_settings_cannot_redirect_a_run(self) -> None:
+        for prefix in ("STELLAR", "SOROBAN"):  # the CLI reads the older names as well
+            os.environ.update({f"{prefix}_NETWORK": "mainnet", f"{prefix}_RPC_URL": "https://rpc.example.com",
+                               f"{prefix}_NETWORK_PASSPHRASE": "Public Global Stellar Network ; September 2015"})
+        self.assertEqual(self.main()["network"], "stellar-testnet")
+        for environment in self.ledger.environments:
+            self.assertLessEqual(set(environment), {"STELLAR_INCLUSION_FEE"})
+        for call in self.ledger.calls:
+            if call[0] == "contract":
+                self.assertEqual(call[call.index("--network") + 1], "testnet")
+
     def test_a_contract_with_another_config_fails(self) -> None:
         dep = self.main()
         with self.assertRaisesRegex(RuntimeError, "expected"):
@@ -244,10 +343,16 @@ class DeployTest(ScriptTest):
             deploy.verify_deployment(dep)
 
     def test_settings_that_the_contract_refuses_are_refused_first(self) -> None:
-        for flags in (["--protocol-fee-bps", "501"], ["--close-timeout-ledgers", "0"], ["--close-timeout-ledgers", "721"],
-                      ["--max-session-ttl-ledgers", "0"], ["--pending-module-delay", "-1"]):
+        for flags in (["--protocol-fee-bps", "501"], ["--close-timeout-ledgers", "59"], ["--close-timeout-ledgers", "721"],
+                      ["--max-session-ttl-ledgers", "0"], ["--max-session-ttl-ledgers", "51841"], ["--pending-module-delay", "-1"],
+                      ["--pending-module-delay", "518401"], ["--pending-module-delay", "4294967295"]):
             with self.subTest(flags), self.assertRaises(SystemExit):
-                deploy.build_parser().parse_args(flags)
+                deploy.parse_args(flags)
+        for flags in (["--close-timeout-ledgers", "60"], ["--close-timeout-ledgers", "720"],
+                      ["--max-session-ttl-ledgers", "1"], ["--max-session-ttl-ledgers", "51840"],
+                      ["--pending-module-delay", "0"], ["--pending-module-delay", "518400"]):
+            with self.subTest(flags):
+                deploy.parse_args(flags)
 
     def test_builds_both_packages_with_the_rustup_toolchain_first(self) -> None:
         runs: List[tuple[List[str], Dict[str, str]]] = []

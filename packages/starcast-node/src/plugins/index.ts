@@ -44,14 +44,17 @@ const chat = (dialect: ChatDialect): ServerKind["run"] => (upstream, request, mo
   streamChat(upstream, toChatRequest(request, model, dialect), signal);
 
 function serverKind(name: Exclude<PluginName, "external-http">, raw: JsonRecord): ServerKind {
-  const local: ChatDialect = { maxTokensField: "max_tokens", maxEffort: "high", continuousUsage: false };
+  // Only vLLM is known to have it. Other servers may, so the seller can turn it on.
+  const continuousUsage =
+    optional(raw.continuous_usage, (v) => readBoolean(v, "continuous_usage")) ?? name === "vllm";
+  const local: ChatDialect = { maxTokensField: "max_tokens", maxEffort: "high", continuousUsage };
   switch (name) {
     case "vllm":
       return {
         healthPath: "/health",
         queueMetric: "vllm:num_requests_waiting",
         listsModels: true,
-        run: chat({ ...local, continuousUsage: true }),
+        run: chat(local),
       };
     case "sglang":
       return { healthPath: "/health", queueMetric: "sglang:num_queue_reqs", listsModels: true, run: chat(local) };
@@ -106,6 +109,7 @@ function readOfferingConfig(value: unknown, label: string): OfferingConfig {
   set("context_length", (v) => readInteger(v, `${label}.context_length`, 1));
   set("max_output_tokens", (v) => readInteger(v, `${label}.max_output_tokens`, 1));
   set("supports_tools", (v) => readBoolean(v, `${label}.supports_tools`));
+  set("supports_reasoning", (v) => readBoolean(v, `${label}.supports_reasoning`));
   // The manifest check covers its fields.
   set("hardware_hint", (v) => readRecord(v, `${label}.hardware_hint`) as unknown as HardwareHint);
   return config;

@@ -12,21 +12,20 @@ import {
   type SignedReceipt,
   signReceipt,
 } from "../v2_protocol.js";
-import {
-  CircuitBreaker,
-  type RouteRequest,
-  type RoutedReply,
-  RouteError,
-  rankCandidates,
-} from "../v2_router.js";
+import { CircuitBreaker, type RouteRequest, rankCandidates } from "../v2_router.js";
 import { Ed25519Signer, ZERO_USAGE, nanodollarsToStroopsCeil } from "../v2_wire.js";
-import { Market, type MockSeller, PRICING, type SellerOptions, say, sleep, until } from "./market.js";
-
-const REQUEST: RouteRequest = {
-  model: "qwen3-32b",
-  prompt: { messages: [{ role: "user", content: [{ type: "text", text: "Hi" }] }] },
-  maxOutputTokens: 100,
-};
+import {
+  Market,
+  type MockSeller,
+  PRICING,
+  REQUEST,
+  type SellerOptions,
+  failsWith,
+  read,
+  say,
+  sleep,
+  until,
+} from "./market.js";
 
 const markets: Market[] = [];
 after(() => Promise.all(markets.map((market) => market.close())));
@@ -36,21 +35,6 @@ async function open(deposit?: bigint, sellers?: SellerOptions[]) {
   markets.push(market);
   return market;
 }
-
-async function read(reply: RoutedReply): Promise<string> {
-  let text = "";
-  for await (const event of reply.events) {
-    if (event.type === "delta" && "text" in event) text += event.text;
-  }
-  return text;
-}
-
-const failsWith = (code: string, status?: number) => (err: unknown) => {
-  assert.ok(err instanceof RouteError, String(err));
-  assert.equal(err.code, code, err.message);
-  if (status !== undefined) assert.equal(err.status, status);
-  return true;
-};
 
 // ---------------------------------------------------------------------------
 // Ranking
@@ -158,6 +142,17 @@ test("closing settles for what was signed and frees the rest of the reserve", as
   assert.equal(seller.channels.size, 1);
 });
 
+test("closing a channel on which nothing was spent frees all of its reserve", async () => {
+  const market = await open(undefined, [{ script: () => ({ deltas: say("x"), errorAfter: 0 }) }]);
+  const router = market.router();
+  await assert.rejects(router.infer(REQUEST), failsWith("all_sellers_failed"));
+  assert.equal((await market.buyer.getBuyerAccount())?.lockedStroops, 5_000_000n);
+  const results = await router.channels.closeAll((url) => router.connect(url));
+  assert.deepEqual(results.map(({ outcome, spentStroops }) => [outcome, spentStroops]), [["cancelled", 0n]]);
+  assert.equal(router.channels.all.length, 0);
+  assert.equal((await market.buyer.getBuyerAccount())?.lockedStroops, 0n);
+});
+
 test("requests that start together share one channel, four at a time", async () => {
   const market = await open();
   const [seller] = market.sellers;
@@ -179,7 +174,7 @@ test("the reserve is raised once 80% of it is used, before a request needs it", 
   const market = await open();
   const [seller] = market.sellers;
   // 100 output tokens cost 1,000 stroops, plus 20 for the input.
-  seller.script = () => ({ deltas: say("x"), usage: { output_tokens: 100 } });
+  seller.script = () => ({ deltas: say("x".repeat(100)), usage: { output_tokens: 100 } });
   const router = market.router({ channels: market.buyerChannels({ reserveStroops: 100_000n }) });
   let turns = 0;
   while (seller.topUps.length === 0) {
@@ -207,6 +202,109 @@ test("a request larger than what is left tops up first", async () => {
   await read(await fresh.infer({ ...REQUEST, maxOutputTokens: 30_000 }));
   assert.equal(seller.topUps.length, 1);
   assert.ok(seller.topUps[0] >= 300_000n);
+});
+
+/** Dear, long replies, so that a few of them use up a reserve. Each costs 900,020 stroops. */
+const DEAR: SellerOptions = {
+  offering: { pricing_nusd: { ...PRICING, output: 15_000 } },
+  script: () => ({ deltas: say("x".repeat(6_000)), usage: { output_tokens: 6_000 } }),
+  topUpTakes: () => sleep(60),
+};
+const LONG: RouteRequest = { ...REQUEST, maxOutputTokens: 8_192 };
+
+test("a conversation outgrows its reserve without two top-ups at once", async () => {
+  const market = await open(undefined, [DEAR]);
+  const [seller] = market.sellers;
+  const router = market.router();
+  for (let turn = 1; turn <= 9; turn += 1) {
+    assert.equal((await read(await router.infer(LONG))).length, 6_000, `turn ${turn}`);
+  }
+  await until(() => seller.paidStroops === 9n * 900_020n, "all nine are paid");
+  assert.ok(seller.topUps.length > 0);
+  assert.deepEqual(seller.calls.filter((call) => !call.endsWith(" 200")), []);
+  assert.equal(router.breaker.stateOf(seller.id), "closed");
+  assert.equal(router.channels.all.length, 1);
+});
+
+for (const [name, reserveStroops] of [
+  ["share", 5_000_000n],
+  ["each need", 1_300_000n],
+] as const) {
+  test(`parallel requests that ${name} a top-up wait for the one on its way`, async () => {
+    const market = await open(undefined, [DEAR]);
+    const [seller] = market.sellers;
+    const router = market.router({ channels: market.buyerChannels({ reserveStroops }) });
+    await read(await router.infer(LONG));
+    const replies = await Promise.all(Array.from({ length: 4 }, () => router.infer(LONG).then(read)));
+    assert.deepEqual(replies.map((text) => text.length), Array(4).fill(6_000));
+    await until(() => seller.paidStroops === 5n * 900_020n, "all five are paid");
+    assert.ok(seller.topUps.length > 0);
+    assert.ok(!seller.calls.some((call) => call.includes("overloaded")), seller.calls.join(", "));
+    assert.equal(router.breaker.stateOf(seller.id), "closed");
+    assert.equal(router.channels.all.length, 1);
+  });
+}
+
+test("a client that leaves during a top-up blocks nobody, whether it waited or sent it", async () => {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => (release = resolve));
+  const market = await open(undefined, [{ ...DEAR, topUpTakes: () => hold }]);
+  const [seller] = market.sellers;
+  const router = market.router({ channels: market.buyerChannels({ reserveStroops: 1_300_000n }) });
+  await read(await router.infer(LONG));
+  const [sold] = seller.channels.values();
+  const [first, second] = [new AbortController(), new AbortController()];
+  const sending = assert.rejects(router.infer(LONG, first.signal), /first left/);
+  await until(() => sold.isToppingUp, "the first request's top-up is on its way");
+  const waiting = assert.rejects(router.infer(LONG, second.signal), /second left/);
+  await sleep(20);
+  second.abort(new Error("second left"));
+  await waiting;
+  assert.ok(!seller.calls.some((call) => call.includes("overloaded")));
+  first.abort(new Error("first left"));
+  await sending;
+  assert.ok(sold.isToppingUp, "neither had to wait for the seller");
+  release();
+  await until(() => !sold.isToppingUp, "the seller is done");
+  assert.equal((await read(await router.infer(LONG))).length, 6_000);
+  assert.equal(router.breaker.stateOf(seller.id), "closed");
+});
+
+test("a top-up that could not be signed makes way for the next one", async (t) => {
+  const market = await open();
+  const [seller] = market.sellers;
+  const channels = market.buyerChannels();
+  const ref = { sellerId: seller.id, sellerAddress: seller.signer.stellarAddress, baseUrl: seller.url };
+  const channel = await channels.acquire(ref, 1n, 0n);
+  const fail = async () => {
+    throw new Error("no ledger");
+  };
+  t.mock.method(market.buyer, "signTopUp", fail, { times: 1 });
+  const [failed, signed] = await Promise.allSettled([1, 2].map(() => channels.topUpToFit(channel, 6_000_000n)));
+  assert.equal(failed.status, "rejected");
+  assert.ok(signed.status === "fulfilled" && signed.value && signed.value.newReservedStroops >= 6_000_000n);
+  channel.endTopUp(signed.value);
+  assert.equal(channel.reservedStroops, signed.value.newReservedStroops);
+  assert.equal(channel.toppingUp, null);
+});
+
+test("a seller that is busy with a top-up still gets its voucher", async () => {
+  const market = await open();
+  const [seller] = market.sellers;
+  // 45,020 stroops each: the second one takes the channel above 80% of its reserve.
+  seller.script = () => ({ deltas: say("x".repeat(4_500)), usage: { output_tokens: 4_500 } });
+  const router = market.router({ channels: market.buyerChannels({ reserveStroops: 100_000n }) });
+  const request = { ...REQUEST, maxOutputTokens: 4_500 };
+  await read(await router.infer(request));
+  const [sold] = seller.channels.values();
+  sold.isToppingUp = true;
+  await read(await router.infer(request));
+  await until(() => seller.paidStroops === 90_040n, "both are paid, without another request");
+  assert.ok(seller.calls.includes("voucher 429 overloaded"));
+  assert.deepEqual(seller.topUps, []);
+  sold.isToppingUp = false;
+  await read(await router.infer(request));
+  assert.equal(seller.topUps.length, 1, "the next request raises the reserve");
 });
 
 test("a seller's own minimum is met with a larger reserve", async () => {
@@ -311,10 +409,38 @@ test("a reply that breaks off after its first token is an error, not a second re
   assert.equal(second.calls.length, 0);
 });
 
-test("a request that is wrong anywhere is not sent to every seller", async () => {
-  const { router, second } = await openPair(() => ({ refuse: { status: 400, code: "invalid_request" } }));
+test("a request that two sellers call wrong is not sent to a third", async () => {
+  const refuse = () => ({ refuse: { status: 400, code: "invalid_request" } });
+  const { market, router, first, second } = await openPair(refuse, 2);
+  second.script = refuse;
+  const third = market.sellers[2];
+  third.script = refuse;
   await assert.rejects(router.infer(REQUEST), failsWith("invalid_request", 400));
-  assert.equal(second.calls.length, 0);
+  const asked = [first, second, third].map((seller) => seller.calls.length);
+  assert.deepEqual(asked.sort(), [0, 1, 1]);
+  for (const { id } of market.sellers) assert.equal(router.breaker.stateOf(id), "closed");
+});
+
+for (const status of [400, 413]) {
+  test(`a seller that answers ${status} to what another one takes is passed over, and it counts against it`, async () => {
+    const { router, first, second } = await openPair(() => ({ refuse: { status, code: "invalid_request" } }));
+    assert.equal(await read(await router.infer(REQUEST)), "second");
+    assert.equal(first.calls.length, 1);
+    assert.equal(await read(await router.infer(REQUEST)), "second");
+    assert.equal(router.breaker.stateOf(first.id), "open", "two failures pause it");
+    assert.equal(router.breaker.stateOf(second.id), "closed");
+  });
+}
+
+test("a refused request keeps its own error when nobody else can take it", async () => {
+  const market = await open(undefined, [{ script: () => ({ refuse: { status: 413, code: "too_long" } }) }]);
+  const router = market.router();
+  await assert.rejects(router.infer(REQUEST), failsWith("too_long", 413));
+  assert.equal(market.sellers[0].calls.length, 1, "a lone seller is not asked twice");
+  assert.equal(router.breaker.stateOf(market.sellers[0].id), "closed");
+  const pair = await openPair(() => ({ refuse: { status: 400, code: "invalid_request" } }));
+  pair.second.script = () => ({ refuse: { status: 500, code: "internal_error" } });
+  await assert.rejects(pair.router.infer(REQUEST), failsWith("invalid_request", 400));
 });
 
 test("a price that changed is looked up again and paid if it is still the best", async () => {
@@ -341,8 +467,13 @@ for (const [name, script, message] of [
   ],
   [
     "bills more tokens than were asked for",
-    { deltas: say("x"), usage: { output_tokens: 101 } },
+    { deltas: say("x".repeat(80)), usage: { output_tokens: 101 } },
     /more output than was asked for/,
+  ],
+  [
+    "bills 100 tokens for one character",
+    { deltas: say("x"), usage: { output_tokens: 100 } },
+    /bills 100 output tokens for a reply of 1 bytes/,
   ],
   [
     "bills more input than was sent",
@@ -630,11 +761,15 @@ test("a channel that is about to expire is replaced", async () => {
   market.ledger.sequence += 17_100;
   const channels = market.buyerChannels({ store });
   await channels.load();
+  const [expiring] = channels.all;
   await read(await market.router({ channels }).infer(REQUEST));
-  assert.deepEqual(channels.all.map((c) => c.state.use), ["retired", "open"]);
-  const closed = await channels.closeAll((url) => market.router().connect(url), { onlyUnused: true });
-  assert.deepEqual(closed.map((c) => c.outcome), ["settled"]);
-  assert.equal(channels.all.length, 1);
+  await channels.closings();
+  assert.deepEqual(channels.all.map((c) => c.state.use), ["open"]);
+  assert.notEqual(channels.all[0], expiring);
+  assert.equal(market.ledger.getChannel(expiring.id)?.status, "closed", "settled without a restart");
+  assert.equal(market.ledger.payouts.get(market.sellers[0].signer.stellarAddress), 69n);
+  assert.equal((await market.buyer.getBuyerAccount())?.lockedStroops, 5_000_000n, "only the new reserve");
+  assert.ok(market.logs.some((line) => line.includes(`${expiring.id} was replaced and is settled`)));
 });
 
 test("saved channels are private, hold no prompt, and are not ignored when unreadable", async () => {

@@ -3,15 +3,21 @@ extern crate std;
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, Ledger as _},
+    testutils::{Address as _, Events as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     xdr, Bytes, Event, InvokeError, String as SorobanString,
 };
 use starcast_deposits::{
     DepositsError, StarcastDeposits, StarcastDepositsClient as RealDepositsClient,
+    MODULE_PROPOSAL_WINDOW_LEDGERS,
 };
-use starcast_wire::compute_channel_id;
-use std::{env as host_env, fs, path::PathBuf, println, vec, vec::Vec};
+use std::{
+    env as host_env, fs,
+    ops::{Deref, DerefMut},
+    path::PathBuf,
+    println, vec,
+    vec::Vec,
+};
 
 const USDC: i128 = 10_000_000;
 const START_LEDGER: u32 = 1_000;
@@ -54,6 +60,27 @@ struct Buyer {
     sk: SigningKey,
 }
 
+/// What a buyer hands to a seller: the signed fields and the salt behind `channel_id`.
+#[derive(Clone)]
+struct Reserve {
+    auth: ReserveAuth,
+    salt: BytesN<16>,
+}
+
+impl Deref for Reserve {
+    type Target = ReserveAuth;
+
+    fn deref(&self) -> &ReserveAuth {
+        &self.auth
+    }
+}
+
+impl DerefMut for Reserve {
+    fn deref_mut(&mut self) -> &mut ReserveAuth {
+        &mut self.auth
+    }
+}
+
 struct Harness {
     env: Env,
     custody: Address,
@@ -87,9 +114,10 @@ impl Harness {
             .set_network_id(network_id(&env, TESTNET_PASSPHRASE));
         let admin = Address::generate(&env);
         let treasury = Address::generate(&env);
-        let token_id = env
-            .register_stellar_asset_contract_v2(Address::generate(&env))
-            .address();
+        let token = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        // The issuer can block holders, as Circle can with USDC.
+        token.issuer().set_flag(IssuerFlags::RevocableFlag);
+        let token_id = token.address();
 
         let deposits_args = (admin.clone(), token_id.clone(), 0u32);
         let custody = match wasm {
@@ -139,7 +167,8 @@ impl Harness {
         BytesN::from_array(&self.env, &[fill; 32])
     }
 
-    /// A buyer whose signing key comes from `seed`, with `deposit` stroops in custody.
+    /// A buyer whose signing key comes from `seed`, with `deposit` stroops in custody, who has
+    /// approved the channels contract.
     fn buyer(&self, seed: u8, deposit: i128) -> Buyer {
         let buyer = Buyer {
             address: Address::generate(&self.env),
@@ -148,6 +177,7 @@ impl Harness {
         self.asset.mint(&buyer.address, &deposit);
         self.deposits
             .deposit(&buyer.address, &self.pk(&buyer.sk), &deposit);
+        self.deposits.approve_module(&buyer.address, &self.contract);
         buyer
     }
 
@@ -159,20 +189,19 @@ impl Harness {
         WireDomain::for_contract(&self.env, &self.contract).unwrap()
     }
 
-    fn reserve(&self, buyer: &Buyer, seller: &Address, salt: u8, amount: i128) -> ReserveAuth {
-        ReserveAuth {
-            buyer: buyer.address.clone(),
-            seller: seller.clone(),
-            channel_id: compute_channel_id(
-                &self.env,
-                &self.pk(&buyer.sk),
-                seller,
-                &BytesN::from_array(&self.env, &[salt; 16]),
-            ),
-            max_amount_stroops: amount,
-            deadline_ledger: self.now() + 24,
-            session_ttl_ledgers: MAX_TTL,
-            reserve_nonce: 0,
+    fn reserve(&self, buyer: &Buyer, seller: &Address, salt: u8, amount: i128) -> Reserve {
+        let salt = BytesN::from_array(&self.env, &[salt; 16]);
+        Reserve {
+            auth: ReserveAuth {
+                buyer: buyer.address.clone(),
+                seller: seller.clone(),
+                channel_id: compute_channel_id(&self.env, &self.pk(&buyer.sk), seller, &salt),
+                max_amount_stroops: amount,
+                deadline_ledger: self.now() + 24,
+                session_ttl_ledgers: MAX_TTL,
+                reserve_nonce: 0,
+            },
+            salt,
         }
     }
 
@@ -192,12 +221,15 @@ impl Harness {
         )
     }
 
-    fn try_open(&self, reserve: &ReserveAuth, sig: &BytesN<64>) -> Outcome<ChannelRecord> {
-        outcome(self.channels.try_open_channel(reserve, sig))
+    fn try_open(&self, reserve: &Reserve, sig: &BytesN<64>) -> Outcome<ChannelRecord> {
+        outcome(
+            self.channels
+                .try_open_channel(&reserve.auth, &reserve.salt, sig),
+        )
     }
 
     /// Sign `reserve` correctly and submit it.
-    fn open_signed(&self, buyer: &Buyer, reserve: &ReserveAuth) -> Outcome<ChannelRecord> {
+    fn open_signed(&self, buyer: &Buyer, reserve: &Reserve) -> Outcome<ChannelRecord> {
         self.try_open(
             reserve,
             &self.sign_reserve(&buyer.sk, &self.domain(), reserve),
@@ -276,8 +308,13 @@ impl Harness {
         (a.available, a.locked, a.active_channels)
     }
 
-    /// Every account balances, custody holds exactly what it owes, each buyer's `locked` equals
-    /// the reserves of their open channels, and the channels contract holds nothing.
+    fn unpaid_fee(&self) -> i128 {
+        self.deposits.get_unpaid_fee(&self.treasury)
+    }
+
+    /// Every account balances, custody holds exactly what it owes to buyers and the treasury, each
+    /// buyer's `locked` equals the reserves of their open channels, and the channels contract holds
+    /// nothing.
     fn assert_solvent(&self, buyers: &[&Buyer], open: &[&ChannelRecord]) {
         let mut owed = 0;
         for buyer in buyers {
@@ -306,7 +343,7 @@ impl Harness {
             assert_eq!(a.locked, reserved);
             owed += a.available + a.locked;
         }
-        assert_eq!(self.token.balance(&self.custody), owed);
+        assert_eq!(self.token.balance(&self.custody), owed + self.unpaid_fee());
         assert_eq!(self.token.balance(&self.contract), 0);
     }
 }
@@ -314,32 +351,51 @@ impl Harness {
 // ---- Configuration and authorization -------------------------------------------------------
 
 #[test]
-fn constructor_enforces_the_fee_and_timeout_caps() {
+fn constructor_enforces_its_bounds() {
     let h = Harness::new();
-    let construct = |custody: &Address, fee: u32, timeout: u32, ttl: u32| {
+    let construct = |custody: &Address, treasury: &Address, fee: u32, timeout: u32, ttl: u32| {
         h.env.as_contract(&h.contract, || {
             StarcastChannels::__constructor(
                 h.env.clone(),
                 h.admin.clone(),
                 custody.clone(),
-                h.treasury.clone(),
+                treasury.clone(),
                 fee,
                 timeout,
                 ttl,
             )
         })
     };
-    assert_eq!(construct(&h.custody, 500, 720, 1), Ok(()));
-    assert_eq!(construct(&h.custody, 0, 1, u32::MAX), Ok(()));
-    for (fee, timeout, ttl) in [(501, 180, 1), (250, 0, 1), (250, 721, 1), (250, 180, 0)] {
+    for (fee, timeout, ttl) in [(500, 720, 1), (0, 60, 51_840)] {
         assert_eq!(
-            construct(&h.custody, fee, timeout, ttl),
+            construct(&h.custody, &h.treasury, fee, timeout, ttl),
+            Ok(())
+        );
+    }
+    for (fee, timeout, ttl) in [
+        (501, 180, 1),
+        (250, 0, 1),
+        (250, 59, 1),
+        (250, 721, 1),
+        (250, 180, 0),
+        (250, 180, 51_841),
+        (250, 180, u32::MAX),
+    ] {
+        assert_eq!(
+            construct(&h.custody, &h.treasury, fee, timeout, ttl),
+            Err(ChannelsError::InvalidConfig)
+        );
+    }
+    // Neither contract could ever pay out a fee that it was sent.
+    for treasury in [&h.custody, &h.contract] {
+        assert_eq!(
+            construct(&h.custody, treasury, 250, 180, 1),
             Err(ChannelsError::InvalidConfig)
         );
     }
     let account = Address::from_string(&SorobanString::from_str(&h.env, UNFUNDED_ACCOUNT));
     assert_eq!(
-        construct(&account, 250, 180, 1),
+        construct(&account, &h.treasury, 250, 180, 1),
         Err(ChannelsError::InvalidContractAddress)
     );
 }
@@ -419,7 +475,7 @@ fn open_locks_the_reserve_and_records_the_channel() {
     assert_eq!(
         channel,
         ChannelRecord {
-            channel_id: reserve.channel_id,
+            channel_id: reserve.channel_id.clone(),
             buyer: buyer.address.clone(),
             buyer_ed25519_pk: h.pk(&buyer.sk),
             seller,
@@ -543,6 +599,98 @@ fn channels_open_only_after_custody_activates_the_contract() {
     let h = h.activated();
     let channel = h.open_signed(&buyer, &reserve).unwrap();
     h.assert_solvent(&[&buyer], &[&channel]);
+}
+
+/// Someone who sees a reserve before it is submitted must not be able to use up its channel id.
+#[test]
+fn a_channel_id_belongs_to_one_buyer_key_seller_and_salt() {
+    let h = Harness::new();
+    let buyer = h.buyer(1, 5 * USDC);
+    let seller = h.seller();
+    let seen = h.reserve(&buyer, &seller, 1, USDC);
+
+    let thief = h.buyer(2, 5 * USDC);
+    let accomplice = h.seller();
+    let mut squat = h.reserve(&thief, &accomplice, 1, USDC);
+    squat.channel_id = seen.channel_id.clone();
+    assert_eq!(
+        h.open_signed(&thief, &squat),
+        fails_with(ChannelsError::InvalidChannelId)
+    );
+    // Claiming the buyer's public key does not help either: the seller is part of the id.
+    h.deposits
+        .rotate_signing_key(&thief.address, &h.pk(&buyer.sk));
+    squat.reserve_nonce = 1;
+    assert_eq!(
+        h.open_signed(&thief, &squat),
+        fails_with(ChannelsError::InvalidChannelId)
+    );
+
+    let mut wrong_salt = seen.clone();
+    wrong_salt.salt = BytesN::from_array(&h.env, &[2; 16]);
+    assert_eq!(
+        h.open_signed(&buyer, &wrong_salt),
+        fails_with(ChannelsError::InvalidChannelId)
+    );
+    let channel = h.open_signed(&buyer, &seen).unwrap();
+    assert_eq!(
+        h.open_signed(&buyer, &wrong_salt),
+        fails_with(ChannelsError::InvalidChannelId)
+    );
+    h.assert_solvent(&[&buyer, &thief], &[&channel]);
+}
+
+#[test]
+fn channels_need_the_buyers_approval_to_open_but_not_to_go_on() {
+    let h = Harness::new();
+    let buyer = h.buyer(1, 5 * USDC);
+    let seller = h.seller();
+    let channel = h.open(&buyer, &seller, 1, USDC);
+    let reserve = h.reserve(&buyer, &seller, 2, USDC);
+    h.deposits
+        .revoke_module_approval(&buyer.address, &h.contract);
+    assert_eq!(
+        h.open_signed(&buyer, &reserve),
+        fails_with(ChannelsError::ModuleNotApprovedByBuyer)
+    );
+    assert_eq!(
+        outcome(h.channels.try_get_channel(&reserve.channel_id)),
+        fails_with(ChannelsError::ChannelNotFound)
+    );
+    h.top_up_signed(&buyer.sk, &h.raise(&channel, 2 * USDC))
+        .unwrap();
+    h.close_signed(&buyer.sk, &h.voucher(&channel, 1, 2 * USDC))
+        .unwrap();
+    h.assert_solvent(&[&buyer], &[]);
+
+    h.deposits.approve_module(&buyer.address, &h.contract);
+    let channel = h.open_signed(&buyer, &reserve).unwrap();
+    h.assert_solvent(&[&buyer], &[&channel]);
+}
+
+#[test]
+fn a_frozen_contract_can_only_close_its_channels() {
+    let h = Harness::new();
+    let buyer = h.buyer(1, 10 * USDC);
+    let seller = h.seller();
+    let [a, b, c] = [1, 2, 3].map(|salt| h.open(&buyer, &seller, salt, USDC));
+    h.deposits.freeze_channel_module(&h.contract);
+    let frozen = || fails_with(ChannelsError::ModuleFrozen);
+    assert_eq!(
+        h.open_signed(&buyer, &h.reserve(&buyer, &seller, 4, USDC)),
+        frozen()
+    );
+    assert_eq!(h.top_up_signed(&buyer.sk, &h.raise(&a, 2 * USDC)), frozen());
+    h.assert_solvent(&[&buyer], &[&a, &b, &c]);
+
+    h.close_signed(&buyer.sk, &h.voucher(&a, 1, USDC)).unwrap();
+    h.channels.cancel_channel(&b.channel_id);
+    h.request_close(&c).unwrap();
+    h.advance(TIMEOUT);
+    h.finalize(&c).unwrap();
+    assert_eq!(h.token.balance(&seller), USDC * 975 / 1000);
+    assert_eq!(h.balances(&buyer), (9 * USDC, 0, 0));
+    h.assert_solvent(&[&buyer], &[]);
 }
 
 #[test]
@@ -832,7 +980,7 @@ fn expired_channels_are_refundable_without_a_close_request() {
     h.assert_solvent(&[&buyer], &[]);
 }
 
-/// The session TTL has no upper cap, so the latest possible expiry must still allow an exit.
+/// The constructor caps the session TTL, but the close timeout must not depend on that.
 #[test]
 fn the_latest_possible_expiry_cannot_block_the_close_timeout() {
     let h = Harness::new();
@@ -878,6 +1026,37 @@ fn unpayable_seller_cannot_block_the_refund() {
     h.assert_solvent(&[&buyer], &[]);
 }
 
+/// A treasury that cannot take its fee must not keep the seller from being paid.
+#[test]
+fn unpayable_treasury_cannot_block_a_settlement() {
+    let h = Harness::new();
+    let buyer = h.buyer(1, 5 * USDC);
+    let channel = h.open(&buyer, &h.seller(), 1, 4 * USDC);
+    h.asset.set_authorized(&h.treasury, &false);
+    let voucher = h.voucher(&channel, 1, 4 * USDC);
+    h.close_signed(&buyer.sk, &voucher).unwrap();
+    // The fee is reported as usual, wherever it is kept.
+    h.assert_event(ChannelSettled {
+        channel_id: channel.channel_id.clone(),
+        buyer: buyer.address.clone(),
+        seller: channel.seller.clone(),
+        seq: 1,
+        spent_stroops: 4 * USDC,
+        seller_payout: 39 * USDC / 10,
+        protocol_fee: USDC / 10,
+        usage_hash: voucher.usage_hash.clone(),
+        receipt_hash: voucher.receipt_hash.clone(),
+    });
+    assert_eq!(h.token.balance(&channel.seller), 39 * USDC / 10);
+    assert_eq!(h.unpaid_fee(), USDC / 10);
+    h.assert_solvent(&[&buyer], &[]);
+
+    h.asset.set_authorized(&h.treasury, &true);
+    assert_eq!(h.deposits.claim_unpaid_fee(&h.treasury), USDC / 10);
+    assert_eq!(h.token.balance(&h.treasury), USDC / 10);
+    h.assert_solvent(&[&buyer], &[]);
+}
+
 // ---- Replay, tampering and key changes -----------------------------------------------------
 
 #[test]
@@ -885,9 +1064,10 @@ fn nonce_floor_voids_older_reserves() {
     let h = Harness::new();
     let buyer = h.buyer(1, 5 * USDC);
     let seller = h.seller();
-    let with_nonce = |salt: u8, nonce: u64| ReserveAuth {
-        reserve_nonce: nonce,
-        ..h.reserve(&buyer, &seller, salt, USDC)
+    let with_nonce = |salt: u8, nonce: u64| {
+        let mut reserve = h.reserve(&buyer, &seller, salt, USDC);
+        reserve.reserve_nonce = nonce;
+        reserve
     };
     let open = h.open_signed(&buyer, &with_nonce(1, 4)).unwrap();
     h.deposits.bump_nonce_floor(&buyer.address, &5);
@@ -943,10 +1123,7 @@ fn tampered_authorizations_abort() {
 
     let reserve = h.reserve(&buyer, &seller, 1, USDC);
     let sig = h.sign_reserve(&buyer.sk, &domain, &reserve);
-    let edits: [&dyn Fn(&mut ReserveAuth); 7] = [
-        &|r| r.buyer = victim.address.clone(),
-        &|r| r.seller = h.seller(),
-        &|r| r.channel_id = h.hash(9),
+    let edits: [&dyn Fn(&mut ReserveAuth); 4] = [
         &|r| r.max_amount_stroops += 1,
         &|r| r.deadline_ledger += 1,
         &|r| r.session_ttl_ledgers -= 1,
@@ -955,6 +1132,28 @@ fn tampered_authorizations_abort() {
     for edit in edits {
         let mut bad = reserve.clone();
         edit(&mut bad);
+        assert_eq!(h.try_open(&bad, &sig), Err(None));
+    }
+    // The channel id commits to these fields. With an id that fits, the signature does not.
+    let edits: [&dyn Fn(&mut ReserveAuth); 3] = [
+        &|r| r.buyer = victim.address.clone(),
+        &|r| r.seller = h.seller(),
+        &|r| r.channel_id = h.hash(9),
+    ];
+    for edit in edits {
+        let mut bad = reserve.clone();
+        edit(&mut bad);
+        assert_eq!(
+            h.try_open(&bad, &sig),
+            fails_with(ChannelsError::InvalidChannelId)
+        );
+    }
+    for (signer, seller, salt) in [
+        (&victim, &seller, 1),
+        (&buyer, &h.seller(), 1),
+        (&buyer, &seller, 2),
+    ] {
+        let bad = h.reserve(signer, seller, salt, USDC);
         assert_eq!(h.try_open(&bad, &sig), Err(None));
     }
     assert_eq!(
@@ -1059,7 +1258,10 @@ fn key_rotation_keeps_vouchers_payable_and_free_funds_safe() {
     h.deposits
         .rotate_signing_key(&buyer.address, &h.pk(&new_sk));
 
-    assert_eq!(h.open_signed(&buyer, &unsubmitted), Err(None));
+    assert_eq!(
+        h.open_signed(&buyer, &unsubmitted),
+        fails_with(ChannelsError::InvalidChannelId)
+    );
     let raise = h.raise(&channel, 2 * USDC);
     assert_eq!(h.top_up_signed(&buyer.sk, &raise), Err(None));
     h.top_up_signed(&new_sk, &raise).unwrap();
@@ -1070,6 +1272,26 @@ fn key_rotation_keeps_vouchers_payable_and_free_funds_safe() {
     h.close_signed(&buyer.sk, &voucher).unwrap();
     assert_eq!(h.token.balance(&seller), 2 * USDC * 975 / 1000);
     h.assert_solvent(&[&buyer], &[]);
+}
+
+/// Going back to an old key must not bring back the reserves it signed.
+#[test]
+fn returning_to_an_old_key_keeps_its_reserves_void() {
+    let h = Harness::new();
+    let buyer = h.buyer(1, 10 * USDC);
+    let seller = h.seller();
+    let mut reserve = h.reserve(&buyer, &seller, 1, USDC);
+    for key in [[0x77; 32], [1; 32]] {
+        h.deposits
+            .rotate_signing_key(&buyer.address, &h.pk(&SigningKey::from_bytes(&key)));
+    }
+    assert_eq!(
+        h.open_signed(&buyer, &reserve),
+        fails_with(ChannelsError::ReserveNonceTooLow)
+    );
+    reserve.reserve_nonce = h.deposits.get_buyer(&buyer.address).reserve_nonce_floor;
+    let channel = h.open_signed(&buyer, &reserve).unwrap();
+    h.assert_solvent(&[&buyer], &[&channel]);
 }
 
 #[test]
@@ -1102,23 +1324,29 @@ fn readonly_check_agrees_with_close() {
 
 #[test]
 fn random_operations_conserve_funds_a() {
-    run_random_operations(0x5EED_CAFE);
+    run_random_operations(0x5EED_CAFE, true);
 }
 
 #[test]
 fn random_operations_conserve_funds_b() {
-    run_random_operations(0xBAD_C0DE);
+    run_random_operations(0xBAD_C0DE, true);
 }
 
 #[test]
 fn random_operations_conserve_funds_c() {
-    run_random_operations(0x0DD_BA11);
+    run_random_operations(0x0DD_BA11, true);
+}
+
+#[test]
+fn random_operations_conserve_funds_while_the_treasury_is_blocked() {
+    run_random_operations(0x5EED_CAFE, false);
 }
 
 /// Drive three buyers and two sellers through a fixed pseudo-random mix of every operation,
 /// including ones that must fail, and check conservation after each step.
-fn run_random_operations(seed: u64) {
+fn run_random_operations(seed: u64, treasury_can_receive: bool) {
     let h = Harness::new();
+    h.asset.set_authorized(&h.treasury, &treasury_can_receive);
     let buyers: Vec<Buyer> = (1..=3).map(|seed| h.buyer(seed, 20 * USDC)).collect();
     let refs: Vec<&Buyer> = buyers.iter().collect();
     let sellers = [h.seller(), h.seller()];
@@ -1192,15 +1420,21 @@ fn run_random_operations(seed: u64) {
         done.iter().all(|n| *n > 0),
         "unexercised operation: {done:?}"
     );
+    if !treasury_can_receive {
+        assert_eq!(h.token.balance(&h.treasury), 0);
+        h.asset.set_authorized(&h.treasury, &true);
+        assert!(h.deposits.claim_unpaid_fee(&h.treasury) > 0);
+    }
+    assert_eq!(h.unpaid_fee(), 0);
     let paid: i128 = sellers.iter().map(|s| h.token.balance(s)).sum();
     assert_eq!(paid + h.token.balance(&h.treasury), spent_total);
 }
 
 // ---- Compiled WASM -------------------------------------------------------------------------
 
-/// Run a whole session through the compiled contracts and report its metered cost.
-#[test]
-fn compiled_wasm_runs_a_full_session() {
+/// The compiled `(deposits, channels)` contracts. If they are not built, this is `None`, or a
+/// failure when `STARCAST_REQUIRE_WASM=1` is set.
+fn compiled_wasm() -> Option<(Vec<u8>, Vec<u8>)> {
     let target = host_env::var_os("CARGO_TARGET_DIR").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"),
         PathBuf::from,
@@ -1210,14 +1444,56 @@ fn compiled_wasm_runs_a_full_session() {
         read("starcast_deposits.wasm"),
         read("starcast_channels.wasm"),
     ) else {
-        println!(
-            "Note: WASM not built under {}; run `stellar contract build` and re-run this test.",
+        let note = std::format!(
+            "WASM not built under {}; run `stellar contract build` and re-run this test.",
             target.display()
         );
-        return;
+        let required = host_env::var("STARCAST_REQUIRE_WASM").is_ok_and(|v| v == "1");
+        assert!(!required, "{note}");
+        println!("Note: {note}");
+        return None;
     };
     assert!(deposits_wasm.len() < 128 * 1024 && channels_wasm.len() < 128 * 1024);
+    Some((deposits_wasm, channels_wasm))
+}
 
+#[test]
+fn compiled_wasm_proposals_are_pinned_cancellable_and_expire() {
+    let Some((deposits_wasm, channels_wasm)) = compiled_wasm() else {
+        return;
+    };
+    let h = Harness::with_wasm(Some((&deposits_wasm, &channels_wasm)));
+    let pending = h.deposits.get_pending_module(&h.contract).unwrap();
+    let code = Bytes::from_slice(&h.env, &channels_wasm);
+    assert_eq!(pending.wasm_hash, h.env.crypto().sha256(&code).to_bytes());
+    let activate = || outcome(h.deposits.try_activate_channel_module(&h.contract));
+
+    h.deposits.cancel_channel_module(&h.contract);
+    assert_eq!(activate(), Err(Some(DepositsError::ModuleNotPending)));
+    h.deposits.propose_channel_module(&h.contract);
+    h.advance(MODULE_PROPOSAL_WINDOW_LEDGERS + 1);
+    assert_eq!(activate(), Err(Some(DepositsError::ModuleProposalExpired)));
+
+    // Other code at the proposed address.
+    h.deposits.propose_channel_module(&h.contract);
+    h.env.register_at(
+        &h.contract,
+        deposits_wasm.as_slice(),
+        (h.admin.clone(), h.token.address.clone(), 0u32),
+    );
+    assert_eq!(activate(), Err(Some(DepositsError::ModuleWasmMismatch)));
+    assert_eq!(
+        outcome(h.deposits.try_propose_channel_module(&h.token.address)),
+        Err(Some(DepositsError::ModuleNotWasm))
+    );
+}
+
+/// Run a whole session through the compiled contracts and report its metered cost.
+#[test]
+fn compiled_wasm_runs_a_full_session() {
+    let Some((deposits_wasm, channels_wasm)) = compiled_wasm() else {
+        return;
+    };
     let h = Harness::with_wasm(Some((&deposits_wasm, &channels_wasm))).activated();
     fn metered<T>(h: &Harness, name: &str, f: impl FnOnce() -> T) -> T {
         h.env.cost_estimate().budget().reset_unlimited();
@@ -1260,8 +1536,36 @@ fn compiled_wasm_runs_a_full_session() {
     assert_eq!(h.token.balance(&seller), 3 * USDC * 975 / 1000);
     assert_eq!(h.token.balance(&h.treasury), 3 * USDC * 25 / 1000);
     assert_eq!(h.balances(&buyer), (7 * USDC, 0, 0));
+
+    // A blocked treasury, a revoked approval and a frozen module.
+    let d = h.open(&buyer, &seller, 4, USDC);
+    h.asset.set_authorized(&h.treasury, &false);
+    h.deposits
+        .revoke_module_approval(&buyer.address, &h.contract);
+    let late = h.reserve(&buyer, &seller, 5, USDC);
+    assert_eq!(
+        h.open_signed(&buyer, &late),
+        fails_with(ChannelsError::ModuleNotApprovedByBuyer)
+    );
+    h.deposits.freeze_channel_module(&h.contract);
+    assert_eq!(
+        h.open_signed(&buyer, &late),
+        fails_with(ChannelsError::ModuleFrozen)
+    );
+    metered(&h, "close_channel (fee kept)", || {
+        h.close_signed(&buyer.sk, &h.voucher(&d, 1, USDC))
+    })
+    .unwrap();
+    assert_eq!(h.unpaid_fee(), USDC * 25 / 1000);
+    h.assert_solvent(&[&buyer], &[]);
+    h.asset.set_authorized(&h.treasury, &true);
+    metered(&h, "claim_unpaid_fee", || {
+        h.deposits.claim_unpaid_fee(&h.treasury)
+    });
+    assert_eq!(h.token.balance(&h.treasury), 4 * USDC * 25 / 1000);
+
     metered(&h, "withdraw", || {
-        h.deposits.withdraw(&buyer.address, &(7 * USDC))
+        h.deposits.withdraw(&buyer.address, &(6 * USDC))
     });
     h.assert_solvent(&[&buyer], &[]);
 }

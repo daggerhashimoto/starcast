@@ -13,8 +13,8 @@ use soroban_sdk::{
     BytesN, Env, Error, InvokeError, I256,
 };
 use starcast_wire::{
-    build_reserve_preimage, build_spending_preimage, build_top_up_preimage, extract_contract_id_32,
-    ReserveAuth, SpendingAuth, TopUpAuth, WireDomain, WireError,
+    build_reserve_preimage, build_spending_preimage, build_top_up_preimage, compute_channel_id,
+    extract_contract_id_32, ReserveAuth, SpendingAuth, TopUpAuth, WireDomain, WireError,
 };
 
 /// Extend storage when remaining TTL falls below ~5.8 days (at ~5s/ledger).
@@ -28,10 +28,16 @@ pub const DEFAULT_PROTOCOL_FEE_BPS: u32 = 250;
 pub const MAX_PROTOCOL_FEE_BPS: u32 = 500;
 /// Recommended `close_timeout_ledgers` (~15 minutes at ~5s/ledger).
 pub const DEFAULT_CLOSE_TIMEOUT_LEDGERS: u32 = 180;
+/// Lower bound on `close_timeout_ledgers` (~5 minutes at ~5s/ledger), so that a seller always has
+/// time to settle after `request_close`.
+pub const MIN_CLOSE_TIMEOUT_LEDGERS: u32 = 60;
 /// Upper bound on `close_timeout_ledgers` (~1 hour at ~5s/ledger).
 pub const MAX_CLOSE_TIMEOUT_LEDGERS: u32 = 720;
 /// Recommended `max_session_ttl_ledgers` (~24 hours at ~5s/ledger).
 pub const DEFAULT_MAX_SESSION_TTL_LEDGERS: u32 = 17_280;
+/// Upper bound on `max_session_ttl_ledgers` (~3 days at ~5s/ledger). Well below [`TTL_THRESHOLD`],
+/// so a channel record outlives its session without being extended.
+pub const MAX_SESSION_TTL_CAP_LEDGERS: u32 = 51_840;
 const BPS_DENOMINATOR: i32 = 10_000;
 
 /// `starcast_deposits::DepositsError::BuyerNotFound`.
@@ -40,6 +46,10 @@ const DEPOSITS_ERR_BUYER_NOT_FOUND: Error = Error::from_contract_error(5);
 const DEPOSITS_ERR_MODULE_NOT_AUTHORIZED: Error = Error::from_contract_error(12);
 /// `starcast_deposits::DepositsError::TransferRefused`.
 const DEPOSITS_ERR_TRANSFER_REFUSED: Error = Error::from_contract_error(19);
+/// `starcast_deposits::DepositsError::ModuleFrozen`.
+const DEPOSITS_ERR_MODULE_FROZEN: Error = Error::from_contract_error(24);
+/// `starcast_deposits::DepositsError::ModuleNotApprovedByBuyer`.
+const DEPOSITS_ERR_MODULE_NOT_APPROVED: Error = Error::from_contract_error(25);
 
 /// Mirror of `starcast_deposits::BuyerAccount`. Depending on that crate would link its exported
 /// functions into this contract's WASM.
@@ -113,9 +123,15 @@ pub enum ChannelsError {
     ArithmeticOverflow = 20,
     // `starcast-deposits` has not activated this contract yet.
     ModuleNotAuthorized = 21,
-    // The token refused to pay the seller or the treasury (e.g. missing trustline). The channel
-    // is unchanged, so the seller can fix the cause and settle again.
+    // The token refused to pay the seller (e.g. missing trustline). The channel is unchanged, so
+    // the seller can fix the cause and settle again.
     PayoutRefused = 22,
+    // `channel_id` is not `compute_channel_id` of the buyer's current key, the seller and the salt.
+    InvalidChannelId = 23,
+    // The buyer has not called `approve_module` for this contract on `starcast-deposits`.
+    ModuleNotApprovedByBuyer = 24,
+    // `starcast-deposits` has frozen this contract: no new channels and no top-ups.
+    ModuleFrozen = 25,
 }
 
 impl From<WireError> for ChannelsError {
@@ -132,8 +148,9 @@ pub struct ChannelsConfig {
     pub treasury: Address,
     // Share of each settlement sent to `treasury` (`0..=500`).
     pub protocol_fee_bps: u32,
-    // Time a seller has to settle after `request_close` (`1..=720`).
+    // Time a seller has to settle after `request_close` (`60..=720`).
     pub close_timeout_ledgers: u32,
+    // Longest channel lifetime a buyer can sign for (`1..=51_840`).
     pub max_session_ttl_ledgers: u32,
 }
 
@@ -196,6 +213,7 @@ pub struct ChannelSettled {
     pub seq: u64,
     pub spent_stroops: i128,
     pub seller_payout: i128,
+    // Owed to the treasury. `starcast-deposits` keeps it if the treasury cannot take it.
     pub protocol_fee: i128,
     pub usage_hash: BytesN<32>,
     pub receipt_hash: BytesN<32>,
@@ -308,6 +326,10 @@ fn deposits_result<T, C>(
             Err(ChannelsError::ModuleNotAuthorized)
         }
         Err(Ok(e)) if e == DEPOSITS_ERR_TRANSFER_REFUSED => Err(ChannelsError::PayoutRefused),
+        Err(Ok(e)) if e == DEPOSITS_ERR_MODULE_FROZEN => Err(ChannelsError::ModuleFrozen),
+        Err(Ok(e)) if e == DEPOSITS_ERR_MODULE_NOT_APPROVED => {
+            Err(ChannelsError::ModuleNotApprovedByBuyer)
+        }
         _ => Err(ChannelsError::ExternalCallFailed),
     }
 }
@@ -385,10 +407,13 @@ impl StarcastChannels {
         max_session_ttl_ledgers: u32,
     ) -> Result<(), ChannelsError> {
         extract_contract_id_32(&env, &deposits_contract)?;
-        if protocol_fee_bps > MAX_PROTOCOL_FEE_BPS
-            || close_timeout_ledgers == 0
-            || close_timeout_ledgers > MAX_CLOSE_TIMEOUT_LEDGERS
-            || max_session_ttl_ledgers == 0
+        // Neither contract has a way to pay out a fee that was sent to itself.
+        if treasury == deposits_contract
+            || treasury == env.current_contract_address()
+            || protocol_fee_bps > MAX_PROTOCOL_FEE_BPS
+            || !(MIN_CLOSE_TIMEOUT_LEDGERS..=MAX_CLOSE_TIMEOUT_LEDGERS)
+                .contains(&close_timeout_ledgers)
+            || !(1..=MAX_SESSION_TTL_CAP_LEDGERS).contains(&max_session_ttl_ledgers)
         {
             return Err(ChannelsError::InvalidConfig);
         }
@@ -407,10 +432,12 @@ impl StarcastChannels {
         Ok(())
     }
 
-    /// Seller only: open a channel by locking the amount the buyer signed for.
+    /// Seller only: open a channel by locking the amount the buyer signed for. `channel_salt` is
+    /// the salt that `reserve.channel_id` was computed with.
     pub fn open_channel(
         env: Env,
         reserve: ReserveAuth,
+        channel_salt: BytesN<16>,
         buyer_sig: BytesN<64>,
     ) -> Result<ChannelRecord, ChannelsError> {
         reserve.seller.require_auth();
@@ -430,13 +457,24 @@ impl StarcastChannels {
         if reserve.buyer == reserve.seller {
             return Err(ChannelsError::SelfChannelNotAllowed);
         }
+
+        let deposits = DepositsClient::new(&env, &cfg.deposits_contract);
+        let account = deposits_result(deposits.try_get_buyer(&reserve.buyer))?;
+        // The id commits to the buyer's key and the seller, so nobody else can use it up first.
+        if reserve.channel_id
+            != compute_channel_id(
+                &env,
+                &account.buyer_ed25519_pk,
+                &reserve.seller,
+                &channel_salt,
+            )
+        {
+            return Err(ChannelsError::InvalidChannelId);
+        }
         let key = ChannelKey::Channel(reserve.channel_id.clone());
         if env.storage().persistent().has(&key) {
             return Err(ChannelsError::ChannelAlreadyExists);
         }
-
-        let deposits = DepositsClient::new(&env, &cfg.deposits_contract);
-        let account = deposits_result(deposits.try_get_buyer(&reserve.buyer))?;
         if reserve.reserve_nonce < account.reserve_nonce_floor {
             return Err(ChannelsError::ReserveNonceTooLow);
         }

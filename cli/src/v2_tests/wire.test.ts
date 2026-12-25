@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { StrKey } from "@stellar/stellar-sdk";
 import {
   type ReserveAuthFields,
   type SpendingAuthFields,
@@ -64,6 +65,7 @@ for (const [name, vector] of Object.entries(V.cases)) {
     buyer: vector.STARCAST_V2_RSV1.inputs.buyer,
     seller: vector.STARCAST_V2_RSV1.inputs.seller,
     channelIdHex: vector.STARCAST_V2_RSV1.inputs.channel_id_hex,
+    channelSaltHex: vector.salt_hex,
     maxAmountStroops: BigInt(vector.STARCAST_V2_RSV1.inputs.max_amount_stroops),
     deadlineLedger: vector.STARCAST_V2_RSV1.inputs.deadline_ledger,
     sessionTtlLedgers: vector.STARCAST_V2_RSV1.inputs.session_ttl_ledgers,
@@ -173,6 +175,63 @@ for (const [name, vector] of Object.entries(V.cases)) {
     assert.throws(() => reserveAuthFromJson(mainnet, reserveJson), WrongDomainError);
   });
 }
+
+const RESERVE_INPUTS = V.cases.account_seller.STARCAST_V2_RSV1.inputs;
+const RESERVE = signReserveAuth(signer, domain, {
+  buyer: RESERVE_INPUTS.buyer,
+  seller: RESERVE_INPUTS.seller,
+  channelIdHex: RESERVE_INPUTS.channel_id_hex,
+  channelSaltHex: V.cases.account_seller.salt_hex,
+  maxAmountStroops: 5_000_000n,
+  deadlineLedger: 1,
+  sessionTtlLedgers: 1,
+  reserveNonce: 0n,
+});
+
+test("a reserve carries the salt of its channel ID beside the signature, not under it", () => {
+  const json = reserveAuthToJson(domain, RESERVE);
+  assert.equal(json.channel_salt, V.cases.account_seller.salt_hex);
+  const read = reserveAuthFromJson(domain, json);
+  const salt = fromHex(read.channelSaltHex, 16, "salt");
+  assert.equal(computeChannelId(signer.publicKeyHex, read.seller, salt), read.channelIdHex);
+
+  const other = { ...RESERVE, channelSaltHex: "00".repeat(16) };
+  assert.deepEqual(buildReserveAuthPreimage(domain, other), buildReserveAuthPreimage(domain, RESERVE));
+  assert.ok(verifyReserveAuth(signer.publicKeyHex, domain, other));
+  for (const bad of [undefined, "", "a0".repeat(15), "a0".repeat(17), "A0".repeat(16), "zz".repeat(16)]) {
+    assert.throws(() => reserveAuthFromJson(domain, { ...json, channel_salt: bad }), /reserve\.channel_salt/);
+  }
+});
+
+test("only accounts and contracts can be a buyer or a seller", () => {
+  const json = reserveAuthToJson(domain, RESERVE);
+  const key = Buffer.alloc(32, 7);
+  const contract = StrKey.encodeContract(key);
+  assert.equal(reserveAuthFromJson(domain, { ...json, seller: contract }).seller, contract);
+  const others = [
+    StrKey.encodeLiquidityPool(key),
+    StrKey.encodeClaimableBalance(Buffer.concat([Buffer.from([0]), key])),
+    StrKey.encodeMed25519PublicKey(Buffer.alloc(40, 7)),
+    StrKey.encodeEd25519SecretSeed(key),
+    RESERVE.seller.slice(0, -1),
+    "",
+  ];
+  assert.deepEqual(others.map((address) => address.charAt(0)).slice(0, 4), ["L", "B", "M", "S"]);
+  const topUp = topUpAuthToJson(
+    domain,
+    signTopUpAuth(signer, domain, {
+      channelIdHex: RESERVE.channelIdHex,
+      newReservedStroops: 1n,
+      deadlineLedger: 1,
+      seller: RESERVE.seller,
+    }),
+  );
+  for (const address of others) {
+    assert.throws(() => reserveAuthFromJson(domain, { ...json, buyer: address }), /reserve\.buyer/, address);
+    assert.throws(() => reserveAuthFromJson(domain, { ...json, seller: address }), /reserve\.seller/, address);
+    assert.throws(() => topUpAuthFromJson(domain, { ...topUp, seller: address }), /topup\.seller/, address);
+  }
+});
 
 test("integers out of range are refused, not truncated", () => {
   const base: SpendingAuthFields = {

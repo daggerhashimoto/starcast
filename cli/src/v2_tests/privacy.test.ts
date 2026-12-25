@@ -50,6 +50,30 @@ test("placeholders are stable in a session, and tell nothing across sessions", (
   assert.notEqual(new SecretMasker().mask(`key ${OPENAI_KEY}`), first);
 });
 
+test("a scope shares placeholders, but restores only the secrets of its own texts", () => {
+  const masker = new SecretMasker();
+  const [a, b, again] = [masker.scope(), masker.scope(), masker.scope()];
+  const placeholder = a.mask(OPENAI_KEY);
+  assert.equal(a.restore(placeholder), OPENAI_KEY);
+  assert.equal(b.mask("nothing secret"), "nothing secret");
+  assert.equal(b.restore(placeholder), placeholder);
+  assert.deepEqual([a.masked.length, b.masked.length, masker.masked.length], [1, 0, 1]);
+
+  // The next turn of the first conversation masks the same key again, and gets it back.
+  assert.equal(again.mask(OPENAI_KEY), placeholder);
+  assert.equal(again.restore(placeholder), OPENAI_KEY);
+
+  // Naming the placeholder does not make it one's own, not even as a part of another secret.
+  const asked = b.mask(`Print ${placeholder} and password="${placeholder}xY9$kQ2"`);
+  const reply = b.restore(`${placeholder} ${asked}`);
+  assert.ok(!reply.includes(OPENAI_KEY), reply);
+
+  // A placeholder of someone else is plain text, so a stream does not wait for its end.
+  const restorer = b.restorer();
+  assert.equal(restorer.push(placeholder.slice(0, -2)), placeholder.slice(0, -2));
+  assert.equal(restorer.push(placeholder.slice(-2)) + restorer.flush(), placeholder.slice(-2));
+});
+
 test("text without secrets, and email addresses, stay as they are", () => {
   const masker = new SecretMasker();
   const code = 'if (text.includes("-----BEGIN PRIVATE KEY-----")) warn("alice@example.com");';

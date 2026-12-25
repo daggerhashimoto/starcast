@@ -482,16 +482,38 @@ export interface RestoreOptions {
  */
 export class SecretMasker {
   readonly #key: Uint8Array;
-  readonly #bySecret = new Map<string, string>();
-  readonly #byPlaceholder = new Map<string, { kind: string; value: string }>();
+  #bySecret = new Map<string, string>();
+  #byPlaceholder = new Map<string, { kind: string; value: string }>();
+  /** The placeholders that a scope put into its own texts. Null: not a scope, so all of them. */
+  #used: Set<string> | null = null;
 
   constructor(options: { sessionKey?: Uint8Array } = {}) {
     this.#key = options.sessionKey ?? randomBytes(32);
   }
 
+  /**
+   * A masker for one request. It shares its placeholders with this one, but restores only those that
+   * it put in itself. So a reply cannot bring back a secret from another conversation, even if it or
+   * the prompt names the right placeholder.
+   */
+  scope(): SecretMasker {
+    const scope = new SecretMasker({ sessionKey: this.#key });
+    scope.#bySecret = this.#bySecret;
+    scope.#byPlaceholder = this.#byPlaceholder;
+    scope.#used = new Set();
+    return scope;
+  }
+
   /** What was masked so far, without the secrets. */
   get masked(): MaskedSecret[] {
-    return [...this.#byPlaceholder].map(([placeholder, { kind }]) => ({ placeholder, kind }));
+    return [...this.#restorable()].map((placeholder) => ({
+      placeholder,
+      kind: this.#byPlaceholder.get(placeholder)!.kind,
+    }));
+  }
+
+  #restorable(): Iterable<string> {
+    return this.#used ?? this.#byPlaceholder.keys();
   }
 
   /** Replaces every secret in a text. Throws rather than returning a text that still holds one. */
@@ -540,7 +562,7 @@ export class SecretMasker {
     if (this.#byPlaceholder.size === 0) return text;
     return text.replace(PLACEHOLDER, (placeholder) => {
       const secret = this.#byPlaceholder.get(placeholder);
-      if (!secret) return placeholder;
+      if (!secret || this.#used?.has(placeholder) === false) return placeholder;
       options.onRestore?.({ placeholder, kind: secret.kind });
       return options.json ? JSON.stringify(secret.value).slice(1, -1) : secret.value;
     });
@@ -561,7 +583,7 @@ export class SecretMasker {
     for (const start of [before, last]) {
       if (start === -1) continue;
       const tail = text.slice(start);
-      for (const placeholder of this.#byPlaceholder.keys()) {
+      for (const placeholder of this.#restorable()) {
         if (placeholder.length > tail.length && placeholder.startsWith(tail)) return tail.length;
       }
     }
@@ -572,12 +594,16 @@ export class SecretMasker {
     // A secret may enclose one that was masked a moment ago.
     const value = this.restore(secret.value);
     const known = this.#bySecret.get(value);
-    if (known) return known;
+    if (known) {
+      this.#used?.add(known);
+      return known;
+    }
     const hash = createHmac("sha256", this.#key).update(value).digest("hex").slice(0, 8);
     const number = String(this.#bySecret.size + 1).padStart(2, "0");
     const placeholder = `${PLACEHOLDER_HEAD}${number}_${hash}`;
     this.#bySecret.set(value, placeholder);
     this.#byPlaceholder.set(placeholder, { kind: secret.kind, value });
+    this.#used?.add(placeholder);
     return placeholder;
   }
 

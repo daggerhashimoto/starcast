@@ -21,6 +21,7 @@ import {
   ManifestError,
   OFFERING_SORTS,
   type OfferingFilter,
+  type OfferingSpec,
   type OfferingsResponse,
   type PublishResponse,
   RESERVE_HEADER,
@@ -37,13 +38,15 @@ import {
   readFinite,
   readInteger,
   readOneOf,
+  readRecord,
   readTextBody,
   sendJson,
   streamText,
 } from "@starcast/protocol";
 import { type QualityPolicy, QualityTracker } from "./quality.js";
 import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
-import { SecretShopper, ShopperError, type ShopperOptions } from "./shopper.js";
+import { SecretShopper, SellerBudgetError, ShopperError, type ShopperOptions } from "./shopper.js";
+import { StateFile } from "./state_file.js";
 import { TunnelBroker, type TunnelBrokerOptions, TunnelError, type TunnelErrorCode } from "./tunnel_broker.js";
 
 export interface DirectoryOptions {
@@ -61,11 +64,17 @@ export interface DirectoryOptions {
   tunnel?: Omit<TunnelBrokerOptions, "audiences" | "now">;
   /** How often to look for due probes. 0 leaves it to `runDueProbes`. */
   probeTickMs?: number;
+  /** How often to get back reserves that sellers did not release. 0 leaves it to `reclaimChannels`. */
+  reclaimTickMs?: number;
+  /** Keeps what the probes found, and the shopper's open channels, across restarts. */
+  stateFile?: string;
   now?: () => number;
   log?: (message: string) => void;
 }
 
-const MAX_MANIFEST_BYTES = 256 * 1024;
+/** Room for `MAX_OFFERINGS` offerings of usual size. */
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const STATE_VERSION = 1;
 const MAX_CONCURRENT_PROBES = 4;
 const DEFAULT_LIMIT = 100;
 
@@ -86,6 +95,13 @@ const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
   too_many_streams: 429,
   tunnel_error: 502,
 };
+
+interface DueProbe {
+  seller: SellerEntry;
+  serviceId: string;
+  dueAt: number;
+  isExpiring: boolean;
+}
 
 class HttpError extends Error {
   constructor(
@@ -108,18 +124,27 @@ export class DirectoryServer {
   readonly #log: (message: string) => void;
   /** Sellers that are being probed right now. */
   readonly #probing = new Set<string>();
+  /** The one of them that got the place kept for offerings about to drop off the list. */
+  #renewing: string | null = null;
+  readonly #state: StateFile | null;
   #audiences: string[] = [];
-  #tick: NodeJS.Timeout | null = null;
+  readonly #ticks: NodeJS.Timeout[] = [];
 
   constructor(private readonly options: DirectoryOptions) {
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
-    this.#shopper = options.shopper ? new SecretShopper({ now: this.#now, ...options.shopper }) : null;
+    this.#shopper = options.shopper
+      ? new SecretShopper(
+          { now: this.#now, ...options.shopper },
+          { save: async () => this.#state?.save(), log: this.#log },
+        )
+      : null;
     this.quality = new QualityTracker({
       initialStatus: options.allowUnprobed ? "listed" : "pending",
       now: this.#now,
       ...(options.quality ? { policy: options.quality } : {}),
     });
+    this.#state = options.stateFile ? this.#openState(options.stateFile) : null;
     this.#registry = new Registry({
       chain: options.chain,
       allowLocalEndpoints: options.allowLocalEndpoints ?? false,
@@ -143,8 +168,32 @@ export class DirectoryServer {
     });
   }
 
+  #openState(path: string): StateFile {
+    const saved = StateFile.read(path);
+    let shopperState: unknown = null;
+    if (saved !== null) {
+      try {
+        const raw = readRecord(saved, "state");
+        readInteger(raw.version, "version", STATE_VERSION, STATE_VERSION);
+        this.quality.restore(raw.quality);
+        shopperState = raw.shopper ?? null;
+        if (shopperState !== null) this.#shopper?.restore(shopperState);
+      } catch (err) {
+        throw new Error(`${path} cannot be used: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return new StateFile(path, () => ({
+      version: STATE_VERSION,
+      quality: this.quality.state(),
+      // A run without a shopper must not forget the reserves that an earlier one left locked.
+      shopper: this.#shopper ? this.#shopper.state() : shopperState,
+    }));
+  }
+
   /** Starts listening and returns the local URL. */
   async listen(port = 0, host = "127.0.0.1"): Promise<string> {
+    // Now rather than after the first probe, so that a wrong path is noticed.
+    await this.#state?.save();
     await new Promise<void>((resolve, reject) => {
       this.#http.once("error", reject);
       this.#http.listen(port, host, () => {
@@ -155,19 +204,27 @@ export class DirectoryServer {
     const { port: actualPort } = this.#http.address() as AddressInfo;
     const local = ["127.0.0.1", "localhost", "[::1]"].map((name) => `${name}:${actualPort}`);
     this.#audiences = this.options.publicUrl ? [new URL(this.options.publicUrl).host] : local;
-    const tickMs = this.options.probeTickMs ?? 5_000;
-    if (this.#shopper && tickMs > 0) {
-      this.#tick = setInterval(() => void this.runDueProbes(), tickMs);
-    }
+    const every = (ms: number, run: () => Promise<void>) => {
+      if (this.#shopper && ms > 0) this.#ticks.push(setInterval(() => void run(), ms));
+    };
+    every(this.options.probeTickMs ?? 5_000, () => this.runDueProbes());
+    every(this.options.reclaimTickMs ?? 60_000, () => this.reclaimChannels());
     return `http://${host.includes(":") ? `[${host}]` : host}:${actualPort}`;
   }
 
   async close(): Promise<void> {
-    if (this.#tick) clearInterval(this.#tick);
+    for (const tick of this.#ticks) clearInterval(tick);
     this.#broker.close();
     await new Promise<void>((resolve) => {
       this.#http.close(() => resolve());
       this.#http.closeAllConnections();
+    });
+    await this.#saveState();
+  }
+
+  async #saveState(): Promise<void> {
+    await this.#state?.save().catch((err: unknown) => {
+      this.#log(`WARNING: the state is not on disk: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
 
@@ -185,23 +242,82 @@ export class DirectoryServer {
     );
   }
 
-  /** Probes what is due, one offering per seller at a time. Resolves when those probes are done. */
+  /**
+   * Probes what is due, one offering per seller at a time. Sellers take turns, but one place goes
+   * first to an offering that is about to drop off the list: new sellers would otherwise always come
+   * before it. Resolves when those probes are done.
+   */
   async runDueProbes(): Promise<void> {
     const shopper = this.#shopper;
     if (!shopper) return;
     this.quality.prune();
-    const started: Promise<void>[] = [];
-    for (const seller of this.#registry.entries()) {
-      if (this.#probing.size >= MAX_CONCURRENT_PROBES) break;
-      if (this.#probing.has(seller.sellerId) || !this.#isOnline(seller)) continue;
-      const due = seller.manifest.offerings.find((o) => this.quality.isDue(seller.sellerId, o.service_id));
-      if (!due) continue;
-      this.#probing.add(seller.sellerId);
-      started.push(
-        this.#probe(shopper, seller, due.service_id).finally(() => this.#probing.delete(seller.sellerId)),
-      );
-    }
+    const free = Math.max(MAX_CONCURRENT_PROBES - this.#probing.size, 0);
+    if (free === 0) return;
+    const due = this.#dueProbes(shopper);
+    const renewal = this.#renewing === null ? due.find(({ isExpiring }) => isExpiring) : undefined;
+    if (renewal) this.#renewing = renewal.seller.sellerId;
+    const started = [...(renewal ? [renewal] : []), ...due.filter((probe) => probe !== renewal)]
+      .slice(0, free)
+      .map(async ({ seller, serviceId }) => {
+        const { sellerId } = seller;
+        this.#probing.add(sellerId);
+        try {
+          await this.#probe(shopper, seller, serviceId);
+        } finally {
+          this.#probing.delete(sellerId);
+          if (this.#renewing === sellerId) this.#renewing = null;
+        }
+      });
+    if (started.length === 0) return;
     await Promise.all(started);
+    await this.#saveState();
+  }
+
+  /**
+   * One offering of each seller that can be probed now: one that is about to drop off the list, or
+   * else the most overdue. The seller whose last turn is longest ago comes first.
+   */
+  #dueProbes(shopper: SecretShopper): DueProbe[] {
+    const now = this.#now();
+    const { quality } = this;
+    return this.#registry
+      .entries()
+      .flatMap((seller) => {
+        const { sellerId, manifest } = seller;
+        if (this.#probing.has(sellerId) || quality.isResting(sellerId) || !this.#isOnline(seller)) return [];
+        const due = manifest.offerings
+          .filter((offering) => !this.#dropTooDear(shopper, sellerId, offering))
+          .map(({ service_id }) => ({
+            seller,
+            serviceId: service_id,
+            dueAt: quality.dueAt(sellerId, service_id),
+            isExpiring: quality.isExpiring(sellerId, service_id),
+          }))
+          .filter(({ dueAt }) => dueAt <= now)
+          .sort((a, b) => Number(b.isExpiring) - Number(a.isExpiring) || a.dueAt - b.dueAt);
+        return due.slice(0, 1);
+      })
+      .sort(
+        (a, b) =>
+          quality.sellerProbedAt(a.seller.sellerId) - quality.sellerProbedAt(b.seller.sellerId) ||
+          a.dueAt - b.dueAt,
+      );
+  }
+
+  /** Its score was earned at a lower price and can no longer be checked, so it does not count. */
+  #dropTooDear(shopper: SecretShopper, sellerId: string, offering: OfferingSpec): boolean {
+    if (!shopper.isTooDear(offering)) return false;
+    const { service_id } = offering;
+    if (this.quality.get(sellerId, service_id).status === "listed" && !this.options.allowUnprobed) {
+      this.#log(`${service_id} at ${sellerId} costs too much to test and is no longer listed`);
+    }
+    this.quality.unlist(sellerId, service_id);
+    return true;
+  }
+
+  /** Gets back what probes left locked at sellers who did not close their channel. */
+  async reclaimChannels(): Promise<void> {
+    await this.#shopper?.reclaim();
   }
 
   async #probe(shopper: SecretShopper, seller: SellerEntry, serviceId: string): Promise<void> {
@@ -219,10 +335,11 @@ export class DirectoryServer {
         this.#log(`Probe of ${serviceId} at ${sellerId} failed: ${result.failure} ${result.detail ?? ""}`.trim());
       }
     } catch (err) {
-      // The shopper's own trouble, which must not count against the seller.
-      const reason = err instanceof ShopperError ? err.message : String(err);
-      this.#log(`Could not probe ${serviceId} at ${sellerId}: ${reason}`);
-      this.quality.postpone(sellerId, serviceId);
+      const isOurs = err instanceof ShopperError || err instanceof SellerBudgetError;
+      this.#log(`Could not probe ${serviceId} at ${sellerId}: ${isOurs ? err.message : String(err)}`);
+      if (err instanceof SellerBudgetError) this.quality.skip(sellerId, serviceId);
+      // The shopper's own trouble, which must not count against any seller.
+      else this.quality.postpone(sellerId, serviceId);
     }
     const after = this.quality.get(sellerId, serviceId).status;
     if (after !== before) this.#log(`${serviceId} at ${sellerId} is now ${after}`);
@@ -278,8 +395,10 @@ export class DirectoryServer {
     return {
       seller_id: sellerId,
       expires_at_unix: manifest.issued_at_unix + manifest.ttl_sec,
-      offerings: manifest.offerings.map(({ service_id }) => {
+      offerings: manifest.offerings.map((offering) => {
+        const { service_id } = offering;
         this.quality.seen(sellerId, service_id);
+        if (this.#shopper) this.#dropTooDear(this.#shopper, sellerId, offering);
         const { status, lastFailure } = this.quality.get(sellerId, service_id);
         return {
           service_id,

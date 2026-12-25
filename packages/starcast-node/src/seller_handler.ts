@@ -58,6 +58,8 @@ export interface SellerHandlerOptions {
   /** What is on sale right now, by `service_id`. */
   offerings: () => ReadonlyMap<string, ServedOffering>;
   keepAliveMs: number;
+  /** See `SellerPolicy`. */
+  cancelDrainTimeoutMs: number;
   now: () => number;
   log: (message: string) => void;
 }
@@ -76,7 +78,7 @@ export class SellerHandler implements SellerTransport {
       return jsonResponse(200, op === "voucher" ? await this.#voucher(request) : await this.#close(request));
     } catch (err) {
       const error = this.#toSellerError(err);
-      return jsonResponse(error.status, error.toBody());
+      return jsonResponse(error.status, error.toBody(), error.headers);
     }
   }
 
@@ -86,6 +88,8 @@ export class SellerHandler implements SellerTransport {
     const timer = setTimeout(() => this.#stop.abort(), drainMs);
     await Promise.all(this.#running);
     clearTimeout(timer);
+    // Channels still waiting to be opened are of no use any more.
+    this.#stop.abort();
   }
 
   #toSellerError(err: unknown): SellerError {
@@ -121,7 +125,7 @@ export class SellerHandler implements SellerTransport {
     const bodyBytes = Buffer.byteLength(body);
     const maxOutputTokens = inferRequest.max_output_tokens;
     const ceilingNusd = turnCeilingNanodollars(bodyBytes, maxOutputTokens, offering.pricing_nusd);
-    const channel = book.find(auth.channel_id) ?? (await this.#open(headers, auth, ceilingNusd));
+    const channel = book.find(auth.channel_id) ?? (await this.#open(request, auth, ceilingNusd));
     if (!verifyRequestAuth(channel.state.buyerPkHex, auth)) throw badAuth();
     const topUp = headers[TOP_UP_HEADER];
     if (topUp) await this.#topUp(channel, decodeHeaderJson(topUp, TOP_UP_HEADER), domain);
@@ -142,12 +146,7 @@ export class SellerHandler implements SellerTransport {
 
     const contentType = headers.accept?.includes(NDJSON_CONTENT_TYPE) ? NDJSON_CONTENT_TYPE : SSE_CONTENT_TYPE;
     const reply = new TextQueue();
-    const signal = AbortSignal.any([
-      this.#stop.signal,
-      turn.cancel.signal,
-      ...(request.signal ? [request.signal] : []),
-    ]);
-    const running = this.#serve(channel, turn, served.plugin, inferRequest, signal, (event) =>
+    const running = this.#serve(channel, turn, served.plugin, inferRequest, request.signal, (event) =>
       reply.push(formatStreamEvent(event, contentType)),
     );
     const keepAlive = setInterval(
@@ -165,7 +164,7 @@ export class SellerHandler implements SellerTransport {
     return { status: 200, headers: { "content-type": contentType }, body: reply };
   }
 
-  #open(headers: Record<string, string>, auth: SignedRequestAuth, ceilingNusd: bigint): Promise<Channel> {
+  #open({ headers, signal }: SellerRequest, auth: SignedRequestAuth, ceilingNusd: bigint): Promise<Channel> {
     const { book, domain } = this.options;
     if (book.closedAck(auth.channel_id)) {
       throw new SellerError("channel_closed", "This channel is closed; open a new one");
@@ -178,36 +177,61 @@ export class SellerHandler implements SellerTransport {
     }
     const reserve = reserveAuthFromJson(domain, decodeHeaderJson(header, RESERVE_HEADER));
     if (reserve.channelIdHex !== auth.channel_id) throw new ValidationError("The reserve is for another channel");
-    return book.open(reserve, auth, ceilingNusd);
+    const ends = AbortSignal.any([this.#stop.signal, ...(signal ? [signal] : [])]);
+    return book.open(reserve, auth, ceilingNusd, ends);
   }
 
-  /** Runs one turn to its end, also when the buyer is gone, so that it is always billed or dropped. */
+  /**
+   * Runs one turn until it is billed or dropped. When the buyer leaves, the reply goes on for a
+   * moment if that is what it takes to learn its token counts.
+   */
   async #serve(
     channel: Channel,
     turn: Turn,
     plugin: SellerPlugin,
     request: CanonicalInferRequest,
-    signal: AbortSignal,
+    buyerLeft: AbortSignal | undefined,
     send: (event: StreamEvent) => void,
   ): Promise<void> {
-    const { book, log } = this.options;
+    const { book, log, cancelDrainTimeoutMs } = this.options;
     const hasher = new ResponseHasher();
     let usage: Usage | null = null;
     let finishReason: FinishReason | null = null;
+    /** Whether `usage` covers everything that the model server has done so far. */
+    let isCounted = true;
+    const mustEnd = AbortSignal.any([this.#stop.signal, turn.cancel.signal]);
+    const drained = new AbortController();
+    let drainTimer: NodeJS.Timeout | undefined;
+    const drain = () => {
+      if (isCounted) drained.abort();
+      else drainTimer = setTimeout(() => drained.abort(), cancelDrainTimeoutMs);
+    };
+    buyerLeft?.addEventListener("abort", drain, { once: true });
+    if (buyerLeft?.aborted) drain();
+    const signal = AbortSignal.any([mustEnd, drained.signal]);
+    const start = (abort: AbortSignal) => {
+      isCounted = false;
+      return plugin.infer(request, abort);
+    };
     try {
-      for await (const raw of untilAborted((abort) => plugin.infer(request, abort), signal)) {
+      for await (const raw of untilAborted(start, signal)) {
         // Buyers hash what they can read, so nothing else may be hashed or sent.
         const event = readPluginEvent(raw);
-        if (event.type === "delta") hasher.add(event);
+        if (event.type === "delta") {
+          hasher.add(event);
+          isCounted = false;
+        }
         if (event.type === "usage") {
           const { type: _type, ...counts } = event;
           usage = counts;
+          isCounted = true;
         }
         if (event.type === "done") {
           if (event.finish_reason === "error") throw new PluginError("The model server failed", true);
           finishReason = event.finish_reason;
         }
         send(event);
+        if (isCounted && buyerLeft?.aborted) finishReason ??= "cancelled";
         if (finishReason) break;
       }
       if (!finishReason) throw new PluginError("The model server broke off the reply", true);
@@ -223,6 +247,9 @@ export class SellerHandler implements SellerTransport {
         return;
       }
       finishReason ??= "cancelled";
+    } finally {
+      clearTimeout(drainTimer);
+      buyerLeft?.removeEventListener("abort", drain);
     }
 
     if (!usage) log(`${plugin.name} reported no token counts for ${turn.requestId}, so it is not billed`);
@@ -230,6 +257,7 @@ export class SellerHandler implements SellerTransport {
       usage: usage ?? ZERO_USAGE,
       finishReason,
       responseHash: hasher.digestHex(),
+      isUncounted: (buyerLeft?.aborted ?? false) && !isCounted && !mustEnd.aborted,
     });
     if (receipt) send({ type: "receipt", receipt });
   }
@@ -302,11 +330,11 @@ export class SellerHandler implements SellerTransport {
 
 // ---------------------------------------------------------------------------
 
-function jsonResponse(status: number, body: unknown): SellerResponse {
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): SellerResponse {
   const reply = new TextQueue();
   reply.push(JSON.stringify(body));
   reply.end();
-  return { status, headers: { "content-type": "application/json" }, body: reply };
+  return { status, headers: { "content-type": "application/json", ...headers }, body: reply };
 }
 
 /** Text on its way to one reader. A reply's length is bounded by the tokens the buyer asked for. */

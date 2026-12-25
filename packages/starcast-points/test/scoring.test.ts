@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  type SellerQuality,
+  creditPairFees,
+  diversityMultiplierPpm,
+  qualityMultiplierPpm,
+  summarizeQuality,
+} from "../src/index.js";
+import { USD, buyers, channel, evaluate, sample, transfer, wallet } from "./helpers.js";
+
+const SELLER = wallet("seller");
+const sellTo = (names: string[], seller = SELLER) => names.map((buyer) => channel(buyer, seller));
+const fees = (...usd: number[]) => usd.map((amount) => BigInt(amount) * USD);
+
+test("an honest seller with ten buyers gets full points", async () => {
+  const { seller, buyer } = await evaluate({ events: sellTo(buyers(10)), samples: [sample(SELLER)] });
+  assert.deepEqual(seller(SELLER), {
+    address: SELLER,
+    // $10 of fees at 10_000 points each.
+    points: 100_000,
+    channels: 10,
+    distinct_buyers: 10,
+    protocol_fee_stroops: "100000000",
+    credited_fee_stroops: "100000000",
+    quality_multiplier_ppm: 1_000_000,
+    diversity_multiplier_ppm: 1_000_000,
+    tier_bonus_ppm: 1_000_000,
+    forfeited: false,
+    forfeit_reasons: [],
+  });
+  assert.equal(buyer(buyers(1)[0]!).points, 10_000);
+});
+
+test("points follow the fee that was paid, not the volume", async () => {
+  const points = async (spentStroops: bigint) =>
+    (
+      await evaluate({
+        events: buyers(10).map((buyer) => channel(buyer, SELLER, { protocolFeeStroops: USD, spentStroops })),
+      })
+    ).seller(SELLER).points;
+  assert.equal(await points(20n * USD), await points(1_000_000n * USD));
+});
+
+test("tee_e2ee sellers get 1.25x, if everything they offer is tee_e2ee", async () => {
+  const events = sellTo(buyers(10));
+  const tee = sample(SELLER, { verificationTier: "tee_e2ee" });
+  assert.equal((await evaluate({ events, samples: [tee] })).seller(SELLER).points, 125_000);
+  assert.equal((await evaluate({ events, samples: [tee, sample(SELLER)] })).seller(SELLER).points, 100_000);
+  // The tier of the channel itself, where it is known, is what counts.
+  const known = events.map((event) => ({ ...event, verificationTier: "tee_e2ee" as const }));
+  assert.equal((await evaluate({ events: known })).seller(SELLER).points, 125_000);
+  assert.equal((await evaluate({ events: [...known.slice(1), events[0]!] })).seller(SELLER).points, 100_000);
+});
+
+test("a buyer of two sellers gets 1.5x, and linked sellers do not count", async () => {
+  const [alice, second] = [wallet("alice"), wallet("second seller")];
+  const events = [channel(alice, SELLER), channel(alice, second)];
+  const honest = await evaluate({ events });
+  assert.equal(honest.buyer(alice).points, 30_000);
+  assert.equal(honest.buyer(alice).distinct_sellers, 2);
+  assert.equal((await evaluate({ events: events.slice(1) })).buyer(alice).points, 10_000);
+  // Many channels with one seller are still one seller.
+  const loyal = [channel(alice, SELLER, { n: 1 }), channel(alice, SELLER, { n: 2 })];
+  assert.equal((await evaluate({ events: loyal })).buyer(alice).points, 20_000);
+
+  const linked = await evaluate({ events, transfers: [transfer(alice, second)] });
+  assert.equal(linked.buyer(alice).points, 10_000);
+  assert.equal(linked.buyer(alice).multiplier_ppm, 1_000_000);
+});
+
+test("a seller with a single buyer keeps 3% of the points", async () => {
+  const { seller } = await evaluate({
+    events: [channel(wallet("mallory"), SELLER, { protocolFeeStroops: 100n * USD })],
+  });
+  // 15% cap x 0.2 diversity of 1_000_000 points.
+  assert.equal(seller(SELLER).credited_fee_stroops, String(15n * USD));
+  assert.equal(seller(SELLER).diversity_multiplier_ppm, 200_000);
+  assert.equal(seller(SELLER).points, 30_000);
+});
+
+test("splitting one buyer's fees over many channels does not get around the cap", async () => {
+  const mallory = wallet("mallory");
+  const once = await evaluate({ events: [channel(mallory, SELLER, { protocolFeeStroops: 50n * USD })] });
+  const split = await evaluate({
+    events: Array.from({ length: 50 }, (_, n) => channel(mallory, SELLER, { n })),
+  });
+  assert.equal(split.seller(SELLER).points, once.seller(SELLER).points);
+});
+
+test("one colluding buyer is credited with at most 15% of a seller's fees", async () => {
+  const honest = sellTo(buyers(10));
+  const mallory = channel(wallet("mallory"), SELLER, { protocolFeeStroops: 90n * USD });
+  const { seller } = await evaluate({ events: [...honest, mallory] });
+  const score = seller(SELLER);
+  assert.equal(score.protocol_fee_stroops, String(100n * USD));
+  // $10 from the honest ten, and $15 of Mallory's $90.
+  assert.equal(score.credited_fee_stroops, String(25n * USD));
+});
+
+test("the cap per buyer", () => {
+  const credited = (...usd: number[]) => creditPairFees(fees(...usd));
+  assert.equal(credited(), 0n);
+  assert.equal(credited(100), 15n * USD);
+  assert.equal(credited(50, 50), 30n * USD);
+  assert.equal(credited(...Array<number>(6).fill(10)), 54n * USD);
+  assert.equal(credited(...Array<number>(7).fill(10)), 70n * USD);
+  assert.equal(creditPairFees([1n]), 0n);
+
+  // No buyer can lower a seller's credit by turning up, however small or large.
+  for (let extra = 0; extra < 40; extra++) {
+    const before = [900, 1, 2, 3, 5, 8, ...Array<number>(extra).fill(1)];
+    for (const amount of [0, 1, 1_000]) assert.ok(credited(...before, amount) >= credited(...before));
+  }
+});
+
+test("fees far beyond 2^53 stroops stay exact", () => {
+  const huge = 9_007_199_254_740_993n;
+  assert.equal(creditPairFees(Array<bigint>(10).fill(huge)), huge * 10n);
+});
+
+test("diversity grows from 0.2 to 1.0 at ten buyers and 1.5 at fifty", () => {
+  assert.deepEqual([0, 1, 10, 50, 5_000].map(diversityMultiplierPpm), [0, 200_000, 1_000_000, 1_500_000, 1_500_000]);
+  assert.equal(diversityMultiplierPpm(2), 440_824);
+  assert.equal(diversityMultiplierPpm(25), 1_284_662);
+  for (let n = 0; n < 50; n++) {
+    assert.ok(Number.isInteger(diversityMultiplierPpm(n)));
+    assert.ok(diversityMultiplierPpm(n + 1) > diversityMultiplierPpm(n), `${n}`);
+  }
+});
+
+test("quality multiplier", () => {
+  const measured = (passRatePpm: number, extra: Partial<SellerQuality> = {}) =>
+    qualityMultiplierPpm({
+      samples: 1,
+      passRatePpm,
+      qualityScorePpm: 1_000_000,
+      uptimePpm: null,
+      fingerprintFailed: false,
+      verificationTier: "community",
+      ...extra,
+    });
+  assert.equal(measured(0), 0);
+  assert.equal(measured(799_999), 0);
+  assert.equal(measured(800_000), 200_000);
+  assert.equal(measured(875_000), 500_000);
+  assert.equal(measured(949_999), 799_996);
+  assert.equal(measured(950_000), 1_000_000);
+  assert.equal(measured(1_000_000), 1_000_000);
+  assert.equal(measured(1_000_000, { fingerprintFailed: true }), 0);
+  assert.equal(measured(950_000, { uptimePpm: 1_000_000 }), 1_200_000);
+  assert.equal(measured(950_000, { uptimePpm: 500_000 }), 1_000_000);
+  assert.equal(measured(950_000, { uptimePpm: 500_000, qualityScorePpm: 500_000 }), 900_000);
+  assert.equal(measured(950_000, { uptimePpm: 0 }), 800_000);
+});
+
+test("a pass rate below 80% or a wrong model costs the seller the epoch, not the buyers", async () => {
+  const events = sellTo(buyers(10));
+  for (const [bad, reason] of [
+    [sample(SELLER, { passRate: 0.79 }), "quality_below_minimum"],
+    [sample(SELLER, { fingerprintFailed: true }), "fingerprint_failed"],
+  ] as const) {
+    const { seller, buyer } = await evaluate({ events, samples: [bad] });
+    assert.equal(seller(SELLER).points, 0);
+    assert.deepEqual(seller(SELLER).forfeit_reasons, [reason]);
+    assert.equal(buyer(buyers(1)[0]!).points, 10_000);
+  }
+  const { seller } = await evaluate({ events, samples: [sample(SELLER, { passRate: 0.8 })] });
+  assert.equal(seller(SELLER).points, 20_000);
+  assert.equal(seller(SELLER).forfeited, false);
+});
+
+test("quality is the mean of the epoch, but one wrong model is enough", () => {
+  const rates = [1, 1, 1, 1, 0.5].map((passRate) => sample(SELLER, { passRate }));
+  assert.equal(summarizeQuality(rates).get(SELLER)!.passRatePpm, 900_000);
+  const caught = [sample(SELLER), sample(SELLER, { fingerprintFailed: true }), sample(SELLER)];
+  assert.equal(summarizeQuality(caught).get(SELLER)!.fingerprintFailed, true);
+  const uptimes = [sample(SELLER, { uptimeRatio: 0.5 }), sample(SELLER), sample(SELLER, { uptimeRatio: 1 })];
+  assert.equal(summarizeQuality(uptimes).get(SELLER)!.uptimePpm, 750_000);
+});
+
+test("staying out of the directory pays less than being measured in it", async () => {
+  const hidden = wallet("hidden seller");
+  const events = [...sellTo(buyers(10)), ...sellTo(buyers(10), hidden)];
+  const { seller } = await evaluate({ events, samples: [sample(SELLER)] });
+  assert.equal(seller(SELLER).points, 100_000);
+  assert.equal(seller(hidden).points, 20_000);
+  // If the directory measured nobody, that says nothing about anybody.
+  assert.equal((await evaluate({ events })).seller(hidden).points, 100_000);
+});
+
+test("scores are ranked by points, then fees, then address", async () => {
+  const [low, high] = [wallet("low"), wallet("high")];
+  const events = [
+    channel(wallet("x"), low),
+    channel(wallet("x"), high, { protocolFeeStroops: 2n * USD }),
+    channel(wallet("y"), low),
+    channel(wallet("z"), low),
+  ];
+  const { scores } = await evaluate({ events });
+  assert.deepEqual(
+    scores.buyers.map((score) => score.address),
+    [wallet("x"), ...[wallet("y"), wallet("z")].sort()],
+  );
+  assert.deepEqual(scores.sellers.map((score) => score.address), [low, high]);
+});

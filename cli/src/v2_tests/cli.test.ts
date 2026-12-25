@@ -9,9 +9,10 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Keypair, scValToNative, type xdr } from "@stellar/stellar-sdk";
 import { SorobanCallError } from "../stellar.js";
+import { BuyerChannels } from "../v2_channel.js";
 import { type Flags, cmdV2Vault, openV2Proxy } from "../v2_cli.js";
 import { type BuyerAccount, type ChannelRecord, SettlementError, StarcastV2ContractClient } from "../v2_settlement.js";
-import { Market, until } from "./market.js";
+import { Market, MockSeller, until } from "./market.js";
 
 const DEPOSITS = "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ";
 const STATUS = { active: 0, close_requested: 1, closed: 2 };
@@ -83,6 +84,16 @@ function call(contract: string, method: string, scVals: xdr.ScVal[], caller: str
     case "deposit":
       assert.equal(args[0], caller);
       return rawBuyer(ledger.deposit(caller, hex(args[1]), args[2] as bigint).value);
+    case "is_module_approved":
+      return ledger.isModuleApproved(args[0] as string, args[1] as string);
+    case "approve_module":
+    case "revoke_module_approval":
+      assert.equal(args[0], caller);
+      ledger.setModuleApproval(caller, args[1] as string, method === "approve_module");
+      return null;
+    case "bump_nonce_floor":
+      assert.equal(args[0], caller);
+      return rawBuyer(ledger.bumpNonceFloor(caller, args[1] as bigint).value);
     case "withdraw":
       return rawBuyer(ledger.withdraw(caller, args[1] as bigint).value);
     case "request_close":
@@ -181,7 +192,7 @@ test("every option of the proxy is accepted and does what it says", async () => 
       mode: "fastest",
       model: "qwen",
       secrets: "block",
-      "max-price-input": "0.2",
+      "max-price-input": "0.25",
       "max-price-output": "1",
       "reserve-usdc": "1",
       "max-reserve-usdc": "1.5",
@@ -248,12 +259,113 @@ test("a reserve comes back from a seller that is gone", async () => {
   assert.match((await vault(["status"])).out, /1 USDC free, 0 USDC reserved$/);
 });
 
+test("close --force goes to the ledger if the seller only says that it closed", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  const offering = { service_id: "liar", aliases: [] };
+  market.directory.sellers.push(await new MockSeller(market.ledger, { offering, fakesClose: true }).start());
+  await vault(["deposit", "1"], buyer);
+  const proxy = await openV2Proxy(
+    flags({ directory: market.directory.url, "allow-local-sellers": true, ...buyer }),
+    { host: "127.0.0.1", port: 0 },
+    () => {},
+  );
+  const reply = await fetch(`${proxy.baseUrl}/v1/responses`, {
+    method: "POST",
+    body: JSON.stringify({ model: "liar", input: "Hi", max_output_tokens: 50 }),
+  });
+  assert.equal(reply.status, 200);
+  await reply.text();
+  await proxy.shutdown();
+
+  const closed = await vault(["close"], { force: true, ...buyer });
+  assert.equal(closed.code, 1);
+  assert.match(closed.out, /did not settle \(it says settled, but the ledger[^]*Asked the ledger to close it/);
+  assert.match((await vault(["status"], buyer)).out, /0\.5 USDC reserved[^]*close_requested, retired/);
+  market.ledger.sequence += 180;
+  assert.match((await vault(["finalize"], buyer)).out, /0\.5 USDC is free again/);
+});
+
+test("a deposit approves the channels contract once, and the approval can be taken back", async () => {
+  const buyer = Keypair.random();
+  const { ledger } = market;
+  const run = (args: string[], more: Record<string, string | boolean> = {}) =>
+    vault(args, { wallet: buyer.secret(), ...more });
+  const isApproved = () => ledger.isModuleApproved(buyer.publicKey(), contractId());
+
+  const without = await run(["deposit", "1"], { "no-approve-module": true });
+  assert.equal(without.code, 0);
+  assert.match(without.out, /Added 1 USDC[^]*Approval: missing[^]*approve-module/);
+  assert.equal(isApproved(), false);
+  assert.match((await run(["status"])).out, /Approval: missing/);
+
+  assert.match((await run(["deposit", "1"])).out, /Added 1 USDC[^]*Approved channels contract/);
+  assert.equal(isApproved(), true);
+  assert.doesNotMatch((await run(["deposit", "1"])).out, /Approved/, "nothing more to send");
+  assert.doesNotMatch((await run(["status"])).out, /Approval/);
+
+  assert.match((await run(["revoke-module"])).out, /can open no new channel/);
+  assert.equal(isApproved(), false);
+  assert.match((await run(["revoke-module"])).out, /is not approved/);
+  assert.match((await run(["approve-module"])).out, /Approved channels contract/);
+  assert.equal(isApproved(), true);
+});
+
+test("a deposit whose approval fails says that the money arrived", async (t) => {
+  const buyer = Keypair.random();
+  t.mock.method(market.ledger, "setModuleApproval", () => {
+    throw new SettlementError("unavailable", "The network is down");
+  });
+  const { code, out } = await vault(["deposit", "1"], { wallet: buyer.secret() });
+  assert.equal(code, 1);
+  assert.match(out, /Added 1 USDC[^]*The deposit is made, but[^]*The network is down[^]*approve-module/);
+  assert.equal(market.ledger.getBuyer(buyer.publicKey())?.availableStroops, 10_000_000n);
+});
+
+test("bump-nonce raises the floor by one, or to a number above it", async () => {
+  const buyer = Keypair.random();
+  const run = (args: string[], more: Record<string, string | boolean> = {}) =>
+    vault(args, { wallet: buyer.secret(), ...more });
+  const floor = () => market.ledger.getBuyer(buyer.publicKey())?.reserveNonceFloor;
+  assert.deepEqual([(await run(["bump-nonce"])).code, floor()], [1, undefined], "there is no deposit yet");
+  await run(["deposit", "1"]);
+  assert.match((await run(["bump-nonce"])).out, /Nonce floor: 1\. Signed reserves that no seller has opened are void/);
+  assert.equal(floor(), 1n);
+  // Above 2^53, where a number would lose digits.
+  await run(["bump-nonce"], { floor: "9007199254740993" });
+  assert.equal(floor(), 9007199254740993n);
+  await assert.rejects(run(["bump-nonce"], { floor: "5" }), /above the current floor, 9007199254740993/);
+  for (const bad of ["-1", "1.5", "abc", "18446744073709551616"]) {
+    await assert.rejects(run(["bump-nonce"], { floor: bad }), /--floor/, bad);
+  }
+  assert.equal(floor(), 9007199254740993n);
+});
+
+test("a disk that fails during cleanup does not end the proxy", async (t) => {
+  await vault(["deposit", "1"]);
+  t.mock.method(BuyerChannels.prototype, "closeAll", async () => {
+    throw new Error("no space left on device");
+  });
+  const logs: string[] = [];
+  // Without a handler of its own, the rejection would fail this test as unhandled.
+  const proxy = await openV2Proxy(
+    flags({ directory: market.directory.url, "allow-local-sellers": true }),
+    { host: "127.0.0.1", port: 0 },
+    (line = "") => logs.push(line),
+  );
+  await until(() => logs.some((line) => line.includes("no space left on device")), "the failure is logged");
+  assert.equal((await fetch(`${proxy.baseUrl}/health`)).status, 200);
+  await proxy.shutdown();
+});
+
 test("mistakes are refused before anything is signed or sent", async () => {
   await assert.rejects(vault(["deposit"]), /Say how much/);
   await assert.rejects(vault(["deposit", "0"]), /above 0/);
   await assert.rejects(vault(["deposit", "-1"]));
   await assert.rejects(vault(["close", "5"]), /takes no amount/);
   await assert.rejects(vault(["burn"]), /Unknown v2-vault command/);
+  await assert.rejects(vault(["approve-module", "5"]), /takes no amount/);
+  await assert.rejects(vault(["withdraw", "1"], { "no-approve-module": true }), /only with "v2-vault deposit"/);
+  await assert.rejects(vault(["deposit", "1"], { floor: "3" }), /only with "v2-vault bump-nonce"/);
   await assert.rejects(vault(["status"], { budget: "5" }), /no option --budget/);
   await assert.rejects(vault(["status"], { "channels-contract": "CABC" }), /Invalid starcast-channels/);
   await assert.rejects(
@@ -291,13 +403,16 @@ test("the command line knows the v2 commands beside the old ones", async () => {
   assert.match(everything.text, /ledger|RPC|fetch|connect/i);
   assert.doesNotMatch(everything.text, /no option|must be|Pass --/);
   assert.match(badPort.text, /--port must be/);
-  const [help, noDirectory, noWallet, unknown] = await Promise.all([
+  const [help, noDirectory, noWallet, unknown, noApproval] = await Promise.all([
     run("--help"),
     run("v2-proxy"),
     run("v2-vault", "status"),
     run("v2-vault", "status", "--budget", "1"),
+    // The flag takes no value, so the amount after it is still the amount.
+    run("v2-vault", "deposit", "--no-approve-module", "0"),
   ]);
-  for (const word of ["check-voucher", "v2-proxy", "v2-vault deposit", "--secrets"]) assert.ok(help.text.includes(word), word);
+  assert.match(noApproval.text, /above 0 USDC/);
+  for (const word of ["check-voucher", "v2-proxy", "v2-vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
   assert.deepEqual([noWallet.code, /no wallet yet/.test(noWallet.text)], [1, true], noWallet.text);
   assert.deepEqual([unknown.code, /no option --budget/.test(unknown.text)], [1, true], unknown.text);

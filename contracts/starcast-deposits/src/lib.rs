@@ -5,14 +5,19 @@
 //! Custody of buyer USDC. This contract knows nothing about prices, vouchers or inference: it
 //! tracks what each buyer can withdraw and what authorized channel modules have locked.
 //!
-//! An authorized module can lock and settle any buyer's `available` balance, so admission is
-//! timelocked and announced by `ChannelModuleProposed`: buyers who distrust a proposed module can
-//! withdraw first. The admin has no other power, and a module can never be revoked, so open locks
-//! always stay settleable.
+//! A module can lock a buyer's `available` balance only if the admin admitted it and that buyer
+//! approved it. Admission is timelocked, announced by `ChannelModuleProposed` and tied to the code
+//! the module had when it was proposed. The admin can also freeze a module for good, which stops
+//! new locks. Neither a freeze nor a revoked approval touches existing locks: those always stay
+//! settleable and releasable.
+//!
+//! The code is compared at activation only, and `Address::executable` resolves executable
+//! references without saying so. Whoever reviews a proposed module must check that it cannot
+//! replace its own code and does not run from a reference that someone else can repoint.
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ScErrorType,
-    Address, BytesN, Env,
+    Address, BytesN, Env, Executable,
 };
 use starcast_wire::extract_contract_id_32;
 
@@ -20,6 +25,11 @@ use starcast_wire::extract_contract_id_32;
 const TTL_THRESHOLD: u32 = 100_000;
 /// Target storage TTL (~30 days at ~5s/ledger, clamped to the network maximum).
 const TTL_EXTEND_TO: u32 = 518_400;
+/// Ledgers a proposed module stays activatable after its timelock (~24 hours at ~5s/ledger).
+pub const MODULE_PROPOSAL_WINDOW_LEDGERS: u32 = 17_280;
+/// Upper bound on `pending_module_delay` (~30 days at ~5s/ledger). A delay near `u32::MAX` would
+/// overflow every proposal, so that no module could ever be admitted.
+pub const MAX_PENDING_MODULE_DELAY_LEDGERS: u32 = 518_400;
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -49,12 +59,21 @@ pub enum DepositsError {
     TransferRefused = 19,
     // A token call failed for a reason other than an explicit contract error.
     ExternalCallFailed = 20,
+    ModuleProposalExpired = 21,
+    // The module's code changed after it was proposed.
+    ModuleWasmMismatch = 22,
+    // An account, a built-in token contract, or an address with nothing deployed at it.
+    ModuleNotWasm = 23,
+    ModuleFrozen = 24,
+    ModuleNotApprovedByBuyer = 25,
+    NoUnpaidFee = 26,
+    InvalidConfig = 27,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DepositConfig {
-    // Can propose and activate channel modules, nothing else.
+    // Can propose, cancel, activate and freeze channel modules, nothing else.
     pub admin: Address,
     // Circle USDC SAC contract.
     pub token: Address,
@@ -85,6 +104,16 @@ pub struct BuyerAccount {
 pub struct ChannelLock {
     pub buyer: Address,
     pub locked_stroops: i128,
+}
+
+/// A proposed channel module, activatable from `activate_at_ledger` to `expires_at_ledger`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingModule {
+    pub activate_at_ledger: u32,
+    pub expires_at_ledger: u32,
+    // Code the module had when it was proposed.
+    pub wasm_hash: BytesN<32>,
 }
 
 #[contractevent]
@@ -123,6 +152,14 @@ pub struct NonceFloorBumped {
 pub struct ChannelModuleProposed {
     pub channel_mod: Address,
     pub activate_at_ledger: u32,
+    pub expires_at_ledger: u32,
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelModuleCancelled {
+    pub channel_mod: Address,
 }
 
 #[contractevent]
@@ -131,17 +168,60 @@ pub struct ChannelModuleActivated {
     pub channel_mod: Address,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelModuleFrozen {
+    pub channel_mod: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleApproved {
+    pub buyer: Address,
+    pub channel_mod: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleApprovalRevoked {
+    pub buyer: Address,
+    pub channel_mod: Address,
+}
+
+/// The treasury could not take its fee. It is kept for `claim_unpaid_fee`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryFeeDeferred {
+    pub channel_mod: Address,
+    pub channel_id: BytesN<32>,
+    pub treasury: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnpaidFeeClaimed {
+    pub treasury: Address,
+    pub amount: i128,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum DepositKey {
     Config,
     /// `channel_mod -> true`, in instance storage.
     AuthorizedChannel(Address),
-    /// `channel_mod -> activate_at_ledger`, in instance storage.
+    /// `channel_mod -> PendingModule`, in instance storage.
     PendingChannel(Address),
+    /// `channel_mod -> true`, in instance storage.
+    FrozenChannel(Address),
     Buyer(Address),
+    /// `(buyer, channel_mod) -> true`.
+    BuyerApprovedModule(Address, Address),
     /// `(channel_mod, channel_id) -> ChannelLock`.
     ChannelLock(Address, BytesN<32>),
+    /// `treasury -> i128` owed to it.
+    UnpaidFee(Address),
 }
 
 fn add(a: i128, b: i128) -> Result<i128, DepositsError> {
@@ -153,6 +233,28 @@ fn sub(a: i128, b: i128) -> Result<i128, DepositsError> {
 }
 
 impl BuyerAccount {
+    /// Set the signing key and return whether it changed. A change also raises the nonce floor, so
+    /// reserves signed by the old key stay void even if the buyer returns to that key later.
+    fn set_signing_key(&mut self, pk: BytesN<32>) -> Result<bool, DepositsError> {
+        if self.buyer_ed25519_pk == pk {
+            return Ok(false);
+        }
+        self.reserve_nonce_floor = self
+            .reserve_nonce_floor
+            .checked_add(1)
+            .ok_or(DepositsError::ArithmeticOverflow)?;
+        self.buyer_ed25519_pk = pk;
+        Ok(true)
+    }
+
+    fn publish_nonce_floor(&self, env: &Env) {
+        NonceFloorBumped {
+            buyer: self.buyer.clone(),
+            reserve_nonce_floor: self.reserve_nonce_floor,
+        }
+        .publish(env);
+    }
+
     /// Move `amount` from `available` to `locked`.
     fn lock(&mut self, amount: i128) -> Result<(), DepositsError> {
         if amount <= 0 {
@@ -209,15 +311,19 @@ fn bump_instance(env: &Env) {
     env.storage().instance().extend_ttl(threshold, extend_to);
 }
 
+fn bump_persistent(env: &Env, key: &DepositKey) {
+    let (threshold, extend_to) = ttl_bounds(env);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
 fn save_persistent<V>(env: &Env, key: &DepositKey, value: &V)
 where
     V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
 {
-    let (threshold, extend_to) = ttl_bounds(env);
     env.storage().persistent().set(key, value);
-    env.storage()
-        .persistent()
-        .extend_ttl(key, threshold, extend_to);
+    bump_persistent(env, key);
 }
 
 fn check_signing_key(pk: &BytesN<32>) -> Result<(), DepositsError> {
@@ -265,10 +371,47 @@ fn is_authorized(env: &Env, channel_mod: &Address) -> bool {
         .has(&DepositKey::AuthorizedChannel(channel_mod.clone()))
 }
 
+fn is_frozen(env: &Env, channel_mod: &Address) -> bool {
+    env.storage()
+        .instance()
+        .has(&DepositKey::FrozenChannel(channel_mod.clone()))
+}
+
+fn find_pending(env: &Env, channel_mod: &Address) -> Option<PendingModule> {
+    env.storage()
+        .instance()
+        .get(&DepositKey::PendingChannel(channel_mod.clone()))
+}
+
+fn unpaid_fee(env: &Env, treasury: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DepositKey::UnpaidFee(treasury.clone()))
+        .unwrap_or(0)
+}
+
+/// Hash of the code deployed at `channel_mod`. An account could sign for itself and settle buyer
+/// funds without any contract rules, so only WASM contracts qualify.
+fn module_wasm_hash(channel_mod: &Address) -> Result<BytesN<32>, DepositsError> {
+    match channel_mod.executable() {
+        Some(Executable::Wasm(hash)) => Ok(hash),
+        _ => Err(DepositsError::ModuleNotWasm),
+    }
+}
+
 fn require_module(env: &Env, channel_mod: &Address) -> Result<(), DepositsError> {
     channel_mod.require_auth();
     if !is_authorized(env, channel_mod) {
         return Err(DepositsError::ModuleNotAuthorized);
+    }
+    Ok(())
+}
+
+/// [`require_module`] for calls that lock more buyer funds.
+fn require_unfrozen_module(env: &Env, channel_mod: &Address) -> Result<(), DepositsError> {
+    require_module(env, channel_mod)?;
+    if is_frozen(env, channel_mod) {
+        return Err(DepositsError::ModuleFrozen);
     }
     Ok(())
 }
@@ -317,8 +460,17 @@ pub struct StarcastDeposits;
 #[contractimpl]
 impl StarcastDeposits {
     /// Atomically initialize custody at deployment time. A `pending_module_delay` of zero lets
-    /// the admin admit modules at once, and is meant for test deployments only.
-    pub fn __constructor(env: Env, admin: Address, token: Address, pending_module_delay: u32) {
+    /// the admin admit modules at once, and is meant for test deployments only. It may be at most
+    /// [`MAX_PENDING_MODULE_DELAY_LEDGERS`].
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        token: Address,
+        pending_module_delay: u32,
+    ) -> Result<(), DepositsError> {
+        if pending_module_delay > MAX_PENDING_MODULE_DELAY_LEDGERS {
+            return Err(DepositsError::InvalidConfig);
+        }
         env.storage().instance().set(
             &DepositKey::Config,
             &DepositConfig {
@@ -328,6 +480,7 @@ impl StarcastDeposits {
             },
         );
         bump_instance(&env);
+        Ok(())
     }
 
     /// Add `amount` USDC to the buyer's `available` balance, creating the account if needed.
@@ -355,11 +508,9 @@ impl StarcastDeposits {
             active_channels: 0,
             reserve_nonce_floor: 0,
         });
-        if account.buyer_ed25519_pk != buyer_ed25519_pk {
-            if account.active_channels != 0 {
-                return Err(DepositsError::SigningKeyMismatch);
-            }
-            account.buyer_ed25519_pk = buyer_ed25519_pk;
+        let key_changed = account.set_signing_key(buyer_ed25519_pk)?;
+        if key_changed && account.active_channels != 0 {
+            return Err(DepositsError::SigningKeyMismatch);
         }
 
         let custody = env.current_contract_address();
@@ -374,6 +525,9 @@ impl StarcastDeposits {
         account.available = add(account.available, amount)?;
         save_buyer(&env, &account)?;
 
+        if key_changed {
+            account.publish_nonce_floor(&env);
+        }
         Deposited {
             buyer,
             buyer_ed25519_pk: account.buyer_ed25519_pk.clone(),
@@ -384,8 +538,9 @@ impl StarcastDeposits {
         Ok(account)
     }
 
-    /// Replace the buyer's signing key. Unsubmitted reserves and top-ups signed by the old key
-    /// stop working; channels already open keep accepting vouchers from the key they opened with.
+    /// Replace the buyer's signing key and raise the nonce floor by one. Unsubmitted reserves and
+    /// top-ups signed by the old key stop working; channels already open keep accepting vouchers
+    /// from the key they opened with.
     pub fn rotate_signing_key(
         env: Env,
         buyer: Address,
@@ -394,9 +549,12 @@ impl StarcastDeposits {
         buyer.require_auth();
         check_signing_key(&new_pk)?;
         let mut account = load_buyer(&env, &buyer)?;
-        account.buyer_ed25519_pk = new_pk;
+        let key_changed = account.set_signing_key(new_pk)?;
         save_buyer(&env, &account)?;
 
+        if key_changed {
+            account.publish_nonce_floor(&env);
+        }
         SigningKeyRotated {
             buyer,
             buyer_ed25519_pk: account.buyer_ed25519_pk.clone(),
@@ -418,12 +576,7 @@ impl StarcastDeposits {
         }
         account.reserve_nonce_floor = new_floor;
         save_buyer(&env, &account)?;
-
-        NonceFloorBumped {
-            buyer,
-            reserve_nonce_floor: new_floor,
-        }
-        .publish(&env);
+        account.publish_nonce_floor(&env);
         Ok(account)
     }
 
@@ -457,43 +610,115 @@ impl StarcastDeposits {
         Ok(account)
     }
 
-    /// Start the timelock for a new channel module and return the ledger it can activate at.
-    /// Proposing a pending module again restarts its timelock.
+    /// Let `channel_mod` lock this buyer's `available` balance once the admin has admitted it.
+    pub fn approve_module(
+        env: Env,
+        buyer: Address,
+        channel_mod: Address,
+    ) -> Result<(), DepositsError> {
+        buyer.require_auth();
+        extract_contract_id_32(&env, &channel_mod)
+            .map_err(|_| DepositsError::InvalidModuleAddress)?;
+        save_persistent(
+            &env,
+            &DepositKey::BuyerApprovedModule(buyer.clone(), channel_mod.clone()),
+            &true,
+        );
+        bump_instance(&env);
+
+        ModuleApproved { buyer, channel_mod }.publish(&env);
+        Ok(())
+    }
+
+    /// Stop `channel_mod` from opening new locks for this buyer. Existing locks are unaffected.
+    pub fn revoke_module_approval(
+        env: Env,
+        buyer: Address,
+        channel_mod: Address,
+    ) -> Result<(), DepositsError> {
+        buyer.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DepositKey::BuyerApprovedModule(
+                buyer.clone(),
+                channel_mod.clone(),
+            ));
+        bump_instance(&env);
+
+        ModuleApprovalRevoked { buyer, channel_mod }.publish(&env);
+        Ok(())
+    }
+
+    pub fn is_module_approved(env: Env, buyer: Address, channel_mod: Address) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DepositKey::BuyerApprovedModule(buyer, channel_mod))
+    }
+
+    /// Start the timelock for a new channel module, pin its code, and return the ledger it can
+    /// activate at. Proposing a pending module again restarts its timelock and pins its code anew.
     pub fn propose_channel_module(env: Env, channel_mod: Address) -> Result<u32, DepositsError> {
         let cfg = load_config(&env)?;
         cfg.admin.require_auth();
-        // An account could sign for itself and settle buyer funds without any contract rules.
-        extract_contract_id_32(&env, &channel_mod)
-            .map_err(|_| DepositsError::InvalidModuleAddress)?;
         if is_authorized(&env, &channel_mod) {
             return Err(DepositsError::ModuleAlreadyAuthorized);
         }
+        let wasm_hash = module_wasm_hash(&channel_mod)?;
         let activate_at_ledger = env
             .ledger()
             .sequence()
             .checked_add(cfg.pending_module_delay)
             .ok_or(DepositsError::ArithmeticOverflow)?;
+        let expires_at_ledger = activate_at_ledger
+            .checked_add(MODULE_PROPOSAL_WINDOW_LEDGERS)
+            .ok_or(DepositsError::ArithmeticOverflow)?;
         env.storage().instance().set(
             &DepositKey::PendingChannel(channel_mod.clone()),
-            &activate_at_ledger,
+            &PendingModule {
+                activate_at_ledger,
+                expires_at_ledger,
+                wasm_hash: wasm_hash.clone(),
+            },
         );
         bump_instance(&env);
 
         ChannelModuleProposed {
             channel_mod,
             activate_at_ledger,
+            expires_at_ledger,
+            wasm_hash,
         }
         .publish(&env);
         Ok(activate_at_ledger)
     }
 
-    /// Authorize a proposed channel module once its timelock has passed.
+    /// Withdraw a proposal before it is activated.
+    pub fn cancel_channel_module(env: Env, channel_mod: Address) -> Result<(), DepositsError> {
+        load_config(&env)?.admin.require_auth();
+        find_pending(&env, &channel_mod).ok_or(DepositsError::ModuleNotPending)?;
+        env.storage()
+            .instance()
+            .remove(&DepositKey::PendingChannel(channel_mod.clone()));
+        bump_instance(&env);
+
+        ChannelModuleCancelled { channel_mod }.publish(&env);
+        Ok(())
+    }
+
+    /// Authorize a proposed channel module once its timelock has passed, provided the proposal has
+    /// not expired and the module still has the code it was proposed with.
     pub fn activate_channel_module(env: Env, channel_mod: Address) -> Result<(), DepositsError> {
         load_config(&env)?.admin.require_auth();
-        let activate_at_ledger = Self::get_pending_module(env.clone(), channel_mod.clone())
-            .ok_or(DepositsError::ModuleNotPending)?;
-        if env.ledger().sequence() < activate_at_ledger {
+        let pending = find_pending(&env, &channel_mod).ok_or(DepositsError::ModuleNotPending)?;
+        let now = env.ledger().sequence();
+        if now < pending.activate_at_ledger {
             return Err(DepositsError::ModuleTimelockActive);
+        }
+        if now > pending.expires_at_ledger {
+            return Err(DepositsError::ModuleProposalExpired);
+        }
+        if module_wasm_hash(&channel_mod)? != pending.wasm_hash {
+            return Err(DepositsError::ModuleWasmMismatch);
         }
         let storage = env.storage().instance();
         storage.remove(&DepositKey::PendingChannel(channel_mod.clone()));
@@ -504,7 +729,24 @@ impl StarcastDeposits {
         Ok(())
     }
 
-    /// Module only: lock `amount` of the buyer's `available` balance for a new channel.
+    /// Stop an authorized module from locking more funds, for every buyer and for good. Its
+    /// existing locks can still be settled and released.
+    pub fn freeze_channel_module(env: Env, channel_mod: Address) -> Result<(), DepositsError> {
+        load_config(&env)?.admin.require_auth();
+        if !is_authorized(&env, &channel_mod) {
+            return Err(DepositsError::ModuleNotAuthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DepositKey::FrozenChannel(channel_mod.clone()), &true);
+        bump_instance(&env);
+
+        ChannelModuleFrozen { channel_mod }.publish(&env);
+        Ok(())
+    }
+
+    /// Module only: lock `amount` of the buyer's `available` balance for a new channel. The buyer
+    /// must have approved the module.
     pub fn lock_for_channel(
         env: Env,
         channel_mod: Address,
@@ -512,7 +754,13 @@ impl StarcastDeposits {
         channel_id: BytesN<32>,
         amount: i128,
     ) -> Result<(), DepositsError> {
-        require_module(&env, &channel_mod)?;
+        require_unfrozen_module(&env, &channel_mod)?;
+        let approval = DepositKey::BuyerApprovedModule(buyer.clone(), channel_mod.clone());
+        if !env.storage().persistent().has(&approval) {
+            return Err(DepositsError::ModuleNotApprovedByBuyer);
+        }
+        // Or it would be archived about a month after it was given, however often it is used.
+        bump_persistent(&env, &approval);
         let key = DepositKey::ChannelLock(channel_mod, channel_id);
         if env.storage().persistent().has(&key) {
             return Err(DepositsError::LockAlreadyExists);
@@ -535,7 +783,8 @@ impl StarcastDeposits {
         Ok(())
     }
 
-    /// Module only: add `delta` to an existing channel lock of the same buyer.
+    /// Module only: add `delta` to an existing channel lock of the same buyer. The approval given
+    /// for the channel is enough, so a buyer who revokes it later can still top the channel up.
     pub fn increase_channel_lock(
         env: Env,
         channel_mod: Address,
@@ -543,7 +792,7 @@ impl StarcastDeposits {
         channel_id: BytesN<32>,
         delta: i128,
     ) -> Result<(), DepositsError> {
-        require_module(&env, &channel_mod)?;
+        require_unfrozen_module(&env, &channel_mod)?;
         let key = DepositKey::ChannelLock(channel_mod, channel_id);
         let mut lock = load_lock(&env, &key)?;
         if lock.buyer != buyer {
@@ -558,7 +807,8 @@ impl StarcastDeposits {
     }
 
     /// Module only: close a lock, paying `spent - fee` to `seller` and `fee` to `treasury`.
-    /// Returns the unspent amount credited back to the buyer.
+    /// Returns the unspent amount credited back to the buyer. If the token refuses to pay the
+    /// treasury, the fee stays here for `claim_unpaid_fee` and the seller is paid all the same.
     pub fn settle_channel(
         env: Env,
         channel_mod: Address,
@@ -572,11 +822,27 @@ impl StarcastDeposits {
         if fee < 0 || fee > spent {
             return Err(DepositsError::InvalidSettlement);
         }
-        let refunded = close_lock(&env, channel_mod, channel_id, spent)?;
+        let refunded = close_lock(&env, channel_mod.clone(), channel_id.clone(), spent)?;
         let custody = env.current_contract_address();
         let token_client = token::TokenClient::new(&env, &load_config(&env)?.token);
         transfer(&token_client, &custody, &seller, sub(spent, fee)?)?;
-        transfer(&token_client, &custody, &treasury, fee)?;
+        match transfer(&token_client, &custody, &treasury, fee) {
+            Err(DepositsError::TransferRefused) => {
+                save_persistent(
+                    &env,
+                    &DepositKey::UnpaidFee(treasury.clone()),
+                    &add(unpaid_fee(&env, &treasury), fee)?,
+                );
+                TreasuryFeeDeferred {
+                    channel_mod,
+                    channel_id,
+                    treasury,
+                    amount: fee,
+                }
+                .publish(&env);
+            }
+            other => other?,
+        }
         Ok(refunded)
     }
 
@@ -588,6 +854,28 @@ impl StarcastDeposits {
     ) -> Result<i128, DepositsError> {
         require_module(&env, &channel_mod)?;
         close_lock(&env, channel_mod, channel_id, 0)
+    }
+
+    /// Anyone: pay `treasury` the fees it could not take at settlement. Returns the amount paid.
+    pub fn claim_unpaid_fee(env: Env, treasury: Address) -> Result<i128, DepositsError> {
+        let cfg = load_config(&env)?;
+        let amount = unpaid_fee(&env, &treasury);
+        if amount == 0 {
+            return Err(DepositsError::NoUnpaidFee);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DepositKey::UnpaidFee(treasury.clone()));
+        bump_instance(&env);
+        transfer(
+            &token::TokenClient::new(&env, &cfg.token),
+            &env.current_contract_address(),
+            &treasury,
+            amount,
+        )?;
+
+        UnpaidFeeClaimed { treasury, amount }.publish(&env);
+        Ok(amount)
     }
 
     pub fn get_config(env: Env) -> Result<DepositConfig, DepositsError> {
@@ -610,11 +898,18 @@ impl StarcastDeposits {
         is_authorized(&env, &channel_mod)
     }
 
-    /// Ledger at which a proposed module can be activated, if it is pending.
-    pub fn get_pending_module(env: Env, channel_mod: Address) -> Option<u32> {
-        env.storage()
-            .instance()
-            .get(&DepositKey::PendingChannel(channel_mod))
+    pub fn is_module_frozen(env: Env, channel_mod: Address) -> bool {
+        is_frozen(&env, &channel_mod)
+    }
+
+    /// The module's open proposal, if any. An expired one is still returned.
+    pub fn get_pending_module(env: Env, channel_mod: Address) -> Option<PendingModule> {
+        find_pending(&env, &channel_mod)
+    }
+
+    /// Fees held here because the token refused to pay them to `treasury`.
+    pub fn get_unpaid_fee(env: Env, treasury: Address) -> i128 {
+        unpaid_fee(&env, &treasury)
     }
 }
 

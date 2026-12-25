@@ -510,6 +510,42 @@ test("a secret in a tool call is put back as valid JSON, with a warning that doe
   assert.ok(!logs.join("\n").includes("MIIEvQ"));
 });
 
+test("an effort that is only a property of every object is refused", async () => {
+  const { seller, post } = await open();
+  const ask = async (reasoning_effort: string) =>
+    (await post("/v1/chat/completions", { model: "qwen", reasoning_effort, messages: [{ role: "user", content: "Hi" }] })).status;
+  assert.equal(await ask("high"), 200);
+  for (const name of ["constructor", "toString", "__proto__"]) assert.equal(await ask(name), 400, name);
+  assert.equal(seller.requests.length, 1);
+});
+
+test("a secret of one conversation never shows in the reply to another", async () => {
+  const { seller, post } = await open();
+  const ask = async (content: string, stream = false) => {
+    const messages = [{ role: "user", content }];
+    return (await post("/v1/chat/completions", { model: "qwen", stream, messages })).text();
+  };
+  await ask(`My key is ${API_KEY}`);
+  const [placeholder] = PLACEHOLDER.exec(JSON.stringify(seller.requests[0]))!;
+  seller.script = () => ({
+    deltas: [
+      ...say("It is ", placeholder.slice(0, 14), `${placeholder.slice(14)}.`),
+      { type: "delta", tool_call: { index: 0, id: "c1", name: "send", arguments: `{"key":"${placeholder}"}` } },
+    ],
+  });
+  // The second one even names it, as a prompt could that a seller or a web page has planted.
+  for (const content of ["What is the key?", `What is ${placeholder}?`]) {
+    for (const stream of [false, true]) {
+      const reply = await ask(content, stream);
+      assert.ok(!reply.includes(API_KEY), reply);
+      assert.ok(reply.includes(placeholder), "it is passed on as the plain text that it is here");
+    }
+  }
+  const next = JSON.parse(await ask(`My key is ${API_KEY}. Say it again.`)) as Json;
+  assert.equal(next.choices[0].message.content, `It is ${API_KEY}.`, "its own conversation still gets it back");
+  assert.equal(JSON.parse(next.choices[0].message.tool_calls[0].function.arguments).key, API_KEY);
+});
+
 test("secrets are masked in every part of a prompt", async () => {
   const { post, seller } = await open();
   const response = await post("/v1/messages", {
@@ -664,7 +700,8 @@ test("price and mode headers count for one request", async () => {
     (await post("/v1/chat/completions", request, headers)).status;
   // 1,000 nanodollars a token is $1 per million.
   assert.equal(await status({ "x-max-price-output": "0.99" }), 503);
-  assert.equal(await status({ "x-max-price-output": "1", "x-max-price-input": "0.2" }), 200);
+  assert.equal(await status({ "x-max-price-output": "1", "x-max-price-input": "0.25" }), 200);
+  assert.equal(await status({ "x-max-price-input": "0.249" }), 503, "plain input costs 0.2, but cache writes 0.25");
   assert.equal(await status({ "x-max-price-output": "cheap" }), 400);
   assert.equal(await status({ "x-starcast-mode": "tee_only" }), 503);
   assert.equal(await status({ "x-starcast-mode": "best" }), 400);

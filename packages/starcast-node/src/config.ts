@@ -65,6 +65,9 @@ export function readNodeConfig(value: unknown, secret: string): StarcastNodeOpti
     readBaseUrl(readString(v, "directory_url", 512), "directory_url", { allowLocal }),
   );
   const channelsContractId = readString(raw.channels_contract, "channels_contract");
+  const fallbackRpcUrls = optional(raw.fallback_rpc_urls, (v) =>
+    readArray(v, "fallback_rpc_urls", 8).map((url) => readString(url, "fallback_rpc_urls", 512)),
+  );
   const dataDir = optional(raw.data_dir, (v) => readString(v, "data_dir", 1_024));
 
   return {
@@ -72,6 +75,7 @@ export function readNodeConfig(value: unknown, secret: string): StarcastNodeOpti
     settlement: new SorobanSettlementAdapter({
       chain,
       rpcUrl: readString(raw.rpc_url ?? network.rpcUrl, "rpc_url", 512),
+      ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
       networkPassphrase: network.passphrase,
       channelsContractId,
       depositsContractId: readString(raw.deposits_contract, "deposits_contract"),
@@ -116,10 +120,18 @@ function readPolicy(value: unknown): Partial<SellerPolicy> {
   const maxChannels = optional(raw.max_open_channels, (v) =>
     readInteger(v, "policy.max_open_channels", 1, MAX_OPEN_CHANNELS),
   );
+  const maxOpens = optional(raw.max_waiting_opens, (v) => readInteger(v, "policy.max_waiting_opens", 1, 100));
+  const drainMs = optional(raw.cancel_drain_ms, (v) => readInteger(v, "policy.cancel_drain_ms", 0, 60_000));
+  const maxUncounted = optional(raw.max_uncounted_turns, (v) =>
+    readInteger(v, "policy.max_uncounted_turns", 1, 1_000),
+  );
   return {
     ...(minReserve === undefined ? {} : { minReserveStroops: minReserve }),
     ...(idleSec === undefined ? {} : { idleCloseMs: idleSec * 1_000 }),
     ...(maxTurns === undefined ? {} : { maxConcurrentTurns: maxTurns }),
     ...(maxChannels === undefined ? {} : { maxOpenChannels: maxChannels }),
+    ...(maxOpens === undefined ? {} : { maxWaitingOpens: maxOpens }),
+    ...(drainMs === undefined ? {} : { cancelDrainTimeoutMs: drainMs }),
+    ...(maxUncounted === undefined ? {} : { maxUncountedTurns: maxUncounted }),
   };
 }

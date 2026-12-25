@@ -4,7 +4,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { canonicalJson, sha256Hex } from "./bytes.js";
+import { bytesToHex, canonicalJson, sha256Hex } from "./bytes.js";
 import type { Ed25519Signer } from "./keys.js";
 import {
   AUTH_HEADER,
@@ -92,16 +92,14 @@ export class BuyerChannel {
 
   constructor(options: BuyerChannelOptions) {
     this.#options = options;
-    this.channelIdHex = computeChannelId(
-      options.signer.publicKeyHex,
-      options.seller.address,
-      randomBytes(CHANNEL_SALT_LEN),
-    );
+    const salt = randomBytes(CHANNEL_SALT_LEN);
+    this.channelIdHex = computeChannelId(options.signer.publicKeyHex, options.seller.address, salt);
     this.#reservedStroops = options.maxAmountStroops;
     this.#reserve = signReserveAuth(options.signer, options.domain, {
       buyer: options.buyer,
       seller: options.seller.address,
       channelIdHex: this.channelIdHex,
+      channelSaltHex: bytesToHex(salt),
       maxAmountStroops: options.maxAmountStroops,
       deadlineLedger: options.deadlineLedger,
       sessionTtlLedgers: options.sessionTtlLedgers,
@@ -142,8 +140,8 @@ export class BuyerChannel {
   }
 
   /**
-   * Runs one turn and pays for it. The generator checks the receipt before it yields it, and
-   * throws `ReceiptError` instead of paying a wrong one.
+   * Runs one turn and pays for it. `signal` covers all of it, payment included. The generator checks
+   * the receipt before it yields it, and throws `ReceiptError` instead of paying a wrong one.
    */
   async infer(
     connection: SellerConnection,
@@ -166,17 +164,18 @@ export class BuyerChannel {
       for (const receipt of readArray(err.details.receipts, "receipts", 1_000)) {
         this.acceptReceipt(readReceipt(receipt));
       }
-      await this.pay(connection);
+      await this.pay(connection, signal);
       events = await send();
     }
     this.#opened = true;
-    return this.#follow(connection, request.request_id, events);
+    return this.#follow(connection, request.request_id, events, signal);
   }
 
   async *#follow(
     connection: SellerConnection,
     requestId: string,
     events: AsyncGenerator<StreamEvent>,
+    signal?: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
     const hasher = new ResponseHasher();
     for await (const event of events) {
@@ -187,7 +186,7 @@ export class BuyerChannel {
           throw new ReceiptError("The receipt is for another request");
         }
         this.acceptReceipt(event.receipt, hasher.digestHex());
-        await this.pay(connection);
+        await this.pay(connection, signal);
       }
       yield event;
     }
@@ -264,15 +263,17 @@ export class BuyerChannel {
   }
 
   /** Sends the highest voucher. Sending it again is harmless. */
-  async pay(connection: SellerConnection): Promise<VoucherAck | null> {
+  async pay(connection: SellerConnection, signal?: AbortSignal): Promise<VoucherAck | null> {
     if (!this.#voucher) return null;
-    return connection.sendVoucher({ voucher: spendingAuthToJson(this.#options.domain, this.#voucher) });
+    const voucher = spendingAuthToJson(this.#options.domain, this.#voucher);
+    return connection.sendVoucher({ voucher }, signal);
   }
 
   async topUp(
     connection: SellerConnection,
     newReservedStroops: bigint,
     deadlineLedger: number,
+    signal?: AbortSignal,
   ): Promise<VoucherAck> {
     const topUp = signTopUpAuth(this.#options.signer, this.#options.domain, {
       channelIdHex: this.channelIdHex,
@@ -280,18 +281,22 @@ export class BuyerChannel {
       deadlineLedger,
       seller: this.#options.seller.address,
     });
-    const ack = await connection.sendVoucher({ topup: topUpAuthToJson(this.#options.domain, topUp) });
+    const ack = await connection.sendVoucher(
+      { topup: topUpAuthToJson(this.#options.domain, topUp) },
+      signal,
+    );
     this.#reservedStroops = newReservedStroops;
     return ack;
   }
 
   /** Asks the seller to settle now instead of when the channel has been idle for a while. */
-  close(connection: SellerConnection): Promise<CloseAck> {
+  close(connection: SellerConnection, signal?: AbortSignal): Promise<CloseAck> {
     const body = JSON.stringify({ channel_id: this.channelIdHex });
     const requestId = randomBytes(12).toString("hex");
     return connection.close({
       headers: { [AUTH_HEADER]: this.#authHeader("close", requestId, sha256Hex(body)) },
       body,
+      ...(signal ? { signal } : {}),
     });
   }
 

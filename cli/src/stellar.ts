@@ -179,6 +179,12 @@ const DEPOSITS_ERROR_NAMES: Record<number, string> = {
   18: "SolvencyViolation",
   19: "TransferRefused",
   20: "ExternalCallFailed",
+  21: "ModuleProposalExpired",
+  22: "ModuleWasmMismatch",
+  23: "ModuleNotWasm",
+  24: "ModuleFrozen",
+  25: "ModuleNotApprovedByBuyer",
+  26: "NoUnpaidFee",
 };
 
 const CHANNELS_ERROR_NAMES: Record<number, string> = {
@@ -204,6 +210,9 @@ const CHANNELS_ERROR_NAMES: Record<number, string> = {
   20: "ArithmeticOverflow",
   21: "ModuleNotAuthorized",
   22: "PayoutRefused",
+  23: "InvalidChannelId",
+  24: "ModuleNotApprovedByBuyer",
+  25: "ModuleFrozen",
 };
 
 export type ContractLabel =
@@ -934,13 +943,16 @@ interface ExecuteCallParams<T> {
   parser: (nativeVal: unknown) => T;
 }
 
+/** The SDK sets no limit of its own, so a server that stalls would hold a call for good. */
+const RPC_TIMEOUT_MS = 15_000;
+
 export class StellarMppClient {
   readonly config: StellarNetworkConfig;
   readonly server: rpc.Server;
 
   constructor(overrides: Partial<StellarNetworkConfig> = {}) {
     this.config = createNetworkConfig(overrides);
-    this.server = new rpc.Server(this.config.rpcUrl);
+    this.server = new rpc.Server(this.config.rpcUrl, { timeout: RPC_TIMEOUT_MS });
   }
 
   protected async simulateCall<T>(params: {

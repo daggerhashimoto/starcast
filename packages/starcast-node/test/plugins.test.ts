@@ -157,6 +157,31 @@ test("chat completions: the request is translated in full", async (t) => {
   });
 });
 
+test("every chat server is asked for its token counts, and for running counts if it has them", async (t) => {
+  const { url, seen } = await startUpstream(t, sse([{ choices: [{ delta: {}, finish_reason: "stop" }] }]));
+  const asked = async (plugin: string, extra: object = {}) => {
+    await run(createPlugin({ plugin, base_url: `${url}/v1`, allow_local: true, offerings: offered, ...extra }));
+    return (seen.at(-1)!.body as { stream_options: unknown }).stream_options;
+  };
+  const atTheEnd = { include_usage: true };
+  const running = { include_usage: true, continuous_usage_stats: true };
+  assert.deepEqual(await asked("vllm"), running);
+  assert.deepEqual(await asked("vllm", { continuous_usage: false }), atTheEnd);
+  for (const plugin of ["sglang", "ollama", "openai-compat"]) {
+    assert.deepEqual(await asked(plugin), atTheEnd, plugin);
+    assert.deepEqual(await asked(plugin, { continuous_usage: true }), running, plugin);
+  }
+});
+
+test("an offering says that it reasons only if the seller does", async () => {
+  const offers = async (extra: object) => {
+    const config = { plugin: "openai-compat", base_url: "https://models.example.com/v1" };
+    return (await createPlugin({ ...config, offerings: [{ ...offered[0]!, ...extra }] }).offerings())[0]!;
+  };
+  assert.equal("supports_reasoning" in (await offers({})), false);
+  assert.equal((await offers({ supports_reasoning: true })).supports_reasoning, true);
+});
+
 test("chat completions: text, reasoning, tool calls and usage come back, each token counted once", async (t) => {
   const call = (tool: object) => ({ choices: [{ delta: { tool_calls: [tool] } }] });
   const { url } = await startUpstream(

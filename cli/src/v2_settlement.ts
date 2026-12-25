@@ -94,7 +94,13 @@ export type SettlementErrorCode =
   | "deadline_passed"
   | "insufficient_available"
   | "invalid_amount"
+  /** The channel ID was not made from the buyer's key, the seller and the salt. */
+  | "invalid_channel_id"
   | "invalid_ttl"
+  /** The deposits contract no longer lets this channels contract lock anything. */
+  | "module_frozen"
+  /** The buyer has not allowed this channels contract to lock their deposit. */
+  | "module_not_approved"
   | "nonce_too_low"
   | "not_authorized"
   | "self_channel"
@@ -160,6 +166,17 @@ export interface SettlementAdapter {
 
   deposit(amountStroops: bigint): Promise<Settled<BuyerAccount>>;
   withdraw(amountStroops: bigint): Promise<Settled<BuyerAccount>>;
+
+  /**
+   * Lets a channels contract lock this buyer's deposit, for reserves that the buyer signed. No
+   * channel can open without it. Left out, the contract is the adapter's own.
+   */
+  approveModule(channelsContractId?: string): Promise<Settled<void>>;
+  /** Ends that. Open channels still settle. */
+  revokeModuleApproval(channelsContractId?: string): Promise<Settled<void>>;
+  isModuleApproved(channelsContractId?: string): Promise<boolean>;
+  /** Voids each signed reserve whose nonce is below `newFloor` and that no seller has opened yet. */
+  bumpNonceFloor(newFloor: bigint): Promise<Settled<BuyerAccount>>;
 
   /** Signs for a new channel with a fresh ID. Nothing is sent. */
   signReserve(request: ReserveRequest): Promise<SignedReserveAuth>;
@@ -259,14 +276,12 @@ abstract class SigningAdapter {
         `A session may last 1 to ${config.maxSessionTtlLedgers} ledgers, not ${ttl}`,
       );
     }
+    const salt = randomBytes(CHANNEL_SALT_LEN);
     return signReserveAuth(this.signer, this.domain, {
       buyer: this.address,
       seller: request.seller,
-      channelIdHex: computeChannelId(
-        this.signerPkHex,
-        request.seller,
-        randomBytes(CHANNEL_SALT_LEN),
-      ),
+      channelIdHex: computeChannelId(this.signerPkHex, request.seller, salt),
+      channelSaltHex: salt.toString("hex"),
       maxAmountStroops: request.maxAmountStroops,
       deadlineLedger: ledger + (request.deadlineLedgers ?? DEFAULT_DEADLINE_LEDGERS),
       sessionTtlLedgers: ttl,
@@ -317,7 +332,8 @@ const bytesScVal = (hex: string, length: number, label: string): xdr.ScVal =>
   nativeToScVal(Buffer.from(fromHex(hex, length, label)), { type: "bytes" });
 const signatureScVal = (hex: string): xdr.ScVal => bytesScVal(hex, 64, "signature");
 
-export function reserveScVal(auth: ReserveAuthFields): xdr.ScVal {
+/** The salt is no part of it: `open_channel` takes that as an argument of its own. */
+export function reserveScVal(auth: Omit<ReserveAuthFields, "channelSaltHex">): xdr.ScVal {
   return structScVal({
     buyer: addressScVal(auth.buyer),
     seller: addressScVal(auth.seller),
@@ -413,10 +429,14 @@ const ERROR_CODES: Partial<Record<string, SettlementErrorCode>> = {
   DeadlinePassed: "deadline_passed",
   InsufficientAvailable: "insufficient_available",
   InvalidAmount: "invalid_amount",
+  InvalidChannelId: "invalid_channel_id",
   InvalidChannelStatus: "channel_not_active",
+  InvalidNonceFloor: "nonce_too_low",
   InvalidReserveAmount: "invalid_amount",
   InvalidSessionTtl: "invalid_ttl",
   InvalidSpentAmount: "invalid_amount",
+  ModuleFrozen: "module_frozen",
+  ModuleNotApprovedByBuyer: "module_not_approved",
   ModuleNotAuthorized: "wrong_contract",
   ReserveNonceTooLow: "nonce_too_low",
   SelfChannelNotAllowed: "self_channel",
@@ -623,9 +643,46 @@ export class SorobanV2SettlementAdapter extends SigningAdapter implements Settle
     );
   }
 
+  approveModule(channelsContractId = this.#channelsId): Promise<Settled<void>> {
+    return this.#sendApproval("approve_module", channelsContractId);
+  }
+
+  revokeModuleApproval(channelsContractId = this.#channelsId): Promise<Settled<void>> {
+    return this.#sendApproval("revoke_module_approval", channelsContractId);
+  }
+
+  async #sendApproval(method: string, channelsContractId: string): Promise<Settled<void>> {
+    const { depositsContractId } = await this.getConfig();
+    const args = [addressScVal(this.address), addressScVal(channelsContractId)];
+    return this.#send("starcast-deposits", depositsContractId, method, args, () => undefined);
+  }
+
+  async isModuleApproved(channelsContractId = this.#channelsId): Promise<boolean> {
+    const { depositsContractId } = await this.getConfig();
+    return this.#read(
+      "starcast-deposits",
+      depositsContractId,
+      "is_module_approved",
+      [addressScVal(this.address), addressScVal(channelsContractId)],
+      (approved) => approved === true,
+    );
+  }
+
+  async bumpNonceFloor(newFloor: bigint): Promise<Settled<BuyerAccount>> {
+    const { depositsContractId } = await this.getConfig();
+    return this.#send(
+      "starcast-deposits",
+      depositsContractId,
+      "bump_nonce_floor",
+      [addressScVal(this.address), u64ScVal(newFloor)],
+      parseBuyer,
+    );
+  }
+
   openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>> {
     return this.#sendChannel("open_channel", [
       reserveScVal(reserve),
+      bytesScVal(reserve.channelSaltHex, CHANNEL_SALT_LEN, "channel_salt"),
       signatureScVal(reserve.signatureHex),
     ]);
   }
@@ -717,6 +774,10 @@ export class InMemoryV2Ledger {
   /** USDC paid out by address: to sellers, and to buyers who withdrew. */
   readonly payouts = new Map<string, bigint>();
   treasury = 0n;
+  /** Set by the admin of the deposits contract. Blocks new locks, and nothing else. */
+  isModuleFrozen = false;
+  /** Buyers and the channels contracts they approved, as `buyer/contract`. */
+  readonly #approvals = new Set<string>();
   readonly #buyers = new Map<string, BuyerAccount>();
   readonly #channels = new Map<string, ChannelRecord>();
   #transactions = 0;
@@ -761,6 +822,8 @@ export class InMemoryV2Ledger {
         throw new SettlementError("signing_key_mismatch", "Open channels use another signing key");
       }
       account.buyerPkHex = buyerPkHex;
+      // Reserves signed with the old key must not come back to life if the buyer returns to it.
+      account.reserveNonceFloor += 1n;
     }
     account.availableStroops += amount;
     account.totalDepositedStroops += amount;
@@ -776,6 +839,26 @@ export class InMemoryV2Ledger {
     account.availableStroops -= amount;
     account.totalWithdrawnStroops += amount;
     this.#pay(buyer, amount);
+    return this.#saveBuyer(account);
+  }
+
+  setModuleApproval(buyer: string, channelsContractId: string, approved: boolean): Settled<void> {
+    const key = `${buyer}/${channelsContractId}`;
+    if (approved) this.#approvals.add(key);
+    else this.#approvals.delete(key);
+    return { value: undefined, txHash: this.#nextTxHash() };
+  }
+
+  isModuleApproved(buyer: string, channelsContractId: string): boolean {
+    return this.#approvals.has(`${buyer}/${channelsContractId}`);
+  }
+
+  bumpNonceFloor(buyer: string, newFloor: bigint): Settled<BuyerAccount> {
+    const account = this.#requireBuyer(buyer);
+    if (newFloor <= account.reserveNonceFloor) {
+      throw new SettlementError("nonce_too_low", `The nonce floor is ${account.reserveNonceFloor} already`);
+    }
+    account.reserveNonceFloor = newFloor;
     return this.#saveBuyer(account);
   }
 
@@ -803,9 +886,16 @@ export class InMemoryV2Ledger {
     if (reserve.reserveNonce < account.reserveNonceFloor) {
       throw new SettlementError("nonce_too_low", "The buyer cancelled this reserve");
     }
+    const salt = fromHex(reserve.channelSaltHex, CHANNEL_SALT_LEN, "channel_salt");
+    if (computeChannelId(account.buyerPkHex, reserve.seller, salt) !== reserve.channelIdHex) {
+      throw new SettlementError("invalid_channel_id", "The salt does not lead to this channel ID");
+    }
     this.#requireAvailable(account, reserve.maxAmountStroops);
     if (!verifyReserveAuth(account.buyerPkHex, this.domain, reserve)) {
       throw new SettlementError("bad_signature", "The reserve signature is not valid");
+    }
+    if (!this.isModuleApproved(reserve.buyer, this.domain.channelsContractId)) {
+      throw new SettlementError("module_not_approved", "The buyer has not approved this channels contract");
     }
     this.#lock(account, reserve.maxAmountStroops);
     account.activeChannels += 1;
@@ -868,6 +958,13 @@ export class InMemoryV2Ledger {
     return this.#release(channel, spent);
   }
 
+  /** Seller only. Refunds the whole reserve of a channel on which nothing was spent. */
+  cancelChannel(caller: string, channelIdHex: string): Settled<ChannelRecord> {
+    const channel = this.#requireOpen(channelIdHex);
+    if (channel.seller !== caller) throw new SettlementError("not_authorized", "Not the seller");
+    return this.#release(channel, 0n);
+  }
+
   requestClose(caller: string, channelIdHex: string): Settled<ChannelRecord> {
     const channel = this.#requireOpen(channelIdHex);
     if (channel.buyer !== caller) {
@@ -911,6 +1008,9 @@ export class InMemoryV2Ledger {
   }
 
   #lock(account: BuyerAccount, amount: bigint): void {
+    if (this.isModuleFrozen) {
+      throw new SettlementError("module_frozen", "The channels contract may lock nothing more");
+    }
     account.availableStroops -= amount;
     account.lockedStroops += amount;
   }
@@ -993,6 +1093,22 @@ export class InMemoryV2SettlementAdapter extends SigningAdapter implements Settl
 
   async withdraw(amountStroops: bigint): Promise<Settled<BuyerAccount>> {
     return this.ledger.withdraw(this.address, amountStroops);
+  }
+
+  async approveModule(channelsContractId = this.domain.channelsContractId): Promise<Settled<void>> {
+    return this.ledger.setModuleApproval(this.address, channelsContractId, true);
+  }
+
+  async revokeModuleApproval(channelsContractId = this.domain.channelsContractId): Promise<Settled<void>> {
+    return this.ledger.setModuleApproval(this.address, channelsContractId, false);
+  }
+
+  async isModuleApproved(channelsContractId = this.domain.channelsContractId): Promise<boolean> {
+    return this.ledger.isModuleApproved(this.address, channelsContractId);
+  }
+
+  async bumpNonceFloor(newFloor: bigint): Promise<Settled<BuyerAccount>> {
+    return this.ledger.bumpNonceFloor(this.address, newFloor);
   }
 
   async openChannel(reserve: SignedReserveAuth): Promise<Settled<ChannelRecord>> {

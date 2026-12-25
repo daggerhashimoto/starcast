@@ -35,7 +35,18 @@ export const offering: OfferingSpec = {
   tee_attestation_url: null,
 };
 
-export type Behaviour = "good" | "wrong" | "bad_tools" | "down" | "overbills" | "no_usage" | "hangs";
+export type Behaviour =
+  | "good"
+  | "wrong"
+  | "bad_tools"
+  | "down"
+  | "overbills"
+  | "no_usage"
+  | "hangs"
+  /** Counts its tokens only at the end, as most servers do. */
+  | "counts_late"
+  /** The same, but the end never comes. */
+  | "hangs_uncounted";
 
 const words = (text: string) => text.split(/\s+/).length;
 
@@ -58,6 +69,8 @@ export class MockModel implements SellerPlugin {
   offered: OfferingSpec[] = [offering];
   readonly requests: CanonicalInferRequest[] = [];
   aborted = 0;
+  /** Milliseconds after each piece of text. */
+  pieceDelayMs = 0;
 
   async health(): Promise<PluginHealth> {
     return { ok: true, queue_depth: 0 };
@@ -91,17 +104,21 @@ export class MockModel implements SellerPlugin {
     }
 
     const text = this.behaviour === "wrong" ? "I am a much smaller model." : solve(prompt);
+    const countsEachPiece = !["no_usage", "counts_late", "hangs_uncounted"].includes(this.behaviour);
+    const hangs = this.behaviour === "hangs" || this.behaviour === "hangs_uncounted";
     let sent = 0;
     for (const piece of text.match(/\S+\s*/g) ?? []) {
       yield { type: "delta", text: piece };
       sent += 1;
-      if (this.behaviour !== "no_usage") yield { type: "usage", ...usage, output_tokens: sent };
-      if (this.behaviour === "hangs" && sent === 2) {
+      if (countsEachPiece) yield { type: "usage", ...usage, output_tokens: sent };
+      if (this.pieceDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.pieceDelayMs));
+      if (hangs && sent === 2) {
         await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()));
         this.aborted += 1;
         return;
       }
     }
+    if (this.behaviour === "counts_late") yield { type: "usage", ...usage, output_tokens: sent };
     if (this.behaviour === "overbills") yield { type: "usage", ...usage, output_tokens: sent + 1_500 };
     yield { type: "done", finish_reason: "stop" };
   }

@@ -321,6 +321,11 @@ export interface ReserveAuthFields {
   buyer: string;
   seller: string;
   channelIdHex: string;
+  /**
+   * What `computeChannelId` made the ID from. The signature does not cover it: the seller passes it
+   * to the contract, which refuses an ID that it does not lead to.
+   */
+  channelSaltHex: string;
   maxAmountStroops: bigint;
   /** The seller must open the channel by this ledger. */
   deadlineLedger: number;
@@ -488,6 +493,7 @@ export interface ReserveAuthJson extends DomainJson {
   buyer: string;
   seller: string;
   channel_id: string;
+  channel_salt: string;
   max_amount_stroops: string;
   deadline_ledger: number;
   session_ttl_ledgers: number;
@@ -527,10 +533,9 @@ function checkDomain(domain: WireDomain, raw: JsonRecord): void {
 
 function readAddress(value: unknown, label: string): string {
   const address = readString(value, label, 64);
-  try {
-    addressXdr(address);
-  } catch {
-    throw new ValidationError(`${label} is not a valid Stellar address`);
+  // Only accounts and contracts can pay or be paid. `Address` also takes `L...` and `B...`.
+  if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
+    throw new ValidationError(`${label} is not a Stellar account (G...) or contract (C...)`);
   }
   return address;
 }
@@ -541,6 +546,7 @@ export function reserveAuthToJson(domain: WireDomain, auth: SignedReserveAuth): 
     buyer: auth.buyer,
     seller: auth.seller,
     channel_id: auth.channelIdHex,
+    channel_salt: auth.channelSaltHex,
     max_amount_stroops: auth.maxAmountStroops.toString(),
     deadline_ledger: auth.deadlineLedger,
     session_ttl_ledgers: auth.sessionTtlLedgers,
@@ -556,6 +562,7 @@ export function reserveAuthFromJson(domain: WireDomain, value: unknown): SignedR
     buyer: readAddress(raw.buyer, "reserve.buyer"),
     seller: readAddress(raw.seller, "reserve.seller"),
     channelIdHex: readHex(raw.channel_id, "reserve.channel_id", 32),
+    channelSaltHex: readHex(raw.channel_salt, "reserve.channel_salt", CHANNEL_SALT_LEN),
     maxAmountStroops: readDecimal(raw.max_amount_stroops, "reserve.max_amount_stroops", MAX_I128),
     deadlineLedger: readInteger(raw.deadline_ledger, "reserve.deadline_ledger", 0, MAX_U32),
     sessionTtlLedgers: readInteger(raw.session_ttl_ledgers, "reserve.session_ttl_ledgers", 0, MAX_U32),
