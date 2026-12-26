@@ -114,12 +114,12 @@ describe("the demo", () => {
     await say(page, "hello");
     await button(page, "Receipts & Channels").click();
     const drawer = receipts(page);
-    for (const [reason, sentence] of [
-      ["The seller did not answer.", "The seller did not answer."],
-      ["The close was not confirmed", "The close was not confirmed."],
+    for (const [code, sentence] of [
+      ["seller_offline", "The seller did not answer."],
+      ["unknown_channel", "The seller does not know this channel."],
     ]) {
       net.trouble = (call) => call.endsWith("/close")
-        ? Response.json({ error: { code: "unknown_channel", message: reason, retryable: false } }, { status: 404 })
+        ? Response.json({ error: { code, message: "untrusted seller text.", retryable: false } }, { status: 404 })
         : undefined;
       await button(drawer, "Settle Channel").click();
       const expected = `${sentence} Request a close now, then reclaim the reserve after the waiting period.`;
