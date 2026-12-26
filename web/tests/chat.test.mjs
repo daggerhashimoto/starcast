@@ -3766,6 +3766,15 @@ test("lazy-loads KaTeX only when math is present, renders block and inline math 
   await fits(page);
 });
 
+async function assertSourceLink(link, { index, title, domain, url }) {
+  assert.equal(await link.textContent(), `[${index}] ${domain}`);
+  assert.equal(await link.getAttribute("href"), url);
+  assert.equal(await link.getAttribute("target"), "_blank");
+  assert.equal(await link.getAttribute("rel"), "noopener noreferrer nofollow");
+  assert.equal(await link.getAttribute("title"), `${title} — ${domain}`);
+  assert.equal(await link.getAttribute("aria-label"), `[${index}] ${title} (${domain})`);
+}
+
 test("model-driven web search has no composer button, shows live Searching status and safe numbered sources, discloses in Privacy, and persists across reload", async (t) => {
   // No manual Search button on paid/Tier A chats.
   const paidPage = await visit(t);
@@ -3893,21 +3902,8 @@ test("model-driven web search has no composer button, shows live Searching statu
   const sourceLinks = page.locator("ol.sc-sources a");
   assert.equal(await sourceLinks.count(), 2);
   assert.equal(await page.locator("ol.sc-sources img").count(), 0);
-  assert.equal(
-    await sourceLinks.nth(0).getAttribute("href"),
-    "https://developers.stellar.org/docs/protocol-30",
-  );
-  assert.equal(await sourceLinks.nth(0).getAttribute("target"), "_blank");
-  assert.equal(await sourceLinks.nth(0).getAttribute("rel"), "noopener noreferrer nofollow");
-  assert.match(
-    (await sourceLinks.nth(0).textContent()) ?? "",
-    /\[1\].*Stellar Protocol 30 Docs.*developers\.stellar\.org/,
-  );
-  assert.equal(await sourceLinks.nth(1).getAttribute("href"), "https://example.org/soroban-spec");
-  assert.match(
-    (await sourceLinks.nth(1).textContent()) ?? "",
-    /\[5\].*Soroban Specification.*example\.org/,
-  );
+  await assertSourceLink(sourceLinks.nth(0), server.state.webSearchSources[0]);
+  await assertSourceLink(sourceLinks.nth(1), server.state.webSearchSources[4]);
 
   // Receipt shows web search provider and source count.
   await page.locator(".sc-receipt").nth(1).click();
@@ -4010,21 +4006,131 @@ test("model-driven web search outage or quota exhaustion falls back cleanly to a
   await fits(page);
 });
 
-test("all updates together: clean Home clears Orbit with recent chats + attachment (no Search button), and grounded Reply stacks top-scroll, KaTeX math, sources, keep-chats (no Shorter/Simpler/Example)", async (t) => {
-  const openCombinedFreeRelay = () => async () => {
-    await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
-    server.state.webSearch = {
-      enabled: true,
-      provider_name: "SearXNG + Tavily",
-      privacy_url: "https://www.tavily.com/privacy",
-      max_results: 5,
-      guest_daily_searches: 5,
-      wallet_daily_searches: 20,
-    };
-    return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+async function freeSearchRelay() {
+  const path = await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
+  server.state.webSearch = {
+    enabled: true,
+    provider_name: "SearXNG + Tavily",
+    privacy_url: "https://www.tavily.com/privacy",
+    max_results: 5,
+    guest_daily_searches: 5,
+    wallet_daily_searches: 20,
   };
+  return path;
+}
 
-  const page = await visitUrl(t, openCombinedFreeRelay(), 1280, 800);
+test("five web sources share one row and scroll only inside the list on a phone", async (t) => {
+  const sources = [
+    {
+      index: 1,
+      domain: "bestgpucloud.com",
+      title: "Cheapest GPU Cloud Providers in 2026 | BestGPUCloud",
+      url: "https://bestgpucloud.com/cheapest-gpu-cloud-providers",
+    },
+    {
+      index: 2,
+      domain: "spheron.network",
+      title: "GPU Cloud Pricing Comparison 2026: H100, H200, B200 Rates | Spheron",
+      url: "https://spheron.network/blog/gpu-cloud-pricing-comparison",
+    },
+    {
+      index: 3,
+      domain: "thundercompute.com",
+      title: "Cheapest Cloud GPUs: A100 from $1.09/hr (December 2026)",
+      url: "https://thundercompute.com/blog/cheapest-cloud-gpus",
+    },
+    {
+      index: 4,
+      domain: "gpuinsights.net",
+      title: "GPU Cloud Pricing Comparison 2026: H100, A100, RTX 4090",
+      url: "https://gpuinsights.net/gpu-cloud-pricing",
+    },
+    {
+      index: 5,
+      domain: "runpod.io",
+      title: "Top 12 Cloud GPU Providers for AI and ML in 2026 - runpod.io",
+      url: "https://runpod.io/blog/top-cloud-gpu-providers",
+    },
+  ];
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ]) {
+    const page = await visitUrl(t, freeSearchRelay, width, height);
+    server.state.webSearchTrigger = true;
+    server.state.webSearchSources = sources;
+    server.state.reply = "Compare hourly rates [1, 2, 3, 4] and deployment options [5].";
+    const message = page.getByRole("textbox", { name: /^Message / });
+    await message.fill("Which cloud GPU provider should I use?");
+    await message.press("Enter");
+    await received(page);
+    await page.evaluate(() => document.fonts.ready);
+
+    const row = page.locator('section.sc-sources-wrap[aria-label="Web sources"]');
+    const list = row.locator('ol.sc-sources[aria-label="Sources"]');
+    const links = list.locator("a");
+    assert.equal(await row.locator(".sc-sources-label").textContent(), "Sources");
+    assert.equal(await links.count(), sources.length);
+    assert.equal(await list.locator("img").count(), 0);
+    for (const [i, source] of sources.entries()) await assertSourceLink(links.nth(i), source);
+
+    const bounds = await row.boundingBox();
+    const tools = await page.locator(".sc-sources-wrap + .sc-answer-tools").boundingBox();
+    assert.equal(bounds.x, tools.x);
+    assert.equal(bounds.width, tools.width);
+    assert.ok(bounds.y + bounds.height <= tools.y);
+    const boxes = await row.locator(".sc-sources-label, a").evaluateAll((items) =>
+      items.map((item) => {
+        const { left, top, bottom, height } = item.getBoundingClientRect();
+        return { left, top, bottom, height };
+      }),
+    );
+    for (const edge of ["top", "bottom", "height"]) {
+      const values = boxes.map((box) => box[edge]);
+      assert.ok(Math.max(...values) - Math.min(...values) <= 2, `${width}px ${edge}: ${values}`);
+    }
+    for (let i = 1; i < boxes.length; i++) {
+      assert.ok(boxes[i].left > boxes[i - 1].left);
+      const h = boxes[i].height;
+      assert.ok(width === 1440 ? h >= 26 && h <= 28 : h >= 36 && h <= 40);
+    }
+    const domains = list.locator(".sc-source-domain");
+    assert.equal(await domains.count(), sources.length);
+    assert.ok(
+      await domains.evaluateAll((labels) => labels.every((el) => el.scrollWidth <= el.clientWidth)),
+    );
+    await fits(page);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    const overflow = await list.evaluate((el) => el.scrollWidth - el.clientWidth);
+    if (width === 1440) {
+      assert.equal(overflow, 0);
+      assert.equal(await list.getAttribute("data-fade"), "none");
+      assert.equal(await list.evaluate((el) => getComputedStyle(el).maskImage), "none");
+      await page.setViewportSize({ width: 900, height });
+      await row.locator('ol[data-fade="right"]').waitFor();
+      await page.setViewportSize({ width, height });
+      await row.locator('ol[data-fade="none"]').waitFor();
+    } else {
+      assert.ok(overflow > 0);
+      assert.equal(await list.getAttribute("data-fade"), "right");
+      assert.notEqual(await list.evaluate((el) => getComputedStyle(el).maskImage), "none");
+      // A partially visible link should move clear of the faded edge on keyboard focus.
+      await links.nth(1).focus();
+      const viewport = await list.boundingBox();
+      const focused = await links.nth(1).boundingBox();
+      assert.ok(focused.x >= viewport.x && focused.x + focused.width <= viewport.x + viewport.width);
+      await list.evaluate((el, x) => (el.scrollLeft = x), overflow / 2);
+      await row.locator('ol[data-fade="both"]').waitFor();
+      await list.evaluate((el) => (el.scrollLeft = el.scrollWidth));
+      await row.locator('ol[data-fade="left"]').waitFor();
+      assert.ok(await list.evaluate((el) => el.scrollLeft + el.clientWidth >= el.scrollWidth - 1));
+      await fits(page);
+    }
+  }
+});
+
+test("all updates together: clean Home clears Orbit with recent chats + attachment (no Search button), and grounded Reply stacks top-scroll, KaTeX math, sources, keep-chats (no Shorter/Simpler/Example)", async (t) => {
+  const page = await visitUrl(t, freeSearchRelay, 1280, 800);
   const requests = [];
   page.on("request", (req) => requests.push(req.url()));
 

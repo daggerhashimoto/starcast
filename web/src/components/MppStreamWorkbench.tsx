@@ -155,7 +155,27 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
 }
 
 /** Compact numbered web sources rendered below a searched reply. Never fetches external images/favicons. */
-function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
+const SourcesList = memo(function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
+  const list = useRef<HTMLOListElement>(null);
+  const [fade, setFade] = useState("none");
+  function updateFade() {
+    const el = list.current;
+    if (!el) return;
+    const left = el.scrollLeft > 1;
+    const right = el.scrollWidth - el.clientWidth - el.scrollLeft > 1;
+    setFade(left ? (right ? "both" : "left") : right ? "right" : "none");
+  }
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    updateFade();
+    const observer = new ResizeObserver(updateFade);
+    observer.observe(el);
+    // A font swap can change the links' widths without resizing the list.
+    for (const item of el.children) observer.observe(item);
+    return () => observer.disconnect();
+  }, [sources]);
+
   const safe = (sources ?? []).filter(
     (item) => typeof item.url === "string" && /^https?:\/\//i.test(item.url),
   );
@@ -163,24 +183,42 @@ function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
   return (
     <section className="sc-sources-wrap" aria-label="Web sources">
       <span className="sc-sources-label">Sources</span>
-      <ol className="sc-sources" aria-label="Sources">
-        {safe.map((source) => (
-          <li key={`${source.index}-${source.url}`}>
-            <a
-              href={source.url}
-              target="_blank"
-              rel="noopener noreferrer nofollow"
-            >
-              <span className="sc-source-index">[{source.index}]</span>
-              <span className="sc-source-title">{source.title}</span>
-              <span className="sc-source-domain">{source.domain}</span>
-            </a>
-          </li>
-        ))}
+      <ol
+        className="sc-sources"
+        aria-label="Sources"
+        ref={list}
+        data-fade={fade}
+        onScroll={updateFade}
+      >
+        {safe.map((source) => {
+          const label = source.domain?.trim() || source.title;
+          const hasTitle = source.title && source.title !== label;
+          const name = hasTitle ? `${source.title} (${label})` : label;
+          return (
+            <li key={`${source.index}-${source.url}`}>
+              <a
+                href={source.url}
+                target="_blank"
+                rel="noopener noreferrer nofollow"
+                title={hasTitle ? `${source.title} — ${label}` : label}
+                aria-label={`[${source.index}] ${name}`}
+                onFocus={(event) => {
+                  const link = event.currentTarget;
+                  if (link.matches(":focus-visible")) {
+                    link.scrollIntoView({ block: "nearest", inline: "nearest" });
+                  }
+                }}
+              >
+                <span className="sc-source-index">[{source.index}]</span>{" "}
+                <span className="sc-source-domain">{label}</span>
+              </a>
+            </li>
+          );
+        })}
       </ol>
     </section>
   );
-}
+});
 
 const ENDED = {
   stopped: "Reply stopped. Its final cost is on its way.",
@@ -248,15 +286,22 @@ function Conversation({
       el.scrollTop = offset;
     }
     setShowJump(hasJump(el));
-    // Never auto-scroll while an answer streams: shrink the tail spacer as the
-    // newest reply fills the viewport, and update the jump button when it overflows.
+    // Shrink the spacer as the answer and sources arrive without auto-scrolling.
+    // Changing the observed body's height during resize delivery loops in WebKit.
+    let frame = 0;
     const observer = new ResizeObserver(() => {
-      updateTail(el, body, spacer);
-      setShowJump(hasJump(el));
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        updateTail(el, body, spacer);
+        setShowJump(hasJump(el));
+      });
     });
     observer.observe(body);
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
   }, [readingPositions, uid]);
   useLayoutEffect(() => {
     if (!chat.pendingPrompt) return;
