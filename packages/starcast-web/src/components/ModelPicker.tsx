@@ -1,8 +1,9 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 import type { DirectoryHook, DirectoryOffering, V2ChatHook } from "../hooks/index.js";
 import { isTee, scoreOf, type Telemetry } from "./fleet.js";
 import { compact, gpuName, gpuSpecs, hardware, number, percent, rate, shorten } from "./format.js";
 import { ModelOptic } from "./ModelOptic.js";
+import { Popup } from "./Popup.js";
 import { PriceRibbon } from "./PriceRibbon.js";
 import { priceScale } from "./prices.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
@@ -48,77 +49,29 @@ interface ModelPickerProps {
 
 export function ModelPicker({ chat, directory, telemetry }: ModelPickerProps) {
   const model = chat.selectedOffering;
-  const [open, setOpen] = useState(false);
-  const picker = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: Event) => {
-      if (!picker.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("focusin", outside);
-    };
-  }, [open]);
-
-  function close() {
-    setOpen(false);
-    trigger.current?.focus();
-  }
   return (
-    <div ref={picker} className="model-picker" onKeyDown={e => { if (open && e.key === "Escape") close(); }}>
-      <button type="button" className="model-toggle" ref={trigger} aria-expanded={open} aria-haspopup="dialog"
-        title="Choose model" onClick={() => setOpen(!open)}>
-        <Icon name="model" size={19} />
-        <span className="truncate">{model?.offering.service_id ?? (directory.loading ? "Checking models…" : "Choose model")}</span>
-        {model && <span className="toggle-hardware">{gpuName(model)}</span>}
-        {model && (model.isReachable ? <span className="dot live" /> : <span className="badge warning">Unreachable</span>)}
-        <Icon name="down" size={14} className="caret" />
-      </button>
-      {open && <ModelMenu chat={chat} directory={directory} telemetry={telemetry} close={close} />}
-    </div>
+    <Popup label="Choose model" className="sc-model-menu" buttonClass="model-toggle" title="Choose model" rows=".sc-pick:enabled" button={<>
+      <Icon name="model" size={17} />
+      <span className="truncate">{model?.offering.service_id ?? (directory.loading ? "Checking models…" : "Choose model")}</span>
+      {model && <span className="toggle-hardware">{gpuName(model)}</span>}
+      {model && (model.isReachable ? <span className="dot live" /> : <span className="badge warning">Unreachable</span>)}
+      <Icon name="down" size={12} className="caret" />
+    </>}>
+      {close => <ModelMenu chat={chat} directory={directory} telemetry={telemetry} close={close} />}
+    </Popup>
   );
 }
 
 function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { close: () => void }) {
   const [query, setQuery] = useState("");
   const [order, setOrder] = useState<Order>("Price");
-  const list = useRef<HTMLDivElement>(null);
   const { offerings } = directory;
   const scale = useMemo(() => priceScale(offerings.map(({ offering }) => offering.pricing_nusd.output)), [offerings]);
   const rank = ranks[order];
   const found = offerings.filter(item => matches(item, query)).sort((a, b) => rank(a, telemetry) - rank(b, telemetry));
 
-  const rows = () => [...list.current!.querySelectorAll<HTMLButtonElement>(".sc-pick:enabled")];
-  useEffect(() => {
-    // From here the arrow keys move right away. The search field would open the keyboard on a phone.
-    const choices = rows();
-    (choices.find(row => row.getAttribute("aria-pressed") === "true") ?? choices[0])?.focus({ preventScroll: true });
-  }, []);
-  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    const typing = event.target instanceof HTMLInputElement;
-    if (typing && (event.key === "Home" || event.key === "End" || event.nativeEvent.isComposing)) return;
-    const choices = rows();
-    const at = choices.indexOf(document.activeElement as HTMLButtonElement);
-    const next = {
-      ArrowDown: at === choices.length - 1 ? 0 : at + 1,
-      ArrowUp: at <= 0 ? choices.length - 1 : at - 1,
-      Home: 0,
-      End: choices.length - 1,
-      ...(typing && { Enter: 0 }),
-    }[event.key];
-    if (next === undefined || !choices[next]) return;
-    event.preventDefault();
-    if (event.key === "Enter") choices[next].click();
-    else choices[next].focus();
-  }
-
   return (
-    <div className="sc-model-menu" role="dialog" aria-label="Choose model" onKeyDown={onKeyDown}>
+    <>
       <ModelOptic />
       <div className="menu-head">
         <h2>Choose a model</h2>
@@ -137,7 +90,7 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
         </div>
       </div>
       {chat.messages.length > 0 && <p className="menu-handoff">The next seller will receive this chat’s earlier messages.</p>}
-      <div className="menu-list" ref={list}>
+      <div className="menu-list">
         {groups.map(({ label, note, icon, has }) => {
           const items = found.filter(has);
           return items.length > 0 && (
@@ -161,7 +114,7 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
       <a className="menu-compare" href="#models" onClick={close}>
         <Icon name="tune" size={16} />Compare all models<Icon name="launch" size={14} />
       </a>
-    </div>
+    </>
   );
 }
 

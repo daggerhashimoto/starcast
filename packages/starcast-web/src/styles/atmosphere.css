@@ -1,5 +1,5 @@
-/* The glass rim of an empty chat, and the points on it. Both fill the same box, so the points stay on the glass. */
-.sc-rim, .signal {
+/* The glass rim of an empty chat. */
+.sc-rim {
   position: absolute;
   z-index: -1;
   bottom: 0;
@@ -7,13 +7,11 @@
   height: 100%;
   aspect-ratio: 1672 / 941;
   pointer-events: none;
-}
-.sc-rim {
   mix-blend-mode: var(--rim-blend);
   filter: var(--rim-filter);
   opacity: var(--rim-opacity);
-  /* It ends above the starters and the message box. */
-  mask-image: linear-gradient(transparent, #000 14%, #000 calc(100% - 370px), transparent calc(100% - 216px)), linear-gradient(90deg, transparent, #000 16%);
+  /* It ends above the message box. */
+  mask-image: linear-gradient(transparent, #000 14%, #000 calc(100% - 290px), transparent calc(100% - 140px)), linear-gradient(90deg, transparent, #000 16%);
   mask-composite: intersect;
 }
 .sc-rim > * { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; }
@@ -41,52 +39,7 @@
   70% { opacity: .68; scale: 1 1; }
 }
 
-/* What the GPU in use does, as points on the rim. `--x` and `--y` are shares of the rim's box. */
-.orbit-point { position: absolute; left: var(--x); top: var(--y); translate: -50% -50%; }
-.orbit-point:nth-child(1) { --x: 96.6%; --y: 24%; }
-.orbit-point:nth-child(2) { --x: 94%; --y: 32%; }
-.orbit-point:nth-child(3) { --x: 90.3%; --y: 40%; }
-.orbit-point:nth-child(4) { --x: 85.4%; --y: 47.8%; }
-.orb {
-  position: relative;
-  display: grid;
-  place-items: center;
-  width: 52px;
-  height: 52px;
-  color: var(--orb-ink);
-  background: var(--orb);
-  border: 1px solid var(--orb-edge);
-  border-radius: 50%;
-  box-shadow: var(--orb-shadow);
-}
-.orb::before, .orb::after { position: absolute; content: ""; border-radius: 50%; }
-.orb::before { inset: 4px; border: 1px solid var(--orb-ring); border-top-color: var(--orb-ring-top); }
-.orb::after { inset: -4px; border-right: 1px solid var(--light); opacity: .5; animation: spin 14s linear infinite; }
-.signal[data-state="streaming"] .orb::after { animation-duration: 1.6s; }
-.orbit-point[data-lit="true"] .orb { --facet: var(--orb-lit-ink); color: var(--orb-lit-ink); background: var(--orb-lit); border-color: var(--orb-lit-edge); box-shadow: var(--orb-lit-shadow); }
-.orbit-label {
-  position: absolute;
-  top: 50%;
-  right: calc(100% + 16px);
-  display: grid;
-  gap: 1px;
-  translate: 0 -50%;
-  text-align: right;
-  white-space: nowrap;
-  font: 500 14px/1.3 var(--mono);
-  letter-spacing: -.02em;
-}
-.orbit-label small { color: var(--muted); font: 400 12.5px/1.3 var(--sans); letter-spacing: -.012em; }
-.signal[data-locked="false"] .orbit-point:last-child .orbit-label > span { color: var(--warning); }
-
-@media (max-width: 1240px), (max-height: 760px) {
-  .orb { width: 44px; height: 44px; }
-}
-/* Too narrow for the text to stand beside the rim: only its light stays, above the text. The rim is as wide as it is high. */
-@container conversation (max-width: 1000px) or (max-aspect-ratio: 23 / 20) {
-  .signal { display: none; }
-}
 @media (max-width: 790px) {
-  /* The arc passes under the buttons, not under the text. */
-  .sc-rim { bottom: auto; top: 48px; right: -196px; height: 470px; opacity: calc(var(--rim-opacity) * .7); mask-image: linear-gradient(transparent, #000 20%, #000 60%, transparent), linear-gradient(90deg, transparent 30%, #000 62%); }
+  /* The arc passes below the text, whether or not there are buttons under it. */
+  .sc-rim { bottom: 80px; right: -196px; height: 470px; opacity: calc(var(--rim-opacity) * .7); mask-image: linear-gradient(transparent, #000 20%, #000 60%, transparent), linear-gradient(90deg, transparent 30%, #000 62%); }
 }

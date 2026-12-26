@@ -67,6 +67,8 @@ export class EchoModel implements SellerPlugin {
   behaviour: Behaviour = "good";
   /** The last message of each request that arrived. */
   readonly prompts: string[] = [];
+  /** How long each of them asked to think, null where it did not say. */
+  readonly efforts: (string | null)[] = [];
 
   async health() {
     return { ok: true, queue_depth: 0 };
@@ -80,6 +82,7 @@ export class EchoModel implements SellerPlugin {
     const last = request.messages.at(-1)!.content[0]!;
     const prompt = last.type === "text" ? last.text : "";
     this.prompts.push(prompt);
+    this.efforts.push(request.reasoning_effort ?? null);
     if (this.behaviour === "down") throw new PluginError("The model server is out of memory", true);
     const input = prompt.split(/\s+/).length;
     if (this.behaviour === "reasons") {

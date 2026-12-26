@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ChatMessage, ChatThread } from "../lib/chat.js";
 import type { DirectoryOffering } from "../lib/directory.js";
+import type { ReasoningEffort } from "../lib/protocol.js";
 import { BuyerSession, type SettleResult } from "../lib/session.js";
 import { services } from "./services.js";
 import type { VaultHook } from "./useVault.js";
@@ -30,6 +31,8 @@ export type SendBlock =
  * - A message of the assistant grows while its `status` is `"streaming"`, with its thoughts apart in
  *   `reasoning`. It ends as `"complete"` with a `receipt`, as `"stopped"`, or as `"error"` with `error`.
  * - `selectedOffering` is the model in use. `selectModel(id)` takes a `DirectoryOffering.id`.
+ * - `effort` is how long the model is to think, null for its own setting. It belongs to the chat. Models
+ *   without `takesEffort` are not told.
  * - `e2eeActive`: the next message can be read by the seller only. Sellers with a key are always
  *   encrypted to; `requireE2ee` decides whether others may be used at all. It is on after each page load.
  * - `canSend` and `blockedBy` say whether `sendMessage` would do anything, and why not.
@@ -43,6 +46,9 @@ export interface V2ChatHook {
   messages: ChatMessage[];
   selectedOffering: DirectoryOffering | null;
   selectModel: (offeringId: string) => void;
+  effort: ReasoningEffort | null;
+  takesEffort: boolean;
+  setEffort: (effort: ReasoningEffort | null) => void;
   /** A reply is on its way, maybe to another chat than the one on show. */
   isStreaming: boolean;
   streamingChatId: string | null;
@@ -130,6 +136,7 @@ export function useV2Chat({ wallet, vault, offerings }: V2ChatOptions): V2ChatHo
   const actions = useMemo(
     () => ({
       selectModel: (offeringId: string) => chats.selectOffering(offeringId),
+      setEffort: (effort: ReasoningEffort | null) => chats.selectEffort(effort),
       stopGeneration: () => chats.stopGeneration(),
       newChat: () => chats.newChat(),
       selectChat: (id: string) => chats.selectChat(id),
@@ -144,6 +151,8 @@ export function useV2Chat({ wallet, vault, offerings }: V2ChatOptions): V2ChatHo
     activeChatId: state.activeThreadId,
     messages: activeChat?.messages ?? NO_MESSAGES,
     selectedOffering,
+    effort: activeChat ? activeChat.effort : state.newChatEffort,
+    takesEffort: selectedOffering?.offering.supports_reasoning === true,
     isStreaming,
     streamingChatId: state.streamingThreadId,
     isSettling: state.isSettling,

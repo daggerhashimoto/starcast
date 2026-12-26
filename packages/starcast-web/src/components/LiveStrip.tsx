@@ -28,7 +28,7 @@ function LiveTurn({ message }: { message: ChatMessage }) {
   );
 }
 
-/** How this chat is protected and what is going on in it, under the model's name. */
+/** How this chat is protected and what is going on in it, above its messages. */
 export function LiveStrip({ chat }: { chat: V2ChatHook }) {
   const streaming = chat.isStreaming && chat.streamingChatId === chat.activeChatId ? chat.messages.at(-1) : undefined;
   const pricing = chat.selectedOffering?.offering.pricing_nusd;

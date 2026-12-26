@@ -29,6 +29,7 @@ function twoSellers() {
   return { small, large };
 }
 
+const models = (page: Page) => page.getByRole("dialog", { name: "Choose model" });
 const palette = (page: Page) => page.getByRole("dialog", { name: "Command palette" });
 
 async function runCommand(page: Page, query: string, name: RegExp) {
@@ -48,15 +49,14 @@ const misfits = (page: Page) => page.evaluate(() => {
   const transcript = document.querySelector(".transcript")!;
   if (transcript.scrollHeight > transcript.clientHeight) found.push("the welcome scrolls");
   if (document.documentElement.scrollWidth > innerWidth) found.push("the page scrolls sideways");
-  for (const button of document.querySelectorAll(".starters button")) {
-    if (button.scrollWidth > button.clientWidth) found.push(`${button.textContent} is cut off`);
+  const texts = boxes(".hero > *, .composer");
+  for (const [i, { name, box }] of texts.entries()) {
+    if (box.left < page.left || box.right > page.right) found.push(`${name} sticks out`);
+    if (texts.slice(i + 1).some(({ box: next }) => box.bottom > next.top + 0.5)) found.push(`${name} covers what is below it`);
   }
-  const texts = boxes(".hero > *, .starters button, .composer");
-  for (const { name, box } of boxes(".orb, .orbit-label")) {
-    if (box.right > page.right || box.top < page.top) found.push(`${name} sticks out`);
-    if (texts.some(({ box: text }) => box.left < text.right && box.right > text.left && box.top < text.bottom && box.bottom > text.top)) {
-      found.push(`${name} covers text`);
-    }
+  const bar = boxes(".composer-controls button, .send");
+  for (const [i, { name, box }] of bar.entries()) {
+    if (bar.slice(i + 1).some(({ box: next }) => box.right > next.left + 0.5)) found.push(`${name} covers its neighbour`);
   }
   return found;
 });
@@ -142,29 +142,88 @@ describe("the command palette", () => {
 });
 
 describe("the chat cockpit", () => {
-  test("starters fill the composer without sending, and the draft shows what it will cost", async () => {
+  test("the draft shows what it will cost with the model that was picked", async () => {
     const { large } = twoSellers();
     const page = await openPage();
     await page.getByTitle("Choose model").click();
-    await page.getByRole("dialog", { name: "Choose model" }).getByRole("button", { name: /H100 TEE/ }).click();
+    await models(page).getByRole("button", { name: /H100 TEE/ }).click();
     await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
-    await page.getByRole("button", { name: /^Deep systems reasoning/ }).click();
-    const message = page.getByLabel("Message", { exact: true });
-    const text = await message.inputValue();
-    assert.match(text, /^A payment service/);
-    assert.ok(await message.evaluate(input => input === document.activeElement));
+    const text = "How would you compare these two plans?";
+    await page.getByLabel("Message", { exact: true }).fill(text);
     const tokens = Math.ceil(Buffer.byteLength(text) / 3);
     await page.getByText(`≈ ${tokens} tokens · ${Number(((tokens * 80) / 1_000).toPrecision(3))} µUSDC`).waitFor();
     assert.equal(large.requests.length, 0);
   });
 
+  test("the model and the effort are picked in the message box, by mouse or by keys", async () => {
+    const { small, large } = twoSellers();
+    small.offered = { ...small.offered, supports_reasoning: false };
+    const page = await openPage();
+    await startDemo(page);
+    const box = page.locator(".composer");
+    const message = page.getByLabel("Message", { exact: true });
+    const model = box.getByTitle("Choose model");
+    const search = models(page).getByRole("searchbox", { name: "Search models" });
+
+    // Enter in the search field picks a model, and never sends the message that waits below it.
+    await message.fill("one");
+    await model.click();
+    await search.fill("no such thing");
+    await search.press("Enter");
+    assert.ok(await models(page).isVisible());
+    await search.fill("l4");
+    await search.press("Enter");
+    await models(page).waitFor({ state: "detached" });
+    await model.getByText(MODEL, { exact: true }).waitFor();
+    assert.ok(await model.evaluate(element => element === document.activeElement));
+    assert.equal(await message.inputValue(), "one");
+    assert.equal(small.requests.length + large.requests.length, 0);
+    assert.ok(await box.getByTitle("This model has no effort setting").isDisabled());
+
+    await model.click();
+    await models(page).getByRole("button", { name: /H100 TEE/ }).click();
+    const levels = page.getByRole("dialog", { name: "Reasoning effort" });
+    await box.getByTitle("Reasoning effort: Auto").click();
+    assert.deepEqual(await levels.getByRole("button").locator("strong").allInnerTexts(), ["Auto", "Low", "Medium", "High", "Max"]);
+    await levels.getByRole("button", { name: /^Auto/, pressed: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await levels.waitFor({ state: "detached" });
+    await page.keyboard.press("Enter");
+    for (const key of ["ArrowDown", "ArrowDown", "ArrowDown", "Enter"]) await page.keyboard.press(key);
+    await levels.waitFor({ state: "detached" });
+    await box.getByTitle("Reasoning effort: High").getByText("High", { exact: true }).waitFor();
+
+    await say(page, "one");
+    await box.getByTitle("Reasoning effort: High").click();
+    await message.click();
+    await levels.waitFor({ state: "detached" });
+    await box.getByTitle("Reasoning effort: High").click();
+    await levels.getByRole("button", { name: /^Auto/ }).click();
+    await say(page, "two");
+    assert.deepEqual(large.model.efforts, ["high", null]);
+  });
+
   test("an empty chat fits its window, with nothing cut off or on top of its text", async () => {
     twoSellers();
     const page = await openPage();
-    await page.locator(".signal").waitFor();
-    for (const [width, height] of [[1680, 930], [1440, 790], [1280, 720], [1100, 900], [1024, 768], [390, 844]] as const) {
+    await page.getByText("2 GPUs online", { exact: true }).waitFor();
+    for (const [width, height] of [[1680, 930], [1440, 790], [1280, 720], [1100, 900], [1024, 768], [390, 844], [360, 740], [320, 568]] as const) {
       await page.setViewportSize({ width, height });
-      assert.deepEqual(await misfits(page), [], `${width} x ${height}`);
+      // In the last one the setup scrolls, as it should. The message box and its menus still have to fit.
+      assert.deepEqual((await misfits(page)).filter(found => height > 600 || /neighbour|sideways|sticks/.test(found)), [], `${width} x ${height}`);
+      for (const name of ["Choose model", "Reasoning effort"]) {
+        await page.locator(".composer").getByTitle(name).click();
+        const menu = page.getByRole("dialog", { name });
+        // The browser itself says what is on top, so a menu that the message box clips would show.
+        const missing = await menu.evaluate(element => {
+          const { left, right, top, bottom } = element.getBoundingClientRect();
+          const corners = [[left + 12, top + 12], [right - 12, top + 12], [left + 12, bottom - 12], [right - 12, bottom - 12]];
+          return corners.filter(([x, y]) => !element.contains(document.elementFromPoint(x!, y!)));
+        });
+        assert.deepEqual(missing, [], `${name} at ${width} x ${height}`);
+        await page.keyboard.press("Escape");
+        await menu.waitFor({ state: "detached" });
+      }
     }
   });
 
@@ -208,20 +267,21 @@ describe("the chat cockpit", () => {
     assert.notEqual(await walletAddress(await openVault(page)), old);
   });
 
-  test("the instrument shows a lock only for encrypted chats, and holds still on request", async () => {
+  test("the message box says whether the chat is encrypted, and the light holds still on request", async () => {
     net.addSeller({ encrypts: false });
     const page = await openPage();
-    const moving = () => page.locator(".signal").evaluate(signal =>
-      signal.getAnimations({ subtree: true }).filter(animation => animation.playState === "running").length);
+    const moving = () => page.locator(".sc-rim").evaluate(rim =>
+      rim.getAnimations({ subtree: true }).filter(animation => animation.playState === "running").length);
     await page.getByRole("switch", { name: "Require E2EE" }).click();
-    await page.locator('.signal[data-locked="false"]').getByText("none", { exact: true }).waitFor();
+    await startDemo(page);
+    await page.locator(".composer-bar").getByText("Plaintext · Messages are unencrypted", { exact: true }).waitFor();
     assert.ok(await moving() > 0);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
     assert.equal(await moving(), 0);
     net.addSeller();
     await page.reload();
-    await page.locator('.signal[data-locked="true"]').getByText("AES-256-GCM", { exact: true }).waitFor();
+    await page.locator(".composer-bar").getByText("End-to-end encrypted", { exact: true }).waitFor();
   });
 
   test("setup names its seven steps, and the vault has the faucet and copies the address", async () => {

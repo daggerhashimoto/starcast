@@ -19,6 +19,7 @@ export { type WalletHook, useWallet } from "./useWallet.js";
 export type { ChatError, ChatMessage, ChatThread, MessageStatus, TurnReceipt } from "../lib/chat.js";
 export type { DirectoryHealth, DirectoryOffering, OfferingTelemetry, RejectedManifest } from "../lib/directory.js";
 export type { AccountPoints, Leaderboard, LeaderboardEntry, PointsEpoch, PointsHealth, PointsRole } from "../lib/points.js";
+export type { ReasoningEffort } from "../lib/protocol.js";
 export type { SettleResult } from "../lib/session.js";
 export type { ReclaimResult, VaultStatus } from "../lib/soroban.js";
 export type { VaultAction } from "../lib/vault_controller.js";

@@ -44,7 +44,7 @@
 .history-rail { display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; padding: 14px 0 12px; }
 .history-rail > :nth-child(3) { margin-top: auto; }
 
-.conversation { position: relative; background: var(--bg); isolation: isolate; container: conversation / size; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.conversation { position: relative; background: var(--bg); isolation: isolate; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .chat-head { position: relative; z-index: 3; display: flex; align-items: center; gap: 12px; padding: 0 18px; min-height: 54px; }
 .chat-head .show-history { display: none; }
 .cost-button {
@@ -118,10 +118,6 @@
 .hero h1 { font-size: 50px; line-height: 1.02; }
 .hero > p { margin-top: 16px; max-width: 46ch; font-size: 16px; line-height: 1.55; }
 .hero .quickstart { margin-top: 26px; }
-
-.starters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
-.starters button { --cut: 9px; display: flex; align-items: center; justify-content: center; gap: 9px; min-height: 40px; padding: 8px 12px; color: var(--sub); font-size: 13.5px; font-weight: 500; white-space: nowrap; }
-.starters button:hover { color: var(--text); }
 
 .quickstart { display: grid; justify-items: start; gap: 12px; }
 .setup-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -230,10 +226,12 @@
 }
 .sc-glass:focus-within { animation: sc-sweep 1.15s cubic-bezier(.35, .1, .25, 1); }
 @keyframes sc-sweep { to { --sweep: 290deg; } }
-.composer { display: flex; flex-direction: column; gap: 12px; padding: 17px 14px 13px 20px; }
+.composer { container: composer / inline-size; display: flex; flex-direction: column; gap: 12px; padding: 17px 14px 13px 20px; }
 .composer textarea { width: 100%; line-height: 1.55; font-size: 16px; resize: none; max-height: min(190px, 22dvh); }
 .composer-bar, .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .composer-bar { min-height: 36px; font-size: 13px; color: var(--muted); }
+/* The status keeps its size beside the send button, and the model's name gives way. */
+.composer-controls { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; margin: 0 auto 0 -10px; }
 .composer-bar > .text-link { text-align: left; gap: 7px; min-height: 29px; font-size: 13px; }
 .composer-bar > button.text-link:not(.warning) { color: var(--positive); }
 .draft-cost { margin-left: auto; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
@@ -251,7 +249,6 @@
   box-shadow: var(--primary-shadow);
   flex: none;
 }
-.composer-bar .send:first-child { margin-left: auto; }
 .composer-bar .send:disabled { background: var(--hover); color: var(--muted); border-color: transparent; opacity: 1; box-shadow: none; }
 .composer-bar .send:hover:not(:disabled) { box-shadow: var(--primary-shadow-hover); }
 .composer-bar .send:active:not(:disabled) { transform: scale(.95); }
@@ -260,6 +257,16 @@
 .composer-notes { display: flex; flex-wrap: wrap; gap: 2px 12px; }
 .composer-foot .text-link { font-size: inherit; text-align: left; font-weight: 500; color: var(--warning); }
 
+@container composer (max-width: 700px) {
+  .toggle-hardware { display: none; }
+}
+/* No room for both: an ordinary status shrinks to its icon, and one that asks for something gets a line of its own. */
+@container composer (max-width: 600px) {
+  .composer-bar { flex-wrap: wrap; gap: 6px 10px; }
+  .composer-bar .quiet > span:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .composer-bar > :not(.composer-controls, .send, .quiet) { order: -1; flex: 1 0 100%; }
+  .composer-controls { flex: 1 1 0; }
+}
 @media (max-width: 955px) {
   .chat, .chat[data-sidebar="folded"] { grid-template-columns: minmax(0, 1fr); }
   .desktop-rail { display: none; }
@@ -285,13 +292,14 @@
   .stages li:not(.current, .blocked) span { display: none; }
   .stages li { white-space: nowrap; }
   .channel-count, .cost-label { display: none; }
-  .starters { gap: 6px; margin-bottom: 8px; }
-  .starters button { flex-direction: column; gap: 5px; padding: 9px 6px; font-size: 12.5px; line-height: 1.25; white-space: normal; text-wrap: balance; }
   .composer-area { width: calc(100% - 24px); padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .composer { gap: 8px; padding: 14px 11px 11px 16px; }
   .composer-bar .send { width: 40px; height: 40px; }
   .composer-foot { justify-content: center; margin-top: 7px; }
   .composer-notes { justify-content: center; text-align: center; }
+  .draft-cost { margin: 0; }
+  /* The estimate takes the place of the note, so that nothing moves. */
+  .composer-foot:has(.draft-cost) .composer-notes > span { display: none; }
   .dock-setup { margin-inline: 8px; }
 }
 @media (max-width: 420px) {
@@ -305,15 +313,11 @@
 }
 /* Paying by hand takes the most room, and its last button must stay in sight. */
 @media (max-height: 760px), (max-width: 790px) {
-  .hero:has(.faucet-recovery) > p, .conversation:has(.faucet-recovery) .starters { display: none; }
-}
-/* Mostly a phone with its keyboard open. */
-@media (max-height: 520px) {
-  .starters { display: none; }
+  .hero:has(.faucet-recovery) > p { display: none; }
 }
 @media (max-height: 620px) {
   .composer-area { padding-block: 5px 6px; }
   .composer { gap: 4px; padding-block: 9px 7px; }
-  .composer-foot, .live-strip { display: none; }
+  .composer-foot:not(:has(.draft-cost)), .composer-notes, .live-strip { display: none; }
   .chat-head { min-height: 44px; }
 }

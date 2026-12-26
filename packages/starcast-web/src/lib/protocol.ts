@@ -32,7 +32,8 @@ export interface CanonicalMessage {
   content: ContentBlock[];
 }
 
-export type ReasoningEffort = "low" | "medium" | "high" | "max";
+export const REASONING_EFFORTS = ["low", "medium", "high", "max"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface CanonicalInferRequest {
   /** Unique per channel. A repeated ID is refused, so a request cannot be replayed. */
