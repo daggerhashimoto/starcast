@@ -1,5 +1,5 @@
-import { ArrowUpRight, Check, Wallet, Zap } from "lucide-react";
 import type { DemoProvisionStep, WalletHook } from "../hooks/index.js";
+import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Notice, Spinner } from "./ui.js";
 
 const stages = [
@@ -15,7 +15,7 @@ const stages = [
 export function Faucet({ url }: { url?: string | null }) {
   return (
     <a href={url ?? "https://faucet.circle.com"} className="text-link faucet" target="_blank" rel="noreferrer">
-      Circle Testnet Faucet <ArrowUpRight size={13} />
+      Circle Testnet Faucet <Icon name="launch" size={13} />
     </a>
   );
 }
@@ -28,7 +28,7 @@ function Progress({ step }: { step: DemoProvisionStep }) {
   return (
     <div className="setup-progress" role="status" data-step={step}>
       <div className="between">
-        <span className="inline">{ready ? <Check size={16} /> : !manual && <Spinner />}
+        <span className="inline">{ready ? <Icon name="check" size={15} /> : !manual && <Spinner />}
           {manual ? "Add Testnet USDC to continue" : stages[index]![2]}</span>
         <span className="mono">{index + 1}/{stages.length}</span>
       </div>
@@ -79,12 +79,12 @@ export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook;
       {!pending && (
         <div className="setup-buttons">
           <button type="button" className="btn primary" onClick={start} title="Set up a demo wallet with Testnet USDC">
-            {!compact && <Zap size={16} />}{manual ? "Resume setup" : retry ? "Retry setup" :
+            {!compact && <Icon name="spark" size={17} />}{manual ? "Resume setup" : retry ? "Retry setup" :
               wallet.hasDemoWallet ? "Resume demo wallet" : "Start Private Chat in 10s"}
           </button>
           {!manual && (
             <button type="button" className="btn secondary" onClick={() => void wallet.connectFreighter()}>
-              {!compact && <Wallet size={16} />}Connect Freighter
+              {!compact && <Icon name="wallet" size={17} />}Connect Freighter
             </button>
           )}
         </div>

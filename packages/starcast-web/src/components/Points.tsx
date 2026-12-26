@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Search, Wallet } from "lucide-react";
 import type { PointsEpoch, PointsHook } from "../hooks/index.js";
 import { AccountSummary, AccountUnavailable, useAccount } from "./Account.js";
 import { duration, useNow } from "./clock.js";
 import { dateTime, number, percent, pretty, shorten } from "./format.js";
-import { Bar, CopyButton, Kite, Notice, Refresh, Spinner } from "./ui.js";
+import { Icon } from "./StarcastIcon.js";
+import { Bar, CopyButton, Kite, Notice, Refresh, Spinner, Wake } from "./ui.js";
 
 const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -124,7 +124,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
                     <option value="">{epochs[0]?.epochId ?? (loading ? "Loading…" : "No epochs")}</option>
                     {epochs.slice(1).map(e => <option value={e.epochId} key={e.epochId}>{e.epochId}</option>)}
                   </select>
-                  <ChevronDown size={14} />
+                  <Icon name="down" size={14} />
                 </label>
                 {epoch && <span className={`badge ${epoch.status === "active" ? "secure" : ""}`}>{pretty(epoch.status)}</span>}
               </div>
@@ -172,7 +172,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
           </div>
         </div>
         {board?.entries.length ? (
-          <div className="table-frame plate">
+          <div className="plate"><div className="table-frame">
             <table className="leaderboard" aria-label="Leaderboard">
               <thead><tr>
                 <th>Rank</th><th>Stellar address</th><th>Points</th><th>Channels</th>
@@ -202,10 +202,10 @@ export function Points({ visible, points, address }: { visible: boolean; points:
                 ))}
               </tbody>
             </table>
-          </div>
+          </div></div>
         ) : (
           <div className="empty-list plate" role="status">
-            {loading ? "Loading leaderboard…" : !board && refreshError ? "Leaderboard unavailable." : (
+            {loading ? <><Wake />Loading leaderboard…</> : !board && refreshError ? "Leaderboard unavailable." : (
               <><strong>No {role}s ranked yet</strong>
                 <p>Scores appear once this epoch’s first channels settle. {role === "seller" ?
                   <a className="text-link" href="#connect">Sell your GPU</a> : <a className="text-link" href="#chat">Start a chat</a>} to
@@ -217,11 +217,11 @@ export function Points({ visible, points, address }: { visible: boolean; points:
         <section className="lookup plate" aria-labelledby="lookup-title">
           <div className="between">
             <h2 id="lookup-title">Look up an account</h2>
-            {address && <button className="text-link" onClick={() => search(address)}><Wallet size={14} />My Wallet</button>}
+            {address && <button className="text-link" onClick={() => search(address)}><Icon name="wallet" size={15} />My Wallet</button>}
           </div>
           <form className="search-form" onSubmit={e => { e.preventDefault(); search(input); }}>
             <label className="input-shell">
-              <Search size={16} />
+              <Icon name="search" size={16} />
               <input ref={field} type="search" className="mono" autoComplete="off" autoCapitalize="off" spellCheck={false}
                 aria-label="Stellar address" placeholder="G… address" value={input} onChange={event => {
                   const value = event.target.value;

@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { ArrowUpRight, Check, ChevronDown, Minus, Search, X } from "lucide-react";
 import type { DirectoryHook, DirectoryOffering, PointsHook, SellerView } from "../hooks/index.js";
 import { AccountSummary, AccountUnavailable, useAccount } from "./Account.js";
 import { CodeBlock } from "./CodeBlock.js";
@@ -10,6 +9,7 @@ import {
 import { Earnings } from "./Earnings.js";
 import { dateTime, gpuName, gpuSpecs, number, percent, pretty, shorten } from "./format.js";
 import { usePreference } from "./preference.js";
+import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Encryption, Gauge, Kite, Notice, Spinner } from "./ui.js";
 
 /** Each client and the API that it speaks. */
@@ -124,7 +124,7 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
               {names.length ? names.map(name => <option key={name} value={name}>{name}</option>) :
                 <option value="">{directory.loading ? "Checking listings…" : "No live model for this client"}</option>}
             </select>
-            <ChevronDown size={14} />
+            <Icon name="down" size={14} />
           </label>
         </div>
         <div className="configurator-body">
@@ -168,7 +168,7 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
           )}
           <p className="configurator-foot">
             {nodes[0] && <span>Served by {gpuName(nodes[0])}{nodes.length > 1 && ` and ${nodes.length - 1} more`}</span>}
-            <a className="text-link" href="#models">Compare models <ArrowUpRight size={14} /></a>
+            <a className="text-link" href="#models">Compare models <Icon name="launch" size={13} /></a>
           </p>
         </div>
       </div>
@@ -214,7 +214,7 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
       <div className="plate console">
       <form className="search-form" onSubmit={event => { event.preventDefault(); check(input); }}>
         <label className="input-shell">
-          <Search size={15} />
+          <Icon name="search" size={15} />
           <input type="search" className="mono" autoCapitalize="off" spellCheck={false} autoComplete="off" value={input}
             aria-label="Stellar address or seller public key" placeholder="G… address or hex key"
             onChange={event => { setInput(event.target.value); setChecked(""); }} />
@@ -236,8 +236,7 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
           <ul className="checks" aria-label="Diagnostics">
             {checks.map(([name, passed, detail]) => (
               <li key={name} data-result={passed === null ? "pending" : passed ? "passed" : "failed"}>
-                <span className="check-mark">{passed === null ? <Minus size={13} /> : passed ? <Check size={13} strokeWidth={2.6} /> :
-                  <X size={13} strokeWidth={2.6} />}</span>
+                <span className="check-mark">{passed !== null && <Icon name={passed ? "check" : "close"} size={12} />}</span>
                 <strong>{name}<span className="sr-only">{passed === null ? ": not known yet" : passed ? ": passed" : ": failed"}</span></strong>
                 <span>{detail}</span>
               </li>

@@ -15,11 +15,12 @@
   align-items: center;
   padding-left: 20px;
   width: fit-content;
-  font-size: 19px;
-  font-weight: 640;
-  letter-spacing: -.03em;
+  font-size: 20px;
+  font-weight: 560;
+  letter-spacing: -.045em;
 }
-.brand svg { color: var(--accent); }
+.brand .sc-star { filter: drop-shadow(0 0 9px var(--light-glow)); transition: transform .5s var(--ease-out); }
+.brand:hover .sc-star { transform: rotate(90deg); }
 .network {
   padding: 1px 7px 2px;
   color: var(--warning);
@@ -35,19 +36,24 @@
   align-items: center;
   gap: 8px;
   padding: 0 13px;
-  color: var(--muted);
+  color: var(--sub);
+  --facet: var(--muted);
   font-size: 14px;
-  font-weight: 540;
+  font-weight: 480;
+  letter-spacing: -.018em;
   white-space: nowrap;
 }
-.topbar nav a:hover, .topbar nav [aria-current] { color: var(--text); }
+.topbar nav .sc-icon { opacity: .72; transition: opacity var(--ease); }
+.topbar nav a:is(:hover, [aria-current]) { color: var(--text); --facet: var(--accent); }
+.topbar nav a:is(:hover, [aria-current]) .sc-icon { opacity: 1; }
 .topbar nav [aria-current]::after {
   position: absolute;
   content: "";
-  height: 2px;
-  background: var(--accent);
+  height: 3px;
+  background: var(--ribbon-lit);
+  box-shadow: 0 0 14px var(--light-glow);
   inset: auto 13px -1px;
-  transform: skewX(-17deg);
+  transform: skewX(-40deg);
 }
 .top-actions { display: flex; align-items: center; gap: 8px; }
 .pulse {
@@ -57,8 +63,8 @@
   padding: 7px 12px;
   color: var(--sub);
   font-size: 13px;
-  font-weight: 520;
-  border-radius: 8px;
+  font-weight: 480;
+  border-radius: 7px;
   white-space: nowrap;
 }
 .pulse:hover { color: var(--text); background: var(--raised); }
@@ -70,7 +76,7 @@
   width: 1px;
   content: "";
   background: var(--stroke);
-  transform: skewX(-17deg);
+  transform: skewX(-25deg);
 }
 .palette-trigger {
   display: flex;
@@ -80,7 +86,7 @@
   padding: 5px 7px 5px 10px;
   color: var(--muted);
   border: 1px solid var(--stroke);
-  border-radius: 8px;
+  border-radius: 7px;
 }
 .palette-trigger:hover { color: var(--text); background: var(--raised); border-color: var(--field); }
 kbd {
@@ -94,9 +100,9 @@ kbd {
   border-bottom-width: 2px;
   border-radius: 5px;
 }
-.topbar .wallet-btn { min-height: 34px; padding: 6px 12px; max-width: 210px; font-size: 13px; }
-.wallet-btn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.wallet-btn .dot { overflow: visible; }
+.topbar .sc-wallet { min-height: 36px; padding: 6px 13px; max-width: 210px; font-size: 13px; }
+.sc-wallet span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-wallet .dot { overflow: visible; }
 
 .palette {
   width: min(660px, calc(100% - 28px));
@@ -106,10 +112,10 @@ kbd {
   padding: 0;
   overflow: hidden;
   color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--stroke);
-  border-radius: 14px;
-  box-shadow: inset 0 1px 0 var(--sheen), var(--float);
+  background: var(--menu);
+  border: 1px solid var(--menu-edge);
+  border-radius: 12px;
+  box-shadow: var(--float);
 }
 .palette[open] { animation: rise .2s var(--ease-out); }
 .palette::backdrop { background: var(--over); animation: reveal .16s ease-out; }
@@ -124,8 +130,9 @@ kbd {
 }
 .palette-search input { min-height: 58px; font-size: 16.5px; }
 .palette-list { max-height: min(430px, 56vh); padding: 6px 8px 8px; overflow: auto; overscroll-behavior: contain; }
-.palette-group { padding: 11px 10px 5px; color: var(--muted); font-size: 12px; font-weight: 550; }
+.palette-group { padding: 11px 10px 5px; color: var(--muted); font-size: 12px; font-weight: 520; }
 .palette-option {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -133,13 +140,22 @@ kbd {
   padding: 7px 11px;
   color: var(--sub);
   font-size: 14px;
-  border-radius: 8px;
+  border-radius: 7px;
   cursor: pointer;
 }
 .palette-option > svg { flex: none; color: var(--muted); }
-.palette-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 530; }
-.palette-option[aria-selected="true"] { color: var(--text); background: var(--hover); box-shadow: inset 0 1px 0 var(--sheen); }
-.palette-option[aria-selected="true"] > svg { color: var(--positive); }
+.palette-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 480; }
+.palette-option[aria-selected="true"] { color: var(--text); background: linear-gradient(90deg, var(--choice), var(--choice-end) 70%); }
+.palette-option[aria-selected="true"] > svg { color: var(--text); }
+.palette-option[aria-selected="true"]::before {
+  position: absolute;
+  inset: 11px auto 11px 1px;
+  width: 3px;
+  content: "";
+  background: var(--accent);
+  box-shadow: 0 0 12px var(--light-glow);
+  transform: skewY(-25deg);
+}
 .palette-detail { display: flex; flex: none; align-items: center; gap: 12px; margin-left: auto; color: var(--muted); font-size: 12.5px; }
 .palette-detail .mono { font-size: 12px; }
 .palette-empty { padding: 4px 20px 26px; text-align: center; color: var(--muted); }
@@ -150,7 +166,6 @@ kbd {
   padding: 6px 16px 6px 18px;
   color: var(--muted);
   font-size: 12.5px;
-  background: var(--well);
   border-top: 1px solid var(--hairline);
 }
 .palette-foot > span:not(:empty) { color: var(--sub); }
@@ -158,6 +173,9 @@ kbd {
 .palette-keys kbd { margin-right: 3px; }
 .palette-keys kbd:last-child { margin-left: 8px; }
 
+@media (max-width: 1140px) {
+  .topbar nav .sc-icon { display: none; }
+}
 @media (max-width: 1240px) {
   .pulse-cover { display: none; }
   .topbar nav a { padding-inline: 10px; }
@@ -170,11 +188,11 @@ kbd {
 }
 @media (max-width: 790px) {
   .topbar { grid-template-columns: auto minmax(0, 1fr); height: auto; padding-right: 0; }
-  .brand { font-size: 18px; gap: 8px; padding: 0 0 0 14px; }
+  .brand { font-size: 18.5px; gap: 8px; padding: 0 0 0 14px; }
   .top-actions { justify-content: end; gap: 4px; height: 54px; padding-right: 12px; }
-  .topbar .wallet-btn { min-height: 38px; min-width: 0; max-width: 150px; padding-inline: 10px; gap: 6px; }
-  .wallet-btn .mono { font-size: 12px; }
-  .wallet-btn .mono + svg { display: none; }
+  .topbar .sc-wallet { min-height: 38px; min-width: 0; max-width: 150px; padding-inline: 10px; gap: 6px; }
+  .sc-wallet .mono { font-size: 12px; }
+  .sc-wallet .mono + svg { display: none; }
   .palette-trigger { min-height: 38px; min-width: 38px; justify-content: center; padding: 5px; background: none; border-color: transparent; }
   .palette-trigger kbd { display: none; }
   .topbar nav { grid-row: 2; grid-column: 1 / -1; height: 42px; padding-inline: 4px; justify-content: space-between; gap: 0; }
@@ -190,5 +208,5 @@ kbd {
 @media (max-width: 374px) {
   .network { display: none; }
   .topbar nav a { padding-inline: 7px; font-size: 13px; }
-  .topbar .wallet-btn { max-width: 118px; font-size: 12px; }
+  .topbar .sc-wallet { max-width: 118px; font-size: 12px; }
 }

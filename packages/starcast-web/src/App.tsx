@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { LockKeyhole, Moon, Search, Sun, Wallet } from "lucide-react";
 import { useDirectory, usePoints, useV2Chat, useVault, useWallet } from "./hooks/index.js";
 import { Chat } from "./components/Chat.js";
 import { CommandPalette, shortcutKeys } from "./components/CommandPalette.js";
@@ -8,15 +7,15 @@ import { Models } from "./components/Models.js";
 import { Points } from "./components/Points.js";
 import { Receipts } from "./components/Receipts.js";
 import { Vault } from "./components/Vault.js";
-import { Mark } from "./components/ui.js";
+import { Icon, Star } from "./components/StarcastIcon.js";
 import { fleetStats } from "./components/fleet.js";
 import { amount, plural } from "./components/format.js";
 
 const views = [
-  { id: "chat", label: "Chat" },
-  { id: "models", label: "Models" },
-  { id: "points", label: "Points" },
-  { id: "connect", label: "Connect & Sell" },
+  { id: "chat", label: "Chat", icon: "stream" },
+  { id: "models", label: "Models", icon: "model" },
+  { id: "points", label: "Points", icon: "benchmarks" },
+  { id: "connect", label: "Connect & Sell", icon: "orbit" },
 ] as const;
 
 function currentView() {
@@ -85,12 +84,12 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
     <div className="app">
       <header className="topbar">
         <a className="brand" href="#chat" aria-label="Starcast home">
-          <Mark size={25} /><span>Starcast</span><span className="network">TESTNET</span>
+          <Star size={25} /><span>Starcast</span><span className="network">TESTNET</span>
         </a>
         <nav aria-label="Main">
-          {views.map(({ id, label }) => (
+          {views.map(({ id, label, icon }) => (
             <a href={`#${id}`} key={id} aria-current={view.id === id ? "page" : undefined}>
-              {label}
+              <Icon name={icon} size={16} />{label}
               {id === "chat" && chat.isStreaming && <span className="dot live" role="img" aria-label="Streaming" />}
             </a>
           ))}
@@ -105,25 +104,26 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
           </a>
           <button className="palette-trigger" type="button" aria-label="Open command palette" aria-haspopup="dialog"
             aria-keyshortcuts="Meta+K Control+K" onClick={() => setDrawer("palette")}>
-            <Search size={15} /><kbd>{shortcutKeys}</kbd>
+            <Icon name="search" size={15} /><kbd>{shortcutKeys}</kbd>
           </button>
           <button className="icon-btn" type="button" aria-label={themeLabel} title={themeLabel} onClick={toggleTheme}>
-            {light ? <Moon size={17} /> : <Sun size={18} />}
+            <Icon name={light ? "night" : "day"} size={17} />
           </button>
-          <button className="btn secondary wallet-btn" type="button" onClick={openVault} aria-haspopup="dialog"
+          <button className="btn secondary sc-wallet" type="button" onClick={openVault} aria-haspopup="dialog"
             title="Vault & Wallet">
-            {wallet.active && vault.activeChannels > 0 ? <span className="dot" /> : <Wallet size={15} />}
+            {wallet.active && vault.activeChannels > 0 ? <span className="dot" /> : <Icon name="wallet" size={16} />}
             {wallet.isConnecting ? "Connecting…" : wallet.active ? (
               <><span className="mono">{amount(vault.availableUsdc)} USDC</span>
-                {chat.e2eeActive && <LockKeyhole size={13} className="positive" aria-label="E2EE" />}</>
+                {chat.e2eeActive && <Icon name="guard" size={14} className="positive" label="E2EE" />}</>
             ) : "Connect"}
           </button>
         </div>
       </header>
       <main className="view">
-        <Chat visible={view.id === "chat"} chat={chat} wallet={wallet} vault={vault}
+        <Chat visible={view.id === "chat"} covered={drawer !== null} chat={chat} wallet={wallet} vault={vault}
           directory={directory} telemetry={telemetry} openVault={openVault} openReceipts={openReceipts} />
-        {view.id === "models" && <Models directory={directory} telemetry={telemetry} startChat={startChat} />}
+        {view.id === "models" && <Models directory={directory} telemetry={telemetry}
+          balance={wallet.active ? vault.availableUsdc : null} selected={chat.selectedOffering?.id} startChat={startChat} />}
         <Points visible={view.id === "points"} points={points} address={wallet.address} />
         {view.id === "connect" && <Connect directory={directory} points={points} selected={chat.selectedOffering} />}
       </main>

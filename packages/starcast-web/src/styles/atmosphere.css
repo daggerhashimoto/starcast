@@ -1,0 +1,93 @@
+/* The glass rim of an empty chat, and the points on it. Both fill the same box, so the points stay on the glass. */
+.sc-rim, .signal {
+  position: absolute;
+  z-index: -1;
+  bottom: 0;
+  right: -10px;
+  height: 100%;
+  aspect-ratio: 1672 / 941;
+  pointer-events: none;
+}
+.sc-rim {
+  mix-blend-mode: var(--rim-blend);
+  filter: var(--rim-filter);
+  opacity: var(--rim-opacity);
+  mask-image: linear-gradient(transparent, #000 14%), linear-gradient(90deg, transparent, #000 16%);
+  mask-composite: intersect;
+}
+.sc-rim > * { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; }
+.sc-grain { opacity: .55; mask-image: linear-gradient(90deg, transparent 16%, #000 65%); }
+.sc-stardust { opacity: .96; }
+.sc-rim .sc-glint {
+  inset: 54.5% auto auto 82.3%;
+  width: 28%;
+  height: 1px;
+  translate: -50% -50%;
+  background: linear-gradient(90deg, transparent, #afffe299 42%, white 50%, #68ffc66b 56%, transparent 88%);
+  animation: sc-glint 6s ease-in-out infinite;
+}
+.sc-glint::before {
+  position: absolute;
+  inset: -16px 10%;
+  content: "";
+  background: radial-gradient(ellipse, #e7fffaa1 1%, #c0ffed28 9%, transparent 63%);
+}
+.sc-rim[data-paused="true"] .sc-glint { animation-play-state: paused; }
+@keyframes sc-glint {
+  0%, 100% { opacity: .24; scale: .72 1; }
+  38% { opacity: .46; scale: .9 1; }
+  50% { opacity: 1; scale: 1.08 1; }
+  70% { opacity: .68; scale: 1 1; }
+}
+
+/* What the GPU in use does, as points on the rim. `--x` and `--y` are shares of the rim's box. */
+.orbit-point { position: absolute; left: var(--x); top: var(--y); translate: -50% -50%; }
+.orbit-point:nth-child(1) { --x: 98.1%; --y: 19%; }
+.orbit-point:nth-child(2) { --x: 95.4%; --y: 28.6%; }
+.orbit-point:nth-child(3) { --x: 91.2%; --y: 38.2%; }
+.orbit-point:nth-child(4) { --x: 85.6%; --y: 47.4%; }
+.orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  color: var(--orb-ink);
+  background: var(--orb);
+  border: 1px solid var(--orb-edge);
+  border-radius: 50%;
+  box-shadow: var(--orb-shadow);
+}
+.orb::before, .orb::after { position: absolute; content: ""; border-radius: 50%; }
+.orb::before { inset: 4px; border: 1px solid var(--orb-ring); border-top-color: var(--orb-ring-top); }
+.orb::after { inset: -4px; border-right: 1px solid var(--light); opacity: .5; animation: spin 14s linear infinite; }
+.signal[data-state="streaming"] .orb::after { animation-duration: 1.6s; }
+.orbit-point[data-lit="true"] .orb { --facet: var(--orb-lit-ink); color: var(--orb-lit-ink); background: var(--orb-lit); border-color: var(--orb-lit-edge); box-shadow: var(--orb-lit-shadow); }
+.orbit-label {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 16px);
+  display: grid;
+  gap: 1px;
+  translate: 0 -50%;
+  text-align: right;
+  white-space: nowrap;
+  font: 500 14px/1.3 var(--mono);
+  letter-spacing: -.02em;
+}
+.orbit-label small { color: var(--muted); font: 400 12.5px/1.3 var(--sans); letter-spacing: -.012em; }
+.signal[data-locked="false"] .orbit-point:last-child .orbit-label > span { color: var(--warning); }
+
+@media (max-width: 1240px), (max-height: 760px) {
+  .orb { width: 44px; height: 44px; }
+}
+/* Too narrow for the text to stand beside the rim: only its light stays, above the text. */
+@media (max-width: 1100px) {
+  .signal { display: none; }
+  /* The arc ends behind the message box, clear of the line under it. */
+  .sc-rim { mask-image: linear-gradient(transparent, #000 14%, #000 80%, transparent 92%), linear-gradient(90deg, transparent, #000 16%); }
+}
+@media (max-width: 790px) {
+  /* The arc passes under the buttons and cards, not under the text. */
+  .sc-rim { bottom: auto; top: 48px; right: -196px; height: 470px; opacity: calc(var(--rim-opacity) * .7); mask-image: linear-gradient(transparent, #000 20%, #000 60%, transparent), linear-gradient(90deg, transparent 30%, #000 62%); }
+}

@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { Check, LockKeyhole, LockKeyholeOpen, PanelLeftClose, PanelLeftOpen, Plus, Search, Trash2, Vault, X } from "lucide-react";
 import type { ChatThread, V2ChatHook, VaultHook } from "../hooks/index.js";
 import { amount, plural } from "./format.js";
 import { billedMessages } from "./Receipts.js";
-import { Mark, Toggle } from "./ui.js";
+import { Icon, Star } from "./StarcastIcon.js";
+import { Money, Toggle } from "./ui.js";
 
 interface HistoryProps {
   chat: V2ChatHook;
@@ -28,23 +28,22 @@ function summary(thread: ChatThread) {
 export function History({ chat, vault, openVault, newChat, onSelect, collapse }: HistoryProps) {
   const [deleting, setDeleting] = useState<string>();
   const [query, setQuery] = useState("");
-  const Privacy = chat.requireE2ee ? LockKeyhole : LockKeyholeOpen;
   const term = query.trim().toLowerCase();
   const threads = chat.chats.filter(thread => !term || thread.title.toLowerCase().includes(term) ||
     thread.messages.some(message => message.text.toLowerCase().includes(term)));
   return (
     <div className="history">
       <div className="history-top">
-        <button type="button" className="btn new-chat" onClick={newChat}><Plus size={16} />New chat</button>
+        <button type="button" className="btn new-chat" onClick={newChat}><Icon name="compose" size={17} />New chat</button>
         {collapse && (
           <button type="button" className="icon-btn" aria-label="Collapse sidebar" title="Collapse sidebar" onClick={collapse}>
-            <PanelLeftClose size={17} />
+            <Icon name="sidebar" size={17} />
           </button>
         )}
       </div>
       {chat.chats.length > 0 && (
         <label className="input-shell thread-search">
-          <Search size={14} />
+          <Icon name="search" size={14} />
           <input type="search" aria-label="Search chats" placeholder="Search chats" value={query}
             onChange={event => setQuery(event.target.value)} />
         </label>
@@ -52,7 +51,7 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
       <div className="threads">
         {chat.chats.length === 0 ? (
           <div className="no-threads">
-            <Mark size={22} />
+            <Star size={26} />
             <p>Your conversations will appear here.</p>
             <p>Each one shows its model, turns and what it cost.</p>
           </div>
@@ -66,9 +65,9 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
                     <div className="delete-chat">
                       <span className="truncate" title={thread.title}>Delete this chat?</span>
                       <button type="button" className="icon-btn" aria-label="Cancel deletion"
-                        onClick={() => setDeleting(undefined)}><X size={15} /></button>
+                        onClick={() => setDeleting(undefined)}><Icon name="close" size={14} /></button>
                       <button type="button" className="icon-btn danger" aria-label="Confirm chat deletion"
-                        onClick={() => { chat.deleteChat(thread.id); setDeleting(undefined); }}><Check size={16} /></button>
+                        onClick={() => { chat.deleteChat(thread.id); setDeleting(undefined); }}><Icon name="check" size={15} /></button>
                     </div>
                   ) : (
                     <>
@@ -80,11 +79,11 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
                         <span className="thread-model truncate">{model}</span>
                         <span className="thread-stats mono">
                           <span>{plural(turns, "turn")}</span>
-                          {spent > 0 && <span title={`${amount(spent)} USDC`}>{spent.toFixed(spent < 0.01 ? 6 : 4)} USDC</span>}
+                          {spent > 0 && <span title={`${amount(spent)} USDC`}><Money value={spent.toFixed(spent < 0.01 ? 6 : 4)} /> USDC</span>}
                         </span>
                       </button>
                       <button type="button" className="icon-btn delete-thread" aria-label={`Delete ${thread.title}`}
-                        onClick={() => setDeleting(thread.id)}><Trash2 size={14} /></button>
+                        onClick={() => setDeleting(thread.id)}><Icon name="remove" size={14} /></button>
                     </>
                   )}
                 </li>
@@ -95,7 +94,7 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
       </div>
       <div className="history-foot">
         <div className="privacy-switch">
-          <Privacy size={16} className={chat.e2eeActive ? "positive" : ""} />
+          <Icon name={chat.requireE2ee ? "guard" : "exposed"} size={17} className={chat.e2eeActive ? "positive" : ""} />
           <span>
             <strong>Require E2EE</strong>
             <small>{!chat.selectedOffering ? "No model selected" : !chat.selectedOffering.isReachable ? "Seller unreachable" :
@@ -104,7 +103,7 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
           <Toggle checked={chat.requireE2ee} label="Require E2EE" onChange={chat.setRequireE2ee} />
         </div>
         <button type="button" className="vault-shortcut" onClick={openVault} aria-haspopup="dialog">
-          <Vault size={16} />Vault
+          <Icon name="wallet" size={17} />Vault
           {vault.availableUsdc !== null && <span className="mono">{amount(vault.availableUsdc)} USDC</span>}
         </button>
       </div>
@@ -116,18 +115,17 @@ export function History({ chat, vault, openVault, newChat, onSelect, collapse }:
 export function HistoryRail({ chat, newChat, openVault, expand }: {
   chat: V2ChatHook; newChat: () => void; openVault: () => void; expand: () => void;
 }) {
-  const Privacy = chat.requireE2ee ? LockKeyhole : LockKeyholeOpen;
   return (
     <div className="history-rail">
       <button type="button" className="icon-btn" aria-label="Expand sidebar" title="Expand sidebar" onClick={expand}>
-        <PanelLeftOpen size={17} />
+        <Icon name="sidebar" size={17} />
       </button>
-      <button type="button" className="icon-btn" aria-label="New chat" title="New chat" onClick={newChat}><Plus size={18} /></button>
+      <button type="button" className="icon-btn" aria-label="New chat" title="New chat" onClick={newChat}><Icon name="compose" size={17} /></button>
       <button type="button" className={`icon-btn ${chat.e2eeActive ? "positive" : ""}`} role="switch" aria-label="Require E2EE"
         aria-checked={chat.requireE2ee} title={`Require E2EE: ${chat.requireE2ee ? "on" : "off"}`}
-        onClick={() => chat.setRequireE2ee(!chat.requireE2ee)}><Privacy size={16} /></button>
+        onClick={() => chat.setRequireE2ee(!chat.requireE2ee)}><Icon name={chat.requireE2ee ? "guard" : "exposed"} size={17} /></button>
       <button type="button" className="icon-btn" aria-label="Vault" title="Vault" aria-haspopup="dialog" onClick={openVault}>
-        <Vault size={17} />
+        <Icon name="wallet" size={17} />
       </button>
     </div>
   );
