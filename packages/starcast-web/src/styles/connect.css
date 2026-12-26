@@ -49,6 +49,7 @@
 .command > span { color: var(--positive); }
 .command code { min-width: 0; overflow-x: auto; white-space: nowrap; user-select: all; }
 .command .copy-btn { align-self: center; }
+.command + p, .seller-setup > p + p { margin-top: 12px; }
 .tool-tabs {
   display: flex;
   flex-wrap: wrap;

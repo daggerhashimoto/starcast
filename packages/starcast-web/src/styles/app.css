@@ -273,6 +273,9 @@ input { flex: 1; width: 100%; padding-block: 9px; }
 .topbar .wallet-btn { min-height: 35px; padding: 7px 13px; background: var(--raised); border-radius: 9px; max-width: 200px; }
 .wallet-btn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .view { min-width: 0; min-height: 0; height: 100%; }
+.recovery { min-height: 100%; display: grid; place-items: center; padding: 20px; }
+.recovery section { width: min(100%, 460px); display: grid; justify-items: start; gap: 16px; }
+.recovery h1 { font-size: 26px; }
 
 @media (max-width: 1180px) {
   :root { --rail-size: 227px; --page-pad: 32px; }

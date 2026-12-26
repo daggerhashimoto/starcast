@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense } from "react";
+import { ErrorBoundary } from "./ErrorBoundary.js";
 import { CopyButton } from "./ui.js";
 
 const Highlight = lazy(async () => {
@@ -16,6 +17,7 @@ const Highlight = lazy(async () => {
 export const CodeBlock = memo(function CodeBlock({ language, value, label }: {
   language: string; value: string; label?: string;
 }) {
+  const plain = <code>{value}</code>;
   return (
     <div className="code-block">
       <div className="code-head">
@@ -24,10 +26,12 @@ export const CodeBlock = memo(function CodeBlock({ language, value, label }: {
       </div>
       <pre tabIndex={0}>
         {language && value.length < 50_000 ? (
-          <Suspense fallback={<code>{value}</code>}>
-            <Highlight language={language} value={value} />
-          </Suspense>
-        ) : <code>{value}</code>}
+          <ErrorBoundary key={language} fallback={plain}>
+            <Suspense fallback={plain}>
+              <Highlight language={language} value={value} />
+            </Suspense>
+          </ErrorBoundary>
+        ) : plain}
       </pre>
     </div>
   );

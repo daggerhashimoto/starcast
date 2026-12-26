@@ -128,7 +128,7 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
                             <p>Close requested. Reclaim again at ledger {number(recovery.unlockLedger)} or later
                               (about {plural(Math.ceil(recovery.secondsLeft / 60), "minute")} from the last check).</p>
                           ) : (
-                            <p>{result.reason}. Request a close now and reclaim the reserve after the waiting period.</p>
+                            <p>{result.reason.replace(/\.$/, "")}. Request a close now, then reclaim the reserve after the waiting period.</p>
                           )}
                           <button className="btn secondary" disabled={busy} onClick={() => void reclaim(result.channelId)}>
                             {reclaiming === result.channelId && <Spinner />}Reclaim Channel

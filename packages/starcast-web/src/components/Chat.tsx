@@ -209,11 +209,14 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
         </div>
       </form>
       <div className="composer-foot">
-        {wallet.mode === "freighter" ? (
-          <button type="button" className="text-link" onClick={() => openReceipts()}>
-            Settle Freighter channels before disconnecting or reloading.
-          </button>
-        ) : <span>Chat history stays in this browser.</span>}
+        <div className="composer-notes">
+          <span>Messages stay locally in this browser (stored unencrypted).</span>
+          {wallet.mode === "freighter" && (
+            <button type="button" className="text-link" onClick={() => openReceipts()}>
+              Settle Freighter channels before disconnecting or reloading.
+            </button>
+          )}
+        </div>
         <span><kbd>Enter</kbd> to send <kbd>Shift + Enter</kbd> for a new line</span>
       </div>
     </>
