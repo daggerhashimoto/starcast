@@ -264,8 +264,9 @@
 @container composer (max-width: 600px) {
   .composer-bar { flex-wrap: wrap; gap: 6px 10px; }
   .composer-bar .quiet > span:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .composer-bar > :not(.composer-controls, .send, .quiet) { order: -1; flex: 1 0 100%; }
-  .composer-controls { flex: 1 1 0; }
+  .composer-bar > :not(.composer-controls, .send, .quiet) { order: -1; flex: 1 0 100%; justify-content: flex-start; }
+  /* Wide enough that it never fits on the line of the status. */
+  .composer-controls { flex: 1 1 60%; }
 }
 @media (max-width: 955px) {
   .chat, .chat[data-sidebar="folded"] { grid-template-columns: minmax(0, 1fr); }

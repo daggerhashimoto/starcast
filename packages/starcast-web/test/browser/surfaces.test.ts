@@ -274,7 +274,28 @@ describe("the chat cockpit", () => {
       rim.getAnimations({ subtree: true }).filter(animation => animation.playState === "running").length);
     await page.getByRole("switch", { name: "Require E2EE" }).click();
     await startDemo(page);
-    await page.locator(".composer-bar").getByText("Plaintext · Messages are unencrypted", { exact: true }).waitFor();
+    const status = (text: string) => page.locator(".composer-bar").getByText(text, { exact: true });
+    await status("Plaintext · Messages are unencrypted").waitFor();
+    // On a phone such a status takes a line of its own, and leaves the other to the pickers.
+    const fits = async () => {
+      for (const width of [390, 320]) {
+        await page.setViewportSize({ width, height: 740 });
+        assert.deepEqual(await misfits(page), [], String(width));
+        for (const name of ["Choose model", "Reasoning effort: Auto"]) {
+          const button = page.locator(".composer").getByTitle(name);
+          assert.ok((await button.boundingBox())!.width > 60, `${name} at ${width}`);
+          await button.click();
+          await page.keyboard.press("Escape");
+        }
+      }
+    };
+    await fits();
+    await runCommand(page, "require", /Toggle Require E2EE/);
+    await status("E2EE unavailable · Choose an encrypted model").waitFor();
+    await fits();
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await runCommand(page, "require", /Toggle Require E2EE/);
+    await status("Plaintext · Messages are unencrypted").waitFor();
     assert.ok(await moving() > 0);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
