@@ -6,8 +6,9 @@
   measure.py cpu <pid> <seconds>            CPU time that all of them use together
 
 The helpers are not children of the app. The system knows which app is responsible for them, and that is
-what counts here. When the page was drawn is what WebKit itself notes in the system's log: its first meaningful
-paint, before which the page is empty. Then it can be used, while the offers are still on their way. The physical footprint is what Activity Monitor shows as "Memory".
+what counts here. The physical footprint is what Activity Monitor shows as "Memory". When the page was
+drawn is what WebKit notes in the system's log: its first meaningful paint, before which the page is empty.
+From then on it can be used, while the offers may still be on their way.
 """
 import ctypes as C, datetime, subprocess, sys, time
 
