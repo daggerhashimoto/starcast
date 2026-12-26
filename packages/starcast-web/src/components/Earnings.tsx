@@ -44,7 +44,6 @@ export function Earnings({ offerings }: { offerings: DirectoryOffering[] }) {
   return (
     <section className="earnings plate" aria-label="Earnings estimator">
       <div className="earnings-inputs">
-        <h3>What could your GPU earn?</h3>
         <div className="gpu-chips" role="group" aria-label="GPU">
           {GPU_PRESETS.map(option => (
             <button type="button" className="pill" key={option.name} aria-pressed={option.name === gpu}
@@ -56,11 +55,10 @@ export function Earnings({ offerings }: { offerings: DirectoryOffering[] }) {
         <div className="earnings-fields">
           {fields.map(([field, label, unit], i) => (
             <label key={field}>
-              <span>{label}</span>
+              <span>{label} <small>{unit}</small></span>
               <span className="input-shell">
                 <input inputMode="decimal" aria-label={label} autoComplete="off" value={draft[field]} aria-invalid={values[i] === null}
                   onChange={event => setDraft(old => ({ ...old, [field]: event.target.value }))} />
-                <small>{unit}</small>
               </span>
             </label>
           ))}

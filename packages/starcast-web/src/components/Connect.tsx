@@ -50,7 +50,7 @@ export function Connect({ directory, points, selected }: ConnectProps) {
             <ol className="guide">
               <li>
                 <h3>Build the CLI and fund a wallet</h3>
-                <p>You need Node.js 22.12 or later. The second command makes a wallet and deposits Testnet USDC.</p>
+                <p>Needs Node.js 22.12 or later. Line 2 makes a wallet and deposits Testnet USDC.</p>
                 <Command value={BUILD_CLI} />
                 <Command value={INIT_WALLET} />
               </li>
@@ -65,13 +65,15 @@ export function Connect({ directory, points, selected }: ConnectProps) {
         )}
         {section !== "agents" && (
           <section className="seller-setup" aria-labelledby="seller-title">
-            <h2 id="seller-title">Sell your GPU</h2>
-            <p className="section-intro">Starcast finds Ollama, LM Studio, vLLM or SGLang on your machine and opens an encrypted
-              outbound tunnel, so no inbound port has to be open.</p>
+            <div className="section-head">
+              <h2 id="seller-title">Sell your GPU</h2>
+              <p>Starcast finds Ollama, LM Studio, vLLM or SGLang on your machine and opens an encrypted outbound tunnel, so no
+                inbound port has to be open.</p>
+            </div>
             <ol className="guide">
               <li>
                 <h3>Build the seller node</h3>
-                <p>You need Node.js 22.12 or later. This builds the protocol, directory, node and CLI in that order.</p>
+                <p>Needs Node.js 22.12 or later. Builds the protocol, directory, node and CLI in that order.</p>
                 <Command value={BUILD_SELLER} />
               </li>
               <li>
@@ -85,9 +87,9 @@ export function Connect({ directory, points, selected }: ConnectProps) {
                   <Command value={`${SELL} --backend ollama --price-in 80 --price-out 240`} />
                 </details>
               </li>
-              <li>
+              <li className="step-row">
                 <h3>Set a price</h3>
-                <p>Try prices and volumes, then start the node with the command that comes out.</p>
+                <p>See what your GPU could earn, then start the node with the command that comes out.</p>
                 <Earnings offerings={directory.offerings} />
               </li>
               <li><SellerCheck directory={directory} points={points} /></li>
@@ -111,21 +113,21 @@ function Configurator({ directory, selected }: Pick<ConnectProps, "directory" | 
   const nodes = usable.filter(item => item.offering.service_id === model);
   return (
     <>
-      <h3>Configure your client</h3>
-      <p>Choose a client and a live model. The snippet is ready to paste.</p>
+      <div className="configurator-title">
+        <h3>Configure your client</h3>
+        <p>Choose a client and a live model. The snippet is ready to paste.</p>
+        <label className="select-shell">
+          <select aria-label="Model" value={model ?? ""} disabled={!names.length} onChange={event => setChoice(event.target.value)}>
+            {names.length ? names.map(name => <option key={name} value={name}>{name}</option>) :
+              <option value="">{directory.loading ? "Checking listings…" : "No live model for this client"}</option>}
+          </select>
+          <Icon name="down" size={14} />
+        </label>
+      </div>
       <div className="configurator plate">
-        <div className="configurator-head">
-          <div className="tool-tabs" role="group" aria-label="Client">
-            {(Object.keys(tools) as Tool[]).map(name => <button type="button" key={name} aria-pressed={name === tool}
-              onClick={() => setTool(name)}>{name}</button>)}
-          </div>
-          <label className="select-shell">
-            <select aria-label="Model" value={model ?? ""} disabled={!names.length} onChange={event => setChoice(event.target.value)}>
-              {names.length ? names.map(name => <option key={name} value={name}>{name}</option>) :
-                <option value="">{directory.loading ? "Checking listings…" : "No live model for this client"}</option>}
-            </select>
-            <Icon name="down" size={14} />
-          </label>
+        <div className="tool-tabs" role="group" aria-label="Client">
+          {(Object.keys(tools) as Tool[]).map(name => <button type="button" key={name} aria-pressed={name === tool}
+            onClick={() => setTool(name)}>{name}</button>)}
         </div>
         <div className="configurator-body">
           {tool === "Claude Code" || tool === "Codex" ? (
@@ -208,7 +210,7 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
         "Nothing settled yet" : account.failed ? "Couldn’t load its points" : address ? "Looking it up" : "Needs the Stellar address"],
   ] : [];
   return (
-    <section className="seller-check" aria-labelledby="check-title">
+    <section className="seller-check step-row" aria-labelledby="check-title">
       <h3 id="check-title">Check My Seller Node</h3>
       <p>See what buyers see: listing, encryption, probes and points.</p>
       <div className="plate console">
