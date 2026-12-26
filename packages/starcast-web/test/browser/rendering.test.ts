@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ElementContent, Root } from "hast";
 import type { Locator, Page } from "playwright";
-import { hasExcessiveBidi } from "../../src/components/PlainText.js";
+import { hasExcessiveBidi, hasRiskyRun } from "../../src/components/PlainText.js";
 import { needsPlainText } from "../../src/components/markdownGuard.js";
 import { remarkGuardAst, serializeMarkdown } from "../../src/components/markdownTree.js";
 import { ZERO_USAGE } from "../../src/lib/metering.js";
@@ -14,7 +14,7 @@ const workerUrl = /\/assets\/markdownWorker-[^/]+\.js$/;
 const highlightUrl = /\/assets\/highlightWorker-[^/]+\.js$/;
 const rendererUrl = /\/assets\/(RichText|markdownWorker|highlightWorker)-[^/]+\.js$/;
 const fence = (value: string, language = "js") => "```" + language + "\n" + value + "\n```";
-const squareTable = (size: number) => "|a".repeat(size) + "|\n" + "|-".repeat(size) + "|\n" + "a\n".repeat(size);
+const squareTable = (size: number) => "| a ".repeat(size) + "|\n" + "| - ".repeat(size) + "|\n" + "a\n".repeat(size);
 const emphasis = "**".repeat(10_000) + "a" + "**".repeat(10_000);
 const nestedBrackets = "[".repeat(50_000) + "a" + "]".repeat(50_000);
 const listFence = "- a\n  ```\n\n";
@@ -41,8 +41,13 @@ const attacks = [
 const boldList = Array.from({ length: 250 }, (_, i) => `- **Item ${i}** details`).join("\n");
 const snakeTable = "| One | Two | Three |\n| :- | :-: | -: |\n" + "| col_one_name | col_two_name | col_three_name |\n".repeat(200);
 const indentedCode = "    const a_b = [x * y];\n".repeat(150);
-const stars = "*".repeat(2_000);
-const brackets = "[".repeat(2_000);
+// Keep runs short enough to exercise the Markdown guards independently of text layout.
+const stars = Array(10).fill("*".repeat(200)).join(" ");
+const brackets = Array(10).fill("[".repeat(200)).join(" ");
+const unicodeBidi = ["אя".repeat(65_000), "אé".repeat(30_000), "\u{1E900}a".repeat(30_000)];
+const markGroup = "\u106B".repeat(10) + " ";
+const riskyReplies = ["\u106B".repeat(5_000), markGroup.repeat(30), "\u1078".repeat(20_000)];
+const riskyReasoning = "\u106B".repeat(4_096);
 const normalMarkdown = [
   "**Bold** and *italic* with [a link](https://example.com/).",
   "- First\n- Second",
@@ -52,13 +57,15 @@ const normalMarkdown = [
   "~~~\n" + brackets + "\n~~~",
 ];
 
-function sellerReplies(...replies: string[]) {
+function sellerReplies(...replies: (string | { text: string; reasoning: string })[]) {
   const seller = net.addSeller();
   seller.model.infer = async function* () {
-    const text = replies.shift();
-    assert.ok(text);
+    const reply = replies.shift();
+    assert.ok(reply);
+    const { text, reasoning } = typeof reply === "string" ? { text: reply } : reply;
+    if (reasoning) yield { type: "delta", reasoning };
     yield { type: "delta", text };
-    yield { type: "usage", ...ZERO_USAGE, input_tokens: 1, output_tokens: 1 };
+    yield { type: "usage", ...ZERO_USAGE, input_tokens: 1, output_tokens: 1, reasoning_tokens: reasoning ? 1 : 0 };
     yield { type: "done", finish_reason: "stop" };
   };
 }
@@ -66,13 +73,19 @@ function sellerReplies(...replies: string[]) {
 async function checkChunks(container: Locator, text: string) {
   assert.equal(await container.textContent(), text);
   const chunks = container.locator(":scope > div.plain-chunk");
-  assert.deepEqual(await chunks.allTextContents(), Array.from(text.matchAll(/.{1,512}/gsu), match => match[0]));
+  const parts = await chunks.allTextContents();
+  assert.equal(parts.join(""), text);
+  for (const part of parts) {
+    assert.ok(part.length > 0 && part.length <= 512);
+    assert.doesNotMatch(part, /\p{Cs}/u, "Chunk split a surrogate pair");
+  }
   const style = await chunks.first().evaluate(chunk => {
     const css = getComputedStyle(chunk);
     return [css.display, css.contentVisibility, css.containIntrinsicSize];
   });
   assert.deepEqual(style.slice(0, 2), ["block", "auto"]);
   assert.match(style[2]!, /^auto /);
+  return parts;
 }
 
 async function recordHighlights(page: Page) {
@@ -88,13 +101,20 @@ async function recordHighlights(page: Page) {
 
 describe("reply rendering", () => {
   test("WRK-02: counts direction changes across neutral text and controls before skipping fences", () => {
-    for (const rtl of ["\u0590", "א", "\u08ff", "\ufb1d", "\ufdff", "\ufe70", "\ufefc"]) {
+    for (const rtl of ["\u0590", "א", "\u08ff", "\ufb1d", "\ufdff", "\ufe70", "\ufefc",
+      "\u{10800}", "\u{10FFF}", "\u{1E800}", "\u{1E900}", "\u{1EFFF}"]) {
       const limit = rtl + (" -- A09z ... " + rtl).repeat(250);
       assert.ok(!hasExcessiveBidi(limit));
       assert.ok(hasExcessiveBidi(limit + "1"));
       assert.ok(!hasExcessiveBidi(rtl.repeat(50_000)));
     }
-    for (const control of ["\u202a", "\u202e", "\u2066", "\u2069", "\u200e", "\u200f"]) {
+    for (const letter of ["я", "é", "Ω", "漢", "अ", "\u1078", "\u{10400}"]) {
+      const limit = "א" + (" " + letter + " א").repeat(250);
+      assert.ok(!hasExcessiveBidi(limit));
+      assert.ok(needsPlainText(fence(limit + letter)));
+    }
+    for (const text of unicodeBidi) assert.ok(hasExcessiveBidi(text));
+    for (const control of ["\u202a", "\u202e", "\u2066", "\u2069", "\u200e", "\u200f", "\u061c"]) {
       assert.ok(!hasExcessiveBidi(control.repeat(100)));
       assert.ok(needsPlainText(fence(control.repeat(101))));
     }
@@ -102,9 +122,26 @@ describe("reply rendering", () => {
     assert.ok(needsPlainText("| Heading |\n| --- |\n| " + "אa".repeat(251) + " |"));
   });
 
+  test("WRK-08: counts code points per run and marks across runs, even inside fences", () => {
+    for (const char of ["x", "\u1078", "🪐"]) {
+      const limit = char.repeat(512);
+      assert.ok(!hasRiskyRun(limit + "\u00a0" + limit));
+      assert.ok(hasRiskyRun(limit + char));
+      assert.ok(needsPlainText(fence(limit + char)));
+    }
+    assert.ok(!hasRiskyRun(markGroup.repeat(20)));
+    assert.ok(hasRiskyRun(markGroup.repeat(20) + "\u0301"));
+    for (const text of [...riskyReplies, riskyReasoning]) {
+      assert.ok(hasRiskyRun(text));
+      assert.ok(needsPlainText(fence(text)));
+    }
+    assert.ok(!needsPlainText("See https://example.com/" + "a".repeat(480)));
+  });
+
   test("limits quote, list and indentation depth without counting markers in prose or sibling items", () => {
-    assert.ok(!needsPlainText("x".repeat(500_000)));
-    assert.ok(needsPlainText("x".repeat(500_001)));
+    const limit = "x ".repeat(250_000);
+    assert.ok(!needsPlainText(limit));
+    assert.ok(needsPlainText(limit + "x"));
     for (const marker of [">", "> ", ">  ", "- ", "+ ", "* ", "12. ", "3)\t"]) {
       assert.ok(!needsPlainText(marker.repeat(32) + "ok"));
       assert.ok(needsPlainText("intro\r\n" + marker.repeat(33) + "too deep"));
@@ -184,15 +221,15 @@ describe("reply rendering", () => {
       assert.ok(needsPlainText(prefix + "?!.,:".repeat(40) + "x"));
     }
     assert.ok(needsPlainText("www.a.b/path" + ";".repeat(201)));
-    assert.ok(!needsPlainText(("!".repeat(199) + "a").repeat(2_500)));
+    assert.ok(!needsPlainText(("!".repeat(199) + " ").repeat(2_500)));
     const blocks = "> a\n\n".repeat(4_000);
     assert.ok(!needsPlainText(blocks));
     assert.ok(needsPlainText(blocks + "> a"));
-    const definition = "[r]:" + "x".repeat(20_000);
+    const definition = '[r]: /url "' + "x ".repeat(9_996) + '"'; // 20,000 characters after the colon.
     assert.ok(!needsPlainText(definition + "\n\n" + "[r] ".repeat(5)));
     assert.ok(needsPlainText(definition + "\n\n" + "[r] ".repeat(6)));
     assert.ok(needsPlainText("[r] ".repeat(6) + "\n\n" + definition));
-    assert.ok(needsPlainText(("[r]:" + "x".repeat(9_000) + "\n").repeat(6) + "\n" + "[r] ".repeat(6)));
+    assert.ok(needsPlainText(('[r]: /url "' + "x ".repeat(4_496) + '"\n').repeat(6) + "\n" + "[r] ".repeat(6)));
   });
 
   test("the iterative remark guard bounds depth, node count and padded table size", () => {
@@ -305,61 +342,128 @@ describe("reply rendering", () => {
     assert.equal(markdownRequests, 2);
   });
 
-  test("WRK-02: alternating BiDi prose and code stay in bounded blocks, including after reload", async () => {
-    const bidi = "אa".repeat(80_000);
-    const replies = [bidi, fence(bidi, "c"), "אa".repeat(251), "!".repeat(511) + "🪐" + "x".repeat(3_585)];
-    const ordinary = "!".repeat(4_096);
-    sellerReplies(...replies, ordinary);
-    const page = await openPage();
-    const requests: string[] = [];
-    page.on("request", request => {
-      if (rendererUrl.test(request.url())) requests.push(request.url());
-    });
-    await startDemo(page);
-    for (const [i, text] of replies.entries()) {
+  const bidi = "אa".repeat(80_000);
+  const bidiReplies = [bidi, fence(bidi, "c"), "אa".repeat(251), ...unicodeBidi];
+  for (const [name, replies] of [
+    ["WRK-02: alternating Unicode prose and code", bidiReplies],
+    ["WRK-08: combining marks and unspaced runs", [...riskyReplies, "!".repeat(511) + "🪐" + "x".repeat(3_585)]],
+  ] as const) {
+    test(name + " bypass Markdown and stay responsive after reload", async () => {
+      sellerReplies(...replies);
+      const page = await openPage();
+      const requests: string[] = [];
+      page.on("request", request => {
+        if (rendererUrl.test(request.url())) requests.push(request.url());
+      });
+      await startDemo(page);
+      for (const [i, text] of replies.entries()) {
+        const start = performance.now();
+        const reply = await send(page, "Example " + i);
+        await checkChunks(reply.locator('.plain-text[dir="auto"]'), text);
+        await page.getByLabel("Message", { exact: true }).fill("Still responsive");
+        assert.ok(performance.now() - start < 2_000, "Example " + i + " took at least 2s");
+      }
       const start = performance.now();
-      const reply = await send(page, `BiDi ${i}`);
-      await checkChunks(reply.locator('.plain-text[dir="auto"]'), text);
+      await page.reload();
+      await button(page, "Example 0").click();
+      const plain = page.locator('[data-role="assistant"] .plain-text');
+      await plain.nth(replies.length - 1).waitFor();
+      assert.deepEqual(await plain.allTextContents(), replies);
+      for (const [i, text] of replies.entries()) await checkChunks(plain.nth(i), text);
+      assert.ok(performance.now() - start < 2_000, "Reopening the chat took at least 2s");
+      assert.deepEqual(requests, []);
+    });
+  }
+
+  for (const [name, reasoning] of [
+    ["WRK-04: long reasoning", '"'.repeat(200_000)],
+    ["WRK-08: 4,096 combining marks in reasoning", riskyReasoning],
+  ] as const) {
+    test(name + " opens quickly and preserves the full text", async () => {
+      sellerReplies({ text: "**Answer**", reasoning });
+      const page = await openPage();
+      await startDemo(page);
+      const reply = await send(page, "Show reasoning");
+      await reply.locator(".markdown strong").waitFor();
+      const details = reply.locator("details.reasoning");
+      const start = performance.now();
+      await details.locator("summary").click();
+      await checkChunks(reply.locator('details.reasoning[open] > div[dir="auto"]'), reasoning);
+      const inset = await details.locator(".plain-chunk").first().evaluate(chunk => {
+        const css = getComputedStyle(chunk);
+        return [css.borderTopWidth, css.paddingTop, css.marginTop];
+      });
+      assert.deepEqual(inset, ["0px", "0px", "0px"]);
       await page.getByLabel("Message", { exact: true }).fill("Still responsive");
-      assert.ok(performance.now() - start < 2_000, `BiDi ${i} took at least 2s`);
-    }
-    const short = (await send(page, "Normal wrapping")).locator(".plain-text");
-    assert.equal(await short.textContent(), ordinary);
-    assert.equal(await short.locator("*").count(), 0);
-    const start = performance.now();
-    await page.reload();
-    await button(page, "BiDi 0").click();
-    const plain = page.locator('[data-role="assistant"] .plain-text');
-    await plain.nth(replies.length).waitFor();
-    assert.deepEqual(await plain.allTextContents(), [...replies, ordinary]);
-    for (const [i, text] of replies.entries()) await checkChunks(plain.nth(i), text);
-    assert.ok(performance.now() - start < 2_000, "Reopening BiDi replies took at least 2s");
-    assert.deepEqual(requests, []);
+      assert.ok(performance.now() - start < 2_000, "Opening reasoning took at least 2s");
+    });
+  }
+
+  test("WRK-09: ordinary plain replies only split above 32,768 UTF-16 units", async () => {
+    // Punctuation triggers the Markdown fallback, but each run is safe to lay out.
+    const limit = ("!".repeat(255) + " ").repeat(128);
+    sellerReplies(limit, limit + "x");
+    const page = await openPage();
+    await startDemo(page);
+    const plain = (await send(page, "At limit")).locator(".plain-text");
+    assert.equal(await plain.textContent(), limit);
+    assert.equal(await plain.locator("*").count(), 0);
+    await checkChunks((await send(page, "Over limit")).locator(".plain-text"), limit + "x");
   });
 
-  test("WRK-04: opening a long reasoning panel preserves the full text and stays responsive", async () => {
-    const reasoning = '"'.repeat(200_000);
-    net.addSeller().model.infer = async function* () {
-      yield { type: "delta", reasoning };
-      yield { type: "delta", text: "**Answer**" };
-      yield { type: "usage", ...ZERO_USAGE, input_tokens: 1, output_tokens: 1, reasoning_tokens: 1 };
-      yield { type: "done", finish_reason: "stop" };
-    };
+  test("WRK-09: wide unhighlighted code scrolls and keeps exactly one row per source line", async () => {
+    const samples = [18, 120].map(lines =>
+      Array.from({ length: lines }, (_, i) => ("line " + i + " ").padEnd(300, "x")).join("\n"));
+    sellerReplies(...samples.map(text => fence(text, "")));
+    const page = await openPage();
+    // Keep all 120 rows in view so content-visibility measures real lines, not offscreen estimates.
+    await page.setViewportSize({ width: 1440, height: 3600 });
+    await startDemo(page);
+    for (const text of samples) {
+      const reply = await send(page, "Wide code " + text.length);
+      const pre = reply.locator(".markdown .code-block pre");
+      const code = pre.locator("code:not(.hljs)");
+      assert.equal(await code.textContent(), text);
+      if (text.length < 32_768) {
+        assert.equal(await code.locator(".plain-chunk").count(), 0);
+      } else {
+        const parts = await checkChunks(code, text);
+        assert.ok(parts.slice(0, -1).every(part => part.endsWith("\n")));
+      }
+      const layout = await pre.evaluate(el => {
+        const css = getComputedStyle(el);
+        const height = el.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom);
+        el.scrollLeft = el.scrollWidth;
+        return {
+          lines: Math.round(height / parseFloat(css.lineHeight)),
+          width: el.clientWidth, scrollWidth: el.scrollWidth, scrolled: el.scrollLeft,
+          chunksWide: [...el.querySelectorAll(".plain-chunk")].every(chunk => chunk.clientWidth > el.clientWidth),
+        };
+      });
+      assert.equal(layout.lines, text.split("\n").length);
+      assert.ok(layout.scrollWidth > 1800 && layout.scrollWidth > layout.width && layout.scrolled > 0);
+      assert.ok(layout.chunksWide);
+    }
+  });
+
+  test("WRK-09: ordinary reasoning stays intact and huge paragraphs split between words", async () => {
+    const paragraph = "The seller checks the payment before sending a reply. ".repeat(100);
+    const samples = [paragraph, paragraph.repeat(7)];
+    sellerReplies(...samples.map(reasoning => ({ text: "**Answer**", reasoning })));
     const page = await openPage();
     await startDemo(page);
-    const reply = await send(page, "Show reasoning");
-    await reply.locator(".markdown strong").waitFor();
-    const details = reply.locator("details.reasoning");
-    const start = performance.now();
-    await details.locator("summary").click();
-    await checkChunks(reply.locator('details.reasoning[open] > div[dir="auto"]'), reasoning);
-    const inset = await details.locator(".plain-chunk").first().evaluate(chunk => {
-      const css = getComputedStyle(chunk);
-      return [css.borderTopWidth, css.paddingTop, css.marginTop];
-    });
-    assert.deepEqual(inset, ["0px", "0px", "0px"]);
-    await page.getByLabel("Message", { exact: true }).fill("Still responsive");
-    assert.ok(performance.now() - start < 2_000, "Opening reasoning took at least 2s");
+    for (const text of samples) {
+      const reply = await send(page, "Reasoning " + text.length);
+      await reply.locator("details.reasoning summary").click();
+      const content = reply.locator('details.reasoning[open] > div[dir="auto"]');
+      if (text === paragraph) {
+        assert.equal(await content.textContent(), text);
+        assert.equal(await content.locator(".plain-chunk").count(), 0);
+      } else {
+        const parts = await checkChunks(content, text);
+        assert.ok(parts.slice(0, -1).every(part => /[ \t]$/.test(part)));
+      }
+    }
   });
 
   test("FIN-01: long lists, snake_case tables and indented code stay rich", async () => {
@@ -471,7 +575,7 @@ describe("reply rendering", () => {
   });
 
   test("WRK-01: 20k per block and 40k per reply include nested code and reset on the next reply", async () => {
-    const full = "//" + "x".repeat(19_998);
+    const full = "//" + " x".repeat(9_999);
     const small = "const ok = true;";
     const nested = fence(full).replace(/^/gm, "> ");
     const text = [fence(full + "x"), nested, fence(full), fence(small)].join("\n\n");
@@ -489,7 +593,7 @@ describe("reply rendering", () => {
   });
 
   test("WRK-06: excessive highlighted HTML, prototype keys and unknown languages stay plain", async () => {
-    const dense = "1;".repeat(6_000); // 210,000 characters of highlighted markup.
+    const dense = "1; ".repeat(6_000); // More than 200,000 characters of highlighted markup.
     const code = 'const example = "<b>literal</b>";';
     const invalid = ["constructor", "__proto__", "unknown"].map(language => fence(code, language));
     sellerReplies([fence(dense), ...invalid, fence(code)].join("\n\n"));
@@ -500,7 +604,7 @@ describe("reply rendering", () => {
     await reply.locator(".code-block").last().locator("pre code.hljs").waitFor();
     const plain = reply.locator("pre code:not(.hljs)");
     assert.deepEqual(await plain.allTextContents(), [dense, code, code, code]);
-    await checkChunks(plain.first(), dense);
+    assert.equal(await plain.first().locator(".plain-chunk").count(), 0);
     assert.equal(await reply.locator("pre b").count(), 0);
     assert.equal((await jobs()).length, 5);
   });
@@ -522,7 +626,7 @@ describe("reply rendering", () => {
     // Each allowed list marker produces both a list and a listItem in the tree.
     const text = "- ".repeat(32) + "nested";
     assert.ok(!needsPlainText(text));
-    const large = "x".repeat(250_001);
+    const large = "x ".repeat(125_000) + "x";
     assert.ok(!needsPlainText(large));
     sellerReplies("**Ready**", text, large, "**Still working**");
     const page = await openPage();
