@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { Account, Keypair, StrKey } from "@stellar/stellar-sdk";
 import { type StellarNetworkConfig, usdcToUnits } from "./config.js";
 import { resolveStateRootDir } from "./pending_open_store.js";
+import { shellQuote } from "./safe_text.js";
 import { buildPaymentSetupTx, fundWithFriendbot, paymentAsset } from "./stellar.js";
 import type { SettlementChain } from "./v2_settlement.js";
 import { readArray, readRecord } from "./v2_wire.js";
@@ -29,17 +30,30 @@ export function clientKeyPath(chain: SettlementChain = "stellar-testnet"): strin
   return path.join(resolveStateRootDir(), chain === "stellar-testnet" ? "client.key" : "client-mainnet.key");
 }
 
-/** The secret key in a private file, or null if there is no such file. Errors never show the content. */
+/**
+ * The secret key in a private file, or null if there is no such file. Errors never show the content.
+ * What is checked is the file that was opened, and not its name, which could stand for another file a
+ * moment later.
+ */
 export function readKeyFile(filePath: string): string | null {
-  let secret: string;
+  let file: number;
   try {
-    if ((fs.statSync(filePath).mode & 0o077) !== 0) {
-      throw new Error(`${filePath} can be read by other users; run: chmod 600 ${filePath}`);
-    }
-    secret = fs.readFileSync(filePath, "utf8").trim();
+    // Without O_NONBLOCK, a pipe would be waited for until somebody writes to it.
+    file = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
+  }
+  let secret: string;
+  try {
+    const stat = fs.fstatSync(file);
+    if (!stat.isFile()) throw new Error(`${filePath} is not a file`);
+    if ((stat.mode & 0o077) !== 0) {
+      throw new Error(`${filePath} can be read by other users; run: chmod 600 ${shellQuote(filePath)}`);
+    }
+    secret = fs.readFileSync(file, "utf8").trim();
+  } finally {
+    fs.closeSync(file);
   }
   if (!StrKey.isValidEd25519SecretSeed(secret)) {
     throw new Error(`${filePath} does not hold a Stellar secret key (S...)`);

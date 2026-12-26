@@ -21,9 +21,18 @@ import type { DirectoryClient, DirectoryOffering } from "./directory.js";
 import { manifestSecondsLeft } from "./directory.js";
 import type { Ed25519Signer } from "./ed25519.js";
 import { E2eeError } from "./e2ee.js";
-import { InsufficientFundsError, ReceiptError, SellerResponseError, WalletSetupError } from "./errors.js";
-import { type SignedOfferingManifest, verifyManifest } from "./manifest.js";
+import {
+  InsufficientFundsError,
+  NetworkError,
+  ReceiptError,
+  ReplyError,
+  SellerResponseError,
+  WalletSetupError,
+} from "./errors.js";
+import { HttpError } from "./http.js";
+import { ManifestError, type SignedOfferingManifest, verifyManifest } from "./manifest.js";
 import { type PricingNusd, nanodollarsToStroopsCeil, turnCeilingNanodollars } from "./metering.js";
+import type { CloseAck } from "./protocol.js";
 import type { FetchLike } from "./seller_connection.js";
 import type { BuyerLedger } from "./soroban.js";
 import { errorText } from "./validate.js";
@@ -40,6 +49,10 @@ export interface BuyerSessionOptions {
   records: ChannelRecords;
   fetch?: FetchLike;
   now?: () => number;
+  /** How long to wait until the ledger shows a close that the seller reports. */
+  closeConfirmMs?: number;
+  /** Wait before the ledger is read again. */
+  closePollMs?: number;
 }
 
 export interface BuyOptions {
@@ -49,14 +62,17 @@ export interface BuyOptions {
 }
 
 export type SettleResult = { channelId: string; sellerAddress: string } & (
+  /** The seller has settled it, and the ledger shows it as closed. */
   | { status: "settled"; spentStroops: bigint; txHash: string | null }
-  /** It was never opened, or the ledger had closed it already. */
+  /** It holds no money: it was never opened, or the ledger had closed it already. */
   | { status: "nothing_to_do" }
   /**
-   * The seller cannot settle it with this wallet, for example because the key was lost when the page
-   * was closed. `requestClose` and `finalizeTimeoutClose` on the ledger get the money back.
+   * The ledger still shows it as open, because the seller did not answer, did not do what it says, or
+   * cannot settle it with this wallet, such as when the key was lost with the page. `requestClose` and
+   * `finalizeTimeoutClose` on the ledger get the money back. `reason` has no full stop at its end.
    */
   | { status: "needs_request_close"; reason: string }
+  /** The ledger cannot be read, so nobody knows. */
   | { status: "failed"; reason: string }
 );
 
@@ -73,10 +89,20 @@ const MIN_LEDGER_MS = 4_000;
 const MAX_CHANNELS_TRIED = 3;
 /** A manifest with less time left than this is fetched again before it is used. */
 const MIN_MANIFEST_SECONDS = 30;
+/** The same as in the CLI. An RPC node can be a ledger behind the seller's. */
+const CLOSE_CONFIRM_MS = 5_000;
+const CLOSE_POLL_MS = 1_000;
+
+/**
+ * What the ledger says about a channel. `absent` ones can still be opened by their seller, and `void`
+ * ones cannot any more.
+ */
+type OnLedger = "open" | "closed" | "absent" | "void";
 
 interface SellerChannel {
   channel: BrowserBuyerChannel;
   sellerAddress: string;
+  deadlineLedger: number;
   sessionTtlLedgers: number;
   createdAt: number;
   /** Gets no further turn. */
@@ -277,6 +303,7 @@ export class BuyerSession {
     return {
       channel,
       sellerAddress: manifest.seller_address,
+      deadlineLedger: terms.deadlineLedger,
       sessionTtlLedgers: terms.sessionTtlLedgers,
       createdAt: this.#now(),
       isRetired: false,
@@ -323,6 +350,9 @@ export class BuyerSession {
   /**
    * Asks every seller to settle now, which returns what is left of each reserve to the deposit. It
    * includes channels of earlier page loads. One that fails does not keep the others from settling.
+   *
+   * A channel is forgotten only once the ledger shows that it holds no money, whatever its seller says:
+   * without its record, nobody here could ask for the reserve back.
    */
   async settleAll(signal?: AbortSignal): Promise<SettleResult[]> {
     const { records, address } = this.#options;
@@ -330,60 +360,142 @@ export class BuyerSession {
     const known = new Map([...open.filter((c) => c !== null), ...this.#retired].map((c) => [c.channel.channelIdHex, c]));
     const earlier = records.list(address).filter((record) => !known.has(record.channelIdHex));
     return Promise.all([
-      ...[...known.values()].map((current) => this.#settle(current.channel, current.sellerAddress, signal, current)),
+      ...[...known.values()].map((current) => this.#settleKnown(current, signal)),
       ...earlier.map((record) => this.#settleEarlier(record, signal)),
     ]);
   }
 
-  async #settle(
-    channel: BrowserBuyerChannel,
-    sellerAddress: string,
-    signal?: AbortSignal,
-    current?: SellerChannel,
-  ): Promise<SettleResult> {
-    const base = { channelId: channel.channelIdHex, sellerAddress };
-    try {
-      const ack = await channel.close(signal);
-      this.#options.records.remove(channel.channelIdHex);
-      if (current) {
-        this.#retire(channel.sellerPkHex, current);
-        this.#retired.delete(current);
-      }
-      return ack
-        ? { ...base, status: "settled", spentStroops: ack.spentStroops, txHash: ack.txHash }
-        : { ...base, status: "nothing_to_do" };
-    } catch (err) {
-      // The seller has never opened it, or has lost it. Only the ledger knows which.
-      if (err instanceof SellerResponseError && err.code === "unknown_channel") {
-        const onLedger = await this.#options.ledger.getChannel(channel.channelIdHex).catch(() => undefined);
-        if (onLedger === null || onLedger?.status === "closed") return { ...base, status: "nothing_to_do" };
-        return { ...base, status: "needs_request_close", reason: err.message };
-      }
-      if (err instanceof ReceiptError) return { ...base, status: "needs_request_close", reason: err.message };
-      return { ...base, status: "failed", reason: errorText(err) };
-    }
+  async #settleKnown(current: SellerChannel, signal?: AbortSignal): Promise<SettleResult> {
+    const { channel } = current;
+    const { sellerPkHex, channelIdHex } = channel;
+    const result = await this.#settle(channel, { ...current, channelIdHex }, signal);
+    // The seller takes no further turn in a channel that it calls closed, so the next one needs another.
+    if (!channel.mayBeOpen || result.isOver) this.#retire(sellerPkHex, current);
+    if (result.isOver) this.#retired.delete(current);
+    else if (channel.isReserveSent && current.isRetired) this.#retired.add(current);
+    return result.result;
   }
 
   async #settleEarlier(record: OpenedChannel, signal?: AbortSignal): Promise<SettleResult> {
-    const { ledger, records, signer, directory, config } = this.#options;
-    const base = { channelId: record.channelIdHex, sellerAddress: record.sellerAddress };
+    const { records, signer, directory, config } = this.#options;
+    const { channelIdHex } = record;
+    const base = { channelId: channelIdHex, sellerAddress: record.sellerAddress };
+    let onLedger: OnLedger;
     try {
-      const onLedger = await ledger.getChannel(record.channelIdHex);
-      if (!onLedger || onLedger.status === "closed") {
-        if (onLedger || (await ledger.latestLedger()) > record.deadlineLedger) records.remove(record.channelIdHex);
-        return { ...base, status: "nothing_to_do" };
-      }
-      if (record.signingKeyHex !== signer.publicKeyHex) {
-        return { ...base, status: "needs_request_close", reason: "The key that opened this channel is gone" };
-      }
+      onLedger = await this.#lookUp(record);
+    } catch (err) {
+      return { ...base, status: "failed", reason: errorText(err) };
+    }
+    if (onLedger !== "open") {
+      if (onLedger !== "absent") records.remove(channelIdHex);
+      return { ...base, status: "nothing_to_do" };
+    }
+    if (record.signingKeyHex !== signer.publicKeyHex) {
+      return { ...base, status: "needs_request_close", reason: "The key that opened this channel is gone" };
+    }
+    let channel: BrowserBuyerChannel;
+    try {
       const manifest = await verifyManifest(await directory.fetchManifest(record.sellerPk), {
         nowUnix: Math.floor(this.#now() / 1000),
         allowLocalEndpoints: config.allowLocalEndpoints,
       });
-      const channel = BrowserBuyerChannel.resume(await this.#channelOptions(manifest), record.channelIdHex);
-      return await this.#settle(channel, record.sellerAddress, signal);
+      channel = BrowserBuyerChannel.resume(await this.#channelOptions(manifest), channelIdHex);
     } catch (err) {
-      return { ...base, status: "failed", reason: errorText(err) };
+      return { ...base, status: "needs_request_close", reason: whyNotSettled(err) };
     }
+    return (await this.#settle(channel, record, signal)).result;
+  }
+
+  /** `isOver` if the channel holds no money and never will. Its record is gone then. */
+  async #settle(
+    channel: BrowserBuyerChannel,
+    known: Pick<OpenedChannel, "channelIdHex" | "sellerAddress" | "deadlineLedger">,
+    signal?: AbortSignal,
+  ): Promise<{ result: SettleResult; isOver: boolean }> {
+    const { records } = this.#options;
+    const { channelIdHex } = known;
+    const base = { channelId: channelIdHex, sellerAddress: known.sellerAddress };
+    const over = (result: SettleResult) => {
+      records.remove(channelIdHex);
+      return { result, isOver: true };
+    };
+    if (!channel.isReserveSent) return over({ ...base, status: "nothing_to_do" });
+
+    let ack: CloseAck | null = null;
+    let reason = "The seller says that it has settled, but the ledger does not show it";
+    let onLedger: OnLedger;
+    try {
+      ack = await channel.close(signal);
+    } catch (err) {
+      if (signal?.aborted) return { result: { ...base, status: "failed", reason: errorText(err) }, isOver: false };
+      reason = whyNotSettled(err);
+    }
+    try {
+      onLedger = ack ? await this.#waitForClose(known, signal) : await this.#lookUp(known);
+    } catch (err) {
+      return { result: { ...base, status: "failed", reason: `${reason}. ${errorText(err)}` }, isOver: false };
+    }
+    switch (onLedger) {
+      case "closed":
+        return over(
+          ack
+            ? { ...base, status: "settled", spentStroops: ack.spentStroops, txHash: ack.txHash }
+            : { ...base, status: "nothing_to_do" },
+        );
+      case "void":
+        return over({ ...base, status: "nothing_to_do" });
+      case "absent":
+        return { result: { ...base, status: "nothing_to_do" }, isOver: false };
+      case "open":
+        return { result: { ...base, status: "needs_request_close", reason }, isOver: false };
+    }
+  }
+
+  async #lookUp({ channelIdHex, deadlineLedger }: Pick<OpenedChannel, "channelIdHex" | "deadlineLedger">): Promise<OnLedger> {
+    const { ledger } = this.#options;
+    const channel = await ledger.getChannel(channelIdHex);
+    if (channel) return channel.status === "closed" ? "closed" : "open";
+    return (await ledger.latestLedger()) > deadlineLedger ? "void" : "absent";
+  }
+
+  /** Reads the ledger until it shows that the channel is closed, or for `closeConfirmMs`. */
+  async #waitForClose(
+    channel: Pick<OpenedChannel, "channelIdHex" | "deadlineLedger">,
+    signal?: AbortSignal,
+  ): Promise<OnLedger> {
+    const { closeConfirmMs = CLOSE_CONFIRM_MS, closePollMs = CLOSE_POLL_MS } = this.#options;
+    const giveUpAt = performance.now() + closeConfirmMs;
+    let last: OnLedger | undefined;
+    for (;;) {
+      const isLastTry = performance.now() >= giveUpAt || signal?.aborted === true;
+      try {
+        last = await this.#lookUp(channel);
+        if (last === "closed" || last === "void") return last;
+      } catch (err) {
+        if (isLastTry && last === undefined) throw err;
+      }
+      if (isLastTry && last !== undefined) return last;
+      await new Promise((resolve) => setTimeout(resolve, closePollMs));
+    }
+  }
+}
+
+/** For the user, and without a word of the seller's: it may say anything. */
+function whyNotSettled(err: unknown): string {
+  if (err instanceof ReceiptError) return err.message;
+  if (err instanceof NetworkError) return "The seller could not be reached";
+  if (err instanceof ManifestError) return "The seller is no longer listed in the directory";
+  if (err instanceof HttpError) return "The directory did not answer";
+  if (err instanceof ReplyError && err.code === "wrong_channel") return err.message;
+  if (!(err instanceof SellerResponseError)) return "The seller did not answer as it should";
+  switch (err.code) {
+    case "unknown_channel":
+      return "The seller does not know this channel";
+    case "seller_not_found":
+    case "seller_offline":
+    case "seller_timeout":
+      return "The seller did not answer";
+    default:
+      return "The seller did not settle";
   }
 }

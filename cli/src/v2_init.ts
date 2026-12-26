@@ -25,6 +25,7 @@ import {
   readDirectoryUrl,
   text,
 } from "./v2_cli.js";
+import { shellQuote } from "./safe_text.js";
 import { type SellerCandidate, classifyHost } from "./v2_protocol.js";
 import { DirectoryDiscoveryAdapter } from "./v2_router.js";
 import type { SettlementChain } from "./v2_settlement.js";
@@ -220,12 +221,10 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
   return true;
 }
 
-const quote = (value: string) => (/^[\w.:/@%+=,-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`);
-
 function logCommands(flags: Flags, wallet: Wallet, directoryUrl: string, log: Log): void {
   const options = ["channels-contract", "deposits-contract", "rpc-url", "token-contract"].flatMap((name) => {
     const value = text(flags, name);
-    return value ? [`--${name}`, quote(value)] : [];
+    return value ? [`--${name}`, shellQuote(value)] : [];
   });
   const origin = `http://127.0.0.1:${PROXY_PORT}`;
   log();
@@ -234,7 +233,7 @@ function logCommands(flags: Flags, wallet: Wallet, directoryUrl: string, log: Lo
   }
   log("Start the encrypted proxy and leave it running:");
   log(
-    `  starcast v2-proxy --directory ${quote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
+    `  starcast v2-proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
   );
   log("Then, in another terminal:");
   log("  Claude Code");
@@ -246,7 +245,8 @@ function logCommands(flags: Flags, wallet: Wallet, directoryUrl: string, log: Lo
 export async function cmdInit(given: Flags, positionals: string[], log: Log, options: InitOptions = {}): Promise<number> {
   checkFlags(given, INIT_FLAGS, "init");
   if (positionals.length > 0) {
-    throw new Error(`Unexpected "${positionals.join(" ")}". "starcast init" takes only options, which start with "--".`);
+    // Not repeated, as people paste their secret key by mistake.
+    throw new Error('Unexpected argument. "starcast init" takes only options, which start with "--".');
   }
   const chain = readOneOf(text(given, "chain") ?? "stellar-testnet", "--chain", CHAINS);
   const isTestnet = chain === "stellar-testnet";

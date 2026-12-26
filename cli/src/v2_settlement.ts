@@ -515,7 +515,7 @@ export class SorobanV2SettlementAdapter extends SigningAdapter implements Settle
       ["starcast-deposits", options.depositsContractId],
     ] as const) {
       if (id !== undefined && !StrKey.isValidContract(id)) {
-        throw new Error(`Invalid ${name} contract ID "${id}": expected a C... address.`);
+        throw new Error(`Invalid ${name} contract ID: expected a C... address.`);
       }
     }
     this.client = options.client ?? new StarcastV2ContractClient(options.network);

@@ -2,7 +2,6 @@
 
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { readFileSync, statSync } from "node:fs";
 import {
   Ed25519Signer,
   MAX_I128,
@@ -17,6 +16,7 @@ import {
   readDecimal,
   readInteger,
   readOneOf,
+  readPrivateFile,
   readRecord,
   readString,
 } from "@starcast/protocol";
@@ -44,10 +44,7 @@ export function readSellerSecret(env: NodeJS.ProcessEnv): string {
   if (env.STARCAST_NODE_SECRET) return env.STARCAST_NODE_SECRET;
   const path = env.STARCAST_NODE_SECRET_FILE;
   if (!path) throw new Error("Set STARCAST_NODE_SECRET or STARCAST_NODE_SECRET_FILE to the seller's secret key");
-  if ((statSync(path).mode & 0o077) !== 0) {
-    throw new Error(`${path} can be read by other users; run: chmod 600 ${path}`);
-  }
-  return readFileSync(path, "utf8").trim();
+  return readPrivateFile(path).trim();
 }
 
 export function readNodeConfig(value: unknown, secret: string): StarcastNodeOptions {

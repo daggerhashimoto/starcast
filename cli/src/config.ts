@@ -123,11 +123,12 @@ export function createNetworkConfig(
 export function usdcToUnits(usdc: number | string): bigint {
   const str = String(usdc).trim();
   if (!/^\d+(\.\d+)?$/.test(str)) {
-    throw new Error(`Invalid USDC amount: "${str}"`);
+    // Not repeated here or below, as people paste their secret key by mistake.
+    throw new Error("Invalid USDC amount: expected a number such as 2.5.");
   }
   const [wholePart, fracPart = ""] = str.split(".");
   if (fracPart.length > 7) {
-    throw new Error(`USDC amount "${str}" has more than 7 decimal places.`);
+    throw new Error("Invalid USDC amount: it has more than 7 decimal places.");
   }
   const paddedFrac = fracPart.padEnd(7, "0");
   return BigInt(wholePart) * UNITS_PER_USDC + BigInt(paddedFrac || "0");
@@ -182,11 +183,11 @@ export function validateProviderBaseUrl(url: string): { baseUrl: string; insecur
   try {
     parsed = new URL(baseUrl);
   } catch {
-    throw new Error(`Invalid provider URL "${url}": expected an http:// or https:// URL.`);
+    throw new Error("Invalid provider URL: expected an http:// or https:// URL.");
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     throw new Error(
-      `Unsupported provider URL scheme "${parsed.protocol}": only https:// (or loopback http://) is allowed.`,
+      "Unsupported provider URL scheme: only https:// (or loopback http://) is allowed.",
     );
   }
   const insecureRemoteHttp = parsed.protocol === "http:" && !isStrictLoopbackHost(parsed.hostname);

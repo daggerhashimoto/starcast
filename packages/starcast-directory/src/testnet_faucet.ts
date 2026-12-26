@@ -5,7 +5,6 @@
  * The limits are kept in memory and start anew with the process.
  */
 
-import { readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 import {
@@ -15,6 +14,8 @@ import {
   readArray,
   readBaseUrl,
   readDecimal,
+  readOneOf,
+  readPrivateFile,
   readRecord,
   readString,
 } from "@starcast/protocol";
@@ -39,8 +40,11 @@ const DEFAULT_DAILY_CAP_STROOPS = 15n * STROOPS_PER_USDC;
 /** Who has this much can try a chat already. */
 const ENOUGH_STROOPS = 2_000_000n;
 
-const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 const MAX_DRIPS_PER_IP = 3;
+/** Requests of one IP in an hour, whatever becomes of them. Most of them make the faucet ask Horizon. */
+const MAX_ATTEMPTS_PER_IP = 20;
 /** Addresses, and as many IPs, to remember for a day. */
 const MAX_TRACKED = 10_000;
 /** Payments go out one by one, about one per ledger. */
@@ -116,8 +120,11 @@ export class TestnetFaucet {
   readonly #byIp = new Map<string, number[]>();
   #spentToday = 0n;
   #day = 0;
-  /** Addresses whose request is not answered yet. */
+  /** When each IP asked in the last hour. The one that has been quiet for longest comes first. */
+  readonly #attempts = new Map<string, number[]>();
+  /** Addresses whose request is not answered yet, and the IPs that asked. */
   readonly #pending = new Set<string>();
+  readonly #pendingIps = new Set<string>();
   #lastPayment: Promise<unknown> = Promise.resolve();
   /** Of the last payment, if it is known to be on the ledger. Horizon can still show an older one. */
   #sequence = 0n;
@@ -148,8 +155,10 @@ export class TestnetFaucet {
     }
   }
 
-  async drip(body: unknown, ip: string): Promise<DripResponse> {
-    const { address } = readRecord(body, "The body");
+  /** `ip` is whose limits it counts against. */
+  async drip(ip: string, readBody: () => Promise<unknown>): Promise<DripResponse> {
+    this.#countAttempt(ip);
+    const { address } = readRecord(await readBody(), "The body");
     // Not repeated in the message, as people paste their secret key by mistake.
     if (typeof address !== "string" || !StrKey.isValidEd25519PublicKey(address)) {
       throw new ValidationError("address must be a Stellar account (G...)");
@@ -157,6 +166,7 @@ export class TestnetFaucet {
     // Before anything is awaited, or requests at the same time would all find the limits untouched.
     const release = this.#reserve(address, ip);
     this.#pending.add(address);
+    this.#pendingIps.add(ip);
     try {
       await this.#checkRecipient(address);
       const txHash = await this.#inTurn(() => this.#pay(address));
@@ -166,7 +176,21 @@ export class TestnetFaucet {
       throw err;
     } finally {
       this.#pending.delete(address);
+      this.#pendingIps.delete(ip);
     }
+  }
+
+  /** Unlike a payment, an attempt is never taken back. */
+  #countAttempt(ip: string): void {
+    const now = this.now();
+    const recent = (this.#attempts.get(ip) ?? []).filter((at) => now - at < HOUR_MS);
+    if (recent.length >= MAX_ATTEMPTS_PER_IP) {
+      const message = "Your network has asked too often in the last hour";
+      throw tooMany("too_many_attempts", message, recent[0]! + HOUR_MS - now);
+    }
+    this.#attempts.delete(ip);
+    this.#attempts.set(ip, [...recent, now]);
+    if (this.#attempts.size > MAX_TRACKED) this.#attempts.delete(this.#attempts.keys().next().value!);
   }
 
   /** Counts a payment against every limit. Returns what takes it back if nothing was paid. */
@@ -176,26 +200,29 @@ export class TestnetFaucet {
     if (this.#pending.has(address)) {
       throw new FaucetError(429, "drip_in_progress", "A payment to this account is on its way", 5);
     }
+    if (this.#pendingIps.has(ip)) {
+      const message = "Another request from your network is not answered yet";
+      throw new FaucetError(429, "request_in_progress", message, 5);
+    }
     if (this.#pending.size >= MAX_PENDING) {
       throw new FaucetError(503, "faucet_busy", "Too many people are asking right now", 10);
     }
-    const tooMany = (code: string, message: string, until: number) =>
-      new FaucetError(429, code, message, Math.max(Math.ceil((until - now) / 1_000), 1));
     const paidAt = this.#byAddress.get(address);
     if (paidAt !== undefined) {
       const message = "This account already got demo USDC in the last 24 hours";
-      throw tooMany("address_limit", message, paidAt + DAY_MS);
+      throw tooMany("address_limit", message, paidAt + DAY_MS - now);
     }
     const ipPaidAt = this.#byIp.get(ip) ?? [];
     if (ipPaidAt.length >= MAX_DRIPS_PER_IP) {
       const message = "Your network already got demo USDC several times in the last 24 hours";
-      throw tooMany("ip_limit", message, ipPaidAt[0]! + DAY_MS);
+      throw tooMany("ip_limit", message, ipPaidAt[0]! + DAY_MS - now);
     }
     const day = this.#day;
     // A full memory ends the day too: to forget somebody early would lift their limit.
     const isFull = this.#byAddress.size >= MAX_TRACKED || this.#byIp.size >= MAX_TRACKED;
     if (isFull || this.#spentToday + this.#drip > this.#dailyCap) {
-      throw tooMany("daily_cap", "The faucet has given away all it has for today", (day + 1) * DAY_MS);
+      const message = "The faucet has given away all it has for today";
+      throw tooMany("daily_cap", message, (day + 1) * DAY_MS - now);
     }
 
     this.#byAddress.set(address, now);
@@ -292,6 +319,9 @@ export class TestnetFaucet {
   }
 }
 
+const tooMany = (code: string, message: string, waitMs: number) =>
+  new FaucetError(429, code, message, Math.max(Math.ceil(waitMs / 1_000), 1));
+
 /** It may still arrive, so it counts as paid. */
 class UnconfirmedPaymentError extends FaucetError {
   constructor(txHash: string) {
@@ -375,12 +405,9 @@ export function readFaucetOptions(flags: FaucetFlags, env: NodeJS.ProcessEnv): T
     if (unused) throw new Error(`--${unused} needs --testnet-faucet-secret-file`);
     return undefined;
   }
-  if ((statSync(path).mode & 0o077) !== 0) {
-    throw new Error(`${path} can be read by other users; run: chmod 600 ${path}`);
-  }
   const usdc = (name: (typeof SETTINGS)[number]) => optional(flags[name], (v) => parseUsdc(v, `--${name}`));
   return {
-    secret: readFileSync(path, "utf8").trim(),
+    secret: readPrivateFile(path).trim(),
     ledger: new HorizonFaucetLedger(flags["testnet-faucet-horizon-url"]),
     usdcIssuer: flags["testnet-faucet-usdc-issuer"] ?? TESTNET_USDC_ISSUER,
     dripStroops: usdc("testnet-faucet-drip-usdc") ?? DEFAULT_DRIP_STROOPS,
@@ -400,31 +427,66 @@ export function formatUsdc(stroops: bigint): string {
   return `${stroops / STROOPS_PER_USDC}${fraction && `.${fraction}`}`;
 }
 
-/**
- * Whose limit a request counts against. Only a proxy on this machine is believed when it names
- * somebody else, as everyone can send these headers.
- */
-export function clientIp(request: IncomingMessage): string {
-  const peer = unmapped(request.socket.remoteAddress ?? "");
-  if (peer !== "::1" && !peer.startsWith("127.")) return networkOf(peer);
-  for (const name of ["cf-connecting-ip", "x-forwarded-for"]) {
-    const claimed = unmapped(String(request.headers[name] ?? "").split(",", 1)[0]!.trim());
-    if (isIP(claimed)) return networkOf(claimed);
-  }
-  return peer;
+/** The headers in which proxies pass on who is asking. */
+export const TRUSTED_IP_HEADERS = [
+  "cf-connecting-ip",
+  "x-forwarded-for",
+  "x-real-ip",
+  "true-client-ip",
+] as const;
+export type TrustedIpHeader = (typeof TRUSTED_IP_HEADERS)[number];
+
+/** The header that the operator's proxy sets, if there is a proxy. */
+export function readTrustedIpHeader(value: string | undefined): TrustedIpHeader | undefined {
+  const name = value?.trim().toLowerCase();
+  return name ? readOneOf(name, "The trusted IP header", TRUSTED_IP_HEADERS) : undefined;
 }
 
-/** An IPv4 address written as IPv6 is still the same one. */
-const unmapped = (ip: string) => ip.replace(/^::ffff:(?=\d+\.)/i, "");
+/**
+ * Whose limit a request counts against. Everyone can send any header, so only `trustedHeader` is read,
+ * and only when it comes from a proxy on this machine.
+ *
+ * Of a list, as in `X-Forwarded-For`, the last entry counts: it is the one that this proxy has added,
+ * and the visitor may have sent the others. Behind two proxies that is the first of them, so there the
+ * second has to set a header with a single address.
+ */
+export function clientIp(request: IncomingMessage, trustedHeader?: TrustedIpHeader): string {
+  const peer = parseIp(request.socket.remoteAddress ?? "");
+  if (!peer) return "";
+  if (!trustedHeader || !isLoopback(peer)) return networkOf(peer);
+  const sent = String(request.headers[trustedHeader] ?? "");
+  const claimed = trustedHeader === "x-forwarded-for" ? sent.split(",").at(-1)! : sent;
+  return networkOf(parseIp(claimed.trim()) ?? peer);
+}
+
+/** An IPv4 address as text, or the eight groups of an IPv6 address. */
+type ParsedIp = string | number[];
+
+function parseIp(text: string): ParsedIp | null {
+  const version = isIP(text);
+  if (version !== 6) return version === 4 ? text : null;
+  // A URL writes every address in one way: in hex, and with no more than one gap.
+  const { hostname } = new URL(`http://[${text.split("%", 1)[0]}]`);
+  const [start, end] = hostname
+    .slice(1, -1)
+    .split("::")
+    .map((part) => (part ? part.split(":").map((group) => parseInt(group, 16)) : []));
+  const zeros = Array<number>(8 - start!.length - (end?.length ?? 0)).fill(0);
+  const groups = [...start!, ...zeros, ...(end ?? [])];
+  // An IPv4 address written as IPv6 is still the same one, whether as ::ffff:9.9.9.9 or ::ffff:909:909.
+  const isMapped = groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff;
+  return isMapped ? groups.slice(6).flatMap((group) => [group >> 8, group & 0xff]).join(".") : groups;
+}
+
+function isLoopback(ip: ParsedIp): boolean {
+  if (typeof ip === "string") return ip.startsWith("127.");
+  return ip.every((group, i) => group === (i === 7 ? 1 : 0));
+}
 
 /** One home or server gets a whole /64 of IPv6 addresses, so that is what counts as one. */
-function networkOf(ip: string): string {
-  if (isIP(ip) !== 6) return ip;
-  // A URL writes every address in one way: lower case, and no zeros in front.
-  const { hostname } = new URL(`http://[${ip.split("%", 1)[0]}]`);
-  const [start, end] = hostname.slice(1, -1).split("::").map((part) => (part ? part.split(":") : []));
-  const zeros = Array<string>(8 - start!.length - (end?.length ?? 0)).fill("0");
-  return `${[...start!, ...zeros, ...(end ?? [])].slice(0, 4).join(":")}::/64`;
+function networkOf(ip: ParsedIp): string {
+  if (typeof ip === "string") return ip;
+  return `${ip.slice(0, 4).map((group) => group.toString(16)).join(":")}::/64`;
 }
 
 const textOf = (err: unknown) => (err instanceof Error ? err.message : String(err));

@@ -55,6 +55,7 @@ import {
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
+import { optionText, redactSecrets } from "./safe_text.js";
 import { StreamTurnValidator } from "./stream_validator.js";
 import {
   MppVaultSession,
@@ -115,7 +116,7 @@ const c = {
 };
 
 function log(msg = ""): void {
-  process.stderr.write(`${msg}\n`);
+  process.stderr.write(`${redactSecrets(msg)}\n`);
 }
 
 function section(title: string): void {
@@ -182,7 +183,7 @@ function parseArgv(argv: string[]): ParsedArgs {
         } else {
           const next = argv[i + 1];
           if (next === undefined || next.startsWith("--")) {
-            throw new Error(`Missing value for --${key}`);
+            throw new Error(`Missing value for ${optionText(key, "an option")}`);
           }
           flags.set(key, next);
           i++;
@@ -223,7 +224,7 @@ function getNumberFlag(
   if (raw === undefined) return fallback;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed)) {
-    throw new Error(`Invalid numeric value for --${key}: "${raw}"`);
+    throw new Error(`Invalid value for --${key}: expected a number.`);
   }
   return parsed;
 }
@@ -379,7 +380,7 @@ function parseOptionalMaxPrice(flags: Map<string, string | boolean>): bigint | u
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed) || BigInt(trimmed) <= 0n) {
-    throw new Error(`Invalid --max-price value "${raw}": expected a positive whole number of units (1 unit = 0.0000001 USDC).`);
+    throw new Error("Invalid --max-price value: expected a positive whole number of units (1 unit = 0.0000001 USDC).");
   }
   return BigInt(trimmed);
 }
@@ -1945,7 +1946,7 @@ async function cmdVault(
 
     default:
       throw new Error(
-        `Unknown vault command "${action ?? ""}". Use open, status, topup, withdraw or exit.`,
+        `${action === undefined ? "Say what to do" : "Unknown vault command"}. Use open, status, topup, withdraw or exit.`,
       );
   }
 }
@@ -2049,7 +2050,7 @@ async function main(): Promise<void> {
   if (parsed.flags.has("require-e2ee") && parsed.command !== "v2-proxy") {
     // Ignored, it would look as if the request was encrypted.
     throw new Error(
-      `"starcast ${parsed.command}" has no option --require-e2ee. Only v2-proxy can encrypt requests end to end.`,
+      "This command has no option --require-e2ee. Only v2-proxy can encrypt requests end to end.",
     );
   }
 
@@ -2077,7 +2078,7 @@ async function main(): Promise<void> {
       if (parsed.positionals.length > 0) {
         // Most likely an option without its dashes, which must not be taken for left out.
         throw new Error(
-          `Unexpected "${parsed.positionals.join(" ")}". "starcast v2-proxy" takes only options, which start with "--".`,
+          'Unexpected argument. "starcast v2-proxy" takes only options, which start with "--".',
         );
       }
       const proxy = await openV2Proxy(
@@ -2101,7 +2102,8 @@ async function main(): Promise<void> {
       exitCode = cmdCheckVoucher();
       break;
     default:
-      throw new Error(`Unknown command "${parsed.command}". Run "starcast --help".`);
+      // Not repeated, as people paste their secret key by mistake.
+      throw new Error('Unknown command. Run "starcast --help".');
   }
 
   process.exit(exitCode);
@@ -2109,6 +2111,6 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${c.red(`Error: ${msg}`)}\n`);
+  process.stderr.write(`${c.red(`Error: ${redactSecrets(msg)}`)}\n`);
   process.exit(1);
 });

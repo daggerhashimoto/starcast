@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 /** `starcast-node`: sets up and runs a seller node. */
 
-import { readFileSync } from "node:fs";
-import { parseArgs } from "node:util";
+import { redactSecrets } from "@starcast/protocol";
 import { readNodeConfig, readSellerSecret } from "./config.js";
 import { StarcastNode, type StarcastNodeOptions } from "./node.js";
 import { PLUGIN_NAMES } from "./plugins/index.js";
-import { askTerminal, runSell } from "./sell.js";
+import { askTerminal, readArgs, readConfigFile, runSell } from "./sell.js";
 
 const USAGE = `Usage: starcast-node sell [options]     Find a model server, set up a seller and start it
        starcast-node init [options]     The same, without starting it
@@ -51,41 +50,45 @@ policy { min_reserve_stroops, idle_close_sec, max_concurrent_turns, max_open_cha
 endpoint { "mode": "direct", "host", "port", "public_url" }, allow_local_directory
 `;
 
+const print = (line: string) => console.log(redactSecrets(line));
+
 async function main(): Promise<void> {
   const [command, ...rest] = process.argv.slice(2);
   if (command === "sell" || command === "init") {
     process.exitCode = await runSell(command === "init" ? [...rest, "--write-only"] : rest, {
       env: process.env,
-      log: (line) => console.log(line),
+      log: print,
       serve,
       ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: askTerminal } : {}),
     });
     return;
   }
-  const { values } = parseArgs({
-    options: {
+  const values = readArgs(
+    process.argv.slice(2),
+    {
       config: { type: "string" },
       check: { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
-  });
+    'Unknown command. Run "starcast-node --help".',
+  );
   if (values.help || !values.config) {
     process.stdout.write(USAGE);
     if (!values.help) process.exitCode = 2;
     return;
   }
-  const options = readNodeConfig(JSON.parse(readFileSync(values.config, "utf8")), readSellerSecret(process.env));
+  const options = readNodeConfig(readConfigFile(values.config), readSellerSecret(process.env));
 
   if (values.check) {
     for (const plugin of options.plugins) {
       const health = await plugin.health();
-      console.log(JSON.stringify({ plugin: plugin.name, health, offerings: health.ok ? await plugin.offerings() : [] }, null, 2));
+      print(JSON.stringify({ plugin: plugin.name, health, offerings: health.ok ? await plugin.offerings() : [] }, null, 2));
       if (!health.ok) process.exitCode = 1;
     }
     return;
   }
 
-  await serve({ ...options, log: (message) => console.log(`${new Date().toISOString()} ${message}`) });
+  await serve({ ...options, log: (message) => print(`${new Date().toISOString()} ${message}`) });
 }
 
 /** Starts the node, and stops it in order when the process is told to end. */
@@ -110,6 +113,6 @@ async function serve(options: StarcastNodeOptions): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  console.error(redactSecrets(err instanceof Error ? err.message : String(err)));
   process.exit(1);
 });

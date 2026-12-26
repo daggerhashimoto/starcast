@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { type IncomingMessage, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,12 +20,15 @@ import {
   HorizonFaucetLedger,
   PaymentRefusedError,
   TESTNET_USDC_ISSUER,
+  TRUSTED_IP_HEADERS,
   type TestnetFaucetOptions,
+  type TrustedIpHeader,
   clientIp,
   formatUsdc,
   parseUsdc,
   readCorsOrigins,
   readFaucetOptions,
+  readTrustedIpHeader,
 } from "../src/index.js";
 import { direct, manifest, offering, sleep, startDirectory } from "./support.js";
 
@@ -187,6 +190,38 @@ test("streamed replies and the errors of sellers carry the headers, and sellers 
   assertCors(moved, "the directory's own 409");
 });
 
+test("a seller cannot have the directory send a web page", async (t) => {
+  const { url } = await startDirectory(t);
+  const cases: [string | undefined, string][] = [
+    ["text/html", "application/octet-stream"],
+    ["text/html; charset=utf-8", "application/octet-stream"],
+    ["TEXT/HTML", "application/octet-stream"],
+    ["image/svg+xml", "application/octet-stream"],
+    ["application/xhtml+xml", "application/octet-stream"],
+    ["text/html, application/json", "application/octet-stream"],
+    ["application/json, text/html", "application/octet-stream"],
+    ["", "application/octet-stream"],
+    ["application/json; charset=utf-8", "application/json"],
+    ["Text/Event-Stream", "text/event-stream"],
+    // What buyers take it for.
+    [undefined, "text/event-stream"],
+  ];
+  const replies = cases.map(([type]) => ({ status: 200, headers: type === undefined ? {} : { "content-type": type } }));
+  const seller = await connectSeller(t, url, replies as { status: number; headers: Record<string, string> }[]);
+  for (const op of ["infer", "voucher", "close"]) replies.push({ status: 402, headers: { "content-type": `text/html;${op}` } });
+  for (const [type, expected] of cases) {
+    const reply = await fetch(`${url}/v1/route/${seller}/infer`, { method: "POST", body: "{}" });
+    assert.equal(reply.headers.get("content-type"), expected, type);
+    assert.equal(reply.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(await reply.text(), "data: {}\n\n", "the text itself is not changed");
+  }
+  for (const op of ["infer", "voucher", "close"]) {
+    const reply = await fetch(`${url}/v1/route/${seller}/${op}`, { method: "POST", body: "{}" });
+    assert.deepEqual([reply.status, reply.headers.get("content-type")], [402, "application/octet-stream"], op);
+    await reply.text();
+  }
+});
+
 test("without origins the server behaves as if there were no CORS", async (t) => {
   const { url } = await startDirectory(t);
   const health = await fetch(`${url}/v1/health`, { headers: { origin: APP } });
@@ -246,6 +281,8 @@ class FakeLedger implements FaucetLedger {
   isDown = false;
   /** Shows the faucet's sequence number as it was at the start. */
   isBehind = false;
+  /** Nothing is read until this resolves. */
+  opens: Promise<void> = Promise.resolve();
   #sequence = 41n;
 
   constructor() {
@@ -261,6 +298,7 @@ class FakeLedger implements FaucetLedger {
 
   async account(address: string): Promise<FaucetAccount | null> {
     this.reads += 1;
+    await this.opens;
     await sleep(1);
     if (this.isDown) throw new Error("connect ECONNREFUSED");
     const account = this.accounts.get(address);
@@ -295,6 +333,7 @@ async function startFaucet(
   t: TestContext,
   faucet: Partial<TestnetFaucetOptions> = {},
   options: Partial<DirectoryOptions> = {},
+  trustedIpHeader: TrustedIpHeader | null = "cf-connecting-ip",
 ) {
   const ledger = new FakeLedger();
   // Noon, so that a few hours more are still the same day.
@@ -304,6 +343,7 @@ async function startFaucet(
     testnetFaucet: { secret: ledger.keypair.secret(), ledger, ...faucet },
     now: () => clock.now,
     log: (message) => void logs.push(message),
+    ...(trustedIpHeader ? { trustedIpHeader } : {}),
     ...options,
   });
   let visitors = 0;
@@ -312,7 +352,7 @@ async function startFaucet(
     visitors += 1;
     const response = await fetch(`${url}/v1/testnet/faucet`, {
       method: "POST",
-      headers: { "cf-connecting-ip": `198.51.100.${visitors}`, ...headers },
+      headers: { "content-type": "application/json", "cf-connecting-ip": `198.51.100.${visitors}`, ...headers },
       body: JSON.stringify({ address }),
     });
     const body = (await response.json()) as any;
@@ -393,7 +433,8 @@ test("only a plain account can be paid, and a pasted secret is not repeated", as
     assert.deepEqual([status, code], [400, "invalid_request"], String(address));
     assert.ok(!JSON.stringify(body).includes(secret));
   }
-  const send = (init: RequestInit) => fetch(`${url}/v1/testnet/faucet`, init);
+  const headers = { "content-type": "application/json" };
+  const send = (init: RequestInit) => fetch(`${url}/v1/testnet/faucet`, { headers, ...init });
   assert.equal((await send({ method: "POST", body: "[]" })).status, 400);
   assert.equal((await send({ method: "POST", body: "not json" })).status, 400);
   assert.equal((await send({ method: "POST", body: " ".repeat(1_025) })).status, 413);
@@ -450,57 +491,211 @@ test("an IP gets three payments in 24 hours, but failed ones do not count", asyn
   assert.equal((await ask(ledger.visitor(), from)).code, "ip_limit");
 });
 
-test("three at the same time are the limit too", async (t) => {
+test("an IP waits for one answer before it asks again", async (t) => {
   const { ledger, ask } = await startFaucet(t);
   const from = { "cf-connecting-ip": "203.0.113.9" };
-  const replies = await Promise.all(Array.from({ length: 6 }, () => ask(ledger.visitor(), from)));
-  assert.deepEqual(replies.map(({ status }) => status).sort(), [200, 200, 200, 429, 429, 429]);
-  assert.equal(ledger.payments.length, 3);
+  let open = () => {};
+  ledger.opens = new Promise((resolve) => (open = resolve));
+  const first = ask(ledger.visitor(), from);
+  while (ledger.reads === 0) await sleep(1);
+  for (let i = 0; i < 5; i++) {
+    const waiting = await ask(ledger.visitor(), from);
+    assert.deepEqual([waiting.status, waiting.code, waiting.retryAfter], [429, "request_in_progress", 5]);
+  }
+  const other = ask(ledger.visitor());
+  while (ledger.reads === 1) await sleep(1);
+  open();
+  assert.deepEqual([(await first).status, (await other).status], [200, 200], "others do not wait");
+  assert.equal(ledger.payments.length, 2);
+
+  // Neither a payment nor an error keeps the place.
+  assert.equal((await ask(wallet(), from)).code, "account_not_funded");
+  assert.equal((await ask(ledger.visitor(), from)).status, 200);
 });
 
-test("an IP is read from the proxy's headers, in all the ways to write it", async (t) => {
-  const { ledger, ask } = await startFaucet(t);
-  const same: Record<string, string>[][] = [
+test("an IP can ask 20 times in an hour, whatever comes of it", async (t) => {
+  const { ledger, clock, ask } = await startFaucet(t);
+  const from = { "cf-connecting-ip": "203.0.113.9" };
+  const paid = ledger.visitor();
+  assert.equal((await ask(paid, from)).status, 200);
+  clock.now += HOUR_MS / 2;
+  const others: [unknown, string][] = [
+    ["not an address", "invalid_request"],
+    [wallet(), "account_not_funded"],
+    [ledger.visitor("5"), "already_funded"],
+    [paid, "address_limit"],
+  ];
+  for (let i = 0; i < 16; i++) {
+    const [address, code] = others[i % others.length]!;
+    assert.equal((await ask(address, from)).code, code);
+  }
+  ledger.outcome = "refused";
+  assert.equal((await ask(ledger.visitor(), from)).code, "faucet_unavailable");
+  ledger.outcome = "paid";
+  ledger.isDown = true;
+  assert.equal((await ask(ledger.visitor(), from)).code, "horizon_unavailable");
+  ledger.isDown = false;
+  assert.equal((await ask(undefined, from)).code, "invalid_request");
+
+  const { reads } = ledger;
+  const tooMany = await ask(ledger.visitor(), from);
+  assert.deepEqual([tooMany.status, tooMany.code, tooMany.retryAfter], [429, "too_many_attempts", 1_800]);
+  assert.equal(ledger.reads, reads, "Horizon is not asked any more");
+  assert.equal((await ask(ledger.visitor())).status, 200, "others are not affected");
+
+  // The first one is an hour old now. Those that were turned away do not make the wait longer.
+  clock.now += HOUR_MS / 2;
+  assert.equal((await ask(ledger.visitor(), from)).status, 200);
+  assert.equal((await ask(ledger.visitor(), from)).code, "too_many_attempts");
+});
+
+test("a body that is no JSON counts as an attempt", async (t) => {
+  const { url } = await startFaucet(t);
+  const headers = { "content-type": "application/json", "cf-connecting-ip": "203.0.113.9" };
+  const send = async () => {
+    const response = await fetch(`${url}/v1/testnet/faucet`, { method: "POST", headers, body: "{" });
+    return ((await response.json()) as any).error.code;
+  };
+  for (let i = 0; i < 20; i++) assert.equal(await send(), "invalid_request");
+  assert.equal(await send(), "too_many_attempts");
+});
+
+test("a web page that was not named cannot ask the faucet, not even without a preflight", async (t) => {
+  for (const corsOrigins of [CORS_ORIGINS, []]) {
+    const { ledger, url, ask } = await startFaucet(t, {}, { corsOrigins });
+    const address = ledger.visitor();
+    const refused = corsOrigins.length > 0 ? [EVIL, "null", `${APP}.evil.example`] : [EVIL, "null", APP];
+    for (const origin of refused) {
+      // The second is what a browser sends for any page without asking first.
+      for (const type of ["application/json", "text/plain;charset=UTF-8"]) {
+        const reply = await ask(address, { origin, "content-type": type });
+        assert.deepEqual([reply.status, reply.code], [403, "origin_not_allowed"], `${origin} ${type}`);
+        assertNoCors(reply.response, origin);
+        assert.equal(reply.response.headers.get("vary"), corsOrigins.length > 0 ? "Origin" : null);
+      }
+    }
+    for (const type of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data", "application/jsonp"]) {
+      const reply = await ask(address, { "content-type": type });
+      assert.deepEqual([reply.status, reply.code], [415, "unsupported_media_type"], type);
+    }
+    const untyped = await fetch(`${url}/v1/testnet/faucet`, {
+      method: "POST",
+      body: new Blob([JSON.stringify({ address })]),
+    });
+    assert.equal(untyped.status, 415);
+    assert.equal(ledger.reads, 0, "none of them got to the faucet");
+
+    // The command line sends no origin.
+    assert.equal((await ask(address)).status, 200);
+    const typed = await ask(ledger.visitor(), { "content-type": "Application/JSON; charset=utf-8" });
+    assert.equal(typed.status, 200);
+  }
+  const { ledger, ask } = await startFaucet(t, {}, { corsOrigins: CORS_ORIGINS });
+  const wrongType = await ask(ledger.visitor(), { origin: APP, "content-type": "text/plain" });
+  assert.equal(wrongType.status, 415);
+  assertCors(wrongType.response, "415");
+  assert.equal((await ask(ledger.visitor(), { origin: APP })).status, 200);
+});
+
+test("an IP is read from the header that the operator names, in all the ways to write it", async (t) => {
+  type Case = [trusted: TrustedIpHeader, same: Record<string, string>[], other: Record<string, string>];
+  const cases: Case[] = [
     [
-      { "cf-connecting-ip": "203.0.113.1", "x-forwarded-for": "10.0.0.1" },
-      { "cf-connecting-ip": "::ffff:203.0.113.1" },
-      { "cf-connecting-ip": "", "x-forwarded-for": "203.0.113.1, 10.0.0.2" },
-      { "cf-connecting-ip": "unknown", "x-forwarded-for": "203.0.113.1" },
+      "cf-connecting-ip",
+      [
+        { "cf-connecting-ip": "9.9.9.9", "x-forwarded-for": "10.0.0.1" },
+        { "cf-connecting-ip": "::ffff:9.9.9.9" },
+        { "cf-connecting-ip": "::FFFF:0909:0909" },
+        { "cf-connecting-ip": "0:0:0:0:0:ffff:909:909" },
+      ],
+      { "cf-connecting-ip": "::ffff:909:90a" },
     ],
     // One /64 is one visitor.
     [
-      { "cf-connecting-ip": "2001:db8::1" },
-      { "cf-connecting-ip": "2001:0DB8:0:0:ffff::" },
-      { "cf-connecting-ip": "2001:db8:0:0:1:2:3:4" },
-      { "cf-connecting-ip": "2001:db8::5:6:7:8" },
+      "cf-connecting-ip",
+      [
+        { "cf-connecting-ip": "2001:db8::1" },
+        { "cf-connecting-ip": "2001:0DB8:0:0:ffff::" },
+        { "cf-connecting-ip": "2001:db8:0:0:1:2:3:4" },
+        { "cf-connecting-ip": "2001:db8::5:6:7:8" },
+      ],
+      { "cf-connecting-ip": "2001:db8:0:1::1" },
     ],
-    // No usable header at all: the peer itself.
+    // Nothing usable in it: the peer itself. Two values mean that the proxy did not overwrite the header.
     [
-      { "cf-connecting-ip": "" },
-      { "cf-connecting-ip": "x".repeat(500) },
-      { "cf-connecting-ip": "", "x-forwarded-for": "nobody" },
-      { "cf-connecting-ip": "", "x-forwarded-for": ", 203.0.113.77" },
+      "cf-connecting-ip",
+      [
+        { "cf-connecting-ip": "", "x-forwarded-for": "203.0.113.1" },
+        { "cf-connecting-ip": "x".repeat(500), "x-real-ip": "203.0.113.2" },
+        { "cf-connecting-ip": "unknown", "true-client-ip": "203.0.113.3" },
+        { "cf-connecting-ip": "203.0.113.4, 203.0.113.5" },
+      ],
+      { "cf-connecting-ip": "203.0.113.4" },
+    ],
+    // A proxy adds the address that it sees to what the visitor sent.
+    [
+      "x-forwarded-for",
+      [
+        { "x-forwarded-for": "203.0.113.1" },
+        { "x-forwarded-for": "1.1.1.1, 203.0.113.1" },
+        { "x-forwarded-for": "2.2.2.2,3.3.3.3,::ffff:cb00:7101", "cf-connecting-ip": "4.4.4.4" },
+        { "x-forwarded-for": ", 203.0.113.1 " },
+      ],
+      { "x-forwarded-for": "203.0.113.1, 203.0.113.2" },
     ],
   ];
-  for (const headers of same) {
+  for (const [trustedIpHeader, same, other] of cases) {
+    const { ledger, ask } = await startFaucet(t, {}, {}, trustedIpHeader);
     const codes: unknown[] = [];
-    for (const header of headers) codes.push((await ask(ledger.visitor(), header)).code);
-    assert.deepEqual(codes, [undefined, undefined, undefined, "ip_limit"], JSON.stringify(headers));
+    for (const headers of same) codes.push((await ask(ledger.visitor(), headers)).code);
+    assert.deepEqual(codes, [undefined, undefined, undefined, "ip_limit"], JSON.stringify(same));
+    assert.equal((await ask(ledger.visitor(), other)).status, 200, JSON.stringify(other));
   }
-  assert.equal((await ask(ledger.visitor(), { "cf-connecting-ip": "2001:db8:0:1::1" })).status, 200);
+});
+
+test("without a named header, none is believed", async (t) => {
+  const { ledger, ask } = await startFaucet(t, {}, {}, null);
+  const codes: unknown[] = [];
+  for (const [i, name] of TRUSTED_IP_HEADERS.entries()) {
+    codes.push((await ask(ledger.visitor(), { [name]: `203.0.113.${i}` })).code);
+  }
+  assert.deepEqual(codes, [undefined, undefined, undefined, "ip_limit"]);
 });
 
 test("only a proxy on this machine is believed about who is asking", () => {
-  const headers = { "cf-connecting-ip": "203.0.113.1", "x-forwarded-for": "203.0.113.2" };
-  const from = (remoteAddress: string | undefined) =>
-    clientIp({ socket: { remoteAddress }, headers } as unknown as IncomingMessage);
-  for (const local of ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"]) assert.equal(from(local), "203.0.113.1");
-  assert.equal(from("198.51.100.7"), "198.51.100.7");
-  assert.equal(from("::ffff:198.51.100.7"), "198.51.100.7");
-  assert.equal(from("10.0.0.5"), "10.0.0.5");
-  assert.equal(from("2001:db8:1:2:3::4"), "2001:db8:1:2::/64");
-  assert.equal(from("fe80::1%en0"), "fe80:0:0:0::/64");
-  assert.equal(from(undefined), "");
+  const headers = {
+    "cf-connecting-ip": "203.0.113.1",
+    "x-forwarded-for": "203.0.113.9, 203.0.113.2",
+    "x-real-ip": "203.0.113.3",
+    "true-client-ip": "203.0.113.4",
+  };
+  const from = (remoteAddress: string | undefined, trusted?: TrustedIpHeader) =>
+    clientIp({ socket: { remoteAddress }, headers } as unknown as IncomingMessage, trusted);
+  for (const local of ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1", "::ffff:7f00:1"]) {
+    const seen = TRUSTED_IP_HEADERS.map((name) => from(local, name));
+    assert.deepEqual(seen, ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"], local);
+    assert.ok(!from(local).startsWith("203."), `${local} without a named header`);
+  }
+  for (const trusted of [undefined, ...TRUSTED_IP_HEADERS]) {
+    assert.equal(from("198.51.100.7", trusted), "198.51.100.7");
+    assert.equal(from("::ffff:198.51.100.7", trusted), "198.51.100.7");
+    assert.equal(from("::ffff:c633:6407", trusted), "198.51.100.7");
+    assert.equal(from("10.0.0.5", trusted), "10.0.0.5");
+    assert.equal(from("2001:db8:1:2:3::4", trusted), "2001:db8:1:2::/64");
+    assert.equal(from("fe80::1%en0", trusted), "fe80:0:0:0::/64");
+    assert.equal(from("::2", trusted), "0:0:0:0::/64");
+    assert.equal(from(undefined, trusted), "");
+  }
+});
+
+test("only known headers can be named", () => {
+  assert.equal(readTrustedIpHeader(" CF-Connecting-IP "), "cf-connecting-ip");
+  for (const unset of [undefined, "", " "]) assert.equal(readTrustedIpHeader(unset), undefined);
+  for (const bad of ["forwarded", "x-client-ip", "cf-connecting-ip, x-real-ip", "host"]) {
+    assert.throws(() => readTrustedIpHeader(bad), /trusted IP header must be one of: cf-connecting-ip, /, bad);
+    const trustedIpHeader = bad as TrustedIpHeader;
+    assert.throws(() => new DirectoryServer({ chain: "stellar-testnet", trustedIpHeader }), /must be one of/);
+  }
 });
 
 test("the daily cap holds for everybody together, until midnight UTC", async (t) => {
@@ -670,13 +865,19 @@ function secretFiles(t: TestContext) {
     secret,
     good: write("good", `${secret}\n`, 0o600),
     open: write("open", secret, 0o644),
+    group: write("group", secret, 0o640),
+    dir,
     wrong: write("wrong", "S-NOT-A-KEY", 0o600),
     missing: join(dir, "missing"),
   };
 }
 
 test("the faucet's settings are read from flags, and its secret from a private file", (t) => {
-  const { secret, good, open, wrong, missing } = secretFiles(t);
+  const { secret, good, open, group, wrong, missing, dir } = secretFiles(t);
+  const pipe = join(dir, "pipe");
+  execFileSync("mkfifo", ["-m", "600", pipe]);
+  const link = join(dir, "link");
+  symlinkSync(open, link);
   const file = { "testnet-faucet-secret-file": good };
   const { ledger, ...defaults } = readFaucetOptions(file, {})!;
   assert.ok(ledger instanceof HorizonFaucetLedger);
@@ -700,6 +901,11 @@ test("the faucet's settings are read from flags, and its secret from a private f
 
   const refused: [FaucetFlags, RegExp][] = [
     [{ "testnet-faucet-secret-file": open }, /chmod 600/],
+    [{ "testnet-faucet-secret-file": group }, /chmod 600/],
+    [{ "testnet-faucet-secret-file": link }, /chmod 600/],
+    [{ "testnet-faucet-secret-file": dir }, /is not a file/],
+    // Does not wait for somebody to write to it.
+    [{ "testnet-faucet-secret-file": pipe }, /is not a file/],
     [{ "testnet-faucet-secret-file": missing }, /ENOENT/],
     [{ "testnet-faucet-drip-usdc": "0.5" }, /--testnet-faucet-drip-usdc needs --testnet-faucet-secret-file/],
     [{ ...file, "testnet-faucet-drip-usdc": "lots" }, /--testnet-faucet-drip-usdc must be/],
@@ -751,10 +957,12 @@ test("starcast-directory starts with origins and a faucet, but with no faucet on
   const inEnv = { STARCAST_TESTNET_FAUCET_SECRET_FILE: good };
   await refuses(["--chain", "stellar-mainnet"], inEnv, /cannot run on stellar-mainnet/);
   await refuses([], { STARCAST_CORS_ORIGINS: `${APP},*` }, /CORS origin/);
+  await refuses(["--trusted-ip-header", "forwarded"], {}, /trusted IP header must be one of/);
+  await refuses([], { STARCAST_TRUSTED_IP_HEADER: "x-client-ip" }, /trusted IP header must be one of/);
   await starts([
     ...["--cors-origins", `https://0ai.run,${APP}`, "--cors-origins", "http://localhost:5173"],
     ...["--testnet-faucet-secret-file", good, "--testnet-faucet-usdc-issuer", wallet()],
     ...["--testnet-faucet-horizon-url", "http://127.0.0.1:1", "--testnet-faucet-drip-usdc", "0.5"],
-    ...["--testnet-faucet-daily-cap-usdc", "2"],
+    ...["--testnet-faucet-daily-cap-usdc", "2", "--trusted-ip-header", "CF-Connecting-IP"],
   ]);
 });

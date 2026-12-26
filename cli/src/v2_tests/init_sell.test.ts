@@ -1,9 +1,10 @@
 /** `starcast init` and `starcast sell`, against copies of everything they talk to. */
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import * as fs from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import nodeFs, * as fs from "node:fs";
 import * as http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ import { type TestContext, after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Keypair, Networks, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { createNetworkConfig } from "../config.js";
+import { redactSecrets, shellQuote } from "../safe_text.js";
 import { type Ask, clientKeyPath, loadOrCreateKeyFile, prepareTestnetAccount, readKeyFile } from "../v2_account.js";
 import { type Flags, cmdV2Vault, openV2Proxy } from "../v2_cli.js";
 import { cmdInit } from "../v2_init.js";
@@ -21,6 +23,7 @@ import {
   cmdSell,
   detectHardware,
   detectLocalServers,
+  writeConfig,
 } from "../v2_sell.js";
 import { fakeContracts } from "./fake_contracts.js";
 import { Market } from "./market.js";
@@ -148,11 +151,27 @@ function printedProxyArgs(out: string): string[] {
 
 function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number; text: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, [ENTRY, ...args], { env: { ...env, NO_COLOR: "1" } }, (err, stdout, stderr) =>
+    // Not in the repository, where a path that was meant as something else could leave a file.
+    const options = { env: { ...env, NO_COLOR: "1" }, cwd: env.STARCAST_STATE_DIR };
+    execFile(process.execPath, [ENTRY, ...args], options, (err, stdout, stderr) =>
       resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
     );
   });
 }
+
+/** Neither the key nor any longer part of it, in upper or lower case. */
+function assertNoSecret(text: string, secret: string, what: string): void {
+  for (let i = 0; i + 8 <= secret.length; i++) {
+    const part = secret.slice(i, i + 8).toLowerCase();
+    assert.ok(!text.toLowerCase().includes(part), `${what} shows a part of the key`);
+  }
+}
+
+/** The words of a printed command, as a shell reads them. */
+const shellWords = (command: string) =>
+  execFileSync("sh", ["-c", `for word in ${command}; do printf '%s\\n' "$word"; done`], { encoding: "utf8" })
+    .trimEnd()
+    .split("\n");
 
 const mode = (file: string) => fs.statSync(file).mode & 0o777;
 
@@ -291,6 +310,15 @@ test("init asks a person how much to deposit, and takes none for an answer", asy
   assert.match(asked[0], /Deposit how much USDC.* 5$/);
   assert.match(none.out, /Deposit: +none\./);
   assert.equal(market.ledger.getBuyer(wallet.publicKey()), null);
+
+  // What is pasted here by mistake is not repeated, whole or not.
+  const pasted = Keypair.random().secret();
+  for (const text of [pasted, pasted.slice(0, -1), `${pasted}X`]) {
+    const refused = await init(passed, answer(text));
+    assert.match(refused.out, /Payment: +not set up yet: Invalid USDC amount/);
+    assertNoSecret(refused.out, pasted, "the deposit question");
+  }
+  assert.equal(market.ledger.getBuyer(wallet.publicKey()), null);
   const two = await init(passed, answer("2"));
   assert.match(two.out, /Added 2 USDC/);
   assert.match(two.out, /--wallet is not saved\. Set STARCAST_WALLET_SECRET/);
@@ -319,7 +347,7 @@ test("init refuses what it does not know before it makes a wallet", async (t) =>
   await assert.rejects(init({ budget: "5" }), /"starcast init" has no option --budget/);
   await assert.rejects(init({ deposit: "0" }), /--deposit must be above 0/);
   await assert.rejects(init({ chain: "stellar" }), /--chain must be one of/);
-  await assert.rejects(cmdInit(new Map(), ["5"], () => {}), /Unexpected "5"/);
+  await assert.rejects(cmdInit(new Map(), ["5"], () => {}), /Unexpected argument\. "starcast init" takes only options/);
   const bad = Keypair.random().secret().slice(0, -1);
   await assert.rejects(init({ wallet: bad }), (err: Error) => /not a Stellar secret key/.test(err.message) && !err.message.includes(bad));
   assert.deepEqual(fs.readdirSync(dir), []);
@@ -363,6 +391,39 @@ test("a key file is private, and one that others can read is refused", (t) => {
   fs.writeFileSync(path.join(dir, "bad.key"), "SNOTAKEY", { mode: 0o600 });
   assert.throws(() => readKeyFile(path.join(dir, "bad.key")), (err: Error) => !err.message.includes("SNOTAKEY"));
   assert.equal(readKeyFile(path.join(dir, "none.key")), null);
+
+  // What counts is the file that is read, and not a link to it or its folder.
+  const link = path.join(dir, "link.key");
+  fs.symlinkSync(file, link);
+  assert.throws(() => readKeyFile(link), /can be read by other users/);
+  assert.throws(() => readKeyFile(dir), /is not a file/);
+  const pipe = path.join(dir, "pipe.key");
+  execFileSync("mkfifo", ["-m", "600", pipe]);
+  assert.throws(() => readKeyFile(pipe), /is not a file/, "does not wait for somebody to write to it");
+  const spaced = path.join(dir, "my key");
+  fs.writeFileSync(spaced, secret, { mode: 0o644 });
+  assert.throws(() => readKeyFile(spaced), (err: Error) => err.message.endsWith(`chmod 600 '${spaced}'`));
+});
+
+test("a key file that is swapped between the check and the read is not read", (t) => {
+  const dir = newStateDir(t);
+  const file = path.join(dir, "client.key");
+  const { secret } = loadOrCreateKeyFile(file);
+  const other = path.join(dir, "other.key");
+  fs.writeFileSync(other, Keypair.random().secret(), { mode: 0o644 });
+  const { fstatSync } = nodeFs;
+  t.after(() => {
+    nodeFs.fstatSync = fstatSync;
+    syncBuiltinESMExports();
+  });
+  nodeFs.fstatSync = ((fd: number) => {
+    const stat = fstatSync(fd);
+    fs.renameSync(other, file);
+    return stat;
+  }) as typeof fstatSync;
+  syncBuiltinESMExports();
+  assert.equal(readKeyFile(file), secret, "the file that was checked");
+  assert.ok(!fs.existsSync(other), "it was swapped in between");
 });
 
 // ---------------------------------------------------------------------------
@@ -502,13 +563,14 @@ test("sell refuses what cannot work before it writes anything", async (t) => {
   const base = await startBackend(t, "ollama");
   const ollama = { backend: "ollama", "base-url": base };
   await assert.rejects(sell({}), /No model server answers on this machine/);
-  await assert.rejects(sell({ ...ollama, model: "gpt-5" }), /does not serve gpt-5/);
+  await assert.rejects(sell({ ...ollama, model: "gpt-5" }), /does not serve the model in --model\. It has: qwen3:8b/);
   await assert.rejects(sell({ ...ollama, "price-in": "0.1" }), /whole number/);
   await assert.rejects(sell({ ...ollama, budget: "5" }), /"starcast sell" has no option --budget/);
   await assert.rejects(sell({ backend: "ollama", "base-url": "http://169.254.169.254/v1" }), /metadata or link-local/);
   await assert.rejects(sell({ ...ollama, chain: "stellar-mainnet" }), /no default for --directory/);
   await assert.rejects(sell({ ...ollama, "api-key-env": "sk-proj-abcdef" }), (err: Error) => !err.message.includes("sk-proj"));
-  await assert.rejects(cmdSell(new Map(), ["ollama"], () => {}), /Unexpected "ollama"/);
+  await assert.rejects(sell({ ...ollama, "api-key-env": "SELL_TEST_UNSET" }), /The variable named by --api-key-env is not set/);
+  await assert.rejects(cmdSell(new Map(), ["ollama"], () => {}), /Unexpected argument\. "starcast sell" takes only options/);
   const dry = await sell({ ...ollama, "dry-run": true });
   assert.match(dry.out, /"service_id": "qwen3:8b"[^]*Dry run/);
   assert.deepEqual(fs.readdirSync(dir), []);
@@ -540,9 +602,9 @@ test("sell checks the installed node, starts it with the seller's key alone, and
   const sold = await sell(ollama, { nodeProgram: program });
   assert.equal(sold.code, 0, sold.out);
   const address = Keypair.fromSecret(readKeyFile(sold.secretFile)!).publicKey();
-  const banner = `Seller ${address} | Model qwen3:8b | E2EE active | Directory: https://directory.0ai.run | Waiting for Secret-Shopper probe...`;
+  const banner = `Seller ${address} | Chain stellar-testnet | Model qwen3:8b | E2EE active | Directory: https://directory.0ai.run | Waiting for Secret-Shopper probe...`;
   assert.ok(sold.out.includes(banner), sold.out);
-  assert.match(sold.out, /is pending in the directory\n.* is listed in the directory\nListed! Buyers can now use qwen3:8b\.$/);
+  assert.match(sold.out, /is pending in the directory\n.* is listed in the directory\nListed! Buyers can now use qwen3:8b on stellar-testnet\.$/);
   const calls = fs.readFileSync(seen, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.deepEqual(calls, [
     { args: ["--config", sold.configFile, "--check"], file: sold.secretFile },
@@ -557,6 +619,115 @@ test("sell checks the installed node, starts it with the seller's key alone, and
   const broken = await sell({}, { nodeProgram: program });
   assert.equal(broken.code, 1);
   assert.match(broken.out, /nothing to sell/);
+});
+
+test("sell puts a new config in place at once, and copies the old one first", (t) => {
+  const dir = newStateDir(t);
+  const file = path.join(dir, "node", "config.json");
+  const read = (name: string) => JSON.parse(fs.readFileSync(path.join(dir, "node", name), "utf8"));
+  assert.equal(writeConfig(file, { n: 1 }), null);
+  const backup = writeConfig(file, { n: 2 })!;
+  assert.deepEqual([read("config.json"), read(path.basename(backup))], [{ n: 2 }, { n: 1 }]);
+  assert.match(backup, /config\.json\.bak-\d{17}$/);
+  assert.deepEqual([mode(file), mode(backup)], [0o600, 0o600]);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).sort(), ["config.json", path.basename(backup)]);
+
+  // Somebody else's link is not written through, and stays.
+  const victim = path.join(dir, "victim");
+  fs.writeFileSync(victim, "untouched");
+  fs.symlinkSync(victim, `${file}.planted.tmp`);
+  assert.throws(() => writeConfig(file, { n: 3 }, "planted"), /EEXIST/);
+  assert.deepEqual([fs.readFileSync(victim, "utf8"), read("config.json")], ["untouched", { n: 2 }]);
+  fs.rmSync(`${file}.planted.tmp`);
+
+  // Interrupted at the last step: the old config is still under its name.
+  const { renameSync } = nodeFs;
+  const restore = () => {
+    nodeFs.renameSync = renameSync;
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  nodeFs.renameSync = () => {
+    throw new Error("interrupted");
+  };
+  syncBuiltinESMExports();
+  assert.throws(() => writeConfig(file, { n: 4 }), /interrupted/);
+  restore();
+  assert.deepEqual(read("config.json"), { n: 2 });
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp")), []);
+});
+
+test("sell prints commands that work with any path", async (t) => {
+  const dir = newStateDir(t);
+  await startLedger(t).then(({ url }) => catchFriendbot(t, url));
+  const configPath = path.join(dir, "my node", "it's.json");
+  const secretPath = path.join(dir, "my node", "$HOME.secret");
+  const paths = { "config-out": configPath, "secret-out": secretPath };
+  const ollama = { backend: "ollama", "base-url": await startBackend(t, "ollama") };
+  const written = await sell({ ...ollama, ...paths, "write-only": true });
+  const start = /^Start it with: (.+)$/m.exec(written.out)![1];
+  assert.deepEqual(shellWords(start), ["starcast", "sell", "--config-out", configPath, "--secret-out", secretPath]);
+  const missing = await sell(paths, { nodeProgram: null });
+  const node = /^ {2}(STARCAST_NODE_SECRET_FILE=.+)$/m.exec(missing.out)![1];
+  assert.deepEqual(shellWords(node), [`STARCAST_NODE_SECRET_FILE=${secretPath}`, "starcast-node", "--config", configPath]);
+  assert.equal(shellQuote("/plain/path-1.json"), "/plain/path-1.json");
+});
+
+test("sell keeps Mainnet apart: its own key, and never by accident", async (t) => {
+  const dir = newStateDir(t);
+  const ledger = await startLedger(t);
+  catchFriendbot(t, ledger.url);
+  const keys = () => fs.readdirSync(path.join(dir, "node")).filter((name) => name.endsWith(".secret")).sort();
+  const ollama = { backend: "ollama", "base-url": await startBackend(t, "ollama") };
+  const testnet = await sell({ ...ollama, "write-only": true });
+  assert.match(testnet.out, /^Start it with: starcast sell$/m);
+  const testnetKey = readKeyFile(testnet.secretFile);
+  assert.deepEqual(keys(), ["seller.secret"]);
+
+  // The chain alone does not turn a Testnet config into one for Mainnet.
+  const mainnet = { chain: "stellar-mainnet", "write-only": true };
+  await assert.rejects(sell(mainnet), /--chain stellar-mainnet has no default for --directory|No model server/);
+  const network = {
+    directory: "https://directory.example.com",
+    "channels-contract": CHANNELS,
+    "deposits-contract": DEPOSITS,
+    "rpc-url": "https://rpc.example.com",
+  };
+  const made = await sell({ ...ollama, ...mainnet, ...network });
+  assert.equal(made.code, 0, made.out);
+  assert.match(made.out, /^Start it with: starcast sell --chain stellar-mainnet$/m);
+  assert.match(made.out, /Mainnet has a key of its own now\..*--secret-out .*seller\.secret$/m);
+  assert.deepEqual(keys(), ["seller-mainnet.secret", "seller.secret"]);
+  const mainnetKey = readKeyFile(path.join(dir, "node", "seller-mainnet.secret"))!;
+  assert.notEqual(mainnetKey, testnetKey);
+  assert.equal(readKeyFile(testnet.secretFile), testnetKey);
+  assert.ok(made.out.includes(Keypair.fromSecret(mainnetKey).publicKey()));
+
+  const refusal = /is for stellar-mainnet, where payments are real\..*Pass --chain stellar-mainnet to use it/;
+  await assert.rejects(sell({ "write-only": true }), refusal);
+  await assert.rejects(sell({}, { nodeProgram: null }), refusal);
+  const questions: string[] = [];
+  const answer = (reply?: string): Ask => async (question, fallback) => {
+    questions.push(question);
+    return reply ?? fallback;
+  };
+  for (const reply of [undefined, "no", "n", "yesterday"]) {
+    await assert.rejects(sell({ "write-only": true }, { ask: answer(reply) }), refusal);
+  }
+  await assert.rejects(sell({ "write-only": true, "non-interactive": true }, { ask: answer("yes") }), refusal);
+  assert.equal(questions.length, 4);
+  const confirmed = await sell({ "write-only": true }, { ask: answer("yes") });
+  assert.match(confirmed.out, /as it was/);
+  const named = await sell(mainnet);
+  assert.match(named.out, /key from .*seller-mainnet\.secret\)[^]*as it was/);
+  assert.deepEqual(named.config, made.config);
+  assert.equal(ledger.funded.length, 1, "nothing is sent on Mainnet");
+
+  // Back to Testnet, with the key from before.
+  const back = await sell({ chain: "stellar-testnet", "write-only": true }, { probe: { baseUrls: { ...nobody, ollama: ollama["base-url"] } } });
+  assert.equal(back.config.chain, "stellar-testnet");
+  assert.match(back.out, /key from .*seller\.secret\)[^]*the old one is now/);
+  assert.match((await sell({ chain: "stellar-testnet", "write-only": true })).out, /as it was/);
 });
 
 test("sell reads the GPU's name where there is one", async () => {
@@ -604,5 +775,78 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.ok(!sold.text.includes(sellerSecret));
   assert.match(sellHelp.text, /Usage: starcast sell/);
   for (const word of ["starcast init", "starcast sell", "--non-interactive", "v2-proxy"]) assert.ok(help.text.includes(word), word);
-  assert.match(stray.text, /Unexpected "5"/);
+  assert.match(stray.text, /Unexpected argument\. "starcast init" takes only options/);
+});
+
+test("secret keys are taken out of any text, and nothing else is", () => {
+  const secret = Keypair.random().secret();
+  const address = Keypair.random().publicKey();
+  for (const [before, after] of [["", ""], ["'", "'"], ["--key=", "."], ["https://", "/v1"], ["KEY_", "_"], ["\u001b[31m", "\u001b[0m"]]) {
+    assert.equal(redactSecrets(`${before}${secret}${after} ${address}`), `${before}S…${after} ${address}`);
+    assert.equal(redactSecrets(`${before}${secret.toLowerCase()}${after}`), `${before}S…${after}`);
+  }
+  assert.equal(redactSecrets(`${secret} ${secret}`), "S… S…");
+  for (const kept of [address, CHANNELS, "ab".repeat(32), "s".repeat(57), "stellar-testnet"]) assert.equal(redactSecrets(kept), kept);
+});
+
+test("no command repeats a secret key that was pasted in the wrong place", async (t) => {
+  const dir = newStateDir(t);
+  const base = await startBackend(t, "ollama");
+  // Nothing listens there, so none of this can reach a real service.
+  const env = { ...process.env, STARCAST_HORIZON_URL: "http://127.0.0.1:1", STARCAST_FRIENDBOT_URL: "http://127.0.0.1:1" };
+  const secret = Keypair.random().secret();
+  const keyFile = path.join(dir, "some.key");
+  fs.writeFileSync(keyFile, secret, { mode: 0o600 });
+  const api = ["--backend", "ollama", "--base-url", base, "--non-interactive"];
+  const cases = (key: string): [string[], RegExp][] => [
+    [["init", key], /Unexpected argument\. "starcast init" takes only options/],
+    [["init", "--deposit", key], /Invalid USDC amount/],
+    [["init", `--${key}`, "x"], /has no such option/],
+    [["init", `--${key}`], /Missing value for an option/],
+    [["init", "--chain", key], /--chain must be one of/],
+    [["init", "--directory", key], /--directory is not a valid URL/],
+    [["sell", key], /Unexpected argument\. "starcast sell" takes only options/],
+    [["sell", ...api, "--api-key-env", key], /The variable named by --api-key-env is not set/],
+    [["sell", ...api, `--api-key-env=${key}`], /The variable named by --api-key-env is not set/],
+    [["sell", ...api, "--model", key], /does not serve the model in --model/],
+    [["sell", ...api, "--price-in", key], /--price-in must be a whole number/],
+    [["sell", "--backend", key], /--backend must be one of/],
+    [["sell", "--config-out", keyFile], /is not a JSON file/],
+    [["v2-vault", "deposit", key], /Invalid USDC amount/],
+    [["v2-vault", "deposit", "5", key], /Unexpected argument/],
+    [["v2-vault", key], /Unknown v2-vault command/],
+    [["v2-vault", key, "5"], /takes no amount/],
+    [["v2-vault", "status", key], /takes no amount/],
+    [["v2-proxy", key], /Unexpected argument\. "starcast v2-proxy" takes only options/],
+    [["v2-proxy", "--port", key], /--port/],
+    [["v2-proxy", "--directory", "http://127.0.0.1:1", "--reserve-usdc", key], /Invalid USDC amount/],
+    [[key], /Unknown command\. Run "starcast --help"/],
+    [[key, "--require-e2ee"], /has no option --require-e2ee/],
+    [["vault", key], /Unknown vault command/],
+    [["proxy", "--max-price", key], /Invalid --max-price/],
+    [["info", "--provider", key], /Invalid provider URL/],
+  ];
+  // Without its last character it is no key that a filter could find, but still most of one. That is
+  // for the messages themselves, so each kind of them once.
+  const once = new Map(cases(secret.slice(0, -1)).map((entry) => [String(entry[1]), entry]));
+  const next = [...cases(secret), ...once.values()].entries();
+  const work = async () => {
+    for (const [, [args, message]] of next) {
+      const what = args.join(" ").replaceAll(secret.slice(0, -1), "S…");
+      const { code, text } = await run(env, ...args);
+      assertNoSecret(text, secret, what);
+      assert.match(text, message, what);
+      assert.equal(code, 1, what);
+    }
+  };
+  // Not more at once: other tests that run next to this one measure time.
+  await Promise.all([work(), work()]);
+  assert.deepEqual(fs.readdirSync(dir), ["some.key"], "and nothing is written");
+
+  // Where the system makes the message, the key is taken out of it.
+  const missing = path.join(dir, secret, "x");
+  fs.writeFileSync(path.join(dir, secret), "");
+  const system = await run(env, "sell", ...api, "--write-only", "--secret-out", missing);
+  assert.match(system.text, /S…/);
+  assertNoSecret(system.text, secret, "a system error");
 });

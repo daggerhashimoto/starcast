@@ -2,14 +2,24 @@
 
 import assert from "node:assert/strict";
 import { beforeEach, describe, test } from "node:test";
+import { toBase64 } from "../src/lib/bytes.js";
 import { ChannelRecords } from "../src/lib/channel_records.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { E2eeError } from "../src/lib/e2ee.js";
 import { InsufficientFundsError, ReceiptError, SellerResponseError, WalletSetupError } from "../src/lib/errors.js";
 import { BuyerSession, type BuyerSessionOptions } from "../src/lib/session.js";
-import { StarcastLedger } from "../src/lib/soroban.js";
-import { MemoryStorage, type SellerOptions, type TestSeller, ask, jsonError, offering, readAll } from "./support.js";
+import { type BuyerLedger, StarcastLedger } from "../src/lib/soroban.js";
+import { loadStellarSdk } from "../src/lib/stellarSdk.js";
+import {
+  MemoryStorage,
+  type SellerOptions,
+  type TestSeller,
+  ask,
+  jsonError,
+  offering,
+  readAll,
+} from "./support.js";
 import { FakeTestnet, config } from "./testnet.js";
 
 let net: FakeTestnet;
@@ -58,6 +68,20 @@ async function openShop(options?: SellerOptions, stroops?: bigint) {
   deposit(stroops);
   const seller = net.addSeller(options);
   return { seller, target: await targetOf(seller), session: newSession() };
+}
+
+/** What "Reclaim Channel" does. */
+async function reclaim(channelId: string) {
+  const sdk = await loadStellarSdk();
+  const signer = {
+    address: buyer.stellarAddress,
+    async signTransaction(xdr: string) {
+      const transaction = sdk.TransactionBuilder.fromXDR(xdr, config.networkPassphrase);
+      transaction.addSignature(buyer.stellarAddress, toBase64(await buyer.sign(transaction.hash())));
+      return transaction.toXDR();
+    },
+  };
+  return (await ledger.reclaimChannel(signer, channelId)).status;
 }
 
 const account = () => net.ledger.getBuyer(buyer.stellarAddress)!;
@@ -350,7 +374,7 @@ describe("settling", () => {
     await readAll(session.infer(other, ask("two")));
     net.trouble = (call) => (call.includes(seller.signer.publicKeyHex) ? "offline" : undefined);
     const results = await session.settleAll();
-    assert.deepEqual(results.map((r) => r.status).sort(), ["failed", "settled"]);
+    assert.deepEqual(results.map((r) => r.status).sort(), ["needs_request_close", "settled"]);
     assert.equal(opened().length, 1);
     net.trouble = () => undefined;
     assert.deepEqual((await session.settleAll()).map((r) => r.status), ["settled"]);
@@ -368,6 +392,207 @@ describe("settling", () => {
     assert.deepEqual((await newSession().settleAll()).map((r) => r.status), ["nothing_to_do"]);
     assert.equal(opened().length, 0);
     assert.equal(seller.requests.filter((r) => r.op === "infer").length, 0);
+  });
+
+  describe("a seller that says it has settled", () => {
+    /** Settles at once if the ledger does not show the close, instead of after some seconds. */
+    const hasty = { closeConfirmMs: 20, closePollMs: 2 };
+
+    /** Has the seller answer every close with an ack that is made up, and do nothing. */
+    function forgeAck(seller: TestSeller, change: Record<string, unknown> = {}) {
+      const { respond } = seller;
+      const asked: string[] = [];
+      seller.respond = async (url, init) => {
+        if (!url.endsWith("/close")) return respond.call(seller, url, init);
+        const { channel_id } = JSON.parse(init.body as string) as { channel_id: string };
+        asked.push(channel_id);
+        const ack = { type: "close_ack", channel_id, status: "settled", spent_stroops: "0", tx_hash: null, ...change };
+        return Response.json(ack);
+      };
+      return { asked, stop: () => void (seller.respond = respond) };
+    }
+
+    test("but has not leaves the channel on record, however often it is asked", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession(hasty);
+      const { receipt } = await readAll(session.infer(target, ask("one")));
+      forgeAck(seller);
+      // Twice, as the channel must not be taken for closed the second time. Then after a page load.
+      for (const current of [session, session, newSession(hasty)]) {
+        const results = await current.settleAll();
+        assert.equal(results.length, 1);
+        const [result] = results;
+        assert.ok(result!.status === "needs_request_close", result!.status);
+        assert.equal(result!.channelId, receipt.channel_id);
+        assert.match(result!.reason, /says that it has settled, but the ledger does not show it$/);
+        assert.equal(net.ledger.getChannel(receipt.channel_id)!.status, "active");
+        assert.deepEqual(opened().map((r) => r.channelIdHex), [receipt.channel_id]);
+      }
+      assert.equal(account().lockedStroops, 500_000n);
+
+      // The next chat gets a channel of its own, and the way over the ledger is still open.
+      const next = await readAll(session.infer(target, ask("two")));
+      assert.notEqual(next.receipt.channel_id, receipt.channel_id);
+      assert.equal(await reclaim(receipt.channel_id), "waiting");
+      net.ledger.sequence += 200;
+      assert.equal(await reclaim(receipt.channel_id), "returned");
+      const left = await session.settleAll();
+      assert.equal(left.find((r) => r.channelId === receipt.channel_id)!.status, "nothing_to_do");
+      assert.deepEqual(opened().map((r) => r.channelIdHex), [next.receipt.channel_id]);
+    });
+
+    test("and names another channel is not believed, and can still settle", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession(hasty);
+      const { receipt } = await readAll(session.infer(target, ask("one")));
+      const forged = forgeAck(seller, { channel_id: "ab".repeat(32) });
+      for (const current of [session, newSession(hasty)]) {
+        const [result] = await current.settleAll();
+        assert.ok(result!.status === "needs_request_close", result!.status);
+        assert.match(result!.reason, /another channel$/);
+        assert.equal(result!.channelId, receipt.channel_id);
+        assert.equal(opened().length, 1);
+      }
+      assert.deepEqual(forged.asked, [receipt.channel_id, receipt.channel_id]);
+
+      forged.stop();
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["settled"]);
+      assert.equal(net.ledger.getChannel(receipt.channel_id)!.status, "closed");
+      assert.deepEqual(opened(), []);
+    });
+
+    test("without naming a channel is not believed", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession(hasty);
+      await readAll(session.infer(target, ask("one")));
+      forgeAck(seller, { channel_id: undefined });
+      const [result] = await session.settleAll();
+      assert.ok(result!.status === "needs_request_close", result!.status);
+      assert.equal(opened().length, 1);
+    });
+
+    /** Shows each channel as it was, or fails, for the first `reads` reads after a close. */
+    function lagging(reads: number, fails = false): BuyerLedger {
+      return {
+        latestLedger: () => ledger.latestLedger(),
+        getBuyer: (address) => ledger.getBuyer(address),
+        isModuleApproved: (address) => ledger.isModuleApproved(address),
+        getChannelsConfig: () => ledger.getChannelsConfig(),
+        async getChannel(id) {
+          const channel = await ledger.getChannel(id);
+          if (channel?.status !== "closed" || reads-- <= 0) return channel;
+          if (fails) throw new Error("The RPC node is down");
+          return { ...channel, status: "active" };
+        },
+      };
+    }
+
+    test("is believed as soon as the ledger shows it", async () => {
+      for (const fails of [false, true]) {
+        const { target } = await openShop();
+        const session = newSession({ ledger: lagging(3, fails), closeConfirmMs: 5_000, closePollMs: 1 });
+        const { receipt } = await readAll(session.infer(target, ask("one")));
+        const [result] = await session.settleAll();
+        assert.ok(result!.status === "settled", result!.status);
+        assert.equal(result!.spentStroops, BigInt(receipt.cumulative_amount_stroops));
+        assert.deepEqual(opened(), []);
+      }
+    });
+
+    test("is asked about again if the ledger cannot be read", async () => {
+      const { target } = await openShop();
+      const session = newSession({ ledger: lagging(1_000, true), ...hasty });
+      await readAll(session.infer(target, ask("one")));
+      const [result] = await session.settleAll();
+      assert.ok(result!.status === "failed", result!.status);
+      assert.equal(opened().length, 1);
+      assert.deepEqual((await newSession().settleAll()).map((r) => r.status), ["nothing_to_do"]);
+      assert.deepEqual(opened(), []);
+    });
+  });
+
+  describe("a seller that is gone", () => {
+    const isReclaimable = (results: Awaited<ReturnType<BuyerSession["settleAll"]>>, reason: RegExp) => {
+      assert.equal(results.length, 1);
+      const [result] = results;
+      assert.ok(result!.status === "needs_request_close", result!.status);
+      assert.match(result!.reason, reason);
+      assert.doesNotMatch(result!.reason, /\.$/, "the page puts a full stop behind it");
+      assert.deepEqual(opened().map((r) => r.channelIdHex), [result!.channelId]);
+    };
+
+    test("leaves a channel that can be reclaimed, before and after it expires", async () => {
+      const { seller, target, session } = await openShop();
+      const { receipt } = await readAll(session.infer(target, ask("one")));
+      const ways: [() => void, RegExp, RegExp][] = [
+        [
+          () => {
+            net.trouble = (call) => (call.includes(seller.signer.publicKeyHex) ? "offline" : undefined);
+          },
+          /^The seller could not be reached$/,
+          /^The seller could not be reached$/,
+        ],
+        [
+          () => {
+            const gone = jsonError(404, { code: "seller_not_found", message: "No such seller.", retryable: false });
+            net.trouble = (call) => (call.includes(seller.signer.publicKeyHex) ? gone.clone() : undefined);
+            net.sellers.length = 0;
+          },
+          /^The seller did not answer$/,
+          /^The seller is no longer listed in the directory$/,
+        ],
+        [
+          () => {
+            net.trouble = (call) => (call.startsWith("/v1/") ? jsonError(500, { code: "x", message: "x" }) : undefined);
+          },
+          /^The seller did not settle$/,
+          /^The directory did not answer$/,
+        ],
+      ];
+      for (const [leave, reason, afterReload] of ways) {
+        leave();
+        isReclaimable(await session.settleAll(), reason);
+        isReclaimable(await newSession().settleAll(), afterReload);
+      }
+      // About a day later. The ledger does not return the reserve by itself.
+      net.ledger.sequence = net.ledger.getChannel(receipt.channel_id)!.expiryLedger + 1;
+      isReclaimable(await session.settleAll(), /^The seller did not settle$/);
+      isReclaimable(await newSession().settleAll(), /^The directory did not answer$/);
+
+      net.trouble = () => undefined;
+      assert.equal(await reclaim(receipt.channel_id), "returned");
+      assert.equal(account().lockedStroops, 0n);
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["nothing_to_do"]);
+      assert.deepEqual(opened(), []);
+    });
+
+    test("after it has settled leaves nothing to do", async () => {
+      const { seller, target, session } = await openShop();
+      const { receipt } = await readAll(session.infer(target, ask("one")));
+      const { respond } = seller;
+      seller.respond = async (url, init) => {
+        await respond.call(seller, url, init);
+        throw new TypeError("fetch failed");
+      };
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["nothing_to_do"]);
+      assert.equal(net.ledger.getChannel(receipt.channel_id)!.status, "closed");
+      assert.deepEqual(opened(), []);
+      assert.deepEqual(await session.settleAll(), []);
+    });
+
+    test("is a failure only if the ledger cannot be read either", async () => {
+      const { target, session } = await openShop();
+      await readAll(session.infer(target, ask("one")));
+      net.trouble = () => "offline";
+      for (const current of [session, newSession()]) {
+        const [result] = await current.settleAll();
+        assert.ok(result!.status === "failed", result!.status);
+        assert.match(result!.reason, /Could not reach the Stellar network/);
+        assert.equal(opened().length, 1);
+      }
+      net.trouble = () => undefined;
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["settled"]);
+    });
   });
 
   test("other accounts' channels are left alone, and so are records that make no sense", async () => {

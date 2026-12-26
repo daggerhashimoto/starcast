@@ -1,18 +1,32 @@
 /** `starcast-node sell` against copies of the servers it talks to: model servers, Horizon and Friendbot. */
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import nodeFs, {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { type IncomingMessage, createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DirectoryServer } from "@starcast/directory";
+import { redactSecrets } from "@starcast/protocol";
 import { Keypair, Networks, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { StarcastNode, type StarcastNodeOptions, readNodeConfig } from "../src/index.js";
 import {
+  type Ask,
   type Machine,
   type SellOptions,
   checkPlugins,
@@ -21,6 +35,7 @@ import {
   loadOrCreateSellerKey,
   prepareTestnetAccount,
   runSell,
+  writeConfig,
 } from "../src/sell.js";
 import { waitFor } from "./support.js";
 
@@ -266,16 +281,17 @@ test("refuses what cannot work, before it writes or sends anything", async (t) =
   await refuse([], /No model server answers on this machine/);
   await refuse([], /Ollama is running but has no chat model yet/, { ...nobody, ollama: empty });
   await refuse(["--backend", "ollama"], /Ollama at .* did not list its models/);
-  await refuse(["--backend", "ollama", "--base-url", base, "--model", "gpt-5"], /does not serve gpt-5\. It has: qwen3:8b/);
+  await refuse(["--backend", "ollama", "--base-url", base, "--model", "gpt-5"], /does not serve the model in --model\. It has: qwen3:8b/);
   await refuse(["--backend", "llamafile"], /--backend must be one of/);
   await refuse(["--backend", "openai-compat"], /needs --base-url/);
   await refuse(["--backend", "ollama", "--base-url", "http://169.254.169.254/v1"], /metadata or link-local/);
   await refuse(["--backend", "ollama", "--base-url", base, "--price-in", "0.1"], /--price-in must be a whole number/);
   await refuse(["--backend", "ollama", "--base-url", base, "--channels-contract", "CABC"], /must be a contract ID/);
-  await refuse(["--budget", "5"], /Unknown option '--budget'/);
+  await refuse(["--budget", "5"], /^Error: Unknown option '--budget'$/);
+  await refuse(["ollama"], /Unexpected argument\. "starcast-node sell" takes only options/);
   const pasted = ["--backend", "openai-compat", "--base-url", base, "--api-key-env", "sk-proj-abcdef"];
   await refuse(pasted, /takes the name of an environment variable, not the key\.$/);
-  await refuse(["--backend", "ollama", "--base-url", base, "--api-key-env", "SELL_TEST_UNSET"], /SELL_TEST_UNSET is not set/);
+  await refuse(["--backend", "ollama", "--base-url", base, "--api-key-env", "SELL_TEST_UNSET"], /The variable named by --api-key-env is not set/);
   assert.deepEqual(readdirSync(dir), []);
 });
 
@@ -342,6 +358,70 @@ test("the seller's key is private, and a file that others can read is refused", 
   assert.throws(() => loadOrCreateSellerKey(open), /can be read by other users/);
   writeFileSync(path, "SNOTAKEY");
   assert.throws(() => loadOrCreateSellerKey(path), (err: Error) => /does not hold/.test(err.message) && !/SNOTAKEY/.test(err.message));
+
+  // What counts is the file that is read, and not a link to it or its folder.
+  const link = join(tempDir(t), "link.secret");
+  symlinkSync(open, link);
+  assert.throws(() => loadOrCreateSellerKey(link), /can be read by other users/);
+  assert.throws(() => loadOrCreateSellerKey(tempDir(t)), /is not a file/);
+  const pipe = join(tempDir(t), "pipe.secret");
+  execFileSync("mkfifo", ["-m", "600", pipe]);
+  assert.throws(() => loadOrCreateSellerKey(pipe), /is not a file/, "does not wait for somebody to write to it");
+});
+
+/** Puts one function of `node:fs` in place of another, also for modules that have it imported already. */
+function replaceFs<K extends "fstatSync" | "renameSync">(t: TestContext, name: K, make: (real: (typeof nodeFs)[K]) => unknown) {
+  const real = nodeFs[name];
+  const restore = () => {
+    nodeFs[name] = real;
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  nodeFs[name] = make(real) as (typeof nodeFs)[K];
+  syncBuiltinESMExports();
+  return restore;
+}
+
+test("a key file that is swapped between the check and the read is not read", (t) => {
+  const dir = tempDir(t);
+  const path = join(dir, "seller.secret");
+  const { secret } = loadOrCreateSellerKey(path);
+  const other = join(dir, "other.secret");
+  writeFileSync(other, Keypair.random().secret(), { mode: 0o644 });
+  replaceFs(t, "fstatSync", (real) => (file: number) => {
+    const stat = real(file);
+    renameSync(other, path);
+    return stat;
+  });
+  assert.equal(loadOrCreateSellerKey(path).secret, secret, "the file that was checked");
+  assert.ok(!existsSync(other), "it was swapped in between");
+});
+
+test("a new config is put in place at once, and the old one is copied first", (t) => {
+  const dir = tempDir(t);
+  const path = join(dir, "config.json");
+  const read = (file: string) => JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(writeConfig(path, { n: 1 }), null);
+  const backup = writeConfig(path, { n: 2 })!;
+  assert.deepEqual([read(path), read(backup)], [{ n: 2 }, { n: 1 }]);
+  assert.deepEqual([statSync(path).mode & 0o777, statSync(backup).mode & 0o777], [0o600, 0o600]);
+
+  // Somebody else's link is not written through, and stays.
+  const victim = join(dir, "victim");
+  writeFileSync(victim, "untouched");
+  symlinkSync(victim, `${path}.planted.tmp`);
+  assert.throws(() => writeConfig(path, { n: 3 }, "planted"), /EEXIST/);
+  assert.deepEqual([readFileSync(victim, "utf8"), read(path)], ["untouched", { n: 2 }]);
+  rmSync(`${path}.planted.tmp`);
+
+  // Interrupted at the last step: the old config is still under its name.
+  const restore = replaceFs(t, "renameSync", () => () => {
+    throw new Error("interrupted");
+  });
+  assert.throws(() => writeConfig(path, { n: 4 }), /interrupted/);
+  restore();
+  assert.deepEqual(read(path), { n: 2 });
+  assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
 });
 
 test("a Testnet account gets XLM and a USDC trustline, each only if it is missing", async (t) => {
@@ -404,6 +484,90 @@ test("Mainnet needs its own contracts, and is never funded", async (t) => {
   assert.match(out, /needs XLM for fees and a USDC trustline/);
 });
 
+test("Mainnet is kept apart: its own key, and never by accident", async (t) => {
+  const probe = { baseUrls: { ...nobody, ollama: `${await startServer(t, ollama)}/v1` } };
+  const ledger = await startLedger(t);
+  const dir = tempDir(t);
+  // The default paths, below a home folder of its own.
+  const before = process.env.HOME;
+  process.env.HOME = dir;
+  t.after(() => {
+    process.env.HOME = before;
+  });
+  const node = join(dir, ".starcast", "node");
+  const run = async (args: string[], change: Partial<SellOptions> = {}) => {
+    const lines: string[] = [];
+    const served: StarcastNodeOptions[] = [];
+    const code = await runSell(args, {
+      env: { STARCAST_HORIZON_URL: ledger.url, STARCAST_FRIENDBOT_URL: ledger.url },
+      log: (line) => lines.push(line),
+      serve: async (options) => void served.push(options),
+      probe,
+      hardware: async () => null,
+      waitMs: 1,
+      ...change,
+    });
+    return { code, out: lines.join("\n"), served };
+  };
+  const key = (name: string) => readFileSync(join(node, name), "utf8").trim();
+  const config = () => readFileSync(join(node, "config.json"), "utf8");
+  const testnet = await run(["--write-only"]);
+  assert.match(testnet.out, /^Start it with: starcast-node sell$/m);
+  const testnetKey = key("seller.secret");
+
+  const mainnet = ["--chain", "stellar-mainnet"];
+  // The chain alone does not turn a Testnet config into one for Mainnet.
+  await assert.rejects(run(mainnet), /--chain stellar-mainnet has no default for --directory/);
+  const network = [
+    ...["--directory", "https://directory.example.com", "--channels-contract", CHANNELS],
+    ...["--deposits-contract", DEPOSITS, "--rpc-url", "https://rpc.example.com"],
+  ];
+  const made = await run([...mainnet, ...network, "--write-only"]);
+  assert.match(made.out, /^Start it with: starcast-node sell --chain stellar-mainnet$/m);
+  assert.match(made.out, /Mainnet has a key of its own now\..*--secret-out .*seller\.secret$/m);
+  assert.notEqual(key("seller-mainnet.secret"), testnetKey);
+  assert.equal(key("seller.secret"), testnetKey);
+  assert.ok(made.out.includes(Keypair.fromSecret(key("seller-mainnet.secret")).publicKey()));
+
+  const refusal = /is for stellar-mainnet, where payments are real\..*Pass --chain stellar-mainnet to use it/;
+  const questions: string[] = [];
+  const answer = (reply?: string): Ask => async (question, fallback) => {
+    questions.push(question);
+    return reply ?? fallback;
+  };
+  const written = config();
+  await assert.rejects(run([]), refusal);
+  await assert.rejects(run(["--write-only"]), refusal);
+  for (const reply of [undefined, "no", "yesterday"]) await assert.rejects(run([], { ask: answer(reply) }), refusal);
+  await assert.rejects(run(["--non-interactive"], { ask: answer("yes") }), refusal);
+  assert.equal(questions.length, 3);
+  assert.equal(config(), written);
+
+  for (const [args, change] of [[[], { ask: answer("yes") }], [mainnet, {}]] as [string[], Partial<SellOptions>][]) {
+    const started = await run(args, change);
+    assert.deepEqual([started.code, started.served.length], [0, 1], started.out);
+    assert.match(started.out, /key from .*seller-mainnet\.secret\)[^]*as it was[^]*\| Chain stellar-mainnet \| Model qwen3:8b \|/);
+    assert.equal(started.served[0]!.settlement.chain, "stellar-mainnet");
+  }
+  assert.equal(config(), written);
+
+  // Back to Testnet, with the key from before.
+  const back = await run(["--chain", "stellar-testnet", "--write-only"]);
+  assert.match(back.out, /key from .*seller\.secret\)[^]*the old one is now/);
+  assert.equal(JSON.parse(config()).chain, "stellar-testnet");
+});
+
+test("the commands that sell prints work with any path", async (t) => {
+  const dir = join(tempDir(t), "my node's $HOME");
+  mkdirSync(dir);
+  const probe = { baseUrls: { ...nobody, ollama: `${await startServer(t, ollama)}/v1` } };
+  const { out, paths } = await sell(t, ["--write-only"], { probe }, dir);
+  const command = /^Start it with: (.+)$/m.exec(out)![1]!;
+  const words = execFileSync("sh", ["-c", `for word in ${command}; do printf '%s\\n' "$word"; done`], { encoding: "utf8" });
+  const expected = ["starcast-node", "sell", "--config-out", paths.config, "--secret-out", paths.secret];
+  assert.deepEqual(words.trimEnd().split("\n"), expected);
+});
+
 test("GPU names come from nvidia-smi or Apple Silicon, and their absence is fine", async () => {
   const machine = (change: Partial<Machine>): Machine => ({
     platform: "linux",
@@ -452,10 +616,11 @@ test("sell starts the node and says when the directory lists it", async (t) => {
   assert.equal(result.code, 0, lines.join("\n"));
   assert.equal(result.config.allow_local_directory, true);
   await waitFor(() => lines.some((line) => line.startsWith("Listed!")), "the directory lists the model");
+  assert.ok(lines.includes("Listed! Buyers can now use qwen3:8b on stellar-testnet."), lines.join("\n"));
   const banner = lines.find((line) => line.startsWith("Seller G"));
   assert.equal(
     banner,
-    `Seller ${node!.sellerAddress} | Model qwen3:8b | E2EE active | Directory: ${directoryUrl} | Waiting for Secret-Shopper probe...`,
+    `Seller ${node!.sellerAddress} | Chain stellar-testnet | Model qwen3:8b | E2EE active | Directory: ${directoryUrl} | Waiting for Secret-Shopper probe...`,
   );
   const { offerings } = (await (await fetch(`${directoryUrl}/v1/offerings`)).json()) as { offerings: any[] };
   assert.equal(offerings[0].offering.service_id, "qwen3:8b");
@@ -523,4 +688,78 @@ test("the command line: sell --write-only, init, and the old options", async (t)
   assert.deepEqual([noConfig.code, unknown.code], [2, 1]);
   assert.equal(check.code, 0, check.text);
   assert.match(check.text, /"service_id": "Qwen3-8B"/);
+});
+
+test("secret keys are taken out of any text, and nothing else is", () => {
+  const secret = Keypair.random().secret();
+  const address = Keypair.random().publicKey();
+  for (const [before, after] of [["", ""], ["'", "'"], ["--key=", "."], ["https://", "/v1"], ["KEY_", "_"], ["\u001b[31m", "\u001b[0m"]]) {
+    assert.equal(redactSecrets(`${before}${secret}${after} ${address}`), `${before}S…${after} ${address}`);
+    assert.equal(redactSecrets(`${before}${secret.toLowerCase()}${after}`), `${before}S…${after}`);
+  }
+  for (const kept of [address, CHANNELS, "ab".repeat(32), "s".repeat(57)]) assert.equal(redactSecrets(kept), kept);
+});
+
+test("no command repeats a secret key that was pasted in the wrong place", async (t) => {
+  const entry = join(fileURLToPath(import.meta.url), "..", "..", "src", "cli.js");
+  const dir = tempDir(t);
+  const base = `${await startServer(t, ollama)}/v1`;
+  const { STARCAST_NODE_SECRET: _secret, STARCAST_NODE_SECRET_FILE: _file, ...rest } = process.env;
+  // Nothing listens there, so none of this can reach a real service.
+  const env = { ...rest, HOME: dir, STARCAST_HORIZON_URL: "http://127.0.0.1:1", STARCAST_FRIENDBOT_URL: "http://127.0.0.1:1" };
+  const run = (args: string[]) =>
+    new Promise<{ code: number; text: string }>((resolve) => {
+      execFile(process.execPath, [entry, ...args], { env, cwd: dir }, (err, stdout, stderr) =>
+        resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
+      );
+    });
+  const secret = Keypair.random().secret();
+  const assertNoSecret = (text: string, what: string) => {
+    for (let i = 0; i + 8 <= secret.length; i++) {
+      const part = secret.slice(i, i + 8).toLowerCase();
+      assert.ok(!text.toLowerCase().includes(part), `${what} shows a part of the key`);
+    }
+  };
+  const keyFile = join(dir, "some.key");
+  writeFileSync(keyFile, secret, { mode: 0o600 });
+  const api = ["--backend", "ollama", "--base-url", base, "--non-interactive"];
+  const cases = (key: string): [string[], RegExp][] => [
+    [["sell", key], /Unexpected argument\. "starcast-node sell" takes only options/],
+    [["sell", "--dry-run", key], /Unexpected argument/],
+    [["init", key], /Unexpected argument/],
+    [["sell", ...api, "--api-key-env", key], /The variable named by --api-key-env is not set/],
+    [["sell", ...api, `--api-key-env=${key}`], /The variable named by --api-key-env is not set/],
+    [["sell", ...api, "--model", key], /does not serve the model in --model/],
+    [["sell", ...api, "--price-in", key], /--price-in must be a whole number/],
+    [["sell", "--backend", key], /--backend must be one of/],
+    [["sell", "--chain", key], /--chain must be one of/],
+    [["sell", `--${key}`], /^Unknown option$/m],
+    [["sell", `-${key}`], /^Unknown option$/m],
+    [["sell", "--config-out", keyFile], /is not a JSON file/],
+    [[key], /Unknown command\. Run "starcast-node --help"/],
+    [["--config", "config.json", key], /Unknown command/],
+    [[`--${key}`], /^Unknown option$/m],
+    [["--config", keyFile], /is not a JSON file/],
+  ];
+  // Without its last character it is no key that a filter could find, but still most of one. That is
+  // for the messages themselves, so each kind of them once.
+  const once = new Map(cases(secret.slice(0, -1)).map((entry) => [String(entry[1]), entry]));
+  const next = [...cases(secret), ...once.values()].entries();
+  const work = async () => {
+    for (const [, [args, message]] of next) {
+      const what = args.join(" ").replaceAll(secret.slice(0, -1), "S…");
+      const { code, text } = await run(args);
+      assertNoSecret(text, what);
+      assert.match(text, message, what);
+      assert.equal(code, 1, what);
+    }
+  };
+  // Not more at once: other tests that run next to this one measure time.
+  await Promise.all([work(), work()]);
+  assert.deepEqual(readdirSync(dir), ["some.key"], "and nothing is written");
+
+  // Where the system makes the message, the key is taken out of it.
+  const system = await run(["--config", secret]);
+  assert.match(system.text, /ENOENT.*S…/);
+  assertNoSecret(system.text, "a system error");
 });

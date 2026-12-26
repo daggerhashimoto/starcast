@@ -6,6 +6,7 @@ import { accountExplorerUrl, formatUsdc, txExplorerUrl, usdcToUnits } from "./co
 import { claimLiveChannel, readSavedWalletSecret, releaseLiveChannel } from "./pending_open_store.js";
 import { SECRET_MODES } from "./privacy.js";
 import type { ProxyHttpOptions } from "./proxy.js";
+import { optionText } from "./safe_text.js";
 import { openClientWallet } from "./session.js";
 import { V2_TESTNET, clientKeyPath, readKeyFile } from "./v2_account.js";
 import {
@@ -118,7 +119,7 @@ export const V2_HELP = `  starcast init                             Set up a buy
 /** An ignored flag could cost money, so an unknown one is an error. */
 export function checkFlags(flags: Flags, known: string[], command: string): void {
   for (const flag of flags.keys()) {
-    if (!known.includes(flag)) throw new Error(`"starcast ${command}" has no option --${flag}.`);
+    if (!known.includes(flag)) throw new Error(`"starcast ${command}" has no ${optionText(flag)}.`);
   }
 }
 
@@ -366,10 +367,11 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
 export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log): Promise<number> {
   checkFlags(flags, VAULT_FLAGS, "v2-vault");
   const [action, given, ...rest] = positionals;
-  if (rest.length > 0) throw new Error(`Unexpected "${rest.join(" ")}".`);
+  // What was given is not repeated in any of these messages, as people paste their secret key by mistake.
+  if (rest.length > 0) throw new Error('Unexpected argument. "starcast v2-vault" takes a command and an amount.');
   const usdc = given ?? text(flags, "amount");
   if (usdc !== undefined && action !== "deposit" && action !== "withdraw") {
-    throw new Error(`"v2-vault ${action}" takes no amount.`);
+    throw new Error("This v2-vault command takes no amount. Only deposit and withdraw do.");
   }
   for (const [flag, command] of Object.entries(VAULT_FLAG_OF)) {
     if (flags.has(flag) && action !== command) {
@@ -498,7 +500,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
 
     default:
       throw new Error(
-        `Unknown v2-vault command "${action ?? ""}". Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
+        `${action === undefined ? "Say what to do" : "Unknown v2-vault command"}. Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
       );
   }
 }
@@ -512,7 +514,7 @@ async function closeChannels(flags: Flags, log: Log): Promise<number> {
       // Loading has compared them with the ledger. What is not on it holds no reserve.
       const chosen = channels.all.filter(({ id, state }) => state.opened && (!wanted || id === wanted));
       if (chosen.length === 0) {
-        log(wanted ? `No saved channel ${wanted}.` : "No channel is open.");
+        log(wanted ? "No saved channel has the ID in --channel." : "No channel is open.");
         return wanted ? 1 : 0;
       }
       let left = 0;

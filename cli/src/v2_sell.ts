@@ -7,6 +7,7 @@
  */
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
@@ -17,6 +18,7 @@ import { promisify } from "node:util";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { createNetworkConfig } from "./config.js";
 import { resolveStateRootDir } from "./pending_open_store.js";
+import { shellQuote } from "./safe_text.js";
 import {
   type Ask,
   V2_TESTNET,
@@ -46,7 +48,8 @@ the config file and starts selling through the directory. No port has to be open
   --price-out <nusd>        Nanodollars per output token
   --context-length <n>      Longest prompt and reply together, in tokens
   --config-out <path>       Default: ~/.starcast/node/config.json
-  --secret-out <path>       The seller's key, made if it is missing. Default: ~/.starcast/node/seller.secret
+  --secret-out <path>       The seller's key, made if it is missing. Default: ~/.starcast/node/seller.secret,
+                            and on Mainnet ~/.starcast/node/seller-mainnet.secret
   --dry-run                 Print the config. Write, send and start nothing
   --write-only              Write the files and prepare the account, but do not start
   --non-interactive         Ask nothing
@@ -54,7 +57,8 @@ the config file and starts selling through the directory. No port has to be open
   --chain <chain>           stellar-testnet (default) or stellar-mainnet, which also needs:
   --directory <url>, --channels-contract <C...>, --deposits-contract <C...>, --rpc-url <url>
 
-Without options, the config of the last run is used again.`;
+Without options, the config of the last run is used again. If that one is for Mainnet, it also takes
+--chain stellar-mainnet, so that nobody sells for real money by accident.`;
 
 // ---------------------------------------------------------------------------
 // Model servers
@@ -356,7 +360,7 @@ async function findServer(flags: Flags, log: Log, options: SellOptions, ask: Ask
   if (!raw) throw new Error(`--backend ${backend} needs --base-url.`);
   const baseUrl = readBaseUrl(raw, "--base-url", { allowLocal: true });
   const key = apiKeyEnv ? process.env[apiKeyEnv]?.trim() : undefined;
-  if (apiKeyEnv && !key) throw new Error(`Environment variable ${apiKeyEnv} is not set.`);
+  if (apiKeyEnv && !key) throw new Error("The variable named by --api-key-env is not set.");
   try {
     const timeoutMs = standard ? (options.probe?.timeoutMs ?? PROBE_TIMEOUT_MS) : API_TIMEOUT_MS;
     return await probeServer(backend, baseUrl, timeoutMs, key ? { authorization: `Bearer ${key}` } : {});
@@ -372,7 +376,7 @@ async function chooseModel(flags: Flags, { backend, models }: ModelServer, ask: 
   if (wanted) {
     if (isLocalBackend(backend) && !models.some(({ id }) => id === wanted)) {
       const names = models.map(({ id }) => id).join(", ") || "none";
-      throw new Error(`${LABELS[backend]} does not serve ${wanted}. It has: ${names}.`);
+      throw new Error(`${LABELS[backend]} does not serve the model in --model. It has: ${names}.`);
     }
     return wanted;
   }
@@ -459,16 +463,55 @@ async function makeConfig(flags: Flags, log: Log, options: SellOptions, ask: Ask
   };
 }
 
-/** Puts the new file in place at once, and keeps an old one under another name. */
-function writeConfig(filePath: string, config: JsonRecord): string | null {
+function readConfigFile(filePath: string): JsonRecord {
+  const text = fs.readFileSync(filePath, "utf8");
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // The parser's own message quotes the file, which may be the key instead of the config.
+    throw new Error(`${filePath} is not a JSON file.`);
+  }
+  return readRecord(value, filePath);
+}
+
+/**
+ * Puts the new file in place at once, and keeps a copy of an old one. There is a whole config under the
+ * name at any time, also if this is interrupted.
+ */
+export function writeConfig(
+  filePath: string,
+  config: JsonRecord,
+  suffix = randomBytes(8).toString("hex"),
+): string | null {
   makePrivateDir(path.dirname(filePath));
-  const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 17);
-  const backup = fs.existsSync(filePath) ? `${filePath}.bak-${stamp}` : null;
-  const next = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(next, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  if (backup) fs.renameSync(filePath, backup);
-  fs.renameSync(next, filePath);
-  return backup;
+  const next = `${filePath}.${suffix}.tmp`;
+  // Fails if something is there already, and so never writes through a link that somebody else has put there.
+  const file = fs.openSync(next, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+    } finally {
+      fs.closeSync(file);
+    }
+    const stamp = new Date().toISOString().replace(/\D/g, "").slice(0, 17);
+    const backup = fs.existsSync(filePath) ? `${filePath}.bak-${stamp}` : null;
+    if (backup) fs.copyFileSync(filePath, backup, fs.constants.COPYFILE_EXCL);
+    fs.renameSync(next, filePath);
+    return backup;
+  } catch (err) {
+    fs.rmSync(next, { force: true });
+    throw err;
+  }
+}
+
+/** A config for Mainnet is not used only because it is there. Whoever forgot about it would sell for real money. */
+async function confirmMainnet(configPath: string, ask: Ask | null): Promise<void> {
+  const what = `${configPath} is for stellar-mainnet, where payments are real.`;
+  const answer = ask ? await ask(`${what} Use it (yes or no)?`, "no") : "no";
+  if (!/^y(es)?$/i.test(answer.trim())) {
+    throw new Error(`${what} Nothing was started. Pass --chain stellar-mainnet to use it.`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +565,7 @@ async function runNode(
   program: string,
   configPath: string,
   env: NodeJS.ProcessEnv,
+  chain: SettlementChain,
   banner: (models: string) => string,
   log: Log,
 ): Promise<number> {
@@ -544,7 +588,7 @@ async function runNode(
     return await runToEnd(node, (line) => {
       log(line);
       const listed = /^\S+ (.+) is listed in the directory$/.exec(line);
-      if (listed) log(`Listed! Buyers can now use ${listed[1]}.`);
+      if (listed) log(`Listed! Buyers can now use ${listed[1]} on ${chain}.`);
     });
   } finally {
     process.off("SIGINT", passOn).off("SIGTERM", passOn);
@@ -575,21 +619,28 @@ const CONFIG_FLAGS = [
 export async function cmdSell(flags: Flags, positionals: string[], log: Log, options: SellOptions = {}): Promise<number> {
   checkFlags(flags, [...RUN_FLAGS, ...CONFIG_FLAGS], "sell");
   if (positionals.length > 0) {
-    throw new Error(`Unexpected "${positionals.join(" ")}". "starcast sell" takes only options, which start with "--".`);
+    // Not repeated, as people paste their secret key by mistake.
+    throw new Error('Unexpected argument. "starcast sell" takes only options, which start with "--".');
   }
   const ask = isOn(flags, "non-interactive") ? null : (options.ask ?? null);
   const nodeDir = path.join(resolveStateRootDir(), "node");
   const configPath = path.resolve(text(flags, "config-out") ?? path.join(nodeDir, "config.json"));
-  const secretPath = path.resolve(
-    text(flags, "secret-out", "STARCAST_NODE_SECRET_FILE") ?? path.join(nodeDir, "seller.secret"),
-  );
 
-  const reuses = !CONFIG_FLAGS.some((name) => flags.has(name)) && fs.existsSync(configPath);
-  const config = reuses
-    ? readRecord(JSON.parse(fs.readFileSync(configPath, "utf8")), configPath)
-    : await makeConfig(flags, log, options, ask);
+  const wantedChain = flags.has("chain") ? readOneOf(text(flags, "chain"), "--chain", CHAINS) : undefined;
+  const isShaped = CONFIG_FLAGS.some((name) => name !== "chain" && flags.has(name));
+  const saved = !isShaped && fs.existsSync(configPath) ? readConfigFile(configPath) : null;
+  // Another chain than that of the last run takes a new config.
+  const reuses = saved !== null && (!wantedChain || (saved.chain ?? "stellar-testnet") === wantedChain);
+  const config = reuses ? saved : await makeConfig(flags, log, options, ask);
   // Before a key is made, so that a refused config leaves nothing behind.
   const { chain, directoryUrl } = checkNodeConfig(config);
+  const isMainnet = chain === "stellar-mainnet";
+  if (isMainnet && !wantedChain) await confirmMainnet(configPath, ask);
+  const testnetSecretPath = path.join(nodeDir, "seller.secret");
+  const givenSecretPath = text(flags, "secret-out", "STARCAST_NODE_SECRET_FILE");
+  const secretPath = path.resolve(
+    givenSecretPath ?? (isMainnet ? path.join(nodeDir, "seller-mainnet.secret") : testnetSecretPath),
+  );
 
   if (isOn(flags, "dry-run")) {
     log(JSON.stringify(config, null, 2));
@@ -606,6 +657,10 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
   const address = seller.publicKey();
   const keySource = fromEnv ? "STARCAST_NODE_SECRET" : secretPath;
   log(`Seller:  ${address} (${created ? "new key, saved in" : "key from"} ${keySource})`);
+  if (created && isMainnet && givenSecretPath === undefined && fs.existsSync(testnetSecretPath)) {
+    const old = shellQuote(testnetSecretPath);
+    log(`         Mainnet has a key of its own now. If you sold there with the old one, pass --secret-out ${old}`);
+  }
   if (reuses) {
     log(`Config:  ${configPath}, as it was. Pass --backend or --model to make a new one.`);
   } else {
@@ -614,7 +669,7 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
   }
 
   const writeOnly = isOn(flags, "write-only");
-  if (chain === "stellar-testnet") {
+  if (!isMainnet) {
     try {
       const network = createNetworkConfig();
       await prepareTestnetAccount(seller, {
@@ -636,8 +691,9 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
 
   if (writeOnly) {
     const custom = [
-      ...(flags.has("config-out") ? [`--config-out ${configPath}`] : []),
-      ...(flags.has("secret-out") ? [`--secret-out ${secretPath}`] : []),
+      ...(isMainnet ? [`--chain ${chain}`] : []),
+      ...(flags.has("config-out") ? [`--config-out ${shellQuote(configPath)}`] : []),
+      ...(flags.has("secret-out") ? [`--secret-out ${shellQuote(secretPath)}`] : []),
     ];
     log(`Start it with: ${["starcast sell", ...custom].join(" ")}`);
     return 0;
@@ -647,10 +703,11 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
   if (!program) {
     log("Not started: the seller node (@starcast/node) is not installed on this machine.");
     log("Everything else is ready. Once it is installed, run this again, or:");
-    log(`  ${fromEnv ? "" : `STARCAST_NODE_SECRET_FILE=${secretPath} `}starcast-node --config ${configPath}`);
+    const key = fromEnv ? "" : `STARCAST_NODE_SECRET_FILE=${shellQuote(secretPath)} `;
+    log(`  ${key}starcast-node --config ${shellQuote(configPath)}`);
     return 1;
   }
   const banner = (models: string) =>
-    `Seller ${address} | Model ${models} | E2EE active | Directory: ${directoryUrl} | Waiting for Secret-Shopper probe...`;
-  return runNode(program, configPath, nodeEnv(fromEnv ? null : secretPath), banner, log);
+    `Seller ${address} | Chain ${chain} | Model ${models} | E2EE active | Directory: ${directoryUrl} | Waiting for Secret-Shopper probe...`;
+  return runNode(program, configPath, nodeEnv(fromEnv ? null : secretPath), chain, banner, log);
 }

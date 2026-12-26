@@ -19,7 +19,7 @@ import {
 import { readCorsOrigins } from "./cors.js";
 import { DirectoryServer } from "./server.js";
 import type { ReferenceProbe, ShopperOptions } from "./shopper.js";
-import { TESTNET_HORIZON_URL, readFaucetOptions } from "./testnet_faucet.js";
+import { TESTNET_HORIZON_URL, TRUSTED_IP_HEADERS, readFaucetOptions, readTrustedIpHeader } from "./testnet_faucet.js";
 
 const USAGE = `Usage: starcast-directory [options]
 
@@ -49,8 +49,7 @@ Probing needs funded buyer accounts and the contracts to pay through:
   --max-daily-stroops <n>       The same for all sellers together (200000000 = 20 USDC)
 
 A faucet can give demo USDC to new visitors, on Testnet only. It pays each account once a day, and each
-IP three times. A proxy on this machine has to overwrite the CF-Connecting-IP and X-Forwarded-For that
-visitors send, or they can pretend to be somebody else:
+IP three times. From a browser, only the web apps in --cors-origins can ask:
   --testnet-faucet-secret-file <path>
                                 File with the secret key (S...) of the account that pays, which only you
                                 can read. Turns the faucet on. Can also be set as
@@ -63,6 +62,13 @@ visitors send, or they can pretend to be somebody else:
                                 USDC for each visitor (0.25), at most 1
   --testnet-faucet-daily-cap-usdc <amount>
                                 Most to give away in one UTC day (15)
+  --trusted-ip-header <header>  Where a proxy on this machine puts the visitor's IP. Needed behind any
+                                proxy: without it no header is believed, and all visitors count as one IP.
+                                ${TRUSTED_IP_HEADERS.join(", ")}.
+                                The proxy has to overwrite what visitors send in it. Of X-Forwarded-For
+                                only the last entry counts, which is the one that the proxy adds. For a
+                                Cloudflare tunnel: cf-connecting-ip. Can also be set as
+                                STARCAST_TRUSTED_IP_HEADER
 `;
 
 function readReferences(path: string): Record<string, ReferenceProbe[]> {
@@ -107,6 +113,7 @@ async function main(): Promise<void> {
       "testnet-faucet-horizon-url": { type: "string" },
       "testnet-faucet-drip-usdc": { type: "string" },
       "testnet-faucet-daily-cap-usdc": { type: "string" },
+      "trusted-ip-header": { type: "string" },
       help: { type: "boolean", default: false },
     },
   });
@@ -152,6 +159,9 @@ async function main(): Promise<void> {
 
   const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
   const testnetFaucet = readFaucetOptions(values, process.env);
+  const trustedIpHeader = readTrustedIpHeader(
+    values["trusted-ip-header"] ?? process.env.STARCAST_TRUSTED_IP_HEADER,
+  );
   const directory = new DirectoryServer({
     chain,
     corsOrigins: readCorsOrigins(values["cors-origins"], process.env.STARCAST_CORS_ORIGINS),
@@ -162,10 +172,14 @@ async function main(): Promise<void> {
     ...(shopper ? { shopper } : {}),
     ...(values["state-file"] ? { stateFile: values["state-file"] } : {}),
     ...(testnetFaucet ? { testnetFaucet } : {}),
+    ...(trustedIpHeader ? { trustedIpHeader } : {}),
   });
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("--port must be 0 to 65535");
   log(`Listening on ${await directory.listen(port, values.host)}`);
+  if (testnetFaucet && !trustedIpHeader) {
+    log("The faucet limits the IPs that connect. Behind a proxy that is one for all: set --trusted-ip-header");
+  }
   if (!shopper) {
     log(
       values["allow-unprobed"]

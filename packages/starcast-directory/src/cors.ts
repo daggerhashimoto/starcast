@@ -28,6 +28,11 @@ const ALLOWED_HEADERS = {
   "access-control-max-age": "600",
 };
 
+export const ORIGIN_NOT_ALLOWED = {
+  code: "origin_not_allowed",
+  message: "This origin may not call the server from a browser",
+};
+
 /** The origins in `--cors-origins` flags, or else in the environment. Each may list several with commas. */
 export function readCorsOrigins(flags: readonly string[], env: string | undefined): string[] {
   return (flags.length > 0 ? flags : [env ?? ""])
@@ -55,6 +60,14 @@ export class CorsPolicy {
   }
 
   /**
+   * False for a web page that was not named. Browsers send some requests of any page without asking
+   * first, and only keep the answer from it, so what must not happen has to be refused here.
+   */
+  allows({ headers: { origin } }: IncomingMessage): boolean {
+    return origin === undefined || this.#origins.has(origin);
+  }
+
+  /**
    * Puts the CORS headers on `response`, where they stay whatever the answer turns out to be. Returns
    * true if the request was a preflight and is answered already.
    */
@@ -62,7 +75,7 @@ export class CorsPolicy {
     if (this.#origins.size === 0) return false;
     response.setHeader("vary", "Origin");
     const { origin } = request.headers;
-    const isAllowed = origin !== undefined && this.#origins.has(origin);
+    const isAllowed = origin !== undefined && this.allows(request);
     if (isAllowed) {
       response.setHeader("access-control-allow-origin", origin);
       for (const [name, value] of Object.entries(ALLOWED_HEADERS)) response.setHeader(name, value);
@@ -71,8 +84,7 @@ export class CorsPolicy {
     if (isAllowed) {
       response.writeHead(204).end();
     } else {
-      const message = "This origin may not call the server from a browser";
-      sendJson(response, 403, { error: { code: "origin_not_allowed", message, retryable: false } });
+      sendJson(response, 403, { error: { ...ORIGIN_NOT_ALLOWED, retryable: false } });
     }
     return true;
   }

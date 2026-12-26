@@ -434,7 +434,7 @@ test("--require-e2ee is never taken without effect", async () => {
   const refusals = await Promise.all([...misplaced, ...stray].map((args) => run(...args)));
   refusals.forEach(({ code, text }, i) => {
     const args = [...misplaced, ...stray][i];
-    const message = i < misplaced.length ? /has no option --require-e2ee\. Only v2-proxy/ : /Unexpected "(require-e2ee|false)"/;
+    const message = i < misplaced.length ? /has no option --require-e2ee\. Only v2-proxy/ : /Unexpected argument\. "starcast v2-proxy" takes only options/;
     assert.equal(code, 1, args.join(" "));
     assert.match(text, message, args.join(" "));
   });

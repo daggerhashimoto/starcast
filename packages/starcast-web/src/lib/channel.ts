@@ -254,7 +254,12 @@ export class BrowserBuyerChannel {
     return this.#manifest.encryption_x25519_pk !== undefined;
   }
 
-  /** The seller may have locked money for this channel. */
+  /** The seller was sent the signed reserve, with which it can open this channel on the ledger. */
+  get isReserveSent(): boolean {
+    return this.#reserveSent;
+  }
+
+  /** The seller may have locked money for this channel, and has not said that it is closed. */
   get mayBeOpen(): boolean {
     return this.#reserveSent && !this.#closed;
   }
@@ -699,8 +704,10 @@ export class BrowserBuyerChannel {
 
   /**
    * Asks the seller to settle on the ledger now, which returns the rest of the reserve. Null if the
-   * seller never heard of this channel. The request is signed; a refusal comes encrypted, because it
-   * may list unpaid receipts, and those are checked and paid first.
+   * seller never heard of this channel, or has said before that it is closed. The request is signed; a
+   * refusal comes encrypted, because it may list unpaid receipts, and those are checked and paid first.
+   *
+   * The answer is not signed. Only the ledger can tell whether the reserve is really free.
    */
   async close(signal?: AbortSignal): Promise<CloseAck | null> {
     if (!this.mayBeOpen) return null;
@@ -718,6 +725,9 @@ export class BrowserBuyerChannel {
           ...(call ? { e2ee: call.turn } : {}),
           ...(signal ? { signal } : {}),
         });
+        if (ack.channelIdHex !== this.channelIdHex) {
+          throw new ReplyError("wrong_channel", "The seller confirmed the close of another channel");
+        }
         this.#closed = true;
         return ack;
       } catch (err) {

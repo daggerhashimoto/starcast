@@ -31,7 +31,7 @@ starcast sell
 - **Selling an API:** `starcast sell --backend openai-compat --base-url <url> --api-key-env <NAME> --model <id> --price-in <nusd> --price-out <nusd>`. Prices are in nanodollars per token, so 100 is $0.10 per million. The config holds the variable's name, not the key.
 - **The seller node** is a package of its own, `@starcast/node`. `starcast sell` runs the one it finds in this repository or on the `PATH`, and never downloads it. In a checkout, build it first with `npm install && npm run build` in `packages/starcast-protocol`, `packages/starcast-directory` and `packages/starcast-node`, in that order.
 - **Look first:** `starcast sell --dry-run` prints the config and does nothing else. `--write-only` writes the files and prepares the account, but does not start. `--non-interactive` asks nothing, in both commands.
-- **Mainnet:** `--chain stellar-mainnet` never sends or deposits anything. `v2-vault` and `v2-proxy` do not run there yet.
+- **Mainnet:** `--chain stellar-mainnet` never sends or deposits anything. `starcast sell` keeps a key of its own for it in `~/.starcast/node/seller-mainnet.secret`, and starts a saved Mainnet config only with this option or after a yes. `v2-vault` and `v2-proxy` do not run there yet.
 
 ## Commands
 
