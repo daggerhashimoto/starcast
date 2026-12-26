@@ -1882,6 +1882,7 @@ def test_qa_hardening_gzip_bomb_zwsp_exfil_hidden_css_and_padded_xxe() -> None:
         <meta name="description" content="Legitimate head description over twenty-four characters.">
       </head>
       <body>
+        <title>INJECT_BODY_TITLE</title>
         <meta name="description" content="BODY META INJECTION">
         <div style="display:none"><meta name="description" content="HIDDEN META INJECTION"><title>BAD TITLE</title></div>
         <div hidden="false">HIDDEN_FALSE_INJECTION</div>
@@ -1906,6 +1907,7 @@ def test_qa_hardening_gzip_bomb_zwsp_exfil_hidden_css_and_padded_xxe() -> None:
     assert title == "Clean Head Title", title
     joined = "\n".join(b.text for b in blocks)
     for forbidden in (
+        "INJECT_BODY_TITLE",
         "BODY META INJECTION",
         "HIDDEN META INJECTION",
         "BAD TITLE",

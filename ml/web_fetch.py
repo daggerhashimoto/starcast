@@ -179,7 +179,7 @@ _SKIP_TAGS = frozenset(
         "script", "style", "noscript", "svg", "math", "template", "iframe",
         "object", "embed", "canvas", "audio", "video", "source", "picture",
         "nav", "footer", "aside", "form", "button", "select", "option",
-        "textarea", "input", "dialog", "menu", "head",
+        "textarea", "input", "dialog", "menu", "head", "title",
     }
 )
 _VOID_TAGS = frozenset(
@@ -638,9 +638,8 @@ class _CleanHTMLBlockExtractor(HTMLParser):
                     if content:
                         self.meta_description = content[:500]
             return
-        if t == "title":
-            if in_unhidden_head:
-                self._in_title = True
+        if t == "title" and in_unhidden_head:
+            self._in_title = True
             return
 
         if self._skip_stack:
@@ -691,7 +690,7 @@ class _CleanHTMLBlockExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t == "title":
+        if t == "title" and self._in_title:
             self._in_title = False
             return
         if self._skip_stack:
