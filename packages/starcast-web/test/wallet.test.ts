@@ -388,6 +388,35 @@ describe("what useWallet shows", () => {
     assert.equal(await later.exportDemoSecret(), null);
   });
 
+  test("a demo wallet that does not open stays until it is cleared, and then a new one starts", async () => {
+    const { wallet } = controller();
+    await wallet.startDemo();
+    const { address } = wallet.getSnapshot();
+    assert.equal(wallet.getSnapshot().isDemoUnreadable, false);
+    const { key } = database;
+    database.key = null;
+    const later = controller().wallet;
+    await later.resume();
+    assert.equal(later.getSnapshot().isDemoUnreadable, true);
+    assert.match(later.getSnapshot().error!, /can no longer open/);
+    assert.equal(await later.startDemo(), false);
+    assert.equal(later.getSnapshot().isDemoUnreadable, true);
+
+    // It may only have been out of reach for a moment.
+    database.key = key;
+    assert.equal(await later.startDemo(), true);
+    assert.equal(later.getSnapshot().address, address);
+    assert.equal(later.getSnapshot().isDemoUnreadable, false);
+
+    database.key = null;
+    const last = controller().wallet;
+    await last.resume();
+    assert.equal(await last.clearDemoWallet(), true);
+    assert.equal(last.getSnapshot().isDemoUnreadable, false);
+    assert.equal(await last.startDemo(), true);
+    assert.notEqual(last.getSnapshot().address, address);
+  });
+
   test("Freighter signs for a new session key, and the page signs nothing it was not asked to", async () => {
     const freighter = await FakeFreighter.create();
     const connect = () => connectFreighter(config, async () => freighter as never);

@@ -38,11 +38,34 @@ async function runCommand(page: Page, query: string, name: RegExp) {
   await page.keyboard.press("Enter");
 }
 
+/** What an empty chat cuts off or puts on top of its text. */
+const misfits = (page: Page) => page.evaluate(() => {
+  const found: string[] = [];
+  const boxes = (selector: string) => [...document.querySelectorAll(selector)]
+    .map(element => ({ name: element.textContent || element.className, box: element.getBoundingClientRect() }))
+    .filter(({ box }) => box.width > 0);
+  const page = document.querySelector(".conversation")!.getBoundingClientRect();
+  const transcript = document.querySelector(".transcript")!;
+  if (transcript.scrollHeight > transcript.clientHeight) found.push("the welcome scrolls");
+  if (document.documentElement.scrollWidth > innerWidth) found.push("the page scrolls sideways");
+  for (const button of document.querySelectorAll(".starters button")) {
+    if (button.scrollWidth > button.clientWidth) found.push(`${button.textContent} is cut off`);
+  }
+  const texts = boxes(".hero > *, .starters button, .composer");
+  for (const { name, box } of boxes(".orb, .orbit-label")) {
+    if (box.right > page.right || box.top < page.top) found.push(`${name} sticks out`);
+    if (texts.some(({ box: text }) => box.left < text.right && box.right > text.left && box.top < text.bottom && box.bottom > text.top)) {
+      found.push(`${name} covers text`);
+    }
+  }
+  return found;
+});
+
 describe("the command palette", () => {
   test("opens by key and button, moves with the arrows and closes again", async () => {
     twoSellers();
     const page = await openPage();
-    await page.getByRole("group", { name: "GPUs online now" }).waitFor();
+    await page.getByText("2 GPUs online", { exact: true }).waitFor();
     await page.keyboard.press("ControlOrMeta+k");
     const options = palette(page).getByRole("option");
     const count = await options.count();
@@ -83,7 +106,7 @@ describe("the command palette", () => {
     twoSellers();
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const page = await openPage();
-    await page.getByRole("group", { name: "GPUs online now" }).waitFor();
+    await page.getByText("2 GPUs online", { exact: true }).waitFor();
 
     await runCommand(page, "l4", new RegExp(MODEL));
     await page.getByTitle("Choose model").getByText(MODEL, { exact: true }).waitFor();
@@ -122,9 +145,9 @@ describe("the chat cockpit", () => {
   test("starters fill the composer without sending, and the draft shows what it will cost", async () => {
     const { large } = twoSellers();
     const page = await openPage();
-    const strip = page.getByRole("group", { name: "GPUs online now" });
-    await strip.getByRole("button", { name: /H100 TEE/ }).click();
-    await strip.getByRole("button", { name: /H100 TEE/, pressed: true }).waitFor();
+    await page.getByTitle("Choose model").click();
+    await page.getByRole("dialog", { name: "Choose model" }).getByRole("button", { name: /H100 TEE/ }).click();
+    await page.getByTitle("Choose model").getByText(LARGE, { exact: true }).waitFor();
     await page.getByRole("button", { name: /^Deep systems reasoning/ }).click();
     const message = page.getByLabel("Message", { exact: true });
     const text = await message.inputValue();
@@ -133,6 +156,56 @@ describe("the chat cockpit", () => {
     const tokens = Math.ceil(Buffer.byteLength(text) / 3);
     await page.getByText(`≈ ${tokens} tokens · ${Number(((tokens * 80) / 1_000).toPrecision(3))} µUSDC`).waitFor();
     assert.equal(large.requests.length, 0);
+  });
+
+  test("an empty chat fits its window, with nothing cut off or on top of its text", async () => {
+    twoSellers();
+    const page = await openPage();
+    await page.locator(".signal").waitFor();
+    for (const [width, height] of [[1680, 930], [1440, 790], [1280, 720], [1100, 900], [1024, 768], [390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      assert.deepEqual(await misfits(page), [], `${width} x ${height}`);
+    }
+  });
+
+  test("a demo wallet that does not open can be replaced on the spot, but only after a question", async () => {
+    net.addSeller();
+    const page = await openPage();
+    await startDemo(page);
+    const old = await walletAddress(await openVault(page));
+    // What is left once the browser has dropped the key and kept the rest.
+    await page.evaluate(() => new Promise<void>((resolve, reject) => {
+      const opening = indexedDB.open("starcast-v2");
+      opening.onerror = () => reject(opening.error);
+      opening.onsuccess = () => {
+        const change = opening.result.transaction("demo-wallet", "readwrite");
+        change.objectStore("demo-wallet").delete("key");
+        change.oncomplete = () => { opening.result.close(); resolve(); };
+      };
+    }));
+    await page.reload();
+    const setup = page.getByRole("region", { name: "Wallet", exact: true });
+    await setup.getByRole("alert").getByText("This browser can no longer open its demo wallet.").waitFor();
+    assert.equal(await button(page, "Resume demo wallet").count(), 0);
+    for (const [width, height] of [[1680, 930], [1280, 720], [390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      assert.deepEqual(await misfits(page), [], `${width} x ${height}`);
+    }
+    // Another failure must not take away what the button is about.
+    await button(setup, "Connect Freighter").click();
+    await setup.getByRole("alert").getByText(/^This browser can no longer open its demo wallet\. .*Freighter/).waitFor();
+    const sealed = () => page.evaluate(() => Object.values({ ...localStorage }).find(value => value.startsWith("enc.v1.")));
+    const before = await sealed();
+    assert.ok(before);
+    await button(setup, "Start a new demo wallet").click();
+    await setup.getByText(/^Delete the old demo wallet\?/).waitFor();
+    await button(setup, "Cancel").click();
+    assert.equal(await sealed(), before);
+
+    await button(setup, "Start a new demo wallet").click();
+    await button(setup, "Delete and start a new one").click();
+    await setup.waitFor({ state: "detached" });
+    assert.notEqual(await walletAddress(await openVault(page)), old);
   });
 
   test("the instrument shows a lock only for encrypted chats, and holds still on request", async () => {

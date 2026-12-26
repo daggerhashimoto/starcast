@@ -19,6 +19,9 @@ import { services } from "./services.js";
  *   call `startDemo()` again once the user has the USDC.
  * - `error`: see `error`. `startDemo()` goes on from where it stopped.
  *
+ * With `isDemoUnreadable` starting again does not help. Offer to replace the wallet, which is
+ * `clearDemoWallet()` and then `startDemo()`.
+ *
  * After a page load the demo wallet connects itself again, with the step `ready`, or `idle` if it was
  * not finished. Freighter has to be connected anew, since its session key was never stored.
  */
