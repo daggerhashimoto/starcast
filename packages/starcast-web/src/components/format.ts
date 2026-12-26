@@ -15,13 +15,29 @@ export const number = (n: number | null | undefined) => n == null ? "—" : numb
 export const amount = (n: number | null) => n === null ? "—" : money.format(n);
 export const rate = (nusd: number) => perMillion.format(nusd / 1_000);
 export const percent = (n: number | null | undefined) => n == null ? "—" : percentages.format(n);
-export const pretty = (value: string) => value.replaceAll("_", " ");
+const short = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const dollars = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const smallAmount = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 3 });
+/** 262144 to "262.1K". */
+export const compact = (n: number | null | undefined) => n == null ? "—" : short.format(n);
+/** An estimate: cents for larger amounts and three digits for the small ones. */
+export const estimate = (n: number) => n === 0 || n >= 1 ? dollars.format(n) : smallAmount.format(n);
+/** "close_requested" to "Close requested". */
+export const pretty = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 export const plural = (n: number, word: string) => `${number(n)} ${word}${n === 1 ? "" : "s"}`;
 
 export function hardware({ offering }: DirectoryOffering) {
   const hint = offering.hardware_hint;
   if (!hint) return "Hardware unspecified";
   return [hint.gpu, `${hint.vram_gb} GB`, hint.quantization?.toUpperCase()].filter(Boolean).join(" · ");
+}
+
+export const gpuName = ({ offering }: DirectoryOffering) =>
+  offering.hardware_hint?.gpu.replace(/^NVIDIA\s+(?=\S)/i, "") ?? "Unspecified GPU";
+
+export function gpuSpecs({ offering }: DirectoryOffering) {
+  const hint = offering.hardware_hint;
+  return hint ? [`${hint.vram_gb} GB`, hint.quantization?.toUpperCase()].filter(Boolean).join(" · ") : "No hardware listed";
 }
 
 export function dateTime(seconds: number | null, time = true) {

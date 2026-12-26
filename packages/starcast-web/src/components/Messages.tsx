@@ -1,6 +1,7 @@
-import { lazy, memo, Suspense } from "react";
-import { BrainCircuit, ChevronRight, ReceiptText, RotateCcw } from "lucide-react";
+import { lazy, memo, Suspense, useState } from "react";
+import { ChevronRight, ReceiptText, RotateCcw } from "lucide-react";
 import type { ChatMessage, V2ChatHook } from "../hooks/index.js";
+import { seconds, useNow } from "./clock.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { amount, number, plural, shorten } from "./format.js";
 import { needsPlainText } from "./markdownGuard.js";
@@ -56,6 +57,12 @@ export function Messages({ chat, openReceipts, openVault, draft }: MessagesProps
   );
 }
 
+/** Counts from when the first thought came in, which is when this appears. */
+function Thinking() {
+  const [start] = useState(Date.now);
+  return <>Thinking… <span className="mono">{seconds(useNow(100) - start)}</span></>;
+}
+
 const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const { text, reasoning, status, omittedMessages } = message;
   const streaming = status === "streaming";
@@ -64,7 +71,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   return (
     <>
       <div className="answer-head">
-        <Mark size={19} /><strong>{message.model}</strong>
+        <span className={streaming ? "emblem working" : "emblem"}><Mark size={17} /></span><strong>{message.model}</strong>
         {text && !streaming && <CopyButton value={text} label="reply" />}
       </div>
       {omittedMessages > 0 && <p className="message-note">
@@ -73,8 +80,10 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
       {reasoning && (
         <details className="reasoning">
           <summary>
-            {thinking ? <Spinner /> : <BrainCircuit size={15} />}
-            {thinking ? "Thinking…" : "Reasoning"} <ChevronRight className="expand" size={14} />
+            <ChevronRight className="expand" size={14} />
+            {thinking ? <Thinking /> : "Reasoning"}
+            {!!message.receipt?.usage.reasoning_tokens &&
+              <span className="mono">{plural(message.receipt.usage.reasoning_tokens, "token")}</span>}
           </summary>
           <PlainText text={reasoning} />
         </details>

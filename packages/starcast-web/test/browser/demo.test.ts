@@ -12,7 +12,7 @@ describe("the demo", () => {
     const seller = net.addSeller();
     const page = await openPage();
     await startDemo(page);
-    await page.getByText("Messages stay locally in this browser (stored unencrypted).").waitFor();
+    await page.getByText("Chat history stays in this browser.", { exact: true }).waitFor();
     assert.deepEqual(net.writes, ["friendbot", "change_trust", "faucet", "deposit", "approve_module"]);
     const vault = await openVault(page);
     await vault.getByRole("heading", { name: "Demo wallet", exact: true }).waitFor();

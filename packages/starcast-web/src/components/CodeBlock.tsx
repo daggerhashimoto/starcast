@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from "react";
+import { WrapText } from "lucide-react";
 import type { HighlightInput, HighlightResult } from "./highlightWorker.js";
 import { PlainContent } from "./PlainText.js";
 import { CopyButton } from "./ui.js";
@@ -18,6 +19,7 @@ interface CodeBlockProps extends HighlightInput {
 export const CodeBlock = memo(function CodeBlock({ language, value, label, streaming, withinBudget = true }: CodeBlockProps) {
   const key = !streaming && withinBudget && language && value && value.length <= MAX_HIGHLIGHT_CHARS
     ? language + "\n" + value : null;
+  const [wrap, setWrap] = useState(false);
   const [result, setResult] = useState<{ key: string; html: string } | null>(null);
   useEffect(() => {
     if (!key) return;
@@ -27,9 +29,12 @@ export const CodeBlock = memo(function CodeBlock({ language, value, label, strea
   }, [key, language, value]);
 
   return (
-    <div className="code-block">
+    <div className={wrap ? "code-block wrapped" : "code-block"}>
       <div className="code-head">
         <span>{label ?? (language || "Text")}</span>
+        <button type="button" className="copy-btn" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(!wrap)}>
+          <WrapText size={14} />Wrap
+        </button>
         <CopyButton value={value} label="code" text />
       </div>
       <pre tabIndex={0}>

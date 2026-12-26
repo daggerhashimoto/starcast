@@ -1,7 +1,10 @@
-import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, CircleAlert, Copy, LoaderCircle, LockKeyhole, LockKeyholeOpen, RefreshCw, X } from "lucide-react";
-import { shorten } from "./format.js";
+import { percent, shorten } from "./format.js";
+
+/** Ends a headline. */
+export const Kite = () => <span className="kite" aria-hidden="true" />;
 
 export function Mark({ size = 30 }: { size?: number }) {
   return (
@@ -47,7 +50,7 @@ export function CopyButton({ value, label, text = false }: { value: string; labe
   );
 }
 
-function useModal() {
+export function useModal() {
   const ref = useRef<HTMLDialogElement>(null);
   // Close while still in the document so the browser can restore focus to the opener.
   useLayoutEffect(() => {
@@ -112,6 +115,51 @@ export function Notice({ children, tone = "error" }: { children: ReactNode; tone
     <div role={tone === "error" ? "alert" : "status"} className={`notice ${tone}`}>
       <CircleAlert size={16} /><div>{children}</div>
     </div>
+  );
+}
+
+/** `share` is 0 to 1. The number stands next to it in words, so this is only for the eye. */
+export function Bar({ share, tone = "" }: { share: number; tone?: "" | "amber" | "hatched" }) {
+  return (
+    <span className={`bar ${tone}`} aria-hidden="true">
+      <span style={{ width: `${Math.min(100, Math.max(0, share * 100))}%` }} />
+    </span>
+  );
+}
+
+const gaugeTicks = Array.from({ length: 41 }, (_, i) => {
+  const angle = ((135 + i * 6.75) * Math.PI) / 180;
+  const [x, y] = [Math.cos(angle), Math.sin(angle)];
+  const inner = i % 10 ? 43.5 : 41;
+  return `M${(x * inner).toFixed(2)} ${(y * inner).toFixed(2)}L${(x * 46).toFixed(2)} ${(y * 46).toFixed(2)}`;
+}).join("");
+
+/** A dial over three quarters of a circle, from 0 to 1. */
+export function Gauge({ value, label, size = 104 }: { value: number | null | undefined; label: string; size?: number }) {
+  const circle = { r: 35, fill: "none", strokeWidth: 4, pathLength: 100, transform: "rotate(135)" };
+  const share = Math.min(1, Math.max(0, value ?? 0));
+  return (
+    <svg className="gauge" width={size} height={size} viewBox="-50 -50 100 100" role="img" data-low={value != null && value < 0.8}
+      aria-label={`${label}: ${value == null ? "not measured" : percent(value)}`}>
+      <path className="ticks" d={gaugeTicks} strokeWidth=".8" />
+      <circle className="track" {...circle} strokeDasharray="75 100" />
+      <circle className="value" {...circle} strokeDasharray="75 100" strokeDashoffset={75 * (1 - share)}
+        opacity={value == null ? 0 : 1} />
+      <text y="9" fontSize="27">{value == null ? "—" : Math.round(value * 100)}</text>
+    </svg>
+  );
+}
+
+export function Slider({ label, value, max, display, onChange, step = 1 }: {
+  label: string; value: number; max: number; display: string; step?: number; onChange: (value: number) => void;
+}) {
+  return (
+    <label className="slider">
+      <span className="between"><span>{label}</span><output className="mono">{display}</output></span>
+      <input type="range" min={0} max={max} step={step} value={value} aria-label={label} aria-valuetext={display}
+        style={{ "--fill": `${(value / max) * 100}%` } as CSSProperties}
+        onChange={event => onChange(Number(event.target.value))} />
+    </label>
   );
 }
 

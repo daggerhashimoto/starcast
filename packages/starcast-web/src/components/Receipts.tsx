@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
-import { Check, ChevronRight, ReceiptText } from "lucide-react";
+import { Check, ChevronRight, LockKeyhole, LockKeyholeOpen, ReceiptText } from "lucide-react";
 import type { ChatMessage, ReclaimResult, SettleResult, TurnReceipt, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { amount, number, plural, shorten } from "./format.js";
+import { amount, number, percent, plural, shorten } from "./format.js";
 import { CopyValue, Drawer, Encryption, Notice, Spinner } from "./ui.js";
 
 export function billedMessages(messages: ChatMessage[]) {
@@ -9,15 +9,49 @@ export function billedMessages(messages: ChatMessage[]) {
     message.role === "assistant" && message.receipt !== null);
 }
 
+const mix = [
+  ["input", "Input", "input_tokens"],
+  ["cache-read", "Cache read", "cache_read_tokens"],
+  ["cache-write", "Cache write", "cache_write_tokens"],
+  ["output", "Output", "output_tokens"],
+  ["reasoning", "Reasoning", "reasoning_tokens"],
+] as const;
+
+function TokenMix({ usage }: { usage: TurnReceipt["usage"] }) {
+  const total = Object.values(usage).reduce((sum, tokens) => sum + tokens, 0);
+  const parts = mix.map(([id, label, key]) => ({ id, label, share: total ? usage[key] / total : 0 })).filter(part => part.share > 0);
+  return (
+    <div className="token-mix" aria-hidden="true">
+      <div className="token-bar">
+        {parts.map(({ id, share }) => <span key={id} className={id} style={{ flexGrow: share }} />)}
+      </div>
+      <ul>{parts.map(({ id, label, share }) => <li key={id} className={id}>{label} {share < 0.01 ? "<1%" : percent(Math.round(share * 100) / 100)}</li>)}</ul>
+    </div>
+  );
+}
+
+function CipherProof({ encrypted }: { encrypted: boolean }) {
+  return (
+    <div className={encrypted ? "cipher" : "cipher open"}>
+      <div className="cipher-path" aria-hidden="true">
+        <span>Browser</span><i />{encrypted ? <LockKeyhole size={17} /> : <LockKeyholeOpen size={17} />}<i /><span>Seller</span>
+      </div>
+      {encrypted ? (
+        <p><strong>X25519 ECDH · AES-256-GCM</strong>Sealed in this browser and opened by the seller. The directory only passed on ciphertext.</p>
+      ) : <p><strong>Sent as plaintext</strong>The directory and the seller could read this turn.</p>}
+    </div>
+  );
+}
+
 function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted: boolean }) {
   const { usage } = receipt;
   return (
     <section className="drawer-section">
       <div className="between">
-        <h3>Turn cost</h3>
+        <p className="receipt-amount">{amount(receipt.turnCostUsdc)} <span>USDC</span></p>
         <Encryption active={encrypted} />
       </div>
-      <p className="receipt-amount">{amount(receipt.turnCostUsdc)} <span>USDC</span></p>
+      <TokenMix usage={usage} />
       <dl className="data-list">
         <div><dt>Input tokens</dt><dd>{number(usage.input_tokens)}</dd></div>
         <div><dt>Cache read</dt><dd>{number(usage.cache_read_tokens)}</dd></div>
@@ -25,13 +59,37 @@ function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted
         <div><dt>Output tokens</dt><dd>{number(usage.output_tokens)}</dd></div>
         <div><dt>Reasoning tokens</dt><dd>{number(usage.reasoning_tokens)}</dd></div>
       </dl>
+      <CipherProof encrypted={encrypted} />
       <dl className="data-list identifiers">
+        {encrypted && <div><dt>Encryption</dt><dd className="mono positive">STARCAST_E2EE_V1</dd></div>}
         <div><dt>Receipt SHA-256</dt><dd><CopyValue value={receipt.receiptHash} label="receipt hash" /></dd></div>
         <div><dt>Channel ID</dt><dd><CopyValue value={receipt.channelId} label="channel ID" /></dd></div>
         <div><dt>Seller</dt><dd><CopyValue value={receipt.sellerAddress} label="seller address" /></dd></div>
-        {encrypted && <div><dt>Encryption</dt><dd className="mono positive">STARCAST_E2EE_V1</dd></div>}
       </dl>
     </section>
+  );
+}
+
+type Stage = "idle" | "open" | "closing" | "waiting" | "closed";
+
+const lifecycle = [
+  ["Vault Reserve Locked", "Part of your vault is set aside for one seller on Soroban."],
+  ["Off-Chain Metered Vouchers", "Each reply updates a signed voucher. No transaction, no fee."],
+  ["Settle / Reclaim Reserve", "The seller is paid what the last voucher says. The rest returns to your vault."],
+] as const;
+
+function Lifecycle({ stage }: { stage: Stage }) {
+  const current = { idle: -1, open: 1, closing: 2, waiting: 2, closed: 3 }[stage];
+  return (
+    <ol className="lifecycle" aria-label="Channel lifecycle">
+      {lifecycle.map(([name, detail], i) => (
+        <li key={name} className={i < current ? "done" : i === current ? "current" : ""} aria-current={i === current ? "step" : undefined}>
+          <span className="node" aria-hidden="true">{i < current && <Check size={11} strokeWidth={3} />}</span>
+          <strong>{i === 2 && stage === "waiting" ? "Close requested" : name}</strong>
+          <p>{detail}</p>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -74,6 +132,15 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
     setReclaiming(undefined);
   }
 
+  // The ledger only says how many channels are open. What happened to one of them is in the results.
+  const channelId = selected?.receipt.channelId;
+  const result = results?.find(entry => entry.channelId === channelId);
+  const reclaimed = channelId ? reclaims[channelId] : undefined;
+  const stage: Stage = !wallet.active || !vault.status ? "idle" : chat.isSettling ? "closing" :
+    result?.status === "settled" || reclaimed?.status === "returned" ? "closed" :
+    reclaimed?.status === "waiting" ? "waiting" :
+    vault.activeChannels > 0 ? "open" : selected ? "closed" : "idle";
+
   return (
     <Drawer title="Receipts & Channels" onClose={onClose}>
       <div ref={detail} tabIndex={-1}>
@@ -94,6 +161,7 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
               <div><dt>Open channels</dt><dd>{vault.status ? vault.activeChannels : "—"}</dd></div>
               <div><dt>Reserved</dt><dd>{amount(vault.lockedUsdc)} USDC</dd></div>
             </dl>
+            <Lifecycle stage={stage} />
             <p>Settle all channels for this wallet across chats to return unused reserves to your vault.</p>
             {chat.isStreaming && <p>Wait for the reply to finish or stop generation first.</p>}
             <button type="button" className="btn primary" disabled={busy} onClick={() => void settle()}>

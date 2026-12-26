@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowDownToLine, ArrowUpFromLine, Check, Eye, EyeOff, KeyRound, LogOut, Trash2 } from "lucide-react";
 import type { V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { amount, plural, shorten } from "./format.js";
+import { amount, percent, plural, shorten } from "./format.js";
 import { Faucet, needsSetup, Quickstart } from "./Quickstart.js";
 import { CopyValue, Drawer, Notice, Refresh, Spinner } from "./ui.js";
 
@@ -11,6 +11,22 @@ interface VaultProps {
   chat: V2ChatHook;
   onClose: () => void;
   openReceipts: () => void;
+}
+
+function Allocation({ available, reserved }: { available: number; reserved: number }) {
+  const total = available + reserved;
+  const share = total > 0 ? available / total : 0;
+  return (
+    <div className="allocation">
+      <div className="allocation-bar" aria-hidden="true">
+        {total > 0 && <><span style={{ flexGrow: share }} /><span className="reserved" style={{ flexGrow: 1 - share }} /></>}
+      </div>
+      <div className="between">
+        <span>{total > 0 ? `${percent(share)} free to spend` : "Nothing deposited yet"}</span>
+        {total > 0 && <span>{percent(1 - share)} held for sellers</span>}
+      </div>
+    </div>
+  );
 }
 
 export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps) {
@@ -50,6 +66,7 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
               <h3>Balances</h3>
               <Refresh loading={vault.loading} refresh={vault.refresh} />
             </div>
+            {vault.availableUsdc !== null && <Allocation available={vault.availableUsdc} reserved={vault.lockedUsdc ?? 0} />}
             <dl className="balance-grid">
               <div><dt>Available</dt><dd className="positive">{amount(vault.availableUsdc)} <span>USDC</span></dd></div>
               <div><dt>Reserved</dt><dd>{amount(vault.lockedUsdc)} <span>USDC</span></dd></div>
