@@ -98,7 +98,7 @@ describe("the page", () => {
       `ANTHROPIC_BASE_URL=${local} ANTHROPIC_AUTH_TOKEN=local claude`,
     ]);
     assert.deepEqual(await page.locator(".seller-setup .command code").allTextContents(), [
-      `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build); done`,
+      `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build) || break; done`,
       "node cli/dist/index.js sell",
       "node cli/dist/index.js sell --backend ollama --price-in 80 --price-out 240",
     ]);
