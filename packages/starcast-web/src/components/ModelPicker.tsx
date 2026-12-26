@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Cpu, LockKeyhole, Search, ShieldCheck, Zap } from "lucide-react";
-import type { DirectoryHook, DirectoryOffering, OfferingTelemetry, V2ChatHook } from "../hooks/index.js";
-import { hardware, number, percent, rate, shorten } from "./format.js";
-import { Encryption, Refresh, Spinner } from "./ui.js";
-
-export type Telemetry = ReadonlyMap<string, OfferingTelemetry>;
+import { Check, ChevronDown, Search } from "lucide-react";
+import type { DirectoryHook, DirectoryOffering, V2ChatHook } from "../hooks/index.js";
+import { isTee, scoreOf, type Telemetry } from "./fleet.js";
+import { compact, gpuName, gpuSpecs, hardware, number, percent, rate, shorten } from "./format.js";
+import { Bar, Encryption, Refresh, Spinner } from "./ui.js";
 
 export function matches(item: DirectoryOffering, search: string) {
   const { offering, sellerAddress, sellerPk } = item;
@@ -14,11 +13,23 @@ export function matches(item: DirectoryOffering, search: string) {
 
 export function ModelIcon() {
   return (
-    <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+    <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
       strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
       <path d="m12 2 10 5.2-10 5.2L2 7.2Z" />
       <path d="m2 12 10 5.2L22 12M2 16.8 12 22l10-5.2" />
     </svg>
+  );
+}
+
+/** What the signed listing says it can do. Encryption has a badge of its own. */
+export function Capabilities({ item }: { item: DirectoryOffering }) {
+  const { offering } = item;
+  return (
+    <>
+      {isTee(item) && <span className="badge secure" title="The listing links to an attestation">TEE</span>}
+      {offering.supports_reasoning && <span className="badge">Reasoning</span>}
+      {offering.supports_tools !== false && <span className="badge">Tools</span>}
+    </>
   );
 }
 
@@ -30,7 +41,6 @@ export function ModelPicker({ chat, directory, telemetry }: {
   const [query, setQuery] = useState("");
   const picker = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const prices = model?.offering.pricing_nusd;
 
   useEffect(() => {
     if (!open) return;
@@ -56,18 +66,14 @@ export function ModelPicker({ chat, directory, telemetry }: {
         title="Choose model" onClick={() => { setQuery(""); setOpen(!open); }}>
         <ModelIcon />
         <span className="truncate">{model?.offering.service_id ?? (directory.loading ? "Checking models…" : "Choose model")}</span>
+        {model && <span className="toggle-hardware">{gpuName(model)}</span>}
+        {model && !model.isReachable && <span className="badge warning">Unreachable</span>}
         <ChevronDown size={15} className="chev" />
-        {model && (!model.isReachable ? <span className="badge warning">Unreachable</span> :
-          <Encryption active={model.supportsE2ee} />)}
       </button>
-      {model && prices &&
-        <span className="model-rate" title="USD per million tokens">
-          {rate(prices.input)} in <span>·</span> {rate(prices.output)} out / 1M
-        </span>}
       {open && (
         <div className="model-menu" role="dialog" aria-label="Choose model">
           <div className="between">
-            <strong>Choose a model</strong>
+            <h2>Choose a model</h2>
             <Refresh loading={directory.loading} refresh={directory.refresh} />
           </div>
           {chat.messages.length > 0 && <p className="menu-note">The next seller will receive this chat’s earlier messages.</p>}
@@ -81,7 +87,7 @@ export function ModelPicker({ chat, directory, telemetry }: {
           <div className="model-options">
             {offerings.map(item => {
               const { id, offering, supportsE2ee, isReachable } = item;
-              const probe = telemetry.get(id);
+              const score = scoreOf(item, telemetry.get(id));
               const pricing = offering.pricing_nusd;
               return (
                 <button type="button" key={id} onClick={() => { chat.selectModel(id); close(); }}
@@ -90,14 +96,30 @@ export function ModelPicker({ chat, directory, telemetry }: {
                     <strong>{offering.service_id}</strong>
                     {model?.id === id && <Check size={15} className="positive" />}
                     <Encryption active={supportsE2ee} />
-                    {!isReachable && <span className="badge warning">Unreachable</span>}
                   </span>
-                  <span><Cpu size={14} />{hardware(item)} · {shorten(item.sellerAddress, 5, 4)}</span>
-                  <span><Zap size={14} />{number(item.tokensPerSec)} tok/s · {number(item.ttftMs)} ms TTFT</span>
-                  <span><ShieldCheck size={14} />Score {percent(item.qualityScore ?? probe?.qualityScore)} · {percent(probe?.passRate)} pass</span>
-                  <span className="option-rate">{rate(pricing.input)} in · {rate(pricing.output)} out / 1M tokens</span>
-                  {!isReachable && <span className="warning">Direct seller blocked by browser policy</span>}
-                  {chat.requireE2ee && !supportsE2ee && <span className="warning"><LockKeyhole size={13} />E2EE is required</span>}
+                  <span className="option-hardware">
+                    <span className="gpu-chip">{gpuName(item)}</span><span>{gpuSpecs(item)}</span>
+                    <span className="mono">{shorten(item.sellerAddress, 5, 4)}</span>
+                  </span>
+                  <span className="option-score">
+                    <span>Secret Shopper</span><Bar share={score ?? 0} tone={score !== null && score < 0.8 ? "amber" : ""} />
+                    <span className="mono">{percent(score)}</span>
+                  </span>
+                  <span className="option-facts">
+                    <span><b>{number(item.tokensPerSec)}</b> tok/s</span>
+                    <span><b>{number(item.ttftMs)}</b> ms TTFT</span>
+                    <span><b>{compact(offering.context_length)}</b> context</span>
+                  </span>
+                  <span className="option-facts">
+                    <span><b>{rate(pricing.input)}</b> in</span>
+                    <span><b>{rate(pricing.output)}</b> out</span>
+                    <span><b>{rate(pricing.cache_read)}</b> cached</span>
+                    <span>per 1M tokens</span>
+                  </span>
+                  <span className="option-badges"><Capabilities item={item} />
+                    {!isReachable && <span className="badge warning">Unreachable: this browser can’t call the seller directly</span>}
+                    {chat.requireE2ee && !supportsE2ee && <span className="badge warning">Blocked while encryption is required</span>}
+                  </span>
                 </button>
               );
             })}

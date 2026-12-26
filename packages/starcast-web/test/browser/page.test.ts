@@ -28,6 +28,7 @@ describe("the page", () => {
     const address = seller.signer.stellarAddress;
     await selected.getByText(`${address.slice(0, 5)}…${address.slice(-4)}`).waitFor();
     await picker.getByRole("link", { name: "Compare all models" }).click();
+    await button(page, "Matrix").click();
     const model = page.getByRole("row").filter({ has: page.getByTitle(address) });
     await model.getByText(MODEL, { exact: true }).waitFor();
     await model.getByText("E2EE", { exact: true }).waitFor();
@@ -101,6 +102,8 @@ describe("the page", () => {
       `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build) || break; done`,
       "node cli/dist/index.js sell",
       "node cli/dist/index.js sell --backend ollama --price-in 80 --price-out 240",
+      // The earnings estimator's, for the price that is in its fields.
+      "node cli/dist/index.js sell --price-in 80 --price-out 240",
     ]);
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(viewport);

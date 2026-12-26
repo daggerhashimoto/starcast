@@ -3,13 +3,13 @@ import type { DemoProvisionStep, WalletHook } from "../hooks/index.js";
 import { CopyValue, Notice, Spinner } from "./ui.js";
 
 const stages = [
-  ["creating", "Creating your demo wallet"],
-  ["friendbot", "Getting Testnet XLM from Friendbot"],
-  ["trustline", "Adding the USDC trustline"],
-  ["faucet", "Requesting Testnet USDC"],
-  ["depositing", "Depositing USDC in your vault"],
-  ["approving", "Approving this session"],
-  ["ready", "Demo wallet ready"],
+  ["creating", "Keygen", "Creating a wallet key in this browser"],
+  ["friendbot", "Friendbot", "Getting Testnet XLM for network fees"],
+  ["trustline", "Trustline", "Letting the wallet hold USDC"],
+  ["faucet", "0.25 USDC Drip", "Requesting Testnet USDC"],
+  ["depositing", "Vault Deposit", "Depositing USDC in your vault"],
+  ["approving", "Session Key", "Approving this session to pay per token"],
+  ["ready", "E2EE Ready", "Ready for a private chat"],
 ] as const;
 
 export function Faucet({ url }: { url?: string | null }) {
@@ -29,14 +29,16 @@ function Progress({ step }: { step: DemoProvisionStep }) {
     <div className="setup-progress" role="status" data-step={step}>
       <div className="between">
         <span className="inline">{ready ? <Check size={16} /> : !manual && <Spinner />}
-          {manual ? "Add Testnet USDC to continue" : stages[index]?.[1]}</span>
+          {manual ? "Add Testnet USDC to continue" : stages[index]![2]}</span>
         <span className="mono">{index + 1}/{stages.length}</span>
       </div>
-      <div className="segments" aria-hidden="true">
+      <ol className="stages" aria-hidden="true">
         {stages.map(([key, label], i) => (
-          <span key={key} title={label} className={i < index || ready ? "done" : i === index ? "current" : ""} />
+          <li key={key} className={i < index || ready ? "done" : i === index ? (manual ? "blocked" : "current") : ""}>
+            <span>{label}</span>
+          </li>
         ))}
-      </div>
+      </ol>
     </div>
   );
 }
@@ -53,14 +55,15 @@ export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook;
   const start = () => void wallet.startDemo();
   if (compact && (manual || wallet.error)) {
     return (
-      <div className="resume">
+      <div className="dock-setup">
         <span>{manual ? "Add Testnet USDC to continue." : "Wallet setup needs attention."}</span>
         <button type="button" className="text-link" onClick={openVault}>Open wallet</button>
       </div>
     );
   }
   return (
-    <section className={compact ? "quickstart compact-setup" : "quickstart"} aria-label="Wallet">
+    <section className={compact ? "quickstart dock-setup" : "quickstart"} aria-label="Wallet">
+      {compact && !pending && <span>Connect a wallet to continue this chat.</span>}
       <Progress step={step} />
       {manual && wallet.address && (
         <div className="faucet-recovery">
@@ -76,17 +79,17 @@ export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook;
       {!pending && (
         <div className="setup-buttons">
           <button type="button" className="btn primary" onClick={start} title="Set up a demo wallet with Testnet USDC">
-            <Zap size={16} />{manual ? "Resume setup" : retry ? "Retry setup" :
+            {!compact && <Zap size={16} />}{manual ? "Resume setup" : retry ? "Retry setup" :
               wallet.hasDemoWallet ? "Resume demo wallet" : "Start Private Chat in 10s"}
           </button>
           {!manual && (
             <button type="button" className="btn secondary" onClick={() => void wallet.connectFreighter()}>
-              <Wallet size={16} />Connect Freighter
+              {!compact && <Wallet size={16} />}Connect Freighter
             </button>
           )}
         </div>
       )}
-      {!manual && !pending && !compact && <Faucet />}
+      {!manual && !pending && !compact && <p className="setup-hint">Makes a demo wallet in this browser and fills it with Testnet USDC.</p>}
     </section>
   );
 }

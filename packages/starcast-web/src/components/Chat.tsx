@@ -1,17 +1,22 @@
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, ArrowUpRight, Check, CodeXml, FileText, Lightbulb, LockKeyhole,
-  LockKeyholeOpen, PanelLeft, ReceiptText, Square, Wallet,
+  ArrowDown, ArrowUp, ArrowUpRight, Check, LockKeyhole, LockKeyholeOpen, PanelLeft, ReceiptText, Square, Wallet,
 } from "lucide-react";
-import type { DirectoryHook, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
-import { amount, plural } from "./format.js";
-import { History } from "./History.js";
+import type { DirectoryHook, DirectoryOffering, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
+import { utf8Length } from "../lib/bytes.js";
+import { estimateInputTokens } from "../lib/metering.js";
+import { isTee, type Telemetry } from "./fleet.js";
+import { FleetStrip } from "./FleetStrip.js";
+import { amount, compact, estimate, gpuName, number, plural } from "./format.js";
+import { History, HistoryRail } from "./History.js";
+import { LiveStrip } from "./LiveStrip.js";
 import { Messages } from "./Messages.js";
-import { ModelPicker, type Telemetry } from "./ModelPicker.js";
+import { ModelPicker } from "./ModelPicker.js";
+import { usePreference } from "./preference.js";
 import { needsSetup, Quickstart } from "./Quickstart.js";
 import { billedMessages } from "./Receipts.js";
 import { Signal } from "./Signal.js";
-import { Drawer, Notice, Spinner } from "./ui.js";
+import { Drawer, Kite, Notice, Spinner } from "./ui.js";
 
 interface ChatProps {
   visible: boolean;
@@ -24,14 +29,47 @@ interface ChatProps {
   openReceipts: (id?: string) => void;
 }
 
-const prompts = [
-  { Icon: CodeXml, label: "Write code", text: "Write a Python script that groups files by extension. Include a dry run and explain how it works." },
-  { Icon: Lightbulb, label: "Brainstorm", text: "Help me brainstorm three small AI tools I can build this weekend. Ask about my interests first." },
-  { Icon: FileText, label: "Explain a topic", text: "Explain end-to-end encryption with a simple example. What can each participant see?" },
+const FENCE = "```";
+/** The live GPU that a starter suits, and what makes it so. All of it comes from listings and probes. */
+type Match = (offerings: DirectoryOffering[]) => string | undefined;
+const best = (offerings: DirectoryOffering[], measure: (item: DirectoryOffering) => number) =>
+  [...offerings].sort((a, b) => measure(b) - measure(a))[0];
+
+const starters: { label: string; preview: string; text: string; suits: Match }[] = [
+  {
+    label: "Private code audit",
+    preview: "Find what is exploitable in code you would rather not paste elsewhere, with a severity and a fix for each.",
+    text: `Audit this code for security problems. For each one, quote the line, explain how it could be exploited, rate its severity and show the fix.\n\n${FENCE}\n\n${FENCE}`,
+    suits: offerings => {
+      const attested = offerings.find(isTee);
+      const largest = best(offerings, item => item.offering.context_length);
+      return attested ? `Publishes a TEE attestation: ${gpuName(attested)}` :
+        largest && `${compact(largest.offering.context_length)} of context on ${gpuName(largest)}`;
+    },
+  },
+  {
+    label: "Deep systems reasoning",
+    preview: "Walk through every way a payment service can fail between its database and its event queue.",
+    text: "A payment service writes to its database and then publishes an event. Reason step by step through every way this can fail. Then design a fix that survives a crash at any point, and say what it costs.",
+    suits: offerings => {
+      const fastest = best(offerings.filter(item => item.offering.supports_reasoning), item => item.tokensPerSec ?? 0);
+      return fastest && `Reasons at ${number(fastest.tokensPerSec)} tok/s on ${gpuName(fastest)}`;
+    },
+  },
+  {
+    label: "Protocol architecture",
+    preview: "Design signed messaging over a relay that nobody trusts: replay, key rotation, recovery.",
+    text: "Design a protocol for two parties who exchange signed messages over an untrusted relay. Cover the message format, replay protection, key rotation and recovery after a lost connection. Finish with the attacks it does not stop.",
+    suits: offerings => {
+      const cheapest = best(offerings, item => -item.offering.pricing_nusd.output);
+      return cheapest && `Lowest output price: ${gpuName(cheapest)}`;
+    },
+  },
 ];
 
 export function Chat({ visible, chat, vault, wallet, directory, telemetry, openVault, openReceipts }: ChatProps) {
   const [showHistory, setShowHistory] = useState(false);
+  const [rail, setRail] = usePreference("sidebar", ["open", "folded"]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [showLatest, setShowLatest] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
@@ -80,19 +118,24 @@ export function Chat({ visible, chat, vault, wallet, directory, telemetry, openV
     chat.newChat();
     input.current?.focus();
   }
-  const history = (
-    <History chat={chat} vault={vault} newChat={newChat}
+  const history = (collapse?: () => void) => (
+    <History chat={chat} vault={vault} newChat={newChat} collapse={collapse}
       onSelect={id => { chat.selectChat(id); setShowHistory(false); }}
       openVault={() => { setShowHistory(false); openVault(); }} />
   );
-  const privacy = chat.e2eeActive ? "End-to-end encrypted" : chat.requireE2ee ? "End-to-end encryption required" :
-    chat.selectedOffering ? "This model uses plaintext" : "Choose a model to check encryption";
+  const live = directory.offerings.filter(item => item.isReachable);
+  const promise = chat.requireE2ee || chat.e2eeActive || !chat.selectedOffering ?
+    "This browser encrypts every message for the GPU that answers. Nobody in between can read it." :
+    "This model takes plaintext, so the directory between you and the seller can read your messages.";
 
   return (
-    <section className="chat" aria-label="Chat" hidden={!visible}>
-      <aside className="desktop-rail" aria-label="Chat history">{history}</aside>
+    <section className="chat" aria-label="Chat" hidden={!visible} data-sidebar={rail}>
+      <aside className="desktop-rail" aria-label="Chat history">
+        {rail === "open" ? history(() => setRail("folded")) :
+          <HistoryRail chat={chat} newChat={newChat} openVault={openVault} expand={() => setRail("open")} />}
+      </aside>
       {showHistory && (
-        <Drawer title="Chat history" side="left" onClose={() => setShowHistory(false)}>{history}</Drawer>
+        <Drawer title="Chat history" side="left" onClose={() => setShowHistory(false)}>{history()}</Drawer>
       )}
       <div className="conversation">
         <div className="chat-head">
@@ -103,10 +146,12 @@ export function Chat({ visible, chat, vault, wallet, directory, telemetry, openV
             aria-label="Receipts & Channels" aria-haspopup="dialog"
             title={`Last turn ${amount(lastCost ?? 0)} USDC · Thread ${amount(total)} USDC · ${plural(vault.activeChannels, "open channel")}`}
             onClick={() => openReceipts()}>
-            <ReceiptText size={16} />
-            <span className="cost-label">{lastCost === undefined ? "Receipts" : `${amount(lastCost)} USDC last`}</span>
-            <span className="cost-total">{amount(total)} <span>USDC{lastCost !== undefined && " total"}</span></span>
-            <span className="channel-count">{plural(vault.activeChannels, "channel")}</span>
+            <ReceiptText size={15} />
+            <span className="cost-label">Receipts</span>
+            <span className="cost-total mono">{amount(total)} <span>USDC</span></span>
+            <span className="channel-count">
+              <span className={`dot ${vault.activeChannels ? "" : "off"}`} />{plural(vault.activeChannels, "channel")}
+            </span>
           </button>
         </div>
         {directory.error && (
@@ -117,6 +162,7 @@ export function Chat({ visible, chat, vault, wallet, directory, telemetry, openV
             </button>
           </div>
         )}
+        {!empty && <LiveStrip chat={chat} />}
         <div className="transcript" ref={scroll} onScroll={event => {
           const el = event.currentTarget;
           follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 64;
@@ -124,10 +170,26 @@ export function Chat({ visible, chat, vault, wallet, directory, telemetry, openV
         }}>
           {empty ? (
             <div className="welcome">
-              <Signal />
-              <h1>What’s on your mind?</h1>
-              <p>{privacy}. Pay per token in Testnet USDC.</p>
-              {setup && <Quickstart wallet={wallet} />}
+              <Signal item={chat.selectedOffering} probe={telemetry.get(chat.selectedOffering?.id ?? "")}
+                offerings={directory.offerings} streaming={chat.isStreaming} locked={chat.e2eeActive} />
+              <div className="hero">
+                <h1>Private intelligence, <em>verified per&nbsp;token</em><Kite /></h1>
+                <p>{promise} You pay for the tokens you use in Testnet USDC, with a signed receipt for each reply.</p>
+                {setup && <Quickstart wallet={wallet} />}
+              </div>
+              <FleetStrip directory={directory} chat={chat} />
+              <div className="starters">
+                {starters.map(({ label, preview, text, suits }) => {
+                  const hint = suits(live);
+                  return (
+                    <button key={label} type="button" onClick={() => fill(text)}>
+                      <strong>{label}<ArrowUpRight size={15} /></strong>
+                      <span>{preview}</span>
+                      {hint && <small>{hint}</small>}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           ) : (
             <Messages chat={chat} draft={fill} openReceipts={openReceipts} openVault={openVault} />
@@ -136,15 +198,6 @@ export function Chat({ visible, chat, vault, wallet, directory, telemetry, openV
         <div className="composer-area">
           {!empty && showLatest && (
             <button type="button" className="jump-latest" onClick={latest} aria-label="Jump to latest"><ArrowDown size={16} /></button>
-          )}
-          {empty && !wallet.isConnecting && wallet.demoProvisionStep !== "needs_manual_faucet" && (
-            <div className="starters">
-              {prompts.map(({ Icon, text, label }) => (
-                <button key={label} type="button" title={text} onClick={() => fill(text)}>
-                  <Icon size={15} />{label}<ArrowUpRight size={13} className="starter-arrow" />
-                </button>
-              ))}
-            </div>
           )}
           {!chat.isSaved && <Notice tone="warning">This browser couldn’t save the latest changes. Copy anything you need before leaving.</Notice>}
           {!empty && setup && <Quickstart wallet={wallet} compact openVault={openVault} />}
@@ -198,6 +251,7 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
           }} />
         <div className="composer-bar">
           <SendStatus chat={chat} wallet={wallet} vault={vault} openVault={openVault} />
+          <DraftCost text={text} item={chat.selectedOffering} />
           {chat.isStreaming ? (
             <button type="button" className="send stop" aria-label="Stop" title="Stop generation"
               onClick={chat.stopGeneration}><Square size={14} fill="currentColor" /></button>
@@ -210,7 +264,7 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
       </form>
       <div className="composer-foot">
         <div className="composer-notes">
-          <span>Messages stay locally in this browser (stored unencrypted).</span>
+          <span>Chat history stays in this browser.</span>
           {wallet.mode === "freighter" && (
             <button type="button" className="text-link" onClick={() => openReceipts()}>
               Settle Freighter channels before disconnecting or reloading.
@@ -220,6 +274,18 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
         <span><kbd>Enter</kbd> to send <kbd>Shift + Enter</kbd> for a new line</span>
       </div>
     </>
+  );
+}
+
+function DraftCost({ text, item }: { text: string; item: DirectoryOffering | null }) {
+  if (!text.trim() || !item) return null;
+  const tokens = estimateInputTokens(utf8Length(text.trim()));
+  // One nanodollar is a thousandth of a micro-USDC.
+  const micro = (tokens * item.offering.pricing_nusd.input) / 1_000;
+  return (
+    <span className="draft-cost mono" title="An estimate for this draft alone. Earlier messages and the reply are billed too.">
+      ≈ {number(tokens)} tokens · {estimate(micro)} µUSDC
+    </span>
   );
 }
 
