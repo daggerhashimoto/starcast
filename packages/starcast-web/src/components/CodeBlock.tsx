@@ -1,7 +1,7 @@
 import { memo, useEffect, useState } from "react";
-import { WrapText } from "lucide-react";
 import type { HighlightInput, HighlightResult } from "./highlightWorker.js";
 import { PlainContent } from "./PlainText.js";
+import { Icon } from "./StarcastIcon.js";
 import { CopyButton } from "./ui.js";
 import { createWorkerClient } from "./workerClient.js";
 
@@ -33,7 +33,7 @@ export const CodeBlock = memo(function CodeBlock({ language, value, label, strea
       <div className="code-head">
         <span>{label ?? (language || "Text")}</span>
         <button type="button" className="copy-btn" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(!wrap)}>
-          <WrapText size={14} />Wrap
+          <Icon name="wrap" size={14} />Wrap
         </button>
         <CopyButton value={value} label="code" text />
       </div>

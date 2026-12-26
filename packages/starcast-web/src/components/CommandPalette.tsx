@@ -1,13 +1,10 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
-import {
-  Boxes, ChartNoAxesColumn, Check, Cpu, LockKeyhole, LockKeyholeOpen, type LucideIcon, MessageSquare, Moon, Plug, Plus,
-  ReceiptText, Search, Sun, Terminal, Vault,
-} from "lucide-react";
 import type { DirectoryHook, V2ChatHook } from "../hooks/index.js";
 import { START_PROXY } from "./commands.js";
 import { isTee } from "./fleet.js";
 import { gpuName, gpuSpecs, rate } from "./format.js";
 import { fuzzyScore } from "./fuzzy.js";
+import { Icon, type IconName } from "./StarcastIcon.js";
 import { Encryption, useModal } from "./ui.js";
 
 interface Command {
@@ -16,7 +13,7 @@ interface Command {
   label: string;
   /** Also found by these. */
   keywords?: string;
-  Icon: LucideIcon;
+  icon: IconName;
   detail?: ReactNode;
   isCurrent?: boolean;
   /** The palette stays open if this returns something to say. */
@@ -54,7 +51,7 @@ export function CommandPalette({
       group: "Switch Model",
       label: item.offering.service_id,
       keywords: `${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${isTee(item) ? "tee" : ""}`,
-      Icon: Cpu,
+      icon: "model",
       isCurrent: item.id === chat.selectedOffering?.id,
       detail: (
         <>
@@ -65,24 +62,24 @@ export function CommandPalette({
       ),
       run: () => { chat.selectModel(item.id); navigate("chat"); },
     })),
-    { id: "chat", group: "Navigate", label: "Chat", Icon: MessageSquare, run: () => navigate("chat") },
-    { id: "models", group: "Navigate", label: "Models Observatory", keywords: "gpu sellers prices", Icon: Boxes, run: () => navigate("models") },
-    { id: "points", group: "Navigate", label: "Points Explorer", keywords: "leaderboard epoch", Icon: ChartNoAxesColumn, run: () => navigate("points") },
-    { id: "connect", group: "Navigate", label: "Connect & Sell", keywords: "cursor codex claude sdk gpu earnings", Icon: Plug, run: () => navigate("connect") },
-    { id: "new", group: "Actions", label: "New Chat", Icon: Plus, run: () => { chat.newChat(); navigate("chat"); } },
-    { id: "vault", group: "Actions", label: "Open Vault & Wallet", keywords: "deposit withdraw balance usdc", Icon: Vault, run: openVault },
-    { id: "receipts", group: "Actions", label: "Open Receipts & Settlement", keywords: "channels settle reclaim", Icon: ReceiptText, run: openReceipts },
+    { id: "chat", group: "Navigate", label: "Chat", icon: "stream", run: () => navigate("chat") },
+    { id: "models", group: "Navigate", label: "Models Observatory", keywords: "gpu sellers prices", icon: "model", run: () => navigate("models") },
+    { id: "points", group: "Navigate", label: "Points Explorer", keywords: "leaderboard epoch", icon: "benchmarks", run: () => navigate("points") },
+    { id: "connect", group: "Navigate", label: "Connect & Sell", keywords: "cursor codex claude sdk gpu earnings", icon: "orbit", run: () => navigate("connect") },
+    { id: "new", group: "Actions", label: "New Chat", icon: "compose", run: () => { chat.newChat(); navigate("chat"); } },
+    { id: "vault", group: "Actions", label: "Open Vault & Wallet", keywords: "deposit withdraw balance usdc", icon: "wallet", run: openVault },
+    { id: "receipts", group: "Actions", label: "Open Receipts & Settlement", keywords: "channels settle reclaim", icon: "voucher", run: openReceipts },
     {
-      id: "theme", group: "Actions", label: "Toggle Dark/Light Theme", Icon: light ? Moon : Sun,
+      id: "theme", group: "Actions", label: "Toggle Dark/Light Theme", icon: light ? "night" : "day",
       detail: light ? "Light" : "Dark", run: toggleTheme,
     },
     {
       id: "e2ee", group: "Actions", label: "Toggle Require E2EE", keywords: "encryption private plaintext",
-      Icon: chat.requireE2ee ? LockKeyhole : LockKeyholeOpen, detail: chat.requireE2ee ? "On" : "Off",
+      icon: chat.requireE2ee ? "guard" : "exposed", detail: chat.requireE2ee ? "On" : "Off",
       run: () => chat.setRequireE2ee(!chat.requireE2ee),
     },
     {
-      id: "proxy", group: "Actions", label: "Copy Local E2EE Proxy Command", keywords: "cli terminal agent", Icon: Terminal,
+      id: "proxy", group: "Actions", label: "Copy Local E2EE Proxy Command", keywords: "cli terminal agent", icon: "commands",
       run: () => navigator.clipboard.writeText(START_PROXY).then(
         () => "Proxy command copied. Build the CLI first, as shown in Connect & Sell.",
         () => "Clipboard access is blocked. You can find the command in Connect & Sell.",
@@ -129,7 +126,7 @@ export function CommandPalette({
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="palette-body">
         <label className="palette-search">
-          <Search size={18} />
+          <Icon name="search" size={18} />
           <input type="text" role="combobox" aria-label="Search commands" aria-expanded aria-controls={listId}
             aria-activedescendant={current && optionId(current)} autoComplete="off" spellCheck={false} autoFocus
             placeholder="Switch model, go somewhere, do something" value={query} onKeyDown={onKeyDown}
@@ -144,9 +141,9 @@ export function CommandPalette({
                 <div role="option" key={command.id} id={optionId(command)} aria-selected={command === current}
                   className="palette-option" onClick={() => void run(command)}
                   onPointerMove={() => setActive(flat.indexOf(command))}>
-                  <command.Icon size={16} />
+                  <Icon name={command.icon} size={17} />
                   <span className="palette-label">{command.label}</span>
-                  {command.isCurrent && <Check size={15} className="positive" aria-label="In use" />}
+                  {command.isCurrent && <Icon name="check" size={14} className="positive" label="In use" />}
                   {command.detail && <span className="palette-detail">{command.detail}</span>}
                 </div>
               ))}

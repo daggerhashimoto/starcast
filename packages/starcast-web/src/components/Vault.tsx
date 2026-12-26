@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { ArrowDownToLine, ArrowUpFromLine, Check, Eye, EyeOff, KeyRound, LogOut, Trash2 } from "lucide-react";
 import type { V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
 import { amount, percent, plural, shorten } from "./format.js";
 import { Faucet, needsSetup, Quickstart } from "./Quickstart.js";
+import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Drawer, Notice, Refresh, Spinner } from "./ui.js";
 
 interface VaultProps {
@@ -45,9 +45,9 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
         <>
           <section className="drawer-section">
             <div className="between">
-              <h3>{wallet.mode === "demo" ? "Demo wallet" : "Freighter"}</h3>
+              <h3 className="inline"><Icon name="wallet" size={18} />{wallet.mode === "demo" ? "Demo wallet" : "Freighter"}</h3>
               <button type="button" className="text-link" onClick={wallet.disconnect} disabled={busy}>
-                <LogOut size={14} />Disconnect
+                <Icon name="close" size={12} />Disconnect
               </button>
             </div>
             <CopyValue value={wallet.address} label="Stellar address" full />
@@ -63,7 +63,7 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
           </section>
           <section className="drawer-section" aria-label="Vault">
             <div className="between">
-              <h3>Balances</h3>
+              <h3 className="inline"><Icon name="ledger" size={18} />Balances</h3>
               <Refresh loading={vault.loading} refresh={vault.refresh} />
             </div>
             {vault.availableUsdc !== null && <Allocation available={vault.availableUsdc} reserved={vault.lockedUsdc ?? 0} />}
@@ -81,7 +81,7 @@ export function Vault({ wallet, vault, chat, onClose, openReceipts }: VaultProps
               <>
                 <p>Authorize this session key and the channels contract to use your deposit for replies.</p>
                 <button className="btn primary" disabled={busy} onClick={() => void vault.approveModule()}>
-                  {vault.pending === "approve" ? <Spinner /> : <KeyRound size={15} />} Approve Session
+                  {vault.pending === "approve" ? <Spinner /> : <Icon name="signature" size={17} />} Approve Session
                 </button>
               </>
             )}
@@ -111,7 +111,7 @@ function Transfer({ vault, busy }: { vault: VaultHook; busy: boolean }) {
   }
   return (
     <section className="drawer-section">
-      <h3>Move USDC</h3>
+      <h3 className="inline"><Icon name="credits" size={18} />Move USDC</h3>
       <p>Deposit from your wallet to pay for replies. You can withdraw the available balance at any time.</p>
       <label className="input-shell">
         <input aria-label="USDC" inputMode="decimal" value={value} disabled={busy} placeholder="0.00" autoComplete="off"
@@ -126,13 +126,13 @@ function Transfer({ vault, busy }: { vault: VaultHook; busy: boolean }) {
       </div>
       <div className="button-pair">
         <button type="button" className="btn primary" disabled={disabled} onClick={() => void transfer("deposit")}>
-          {vault.pending === "deposit" ? <Spinner /> : <ArrowDownToLine size={15} />}Deposit
+          {vault.pending === "deposit" ? <Spinner /> : <Icon name="credits" size={17} />}Deposit
         </button>
         <button type="button" className="btn secondary" disabled={disabled} onClick={() => void transfer("withdraw")}>
-          {vault.pending === "withdraw" ? <Spinner /> : <ArrowUpFromLine size={15} />}Withdraw
+          {vault.pending === "withdraw" ? <Spinner /> : <Icon name="refund" size={16} />}Withdraw
         </button>
       </div>
-      {confirmation && <p className="positive inline" role="status"><Check size={14} />{confirmation}</p>}
+      {confirmation && <p className="positive inline" role="status"><Icon name="check" size={13} />{confirmation}</p>}
     </section>
   );
 }
@@ -160,16 +160,16 @@ function DemoControls({ wallet, busy }: { wallet: WalletHook; busy: boolean }) {
   }
   return (
     <section className="drawer-section">
-      <h3>Demo wallet keys</h3>
+      <h3 className="inline"><Icon name="signature" size={18} />Demo wallet keys</h3>
       <p>Anyone with the secret key can use this account. Keep it private and back it up somewhere safe.</p>
       {secret && <code className="secret" translate="no">{secret}</code>}
       {!confirm ? (
         <>
           <button className="btn secondary" disabled={busy || working} onClick={() => secret ? setSecret(null) : void reveal()}>
-            {secret ? <><EyeOff size={15} />Hide secret key</> : <><Eye size={15} />Export Secret Key</>}
+            {secret ? <><Icon name="guard" size={16} />Hide secret key</> : <><Icon name="exposed" size={16} />Export Secret Key</>}
           </button>
           <button className="text-link danger" disabled={busy || working} onClick={() => { setSecret(null); setConfirm(true); }}>
-            <Trash2 size={14} />Delete Demo Wallet
+            <Icon name="remove" size={14} />Delete Demo Wallet
           </button>
         </>
       ) : (

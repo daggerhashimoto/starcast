@@ -1,22 +1,16 @@
 import { type CSSProperties, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, CircleAlert, Copy, LoaderCircle, LockKeyhole, LockKeyholeOpen, RefreshCw, X } from "lucide-react";
 import { percent, shorten } from "./format.js";
+import { Icon, Star } from "./StarcastIcon.js";
 
 /** Ends a headline. */
 export const Kite = () => <span className="kite" aria-hidden="true" />;
 
-export function Mark({ size = 30 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 40 40" fill="currentColor" aria-hidden="true">
-      <path d="M20 0 24.7 15.3 40 20 24.7 24.7 20 40 15.3 24.7 0 20 15.3 15.3Z" />
-      <path d="m6.2 6.2 9.4 5.2-.9 3.3-3.3.9ZM33.8 6.2l-5.2 9.4-3.3-.9-.9-3.3Zm0 27.6-9.4-5.2.9-3.3 3.3-.9ZM6.2 33.8l5.2-9.4 3.3.9.9 3.3Z" />
-    </svg>
-  );
-}
+/** For a wait that has a place of its own. Small ones next to words get a `Spinner`. */
+export const Wake = ({ size = 22 }: { size?: number }) => <Star size={size} className="wake" />;
 
 export function Spinner() {
-  return <LoaderCircle className="spin" size={16} aria-hidden="true" />;
+  return <Icon name="loading" className="spin" size={16} />;
 }
 
 export function CopyButton({ value, label, text = false }: { value: string; label: string; text?: boolean }) {
@@ -35,12 +29,11 @@ export function CopyButton({ value, label, text = false }: { value: string; labe
       setState("Copy failed");
     }
   }
-  const Icon = state === "Copied" ? Check : Copy;
   return (
     <>
       <button type="button" className={`copy-btn ${state === "Copied" ? "positive" : ""}`} onClick={copy}
         aria-label={`Copy ${label}`} title={state === "Copied" ? state : `Copy ${label}`}>
-        <Icon size={14} />
+        <Icon name={state === "Copied" ? "check" : "copy"} size={14} />
         <span aria-live="polite" className={text ? "" : "sr-only"}>{state}</span>
       </button>
       {state === "Copy failed" && createPortal(
@@ -85,9 +78,9 @@ export function CopyValue({ value, label, full = false }: { value: string; label
 
 export function Encryption({ active }: { active: boolean }) {
   return active ? (
-    <span className="badge secure" title="End-to-end encrypted"><LockKeyhole size={12} />E2EE</span>
+    <span className="badge secure" title="End-to-end encrypted"><Icon name="guard" size={12} />E2EE</span>
   ) : (
-    <span className="badge warning"><LockKeyholeOpen size={12} />Plaintext</span>
+    <span className="badge warning"><Icon name="exposed" size={12} />Plaintext</span>
   );
 }
 
@@ -105,7 +98,7 @@ export function Refresh({ loading, refresh, label = "Refresh" }: {
 }) {
   return (
     <button type="button" className="btn secondary compact" disabled={loading} onClick={() => void refresh()}>
-      <RefreshCw size={14} className={loading ? "spin" : ""} />{label}
+      <Icon name="refresh" size={14} className={loading ? "spin" : ""} />{label}
     </button>
   );
 }
@@ -113,9 +106,15 @@ export function Refresh({ loading, refresh, label = "Refresh" }: {
 export function Notice({ children, tone = "error" }: { children: ReactNode; tone?: "error" | "info" | "warning" }) {
   return (
     <div role={tone === "error" ? "alert" : "status"} className={`notice ${tone}`}>
-      <CircleAlert size={16} /><div>{children}</div>
+      <Icon name="attention" size={16} /><div>{children}</div>
     </div>
   );
+}
+
+/** Money with quiet leading zeros, so 0.0000126 reads as 126 of something very small. */
+export function Money({ value }: { value: string }) {
+  const zeros = /^0\.0+/.exec(value)?.[0] ?? "";
+  return <>{zeros && <span className="zeros">{zeros}</span>}{value.slice(zeros.length)}</>;
 }
 
 /** `share` is 0 to 1. The number stands next to it in words, so this is only for the eye. */
@@ -145,7 +144,7 @@ export function Gauge({ value, label, size = 104 }: { value: number | null | und
       <circle className="track" {...circle} strokeDasharray="75 100" />
       <circle className="value" {...circle} strokeDasharray="75 100" strokeDashoffset={75 * (1 - share)}
         opacity={value == null ? 0 : 1} />
-      <text y="9" fontSize="27">{value == null ? "—" : Math.round(value * 100)}</text>
+      <text y="8.5" fontSize="25">{value == null ? "—" : Math.round(value * 100)}</text>
     </svg>
   );
 }
@@ -174,7 +173,7 @@ export function Drawer({ title, onClose, children, side = "right" }: {
       <div className="drawer-body">
         <header className="drawer-head">
           <h2 id={titleId}>{title}</h2>
-          <button type="button" className="icon-btn" aria-label="Close drawer" onClick={onClose}><X size={19} /></button>
+          <button type="button" className="icon-btn" aria-label="Close drawer" onClick={onClose}><Icon name="close" size={16} /></button>
         </header>
         <div className="drawer-scroll">{children}</div>
       </div>

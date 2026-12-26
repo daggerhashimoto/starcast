@@ -235,8 +235,8 @@ describe("the chat cockpit", () => {
       await document.fonts.ready;
       return [...new Set([...document.fonts].filter(font => font.status === "loaded").map(font => font.family.replaceAll('"', "")))];
     });
-    assert.deepEqual(loaded.sort(), ["Instrument Sans Variable", "Instrument Serif", "JetBrains Mono Variable"]);
-    assert.ok(fonts.length >= 3 && fonts.every(url => url.startsWith(`${origin}/assets/`) && url.endsWith(".woff2")), String(fonts));
+    assert.deepEqual(loaded.sort(), ["Inter", "Plex"]);
+    assert.ok(fonts.length >= 2 && fonts.every(url => url.startsWith(`${origin}/starcast/`) && url.endsWith(".woff2")), String(fonts));
   });
 });
 

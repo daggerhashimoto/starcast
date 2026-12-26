@@ -1,8 +1,9 @@
-import { ArrowUpRight, Check, CircleAlert } from "lucide-react";
 import type { DirectoryOffering, OfferingTelemetry } from "../hooks/index.js";
 import { isTee, scoreOf } from "./fleet.js";
 import { dateTime, gpuName, gpuSpecs, number, percent, rate } from "./format.js";
+import { ModelOptic } from "./ModelOptic.js";
 import { Capabilities } from "./ModelPicker.js";
+import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Drawer, Encryption, Gauge } from "./ui.js";
 
 const protocols = { "openai-chat": "OpenAI Chat", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic Messages" };
@@ -17,6 +18,7 @@ export function NodeDrawer({ item, probe, onClose, startChat }: {
   return (
     <Drawer title="Inspect node" onClose={onClose}>
       <section className="drawer-section node-summary">
+        <ModelOptic />
         <div className="node-head">
           <Gauge value={scoreOf(item, probe)} label="Secret Shopper score" size={92} />
           <div>
@@ -26,12 +28,12 @@ export function NodeDrawer({ item, probe, onClose, startChat }: {
           </div>
         </div>
         <button type="button" className="btn primary" disabled={!item.isReachable} onClick={() => startChat(item.id)}>
-          Chat on this GPU <ArrowUpRight size={15} />
+          Chat on this GPU <Icon name="send" size={16} />
         </button>
       </section>
       <section className="drawer-section">
         <h3>Identity</h3>
-        <div className="attest"><Check size={15} /><p><strong>Ed25519 signature verified</strong>
+        <div className="attest"><Icon name="signature" size={19} /><p><strong>Ed25519 signature verified</strong>
           Your browser checked it against this seller’s key.</p></div>
         <dl className="data-list">
           <div><dt>Seller</dt><dd><CopyValue value={item.sellerAddress} label="seller address" /></dd></div>
@@ -42,11 +44,11 @@ export function NodeDrawer({ item, probe, onClose, startChat }: {
           </dd></div>
           <div><dt>Attestation</dt><dd>{isTee(item) && offering.tee_attestation_url ?
             <a className="text-link" href={offering.tee_attestation_url} target="_blank" rel="noreferrer noopener">
-              Open report <ArrowUpRight size={13} /></a> : "None published"}</dd></div>
+              Open report <Icon name="launch" size={13} /></a> : "None published"}</dd></div>
           <div><dt>Signed</dt><dd>{dateTime(manifest.issued_at_unix)}</dd></div>
         </dl>
         {isTee(item) && <p>Starcast links to the attestation but doesn’t check it for you.</p>}
-        {claimsTee && <p className="inline warning"><CircleAlert size={14} />The seller names TEE hardware but has published no attestation.</p>}
+        {claimsTee && <p className="inline warning"><Icon name="attention" size={15} />The seller names TEE hardware but has published no attestation.</p>}
       </section>
       <section className="drawer-section">
         <h3>Secret Shopper</h3>

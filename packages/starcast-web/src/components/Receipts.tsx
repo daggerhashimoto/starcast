@@ -1,8 +1,9 @@
 import { useRef, useState } from "react";
-import { Check, ChevronRight, LockKeyhole, LockKeyholeOpen, ReceiptText } from "lucide-react";
 import type { ChatMessage, ReclaimResult, SettleResult, TurnReceipt, V2ChatHook, VaultHook, WalletHook } from "../hooks/index.js";
 import { amount, number, percent, plural, shorten } from "./format.js";
-import { CopyValue, Drawer, Encryption, Notice, Spinner } from "./ui.js";
+import { Icon } from "./StarcastIcon.js";
+import { TokenRibbon } from "./TokenRibbon.js";
+import { CopyValue, Drawer, Encryption, Money, Notice, Spinner } from "./ui.js";
 
 export function billedMessages(messages: ChatMessage[]) {
   return messages.filter((message): message is ChatMessage & { receipt: TurnReceipt } =>
@@ -34,7 +35,7 @@ function CipherProof({ encrypted }: { encrypted: boolean }) {
   return (
     <div className={encrypted ? "cipher" : "cipher open"}>
       <div className="cipher-path" aria-hidden="true">
-        <span>Browser</span><i />{encrypted ? <LockKeyhole size={17} /> : <LockKeyholeOpen size={17} />}<i /><span>Seller</span>
+        <span>Browser</span><i /><Icon name={encrypted ? "guard" : "exposed"} size={24} /><i /><span>Seller</span>
       </div>
       {encrypted ? (
         <p><strong>X25519 ECDH · AES-256-GCM</strong>Sealed in this browser and opened by the seller. The directory only passed on ciphertext.</p>
@@ -46,9 +47,9 @@ function CipherProof({ encrypted }: { encrypted: boolean }) {
 function ReceiptDetail({ receipt, encrypted }: { receipt: TurnReceipt; encrypted: boolean }) {
   const { usage } = receipt;
   return (
-    <section className="drawer-section">
+    <section className="drawer-section receipt-detail">
       <div className="between">
-        <p className="receipt-amount">{amount(receipt.turnCostUsdc)} <span>USDC</span></p>
+        <p className="receipt-amount"><Money value={amount(receipt.turnCostUsdc)} /> <span>USDC</span></p>
         <Encryption active={encrypted} />
       </div>
       <TokenMix usage={usage} />
@@ -84,7 +85,7 @@ function Lifecycle({ stage }: { stage: Stage }) {
     <ol className="lifecycle" aria-label="Channel lifecycle">
       {lifecycle.map(([name, detail], i) => (
         <li key={name} className={i < current ? "done" : i === current ? "current" : ""} aria-current={i === current ? "step" : undefined}>
-          <span className="node" aria-hidden="true">{i < current && <Check size={11} strokeWidth={3} />}</span>
+          <span className="node" aria-hidden="true">{i < current && <Icon name="check" size={11} />}</span>
           <strong>{i === 2 && stage === "waiting" ? "Close requested" : name}</strong>
           <p>{detail}</p>
         </li>
@@ -148,13 +149,13 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
           <ReceiptDetail receipt={selected.receipt} encrypted={selected.encrypted} />
         ) : (
           <section className="drawer-section">
-            <h3 className="inline"><ReceiptText size={17} />No receipts yet</h3>
+            <h3 className="inline"><Icon name="voucher" size={20} />No receipts yet</h3>
             <p>Each paid reply includes a signed receipt with its token counts, cost and channel ID.</p>
           </section>
         )}
       </div>
       <section className="drawer-section">
-        <h3>Channel settlement</h3>
+        <h3 className="inline"><Icon name="channel" size={18} />Channel settlement</h3>
         {wallet.active ? (
           <>
             <dl className="data-list">
@@ -183,7 +184,7 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
                       </div>
                       {result.status === "settled" && (
                         <>
-                          <p className="positive inline"><Check size={14} />Settled · {spent(result.spentStroops)} USDC</p>
+                          <p className="positive inline"><Icon name="check" size={13} />Settled · {spent(result.spentStroops)} USDC</p>
                           {result.txHash && <p>Transaction <CopyValue value={result.txHash} label="transaction hash" /></p>}
                         </>
                       )}
@@ -218,7 +219,7 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
       </section>
       {receipts.length > 0 && (
         <section className="drawer-section">
-          <h3>Thread receipts</h3>
+          <h3 className="inline"><Icon name="ledger" size={18} />Thread receipts</h3>
           <ol className="receipt-list">
             {receipts.map(({ id, receipt, model }, index) => (
               <li key={id}>
@@ -228,8 +229,8 @@ export function Receipts({ open, receiptId, inspect, onClose, openVault, wallet,
                   detail.current?.scrollIntoView({ block: "start" });
                 }}>
                   <span><strong>#{index + 1} · {model}</strong><small className="mono">{shorten(receipt.receiptHash)}</small></span>
-                  <span>{amount(receipt.turnCostUsdc)} USDC</span>
-                  <ChevronRight size={15} />
+                  <span className="mono"><Money value={amount(receipt.turnCostUsdc)} /> USDC</span>
+                  <TokenRibbon done />
                 </button>
               </li>
             ))}

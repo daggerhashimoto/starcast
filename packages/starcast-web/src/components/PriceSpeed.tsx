@@ -2,6 +2,7 @@ import type { CSSProperties } from "react";
 import type { DirectoryOffering } from "../hooks/index.js";
 import { axisTicks } from "./fleet.js";
 import { gpuName, number, rate } from "./format.js";
+import { STAR } from "./StarcastIcon.js";
 
 /** Every measured listing by what its output costs and how fast it comes. The matrix has the same numbers as a table. */
 export function PriceSpeed({ offerings, inspect }: { offerings: DirectoryOffering[]; inspect: (id: string) => void }) {
@@ -29,8 +30,7 @@ export function PriceSpeed({ offerings, inspect }: { offerings: DirectoryOfferin
               <button type="button" key={item.id} className="plot-mark" data-side={x > 0.6 ? "left" : "right"}
                 style={{ left: `${x * 100}%`, bottom: `${(speed / top) * 100}%` } as CSSProperties} onClick={() => inspect(item.id)}
                 aria-label={`${gpuName(item)}, ${item.offering.service_id}: ${number(speed)} tok/s at ${rate(price)} per 1M output tokens`}>
-                <svg width="18" height="18" viewBox="0 0 40 40" aria-hidden="true">
-                  <path d="M20 0 24.7 15.3 40 20 24.7 24.7 20 40 15.3 24.7 0 20 15.3 15.3Z" /></svg>
+                <svg width="19" height="19" viewBox="0 0 40 40" aria-hidden="true"><path d={STAR} /></svg>
                 <span className="plot-label"><strong>{gpuName(item)}</strong>
                   <span>{number(speed)} tok/s, {rate(price)}</span></span>
               </button>
