@@ -9,6 +9,7 @@
  *   POST /v1/route/:sellerId/infer   buyer requests, passed on through the seller's tunnel
  *   POST /v1/route/:sellerId/voucher
  *   POST /v1/route/:sellerId/close
+ *   POST /v1/testnet/faucet          demo USDC for new visitors, if the operator turned it on
  */
 
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
@@ -41,10 +42,12 @@ import {
   sendJson,
   streamText,
 } from "@starcast/protocol";
+import { CorsPolicy } from "./cors.js";
 import { type OfferingTelemetry, type QualityPolicy, QualityTracker } from "./quality.js";
 import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
 import { SecretShopper, SellerBudgetError, ShopperError, type ShopperOptions } from "./shopper.js";
 import { StateFile } from "./state_file.js";
+import { FaucetError, TestnetFaucet, type TestnetFaucetOptions, clientIp } from "./testnet_faucet.js";
 import {
   TunnelBroker,
   type TunnelBrokerOptions,
@@ -72,6 +75,10 @@ export interface DirectoryOptions {
   reclaimTickMs?: number;
   /** Keeps what the probes found, and the shopper's open channels, across restarts. */
   stateFile?: string;
+  /** Web apps that may call this server from a browser, such as `https://app.example.com`. */
+  corsOrigins?: readonly string[];
+  /** Gives demo USDC to new visitors. Only for `stellar-testnet`. */
+  testnetFaucet?: TestnetFaucetOptions;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -86,6 +93,7 @@ export interface QualityTelemetryResponse {
 
 /** Room for `MAX_OFFERINGS` offerings of usual size. */
 const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_FAUCET_BODY_BYTES = 1_024;
 const STATE_VERSION = 1;
 const MAX_CONCURRENT_PROBES = 4;
 const DEFAULT_LIMIT = 100;
@@ -113,6 +121,7 @@ class HttpError extends Error {
     readonly code: string,
     message: string,
     readonly details: Record<string, unknown> = {},
+    readonly retryAfterSec?: number,
   ) {
     super(message);
   }
@@ -123,6 +132,8 @@ export class DirectoryServer {
   readonly #registry: Registry;
   readonly #broker: TunnelBroker;
   readonly #shopper: SecretShopper | null;
+  readonly #cors: CorsPolicy;
+  readonly #faucet: TestnetFaucet | null;
   readonly #http: Server;
   readonly #now: () => number;
   readonly #log: (message: string) => void;
@@ -137,6 +148,13 @@ export class DirectoryServer {
   constructor(private readonly options: DirectoryOptions) {
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
+    if (options.testnetFaucet && options.chain !== "stellar-testnet") {
+      throw new Error(`A Testnet faucet cannot run on ${options.chain}`);
+    }
+    this.#faucet = options.testnetFaucet
+      ? new TestnetFaucet(options.testnetFaucet, this.#now, this.#log)
+      : null;
+    this.#cors = new CorsPolicy(options.corsOrigins);
     this.#shopper = options.shopper
       ? new SecretShopper(
           { now: this.#now, ...options.shopper },
@@ -353,6 +371,7 @@ export class DirectoryServer {
 
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
+      if (this.#cors.handle(request, response)) return;
       await this.#dispatch(request, response);
     } catch (err) {
       const error = toHttpError(err);
@@ -362,6 +381,7 @@ export class DirectoryServer {
         response.destroy();
         return;
       }
+      if (error.retryAfterSec !== undefined) response.setHeader("retry-after", error.retryAfterSec);
       const body: ErrorBody = {
         error: {
           code: error.code,
@@ -392,6 +412,10 @@ export class DirectoryServer {
     } else if (path === "/v1/health") {
       requireMethod(request, "GET");
       sendJson(response, 200, this.#health());
+    } else if (path === "/v1/testnet/faucet" && this.#faucet) {
+      requireMethod(request, "POST");
+      const body = parseJsonBody(await readTextBody(request, MAX_FAUCET_BODY_BYTES));
+      sendJson(response, 200, await this.#faucet.drip(body, clientIp(request)));
     } else {
       throw new HttpError(404, "not_found", "No such route");
     }
@@ -443,6 +467,7 @@ export class DirectoryServer {
       protocol_version: 2,
       settlement_chain: this.options.chain,
       probing: this.#shopper !== null,
+      testnet_faucet: this.#faucet !== null,
       sellers: sellers.length,
       sellers_online: sellers.filter((seller) => this.#isOnline(seller)).length,
       tunnels: this.#broker.onlineCount,
@@ -484,6 +509,9 @@ export class DirectoryServer {
 
 function toHttpError(err: unknown): HttpError {
   if (err instanceof HttpError) return err;
+  if (err instanceof FaucetError) {
+    return new HttpError(err.status, err.code, err.message, err.details, err.retryAfterSec);
+  }
   if (err instanceof TunnelError) return new HttpError(TUNNEL_STATUS[err.code], err.code, err.message);
   if (err instanceof ManifestError) return new HttpError(400, `manifest_${err.reason}`, err.message);
   if (err instanceof BodyTooLargeError) return new HttpError(413, "body_too_large", err.message);

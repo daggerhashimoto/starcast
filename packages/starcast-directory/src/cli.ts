@@ -16,8 +16,10 @@ import {
   readRecord,
   readString,
 } from "@starcast/protocol";
+import { readCorsOrigins } from "./cors.js";
 import { DirectoryServer } from "./server.js";
 import type { ReferenceProbe, ShopperOptions } from "./shopper.js";
+import { TESTNET_HORIZON_URL, readFaucetOptions } from "./testnet_faucet.js";
 
 const USAGE = `Usage: starcast-directory [options]
 
@@ -28,6 +30,9 @@ const USAGE = `Usage: starcast-directory [options]
   --allow-unprobed              List sellers without testing them first
   --allow-local-endpoints       Accept direct sellers on local hosts (development only)
   --state-file <path>           Keeps test results and open test channels across restarts
+  --cors-origins <origins>      Web apps that may call this server from a browser, such as
+                                https://app.example.com. Separated by commas, or repeated. Can also be
+                                set as STARCAST_CORS_ORIGINS
 
 Probing needs funded buyer accounts and the contracts to pay through:
   STARCAST_SHOPPER_SECRETS      Stellar secret keys (S...), separated by commas. Each account needs a
@@ -42,6 +47,22 @@ Probing needs funded buyer accounts and the contracts to pay through:
   --max-daily-stroops-per-seller <n>
                                 Most to pay to one seller in a day and lock with it (20000000 = 2 USDC)
   --max-daily-stroops <n>       The same for all sellers together (200000000 = 20 USDC)
+
+A faucet can give demo USDC to new visitors, on Testnet only. It pays each account once a day, and each
+IP three times. A proxy on this machine has to overwrite the CF-Connecting-IP and X-Forwarded-For that
+visitors send, or they can pretend to be somebody else:
+  --testnet-faucet-secret-file <path>
+                                File with the secret key (S...) of the account that pays, which only you
+                                can read. Turns the faucet on. Can also be set as
+                                STARCAST_TESTNET_FAUCET_SECRET_FILE
+  --testnet-faucet-usdc-issuer <G...>
+                                Issuer of the USDC (Circle's on Testnet)
+  --testnet-faucet-horizon-url <url>
+                                Horizon (${TESTNET_HORIZON_URL})
+  --testnet-faucet-drip-usdc <amount>
+                                USDC for each visitor (0.25), at most 1
+  --testnet-faucet-daily-cap-usdc <amount>
+                                Most to give away in one UTC day (15)
 `;
 
 function readReferences(path: string): Record<string, ReferenceProbe[]> {
@@ -80,6 +101,12 @@ async function main(): Promise<void> {
       "max-daily-stroops-per-seller": { type: "string" },
       "max-daily-stroops": { type: "string" },
       references: { type: "string" },
+      "cors-origins": { type: "string", multiple: true, default: [] },
+      "testnet-faucet-secret-file": { type: "string" },
+      "testnet-faucet-usdc-issuer": { type: "string" },
+      "testnet-faucet-horizon-url": { type: "string" },
+      "testnet-faucet-drip-usdc": { type: "string" },
+      "testnet-faucet-daily-cap-usdc": { type: "string" },
       help: { type: "boolean", default: false },
     },
   });
@@ -124,14 +151,17 @@ async function main(): Promise<void> {
   }
 
   const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  const testnetFaucet = readFaucetOptions(values, process.env);
   const directory = new DirectoryServer({
     chain,
+    corsOrigins: readCorsOrigins(values["cors-origins"], process.env.STARCAST_CORS_ORIGINS),
     allowUnprobed: values["allow-unprobed"],
     allowLocalEndpoints: values["allow-local-endpoints"],
     log,
     ...(values["public-url"] ? { publicUrl: values["public-url"] } : {}),
     ...(shopper ? { shopper } : {}),
     ...(values["state-file"] ? { stateFile: values["state-file"] } : {}),
+    ...(testnetFaucet ? { testnetFaucet } : {}),
   });
   const port = Number(values.port);
   if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("--port must be 0 to 65535");

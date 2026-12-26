@@ -10,6 +10,7 @@
 
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { CorsPolicy } from "./cors.js";
 import type { SyncStatus } from "./engine.js";
 import { epochById } from "./epochs.js";
 import { ValidationError, readAddress, readInteger } from "./json.js";
@@ -54,6 +55,8 @@ export interface PointsServerOptions {
   maxStaleSec?: number;
   /** How the engine that fills the store is doing. */
   status?: () => Readonly<SyncStatus>;
+  /** Web apps that may call this server from a browser, such as `https://app.example.com`. */
+  corsOrigins?: readonly string[];
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -62,6 +65,7 @@ export class PointsServer {
   readonly #http: Server;
   readonly #now: () => number;
   readonly #startedAtUnix: number;
+  readonly #cors: CorsPolicy;
 
   constructor(
     private readonly store: PointsStore,
@@ -69,6 +73,7 @@ export class PointsServer {
   ) {
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
     this.#startedAtUnix = this.#now();
+    this.#cors = new CorsPolicy(options.corsOrigins);
     this.#http = createServer({ maxHeaderSize: 8_192, requestTimeout: 10_000, headersTimeout: 10_000 });
     this.#http.keepAliveTimeout = 5_000;
     this.#http.setTimeout(30_000);
@@ -103,6 +108,7 @@ export class PointsServer {
 
   #handle(request: IncomingMessage, response: ServerResponse): void {
     response.on("error", () => response.destroy());
+    if (this.#cors.handle(request, response)) return;
     try {
       sendJson(response, 200, this.#route(request));
     } catch (err) {

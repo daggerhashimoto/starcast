@@ -1,4 +1,5 @@
 export * from "./audit.js";
+export * from "./cors.js";
 export * from "./engine.js";
 export * from "./epochs.js";
 export * from "./indexer.js";
