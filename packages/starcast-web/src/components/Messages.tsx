@@ -59,7 +59,9 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const { text, reasoning, status, omittedMessages } = message;
   const streaming = status === "streaming";
   const thinking = streaming && !text && reasoning;
-  const plain = <div className="plain-text" dir="auto">{text}</div>;
+  // Long punctuation runs can take seconds to line-break even as plain text. Adjacent text
+  // nodes bound that work without inserting characters, changing wrapping or splitting surrogates.
+  const plain = <div className="plain-text" dir="auto">{text.length > 4_096 ? text.match(/.{1,512}/gsu) : text}</div>;
   return (
     <>
       <div className="answer-head">
@@ -81,7 +83,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
       {text && (needsPlainText(text) ? plain : (
         <ErrorBoundary key={message.id} fallback={plain}>
           <Suspense fallback={plain}>
-            <RichText text={text} />
+            <RichText text={text} fallback={plain} />
           </Suspense>
         </ErrorBoundary>
       ))}
