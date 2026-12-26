@@ -322,13 +322,6 @@ function Conversation({
     anchored.current = null;
     if (tail.current) tail.current.style.height = "0px";
   });
-  const firstCompletedFree = turns.findIndex((t) => Boolean(t.free && t.receipt));
-  const askKeepChats =
-    firstCompletedFree >= 0 &&
-    chat.storage.ready &&
-    !chat.storage.unavailable &&
-    !chat.storage.remember &&
-    !chat.storage.historyAsked;
   return (
     <div className="sc-log-frame">
       <div
@@ -386,7 +379,6 @@ function Conversation({
             // A provider answers no one who owes it, so another tab has paid for this reply.
             const settledElsewhere = trusted && !!turn.open && !unpaid;
             const selected = nav.panel === "receipt" && nav.receiptStream === turn.streamId;
-            const showKeepChats = askKeepChats && i === firstCompletedFree;
             return (
               <article
                 key={turn.streamId}
@@ -481,34 +473,6 @@ function Conversation({
                         </div>
                       )}
                     </div>
-                    {showKeepChats && (
-                      <div
-                        className="sc-keep-chats"
-                        role="region"
-                        aria-label="Keep chats on this device"
-                      >
-                        <Icon name="guard" size={16} />
-                        <p>Keep chats on this device? Anyone using this browser can read them.</p>
-                        <div className="sc-row">
-                          <button
-                            type="button"
-                            className="sc-button sc-keep-yes"
-                            disabled={chat.storage.saving}
-                            onClick={() => void chat.storage.setHistory(true)}
-                          >
-                            Keep
-                          </button>
-                          <button
-                            type="button"
-                            className="sc-text-action"
-                            disabled={chat.storage.saving}
-                            onClick={() => void chat.storage.setHistory(false)}
-                          >
-                            Don’t keep
-                          </button>
-                        </div>
-                      </div>
-                    )}
                     {ended && turn.open && (
                       <p className="sc-final-cost">
                         <strong>{ENDED[ended]}</strong> It can take up to 30 seconds. You still pay

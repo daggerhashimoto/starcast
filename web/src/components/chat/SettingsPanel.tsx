@@ -386,12 +386,12 @@ export function HistoryPreference({ chat }: { chat: ChatController }) {
   return (
     <section className="sc-stack">
       <div className="sc-split">
-        <strong>Save history on this device</strong>
+        <strong>Save chat history in this browser</strong>
         <button
           role="switch"
           className="sc-switch"
           aria-checked={remember}
-          aria-label="Save history on this device"
+          aria-label="Save chat history in this browser"
           disabled={saving || confirm}
           onClick={() => (remember ? setConfirm(true) : void setHistory(true))}
         >
@@ -399,13 +399,13 @@ export function HistoryPreference({ chat }: { chat: ChatController }) {
         </button>
       </div>
       <p className="sc-small">
-        Keep drafts and settled conversations between visits in this browser. Anyone using this
-        browser profile can read them. Your vouchers aren’t included.
+        Keep drafts and settled conversations between visits in this browser. Your vouchers aren’t
+        included.
       </p>
       {confirm && (
         <div className="sc-stack">
           <p>
-            Erase saved history from this device? Chats already open in browser tabs stay there.
+            Erase saved chat history from this browser? Chats already open in browser tabs stay there.
           </p>
           <div className="sc-actions">
             <button className="sc-text-action" onClick={() => setConfirm(false)}>

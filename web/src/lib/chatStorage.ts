@@ -489,8 +489,8 @@ async function load(db: IDBDatabase, owner: string, onHistoryChange: (remember: 
   const storedRemember = await request<boolean | undefined>(
     db.transaction("settings").objectStore("settings").get("remember"),
   );
-  let remember = storedRemember === true;
-  const historyAsked = storedRemember !== undefined;
+  // On unless turned off here: a browser that never chose has no stored setting.
+  let remember = storedRemember !== false;
 
   const toJson = (value: unknown) =>
     JSON.stringify(value, (_, v) => (typeof v === "bigint" ? { $integer: String(v) } : v));
@@ -615,7 +615,7 @@ async function load(db: IDBDatabase, owner: string, onHistoryChange: (remember: 
     if (revision !== version || !remember) return;
     const tx = db.transaction(["settings", "history"], "readwrite");
     if (
-      !(await request(tx.objectStore("settings").get("remember"))) ||
+      (await request(tx.objectStore("settings").get("remember"))) === false ||
       !remember ||
       revision !== version
     )
@@ -845,7 +845,6 @@ async function load(db: IDBDatabase, owner: string, onHistoryChange: (remember: 
     releaseDebt,
     reclaim,
     remember,
-    historyAsked,
     close() {
       ++version;
       notifications?.close();

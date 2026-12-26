@@ -27,7 +27,7 @@ export function Home({
   const editor = useDraftActions(chat);
   const files = useFileAttachments(chat, !!departure);
   const open = chat.chats.filter(hasOpenChannel);
-  const savedChats = chat.storage.remember
+  const savedChats = chat.storage.remember && !chat.storage.unavailable
     ? chat.chats
         .filter(
           (c) =>

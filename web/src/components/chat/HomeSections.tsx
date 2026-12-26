@@ -115,8 +115,8 @@ function Privacy({ chat }: { chat: ChatController }) {
             {chat.storage.unavailable
               ? `Recovery is unavailable. Keep this tab open until you ${chat.fromVault ? "withdraw" : "settle"}.`
               : chat.storage.remember
-                ? "Saving history on this device is on. You can erase saved chats in data settings."
-                : "This tab keeps a temporary copy for recovery. Saving chat history for future visits is off by default."}
+                ? "Chat history is saved in this browser. You can turn it off or erase saved chats in data settings."
+                : "Saving chat history is off. This tab keeps a temporary copy for recovery."}
           </p>
         </li>
         <li>

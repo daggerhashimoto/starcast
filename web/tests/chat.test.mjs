@@ -1720,50 +1720,128 @@ async function openDataSettings(page) {
   await button(page, "Data settings").click();
 }
 
-test("local history is optional, excludes detected secrets and can be erased", async (t) => {
+const historySwitch = (page) =>
+  dialog(page).getByRole("switch", { name: "Save chat history in this browser", exact: true });
+
+async function changeHistory(page, enabled) {
+  const toggle = historySwitch(page);
+  assert.equal(await toggle.getAttribute("aria-checked"), String(!enabled));
+  await toggle.click();
+  if (!enabled) {
+    await dialog(page)
+      .getByText("Erase saved chat history from this browser? Chats already open in browser tabs stay there.", { exact: true })
+      .waitFor();
+    await fits(page);
+    await button(dialog(page), "Erase and turn off").click();
+  }
+  await dialog(page).locator(`[role="switch"][aria-checked="${enabled}"]:enabled`).waitFor();
+}
+
+// A fresh tab shares browser history but has no recovery snapshot of its own.
+async function withHistoryTab(page, check, viewport) {
+  const next = await page.context().newPage();
+  next.setDefaultTimeout(6500);
+  const errors = [];
+  next.on("pageerror", (e) => errors.push(e.message));
+  next.on("console", (e) => {
+    if (e.type() === "error") errors.push(e.text());
+  });
+  try {
+    if (viewport) await next.setViewportSize(viewport);
+    await next.goto(page.url());
+    await next.getByRole("textbox", { name: /^Message / }).waitFor();
+    await check(next);
+    await fits(next);
+  } finally {
+    await next.close();
+  }
+  assert.deepEqual(errors, []);
+}
+
+// Inspect the actual cross-tab records, independently of what the UI chooses to display.
+const savedHistory = (page) =>
+  page.evaluate(async () => {
+    const read = (request) =>
+      new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    const db = await read(indexedDB.open("starcast.chat"));
+    try {
+      const tx = db.transaction(["settings", "history"]);
+      const history = tx.objectStore("history");
+      const [key, ids, rows] = await Promise.all([
+        read(tx.objectStore("settings").get("key")),
+        read(history.getAllKeys()),
+        read(history.getAll()),
+      ]);
+      return Promise.all(
+        rows.map(async ({ iv, data }, i) => {
+          const additionalData = new TextEncoder().encode(ids[i]);
+          const json = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData }, key, data);
+          return JSON.parse(new TextDecoder().decode(json));
+        }),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+test("local history starts on, excludes detected secrets and can be erased and re-enabled across tabs", async (t) => {
   const page = await visit(t);
-  const preference = page.getByRole("switch", { name: "Save history on this device" });
-  await openDataSettings(page);
-  assert.equal(await preference.getAttribute("aria-checked"), "false");
-  await preference.click();
-  await page.locator('[role="switch"][aria-checked="true"]').waitFor();
+  await button(page, "Who can read this?").click();
+  await page.getByText("Chat history is saved in this browser. You can turn it off or erase saved chats in data settings.").waitFor();
+  await button(page, "Data settings").click();
+  assert.equal(await historySwitch(page).getAttribute("aria-checked"), "true");
+  await dialog(page).getByText("Save chat history in this browser", { exact: true }).waitFor();
+  await dialog(page)
+    .getByText("Keep drafts and settled conversations between visits in this browser. Your vouchers aren’t included.", { exact: true })
+    .waitFor();
   await button(dialog(page), "Got it").click();
   await button(page, "Back to chat").click();
   await input(page).fill("Persist my notes");
   await page.keyboard.press("Control+Shift+o");
-  await input(page).fill("S" + "A".repeat(55));
+  const secret = "S" + "A".repeat(55);
+  await input(page).fill(secret);
   await page.getByText(/Possible sensitive data/).waitFor();
-  const next = await page.context().newPage();
-  next.setDefaultTimeout(4500);
-  try {
-    await next.goto(page.url());
+  await withHistoryTab(page, async (next) => {
     await button(next, "Open chats").click();
     await dialog(next).getByText("Persist my notes").waitFor();
+    await dialog(next).getByText("Local history on").waitFor();
     assert.equal(await dialog(next).getByText("Private conversation").count(), 0);
+    const saved = await savedHistory(next);
+    assert.deepEqual(saved.map((chat) => chat.draft), ["Persist my notes"]);
+    assert.ok(!JSON.stringify(saved).includes(secret));
     await button(dialog(next), "Close panel").click();
     await openDataSettings(next);
-    await next.getByRole("switch").click();
-    await button(next, "Erase and turn off").click();
-    await next.locator('[role="switch"][aria-checked="false"]').waitFor();
+    await changeHistory(next, false);
     await openDataSettings(page);
-    await page.locator('[role="switch"][aria-checked="false"]').waitFor();
+    assert.equal(await historySwitch(page).getAttribute("aria-checked"), "false");
+    assert.deepEqual(await savedHistory(page), []);
     await button(dialog(page), "Got it").click();
+    await page.getByText("Saving chat history is off. This tab keeps a temporary copy for recovery.").waitFor();
     await button(page, "Back to chat").click();
     await next.reload();
     await button(next, "Open chats").click();
     await dialog(next).getByText("Kept in this tab").waitFor();
-    const clean = await page.context().newPage();
-    await clean.goto(page.url());
+  });
+  await withHistoryTab(page, async (clean) => {
     await button(clean, "Open chats").click();
     await dialog(clean).getByText("Kept in this tab").waitFor();
     assert.equal(await dialog(clean).getByText("Persist my notes").count(), 0);
-    await clean.close();
-  } finally {
-    await next.close();
-  }
-  await page.reload();
-  await input(page).waitFor();
-  assert.equal(await input(page).inputValue(), "");
+    await page.reload();
+    await input(page).waitFor();
+    assert.equal(await input(page).inputValue(), "");
+    await openDataSettings(page);
+    await changeHistory(page, true);
+    await dialog(clean).getByText("Local history on").waitFor();
+    await button(dialog(page), "Got it").click();
+    await button(page, "Back to chat").click();
+    await input(page).fill("Draft after re-enabling");
+    await clean.reload();
+    await button(clean, "Open chats").click();
+    await dialog(clean).getByText("Draft after re-enabling").waitFor();
+  });
 });
 
 test("regeneration and continuation preview costs and preserve drafts and signed history", async (t) => {
@@ -2023,7 +2101,8 @@ test("recovery checks wallet identity and pauses when ledger details no longer m
 });
 
 test("unavailable storage keeps a usable in-memory composer and explains the limit", async (t) => {
-  const page = await visit(t, 360, 640);
+  const page = await visitUrl(t, freeOnlyGemmaRelay(), 360, 640);
+  const message = page.getByRole("textbox", { name: /^Message / });
   await page.addInitScript(() => {
     Object.defineProperty(window, "indexedDB", {
       get() {
@@ -2034,7 +2113,7 @@ test("unavailable storage keeps a usable in-memory composer and explains the lim
   await page.reload();
   await page.getByText(/Tab recovery unavailable/).waitFor();
   await button(page, "Dismiss").click();
-  await input(page).fill("In memory only");
+  await message.fill("In memory only");
   await openDataSettings(page);
   await dialog(page)
     .getByText(/Storage unavailable/)
@@ -2042,7 +2121,14 @@ test("unavailable storage keeps a usable in-memory composer and explains the lim
   assert.equal(await dialog(page).getByRole("switch").count(), 0);
   await button(dialog(page), "Got it").click();
   await button(page, "Back to chat").click();
-  assert.equal(await input(page).inputValue(), "In memory only");
+  assert.equal(await message.inputValue(), "In memory only");
+  await message.press("Enter");
+  await received(page);
+  await button(page, "Start new chat").click();
+  await page.locator(".sc-home").waitFor();
+  assert.equal(await page.getByRole("region", { name: "Recent chats" }).count(), 0);
+  await button(page, "Open chats and navigation").click();
+  assert.equal(await dialog(page).locator(".sc-storage-link").innerText(), "In memory only");
   await fits(page);
 });
 
@@ -2087,39 +2173,34 @@ test("Orbit carries the active icon and the live ribbon resolves into the same r
 test("saved conversations carry text into a fresh tab only after settlement", async (t) => {
   const page = await visit(t);
   await openDataSettings(page);
-  await dialog(page).getByRole("switch").click();
-  await page.locator('[role="switch"][aria-checked="true"]').waitFor();
+  assert.equal(await historySwitch(page).getAttribute("aria-checked"), "true");
   await button(dialog(page), "Got it").click();
   await button(page, "Back to chat").click();
   await send(page, "Explain Stellar settlement.");
   await received(page);
-  const before = await page.context().newPage();
-  before.setDefaultTimeout(4800);
-  await before.goto(page.url());
-  await button(before, "Open chats").click();
-  await dialog(before).getByText("Local history on").waitFor();
-  assert.equal(await dialog(before).getByText("Explain Stellar settlement.").count(), 0);
-  await before.close();
+  await withHistoryTab(page, async (before) => {
+    await button(before, "Open chats").click();
+    await dialog(before).getByText("Local history on").waitFor();
+    assert.equal(await dialog(before).getByText("Explain Stellar settlement.").count(), 0);
+  });
 
   await button(page, "Settle").click();
   await button(dialog(page), "Settle channel").click();
   await page.getByText("Balance returned", { exact: true }).waitFor();
-  const after = await page.context().newPage();
-  after.setDefaultTimeout(4800);
-  await after.goto(page.url());
-  await button(after, "Open chats").click();
-  await dialog(after).getByText("Explain Stellar settlement.").click();
-  await after.getByRole("log").getByText("Saved conversation").waitFor();
-  await after.locator(".sc-context .sc-prose").getByText("Test answer").waitFor();
-  assert.equal(await after.locator(".sc-receipt").count(), 0);
-  assert.equal((await ledger(after)).opens, 0);
-  await review(after, "Explain it again.");
-  await dialog(after)
-    .getByText(/separate channel/)
-    .waitFor();
-  assert.equal(server.state.challenges.length, 1);
-  assert.equal(server.state.streams.length, 1);
-  await after.close();
+  await withHistoryTab(page, async (after) => {
+    await button(after, "Open chats").click();
+    await dialog(after).getByText("Explain Stellar settlement.").click();
+    await after.getByRole("log").getByText("Saved conversation").waitFor();
+    await after.locator(".sc-context .sc-prose").getByText("Test answer").waitFor();
+    assert.equal(await after.locator(".sc-receipt").count(), 0);
+    assert.equal((await ledger(after)).opens, 0);
+    await review(after, "Explain it again.");
+    await dialog(after)
+      .getByText(/separate channel/)
+      .waitFor();
+    assert.equal(server.state.challenges.length, 1);
+    assert.equal(server.state.streams.length, 1);
+  });
   await button(page.locator(".sc-header"), "Activity").click();
   await button(dialog(page), "Clear log").click();
   await button(dialog(page), "Confirm clear").click();
@@ -3049,119 +3130,109 @@ test("sending anchors each question near the top and never auto-scrolls while th
   }
 });
 
-test("first free reply asks once inline to keep chats, defaults off, remembers answer, and Settings still toggles", async (t) => {
-  const promptText = "Keep chats on this device? Anyone using this browser can read them.";
+const recentChats = (page) => page.getByRole("region", { name: "Recent chats" });
 
-  // Path A: Decline with "Don’t keep" -> asks once, never again, and Settings can still turn saving on.
-  const pageDecline = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 1280, 800);
-  const msgA = pageDecline.getByRole("textbox", { name: /^Message / });
-  // No welcome popup on load.
-  assert.equal(await dialog(pageDecline).count(), 0);
-  assert.equal(await pageDecline.getByText(promptText).count(), 0);
-  // While streaming, do not ask yet.
-  server.state.reply = "Streaming words for a moment. ".repeat(15);
-  server.state.delay = 15;
-  await msgA.fill("First free message");
-  await msgA.press("Enter");
-  await pageDecline.locator(".sc-prose").waitFor();
-  assert.equal(await pageDecline.getByText(promptText).count(), 0);
-  await received(pageDecline);
-  // After first free reply finishes: inline non-blocking prompt appears (no modal dialog).
-  assert.equal(await dialog(pageDecline).count(), 0);
-  await pageDecline.getByText(promptText, { exact: true }).waitFor();
-  await fits(pageDecline);
-  await button(pageDecline, "Don’t keep").click();
-  await pageDecline.getByText(promptText).waitFor({ state: "detached" });
+for (const [width, height] of [
+  [1280, 800],
+  [390, 844],
+]) {
+  test(`free chats save automatically without an inline prompt and respect Settings at ${width}x${height}`, async (t) => {
+    const page = await visitUrl(
+      t,
+      async (context) => {
+        // Catch even a transient prompt during streaming, navigation or reload in any tab.
+        await context.addInitScript(() => {
+          const observer = new MutationObserver(() => {
+            if (
+              document.querySelector(".sc-keep-chats") ||
+              /Keep chats on this device\?|Anyone using this browser/i.test(document.body?.textContent)
+            ) {
+              observer.disconnect();
+              throw new Error("An inline chat history prompt appeared");
+            }
+          });
+          observer.observe(document, { childList: true, subtree: true, characterData: true });
+        });
+        return freeOnlyGemmaRelay()();
+      },
+      width,
+      height,
+    );
+    const message = page.getByRole("textbox", { name: /^Message / });
+    server.state.reply = "A short answer arriving in pieces. ".repeat(6).trim();
+    server.state.delay = 20;
+    async function sendFreeChat(prompt) {
+      assert.equal(await dialog(page).count(), 0);
+      await message.fill(prompt);
+      await message.press("Enter");
+      await page.locator("article.is-streaming .sc-prose").waitFor();
+      await fits(page);
+      await received(page);
+      assert.equal(await dialog(page).count(), 0);
+      assert.equal(await page.locator(".sc-keep-chats").count(), 0);
+      await fits(page);
+    }
+    async function changeChatHistory(enabled) {
+      await button(page, "Chat settings").click();
+      await dialog(page).getByRole("button", { name: "Privacy and data" }).click();
+      await changeHistory(page, enabled);
+      await button(dialog(page), "Got it").click();
+    }
 
-  // Reload and start a new free chat: must NOT ask again.
-  server.state.delay = 0;
-  server.state.reply = "Another answer";
-  await pageDecline.reload();
-  await button(pageDecline, "Start new chat").click();
-  assert.equal(await pageDecline.getByRole("region", { name: "Recent chats" }).count(), 0);
-  await msgA.fill("Second chat after declining");
-  await msgA.press("Enter");
-  await received(pageDecline);
-  assert.equal(await pageDecline.getByText(promptText).count(), 0);
+    await sendFreeChat("First free chat");
+    await page.reload();
+    await received(page);
+    assert.equal(await page.locator(".sc-prose").innerText(), server.state.reply);
+    await withHistoryTab(page, async (next) => {
+      await recentChats(next).getByText("First free chat", { exact: true }).click();
+      await next.locator(".sc-context .sc-prose").getByText(server.state.reply).waitFor();
+    });
 
-  // Settings can still turn chat saving ON afterward.
-  await button(pageDecline, "Chat settings").click();
-  await dialog(pageDecline).getByRole("button", { name: "Privacy and data" }).click();
-  const toggleA = dialog(pageDecline).getByRole("switch", { name: "Save history on this device" });
-  assert.equal(await toggleA.getAttribute("aria-checked"), "false");
-  await toggleA.click();
-  await dialog(pageDecline).locator('[role="switch"][aria-checked="true"]').waitFor();
-  await button(dialog(pageDecline), "Got it").click();
-  await button(pageDecline, "Start new chat").click();
-  await pageDecline.getByRole("region", { name: "Recent chats" }).getByText(/Second chat after declining/).waitFor();
+    await changeChatHistory(false);
+    await page.reload();
+    // The open tab still recovers its conversation, but its history preference stays off.
+    await received(page);
+    await button(page, "Start new chat").click();
+    await message.waitFor();
+    assert.equal(await recentChats(page).count(), 0);
+    await openDataSettings(page);
+    assert.equal(await historySwitch(page).getAttribute("aria-checked"), "false");
+    await button(dialog(page), "Got it").click();
+    await button(page, "Back to chat").click();
+    await sendFreeChat("Chat while saving is off");
+    await withHistoryTab(page, async (next) => {
+      assert.equal(await recentChats(next).count(), 0);
+      assert.deepEqual(await savedHistory(next), []);
+    });
 
-  // Path B: Accept with "Keep" on phone -> saves immediately, asks only once, Settings can turn it off.
-  const pageKeep = await visitUrl(t, freeOnlyGemmaRelay({ guest: 5 }), 390, 844);
-  const msgB = pageKeep.getByRole("textbox", { name: /^Message / });
-  server.state.reply = "Saved free reply";
-  await msgB.fill("Remember this free chat");
-  await msgB.press("Enter");
-  await received(pageKeep);
-  await pageKeep.getByText(promptText, { exact: true }).waitFor();
-  await fits(pageKeep);
-  await button(pageKeep, "Keep").click();
-  await pageKeep.getByText(promptText).waitFor({ state: "detached" });
-
-  // Open a new tab: saved free chat appears on Home and Keep prompt does not reappear.
-  const nextTab = await pageKeep.context().newPage();
-  nextTab.setDefaultTimeout(6500);
-  try {
-    await nextTab.goto(pageKeep.url());
-    await nextTab.getByRole("region", { name: "Recent chats" }).getByText("Remember this free chat").waitFor();
-    await nextTab.getByRole("textbox", { name: /^Message / }).fill("New tab free chat");
-    await nextTab.getByRole("textbox", { name: /^Message / }).press("Enter");
-    await received(nextTab);
-    assert.equal(await nextTab.getByText(promptText).count(), 0);
-  } finally {
-    await nextTab.close();
-  }
-
-  // Settings can still turn chat saving back OFF afterward without re-prompting.
-  await button(pageKeep, "Chat settings").click();
-  await dialog(pageKeep).getByRole("button", { name: "Privacy and data" }).click();
-  const toggleB = dialog(pageKeep).getByRole("switch", { name: "Save history on this device" });
-  assert.equal(await toggleB.getAttribute("aria-checked"), "true");
-  await toggleB.click();
-  await button(dialog(pageKeep), "Erase and turn off").click();
-  await dialog(pageKeep).locator('[role="switch"][aria-checked="false"]').waitFor();
-  await button(dialog(pageKeep), "Got it").click();
-  assert.equal(await pageKeep.getByText(promptText).count(), 0);
-});
+    await changeChatHistory(true);
+    await button(page, "Start new chat").click();
+    await recentChats(page).getByText("Chat while saving is off", { exact: true }).waitFor();
+    await sendFreeChat("Saving again");
+    await withHistoryTab(page, async (next) => {
+      await recentChats(next).getByText("Saving again", { exact: true }).waitFor();
+      await openDataSettings(next);
+      assert.equal(await historySwitch(next).getAttribute("aria-checked"), "true");
+    });
+  });
+}
 
 test("home shows up to 3 recent chats only when saving is on, and paid chats save only after settlement without vouchers or keys", async (t) => {
-  // 1. Free chats: max 3 recent chats shown in recency order only when saving is on.
   const page = await visitUrl(t, freeOnlyGemmaRelay({ guest: 10 }), 1280, 800);
   const msg = page.getByRole("textbox", { name: /^Message / });
   server.state.reply = "Short free answer";
-  await msg.fill("Chat one oldest");
-  await msg.press("Enter");
-  await received(page);
-  // Before answering "Keep", saving is off -> going Home shows NO Recent chats.
-  await button(page, "Start new chat").click();
-  assert.equal(await page.getByRole("region", { name: "Recent chats" }).count(), 0);
-
-  // Return to Chat one and accept Keep.
-  await button(page, "Open chats").click();
-  await dialog(page).getByRole("button", { name: /Chat one oldest/ }).click();
-  await button(page, "Keep").click();
-
-  for (const prompt of ["Chat two", "Chat three", "Chat four newest"]) {
-    await button(page, "Start new chat").click();
+  const prompts = ["Chat one oldest", "Chat two", "Chat three", "Chat four newest"];
+  for (const prompt of prompts) {
     await msg.fill(prompt);
     await msg.press("Enter");
     await received(page);
+    await button(page, "Start new chat").click();
+    await recentChats(page).getByText(prompt, { exact: true }).waitFor();
   }
 
-  await button(page, "Start new chat").click();
-  const recent = page.getByRole("region", { name: "Recent chats" });
-  await recent.waitFor();
-  const titles = await recent.locator(".sc-recent-title").allTextContents();
-  assert.deepEqual(titles, ["Chat four newest", "Chat three", "Chat two"]);
+  const recent = recentChats(page);
+  const latest = ["Chat four newest", "Chat three", "Chat two"];
+  assert.deepEqual(await recent.locator(".sc-recent-title").allTextContents(), latest);
   await recent.getByRole("button", { name: "All chats" }).waitFor();
   await fits(page);
 
@@ -3209,6 +3280,7 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
   await checkRecentVsOrbit(page);
   await page.setViewportSize({ width: 1024, height: 768 });
   await checkRecentVsOrbit(page);
+  await fits(page);
   await page.setViewportSize({ width: 1280, height: 800 });
 
   // Clicking a recent chat opens it directly.
@@ -3216,29 +3288,35 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
   await page.locator(".sc-user").getByText("Chat three", { exact: true }).waitFor();
 
   // New tab preserves the same 3 most recent chats in order and keeps Orbit fully in view on phone.
-  const secondTab = await page.context().newPage();
-  secondTab.setDefaultTimeout(6500);
-  try {
-    await secondTab.setViewportSize({ width: 390, height: 844 });
-    await secondTab.goto(page.url());
-    const tabRecent = secondTab.getByRole("region", { name: "Recent chats" });
-    await tabRecent.waitFor();
-    assert.deepEqual(await tabRecent.locator(".sc-recent-title").allTextContents(), [
-      "Chat four newest",
-      "Chat three",
-      "Chat two",
-    ]);
-    await checkRecentVsOrbit(secondTab, { mustFitViewport: true });
-    await fits(secondTab);
-  } finally {
-    await secondTab.close();
-  }
+  await withHistoryTab(
+    page,
+    async (secondTab) => {
+      const tabRecent = recentChats(secondTab);
+      await tabRecent.waitFor();
+      assert.deepEqual(await tabRecent.locator(".sc-recent-title").allTextContents(), latest);
+      await checkRecentVsOrbit(secondTab, { mustFitViewport: true });
+      await fits(secondTab);
+      await button(tabRecent, "All chats").click();
+      for (const prompt of prompts) await dialog(secondTab).getByText(prompt, { exact: true }).waitFor();
+      await button(dialog(secondTab), "Close panel").click();
+      await openDataSettings(secondTab);
+      await changeHistory(secondTab, false);
+      await button(dialog(secondTab), "Got it").click();
+      await button(secondTab, "Back to chat").click();
+      await secondTab.locator(".sc-home").waitFor();
+      assert.equal(await tabRecent.count(), 0);
+    },
+    { width: 390, height: 844 },
+  );
+  await button(page, "Start new chat").click();
+  await page.locator(".sc-home").waitFor();
+  assert.equal(await recent.count(), 0);
+  assert.deepEqual(await savedHistory(page), []);
 
-  // 2. Paid channel chat: NOT saved before settlement, saved ONLY after settlement, never with vouchers/keys.
+  // A new browser starts with saving on, but the open channel must remain private to its tab.
   const paidPage = await visit(t, 1280, 800);
   await openDataSettings(paidPage);
-  await paidPage.getByRole("switch", { name: "Save history on this device" }).click();
-  await paidPage.locator('[role="switch"][aria-checked="true"]').waitFor();
+  assert.equal(await historySwitch(paidPage).getAttribute("aria-checked"), "true");
   await button(dialog(paidPage), "Got it").click();
   await button(paidPage, "Back to chat").click();
 
@@ -3249,17 +3327,15 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
 
   // Before settlement: NOT in Recent chats on Home and NOT in another tab's history.
   await button(paidPage, "Start new chat").click();
-  assert.equal(await paidPage.getByRole("region", { name: "Recent chats" }).count(), 0);
-  const beforeSettleTab = await paidPage.context().newPage();
-  beforeSettleTab.setDefaultTimeout(6500);
-  try {
-    await beforeSettleTab.goto(paidPage.url());
-    assert.equal(await beforeSettleTab.getByRole("region", { name: "Recent chats" }).count(), 0);
+  await button(paidPage, "Resume chat").waitFor();
+  assert.equal(await recentChats(paidPage).count(), 0);
+  await withHistoryTab(paidPage, async (beforeSettleTab) => {
+    assert.equal(await recentChats(beforeSettleTab).count(), 0);
+    assert.deepEqual(await savedHistory(beforeSettleTab), []);
     await button(beforeSettleTab, "Open chats").click();
+    await dialog(beforeSettleTab).getByText("Local history on").waitFor();
     assert.equal(await dialog(beforeSettleTab).getByText("Unsettled paid topic").count(), 0);
-  } finally {
-    await beforeSettleTab.close();
-  }
+  });
 
   // Now settle the paid channel.
   await button(paidPage, "Resume chat").click();
@@ -3269,13 +3345,9 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
   await button(paidPage, "New chat").click();
 
   // After settlement: appears in Recent chats on Home AND in a new tab, with NO vouchers or keys saved.
-  const paidRecent = paidPage.getByRole("region", { name: "Recent chats" });
-  await paidRecent.getByText("Unsettled paid topic").waitFor();
-  const afterSettleTab = await paidPage.context().newPage();
-  afterSettleTab.setDefaultTimeout(6500);
-  try {
-    await afterSettleTab.goto(paidPage.url());
-    const tabRecent = afterSettleTab.getByRole("region", { name: "Recent chats" });
+  await recentChats(paidPage).getByText("Unsettled paid topic").waitFor();
+  await withHistoryTab(paidPage, async (afterSettleTab) => {
+    const tabRecent = recentChats(afterSettleTab);
     await tabRecent.getByText("Unsettled paid topic").waitFor();
     await tabRecent.getByRole("button", { name: /Unsettled paid topic/ }).click();
     await afterSettleTab.locator(".sc-origin").getByText("Saved conversation").waitFor();
@@ -3283,6 +3355,11 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
     // Restored prose-only chat has no channel, no settlement button, no vouchers, and no plaintext seeds.
     assert.equal(await afterSettleTab.locator(".sc-receipt").count(), 0);
     assert.equal(await button(afterSettleTab, "Settle").count(), 0);
+    const saved = await savedHistory(afterSettleTab);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].context[0].answer, "Paid answer content");
+    assert.doesNotMatch(JSON.stringify(saved), /voucher|channel|receipt|signer|secret|key|\bS[A-Z2-7]{55}\b/i);
+    assert.ok(!JSON.stringify(saved).includes(sigHex));
     const leaked = await afterSettleTab.evaluate(
       (sig) =>
         JSON.stringify({ ...localStorage, ...sessionStorage }).includes(sig) ||
@@ -3290,9 +3367,7 @@ test("home shows up to 3 recent chats only when saving is on, and paid chats sav
       sigHex,
     );
     assert.equal(leaked, false);
-  } finally {
-    await afterSettleTab.close();
-  }
+  });
 });
 
 test("Shorter, Simpler, and Example quick follow-up buttons are removed from replies", async (t) => {
@@ -4129,7 +4204,7 @@ test("five web sources share one row and scroll only inside the list on a phone"
   }
 });
 
-test("all updates together: clean Home clears Orbit with recent chats + attachment (no Search button), and grounded Reply stacks top-scroll, KaTeX math, sources, keep-chats (no Shorter/Simpler/Example)", async (t) => {
+test("all updates together: automatic recent chats and attachments clear Orbit, and top-anchored replies show KaTeX and single-row sources", async (t) => {
   const page = await visitUrl(t, freeSearchRelay, 1280, 800);
   const requests = [];
   page.on("request", (req) => requests.push(req.url()));
@@ -4215,26 +4290,24 @@ test("all updates together: clean Home clears Orbit with recent chats + attachme
     `Unexpected external request: ${requests.join(", ")}`,
   );
 
-  // 4. Numbered safe sources + Keep chats stacked cleanly, and ZERO Shorter/Simpler/Example buttons.
+  // 4. Only safe sources appear above the reply tools, without a history prompt or quick follow-ups.
   await page.getByRole("button", { name: "Jump to latest" }).click();
+  assert.equal(await page.locator(".sc-sources-wrap + .sc-answer-tools").count(), 1);
   assert.equal(await page.locator("ol.sc-sources a").count(), 1);
   assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+  assert.equal(await page.locator(".sc-keep-chats").count(), 0);
   assert.equal(await page.locator(".sc-quick-followups").count(), 0);
   for (const label of ["Shorter", "Simpler", "Example"]) {
     assert.equal(await page.getByRole("button", { name: label, exact: true }).count(), 0);
   }
-  const keepBanner = page.locator(".sc-keep-chats");
-  await keepBanner.waitFor();
   await fits(page);
 
   await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.locator(".sc-keep-chats").count(), 0);
   await fits(page);
   await page.setViewportSize({ width: 1280, height: 800 });
 
-  // Enable Keep chats and create 2 more chats so Home shows 3 recent chats.
-  await keepBanner.getByRole("button", { name: "Keep", exact: true }).click();
-  await keepBanner.waitFor({ state: "hidden" });
-
+  // All three chats should save automatically, including the one with math and an attachment.
   server.state.delay = 0;
   server.state.webSearchTrigger = false;
   server.state.reply = "Short plain answer.";
@@ -4245,13 +4318,15 @@ test("all updates together: clean Home clears Orbit with recent chats + attachme
     await homeMsg.fill(q);
     await homeMsg.press("Enter");
     await received(page);
+    assert.equal(await page.locator(".sc-keep-chats").count(), 0);
   }
 
   // Return to Home: 3 recent chats visible, zero overlap with Orbit across desktop & phone.
   await button(page, "Start new chat").click();
   await page.locator(".sc-home").waitFor();
-  await page.locator(".sc-recent-chats").waitFor();
-  assert.equal(await page.locator(".sc-recent-item").count(), 3);
+  const titles = ["Third saved chat", "Second saved chat", "Check my budget math with live sources"];
+  await recentChats(page).waitFor();
+  assert.deepEqual(await recentChats(page).locator(".sc-recent-title").allTextContents(), titles);
   assert.equal(await page.locator(".sc-search-toggle").count(), 0);
 
   async function assertHomeClearOfOrbit(stateLabel, viewports) {
@@ -4298,6 +4373,19 @@ test("all updates together: clean Home clears Orbit with recent chats + attachme
     [390, 844],
   ];
   await assertHomeClearOfOrbit("recent chats only", allViewports);
+  await withHistoryTab(page, async (next) => {
+    await recentChats(next).waitFor();
+    assert.deepEqual(await recentChats(next).locator(".sc-recent-title").allTextContents(), titles);
+    await recentChats(next).getByText(titles[2], { exact: true }).click();
+    await next.locator(".sc-context .sc-user-attachment-name").getByText("budget.md").waitFor();
+    await next.locator(".sc-context .katex-display").waitFor();
+    const sources = next.locator(".sc-context ol.sc-sources");
+    assert.equal(await sources.locator("a").count(), 1);
+    await assertSourceLink(sources.locator("a"), server.state.webSearchSources[0]);
+    assert.equal(await sources.locator("img").count(), 0);
+    assert.equal(await next.locator(".sc-keep-chats").count(), 0);
+    assert.doesNotMatch(JSON.stringify(await savedHistory(next)), /MUST_NOT_PERSIST_SNIPPET|javascript:alert/);
+  });
 
   await page.locator('input[type="file"][aria-label="Attach files input"]').setInputFiles({
     name: "home-notes.md",
@@ -4314,6 +4402,9 @@ test("all updates together: clean Home clears Orbit with recent chats + attachme
   await dialog(page).getByRole("button", { name: /Check my budget math with live sources/ }).click();
   await page.locator(".sc-user-attachment-name").getByText("budget.md", { exact: true }).waitFor();
   assert.equal(await page.locator("ol.sc-sources a").count(), 1);
+  assert.equal(await page.locator(".sc-keep-chats").count(), 0);
+  assert.ok(!requests.some((url) => /favicon/i.test(url)));
   const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
   assert.ok(!rawStorage.includes("MUST_NOT_PERSIST_SNIPPET"));
+  await fits(page);
 });

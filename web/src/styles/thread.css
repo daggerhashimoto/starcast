@@ -431,45 +431,6 @@
 .sc-final-cost strong {
   color: var(--main);
 }
-.sc-keep-chats {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 14px;
-  max-width: var(--measure);
-  margin-top: 14px;
-  padding: 11px 14px;
-  border: 1px solid var(--line);
-  border-left: 2px solid #98f7d566;
-  border-radius: 9px;
-  background: #0d1614;
-  font-size: var(--t-2);
-  line-height: 1.45;
-}
-.sc-keep-chats > .sc-icon {
-  color: var(--mint);
-  align-self: flex-start;
-  margin-top: 2px;
-}
-.sc-keep-chats p {
-  flex: 1 1 16em;
-  color: var(--secondary);
-  text-wrap: pretty;
-}
-.sc-keep-chats .sc-row {
-  gap: 12px;
-  flex-shrink: 0;
-}
-.sc-keep-chats .sc-keep-yes {
-  min-height: 34px;
-  padding: 0 13px;
-  border-color: #98f7d554;
-  background: #98f7d50e;
-  color: var(--mint);
-}
-.sc-keep-chats .sc-text-action {
-  min-height: 34px;
-}
 .sc-thread .sc-tamper {
   gap: 10px 14px;
   margin-top: 12px;
@@ -657,10 +618,6 @@
   .sc-chat-foot {
     font-size: var(--t-1);
     padding-bottom: calc(4px + env(safe-area-inset-bottom));
-  }
-  .sc-keep-chats .sc-keep-yes,
-  .sc-keep-chats .sc-text-action {
-    min-height: 40px;
   }
 }
 /* The software keyboard can shrink the visible area without changing dvh. */
