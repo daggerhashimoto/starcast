@@ -1526,7 +1526,7 @@ def opml_health() -> Dict[str, Any]:
 
 
 @app.get("/api/mpp/info")
-def mpp_info() -> Dict[str, Any]:
+async def mpp_info() -> Dict[str, Any]:
     catalog = runtime.require_catalog()
     default_spec = catalog.default_spec
     margin = configured_margin_multiplier()
@@ -1535,6 +1535,9 @@ def mpp_info() -> Dict[str, Any]:
     default_price = _price_per_token_stroops(default_spec)
     public_price_arg: Optional[int] = (
         flat_override if flat_override is not None else (None if _dynamic_pricing_enabled() else default_price)
+    )
+    web_search_info = await web_search.public_info_async(
+        runtime.ensure_http_client(), mock_mode=runtime.mock_mode
     )
     return {
         "protocol": MPP_PROTOCOL_NAME,
@@ -1569,7 +1572,7 @@ def mpp_info() -> Dict[str, Any]:
             )
         ],
         "free_tier": free_tier.public_info(),
-        "web_search": web_search.public_info(),
+        "web_search": web_search_info,
         "num_layers": 0,
         "d_model": 0,
         "quant_scheme": 0,
@@ -2178,28 +2181,50 @@ async def _free_reply(
     plain_most_units = free_tier.cost_units(spec, plain_most_input, max_tokens)
 
     auto_search_most_units: Optional[int] = None
+    auto_search_2hop_most_units: Optional[int] = None
+    max_configured_hops = web_search.configured_max_hops()
     if search_eligible:
         tool_spec_bytes = len(
             json.dumps([web_search.WEB_SEARCH_TOOL_SPEC], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         )
         pass1_most_input = ceil_div(sent_bytes + tool_spec_bytes, 3)
-        pass2_most_input = ceil_div(sent_bytes + web_search.max_context_chars() + 900, 3)
+        pass2_most_input = min(
+            spec.max_context_tokens,
+            ceil_div(sent_bytes + web_search.max_context_chars() + 900, 3),
+        )
         est_search_cost = web_search.max_configured_search_cost_units()
         auto_search_most_units = (
             free_tier.cost_units(spec, pass1_most_input + pass2_most_input, max_tokens + 128)
             + est_search_cost
         )
+        if max_configured_hops >= 2 and est_search_cost == 0:
+            pass2_with_tools_input = min(
+                spec.max_context_tokens,
+                pass2_most_input + ceil_div(tool_spec_bytes, 3),
+            )
+            pass3_most_input = min(
+                spec.max_context_tokens,
+                ceil_div(sent_bytes + web_search.max_context_chars() * 2 + 1800, 3),
+            )
+            auto_search_2hop_most_units = free_tier.cost_units(
+                spec,
+                pass1_most_input + pass2_with_tools_input + pass3_most_input,
+                max_tokens + 256,
+            )
 
     hold, code = free_tier.FREE_QUOTA.reserve(
         caller,
         spec,
         plain_most_units,
         auto_search_most_units=auto_search_most_units,
+        auto_search_2hop_most_units=auto_search_2hop_most_units,
+        max_search_hops=max_configured_hops,
     )
     if hold is None:
         return _refuse_free_reply(code, free_tier.FREE_QUOTA.snapshot(caller, spec), refuse)
 
     offer_web_search = search_eligible and hold.search_offered
+    granted_max_hops = hold.search_max_hops if offer_web_search else 0
     pass1_tools = [web_search.WEB_SEARCH_TOOL_SPEC] if offer_web_search else tools
     pass1_tool_choice = "auto" if offer_web_search else tool_choice
     if offer_web_search:
@@ -2208,6 +2233,7 @@ async def _free_reply(
         if pass1_headroom < min(max_tokens, MIN_COMPLETION_HEADROOM) or pass1_headroom < 1:
             # Prompt is already near context limit; skip tool schema overhead and answer directly.
             offer_web_search = False
+            granted_max_hops = 0
             pass1_tools = tools
             pass1_tool_choice = tool_choice
             payload = plain_payload
@@ -2218,6 +2244,7 @@ async def _free_reply(
                 payload = _build_upstream_payload(messages, max_tokens, pass1_tools, pass1_tool_choice)
             except (ConverseTranslationError, UpstreamTranslationError):
                 offer_web_search = False
+                granted_max_hops = 0
                 pass1_tools = tools
                 pass1_tool_choice = tool_choice
                 payload = plain_payload
@@ -2233,18 +2260,16 @@ async def _free_reply(
         prompt_tokens,
         max_tokens,
         auto_web_search=offer_web_search,
+        max_search_hops=granted_max_hops,
     )
 
     async def ask_provider(
-        req_payload: Dict[str, Any], *, is_pass2: bool = False
+        req_payload: Dict[str, Any],
     ) -> AsyncGenerator[UpstreamStreamEvent, None]:
         if spec.is_bedrock:
             if reply.stopped:
                 return
-            if is_pass2:
-                reply._pass2_sent = True
-            else:
-                reply.sent = True
+            reply.mark_pass_sent()
             async for event in _iter_bedrock_as_upstream_events(
                 req_payload, spec, stream_id, reply.cancel_event
             ):
@@ -2259,10 +2284,7 @@ async def _free_reply(
         try:
             if reply.stopped:
                 return
-            if is_pass2:
-                reply._pass2_sent = True
-            else:
-                reply.sent = True
+            reply.mark_pass_sent()
             async for event in iter_direct_upstream_events(
                 client=client, spec=spec, payload=req_payload, stream_id=stream_id, cancel_event=reply.cancel_event
             ):
@@ -2271,7 +2293,7 @@ async def _free_reply(
             slots.release()
 
     async def pretend_pass1() -> AsyncGenerator[UpstreamStreamEvent, None]:
-        reply.sent = True
+        reply.mark_pass_sent()
         delay_sec = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2")) / 1000
         if offer_web_search:
             if web_search.should_mock_web_search(messages, legacy_flag=bool(req.web_search)):
@@ -2281,7 +2303,7 @@ async def _free_reply(
                 yield UpstreamStreamEvent(
                     kind="tool_start",
                     block_key=0,
-                    tool_id=f"call_{stream_id}_ws",
+                    tool_id=f"call_{stream_id}_ws1",
                     tool_name=web_search.WEB_SEARCH_TOOL_NAME,
                     arguments_delta=args_json,
                 )
@@ -2322,17 +2344,27 @@ async def _free_reply(
         yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
         yield UpstreamStreamEvent(kind="usage", input_tokens=prompt_tokens, output_tokens=len(events))
 
-    async def pretend_pass2(p2_prompt_tokens: int, p2_max_tokens: int) -> AsyncGenerator[UpstreamStreamEvent, None]:
-        reply._pass2_sent = True
+    async def pretend_followup_pass(
+        next_prompt_tokens: int, next_max_tokens: int
+    ) -> AsyncGenerator[UpstreamStreamEvent, None]:
+        reply.mark_pass_sent()
         delay_sec = max(0, int(os.environ.get("MPP_MOCK_TOKEN_DELAY_MS", "2") or "2")) / 1000
-        texts, finish = _mock_stream_tokens(spec, p2_max_tokens)
+        texts, finish = _mock_stream_tokens(spec, next_max_tokens)
         for text in texts:
             await asyncio.sleep(delay_sec)
             yield UpstreamStreamEvent(kind="text", text=text)
         yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
-        yield UpstreamStreamEvent(kind="usage", input_tokens=p2_prompt_tokens, output_tokens=len(texts))
+        yield UpstreamStreamEvent(kind="usage", input_tokens=next_prompt_tokens, output_tokens=len(texts))
 
-    async def run_search_tool(raw_req: Any) -> free_tier.SearchToolResult:
+    accumulated_results: List[web_search.SearchResult] = []
+    pass_messages: List[Dict[str, Any]] = list(messages)
+
+    async def run_search_tool(
+        raw_req: Any,
+        hop: int,
+        on_progress: Callable[[Dict[str, Any]], Awaitable[None]],
+    ) -> free_tier.SearchToolResult:
+        nonlocal accumulated_results
         if isinstance(raw_req, web_search.SearchRequest):
             raw_list = raw_req.raw_queries_list()
             req_time_range = raw_req.time_range
@@ -2342,10 +2374,13 @@ async def _free_reply(
             raw_list = (raw_str,) if raw_str.strip() else ()
             req_time_range = None
             req_topic = None
+        # Always run local secret/PII & stride-1 attached-file exfiltration guard BEFORE emitting
+        # any query text or calling `STARCAST_SEARCH_SERVICE_URL` / local search providers.
         clean_queries, block_reason = web_search.sanitize_model_search_queries(
             raw_list, messages=messages
         )
         if block_reason or not clean_queries:
+            await on_progress({"stage": "searching", "hop": hop})
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search was skipped because the query was empty or contained private/sensitive "
@@ -2356,13 +2391,14 @@ async def _free_reply(
                 used_search=False,
             )
 
-        # Only allow parallel 2-query fan-out when search is $0/call (SearXNG) or caps cover 2x cost.
+        # Only allow parallel 2-query fan-out when search is $0/call (SearXNG / local starcast-search).
         if len(clean_queries) > 1 and web_search.max_configured_search_cost_units() > 0:
             clean_queries = clean_queries[:1]
         clean_query = clean_queries[0]
         safe_query_display = " | ".join(clean_queries) if len(clean_queries) > 1 else clean_query
 
         if not free_tier.FREE_QUOTA.try_claim_search(caller):
+            await on_progress({"stage": "searching", "hop": hop})
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search quota is reached for today. Answer the user directly from your own "
@@ -2372,29 +2408,21 @@ async def _free_reply(
                 used_search=False,
             )
 
-        hold.web_search = True
         try:
             if runtime.mock_mode:
+                await on_progress({"stage": "searching", "queries": list(clean_queries), "hop": hop})
                 search_resp = web_search.mock_search_response(clean_query)
-            elif len(clean_queries) > 1:
-                search_resp = await web_search.WEB_SEARCH.search_multi(
+            else:
+                search_resp = await web_search.WEB_SEARCH.search_stream(
                     runtime.ensure_http_client(),
                     clean_queries,
                     time_range=req_time_range,
                     topic=req_topic,
+                    hop=hop,
+                    on_progress=on_progress,
                 )
-            elif req_time_range is not None or req_topic is not None:
-                search_resp = await web_search.WEB_SEARCH.search(
-                    runtime.ensure_http_client(),
-                    clean_query,
-                    time_range=req_time_range,
-                    topic=req_topic,
-                )
-            else:
-                search_resp = await web_search.WEB_SEARCH.search(runtime.ensure_http_client(), clean_query)
         except Exception:
             free_tier.FREE_QUOTA.release_search(caller)
-            hold.web_search = False
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search is temporarily unavailable right now. Answer the user directly from "
@@ -2406,7 +2434,6 @@ async def _free_reply(
 
         if not search_resp.results:
             free_tier.FREE_QUOTA.release_search(caller)
-            hold.web_search = False
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search returned no usable results. Answer the user directly from your own "
@@ -2416,13 +2443,28 @@ async def _free_reply(
                 used_search=False,
             )
 
-        # Bind completed billable search onto `reply` immediately so neither `/stop` nor disconnect
-        # can drop its cost or search count from `$1/day` / personal caps.
-        reply.web_search_used = True
-        reply.search_billed_units = max(0, int(search_resp.billed_units))
-        reply.search_provider = search_resp.provider_label
+        # Merge & deduplicate across hops while strictly preserving hop-1 `[1..N]` numbering.
+        if accumulated_results:
+            merged_all, hop_numbered = web_search.merge_hop_results(
+                accumulated_results, search_resp.results
+            )
+            accumulated_results = list(merged_all)
+        else:
+            accumulated_results = list(search_resp.results)
+            hop_numbered = search_resp.results
 
-        base_tokens = runtime.estimate_prompt_tokens(messages) + 96
+        public_sources = tuple(item.to_public_dict() for item in accumulated_results)
+        billed_now = max(0, int(search_resp.billed_units))
+
+        # Bind completed billable search onto `reply` immediately so neither `/stop` nor disconnect
+        # on hop 1 OR hop 2 can drop its cost or search count from `$1/day` / personal caps.
+        reply.web_search_used = True
+        reply.searches_completed += 1
+        reply.search_billed_units += billed_now
+        reply.search_provider = search_resp.provider_label
+        reply.sources = list(public_sources)
+
+        base_tokens = runtime.estimate_prompt_tokens(pass_messages) + 128
         avail_tokens = spec.max_context_tokens - base_tokens - min(max_tokens, MIN_COMPLETION_HEADROOM)
         if avail_tokens < 120:
             tool_text = (
@@ -2433,37 +2475,54 @@ async def _free_reply(
                 tool_result_text=tool_text,
                 safe_query=clean_query,
                 used_search=True,
-                sources=(),
+                sources=public_sources if hop > 1 else (),
                 provider_label=search_resp.provider_label,
-                billed_units=search_resp.billed_units,
+                billed_units=billed_now,
+                already_recorded=True,
             )
 
         effective_context_chars = min(web_search.max_context_chars(), avail_tokens * 3)
         formatted = web_search.format_untrusted_results_block(
-            search_resp.results, max_chars=effective_context_chars
+            hop_numbered, max_chars=effective_context_chars
         )
         return free_tier.SearchToolResult(
             tool_result_text=formatted or "Web search returned no usable results. Answer from your own knowledge.",
             safe_query=clean_query,
             used_search=True,
-            sources=tuple(search_resp.public_sources),
+            sources=public_sources,
             provider_label=search_resp.provider_label,
-            billed_units=search_resp.billed_units,
+            billed_units=billed_now,
+            already_recorded=True,
         )
 
-    def start_pass2(
+    def start_next_pass(
+        hop: int,
         call_id: str,
         safe_query: str,
-        pass1_visible_text: str,
+        pass_visible_text: str,
         tool_result_text: str,
         remaining_tokens: int,
-    ) -> Tuple[int, AsyncGenerator[UpstreamStreamEvent, None]]:
-        def _make_p2_messages(result_content: str) -> List[Dict[str, Any]]:
+        allow_more_search: bool,
+    ) -> Tuple[int, AsyncGenerator[UpstreamStreamEvent, None], bool]:
+        nonlocal pass_messages
+        can_offer_tools = bool(
+            allow_more_search
+            and hop < granted_max_hops
+            and free_tier.FREE_QUOTA.can_run_extra_search(
+                caller, extra_units=web_search.max_configured_search_cost_units()
+            )
+        )
+        followup_note = (
+            "\n\n[Answer directly if the results above are sufficient; only invoke `web_search` "
+            "one more time if a critical lead/fact is still missing.]"
+        )
+
+        def _make_next_messages(result_content: str) -> List[Dict[str, Any]]:
             return [
-                *messages,
+                *pass_messages,
                 {
                     "role": "assistant",
-                    "content": pass1_visible_text or None,
+                    "content": pass_visible_text or None,
                     "tool_calls": [
                         {
                             "id": call_id,
@@ -2483,21 +2542,35 @@ async def _free_reply(
                 },
             ]
 
-        pass2_messages = _make_p2_messages(tool_result_text)
-        p2_prompt_tokens = runtime.estimate_prompt_tokens(pass2_messages)
-        p2_headroom = spec.max_context_tokens - p2_prompt_tokens
-        if p2_headroom < 1:
-            pass2_messages = _make_p2_messages(
+        next_tools = [web_search.WEB_SEARCH_TOOL_SPEC] if can_offer_tools else None
+        next_tool_choice = "auto" if can_offer_tools else None
+        result_body = f"{tool_result_text}{followup_note}" if can_offer_tools else tool_result_text
+        next_messages = _make_next_messages(result_body)
+        next_prompt_tokens = runtime.estimate_prompt_tokens(next_messages, next_tools)
+        next_headroom = spec.max_context_tokens - next_prompt_tokens
+        if next_headroom < 1 and can_offer_tools:
+            # Drop tools first if schema overhead pushed past context window.
+            can_offer_tools = False
+            next_tools = None
+            next_tool_choice = None
+            next_messages = _make_next_messages(tool_result_text)
+            next_prompt_tokens = runtime.estimate_prompt_tokens(next_messages)
+            next_headroom = spec.max_context_tokens - next_prompt_tokens
+        if next_headroom < 1:
+            can_offer_tools = False
+            next_tools = None
+            next_tool_choice = None
+            next_messages = _make_next_messages(
                 "Web search results exceeded context headroom. Answer concisely from your own knowledge."
             )
-            p2_prompt_tokens = runtime.estimate_prompt_tokens(pass2_messages)
-            p2_headroom = max(1, spec.max_context_tokens - p2_prompt_tokens)
-        p2_max_tokens = max(1, min(remaining_tokens, p2_headroom))
+            next_prompt_tokens = runtime.estimate_prompt_tokens(next_messages)
+            next_headroom = max(1, spec.max_context_tokens - next_prompt_tokens)
+        next_max_tokens = max(1, min(remaining_tokens, next_headroom))
+        pass_messages = next_messages
         if runtime.mock_mode:
-            return p2_prompt_tokens, pretend_pass2(p2_prompt_tokens, p2_max_tokens)
-        # Omit `tools` on Pass 2 so the model can invoke `web_search` at most once per reply.
-        p2_payload = _build_upstream_payload(pass2_messages, p2_max_tokens, None, None)
-        return p2_prompt_tokens, ask_provider(p2_payload, is_pass2=True)
+            return next_prompt_tokens, pretend_followup_pass(next_prompt_tokens, next_max_tokens), False
+        next_payload = _build_upstream_payload(next_messages, next_max_tokens, next_tools, next_tool_choice)
+        return next_prompt_tokens, ask_provider(next_payload), can_offer_tools
 
     class FreeResponse(StreamingResponse):
         async def __call__(self, scope, receive, send):
@@ -2511,7 +2584,7 @@ async def _free_reply(
 
     region_label = runtime.region if spec.is_bedrock else "direct"
     frames = reply.frames(
-        pretend_pass1() if runtime.mock_mode else ask_provider(payload, is_pass2=False),
+        pretend_pass1() if runtime.mock_mode else ask_provider(payload),
         {
             "protocol": MPP_PROTOCOL_NAME,
             "model_slot": runtime.model_slot,
@@ -2537,7 +2610,7 @@ async def _free_reply(
             bedrock_usage=usage,
         ),
         run_search=run_search_tool if offer_web_search else None,
-        start_pass2=start_pass2 if offer_web_search else None,
+        start_next_pass=start_next_pass if offer_web_search else None,
     )
     return FreeResponse(
         _with_keepalive(frames, _sse_keepalive_sec()),

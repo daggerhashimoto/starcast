@@ -280,6 +280,10 @@ export async function launchTestServer() {
       // Optional Pass 1 thinking or preamble text emitted BEFORE `event: status {"stage":"searching"}`.
       webSearchPreThinking: "",
       webSearchPreAnswer: "",
+      // Optional sequence of structured `event: status` frames (`planning`/`searching`/`reading`/etc.).
+      webSearchStatuses: null,
+      // Optional hop-2 `{ statuses?, sources, delay? }` simulating 2-hop `[1..N] -> [1..M]` expansion.
+      webSearchHop2: null,
       webSearchSources: [
         {
           index: 1,
@@ -1111,9 +1115,18 @@ export async function launchTestServer() {
         needs_voucher: false,
       });
     }
+    let finalSources = state.webSearchSources;
     if (modelTriggeredSearch) {
-      emit("status", { stream_id, stage: "searching" });
-      if (state.webSearchDelay) await delay(state.webSearchDelay);
+      const hop1Statuses = Array.isArray(state.webSearchStatuses) && state.webSearchStatuses.length
+        ? state.webSearchStatuses
+        : [{ stage: "searching" }];
+      for (const st of hop1Statuses) {
+        if (res.destroyed) return;
+        const { delay: stDelay, ...fields } = st;
+        emit("status", { stream_id, ...fields });
+        const waitMs = stDelay ?? state.webSearchDelay;
+        if (waitMs) await delay(waitMs);
+      }
       if (res.destroyed) return;
       const searchErr = state.webSearchError;
       state.webSearchError = undefined;
@@ -1122,11 +1135,33 @@ export async function launchTestServer() {
         state.webSearchUsed.set(caller.key, (state.webSearchUsed.get(caller.key) ?? 0) + 1);
         didSearch = true;
         searchProvider = state.webSearch.provider_name ?? "SearXNG";
+        finalSources = state.webSearchSources;
         emit("sources", {
           stream_id,
           provider: searchProvider,
-          sources: state.webSearchSources,
+          sources: finalSources,
         });
+        if (state.webSearchHop2 && quota().search_turns_remaining > 0) {
+          const hop2 = state.webSearchHop2;
+          const hop2Statuses = Array.isArray(hop2.statuses) && hop2.statuses.length
+            ? hop2.statuses
+            : [{ stage: "searching", hop: 2 }];
+          for (const st of hop2Statuses) {
+            if (res.destroyed) return;
+            const { delay: stDelay, ...fields } = st;
+            emit("status", { stream_id, ...fields });
+            const waitMs = stDelay ?? hop2.delay ?? state.webSearchDelay;
+            if (waitMs) await delay(waitMs);
+          }
+          if (res.destroyed) return;
+          state.webSearchUsed.set(caller.key, (state.webSearchUsed.get(caller.key) ?? 0) + 1);
+          finalSources = hop2.sources ?? finalSources;
+          emit("sources", {
+            stream_id,
+            provider: searchProvider,
+            sources: finalSources,
+          });
+        }
       }
     }
     const pieces = [
@@ -1180,7 +1215,7 @@ export async function launchTestServer() {
       think_text: text.true.trim(),
       answer_text: text.false.trim(),
       free_quota: quota(),
-      ...(didSearch ? { sources: state.webSearchSources, search_provider: searchProvider } : {}),
+      ...(didSearch ? { sources: finalSources, search_provider: searchProvider } : {}),
     });
     res.end();
   }

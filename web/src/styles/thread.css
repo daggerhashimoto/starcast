@@ -242,10 +242,19 @@
 .sc-progress {
   gap: 8px;
   min-height: 32px;
+  max-width: min(var(--measure), 100%);
+  min-width: 0;
   font-weight: 460;
 }
 .sc-progress .sc-icon {
+  flex-shrink: 0;
   color: var(--mint);
+}
+.sc-progress-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sc-no-text {
   min-height: 1.6em;

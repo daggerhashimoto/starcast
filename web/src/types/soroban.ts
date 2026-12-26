@@ -392,9 +392,29 @@ export interface MppStreamMetaEvent extends VaultFrameFields {
   search_provider?: string;
 }
 
+export type SearchProgressStage =
+  | "planning"
+  | "searching"
+  | "reading"
+  | "following_up"
+  | "verifying";
+
+export interface SearchProgressState {
+  stage: SearchProgressStage;
+  queries?: string[];
+  domains?: string[];
+  count?: number;
+  hop?: number;
+  detail?: string;
+}
+
 export interface MppStreamStatusEvent {
   stream_id?: string;
   stage: string;
+  queries?: string[];
+  domains?: string[];
+  count?: number;
+  hop?: number;
   detail?: string;
 }
 

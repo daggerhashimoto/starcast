@@ -11,6 +11,7 @@ import type {
   MppStreamReceiptEvent,
   OpmlModelConfig,
   ReasoningEffort,
+  SearchProgressState,
   UsageRates,
   WalletSigner,
   WebSearchSource,
@@ -129,6 +130,8 @@ export interface ChatTurn {
   free?: FreeMode;
   /** Transient live status while the model is running a server-side `web_search` tool call. */
   searching?: boolean;
+  /** Structured live search progress (`planning` / `searching` / `reading` / `following_up` / `verifying`). */
+  searchProgress?: SearchProgressState;
   /** Sanitized numbered sources returned by the relay (never raw snippets). */
   sources?: WebSearchSource[];
   searchProvider?: string;

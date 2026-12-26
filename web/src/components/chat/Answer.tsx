@@ -12,12 +12,15 @@ import {
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { buildSafeSourceMap, createRemarkCitationsPlugin } from "../../lib/citations";
 import { createRemarkMathPlugin, extractMathTokens, type MathToken } from "../../lib/math";
+import type { WebSearchSource } from "../../types/soroban";
 import { CopyButton } from "../Controls";
 import { Icon } from "../Icon";
 
 const Streaming = createContext(0);
 const MathTokens = createContext<readonly MathToken[]>([]);
+const CitationSources = createContext<ReadonlyMap<number, WebSearchSource>>(new Map());
 const HighlightedCode = lazy(() =>
   import("./HighlightedCode").catch(() => ({
     default: memo(({ value }: { language: string; value: string }) => value),
@@ -48,6 +51,24 @@ function MathSlot({ index, block }: { index: number; block: boolean }) {
     <Suspense fallback={fallback}>
       <MathExpr tex={token.tex} display={token.display} block={block} raw={token.raw} />
     </Suspense>
+  );
+}
+
+function CiteSlot({ index }: { index: number }) {
+  const source = useContext(CitationSources).get(index);
+  if (!source) return <>[{index}]</>;
+  const label = `${source.title} · ${source.domain}`;
+  return (
+    <a
+      className="sc-cite"
+      href={source.url}
+      target="_blank"
+      rel="noopener noreferrer nofollow"
+      title={label}
+      aria-label={`Source ${source.index}: ${source.title} (${source.domain})`}
+    >
+      {source.index}
+    </a>
   );
 }
 
@@ -190,8 +211,11 @@ const components: Components = {
     return <div {...props}>{children}</div>;
   },
   span: ({ node: _node, children, ...props }) => {
-    const idx = (props as Record<string, unknown>)["data-math-idx"];
-    if (typeof idx === "string") return <MathSlot index={Number(idx)} block={false} />;
+    const rec = props as Record<string, unknown>;
+    const mathIdx = rec["data-math-idx"];
+    if (typeof mathIdx === "string") return <MathSlot index={Number(mathIdx)} block={false} />;
+    const citeIdx = rec["data-cite-idx"];
+    if (typeof citeIdx === "string") return <CiteSlot index={Number(citeIdx)} />;
     return <span {...props}>{children}</span>;
   },
   pre: ({ node, children }) => {
@@ -209,24 +233,32 @@ const basePlugins = [remarkGfm];
 export default memo(function Answer({
   text,
   streaming = false,
+  sources,
 }: {
   text: string;
   streaming?: boolean;
+  sources?: readonly WebSearchSource[];
 }) {
   const { text: body, tokens, sentinel } = useMemo(() => extractMathTokens(text), [text]);
-  const remarkPlugins = useMemo(
-    () => (tokens.length ? [remarkGfm, createRemarkMathPlugin(tokens, sentinel)] : basePlugins),
-    [tokens, sentinel],
-  );
+  const sourceMap = useMemo(() => buildSafeSourceMap(sources), [sources]);
+  const remarkPlugins = useMemo(() => {
+    if (!tokens.length && sourceMap.size === 0) return basePlugins;
+    const plugins: unknown[] = [remarkGfm];
+    if (tokens.length) plugins.push(createRemarkMathPlugin(tokens, sentinel));
+    if (sourceMap.size > 0) plugins.push(createRemarkCitationsPlugin(new Set(sourceMap.keys())));
+    return plugins as typeof basePlugins;
+  }, [tokens, sentinel, sourceMap]);
   return (
     <div className="sc-prose">
-      <MathTokens.Provider value={tokens}>
-        <Streaming.Provider value={streaming ? body.trimEnd().length : 0}>
-          <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
-            {body}
-          </Markdown>
-        </Streaming.Provider>
-      </MathTokens.Provider>
+      <CitationSources.Provider value={sourceMap}>
+        <MathTokens.Provider value={tokens}>
+          <Streaming.Provider value={streaming ? body.trimEnd().length : 0}>
+            <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
+              {body}
+            </Markdown>
+          </Streaming.Provider>
+        </MathTokens.Provider>
+      </CitationSources.Provider>
     </div>
   );
 });

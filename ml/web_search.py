@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
@@ -54,6 +54,18 @@ EXA_SEARCH_URL = "https://api.exa.ai/search"
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 
 SUPPORTED_PROVIDERS: Tuple[str, ...] = ("searxng", "tavily", "exa", "brave")
+VALID_SEARCH_SERVICE_MODES: Tuple[str, ...] = ("fast", "agentic", "deep")
+VALID_PROGRESS_STAGES: frozenset[str] = frozenset(
+    {"planning", "searching", "reading", "following_up", "verifying"}
+)
+DEFAULT_MAX_HOPS = 2
+HARD_MAX_HOPS = 2
+HARD_MAX_TOTAL_SOURCES = 12
+DEFAULT_REMOTE_INFO_CACHE_TTL_SEC = 60.0
+DEFAULT_REMOTE_INFO_FAIL_TTL_SEC = 10.0
+MAX_REMOTE_INFO_BYTES = 64 * 1024
+
+ProgressCallback = Callable[[Dict[str, Any]], Any]
 
 PROVIDER_LABELS: Dict[str, str] = {
     "searxng": "SearXNG",
@@ -109,11 +121,15 @@ WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
             "Search the live public web and read authoritative pages. "
             "MANDATORY: call `web_search` BEFORE answering whenever the user asks for exact facts, "
             "versions, releases, PEPs/CAPs/RFCs, defaults, limits, config options, error fixes, caveats, "
-            "pricing, fees, specs, or 2025/2026+ news/events about ANY named software tool, library, "
-            "framework, database, protocol, API, standard, product, or real-world entity. "
-            "Do NOT rely on memory for named-tool docs, defaults, limits, RFC/PEP/CAP details, or recent dates — "
-            "verify with `web_search` first. "
-            "For two-part or multi-spec lookups, you may pass up to 2 short queries in `queries`. "
+            "pricing, fees, specs, live weather, exchange rates, market/crypto prices, or 2025/2026+ "
+            "news/events about ANY named software tool, library, framework, database, protocol, API, "
+            "standard, product, location, or real-world entity. "
+            "Do NOT rely on memory for named-tool docs, defaults, limits, RFC/PEP/CAP details, live "
+            "weather/prices/rates, or recent dates — verify with `web_search` first. "
+            "For two-part or multi-spec lookups, pass up to 2 short queries in `queries`. "
+            "For multi-step questions where a secondary fact depends on first discovering a current "
+            "entity, version, or winner, search for step 1 first and use one follow-up `web_search` "
+            "only if a critical fact is still missing. "
             "SKIP `web_search` ONLY for: (a) creative writing (poems, haikus, stories), "
             "(b) pure math/algebra equations, (c) rewriting/editing user-provided text, or "
             "(d) generic textbook CS/science concepts with no named product, spec, or version "
@@ -232,6 +248,7 @@ _SERVER_SECRET_ENV_VARS: Tuple[str, ...] = (
     "STARCAST_EXA_API_KEY",
     "STARCAST_BRAVE_API_KEY",
     "STARCAST_WEB_SEARCH_API_KEY",
+    "STARCAST_SEARCH_AUTH_TOKEN",
 )
 _MOCK_SEARCH_CUE_RE = re.compile(
     r"(?i)\b(?:latest|today|current(?:ly)?|right now|news|weather|price|release|version|search)\b"
@@ -239,6 +256,8 @@ _MOCK_SEARCH_CUE_RE = re.compile(
 
 _SEARCH_TIMEOUT = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
 _SEARXNG_TIMEOUT = httpx.Timeout(connect=1.5, read=3.2, write=1.5, pool=1.5)
+_REMOTE_SEARCH_STREAM_TIMEOUT = httpx.Timeout(connect=3.0, read=20.0, write=5.0, pool=5.0)
+_REMOTE_INFO_TIMEOUT = httpx.Timeout(connect=1.5, read=2.0, write=1.5, pool=1.5)
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -458,6 +477,7 @@ def configured_secret_values() -> Tuple[str, ...]:
         "STARCAST_EXA_API_KEY",
         "STARCAST_BRAVE_API_KEY",
         "STARCAST_WEB_SEARCH_API_KEY",
+        "STARCAST_SEARCH_AUTH_TOKEN",
     ):
         val = os.environ.get(env_name, "").strip()
         if val and len(val) >= 6 and val not in found:
@@ -465,23 +485,23 @@ def configured_secret_values() -> Tuple[str, ...]:
     return tuple(found)
 
 
-def _validate_searxng_base_url(raw_url: str) -> str:
+def _validate_service_base_url(raw_url: str, *, env_name: str = "STARCAST_SEARXNG_URL") -> str:
     cleaned = (raw_url or "").strip().rstrip("/")
     if not cleaned:
-        raise ValueError("STARCAST_SEARXNG_URL must be non-empty.")
+        raise ValueError(f"{env_name} must be non-empty.")
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
-        raise ValueError("STARCAST_SEARXNG_URL must use http:// or https://.")
+        raise ValueError(f"{env_name} must use http:// or https://.")
     if parsed.username or parsed.password:
-        raise ValueError("STARCAST_SEARXNG_URL must not contain credentials.")
+        raise ValueError(f"{env_name} must not contain credentials.")
     if parsed.query or parsed.fragment:
-        raise ValueError("STARCAST_SEARXNG_URL must not contain query or fragment.")
+        raise ValueError(f"{env_name} must not contain query or fragment.")
     host = (parsed.hostname or "").strip().lower()
     if not host:
-        raise ValueError("STARCAST_SEARXNG_URL is missing a hostname.")
+        raise ValueError(f"{env_name} is missing a hostname.")
     if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
-        raise ValueError(f"Blocked metadata/internal SearXNG host '{host}'.")
+        raise ValueError(f"Blocked metadata/internal {env_name} host '{host}'.")
 
     allow_local = os.environ.get("STARCAST_ALLOW_LOCAL_UPSTREAMS", "").strip().lower() in (
         "1",
@@ -510,7 +530,7 @@ def _validate_searxng_base_url(raw_url: str) -> str:
             or ip_obj.is_multicast
             or ip_obj.is_unspecified
         ):
-            raise ValueError(f"Blocked link-local/metadata SearXNG IP '{host}'.")
+            raise ValueError(f"Blocked link-local/metadata {env_name} IP '{host}'.")
         if ip_obj.is_loopback:
             is_loopback = True
         elif ip_obj.is_private or ip_obj.is_reserved:
@@ -518,14 +538,51 @@ def _validate_searxng_base_url(raw_url: str) -> str:
 
     if is_private and not allow_local:
         raise ValueError(
-            f"Private LAN SearXNG host '{host}' requires STARCAST_ALLOW_LOCAL_UPSTREAMS=1."
+            f"Private LAN {env_name} host '{host}' requires STARCAST_ALLOW_LOCAL_UPSTREAMS=1."
         )
     if scheme == "http" and not is_loopback and not allow_http:
         raise ValueError(
-            f"Non-loopback http:// SearXNG host '{host}' requires https:// "
+            f"Non-loopback http:// {env_name} host '{host}' requires https:// "
             "(or STARCAST_ALLOW_INSECURE_HTTP_UPSTREAMS=1)."
         )
     return cleaned
+
+
+def _validate_searxng_base_url(raw_url: str) -> str:
+    return _validate_service_base_url(raw_url, env_name="STARCAST_SEARXNG_URL")
+
+
+def search_service_url() -> Optional[str]:
+    """Return validated `STARCAST_SEARCH_SERVICE_URL` when configured, else `None`."""
+    if _search_disabled_flag():
+        return None
+    raw = os.environ.get("STARCAST_SEARCH_SERVICE_URL", "").strip()
+    if not raw:
+        return None
+    try:
+        return _validate_service_base_url(raw, env_name="STARCAST_SEARCH_SERVICE_URL")
+    except ValueError as exc:
+        print(
+            f"[starcast-search] Ignoring invalid STARCAST_SEARCH_SERVICE_URL: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+
+def search_service_auth_token() -> str:
+    return os.environ.get("STARCAST_SEARCH_AUTH_TOKEN", "").strip()
+
+
+def search_service_mode() -> str:
+    raw = os.environ.get("STARCAST_SEARCH_SERVICE_MODE", "").strip().lower()
+    return raw if raw in VALID_SEARCH_SERVICE_MODES else "agentic"
+
+
+def search_service_cost_units() -> int:
+    if os.environ.get("STARCAST_SEARCH_SERVICE_COST_USD", "").strip():
+        return _env_usd_units("STARCAST_SEARCH_SERVICE_COST_USD", "0")
+    return _env_usd_units("STARCAST_WEB_SEARCH_COST_USD", "0")
 
 
 def searxng_base_url() -> str:
@@ -578,7 +635,9 @@ def active_providers() -> List[str]:
 
 
 def is_enabled() -> bool:
-    return bool(active_providers())
+    if _search_disabled_flag():
+        return False
+    return bool(search_service_url() or active_providers())
 
 
 def max_results() -> int:
@@ -601,6 +660,10 @@ def circuit_cooldown_sec() -> float:
     return _env_float("STARCAST_WEB_SEARCH_CIRCUIT_COOLDOWN_SEC", DEFAULT_CIRCUIT_COOLDOWN_SEC, 5.0, 3600.0)
 
 
+def remote_info_cache_ttl_sec() -> float:
+    return _env_float("STARCAST_SEARCH_INFO_CACHE_TTL_SEC", DEFAULT_REMOTE_INFO_CACHE_TTL_SEC, 0.0, 600.0)
+
+
 def provider_cost_units(provider_id: str) -> int:
     """Per-call search cost in 1e-7 USD units (`0` by default for Option B SearXNG + free tiers)."""
     specific_env = f"STARCAST_{provider_id.upper()}_COST_USD"
@@ -610,11 +673,23 @@ def provider_cost_units(provider_id: str) -> int:
 
 
 def max_configured_search_cost_units() -> int:
-    """Worst-case per-call search cost across active providers (used for upfront quota reservation)."""
+    """Worst-case per-call search cost across active providers or remote service."""
+    costs: List[int] = []
+    if search_service_url():
+        costs.append(search_service_cost_units())
     providers = active_providers()
-    if not providers:
+    for p in providers:
+        costs.append(provider_cost_units(p))
+    if not costs:
         return _env_usd_units("STARCAST_WEB_SEARCH_COST_USD", "0")
-    return max(provider_cost_units(p) for p in providers)
+    return max(costs)
+
+
+def configured_max_hops() -> int:
+    """Max model-driven search hops per reply: default 2 when $0/call, clamped to 1 if paid search cost > 0."""
+    if max_configured_search_cost_units() > 0:
+        return 1
+    return _env_int("STARCAST_WEB_SEARCH_MAX_HOPS", DEFAULT_MAX_HOPS, 1, HARD_MAX_HOPS)
 
 
 def provider_display_name(providers: Optional[Sequence[str]] = None) -> str:
@@ -623,7 +698,7 @@ def provider_display_name(providers: Optional[Sequence[str]] = None) -> str:
         return sanitize_untrusted_text(override, max_chars=80, single_line=True)
     chain = list(providers if providers is not None else active_providers())
     if not chain:
-        return ""
+        return "Starcast Search" if search_service_url() else ""
     if len(chain) == 1:
         return PROVIDER_SOLO_LABELS.get(chain[0], chain[0])
     return " + ".join(PROVIDER_LABELS.get(p, p) for p in chain)
@@ -644,8 +719,73 @@ def provider_privacy_url(providers: Optional[Sequence[str]] = None) -> str:
     return ""
 
 
+_REMOTE_INFO_LOCK = threading.Lock()
+_REMOTE_INFO_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _clear_remote_info_cache() -> None:
+    with _REMOTE_INFO_LOCK:
+        _REMOTE_INFO_CACHE.clear()
+
+
+def _sanitize_remote_info_payload(data: Dict[str, Any]) -> Dict[str, Any]:
+    enabled = bool(data.get("enabled", True))
+    raw_name = data.get("provider_name")
+    provider_name = (
+        sanitize_untrusted_text(raw_name, max_chars=80, single_line=True)
+        if isinstance(raw_name, str) and raw_name.strip()
+        else ""
+    ) or (provider_display_name() or "Starcast Search")
+    privacy_url = ""
+    raw_privacy = data.get("privacy_url")
+    if isinstance(raw_privacy, str) and raw_privacy.strip():
+        validated = validate_result_url(raw_privacy)
+        if validated and validated[0].startswith("https://"):
+            privacy_url = validated[0]
+    if not privacy_url:
+        privacy_url = provider_privacy_url()
+    raw_max = data.get("max_results")
+    eff_max = (
+        int(raw_max)
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and 1 <= raw_max <= HARD_MAX_RESULTS
+        else max_results()
+    )
+    info: Dict[str, Any] = {
+        "enabled": enabled,
+        "mode": "tool" if enabled else "off",
+        "provider_name": provider_name if enabled else "",
+        "privacy_url": privacy_url if enabled else "",
+        "max_results": eff_max,
+    }
+    raw_fastpaths = data.get("fastpaths")
+    if isinstance(raw_fastpaths, list):
+        clean_fp: List[str] = []
+        for item in raw_fastpaths[:32]:
+            if isinstance(item, str):
+                cleaned_item = sanitize_untrusted_text(item, max_chars=40, single_line=True)
+                if cleaned_item and cleaned_item not in clean_fp:
+                    clean_fp.append(cleaned_item)
+        if clean_fp:
+            info["fastpaths"] = clean_fp
+    return info
+
+
 def public_info() -> Dict[str, Any]:
     """The `web_search` part of `GET /api/mpp/info` (contains zero keys or internal URLs)."""
+    svc_url = search_service_url()
+    if svc_url:
+        now = time.monotonic()
+        with _REMOTE_INFO_LOCK:
+            cached = _REMOTE_INFO_CACHE.get(svc_url)
+            if cached is not None and now < cached[0]:
+                return dict(cached[1])
+        return {
+            "enabled": True,
+            "mode": "tool",
+            "provider_name": provider_display_name([]) or "Starcast Search",
+            "privacy_url": provider_privacy_url([]),
+            "max_results": max_results(),
+        }
     providers = active_providers()
     enabled = bool(providers)
     return {
@@ -655,6 +795,75 @@ def public_info() -> Dict[str, Any]:
         "privacy_url": provider_privacy_url(providers) if enabled else "",
         "max_results": max_results(),
     }
+
+
+async def public_info_async(
+    client: Optional[httpx.AsyncClient] = None,
+    *,
+    mock_mode: bool = False,
+) -> Dict[str, Any]:
+    """Async variant of `public_info()` that refreshes & caches `GET {STARCAST_SEARCH_SERVICE_URL}/v1/info`."""
+    svc_url = search_service_url()
+    if not svc_url:
+        return public_info()
+    now = time.monotonic()
+    ttl = remote_info_cache_ttl_sec()
+    if ttl > 0:
+        with _REMOTE_INFO_LOCK:
+            cached = _REMOTE_INFO_CACHE.get(svc_url)
+            if cached is not None and now < cached[0]:
+                return dict(cached[1])
+
+    fallback = {
+        "enabled": True,
+        "mode": "tool",
+        "provider_name": provider_display_name([]) or "Starcast Search",
+        "privacy_url": provider_privacy_url([]),
+        "max_results": max_results(),
+    }
+    if mock_mode and not (client is not None and isinstance(getattr(client, "_transport", None), httpx.MockTransport)):
+        return fallback
+
+    headers = {"Accept": "application/json", "User-Agent": RELAY_USER_AGENT}
+    token = search_service_auth_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    own_client = client is None
+    http = client or httpx.AsyncClient(timeout=_REMOTE_INFO_TIMEOUT)
+    try:
+        resp = await http.get(
+            f"{svc_url}/v1/info",
+            headers=headers,
+            timeout=_REMOTE_INFO_TIMEOUT,
+            follow_redirects=False,
+        )
+        if resp.status_code == 200 and len(resp.content) <= MAX_REMOTE_INFO_BYTES:
+            data = json.loads(resp.content.decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                sanitized = _sanitize_remote_info_payload(data)
+                if ttl > 0:
+                    with _REMOTE_INFO_LOCK:
+                        _REMOTE_INFO_CACHE[svc_url] = (time.monotonic() + ttl, sanitized)
+                return dict(sanitized)
+    except Exception as exc:
+        print(
+            f"[starcast-search] Remote /v1/info lookup failed: "
+            f"{sanitize_upstream_error(str(exc), secret=token or None)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    finally:
+        if own_client:
+            await http.aclose()
+
+    if ttl > 0:
+        with _REMOTE_INFO_LOCK:
+            _REMOTE_INFO_CACHE[svc_url] = (
+                time.monotonic() + min(DEFAULT_REMOTE_INFO_FAIL_TTL_SEC, ttl),
+                fallback,
+            )
+    return dict(fallback)
 
 
 # ---------------------------------------------------------------------------
@@ -1629,6 +1838,186 @@ def validate_result_url(raw_url: Any) -> Optional[Tuple[str, str]]:
 
     domain = host[4:] if host.startswith("www.") and len(host) > 4 else host
     return url, domain
+
+
+validate_public_http_url = validate_result_url
+
+
+_SAFE_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,118}[a-z0-9]$")
+
+
+def sanitize_progress_event(raw: Any, *, default_hop: int = 1) -> Optional[Dict[str, Any]]:
+    """Sanitize a live search progress payload before emitting it as SSE `event: status`."""
+    if not isinstance(raw, dict):
+        return None
+    stage = str(raw.get("stage") or "").strip().lower()
+    if stage not in VALID_PROGRESS_STAGES:
+        return None
+    raw_hop = raw.get("hop", default_hop)
+    hop = raw_hop if isinstance(raw_hop, int) and not isinstance(raw_hop, bool) and 1 <= raw_hop <= 5 else max(1, int(default_hop))
+    event: Dict[str, Any] = {"stage": stage, "hop": hop}
+
+    raw_queries = raw.get("queries")
+    if isinstance(raw_queries, (list, tuple)):
+        clean_qs: List[str] = []
+        for item in raw_queries[:4]:
+            if not isinstance(item, str):
+                continue
+            if _find_query_secret_block_reason(item) is not None:
+                continue
+            q = sanitize_untrusted_text(item, max_chars=120, single_line=True)
+            if q and _find_query_secret_block_reason(q) is None and q not in clean_qs:
+                clean_qs.append(q)
+        if clean_qs:
+            event["queries"] = clean_qs
+
+    raw_domains = raw.get("domains")
+    if isinstance(raw_domains, (list, tuple)):
+        clean_doms: List[str] = []
+        for item in raw_domains[:6]:
+            if not isinstance(item, str):
+                continue
+            dom = sanitize_untrusted_text(item, max_chars=120, single_line=True).lower()
+            if dom.startswith("www.") and len(dom) > 4:
+                dom = dom[4:]
+            if (
+                not dom
+                or "." not in dom
+                or not _SAFE_DOMAIN_RE.fullmatch(dom)
+                or dom in _BLOCKED_METADATA_HOSTS
+                or any(dom.endswith(suffix) for suffix in _BLOCKED_LOCAL_SUFFIXES)
+                or _looks_like_obfuscated_ip(dom)
+            ):
+                continue
+            try:
+                ipaddress.ip_address(dom)
+                continue
+            except ValueError:
+                pass
+            if dom not in clean_doms:
+                clean_doms.append(dom)
+        if clean_doms:
+            event["domains"] = clean_doms
+
+    raw_count = raw.get("count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and 0 <= raw_count <= 100:
+        event["count"] = raw_count
+
+    raw_detail = raw.get("detail")
+    if isinstance(raw_detail, str) and raw_detail.strip():
+        detail = sanitize_untrusted_text(raw_detail, max_chars=120, single_line=True)
+        if detail and _find_query_secret_block_reason(detail) is None:
+            event["detail"] = detail
+
+    return event
+
+
+def sanitize_remote_search_results(
+    raw_items: Sequence[Any],
+    *,
+    limit: int,
+    snippet_max_chars: int = 2400,
+) -> Tuple[SearchResult, ...]:
+    """Defense-in-depth re-validation of remote `starcast-search` results (URLs, titles, snippets, dates)."""
+    seen_keys: Set[str] = set()
+    cleaned: List[SearchResult] = []
+    for item in raw_items:
+        if len(cleaned) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        raw_url = item.get("url")
+        if validate_public_http_url(raw_url) is None:
+            continue
+        canon = canonicalize_result_url(raw_url)
+        if canon is None:
+            continue
+        url, domain, dedup_key = canon
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        title = (
+            sanitize_untrusted_text(
+                item.get("title") or domain, max_chars=MAX_RESULT_TITLE_CHARS, single_line=True
+            )
+            or domain
+        )
+        raw_snippet = item.get("snippet") or item.get("content") or item.get("text") or ""
+        snippet = sanitize_untrusted_text(raw_snippet, max_chars=snippet_max_chars, single_line=False)
+        published_at = _sanitize_published_at(item.get("published_at") or item.get("verified_at"))
+        cleaned.append(
+            SearchResult(
+                index=len(cleaned) + 1,
+                title=title,
+                url=url,
+                domain=domain,
+                snippet=snippet,
+                published_at=published_at,
+            )
+        )
+    return tuple(cleaned)
+
+
+def merge_hop_results(
+    existing: Sequence[SearchResult],
+    new_results: Sequence[SearchResult],
+    *,
+    max_total: int = HARD_MAX_TOTAL_SOURCES,
+) -> Tuple[Tuple[SearchResult, ...], Tuple[SearchResult, ...]]:
+    """Merge hop-2 results into existing `[1..N]` sources preserving `[1..N]` indices identically.
+
+    Returns `(all_merged_sources, hop_numbered_results)`:
+      - `all_merged_sources`: complete `[1..M]` list with original `[1..N]` untouched + new `[N+1..M]`
+      - `hop_numbered_results`: hop-2 results numbered by their final index in `[1..M]` (existing
+        index for deduplicated URLs, or `[N+1..M]` for brand-new URLs) for Pass 3 tool context.
+    """
+    merged: List[SearchResult] = list(existing)
+    key_to_idx: Dict[str, int] = {}
+    for item in merged:
+        canon = canonicalize_result_url(item.url)
+        dkey = canon[2] if canon else item.url.rstrip("/").lower()
+        key_to_idx[dkey] = item.index
+
+    hop_numbered: List[SearchResult] = []
+    seen_hop_indices: Set[int] = set()
+    for item in new_results:
+        canon = canonicalize_result_url(item.url)
+        if canon is None:
+            continue
+        url, domain, dkey = canon
+        if dkey in key_to_idx:
+            existing_idx = key_to_idx[dkey]
+            if existing_idx not in seen_hop_indices:
+                seen_hop_indices.add(existing_idx)
+                hop_numbered.append(
+                    SearchResult(
+                        index=existing_idx,
+                        title=item.title,
+                        url=url,
+                        domain=domain,
+                        snippet=item.snippet,
+                        published_at=item.published_at,
+                    )
+                )
+            continue
+        if len(merged) >= max_total:
+            continue
+        new_idx = len(merged) + 1
+        entry = SearchResult(
+            index=new_idx,
+            title=item.title,
+            url=url,
+            domain=domain,
+            snippet=item.snippet,
+            published_at=item.published_at,
+        )
+        merged.append(entry)
+        key_to_idx[dkey] = new_idx
+        seen_hop_indices.add(new_idx)
+        hop_numbered.append(entry)
+
+    return tuple(merged), tuple(hop_numbered)
 
 
 def canonicalize_result_url(raw_url: Any) -> Optional[Tuple[str, str, str]]:
@@ -2752,12 +3141,33 @@ class _CacheEntry:
     expires_at: float
 
 
+async def _emit_progress(
+    on_progress: Optional[ProgressCallback],
+    event: Dict[str, Any],
+    *,
+    default_hop: int = 1,
+) -> None:
+    if on_progress is None:
+        return
+    clean = sanitize_progress_event(event, default_hop=default_hop)
+    if clean is None:
+        return
+    try:
+        res = on_progress(clean)
+        if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+            await res
+    except Exception:
+        pass
+
+
 async def _enrich_results_with_fetched_pages(
     results: Tuple[SearchResult, ...],
     *,
     profile: QueryProfile,
     fetch_client: Optional[httpx.AsyncClient] = None,
     dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+    on_progress: Optional[ProgressCallback] = None,
+    hop: int = 1,
 ) -> Tuple[SearchResult, ...]:
     """Enrich top search results in parallel with SSRF-safe query-focused page passages.
 
@@ -2767,6 +3177,23 @@ async def _enrich_results_with_fetched_pages(
     """
     if not results or not web_fetch.is_fetch_enabled():
         return results
+    if on_progress is not None:
+        max_pages = web_fetch.max_fetch_pages()
+        fetch_domains: List[str] = []
+        fetch_count = 0
+        for item in results:
+            if fetch_count >= max_pages:
+                break
+            if not web_fetch.WEB_FETCHER._should_skip_url(item.url):
+                fetch_count += 1
+                if item.domain and item.domain not in fetch_domains:
+                    fetch_domains.append(item.domain)
+        if fetch_count > 0:
+            await _emit_progress(
+                on_progress,
+                {"stage": "reading", "domains": fetch_domains, "count": fetch_count, "hop": hop},
+                default_hop=hop,
+            )
     try:
         excerpts = await web_fetch.WEB_FETCHER.enrich_urls(
             [r.url for r in results],
@@ -2809,6 +3236,21 @@ async def _enrich_results_with_fetched_pages(
     return tuple(updated)
 
 
+def _parse_sse_frame(raw_frame: str) -> Optional[Tuple[str, str]]:
+    event_name = "message"
+    data_lines: List[str] = []
+    for line in raw_frame.splitlines():
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event_name = line[6:].strip() or "message"
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    if not data_lines:
+        return None
+    return event_name, "\n".join(data_lines)
+
+
 class WebSearchEngine:
     """Ordered failover search engine with bounded in-memory query cache and per-provider circuit breakers."""
 
@@ -2823,6 +3265,7 @@ class WebSearchEngine:
                 ttl_sec=max(1.0, float(cache_ttl_sec() or DEFAULT_CACHE_TTL_SEC)),
             )
             self._circuits: Dict[str, _CircuitState] = {}
+        _clear_remote_info_cache()
         web_fetch.WEB_FETCHER.reset()
 
     def _cache_get(self, key: str) -> Optional[_CacheEntry]:
@@ -2898,6 +3341,8 @@ class WebSearchEngine:
         topic: Optional[str] = None,
         fetch_client: Optional[httpx.AsyncClient] = None,
         dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+        on_progress: Optional[ProgressCallback] = None,
+        hop: int = 1,
     ) -> SearchResponse:
         providers = active_providers()
         if not providers:
@@ -2963,6 +3408,8 @@ class WebSearchEngine:
                         profile=profile,
                         fetch_client=fetch_client,
                         dns_resolver=dns_resolver,
+                        on_progress=on_progress,
+                        hop=hop,
                     )
 
             self._record_success(provider_id)
@@ -2980,6 +3427,206 @@ class WebSearchEngine:
             raise WebSearchQuotaError()
         raise WebSearchUnavailableError()
 
+    async def search_remote_stream(
+        self,
+        client: httpx.AsyncClient,
+        queries: Sequence[str],
+        *,
+        time_range: Optional[str] = None,
+        topic: Optional[str] = None,
+        max_results_override: Optional[int] = None,
+        hop: int = 1,
+        mode: Optional[str] = None,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> SearchResponse:
+        """Stream `POST {STARCAST_SEARCH_SERVICE_URL}/v1/search/stream` with live SSE progress and local re-validation."""
+        svc_url = search_service_url()
+        if not svc_url:
+            raise WebSearchUnavailableError("STARCAST_SEARCH_SERVICE_URL is not configured.")
+
+        deduped: List[str] = []
+        seen_q: Set[str] = set()
+        for q in queries:
+            if not isinstance(q, str) or not q.strip():
+                continue
+            clean_q = sanitize_untrusted_text(q, max_chars=MAX_MODEL_QUERY_CHARS, single_line=True)
+            if not clean_q:
+                continue
+            k = re.sub(r"\s+", " ", clean_q.lower())
+            if k not in seen_q:
+                seen_q.add(k)
+                deduped.append(clean_q)
+                if len(deduped) >= MAX_MULTI_QUERIES:
+                    break
+        if not deduped:
+            raise WebSearchUnavailableError("Empty search query.")
+
+        limit = (
+            max(1, min(int(max_results_override), HARD_MAX_RESULTS))
+            if max_results_override is not None
+            else max_results()
+        )
+        norm_tr = _normalize_time_range(time_range)
+        norm_topic = _normalize_topic(topic)
+        eff_mode = mode if mode in VALID_SEARCH_SERVICE_MODES else search_service_mode()
+        payload: Dict[str, Any] = {
+            "queries": deduped,
+            "time_range": norm_tr,
+            "topic": norm_topic,
+            "max_results": limit,
+            "hop": max(1, int(hop)),
+            "mode": eff_mode,
+        }
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            "User-Agent": RELAY_USER_AGENT,
+        }
+        token = search_service_auth_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        result_payload: Optional[Dict[str, Any]] = None
+        remote_error: Optional[Tuple[str, str]] = None
+        saw_progress = False
+
+        async def _dispatch_frame(raw_frame: str) -> None:
+            nonlocal result_payload, remote_error, saw_progress
+            parsed = _parse_sse_frame(raw_frame)
+            if parsed is None:
+                return
+            ev_name, data_str = parsed
+            try:
+                data = json.loads(data_str)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(data, dict):
+                return
+            if ev_name == "progress":
+                saw_progress = True
+                await _emit_progress(on_progress, data, default_hop=hop)
+            elif ev_name == "result":
+                result_payload = data
+            elif ev_name == "error":
+                code = str(data.get("code") or data.get("error") or "search_error").strip().lower()
+                msg = sanitize_upstream_error(
+                    str(data.get("message") or data.get("detail") or "Search service error"),
+                    secret=token or None,
+                    fallback="Search service error",
+                )
+                remote_error = (code, msg)
+
+        try:
+            async with client.stream(
+                "POST",
+                f"{svc_url}/v1/search/stream",
+                json=payload,
+                headers=headers,
+                timeout=_REMOTE_SEARCH_STREAM_TIMEOUT,
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (402, 429):
+                    raise WebSearchQuotaError()
+                if resp.status_code != 200:
+                    body_preview = (await resp.aread())[:512].decode("utf-8", errors="replace")
+                    safe = sanitize_upstream_error(
+                        body_preview, secret=token or None, fallback=f"HTTP {resp.status_code}"
+                    )
+                    print(
+                        f"[starcast-search] Remote search service HTTP {resp.status_code}: {safe}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    raise WebSearchUnavailableError()
+
+                total_bytes = 0
+                buf = ""
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_SEARCH_RESPONSE_BYTES:
+                        raise WebSearchUnavailableError("Remote search service exceeded response size limit.")
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while True:
+                        m = re.search(r"\r?\n\r?\n", buf)
+                        if not m:
+                            break
+                        raw_frame = buf[: m.start()]
+                        buf = buf[m.end() :]
+                        await _dispatch_frame(raw_frame)
+                if buf.strip():
+                    await _dispatch_frame(buf)
+        except WebSearchError:
+            raise
+        except httpx.TimeoutException as exc:
+            print("[starcast-search] Remote search service timed out.", file=sys.stderr, flush=True)
+            raise WebSearchUnavailableError() from exc
+        except httpx.HTTPError as exc:
+            print(
+                f"[starcast-search] Remote search service transport error: "
+                f"{sanitize_upstream_error(str(exc), secret=token or None)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise WebSearchUnavailableError() from exc
+
+        if remote_error is not None:
+            err_code, err_msg = remote_error
+            print(f"[starcast-search] Remote service error ({err_code}): {err_msg}", file=sys.stderr, flush=True)
+            if any(k in err_code for k in ("quota", "rate_limit", "429")):
+                raise WebSearchQuotaError()
+            raise WebSearchUnavailableError()
+
+        if result_payload is None:
+            raise WebSearchUnavailableError("Remote search service ended without a result event.")
+
+        if not saw_progress:
+            await _emit_progress(
+                on_progress,
+                {"stage": "searching", "queries": deduped, "hop": hop},
+                default_hop=hop,
+            )
+
+        raw_results = result_payload.get("results")
+        if not isinstance(raw_results, list) or not raw_results:
+            raw_sources = result_payload.get("sources")
+            raw_results = raw_sources if isinstance(raw_sources, list) else []
+
+        cleaned = sanitize_remote_search_results(raw_results, limit=limit)
+        if not cleaned:
+            if result_payload.get("blocked_reason"):
+                return SearchResponse(
+                    results=(),
+                    provider_id="starcast_search",
+                    provider_label="Starcast Search",
+                    cached=False,
+                    billed_units=0,
+                )
+            raise WebSearchUnavailableError("Remote search service returned no valid public results.")
+
+        raw_provider = result_payload.get("provider")
+        provider_label = (
+            sanitize_untrusted_text(raw_provider, max_chars=80, single_line=True)
+            if isinstance(raw_provider, str) and raw_provider.strip()
+            else ""
+        ) or (provider_display_name([]) or "Starcast Search")
+        cached_flag = bool(result_payload.get("cached"))
+        raw_billed = result_payload.get("billed_units")
+        remote_billed = (
+            int(raw_billed)
+            if isinstance(raw_billed, int) and not isinstance(raw_billed, bool) and raw_billed >= 0
+            else 0
+        )
+        local_cost = 0 if cached_flag else search_service_cost_units()
+        return SearchResponse(
+            results=cleaned,
+            provider_id="starcast_search",
+            provider_label=provider_label,
+            cached=cached_flag,
+            billed_units=max(remote_billed, local_cost),
+        )
+
     async def search_multi(
         self,
         client: httpx.AsyncClient,
@@ -2989,6 +3636,8 @@ class WebSearchEngine:
         topic: Optional[str] = None,
         fetch_client: Optional[httpx.AsyncClient] = None,
         dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+        on_progress: Optional[ProgressCallback] = None,
+        hop: int = 1,
     ) -> SearchResponse:
         """Execute 1-2 short queries in parallel and return a merged, deduplicated `SearchResponse`."""
         deduped: List[str] = []
@@ -3005,7 +3654,13 @@ class WebSearchEngine:
         if not deduped:
             raise WebSearchUnavailableError("Empty search query.")
         if len(deduped) == 1:
-            if time_range is None and topic is None and fetch_client is None and dns_resolver is None:
+            if (
+                time_range is None
+                and topic is None
+                and fetch_client is None
+                and dns_resolver is None
+                and on_progress is None
+            ):
                 return await self.search(client, deduped[0])
             return await self.search(
                 client,
@@ -3014,6 +3669,8 @@ class WebSearchEngine:
                 topic=topic,
                 fetch_client=fetch_client,
                 dns_resolver=dns_resolver,
+                on_progress=on_progress,
+                hop=hop,
             )
 
         outcomes = await asyncio.gather(
@@ -3025,6 +3682,8 @@ class WebSearchEngine:
                     topic=topic,
                     fetch_client=fetch_client,
                     dns_resolver=dns_resolver,
+                    on_progress=on_progress,
+                    hop=hop,
                 )
                 for q in deduped
             ),
@@ -3073,6 +3732,70 @@ class WebSearchEngine:
             provider_label=first.provider_label,
             cached=all(r.cached for r in ok_resps),
             billed_units=sum(r.billed_units for r in ok_resps),
+        )
+
+    async def search_stream(
+        self,
+        client: httpx.AsyncClient,
+        queries: Sequence[str],
+        *,
+        time_range: Optional[str] = None,
+        topic: Optional[str] = None,
+        hop: int = 1,
+        on_progress: Optional[ProgressCallback] = None,
+        fetch_client: Optional[httpx.AsyncClient] = None,
+        dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+    ) -> SearchResponse:
+        """Route to remote `STARCAST_SEARCH_SERVICE_URL` SSE service when configured, else local engine."""
+        if search_service_url():
+            try:
+                return await self.search_remote_stream(
+                    client,
+                    queries,
+                    time_range=time_range,
+                    topic=topic,
+                    hop=hop,
+                    on_progress=on_progress,
+                )
+            except WebSearchQuotaError:
+                raise
+            except WebSearchUnavailableError:
+                if not active_providers():
+                    raise
+                # Optional resilience when operator configured BOTH remote service and local fallback providers.
+
+        clean_list = [q.strip() for q in queries if isinstance(q, str) and q.strip()][:MAX_MULTI_QUERIES]
+        if clean_list:
+            await _emit_progress(
+                on_progress,
+                {"stage": "searching", "queries": clean_list, "hop": hop},
+                default_hop=hop,
+            )
+        if len(clean_list) > 1:
+            return await self.search_multi(
+                client,
+                clean_list,
+                time_range=time_range,
+                topic=topic,
+                fetch_client=fetch_client,
+                dns_resolver=dns_resolver,
+                on_progress=on_progress,
+                hop=hop,
+            )
+        single = clean_list[0] if clean_list else ""
+        # Preserve compatibility with tests that monkeypatch `WEB_SEARCH.search(client, query)` with 2 args.
+        is_unpatched = getattr(self.search, "__func__", None) is WebSearchEngine.search
+        if not is_unpatched and time_range is None and topic is None and fetch_client is None and dns_resolver is None:
+            return await self.search(client, single)
+        return await self.search(
+            client,
+            single,
+            time_range=time_range,
+            topic=topic,
+            fetch_client=fetch_client,
+            dns_resolver=dns_resolver,
+            on_progress=on_progress,
+            hop=hop,
         )
 
 

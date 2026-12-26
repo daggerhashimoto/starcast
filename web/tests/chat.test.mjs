@@ -4211,3 +4211,189 @@ test("all updates together: clean Home clears Orbit with recent chats + attachme
   const rawStorage = await page.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }));
   assert.ok(!rawStorage.includes("MUST_NOT_PERSIST_SNIPPET"));
 });
+
+test("Perplexity-style inline clickable [1] citation pills, XSS/code/math guards, live searching/reading/hop-2 progress, and mobile non-overflow", async (t) => {
+  const page = await visitUrl(
+    t,
+    async () => {
+      await freeOnlyGemmaRelay({ guest: 10, wallet: 25, only: true })();
+      server.state.webSearch = {
+        enabled: true,
+        provider_name: "Starcast Search",
+        privacy_url: "",
+        max_results: 6,
+        guest_daily_searches: 6,
+        wallet_daily_searches: 20,
+      };
+      return "/?worker=" + encodeURIComponent(server.origin + "/bedrock");
+    },
+    1280,
+    800,
+  );
+  const requests = [];
+  const consoleErrors = [];
+  const pageErrors = [];
+  page.on("request", (req) => requests.push(req.url()));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+  const msgBox = page.getByRole("textbox", { name: /^Message / });
+
+  // Configure live progress sequence: searching -> reading -> hop-1 sources [1..2] -> hop-2 searching -> verifying -> expanded [1..4]
+  server.state.webSearchTrigger = true;
+  server.state.webSearchStatuses = [
+    { stage: "searching", queries: ["stellar cli latest release"], hop: 1, delay: 220 },
+    {
+      stage: "reading",
+      domains: ["github.com", "crates.io", "docs.rs"],
+      count: 3,
+      hop: 1,
+      delay: 220,
+    },
+  ];
+  const hop1Sources = [
+    {
+      index: 1,
+      title: 'Stellar CLI 30.1.0 <script>alert("xss")</script>" onclick="alert(2)',
+      url: "https://github.com/stellar/stellar-cli/releases",
+      domain: "github.com",
+    },
+    {
+      index: 2,
+      title: "soroban-sdk on crates.io",
+      url: "https://crates.io/crates/soroban-sdk",
+      domain: "crates.io",
+    },
+    {
+      index: 5,
+      title: "Bad JS Link",
+      url: "javascript:alert(1)",
+      domain: "evil.test",
+    },
+    {
+      index: 6,
+      title: "Loopback SSRF",
+      url: "http://127.0.0.1:8888/admin",
+      domain: "127.0.0.1",
+    },
+    {
+      index: 7,
+      title: "Data URI",
+      url: "data:text/html,<h1>pwn</h1>",
+      domain: "data",
+    },
+  ];
+  const hop2Sources = [
+    ...hop1Sources,
+    {
+      index: 3,
+      title: "soroban-sdk 30.0.0 docs.rs",
+      url: "https://docs.rs/soroban-sdk/30.0.0",
+      domain: "docs.rs",
+    },
+    {
+      index: 4,
+      title: "Rust 1.85 Release Notes",
+      url: "https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html",
+      domain: "blog.rust-lang.org",
+    },
+  ];
+  server.state.webSearchSources = hop1Sources;
+  server.state.webSearchHop2 = {
+    statuses: [
+      { stage: "searching", queries: ["soroban-sdk 30.0.0 rust msrv"], hop: 2, delay: 220 },
+      { stage: "verifying", count: 4, hop: 2, delay: 180 },
+    ],
+    sources: hop2Sources,
+  };
+  server.state.reply = [
+    "Stellar CLI 30.1.0 is live [1], pairing with soroban-sdk 30.0.0 [2] and Rust 1.85 [3, 4] plus adjacent pills [1][3].",
+    "",
+    "Unknown index [99] and unsafe indices [5], [6], [7] stay plain text. Prices $5 and $10-$20 stay plain text.",
+    "",
+    "Math $a[1] + b[2] = c$ stays math, inline code `arr[1]` stays code, and [existing link [1]](https://example.org/manual) stays a single link.",
+    "",
+    "```js",
+    "const first = arr[1]; // [2] in code block",
+    "```",
+  ].join("\n");
+
+  await msgBox.fill("Check Stellar CLI release and soroban-sdk MSRV");
+  await msgBox.press("Enter");
+
+  // Live progress stages render smoothly across hop 1 and hop 2!
+  await page.locator(".sc-progress").getByText('Searching "stellar cli latest release"…').waitFor();
+  await page.locator(".sc-progress").getByText("Reading 3 pages (github.com, crates.io, docs.rs)…").waitFor();
+  // Hop 1 sources render `[1..2]` before hop 2 expands them to `[1..4]`!
+  await page.locator(".sc-progress").getByText('Searching again for "soroban-sdk 30.0.0 rust msrv"…').waitFor();
+  await page.locator(".sc-progress").getByText("Verifying facts across 4 sources…").waitFor();
+  await received(page);
+
+  // Expanded hop-2 sources list has exactly the 4 safe HTTPS sources (5/6/7 dropped, 0 images).
+  const sourceLinks = page.locator("ol.sc-sources a");
+  assert.equal(await sourceLinks.count(), 4);
+  assert.equal(await page.locator("ol.sc-sources img").count(), 0);
+
+  // Inline clickable citation pills: [1], [2], [3, 4] -> (3, 4), [1][3] -> (1, 3) => 6 pills total!
+  const prose = page.locator("article .sc-prose").first();
+  const cites = prose.locator("a.sc-cite");
+  assert.equal(await cites.count(), 6);
+  assert.deepEqual(await cites.allTextContents(), ["1", "2", "3", "4", "1", "3"]);
+
+  // Verify attributes & XSS escaping on pill [1].
+  const cite1 = cites.nth(0);
+  assert.equal(await cite1.getAttribute("href"), "https://github.com/stellar/stellar-cli/releases");
+  assert.equal(await cite1.getAttribute("target"), "_blank");
+  assert.equal(await cite1.getAttribute("rel"), "noopener noreferrer nofollow");
+  const title1 = (await cite1.getAttribute("title")) ?? "";
+  assert.ok(title1.includes("Stellar CLI 30.1.0") && title1.includes("github.com"));
+  assert.equal(await cite1.getAttribute("onclick"), null);
+
+  // Unknown [99] and unsafe [5], [6], [7] stay plain text; zero unsafe hrefs anywhere in prose!
+  await prose.getByText(/Unknown index \[99\] and unsafe indices \[5\], \[6\], \[7\] stay plain text\./).waitFor();
+  const allHrefs = await prose.locator("a").evaluateAll((els) => els.map((a) => a.getAttribute("href") || ""));
+  assert.ok(allHrefs.every((h) => /^https:\/\//.test(h)), `Unsafe href leaked: ${allHrefs.join(", ")}`);
+  assert.equal(await prose.locator("script").count(), 0);
+
+  // Inline code, fenced code block, KaTeX math, and existing Markdown link NEVER contain `.sc-cite`!
+  assert.equal(await prose.locator("code a.sc-cite").count(), 0);
+  assert.equal(await prose.locator("pre a.sc-cite").count(), 0);
+  assert.equal(await prose.locator(".katex a.sc-cite").count(), 0);
+  assert.equal(await prose.locator('a[href="https://example.org/manual"] a.sc-cite').count(), 0);
+  await prose.locator(".katex").first().waitFor();
+  assert.equal(await prose.locator(":not(pre) > code").textContent(), "arr[1]");
+
+  // Zero console errors, page errors, or external requests (strict CSP intact!).
+  assert.deepEqual(consoleErrors, []);
+  assert.deepEqual(pageErrors, []);
+  assert.ok(
+    !requests.some((u) => !u.startsWith(server.origin) && !u.startsWith("http://127.0.0.1") && !u.startsWith("data:")),
+    `Unexpected external request: ${requests.join(", ")}`,
+  );
+
+  // Desktop & phone viewport fit checks (zero horizontal overflow on 1280x800 and 390x844!).
+  await fits(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fits(page);
+
+  // Verify long live search/reading progress also never overflows on phone 390x844!
+  server.state.webSearchHop2 = null;
+  server.state.webSearchStatuses = [
+    {
+      stage: "reading",
+      domains: ["developers.stellar.org", "github.com", "crates.io", "docs.rs"],
+      count: 4,
+      hop: 1,
+      delay: 350,
+    },
+  ];
+  server.state.reply = "Mobile check ok [1].";
+  await msgBox.fill("Long mobile reading status test");
+  await msgBox.press("Enter");
+  await page.locator(".sc-progress").getByText(/Reading 4 pages/).waitFor();
+  await fits(page);
+  await received(page, 2);
+  await fits(page);
+});

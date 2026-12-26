@@ -9,6 +9,7 @@ spending cap again. Amounts are in USDC units (1e-7 USD), at the provider's pric
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import re
@@ -273,6 +274,7 @@ class Hold:
     units: int
     web_search: bool = False
     search_offered: bool = False
+    search_max_hops: int = 0
     settled: bool = False
 
 
@@ -286,6 +288,7 @@ class SearchToolResult:
     sources: Tuple[Dict[str, Any], ...] = ()
     provider_label: str = ""
     billed_units: int = 0
+    already_recorded: bool = False
 
 
 class FreeQuota:
@@ -389,6 +392,8 @@ class FreeQuota:
         search_cost_units: int = 0,
         plain_most_units: Optional[int] = None,
         auto_search_most_units: Optional[int] = None,
+        auto_search_2hop_most_units: Optional[int] = None,
+        max_search_hops: int = 1,
     ) -> Tuple[Optional[Hold], str]:
         """Take one reply and set its highest cost aside, or say which limit is in the way."""
         turns, _ = limits(spec, caller.mode)
@@ -396,6 +401,7 @@ class FreeQuota:
         plain_units = most_units if plain_most_units is None else plain_most_units
         total_reserve = most_units + (search_cost_units if web_search_enabled else 0)
         search_offered = False
+        granted_hops = 0
         with self._lock:
             starts = self._starts.get(caller.ip)
             if starts is None:
@@ -425,21 +431,40 @@ class FreeQuota:
                 if spent_so_far + total_reserve > _personal_cap(caller.mode):
                     return None, "free_search_quota_exceeded"
                 self._searches[search_key] = search_used + 1
+                granted_hops = 1
             elif auto_search_most_units is not None:
-                # Offer the `web_search` tool only when daily search quota & USD caps cover a 2-pass search;
+                # Offer `web_search` only when daily search quota & USD caps cover 1-hop or 2-hop passes;
                 # never increment `_searches` upfront so direct answers consume zero search quota.
                 search_key = (caller.day, caller.key)
                 search_used = self._searches.get(search_key, 0)
-                needed = max(plain_units, auto_search_most_units)
+                daily_limit = search_daily_limit(caller.mode)
+                needed_1 = max(plain_units, auto_search_most_units)
+                needed_2 = (
+                    max(needed_1, auto_search_2hop_most_units)
+                    if auto_search_2hop_most_units is not None
+                    else needed_1
+                )
                 if (
-                    search_used + 1 <= search_daily_limit(caller.mode)
-                    and total_so_far + needed <= _total_cap()
-                    and spent_so_far + needed <= _personal_cap(caller.mode)
+                    max_search_hops >= 2
+                    and auto_search_2hop_most_units is not None
+                    and search_used + 2 <= daily_limit
+                    and total_so_far + needed_2 <= _total_cap()
+                    and spent_so_far + needed_2 <= _personal_cap(caller.mode)
                 ):
-                    total_reserve = needed
+                    total_reserve = needed_2
                     search_offered = True
+                    granted_hops = 2
+                elif (
+                    search_used + 1 <= daily_limit
+                    and total_so_far + needed_1 <= _total_cap()
+                    and spent_so_far + needed_1 <= _personal_cap(caller.mode)
+                ):
+                    total_reserve = needed_1
+                    search_offered = True
+                    granted_hops = 1
                 else:
                     total_reserve = plain_units
+                    granted_hops = 0
             starts.append(now)
             self._starts[caller.ip] = starts
             self._running[caller.key] = self._running.get(caller.key, 0) + 1
@@ -452,7 +477,22 @@ class FreeQuota:
             total_reserve,
             web_search=web_search_enabled,
             search_offered=search_offered,
+            search_max_hops=granted_hops,
         ), ""
+
+    def can_run_extra_search(self, caller: Caller, extra_units: int = 0) -> bool:
+        """Check whether `caller` still has remaining daily search quota and USD headroom for another hop."""
+        with self._lock:
+            search_key = (caller.day, caller.key)
+            used = self._searches.get(search_key, 0)
+            if used + 1 > search_daily_limit(caller.mode):
+                return False
+            if extra_units > 0:
+                if self._total.get(caller.day, 0) + extra_units > _total_cap():
+                    return False
+                if self._spent.get((caller.day, caller.key), 0) + extra_units > _personal_cap(caller.mode):
+                    return False
+            return True
 
     def try_claim_search(self, caller: Caller) -> bool:
         """Atomically claim one daily search slot when the model invokes `web_search`."""
@@ -531,6 +571,7 @@ class FreeReply:
         max_tokens: int,
         *,
         auto_web_search: bool = False,
+        max_search_hops: int = 1,
         web_search_used: bool = False,
         sources: Optional[List[Dict[str, Any]]] = None,
         search_provider: Optional[str] = None,
@@ -541,7 +582,11 @@ class FreeReply:
         self.hold = hold
         self.max_tokens = max_tokens
         self.auto_web_search = auto_web_search
+        self.max_search_hops = (
+            max(1, min(int(max_search_hops), web_search.HARD_MAX_HOPS)) if auto_web_search else 0
+        )
         self.web_search_used = web_search_used
+        self.searches_completed = 1 if web_search_used else 0
         self.sources: List[Dict[str, Any]] = list(sources) if sources else []
         self.search_provider = search_provider or ""
         self.search_billed_units = max(0, int(search_billed_units))
@@ -555,12 +600,12 @@ class FreeReply:
         self.calls: Dict[int, Dict[str, Any]] = {}
         self._call_index: Dict[Any, int] = {}
         self._finish: Optional[str] = None
-        self._prior_usage: Optional[Dict[str, Any]] = None
-        self._pass1_raw_bytes = 0
-        self._pass2_started = False
-        self._pass2_sent = False
-        self._pass2_pieces = 0
-        self._pass2_text_bytes = 0
+        self._prior_usages: List[Dict[str, Any]] = []
+        self._pass_index = 1
+        self._pass_started = True
+        self._pass_sent = False
+        self._pass_pieces = 0
+        self._pass_raw_bytes = 0
         self.usage: Dict[str, Any] = {
             "input_tokens": prompt_tokens,
             "output_tokens": 0,
@@ -569,6 +614,11 @@ class FreeReply:
             "reasoning_tokens": 0,
             "metadata_usage_received": False,
         }
+
+    def mark_pass_sent(self) -> None:
+        self._pass_sent = True
+        if self._pass_index == 1:
+            self.sent = True
 
     def stop(self) -> None:
         self.stopped = True
@@ -586,52 +636,76 @@ class FreeReply:
                 self.usage[name] = getattr(event, name)
         self.usage["metadata_usage_received"] |= event.output_tokens is not None
 
-    def _snapshot_pass1_usage(self) -> None:
-        """Freeze Pass 1 token counts before starting Pass 2 so both passes are billed together."""
+    def _snapshot_current_pass_usage(self) -> None:
+        """Freeze the current pass's token counts before starting search + next pass."""
         u = dict(self.usage)
         if not u["metadata_usage_received"]:
-            u["output_tokens"] = max(self.pieces, ceil_div(self._pass1_raw_bytes, 4))
-        self._prior_usage = u
+            u["output_tokens"] = max(self._pass_pieces, ceil_div(self._pass_raw_bytes, 4))
+        self._prior_usages.append(u)
+        self._pass_started = False
+
+    def _begin_next_pass(self, prompt_tokens: int) -> None:
+        self._pass_index += 1
+        self._pass_started = True
+        self._pass_sent = False
+        self._pass_pieces = 0
+        self._pass_raw_bytes = 0
+        self._finish = None
+        self.usage = {
+            "input_tokens": prompt_tokens,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "reasoning_tokens": 0,
+            "metadata_usage_received": False,
+        }
 
     def _combined_usage(self) -> Dict[str, Any]:
-        if self._prior_usage is None:
+        if not self._prior_usages:
             combined = dict(self.usage)
             if not combined["metadata_usage_received"]:
                 arguments = "".join(call["function"]["arguments"] for call in self.calls.values())
                 size = max(
-                    self._pass1_raw_bytes,
+                    self._pass_raw_bytes,
                     len(f"{self.full_text}{arguments}".encode("utf-8", "replace")),
                 )
                 combined["output_tokens"] = max(self.pieces, ceil_div(size, 4))
             return combined
 
-        prior = self._prior_usage
         combined = {
-            "input_tokens": prior["input_tokens"],
-            "output_tokens": prior["output_tokens"],
-            "cache_read_input_tokens": prior["cache_read_input_tokens"],
-            "cache_write_input_tokens": prior["cache_write_input_tokens"],
-            "reasoning_tokens": prior["reasoning_tokens"],
-            "metadata_usage_received": bool(prior["metadata_usage_received"]),
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "reasoning_tokens": 0,
+            "metadata_usage_received": False,
         }
-        if self._pass2_started:
-            p2 = self.usage
-            p2_empty_failure = self._pass2_pieces == 0 and (self.failed or not self._pass2_sent)
-            if p2["metadata_usage_received"]:
-                combined["input_tokens"] += p2["input_tokens"]
-                combined["output_tokens"] += p2["output_tokens"]
-                combined["cache_read_input_tokens"] += p2["cache_read_input_tokens"]
-                combined["cache_write_input_tokens"] += p2["cache_write_input_tokens"]
-                combined["reasoning_tokens"] += p2["reasoning_tokens"]
+        for prior in self._prior_usages:
+            combined["input_tokens"] += prior["input_tokens"]
+            combined["output_tokens"] += prior["output_tokens"]
+            combined["cache_read_input_tokens"] += prior["cache_read_input_tokens"]
+            combined["cache_write_input_tokens"] += prior["cache_write_input_tokens"]
+            combined["reasoning_tokens"] += prior["reasoning_tokens"]
+            combined["metadata_usage_received"] |= bool(prior["metadata_usage_received"])
+
+        if self._pass_started:
+            cur = self.usage
+            cur_empty_failure = self._pass_pieces == 0 and (self.failed or not self._pass_sent)
+            if cur["metadata_usage_received"]:
+                combined["input_tokens"] += cur["input_tokens"]
+                combined["output_tokens"] += cur["output_tokens"]
+                combined["cache_read_input_tokens"] += cur["cache_read_input_tokens"]
+                combined["cache_write_input_tokens"] += cur["cache_write_input_tokens"]
+                combined["reasoning_tokens"] += cur["reasoning_tokens"]
                 combined["metadata_usage_received"] = True
-            elif not p2_empty_failure:
-                combined["input_tokens"] += p2["input_tokens"]
+            elif not cur_empty_failure:
+                combined["input_tokens"] += cur["input_tokens"]
                 combined["output_tokens"] += max(
-                    self._pass2_pieces, ceil_div(self._pass2_text_bytes, 4)
+                    self._pass_pieces, ceil_div(self._pass_raw_bytes, 4)
                 )
-                combined["cache_read_input_tokens"] += p2["cache_read_input_tokens"]
-                combined["cache_write_input_tokens"] += p2["cache_write_input_tokens"]
-                combined["reasoning_tokens"] += p2["reasoning_tokens"]
+                combined["cache_read_input_tokens"] += cur["cache_read_input_tokens"]
+                combined["cache_write_input_tokens"] += cur["cache_write_input_tokens"]
+                combined["reasoning_tokens"] += cur["reasoning_tokens"]
         return combined
 
     def settle(self) -> None:
@@ -645,14 +719,14 @@ class FreeReply:
             combined["cache_read_input_tokens"],
             combined["cache_write_input_tokens"],
         )
-        free_of_llm_cost = nothing and self._prior_usage is None and not combined["metadata_usage_received"]
+        free_of_llm_cost = nothing and not self._prior_usages and not combined["metadata_usage_received"]
         total_units = (0 if free_of_llm_cost else llm_units) + self.search_billed_units
-        # Once a web search succeeded, never refund its billed cost or daily search count.
+        # Once any web search succeeded, never refund its billed cost or daily search count.
         FREE_QUOTA.settle(
             self.hold,
             total_units,
             give_back=nothing,
-            give_back_search=False if self.web_search_used else nothing,
+            give_back_search=False if (self.web_search_used or self.searches_completed > 0) else nothing,
         )
 
     def _read(self, event: UpstreamStreamEvent) -> Iterator[Piece]:
@@ -700,17 +774,12 @@ class FreeReply:
         text: str,
         call: Optional[Dict[str, Any]],
         thinking: bool,
-        *,
-        is_pass2: bool = False,
     ) -> str:
         self.pieces += 1
+        self._pass_pieces += 1
         self.full_text += text
         self.text[thinking] += text
-        if is_pass2:
-            self._pass2_pieces += 1
-            self._pass2_text_bytes += len(text.encode("utf-8", "replace"))
-        else:
-            self._pass1_raw_bytes += len(text.encode("utf-8", "replace"))
+        self._pass_raw_bytes += len(text.encode("utf-8", "replace"))
         if call is not None:
             add_tool_call_delta(self.calls, call)
         return format_sse(
@@ -736,7 +805,15 @@ class FreeReply:
         prompt_hash: str,
         trace_root: Callable[[str, int, Dict[str, Any]], str],
         *,
-        run_search: Optional[Callable[[Any], Awaitable[SearchToolResult]]] = None,
+        run_search: Optional[
+            Callable[[Any, int, Callable[[Dict[str, Any]], Awaitable[None]]], Awaitable[SearchToolResult]]
+        ] = None,
+        start_next_pass: Optional[
+            Callable[
+                [int, str, str, str, str, int, bool],
+                Tuple[int, AsyncGenerator[UpstreamStreamEvent, None], bool],
+            ]
+        ] = None,
         start_pass2: Optional[
             Callable[[str, str, str, str, int], Tuple[int, AsyncGenerator[UpstreamStreamEvent, None]]]
         ] = None,
@@ -782,188 +859,238 @@ class FreeReply:
                     "sources": list(self.sources),
                 },
             )
+        has_search_loop = (
+            self.auto_web_search
+            and run_search is not None
+            and (start_next_pass is not None or start_pass2 is not None)
+        )
         try:
-            if not (self.auto_web_search and run_search is not None and start_pass2 is not None):
+            if not has_search_loop:
                 # Closed here and not by the garbage collector: a reader who leaves must not keep the
                 # provider's connection.
                 async with aclosing(self._pieces(events)) as pieces:
                     async for text, call, thinking in pieces:
                         yield self._emit_token(started, text, call, thinking)
             else:
-                # Pass 1 with automatic `web_search` tool: stream direct answers immediately with zero
-                # overhead, intercepting only native `web_search` tool calls or Gemma-4 `call:web_search{...}`.
-                prefix_state = "pending"  # "pending" | "matched" | "normal"
-                prefix_chunks: List[str] = []
-                prefix_text = ""
-                native_call_block: Any = None
-                native_call_id = ""
-                native_call_args = ""
-                saw_native_search = False
+                # Smart 1..2 hop research loop:
+                #   - Pass 1 streams direct answers immediately with zero overhead.
+                #   - If Pass 1 calls `web_search` (hop 1): streams live progress (`event: status`),
+                #     emits `[1..N]` sources, and runs Pass 2 (keeping `web_search` available ONLY if
+                #     `hop < max_search_hops` and quota/cap allow).
+                #   - If Pass 2 answers directly: streams straight to user (zero extra round-trip!).
+                #   - If Pass 2 calls `web_search` (hop 2): emits hop-2 progress + merged `[1..M]`
+                #     sources, then runs Pass 3 with `tools=None` (hard cap 2 hops).
+                current_events = events
+                current_allow_search = True
+                hop = 0
+                need_sep = False
 
-                async with aclosing(events):
-                    async for event in events:
-                        if self.stopped:
-                            break
-                        if event.kind == "usage":
-                            self._apply_usage_event(event)
-                            continue
-                        if event.kind == "stop":
-                            self._finish = event.finish_reason
-                            continue
-                        if event.kind == "reasoning" and event.text:
-                            if self.pieces >= self.max_tokens:
-                                self._finish = "length"
-                                self.cancel_event.set()
-                                break
-                            yield self._emit_token(started, event.text, None, True)
-                            continue
-                        if event.kind == "tool_start":
-                            self._pass1_raw_bytes += len(
-                                f"{event.tool_name}{event.arguments_delta}".encode("utf-8", "replace")
-                            )
-                            if not saw_native_search and event.tool_name == web_search.WEB_SEARCH_TOOL_NAME:
-                                saw_native_search = True
-                                native_call_block = event.block_key
-                                native_call_id = event.tool_id or f"call_{self.stream_id}_ws"
-                                native_call_args = event.arguments_delta or ""
-                            continue
-                        if event.kind == "tool_args":
-                            self._pass1_raw_bytes += len((event.arguments_delta or "").encode("utf-8", "replace"))
-                            if saw_native_search and event.block_key == native_call_block and event.arguments_delta:
-                                native_call_args += event.arguments_delta
-                            continue
-                        if event.kind == "text" and event.text:
-                            if saw_native_search:
-                                self._pass1_raw_bytes += len(event.text.encode("utf-8", "replace"))
-                                continue
-                            if prefix_state != "normal":
-                                prefix_chunks.append(event.text)
-                                prefix_text += event.text
-                                state_now = web_search.classify_inline_tool_prefix(prefix_text)
-                                if state_now == "none" or (state_now == "matched" and len(prefix_text) > 2048):
-                                    prefix_state = "normal"
-                                    for chunk in prefix_chunks:
-                                        if self.pieces >= self.max_tokens:
-                                            self._finish = "length"
-                                            self.cancel_event.set()
-                                            break
-                                        yield self._emit_token(started, chunk, None, False)
-                                    prefix_chunks.clear()
-                                    prefix_text = ""
-                                    if self.pieces >= self.max_tokens:
-                                        break
-                                else:
-                                    prefix_state = state_now
-                                continue
-                            if self.pieces >= self.max_tokens:
-                                self._finish = "length"
-                                self.cancel_event.set()
-                                break
-                            yield self._emit_token(started, event.text, None, False)
-
-                # Decide whether Pass 1 invoked `web_search` (native tool_calls or Gemma-4 inline syntax).
-                search_call_id = ""
-                raw_search_req: Optional[web_search.SearchRequest] = None
-                if not self.stopped:
-                    if saw_native_search:
-                        search_call_id = native_call_id or f"call_{self.stream_id}_ws"
-                        raw_search_req = web_search.parse_tool_call_request(native_call_args)
-                    elif prefix_state == "matched" and prefix_text:
-                        parsed_inline = web_search.parse_inline_web_search_request(prefix_text)
-                        if parsed_inline is not None:
-                            self._pass1_raw_bytes += len(prefix_text.encode("utf-8", "replace"))
-                            search_call_id = f"call_{self.stream_id}_ws"
-                            raw_search_req = parsed_inline
-                            prefix_chunks.clear()
-                            prefix_text = ""
-
-                # Flush any short held prefix that turned out NOT to be a `web_search` call.
-                if raw_search_req is None and prefix_chunks and not self.stopped:
-                    for chunk in prefix_chunks:
-                        if self.pieces >= self.max_tokens:
-                            self._finish = "length"
-                            self.cancel_event.set()
-                            break
-                        yield self._emit_token(started, chunk, None, False)
-                    prefix_chunks.clear()
+                while True:
+                    pass_visible_start = len(self.text[False])
+                    prefix_state = "pending" if current_allow_search else "normal"
+                    prefix_chunks: List[str] = []
                     prefix_text = ""
+                    native_call_block: Any = None
+                    native_call_id = ""
+                    native_call_args = ""
+                    saw_native_search = False
 
-                # Run search + streaming Pass 2 (with tools omitted so max 1 search per reply).
-                if raw_search_req is not None and not self.stopped:
-                    self._snapshot_pass1_usage()
-                    yield format_sse(
-                        "status",
-                        {"stream_id": self.stream_id, "stage": "searching"},
-                    )
-                    outcome = await run_search(raw_search_req)
+                    async with aclosing(current_events):
+                        async for event in current_events:
+                            if self.stopped:
+                                break
+                            if event.kind == "usage":
+                                self._apply_usage_event(event)
+                                continue
+                            if event.kind == "stop":
+                                self._finish = event.finish_reason
+                                continue
+                            if event.kind == "reasoning" and event.text:
+                                if self.pieces >= self.max_tokens:
+                                    self._finish = "length"
+                                    self.cancel_event.set()
+                                    break
+                                yield self._emit_token(started, event.text, None, True)
+                                continue
+                            if current_allow_search and event.kind == "tool_start":
+                                self._pass_raw_bytes += len(
+                                    f"{event.tool_name}{event.arguments_delta}".encode("utf-8", "replace")
+                                )
+                                if not saw_native_search and event.tool_name == web_search.WEB_SEARCH_TOOL_NAME:
+                                    saw_native_search = True
+                                    native_call_block = event.block_key
+                                    native_call_id = event.tool_id or f"call_{self.stream_id}_ws{hop + 1}"
+                                    native_call_args = event.arguments_delta or ""
+                                continue
+                            if current_allow_search and event.kind == "tool_args":
+                                self._pass_raw_bytes += len((event.arguments_delta or "").encode("utf-8", "replace"))
+                                if saw_native_search and event.block_key == native_call_block and event.arguments_delta:
+                                    native_call_args += event.arguments_delta
+                                continue
+                            if event.kind == "text" and event.text:
+                                if current_allow_search and saw_native_search:
+                                    self._pass_raw_bytes += len(event.text.encode("utf-8", "replace"))
+                                    continue
+                                if prefix_state != "normal":
+                                    prefix_chunks.append(event.text)
+                                    prefix_text += event.text
+                                    state_now = web_search.classify_inline_tool_prefix(prefix_text)
+                                    if state_now == "none" or (state_now == "matched" and len(prefix_text) > 2048):
+                                        prefix_state = "normal"
+                                        for chunk in prefix_chunks:
+                                            if self.pieces >= self.max_tokens:
+                                                self._finish = "length"
+                                                self.cancel_event.set()
+                                                break
+                                            piece_text = chunk
+                                            if need_sep:
+                                                if not piece_text[0].isspace():
+                                                    piece_text = "\n\n" + piece_text
+                                                need_sep = False
+                                            yield self._emit_token(started, piece_text, None, False)
+                                        prefix_chunks.clear()
+                                        prefix_text = ""
+                                        if self.pieces >= self.max_tokens:
+                                            break
+                                    else:
+                                        prefix_state = state_now
+                                    continue
+                                if self.pieces >= self.max_tokens:
+                                    self._finish = "length"
+                                    self.cancel_event.set()
+                                    break
+                                piece_text = event.text
+                                if need_sep:
+                                    if not piece_text[0].isspace():
+                                        piece_text = "\n\n" + piece_text
+                                    need_sep = False
+                                yield self._emit_token(started, piece_text, None, False)
+
+                    # Decide whether this pass invoked `web_search` (native tool_calls or Gemma-4 inline syntax).
+                    search_call_id = ""
+                    raw_search_req: Optional[web_search.SearchRequest] = None
+                    if current_allow_search and not self.stopped and hop < self.max_search_hops:
+                        if saw_native_search:
+                            search_call_id = native_call_id or f"call_{self.stream_id}_ws{hop + 1}"
+                            raw_search_req = web_search.parse_tool_call_request(native_call_args)
+                        elif prefix_state == "matched" and prefix_text:
+                            parsed_inline = web_search.parse_inline_web_search_request(prefix_text)
+                            if parsed_inline is not None:
+                                self._pass_raw_bytes += len(prefix_text.encode("utf-8", "replace"))
+                                search_call_id = f"call_{self.stream_id}_ws{hop + 1}"
+                                raw_search_req = parsed_inline
+                                prefix_chunks.clear()
+                                prefix_text = ""
+
+                    # Flush any short held prefix that turned out NOT to be a `web_search` call.
+                    if raw_search_req is None and prefix_chunks and not self.stopped:
+                        for chunk in prefix_chunks:
+                            if self.pieces >= self.max_tokens:
+                                self._finish = "length"
+                                self.cancel_event.set()
+                                break
+                            piece_text = chunk
+                            if need_sep:
+                                if not piece_text[0].isspace():
+                                    piece_text = "\n\n" + piece_text
+                                need_sep = False
+                            yield self._emit_token(started, piece_text, None, False)
+                        prefix_chunks.clear()
+                        prefix_text = ""
+
+                    if raw_search_req is None or self.stopped:
+                        break
+
+                    # Execute search hop with live `event: status` streaming.
+                    hop += 1
+                    pass_visible_text = self.text[False][pass_visible_start:]
+                    self._snapshot_current_pass_usage()
+
+                    progress_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue(maxsize=64)
+
+                    async def _on_progress(ev: Dict[str, Any], _hop: int = hop) -> None:
+                        if self.stopped:
+                            return
+                        clean_ev = web_search.sanitize_progress_event(ev, default_hop=_hop)
+                        if clean_ev is None:
+                            return
+                        try:
+                            progress_queue.put_nowait(clean_ev)
+                        except asyncio.QueueFull:
+                            pass
+
+                    async def _run_hop_search(
+                        _req: web_search.SearchRequest = raw_search_req,
+                        _hop: int = hop,
+                    ) -> SearchToolResult:
+                        try:
+                            return await run_search(_req, _hop, _on_progress)
+                        finally:
+                            await progress_queue.put(None)
+
+                    search_task = asyncio.create_task(_run_hop_search())
+                    while True:
+                        ev = await progress_queue.get()
+                        if ev is None:
+                            break
+                        if not self.stopped:
+                            yield format_sse("status", {"stream_id": self.stream_id, **ev})
+                    outcome = await search_task
+
                     # Record billable search outcome BEFORE checking `self.stopped` so a mid-search
-                    # `/stop` can never drop a completed search's cost from `$1/day` or personal caps.
+                    # `/stop` on hop 1 or hop 2 can never drop a completed search's cost from caps.
                     if outcome.used_search:
                         self.web_search_used = True
-                        self.sources = list(outcome.sources)
-                        self.search_provider = outcome.provider_label
-                        self.search_billed_units = max(0, int(outcome.billed_units))
-                    if not self.stopped:
-                        if outcome.used_search and self.sources:
-                            sources_emitted = True
-                            yield format_sse(
-                                "sources",
-                                {
-                                    "stream_id": self.stream_id,
-                                    "provider": self.search_provider,
-                                    "sources": list(self.sources),
-                                },
-                            )
-                        remaining_tokens = self.max_tokens - self.pieces
-                        if remaining_tokens > 0:
-                            pass2_prompt_tokens, pass2_events = start_pass2(
-                                search_call_id,
-                                outcome.safe_query,
-                                self.text[False],
-                                outcome.tool_result_text,
-                                remaining_tokens,
-                            )
-                            self._pass2_started = True
-                            self._pass2_sent = False
-                            self._pass2_pieces = 0
-                            self._pass2_text_bytes = 0
-                            self._finish = None
-                            self.usage = {
-                                "input_tokens": pass2_prompt_tokens,
-                                "output_tokens": 0,
-                                "cache_read_input_tokens": 0,
-                                "cache_write_input_tokens": 0,
-                                "reasoning_tokens": 0,
-                                "metadata_usage_received": False,
-                            }
-                            need_sep = bool(self.text[False] and not self.text[False][-1].isspace())
-                            async with aclosing(pass2_events):
-                                async for event in pass2_events:
-                                    if self.stopped:
-                                        break
-                                    if event.kind == "usage":
-                                        self._apply_usage_event(event)
-                                        continue
-                                    if event.kind == "stop":
-                                        self._finish = event.finish_reason
-                                        continue
-                                    if event.kind in ("text", "reasoning") and event.text:
-                                        if self.pieces >= self.max_tokens:
-                                            self._finish = "length"
-                                            self.cancel_event.set()
-                                            break
-                                        piece_text = event.text
-                                        if event.kind == "text" and need_sep:
-                                            if not piece_text[0].isspace():
-                                                piece_text = "\n\n" + piece_text
-                                            need_sep = False
-                                        yield self._emit_token(
-                                            started,
-                                            piece_text,
-                                            None,
-                                            event.kind == "reasoning",
-                                            is_pass2=True,
-                                        )
+                        if outcome.sources:
+                            self.sources = list(outcome.sources)
+                        if outcome.provider_label:
+                            self.search_provider = outcome.provider_label
+                        if not outcome.already_recorded:
+                            self.searches_completed += 1
+                            self.search_billed_units += max(0, int(outcome.billed_units))
+
+                    if self.stopped:
+                        break
+
+                    if outcome.used_search and self.sources:
+                        sources_emitted = True
+                        yield format_sse(
+                            "sources",
+                            {
+                                "stream_id": self.stream_id,
+                                "provider": self.search_provider,
+                                "sources": list(self.sources),
+                            },
+                        )
+
+                    remaining_tokens = self.max_tokens - self.pieces
+                    if remaining_tokens <= 0:
+                        break
+
+                    want_more_search = bool(outcome.used_search and hop < self.max_search_hops)
+                    if start_next_pass is not None:
+                        next_prompt_tokens, current_events, current_allow_search = start_next_pass(
+                            hop,
+                            search_call_id,
+                            outcome.safe_query,
+                            pass_visible_text,
+                            outcome.tool_result_text,
+                            remaining_tokens,
+                            want_more_search,
+                        )
+                    else:
+                        assert start_pass2 is not None
+                        next_prompt_tokens, current_events = start_pass2(
+                            search_call_id,
+                            outcome.safe_query,
+                            pass_visible_text,
+                            outcome.tool_result_text,
+                            remaining_tokens,
+                        )
+                        current_allow_search = False
+
+                    self._begin_next_pass(next_prompt_tokens)
+                    need_sep = bool(self.text[False] and not self.text[False][-1].isspace())
         except Exception as exc:
             self.failed = True
             known = isinstance(exc, UpstreamRequestError)

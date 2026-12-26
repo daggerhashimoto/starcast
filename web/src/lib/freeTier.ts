@@ -3,7 +3,10 @@ import type {
   MppChatMessage,
   MppInfoResponse,
   MppRelayModelInfo,
+  MppStreamStatusEvent,
   ReasoningEffort,
+  SearchProgressStage,
+  SearchProgressState,
   WebSearchSource,
 } from "../types/soroban";
 import { streamMppInference } from "./mpp";
@@ -104,13 +107,86 @@ export function parseWebSearchInfo(
   return { enabled: true, providerName, privacyUrl, maxResults };
 }
 
+const SEARCH_PROGRESS_STAGES = new Set<SearchProgressStage>([
+  "planning",
+  "searching",
+  "reading",
+  "following_up",
+  "verifying",
+]);
+const SAFE_DOMAIN_RE = /^[a-z0-9][a-z0-9.-]{0,58}[a-z0-9]$/;
+
+/** Sanitizes an untrusted SSE `event: status` frame into a safe `SearchProgressState`. */
+export function parseSearchProgress(
+  frame: MppStreamStatusEvent | null | undefined,
+): SearchProgressState | undefined {
+  if (!frame || typeof frame.stage !== "string") return undefined;
+  const stage = frame.stage.trim().toLowerCase() as SearchProgressStage;
+  if (!SEARCH_PROGRESS_STAGES.has(stage)) return undefined;
+  const out: SearchProgressState = { stage };
+
+  if (Array.isArray(frame.queries)) {
+    const queries: string[] = [];
+    for (const raw of frame.queries.slice(0, 3)) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+      if (clean && !queries.includes(clean)) queries.push(clean);
+    }
+    if (queries.length) out.queries = queries;
+  }
+
+  if (Array.isArray(frame.domains)) {
+    const domains: string[] = [];
+    for (const raw of frame.domains.slice(0, 5)) {
+      if (typeof raw !== "string") continue;
+      const dom = raw
+        .replace(CONTROL_CHARS_RE, "")
+        .trim()
+        .toLowerCase()
+        .replace(/^www\./, "")
+        .slice(0, 60);
+      if (
+        !dom ||
+        !dom.includes(".") ||
+        !SAFE_DOMAIN_RE.test(dom) ||
+        dom === "localhost" ||
+        dom.endsWith(".localhost") ||
+        dom.endsWith(".local") ||
+        dom.endsWith(".internal") ||
+        dom.endsWith(".arpa") ||
+        dom.endsWith(".lan") ||
+        PRIVATE_IPV4_RE.test(dom) ||
+        OBFUSCATED_IP_RE.test(dom)
+      ) {
+        continue;
+      }
+      if (!domains.includes(dom)) {
+        domains.push(dom);
+      }
+    }
+    if (domains.length) out.domains = domains;
+  }
+
+  if (Number.isSafeInteger(frame.count) && (frame.count as number) >= 0 && (frame.count as number) <= 100) {
+    out.count = frame.count;
+  }
+  if (Number.isSafeInteger(frame.hop) && (frame.hop as number) >= 1 && (frame.hop as number) <= 5) {
+    out.hop = frame.hop;
+  }
+  if (typeof frame.detail === "string") {
+    const detail = frame.detail.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+    if (detail) out.detail = detail;
+  }
+  return out;
+}
+
 /** Filters and strips web search sources to safe `{index, title, url, domain}` metadata (never raw snippets). */
 export function sanitizeWebSearchSources(raw: unknown): WebSearchSource[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: WebSearchSource[] = [];
   for (const item of raw) {
-    if (out.length >= 8) break;
+    if (out.length >= 16) break;
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     const parsed = parseSafeHttpUrl(rec.url);
@@ -300,7 +376,9 @@ export async function streamFreeTurn({
     },
     onStatus(frame) {
       if (turn.streamId && frame.stream_id && frame.stream_id !== turn.streamId) return;
-      turn.searching = frame.stage === "searching";
+      const progress = parseSearchProgress(frame);
+      turn.searchProgress = progress;
+      turn.searching = Boolean(progress);
       update({ ...turn });
     },
     onSources(frame) {
@@ -310,6 +388,7 @@ export async function streamFreeTurn({
       if (typeof frame.provider === "string" && frame.provider.trim())
         turn.searchProvider = frame.provider.trim().slice(0, 80);
       turn.searching = false;
+      turn.searchProgress = undefined;
       update({ ...turn });
     },
     onToken(frame) {
@@ -322,6 +401,7 @@ export async function streamFreeTurn({
       )
         throw new Error("The relay miscounted this free reply, so it was cut short.");
       turn.searching = false;
+      turn.searchProgress = undefined;
       text.push(frame.token_text, frame.in_think, frame.elapsed_ms);
       turn.tokens++;
       turn.rate = (turn.tokens * 1000) / Math.max(1, frame.elapsed_ms);
@@ -364,6 +444,7 @@ export async function streamFreeTurn({
   update({
     ...turn,
     searching: undefined,
+    searchProgress: undefined,
     receipt,
     answer,
     thinking: thinking || undefined,

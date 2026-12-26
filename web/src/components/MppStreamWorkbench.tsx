@@ -19,7 +19,8 @@ import {
 import { formatFileMeta, type AttachmentMeta } from "../lib/attachments";
 import { refusedHost } from "../lib/finalCharge";
 import type { ChatTurn } from "../lib/mppChat";
-import type { WebSearchSource } from "../types/soroban";
+import type { SearchProgressState, WebSearchSource } from "../types/soroban";
+import { parseSafeHttpUrl } from "../lib/freeTier";
 import { CopyButton } from "./Controls";
 import { Icon, Star } from "./Icon";
 import { Home } from "./chat/Home";
@@ -120,12 +121,64 @@ function RepeatNote({
   );
 }
 
+function truncateProgressText(value: string, max = 56): string {
+  const clean = value.trim();
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+function formatSearchProgress(progress?: SearchProgressState): string {
+  if (!progress) return "Searching the web…";
+  const hop = progress.hop ?? 1;
+  const primaryQuery = progress.queries?.[0] ? truncateProgressText(progress.queries[0]) : "";
+  const extraQueries =
+    progress.queries && progress.queries.length > 1 ? ` (+${progress.queries.length - 1})` : "";
+  const shownDomains = (progress.domains ?? []).slice(0, 3);
+  const extraDomains = (progress.domains?.length ?? 0) - shownDomains.length;
+
+  switch (progress.stage) {
+    case "planning":
+      if (primaryQuery) return `Planning search for "${primaryQuery}"…`;
+      return hop >= 2 ? "Planning follow-up search…" : "Planning web search…";
+    case "searching":
+      if (primaryQuery) {
+        return hop >= 2
+          ? `Searching again for "${primaryQuery}"${extraQueries}…`
+          : `Searching "${primaryQuery}"${extraQueries}…`;
+      }
+      return hop >= 2 ? "Searching the web again…" : "Searching the web…";
+    case "reading": {
+      const count = progress.count && progress.count > 0 ? progress.count : shownDomains.length;
+      const pageWord = count === 1 ? "page" : "pages";
+      if (count > 0 && shownDomains.length > 0) {
+        const suffix = extraDomains > 0 ? `, +${extraDomains}` : "";
+        return `Reading ${count} ${pageWord} (${shownDomains.join(", ")}${suffix})…`;
+      }
+      if (count > 0) return `Reading ${count} ${pageWord}…`;
+      if (shownDomains.length > 0) return `Reading ${shownDomains.join(", ")}…`;
+      return "Reading sources…";
+    }
+    case "following_up":
+      if (primaryQuery) return `Following up on "${primaryQuery}"…`;
+      if (shownDomains.length > 0) return `Following up on ${shownDomains.slice(0, 2).join(", ")}…`;
+      return "Following up on search leads…";
+    case "verifying":
+      if (progress.count && progress.count > 0) {
+        return `Verifying facts across ${progress.count} ${progress.count === 1 ? "source" : "sources"}…`;
+      }
+      return "Verifying facts across sources…";
+    default:
+      return "Searching the web…";
+  }
+}
+
 /** The wait before a reply. It looks like the thinking line, which often takes its place. */
 function Waiting({ children }: { children: string }) {
   return (
     <p className="sc-progress">
       <Icon name="spark" size={15} />
-      {children}
+      <span className="sc-progress-text" title={children}>
+        {children}
+      </span>
     </p>
   );
 }
@@ -135,7 +188,7 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
   // The notice below says that it didn't finish.
   if (turn.free && !turn.tokens && !turn.receipt && !streaming) return null;
   if (streaming) {
-    if (turn.searching) return <Waiting>Searching the web…</Waiting>;
+    if (turn.searching) return <Waiting>{formatSearchProgress(turn.searchProgress)}</Waiting>;
     if (turn.thinking) return null;
     return <Waiting>Waiting for the first word…</Waiting>;
   }
@@ -156,9 +209,7 @@ function ReplyWithoutText({ turn, streaming }: { turn: ChatTurn; streaming: bool
 
 /** Compact numbered web sources rendered below a searched reply. Never fetches external images/favicons. */
 function SourcesList({ sources }: { sources?: WebSearchSource[] }) {
-  const safe = (sources ?? []).filter(
-    (item) => typeof item.url === "string" && /^https?:\/\//i.test(item.url),
-  );
+  const safe = (sources ?? []).filter((item) => parseSafeHttpUrl(item.url) !== null);
   if (!safe.length) return null;
   return (
     <section className="sc-sources-wrap" aria-label="Web sources">
@@ -320,7 +371,7 @@ function Conversation({
                 />
               )}
               <Suspense fallback={<PlainAnswer text={turn.answer} />}>
-                <Answer text={turn.answer} />
+                <Answer text={turn.answer} sources={turn.sources} />
               </Suspense>
               <SourcesList sources={turn.sources} />
             </article>
@@ -401,9 +452,11 @@ function Conversation({
                 {turn.answer ? (
                   <>
                     <Suspense fallback={<PlainAnswer text={turn.answer} />}>
-                      <Answer text={turn.answer} streaming={live} />
+                      <Answer text={turn.answer} streaming={live} sources={turn.sources} />
                     </Suspense>
-                    {live && turn.searching && <Waiting>Searching the web…</Waiting>}
+                    {live && turn.searching && (
+                      <Waiting>{formatSearchProgress(turn.searchProgress)}</Waiting>
+                    )}
                   </>
                 ) : (
                   <ReplyWithoutText turn={turn} streaming={live} />

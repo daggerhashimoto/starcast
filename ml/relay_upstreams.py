@@ -83,6 +83,7 @@ _SEARCH_SECRET_ENV_VARS: Tuple[str, ...] = (
     "STARCAST_EXA_API_KEY",
     "STARCAST_BRAVE_API_KEY",
     "STARCAST_WEB_SEARCH_API_KEY",
+    "STARCAST_SEARCH_AUTH_TOKEN",
 )
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0)

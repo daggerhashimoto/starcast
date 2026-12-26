@@ -589,6 +589,61 @@ def test_quota_snapshot_exposes_search_sublimits() -> None:
         assert frame(direct, "receipt")["free_quota"]["search_turns_remaining"] == 4
 
 
+def test_two_hop_reservation_clamps_on_search_limit_and_usd_cap() -> None:
+    model = spec(GEMMA)
+    with relay(
+        STARCAST_WEB_SEARCH_PROVIDERS="searxng",
+        STARCAST_FREE_GUEST_DAILY_SEARCHES="2",
+        STARCAST_FREE_DAILY_USD_CAP="1.00",
+        STARCAST_FREE_GUEST_DAILY_USD_CAP="0.03",
+    ):
+        quota = free_tier.FREE_QUOTA
+        # 2 searches remaining + plenty of USD headroom -> granted 2 hops.
+        h2, code = quota.reserve(
+            ME,
+            model,
+            10_000,
+            auto_search_most_units=20_000,
+            auto_search_2hop_most_units=35_000,
+            max_search_hops=2,
+        )
+        assert code == "" and h2 is not None and h2.search_offered and h2.search_max_hops == 2
+        assert quota.can_run_extra_search(ME)
+        assert quota.try_claim_search(ME)
+        assert quota.can_run_extra_search(ME)  # 1 left
+        assert quota.try_claim_search(ME)
+        assert not quota.can_run_extra_search(ME)  # 0 left
+        quota.settle(h2, 10_000, give_back=False, give_back_search=False)
+
+        # Reset and leave only 1 daily search -> clamps automatically to 1 hop.
+        quota.reset()
+        assert quota.try_claim_search(ME)
+        h1, code = quota.reserve(
+            ME,
+            model,
+            10_000,
+            auto_search_most_units=20_000,
+            auto_search_2hop_most_units=35_000,
+            max_search_hops=2,
+        )
+        assert code == "" and h1 is not None and h1.search_offered and h1.search_max_hops == 1
+        quota.settle(h1, 10_000, give_back=False, give_back_search=False)
+
+        # USD headroom covers 1 hop (20k) but NOT 2 hops (35k) -> clamps automatically to 1 hop.
+        quota.reset()
+        quota._add(ME, 275_000)  # 25k remaining under $0.03 (300k) guest cap
+        h_cap, code = quota.reserve(
+            ME,
+            model,
+            10_000,
+            auto_search_most_units=20_000,
+            auto_search_2hop_most_units=35_000,
+            max_search_hops=2,
+        )
+        assert code == "" and h_cap is not None and h_cap.search_offered and h_cap.search_max_hops == 1
+        quota.settle(h_cap, 10_000, give_back=False, give_back_search=False)
+
+
 def main() -> None:
     tests = [fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
     failed = 0
