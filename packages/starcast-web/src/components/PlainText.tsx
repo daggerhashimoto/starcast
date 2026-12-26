@@ -17,11 +17,16 @@ export function hasExcessiveBidi(text: string): boolean {
                cp === 0x200e || cp === 0x200f || cp === 0x061c) {
       if (++controls > 100) return true;
       continue;
+    } else if ((cp >= 0x0600 && cp <= 0x0605) || (cp >= 0x0660 && cp <= 0x0669) ||
+               (cp >= 0x066b && cp <= 0x066c) || cp === 0x06dd || (cp >= 0x06f0 && cp <= 0x06f9) ||
+               (cp >= 0x0890 && cp <= 0x0891) || cp === 0x08e2 || (cp >= 0x10d30 && cp <= 0x10d39) ||
+               (cp >= 0x10d40 && cp <= 0x10d49) || (cp >= 0x10e60 && cp <= 0x10e7e)) {
+      direction = 1; // Unicode 16 AN/EN numbers inside RTL blocks.
     } else if ((cp >= 0x0590 && cp <= 0x08ff) || (cp >= 0xfb1d && cp <= 0xfdff) ||
                (cp >= 0xfe70 && cp <= 0xfefc) || (cp >= 0x10800 && cp <= 0x10fff) ||
                (cp >= 0x1e800 && cp <= 0x1efff)) {
       direction = -1;
-    } else if (/[\s\p{M}\p{Cc}\p{Cf}]/u.test(String.fromCodePoint(cp))) {
+    } else if (/[\s\p{Mn}\p{Me}\p{Cc}\p{Cf}]/u.test(String.fromCodePoint(cp))) {
       continue;
     } else {
       // Symbols, numbers and private-use characters can also be strong LTR.
@@ -50,10 +55,7 @@ export function hasRiskyRun(text: string): boolean {
       if (++consecutiveMarks > 12 || ++runMarks > 600) return true;
     } else {
       consecutiveMarks = 0;
-      if (char.codePointAt(0)! < 0x80 || cjk.test(char)) {
-        run = 0;
-        continue;
-      }
+      if (char.codePointAt(0)! < 0x80 || cjk.test(char)) continue;
     }
     if (++run > 1_500) return true;
   }
