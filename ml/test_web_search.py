@@ -271,6 +271,20 @@ def test_gemma4_inline_tool_prefix_and_parser() -> None:
         assert web_search.classify_inline_tool_prefix(raw) == "matched", raw
         assert web_search.parse_inline_web_search_call(raw) == expected, (raw, expected)
 
+    # Hermes / Qwen3 inline `<tool_call>` fallback (when upstream omits a tool-call parser)
+    assert web_search.classify_inline_tool_prefix("<tool") == "pending"
+    assert web_search.classify_inline_tool_prefix('<tool_call>\n{"name":"web_search"') == "matched"
+    qwen_req = web_search.parse_inline_web_search_request(
+        '<tool_call>\n{"name": "web_search", "arguments": {"query": "FastAPI BaseHTTPMiddleware caveat"}}\n</tool_call>'
+    )
+    assert qwen_req is not None and qwen_req.query == "FastAPI BaseHTTPMiddleware caveat"
+    assert (
+        web_search.parse_inline_web_search_request(
+            '<tool_call>{"name": "other_tool", "arguments": {"query": "x"}}</tool_call>'
+        )
+        is None
+    )
+
 
 def test_url_validation_and_injection_stripping() -> None:
     raw_items = [
@@ -698,10 +712,10 @@ def test_gemma4_inline_tool_call_two_pass_streaming() -> None:
                 delta("stop", content="}"),
                 usage(190, 21),
             )
-        # On $0 SearXNG with default 2-hop enabled, Pass 2 retains `web_search` with follow-up guidance;
+        # On $0 SearXNG with default 2-hop enabled, Pass 2 retains `web_search` with anti-guessing follow-up guidance;
         # answering directly streams straight to the user with zero extra round-trip.
         assert body["tools"][0]["function"]["name"] == "web_search"
-        assert "only invoke `web_search` one more time" in body["messages"][-1]["content"]
+        assert "DO NOT guess from memory — call `web_search` once more" in body["messages"][-1]["content"]
         return sse(
             delta(content="The latest Soroban SDK "),
             delta("stop", content="is 30.0.0 [1]."),
@@ -2231,9 +2245,9 @@ def test_two_hop_research_merged_sources_token_accounting_and_hard_cap() -> None
                 usage(180, 20),
             )
         if len(llm_bodies) == 2:
-            # Pass 2: `web_search` still available with clear follow-up framing; model triggers hop 2 via inline syntax!
+            # Pass 2: `web_search` still available with anti-guessing follow-up framing; model triggers hop 2 via inline syntax!
             assert body["tools"][0]["function"]["name"] == "web_search"
-            assert "Answer directly if the results above are sufficient" in body["messages"][-1]["content"]
+            assert "Verify every part of the user's question against the results above" in body["messages"][-1]["content"]
             return sse(
                 delta(content="call:web_search{query:soroban-sdk 30.0.0 MSRV}"),
                 delta("stop"),

@@ -2513,8 +2513,11 @@ async def _free_reply(
             )
         )
         followup_note = (
-            "\n\n[Answer directly if the results above are sufficient; only invoke `web_search` "
-            "one more time if a critical lead/fact is still missing.]"
+            "\n\n[Verify every part of the user's question against the results above. "
+            "If ALL required facts and entities are explicitly present, answer directly with [n] citations. "
+            "If ANY secondary fact, entity attribute, or requested item is missing from the results above "
+            "(e.g. a person's biography, birthplace, degree, past teams, or another item in a comparison), "
+            "DO NOT guess from memory — call `web_search` once more right now targeting that specific missing entity/fact.]"
         )
 
         def _make_next_messages(result_content: str) -> List[Dict[str, Any]]:

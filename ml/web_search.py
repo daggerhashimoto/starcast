@@ -120,22 +120,25 @@ WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
         "description": (
             "Search the live public web and read authoritative pages. "
             "MANDATORY: call `web_search` BEFORE answering whenever the user asks for exact facts, "
-            "versions, releases, PEPs/CAPs/RFCs, defaults, limits, config options, error fixes, caveats, "
+            "versions, releases, PEPs/CAPs/RFCs, defaults, limits, config options, error fixes, "
+            "framework/library caveats, gotchas, middleware behavior, recommended alternatives, "
             "pricing, fees, specs, live weather, exchange rates, market/crypto prices, or 2025/2026+ "
             "news/events about ANY named software tool, library, framework, database, protocol, API, "
             "standard, product, location, or real-world entity. "
-            "Do NOT rely on memory for named-tool docs, defaults, limits, RFC/PEP/CAP details, live "
-            "weather/prices/rates, or recent dates — verify with `web_search` first. "
+            "Do NOT rely on memory for named-tool docs, defaults, limits, caveats, RFC/PEP/CAP details, "
+            "live weather/prices/rates, or recent dates — verify with `web_search` first. "
             "For two-part or multi-spec lookups, pass up to 2 short queries in `queries`. "
             "For multi-step questions where a secondary fact depends on first discovering a current "
             "entity, version, or winner, search for step 1 first and use one follow-up `web_search` "
-            "only if a critical fact is still missing. "
+            "if any required secondary fact is still missing — never guess missing biographical or "
+            "technical attributes from memory. "
             "SKIP `web_search` ONLY for: (a) creative writing (poems, haikus, stories), "
             "(b) pure math/algebra equations, (c) rewriting/editing user-provided text, or "
             "(d) generic textbook CS/science concepts with no named product, spec, or version "
             "(e.g. explaining binary search). "
-            "Use concise 3-6 word keyword queries. Privacy: NEVER include user secrets, API keys, "
-            "wallet seeds, emails, personal details, or attached file contents."
+            "Use concise 3-6 word keyword queries (for live weather/spot prices omit today's date, "
+            "e.g. 'Tokyo weather' or 'EUR USD BTC XLM price'). Privacy: NEVER include user secrets, "
+            "API keys, wallet seeds, emails, personal details, or attached file contents."
         ),
         "parameters": {
             "type": "object",
@@ -180,11 +183,12 @@ WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
     },
 }
 
-# Gemma 4 checkpoints hosted without a server-side Gemma-4 tool parser emit native tool calls
-# as plain text starting with `call:web_search{...}` (or `<|call|>call:web_search{...}`).
+# Gemma 4 and Hermes/Qwen3 checkpoints hosted without a server-side tool parser may emit native
+# tool calls as plain text (`call:web_search{...}`, `<|call|>call:web_search{...}`, or `<tool_call>...`).
 INLINE_WEB_SEARCH_PREFIXES: Tuple[str, ...] = (
     "call:web_search{",
     "<|call|>call:web_search{",
+    "<tool_call>",
 )
 _INLINE_CALL_RE = re.compile(
     r"^\s*(?:<\|call\|>\s*)?call:web_search\{(.*)\}\s*(?:<call\|>|<\|call\|>)?\s*$",
@@ -1285,10 +1289,25 @@ def _build_search_request_from_dict(obj: Dict[str, Any]) -> Optional[SearchReque
 
 
 def parse_inline_web_search_request(text: str) -> Optional[SearchRequest]:
-    """Extract `SearchRequest(query, queries, time_range, topic)` from a Gemma-4 inline `call:web_search{...}` string."""
+    """Extract `SearchRequest(query, queries, time_range, topic)` from inline `call:web_search{...}` or `<tool_call>` text."""
     if not isinstance(text, str) or not text.strip():
         return None
     stripped = text.strip()
+    if stripped.startswith("<tool_call>"):
+        inner_tc = stripped[len("<tool_call>") :]
+        close_idx = inner_tc.find("</tool_call>")
+        if close_idx != -1:
+            inner_tc = inner_tc[:close_idx]
+        inner_tc = inner_tc.strip()
+        try:
+            tc_obj = json.loads(inner_tc)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(tc_obj, dict):
+            return None
+        if str(tc_obj.get("name") or "").strip() != WEB_SEARCH_TOOL_NAME:
+            return None
+        return parse_tool_call_request(tc_obj.get("arguments"))
     if stripped.startswith("<|call|>"):
         stripped = stripped[len("<|call|>") :].lstrip()
     if not stripped.startswith("call:web_search{"):
