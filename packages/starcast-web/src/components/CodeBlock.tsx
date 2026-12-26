@@ -1,23 +1,31 @@
-import { lazy, memo, Suspense } from "react";
-import { ErrorBoundary } from "./ErrorBoundary.js";
+import { memo, useEffect, useState } from "react";
+import type { HighlightInput, HighlightResult } from "./highlightWorker.js";
+import { PlainContent } from "./PlainText.js";
 import { CopyButton } from "./ui.js";
+import { createWorkerClient } from "./workerClient.js";
 
-const Highlight = lazy(async () => {
-  const { default: hljs } = await import("highlight.js/lib/common");
-  return {
-    default: function Highlight({ language, value }: { language: string; value: string }) {
-      if (!hljs.getLanguage(language)) return <code>{value}</code>;
-      // Only the highlighter's escaped output is HTML. Markdown and raw model text never are.
-      const highlighted = hljs.highlight(value, { language, ignoreIllegals: true }).value;
-      return <code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />;
-    },
-  };
-});
+export const MAX_HIGHLIGHT_CHARS = 20_000;
+const highlight = createWorkerClient<HighlightInput, HighlightResult>(
+  () => new Worker(new URL("./highlightWorker.ts", import.meta.url), { type: "module" }),
+);
 
-export const CodeBlock = memo(function CodeBlock({ language, value, label }: {
-  language: string; value: string; label?: string;
-}) {
-  const plain = <code>{value}</code>;
+interface CodeBlockProps extends HighlightInput {
+  label?: string;
+  streaming?: boolean;
+  withinBudget?: boolean;
+}
+
+export const CodeBlock = memo(function CodeBlock({ language, value, label, streaming, withinBudget = true }: CodeBlockProps) {
+  const key = !streaming && withinBudget && language && value && value.length <= MAX_HIGHLIGHT_CHARS
+    ? language + "\n" + value : null;
+  const [result, setResult] = useState<{ key: string; html: string } | null>(null);
+  useEffect(() => {
+    if (!key) return;
+    return highlight(key, { language, value }, reply => {
+      setResult(reply?.ok === true && typeof reply.html === "string" ? { key, html: reply.html } : null);
+    });
+  }, [key, language, value]);
+
   return (
     <div className="code-block">
       <div className="code-head">
@@ -25,13 +33,10 @@ export const CodeBlock = memo(function CodeBlock({ language, value, label }: {
         <CopyButton value={value} label="code" text />
       </div>
       <pre tabIndex={0}>
-        {language && value.length < 50_000 ? (
-          <ErrorBoundary key={language} fallback={plain}>
-            <Suspense fallback={plain}>
-              <Highlight language={language} value={value} />
-            </Suspense>
-          </ErrorBoundary>
-        ) : plain}
+        {/* Only use the highlighter's escaped HTML for this exact language and source. */}
+        {result && result.key === key
+          ? <code className="hljs" dangerouslySetInnerHTML={{ __html: result.html }} />
+          : <code><PlainContent text={value} /></code>}
       </pre>
     </div>
   );
