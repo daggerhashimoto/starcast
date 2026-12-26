@@ -7,7 +7,10 @@ import { dateTime, number, percent, pretty, shorten } from "./format.js";
 import { CopyButton, CopyValue, Encryption, Notice, Spinner } from "./ui.js";
 
 const origin = "http://127.0.0.1:8787";
-const proxy = "starcast v2-proxy --directory https://directory.0ai.run --require-e2ee --port 8787";
+const clone = "git clone https://github.com/kimbotai1337/starcast.git";
+const buildCli = `${clone} && cd starcast/cli && npm install && npm run build`;
+const buildSeller = `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build); done`;
+const proxy = "node dist/index.js v2-proxy --directory https://directory.0ai.run --require-e2ee --port 8787";
 const tools = ["Claude Code", "Cursor", "Codex", "OpenAI SDK", "Anthropic SDK"] as const;
 type Tool = (typeof tools)[number];
 type Language = "TypeScript" | "Python";
@@ -37,9 +40,11 @@ export function Connect({ directory, points, selected }: ConnectProps) {
             <h2><Terminal size={20} />Connect your tools</h2>
             <ol className="guide">
               <li>
-                <h3>Initialize Starcast</h3>
-                <p>Set up a local wallet and follow the prompts to deposit Testnet USDC.</p>
-                <Command value="npx starcast init" />
+                <h3>Clone and initialize the CLI</h3>
+                <p>Use Node.js 22.12 or later to build the CLI from the Starcast repository.</p>
+                <Command value={buildCli} />
+                <p>In the same terminal, set up a local wallet and deposit Testnet USDC.</p>
+                <Command value="node dist/index.js init" />
               </li>
               <li>
                 <h3>Start the encrypted proxy</h3>
@@ -95,12 +100,16 @@ export function Connect({ directory, points, selected }: ConnectProps) {
             <h2><Server size={19} />Sell your GPU</h2>
             <p>Run a model locally. Starcast detects Ollama, LM Studio, vLLM and SGLang, then opens an encrypted
               outbound tunnel to the directory. No inbound ports required.</p>
-            <Command value="npx starcast sell" />
+            <p>With Node.js 22.12 or later, clone the repository and build the protocol, directory, seller node
+              and CLI in that order.</p>
+            <Command value={buildSeller} />
+            <p>Start the seller from the repository root.</p>
+            <Command value="node cli/dist/index.js sell" />
             <details className="flags">
               <summary>Optional pricing and backend flags</summary>
               <p>Set <code>--backend</code> to your server. Prices use whole nanodollars per token.
                 This example charges $0.08 for 1M input tokens and $0.24 for 1M output tokens.</p>
-              <Command value="npx starcast sell --backend ollama --price-in 80 --price-out 240" />
+              <Command value="node cli/dist/index.js sell --backend ollama --price-in 80 --price-out 240" />
             </details>
             <SellerCheck directory={directory} points={points} />
           </section>
@@ -114,7 +123,7 @@ function Command({ value }: { value: string }) {
   return (
     <div className="command">
       <span className="mono" aria-hidden="true">$</span>
-      <code>{value}</code>
+      <code tabIndex={0}>{value}</code>
       <CopyButton value={value} label="command" />
     </div>
   );

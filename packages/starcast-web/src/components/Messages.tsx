@@ -1,7 +1,9 @@
 import { lazy, memo, Suspense } from "react";
 import { BrainCircuit, ChevronRight, ReceiptText, RotateCcw } from "lucide-react";
 import type { ChatMessage, V2ChatHook } from "../hooks/index.js";
+import { ErrorBoundary } from "./ErrorBoundary.js";
 import { amount, number, plural, shorten } from "./format.js";
+import { needsPlainText } from "./markdownGuard.js";
 import { CopyButton, Encryption, Mark, Notice, Spinner } from "./ui.js";
 
 const RichText = lazy(() => import("./RichText.js"));
@@ -57,6 +59,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const { text, reasoning, status, omittedMessages } = message;
   const streaming = status === "streaming";
   const thinking = streaming && !text && reasoning;
+  const plain = <div className="plain-text" dir="auto">{text}</div>;
   return (
     <>
       <div className="answer-head">
@@ -75,11 +78,13 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
           <div dir="auto">{reasoning}</div>
         </details>
       )}
-      {text && (
-        <Suspense fallback={<div className="plain-text">{text}</div>}>
-          <RichText text={text} />
-        </Suspense>
-      )}
+      {text && (needsPlainText(text) ? plain : (
+        <ErrorBoundary key={message.id} fallback={plain}>
+          <Suspense fallback={plain}>
+            <RichText text={text} />
+          </Suspense>
+        </ErrorBoundary>
+      ))}
       {streaming && !thinking && <span role="status" className="inline message-note"><Spinner />Generating…</span>}
       {status === "stopped" && <p className="message-note">Stopped. Partial replies are billed with your next message.</p>}
       {message.finishReason === "length" && <p className="message-note">This reply reached the output limit.</p>}

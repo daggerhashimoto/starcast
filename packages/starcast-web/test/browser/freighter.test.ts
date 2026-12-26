@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
 import { config } from "../testnet.js";
-import { button, context, net, openPage, output, say, shows } from "./harness.js";
+import { button, context, field, net, openPage, openVault, receipts, say, walletAddress, walletButton } from "./harness.js";
 
 describe("Freighter", () => {
   /** What the extension puts into each page. Its answers come from `sign` below. */
@@ -49,15 +49,27 @@ describe("Freighter", () => {
     net.fund(key.publicKey(), 10_000_000n);
     const windows = await installFreighter(key);
     const page = await openPage();
+    const dialogs: string[] = [];
+    page.on("dialog", async (dialog) => {
+      dialogs.push(dialog.type());
+      await dialog.accept();
+    });
     await button(page, "Connect Freighter").click();
-    await shows(page, "Mode", "freighter");
-    await shows(page, "Blocked by", "no_deposit");
-    await page.getByLabel("USDC", { exact: true }).fill("0.3");
-    await button(page, "Deposit").click();
-    await shows(page, "Available", "0.3 USDC");
+    await button(page, "Deposit USDC to chat").click();
+    const vault = page.getByRole("dialog", { name: "Vault & Wallet" });
+    await vault.getByRole("heading", { name: "Freighter" }).waitFor();
+    assert.equal(await walletAddress(vault), key.publicKey());
+    assert.equal(windows(), 0);
+    await vault.getByLabel("USDC", { exact: true }).fill("0.3");
+    await button(vault, "Deposit").click();
+    await field(vault, "Available").getByText("0.30 USDC", { exact: true }).waitFor();
+    await button(vault, "Close drawer").click();
+    assert.deepEqual(net.writes, ["deposit", "approve_module"]);
     assert.equal(windows(), 2);
+    assert.ok(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))));
     await say(page, "one");
     await say(page, "two");
+    await walletButton(page).getByText("0.25 USDC").waitFor();
     assert.equal(windows(), 2);
     const sessionKey = net.ledger.getBuyer(key.publicKey())!.buyerPkHex;
     assert.notEqual(sessionKey, Buffer.from(key.rawPublicKey()).toString("hex"));
@@ -66,19 +78,38 @@ describe("Freighter", () => {
 
     // The next page load has another key, and Freighter signs for it once.
     await page.reload();
-    await shows(page, "Mode", "none");
+    assert.deepEqual(dialogs, ["beforeunload"]);
+    await button(page, "Connect").waitFor();
+    await button(page, "Connect a wallet to send").waitFor();
     await button(page, "Connect Freighter").click();
-    await shows(page, "Available", "0.25 USDC");
-    await output(page, "Blocked by").waitFor({ state: "detached" });
+    await walletButton(page).getByText("0.25 USDC").waitFor();
+    await page.locator(".composer-bar").getByText("End-to-end encrypted", { exact: true }).waitFor();
+    await openVault(page);
+    await vault.getByRole("heading", { name: "Freighter" }).waitFor();
+    assert.equal(await walletAddress(vault), key.publicKey());
+    await button(vault, "Close drawer").click();
     assert.equal(windows(), 3);
+    assert.deepEqual(net.writes, ["deposit", "approve_module", "rotate_signing_key"]);
     assert.notEqual(net.ledger.getBuyer(key.publicKey())!.buyerPkHex, sessionKey);
+    await button(page, "Receipts & Channels").click();
+    await button(receipts(page), "Settle Channel").click();
+    await receipts(page).getByText(/^The key that opened this channel is gone\. Request a close/).waitFor();
+    await button(receipts(page), "Reclaim Channel").waitFor();
+    await button(receipts(page), "Close drawer").click();
     await say(page, "three");
     assert.equal(windows(), 3);
+    assert.deepEqual(await page.evaluate(() => indexedDB.databases()), []);
+
+    await openVault(page);
+    await button(vault, "Disconnect").click();
+    await button(vault, "Connect Freighter").waitFor();
+    assert.ok(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))));
   });
 
   test("is asked for in words when it is missing", async () => {
     const page = await openPage();
     await button(page, "Connect Freighter").click();
-    await page.getByRole("region", { name: "Wallet" }).getByRole("alert").filter({ hasText: "Freighter was not found" }).waitFor();
+    const alert = page.getByRole("region", { name: "Wallet" }).getByRole("alert");
+    await alert.getByText("Freighter was not found. Install the extension and load the page again.", { exact: true }).waitFor();
   });
 });

@@ -32,6 +32,7 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   const [drawer, setDrawer] = useState<"vault" | "receipts" | null>(null);
   const [receiptId, setReceiptId] = useState<string>();
   const [light, setLight] = useState(document.documentElement.dataset.theme === "light");
+  const warnOnUnload = wallet.mode === "freighter" && vault.activeChannels > 0;
 
   useEffect(() => {
     const navigate = () => {
@@ -42,6 +43,15 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
   useEffect(() => { document.title = `Starcast · ${view.label}`; }, [view]);
+  useEffect(() => {
+    if (!warnOnUnload) return;
+    function warnBeforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [warnOnUnload]);
 
   const openVault = () => setDrawer("vault");
   const closeDrawer = () => setDrawer(null);
