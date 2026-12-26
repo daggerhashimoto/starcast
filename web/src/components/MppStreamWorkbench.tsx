@@ -393,15 +393,18 @@ function Conversation({
                   <ThinkingBlock
                     text={turn.thinking}
                     streaming={live}
-                    active={Boolean(turn.isThinking)}
+                    active={Boolean(turn.isThinking && !turn.searching)}
                     hasAnswer={Boolean(turn.answer)}
                     durationMs={turn.thinkingMs}
                   />
                 )}
                 {turn.answer ? (
-                  <Suspense fallback={<PlainAnswer text={turn.answer} />}>
-                    <Answer text={turn.answer} streaming={live} />
-                  </Suspense>
+                  <>
+                    <Suspense fallback={<PlainAnswer text={turn.answer} />}>
+                      <Answer text={turn.answer} streaming={live} />
+                    </Suspense>
+                    {live && turn.searching && <Waiting>Searching the web…</Waiting>}
+                  </>
                 ) : (
                   <ReplyWithoutText turn={turn} streaming={live} />
                 )}

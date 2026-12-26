@@ -277,6 +277,9 @@ export async function launchTestServer() {
       webSearchUsed: new Map(),
       // Boolean or `(reqBody) => boolean`: whether the mock model calls `web_search` on this turn.
       webSearchTrigger: false,
+      // Optional Pass 1 thinking or preamble text emitted BEFORE `event: status {"stage":"searching"}`.
+      webSearchPreThinking: "",
+      webSearchPreAnswer: "",
       webSearchSources: [
         {
           index: 1,
@@ -1079,8 +1082,35 @@ export async function launchTestServer() {
       emit("error", { stream_id, error, detail: "The upstream provider failed.", free_quota: quota() });
       return res.end();
     }
+    let turn_tokens = 0;
+    const text = { true: "", false: "" };
+    let full_text = "";
     let didSearch = false;
     let searchProvider;
+    const prePieces = modelTriggeredSearch
+      ? [
+          ...(state.webSearchPreThinking.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, true]),
+          ...(state.webSearchPreAnswer.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, false]),
+        ]
+      : [];
+    for (const [token_text, in_think] of prePieces.slice(0, max_new_tokens)) {
+      if (res.destroyed) return;
+      if (state.stopped.has(stream_id)) break;
+      full_text += token_text;
+      text[in_think] += token_text;
+      turn_tokens++;
+      emit("token", {
+        stream_id,
+        seq: turn_tokens,
+        token_text,
+        turn_tokens,
+        cumulative_tokens: turn_tokens,
+        cumulative_amount_stroops: 0,
+        elapsed_ms: turn_tokens * 15,
+        in_think,
+        needs_voucher: false,
+      });
+    }
     if (modelTriggeredSearch) {
       emit("status", { stream_id, stage: "searching" });
       if (state.webSearchDelay) await delay(state.webSearchDelay);
@@ -1099,14 +1129,11 @@ export async function launchTestServer() {
         });
       }
     }
-    let turn_tokens = 0;
-    const text = { true: "", false: "" };
-    let full_text = "";
     const pieces = [
       ...(state.thinking.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, true]),
       ...(state.reply.match(/\S+\s*|\s+/g) ?? []).map((piece) => [piece, false]),
     ];
-    for (const [token_text, in_think] of pieces.slice(0, max_new_tokens)) {
+    for (const [token_text, in_think] of pieces.slice(0, Math.max(0, max_new_tokens - turn_tokens))) {
       if (res.destroyed) return;
       if (state.stopped.has(stream_id)) break;
       if (turn_tokens === state.dropAfter) {

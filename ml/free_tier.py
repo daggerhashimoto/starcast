@@ -771,7 +771,9 @@ class FreeReply:
                 ),
             },
         )
+        sources_emitted = False
         if self.web_search_used and self.sources:
+            sources_emitted = True
             yield format_sse(
                 "sources",
                 {
@@ -894,21 +896,24 @@ class FreeReply:
                         {"stream_id": self.stream_id, "stage": "searching"},
                     )
                     outcome = await run_search(raw_search_query)
+                    # Record billable search outcome BEFORE checking `self.stopped` so a mid-search
+                    # `/stop` can never drop a completed search's cost from `$1/day` or personal caps.
+                    if outcome.used_search:
+                        self.web_search_used = True
+                        self.sources = list(outcome.sources)
+                        self.search_provider = outcome.provider_label
+                        self.search_billed_units = max(0, int(outcome.billed_units))
                     if not self.stopped:
-                        if outcome.used_search:
-                            self.web_search_used = True
-                            self.sources = list(outcome.sources)
-                            self.search_provider = outcome.provider_label
-                            self.search_billed_units = max(0, int(outcome.billed_units))
-                            if self.sources:
-                                yield format_sse(
-                                    "sources",
-                                    {
-                                        "stream_id": self.stream_id,
-                                        "provider": self.search_provider,
-                                        "sources": list(self.sources),
-                                    },
-                                )
+                        if outcome.used_search and self.sources:
+                            sources_emitted = True
+                            yield format_sse(
+                                "sources",
+                                {
+                                    "stream_id": self.stream_id,
+                                    "provider": self.search_provider,
+                                    "sources": list(self.sources),
+                                },
+                            )
                         remaining_tokens = self.max_tokens - self.pieces
                         if remaining_tokens > 0:
                             pass2_prompt_tokens, pass2_events = start_pass2(
@@ -1014,7 +1019,7 @@ class FreeReply:
                 "free_quota": FREE_QUOTA.snapshot(caller, spec),
                 **(
                     {"sources": list(self.sources), "search_provider": self.search_provider}
-                    if self.web_search_used and self.sources
+                    if sources_emitted and self.sources
                     else {}
                 ),
                 **({"tool_calls": calls} if calls else {}),

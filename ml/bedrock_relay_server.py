@@ -2380,6 +2380,12 @@ async def _free_reply(
                 used_search=False,
             )
 
+        # Bind completed billable search onto `reply` immediately so neither `/stop` nor disconnect
+        # can drop its cost or search count from `$1/day` / personal caps.
+        reply.web_search_used = True
+        reply.search_billed_units = max(0, int(search_resp.billed_units))
+        reply.search_provider = search_resp.provider_label
+
         base_tokens = runtime.estimate_prompt_tokens(messages) + 96
         avail_tokens = spec.max_context_tokens - base_tokens - min(max_tokens, MIN_COMPLETION_HEADROOM)
         if avail_tokens < 120:

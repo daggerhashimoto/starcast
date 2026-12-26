@@ -217,6 +217,10 @@ _BIDI_AND_INVISIBLE_RE = re.compile(
 _MODEL_CONTROL_TOKENS_RE = re.compile(
     r"(?i)(?:"
     r"<start_of_turn>|<end_of_turn>|<bos>|<eos>|"
+    r"<\|turn>|<turn\|>|<\|turn\|>|<\|call\|>|<call\|>|"
+    r"<\|response\|>|<response\|>|<thought\|>|<\|\"\|>|"
+    r"<\|tool\|>|<tool\|>|<\|tool_response\|>|<tool_response\|>|"
+    r"<\|declaration\|>|<declaration\|>|"
     r"<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|user\|>|<\|assistant\|>|"
     r"<\|endoftext\|>|<\|eot_id\|>|<\|begin_of_text\|>|"
     r"<\|start_header_id\|>|<\|end_header_id\|>|<\|thought\|>|<\|/thought\|>|"
@@ -744,13 +748,12 @@ def sanitize_model_search_query(
         q_norm = re.sub(r"\s+", " ", clean).strip().lower()
         if len(q_norm) >= 40:
             for body in attached_bodies:
-                # Slide 40-char windows across query words to catch verbatim file copy without false positives.
-                for idx in range(0, len(q_norm) - 39, 8):
+                # Slide 40-char windows with stride 1 (q_norm <= 300 chars -> at most 261 slices) so
+                # short prefixes cannot shift a 40-char attached-file excerpt past alignment boundaries.
+                for idx in range(0, len(q_norm) - 39):
                     window = q_norm[idx : idx + 40]
                     if window in body and window not in plain_user_text:
                         return "", "attached_file_exfiltration"
-                if q_norm in body and q_norm not in plain_user_text:
-                    return "", "attached_file_exfiltration"
 
     return clean, None
 

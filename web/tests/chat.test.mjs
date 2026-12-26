@@ -3923,6 +3923,29 @@ test("model-driven web search has no composer button, shows live Searching statu
   assert.ok(!rawStorage.includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
   assert.ok(!(await page.locator("body").innerText()).includes("RAW_SNIPPET_MUST_NOT_BE_SAVED"));
 
+  // 3. Pass 1 thinking + searching: ThinkingBlock pauses (`is-active` off) while "Searching the web…" renders;
+  //    and Pass 1 preamble text + searching still shows "Searching the web…" beneath the prose.
+  server.state.webSearchTrigger = true;
+  server.state.webSearchDelay = 300;
+  server.state.webSearchPreThinking = "Deciding whether to search. ";
+  server.state.webSearchPreAnswer = "";
+  server.state.reply = "Verified from live docs [1].";
+  await msgBox.fill("Check reasoning plus search");
+  await msgBox.press("Enter");
+  await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
+  assert.equal(await page.locator("article.is-streaming .sc-think.is-active").count(), 0);
+  await received(page, 3);
+
+  server.state.webSearchPreThinking = "";
+  server.state.webSearchPreAnswer = "Let me check. ";
+  server.state.reply = "Done [1].";
+  await msgBox.fill("Check preamble plus search");
+  await msgBox.press("Enter");
+  await page.locator(".sc-progress").getByText("Searching the web…").waitFor();
+  await page.locator("article.is-streaming .sc-prose").getByText("Let me check.").waitFor();
+  await received(page, 4);
+  server.state.webSearchPreAnswer = "";
+
   await fits(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await fits(page);
