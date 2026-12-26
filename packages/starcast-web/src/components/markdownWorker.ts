@@ -25,3 +25,5 @@ globalThis.addEventListener("message", ({ data }: MessageEvent<{ id: number; tex
   }
   globalThis.postMessage(result);
 });
+
+globalThis.postMessage({ type: "ready" });

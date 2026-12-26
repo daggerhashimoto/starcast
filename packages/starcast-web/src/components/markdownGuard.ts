@@ -1,3 +1,5 @@
+import { hasExcessiveBidi } from "./PlainText.js";
+
 const MAX_DEPTH = 32;
 const MAX_FOOTNOTES = 200;
 const MAX_REFERENCES = 500;
@@ -43,7 +45,7 @@ function excessivePunctuation(line: string): boolean {
 
 /** Reject obvious pathological inputs cheaply. Only the worker decides how Markdown actually parses. */
 export function needsPlainText(text: string): boolean {
-  if (text.length > 500_000) return true;
+  if (text.length > 500_000 || hasExcessiveBidi(text)) return true;
 
   // Scan one line at a time. Sticky matches only try the next block prefix.
   const newline = /\r\n?|\n/g;

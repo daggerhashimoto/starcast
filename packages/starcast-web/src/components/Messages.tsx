@@ -4,6 +4,7 @@ import type { ChatMessage, V2ChatHook } from "../hooks/index.js";
 import { ErrorBoundary } from "./ErrorBoundary.js";
 import { amount, number, plural, shorten } from "./format.js";
 import { needsPlainText } from "./markdownGuard.js";
+import { PlainText } from "./PlainText.js";
 import { CopyButton, Encryption, Mark, Notice, Spinner } from "./ui.js";
 
 const RichText = lazy(() => import("./RichText.js"));
@@ -59,9 +60,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
   const { text, reasoning, status, omittedMessages } = message;
   const streaming = status === "streaming";
   const thinking = streaming && !text && reasoning;
-  // Long punctuation runs can take seconds to line-break even as plain text. Adjacent text
-  // nodes bound that work without inserting characters, changing wrapping or splitting surrogates.
-  const plain = <div className="plain-text" dir="auto">{text.length > 4_096 ? text.match(/.{1,512}/gsu) : text}</div>;
+  const plain = <PlainText text={text} className="plain-text" />;
   return (
     <>
       <div className="answer-head">
@@ -77,13 +76,13 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
             {thinking ? <Spinner /> : <BrainCircuit size={15} />}
             {thinking ? "Thinking…" : "Reasoning"} <ChevronRight className="expand" size={14} />
           </summary>
-          <div dir="auto">{reasoning}</div>
+          <PlainText text={reasoning} />
         </details>
       )}
       {text && (needsPlainText(text) ? plain : (
         <ErrorBoundary key={message.id} fallback={plain}>
           <Suspense fallback={plain}>
-            <RichText text={text} fallback={plain} />
+            <RichText text={text} streaming={streaming} fallback={plain} />
           </Suspense>
         </ErrorBoundary>
       ))}

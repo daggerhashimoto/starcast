@@ -33,6 +33,7 @@
   border: 1px solid var(--hairline);
 }
 .plain-text { white-space: pre-wrap; }
+.plain-chunk { content-visibility: auto; contain-intrinsic-size: auto 4em; }
 .messages .notice { margin-top: 16px; }
 .receipt-pill {
   display: inline-flex;

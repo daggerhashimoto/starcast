@@ -3,12 +3,17 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ElementContent, Root } from "hast";
+import type { Locator, Page } from "playwright";
+import { hasExcessiveBidi } from "../../src/components/PlainText.js";
 import { needsPlainText } from "../../src/components/markdownGuard.js";
 import { remarkGuardAst, serializeMarkdown } from "../../src/components/markdownTree.js";
 import { ZERO_USAGE } from "../../src/lib/metering.js";
 import { button, context, forgive, net, openPage, origin, receipts, send, startDemo, walletButton } from "./harness.js";
 
 const workerUrl = /\/assets\/markdownWorker-[^/]+\.js$/;
+const highlightUrl = /\/assets\/highlightWorker-[^/]+\.js$/;
+const rendererUrl = /\/assets\/(RichText|markdownWorker|highlightWorker)-[^/]+\.js$/;
+const fence = (value: string, language = "js") => "```" + language + "\n" + value + "\n```";
 const squareTable = (size: number) => "|a".repeat(size) + "|\n" + "|-".repeat(size) + "|\n" + "a\n".repeat(size);
 const emphasis = "**".repeat(10_000) + "a" + "**".repeat(10_000);
 const nestedBrackets = "[".repeat(50_000) + "a" + "]".repeat(50_000);
@@ -58,7 +63,45 @@ function sellerReplies(...replies: string[]) {
   };
 }
 
+async function checkChunks(container: Locator, text: string) {
+  assert.equal(await container.textContent(), text);
+  const chunks = container.locator(":scope > div.plain-chunk");
+  assert.deepEqual(await chunks.allTextContents(), Array.from(text.matchAll(/.{1,512}/gsu), match => match[0]));
+  const style = await chunks.first().evaluate(chunk => {
+    const css = getComputedStyle(chunk);
+    return [css.display, css.contentVisibility, css.containIntrinsicSize];
+  });
+  assert.deepEqual(style.slice(0, 2), ["block", "auto"]);
+  assert.match(style[2]!, /^auto /);
+}
+
+async function recordHighlights(page: Page) {
+  await page.evaluate(() => {
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (data: { language?: string; value: string }) {
+      if (data.language) performance.mark("highlight", { detail: [data.language, data.value.length] });
+      post.call(this, data);
+    };
+  });
+  return () => page.evaluate(() => performance.getEntriesByName("highlight").map(mark => (mark as PerformanceMark).detail));
+}
+
 describe("reply rendering", () => {
+  test("WRK-02: counts direction changes across neutral text and controls before skipping fences", () => {
+    for (const rtl of ["\u0590", "א", "\u08ff", "\ufb1d", "\ufdff", "\ufe70", "\ufefc"]) {
+      const limit = rtl + (" -- A09z ... " + rtl).repeat(250);
+      assert.ok(!hasExcessiveBidi(limit));
+      assert.ok(hasExcessiveBidi(limit + "1"));
+      assert.ok(!hasExcessiveBidi(rtl.repeat(50_000)));
+    }
+    for (const control of ["\u202a", "\u202e", "\u2066", "\u2069", "\u200e", "\u200f"]) {
+      assert.ok(!hasExcessiveBidi(control.repeat(100)));
+      assert.ok(needsPlainText(fence(control.repeat(101))));
+    }
+    assert.ok(!needsPlainText("Hello שלום world. مرحبا بالعالم!"));
+    assert.ok(needsPlainText("| Heading |\n| --- |\n| " + "אa".repeat(251) + " |"));
+  });
+
   test("limits quote, list and indentation depth without counting markers in prose or sibling items", () => {
     assert.ok(!needsPlainText("x".repeat(500_000)));
     assert.ok(needsPlainText("x".repeat(500_001)));
@@ -262,6 +305,63 @@ describe("reply rendering", () => {
     assert.equal(markdownRequests, 2);
   });
 
+  test("WRK-02: alternating BiDi prose and code stay in bounded blocks, including after reload", async () => {
+    const bidi = "אa".repeat(80_000);
+    const replies = [bidi, fence(bidi, "c"), "אa".repeat(251), "!".repeat(511) + "🪐" + "x".repeat(3_585)];
+    const ordinary = "!".repeat(4_096);
+    sellerReplies(...replies, ordinary);
+    const page = await openPage();
+    const requests: string[] = [];
+    page.on("request", request => {
+      if (rendererUrl.test(request.url())) requests.push(request.url());
+    });
+    await startDemo(page);
+    for (const [i, text] of replies.entries()) {
+      const start = performance.now();
+      const reply = await send(page, `BiDi ${i}`);
+      await checkChunks(reply.locator('.plain-text[dir="auto"]'), text);
+      await page.getByLabel("Message", { exact: true }).fill("Still responsive");
+      assert.ok(performance.now() - start < 2_000, `BiDi ${i} took at least 2s`);
+    }
+    const short = (await send(page, "Normal wrapping")).locator(".plain-text");
+    assert.equal(await short.textContent(), ordinary);
+    assert.equal(await short.locator("*").count(), 0);
+    const start = performance.now();
+    await page.reload();
+    await button(page, "BiDi 0").click();
+    const plain = page.locator('[data-role="assistant"] .plain-text');
+    await plain.nth(replies.length).waitFor();
+    assert.deepEqual(await plain.allTextContents(), [...replies, ordinary]);
+    for (const [i, text] of replies.entries()) await checkChunks(plain.nth(i), text);
+    assert.ok(performance.now() - start < 2_000, "Reopening BiDi replies took at least 2s");
+    assert.deepEqual(requests, []);
+  });
+
+  test("WRK-04: opening a long reasoning panel preserves the full text and stays responsive", async () => {
+    const reasoning = '"'.repeat(200_000);
+    net.addSeller().model.infer = async function* () {
+      yield { type: "delta", reasoning };
+      yield { type: "delta", text: "**Answer**" };
+      yield { type: "usage", ...ZERO_USAGE, input_tokens: 1, output_tokens: 1, reasoning_tokens: 1 };
+      yield { type: "done", finish_reason: "stop" };
+    };
+    const page = await openPage();
+    await startDemo(page);
+    const reply = await send(page, "Show reasoning");
+    await reply.locator(".markdown strong").waitFor();
+    const details = reply.locator("details.reasoning");
+    const start = performance.now();
+    await details.locator("summary").click();
+    await checkChunks(reply.locator('details.reasoning[open] > div[dir="auto"]'), reasoning);
+    const inset = await details.locator(".plain-chunk").first().evaluate(chunk => {
+      const css = getComputedStyle(chunk);
+      return [css.borderTopWidth, css.paddingTop, css.marginTop];
+    });
+    assert.deepEqual(inset, ["0px", "0px", "0px"]);
+    await page.getByLabel("Message", { exact: true }).fill("Still responsive");
+    assert.ok(performance.now() - start < 2_000, "Opening reasoning took at least 2s");
+  });
+
   test("FIN-01: long lists, snake_case tables and indented code stay rich", async () => {
     sellerReplies(boldList, snakeTable, indentedCode);
     const page = await openPage();
@@ -280,7 +380,7 @@ describe("reply rendering", () => {
     assert.equal(page.workers().filter(worker => workerUrl.test(worker.url())).length, 1);
   });
 
-  test("the same-origin worker loads lazily under the shipped CSP and renders only safe GFM", async () => {
+  test("both same-origin workers load lazily under the shipped CSP and render only safe GFM", async () => {
     const code = 'const text = "<b>literal</b>";';
     sellerReplies([
       "**Fish &amp; Chips &copy; &semi; &notit;** and ~~old~~",
@@ -294,6 +394,10 @@ describe("reply rendering", () => {
     const page = await context.newPage();
     const requests: string[] = [];
     page.on("request", request => requests.push(request.url()));
+    const scripts: Promise<string>[] = [];
+    page.on("response", response => {
+      if (response.url().endsWith(".js")) scripts.push(response.text());
+    });
     await page.addInitScript(() => {
       document.addEventListener("securitypolicyviolation", event => {
         document.documentElement.dataset.cspViolation = event.effectiveDirective;
@@ -303,8 +407,12 @@ describe("reply rendering", () => {
     await button(page, "Start Private Chat in 10s").waitFor();
     const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
     assert.match(policy!, /(^|; )script-src 'self';/);
+    assert.ok(scripts.length > 0);
+    for (const script of await Promise.all(scripts)) {
+      assert.doesNotMatch(script, /js-stellar-sdk|FREIGHTER_EXTERNAL|registerLanguage/);
+    }
     await startDemo(page);
-    assert.ok(!requests.some(url => /\/assets\/(RichText|markdownWorker)-/.test(url)));
+    assert.ok(!requests.some(url => rendererUrl.test(url)));
     const reply = await send(page, "GFM");
     const content = reply.locator(".markdown");
     assert.equal(await content.locator("strong").textContent(), "Fish & Chips © ; &notit;");
@@ -322,10 +430,92 @@ describe("reply rendering", () => {
     assert.ok(!await checks.last().isChecked());
     assert.equal(await content.locator("ol").getAttribute("start"), "4");
     assert.equal(await content.locator("pre code.hljs").textContent(), code);
-    const workers = requests.filter(url => workerUrl.test(url));
-    assert.equal(workers.length, 1);
-    assert.equal(new URL(workers[0]!).origin, origin);
+    assert.equal(await content.locator("pre .hljs-keyword").textContent(), "const");
+    assert.equal(await content.locator("pre b").count(), 0);
+    for (const url of [workerUrl, highlightUrl]) {
+      const workers = requests.filter(request => url.test(request));
+      assert.equal(workers.length, 1);
+      assert.equal(new URL(workers[0]!).origin, origin);
+      assert.ok(page.workers().some(worker => worker.url() === workers[0]));
+    }
     assert.equal(await page.locator("html").getAttribute("data-csp-violation"), null);
+  });
+
+  test("WRK-01: large C fences never reach highlight.js and smaller expensive code cannot block chat", async () => {
+    const large = "function a".repeat(4_999);
+    const slow = "function a".repeat(1_500);
+    const small = "int answer = 42;";
+    sellerReplies(Array(5).fill(fence(large, "c")).join("\n\n"), fence(slow, "c"), fence(small, "c"));
+    const page = await openPage();
+    const jobs = await recordHighlights(page);
+    await startDemo(page);
+    const start = performance.now();
+    const reply = await send(page, "Large C files");
+    const plain = reply.locator("pre > code:not(.hljs)");
+    await plain.nth(4).waitFor();
+    assert.deepEqual(await plain.allTextContents(), Array(5).fill(large));
+    await checkChunks(plain.first(), large);
+    assert.deepEqual(await jobs(), []);
+    assert.ok(!page.workers().some(worker => highlightUrl.test(worker.url())));
+    assert.ok(performance.now() - start < 2_000, "Five large fences took at least 2s");
+
+    const interactive = performance.now();
+    const slowReply = await send(page, "Expensive C");
+    await page.waitForFunction(() => performance.getEntriesByName("highlight").length > 0);
+    await page.getByLabel("Message", { exact: true }).fill("Still responsive");
+    assert.equal(await slowReply.locator("pre code").textContent(), slow);
+    assert.ok(performance.now() - interactive < 2_000, "Highlighting blocked the composer");
+    const next = await send(page, "Small C");
+    assert.equal(await next.locator("pre code.hljs").textContent(), small);
+    assert.deepEqual(await jobs(), [["c", slow.length], ["c", small.length]]);
+  });
+
+  test("WRK-01: 20k per block and 40k per reply include nested code and reset on the next reply", async () => {
+    const full = "//" + "x".repeat(19_998);
+    const small = "const ok = true;";
+    const nested = fence(full).replace(/^/gm, "> ");
+    const text = [fence(full + "x"), nested, fence(full), fence(small)].join("\n\n");
+    sellerReplies(text, fence(small));
+    const page = await openPage();
+    const jobs = await recordHighlights(page);
+    await startDemo(page);
+    const reply = await send(page, "Code budget");
+    await reply.locator("pre code.hljs").nth(1).waitFor();
+    const next = await send(page, "Fresh budget");
+    assert.equal(await next.locator("pre code.hljs").textContent(), small);
+    assert.equal(await reply.locator("blockquote pre code.hljs").textContent(), full);
+    assert.deepEqual(await reply.locator("pre code:not(.hljs)").allTextContents(), [full + "x", small]);
+    assert.deepEqual(await jobs(), [["js", 20_000], ["js", 20_000], ["js", small.length]]);
+  });
+
+  test("WRK-06: excessive highlighted HTML, prototype keys and unknown languages stay plain", async () => {
+    const dense = "1;".repeat(6_000); // 210,000 characters of highlighted markup.
+    const code = 'const example = "<b>literal</b>";';
+    const invalid = ["constructor", "__proto__", "unknown"].map(language => fence(code, language));
+    sellerReplies([fence(dense), ...invalid, fence(code)].join("\n\n"));
+    const page = await openPage();
+    const jobs = await recordHighlights(page);
+    await startDemo(page);
+    const reply = await send(page, "Dense tokens");
+    await reply.locator(".code-block").last().locator("pre code.hljs").waitFor();
+    const plain = reply.locator("pre code:not(.hljs)");
+    assert.deepEqual(await plain.allTextContents(), [dense, code, code, code]);
+    await checkChunks(plain.first(), dense);
+    assert.equal(await reply.locator("pre b").count(), 0);
+    assert.equal((await jobs()).length, 5);
+  });
+
+  test("WRK-07: only the latest 64 failed highlight inputs are remembered", async () => {
+    const blocks = Array.from({ length: 65 }, (_, i) => fence(String(i), "unknown"));
+    sellerReplies([...blocks, blocks[1], blocks[0], fence("const end = 1;")].join("\n\n"));
+    const page = await openPage();
+    const jobs = await recordHighlights(page);
+    await startDemo(page);
+    const reply = await send(page, "Failure limit");
+    await reply.locator("pre code.hljs").waitFor();
+    assert.equal(await reply.locator("pre code:not(.hljs)").count(), 67);
+    // Input 1 is cached. Input 0 was evicted, so exactly one of the two is retried.
+    assert.equal((await jobs()).length, 65 + 1 + 1);
   });
 
   test("the worker rejects over-deep and over-budget trees without disrupting other replies", async () => {
@@ -351,14 +541,15 @@ describe("reply rendering", () => {
     assert.equal(workers.filter(url => workerUrl.test(url)).length, 1);
   });
 
-  test("streaming keeps the previous tree and only queues the latest text", async () => {
-    const pieces = ["**First**", " one", " two", " three", " four", " **Last**"];
+  test("WRK-01: streaming keeps the previous tree, queues only the latest text and highlights only the final code", async () => {
+    const pieces = ["**First**\n\n```js\nconst x = 1;", " // one", " two", " three", " four", "\n```\n\n**Last**"];
     net.addSeller().model.infer = async function* () {
       for (const text of pieces) yield { type: "delta", text };
       yield { type: "usage", ...ZERO_USAGE, input_tokens: 1, output_tokens: pieces.length };
       yield { type: "done", finish_reason: "stop" };
     };
     const page = await openPage();
+    const jobs = await recordHighlights(page);
     await startDemo(page);
     await page.evaluate(() => {
       // The harness buffers the seller's encrypted SSE response. Deliver it one frame at a time.
@@ -382,7 +573,8 @@ describe("reply rendering", () => {
       // Hold the second job while subsequent deltas update the same message.
       const post = Worker.prototype.postMessage;
       let calls = 0;
-      Worker.prototype.postMessage = function (data: { text: string }) {
+      Worker.prototype.postMessage = function (data: { text?: string }) {
+        if (data.text === undefined) return post.call(this, data);
         performance.mark("parse", { detail: data.text });
         if (++calls === 2) window.addEventListener("resume-parse", () => post.call(this, data), { once: true });
         else post.call(this, data);
@@ -390,12 +582,19 @@ describe("reply rendering", () => {
     });
     await page.getByLabel("Message", { exact: true }).fill("Stream");
     await button(page, "Send").click();
-    await page.locator('[data-status="streaming"] .markdown strong').waitFor();
+    const preview = page.locator('[data-status="streaming"] .markdown');
+    assert.equal(await preview.locator("pre code:not(.hljs)").textContent(), "const x = 1;");
+    assert.deepEqual(await jobs(), []);
+    assert.ok(!page.workers().some(worker => highlightUrl.test(worker.url())));
     await page.evaluate(() => window.dispatchEvent(new Event("continue-stream")));
     const reply = page.locator('[data-role="assistant"][data-status="complete"]');
-    assert.equal(await reply.locator(".markdown").textContent(), "First");
+    assert.equal(await reply.locator(".markdown strong").textContent(), "First");
+    assert.deepEqual(await jobs(), []);
     await page.evaluate(() => window.dispatchEvent(new Event("resume-parse")));
     await reply.locator(".markdown").getByText("Last", { exact: true }).waitFor();
+    const code = "const x = 1; // one two three four";
+    assert.equal(await reply.locator("pre code.hljs").textContent(), code);
+    assert.deepEqual(await jobs(), [["js", code.length]]);
     const posted = await page.evaluate(() =>
       performance.getEntriesByName("parse").map(entry => (entry as PerformanceMark).detail));
     assert.equal(posted.length, 3);
@@ -403,53 +602,109 @@ describe("reply rendering", () => {
     assert.equal(posted.at(-1), pieces.join(""));
   });
 
-  test("terminates a busy worker after 1.5s, remembers the failed reply and recovers on the next turn", async () => {
-    const text = "**Too slow**";
-    sellerReplies(text, "**Recovered**");
+  test("WRK-03: two-second worker downloads do not consume the execution budget of three queued replies", async () => {
+    const labels = ["First", "Second", "Third"];
+    sellerReplies(...labels.map(label => `**${label}**\n\n` + fence(`const ${label} = 1;`)));
     const page = await openPage();
-    // Stall a real worker's event loop. The next request receives the actual production chunk.
-    await page.route(workerUrl, route => route.fulfill({
-      contentType: "application/javascript",
-      body: `self.onmessage = () => {
-        console.info("parser busy");
-        const until = performance.now() + 5000;
-        while (performance.now() < until) {}
-      }`,
-    }), { times: 1 });
+    const loads: string[] = [];
+    for (const url of [workerUrl, highlightUrl]) {
+      await page.route(url, async route => {
+        loads.push(route.request().url());
+        await new Promise(resolve => setTimeout(resolve, 2_000));
+        await route.continue();
+      });
+    }
     await startDemo(page);
-    // Chromium may delay the debugger's 'close' event. Measure the actual terminate() call.
-    await page.evaluate(() => {
-      const post = Worker.prototype.postMessage;
-      const terminate = Worker.prototype.terminate;
-      Worker.prototype.postMessage = function (data: unknown) {
-        performance.mark("parse");
-        post.call(this, data);
-      };
-      Worker.prototype.terminate = function () {
-        terminate.call(this);
-        performance.measure("terminated", "parse");
-      };
-    });
-    const started = page.waitForEvent("worker", worker => workerUrl.test(worker.url()));
-    const busy = page.waitForEvent("console", message => message.text() === "parser busy");
-    const [slow, , reply] = await Promise.all([started, busy, send(page, "Slow parse")]);
-    const closed = slow.waitForEvent("close");
-    await reply.getByRole("button", { name: /Inspect receipt/ }).click();
-    await button(receipts(page), "Close drawer").click();
-    await page.getByLabel("Message", { exact: true }).fill("Still interactive");
-    assert.equal(await page.evaluate(() => performance.getEntriesByName("terminated").length), 0);
-    const elapsed = await page.waitForFunction(() => performance.getEntriesByName("terminated")[0]?.duration);
-    const ms = await elapsed.jsonValue();
-    assert.ok(ms >= 1_490 && ms < 2_000, `Worker terminated after ${ms}ms`);
-    assert.equal(await reply.locator(".plain-text").textContent(), text);
-    await button(page, "New chat").click();
-    await button(page, "Slow parse").click();
-    const next = await send(page, "Next turn");
-    assert.equal(await next.locator(".markdown strong").textContent(), "Recovered");
-    assert.equal(await reply.locator(".plain-text").textContent(), text);
-    assert.ok(page.workers().some(worker => worker !== slow && workerUrl.test(worker.url())));
-    await closed;
+    const replies = [];
+    for (const label of labels) replies.push(await send(page, label));
+    for (const [i, reply] of replies.entries()) {
+      assert.equal(await reply.locator(".markdown strong").textContent(), labels[i]);
+      assert.equal(await reply.locator("pre code.hljs").textContent(), `const ${labels[i]} = 1;`);
+    }
+    assert.equal(loads.length, 2);
   });
+
+  for (const [name, url] of [["markdownWorker", workerUrl], ["highlightWorker", highlightUrl]] as const) {
+    const highlighting = name === "highlightWorker";
+    const code = 'const example = "<b>literal</b>";';
+    const text = highlighting ? fence(code) : "**Too slow**";
+    const plain = highlighting ? "pre > code:not(.hljs)" : ".plain-text";
+
+    test(`WRK-03: ${name} gets ten seconds to signal readiness and can retry the same input`, async () => {
+      sellerReplies(text, text);
+      const page = await openPage();
+      await page.clock.install();
+      await page.route(url, route => route.fulfill({
+        contentType: "application/javascript",
+        body: 'self.onmessage = () => console.error("Job sent before ready");',
+      }), { times: 1 });
+      await startDemo(page);
+      const [loading, reply] = await Promise.all([
+        page.waitForEvent("worker", worker => url.test(worker.url())),
+        send(page, "No handshake"),
+      ]);
+      const closed = loading.waitForEvent("close");
+      await page.clock.runFor(9_000);
+      assert.ok(page.workers().includes(loading));
+      await page.clock.runFor(1_100);
+      await closed;
+      const next = await send(page, "Retry");
+      assert.equal(await next.locator(highlighting ? "pre code.hljs" : ".markdown strong").textContent(),
+        highlighting ? code : "Too slow");
+      assert.equal(await reply.locator(plain).textContent(), highlighting ? code : text);
+    });
+
+    test(`WRK-03: terminates a busy ${name} after 1.5s, remembers the input and recovers`, async () => {
+      sellerReplies(text, highlighting ? fence("const ok = true;") : "**Recovered**");
+      const page = await openPage();
+      // Stall a real worker after its handshake. The next request gets the production chunk.
+      await page.route(url, route => route.fulfill({
+        contentType: "application/javascript",
+        body: `self.onmessage = () => {
+          console.info("worker busy");
+          const until = performance.now() + 5000;
+          while (performance.now() < until) {}
+        };
+        self.postMessage({ type: "ready" });`,
+      }), { times: 1 });
+      await startDemo(page);
+      // Chromium may delay the debugger's 'close' event. Measure the actual terminate() call.
+      await page.evaluate(highlight => {
+        const post = Worker.prototype.postMessage;
+        const terminate = Worker.prototype.terminate;
+        Worker.prototype.postMessage = function (data: { language?: string }) {
+          if (Boolean(data.language) === highlight) performance.mark("job");
+          post.call(this, data);
+        };
+        Worker.prototype.terminate = function () {
+          terminate.call(this);
+          performance.measure("terminated", "job");
+        };
+      }, highlighting);
+      const started = page.waitForEvent("worker", worker => url.test(worker.url()));
+      const busy = page.waitForEvent("console", message => message.text() === "worker busy");
+      const [slow, , reply] = await Promise.all([started, busy, send(page, "Slow worker")]);
+      const closed = slow.waitForEvent("close");
+      await reply.getByRole("button", { name: /Inspect receipt/ }).click();
+      await button(receipts(page), "Close drawer").click();
+      await page.getByLabel("Message", { exact: true }).fill("Still interactive");
+      assert.equal(await page.evaluate(() => performance.getEntriesByName("terminated").length), 0);
+      const elapsed = await page.waitForFunction(() => performance.getEntriesByName("terminated")[0]?.duration);
+      const ms = await elapsed.jsonValue();
+      assert.ok(ms >= 1_490 && ms < 2_000, `Worker terminated after ${ms}ms`);
+      assert.equal(await reply.locator(plain).textContent(), highlighting ? code : text);
+      await button(page, "New chat").click();
+      await button(page, "Slow worker").click();
+      const next = await send(page, "Next turn");
+      assert.equal(await next.locator(highlighting ? "pre code.hljs" : ".markdown strong").textContent(),
+        highlighting ? "const ok = true;" : "Recovered");
+      assert.equal(await reply.locator(plain).textContent(), highlighting ? code : text);
+      assert.equal(await reply.locator("pre b").count(), 0);
+      assert.equal(await page.evaluate(() => performance.getEntriesByName("job").length), 2);
+      assert.ok(page.workers().some(worker => worker !== slow && url.test(worker.url())));
+      await closed;
+    });
+  }
 
   test("a messageerror only affects its own reply even when two turns arrive together", async () => {
     const bad = "**Unreadable**";
@@ -474,11 +729,12 @@ describe("reply rendering", () => {
     assert.equal(await failed.locator(".plain-text").textContent(), bad);
   });
 
-  for (const chunk of ["RichText", "markdownWorker", "common"]) {
+  for (const chunk of ["RichText", "markdownWorker", "highlightWorker"]) {
     test(`a 404 loading ${chunk} preserves the reply, receipts and follow-up turns`, async () => {
       const code = 'const example = "<b>literal</b>";';
       const text = `**Example**\n\n\`\`\`js\n${code}\n\`\`\``;
-      sellerReplies(text, "**Next turn**");
+      // Retrying identical input distinguishes a load failure from a cached rejection.
+      sellerReplies(text, chunk === "RichText" ? "**Next turn**" : text);
       const page = await openPage();
       const url = new RegExp(`/assets/${chunk}-[^/]+\\.js$`);
       await page.route(url, (route) => route.fulfill({ status: 404, body: "Not Found" }), { times: 1 });
@@ -488,22 +744,22 @@ describe("reply rendering", () => {
       await reply.getByRole("button", { name: /Inspect receipt/ }).click();
       await button(receipts(page), "Close drawer").click();
       const next = await send(page, "Try again");
-      if (chunk === "markdownWorker") {
-        assert.equal(await reply.locator('.plain-text[dir="auto"]').textContent(), text);
-        assert.equal(await next.locator(".markdown strong").textContent(), "Next turn");
-      } else if (chunk === "RichText") {
+      if (chunk === "RichText") {
         assert.equal(await reply.locator('.plain-text[dir="auto"]').textContent(), text);
         assert.equal(await next.locator(".plain-text").textContent(), "**Next turn**");
-      } else {
-        assert.equal(await reply.locator(".markdown strong").textContent(), "Example");
-        assert.equal(await reply.locator("pre > code:not(.hljs)").textContent(), code);
-        assert.equal(await reply.locator("pre b").count(), 0);
-        assert.equal(await next.locator(".markdown strong").textContent(), "Next turn");
-      }
-      assert.ok(await page.locator("#root .composer").isVisible());
-      if (chunk !== "markdownWorker") {
         forgive(new RegExp(`(Failed to load resource: .*404|Failed to fetch dynamically imported module: ).*/assets/${chunk}-`));
+      } else {
+        assert.equal(await next.locator(".markdown strong").textContent(), "Example");
+        assert.equal(await next.locator("pre code.hljs").textContent(), code);
+        if (chunk === "markdownWorker") {
+          assert.equal(await reply.locator('.plain-text[dir="auto"]').textContent(), text);
+        } else {
+          assert.equal(await reply.locator(".markdown strong").textContent(), "Example");
+          assert.equal(await reply.locator("pre > code:not(.hljs)").textContent(), code);
+        }
       }
+      assert.equal(await page.locator("pre b").count(), 0);
+      assert.ok(await page.locator("#root .composer").isVisible());
     });
   }
 
