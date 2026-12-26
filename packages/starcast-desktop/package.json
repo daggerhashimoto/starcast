@@ -1,0 +1,28 @@
+{
+  "name": "@starcast/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Starcast desktop app: chat, the agent proxy and the seller node in one window",
+  "homepage": "https://github.com/kimbotai1337/starcast",
+  "author": "Starcast",
+  "type": "module",
+  "main": "./dist/main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node scripts/build.mjs --test && node --test 'dist/.test/*.test.js'",
+    "start": "npm run build && electron ."
+  },
+  "devDependencies": {
+    "@starcast/node": "file:../starcast-node",
+    "@starcast/protocol": "file:../starcast-protocol",
+    "@stellar/stellar-sdk": "17.4.0",
+    "@types/node": "^22.15.0",
+    "electron": "45.8.2",
+    "esbuild": "^0.25.12",
+    "typescript": "~5.8.3"
+  }
+}
