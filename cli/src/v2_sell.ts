@@ -18,7 +18,7 @@ import { promisify } from "node:util";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { createNetworkConfig } from "./config.js";
 import { resolveStateRootDir } from "./pending_open_store.js";
-import { shellQuote } from "./safe_text.js";
+import { redactSecrets, shellQuote } from "./safe_text.js";
 import {
   type Ask,
   V2_TESTNET,
@@ -319,6 +319,8 @@ export interface SellOptions {
   waitMs?: number;
   /** The node's `cli.js`. Null if it is not installed. */
   nodeProgram?: string | null;
+  /** How this program is started, for the commands that are printed. Default: `starcast`. */
+  program?: string;
 }
 
 async function choose<T>(ask: Ask | null, what: string, from: T[], name: (item: T) => string): Promise<T> {
@@ -378,6 +380,8 @@ async function chooseModel(flags: Flags, { backend, models }: ModelServer, ask: 
       const names = models.map(({ id }) => id).join(", ") || "none";
       throw new Error(`${LABELS[backend]} does not serve the model in --model. It has: ${names}.`);
     }
+    // Everybody could read it in the directory.
+    if (redactSecrets(wanted) !== wanted) throw new Error("--model holds a secret key (S...).");
     return wanted;
   }
   if (models.length === 0) throw new Error(`${LABELS[backend]} has no chat model. Load one, or pass --model.`);
@@ -518,13 +522,21 @@ async function confirmMainnet(configPath: string, ask: Ask | null): Promise<void
 // Running the node
 // ---------------------------------------------------------------------------
 
+/** The node's folder in a checkout of the repository, where this file is in `cli/dist`. */
+const CHECKOUT_NODE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "packages", "starcast-node");
+
+/** What starts the node once it is installed or, in a checkout, built. That puts none on the PATH. */
+export function nodeCommand(checkout = CHECKOUT_NODE): string {
+  if (!fs.existsSync(path.join(checkout, "package.json"))) return "starcast-node";
+  return `node ${shellQuote(path.join(checkout, "dist", "cli.js"))}`;
+}
+
 /**
  * The seller node that is installed on this machine: beside this package, in a checkout of the
  * repository, or on the PATH. It is never downloaded, because it is given the seller's key.
  */
 export function findNodeProgram(): string | null {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [path.join(here, "..", "..", "packages", "starcast-node", "dist", "cli.js")];
+  const candidates = [path.join(CHECKOUT_NODE, "dist", "cli.js")];
   try {
     candidates.unshift(path.join(path.dirname(createRequire(import.meta.url).resolve("@starcast/node")), "cli.js"));
   } catch {
@@ -695,7 +707,7 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
       ...(flags.has("config-out") ? [`--config-out ${shellQuote(configPath)}`] : []),
       ...(flags.has("secret-out") ? [`--secret-out ${shellQuote(secretPath)}`] : []),
     ];
-    log(`Start it with: ${["starcast sell", ...custom].join(" ")}`);
+    log(`Start it with: ${[`${options.program ?? "starcast"} sell`, ...custom].join(" ")}`);
     return 0;
   }
 
@@ -704,7 +716,7 @@ export async function cmdSell(flags: Flags, positionals: string[], log: Log, opt
     log("Not started: the seller node (@starcast/node) is not installed on this machine.");
     log("Everything else is ready. Once it is installed, run this again, or:");
     const key = fromEnv ? "" : `STARCAST_NODE_SECRET_FILE=${shellQuote(secretPath)} `;
-    log(`  ${key}starcast-node --config ${shellQuote(configPath)}`);
+    log(`  ${key}${nodeCommand()} --config ${shellQuote(configPath)}`);
     return 1;
   }
   const banner = (models: string) =>

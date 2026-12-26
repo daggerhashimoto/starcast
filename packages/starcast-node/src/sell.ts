@@ -381,8 +381,14 @@ export function loadOrCreateSellerKey(path: string): SellerKey {
 }
 
 export function readConfigFile(path: string): JsonRecord {
-  const text = readFileSync(path, "utf8");
+  let text: string;
   let value: unknown;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    // The system's own message repeats the path, which may be the key instead.
+    throw new Error(`The config file cannot be read (${(err as NodeJS.ErrnoException).code}).`);
+  }
   try {
     value = JSON.parse(text);
   } catch {
@@ -678,6 +684,8 @@ async function chooseModel(values: Values, server: ModelServer, ask: Ask | undef
       const names = models.map(({ id }) => id).join(", ") || "none";
       throw new Error(`${LABELS[backend]} does not serve the model in --model. It has: ${names}.`);
     }
+    // Everybody could read it in the directory.
+    if (redactSecrets(values.model) !== values.model) throw new Error("--model holds a secret key (S...).");
     return values.model;
   }
   if (models.length === 0) throw new Error(`${LABELS[backend]} has no chat model. Load one, or pass --model.`);

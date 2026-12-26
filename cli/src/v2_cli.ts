@@ -1,7 +1,7 @@
 /** The `starcast v2-proxy` and `starcast v2-vault` commands. */
 
 import { randomUUID } from "node:crypto";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { accountExplorerUrl, formatUsdc, txExplorerUrl, usdcToUnits } from "./config.js";
 import { claimLiveChannel, readSavedWalletSecret, releaseLiveChannel } from "./pending_open_store.js";
 import { SECRET_MODES } from "./privacy.js";
@@ -146,11 +146,15 @@ export function readDirectoryUrl(flags: Flags): string | undefined {
   return url && readBaseUrl(url, "--directory", { allowLocal: true });
 }
 
+/** A wrong value is not repeated, here and in `buildSettlement`, as people paste their secret key by mistake. */
 export function buildClient(flags: Flags): StarcastV2ContractClient {
-  return new StarcastV2ContractClient({
-    rpcUrl: text(flags, "rpc-url"),
-    tokenContractId: text(flags, "token-contract"),
-  });
+  const rpcUrl = text(flags, "rpc-url");
+  const tokenContractId = text(flags, "token-contract");
+  if (rpcUrl !== undefined && !URL.canParse(rpcUrl)) throw new Error("--rpc-url is not a valid URL.");
+  if (tokenContractId !== undefined && !StrKey.isValidContract(tokenContractId)) {
+    throw new Error("--token-contract must be a contract ID (C...).");
+  }
+  return new StarcastV2ContractClient({ rpcUrl, tokenContractId });
 }
 
 export function buildSettlement(

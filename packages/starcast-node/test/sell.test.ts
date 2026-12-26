@@ -697,6 +697,15 @@ test("secret keys are taken out of any text, and nothing else is", () => {
     assert.equal(redactSecrets(`${before}${secret}${after} ${address}`), `${before}S…${after} ${address}`);
     assert.equal(redactSecrets(`${before}${secret.toLowerCase()}${after}`), `${before}S…${after}`);
   }
+  // Pasted twice, or with letters and digits around it, which an address next to it survives.
+  const other = Keypair.random().secret();
+  for (const key of [secret, secret.toLowerCase()]) {
+    assert.equal(redactSecrets(`'${key}${key}'`), "'S…'");
+    for (const [before, after] of [["", "X"], ["", "9"], ["pass", ""], ["0", "0"], ["keys", "SS"], [address, ""], ["", address], ["x", `${other}y`]]) {
+      const shown = redactSecrets(`${before}${key}${after}`);
+      assert.equal(shown, `${before}S…${after.replace(other, "S…")}`);
+    }
+  }
   for (const kept of [address, CHANNELS, "ab".repeat(32), "s".repeat(57)]) assert.equal(redactSecrets(kept), kept);
 });
 
@@ -740,11 +749,18 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     [["--config", "config.json", key], /Unknown command/],
     [[`--${key}`], /^Unknown option$/m],
     [["--config", keyFile], /is not a JSON file/],
+    [["--config", key], /The config file cannot be read \(ENOENT\)/],
   ];
   // Without its last character it is no key that a filter could find, but still most of one. That is
   // for the messages themselves, so each kind of them once.
   const once = new Map(cases(secret.slice(0, -1)).map((entry) => [String(entry[1]), entry]));
-  const next = [...cases(secret), ...once.values()].entries();
+  // This server does not list its models, so any name would do.
+  const unlisted = ["--backend", "openai-compat", "--base-url", "http://127.0.0.1:1/v1", "--price-in", "1", "--price-out", "1"];
+  const published = [secret, `${secret}${secret}`].map((key): [string[], RegExp] => [
+    ["sell", ...unlisted, "--dry-run", "--non-interactive", "--model", key],
+    /--model holds a secret key/,
+  ]);
+  const next = [...cases(secret), ...once.values(), ...published].entries();
   const work = async () => {
     for (const [, [args, message]] of next) {
       const what = args.join(" ").replaceAll(secret.slice(0, -1), "S…");
@@ -759,7 +775,10 @@ test("no command repeats a secret key that was pasted in the wrong place", async
   assert.deepEqual(readdirSync(dir), ["some.key"], "and nothing is written");
 
   // Where the system makes the message, the key is taken out of it.
-  const system = await run(["--config", secret]);
-  assert.match(system.text, /ENOENT.*S…/);
-  assertNoSecret(system.text, "a system error");
+  for (const name of [secret, `${secret}${secret}`]) {
+    writeFileSync(join(dir, name), "");
+    const system = await run(["sell", ...api, "--write-only", "--secret-out", join(dir, name, "x")]);
+    assert.match(system.text, /S…/);
+    assertNoSecret(system.text, "a system error");
+  }
 });

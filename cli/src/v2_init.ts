@@ -38,6 +38,8 @@ export interface InitOptions {
   ask?: Ask | null;
   /** Wait before the ledger is read again. */
   waitMs?: number;
+  /** How this program is started, for the commands that are printed. Default: `starcast`. */
+  program?: string;
 }
 
 export const CHAINS = ["stellar-testnet", "stellar-mainnet"] as const satisfies readonly SettlementChain[];
@@ -169,6 +171,7 @@ interface Setup {
  * asked for and there is no USDC for it.
  */
 async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, options, log }: Setup): Promise<boolean> {
+  const { program = "starcast" } = options;
   const client = buildClient(flags);
   const settlement = buildSettlement(flags, wallet.keypair, client);
   const accountOptions = {
@@ -207,21 +210,21 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
   }
   log(`USDC:     ${formatUsdc(usdc)} in the wallet`);
   if (!isDirectoryReady) {
-    log('Deposit:  none made, because the directory is not ready. "starcast init --deposit <usdc>" makes one.');
+    log(`Deposit:  none made, because the directory is not ready. "${program} init --deposit <usdc>" makes one.`);
     return true;
   }
   const suggested = formatUsdcUnits(usdc < AUTO_DEPOSIT_UNITS ? usdc : AUTO_DEPOSIT_UNITS);
   const question = "Deposit how much USDC to pay sellers from (0 for none)?";
   const answer = options.ask ? await options.ask(question, suggested) : suggested;
   if (/^0*(\.0*)?$/.test(answer)) {
-    log('Deposit:  none. "starcast init --deposit <usdc>" makes one.');
+    log(`Deposit:  none. "${program} init --deposit <usdc>" makes one.`);
     return true;
   }
   await vault("deposit", answer);
   return true;
 }
 
-function logCommands(flags: Flags, wallet: Wallet, directoryUrl: string, log: Log): void {
+function logCommands(program: string, flags: Flags, wallet: Wallet, directoryUrl: string, log: Log): void {
   const options = ["channels-contract", "deposits-contract", "rpc-url", "token-contract"].flatMap((name) => {
     const value = text(flags, name);
     return value ? [`--${name}`, shellQuote(value)] : [];
@@ -233,7 +236,7 @@ function logCommands(flags: Flags, wallet: Wallet, directoryUrl: string, log: Lo
   }
   log("Start the encrypted proxy and leave it running:");
   log(
-    `  starcast v2-proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
+    `  ${program} v2-proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
   );
   log("Then, in another terminal:");
   log("  Claude Code");
@@ -259,6 +262,17 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
   const directoryUrl = readDirectoryUrl(given) ?? (isTestnet ? V2_TESTNET.directoryUrl : undefined);
   if (!directoryUrl) throw new Error(`--chain ${chain} has no default directory. Pass --directory <url>.`);
 
+  const flags: Flags = new Map(given);
+  const channels = text(given, "channels-contract", "STARCAST_V2_CHANNELS_CONTRACT_ID");
+  flags.set("channels-contract", channels ?? V2_TESTNET.channelsContractId);
+  // Another channels contract names its own deposits contract.
+  const deposits =
+    text(given, "deposits-contract", "STARCAST_V2_DEPOSITS_CONTRACT_ID") ??
+    (channels ? undefined : V2_TESTNET.depositsContractId);
+  if (deposits) flags.set("deposits-contract", deposits);
+  // Throws if one of them is wrong, before a wallet is made and before the commands at the end repeat it.
+  buildSettlement(flags, Keypair.random(), buildClient(flags));
+
   const wallet = openWallet(given, chain);
   log(`Wallet:   ${wallet.keypair.publicKey()} (${wallet.source})`);
   const isDirectoryReady = await checkDirectory(directoryUrl, chain, log);
@@ -268,15 +282,7 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
     return 0;
   }
 
-  const flags: Flags = new Map(given);
-  const channels = text(given, "channels-contract", "STARCAST_V2_CHANNELS_CONTRACT_ID");
-  flags.set("channels-contract", channels ?? V2_TESTNET.channelsContractId);
-  // Another channels contract names its own deposits contract.
-  const deposits =
-    text(given, "deposits-contract", "STARCAST_V2_DEPOSITS_CONTRACT_ID") ??
-    (channels ? undefined : V2_TESTNET.depositsContractId);
-  if (deposits) flags.set("deposits-contract", deposits);
-
+  const { program = "starcast" } = options;
   let exitCode = 0;
   try {
     const setup = { flags, wallet, directoryUrl, isDirectoryReady, options: { ...options, ask }, log };
@@ -287,10 +293,10 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
       // The commands below are still what was asked for.
       log("          Run this command again later. What is done already is not done twice.");
     } else {
-      log('          "starcast v2-vault status" shows whether the deposit was made. Look before you repeat it.');
+      log(`          "${program} v2-vault status" shows whether the deposit was made. Look before you repeat it.`);
       exitCode = 1;
     }
   }
-  logCommands(flags, wallet, directoryUrl, log);
+  logCommands(program, flags, wallet, directoryUrl, log);
   return exitCode;
 }

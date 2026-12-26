@@ -11,6 +11,7 @@ import { readCorsOrigins } from "./cors.js";
 import { PointsEngine } from "./engine.js";
 import { HttpDirectoryTelemetrySource, SorobanEventSource } from "./indexer.js";
 import { ValidationError, readAddress, readInteger, readString } from "./json.js";
+import { redactSecrets } from "./safe_text.js";
 import { DEFAULT_MAX_STALE_SEC, DEFAULT_PORT, PointsServer } from "./server.js";
 import { PointsStore } from "./store.js";
 import { HorizonTransferGraphSource } from "./transfers.js";
@@ -114,7 +115,7 @@ async function main(): Promise<void> {
     process.stdout.write(USAGE);
     return;
   }
-  const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  const log = (message: string) => console.log(redactSecrets(`${new Date().toISOString()} ${message}`));
   const port = readNumber(values.port, "--port", 0, 65_535);
   const corsOrigins = readCorsOrigins(values["cors-origins"], process.env.STARCAST_CORS_ORIGINS);
   const pollSec = readNumber(values["poll-interval-sec"], "--poll-interval-sec", 1, 86_400);
@@ -195,7 +196,8 @@ async function main(): Promise<void> {
 
 /** The server may be listening by now, which would keep the process alive. */
 function fail(err: unknown): void {
-  console.error(err instanceof Error ? err.message : String(err));
+  // People paste their secret key by mistake, and the messages of the system repeat what they were given.
+  console.error(redactSecrets(err instanceof Error ? err.message : String(err)));
   process.exit(1);
 }
 

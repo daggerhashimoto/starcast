@@ -12,7 +12,7 @@ import { type TestContext, after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Keypair, Networks, type Transaction, TransactionBuilder } from "@stellar/stellar-sdk";
 import { createNetworkConfig } from "../config.js";
-import { redactSecrets, shellQuote } from "../safe_text.js";
+import { programCommand, redactSecrets, shellQuote } from "../safe_text.js";
 import { type Ask, clientKeyPath, loadOrCreateKeyFile, prepareTestnetAccount, readKeyFile } from "../v2_account.js";
 import { type Flags, cmdV2Vault, openV2Proxy } from "../v2_cli.js";
 import { cmdInit } from "../v2_init.js";
@@ -23,6 +23,7 @@ import {
   cmdSell,
   detectHardware,
   detectLocalServers,
+  nodeCommand,
   writeConfig,
 } from "../v2_sell.js";
 import { fakeContracts } from "./fake_contracts.js";
@@ -144,20 +145,22 @@ async function init(more: Record<string, string | boolean> = {}, ask?: Ask) {
 
 /** The options in the proxy command that `init` prints. */
 function printedProxyArgs(out: string): string[] {
-  const line = /^ {2}starcast (v2-proxy .+)$/m.exec(out)?.[1];
+  const line = /^ {2}(?:starcast|node \S+) (v2-proxy .+)$/m.exec(out)?.[1];
   assert.ok(line, out);
   return line.split(" ");
 }
 
-function run(env: NodeJS.ProcessEnv, ...args: string[]): Promise<{ code: number; text: string }> {
+function runProgram(env: NodeJS.ProcessEnv, program: string, args: string[]): Promise<{ code: number; text: string }> {
   return new Promise((resolve) => {
     // Not in the repository, where a path that was meant as something else could leave a file.
     const options = { env: { ...env, NO_COLOR: "1" }, cwd: env.STARCAST_STATE_DIR };
-    execFile(process.execPath, [ENTRY, ...args], options, (err, stdout, stderr) =>
+    execFile(program, args, options, (err, stdout, stderr) =>
       resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
     );
   });
 }
+
+const run = (env: NodeJS.ProcessEnv, ...args: string[]) => runProgram(env, process.execPath, [ENTRY, ...args]);
 
 /** Neither the key nor any longer part of it, in upper or lower case. */
 function assertNoSecret(text: string, secret: string, what: string): void {
@@ -671,6 +674,34 @@ test("sell prints commands that work with any path", async (t) => {
   const node = /^ {2}(STARCAST_NODE_SECRET_FILE=.+)$/m.exec(missing.out)![1];
   assert.deepEqual(shellWords(node), [`STARCAST_NODE_SECRET_FILE=${secretPath}`, "starcast-node", "--config", configPath]);
   assert.equal(shellQuote("/plain/path-1.json"), "/plain/path-1.json");
+
+  // In a checkout, the node is not on the PATH either.
+  const checkout = path.join(dir, "my checkout");
+  assert.equal(nodeCommand(checkout), "starcast-node");
+  fs.mkdirSync(checkout);
+  fs.writeFileSync(path.join(checkout, "package.json"), "{}");
+  assert.deepEqual(shellWords(nodeCommand(checkout)), ["node", path.join(checkout, "dist", "cli.js")]);
+});
+
+test("printed commands start the program as it was started", () => {
+  const PATH = ["/usr/bin", "/opt/bin/", "/repo/cli/node_modules/.bin"].join(path.delimiter);
+  const cases: [string | undefined, string][] = [
+    ["/opt/bin/starcast", "starcast"],
+    ["/home/me/starcast", "node /home/me/starcast"],
+    // npm and npx find these, but a shell does not.
+    ["/repo/cli/node_modules/.bin/starcast", "node node_modules/.bin/starcast"],
+    ["/repo/cli/dist/index.js", "node dist/index.js"],
+    ["/repo/cli/my dist/index.js", "node 'my dist/index.js'"],
+    ["/repo/cli/-x/index.js", "node /repo/cli/-x/index.js"],
+    ["/repo/other/index.js", "node /repo/other/index.js"],
+    ["/usr/bin/index.js", "node /usr/bin/index.js"],
+    [undefined, "starcast"],
+  ];
+  for (const [script, command] of cases) {
+    // An argument that is undefined would stand for this process.
+    assert.equal(programCommand(script ?? "", "/repo/cli", PATH), command);
+  }
+  assert.equal(programCommand("/repo/cli/starcast", "/repo/cli", ""), "node starcast");
 });
 
 test("sell keeps Mainnet apart: its own key, and never by accident", async (t) => {
@@ -746,7 +777,7 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   const dir = newStateDir(t);
   const ledger = await startLedger(t);
   const base = await startBackend(t, "vllm");
-  const env = { ...process.env, STARCAST_FRIENDBOT_URL: ledger.url };
+  const env: NodeJS.ProcessEnv = { ...process.env, STARCAST_FRIENDBOT_URL: ledger.url };
   // Nothing listens on port 1, so no contract is reached. The rest of the setup works.
   const rpc = ["--rpc-url", "https://127.0.0.1:1"];
   const made = await run(env, "init", "--non-interactive", "--directory", market.directory.url, ...rpc);
@@ -756,9 +787,21 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.ok(made.text.includes(address) && !made.text.includes(secret));
   const args = printedProxyArgs(made.text);
   assert.ok(args.includes(CHANNELS) && args.includes(DEPOSITS));
+  const start = /^ {2}(.+ v2-proxy .+)$/m.exec(made.text)![1];
+  assert.deepEqual(shellWords(start).slice(0, 3), ["node", ENTRY, "v2-proxy"], "there is no starcast on the PATH");
+  assert.doesNotMatch(made.text, /npx|starcast v2-proxy/);
+
+  // As npm installs it.
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin);
+  fs.symlinkSync(ENTRY, path.join(bin, "starcast"));
+  const installed = { ...env, PATH: `${bin}${path.delimiter}${env.PATH}` };
+  const linked = await runProgram(installed, process.execPath, [path.join(bin, "starcast"), "init", "--non-interactive", "--directory", market.directory.url, ...rpc]);
+  assert.match(linked.text, /^ {2}starcast v2-proxy /m);
 
   const [proxy, status, sold, sellHelp, help, stray] = await Promise.all([
-    run(env, ...args),
+    // As a shell takes it, and nothing added.
+    runProgram(env, "sh", ["-c", start]),
     run(env, "v2-vault", "status", "--channels-contract", CHANNELS, ...rpc),
     run(env, "sell", "--write-only", "--non-interactive", "--backend", "vllm", "--base-url", base),
     run(env, "sell", "--help"),
@@ -771,6 +814,7 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.doesNotMatch(proxy.text, /no option|must be|Pass --|no wallet/);
   assert.ok(status.text.includes(address), "v2-vault uses the wallet that init made");
   assert.equal(sold.code, 0, sold.text);
+  assert.ok(sold.text.includes(`Start it with: node ${ENTRY} sell\n`), sold.text);
   const sellerSecret = readKeyFile(path.join(dir, "node", "seller.secret"))!;
   assert.ok(!sold.text.includes(sellerSecret));
   assert.match(sellHelp.text, /Usage: starcast sell/);
@@ -786,6 +830,15 @@ test("secret keys are taken out of any text, and nothing else is", () => {
     assert.equal(redactSecrets(`${before}${secret.toLowerCase()}${after}`), `${before}S…${after}`);
   }
   assert.equal(redactSecrets(`${secret} ${secret}`), "S… S…");
+  // Pasted twice, or with letters and digits around it, which an address next to it survives.
+  const other = Keypair.random().secret();
+  for (const key of [secret, secret.toLowerCase()]) {
+    assert.equal(redactSecrets(`'${key}${key}'`), "'S…'");
+    for (const [before, after] of [["", "X"], ["", "9"], ["pass", ""], ["0", "0"], ["keys", "SS"], [address, ""], ["", address], ["x", `${other}y`]]) {
+      const shown = redactSecrets(`${before}${key}${after}`);
+      assert.equal(shown, `${before}S…${after.replace(other, "S…")}`);
+    }
+  }
   for (const kept of [address, CHANNELS, "ab".repeat(32), "s".repeat(57), "stellar-testnet"]) assert.equal(redactSecrets(kept), kept);
 });
 
@@ -798,6 +851,7 @@ test("no command repeats a secret key that was pasted in the wrong place", async
   const keyFile = path.join(dir, "some.key");
   fs.writeFileSync(keyFile, secret, { mode: 0o600 });
   const api = ["--backend", "ollama", "--base-url", base, "--non-interactive"];
+  const wallet = ["--wallet", Keypair.random().secret()];
   const cases = (key: string): [string[], RegExp][] => [
     [["init", key], /Unexpected argument\. "starcast init" takes only options/],
     [["init", "--deposit", key], /Invalid USDC amount/],
@@ -805,6 +859,10 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     [["init", `--${key}`], /Missing value for an option/],
     [["init", "--chain", key], /--chain must be one of/],
     [["init", "--directory", key], /--directory is not a valid URL/],
+    [["init", "--channels-contract", key], /Invalid starcast-channels contract ID/],
+    [["init", "--deposits-contract", key], /Invalid starcast-deposits contract ID/],
+    [["init", "--rpc-url", key], /--rpc-url is not a valid URL/],
+    [["init", "--token-contract", key], /--token-contract must be a contract ID/],
     [["sell", key], /Unexpected argument\. "starcast sell" takes only options/],
     [["sell", ...api, "--api-key-env", key], /The variable named by --api-key-env is not set/],
     [["sell", ...api, `--api-key-env=${key}`], /The variable named by --api-key-env is not set/],
@@ -817,6 +875,8 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     [["v2-vault", key], /Unknown v2-vault command/],
     [["v2-vault", key, "5"], /takes no amount/],
     [["v2-vault", "status", key], /takes no amount/],
+    [["v2-vault", "status", ...wallet, "--rpc-url", key], /Error: --rpc-url is not a valid URL/],
+    [["v2-vault", "status", ...wallet, "--token-contract", key], /Error: --token-contract must be a contract ID/],
     [["v2-proxy", key], /Unexpected argument\. "starcast v2-proxy" takes only options/],
     [["v2-proxy", "--port", key], /--port/],
     [["v2-proxy", "--directory", "http://127.0.0.1:1", "--reserve-usdc", key], /Invalid USDC amount/],
@@ -829,7 +889,13 @@ test("no command repeats a secret key that was pasted in the wrong place", async
   // Without its last character it is no key that a filter could find, but still most of one. That is
   // for the messages themselves, so each kind of them once.
   const once = new Map(cases(secret.slice(0, -1)).map((entry) => [String(entry[1]), entry]));
-  const next = [...cases(secret), ...once.values()].entries();
+  // This server does not list its models, so any name would do.
+  const unlisted = ["--backend", "openai-compat", "--base-url", DEAD, "--price-in", "1", "--price-out", "1", "--dry-run"];
+  const published = [secret, `${secret}${secret}`, `x${secret}`].map((key): [string[], RegExp] => [
+    ["sell", ...unlisted, "--model", key],
+    /--model holds a secret key/,
+  ]);
+  const next = [...cases(secret), ...once.values(), ...published].entries();
   const work = async () => {
     for (const [, [args, message]] of next) {
       const what = args.join(" ").replaceAll(secret.slice(0, -1), "S…");
@@ -844,9 +910,10 @@ test("no command repeats a secret key that was pasted in the wrong place", async
   assert.deepEqual(fs.readdirSync(dir), ["some.key"], "and nothing is written");
 
   // Where the system makes the message, the key is taken out of it.
-  const missing = path.join(dir, secret, "x");
-  fs.writeFileSync(path.join(dir, secret), "");
-  const system = await run(env, "sell", ...api, "--write-only", "--secret-out", missing);
-  assert.match(system.text, /S…/);
-  assertNoSecret(system.text, secret, "a system error");
+  for (const name of [secret, `${secret}${secret}`]) {
+    fs.writeFileSync(path.join(dir, name), "");
+    const system = await run(env, "sell", ...api, "--write-only", "--secret-out", path.join(dir, name, "x"));
+    assert.match(system.text, /S…/);
+    assertNoSecret(system.text, secret, "a system error");
+  }
 });

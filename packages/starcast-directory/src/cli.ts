@@ -15,6 +15,7 @@ import {
   readOneOf,
   readRecord,
   readString,
+  redactSecrets,
 } from "@starcast/protocol";
 import { readCorsOrigins } from "./cors.js";
 import { DirectoryServer } from "./server.js";
@@ -157,7 +158,7 @@ async function main(): Promise<void> {
     };
   }
 
-  const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  const log = (message: string) => console.log(redactSecrets(`${new Date().toISOString()} ${message}`));
   const testnetFaucet = readFaucetOptions(values, process.env);
   const trustedIpHeader = readTrustedIpHeader(
     values["trusted-ip-header"] ?? process.env.STARCAST_TRUSTED_IP_HEADER,
@@ -193,6 +194,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  // People paste their secret key by mistake, such as in place of the name of its file.
+  console.error(redactSecrets(err instanceof Error ? err.message : String(err)));
   process.exitCode = 1;
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { type IncomingMessage, createServer } from "node:http";
@@ -922,6 +922,28 @@ test("the faucet's settings are read from flags, and its secret from a private f
 });
 
 const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+
+test("starcast-directory does not repeat a secret key that was pasted in the wrong place", (t) => {
+  const { secret, dir } = secretFiles(t);
+  const cases = (key: string): [string[], RegExp][] => [
+    [["--testnet-faucet-secret-file", key], /ENOENT.*S…/],
+    [["--cors-origins", key], /CORS origin "S…"/],
+    [[`--${key}`], /Unknown option '--S…'/],
+    [[key], /Unexpected argument 'S…'/],
+    [["--chain", key], /--chain must be one of/],
+  ];
+  for (const [args, message] of [...cases(secret), ...cases(`${secret}${secret}`)]) {
+    // On a port that is refused after everything else was read, so that nothing starts.
+    const child = spawnSync(process.execPath, [CLI, "--port", "no", ...args], { cwd: dir, env: {}, encoding: "utf8" });
+    const text = child.stdout + child.stderr;
+    const what = args.join(" ").replaceAll(secret, "S…");
+    assert.equal(child.status, 1, what);
+    assert.match(text, message, what);
+    for (let i = 0; i + 8 <= secret.length; i++) {
+      assert.ok(!text.toUpperCase().includes(secret.slice(i, i + 8)), `${what} shows a part of the key`);
+    }
+  }
+});
 
 test("starcast-directory starts with origins and a faucet, but with no faucet on Mainnet", async (t) => {
   const { secret, good } = secretFiles(t);

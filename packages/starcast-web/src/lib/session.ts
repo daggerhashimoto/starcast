@@ -49,6 +49,8 @@ export interface BuyerSessionOptions {
   records: ChannelRecords;
   fetch?: FetchLike;
   now?: () => number;
+  /** The most time that one seller gets to settle, however it spends it. */
+  closeTimeoutMs?: number;
   /** How long to wait until the ledger shows a close that the seller reports. */
   closeConfirmMs?: number;
   /** Wait before the ledger is read again. */
@@ -89,6 +91,10 @@ const MIN_LEDGER_MS = 4_000;
 const MAX_CHANNELS_TRIED = 3;
 /** A manifest with less time left than this is fetched again before it is used. */
 const MIN_MANIFEST_SECONDS = 30;
+/** Settling takes the seller a transaction. One that takes longer must not hold up the page. */
+const CLOSE_TIMEOUT_MS = 30_000;
+/** Ledgers after its deadline until a channel that is not there counts as void, as RPC nodes can lag. */
+const VOID_MARGIN_LEDGERS = 5;
 /** The same as in the CLI. An RPC node can be a ledger behind the seller's. */
 const CLOSE_CONFIRM_MS = 5_000;
 const CLOSE_POLL_MS = 1_000;
@@ -412,7 +418,7 @@ export class BuyerSession {
     known: Pick<OpenedChannel, "channelIdHex" | "sellerAddress" | "deadlineLedger">,
     signal?: AbortSignal,
   ): Promise<{ result: SettleResult; isOver: boolean }> {
-    const { records } = this.#options;
+    const { records, closeTimeoutMs = CLOSE_TIMEOUT_MS } = this.#options;
     const { channelIdHex } = known;
     const base = { channelId: channelIdHex, sellerAddress: known.sellerAddress };
     const over = (result: SettleResult) => {
@@ -424,11 +430,13 @@ export class BuyerSession {
     let ack: CloseAck | null = null;
     let reason = "The seller says that it has settled, but the ledger does not show it";
     let onLedger: OnLedger;
+    const timeout = AbortSignal.timeout(closeTimeoutMs);
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
     try {
-      ack = await channel.close(signal);
+      ack = await unlessAborted(channel.close(stop), stop);
     } catch (err) {
       if (signal?.aborted) return { result: { ...base, status: "failed", reason: errorText(err) }, isOver: false };
-      reason = whyNotSettled(err);
+      reason = timeout.aborted ? "The seller did not finish closing in time" : whyNotSettled(err);
     }
     try {
       onLedger = ack ? await this.#waitForClose(known, signal) : await this.#lookUp(known);
@@ -453,9 +461,11 @@ export class BuyerSession {
 
   async #lookUp({ channelIdHex, deadlineLedger }: Pick<OpenedChannel, "channelIdHex" | "deadlineLedger">): Promise<OnLedger> {
     const { ledger } = this.#options;
+    // In this order: a channel that is opened between the two reads is seen, and not taken for void.
+    const latestLedger = await ledger.latestLedger();
     const channel = await ledger.getChannel(channelIdHex);
     if (channel) return channel.status === "closed" ? "closed" : "open";
-    return (await ledger.latestLedger()) > deadlineLedger ? "void" : "absent";
+    return latestLedger > deadlineLedger + VOID_MARGIN_LEDGERS ? "void" : "absent";
   }
 
   /** Reads the ledger until it shows that the channel is closed, or for `closeConfirmMs`. */
@@ -477,6 +487,21 @@ export class BuyerSession {
       if (isLastTry && last !== undefined) return last;
       await new Promise((resolve) => setTimeout(resolve, closePollMs));
     }
+  }
+}
+
+/** Rejects when `signal` fires, also if `work` waits for something that does not listen to it. */
+async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let stop = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason as Error);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener("abort", stop);
   }
 }
 

@@ -56,15 +56,15 @@ export class SellerConnection {
   async infer(request: SellerRequest): Promise<AsyncGenerator<StreamEvent>> {
     const { e2ee } = request;
     const response = await this.#post("infer", request, { accept: "text/event-stream" });
-    if (!response.ok) throw await toError(response, e2ee);
-    if (!e2ee) return readEvents(response);
+    if (!response.ok) throw await toError(response, request);
+    if (!e2ee) return readEvents(response, request.signal);
     // A browser hides this header if the server does not expose it, which looks like a downgrade and
     // has to be treated as one.
     if (response.headers.get(E2EE_HEADER) !== E2EE_REPLY) {
       await discard(response);
       throw new E2eeError("downgraded", "The reply to an encrypted request is not encrypted");
     }
-    return readEvents(response, new E2eeResponseDecryptor(e2ee.keys.resKey, e2ee.context));
+    return readEvents(response, request.signal, new E2eeResponseDecryptor(e2ee.keys.resKey, e2ee.context));
   }
 
   async sendVoucher(body: { voucher?: unknown; topup?: unknown }, signal?: AbortSignal): Promise<VoucherAck> {
@@ -78,8 +78,8 @@ export class SellerConnection {
 
   async #call(op: SellerOp, request: SellerRequest): Promise<JsonRecord> {
     const response = await this.#post(op, request);
-    if (!response.ok) throw await toError(response, request.e2ee);
-    return readJsonBody(response);
+    if (!response.ok) throw await toError(response, request);
+    return readJsonBody(response, request.signal);
   }
 
   async #post(op: SellerOp, request: SellerRequest, headers: Record<string, string> = {}): Promise<Response> {
@@ -119,18 +119,20 @@ async function discard(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});
 }
 
-async function* readText(response: Response): AsyncGenerator<string> {
+/** Stops as soon as `signal` fires, also between two pieces and whatever the seller goes on sending. */
+async function* readText(response: Response, signal?: AbortSignal): AsyncGenerator<string> {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   try {
     for (;;) {
-      const { done, value } = await withIdleTimeout(reader.read());
+      const { done, value } = await readInTime(reader, signal);
       const text = decoder.decode(value, { stream: !done });
       if (text) yield text;
       if (done) return;
     }
   } catch (err) {
+    if (signal?.aborted) throw abortError(signal);
     if (isAbort(err) || err instanceof ReplyError) throw err;
     throw new ReplyError("cut_off", "The connection to the seller was lost", true);
   } finally {
@@ -139,22 +141,27 @@ async function* readText(response: Response): AsyncGenerator<string> {
   }
 }
 
-async function withIdleTimeout<T>(read: Promise<T>): Promise<T> {
+async function readInTime<T>(reader: ReadableStreamDefaultReader<T>, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const idle = new Promise<never>((_, reject) => {
+  let stop = () => {};
+  const tooLate = new Promise<never>((_, reject) => {
     const error = new ReplyError("timeout", "The seller stopped sending", true);
     timer = setTimeout(() => reject(error), IDLE_TIMEOUT_MS);
+    stop = () => reject(signal!.reason as Error);
+    signal?.addEventListener("abort", stop, { once: true });
   });
   try {
-    return await Promise.race([read, idle]);
+    return await Promise.race([reader.read(), tooLate]);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
 }
 
-async function readJsonBody(response: Response): Promise<JsonRecord> {
+async function readJsonBody(response: Response, signal?: AbortSignal): Promise<JsonRecord> {
   let text = "";
-  for await (const chunk of readText(response)) {
+  for await (const chunk of readText(response, signal)) {
     text += chunk;
     if (text.length > MAX_JSON_REPLY_CHARS) throw new ReplyError("bad_stream", "The seller's reply is too long");
   }
@@ -166,11 +173,14 @@ async function readJsonBody(response: Response): Promise<JsonRecord> {
  * Without `error.e2ee` nobody vouches for any of it: the seller may not have had the keys yet, or
  * someone on the way made the error up.
  */
-async function toError(response: Response, e2ee?: E2eeTurn): Promise<SellerResponseError> {
+async function toError(
+  response: Response,
+  { e2ee, signal }: Pick<SellerRequest, "e2ee" | "signal">,
+): Promise<SellerResponseError> {
   const fallback = `The seller answered with HTTP ${response.status}`;
   let error: JsonRecord;
   try {
-    error = readRecord((await readJsonBody(response)).error, "error");
+    error = readRecord((await readJsonBody(response, signal)).error, "error");
   } catch (err) {
     if (isAbort(err)) throw err;
     return new SellerResponseError(response.status, "unknown", fallback, response.status >= 500, {});
@@ -225,8 +235,12 @@ export async function* readSseData(chunks: AsyncIterable<string>): AsyncGenerato
   if (data.length > 0) yield data.join("\n");
 }
 
-async function* readEvents(response: Response, decryptor?: E2eeResponseDecryptor): AsyncGenerator<StreamEvent> {
-  for await (const data of readSseData(readText(response))) {
+async function* readEvents(
+  response: Response,
+  signal?: AbortSignal,
+  decryptor?: E2eeResponseDecryptor,
+): AsyncGenerator<StreamEvent> {
+  for await (const data of readSseData(readText(response, signal))) {
     let value: unknown;
     try {
       value = JSON.parse(data);

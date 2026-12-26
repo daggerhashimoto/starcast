@@ -55,7 +55,7 @@ import {
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
-import { optionText, redactSecrets } from "./safe_text.js";
+import { optionText, programCommand, redactSecrets } from "./safe_text.js";
 import { StreamTurnValidator } from "./stream_validator.js";
 import {
   MppVaultSession,
@@ -2057,10 +2057,10 @@ async function main(): Promise<void> {
   let exitCode = 0;
   switch (parsed.command) {
     case "init":
-      exitCode = await cmdInit(parsed.flags, parsed.positionals, log, { ask: terminalAsk() });
+      exitCode = await cmdInit(parsed.flags, parsed.positionals, log, { ask: terminalAsk(), program: programCommand() });
       break;
     case "sell":
-      exitCode = await cmdSell(parsed.flags, parsed.positionals, log, { ask: terminalAsk() });
+      exitCode = await cmdSell(parsed.flags, parsed.positionals, log, { ask: terminalAsk(), program: programCommand() });
       break;
     case "info":
       exitCode = await cmdInfo(parsed.flags);

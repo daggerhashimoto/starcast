@@ -595,6 +595,189 @@ describe("settling", () => {
     });
   });
 
+  describe("a seller that takes for ever", () => {
+    const LATE = /^The seller did not finish closing in time$/;
+    /** `Response.body` of a space every few milliseconds, which never ends. */
+    function drip(status = 200) {
+      const state = { isCancelled: false };
+      let timer: ReturnType<typeof setInterval> | undefined;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          timer = setInterval(() => controller.enqueue(new Uint8Array([0x20])), 5);
+        },
+        cancel() {
+          clearInterval(timer);
+          state.isCancelled = true;
+        },
+      });
+      return { state, response: new Response(body, { status, headers: { "content-type": "application/json" } }) };
+    }
+
+    /** Has the seller drip its answers to `op`, after it did what was asked if `obeys` is set. */
+    function slowDown(seller: TestSeller, { op = "close", status = 200, obeys = false } = {}) {
+      const { respond } = seller;
+      const answers: { isCancelled: boolean }[] = [];
+      seller.respond = async (url, init) => {
+        if (!url.endsWith(`/${op}`)) return respond.call(seller, url, init);
+        if (obeys) await respond.call(seller, url, init);
+        const { state, response } = drip(status);
+        answers.push(state);
+        return response;
+      };
+      return { answers, stop: () => void (seller.respond = respond) };
+    }
+
+    async function timed<T>(work: Promise<T>): Promise<{ value: T; ms: number }> {
+      const start = performance.now();
+      return { value: await work, ms: performance.now() - start };
+    }
+
+    test("keeps its channel, and an honest one next to it settles", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession({ closeTimeoutMs: 100 });
+      const other = net.addSeller();
+      const slow = await readAll(session.infer(target, ask("one")));
+      const honest = await readAll(session.infer(await targetOf(other), ask("two")));
+      const { answers, stop } = slowDown(seller);
+      // In the session that opened it, and after a page load.
+      for (const [current, count] of [[session, 2], [newSession({ closeTimeoutMs: 100 }), 1]] as const) {
+        const { value: results, ms } = await timed(current.settleAll());
+        assert.ok(ms >= 90 && ms < 3_000, `${ms} ms`);
+        assert.equal(results.length, count);
+        const late = results.find((r) => r.channelId === slow.receipt.channel_id);
+        assert.ok(late?.status === "needs_request_close", late?.status);
+        assert.match(late.reason, LATE);
+        if (count === 2) assert.equal(results.find((r) => r.channelId === honest.receipt.channel_id)!.status, "settled");
+        assert.deepEqual(opened().map((r) => r.channelIdHex), [slow.receipt.channel_id]);
+      }
+      assert.deepEqual(answers, [{ isCancelled: true }, { isCancelled: true }], "nobody goes on reading");
+      assert.equal(net.ledger.getChannel(slow.receipt.channel_id)!.status, "active");
+      assert.equal(await reclaim(slow.receipt.channel_id), "waiting");
+
+      stop();
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["settled"]);
+      assert.deepEqual(opened(), []);
+    });
+
+    test("has nothing left to do if the ledger shows that it has settled", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession({ closeTimeoutMs: 100 });
+      const { receipt } = await readAll(session.infer(target, ask("one")));
+      slowDown(seller, { obeys: true });
+      assert.deepEqual((await session.settleAll()).map((r) => r.status), ["nothing_to_do"]);
+      assert.equal(net.ledger.getChannel(receipt.channel_id)!.status, "closed");
+      assert.deepEqual(opened(), []);
+    });
+
+    test("cannot do it with an error or a voucher either, nor by never answering", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession({ closeTimeoutMs: 100 });
+      const { respond } = seller;
+      let hangUp = (_reason: Error) => {};
+      const ways: (() => void)[] = [
+        () => slowDown(seller, { status: 500 }),
+        () => {
+          // Without its last voucher, the channel has to be paid before it can be closed.
+          seller.respond = async (url, init) => {
+            const isInfer = url.endsWith("/infer");
+            return isInfer ? respond.call(seller, url, init) : drip().response;
+          };
+        },
+        () => {
+          // This `fetch` does not even listen to its signal.
+          seller.respond = (url, init) =>
+            url.endsWith("/infer") ? respond.call(seller, url, init) : new Promise((_, reject) => (hangUp = reject));
+        },
+      ];
+      await readAll(session.infer(target, ask("one")));
+      for (const slowly of ways) {
+        slowly();
+        const { value: results, ms } = await timed(session.settleAll());
+        assert.ok(ms < 3_000, `${ms} ms`);
+        assert.equal(results.length, 1);
+        const [result] = results;
+        assert.ok(result!.status === "needs_request_close", result!.status);
+        assert.match(result!.reason, LATE);
+        assert.equal(opened().length, 1);
+        seller.respond = respond;
+      }
+      hangUp(new TypeError("fetch failed"));
+    });
+
+    test("can be given up on earlier by the caller, which is no verdict on the seller", async () => {
+      const { seller, target } = await openShop();
+      const session = newSession({ closeTimeoutMs: 60_000 });
+      await readAll(session.infer(target, ask("one")));
+      const { answers, stop } = slowDown(seller);
+      for (const current of [session, newSession({ closeTimeoutMs: 60_000 })]) {
+        const { value: results, ms } = await timed(current.settleAll(AbortSignal.timeout(50)));
+        assert.ok(ms < 3_000, `${ms} ms`);
+        assert.deepEqual(results.map((r) => r.status), ["failed"]);
+        assert.equal(opened().length, 1);
+      }
+      assert.deepEqual(answers, [{ isCancelled: true }, { isCancelled: true }]);
+      stop();
+      assert.deepEqual((await session.settleAll(new AbortController().signal)).map((r) => r.status), ["settled"]);
+    });
+  });
+
+  describe("a channel that nobody has seen on the ledger", () => {
+    /** A turn whose request got no answer. `deliver` lets the seller have it after all, and open the channel. */
+    async function loseRequest() {
+      const { seller, target } = await openShop();
+      let deliver: () => Promise<unknown> = () => assert.fail("no request was sent");
+      const session = newSession({
+        fetch: async (url, init = {}) => {
+          deliver = () => seller.respond(url, init);
+          throw new TypeError("fetch failed");
+        },
+      });
+      await assert.rejects(readAll(session.infer(target, ask("one"))));
+      assert.equal(opened().length, 1);
+      return { deliver: () => deliver(), deadline: opened()[0]!.deadlineLedger };
+    }
+
+    test("is not forgotten if its seller opens it while the ledger is read", async () => {
+      const { deliver, deadline } = await loseRequest();
+      net.ledger.sequence = deadline;
+      let reads = 0;
+      /** Between the first two reads, the seller opens the channel and its deadline passes. */
+      const afterRead = async <T>(value: T): Promise<T> => {
+        if (++reads === 1) {
+          await deliver();
+          net.ledger.sequence = deadline + 50;
+        }
+        return value;
+      };
+      const racing: BuyerLedger = {
+        latestLedger: async () => afterRead(await ledger.latestLedger()),
+        getChannel: async (id) => afterRead(await ledger.getChannel(id)),
+        getBuyer: (address) => ledger.getBuyer(address),
+        isModuleApproved: (address) => ledger.isModuleApproved(address),
+        getChannelsConfig: () => ledger.getChannelsConfig(),
+      };
+      const [result] = await newSession({ ledger: racing }).settleAll();
+      assert.ok(reads >= 2);
+      // This page does not know the turn, so it signs for no bill. The way over the ledger is still open.
+      assert.equal(result!.status, "needs_request_close");
+      assert.deepEqual(opened().map((r) => r.channelIdHex), [result!.channelId]);
+      assert.equal(account().lockedStroops, 500_000n);
+      assert.equal(await reclaim(result!.channelId), "waiting");
+      net.ledger.sequence += 200;
+      assert.equal(await reclaim(result!.channelId), "returned");
+      assert.equal(account().lockedStroops, 0n);
+    });
+
+    test("is kept until its deadline is some ledgers ago", async () => {
+      const { deadline } = await loseRequest();
+      for (const [late, kept] of [[0, 1], [1, 1], [5, 1], [6, 0]] as const) {
+        net.ledger.sequence = deadline + late;
+        assert.deepEqual((await newSession().settleAll()).map((r) => r.status), ["nothing_to_do"]);
+        assert.equal(opened().length, kept, `${late} ledgers after the deadline`);
+      }
+    });
+  });
+
   test("other accounts' channels are left alone, and so are records that make no sense", async () => {
     const { target, session } = await openShop();
     await readAll(session.infer(target, ask("one")));

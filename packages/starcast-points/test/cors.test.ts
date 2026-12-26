@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { type TestContext, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Keypair } from "@stellar/stellar-sdk";
 import { PointsServer, PointsStore, readCorsOrigins } from "../src/index.js";
+import { redactSecrets } from "../src/safe_text.js";
 import { tempDir, wallet } from "./helpers.js";
 
 const APP = "https://app.0ai.run";
@@ -100,4 +104,31 @@ test("only exact http and https origins are accepted", (t) => {
   ]);
   assert.deepEqual(readCorsOrigins([], `${APP},`), [APP]);
   assert.deepEqual(readCorsOrigins([], undefined), []);
+});
+
+test("starcast-points does not repeat a secret key that was pasted in the wrong place", (t) => {
+  const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+  const cwd = tempDir(t);
+  const secret = Keypair.random().secret();
+  const cases = (key: string): [string[], RegExp][] => [
+    [["--cors-origins", key], /CORS origin "S…"/],
+    [["--exchange-allowlist", key], /ENOENT.*S…/],
+    [["--network-passphrase", key], /--rpc-url is required on "S…"/],
+    [[`--${key}`], /Unknown option '--S…'/],
+    [[key], /Unexpected argument 'S…'/],
+    [["--channels-contract", key], /--channels-contract must be a Stellar address/],
+  ];
+  for (const [args, message] of [...cases(secret), ...cases(`${secret}${secret}`)]) {
+    const child = spawnSync(process.execPath, [cli, ...args], { cwd, env: { HOME: cwd }, encoding: "utf8" });
+    const text = child.stdout + child.stderr;
+    const what = args.join(" ").replaceAll(secret, "S…");
+    assert.equal(child.status, 1, what);
+    assert.match(text, message, what);
+    for (let i = 0; i + 8 <= secret.length; i++) {
+      assert.ok(!text.toUpperCase().includes(secret.slice(i, i + 8)), `${what} shows a part of the key`);
+    }
+  }
+  const address = wallet("alice");
+  assert.equal(redactSecrets(`${address} x${secret}9 ${secret.toLowerCase()}`), `${address} xS…9 S…`);
+  for (const kept of [address, "ab".repeat(32), "s".repeat(57)]) assert.equal(redactSecrets(kept), kept);
 });
