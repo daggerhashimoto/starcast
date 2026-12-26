@@ -49,6 +49,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 import free_tier
+import web_fetch
 import web_search
 from bedrock_catalog import (
     BedrockModelCatalog,
@@ -847,6 +848,10 @@ class BedrockRelayRuntime:
             except Exception:
                 pass
             self.http_client = None
+        try:
+            await web_fetch.WEB_FETCHER.aclose()
+        except Exception:
+            pass
 
     def shutdown(self) -> None:
         if self.executor is not None:

@@ -48,8 +48,8 @@ server:
   method: "GET"
 
 outgoing:
-  request_timeout: 2.8
-  max_request_timeout: 4.0
+  request_timeout: 2.0
+  max_request_timeout: 2.6
   pool_connections: 32
   pool_maxsize: 12
   enable_http2: true
@@ -95,7 +95,7 @@ engines:
     disabled: false
     inactive: false
     weight: 1.1
-    timeout: 2.5
+    timeout: 1.8
 
   - name: crates.io
     disabled: false
@@ -132,4 +132,4 @@ engines:
     disabled: false
     inactive: false
     weight: 1.1
-    timeout: 2.5
+    timeout: 1.8

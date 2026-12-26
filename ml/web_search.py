@@ -43,6 +43,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
+import web_fetch
 from mpp_wire import BoundedRegistry
 from relay_upstreams import RELAY_USER_AGENT, sanitize_upstream_error
 
@@ -87,7 +88,7 @@ MAX_RESULT_TITLE_CHARS = 160
 MAX_RESULT_SNIPPET_CHARS = 1200
 DEFAULT_MAX_RESULTS = 5
 HARD_MAX_RESULTS = 8
-DEFAULT_MAX_CONTEXT_CHARS = 8000
+DEFAULT_MAX_CONTEXT_CHARS = 10_000
 DEFAULT_CACHE_TTL_SEC = 1200  # 20 minutes (15-30 min target window)
 DEFAULT_CACHE_MAX_ENTRIES = 512
 DEFAULT_CIRCUIT_COOLDOWN_SEC = 300.0
@@ -104,13 +105,15 @@ WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
         "name": WEB_SEARCH_TOOL_NAME,
         "description": (
             "Search the live public web to verify current or specific external facts. "
-            "ALWAYS call this tool before answering questions about: "
-            "(1) latest or current software versions, releases, LTS schedules, or changelogs; "
+            "ALWAYS call this tool BEFORE answering questions about: "
+            "(1) latest/current software versions, releases, LTS schedules, changelogs, or What's New / PEP lists; "
             "(2) recent news, 2025/2026+ events, sports results, awards, or current prices/leaders; "
-            "(3) exact API pricing, specs, limits, fees, RFC/protocol details, or library/tool config options. "
-            "Your training weights may be outdated on these — verify first rather than guessing. "
-            "SKIP this tool for creative writing, math/algebra problems, rewriting/editing text, "
-            "timeless textbook concepts, or self-contained coding tasks. "
+            "(3) exact pricing, plans, hardware specs, fees, or quotas; "
+            "(4) specific third-party documentation, library/tool config options, default numeric limits/thresholds, "
+            "protocol/RFC/CAP/PEP/host-function details, or framework caveats — verify exact official docs rather "
+            "than guessing defaults or limits from memory. "
+            "SKIP this tool ONLY for: creative writing (poems/haikus/stories), pure math/algebra solving, "
+            "rewriting/editing user-provided text, or generic textbook concept explanations (e.g. how binary search works). "
             "Use concise 3-6 word keyword queries. Privacy: NEVER include user secrets, API keys, "
             "wallet seeds, emails, personal details, or attached file contents in the query."
         ),
@@ -222,6 +225,7 @@ _MOCK_SEARCH_CUE_RE = re.compile(
 )
 
 _SEARCH_TIMEOUT = httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=5.0)
+_SEARXNG_TIMEOUT = httpx.Timeout(connect=1.5, read=3.2, write=1.5, pool=1.5)
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -2224,7 +2228,7 @@ async def _fetch_searxng_once(
             url,
             params=params,
             headers={"Accept": "application/json", "User-Agent": RELAY_USER_AGENT},
-            timeout=_SEARCH_TIMEOUT,
+            timeout=_SEARXNG_TIMEOUT,
             follow_redirects=False,
         )
     except httpx.TimeoutException as exc:
@@ -2254,8 +2258,8 @@ async def _search_searxng(
     )
 
     # Automatic query refinement / broadening retry within the same tool call when initial results
-    # are sparse or low-relevance (never adds latency when the first pass already returned strong hits).
-    needs_retry = len(ranked) < 2 or (len(profile.terms) >= 3 and top_cov < 0.35)
+    # are sparse or clearly off-topic (never adds a second round-trip when pass 1 is already strong).
+    needs_retry = len(ranked) < 2 or (len(profile.terms) >= 4 and top_cov < 0.25)
     if needs_retry:
         alt_query = simplify_search_query(query)
         alt_differs = (
@@ -2528,6 +2532,63 @@ class _CacheEntry:
     expires_at: float
 
 
+async def _enrich_results_with_fetched_pages(
+    results: Tuple[SearchResult, ...],
+    *,
+    profile: QueryProfile,
+    fetch_client: Optional[httpx.AsyncClient] = None,
+    dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+) -> Tuple[SearchResult, ...]:
+    """Enrich top search results in parallel with SSRF-safe query-focused page passages.
+
+    Strictly monotonic: if a page times out, blocks, or fails SSRF, the original search
+    snippet is preserved intact; if fetched passages succeed, unique SERP snippet context
+    is kept alongside the extracted passages.
+    """
+    if not results or not web_fetch.is_fetch_enabled():
+        return results
+    try:
+        excerpts = await web_fetch.WEB_FETCHER.enrich_urls(
+            [r.url for r in results],
+            query_terms=profile.terms,
+            query_bigrams=profile.bigrams,
+            prefer_numeric=(profile.is_numeric_fact or profile.is_release_or_version or profile.is_tech),
+            prefer_releases=profile.is_release_or_version,
+            sanitizer=lambda text, cap: sanitize_untrusted_text(text, max_chars=cap, single_line=False),
+            client=fetch_client,
+            dns_resolver=dns_resolver,
+        )
+    except Exception:
+        return results
+    if not excerpts:
+        return results
+
+    enriched_cap = min(2400, web_fetch.max_passage_chars() + 300)
+    updated: List[SearchResult] = []
+    for item in results:
+        passage = excerpts.get(item.url)
+        if not passage:
+            updated.append(item)
+            continue
+        orig = item.snippet.strip()
+        if orig and orig[:60].lower() not in passage.lower():
+            combined = f"{orig}\n{passage}"
+        else:
+            combined = passage
+        safe_snippet = sanitize_untrusted_text(combined, max_chars=enriched_cap, single_line=False)
+        updated.append(
+            SearchResult(
+                index=item.index,
+                title=item.title,
+                url=item.url,
+                domain=item.domain,
+                snippet=safe_snippet or item.snippet,
+                published_at=item.published_at,
+            )
+        )
+    return tuple(updated)
+
+
 class WebSearchEngine:
     """Ordered failover search engine with bounded in-memory query cache and per-provider circuit breakers."""
 
@@ -2542,6 +2603,7 @@ class WebSearchEngine:
                 ttl_sec=max(1.0, float(cache_ttl_sec() or DEFAULT_CACHE_TTL_SEC)),
             )
             self._circuits: Dict[str, _CircuitState] = {}
+        web_fetch.WEB_FETCHER.reset()
 
     def _cache_get(self, key: str) -> Optional[_CacheEntry]:
         if cache_ttl_sec() <= 0:
@@ -2614,6 +2676,8 @@ class WebSearchEngine:
         *,
         time_range: Optional[str] = None,
         topic: Optional[str] = None,
+        fetch_client: Optional[httpx.AsyncClient] = None,
+        dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
     ) -> SearchResponse:
         providers = active_providers()
         if not providers:
@@ -2637,6 +2701,8 @@ class WebSearchEngine:
             )
 
         limit = max_results()
+        profile = analyze_query(clean_query, time_range=norm_tr, topic=norm_topic)
+        is_mock_transport = isinstance(getattr(client, "_transport", None), httpx.MockTransport)
         saw_quota = False
         saw_non_quota = False
         for provider_id in providers:
@@ -2665,6 +2731,19 @@ class WebSearchEngine:
                 else:
                     saw_non_quota = True
                 continue
+
+            should_enrich = web_fetch.is_fetch_enabled() and (
+                fetch_client is not None or not is_mock_transport
+            )
+            if should_enrich:
+                avg_snip = sum(len(r.snippet) for r in results) / max(1, len(results))
+                if provider_id == "searxng" or avg_snip < 500:
+                    results = await _enrich_results_with_fetched_pages(
+                        results,
+                        profile=profile,
+                        fetch_client=fetch_client,
+                        dns_resolver=dns_resolver,
+                    )
 
             self._record_success(provider_id)
             label = PROVIDER_LABELS.get(provider_id, provider_id)
