@@ -34,6 +34,7 @@
 }
 .plain-text { white-space: pre-wrap; }
 .plain-chunk { content-visibility: auto; contain-intrinsic-size: auto 4em; }
+.code-block .plain-chunk { width: max-content; min-width: 100%; }
 .messages .notice { margin-top: 16px; }
 .receipt-pill {
   display: inline-flex;
