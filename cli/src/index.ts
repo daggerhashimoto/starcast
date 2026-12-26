@@ -63,8 +63,11 @@ import {
   type VaultLockedLease,
   type VaultSessionOptions,
 } from "./vault.js";
+import { terminalAsk } from "./v2_account.js";
 import { V2_HELP, cmdV2Vault, openV2Proxy } from "./v2_cli.js";
+import { cmdInit } from "./v2_init.js";
 import { DEFAULT_V2_PORT } from "./v2_proxy.js";
+import { SELL_HELP, cmdSell } from "./v2_sell.js";
 import { VAULT_VECTORS, checkVaultVectors } from "./vault_vectors.js";
 import {
   VOUCHER_DOMAIN_TAG,
@@ -148,6 +151,9 @@ const BOOLEAN_FLAGS = new Set([
   "allow-local-sellers",
   "require-e2ee",
   "no-approve-module",
+  "non-interactive",
+  "dry-run",
+  "write-only",
   "no-color",
   "version",
   "v",
@@ -237,6 +243,8 @@ ${c.bold("USAGE")}
   starcast <command> [options]
 
 ${c.bold("COMMANDS")}
+  init            Set up a buyer in one go: wallet, test money, deposit, and what to point your tools at
+  sell            Sell the model that runs on this machine (Ollama, LM Studio, vLLM, SGLang) or an API
   info            Query provider /api/mpp/info & verify canonical weights_root against opml-judge v2
   stream          Pay-per-token SSE stream over a Stellar MPP channel (+ optional --simulate-fraud)
   proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
@@ -2028,7 +2036,8 @@ async function main(): Promise<void> {
   }
 
   if (getBoolFlag(parsed.flags, "help") || parsed.command === "help") {
-    printHelp();
+    if (parsed.command === "sell") process.stdout.write(`${SELL_HELP}\n`);
+    else printHelp();
     process.exit(0);
   }
 
@@ -2046,6 +2055,12 @@ async function main(): Promise<void> {
 
   let exitCode = 0;
   switch (parsed.command) {
+    case "init":
+      exitCode = await cmdInit(parsed.flags, parsed.positionals, log, { ask: terminalAsk() });
+      break;
+    case "sell":
+      exitCode = await cmdSell(parsed.flags, parsed.positionals, log, { ask: terminalAsk() });
+      break;
     case "info":
       exitCode = await cmdInfo(parsed.flags);
       break;
