@@ -51,7 +51,11 @@ const nonLetterBidi = [
   ("אⅠ".repeat(250) + " ").repeat(180),
   "א १ ".repeat(30_000),
   ("א\uE000".repeat(250) + " ").repeat(180),
+  ("א\u0661".repeat(250) + " ").repeat(120),
+  ("א\u06F1".repeat(250) + " ").repeat(120),
+  ("א\u093E".repeat(250) + " ").repeat(96),
 ];
+const arabicWithDigits = "**bold** " + "في هذا المثال نكتب الأرقام العربية من الصفر إلى التسعة بالترتيب التالي: ٠١٢٣٤٥٦٧٨٩. ".repeat(33);
 const rtlProse = {
   Hebrew: "שָׁלוֹם, אֵיךְ אַתָּה הַיּוֹם? ".repeat(35),
   Arabic: "مَرْحَبًا، كَيْفَ حَالُكَ الْيَوْمَ؟ ".repeat(30),
@@ -63,6 +67,7 @@ const riskyReplies = [
   ("a" + mark.repeat(5)).repeat(150),
   ("a" + mark.repeat(10)).repeat(100),
   "\u1078".repeat(20_000),
+  ("\u1078".repeat(1_500) + "x").repeat(14),
   "!".repeat(511) + "🪐" + "\u1078".repeat(3_585),
 ];
 const riskyReasoning = mark.repeat(4_096);
@@ -120,13 +125,15 @@ async function recordHighlights(page: Page) {
 describe("reply rendering", () => {
   test("WRK-02: counts direction changes across neutral text and controls before skipping fences", () => {
     for (const rtl of ["\u0590", "א", "\u08ff", "\ufb1d", "\ufdff", "\ufe70", "\ufefc",
-      "\u{10800}", "\u{10FFF}", "\u{1E800}", "\u{1E900}", "\u{1EFFF}"]) {
+      "\u{10800}", "\u{10D3A}", "\u{10D3F}", "\u{10FFF}", "\u{1E800}", "\u{1E900}", "\u{1EFFF}"]) {
       const limit = rtl + (" -- A09z ... " + rtl).repeat(250);
       assert.ok(!hasExcessiveBidi(limit));
       assert.ok(hasExcessiveBidi(limit + "1"));
       assert.ok(!hasExcessiveBidi(rtl.repeat(50_000)));
     }
-    for (const ltr of ["я", "é", "Ω", "漢", "अ", "\u1078", "\u{10400}", "\u0482", "Ⅰ", "१", "\uE000", "\u{F0000}"]) {
+    for (const ltr of ["я", "é", "Ω", "漢", "अ", "\u1078", "\u{10400}", "\u0482", "Ⅰ", "१", "\uE000", "\u{F0000}",
+      "\u0600", "\u0661", "\u066B", "\u06DD", "\u06F1", "\u0891", "\u08E2", "\u093E", "\u0903",
+      "\u{10D30}", "\u{10D39}", "\u{10D40}", "\u{10D49}", "\u{10E7E}"]) {
       const limit = "א" + (" " + ltr + " א").repeat(250);
       assert.ok(!hasExcessiveBidi(limit));
       assert.ok(hasExcessiveBidi(limit + ltr));
@@ -136,9 +143,10 @@ describe("reply rendering", () => {
     for (const text of nonLetterBidi) {
       assert.ok(!hasRiskyRun(text));
       assert.ok(hasExcessiveBidi(text));
+      assert.ok(needsPlainText(text));
     }
     const atLimit = "א" + "aא".repeat(250);
-    for (const neutral of ["\u00a0", "\u0301", "\u0085", "\u200d", ...Object.values(rtlProse)]) {
+    for (const neutral of ["\u00a0", "\u0301", "\u20dd", "\u0085", "\u200d", ...Object.values(rtlProse)]) {
       assert.ok(!hasExcessiveBidi(atLimit + neutral));
     }
     for (const control of ["\u202a", "\u202e", "\u2066", "\u2069", "\u200e", "\u200f", "\u061c"]) {
@@ -146,6 +154,7 @@ describe("reply rendering", () => {
       assert.ok(needsPlainText(fence(control.repeat(101))));
     }
     assert.ok(!needsPlainText("Hello שלום world. مرحبا بالعالم!"));
+    assert.ok(!needsPlainText(arabicWithDigits));
     assert.ok(needsPlainText("| Heading |\n| --- |\n| " + "אa".repeat(251) + " |"));
   });
 
@@ -164,7 +173,8 @@ describe("reply rendering", () => {
     assert.ok(!hasRiskyRun(fullMarks));
     for (const separator of ["x", "漢", "𠀀", "あ", "ア", "한", "。", "！"]) {
       assert.ok(!hasRiskyRun(separator.repeat(2_000)));
-      assert.ok(!hasRiskyRun(fullRun + separator + fullRun));
+      assert.ok(!hasRiskyRun(fullRun + separator));
+      assert.ok(hasRiskyRun(fullRun + separator + "\u1078"));
       assert.ok(hasRiskyRun(fullMarks + separator + mark));
     }
     for (const space of [" ", "\n", "\u00a0"]) {
@@ -507,6 +517,15 @@ describe("reply rendering", () => {
         assert.ok(parts.slice(0, -1).every(part => /[ \t]$/.test(part)));
       }
     }
+  });
+
+  test("WRK-02: ordinary Arabic with native digits retains bold Markdown", async () => {
+    sellerReplies(arabicWithDigits);
+    const page = await openPage();
+    await startDemo(page);
+    const reply = await send(page, "Arabic with digits");
+    assert.equal(await reply.locator(".markdown strong").textContent(), "bold");
+    assert.ok((await reply.locator(".markdown").textContent())!.includes("٠١٢٣٤٥٦٧٨٩"));
   });
 
   test("WRK-02/10: ordinary multilingual paragraphs retain bold text and links", async () => {
