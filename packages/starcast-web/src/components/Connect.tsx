@@ -9,7 +9,7 @@ import { CopyButton, CopyValue, Encryption, Notice, Spinner } from "./ui.js";
 const origin = "http://127.0.0.1:8787";
 const clone = "git clone https://github.com/kimbotai1337/starcast.git";
 const buildCli = `${clone} && cd starcast/cli && npm install && npm run build`;
-const buildSeller = `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build); done`;
+const buildSeller = `${clone} && cd starcast && for p in packages/starcast-protocol packages/starcast-directory packages/starcast-node cli; do (cd "$p" && npm install && npm run build) || break; done`;
 const proxy = "node dist/index.js v2-proxy --directory https://directory.0ai.run --require-e2ee --port 8787";
 const tools = ["Claude Code", "Cursor", "Codex", "OpenAI SDK", "Anthropic SDK"] as const;
 type Tool = (typeof tools)[number];

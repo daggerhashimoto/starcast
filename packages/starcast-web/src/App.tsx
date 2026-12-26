@@ -32,7 +32,7 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   const [drawer, setDrawer] = useState<"vault" | "receipts" | null>(null);
   const [receiptId, setReceiptId] = useState<string>();
   const [light, setLight] = useState(document.documentElement.dataset.theme === "light");
-  const warnOnUnload = wallet.mode === "freighter" && vault.activeChannels > 0;
+  const warnOnUnload = wallet.mode === "freighter" && (vault.activeChannels > 0 || chat.isStreaming || chat.isSettling);
 
   useEffect(() => {
     const navigate = () => {
