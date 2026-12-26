@@ -54,6 +54,8 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
   useEffect(() => { document.title = `Starcast · ${view.label}`; }, [view]);
+  const isMoneyMoving = chat.isStreaming || chat.isSettling || wallet.isConnecting || vault.pending !== null;
+  useEffect(() => window.starcastDesktop?.setBusy(isMoneyMoving), [isMoneyMoving]);
   useEffect(() => {
     if (!warnOnUnload) return;
     function warnBeforeUnload(event: BeforeUnloadEvent) {
