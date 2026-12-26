@@ -1,13 +1,18 @@
 #!/usr/bin/env node
-/** `starcast-node`: runs a seller node. */
+/** `starcast-node`: sets up and runs a seller node. */
 
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { readNodeConfig, readSellerSecret } from "./config.js";
-import { StarcastNode } from "./node.js";
+import { StarcastNode, type StarcastNodeOptions } from "./node.js";
 import { PLUGIN_NAMES } from "./plugins/index.js";
+import { askTerminal, runSell } from "./sell.js";
 
-const USAGE = `Usage: starcast-node --config <file> [--check]
+const USAGE = `Usage: starcast-node sell [options]     Find a model server, set up a seller and start it
+       starcast-node init [options]     The same, without starting it
+       starcast-node --config <file> [--check]
+
+"starcast-node sell --help" lists the options of the first two.
 
   --config <file>   JSON config file
   --check           Ask each model server what it serves, print it, and exit
@@ -47,6 +52,16 @@ endpoint { "mode": "direct", "host", "port", "public_url" }, allow_local_directo
 `;
 
 async function main(): Promise<void> {
+  const [command, ...rest] = process.argv.slice(2);
+  if (command === "sell" || command === "init") {
+    process.exitCode = await runSell(command === "init" ? [...rest, "--write-only"] : rest, {
+      env: process.env,
+      log: (line) => console.log(line),
+      serve,
+      ...(process.stdin.isTTY && process.stdout.isTTY ? { ask: askTerminal } : {}),
+    });
+    return;
+  }
   const { values } = parseArgs({
     options: {
       config: { type: "string" },
@@ -70,7 +85,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  await serve({ ...options, log: (message) => console.log(`${new Date().toISOString()} ${message}`) });
+}
+
+/** Starts the node, and stops it in order when the process is told to end. */
+async function serve(options: StarcastNodeOptions): Promise<void> {
+  const log = options.log ?? (() => {});
   let stopping = false;
   const stop = async (settle: boolean, exitCode: number): Promise<void> => {
     if (stopping) return;
@@ -81,7 +101,6 @@ async function main(): Promise<void> {
   };
   const node = new StarcastNode({
     ...options,
-    log,
     // Another node with this key may have taken over, so its channels are not ours to settle.
     onRefused: () => void stop(false, 1),
   });

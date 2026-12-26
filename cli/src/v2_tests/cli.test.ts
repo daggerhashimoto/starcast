@@ -7,121 +7,26 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Keypair, scValToNative, type xdr } from "@stellar/stellar-sdk";
-import { SorobanCallError } from "../stellar.js";
+import { Keypair } from "@stellar/stellar-sdk";
 import { BuyerChannels } from "../v2_channel.js";
 import { type Flags, cmdV2Vault, openV2Proxy } from "../v2_cli.js";
-import { type BuyerAccount, type ChannelRecord, SettlementError, StarcastV2ContractClient } from "../v2_settlement.js";
+import { SettlementError } from "../v2_settlement.js";
+import { DEPOSITS, fakeContracts } from "./fake_contracts.js";
 import { Market, MockSeller, until } from "./market.js";
-
-const DEPOSITS = "CCS4YM2WB4MY3Q6HICSYKR6FQNZRNIBCPWY3RSDZY5Y6Y7PMWN74ZGNZ";
-const STATUS = { active: 0, close_requested: 1, closed: 2 };
-const bytes = (hex: string) => Buffer.from(hex, "hex");
-const hex = (value: unknown) => Buffer.from(value as Uint8Array).toString("hex");
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "starcast-v2-cli-"));
 const previousStateDir = process.env.STARCAST_STATE_DIR;
-const original = { ...pick(StarcastV2ContractClient.prototype) };
+let restoreContracts = () => {};
 let market: Market;
-
-function pick(prototype: StarcastV2ContractClient) {
-  const { read, write, getLatestLedgerSequence, getPaymentBalance } = prototype;
-  return { read, write, getLatestLedgerSequence, getPaymentBalance };
-}
-
-/** What the contracts would return, as the SDK decodes it. */
-const rawBuyer = (b: BuyerAccount) => ({
-  buyer: b.buyer,
-  buyer_ed25519_pk: bytes(b.buyerPkHex),
-  available: b.availableStroops,
-  locked: b.lockedStroops,
-  total_deposited: b.totalDepositedStroops,
-  total_settled: b.totalSettledStroops,
-  total_withdrawn: b.totalWithdrawnStroops,
-  active_channels: b.activeChannels,
-  reserve_nonce_floor: b.reserveNonceFloor,
-});
-const rawChannel = (c: ChannelRecord) => ({
-  channel_id: bytes(c.channelIdHex),
-  buyer: c.buyer,
-  buyer_ed25519_pk: bytes(c.buyerPkHex),
-  seller: c.seller,
-  reserved_stroops: c.reservedStroops,
-  highest_seq: c.highestSeq,
-  status: STATUS[c.status],
-  opened_ledger: c.openedLedger,
-  expiry_ledger: c.expiryLedger,
-  close_requested_ledger: c.closeRequestedLedger,
-});
-
-function call(contract: string, method: string, scVals: xdr.ScVal[], caller: string, token: string): unknown {
-  const { ledger } = market;
-  const args = scVals.map((arg) => scValToNative(arg) as unknown);
-  const missing = (codeName: string) =>
-    new SorobanCallError({ message: codeName, contractLabel: "starcast-deposits", codeName });
-  switch (method) {
-    case "get_config":
-      return contract === DEPOSITS
-        ? { token }
-        : {
-            deposits_contract: DEPOSITS,
-            protocol_fee_bps: 250,
-            close_timeout_ledgers: ledger.config.closeTimeoutLedgers,
-            max_session_ttl_ledgers: ledger.config.maxSessionTtlLedgers,
-          };
-    case "is_authorized_module":
-      return true;
-    case "get_buyer": {
-      const buyer = ledger.getBuyer(args[0] as string);
-      if (!buyer) throw missing("BuyerNotFound");
-      return rawBuyer(buyer);
-    }
-    case "get_channel": {
-      const channel = ledger.getChannel(hex(args[0]));
-      if (!channel) throw missing("ChannelNotFound");
-      return rawChannel(channel);
-    }
-    case "deposit":
-      assert.equal(args[0], caller);
-      return rawBuyer(ledger.deposit(caller, hex(args[1]), args[2] as bigint).value);
-    case "is_module_approved":
-      return ledger.isModuleApproved(args[0] as string, args[1] as string);
-    case "approve_module":
-    case "revoke_module_approval":
-      assert.equal(args[0], caller);
-      ledger.setModuleApproval(caller, args[1] as string, method === "approve_module");
-      return null;
-    case "bump_nonce_floor":
-      assert.equal(args[0], caller);
-      return rawBuyer(ledger.bumpNonceFloor(caller, args[1] as bigint).value);
-    case "withdraw":
-      return rawBuyer(ledger.withdraw(caller, args[1] as bigint).value);
-    case "request_close":
-      return rawChannel(ledger.requestClose(caller, hex(args[0])).value);
-    case "finalize_timeout_close":
-      return rawChannel(ledger.finalizeTimeoutClose(hex(args[0])).value);
-    default:
-      throw new Error(`Unexpected call of ${method}`);
-  }
-}
 
 before(async () => {
   process.env.STARCAST_STATE_DIR = stateDir;
   market = await Market.open(0n);
-  Object.assign(StarcastV2ContractClient.prototype, {
-    async read(this: StarcastV2ContractClient, _l: string, id: string, method: string, args: xdr.ScVal[], parse: (v: unknown) => unknown) {
-      return parse(call(id, method, args, "", this.config.tokenContractId));
-    },
-    async write(this: StarcastV2ContractClient, _l: string, id: string, method: string, args: xdr.ScVal[], signer: Keypair, parse: (v: unknown) => unknown) {
-      return { value: parse(call(id, method, args, signer.publicKey(), this.config.tokenContractId)), txHash: "ab".repeat(32) };
-    },
-    getLatestLedgerSequence: async () => market.ledger.sequence,
-    getPaymentBalance: async () => 50_000_000n,
-  });
+  restoreContracts = fakeContracts(market.ledger);
 });
 
 after(async () => {
-  Object.assign(StarcastV2ContractClient.prototype, original);
+  restoreContracts();
   if (previousStateDir === undefined) delete process.env.STARCAST_STATE_DIR;
   else process.env.STARCAST_STATE_DIR = previousStateDir;
   await market.close();
@@ -522,7 +427,7 @@ test("--require-e2ee is never taken without effect", async () => {
         resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
       );
     });
-  const others = ["proxy", "info", "stream", "vault", "v2-vault", "channel", "refund", "check-voucher"];
+  const others = ["init", "sell", "proxy", "info", "stream", "vault", "v2-vault", "channel", "refund", "check-voucher"];
   const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["proxy", "--require-e2ee=false"]];
   // The dashes forgotten, or a value after a blank. Both would start in another mode than was asked for.
   const stray = [["v2-proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];

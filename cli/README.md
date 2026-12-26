@@ -11,6 +11,28 @@ npm test
 
 `npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`). The vault suite brings its own contract, Coordinator, and gateways, and checks every message against `contracts/mpp-vault/testdata/vault-vectors.json`.
 
+## Quick start
+
+Both commands work on Stellar Testnet, with test money, and can be run again: what is done already is left alone.
+
+```bash
+# Buy: makes a wallet, gets test XLM, adds the USDC trustline, deposits up to 5 test USDC, and prints
+# the commands that point Claude Code, Cursor, Codex or an OpenAI SDK at the local encrypted proxy
+starcast init
+
+# Sell: finds Ollama, LM Studio, vLLM or SGLang on this machine, makes a seller key, writes the config
+# and starts the seller node. No port has to be open
+starcast sell
+```
+
+- **Wallet:** `init` uses `--wallet`, `STARCAST_WALLET_SECRET`, `~/.starcast/client.key` or `~/.starcast/testnet-wallet.json`, in that order, and makes `client.key` (readable only by you) if there is none. `v2-vault` and `v2-proxy` use the same one. No secret key is ever printed.
+- **Test USDC:** if the directory has no faucet, `init` shows your address and a link to Circle's. Get some there and run it again.
+- **Deposit:** `--deposit <usdc>` deposits exactly that much, each time it is passed. Without it, `init` deposits only if there is no deposit yet.
+- **Selling an API:** `starcast sell --backend openai-compat --base-url <url> --api-key-env <NAME> --model <id> --price-in <nusd> --price-out <nusd>`. Prices are in nanodollars per token, so 100 is $0.10 per million. The config holds the variable's name, not the key.
+- **The seller node** is a package of its own, `@starcast/node`. `starcast sell` runs the one it finds in this repository or on the `PATH`, and never downloads it. In a checkout, build it first with `npm install && npm run build` in `packages/starcast-protocol`, `packages/starcast-directory` and `packages/starcast-node`, in that order.
+- **Look first:** `starcast sell --dry-run` prints the config and does nothing else. `--write-only` writes the files and prepares the account, but does not start. `--non-interactive` asks nothing, in both commands.
+- **Mainnet:** `--chain stellar-mainnet` never sends or deposits anything. `v2-vault` and `v2-proxy` do not run there yet.
+
 ## Commands
 
 ```bash

@@ -729,6 +729,9 @@ export class MockDirectory {
   tamper: (entry: Record<string, unknown>) => Record<string, unknown> = (entry) => entry;
   queries: string[] = [];
   isDown = false;
+  chain = "stellar-testnet";
+  /** Told the address that asks for test USDC, and answers with this status. Null: there is no faucet. */
+  faucet: ((address: string) => number) | null = null;
   url = "";
   close: () => Promise<void> = async () => {};
 
@@ -743,6 +746,16 @@ export class MockDirectory {
     const url = new URL(req.url!, "http://directory");
     if (this.isDown) {
       res.writeHead(500).end();
+      return;
+    }
+    if (url.pathname === "/v1/health") {
+      reply(res, { ok: true, protocol_version: 2, settlement_chain: this.chain });
+      return;
+    }
+    if (url.pathname === "/v1/testnet/faucet" && this.faucet) {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      res.writeHead(this.faucet((JSON.parse(body) as { address: string }).address)).end();
       return;
     }
     if (url.pathname === "/v1/offerings") {
