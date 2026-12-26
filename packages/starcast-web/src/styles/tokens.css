@@ -73,17 +73,6 @@
   --bar-amber: linear-gradient(90deg, #a86a38, #ffc18b 62%, #fff0e0);
   --stage: radial-gradient(closest-side, #15362d, #10271f8c 42%, transparent);
 
-  --orb: radial-gradient(ellipse 80% 60% at 24% 0%, #c9e1d954, transparent 75%), linear-gradient(145deg, #3d4a46 1%, #15201e 39%, #0a100f 68%, #253d35);
-  --orb-ink: #ecf3f1;
-  --orb-edge: #8b9b9799;
-  --orb-shadow: inset 1px 1px 2px #d4ffef52, inset 0 0 0 3px #010505, 0 6px 18px #000;
-  --orb-ring: #e3fff012;
-  --orb-ring-top: #ffffff55;
-  --orb-lit: radial-gradient(circle at 34% 23%, #e2fff5, #8fffd8 46%, #4eb58f);
-  --orb-lit-ink: #052921;
-  --orb-lit-edge: #d2fff1;
-  --orb-lit-shadow: 0 0 0 3px #061712, 0 0 0 4px #82e9c890, 0 0 0 7px #04110e, 0 0 0 8px #82e9c837, 0 0 40px #73ffd633, inset -1px -2px 4px #005d4d70, inset 1px 1px 4px #fff;
-
   --rim-blend: screen;
   --rim-filter: none;
   --rim-opacity: 1;
@@ -178,17 +167,6 @@
   --bar: linear-gradient(90deg, #7cc2a8, #0a7d5b 62%, #07543d);
   --bar-amber: linear-gradient(90deg, #e3b184, #b86c1e 62%, #84480c);
   --stage: radial-gradient(closest-side, #bfe6d6, #d9efe68c 42%, transparent);
-
-  --orb: radial-gradient(ellipse 80% 60% at 24% 0%, #ffffff, transparent 75%), linear-gradient(145deg, #ffffff 1%, #e9f1ed 45%, #dbe7e2 70%, #f3f9f6);
-  --orb-ink: #1a2c26;
-  --orb-edge: #8fa79d;
-  --orb-shadow: inset 1px 1px 2px #fff, inset 0 0 0 3px #f5f8f7, 0 6px 16px -4px #0c302440;
-  --orb-ring: #0d291f14;
-  --orb-ring-top: #0d291f40;
-  --orb-lit: radial-gradient(circle at 34% 23%, #58cda5, #12855f 52%, #07543d);
-  --orb-lit-ink: #ffffff;
-  --orb-lit-edge: #07543d;
-  --orb-lit-shadow: 0 0 0 3px #f5f8f7, 0 0 0 4px #0a7d5b90, 0 0 0 7px #f5f8f7, 0 0 0 8px #0a7d5b37, 0 8px 30px #0a7d5b40, inset 1px 1px 3px #ffffff90;
 
   /* On paper the light turns to ink. */
   --rim-blend: multiply;

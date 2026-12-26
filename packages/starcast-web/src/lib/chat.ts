@@ -22,6 +22,8 @@ import {
   type CanonicalMessage,
   FINISH_REASONS,
   type FinishReason,
+  REASONING_EFFORTS,
+  type ReasoningEffort,
   type SignedReceipt,
   receiptHashHex,
 } from "./protocol.js";
@@ -97,6 +99,8 @@ export interface ChatThread {
   updatedAt: number;
   /** `DirectoryOffering.id` of the model in use, or null for the default. */
   offeringId: string | null;
+  /** How long the model is to think, or null for its own setting. Only models that reason are told. */
+  effort: ReasoningEffort | null;
   messages: ChatMessage[];
 }
 
@@ -107,6 +111,7 @@ export interface ChatSnapshot {
   activeThreadId: string | null;
   /** The model picked for a new chat, which becomes its own with the first message. */
   newChatOfferingId: string | null;
+  newChatEffort: ReasoningEffort | null;
   /** The chat that a reply is on its way to. Only one at a time is. */
   streamingThreadId: string | null;
   isSettling: boolean;
@@ -124,8 +129,11 @@ const THREAD_PREFIX = "starcast.v2.chat.";
 const MAX_MESSAGES = 2_000;
 const MAX_TEXT_LENGTH = 2_000_000;
 const TITLE_LENGTH = 60;
-/** A reply longer than this is rare in a chat, and the reserve has to cover all of it. */
-const MAX_OUTPUT_TOKENS = 4_096;
+/**
+ * A reply longer than this is rare in a chat, and the reserve has to cover all of it. Thoughts count as
+ * output too, so a model that is to think longer gets more, or nothing would be left for its answer.
+ */
+const MAX_OUTPUT_TOKENS: Record<ReasoningEffort, number> = { low: 4_096, medium: 4_096, high: 8_192, max: 16_384 };
 /** Left free for the model's chat template. */
 const TEMPLATE_TOKENS = 256;
 /** Bytes that JSON puts around each message. */
@@ -151,6 +159,7 @@ export class ChatEngine extends Store<ChatSnapshot> {
       threads: [],
       activeThreadId: null,
       newChatOfferingId: null,
+      newChatEffort: null,
       streamingThreadId: null,
       isSettling: false,
       isSaved: true,
@@ -213,6 +222,15 @@ export class ChatEngine extends Store<ChatSnapshot> {
     this.#save(activeThreadId);
   }
 
+  /** For the chat on show, and for new ones. */
+  selectEffort(effort: ReasoningEffort | null): void {
+    const { activeThreadId } = this.state;
+    this.set({ newChatEffort: effort });
+    if (activeThreadId === null) return;
+    this.#changeThread(activeThreadId, (thread) => ({ ...thread, effort }));
+    this.#save(activeThreadId);
+  }
+
   // --- Turns ---------------------------------------------------------------
 
   /**
@@ -250,6 +268,7 @@ export class ChatEngine extends Store<ChatSnapshot> {
       createdAt: earlier?.createdAt ?? createdAt,
       updatedAt: createdAt,
       offeringId: target.id,
+      effort: earlier ? earlier.effort : this.state.newChatEffort,
       messages: [...history, question, reply],
     };
     const ended = this.#runTurn(source, target, thread, history, content, reply, { ...options, signal: abort.signal });
@@ -296,7 +315,7 @@ export class ChatEngine extends Store<ChatSnapshot> {
     };
 
     try {
-      const { request, omitted } = buildRequest(target.offering, history, content);
+      const { request, omitted } = buildRequest(target.offering, history, content, thread.effort);
       update({ omittedMessages: omitted });
       for await (const event of source.infer(target, request, options)) {
         if (event.type === "delta" && "text" in event) update({ text: current.text + event.text });
@@ -381,8 +400,10 @@ export function buildRequest(
   offering: OfferingSpec,
   history: readonly ChatMessage[],
   content: string,
+  wanted: ReasoningEffort | null = null,
 ): { request: TurnRequest; omitted: number } {
-  const maxOutput = Math.min(offering.max_output_tokens, MAX_OUTPUT_TOKENS, Math.ceil(offering.context_length / 2));
+  const effort = offering.supports_reasoning ? wanted : null;
+  const maxOutput = Math.min(offering.max_output_tokens, MAX_OUTPUT_TOKENS[effort ?? "medium"], Math.ceil(offering.context_length / 2));
   const room = offering.context_length - maxOutput - TEMPLATE_TOKENS;
   const size = (text: string) => estimateInputTokens(utf8Length(JSON.stringify(text)) + MESSAGE_WRAPPER_BYTES);
   let used = size(content);
@@ -403,7 +424,12 @@ export function buildRequest(
     kept += 1;
   }
   return {
-    request: { service_id: offering.service_id, messages, max_output_tokens: maxOutput },
+    request: {
+      service_id: offering.service_id,
+      messages,
+      max_output_tokens: maxOutput,
+      ...(effort ? { reasoning_effort: effort } : {}),
+    },
     omitted: 2 * (turns.length - kept),
   };
 }
@@ -452,6 +478,7 @@ function readThread(value: unknown): ChatThread {
     createdAt: readInteger(raw.createdAt, "chat.createdAt"),
     updatedAt: readInteger(raw.updatedAt, "chat.updatedAt"),
     offeringId: optional(raw.offeringId, (v) => readString(v, "chat.offeringId", 256)) ?? null,
+    effort: optional(raw.effort, (v) => readOneOf(v, "chat.effort", REASONING_EFFORTS)) ?? null,
     messages: readArray(raw.messages, "chat.messages", Number.MAX_SAFE_INTEGER)
       .slice(-MAX_MESSAGES)
       .map((m) => readMessage(readRecord(m, "message"))),

@@ -172,6 +172,22 @@ describe("the room a model has", () => {
   test("a reply is never longer than the reserve can bear", () => {
     assert.equal(buildRequest({ ...offering, max_output_tokens: 100_000 }, [], "hi").request.max_output_tokens, 4_096);
   });
+
+  test("a model that is to think longer has more room, and one that cannot is not told", () => {
+    const thinker = { ...offering, context_length: 262_144, max_output_tokens: 100_000 };
+    const ask = (model: typeof offering, effort: Parameters<typeof buildRequest>[3]) => {
+      const { reasoning_effort, max_output_tokens } = buildRequest(model, [], "hi", effort).request;
+      return [reasoning_effort, max_output_tokens];
+    };
+    assert.deepEqual(ask(thinker, null), [undefined, 4_096]);
+    assert.deepEqual(ask(thinker, "low"), ["low", 4_096]);
+    assert.deepEqual(ask(thinker, "medium"), ["medium", 4_096]);
+    assert.deepEqual(ask(thinker, "high"), ["high", 8_192]);
+    assert.deepEqual(ask(thinker, "max"), ["max", 16_384]);
+    assert.deepEqual(ask({ ...thinker, max_output_tokens: 6_000 }, "max"), ["max", 6_000]);
+    assert.deepEqual(ask({ ...thinker, supports_reasoning: false }, "max"), [undefined, 4_096]);
+    assert.ok(!("reasoning_effort" in buildRequest(thinker, [], "hi").request));
+  });
 });
 
 describe("what is stored", () => {
@@ -185,7 +201,7 @@ describe("what is stored", () => {
     await send("hello");
     const [item] = storage.keys("starcast.v2.chat.");
     const stored = JSON.parse(storage.getItem(item!)!) as { messages: object[] };
-    assert.deepEqual(Object.keys(stored).sort(), ["createdAt", "id", "messages", "offeringId", "title", "updatedAt"]);
+    assert.deepEqual(Object.keys(stored).sort(), ["createdAt", "effort", "id", "messages", "offeringId", "title", "updatedAt"]);
     assert.deepEqual(Object.keys(stored.messages[0]!).sort(), [
       "createdAt",
       "encrypted",
@@ -296,6 +312,32 @@ describe("the list of chats", () => {
     chats.selectOffering("another/model");
     assert.equal(active().offeringId, "another/model");
     assert.equal(new ChatEngine({ storage }).getSnapshot().threads[0]!.offeringId, "another/model");
+  });
+
+  test("the effort belongs to the chat, reaches the seller and is kept", async () => {
+    await send("one");
+    chats.selectEffort("high");
+    await send("two");
+    chats.newChat();
+    assert.equal(chats.getSnapshot().newChatEffort, "high");
+    chats.selectEffort("low");
+    await send("three");
+    assert.deepEqual(seller.model.efforts, [null, "high", "low"]);
+    const efforts = () => new ChatEngine({ storage }).getSnapshot().threads.map((t) => [t.title, t.effort]).sort();
+    assert.deepEqual(efforts(), [["one", "high"], ["three", "low"]]);
+    chats.selectEffort(null);
+    await send("four");
+    assert.equal(seller.model.efforts.at(-1), null);
+    assert.deepEqual(efforts(), [["one", "high"], ["three", null]]);
+  });
+
+  test("a chat from before there was an effort still opens", async () => {
+    await send("hello");
+    const [key] = storage.keys("starcast.v2.chat.");
+    const { effort, ...old } = JSON.parse(storage.getItem(key!)!) as Record<string, unknown>;
+    assert.equal(effort, null);
+    storage.setItem(key!, JSON.stringify(old));
+    assert.equal(new ChatEngine({ storage }).getSnapshot().threads[0]!.effort, null);
   });
 
   test("settling stops a reply first", async () => {

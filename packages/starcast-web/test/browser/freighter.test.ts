@@ -80,7 +80,7 @@ describe("Freighter", () => {
     await page.reload();
     assert.deepEqual(dialogs, ["beforeunload"]);
     await button(page, "Connect").waitFor();
-    await button(page, "Connect a wallet to send").waitFor();
+    await button(page, "Start Private Chat in 10s").waitFor();
     await button(page, "Connect Freighter").click();
     await walletButton(page).getByText("0.25 USDC").waitFor();
     await page.locator(".composer-bar").getByText("End-to-end encrypted", { exact: true }).waitFor();

@@ -11,6 +11,7 @@ import {
   type ActiveWallet,
   type DemoProvisionStep,
   type DemoWalletStore,
+  WalletError,
   authorizeSession,
   connectFreighter,
   provisionDemoWallet,
@@ -30,6 +31,8 @@ export interface WalletSnapshot {
   manualFaucetUrl: string | null;
   /** This browser keeps a demo wallet, connected or not. */
   hasDemoWallet: boolean;
+  /** That demo wallet did not open. Until it does or is cleared, `startDemo` fails too. */
+  isDemoUnreadable: boolean;
   isConnecting: boolean;
   /** Why the last action failed. */
   error: string | null;
@@ -63,6 +66,12 @@ const DISCONNECTED = {
   active: null,
 } as const satisfies Partial<WalletSnapshot>;
 
+/** What a failure to open the demo wallet changes. */
+const failure = (err: unknown) => ({
+  error: errorText(err),
+  ...(err instanceof WalletError && err.code === "unreadable" ? { isDemoUnreadable: true } : {}),
+});
+
 export class WalletController extends Store<WalletSnapshot> {
   readonly #options: WalletControllerOptions;
   readonly #storage: KeyValueStorage;
@@ -72,7 +81,7 @@ export class WalletController extends Store<WalletSnapshot> {
   #demoRun: { signal: AbortSignal; result: Promise<boolean> } | null = null;
 
   constructor(options: WalletControllerOptions) {
-    super({ ...DISCONNECTED, hasDemoWallet: false });
+    super({ ...DISCONNECTED, hasDemoWallet: false, isDemoUnreadable: false });
     this.#options = options;
     this.#storage = options.storage ?? browserStorage;
   }
@@ -90,7 +99,7 @@ export class WalletController extends Store<WalletSnapshot> {
       this.#activate(wallet);
       this.set({ isConnecting: false, demoProvisionStep: state === "ready" ? "ready" : "idle" });
     } catch (err) {
-      this.set({ isConnecting: false, error: errorText(err) });
+      this.set({ isConnecting: false, ...failure(err) });
     }
   }
 
@@ -136,7 +145,7 @@ export class WalletController extends Store<WalletSnapshot> {
       });
       return result.status === "ready";
     } catch (err) {
-      if (!signal.aborted) this.set({ isConnecting: false, demoProvisionStep: "error", error: errorText(err) });
+      if (!signal.aborted) this.set({ isConnecting: false, demoProvisionStep: "error", ...failure(err) });
       return false;
     }
   }
@@ -200,7 +209,7 @@ export class WalletController extends Store<WalletSnapshot> {
     }
     if (this.state.mode === "freighter") this.#forgetState();
     else this.disconnect();
-    this.set({ hasDemoWallet: false });
+    this.set({ hasDemoWallet: false, isDemoUnreadable: false });
     return true;
   }
 
@@ -209,7 +218,7 @@ export class WalletController extends Store<WalletSnapshot> {
     try {
       return await this.#options.store.exportSecret();
     } catch (err) {
-      this.set({ error: errorText(err) });
+      this.set(failure(err));
       return null;
     }
   }
@@ -228,7 +237,7 @@ export class WalletController extends Store<WalletSnapshot> {
       address: wallet.address,
       sessionPkHex: wallet.session.publicKeyHex,
       active: wallet,
-      ...(wallet.mode === "demo" ? { hasDemoWallet: true } : {}),
+      ...(wallet.mode === "demo" ? { hasDemoWallet: true, isDemoUnreadable: false } : {}),
     });
   }
 

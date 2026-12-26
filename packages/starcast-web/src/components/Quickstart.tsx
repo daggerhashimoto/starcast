@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { DemoProvisionStep, WalletHook } from "../hooks/index.js";
 import { Icon } from "./StarcastIcon.js";
 import { CopyValue, Notice, Spinner } from "./ui.js";
@@ -47,19 +48,63 @@ export function needsSetup(wallet: WalletHook) {
   return !wallet.active || wallet.isConnecting || (wallet.mode === "demo" && wallet.demoProvisionStep !== "ready");
 }
 
+function ConnectFreighter({ wallet, compact }: { wallet: WalletHook; compact?: boolean }) {
+  return (
+    <button type="button" className="btn secondary" onClick={() => void wallet.connectFreighter()}>
+      {!compact && <Icon name="wallet" size={17} />}Connect Freighter
+    </button>
+  );
+}
+
+/** Stays, whatever fails after it. */
+const UNREADABLE = "This browser can no longer open its demo wallet.";
+
+/** For a demo wallet that does not open. Deleting it can lose money, so this asks first. */
+function ReplaceDemo({ wallet }: { wallet: WalletHook }) {
+  const [confirm, setConfirm] = useState(false);
+  async function replace() {
+    setConfirm(false);
+    if (await wallet.clearDemoWallet()) await wallet.startDemo();
+  }
+  return confirm ? (
+    <>
+      <Notice tone="warning">
+        Delete the old demo wallet? Without its secret key you will lose access to its funds. Reload this page first, in case it opens again.
+      </Notice>
+      <div className="setup-buttons">
+        <button type="button" className="btn destructive" onClick={() => void replace()}>Delete and start a new one</button>
+        <button type="button" className="btn secondary" onClick={() => setConfirm(false)}>Cancel</button>
+      </div>
+    </>
+  ) : (
+    <>
+      <Notice>{UNREADABLE}{wallet.error && wallet.error !== UNREADABLE && ` ${wallet.error}`}</Notice>
+      <div className="setup-buttons">
+        <button type="button" className="btn primary" onClick={() => setConfirm(true)}>
+          <Icon name="spark" size={17} />Start a new demo wallet
+        </button>
+        <ConnectFreighter wallet={wallet} />
+      </div>
+    </>
+  );
+}
+
 export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook; compact?: boolean; openVault?: () => void }) {
   const step = wallet.demoProvisionStep;
   const manual = step === "needs_manual_faucet";
   const retry = step === "error";
   const pending = wallet.isConnecting;
   const start = () => void wallet.startDemo();
-  if (compact && (manual || wallet.error)) {
+  if (compact && (manual || wallet.error || wallet.isDemoUnreadable)) {
     return (
       <div className="dock-setup">
         <span>{manual ? "Add Testnet USDC to continue." : "Wallet setup needs attention."}</span>
         <button type="button" className="text-link" onClick={openVault}>Open wallet</button>
       </div>
     );
+  }
+  if (wallet.isDemoUnreadable && !pending) {
+    return <section className="quickstart" aria-label="Wallet"><ReplaceDemo wallet={wallet} /></section>;
   }
   return (
     <section className={compact ? "quickstart dock-setup" : "quickstart"} aria-label="Wallet">
@@ -82,14 +127,10 @@ export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook;
             {!compact && <Icon name="spark" size={17} />}{manual ? "Resume setup" : retry ? "Retry setup" :
               wallet.hasDemoWallet ? "Resume demo wallet" : "Start Private Chat in 10s"}
           </button>
-          {!manual && (
-            <button type="button" className="btn secondary" onClick={() => void wallet.connectFreighter()}>
-              {!compact && <Icon name="wallet" size={17} />}Connect Freighter
-            </button>
-          )}
+          {!manual && <ConnectFreighter wallet={wallet} compact={compact} />}
         </div>
       )}
-      {!manual && !pending && !compact && <p className="setup-hint">Makes a demo wallet in this browser and fills it with Testnet USDC.</p>}
+      {!wallet.hasDemoWallet && !pending && !compact && <p className="setup-hint">Makes a demo wallet in this browser and fills it with Testnet USDC.</p>}
     </section>
   );
 }

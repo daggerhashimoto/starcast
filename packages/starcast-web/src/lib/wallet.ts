@@ -158,7 +158,7 @@ export class DemoWalletStore {
     } catch (cause) {
       throw new WalletError(
         "unreadable",
-        "This browser can no longer decrypt its demo wallet. Clear it to start a new one.",
+        "This browser can no longer open its demo wallet.",
         { cause },
       );
     }

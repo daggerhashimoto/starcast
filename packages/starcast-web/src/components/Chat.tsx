@@ -3,9 +3,9 @@ import type { DirectoryHook, DirectoryOffering, V2ChatHook, VaultHook, WalletHoo
 import { utf8Length } from "../lib/bytes.js";
 import { estimateInputTokens } from "../lib/metering.js";
 import { Backdrop } from "./Backdrop.js";
-import { isTee, type Telemetry } from "./fleet.js";
-import { FleetStrip } from "./FleetStrip.js";
-import { amount, compact, estimate, gpuName, number, plural } from "./format.js";
+import type { Telemetry } from "./fleet.js";
+import { amount, estimate, number, plural } from "./format.js";
+import { EffortPicker } from "./EffortPicker.js";
 import { History, HistoryRail } from "./History.js";
 import { LiveStrip } from "./LiveStrip.js";
 import { Messages } from "./Messages.js";
@@ -14,8 +14,7 @@ import { usePreference } from "./preference.js";
 import { needsSetup, Quickstart } from "./Quickstart.js";
 import { billedMessages } from "./Receipts.js";
 import { sendLight } from "./ribbonLight.js";
-import { Signal } from "./Signal.js";
-import { Icon, type IconName, Star } from "./StarcastIcon.js";
+import { Icon } from "./StarcastIcon.js";
 import { Drawer, Kite, Money, Notice, Spinner } from "./ui.js";
 
 interface ChatProps {
@@ -30,47 +29,6 @@ interface ChatProps {
   openVault: () => void;
   openReceipts: (id?: string) => void;
 }
-
-const FENCE = "```";
-/** The live GPU that a starter suits, and what makes it so. All of it comes from listings and probes. */
-type Match = (offerings: DirectoryOffering[]) => string | undefined;
-const best = (offerings: DirectoryOffering[], measure: (item: DirectoryOffering) => number) =>
-  [...offerings].sort((a, b) => measure(b) - measure(a))[0];
-
-const starters: { label: string; icon: IconName; preview: string; text: string; suits: Match }[] = [
-  {
-    label: "Private code audit",
-    icon: "audit",
-    preview: "Find what is exploitable in code you would rather not paste elsewhere.",
-    text: `Audit this code for security problems. For each one, quote the line, explain how it could be exploited, rate its severity and show the fix.\n\n${FENCE}\n\n${FENCE}`,
-    suits: offerings => {
-      const attested = offerings.find(isTee);
-      const largest = best(offerings, item => item.offering.context_length);
-      return attested ? `Publishes a TEE attestation: ${gpuName(attested)}` :
-        largest && `${compact(largest.offering.context_length)} of context on ${gpuName(largest)}`;
-    },
-  },
-  {
-    label: "Deep systems reasoning",
-    icon: "network",
-    preview: "Walk through every way a payment service can fail between its database and its event queue.",
-    text: "A payment service writes to its database and then publishes an event. Reason step by step through every way this can fail. Then design a fix that survives a crash at any point, and say what it costs.",
-    suits: offerings => {
-      const fastest = best(offerings.filter(item => item.offering.supports_reasoning), item => item.tokensPerSec ?? 0);
-      return fastest && `Reasons at ${number(fastest.tokensPerSec)} tok/s on ${gpuName(fastest)}`;
-    },
-  },
-  {
-    label: "Protocol architecture",
-    icon: "channel",
-    preview: "Design signed messaging over a relay that nobody trusts: replay, key rotation, recovery.",
-    text: "Design a protocol for two parties who exchange signed messages over an untrusted relay. Cover the message format, replay protection, key rotation and recovery after a lost connection. Finish with the attacks it does not stop.",
-    suits: offerings => {
-      const cheapest = best(offerings, item => -item.offering.pricing_nusd.output);
-      return cheapest && `Lowest output price: ${gpuName(cheapest)}`;
-    },
-  },
-];
 
 export function Chat({ visible, covered, chat, vault, wallet, directory, telemetry, openVault, openReceipts }: ChatProps) {
   const [showHistory, setShowHistory] = useState(false);
@@ -129,9 +87,8 @@ export function Chat({ visible, covered, chat, vault, wallet, directory, telemet
       onSelect={id => { chat.selectChat(id); setShowHistory(false); }}
       openVault={() => { setShowHistory(false); openVault(); }} />
   );
-  const live = directory.offerings.filter(item => item.isReachable);
   const promise = chat.requireE2ee || chat.e2eeActive || !chat.selectedOffering ?
-    "This browser encrypts every message for the GPU that answers. Nobody in between can read it." :
+    "This browser encrypts every message for the GPU that answers, and you pay per token in Testnet USDC." :
     "This model takes plaintext, so the directory between you and the seller can read your messages.";
 
   return (
@@ -144,27 +101,20 @@ export function Chat({ visible, covered, chat, vault, wallet, directory, telemet
         <Drawer title="Chat history" side="left" onClose={() => setShowHistory(false)}>{history()}</Drawer>
       )}
       <div className="conversation">
-        {empty && (
-          <>
-            <Backdrop paused={!visible || covered || showHistory} />
-            <Signal item={chat.selectedOffering} probe={telemetry.get(chat.selectedOffering?.id ?? "")}
-              streaming={chat.isStreaming} locked={chat.e2eeActive} />
-          </>
-        )}
+        {empty && <Backdrop paused={!visible || covered || showHistory} />}
         <div className="chat-head">
           <button type="button" aria-label="Open chat history" className="icon-btn show-history"
             aria-haspopup="dialog" onClick={() => setShowHistory(true)}><Icon name="sidebar" size={18} /></button>
-          <ModelPicker chat={chat} directory={directory} telemetry={telemetry} />
           <button type="button" className="cost-button" data-billed={lastCost !== undefined}
             aria-label="Receipts & Channels" aria-haspopup="dialog"
             title={`Last turn ${amount(lastCost ?? 0)} USDC · Thread ${amount(total)} USDC · ${plural(vault.activeChannels, "open channel")}`}
             onClick={() => openReceipts()}>
             <Icon name="voucher" size={16} />
             <span className="cost-label">Receipts</span>
-            <span className="cost-total mono"><Money value={amount(total)} /> <span>USDC</span></span>
-            <span className="channel-count">
-              <span className={`dot ${vault.activeChannels ? "" : "off"}`} />{plural(vault.activeChannels, "channel")}
-            </span>
+            {total > 0 && <span className="cost-total mono"><Money value={amount(total)} /> <span>USDC</span></span>}
+            {vault.activeChannels > 0 && (
+              <span className="channel-count"><span className="dot" />{plural(vault.activeChannels, "channel")}</span>
+            )}
           </button>
         </div>
         {directory.error && (
@@ -184,23 +134,9 @@ export function Chat({ visible, covered, chat, vault, wallet, directory, telemet
           {empty ? (
             <div className="welcome">
               <div className="hero">
-                <Star size={46} />
                 <h1>Private intelligence, <em>verified per&nbsp;token</em><Kite /></h1>
-                <p>{promise} You pay for the tokens you use in Testnet USDC, with a signed receipt for each reply.</p>
+                <p>{promise}</p>
                 {setup && <Quickstart wallet={wallet} />}
-              </div>
-              <FleetStrip directory={directory} chat={chat} />
-              <div className="starters">
-                {starters.map(({ label, icon, preview, text, suits }) => {
-                  const hint = suits(live);
-                  return (
-                    <button key={label} type="button" className="cut" onClick={() => fill(text)}>
-                      <strong><Icon name={icon} size={17} />{label}<Icon name="launch" size={14} /></strong>
-                      <span>{preview}</span>
-                      {hint && <small>{hint}</small>}
-                    </button>
-                  );
-                })}
               </div>
             </div>
           ) : (
@@ -213,7 +149,7 @@ export function Chat({ visible, covered, chat, vault, wallet, directory, telemet
           )}
           {!chat.isSaved && <Notice tone="warning">This browser couldn’t save the latest changes. Copy anything you need before leaving.</Notice>}
           {!empty && setup && <Quickstart wallet={wallet} compact openVault={openVault} />}
-          <Composer chat={chat} wallet={wallet} vault={vault} visible={visible} input={input} text={text} setText={setText}
+          <Composer chat={chat} wallet={wallet} vault={vault} directory={directory} telemetry={telemetry} visible={visible} input={input} text={text} setText={setText}
             openReceipts={openReceipts}
             openVault={openVault} onSend={() => { follow.current = true; latest(); }} />
         </div>
@@ -222,14 +158,14 @@ export function Chat({ visible, covered, chat, vault, wallet, directory, telemet
   );
 }
 
-interface ComposerProps extends Pick<ChatProps, "chat" | "vault" | "wallet" | "openVault" | "openReceipts" | "visible"> {
+interface ComposerProps extends Pick<ChatProps, "chat" | "vault" | "wallet" | "directory" | "telemetry" | "openVault" | "openReceipts" | "visible"> {
   input: RefObject<HTMLTextAreaElement | null>;
   text: string;
   setText: (value: string) => void;
   onSend: () => void;
 }
 
-function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input, text, setText, onSend }: ComposerProps) {
+function Composer({ chat, wallet, vault, directory, telemetry, openVault, openReceipts, visible, input, text, setText, onSend }: ComposerProps) {
   useLayoutEffect(() => {
     const el = input.current;
     if (!visible || !el) return;
@@ -263,13 +199,17 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
             }
           }} />
         <div className="composer-bar">
+          <div className="composer-controls">
+            <ModelPicker chat={chat} directory={directory} telemetry={telemetry} />
+            <EffortPicker chat={chat} />
+          </div>
           <SendStatus chat={chat} wallet={wallet} vault={vault} openVault={openVault} />
-          <DraftCost text={text} item={chat.selectedOffering} />
           {chat.isStreaming ? (
             <button type="button" className="send stop" aria-label="Stop" title="Stop generation"
               onClick={chat.stopGeneration}><Icon name="stop" size={17} /></button>
           ) : (
-            <button type="submit" aria-label="Send" title="Send message" className="send" disabled={!canSend}>
+            <button type="submit" aria-label="Send" className="send" disabled={!canSend}
+              title={needsSetup(wallet) ? "Connect a wallet to send" : "Send message"}>
               <Icon name="send" size={18} />
             </button>
           )}
@@ -284,7 +224,7 @@ function Composer({ chat, wallet, vault, openVault, openReceipts, visible, input
             </button>
           )}
         </div>
-        <span><kbd>Enter</kbd> to send <kbd>Shift + Enter</kbd> for a new line</span>
+        <DraftCost text={text} item={chat.selectedOffering} />
       </div>
     </>
   );
@@ -318,11 +258,12 @@ function SendStatus({ chat, wallet, vault, openVault }: Pick<ChatProps, "chat" |
     return undefined;
   }, [wallet.isConnecting, wallet.demoProvisionStep]);
   if (chat.isStreaming) return chat.streamingChatId === chat.activeChatId ?
-    <span className="inline"><Spinner />Generating reply</span> :
+    <span className="inline quiet" title="Generating reply"><Spinner /><span>Generating reply</span></span> :
     <button type="button" className="text-link" onClick={() => chat.streamingChatId && chat.selectChat(chat.streamingChatId)}>
       View streaming chat
     </button>;
-  if (needsSetup(wallet)) return (
+  // An empty chat has the setup itself above the message box.
+  if (needsSetup(wallet)) return chat.messages.length > 0 && (
     <button type="button" className="text-link" onClick={openVault}>
       {wallet.isConnecting ? <><Spinner />Setting up wallet…</> : <><Icon name="wallet" size={16} />{wallet.active ? "Finish wallet setup" : "Connect a wallet to send"}</>}
     </button>
@@ -339,8 +280,8 @@ function SendStatus({ chat, wallet, vault, openVault }: Pick<ChatProps, "chat" |
       </button>
     );
   }
-  if (ready) return <span className="inline positive" role="status"><Icon name="check" size={14} />Demo wallet ready</span>;
+  if (ready) return <span className="inline positive quiet" role="status" title="Demo wallet ready"><Icon name="check" size={14} /><span>Demo wallet ready</span></span>;
   if (vault.error) return <button type="button" className="text-link warning" onClick={openVault}>Check vault status</button>;
-  return chat.e2eeActive ? <span className="inline positive"><Icon name="guard" size={15} />End-to-end encrypted</span> :
+  return chat.e2eeActive ? <span className="inline positive quiet" title="End-to-end encrypted"><Icon name="guard" size={15} /><span>End-to-end encrypted</span></span> :
     <span className="inline warning"><Icon name="exposed" size={15} />Plaintext · Messages are unencrypted</span>;
 }

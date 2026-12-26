@@ -17,7 +17,7 @@ describe("the page", () => {
     await page.goto(origin);
     await page.getByText("Encryption active", { exact: true }).waitFor();
     await page.getByRole("switch", { name: "Require E2EE", checked: true }).waitFor();
-    await button(page, "Connect a wallet to send").waitFor();
+    await button(page, "Start Private Chat in 10s").waitFor();
     await page.getByLabel("Message", { exact: true }).fill("No wallet");
     assert.ok(await button(page, "Send").isDisabled());
 
