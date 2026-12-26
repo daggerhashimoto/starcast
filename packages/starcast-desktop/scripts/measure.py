@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Measures an installed or built Starcast.app from the outside. It changes nothing in the app.
 
-  measure.py launch <Starcast.app> [runs]   time from launch to a window on screen
+  measure.py launch <Starcast.app> [runs]   time from launch to a window on screen, and to the drawn page
   measure.py memory <pid>                   physical footprint of the app and of its WebKit helpers
   measure.py cpu <pid> <seconds>            CPU time that all of them use together
 
 The helpers are not children of the app. The system knows which app is responsible for them, and that is
-what counts here. The physical footprint is what Activity Monitor shows as "Memory".
+what counts here. When the page was drawn is what WebKit itself notes in the system's log: its first meaningful
+paint, before which the page is empty. Then it can be used, while the offers are still on their way. The physical footprint is what Activity Monitor shows as "Memory".
 """
-import ctypes as C, subprocess, sys, time
+import ctypes as C, datetime, subprocess, sys, time
 
 lib = C.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
 cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -91,11 +92,20 @@ def pid_of(app):
     out = subprocess.run(["pgrep", "-nf", f"^{app}/Contents/MacOS/"], capture_output=True, text=True).stdout.split()
     return int(out[0]) if out else None
 
+def drawn(pid):
+    """When WebKit first drew the page of this app, in seconds since 1970."""
+    log = subprocess.run(["/usr/bin/log", "show", "--last", "1m", "--style", "compact", "--predicate",
+                          f'processID == {pid} AND subsystem == "com.apple.WebKit" AND category == "Layout"'],
+                         capture_output=True, text=True).stdout
+    line = next((l for l in log.splitlines() if "milestones=DidFirstMeaningfulPaint" in l), None)
+    return line and datetime.datetime.strptime(line[:23], "%Y-%m-%d %H:%M:%S.%f").timestamp()
+
 def launch(app, runs):
+    windows_ms, pages_ms = [], []
     for run in range(runs):
         if pid_of(app):
             sys.exit("It is running already")
-        start = time.monotonic()
+        start, start_clock = time.monotonic(), time.time()
         subprocess.run(["open", "-n", app], check=True)
         pid = None
         while time.monotonic() - start < 30:
@@ -103,12 +113,18 @@ def launch(app, runs):
             if pid and any(owner == pid for owner, _ in windows()):
                 break
             time.sleep(0.002)
-        print(f"run {run + 1}: window on screen after {(time.monotonic() - start) * 1000:.0f} ms")
+        windows_ms.append((time.monotonic() - start) * 1000)
         time.sleep(4)
+        page = drawn(pid)
+        pages_ms.append((page - start_clock) * 1000 if page else float("nan"))
+        print(f"run {run + 1}: window after {windows_ms[-1]:.0f} ms, page drawn after {pages_ms[-1]:.0f} ms", flush=True)
         subprocess.run(["osascript", "-e", f'tell application "{app}" to quit'], check=True)
         while pid_of(app):
             time.sleep(0.1)
         time.sleep(1)
+    middle = lambda values: sorted(values)[len(values) // 2]
+    print(f"median: window {middle(windows_ms):.0f} ms, page {middle(pages_ms):.0f} ms; "
+          f"slowest: window {max(windows_ms):.0f} ms, page {max(pages_ms):.0f} ms")
 
 if __name__ == "__main__":
     match sys.argv[1:]:
