@@ -2334,15 +2334,18 @@ async def _free_reply(
 
     async def run_search_tool(raw_req: Any) -> free_tier.SearchToolResult:
         if isinstance(raw_req, web_search.SearchRequest):
-            raw_query = raw_req.query
+            raw_list = raw_req.raw_queries_list()
             req_time_range = raw_req.time_range
             req_topic = raw_req.topic
         else:
-            raw_query = str(raw_req or "")
+            raw_str = str(raw_req or "")
+            raw_list = (raw_str,) if raw_str.strip() else ()
             req_time_range = None
             req_topic = None
-        clean_query, block_reason = web_search.sanitize_model_search_query(raw_query, messages=messages)
-        if block_reason or not clean_query:
+        clean_queries, block_reason = web_search.sanitize_model_search_queries(
+            raw_list, messages=messages
+        )
+        if block_reason or not clean_queries:
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search was skipped because the query was empty or contained private/sensitive "
@@ -2353,13 +2356,19 @@ async def _free_reply(
                 used_search=False,
             )
 
+        # Only allow parallel 2-query fan-out when search is $0/call (SearXNG) or caps cover 2x cost.
+        if len(clean_queries) > 1 and web_search.max_configured_search_cost_units() > 0:
+            clean_queries = clean_queries[:1]
+        clean_query = clean_queries[0]
+        safe_query_display = " | ".join(clean_queries) if len(clean_queries) > 1 else clean_query
+
         if not free_tier.FREE_QUOTA.try_claim_search(caller):
             return free_tier.SearchToolResult(
                 tool_result_text=(
                     "Web search quota is reached for today. Answer the user directly from your own "
                     "knowledge without live web results."
                 ),
-                safe_query=clean_query,
+                safe_query=safe_query_display,
                 used_search=False,
             )
 
@@ -2367,6 +2376,13 @@ async def _free_reply(
         try:
             if runtime.mock_mode:
                 search_resp = web_search.mock_search_response(clean_query)
+            elif len(clean_queries) > 1:
+                search_resp = await web_search.WEB_SEARCH.search_multi(
+                    runtime.ensure_http_client(),
+                    clean_queries,
+                    time_range=req_time_range,
+                    topic=req_topic,
+                )
             elif req_time_range is not None or req_topic is not None:
                 search_resp = await web_search.WEB_SEARCH.search(
                     runtime.ensure_http_client(),

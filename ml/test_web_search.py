@@ -1653,6 +1653,123 @@ def test_round2_parallel_fetch_github_atom_passages_and_cache() -> None:
     asyncio.run(run())
 
 
+def test_round3_multi_query_exfiltration_guard_and_subtopic_diversity() -> None:
+    # 1. Multi-query parsing across OpenAI JSON and Gemma-4 inline syntax.
+    req_json = web_search.parse_tool_call_request(
+        '{"query": "Soroban CAP-0074 BN254", "queries": ["Soroban CAP-0074 BN254", "Soroban CAP-0075 Poseidon2"]}'
+    )
+    assert req_json.query == "Soroban CAP-0074 BN254"
+    assert req_json.queries == ("Soroban CAP-0074 BN254", "Soroban CAP-0075 Poseidon2")
+
+    req_inline = web_search.parse_inline_web_search_request(
+        'call:web_search{query:<|"|>Soroban CAP-0074 BN254<|"|>,queries:[<|"|>Soroban CAP-0074 BN254<|"|>,<|"|>Soroban CAP-0075 Poseidon2<|"|>]}'
+    )
+    assert req_inline is not None
+    assert req_inline.query == "Soroban CAP-0074 BN254"
+    assert req_inline.queries == ("Soroban CAP-0074 BN254", "Soroban CAP-0075 Poseidon2")
+
+    req_only_arr = web_search.parse_inline_web_search_request(
+        'call:web_search{queries:["CAP-0074 BN254", "CAP-0075 Poseidon2"]}'
+    )
+    assert req_only_arr is not None
+    assert req_only_arr.query == "CAP-0074 BN254" and req_only_arr.queries == ("CAP-0075 Poseidon2",)
+
+    # 2. Exfiltration guard fails CLOSED if ANY query in a multi-query call (even index 2!) leaks a secret or file body.
+    stellar_seed = "S" + "C" * 55
+    qs_bad, reason_bad = web_search.sanitize_model_search_queries(
+        ["Soroban CAP-0074", f"lookup {stellar_seed}"]
+    )
+    assert qs_bad == () and reason_bad == "stellar_secret"
+
+    qs_bad3, reason_bad3 = web_search.sanitize_model_search_queries(
+        ["benign 1", "benign 2", "hidden sk-proj-abcdefghijklmnop123456"]
+    )
+    assert qs_bad3 == () and reason_bad3 == "api_key"
+
+    attached_msgs = [
+        {
+            "role": "user",
+            "content": (
+                "Compare specs\n\n--- Attached file: secret.txt ---\n"
+                "Confidential merger valuation target is 420 million dollars for northern division.\n"
+                "--- End of secret.txt ---"
+            ),
+        }
+    ]
+    qs_exfil, reason_exfil = web_search.sanitize_model_search_queries(
+        ["public query", "news confidential merger valuation target is 420 mil"],
+        messages=attached_msgs,
+    )
+    assert qs_exfil == () and reason_exfil == "attached_file_exfiltration"
+
+    # 3. Subtopic-coverage diversity & missing-identifier complementary lookup in SearXNG.
+    seen_q: List[str] = []
+
+    def sx_handler(request: httpx.Request) -> httpx.Response:
+        q = request.url.params["q"]
+        seen_q.append(q)
+        if "bn254" in q.lower() and "poseidon2" not in q.lower():
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "CAP-0074 BN254 Host Functions",
+                            "url": "https://github.com/stellar/stellar-protocol/blob/master/core/cap-0074.md",
+                            "content": "CAP-0074 adds bn254_g1_add, bn254_g1_mul, and bn254_multi_pairing_check.",
+                            "engines": ["google cse", "github"],
+                            "positions": [1, 1],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "v25_poseidon - docs.rs",
+                        "url": "https://docs.rs/soroban-sdk/latest/v25_poseidon/",
+                        "content": "CAP-0075 adds poseidon2_permutation host function in Protocol 25.",
+                        "engines": ["google cse", "yahoo"],
+                        "positions": [1, 1],
+                    },
+                    {
+                        "title": "Poseidon2 Overview",
+                        "url": "https://developers.stellar.org/docs/poseidon2",
+                        "content": "Protocol 25 poseidon2_permutation specification and details.",
+                        "engines": ["google cse"],
+                        "positions": [2],
+                    },
+                ]
+            },
+        )
+
+    async def run() -> None:
+        with patch.dict(os.environ, {"STARCAST_WEB_SEARCH_PROVIDERS": "searxng"}, clear=True):
+            engine = web_search.WebSearchEngine()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(sx_handler)) as client:
+                # Single query missing `bn254` in pass 1 triggers automatic complementary lookup and surfaces BOTH!
+                r1 = await engine.search(client, "Soroban Protocol 25 BN254 Poseidon2 host functions")
+                assert len(seen_q) == 2 and "bn254" in seen_q[1].lower()
+                joined = "\n".join(item.snippet for item in r1.results)
+                assert "poseidon2_permutation" in joined
+                assert "bn254_multi_pairing_check" in joined
+
+                # Explicit parallel `search_multi` merges & deduplicates both sub-queries cleanly.
+                engine.reset()
+                seen_q.clear()
+                r2 = await engine.search_multi(
+                    client, ["Soroban CAP-0075 Poseidon2", "Soroban CAP-0074 BN254"]
+                )
+                joined2 = "\n".join(item.snippet for item in r2.results)
+                assert "poseidon2_permutation" in joined2
+                assert "bn254_g1_add" in joined2
+                assert [item.index for item in r2.results] == list(range(1, len(r2.results) + 1))
+
+    asyncio.run(run())
+
+
 def test_searxng_sidecar_config_is_locked_down() -> None:
     compose_path = REPO_ROOT / "deploy" / "searxng" / "docker-compose.yml"
     settings_path = REPO_ROOT / "deploy" / "searxng" / "settings.yml"

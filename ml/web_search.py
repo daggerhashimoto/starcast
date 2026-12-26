@@ -24,6 +24,7 @@ Security & privacy invariants:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -99,23 +100,30 @@ WEB_SEARCH_TOOL_NAME = "web_search"
 VALID_TIME_RANGES: Tuple[str, ...] = ("day", "week", "month", "year")
 VALID_TOPICS: Tuple[str, ...] = ("general", "news", "tech", "science")
 
+WEB_SEARCH_TOOL_NAME = "web_search"
+MAX_MULTI_QUERIES = 2
+VALID_TIME_RANGES: Tuple[str, ...] = ("day", "week", "month", "year")
+VALID_TOPICS: Tuple[str, ...] = ("general", "news", "tech", "science")
+
 WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
     "type": "function",
     "function": {
         "name": WEB_SEARCH_TOOL_NAME,
         "description": (
-            "Search the live public web to verify current or specific external facts. "
-            "ALWAYS call this tool BEFORE answering questions about: "
-            "(1) latest/current software versions, releases, LTS schedules, changelogs, or What's New / PEP lists; "
-            "(2) recent news, 2025/2026+ events, sports results, awards, or current prices/leaders; "
-            "(3) exact pricing, plans, hardware specs, fees, or quotas; "
-            "(4) specific third-party documentation, library/tool config options, default numeric limits/thresholds, "
-            "protocol/RFC/CAP/PEP/host-function details, or framework caveats — verify exact official docs rather "
-            "than guessing defaults or limits from memory. "
-            "SKIP this tool ONLY for: creative writing (poems/haikus/stories), pure math/algebra solving, "
-            "rewriting/editing user-provided text, or generic textbook concept explanations (e.g. how binary search works). "
+            "Search the live public web and read authoritative pages. "
+            "MANDATORY: call `web_search` BEFORE answering whenever the user asks for exact facts, "
+            "versions, releases, PEPs/CAPs/RFCs, defaults, limits, config options, error fixes, caveats, "
+            "pricing, fees, specs, or 2025/2026+ news/events about ANY named software tool, library, "
+            "framework, database, protocol, API, standard, product, or real-world entity. "
+            "Do NOT rely on memory for named-tool docs, defaults, limits, RFC/PEP/CAP details, or recent dates — "
+            "verify with `web_search` first. "
+            "For two-part or multi-spec lookups, you may pass up to 2 short queries in `queries`. "
+            "SKIP `web_search` ONLY for: (a) creative writing (poems, haikus, stories), "
+            "(b) pure math/algebra equations, (c) rewriting/editing user-provided text, or "
+            "(d) generic textbook CS/science concepts with no named product, spec, or version "
+            "(e.g. explaining binary search). "
             "Use concise 3-6 word keyword queries. Privacy: NEVER include user secrets, API keys, "
-            "wallet seeds, emails, personal details, or attached file contents in the query."
+            "wallet seeds, emails, personal details, or attached file contents."
         ),
         "parameters": {
             "type": "object",
@@ -123,9 +131,18 @@ WEB_SEARCH_TOOL_SPEC: Dict[str, Any] = {
                 "query": {
                     "type": "string",
                     "description": (
-                        "Concise keyword web search query (3-6 words preferred, under 200 chars) "
+                        "Concise primary keyword web search query (3-6 words preferred, under 200 chars) "
                         "containing only public factual keywords — never private user data or "
                         "attached file text."
+                    ),
+                },
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_MULTI_QUERIES,
+                    "description": (
+                        "Optional list of up to 2 short keyword queries to run in parallel for "
+                        "two-part comparisons or multi-spec lookups (e.g. two RFCs/CAPs/products)."
                     ),
                 },
                 "time_range": {
@@ -339,8 +356,19 @@ class _ProviderCallFailure(RuntimeError):
 @dataclass(frozen=True)
 class SearchRequest:
     query: str
+    queries: Tuple[str, ...] = ()
     time_range: Optional[str] = None
     topic: Optional[str] = None
+
+    def raw_queries_list(self) -> Tuple[str, ...]:
+        """Return all supplied raw query strings (un-truncated) so security guards inspect every entry."""
+        out: List[str] = []
+        if isinstance(self.query, str) and self.query.strip():
+            out.append(self.query)
+        for q in self.queries:
+            if isinstance(q, str) and q.strip():
+                out.append(q)
+        return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -798,6 +826,35 @@ def sanitize_model_search_query(
     return clean, None
 
 
+def sanitize_model_search_queries(
+    raw_queries: Sequence[Any],
+    *,
+    messages: Optional[Sequence[Dict[str, Any]]] = None,
+    max_queries: int = MAX_MULTI_QUERIES,
+) -> Tuple[Tuple[str, ...], Optional[str]]:
+    """Validate and sanitize 1..N model-generated search queries (fail-closed on any secret/exfiltration).
+
+    Scans EVERY supplied query (even past `max_queries`) so a secret cannot hide in an extra element.
+    """
+    cleaned: List[str] = []
+    seen_keys: Set[str] = set()
+    for raw in raw_queries:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        q, reason = sanitize_model_search_query(raw, messages=messages)
+        if reason is not None:
+            if reason == "empty_query":
+                continue
+            return (), reason
+        key = re.sub(r"\s+", " ", q.strip().lower())
+        if key not in seen_keys and len(cleaned) < max(1, min(int(max_queries), MAX_MULTI_QUERIES)):
+            seen_keys.add(key)
+            cleaned.append(q)
+    if not cleaned:
+        return (), "empty_query"
+    return tuple(cleaned), None
+
+
 def classify_inline_tool_prefix(buffer: str) -> str:
     """Classify Pass 1 prefix text for Gemma-4 inline tool syntax (`call:web_search{...}`).
 
@@ -855,25 +912,97 @@ def _unquote_inline_value(val: str) -> str:
 
 
 _INLINE_KNOWN_FIELD_RE = re.compile(
-    r'(?:^|,)\s*(?:"(query|time_range|topic)"|\'(query|time_range|topic)\'|(query|time_range|topic))\s*:\s*'
+    r'(?:^|,)\s*(?:"(queries|query|time_range|topic)"|\'(queries|query|time_range|topic)\'|(queries|query|time_range|topic))\s*:\s*'
 )
 
 
-def _parse_inline_kv_fields(inner: str) -> Dict[str, str]:
-    """Parse Gemma-4 unquoted/quoted `key:value` fields inside `call:web_search{...}`."""
-    fields: Dict[str, str] = {}
+def _parse_inline_list_value(raw_val: str) -> Tuple[str, ...]:
+    """Parse a JSON or Gemma-4 inline array of query strings (`["a","b"]` or `[<|"|>a<|"|>,<|"|>b<|"|>]`)."""
+    text = raw_val.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        single = _unquote_inline_value(text)
+        return (single,) if single else ()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return tuple(str(item) for item in parsed if isinstance(item, str) and item.strip())
+    except json.JSONDecodeError:
+        pass
+    inner = text[1:-1].strip()
+    if not inner:
+        return ()
+    parts: List[str] = []
+    cur: List[str] = []
+    in_quote: Optional[str] = None
+    in_gemma_str = False
+    escaped = False
+    idx = 0
+    while idx < len(inner):
+        if in_gemma_str:
+            if inner.startswith('<|"|>', idx):
+                cur.append('<|"|>')
+                in_gemma_str = False
+                idx += 5
+                continue
+            cur.append(inner[idx])
+            idx += 1
+            continue
+        ch = inner[idx]
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if in_quote is not None:
+            cur.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if inner.startswith('<|"|>', idx):
+            cur.append('<|"|>')
+            in_gemma_str = True
+            idx += 5
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            cur.append(ch)
+            idx += 1
+            continue
+        if ch == ",":
+            item = _unquote_inline_value("".join(cur))
+            if item:
+                parts.append(item)
+            cur.clear()
+            idx += 1
+            continue
+        cur.append(ch)
+        idx += 1
+    if cur:
+        item = _unquote_inline_value("".join(cur))
+        if item:
+            parts.append(item)
+    return tuple(parts)
+
+
+def _parse_inline_kv_fields(inner: str) -> Dict[str, Any]:
+    """Parse Gemma-4 unquoted/quoted `key:value` fields (including `queries:[...]`) inside `call:web_search{...}`."""
+    fields: Dict[str, Any] = {}
     matches = list(_INLINE_KNOWN_FIELD_RE.finditer(inner))
     if not matches:
         return fields
-    # Filter out false-positive matches inside quotes or `<|"|>...<|"|>`.
+    # Filter out false-positive matches inside quotes, arrays, or `<|"|>...<|"|>`.
     valid_matches: List[re.Match[str]] = []
     in_quote: Optional[str] = None
     in_gemma_str = False
+    bracket_depth = 0
     escaped = False
     match_starts = {m.start(): m for m in matches}
     idx = 0
     while idx < len(inner):
-        if not in_quote and not in_gemma_str and idx in match_starts:
+        if not in_quote and not in_gemma_str and bracket_depth == 0 and idx in match_starts:
             valid_matches.append(match_starts[idx])
         if in_gemma_str:
             if inner.startswith('<|"|>', idx):
@@ -900,6 +1029,10 @@ def _parse_inline_kv_fields(inner: str) -> Dict[str, str]:
             continue
         if ch in ('"', "'"):
             in_quote = ch
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
         idx += 1
 
     for pos, m in enumerate(valid_matches):
@@ -907,12 +1040,37 @@ def _parse_inline_kv_fields(inner: str) -> Dict[str, str]:
         val_start = m.end()
         val_end = valid_matches[pos + 1].start() if pos + 1 < len(valid_matches) else len(inner)
         raw_val = inner[val_start:val_end].strip().rstrip(",").strip()
-        fields[key] = _unquote_inline_value(raw_val)
+        if key == "queries":
+            fields[key] = _parse_inline_list_value(raw_val)
+        else:
+            fields[key] = _unquote_inline_value(raw_val)
     return fields
 
 
+def _build_search_request_from_dict(obj: Dict[str, Any]) -> Optional[SearchRequest]:
+    q_raw = obj.get("query")
+    q_str = q_raw if isinstance(q_raw, str) else ""
+    qs_raw = obj.get("queries")
+    qs_tuple: Tuple[str, ...] = ()
+    if isinstance(qs_raw, (list, tuple)):
+        qs_tuple = tuple(item for item in qs_raw if isinstance(item, str) and item.strip())
+    elif isinstance(qs_raw, str) and qs_raw.strip():
+        qs_tuple = (qs_raw.strip(),)
+    if not q_str and qs_tuple:
+        q_str = qs_tuple[0]
+        qs_tuple = qs_tuple[1:]
+    if not q_str and not qs_tuple and "query" not in obj and "queries" not in obj:
+        return None
+    return SearchRequest(
+        query=q_str,
+        queries=qs_tuple,
+        time_range=_normalize_time_range(obj.get("time_range")),
+        topic=_normalize_topic(obj.get("topic")),
+    )
+
+
 def parse_inline_web_search_request(text: str) -> Optional[SearchRequest]:
-    """Extract `SearchRequest(query, time_range, topic)` from a Gemma-4 inline `call:web_search{...}` string."""
+    """Extract `SearchRequest(query, queries, time_range, topic)` from a Gemma-4 inline `call:web_search{...}` string."""
     if not isinstance(text, str) or not text.strip():
         return None
     stripped = text.strip()
@@ -970,25 +1128,20 @@ def parse_inline_web_search_request(text: str) -> Optional[SearchRequest]:
     inner = stripped[start + 1 : end].strip()
     if not inner:
         return SearchRequest(query="")
-    # 1. Valid JSON object body (`{"query": "...", "time_range": "...", "topic": "..."}`).
+    # 1. Valid JSON object body (`{"query": "...", "queries": [...], "time_range": "...", "topic": "..."}`).
     try:
         parsed_obj = json.loads("{" + inner + "}")
-        if isinstance(parsed_obj, dict) and isinstance(parsed_obj.get("query"), str):
-            return SearchRequest(
-                query=parsed_obj["query"],
-                time_range=_normalize_time_range(parsed_obj.get("time_range")),
-                topic=_normalize_topic(parsed_obj.get("topic")),
-            )
+        if isinstance(parsed_obj, dict):
+            built = _build_search_request_from_dict(parsed_obj)
+            if built is not None:
+                return built
     except json.JSONDecodeError:
         pass
     # 2. Gemma-4 multi-field / unquoted key:value syntax.
     fields = _parse_inline_kv_fields(inner)
-    if "query" in fields:
-        return SearchRequest(
-            query=fields["query"],
-            time_range=_normalize_time_range(fields.get("time_range")),
-            topic=_normalize_topic(fields.get("topic")),
-        )
+    built = _build_search_request_from_dict(fields)
+    if built is not None:
+        return built
     # 3. Single-field fallback (`query:...`).
     m = _INLINE_QUERY_KV_RE.match(inner)
     if not m:
@@ -1006,16 +1159,11 @@ def parse_inline_web_search_call(text: str) -> Optional[str]:
 
 
 def parse_tool_call_request(raw_arguments: Any) -> SearchRequest:
-    """Extract `SearchRequest(query, time_range, topic)` from OpenAI/Bedrock `web_search` tool call arguments."""
+    """Extract `SearchRequest(query, queries, time_range, topic)` from OpenAI/Bedrock `web_search` tool call arguments."""
     if isinstance(raw_arguments, SearchRequest):
         return raw_arguments
     if isinstance(raw_arguments, dict):
-        q = raw_arguments.get("query")
-        return SearchRequest(
-            query=q if isinstance(q, str) else "",
-            time_range=_normalize_time_range(raw_arguments.get("time_range")),
-            topic=_normalize_topic(raw_arguments.get("topic")),
-        )
+        return _build_search_request_from_dict(raw_arguments) or SearchRequest(query="")
     if not isinstance(raw_arguments, str):
         return SearchRequest(query="")
     stripped = raw_arguments.strip()
@@ -1024,24 +1172,16 @@ def parse_tool_call_request(raw_arguments: Any) -> SearchRequest:
     try:
         parsed = json.loads(stripped)
         if isinstance(parsed, dict):
-            q = parsed.get("query")
-            return SearchRequest(
-                query=q if isinstance(q, str) else "",
-                time_range=_normalize_time_range(parsed.get("time_range")),
-                topic=_normalize_topic(parsed.get("topic")),
-            )
+            return _build_search_request_from_dict(parsed) or SearchRequest(query="")
         if isinstance(parsed, str):
             return SearchRequest(query=parsed)
     except json.JSONDecodeError:
         pass
     inner = stripped.strip("{}").strip()
     fields = _parse_inline_kv_fields(inner)
-    if "query" in fields:
-        return SearchRequest(
-            query=fields["query"],
-            time_range=_normalize_time_range(fields.get("time_range")),
-            topic=_normalize_topic(fields.get("topic")),
-        )
+    built = _build_search_request_from_dict(fields)
+    if built is not None:
+        return built
     m = _INLINE_QUERY_KV_RE.match(inner)
     if m:
         return SearchRequest(query=_unquote_inline_value(m.group(1)))
@@ -1611,6 +1751,7 @@ class _RankedCandidate:
     is_infobox: bool = False
     score: float = 0.0
     lexical_coverage: float = 0.0
+    matched_terms: Optional[Set[str]] = None
 
 
 def _merge_snippets(primary: str, secondary: str) -> str:
@@ -1698,17 +1839,18 @@ def _score_candidate(
 
     q_terms = profile.terms
     lexical_cov = 0.0
+    matched_set: Set[str] = set()
     if q_terms:
         n_q = len(q_terms)
         title_hits = sum(1 for t in q_terms if t in title_terms or (len(t) >= 4 and t in title_low))
         url_hits = sum(1 for t in q_terms if t in url_terms or (len(t) >= 4 and t in url_low))
         snippet_hits = sum(1 for t in q_terms if t in snippet_terms or (len(t) >= 4 and t in snippet_low))
-        union_hits = sum(
-            1
-            for t in q_terms
-            if (t in title_terms or t in url_terms or t in snippet_terms)
-            or (len(t) >= 4 and (t in title_low or t in url_low or t in snippet_low))
-        )
+        for t in q_terms:
+            if (t in title_terms or t in url_terms or t in snippet_terms) or (
+                len(t) >= 4 and (t in title_low or t in url_low or t in snippet_low)
+            ):
+                matched_set.add(t)
+        union_hits = len(matched_set)
         title_cov = title_hits / n_q
         url_cov = url_hits / n_q
         snippet_cov = snippet_hits / n_q
@@ -1727,6 +1869,7 @@ def _score_candidate(
             score -= 2.2
     else:
         lexical_cov = 1.0
+    cand.matched_terms = matched_set
 
     # 3. Exact-fact / numeric / version density bonus.
     if (profile.is_numeric_fact or profile.is_release_or_version) and _VERSION_OR_NUM_RE.search(
@@ -1921,29 +2064,40 @@ def rank_and_select_results(
 
     candidates.sort(key=lambda c: (-c.score, c.raw_rank))
 
-    # Select top `limit` enforcing domain diversity (1 per domain/repo first, relaxing to 2 only to fill).
+    # Select top `limit` with domain diversity AND subtopic-coverage diversity (MMR-style):
+    # after picking #1, reward candidates covering query terms not yet covered by earlier picks.
     selected: List[_RankedCandidate] = []
     selected_keys: Set[str] = set()
+    covered_terms: Set[str] = set()
     domain_counts: Dict[str, int] = {}
     host_counts: Dict[str, int] = {}
+    n_q_terms = max(1, len(profile.terms))
 
     for cap in (max(1, max_per_domain), max(2, max_per_domain + 1)):
-        if len(selected) >= limit:
-            break
-        for cand in candidates:
-            if len(selected) >= limit:
+        while len(selected) < limit:
+            best_cand: Optional[_RankedCandidate] = None
+            best_eff = -1e9
+            for cand in candidates:
+                if cand.dedup_key in selected_keys:
+                    continue
+                d_key = _domain_diversity_key(cand.url, cand.domain)
+                h_key = cand.domain.lower()
+                if domain_counts.get(d_key, 0) >= cap:
+                    continue
+                if h_key in _MULTI_PROJECT_HOSTS and host_counts.get(h_key, 0) >= 2:
+                    continue
+                new_terms = len((cand.matched_terms or set()) - covered_terms) if selected else 0
+                eff = cand.score + (1.6 * (new_terms / n_q_terms) if new_terms else 0.0)
+                if eff > best_eff:
+                    best_eff = eff
+                    best_cand = cand
+            if best_cand is None:
                 break
-            if cand.dedup_key in selected_keys:
-                continue
-            d_key = _domain_diversity_key(cand.url, cand.domain)
-            h_key = cand.domain.lower()
-            if domain_counts.get(d_key, 0) >= cap:
-                continue
-            # Also cap any multi-project host (e.g. github.com) to at most 2 slots total in top-N.
-            if h_key in _MULTI_PROJECT_HOSTS and host_counts.get(h_key, 0) >= 2:
-                continue
-            selected.append(cand)
-            selected_keys.add(cand.dedup_key)
+            d_key = _domain_diversity_key(best_cand.url, best_cand.domain)
+            h_key = best_cand.domain.lower()
+            selected.append(best_cand)
+            selected_keys.add(best_cand.dedup_key)
+            covered_terms.update(best_cand.matched_terms or set())
             domain_counts[d_key] = domain_counts.get(d_key, 0) + 1
             host_counts[h_key] = host_counts.get(h_key, 0) + 1
 
@@ -2241,6 +2395,35 @@ async def _fetch_searxng_once(
     return _extract_searxng_items(data), unresponsive if isinstance(unresponsive, list) else []
 
 
+def _find_missing_technical_identifiers(
+    profile: QueryProfile,
+    top_results: Sequence[SearchResult],
+) -> List[str]:
+    """Identify specific alphanumeric/technical identifiers in `profile` absent from top-3 results."""
+    if len(profile.terms) < 3 or not top_results:
+        return []
+    corpus = " ".join(f"{r.title} {r.url} {r.snippet}" for r in top_results[:3]).lower()
+    corpus_tokens = set(tokenize_query_terms(corpus, include_stopwords=True))
+    missing: List[str] = []
+    # Match raw compound tokens (e.g. `bn254`, `cap-0074`, `rfc9000`, `wal_autocheckpoint`) so we don't
+    # split `cap-0074` into generic pieces.
+    for raw_tok in _TOKEN_RE.findall(profile.raw_query.lower()):
+        if raw_tok in _STOPWORDS or len(raw_tok) < 4:
+            continue
+        has_alpha = any(c.isalpha() for c in raw_tok)
+        has_digit = any(c.isdigit() for c in raw_tok)
+        is_spec_ident = (has_alpha and has_digit) or ("_" in raw_tok and len(raw_tok) >= 6)
+        if not is_spec_ident:
+            continue
+        # Skip plain years/short versions like `v2.0` unless unfound.
+        if re.fullmatch(r"20\d{2}", raw_tok):
+            continue
+        if raw_tok not in corpus and raw_tok not in corpus_tokens:
+            if raw_tok not in missing:
+                missing.append(raw_tok)
+    return missing[:2]
+
+
 async def _search_searxng(
     client: httpx.AsyncClient,
     query: str,
@@ -2259,6 +2442,7 @@ async def _search_searxng(
 
     # Automatic query refinement / broadening retry within the same tool call when initial results
     # are sparse or clearly off-topic (never adds a second round-trip when pass 1 is already strong).
+    retried = False
     needs_retry = len(ranked) < 2 or (len(profile.terms) >= 4 and top_cov < 0.25)
     if needs_retry:
         alt_query = simplify_search_query(query)
@@ -2268,8 +2452,6 @@ async def _search_searxng(
             and alt_query.lower() != re.sub(r"\s+", " ", query.strip().lower())
         )
         can_broaden_tr = time_range_inferred
-        # Do not burn a second request if SearXNG returned 0 items with unresponsive engines and
-        # neither query simplification nor inferred-time-range relaxation changes the request.
         if (alt_differs or can_broaden_tr) and not (not items and unresponsive and not alt_differs and not can_broaden_tr):
             retry_query = alt_query if alt_differs else query
             retry_params, _ = infer_searxng_query_params(
@@ -2278,6 +2460,7 @@ async def _search_searxng(
                 drop_inferred_time_range=True,
             )
             if retry_params != params:
+                retried = True
                 try:
                     retry_items, retry_unresp = await _fetch_searxng_once(client, retry_params)
                     if retry_items:
@@ -2289,6 +2472,37 @@ async def _search_searxng(
                         unresponsive = retry_unresp
                 except _ProviderCallFailure:
                     pass
+
+    # Complementary subtopic lookup: if pass 1 succeeded but completely missed a specific alphanumeric
+    # technical identifier (e.g. a second CAP/RFC/cipher in a two-spec query), run 1 targeted follow-up
+    # combining the anchor subject + missing identifier and merge via subtopic-diversity reranking.
+    if not retried and len(ranked) >= 2:
+        missing_idents = _find_missing_technical_identifiers(profile, ranked)
+        if missing_idents:
+            anchors = [
+                w
+                for w in _TOKEN_RE.findall(query)
+                if w.lower() not in _STOPWORDS
+                and w.lower() not in missing_idents
+                and len(w) >= 3
+            ][:2]
+            comp_query = " ".join(anchors + missing_idents).strip()
+            if comp_query and comp_query.lower() != query.strip().lower():
+                comp_params, _ = infer_searxng_query_params(
+                    comp_query,
+                    analyze_query(comp_query, time_range=time_range, topic=topic),
+                    drop_inferred_time_range=True,
+                )
+                if comp_params != params:
+                    try:
+                        comp_items, _ = await _fetch_searxng_once(client, comp_params)
+                        if comp_items:
+                            items = items + comp_items
+                            ranked, _ = rank_and_select_results(
+                                items, query=query, limit=limit, time_range=time_range, topic=topic
+                            )
+                    except _ProviderCallFailure:
+                        pass
 
     if not ranked:
         raise _ProviderCallFailure(
@@ -2759,6 +2973,101 @@ class WebSearchEngine:
         if saw_quota and not saw_non_quota:
             raise WebSearchQuotaError()
         raise WebSearchUnavailableError()
+
+    async def search_multi(
+        self,
+        client: httpx.AsyncClient,
+        queries: Sequence[str],
+        *,
+        time_range: Optional[str] = None,
+        topic: Optional[str] = None,
+        fetch_client: Optional[httpx.AsyncClient] = None,
+        dns_resolver: Optional[web_fetch.DnsResolverFn] = None,
+    ) -> SearchResponse:
+        """Execute 1-2 short queries in parallel and return a merged, deduplicated `SearchResponse`."""
+        deduped: List[str] = []
+        seen_q: Set[str] = set()
+        for q in queries:
+            if not isinstance(q, str) or not q.strip():
+                continue
+            key = re.sub(r"\s+", " ", q.strip().lower())
+            if key not in seen_q:
+                seen_q.add(key)
+                deduped.append(q.strip())
+                if len(deduped) >= MAX_MULTI_QUERIES:
+                    break
+        if not deduped:
+            raise WebSearchUnavailableError("Empty search query.")
+        if len(deduped) == 1:
+            if time_range is None and topic is None and fetch_client is None and dns_resolver is None:
+                return await self.search(client, deduped[0])
+            return await self.search(
+                client,
+                deduped[0],
+                time_range=time_range,
+                topic=topic,
+                fetch_client=fetch_client,
+                dns_resolver=dns_resolver,
+            )
+
+        outcomes = await asyncio.gather(
+            *(
+                self.search(
+                    client,
+                    q,
+                    time_range=time_range,
+                    topic=topic,
+                    fetch_client=fetch_client,
+                    dns_resolver=dns_resolver,
+                )
+                for q in deduped
+            ),
+            return_exceptions=True,
+        )
+        ok_resps = [o for o in outcomes if isinstance(o, SearchResponse) and o.results]
+        if not ok_resps:
+            for o in outcomes:
+                if isinstance(o, WebSearchQuotaError):
+                    raise o
+            raise WebSearchUnavailableError()
+
+        limit = max_results()
+        merged: List[SearchResult] = []
+        seen_urls: Set[str] = set()
+        max_len = max(len(r.results) for r in ok_resps)
+        for pos in range(max_len):
+            for resp in ok_resps:
+                if len(merged) >= limit:
+                    break
+                if pos >= len(resp.results):
+                    continue
+                item = resp.results[pos]
+                canon = canonicalize_result_url(item.url)
+                dkey = canon[2] if canon else item.url.rstrip("/").lower()
+                if dkey in seen_urls:
+                    continue
+                seen_urls.add(dkey)
+                merged.append(
+                    SearchResult(
+                        index=len(merged) + 1,
+                        title=item.title,
+                        url=item.url,
+                        domain=item.domain,
+                        snippet=item.snippet,
+                        published_at=item.published_at,
+                    )
+                )
+            if len(merged) >= limit:
+                break
+
+        first = ok_resps[0]
+        return SearchResponse(
+            results=tuple(merged),
+            provider_id=first.provider_id,
+            provider_label=first.provider_label,
+            cached=all(r.cached for r in ok_resps),
+            billed_units=sum(r.billed_units for r in ok_resps),
+        )
 
 
 WEB_SEARCH = WebSearchEngine()
