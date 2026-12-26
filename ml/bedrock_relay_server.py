@@ -2408,6 +2408,8 @@ async def _free_reply(
                 used_search=False,
             )
 
+        est_hop_cost = web_search.max_configured_search_cost_units()
+        reply.begin_search_flight(est_hop_cost)
         try:
             if runtime.mock_mode:
                 await on_progress({"stage": "searching", "queries": list(clean_queries), "hop": hop})
@@ -2421,7 +2423,15 @@ async def _free_reply(
                     hop=hop,
                     on_progress=on_progress,
                 )
+        except asyncio.CancelledError:
+            # Client disconnected mid-flight after dispatching search: keep the claimed search slot
+            # and commit worst-case configured cost so disconnect can never evade search caps.
+            reply.finish_search_flight(
+                est_hop_cost, actual_billed_units=est_hop_cost, succeeded=True
+            )
+            raise
         except Exception:
+            reply.finish_search_flight(est_hop_cost, actual_billed_units=0, succeeded=False)
             free_tier.FREE_QUOTA.release_search(caller)
             return free_tier.SearchToolResult(
                 tool_result_text=(
@@ -2433,6 +2443,7 @@ async def _free_reply(
             )
 
         if not search_resp.results:
+            reply.finish_search_flight(est_hop_cost, actual_billed_units=0, succeeded=False)
             free_tier.FREE_QUOTA.release_search(caller)
             return free_tier.SearchToolResult(
                 tool_result_text=(
@@ -2458,9 +2469,7 @@ async def _free_reply(
 
         # Bind completed billable search onto `reply` immediately so neither `/stop` nor disconnect
         # on hop 1 OR hop 2 can drop its cost or search count from `$1/day` / personal caps.
-        reply.web_search_used = True
-        reply.searches_completed += 1
-        reply.search_billed_units += billed_now
+        reply.finish_search_flight(est_hop_cost, actual_billed_units=billed_now, succeeded=True)
         reply.search_provider = search_resp.provider_label
         reply.sources = list(public_sources)
 
@@ -2583,6 +2592,7 @@ async def _free_reply(
             finally:
                 FREE_REPLIES.pop(stream_id, None)
                 reply.cancel_event.set()
+                await reply.cancel_in_flight_search()
                 reply.settle()
 
     region_label = runtime.region if spec.is_bedrock else "direct"

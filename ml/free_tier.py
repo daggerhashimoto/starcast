@@ -10,6 +10,7 @@ spending cap again. Amounts are in USDC units (1e-7 USD), at the provider's pric
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import os
 import re
@@ -590,6 +591,9 @@ class FreeReply:
         self.sources: List[Dict[str, Any]] = list(sources) if sources else []
         self.search_provider = search_provider or ""
         self.search_billed_units = max(0, int(search_billed_units))
+        self._in_flight_searches = 0
+        self._in_flight_search_units = 0
+        self._active_search_task: Optional[asyncio.Task[Any]] = None
         self.cancel_event = threading.Event()
         self.stopped = False
         self.sent = False  # the provider has the request, so it can bill for it
@@ -620,9 +624,38 @@ class FreeReply:
         if self._pass_index == 1:
             self.sent = True
 
+    def begin_search_flight(self, est_units: int) -> None:
+        """Reserve an in-flight search cost on the reply before dispatching the network call."""
+        self._in_flight_searches += 1
+        self._in_flight_search_units += max(0, int(est_units))
+
+    def finish_search_flight(
+        self,
+        est_units: int,
+        *,
+        actual_billed_units: int = 0,
+        succeeded: bool = False,
+    ) -> None:
+        """Replace an in-flight search estimate with its settled outcome (or release on clean error)."""
+        self._in_flight_searches = max(0, self._in_flight_searches - 1)
+        self._in_flight_search_units = max(0, self._in_flight_search_units - max(0, int(est_units)))
+        if succeeded:
+            self.web_search_used = True
+            self.searches_completed += 1
+            self.search_billed_units += max(0, int(actual_billed_units))
+
     def stop(self) -> None:
         self.stopped = True
         self.cancel_event.set()
+
+    async def cancel_in_flight_search(self) -> None:
+        """Cancel and await any active search task on client disconnect before settling quotas."""
+        task = self._active_search_task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._active_search_task = None
 
     def _apply_usage_event(self, event: UpstreamStreamEvent) -> None:
         for name in (
@@ -720,13 +753,15 @@ class FreeReply:
             combined["cache_write_input_tokens"],
         )
         free_of_llm_cost = nothing and not self._prior_usages and not combined["metadata_usage_received"]
-        total_units = (0 if free_of_llm_cost else llm_units) + self.search_billed_units
-        # Once any web search succeeded, never refund its billed cost or daily search count.
+        total_search_units = self.search_billed_units + self._in_flight_search_units
+        total_units = (0 if free_of_llm_cost else llm_units) + total_search_units
+        any_search = self.web_search_used or self.searches_completed > 0 or self._in_flight_searches > 0
+        # Once any web search was dispatched/completed, never refund its billed cost or daily search count.
         FREE_QUOTA.settle(
             self.hold,
             total_units,
             give_back=nothing,
-            give_back_search=False if (self.web_search_used or self.searches_completed > 0) else nothing,
+            give_back_search=False if any_search else nothing,
         )
 
     def _read(self, event: UpstreamStreamEvent) -> Iterator[Piece]:
@@ -1026,16 +1061,33 @@ class FreeReply:
                         try:
                             return await run_search(_req, _hop, _on_progress)
                         finally:
-                            await progress_queue.put(None)
+                            while progress_queue.full():
+                                try:
+                                    progress_queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
+                            with contextlib.suppress(asyncio.QueueFull):
+                                progress_queue.put_nowait(None)
 
                     search_task = asyncio.create_task(_run_hop_search())
-                    while True:
-                        ev = await progress_queue.get()
-                        if ev is None:
-                            break
-                        if not self.stopped:
-                            yield format_sse("status", {"stream_id": self.stream_id, **ev})
-                    outcome = await search_task
+                    self._active_search_task = search_task
+                    try:
+                        while True:
+                            ev = await progress_queue.get()
+                            if ev is None:
+                                break
+                            if not self.stopped:
+                                yield format_sse("status", {"stream_id": self.stream_id, **ev})
+                        outcome = await search_task
+                    finally:
+                        try:
+                            if not search_task.done():
+                                search_task.cancel()
+                                with contextlib.suppress(asyncio.CancelledError, Exception):
+                                    await search_task
+                        finally:
+                            if self._active_search_task is search_task:
+                                self._active_search_task = None
 
                     # Record billable search outcome BEFORE checking `self.stopped` so a mid-search
                     # `/stop` on hop 1 or hop 2 can never drop a completed search's cost from caps.

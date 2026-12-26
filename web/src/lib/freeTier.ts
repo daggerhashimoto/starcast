@@ -55,10 +55,10 @@ export interface ParsedWebSearchInfo {
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 const PRIVATE_IPV4_RE =
-  /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+  /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|192\.0\.[02]\.|198\.(?:1[89]|51\.100)\.|203\.0\.113\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|172\.(?:1[6-9]|2\d|3[01])\.|(?:22[4-9]|23\d|24\d|25[0-5])\.)/;
 const OBFUSCATED_IP_RE = /^(?:(?:0x[0-9a-f]+|\d+)\.)*(?:0x[0-9a-f]+|\d+)$/i;
 
-/** Validates an external HTTP(S) URL for display as a clickable link (no credentials, loopback, or private hosts). */
+/** Validates an external HTTP(S) URL for display as a clickable link (no credentials, raw IPv6, loopback, or private hosts). */
 export function parseSafeHttpUrl(raw: unknown): URL | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -74,17 +74,24 @@ export function parseSafeHttpUrl(raw: unknown): URL | null {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
   if (parsed.username || parsed.password) return null;
   const host = parsed.hostname.toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal"))
+  if (
+    !host ||
+    host.startsWith(".") ||
+    host.endsWith(".") ||
+    host.includes("..") ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa") ||
+    host.endsWith(".lan")
+  )
     return null;
-  if (host.startsWith("[") || host.includes(":")) {
-    const bare = host.replace(/^\[|\]$/g, "");
-    if (bare === "::1" || bare === "::" || bare.startsWith("fe80:") || bare.startsWith("fc") || bare.startsWith("fd") || bare.includes("127."))
-      return null;
-  } else {
-    if (PRIVATE_IPV4_RE.test(host)) return null;
-    if (!host.includes(".")) return null;
-    if (OBFUSCATED_IP_RE.test(host) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
-  }
+  // Reject ALL raw IPv6 literals (prevents IPv4-mapped `[::ffff:7f00:1]`, `fe80::/10`, ULA, NAT64, 6to4, Teredo, multicast).
+  if (host.startsWith("[") || host.includes(":")) return null;
+  if (PRIVATE_IPV4_RE.test(host)) return null;
+  if (!host.includes(".")) return null;
+  if (OBFUSCATED_IP_RE.test(host) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
   return parsed;
 }
 

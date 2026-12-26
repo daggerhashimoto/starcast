@@ -2477,6 +2477,158 @@ def test_stop_mid_hop2_counts_pass1_pass2_and_both_searches() -> None:
     asyncio.run(run())
 
 
+def test_client_disconnect_mid_search_cancels_task_and_charges_search_cost() -> None:
+    """Regression: disconnecting (`aclose`) mid-search must cancel `search_task` and keep search cost billed."""
+    async def run() -> None:
+        settings = {
+            "FEATHERLESS_API_KEY": KEY,
+            "STARCAST_FREE_TIER_ENABLED": "1",
+            "STARCAST_FREE_RPM_PER_IP": "1000",
+            "MPP_MOCK_MODE": "0",
+            "MPP_VERIFY_ONCHAIN": "0",
+            "STARCAST_WEB_SEARCH_PROVIDERS": "tavily",
+            "STARCAST_TAVILY_API_KEY": TAVILY_KEY,
+            "STARCAST_WEB_SEARCH_COST_USD": "0.005",  # 50,000 units
+            "STARCAST_FREE_DAILY_USD_CAP": "1.00",
+            "STARCAST_FREE_GUEST_DAILY_USD_CAP": "0.03",
+            "STARCAST_WEB_SEARCH_CACHE_TTL_SEC": "0",
+        }
+        with patch.dict(os.environ, settings, clear=True):
+            brs.runtime.startup()
+            free_tier.FREE_QUOTA.reset()
+            web_search.WEB_SEARCH.reset()
+            search_started = asyncio.Event()
+            state = {"cancelled": False, "finished": False}
+
+            async def slow_search(
+                _client: Any,
+                queries: Sequence[str],
+                *,
+                hop: int = 1,
+                on_progress: Optional[web_search.ProgressCallback] = None,
+                **_kw: Any,
+            ) -> web_search.SearchResponse:
+                if on_progress:
+                    await on_progress({"stage": "searching", "queries": list(queries), "hop": hop})
+                search_started.set()
+                try:
+                    await asyncio.sleep(30)
+                    state["finished"] = True
+                except asyncio.CancelledError:
+                    state["cancelled"] = True
+                    raise
+                return web_search.SearchResponse(
+                    results=(),
+                    provider_id="tavily",
+                    provider_label="Tavily",
+                    cached=False,
+                    billed_units=50_000,
+                )
+
+            def handler(_request: httpx.Request) -> httpx.Response:
+                return sse(
+                    delta(content="call:web_search{query:latest soroban}"),
+                    delta("stop"),
+                    usage(200, 20),
+                )
+
+            brs.runtime.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            try:
+                body = json.dumps({"model": GEMMA, "prompt": "Latest Soroban?", "free_tier": True}).encode()
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/mpp/stream",
+                    "raw_path": b"/api/mpp/stream",
+                    "query_string": b"",
+                    "root_path": "",
+                    "headers": [(b"content-type", b"application/json")],
+                    "client": ("testclient", 1),
+                    "server": ("relay", 80),
+                }
+                asked = False
+
+                async def receive() -> Dict[str, Any]:
+                    nonlocal asked
+                    if not asked:
+                        asked = True
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    await search_started.wait()
+                    await asyncio.sleep(0.02)
+                    return {"type": "http.disconnect"}
+
+                async def send(_message: Dict[str, Any]) -> None:
+                    return None
+
+                with patch.object(web_search.WEB_SEARCH, "search_stream", side_effect=slow_search):
+                    await asyncio.wait_for(brs.app(scope, receive, send), 5)
+
+                assert state["cancelled"] is True, "Mid-search client disconnect MUST cancel search_task!"
+                assert state["finished"] is False
+                expected_p1 = free_tier.cost_units(spec(GEMMA), 200, 20)
+                assert free_tier.FREE_QUOTA.total_units() == expected_p1 + 50_000, (
+                    free_tier.FREE_QUOTA.total_units(),
+                    expected_p1 + 50_000,
+                )
+                assert free_tier.FREE_QUOTA.searches_used(ME) == 1
+                assert not brs.FREE_REPLIES and not free_tier.FREE_QUOTA._running
+
+                # Also verify direct `gen.aclose()` on `FreeReply.frames()` cancels `search_task` immediately.
+                direct_state = {"cancelled": False, "finished": False}
+                direct_started = asyncio.Event()
+
+                async def direct_events():
+                    yield relay_upstreams.UpstreamStreamEvent(
+                        kind="tool_start",
+                        block_key=0,
+                        tool_id="call_direct_1",
+                        tool_name=web_search.WEB_SEARCH_TOOL_NAME,
+                        arguments_delta='{"query": "latest soroban"}',
+                    )
+                    yield relay_upstreams.UpstreamStreamEvent(kind="stop", finish_reason="tool_calls")
+                    yield relay_upstreams.UpstreamStreamEvent(kind="usage", input_tokens=100, output_tokens=10)
+
+                async def direct_search(_req: Any, _hop: int, on_prog: Any) -> free_tier.SearchToolResult:
+                    await on_prog({"stage": "searching", "queries": ["latest soroban"], "hop": 1})
+                    direct_started.set()
+                    try:
+                        await asyncio.sleep(30)
+                        direct_state["finished"] = True
+                    except asyncio.CancelledError:
+                        direct_state["cancelled"] = True
+                        raise
+                    return free_tier.SearchToolResult(tool_result_text="", safe_query="latest soroban", used_search=False)
+
+                free_tier.FREE_QUOTA.reset()
+                h_direct, _ = free_tier.FREE_QUOTA.reserve(ME, spec(GEMMA), 10_000)
+                assert h_direct is not None
+                direct_reply = free_tier.FreeReply("sid-aclose", spec(GEMMA), h_direct, 100, 256, auto_web_search=True, max_search_hops=2)
+                gen = direct_reply.frames(
+                    direct_events(),
+                    {"model_id": GEMMA},
+                    "0" * 64,
+                    lambda *_a: "0" * 64,
+                    run_search=direct_search,
+                    start_next_pass=lambda *_a: (100, direct_events(), False),
+                )
+                first_frame = await gen.__anext__()
+                assert first_frame.startswith("event: meta")
+                second_frame = await gen.__anext__()
+                assert second_frame.startswith("event: status")
+                await direct_started.wait()
+                await gen.aclose()
+                assert direct_state["cancelled"] is True
+                assert direct_state["finished"] is False
+            finally:
+                await brs.runtime.aclose()
+                brs.runtime.shutdown()
+
+    asyncio.run(run())
+
+
 def main() -> None:
     tests = [fn for name, fn in globals().items() if name.startswith("test_") and callable(fn)]
     failed = 0

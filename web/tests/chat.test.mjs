@@ -4284,6 +4284,36 @@ test("Perplexity-style inline clickable [1] citation pills, XSS/code/math guards
       url: "data:text/html,<h1>pwn</h1>",
       domain: "data",
     },
+    {
+      index: 8,
+      title: "IPv4-mapped IPv6 loopback",
+      url: "http://[::ffff:127.0.0.1]/admin",
+      domain: "::ffff:7f00:1",
+    },
+    {
+      index: 9,
+      title: "IPv4-mapped IPv6 metadata",
+      url: "http://[::ffff:169.254.169.254]/latest/meta-data",
+      domain: "::ffff:a9fe:a9fe",
+    },
+    {
+      index: 10,
+      title: "IPv6 fe80::/10 link-local",
+      url: "http://[fe90::1]/secret",
+      domain: "fe90::1",
+    },
+    {
+      index: 11,
+      title: "IPv6 NAT64 loopback",
+      url: "http://[64:ff9b::127.0.0.1]/",
+      domain: "64:ff9b::7f00:1",
+    },
+    {
+      index: 12,
+      title: "IPv6 6to4 loopback",
+      url: "http://[2002:7f00:1::1]/",
+      domain: "2002:7f00:1::1",
+    },
   ];
   const hop2Sources = [
     ...hop1Sources,
@@ -4311,7 +4341,7 @@ test("Perplexity-style inline clickable [1] citation pills, XSS/code/math guards
   server.state.reply = [
     "Stellar CLI 30.1.0 is live [1], pairing with soroban-sdk 30.0.0 [2] and Rust 1.85 [3, 4] plus adjacent pills [1][3].",
     "",
-    "Unknown index [99] and unsafe indices [5], [6], [7] stay plain text. Prices $5 and $10-$20 stay plain text.",
+    "Unknown index [99] and unsafe indices [5], [6], [7], [8], [9], [10], [11], [12] stay plain text. Prices $5 and $10-$20 stay plain text.",
     "",
     "Math $a[1] + b[2] = c$ stays math, inline code `arr[1]` stays code, and [existing link [1]](https://example.org/manual) stays a single link.",
     "",
@@ -4351,8 +4381,23 @@ test("Perplexity-style inline clickable [1] citation pills, XSS/code/math guards
   assert.ok(title1.includes("Stellar CLI 30.1.0") && title1.includes("github.com"));
   assert.equal(await cite1.getAttribute("onclick"), null);
 
-  // Unknown [99] and unsafe [5], [6], [7] stay plain text; zero unsafe hrefs anywhere in prose!
-  await prose.getByText(/Unknown index \[99\] and unsafe indices \[5\], \[6\], \[7\] stay plain text\./).waitFor();
+  // Unknown [99] and unsafe [5]..[12] (incl. IPv4-mapped/fe90/NAT64/6to4 IPv6 SSRF) stay plain text!
+  await prose
+    .getByText(/Unknown index \[99\] and unsafe indices \[5\], \[6\], \[7\], \[8\], \[9\], \[10\], \[11\], \[12\] stay plain text\./)
+    .waitFor();
+  const { parseSafeHttpUrl } = await server.loadModule("/src/lib/freeTier.ts");
+  for (const blocked of [
+    "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:169.254.169.254]/",
+    "http://[::ffff:10.0.0.1]/",
+    "http://[fe90::1]/",
+    "http://[64:ff9b::127.0.0.1]/",
+    "http://[2002:7f00:1::1]/",
+    "http://224.0.0.1/",
+  ]) {
+    assert.equal(parseSafeHttpUrl(blocked), null, `Expected parseSafeHttpUrl to reject ${blocked}`);
+  }
+  assert.ok(parseSafeHttpUrl("https://developers.stellar.org/docs"));
   const allHrefs = await prose.locator("a").evaluateAll((els) => els.map((a) => a.getAttribute("href") || ""));
   assert.ok(allHrefs.every((h) => /^https:\/\//.test(h)), `Unsafe href leaked: ${allHrefs.join(", ")}`);
   assert.equal(await prose.locator("script").count(), 0);
