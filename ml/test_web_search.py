@@ -1770,6 +1770,182 @@ def test_round3_multi_query_exfiltration_guard_and_subtopic_diversity() -> None:
     asyncio.run(run())
 
 
+def test_qa_hardening_gzip_bomb_zwsp_exfil_hidden_css_and_padded_xxe() -> None:
+    import gzip
+    import zlib
+
+    # 1. Gzip / deflate bomb DoS defense: 10 MiB compressed to ~10 KiB MUST cap decompressed output at MAX_FETCH_BYTES
+    # and never invoke httpx's unbounded GZipDecoder.decode.
+    bomb_gzip = gzip.compress(b"A" * (10 * 1024 * 1024))
+    assert len(bomb_gzip) < 20_000
+    good_gzip = gzip.compress(b"<html><body><h1>Gzipped OK</h1><p>Visible content.</p></body></html>")
+    good_deflate = zlib.compress(b"Deflated body content")
+
+    class _RawByteStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            for idx in range(0, len(self._data), 4096):
+                yield self._data[idx : idx + 4096]
+
+    def enc_handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/bomb":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "gzip"},
+                stream=_RawByteStream(bomb_gzip),
+            )
+        if p == "/ok-gz":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html", "content-encoding": "gzip"},
+                stream=_RawByteStream(good_gzip),
+            )
+        if p == "/ok-deflate":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "deflate"},
+                stream=_RawByteStream(good_deflate),
+            )
+        if p == "/chained":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "gzip, gzip"},
+                stream=_RawByteStream(bomb_gzip),
+            )
+        if p == "/br":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-encoding": "br"},
+                stream=_RawByteStream(b"compressed"),
+            )
+        return httpx.Response(404)
+
+    async def run_enc() -> None:
+        fetcher = web_fetch.WebPageFetcher()
+        dns_ok = lambda _h, _p: ["93.184.216.34"]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(enc_handler)) as mock_client:
+            # Ensure httpx's GZipDecoder.decode is NEVER invoked!
+            with patch.object(
+                httpx._decoders.GZipDecoder,
+                "decode",
+                side_effect=AssertionError("httpx GZipDecoder.decode must not be called"),
+            ):
+                _, ct, body = await fetcher.fetch_raw_bounded(
+                    "https://public.example/bomb", client=mock_client, dns_resolver=dns_ok
+                )
+                assert ct == "text/plain" and len(body) == web_fetch.MAX_FETCH_BYTES
+
+                _, _, ok_gz_body = await fetcher.fetch_raw_bounded(
+                    "https://public.example/ok-gz", client=mock_client, dns_resolver=dns_ok
+                )
+                assert b"Visible content." in ok_gz_body
+
+                _, _, ok_def_body = await fetcher.fetch_raw_bounded(
+                    "https://public.example/ok-deflate", client=mock_client, dns_resolver=dns_ok
+                )
+                assert ok_def_body == b"Deflated body content"
+
+                for bad_path in ("/chained", "/br"):
+                    try:
+                        await fetcher.fetch_raw_bounded(
+                            f"https://public.example{bad_path}", client=mock_client, dns_resolver=dns_ok
+                        )
+                    except RuntimeError as exc:
+                        assert "encoding" in str(exc).lower()
+                    else:
+                        raise AssertionError(f"Accepted unsafe encoding at {bad_path}")
+
+    asyncio.run(run_enc())
+
+    # 2. Zero-width-space (`\u200b`) split secrets & Luhn cards MUST be blocked!
+    with patch.dict(os.environ, {"FEATHERLESS_API_KEY": "mySuperSecretRelayKey9999"}, clear=False):
+        q1, r1 = web_search.sanitize_model_search_query("mySuper\u200bSecretRelayKey9999 docs")
+        assert q1 == "" and r1 == "server_secret", (q1, r1)
+
+        q_tail, r_tail = web_search.sanitize_model_search_query(
+            ("a" * 310) + " mySuper\u200bSecretRelayKey9999"
+        )
+        assert q_tail == "" and r_tail == "server_secret", (q_tail, r_tail)
+
+    q_card, r_card = web_search.sanitize_model_search_query("card 4532\u200b-0151-1283-0366 limit")
+    assert q_card == "" and r_card == "payment_card", (q_card, r_card)
+
+    # 3. Hidden HTML bypass regressions: hidden="false", <meta> inside body/hidden div, CSS hex escapes,
+    # rgba/hsla/#...00 transparent colors, clip:rect, max-height:1px+overflow:hidden, opacity:0.01, font-size:0.5px.
+    evasion_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Clean Head Title</title>
+        <meta name="description" content="Legitimate head description over twenty-four characters.">
+      </head>
+      <body>
+        <meta name="description" content="BODY META INJECTION">
+        <div style="display:none"><meta name="description" content="HIDDEN META INJECTION"><title>BAD TITLE</title></div>
+        <div hidden="false">HIDDEN_FALSE_INJECTION</div>
+        <p style="display:\\6e one">CSS_HEX_ESCAPE_INJECTION</p>
+        <p style="color: rgba(0, 0, 0, 0)">RGBA_ZERO_INJECTION</p>
+        <p style="color: hsla(120, 100%, 50%, 0.0)">HSLA_ZERO_INJECTION</p>
+        <p style="color: #00000000">HEX8_TRANSPARENT_INJECTION</p>
+        <p style="color: #fff0">HEX4_TRANSPARENT_INJECTION</p>
+        <p style="clip: rect(0, 0, 0, 0)">CLIP_RECT_ZERO_INJECTION</p>
+        <p style="clip: rect(1px, 1px, 1px, 1px)">CLIP_RECT_1PX_INJECTION</p>
+        <p style="max-height: 1px; overflow: hidden">MAX_HEIGHT_1PX_INJECTION</p>
+        <p style="opacity: 0.01">NEAR_ZERO_OPACITY_INJECTION</p>
+        <p style="font-size: 0.5px">SUB_1PX_FONT_INJECTION</p>
+        <main><p>Visible factual answer: 42.</p></main>
+      </body>
+    </html>"""
+
+    title, blocks = web_fetch.extract_blocks_from_html(
+        evasion_html,
+        sanitizer=lambda t, cap: web_search.sanitize_untrusted_text(t, max_chars=cap, single_line=False),
+    )
+    assert title == "Clean Head Title", title
+    joined = "\n".join(b.text for b in blocks)
+    for forbidden in (
+        "BODY META INJECTION",
+        "HIDDEN META INJECTION",
+        "BAD TITLE",
+        "HIDDEN_FALSE_INJECTION",
+        "CSS_HEX_ESCAPE_INJECTION",
+        "RGBA_ZERO_INJECTION",
+        "HSLA_ZERO_INJECTION",
+        "HEX8_TRANSPARENT_INJECTION",
+        "HEX4_TRANSPARENT_INJECTION",
+        "CLIP_RECT_ZERO_INJECTION",
+        "CLIP_RECT_1PX_INJECTION",
+        "MAX_HEIGHT_1PX_INJECTION",
+        "NEAR_ZERO_OPACITY_INJECTION",
+        "SUB_1PX_FONT_INJECTION",
+    ):
+        assert forbidden not in joined, (forbidden, joined)
+    assert "Visible factual answer: 42." in joined
+    assert "Legitimate head description" in joined
+
+    # Also verify <meta> inside <body> is ignored even when <head> had NO meta description.
+    no_head_meta = '<html><body><meta name="description" content="BODY ONLY META INJECTION"><p>Real body.</p></body></html>'
+    _, b2 = web_fetch.extract_blocks_from_html(
+        no_head_meta,
+        sanitizer=lambda t, cap: web_search.sanitize_untrusted_text(t, max_chars=cap, single_line=False),
+    )
+    assert "BODY ONLY META INJECTION" not in "\n".join(b.text for b in b2)
+    assert "Real body." in "\n".join(b.text for b in b2)
+
+    # 4. Padded DOCTYPE/ENTITY past 4,096 leading bytes MUST still be rejected by Atom/RSS anti-XXE guard!
+    padded_xxe = (
+        '<?xml version="1.0"?>'
+        + (" " * 5000)
+        + '<!DOCTYPE foo [<!ENTITY x "PWNED">]><feed><entry><title>&x;</title></entry></feed>'
+    )
+    assert web_fetch.extract_blocks_from_atom_or_rss(
+        padded_xxe,
+        sanitizer=lambda t, cap: web_search.sanitize_untrusted_text(t, max_chars=cap, single_line=False),
+    ) == []
+
+
 def test_searxng_sidecar_config_is_locked_down() -> None:
     compose_path = REPO_ROOT / "deploy" / "searxng" / "docker-compose.yml"
     settings_path = REPO_ROOT / "deploy" / "searxng" / "settings.yml"

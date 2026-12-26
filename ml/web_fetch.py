@@ -37,6 +37,7 @@ import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -130,21 +131,30 @@ _GITHUB_REPO_RE = re.compile(
     r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/(releases(?:/(?:latest|tag/[^/?#]+))?)?)?/?$"
 )
 
-# CSS / hidden-element detection (strips CSS comments first).
+# CSS / hidden-element detection (strips CSS comments and decodes CSS escapes first).
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_HEX_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?")
+_CSS_SIMPLE_ESCAPE_RE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
 _HIDDEN_STYLE_RE = re.compile(
     r"(?i)(?:"
     r"(?:^|;)\s*display\s*:\s*none\b|"
     r"(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\b|"
-    r"(?:^|;)\s*opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?\s*(?:;|$)|"
-    r"(?:^|;)\s*font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?:\s*!important)?\s*(?:;|$)|"
-    r"(?:^|;)\s*color\s*:\s*transparent\b|"
-    r"(?:^|;)\s*clip-path\s*:\s*inset\(\s*100%|"
-    r"(?:^|;)\s*transform\s*:\s*scale\(\s*0\b|"
+    r"(?:^|;)\s*opacity\s*:\s*0(?:\.0\d*)?(?:\s*!important)?\s*(?:;|$)|"
+    r"(?:^|;)\s*font-size\s*:\s*0(?:\.\d+)?(?:px|pt|em|rem|%)?(?:\s*!important)?\s*(?:;|$)|"
+    r"(?:^|;)\s*color\s*:\s*(?:"
+    r"transparent\b|"
+    r"(?:rgba|hsla)\(\s*[^,)]+,\s*[^,)]+,\s*[^,)]+,\s*0(?:\.0\d*)?\s*\)|"
+    r"(?:rgb|hsl)\([^)]*/\s*0(?:\.0\d*)?%?\s*\)|"
+    r"#[0-9a-f]{6}0[0-9a-f]\b|"
+    r"#[0-9a-f]{3}0\b"
+    r")|"
+    r"(?:^|;)\s*clip-path\s*:\s*inset\(\s*(?:50|100)%|"
+    r"(?:^|;)\s*clip\s*:\s*rect\(\s*(?:0(?:px)?|1px)\s*,?\s*(?:0(?:px)?|1px)\s*,?\s*(?:0(?:px)?|1px)\s*,?\s*(?:0(?:px)?|1px)\s*\)|"
+    r"(?:^|;)\s*transform\s*:\s*scale(?:[xy]|3d)?\(\s*0\b|"
     r"(?:^|;)\s*text-indent\s*:\s*-\d{3,}|"
     r"(?:^|;)\s*(?:left|top)\s*:\s*-\d{3,}|"
-    r"(?:^|;)\s*(?:width|height)\s*:\s*0(?:px)?\s*;[^}]*overflow\s*:\s*hidden|"
-    r"(?:^|;)\s*overflow\s*:\s*hidden\s*;[^}]*(?:width|height)\s*:\s*0(?:px)?\b"
+    r"(?:^|;)\s*(?:max-)?(?:width|height)\s*:\s*(?:0(?:\.0+)?(?:px|em|rem|%)?|1px)\b[^}]*overflow\s*:\s*hidden|"
+    r"(?:^|;)\s*overflow\s*:\s*hidden[^}]*(?:max-)?(?:width|height)\s*:\s*(?:0(?:\.0+)?(?:px|em|rem|%)?|1px)\b"
     r")"
 )
 _HIDDEN_CLASSES = frozenset(
@@ -533,19 +543,36 @@ class ExtractedBlock:
     is_table_row: bool = False
 
 
+def _decode_css_escapes(css: str) -> str:
+    def _hex_sub(match: re.Match[str]) -> str:
+        try:
+            cp = int(match.group(1), 16)
+            if 0 < cp <= 0x10FFFF:
+                return chr(cp)
+        except ValueError:
+            pass
+        return ""
+
+    out = _CSS_COMMENT_RE.sub("", css)
+    out = _CSS_HEX_ESCAPE_RE.sub(_hex_sub, out)
+    out = _CSS_SIMPLE_ESCAPE_RE.sub(r"\1", out)
+    return out
+
+
 def _is_hidden_element(attrs: Sequence[Tuple[str, Optional[str]]]) -> bool:
     for raw_name, raw_val in attrs:
         name = (raw_name or "").lower()
         val = (raw_val or "").strip()
         val_low = val.lower()
-        if name == "hidden" and val_low != "false":
+        # HTML5 `hidden` is a boolean attribute: even `hidden="false"` hides the element in browsers.
+        if name == "hidden":
             return True
         if name == "aria-hidden" and val_low == "true":
             return True
         if name == "type" and val_low == "hidden":
             return True
         if name == "style" and val:
-            cleaned_css = _CSS_COMMENT_RE.sub("", val)
+            cleaned_css = _decode_css_escapes(val)
             if _HIDDEN_STYLE_RE.search(cleaned_css):
                 return True
         if name == "class" and val:
@@ -565,6 +592,7 @@ class _CleanHTMLBlockExtractor(HTMLParser):
         self.blocks: List[ExtractedBlock] = []
 
         self._skip_stack: List[str] = []
+        self._in_body: bool = False
         self._in_title: bool = False
         self._current_heading: str = ""
         self._heading_buf: Optional[List[str]] = None
@@ -594,15 +622,25 @@ class _CleanHTMLBlockExtractor(HTMLParser):
         t = tag.lower()
         if self._total_chars >= self._max_extracted_chars:
             return
-        if t == "meta" and not self.meta_description:
-            attr_map = {(k or "").lower(): (v or "").strip() for k, v in attrs}
-            if attr_map.get("name", "").lower() in ("description", "og:description") or attr_map.get("property", "").lower() == "og:description":
-                content = attr_map.get("content", "")
-                if content:
-                    self.meta_description = content[:500]
+        if t == "body":
+            self._in_body = True
+            if self._skip_stack == ["head"]:
+                self._skip_stack.clear()
+            if _is_hidden_element(attrs):
+                self._skip_stack.append("body")
+            return
+        in_unhidden_head = not self._in_body and (not self._skip_stack or self._skip_stack == ["head"])
+        if t == "meta":
+            if in_unhidden_head and not self.meta_description:
+                attr_map = {(k or "").lower(): (v or "").strip() for k, v in attrs}
+                if attr_map.get("name", "").lower() in ("description", "og:description") or attr_map.get("property", "").lower() == "og:description":
+                    content = attr_map.get("content", "")
+                    if content:
+                        self.meta_description = content[:500]
             return
         if t == "title":
-            self._in_title = True
+            if in_unhidden_head:
+                self._in_title = True
             return
 
         if self._skip_stack:
@@ -774,7 +812,8 @@ def extract_blocks_from_atom_or_rss(
     sanitizer: Callable[[str, int], str],
 ) -> List[ExtractedBlock]:
     """Safely parse Atom/RSS XML (e.g. GitHub `/releases.atom`), rejecting DOCTYPE/ENTITY (anti-XXE)."""
-    if not raw_xml or re.search(r"(?i)<!\s*(?:DOCTYPE|ENTITY)\b", raw_xml[:4096]):
+    # Scan the entire bounded payload (up to MAX_FETCH_BYTES) so leading whitespace cannot shift DOCTYPE past a prefix cap.
+    if not raw_xml or re.search(r"(?i)<!\s*(?:DOCTYPE|ENTITY)\b", raw_xml):
         return []
     try:
         root = ET.fromstring(raw_xml)
@@ -1174,6 +1213,7 @@ class WebPageFetcher:
                         "User-Agent": RELAY_USER_AGENT,
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,application/json;q=0.7",
                         "Accept-Language": "en-US,en;q=0.9",
+                        "Accept-Encoding": "gzip, deflate",
                     },
                 ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
@@ -1192,20 +1232,72 @@ class WebPageFetcher:
                     if raw_ct not in ALLOWED_CONTENT_TYPES:
                         raise RuntimeError(f"Disallowed content-type '{raw_ct}'")
 
+                    raw_ce = (resp.headers.get("content-encoding") or "").strip().lower()
+                    encodings = [e.strip() for e in raw_ce.split(",") if e.strip()] if raw_ce else []
+                    if len(encodings) > 1:
+                        raise RuntimeError(f"Chained content-encoding '{raw_ce}' is not allowed")
+                    enc = encodings[0] if encodings else "identity"
+                    if enc not in ("identity", "gzip", "x-gzip", "deflate"):
+                        raise RuntimeError(f"Unsupported content-encoding '{enc}'")
+
+                    # Stream raw wire bytes via `aiter_raw()` and enforce MAX_FETCH_BYTES on BOTH
+                    # wire bytes and decompressed output so gzip/deflate bombs cannot exhaust memory.
+                    if resp.is_stream_consumed:
+                        if enc != "identity":
+                            raise RuntimeError("Pre-consumed compressed response is not supported")
+                        return clean_url, raw_ct, resp.content[:MAX_FETCH_BYTES]
+
                     chunks: List[bytes] = []
-                    total = 0
-                    async for chunk in resp.aiter_bytes(chunk_size=16_384):
-                        if not chunk:
+                    raw_total = 0
+                    out_total = 0
+                    decomp: Optional[Any] = None
+                    deflate_fallback_tried = False
+                    if enc in ("gzip", "x-gzip"):
+                        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    elif enc == "deflate":
+                        decomp = zlib.decompressobj(zlib.MAX_WBITS)
+
+                    async for raw_chunk in resp.aiter_raw(chunk_size=16_384):
+                        if not raw_chunk:
                             continue
-                        remaining = MAX_FETCH_BYTES - total
-                        if remaining <= 0:
+                        raw_rem = MAX_FETCH_BYTES - raw_total
+                        if raw_rem <= 0:
                             break
-                        if len(chunk) > remaining:
-                            chunks.append(chunk[:remaining])
-                            total += remaining
+                        piece_in = raw_chunk[:raw_rem]
+                        raw_total += len(piece_in)
+
+                        out_rem = MAX_FETCH_BYTES - out_total
+                        if out_rem <= 0:
                             break
-                        chunks.append(chunk)
-                        total += len(chunk)
+                        if decomp is None:
+                            piece_out = piece_in[:out_rem]
+                            chunks.append(piece_out)
+                            out_total += len(piece_out)
+                        else:
+                            try:
+                                piece_out = decomp.decompress(piece_in, out_rem)
+                            except zlib.error:
+                                if enc == "deflate" and not deflate_fallback_tried and out_total == 0:
+                                    deflate_fallback_tried = True
+                                    decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                                    piece_out = decomp.decompress(piece_in, out_rem)
+                                else:
+                                    raise RuntimeError("Corrupt compressed HTTP body") from None
+                            if piece_out:
+                                chunks.append(piece_out)
+                                out_total += len(piece_out)
+                            if out_total >= MAX_FETCH_BYTES or decomp.unconsumed_tail:
+                                break
+                        if out_total >= MAX_FETCH_BYTES or raw_total >= MAX_FETCH_BYTES:
+                            break
+
+                    if decomp is not None and out_total < MAX_FETCH_BYTES and not decomp.unconsumed_tail:
+                        try:
+                            tail = decomp.flush(MAX_FETCH_BYTES - out_total)
+                            if tail:
+                                chunks.append(tail[: MAX_FETCH_BYTES - out_total])
+                        except zlib.error:
+                            pass
                     return clean_url, raw_ct, b"".join(chunks)
 
             raise RuntimeError("Redirect limit exceeded.")

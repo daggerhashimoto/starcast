@@ -97,10 +97,6 @@ DEFAULT_EMPTY_CIRCUIT_COOLDOWN_SEC = 30.0
 MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
 
 WEB_SEARCH_TOOL_NAME = "web_search"
-VALID_TIME_RANGES: Tuple[str, ...] = ("day", "week", "month", "year")
-VALID_TOPICS: Tuple[str, ...] = ("general", "news", "tech", "science")
-
-WEB_SEARCH_TOOL_NAME = "web_search"
 MAX_MULTI_QUERIES = 2
 VALID_TIME_RANGES: Tuple[str, ...] = ("day", "week", "month", "year")
 VALID_TOPICS: Tuple[str, ...] = ("general", "news", "tech", "science")
@@ -772,6 +768,22 @@ def _extract_attached_file_bodies(messages: Optional[Sequence[Dict[str, Any]]]) 
     return bodies, " ".join(plain_parts)
 
 
+def _find_query_secret_block_reason(text: str) -> Optional[str]:
+    """Check a query variant against secret/PII patterns, Luhn cards, and server secret env vars."""
+    for reason, pattern in _QUERY_SECRET_PATTERNS:
+        if pattern.search(text):
+            return reason
+    for m in _CARD_CANDIDATE_RE.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if (len(digits) == 16 or (len(digits) == 15 and digits[:2] in ("34", "37"))) and _passes_luhn(digits):
+            return "payment_card"
+    for env_name in _SERVER_SECRET_ENV_VARS:
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val and len(env_val) >= 6 and env_val in text:
+            return "server_secret"
+    return None
+
+
 def sanitize_model_search_query(
     raw_query: Any,
     *,
@@ -785,30 +797,24 @@ def sanitize_model_search_query(
     """
     if not isinstance(raw_query, str):
         return "", "empty_query"
-    # Scan full raw text (and unescaped JSON-like whitespace) before truncation so secrets at the tail are caught.
+    # Scan full raw text, JSON-unescaped text, and invisible-char-stripped text BEFORE truncation
+    # so secrets at the tail or split by zero-width/bidi chars are caught across all detectors.
     raw_unescaped = re.sub(r"\\(?:[nrt\"\\])", " ", raw_query)
-    for text_variant in (raw_query, raw_unescaped):
-        for reason, pattern in _QUERY_SECRET_PATTERNS:
-            if pattern.search(text_variant):
-                return "", reason
-        for m in _CARD_CANDIDATE_RE.finditer(text_variant):
-            digits = re.sub(r"\D", "", m.group(0))
-            if (len(digits) == 16 or (len(digits) == 15 and digits[:2] in ("34", "37"))) and _passes_luhn(digits):
-                return "", "payment_card"
-        for env_name in _SERVER_SECRET_ENV_VARS:
-            env_val = os.environ.get(env_name, "").strip()
-            if env_val and len(env_val) >= 6 and env_val in text_variant:
-                return "", "server_secret"
+    raw_invis_stripped = _CTRL_ALL_RE.sub("", _BIDI_AND_INVISIBLE_RE.sub("", raw_query))
+    for text_variant in (raw_query, raw_unescaped, raw_invis_stripped):
+        reason = _find_query_secret_block_reason(text_variant)
+        if reason is not None:
+            return "", reason
 
     cap = max(64, min(int(max_chars), MAX_SEARCH_QUERY_CHARS))
     clean = sanitize_untrusted_text(raw_query, max_chars=cap, single_line=True)
     if not clean:
         return "", "empty_query"
 
-    # Re-run secret patterns after control-char/bidi stripping (prevents invisible char splitting).
-    for reason, pattern in _QUERY_SECRET_PATTERNS:
-        if pattern.search(clean):
-            return "", reason
+    # Re-run ALL secret/card/server-env detectors after full sanitization (prevents split-char bypasses).
+    post_reason = _find_query_secret_block_reason(clean)
+    if post_reason is not None:
+        return "", post_reason
 
     # Block verbatim excerpts (>= 40 chars) copied from attached files that were not typed by the user.
     attached_bodies, plain_user_text = _extract_attached_file_bodies(messages)
