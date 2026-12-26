@@ -562,6 +562,50 @@ describe("points and selling", () => {
     await page.locator(".seller-setup").waitFor();
   });
 
+  test("Connect & Sell fits its steps beside each other, and stacks them on a phone", async () => {
+    const { large } = twoSellers();
+    const page = await openPage();
+    await page.goto(`${origin}/#connect`);
+    await page.getByTitle(large.signer.stellarAddress, { exact: true }).waitFor();
+    const layout = () => page.evaluate(() => {
+      const scroller = document.querySelector(".page-scroll")!;
+      const edge = document.querySelector(".connect-page")!.getBoundingClientRect().right;
+      const boxes = (part: string) => [...document.querySelectorAll(`${part} .guide > li`)].map(step => step.getBoundingClientRect());
+      const beside = (a: DOMRect, b: DOMRect) => a.right <= b.left && Math.abs(a.top - b.top) < 1;
+      const [buyer, seller] = [boxes(".buyer-setup"), boxes(".seller-setup")];
+      return {
+        beside: [beside(buyer[0]!, buyer[2]!), beside(seller[0]!, seller[1]!)],
+        inOrder: seller.slice(2).every((step, i) => step.top >= seller[i + 1]!.bottom),
+        sticksOut: [...document.querySelectorAll(".connect-page :is(h2, h3, p, dd, button:not(.tool-tabs *), .command, .plate)")]
+          .filter(element => element.getBoundingClientRect().right > edge + 1).map(element => element.textContent),
+        sideways: scroller.scrollWidth > scroller.clientWidth,
+        cutOff: [...document.querySelectorAll(".revenue dd")].filter(value => {
+          const text = document.createRange();
+          text.selectNodeContents(value);
+          return text.getBoundingClientRect().right > value.closest(".revenue")!.getBoundingClientRect().right + 1;
+        }).map(value => value.textContent),
+        labelHeights: new Set([...document.querySelectorAll(".earnings-fields label > span:first-child")].map(label => label.getBoundingClientRect().height)).size,
+        screens: scroller.scrollHeight / scroller.clientHeight,
+      };
+    });
+    const sizes = [[1680, 930], [1280, 800], [1180, 800], [1120, 800], [1100, 800], [1024, 768], [390, 844], [340, 700]] as const;
+    const check = async () => {
+      for (const [width, height] of sizes) {
+        await page.setViewportSize({ width, height });
+        const { screens, ...rest } = await layout();
+        const wide = width >= 1100;
+        assert.deepEqual(rest, { beside: [wide, wide], inOrder: true, sticksOut: [], sideways: false, cutOff: [], labelHeights: 1 }, `${width} x ${height}`);
+        if (width === 1680) assert.ok(screens < 1.5, `${screens} screens`);
+      }
+    };
+    await check();
+    // The largest numbers that the fields take.
+    for (const [label, value] of [["Input price", "1000"], ["Output price", "1000"], ["Daily volume", "100000"]] as const) {
+      await page.getByLabel(label).fill(value);
+    }
+    await check();
+  });
+
   test("the earnings estimator calculates live and writes the command", async () => {
     twoSellers();
     const page = await openPage();

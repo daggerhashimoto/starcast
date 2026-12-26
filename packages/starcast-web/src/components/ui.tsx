@@ -34,7 +34,7 @@ export function CopyButton({ value, label, text = false }: { value: string; labe
       <button type="button" className={`copy-btn ${state === "Copied" ? "positive" : ""}`} onClick={copy}
         aria-label={`Copy ${label}`} title={state === "Copied" ? state : `Copy ${label}`}>
         <Icon name={state === "Copied" ? "check" : "copy"} size={14} />
-        <span aria-live="polite" className={text ? "" : "sr-only"}>{state}</span>
+        <span aria-live="polite" className={text ? "" : "sr-only"} data-state={state}>{state}</span>
       </button>
       {state === "Copy failed" && createPortal(
         <ManualCopy label={label} value={value} onClose={() => setState("Copy")} />, document.body,
