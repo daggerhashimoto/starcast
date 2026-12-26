@@ -3,25 +3,63 @@ const MAX_FOOTNOTES = 200;
 const MAX_REFERENCES = 500;
 const MAX_COLUMNS = 100;
 const MAX_TABLE_CELLS = 20_000;
-const MAX_PARAGRAPH_DELIMITERS = 1_000;
+const MAX_LINES = 4_000;
+const MAX_LINE_DELIMITERS = 200;
+const MAX_PARAGRAPH_DELIMITERS = 2_000;
 const MAX_DELIMITERS = 20_000;
+export const MAX_REFERENCE_CHARS = 100_000;
 
 // Applied to a trimmed row. Each repeated cell must start with a pipe.
 const tableDelimiter = /^(?:\|[ \t]*)?:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*(?:[ \t]*\|)?$/;
 const headingOrRule = /^(?:#{1,6}(?:[ \t]|$)|-{3,}$|_{3,}$|\*{3,}$)/;
+const blankLine = /^[ \t]*$/;
 
-/** Bound work before loading the parser. A renderer crash can't be caught by React. */
+// A line of backticks in any of these HTML blocks is literal. Ordinary block tags end at
+// the next blank line. Keep scanning the prose after ambiguous tags.
+function htmlBlockEnd(row: string): RegExp | undefined {
+  const raw = /^<(pre|script|style|textarea)(?=[ \t>]|$)/i.exec(row);
+  if (raw) return new RegExp("</" + raw[1] + ">", "i");
+  if (row.startsWith("<!--")) return /-->/;
+  if (row.startsWith("<?")) return /\?>/;
+  if (row.startsWith("<![CDATA[")) return /\]\]>/;
+  if (/^<![a-z]/i.test(row)) return />/;
+  if (/^<\/?[a-z][\w-]*(?=[ \t>]|\/>|$)/i.test(row)) return blankLine;
+  return undefined;
+}
+
+// Consume whole runs. Trying a 200-character match at every offset is slow on runs of 199.
+function excessivePunctuation(line: string): boolean {
+  if (line.length < 200) return false;
+  for (const run of line.matchAll(/[?!.,:*_~()'"<>]{4,}/g)) {
+    if (run[0].length >= 200) return true;
+  }
+  if (/https?:\/\/|www\./i.test(line)) {
+    for (const run of line.matchAll(/[\p{P}\p{S}]{4,}/gu)) {
+      if (run[0].length > 200) return true;
+    }
+  }
+  return false;
+}
+
+/** Reject obvious pathological inputs cheaply. Only the worker decides how Markdown actually parses. */
 export function needsPlainText(text: string): boolean {
   if (text.length > 500_000) return true;
 
   // Scan one line at a time. Sticky matches only try the next block prefix.
   const newline = /\r\n?|\n/g;
-  const punctuation = /[|*_~[\]]/g;
+  const delimiters = /[|*_~[\]]/g;
   const marker = /([ \t]*)(>|(?:[-+*]|\d+[.)])(?=[ \t]|$)|\[\^[^\]]+\]:)[ \t]?/y;
   const indents: number[] = [];
   let fence = "";
+  let inList = false;
+  let afterBlank = false;
+  let htmlEnd: RegExp | undefined;
+  let lines = 0;
   let footnotes = 0;
   let references = 0;
+  let maxDefinition = 0;
+  let totalDefinitions = 0;
+  let uses = 0;
   let paragraphDelimiters = 0;
   let totalDelimiters = 0;
   let previousColumns = 0;
@@ -40,9 +78,27 @@ export function needsPlainText(text: string): boolean {
       if (run?.[1]?.startsWith(fence) && /^[ \t]*$/.test(line.slice(run[0].length))) fence = "";
       continue;
     }
-    // A backtick fence cannot have another backtick in its info string.
-    if (run && (run[1]![0] === "~" || !line.includes("`", run[0].length))) fence = run[1]!;
-    if (fence || /^[ \t]*$/.test(line)) {
+    // A fence inside a list or raw HTML block can end with its container, without a closing run.
+    // Only skip the contents of unambiguous top-level fences, even across blank lines.
+    const blank = blankLine.test(line);
+    const indented = /^(?:  | ?\t)/.test(line);
+    if (afterBlank && !blank && !indented) inList = false;
+    afterBlank = blank;
+    const inHtml = htmlEnd !== undefined;
+    if (htmlEnd) {
+      if (htmlEnd.test(line)) htmlEnd = undefined;
+    } else if (run && !(inList && indented)) {
+      // A backtick fence cannot have another backtick in its info string.
+      if (run[1]![0] === "~" || !line.includes("`", run[0].length)) {
+        fence = run[1]!;
+        inList = false;
+      }
+    }
+    if (fence || blank) {
+      if (blank) {
+        while (text[start] === "\n" || text[start] === "\r") start++;
+        newline.lastIndex = start;
+      }
       indents.length = 0;
       paragraphDelimiters = 0;
       previousColumns = 0;
@@ -50,12 +106,8 @@ export function needsPlainText(text: string): boolean {
       continue;
     }
 
-    let pipes = 0;
-    for (let match = punctuation.exec(line); match; match = punctuation.exec(line)) {
-      if (match[0] === "|") {
-        if (++pipes > MAX_COLUMNS) return true;
-      } else if (++paragraphDelimiters > MAX_PARAGRAPH_DELIMITERS || ++totalDelimiters > MAX_DELIMITERS) return true;
-    }
+    // GFM autolinks can repeatedly scan a punctuation suffix, even when followed by another letter.
+    if (++lines > MAX_LINES || excessivePunctuation(line)) return true;
 
     marker.lastIndex = line[0] === "\uFEFF" ? 1 : 0;
     let prefixEnd = 0;
@@ -84,7 +136,35 @@ export function needsPlainText(text: string): boolean {
     }
 
     const row = line.slice(prefixEnd).trim();
-    if (/^\[[^\]]+\]:/.test(row) && ++references > MAX_REFERENCES) return true;
+    if (count > quotes) inList = true;
+    if (!inHtml && row.startsWith("<")) {
+      const end = htmlBlockEnd(row);
+      if (end && !end.test(row)) htmlEnd = end;
+    }
+
+    const definition = /^\[[^\]]+\]:/.exec(row);
+    if (definition) {
+      if (++references > MAX_REFERENCES) return true;
+      const length = row.length - definition[0].length;
+      maxDefinition = Math.max(maxDefinition, length);
+      totalDefinitions += length;
+    }
+    let pipes = 0;
+    let lineDelimiters = 0;
+    if (count || headingOrRule.test(row)) paragraphDelimiters = 0;
+    for (let match = delimiters.exec(line); match; match = delimiters.exec(line)) {
+      const token = match[0];
+      if (token === "|") {
+        if (++pipes > MAX_COLUMNS) return true;
+        continue;
+      }
+      if (++lineDelimiters > MAX_LINE_DELIMITERS || ++totalDelimiters > MAX_DELIMITERS) return true;
+      // Underscores in identifiers and repeated rows/items aren't one long run of emphasis.
+      if (token !== "_" && token !== "~" && ++paragraphDelimiters > MAX_PARAGRAPH_DELIMITERS) return true;
+      if (token === "]" && !definition && line[delimiters.lastIndex] !== "(" && line[delimiters.lastIndex] !== "[") uses++;
+    }
+    if (maxDefinition * uses > MAX_REFERENCE_CHARS || (totalDefinitions > 50_000 && uses > 5)) return true;
+    if (pipes) paragraphDelimiters = 0;
     const columns = pipes ? pipes + 1 - Number(row.startsWith("|")) - Number(row.endsWith("|")) : 0;
     if (previousColumns && tableDelimiter.test(row)) {
       tableColumns = Math.max(previousColumns, columns);
