@@ -2327,7 +2327,15 @@ async def _free_reply(
         yield UpstreamStreamEvent(kind="stop", finish_reason=finish)
         yield UpstreamStreamEvent(kind="usage", input_tokens=p2_prompt_tokens, output_tokens=len(texts))
 
-    async def run_search_tool(raw_query: str) -> free_tier.SearchToolResult:
+    async def run_search_tool(raw_req: Any) -> free_tier.SearchToolResult:
+        if isinstance(raw_req, web_search.SearchRequest):
+            raw_query = raw_req.query
+            req_time_range = raw_req.time_range
+            req_topic = raw_req.topic
+        else:
+            raw_query = str(raw_req or "")
+            req_time_range = None
+            req_topic = None
         clean_query, block_reason = web_search.sanitize_model_search_query(raw_query, messages=messages)
         if block_reason or not clean_query:
             return free_tier.SearchToolResult(
@@ -2354,6 +2362,13 @@ async def _free_reply(
         try:
             if runtime.mock_mode:
                 search_resp = web_search.mock_search_response(clean_query)
+            elif req_time_range is not None or req_topic is not None:
+                search_resp = await web_search.WEB_SEARCH.search(
+                    runtime.ensure_http_client(),
+                    clean_query,
+                    time_range=req_time_range,
+                    topic=req_topic,
+                )
             else:
                 search_resp = await web_search.WEB_SEARCH.search(runtime.ensure_http_client(), clean_query)
         except Exception:

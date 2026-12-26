@@ -1111,6 +1111,190 @@ def test_bedrock_and_anthropic_pass2_translation_and_bedrock_event_normalization
 # ---------------------------------------------------------------------------
 
 
+def test_round1_canonicalization_consensus_reranking_and_diversity() -> None:
+    from datetime import date
+
+    # 1. URL canonicalization strips tracking params while preserving functional query params.
+    c1 = web_search.canonicalize_result_url(
+        "https://www.example.org/docs/guide/?utm_source=bing&utm_medium=cpc&fbclid=abc&tab=api#section1"
+    )
+    c2 = web_search.canonicalize_result_url("http://m.example.org/docs/guide?tab=api")
+    assert c1 is not None and c2 is not None
+    assert c1[0] == "https://example.org/docs/guide/?tab=api#section1" or "utm_source" not in c1[0]
+    assert "utm_source" not in c1[0] and "fbclid" not in c1[0] and "tab=api" in c1[0]
+    assert c1[2] == c2[2]  # Same dedup key across http/https, www/m, trailing slash, fragment!
+
+    # 2. Multi-engine consensus + lexical + authority + freshness + domain diversity reranking.
+    raw_items = [
+        # Single-engine YouTube video with low relevance
+        {
+            "title": "Watch my vlog",
+            "url": "https://www.youtube.com/watch?v=abc123",
+            "snippet": "Random video about coding.",
+            "engines": ["mojeek"],
+            "positions": [1],
+        },
+        # Spammy duplicate domain hogging 3 slots
+        {
+            "title": "React 19 tutorial part 1",
+            "url": "https://blogfarm.example/react-1",
+            "snippet": "React version tutorial from 2021.",
+            "published_at": "2021-05-01",
+            "engines": ["qwant"],
+            "positions": [1],
+        },
+        {
+            "title": "React 19 tutorial part 2",
+            "url": "https://blogfarm.example/react-2",
+            "snippet": "Another post on React version.",
+            "published_at": "2021-06-01",
+            "engines": ["qwant"],
+            "positions": [2],
+        },
+        {
+            "title": "React 19 tutorial part 3",
+            "url": "https://blogfarm.example/react-3",
+            "snippet": "More React version filler.",
+            "published_at": "2021-07-01",
+            "engines": ["qwant"],
+            "positions": [3],
+        },
+        # Foreign-script noise on English query
+        {
+            "title": "Реакт последняя версия руководство для начинающих",
+            "url": "https://ru-mirror.example/react",
+            "snippet": "Полное описание новой версии библиотеки для веб разработки.",
+            "engines": ["bing"],
+            "positions": [2],
+        },
+        # Authoritative official GitHub releases page with tracking params + duplicate HTTP copy
+        {
+            "title": "Releases · facebook/react",
+            "url": "http://github.com/facebook/react/releases/?utm_source=test",
+            "snippet": "React v19.2.0 released.",
+            "engines": ["bing"],
+            "positions": [3],
+        },
+        {
+            "title": "Releases · facebook/react",
+            "url": "https://github.com/facebook/react/releases",
+            "snippet": "React v19.2.0 latest stable release notes and changelog.",
+            "published_at": "2 days ago",
+            "engines": ["brave", "github"],
+            "positions": [1, 1],
+        },
+        # Official docs page
+        {
+            "title": "React Versions - Official Documentation",
+            "url": "https://react.dev/versions",
+            "snippet": "Latest stable React version 19.2.0 release history.",
+            "published_at": "Dec 20, 2026",
+            "engines": ["bing", "brave"],
+            "positions": [2, 2],
+        },
+        # Registry page
+        {
+            "title": "react - npm",
+            "url": "https://www.npmjs.com/package/react",
+            "snippet": "Latest version: 19.2.0 published 4 days ago.",
+            "engines": ["qwant", "brave"],
+            "positions": [3, 4],
+        },
+    ]
+
+    ranked, top_cov = web_search.rank_and_select_results(
+        raw_items,
+        query="React latest stable version 2026",
+        limit=4,
+        today=date(2026, 12, 26),
+    )
+    assert len(ranked) == 4
+    assert top_cov >= 0.6
+    # Top 3 must be the high-consensus authoritative sources (GitHub releases, react.dev, npmjs)
+    top3_domains = {r.domain for r in ranked[:3]}
+    assert top3_domains == {"github.com", "react.dev", "npmjs.com"}, top3_domains
+    # Merged GitHub release kept clean HTTPS URL (no utm_source) and parsed relative date!
+    gh = next(r for r in ranked if r.domain == "github.com")
+    assert gh.url == "https://github.com/facebook/react/releases"
+    assert gh.published_at == "2026-12-24"
+    # Domain diversity prevented blogfarm.example from hogging multiple slots!
+    assert sum(1 for r in ranked if r.domain == "blogfarm.example") <= 1
+    assert all(r.domain != "ru-mirror.example" for r in ranked)
+
+
+def test_round1_multi_arg_parsing_and_searxng_refinement_retry() -> None:
+    # Multi-field Gemma-4 inline tool calls & OpenAI JSON args parse time_range + topic cleanly.
+    r1 = web_search.parse_inline_web_search_request(
+        'call:web_search{query:<|"|>OpenAI announcements<|"|>,time_range:<|"|>week<|"|>,topic:<|"|>news<|"|>}'
+    )
+    assert r1 == web_search.SearchRequest(query="OpenAI announcements", time_range="week", topic="news")
+    r2 = web_search.parse_inline_web_search_request(
+        'call:web_search{topic:tech, query:"FastAPI ASGI middleware", time_range:invalid_val}'
+    )
+    assert r2 == web_search.SearchRequest(query="FastAPI ASGI middleware", time_range=None, topic="tech")
+    r3 = web_search.parse_tool_call_request('{"query": "arXiv Poseidon2", "topic": "science", "time_range": "year"}')
+    assert r3 == web_search.SearchRequest(query="arXiv Poseidon2", time_range="year", topic="science")
+
+    # Query intelligence: "latest React version" must NOT force narrow time_range, while "today" does.
+    p_ver = web_search.analyze_query("latest React stable version")
+    params_ver, tr_inf_ver = web_search.infer_searxng_query_params("latest React stable version", p_ver)
+    assert "time_range" not in params_ver and tr_inf_ver is False
+    assert "it" in params_ver.get("categories", "")
+    assert params_ver.get("language") == "en"
+
+    p_news = web_search.analyze_query("SpaceX launch news today")
+    params_news, tr_inf_news = web_search.infer_searxng_query_params("SpaceX launch news today", p_news)
+    assert params_news.get("time_range") == "week" and tr_inf_news is True
+    assert "news" in params_news.get("categories", "")
+
+    # Automatic query simplification retry when verbose query yields 0 hits on pass 1!
+    seen_params: List[Dict[str, str]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        seen_params.append(dict(request.url.params))
+        if len(seen_params) == 1:
+            return httpx.Response(200, json={"results": [], "unresponsive_engines": []})
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "KaTeX Options Documentation",
+                        "url": "https://katex.org/docs/options.html",
+                        "content": "trust and maxExpand security options for KaTeX rendering.",
+                        "engines": ["bing", "brave"],
+                        "positions": [1, 1],
+                    }
+                ],
+                "infoboxes": [
+                    {
+                        "infobox": "KaTeX",
+                        "content": "Fast math typesetting library for the web.",
+                        "attributes": [{"label": "License", "value": "MIT"}],
+                        "urls": [{"url": "https://en.wikipedia.org/wiki/KaTeX"}],
+                    }
+                ],
+            },
+        )
+
+    async def run() -> None:
+        with patch.dict(os.environ, {"STARCAST_WEB_SEARCH_PROVIDERS": "searxng"}, clear=True):
+            engine = web_search.WebSearchEngine()
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                resp = await engine.search(
+                    client,
+                    "Can you please tell me what are the KaTeX trust and maxExpand security options?",
+                )
+                assert len(seen_params) == 2
+                assert len(seen_params[1]["q"].split()) <= 6
+                assert "katex" in seen_params[1]["q"].lower()
+                assert len(resp.results) == 2
+                assert resp.results[0].domain == "katex.org"
+                assert any(r.domain == "en.wikipedia.org" and "License: MIT" in r.snippet for r in resp.results)
+
+    asyncio.run(run())
+
+
 def test_searxng_sidecar_config_is_locked_down() -> None:
     compose_path = REPO_ROOT / "deploy" / "searxng" / "docker-compose.yml"
     settings_path = REPO_ROOT / "deploy" / "searxng" / "settings.yml"
@@ -1125,9 +1309,14 @@ def test_searxng_sidecar_config_is_locked_down() -> None:
     assert "- json" in settings
     assert "debug: false" in settings
     assert "public_instance: false" in settings
-    assert re.search(r"name:\s*google\s*\n\s*disabled:\s*true", settings)
-    for engine in ("bing", "qwant", "mojeek", "wikipedia", "github", "arxiv"):
-        assert re.search(rf"name:\s*{engine}\s*\n\s*disabled:\s*false", settings), engine
+    assert "keep_only:" in settings
+    assert 'contact_url: "https://' in settings
+    assert "- list" in settings and "- infobox" in settings
+    # Poisoned/blocked engines must NOT appear in the active whitelist.
+    for blocked in ("- bing\n", "- google\n", "- google news\n", "- brave\n", "- qwant\n", "- mojeek\n", "- startpage\n", "- duckduckgo\n"):
+        assert blocked not in settings, blocked
+    for engine in ("google cse", "yahoo", "wikipedia", "bing news", "yahoo news", "github", "crates.io", "npm", "mdn", "stackoverflow", "arxiv"):
+        assert re.search(rf"name:\s*{re.escape(engine)}\s*\n\s*disabled:\s*false", settings), engine
 
 
 def main() -> None:

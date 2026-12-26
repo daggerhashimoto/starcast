@@ -736,7 +736,7 @@ class FreeReply:
         prompt_hash: str,
         trace_root: Callable[[str, int, Dict[str, Any]], str],
         *,
-        run_search: Optional[Callable[[str], Awaitable[SearchToolResult]]] = None,
+        run_search: Optional[Callable[[Any], Awaitable[SearchToolResult]]] = None,
         start_pass2: Optional[
             Callable[[str, str, str, str, int], Tuple[int, AsyncGenerator[UpstreamStreamEvent, None]]]
         ] = None,
@@ -863,22 +863,22 @@ class FreeReply:
 
                 # Decide whether Pass 1 invoked `web_search` (native tool_calls or Gemma-4 inline syntax).
                 search_call_id = ""
-                raw_search_query: Optional[str] = None
+                raw_search_req: Optional[web_search.SearchRequest] = None
                 if not self.stopped:
                     if saw_native_search:
                         search_call_id = native_call_id or f"call_{self.stream_id}_ws"
-                        raw_search_query = web_search.parse_tool_call_query(native_call_args)
+                        raw_search_req = web_search.parse_tool_call_request(native_call_args)
                     elif prefix_state == "matched" and prefix_text:
-                        parsed_inline = web_search.parse_inline_web_search_call(prefix_text)
+                        parsed_inline = web_search.parse_inline_web_search_request(prefix_text)
                         if parsed_inline is not None:
                             self._pass1_raw_bytes += len(prefix_text.encode("utf-8", "replace"))
                             search_call_id = f"call_{self.stream_id}_ws"
-                            raw_search_query = parsed_inline
+                            raw_search_req = parsed_inline
                             prefix_chunks.clear()
                             prefix_text = ""
 
                 # Flush any short held prefix that turned out NOT to be a `web_search` call.
-                if raw_search_query is None and prefix_chunks and not self.stopped:
+                if raw_search_req is None and prefix_chunks and not self.stopped:
                     for chunk in prefix_chunks:
                         if self.pieces >= self.max_tokens:
                             self._finish = "length"
@@ -889,13 +889,13 @@ class FreeReply:
                     prefix_text = ""
 
                 # Run search + streaming Pass 2 (with tools omitted so max 1 search per reply).
-                if raw_search_query is not None and not self.stopped:
+                if raw_search_req is not None and not self.stopped:
                     self._snapshot_pass1_usage()
                     yield format_sse(
                         "status",
                         {"stream_id": self.stream_id, "stage": "searching"},
                     )
-                    outcome = await run_search(raw_search_query)
+                    outcome = await run_search(raw_search_req)
                     # Record billable search outcome BEFORE checking `self.stopped` so a mid-search
                     # `/stop` can never drop a completed search's cost from `$1/day` or personal caps.
                     if outcome.used_search:
