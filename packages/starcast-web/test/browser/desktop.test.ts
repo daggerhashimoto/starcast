@@ -206,6 +206,7 @@ describe("the wallet", () => {
     const page = await openApp();
     await setUp(page);
     await say(page, "Hello");
+    await waitFor(() => h.app.menu?.canSettle === true, "the menu offers it");
     await command(page, { type: "settle" });
     await page.getByText(/^Settled\./).first().waitFor();
     assert.deepEqual(
@@ -400,6 +401,7 @@ describe("the menus and the keyboard", () => {
     assert.equal(nameless, 0);
     const sizes = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight, innerWidth, innerHeight]);
     assert.deepEqual(sizes, [760, 520, 760, 520]);
-    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".item")!).userSelect || "none"), "none");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).webkitUserSelect), "none");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".reply .text")!).webkitUserSelect), "text");
   });
 });

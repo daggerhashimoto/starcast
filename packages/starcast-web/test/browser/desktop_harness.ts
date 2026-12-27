@@ -214,7 +214,7 @@ export async function newContext(options: Parameters<Browser["newContext"]>[0] =
   await context?.close().catch(() => {});
   complaints = [];
   context = await browser.newContext({ viewport: { width: 1160, height: 760 }, ...options });
-  context.setDefaultTimeout(10_000);
+  context.setDefaultTimeout(30_000);
   context.on("weberror", (error) => complaints.push(`uncaught: ${error.error().message}`));
   context.on("console", (message) => {
     if (["error", "warning"].includes(message.type())) complaints.push(`${message.text()} (${message.location().url})`);

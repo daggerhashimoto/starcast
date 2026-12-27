@@ -49,7 +49,8 @@ interface ReplyProps extends Pick<TalkProps, "onRetry" | "onReceipt" | "onRemedy
 const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRemedy }: ReplyProps) {
   const { text, reasoning, status, receipt, error, omittedMessages } = message;
   const isStreaming = status === "streaming";
-  const plain = <PlainText text={text} className="plain-text" />;
+  const isPlain = needsPlainText(text);
+  const plain = isPlain ? <PlainText text={text} className="plain-text" /> : <Paragraphs text={text} />;
   const problem = error && replyProblem(error);
   return (
     <li className="reply" data-role="assistant" data-status={status} aria-busy={isStreaming}>
@@ -58,7 +59,7 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
       {isStreaming && !text && !reasoning && <p className="aside" role="status">Waiting for {modelName(message.model)}…</p>}
       {text && (
         <div className="text">
-          {needsPlainText(text) ? plain : (
+          {isPlain ? plain : (
             <ErrorBoundary fallback={plain}>
               <RichText text={text} streaming={isStreaming} fallback={plain} />
             </ErrorBoundary>
@@ -91,6 +92,11 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
     </li>
   );
 });
+
+/** What shows for the moment until the Markdown is read. Spaced like it, so that nothing jumps. */
+function Paragraphs({ text }: { text: string }) {
+  return <div className="markdown">{text.trim().split(/\n{2,}/, 500).map((part, i) => <p className="plain-text" dir="auto" key={i}>{part}</p>)}</div>;
+}
 
 /** Stays at the end while a reply grows, unless the user has scrolled away from it. */
 function useFollowing(chatId: string, count: number) {
