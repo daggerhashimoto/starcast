@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::{CONTRACT, NOW, PRICING, domain, json, refused, signer, usage};
+use common::{CONTRACT, NOW, PRICING, domain, json, manifest, refused, sign_raw, signer, usage};
 use starcast_core::keys::{Ed25519Signer, PublicKey, Signature};
-use starcast_core::manifest::{ManifestRejection, SignedOfferingManifest, tunnel_id_for};
+use starcast_core::manifest::{ManifestRejection, SignedOfferingManifest};
 use starcast_core::messages::{InferRequest, PluginEvent, ResponseHasher, StreamEvent, decode_header_json};
 use starcast_core::metering::{
     BillingLimits, ChannelMeter, Pricing, TokenRates, Usage, limit_usage, nanodollars_to_stroops_ceil,
@@ -252,36 +252,6 @@ fn changing_any_field_of_a_voucher_breaks_its_signature() {
 }
 
 // --- Manifest ----------------------------------------------------------------------------------------------
-
-fn manifest() -> JsonObject {
-    let seller = signer(0x33).public_key();
-    let offering = json(
-        r#"{"service_id":"deepseek/deepseek-v4.1-flash","aliases":["deepseek-v4.1-flash"],
-        "protocols":["openai-chat","anthropic-messages"],"modality":"text","verification_tier":"community",
-        "context_length":262144,"max_output_tokens":16384,
-        "pricing_nusd":{"input":80,"cache_read":5,"cache_write":100,"output":320,"long_context_threshold":0},
-        "hardware_hint":{"gpu":"RTX PRO 6000","vram_gb":96,"quantization":"fp8"},"tee_attestation_url":null}"#,
-    );
-    JsonObject::new()
-        .with("manifest_version", 2_u32)
-        .with("seller_address", seller.stellar_address())
-        .with("seller_ed25519_pk", seller)
-        .with("settlement_chains", Json::Array(vec!["stellar-testnet".into()]))
-        .with("endpoint_mode", "tunnel")
-        .with("tunnel_id", tunnel_id_for(&seller))
-        .with("endpoint_url", Json::Null)
-        .with("offerings", Json::Array(vec![offering]))
-        .with("issued_at_unix", NOW)
-        .with("ttl_sec", 300_u32)
-}
-
-/// Signs whatever is in there, as a seller with its own software could.
-fn sign_raw(raw: &JsonObject, key: &Ed25519Signer) -> Json {
-    let canonical = Json::from(raw.clone()).canonical().unwrap();
-    let digest = starcast_core::bytes::sha256(&[canonical.as_bytes()]);
-    let signature = key.sign(&[b"STARCAST_V2_MAN1".as_slice(), &digest].concat()).unwrap();
-    raw.clone().with("sig", signature).into()
-}
 
 #[track_caller]
 fn rejects(value: &Json, reason: ManifestRejection, now: u64) {
