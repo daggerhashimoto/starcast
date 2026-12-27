@@ -139,6 +139,12 @@ export type VerificationTier = (typeof VERIFICATION_TIERS)[number];
 const BUYER_PROTOCOLS = ["openai-chat", "openai-responses", "anthropic-messages"] as const;
 const SETTLEMENT_CHAINS = ["stellar-mainnet", "stellar-testnet"] as const;
 
+export interface HardwareHint {
+  gpu: string;
+  vram_gb: number;
+  quantization?: string;
+}
+
 export interface OfferingSpec {
   service_id: string;
   aliases: string[];
@@ -150,6 +156,9 @@ export interface OfferingSpec {
   pricing_nusd: PricingNusd;
   /** Left out means tools work. */
   supports_tools?: boolean;
+  /** The model may bill reasoning tokens that the buyer never sees as text. Left out means it does not. */
+  supports_reasoning?: boolean;
+  hardware_hint?: HardwareHint;
   tee_attestation_url: string | null;
 }
 
@@ -201,6 +210,20 @@ function readOffering(value: unknown, label: string): OfferingSpec {
     throw new ValidationError(`${label} is tee_e2ee and so needs a tee_attestation_url`);
   }
   const supportsTools = optional(raw.supports_tools, (v) => readBoolean(v, `${label}.supports_tools`));
+  const supportsReasoning = optional(raw.supports_reasoning, (v) =>
+    readBoolean(v, `${label}.supports_reasoning`),
+  );
+  const hardware = optional(raw.hardware_hint, (v): HardwareHint => {
+    const hint = readRecord(v, `${label}.hardware_hint`);
+    const quantization = optional(hint.quantization, (q) =>
+      readString(q, `${label}.hardware_hint.quantization`, 32),
+    );
+    return {
+      gpu: readString(hint.gpu, `${label}.hardware_hint.gpu`, 64),
+      vram_gb: readInteger(hint.vram_gb, `${label}.hardware_hint.vram_gb`, 0, 1_000_000),
+      ...(quantization ? { quantization } : {}),
+    };
+  });
   return {
     service_id: readServiceId(raw.service_id, `${label}.service_id`),
     aliases: readArray(raw.aliases, `${label}.aliases`, 16).map((alias, i) =>
@@ -215,6 +238,8 @@ function readOffering(value: unknown, label: string): OfferingSpec {
     max_output_tokens: readInteger(raw.max_output_tokens, `${label}.max_output_tokens`, 1, 10_000_000),
     pricing_nusd: readPricing(raw.pricing_nusd, `${label}.pricing_nusd`),
     ...(supportsTools === undefined ? {} : { supports_tools: supportsTools }),
+    ...(supportsReasoning === undefined ? {} : { supports_reasoning: supportsReasoning }),
+    ...(hardware ? { hardware_hint: hardware } : {}),
     tee_attestation_url: attestationUrl ?? null,
   };
 }
@@ -420,6 +445,7 @@ export type FinishReason = (typeof FINISH_REASONS)[number];
 export interface DoneEvent {
   type: "done";
   finish_reason: FinishReason;
+  enclave_sig?: string;
 }
 
 export interface ReceiptEvent {
@@ -468,11 +494,14 @@ export function readStreamEvent(value: unknown): StreamEvent {
       return readDelta(raw);
     case "usage":
       return { type: "usage", ...readUsage(raw) };
-    case "done":
+    case "done": {
+      const enclaveSig = optional(raw.enclave_sig, (v) => readString(v, "done.enclave_sig", 4_096));
       return {
         type: "done",
         finish_reason: readOneOf(raw.finish_reason, "done.finish_reason", FINISH_REASONS),
+        ...(enclaveSig === undefined ? {} : { enclave_sig: enclaveSig }),
       };
+    }
     case "receipt":
       return { type: "receipt", receipt: readReceipt(raw.receipt) };
     case "error": {
@@ -605,8 +634,17 @@ export function encodeHeaderJson(value: unknown): string {
   return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
 }
 
-export function decodeHeaderJson(value: string): unknown {
-  return JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+const MAX_HEADER_CHARS = 4_096;
+
+export function decodeHeaderJson(value: string, header: string): unknown {
+  if (value.length > MAX_HEADER_CHARS || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new ValidationError(`${header} must be base64url JSON of at most ${MAX_HEADER_CHARS} characters`);
+  }
+  try {
+    return JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+  } catch {
+    throw new ValidationError(`${header} does not hold valid JSON`);
+  }
 }
 
 /**

@@ -334,7 +334,7 @@ export class MockSeller {
     const body = await readText(req);
     const header = (name: string): unknown => {
       const value = req.headers[`x-starcast-${name}`];
-      return typeof value === "string" ? decodeHeaderJson(value) : undefined;
+      return typeof value === "string" ? decodeHeaderJson(value, `x-starcast-${name}`) : undefined;
     };
     if (op === "infer") return this.#infer(body, this.#readAuth("infer", req.headers, body), header, res);
     if (op === "voucher") {
@@ -387,7 +387,7 @@ export class MockSeller {
     const refuse = (message: string) => new Refusal(401, "invalid_auth", {}, message);
     let auth: SignedRequestAuth;
     try {
-      auth = readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER])));
+      auth = readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER]), AUTH_HEADER));
     } catch (err) {
       throw refuse(String(err));
     }

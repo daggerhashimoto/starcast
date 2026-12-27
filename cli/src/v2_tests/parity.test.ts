@@ -58,6 +58,21 @@ const USAGES = [
   { ...cliWire.ZERO_USAGE, input_tokens: 600, cache_read_tokens: 300, cache_write_tokens: 101, output_tokens: 9 },
   { ...cliWire.ZERO_USAGE, input_tokens: 987_654, cache_read_tokens: 12_345, output_tokens: 65_535 },
 ];
+/** With every field that a seller may fill in. */
+const OFFERING = {
+  service_id: "qwen3-32b",
+  aliases: ["qwen"],
+  protocols: ["openai-chat", "anthropic-messages"],
+  modality: "text",
+  verification_tier: "tee_e2ee",
+  context_length: 131_072,
+  max_output_tokens: 8_192,
+  pricing_nusd: LONG_PRICING,
+  supports_tools: true,
+  supports_reasoning: true,
+  hardware_hint: { gpu: "RTX 4090", vram_gb: 24, quantization: "int8" },
+  tee_attestation_url: "https://tee.example.com/quote",
+};
 const DELTAS = [
   { type: "delta", reasoning: "Let me think… 漢字 🙂" },
   { type: "delta", reasoning_signature: "c2ln" },
@@ -212,19 +227,7 @@ for (const [name, writer, reader] of PAIRS) {
       endpoint_mode: "tunnel",
       tunnel_id: writer.tunnelIdFor(signer.publicKeyHex),
       endpoint_url: null,
-      offerings: [
-        {
-          service_id: "qwen3-32b",
-          aliases: ["qwen"],
-          protocols: ["openai-chat", "anthropic-messages"],
-          modality: "text",
-          verification_tier: "community",
-          context_length: 131_072,
-          max_output_tokens: 8_192,
-          pricing_nusd: LONG_PRICING,
-          tee_attestation_url: null,
-        },
-      ],
+      offerings: [OFFERING],
       encryption_x25519_pk: writer.generateX25519KeyPair().publicKeyHex,
       issued_at_unix: now,
       ttl_sec: 300,
@@ -250,6 +253,126 @@ for (const [name, writer, reader] of PAIRS) {
     }
   });
 }
+
+const WRONG_VALUES = [
+  ...[undefined, null, true, false, 0, 1, -1, 0.5, 2 ** 53, "", " ", "0", "01", "-1", "1e3", "x", "é", "stop"],
+  ...["x".repeat(5_000), "00".repeat(32), "FF".repeat(32), "00".repeat(64), "9".repeat(60), String(2n ** 64n)],
+  ...["http://example.com", "https://127.0.0.1", "https://a.example.com/x?y#z", [], {}, [null], ["x", "x"], { a: 1 }],
+];
+
+/** Copies of a JSON value, each with one part, at any depth, left out, added or replaced. */
+function* damaged(value: Loose): Generator<unknown> {
+  yield* WRONG_VALUES;
+  if (typeof value !== "object" || value === null) return;
+  if (!Array.isArray(value)) yield { ...value, not_a_field: 1 };
+  for (const key of Object.keys(value)) {
+    for (const part of damaged(value[key])) {
+      const copy = Array.isArray(value) ? [...value] : { ...value };
+      copy[key as Loose] = part;
+      yield copy;
+    }
+  }
+}
+
+/** What a reader makes of a value: its result, or that it refused, and for a manifest also why. */
+function outcome(read: () => unknown): unknown {
+  try {
+    return { result: read() };
+  } catch (err) {
+    return { refused: (err as Loose).reason ?? true };
+  }
+}
+
+test("both sides accept, refuse and keep the same of damaged messages", () => {
+  const signer = ours.Ed25519Signer.random();
+  const receipt = ours.signReceipt(signer, {
+    receipt_version: 1,
+    request_id: "request-1",
+    channel_id: seed(),
+    seller_ed25519_pk: signer.publicKeyHex,
+    service_id: "qwen3-32b",
+    seq: "1",
+    usage: USAGES[3],
+    pricing_nusd: LONG_PRICING,
+    turn_nusd: "1234",
+    cumulative_nusd: "1234",
+    cumulative_amount_stroops: "13",
+    request_hash: seed(),
+    response_hash: seed(),
+    finish_reason: "stop",
+    issued_at_unix: now,
+  });
+  const base = { channel_id: seed(), request_id: "request-1", request_hash: seed(), issued_at_unix: now };
+  const infer = ours.signRequestAuth(signer, { op: "infer", ...base, pricing_hash: seed(), e2ee_hash: seed() });
+  const close = ours.signRequestAuth(signer, { op: "close", ...base });
+  const manifest = {
+    manifest_version: 2,
+    seller_address: signer.stellarAddress,
+    seller_ed25519_pk: signer.publicKeyHex,
+    settlement_chains: ["stellar-testnet"],
+    endpoint_mode: "direct",
+    tunnel_id: null,
+    endpoint_url: "https://seller.example.com",
+    offerings: [OFFERING],
+    encryption_x25519_pk: ours.generateX25519KeyPair().publicKeyHex,
+    issued_at_unix: now,
+    ttl_sec: 300,
+  };
+  const reserve = {
+    buyer: signer.stellarAddress,
+    seller: Keypair.random().publicKey(),
+    channelIdHex: seed(),
+    channelSaltHex: "ab".repeat(16),
+    maxAmountStroops: 5n,
+    sessionTtlLedgers: 100,
+    deadlineLedger: 200,
+    reserveNonce: 1n,
+  };
+  const spending = { channelIdHex: seed(), seq: 3n, cumulativeAmountStroops: 7n, usageHashHex: seed(), receiptHashHex: seed() };
+  const topUp = { channelIdHex: seed(), newReservedStroops: 9n, deadlineLedger: 200, seller: reserve.seller };
+  const domain = (side: Loose) => side.createWireDomain(Networks.TESTNET, V2_WIRE_VECTORS.channels_contract_id);
+  const json = (kind: string, auth: object) =>
+    ours[`${kind[0].toLowerCase()}${kind.slice(1)}AuthToJson`](domain(ours), ours[`sign${kind}Auth`](signer, domain(ours), auth));
+
+  const readers: [string, unknown, (side: Loose, value: unknown) => unknown][] = [
+    ["usage", USAGES[3], (side, value) => side.readUsage(value)],
+    ["pricing", LONG_PRICING, (side, value) => side.readPricing(value)],
+    ["receipt", receipt, (side, value) => side.readReceipt(value)],
+    ["infer auth", infer, (side, value) => side.readRequestAuth(value)],
+    ["close auth", close, (side, value) => side.readRequestAuth(value)],
+    ["reserve", json("Reserve", reserve), (side, value) => ({ ...side.reserveAuthFromJson(domain(side), value) })],
+    ["top-up", json("TopUp", topUp), (side, value) => ({ ...side.topUpAuthFromJson(domain(side), value) })],
+    ["voucher", json("Spending", spending), (side, value) => ({ ...side.spendingAuthFromJson(domain(side), value) })],
+    // Signed once it is damaged, so that not the signature alone gives it away.
+    [
+      "manifest",
+      manifest,
+      (side, value) => side.verifyManifest(side.signManifest(signer, value), { nowUnix: now }),
+    ],
+    // The package exports no reader for all events, but the one for those that a seller's model makes.
+    ...[...DELTAS, { type: "usage", ...USAGES[3] }, { type: "done", finish_reason: "stop", enclave_sig: "c2ln" }].map(
+      (event): [string, unknown, (side: Loose, value: unknown) => unknown] => [
+        `${event.type} event`,
+        event,
+        (side, value) => (side === ours ? side.readStreamEvent(value) : side.readPluginEvent(value)),
+      ],
+    ),
+    ["header", ours.encodeHeaderJson(infer), (side, value) => side.decodeHeaderJson(value as string, "x-starcast-auth")],
+  ];
+  for (const [name, good, read] of readers) {
+    assert.ok("result" in (outcome(() => read(ours, good)) as object), `an undamaged ${name} is read`);
+    assert.deepEqual(outcome(() => read(ours, good)), outcome(() => read(theirs, good)), name);
+    for (const bad of damaged(good)) {
+      if (name === "header" && typeof bad !== "string") continue;
+      const [mine, other] = [ours, theirs].map((side) => outcome(() => read(side, bad)));
+      assert.deepEqual(mine, other, `${name}: ${JSON.stringify(bad)?.slice(0, 2_000)}`);
+    }
+  }
+  for (const side of [ours, theirs]) {
+    const long = side.encodeHeaderJson("x".repeat(4_000));
+    assert.throws(() => side.decodeHeaderJson(long, "x-starcast-auth"), /x-starcast-auth must be base64url JSON/);
+  }
+});
 
 /** The two sides order the arguments of their E2EE functions differently. */
 const sealed = {

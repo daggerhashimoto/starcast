@@ -526,7 +526,7 @@ test("bills count the plaintext and name the ciphertext", async () => {
   assert.equal(saved!.turns[0].body_bytes, plaintextBytes);
   assert.equal(saved!.turns[0].request_hash, wireHash);
   assert.equal(seller.receipts[0].request_hash, wireHash);
-  const auth = decodeHeaderJson(String(request.headers["x-starcast-auth"])) as SignedRequestAuth;
+  const auth = decodeHeaderJson(String(request.headers[AUTH_HEADER]), AUTH_HEADER) as SignedRequestAuth;
   assert.equal(auth.request_hash, wireHash);
   await until(() => seller.paidStroops === 70n, "the reply is paid like any other");
   // Sellers change their key whenever they restart, so a channel must not hold on to one.
@@ -714,7 +714,7 @@ const ROTATED = "infer 409 encryption_key_rotated";
 const requestIdsOf = (market: Market) =>
   market.directory.tapped
     .filter(({ op }) => op === "infer")
-    .map(({ request }) => (decodeHeaderJson(String(request.headers["x-starcast-auth"])) as SignedRequestAuth).request_id);
+    .map(({ request }) => (decodeHeaderJson(String(request.headers[AUTH_HEADER]), AUTH_HEADER) as SignedRequestAuth).request_id);
 
 test("a seller that restarted is asked again under its new signed key, on the same channel", async () => {
   const market = await open([{ e2ee: true }, { ...DEARER, e2ee: true }]);
@@ -1155,7 +1155,7 @@ test("a short reply cannot be guessed from the voucher, the frames and the manif
     const [{ request }] = market.directory.tapped.filter(({ op }) => op === "voucher");
     const { voucher } = JSON.parse(request.body) as { voucher: SpendingAuthJson };
     assert.equal(voucher.receipt_hash, receiptHashHex(known), "all else is as the attacker thinks");
-    const auth = decodeHeaderJson(String(infers(market)[0].request.headers["x-starcast-auth"])) as SignedRequestAuth;
+    const auth = decodeHeaderJson(String(infers(market)[0].request.headers[AUTH_HEADER]), AUTH_HEADER) as SignedRequestAuth;
     return {
       replies: ["0000", "7391", "1234"].filter((guess) => {
         const hasher = new ResponseHasher();
@@ -1174,7 +1174,7 @@ test("a short reply cannot be guessed from the voucher, the frames and the manif
 // The buyer signs the encryption header
 // ---------------------------------------------------------------------------
 
-const authOf = (headers: Tapped["request"]["headers"]) => readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER])));
+const authOf = (headers: Tapped["request"]["headers"]) => readRequestAuth(decodeHeaderJson(String(headers[AUTH_HEADER]), AUTH_HEADER));
 
 test("every infer and close signs its encryption header, and says so if it has none", async () => {
   for (const e2ee of [true, false]) {
