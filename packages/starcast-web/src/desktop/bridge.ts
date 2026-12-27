@@ -33,8 +33,8 @@ export interface DesktopKeys {
   signTransaction(signatureBase: Uint8Array): Promise<string>;
   /** Signs a reserve, a top-up, a spending or a request authorization, and refuses anything else. */
   signMessage(message: Uint8Array): Promise<string>;
-  /** Asks the user first, then puts the `S...` key on the clipboard. The page never sees it. */
-  copySecret(): Promise<boolean>;
+  /** Asks the user first, then shows the `S...` key in a window of the system. The page never sees it. */
+  showSecret(): Promise<void>;
   /** Asks the user first. Without the secret key, what the wallet holds is lost. */
   remove(): Promise<boolean>;
 }
