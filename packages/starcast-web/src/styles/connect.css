@@ -1,0 +1,159 @@
+.connect-page .page-title { flex-wrap: wrap; }
+.buyer-setup, .seller-setup { min-width: 0; }
+.buyer-setup + .seller-setup { margin-top: 34px; padding-top: 26px; border-top: 1px solid var(--hairline); }
+.connect-page h2 { flex: none; font-size: 25px; letter-spacing: -.045em; }
+.section-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 20px; }
+.section-head p { flex: 1 1 520px; font-size: 14px; }
+/* Two steps stand side by side. The client's plate stands beside the two before it, and wide tools take a row of their own. */
+.guide { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 28px; margin-top: 16px; counter-reset: step; }
+.buyer-setup .guide { grid-template-rows: auto 1fr; }
+.buyer-setup .guide > li:last-child { grid-area: 1 / 2 / span 2; display: flex; flex-direction: column; }
+.configurator { flex: 1; display: flex; flex-direction: column; }
+.configurator-body { flex: 1; display: flex; flex-direction: column; }
+.guide > li:has(> .step-row), .guide > .step-row { grid-column: 1 / -1; }
+.guide > li { counter-increment: step; min-width: 0; }
+:is(.guide > li, .step-row, .configurator-title) > h3 { display: flex; align-items: center; gap: 11px; }
+:is(.guide > li, .step-row, .configurator-title) > h3::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  color: var(--positive);
+  font: 500 12px var(--mono);
+  border: 1px solid var(--tint-line);
+  border-radius: 50%;
+}
+:is(.guide > li, .step-row, .configurator-title) > h3 + p { margin: 2px 0 10px 33px; font-size: 13.5px; }
+/* The heading and what it means share a line. */
+.step-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; column-gap: 16px; }
+.guide .step-row > h3 + p { margin-left: 0; }
+.step-row > .plate { grid-column: 1 / -1; }
+.command {
+  container: command / inline-size;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 5px 7px 5px 15px;
+  font-size: 13.5px;
+  line-height: 26px;
+  color: var(--code-ink);
+  background: var(--code-bg);
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+  box-shadow: inset 0 1px 0 var(--sheen);
+}
+.command + .command { margin-top: -1px; border-top-color: var(--hairline); border-radius: 0 0 7px 7px; box-shadow: none; }
+.command:has(+ .command) { border-radius: 7px 7px 0 0; }
+.command > span { color: var(--positive); }
+.command code { min-width: 0; overflow-x: auto; white-space: nowrap; user-select: all; scrollbar-width: none; font-size: 13px; line-height: 26px; mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent); }
+.command .copy-btn { padding-inline: 9px; min-height: 30px; }
+/* The command needs the room more than the word does. A failed copy still says so. */
+@container command (max-width: 700px) {
+  .copy-btn > span:not([data-state="Copy failed"]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+.flags { margin-top: 9px; font-size: 13px; color: var(--sub); }
+.flags summary { width: fit-content; }
+.flags summary:hover { color: var(--text); }
+.flags p { margin: 5px 0 9px; }
+
+.configurator-title { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; }
+.configurator-title .select-shell { grid-area: 1 / 2 / span 2; align-self: start; max-width: 230px; }
+.tool-tabs { display: flex; gap: 8px; padding: 0 13px; border-bottom: 1px solid var(--hairline); overflow: auto clip; scrollbar-width: none; }
+.tool-tabs button { position: relative; padding: 10px 5px; color: var(--muted); font-size: 14px; font-weight: 500; white-space: nowrap; }
+/* The tabs scroll sideways, which cuts off a ring outside them. */
+.tool-tabs button:focus-visible { outline-offset: -3px; }
+.tool-tabs button:hover, .tool-tabs button[aria-pressed="true"] { color: var(--text); }
+.tool-tabs button[aria-pressed="true"]::after { position: absolute; inset: auto 5px 0; height: 3px; content: ""; background: var(--ribbon-lit); box-shadow: 0 0 14px var(--light-glow); transform: skewX(-40deg); }
+.configurator-body { padding: 13px 18px 12px; }
+.configurator-body > p:first-child, .configurator-body > .between { margin-bottom: 9px; }
+.configurator-body > .between { min-height: 36px; }
+.configurator-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: auto; padding-top: 10px; color: var(--muted); font-size: 13px; }
+.configurator-foot a { margin-left: auto; color: var(--positive); }
+.cursor-config { max-width: 620px; gap: 0; }
+.cursor-config > div { align-items: center; padding-block: 5px; }
+.cursor-config > div + div { border-top: 1px solid var(--hairline); }
+
+.earnings { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+.earnings-inputs { padding: 18px 22px; }
+.earnings-result { display: flex; flex-direction: column; gap: 11px; padding: 18px 22px; border-left: 1px solid var(--hairline); min-width: 0; }
+.gpu-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.earnings-fields { container: fields / inline-size; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 10px; margin-top: 14px; }
+.earnings-fields label > span:first-child { display: block; margin-bottom: 5px; color: var(--sub); font-size: 13.5px; }
+.earnings-fields .input-shell { gap: 5px; }
+.earnings-fields input { font: 500 14px var(--mono); }
+.earnings-fields small { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+/* All three units go under their labels together, so the labels stay level. */
+@container fields (max-width: 500px) { .earnings-fields small { display: block; } }
+.earnings .sliders { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 22px; margin-top: 14px; }
+.earnings-fields .input-shell:has([aria-invalid="true"]) { border-color: var(--danger); }
+/* One row, until the numbers are too long for it. */
+.revenue { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px 20px; }
+.revenue dt { color: var(--muted); font-size: 13px; }
+.revenue dd { font: 500 22px/1.15 var(--sans); letter-spacing: -.045em; }
+.revenue .lead dd { color: var(--accent); font-size: 40px; line-height: 1; letter-spacing: -.053em; }
+.revenue dd span { color: var(--muted); font: 400 14px var(--sans); letter-spacing: 0; }
+.earnings-result p .badge { margin: 0 6px 0 0; display: inline-flex; }
+.earnings-result .fine-print { margin: 0; }
+.earnings-result .command { margin-top: auto; }
+
+.console { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; padding: 14px 18px; }
+.console > * { flex: 1 0 100%; min-width: 0; }
+.console > .search-form { flex: 1 1 380px; }
+.console > .seller-chips { flex: 0 1 auto; }
+.seller-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 13px; }
+.seller-chips > span { margin-right: 4px; }
+.seller-chips .mono { font-size: 12px; }
+.checks { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 8px; }
+.checks li { position: relative; display: grid; gap: 1px; padding-right: 14px; font-size: 13px; color: var(--muted); }
+.checks li::before { position: absolute; top: 11px; left: 30px; right: 8px; height: 1px; content: ""; background: var(--stroke); }
+.checks li:last-child::before { display: none; }
+.check-mark { display: grid; place-items: center; width: 23px; height: 23px; margin-bottom: 8px; border: 1px solid var(--field); border-radius: 50%; }
+.checks strong { color: var(--text); font-size: 14px; }
+.checks [data-result="passed"] .check-mark { color: var(--accent-ink); background: var(--positive); border-color: var(--positive); }
+.checks [data-result="passed"]::before { background: var(--positive); }
+.checks [data-result="failed"] .check-mark { color: var(--danger); background: var(--danger-bg); border-color: var(--danger); }
+.seller-result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px 44px; margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--hairline); }
+.seller-result h4 { font: 500 20px/1.15 var(--sans); letter-spacing: -.045em; overflow-wrap: anywhere; }
+.node-model + .node-model { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--hairline); }
+.node-model .data-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 30px; margin-top: 12px; }
+
+@media (max-width: 1099px) {
+  .guide, .earnings, .node-model .data-list { grid-template-columns: minmax(0, 1fr); }
+  .buyer-setup .guide > li:last-child { grid-area: auto; }
+  .earnings-result { border-left: 0; border-top: 1px solid var(--hairline); }
+}
+@media (max-width: 790px) {
+  .connect-page .page-title .segmented { width: 100%; }
+  .connect-page .page-title .segmented button { flex: 1 1 auto; justify-content: center; min-height: 36px; padding-inline: 6px; font-size: 12.5px; }
+  .buyer-setup + .seller-setup { margin-top: 28px; padding-top: 22px; }
+  .connect-page h2 { font-size: 23px; }
+  .section-head p { flex-basis: 100%; }
+  .guide { gap: 20px; margin-top: 14px; }
+  .guide :is(li, .step-row, .configurator-title) > h3 + p { margin-left: 0; }
+  .step-row, .configurator-title { display: block; }
+  .configurator-title .select-shell { width: 100%; max-width: none; margin-bottom: 8px; }
+  .command { padding: 4px 4px 4px 12px; gap: 9px; }
+  .command .copy-btn { min-width: 40px; min-height: 36px; }
+  .tool-tabs { padding-inline: 9px; }
+  .tool-tabs button { padding-block: 12px; }
+  .configurator-body { padding: 12px 14px; }
+  .configurator-body > .between { flex-wrap: wrap; }
+  .cursor-config .mono { font-size: 11.5px; }
+  .earnings-inputs, .earnings-result, .console { padding: 14px; }
+  .earnings-fields { gap: 8px; }
+  .earnings-fields .input-shell { padding-inline: 10px; }
+  .earnings .sliders { grid-template-columns: minmax(0, 1fr); }
+  .revenue { justify-content: start; gap: 8px 22px; }
+  .revenue .lead { flex: 1 0 100%; }
+  .revenue .lead dd { font-size: 32px; }
+  .revenue dd { font-size: 19px; }
+  .revenue dt { font-size: 12px; }
+  .checks { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+  .checks li { grid-template-columns: 34px minmax(0, 1fr); padding: 0; }
+  .checks li::before { display: none; }
+  .check-mark { grid-row: 1 / 3; margin: 0; }
+  .seller-result { grid-template-columns: minmax(0, 1fr); }
+}

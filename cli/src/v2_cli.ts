@@ -1,12 +1,14 @@
 /** The `starcast v2-proxy` and `starcast v2-vault` commands. */
 
 import { randomUUID } from "node:crypto";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, StrKey } from "@stellar/stellar-sdk";
 import { accountExplorerUrl, formatUsdc, txExplorerUrl, usdcToUnits } from "./config.js";
 import { claimLiveChannel, readSavedWalletSecret, releaseLiveChannel } from "./pending_open_store.js";
 import { SECRET_MODES } from "./privacy.js";
 import type { ProxyHttpOptions } from "./proxy.js";
+import { optionText } from "./safe_text.js";
 import { openClientWallet } from "./session.js";
+import { V2_TESTNET, clientKeyPath, readKeyFile } from "./v2_account.js";
 import {
   BuyerChannels,
   DEFAULT_MAX_RESERVE_STROOPS,
@@ -30,7 +32,7 @@ import { MAX_U64, readDecimal, readOneOf } from "./v2_wire.js";
 export type Flags = Map<string, string | boolean>;
 type Log = (line?: string) => void;
 
-const NETWORK_FLAGS = [
+export const NETWORK_FLAGS = [
   "channels-contract",
   "deposits-contract",
   "token-contract",
@@ -66,7 +68,11 @@ const VAULT_FLAG_OF: Record<string, string> = {
 /** How long a stopping proxy waits for replaced channels to settle. The next start tries again. */
 const SHUTDOWN_CLOSE_MS = 15_000;
 
-export const V2_HELP = `  starcast v2-vault deposit <usdc>          Add to the deposit that all sellers are paid from, and
+export const V2_HELP = `  starcast init                             Set up a buyer: wallet, test money, deposit, and the
+                                            commands for Claude Code, Cursor, Codex and the SDKs
+  starcast sell                             Set up a seller for the model server on this machine and
+                                            start it. "starcast sell --help" lists its options
+  starcast v2-vault deposit <usdc>          Add to the deposit that all sellers are paid from, and
                                             allow the channels contract to reserve parts of it
   starcast v2-vault status                  Show the deposit and the open channels
   starcast v2-vault withdraw [<usdc>]       Take back what is not reserved (default: all of it)
@@ -101,46 +107,57 @@ export const V2_HELP = `  starcast v2-vault deposit <usdc>          Add to the d
                               minutes. Only this option also covers the next message of a chat, and
                               a directory that hides the sellers that encrypt
   --allow-local-sellers       Accept sellers on local addresses (development only)
-  Also --host, --port, --api-key, --cors-origin, --wallet, --rpc-url and --token-contract as above`;
+  Also --host, --port, --api-key, --cors-origin, --wallet, --rpc-url and --token-contract as above
+
+  With init:
+  --chain <chain>             stellar-testnet (default) or stellar-mainnet
+  --directory <url>           Default on Testnet: ${V2_TESTNET.directoryUrl}
+  --deposit <usdc>            Deposit this much. Without it, up to 5 test USDC if there is no deposit yet
+  --non-interactive           Ask nothing
+  Without --wallet, it uses the wallet of earlier commands or makes ~/.starcast/client.key`;
 
 /** An ignored flag could cost money, so an unknown one is an error. */
-function checkFlags(flags: Flags, known: string[], command: string): void {
+export function checkFlags(flags: Flags, known: string[], command: string): void {
   for (const flag of flags.keys()) {
-    if (!known.includes(flag)) throw new Error(`"starcast ${command}" has no option --${flag}.`);
+    if (!known.includes(flag)) throw new Error(`"starcast ${command}" has no ${optionText(flag)}.`);
   }
 }
 
-function text(flags: Flags, name: string, env?: string): string | undefined {
+export function text(flags: Flags, name: string, env?: string): string | undefined {
   const value = flags.get(name);
   return (typeof value === "string" ? value.trim() : "") || (env && process.env[env]?.trim()) || undefined;
 }
 
 /** Written as `--name`, `--name=true` or `--name=false`. Anything else is an error, not "off". */
-function isOn(flags: Flags, name: string): boolean {
+export function isOn(flags: Flags, name: string): boolean {
   const value = flags.get(name) ?? false;
   if (typeof value === "boolean") return value;
   return readOneOf(value, `--${name}`, ["true", "false"]) === "true";
 }
 
-function amount(raw: string, label: string): bigint {
+export function amount(raw: string, label: string): bigint {
   const units = usdcToUnits(raw);
   if (units <= 0n) throw new Error(`${label} must be above 0 USDC.`);
   return units;
 }
 
-function readDirectoryUrl(flags: Flags): string | undefined {
+export function readDirectoryUrl(flags: Flags): string | undefined {
   const url = text(flags, "directory", "STARCAST_DIRECTORY_URL");
   return url && readBaseUrl(url, "--directory", { allowLocal: true });
 }
 
-function buildClient(flags: Flags): StarcastV2ContractClient {
-  return new StarcastV2ContractClient({
-    rpcUrl: text(flags, "rpc-url"),
-    tokenContractId: text(flags, "token-contract"),
-  });
+/** A wrong value is not repeated, here and in `buildSettlement`, as people paste their secret key by mistake. */
+export function buildClient(flags: Flags): StarcastV2ContractClient {
+  const rpcUrl = text(flags, "rpc-url");
+  const tokenContractId = text(flags, "token-contract");
+  if (rpcUrl !== undefined && !URL.canParse(rpcUrl)) throw new Error("--rpc-url is not a valid URL.");
+  if (tokenContractId !== undefined && !StrKey.isValidContract(tokenContractId)) {
+    throw new Error("--token-contract must be a contract ID (C...).");
+  }
+  return new StarcastV2ContractClient({ rpcUrl, tokenContractId });
 }
 
-function buildSettlement(
+export function buildSettlement(
   flags: Flags,
   wallet: Keypair,
   client: StarcastV2ContractClient,
@@ -158,14 +175,19 @@ function buildSettlement(
   });
 }
 
+/** The wallet that was named, or else the one that `starcast init` made. */
+function namedWalletSecret(flags: Flags): string | undefined {
+  return text(flags, "wallet", "STARCAST_WALLET_SECRET") ?? readKeyFile(clientKeyPath()) ?? undefined;
+}
+
 /**
  * The wallet, without its lock. Enough to sign and to read: only commands that send transactions
  * need the lock. So a deposit can be made while the proxy runs.
  */
 function readWallet(flags: Flags): Keypair {
-  const secret = text(flags, "wallet", "STARCAST_WALLET_SECRET") ?? readSavedWalletSecret();
+  const secret = namedWalletSecret(flags) ?? readSavedWalletSecret();
   if (!secret) {
-    throw new Error('There is no wallet yet. Run "starcast v2-vault deposit <usdc>" first, or pass --wallet.');
+    throw new Error('There is no wallet yet. Run "starcast init" first, or pass --wallet.');
   }
   return Keypair.fromSecret(secret);
 }
@@ -180,7 +202,7 @@ async function withWallet<T>(
   let release = () => {};
   try {
     const { keypair, saved } = await openClientWallet(
-      text(flags, "wallet", "STARCAST_WALLET_SECRET"),
+      namedWalletSecret(flags),
       client,
       log,
       (unlock) => {
@@ -349,10 +371,11 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
 export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log): Promise<number> {
   checkFlags(flags, VAULT_FLAGS, "v2-vault");
   const [action, given, ...rest] = positionals;
-  if (rest.length > 0) throw new Error(`Unexpected "${rest.join(" ")}".`);
+  // What was given is not repeated in any of these messages, as people paste their secret key by mistake.
+  if (rest.length > 0) throw new Error('Unexpected argument. "starcast v2-vault" takes a command and an amount.');
   const usdc = given ?? text(flags, "amount");
   if (usdc !== undefined && action !== "deposit" && action !== "withdraw") {
-    throw new Error(`"v2-vault ${action}" takes no amount.`);
+    throw new Error("This v2-vault command takes no amount. Only deposit and withdraw do.");
   }
   for (const [flag, command] of Object.entries(VAULT_FLAG_OF)) {
     if (flags.has(flag) && action !== command) {
@@ -481,7 +504,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
 
     default:
       throw new Error(
-        `Unknown v2-vault command "${action ?? ""}". Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
+        `${action === undefined ? "Say what to do" : "Unknown v2-vault command"}. Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
       );
   }
 }
@@ -495,7 +518,7 @@ async function closeChannels(flags: Flags, log: Log): Promise<number> {
       // Loading has compared them with the ledger. What is not on it holds no reserve.
       const chosen = channels.all.filter(({ id, state }) => state.opened && (!wanted || id === wanted));
       if (chosen.length === 0) {
-        log(wanted ? `No saved channel ${wanted}.` : "No channel is open.");
+        log(wanted ? "No saved channel has the ID in --channel." : "No channel is open.");
         return wanted ? 1 : 0;
       }
       let left = 0;

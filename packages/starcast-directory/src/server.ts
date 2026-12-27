@@ -9,6 +9,7 @@
  *   POST /v1/route/:sellerId/infer   buyer requests, passed on through the seller's tunnel
  *   POST /v1/route/:sellerId/voucher
  *   POST /v1/route/:sellerId/close
+ *   POST /v1/testnet/faucet          demo USDC for new visitors, if the operator turned it on
  */
 
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from "node:http";
@@ -26,6 +27,7 @@ import {
   type OfferingsResponse,
   type PublishResponse,
   SELLER_OPS,
+  SSE_CONTENT_TYPE,
   SellerConnection,
   type SellerOp,
   type SettlementChain,
@@ -41,10 +43,19 @@ import {
   sendJson,
   streamText,
 } from "@starcast/protocol";
+import { CorsPolicy, ORIGIN_NOT_ALLOWED } from "./cors.js";
 import { type OfferingTelemetry, type QualityPolicy, QualityTracker } from "./quality.js";
 import { Registry, RegistryError, type SellerEntry, findOfferings } from "./registry.js";
 import { SecretShopper, SellerBudgetError, ShopperError, type ShopperOptions } from "./shopper.js";
 import { StateFile } from "./state_file.js";
+import {
+  FaucetError,
+  TestnetFaucet,
+  type TestnetFaucetOptions,
+  type TrustedIpHeader,
+  clientIp,
+  readTrustedIpHeader,
+} from "./testnet_faucet.js";
 import {
   TunnelBroker,
   type TunnelBrokerOptions,
@@ -72,6 +83,15 @@ export interface DirectoryOptions {
   reclaimTickMs?: number;
   /** Keeps what the probes found, and the shopper's open channels, across restarts. */
   stateFile?: string;
+  /** Web apps that may call this server from a browser, such as `https://app.example.com`. */
+  corsOrigins?: readonly string[];
+  /** Gives demo USDC to new visitors. Only for `stellar-testnet`. */
+  testnetFaucet?: TestnetFaucetOptions;
+  /**
+   * The header in which a proxy on this machine passes on the visitor's IP, for the faucet's limits. It
+   * has to overwrite what visitors send, or for `x-forwarded-for` add to it. No header is read without it.
+   */
+  trustedIpHeader?: TrustedIpHeader;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -86,11 +106,15 @@ export interface QualityTelemetryResponse {
 
 /** Room for `MAX_OFFERINGS` offerings of usual size. */
 const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_FAUCET_BODY_BYTES = 1_024;
 const STATE_VERSION = 1;
 const MAX_CONCURRENT_PROBES = 4;
 const DEFAULT_LIMIT = 100;
 
 const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", E2EE_HEADER];
+/** What sellers answer with. Anything else, such as a web page, would get to run as the directory's own. */
+const SELLER_CONTENT_TYPES = ["application/json", SSE_CONTENT_TYPE];
+const UNKNOWN_CONTENT_TYPE = "application/octet-stream";
 
 const TUNNEL_STATUS: Record<TunnelErrorCode, number> = {
   body_too_large: 413,
@@ -113,6 +137,7 @@ class HttpError extends Error {
     readonly code: string,
     message: string,
     readonly details: Record<string, unknown> = {},
+    readonly retryAfterSec?: number,
   ) {
     super(message);
   }
@@ -123,6 +148,9 @@ export class DirectoryServer {
   readonly #registry: Registry;
   readonly #broker: TunnelBroker;
   readonly #shopper: SecretShopper | null;
+  readonly #cors: CorsPolicy;
+  readonly #faucet: TestnetFaucet | null;
+  readonly #trustedIpHeader: TrustedIpHeader | undefined;
   readonly #http: Server;
   readonly #now: () => number;
   readonly #log: (message: string) => void;
@@ -137,6 +165,14 @@ export class DirectoryServer {
   constructor(private readonly options: DirectoryOptions) {
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
+    if (options.testnetFaucet && options.chain !== "stellar-testnet") {
+      throw new Error(`A Testnet faucet cannot run on ${options.chain}`);
+    }
+    this.#faucet = options.testnetFaucet
+      ? new TestnetFaucet(options.testnetFaucet, this.#now, this.#log)
+      : null;
+    this.#trustedIpHeader = readTrustedIpHeader(options.trustedIpHeader);
+    this.#cors = new CorsPolicy(options.corsOrigins);
     this.#shopper = options.shopper
       ? new SecretShopper(
           { now: this.#now, ...options.shopper },
@@ -353,6 +389,7 @@ export class DirectoryServer {
 
   async #handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
+      if (this.#cors.handle(request, response)) return;
       await this.#dispatch(request, response);
     } catch (err) {
       const error = toHttpError(err);
@@ -362,6 +399,7 @@ export class DirectoryServer {
         response.destroy();
         return;
       }
+      if (error.retryAfterSec !== undefined) response.setHeader("retry-after", error.retryAfterSec);
       const body: ErrorBody = {
         error: {
           code: error.code,
@@ -392,6 +430,17 @@ export class DirectoryServer {
     } else if (path === "/v1/health") {
       requireMethod(request, "GET");
       sendJson(response, 200, this.#health());
+    } else if (path === "/v1/testnet/faucet" && this.#faucet) {
+      requireMethod(request, "POST");
+      if (!this.#cors.allows(request)) {
+        throw new HttpError(403, ORIGIN_NOT_ALLOWED.code, ORIGIN_NOT_ALLOWED.message);
+      }
+      // Browsers send other types for any page without a preflight, and without an origin at times.
+      if (mediaType(request.headers["content-type"]) !== "application/json") {
+        throw new HttpError(415, "unsupported_media_type", "The content-type must be application/json");
+      }
+      const readBody = async () => parseJsonBody(await readTextBody(request, MAX_FAUCET_BODY_BYTES));
+      sendJson(response, 200, await this.#faucet.drip(clientIp(request, this.#trustedIpHeader), readBody));
     } else {
       throw new HttpError(404, "not_found", "No such route");
     }
@@ -443,6 +492,7 @@ export class DirectoryServer {
       protocol_version: 2,
       settlement_chain: this.options.chain,
       probing: this.#shopper !== null,
+      testnet_faucet: this.#faucet !== null,
       sellers: sellers.length,
       sellers_online: sellers.filter((seller) => this.#isOnline(seller)).length,
       tunnels: this.#broker.onlineCount,
@@ -476,6 +526,9 @@ export class DirectoryServer {
       signal: buyerLeft.signal,
     });
     const headers = pickHeaders(reply.headers, FORWARDED_RESPONSE_HEADERS);
+    // Buyers take a reply without a type for a stream, too.
+    const type = mediaType(headers["content-type"] ?? SSE_CONTENT_TYPE);
+    headers["content-type"] = SELLER_CONTENT_TYPES.includes(type) ? type : UNKNOWN_CONTENT_TYPE;
     await streamText(response, reply.status, headers, reply.body);
   }
 }
@@ -484,6 +537,9 @@ export class DirectoryServer {
 
 function toHttpError(err: unknown): HttpError {
   if (err instanceof HttpError) return err;
+  if (err instanceof FaucetError) {
+    return new HttpError(err.status, err.code, err.message, err.details, err.retryAfterSec);
+  }
   if (err instanceof TunnelError) return new HttpError(TUNNEL_STATUS[err.code], err.code, err.message);
   if (err instanceof ManifestError) return new HttpError(400, `manifest_${err.reason}`, err.message);
   if (err instanceof BodyTooLargeError) return new HttpError(413, "body_too_large", err.message);
@@ -508,6 +564,11 @@ function readFilter(params: URLSearchParams): OfferingFilter {
   const minQuality = params.get("min_quality");
   if (minQuality) filter.min_quality = readFinite(Number(minQuality), "min_quality", 0, 1);
   return filter;
+}
+
+/** Without parameters such as the charset. */
+function mediaType(contentType: string | undefined): string {
+  return (contentType ?? "").split(";", 1)[0]!.trim().toLowerCase();
 }
 
 function pathOf(request: IncomingMessage): string {

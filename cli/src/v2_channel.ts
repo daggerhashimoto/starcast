@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { formatUsdc } from "./config.js";
 import { resolveStateRootDir, writeJsonAtomicStrict } from "./pending_open_store.js";
+import { redactSecrets } from "./safe_text.js";
 import { E2EE_HEADER, type E2eeCall, encryptAnswers, encryptTurn } from "./v2_e2ee.js";
 import {
   AUTH_HEADER,
@@ -1262,7 +1263,7 @@ export function readAmount(value: unknown): bigint {
 }
 
 export function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return redactSecrets(err instanceof Error ? err.message : String(err));
 }
 
 /** Waits for `work`, which goes on for others, and throws the signal's reason if that fires first. */

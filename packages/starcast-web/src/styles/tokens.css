@@ -1,0 +1,184 @@
+/* Starcast: obsidian, emerald light and cut glass. */
+:root {
+  color-scheme: dark;
+  --bg: #040606;
+  --chrome: #060909;
+  --rail: #060909;
+  --surface: #0b1110;
+  --raised: #141c1a;
+  --hover: #1a2422;
+  --selected: #14211d;
+  --well: #070d0c;
+  --entry: var(--well);
+  --hairline: #dcfff21a;
+  --stroke: #2b3835;
+  --field: #566a63;
+  --text: #f1f6f5;
+  --sub: #c0ccc9;
+  --muted: #92a39e;
+  --accent: #98f7d5;
+  --accent-ink: #0a211a;
+  --positive: #98f3d3;
+  --facet: #91e3c8;
+  --tint: #11271f;
+  --tint-line: #3a5049;
+  --danger: #ffaca2;
+  --danger-bg: #2a1614;
+  --warning: #ffc18b;
+  --warning-bg: #271b11;
+  --amber: #ffc18b;
+  --over: rgb(1 4 3 / .74);
+  --sheen: rgb(255 255 255 / .07);
+  --glow: rgb(104 236 193 / .09);
+  --lift: 0 4px 24px rgb(0 0 0 / .35);
+  --float: 0 24px 64px rgb(0 0 0 / .8), inset 0 1px rgb(255 255 255 / .07);
+
+  /* Cut glass: a gradient edge one pixel wide around a darker face. */
+  --edge: linear-gradient(132deg, #7d918a, #3a4a45 22%, #2b3834 70%, #54695f);
+  --edge-hover: linear-gradient(132deg, #b9d3ca, #5c7a70 30%, #48635a 70%, #86ab9d);
+  --edge-lit: linear-gradient(132deg, #effffa, #96e1cb8c 14%, #6da38f 48%, #96fde1c4 80%, #d6efe5);
+  --edge-entry: linear-gradient(132deg, #faffffcb, #96e1cb38 12%, #87979088 48%, #96fde173 77%, #cae4dbc4);
+  --edge-panel: linear-gradient(132deg, #4d5f58, #24302c 24%, #1d2825 72%, #3c4e47);
+  --face: linear-gradient(145deg, #141b19, #0b110f 70%, #0e1614);
+  --face-lit: radial-gradient(ellipse at 6% 0%, #1f4238, transparent 74%), linear-gradient(145deg, #141b19, #0b110f 70%, #0e1614);
+  --face-entry: radial-gradient(ellipse at 93% 130%, #94edce17, transparent 52%), linear-gradient(145deg, #1a2120, #101514 67%, #101816);
+  --face-panel: radial-gradient(ellipse 60% 80% at 0 0, #13201c, transparent 70%), #0a100e;
+  --plate-lit: linear-gradient(118deg, #98f7d51c, #98f7d508 46%, #98f7d512);
+  --corner: linear-gradient(90deg, #b6edda55, #d5ffefed, #5188796b);
+  --sweep-light: #b9ffe8;
+  --sweep-core: #ffffff;
+  --menu: radial-gradient(ellipse 90% 58px at 20% 0, #1d342d, transparent) #0d1513;
+  --menu-edge: #3a5049;
+  /* The chosen row of a menu, from left to right. */
+  --choice: #98f7d521;
+  --choice-end: #98f7d50a;
+  --drawer-light: #15291f;
+
+  --primary: linear-gradient(175deg, #c2ffe8 0%, #a0f9d8 45%, #89e1c2 96%);
+  --primary-edge: #c5f8e5;
+  --primary-shadow: inset 0 1px #ffffff9e, inset 0 -1px #061e1b38, 0 2px #30614f, 0 4px 24px #61f3c117;
+  --primary-shadow-hover: inset 0 1px #ffffffc4, inset 0 -1px #061e1b38, 0 2px #3d7a64, 0 4px 32px #61f3c13d;
+  --secondary: linear-gradient(160deg, #1b2221, #0e1413);
+  --secondary-edge: #35403e;
+
+  /* Strokes of light. */
+  --light: #86e6c7;
+  --light-hot: #eafff7;
+  --light-glow: #6ff5c55c;
+  --ribbon: linear-gradient(90deg, #5fbf9c00, #4c9a7f 45%, #a5dcc7);
+  --ribbon-lit: linear-gradient(90deg, #98f7d500, #98f7d5 55%, #eafff7);
+  --ribbon-base: #ffffff17;
+  --blade: linear-gradient(#a5dcc7, #4c9a7f66);
+  --bar: linear-gradient(90deg, #3f9a7c, #92f6d2 62%, #effff8);
+  --bar-amber: linear-gradient(90deg, #a86a38, #ffc18b 62%, #fff0e0);
+  --stage: radial-gradient(closest-side, #15362d, #10271f8c 42%, transparent);
+
+  --rim-blend: screen;
+  --rim-filter: none;
+  --rim-opacity: 1;
+  --optic-filter: none;
+
+  --rail-size: 268px;
+  --chat-width: 780px;
+  --page-width: 1312px;
+  --page-pad: 44px;
+  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: Plex, ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --ease-out: cubic-bezier(.2, .78, .2, 1);
+  --ease: 180ms cubic-bezier(.2, .78, .2, 1);
+
+  --code-bg: #070d0c;
+  --code-ink: #dfe9e6;
+  --comment: #8a9c96;
+  --keyword: #c9b6ff;
+  --string: #98f3d3;
+  --symbol: #8fd0ff;
+  --literal: #ffc18b;
+}
+
+/* The same glass by daylight: alabaster faces and dark emerald edges. */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7f6;
+  --chrome: #fafcfb;
+  --rail: #f0f4f2;
+  --surface: #ffffff;
+  --raised: #f3f7f5;
+  --hover: #e6edea;
+  --selected: #ffffff;
+  --well: #edf2f0;
+  --entry: #ffffff;
+  --hairline: #0d291f1f;
+  --stroke: #c3cfca;
+  --field: #7f908a;
+  --text: #0d1715;
+  --sub: #394944;
+  --muted: #55655f;
+  --accent: #0a7d5b;
+  --accent-ink: #ffffff;
+  --positive: #0a6f52;
+  --facet: #0e6b50;
+  --tint: #dff0e8;
+  --tint-line: #92c3ae;
+  --danger: #a12a2a;
+  --danger-bg: #f9e7e4;
+  --warning: #84480c;
+  --warning-bg: #f8ead7;
+  --amber: #b86c1e;
+  --over: rgb(20 38 32 / .36);
+  --sheen: rgb(255 255 255 / .9);
+  --glow: rgb(10 125 91 / .07);
+  --lift: 0 8px 28px -10px rgb(12 48 36 / .16);
+  --float: 0 24px 64px -12px rgb(12 48 36 / .34), inset 0 1px #fff;
+
+  --edge: linear-gradient(132deg, #7fa496, #bccbc5 22%, #c9d5d0 70%, #93ada2);
+  --edge-hover: linear-gradient(132deg, #3f7f69, #86a99c 30%, #97b3a8 70%, #5a8a78);
+  --edge-lit: linear-gradient(132deg, #07543d, #3a9a7a 14%, #6bb197 48%, #1f8a68 80%, #07543d);
+  --edge-entry: linear-gradient(132deg, #2f6b57, #8fb5a6 12%, #a9bdb5 48%, #4d9a7f 77%, #3a7a64);
+  --edge-panel: linear-gradient(132deg, #a5bbb2, #d0dad6 24%, #d5deda 72%, #b1c4bc);
+  --face: linear-gradient(145deg, #ffffff, #fbfdfc 70%, #f4f8f6);
+  --face-lit: radial-gradient(ellipse at 6% 0%, #d3eee2, transparent 74%), linear-gradient(145deg, #ffffff, #f8fcfa);
+  --face-entry: radial-gradient(ellipse at 93% 130%, #0a7d5b1c, transparent 52%), linear-gradient(145deg, #ffffff, #fbfdfc 67%, #f5f9f7);
+  --face-panel: radial-gradient(ellipse 60% 80% at 0 0, #ecf6f1, transparent 70%), #ffffff;
+  --plate-lit: linear-gradient(118deg, #0a7d5b1f, #0a7d5b0a 46%, #0a7d5b17);
+  --corner: linear-gradient(90deg, #0a7d5b44, #0a7d5bd0, #0a7d5b55);
+  --sweep-light: #2fae86;
+  --sweep-core: #07543d;
+  --menu: radial-gradient(ellipse 90% 58px at 20% 0, #dcf1e7, transparent) #ffffff;
+  --menu-edge: #a9c0b6;
+  --choice: #0a7d5b24;
+  --choice-end: #0a7d5b0a;
+  --drawer-light: #dcefe6;
+
+  --primary: linear-gradient(175deg, #15916c 0%, #0a7d5b 45%, #07694c 96%);
+  --primary-edge: #07694c;
+  --primary-shadow: inset 0 1px #ffffff52, inset 0 -1px #03251a40, 0 2px #05452f, 0 6px 20px -4px #0a7d5b40;
+  --primary-shadow-hover: inset 0 1px #ffffff70, inset 0 -1px #03251a40, 0 2px #05452f, 0 8px 28px -4px #0a7d5b70;
+  --secondary: linear-gradient(160deg, #ffffff, #f0f5f3);
+  --secondary-edge: #bccac4;
+
+  --light: #0f8260;
+  --light-hot: #07543d;
+  --light-glow: #0a7d5b4d;
+  --ribbon: linear-gradient(90deg, #0a7d5b00, #6bb197 45%, #2b8a6a);
+  --ribbon-lit: linear-gradient(90deg, #0a7d5b00, #0a7d5b 55%, #07543d);
+  --ribbon-base: #0d291f1c;
+  --blade: linear-gradient(#2b8a6a, #6bb19766);
+  --bar: linear-gradient(90deg, #7cc2a8, #0a7d5b 62%, #07543d);
+  --bar-amber: linear-gradient(90deg, #e3b184, #b86c1e 62%, #84480c);
+  --stage: radial-gradient(closest-side, #bfe6d6, #d9efe68c 42%, transparent);
+
+  /* On paper the light turns to ink. */
+  --rim-blend: multiply;
+  --rim-filter: invert(1) hue-rotate(180deg) saturate(1.5);
+  --rim-opacity: .62;
+  --optic-filter: invert(1) hue-rotate(180deg) saturate(1.25);
+
+  --code-bg: #f3f7f5;
+  --code-ink: #182521;
+  --comment: #56665f;
+  --keyword: #6b3fa0;
+  --string: #0c6549;
+  --symbol: #0c5687;
+  --literal: #8c4208;
+}

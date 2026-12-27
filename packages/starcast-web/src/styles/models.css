@@ -1,0 +1,203 @@
+.models-page > .optic { position: absolute; z-index: -1; top: -52px; right: max(-34px, -1 * var(--page-pad)); width: 350px; filter: var(--optic-filter); mask-image: linear-gradient(#000 62%, transparent 94%); pointer-events: none; }
+.models-page .page-title { max-width: calc(100% - 330px); }
+.models-page h1 { font-size: 52px; }
+.readouts { display: flex; flex-wrap: wrap; align-items: flex-end; row-gap: 18px; max-width: calc(100% - 210px); }
+.readouts > div { position: relative; padding: 0 20px; }
+.readouts > div:first-child { padding-left: 0; }
+.readouts > div:last-child { padding-right: 0; }
+.readouts > div + div::before {
+  position: absolute;
+  inset: 4px auto 4px 0;
+  width: 1px;
+  content: "";
+  background: var(--field);
+  opacity: .6;
+  transform: skewX(-25deg);
+}
+.readouts dt { color: var(--muted); font-size: 13px; }
+.readouts dd { margin-top: 2px; font: 500 24px/1.2 var(--sans); letter-spacing: -.045em; }
+.readouts dd span { color: var(--muted); font-size: 15px; letter-spacing: -.02em; }
+.readouts .lead dd { font-size: 42px; line-height: 1; letter-spacing: -.053em; color: var(--accent); }
+.readouts .chain { font-size: 19px; line-height: 29px; white-space: nowrap; }
+.filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 34px 0 18px; }
+.filters .input-shell { width: 270px; }
+.filters .segmented { margin-left: auto; }
+.filter-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.observatory { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 18px; align-items: start; }
+.observatory[data-layout="matrix"] { grid-template-columns: minmax(0, 1fr); }
+
+/* A card shows its price first. The stroke in it measures against the axis above. */
+.listings .price-axis { margin: -4px 20px 4px; }
+.rate-cards { display: grid; gap: 10px; }
+.rate-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(var(--gauges, 252px), auto);
+  align-items: baseline;
+  gap: 0 20px;
+  padding: 17px 20px 16px;
+}
+.rate-card:hover { --rim: var(--edge-hover); }
+.rate-card[data-chosen="true"]:hover { --rim: var(--edge-lit); }
+.rate-card > * { grid-column: 1 / -1; }
+.rate-card h2 { grid-area: 1 / 1; font-size: 21px; line-height: 1.3; overflow-wrap: anywhere; }
+.rate-card .rate-price { grid-area: 1 / 2; justify-self: end; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.rate-price strong { color: var(--text); font-size: 28px; font-weight: 540; line-height: 1; letter-spacing: -.05em; }
+[data-chosen="true"] > .rate-price strong { color: var(--light-hot); }
+.rate-led { display: flex; flex-wrap: wrap; align-items: center; margin-top: 3px; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.rate-led span:not(:last-child)::after { margin-inline: 8px; color: var(--muted); content: "·"; }
+.rate-led::before { width: 6px; height: 6px; margin-right: 9px; content: ""; background: var(--light); border-radius: 50%; box-shadow: 0 0 10px var(--light-glow); }
+.rate-led[data-ready="false"]::before { background: var(--warning); box-shadow: none; }
+.rate-led[data-ready="false"] span:first-child { color: var(--warning); }
+.rate-hardware { margin-top: 1px; color: var(--muted); font-size: 13.5px; }
+.rate-hardware strong { color: var(--sub); font-weight: 500; }
+.rate-card .price-ribbon { margin: 13px 0 14px; }
+.rates-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.rate-card .rates-row { grid-column: 1; }
+.rates-row dt, .micro-bars { color: var(--muted); font-size: 12.5px; }
+.rates-row dd { font-size: 14px; font-weight: 500; }
+.rate-card .micro-bars { grid-column: 2; display: grid; align-self: center; gap: 9px; }
+.micro-bars > div { display: grid; grid-template-columns: 66px 1fr; align-items: center; gap: 10px; line-height: 1.35; }
+.rate-card .badges { grid-column: 1; align-self: center; margin-top: 15px; }
+.rate-card .rate-budget { grid-column: 2; margin-top: 15px; color: var(--muted); font-size: 13px; text-align: right; }
+.rate-budget strong { color: var(--text); font-weight: 520; }
+.rate-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--hairline); }
+.rate-foot .copy-value { margin-right: auto; font-size: 12.5px; color: var(--sub); }
+
+.price-speed { margin-top: 14px; padding: 20px 22px 16px; }
+.price-speed > p { margin-top: 3px; font-size: 13.5px; }
+.plot { display: grid; grid-template-columns: 34px minmax(0, 1fr); margin-top: 14px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.plot-y { position: relative; }
+.plot-y span { position: absolute; right: 10px; transform: translateY(50%); }
+.plot-area { position: relative; height: 178px; border-left: 1px solid var(--stroke); }
+.plot-area > i { position: absolute; inset-inline: 0; height: 1px; background: var(--hairline); }
+.plot-area > i:first-child { background: var(--stroke); }
+.plot-x { position: relative; grid-column: 2; height: 24px; margin-top: 7px; }
+.plot-x span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.plot-x span:first-child { transform: none; }
+.plot-x span:last-child { transform: translateX(-100%); }
+.plot-unit { margin-top: 16px; color: var(--sub); font-size: 12px; }
+.plot + .plot-unit { margin-top: 0; text-align: right; }
+/* The target is larger than the star. */
+.plot-mark { position: absolute; width: 36px; height: 36px; margin: 0 0 -18px -18px; display: grid; place-items: center; border-radius: 50%; }
+.plot-mark:is(:hover, :focus-visible) { z-index: 1; background: var(--tint); }
+.plot-mark svg { overflow: visible; }
+.plot-mark svg { filter: drop-shadow(0 0 8px var(--light-glow)); }
+.plot-mark path { fill: var(--light); stroke: var(--surface); stroke-width: 5px; paint-order: stroke; }
+.plot-label { position: absolute; left: 35px; display: grid; padding: 3px 7px; text-align: left; white-space: nowrap; line-height: 1.35; border-radius: 6px; }
+.plot-mark[data-side="left"] .plot-label { left: auto; right: 35px; text-align: right; }
+.plot-label strong { color: var(--text); font-size: 13px; font-weight: 560; }
+.plot-label span { color: var(--sub); }
+.plot-mark:is(:hover, :focus-visible) .plot-label { background: var(--raised); }
+.estimator { padding: 20px; }
+.estimator h2 { margin-bottom: 14px; }
+.estimator .segmented { display: flex; }
+.estimator .segmented button { flex: 1; justify-content: center; padding-inline: 6px; }
+.sliders { display: grid; gap: 7px; margin-top: 16px; }
+.slider { display: block; font-size: 13.5px; color: var(--sub); }
+.slider output { color: var(--text); font-size: 12.5px; }
+.costs { margin-top: 12px; border-top: 1px solid var(--hairline); }
+.costs li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 12px; padding-block: 9px 10px; font-size: 13.5px; }
+.costs li + li { border-top: 1px solid var(--hairline); }
+.cost-name strong { display: block; font-weight: 560; line-height: 1.35; }
+.cost-name small { color: var(--muted); font-size: 12px; }
+.costs .mono { font-size: 13px; }
+.costs .best .mono { color: var(--positive); }
+.costs .bar { grid-column: 1 / -1; }
+.costs .limited :is(strong, .mono) { color: var(--muted); font-weight: 420; }
+.costs .limited .bar { opacity: .5; }
+.costs .reference strong { color: var(--sub); }
+.saving { padding-top: 12px; font-size: 13.5px; border-top: 1px solid var(--hairline); }
+.saving strong { color: var(--text); }
+.fine-print { margin-top: 9px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.observatory[data-layout="matrix"] .estimator { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 0 36px; }
+.observatory[data-layout="matrix"] .estimator > :not(.costs, .saving, .fine-print) { grid-column: 1; }
+.observatory[data-layout="matrix"] .costs { grid-area: 1 / 2 / span 4; margin: 0; border: 0; }
+.observatory[data-layout="matrix"] :is(.saving, .fine-print) { grid-column: 1 / -1; }
+
+.table-frame { overflow-x: auto; }
+.table-frame:focus-visible { outline-offset: -3px; }
+.table-frame table { width: 100%; text-align: left; font-size: 13.5px; }
+.table-frame :is(th, td) { padding: 13px 10px; white-space: nowrap; }
+.table-frame th { padding-block: 11px; font-weight: 500; font-size: 12.5px; color: var(--muted); }
+.table-frame td { border-top: 1px solid var(--hairline); vertical-align: middle; }
+.table-frame tbody tr { transition: background-color var(--ease); }
+.table-frame tbody tr:hover { background: color-mix(in srgb, var(--raised) 60%, transparent); }
+.table-frame tr > :first-child { padding-left: 20px; }
+.table-frame tr > :last-child { padding-right: 16px; }
+.market-table small { display: block; color: var(--muted); font-size: 12px; }
+.market-table .model-info small { margin: 2px 0 0 27px; }
+.market-table .copy-value { font-size: 12.5px; }
+.market-table tr[data-chosen="true"] { background: linear-gradient(90deg, var(--choice), var(--choice-end) 70%); }
+.market-table .price-ribbon { min-width: 74px; margin-top: 3px; }
+.market-action { text-align: right; }
+.market-action .icon-btn { vertical-align: middle; margin-right: 4px; }
+.market-footnote { display: flex; gap: 9px; align-items: flex-start; margin-top: 16px; }
+.market-footnote svg { flex: none; margin-top: 2px; color: var(--positive); }
+.market-footnote p, .rejected { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.rejected { margin-top: 16px; padding-block: 12px; border-top: 1px solid var(--hairline); }
+.rejected li { padding: 8px 0; }
+.rejected summary:hover { color: var(--text); }
+
+@media (max-width: 1280px) {
+  .observatory { grid-template-columns: minmax(0, 1fr) 336px; }
+  .rate-card { --gauges: 200px; }
+  .readouts > div { padding-inline: 17px; }
+}
+@media (max-width: 1160px) {
+  .rate-card :is(.rates-row, .badges) { grid-column: 1 / -1; }
+  .rate-card { --gauges: 0; }
+  .rate-card .micro-bars { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 13px; }
+  .rate-card .rate-budget { grid-column: 1 / -1; margin-top: 9px; text-align: left; }
+  .readouts { max-width: none; }
+  .models-page > .optic { top: -44px; width: 262px; mask-image: linear-gradient(#000 45%, transparent 80%); }
+  .models-page .page-title { max-width: calc(100% - 250px); }
+}
+@media (max-width: 1240px) {
+  .market-table, .market-table tbody, .market-table tr, .market-table td { display: block; }
+  .market-table thead { display: none; }
+  .market-table tbody tr { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px 12px; padding: 17px 20px; }
+  .market-table tbody tr + tr { border-top: 1px solid var(--hairline); }
+  .table-frame .market-table tbody tr > td { padding: 0; border: 0; white-space: normal; }
+  .market-table .model-info { grid-column: 1 / 4; }
+  .market-table .market-action { grid-area: 1 / 4 / 2 / 6; }
+  .market-table td[data-title]::before { display: block; content: attr(data-title); color: var(--muted); font-size: 12px; }
+}
+@media (max-width: 1020px) {
+  .observatory { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 790px) {
+  .models-page > .optic { top: -30px; width: 176px; mask-image: linear-gradient(#000 42%, transparent 72%); }
+  .models-page .page-title { max-width: none; }
+  .models-page h1 { max-width: 5em; font-size: 37px; }
+  .readouts { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 14px 12px; }
+  .readouts > div { padding: 0; }
+  .readouts > div + div::before { display: none; }
+  .readouts .lead { grid-column: 1 / -1; }
+  .readouts .lead dd { font-size: 38px; }
+  .readouts dd { font-size: 21px; }
+  .readouts dt { font-size: 12.5px; }
+  .readouts .chain { font-size: 16px; line-height: 25px; }
+  .price-speed { padding: 16px; }
+  .filters { margin: 22px 0 12px; }
+  .filters .input-shell { width: 100%; }
+  .filters .segmented { margin-left: 0; flex: 1; }
+  .filters .segmented button { flex: 1; justify-content: center; min-height: 34px; }
+  .filter-pills { width: 100%; }
+  .filter-pills .pill { flex: 1; justify-content: center; padding-inline: 8px; }
+  .rate-card { padding: 15px 16px 14px; }
+  .rate-card h2 { font-size: 18.5px; }
+  .rate-price strong { font-size: 23px; }
+  .rates-row { grid-template-columns: repeat(4, auto); justify-content: space-between; }
+  .rate-card .micro-bars { gap: 16px; }
+  .micro-bars > div { grid-template-columns: auto 1fr; }
+  .rate-foot .copy-value { flex: 1 0 100%; }
+  .rate-foot .btn { flex: 1; }
+  .listings .price-axis { margin-inline: 16px; }
+  .price-axis-line span:nth-of-type(even):not(:last-of-type) { display: none; }
+  .estimator, .observatory[data-layout="matrix"] .estimator { display: block; padding: 17px; }
+  .observatory[data-layout="matrix"] .costs { margin-top: 12px; }
+  .market-table tbody tr { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 16px; }
+  .market-table .model-info { grid-column: 1 / -1; }
+  .market-table .market-action { grid-area: auto / 1 / auto / -1; }
+  .market-table td[data-title="Seller"] { grid-column: 1 / -1; }
+}

@@ -7,9 +7,11 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Networks } from "@stellar/stellar-sdk";
 import { DEFAULT_MIN_LINK_SHARE_BPS, DEFAULT_MIN_LINK_STROOPS } from "./audit.js";
+import { readCorsOrigins } from "./cors.js";
 import { PointsEngine } from "./engine.js";
 import { HttpDirectoryTelemetrySource, SorobanEventSource } from "./indexer.js";
 import { ValidationError, readAddress, readInteger, readString } from "./json.js";
+import { redactSecrets } from "./safe_text.js";
 import { DEFAULT_MAX_STALE_SEC, DEFAULT_PORT, PointsServer } from "./server.js";
 import { PointsStore } from "./store.js";
 import { HorizonTransferGraphSource } from "./transfers.js";
@@ -40,6 +42,9 @@ const USAGE = `Usage: starcast-points --channels-contract <C...> --deposits-cont
   --host <address>              Address to listen on (127.0.0.1)
   --port <number>               Port to listen on (${DEFAULT_PORT})
   --data-dir <path>             Where to keep state (~/.starcast/points)
+  --cors-origins <origins>      Web apps that may call this server from a browser, such as
+                                https://app.example.com. Separated by commas, or repeated. Can also be
+                                set as STARCAST_CORS_ORIGINS
   --poll-interval-sec <number>  Pause between two looks at the chain (15)
   --max-stale-sec <number>      Age of the index at which /v1/health stops being ok (${DEFAULT_MAX_STALE_SEC}, or
                                 three polls if that is longer)
@@ -101,6 +106,7 @@ async function main(): Promise<void> {
       "min-link-stroops": { type: "string", default: String(DEFAULT_MIN_LINK_STROOPS) },
       "min-link-share-bps": { type: "string", default: String(DEFAULT_MIN_LINK_SHARE_BPS) },
       "horizon-max-pages": { type: "string", default: "200" },
+      "cors-origins": { type: "string", multiple: true, default: [] },
       "allow-incomplete-finalization": { type: "boolean", default: false },
       help: { type: "boolean", default: false },
     },
@@ -109,8 +115,9 @@ async function main(): Promise<void> {
     process.stdout.write(USAGE);
     return;
   }
-  const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`);
+  const log = (message: string) => console.log(redactSecrets(`${new Date().toISOString()} ${message}`));
   const port = readNumber(values.port, "--port", 0, 65_535);
+  const corsOrigins = readCorsOrigins(values["cors-origins"], process.env.STARCAST_CORS_ORIGINS);
   const pollSec = readNumber(values["poll-interval-sec"], "--poll-interval-sec", 1, 86_400);
   const maxStaleSec =
     values["max-stale-sec"] === undefined
@@ -163,7 +170,7 @@ async function main(): Promise<void> {
       ? { telemetry: new HttpDirectoryTelemetrySource(values["directory-url"]) }
       : {}),
   });
-  const server = new PointsServer(store, { log, maxStaleSec, status: () => engine.status });
+  const server = new PointsServer(store, { log, maxStaleSec, corsOrigins, status: () => engine.status });
   log(`Listening on ${await server.listen(port, values.host)}`);
   if (allowlist.length === 0) {
     log("No --exchange-allowlist: people who withdraw from the same exchange will look linked");
@@ -189,7 +196,8 @@ async function main(): Promise<void> {
 
 /** The server may be listening by now, which would keep the process alive. */
 function fail(err: unknown): void {
-  console.error(err instanceof Error ? err.message : String(err));
+  // People paste their secret key by mistake, and the messages of the system repeat what they were given.
+  console.error(redactSecrets(err instanceof Error ? err.message : String(err)));
   process.exit(1);
 }
 

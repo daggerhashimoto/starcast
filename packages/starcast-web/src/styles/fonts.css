@@ -1,0 +1,15 @@
+/* Self-hosted: both files ship in dist/starcast, and the page's policy allows no other source. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("/starcast/inter.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Plex";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 500;
+  src: url("/starcast/plex.woff2") format("woff2");
+}
