@@ -96,7 +96,7 @@ input::-webkit-search-cancel-button, input::-webkit-search-decoration { -webkit-
 
 /* Sidebar */
 .chats { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-.find { display: flex; align-items: center; flex: none; gap: 7px; height: 28px; margin: 0 10px 8px; padding: 0 9px; border-radius: 7px; background: var(--row); color: var(--muted); }
+.find { display: flex; align-items: center; flex: none; gap: 9px; height: 28px; margin: 0 10px 8px; padding: 0 9px; border-radius: 7px; background: var(--row); color: var(--muted); }
 .find input { width: 100%; padding: 0; border: 0; outline: 0; background: none; color: var(--text); cursor: text; -webkit-user-select: text; user-select: text; }
 .find:focus-within { box-shadow: 0 0 0 2px var(--on); }
 .list { flex: 1; min-height: 0; overflow: auto; padding: 0 10px 10px; }
