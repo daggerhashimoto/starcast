@@ -33,7 +33,7 @@ pub const SPENDING_AUTH_TAG: &str = "STARCAST_V2_SPD1";
 pub const SPENDING_AUTH_LEN: usize = 200;
 pub const CHANNEL_SALT_LEN: usize = 16;
 
-const MAX_U32: u64 = u32::MAX as u64;
+const MAX_U32: u64 = 0xffff_ffff;
 
 /// An account (`G...`) or a contract (`C...`). Nothing else can hold a deposit or be paid.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

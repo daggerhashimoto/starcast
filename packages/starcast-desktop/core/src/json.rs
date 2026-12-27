@@ -126,14 +126,17 @@ impl JsonObject {
         Self(slots.into_iter().flatten().collect())
     }
 
-    /// Adds a member, for objects that this crate writes itself.
-    pub(crate) fn with(mut self, key: &str, value: impl Into<Json>) -> Self {
-        self.0.push((Text::from(key), value.into()));
+    /// Sets a member. A new one goes to the end.
+    pub fn with(mut self, key: &str, value: impl Into<Json>) -> Self {
+        match self.0.iter_mut().find(|(name, _)| *name == key) {
+            Some((_, old)) => *old = value.into(),
+            None => self.0.push((Text::from(key), value.into())),
+        }
         self
     }
 
     /// Leaves the member out if there is no value.
-    pub(crate) fn with_some(self, key: &str, value: Option<impl Into<Json>>) -> Self {
+    pub fn with_some(self, key: &str, value: Option<impl Into<Json>>) -> Self {
         match value {
             Some(value) => self.with(key, value),
             None => self,
@@ -144,7 +147,7 @@ impl JsonObject {
         self.0.iter().find(|(name, _)| *name == key).map(|(_, value)| value)
     }
 
-    pub(crate) fn without(mut self, key: &str) -> Self {
+    pub fn without(mut self, key: &str) -> Self {
         self.0.retain(|(name, _)| *name != key);
         self
     }
