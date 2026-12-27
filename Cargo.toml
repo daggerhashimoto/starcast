@@ -9,6 +9,8 @@ members = [
     "contracts/starcast-deposits",
     "contracts/starcast-channels",
 ]
+# The desktop app is its own workspace, with its own lock file and profiles. Nothing here builds it.
+exclude = ["packages/starcast-desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

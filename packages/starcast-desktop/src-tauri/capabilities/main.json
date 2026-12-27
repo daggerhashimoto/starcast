@@ -1,0 +1,28 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "All that the page may ask of the app. Of Tauri's own commands, only the two that a title bar needs: moving the window, and zooming it with a double click.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
+    "allow-net-open",
+    "allow-net-read",
+    "allow-net-cancel",
+    "allow-page-busy",
+    "allow-page-theme",
+    "allow-commands-ready",
+    "allow-menu-state",
+    "allow-wallet-public-key",
+    "allow-wallet-create",
+    "allow-wallet-sign-transaction",
+    "allow-wallet-sign-message",
+    "allow-wallet-show-secret",
+    "allow-wallet-remove",
+    "allow-settings-read",
+    "allow-settings-change",
+    "allow-notify",
+    "allow-save-file"
+  ]
+}

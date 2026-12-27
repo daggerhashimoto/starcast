@@ -1,0 +1,20 @@
+{
+  "name": "@starcast/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Starcast v2 as a small desktop app: the web app in the system's web view, everything else in Rust",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "page": "node scripts/page.mjs",
+    "build": "node scripts/build.mjs",
+    "check:release": "node scripts/check-release.mjs",
+    "build:drive": "tauri build --debug --bundles app --features drive --config '{\"identifier\":\"run.0ai.starcast.test\"}'",
+    "test": "node --test 'test/*.test.mjs'"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}
