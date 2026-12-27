@@ -7,8 +7,11 @@
 pub mod bytes;
 pub mod error;
 pub mod json;
+pub mod keys;
+mod strkey;
 pub mod text;
 pub mod validate;
+pub mod wire;
 
 pub use error::{Error, ErrorKind, Result};
 pub use json::{Json, JsonObject};
