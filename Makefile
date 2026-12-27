@@ -36,7 +36,9 @@ check-typecheck:
 	cd cli && npm run typecheck
 	cd web && npx tsc --noEmit -p tsconfig.app.json && npx tsc --noEmit -p tsconfig.node.json
 
+# The CLI's parity test compares it with the built protocol package.
 check-cli:
+	cd packages/starcast-protocol && { [ -d node_modules ] || npm ci --no-audit --no-fund; } && npm run build
 	cd cli && npm test
 
 check-web:

@@ -132,6 +132,7 @@ cd ml && uv run --frozen python poseidon2_bn254.py
 make check-scripts
 
 # TypeScript CLI typecheck, tests (spawns mock Python gateways), and channel + vault vector parity check
+# (first build packages/starcast-protocol, which the v2 parity test compares with: npm install && npm run build)
 cd cli
 npm run typecheck
 npm test

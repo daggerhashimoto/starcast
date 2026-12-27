@@ -11,6 +11,8 @@ npm test
 
 `npm test` verifies v1 (120-byte `BTSR_MPP_VOUCH_1`) and v2 (184-byte network/contract domain-separated `BTSR_MPP_VOUCH_2`) preimage parity between Node, Soroban, and Python, tests the client-side Secret and PII Guard, and runs end-to-end HTTP 402, SSE streaming, Ed25519 voucher, Tier B relay settlement, and bait-and-switch dispute suites against `ml/colab_qwen30b_vllm_server.py` and `ml/bedrock_relay_server.py` in local CPU mock mode (`MPP_MOCK_MODE=1`). The vault suite brings its own contract, Coordinator, and gateways, and checks every message against `contracts/mpp-vault/testdata/vault-vectors.json`.
 
+`npm run test:v2` runs only the tests of `init`, `sell`, `proxy` and `vault`. One of them compares the CLI's copy of the v2 protocol with `@starcast/protocol`, so run `npm install && npm run build` in `packages/starcast-protocol` first. The CLI itself does not need that package.
+
 ## Quick start
 
 Both commands work on Stellar Testnet, with test money, and can be run again: what is done already is left alone.
