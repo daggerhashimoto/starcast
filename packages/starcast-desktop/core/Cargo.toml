@@ -1,0 +1,31 @@
+[package]
+name = "starcast-core"
+version = "0.1.0"
+description = "The Starcast v2 protocol: what is signed, billed, paid and encrypted. No network or disk access"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Not part of the workspace of the contracts, whose profiles and lock file have other needs.
+[workspace]
+
+[dependencies]
+# The app's TLS brings it already.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
+url = { version = "2.5", default-features = false, features = ["std"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Input from outside may never end the process, and no amount may wrap around or become a float.
+[lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+float_arithmetic = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+string_slice = "deny"
+unreachable = "deny"
+unwrap_used = "deny"

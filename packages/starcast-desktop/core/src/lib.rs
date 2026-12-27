@@ -1,0 +1,15 @@
+//! The Starcast v2 protocol, for the app's local proxy and seller.
+//!
+//! `packages/starcast-protocol` is the specification, and each module here has the name of the file it
+//! mirrors. Nothing in this crate opens a socket or a file or reads the clock: callers bring bytes and the
+//! time, and get back bytes to send and decisions.
+
+pub mod bytes;
+pub mod error;
+pub mod json;
+pub mod text;
+pub mod validate;
+
+pub use error::{Error, ErrorKind, Result};
+pub use json::{Json, JsonObject};
+pub use text::Text;
