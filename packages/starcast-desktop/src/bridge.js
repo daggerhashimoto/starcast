@@ -1,6 +1,7 @@
 /**
  * Runs in the page before any of its own code. It sends every `https:` request through Rust, since the
- * services do not answer to the origin of an app, and tells Rust when the page must not be closed.
+ * services do not answer to the origin of an app. And it is `window.starcastDesktop`, see
+ * `starcast-web/src/desktop/bridge.ts`, which says what each part does.
  *
  * The page pulls a reply piece by piece. So the pieces stay in order, and a server that sends faster
  * than the page reads is slowed down as in a browser.
@@ -87,8 +88,53 @@
   }
 
   window.fetch = fetchThroughRust;
+
+  /** For what the page does not wait for. */
+  const tell = (command, args) => void invoke(command, args);
+  /** Rust fails with a sentence, and the page expects an error. */
+  const ask = (command, args) =>
+    invoke(command, args).catch((reason) => {
+      throw new Error(String(reason));
+    });
+
+  let onCommand;
+  window.addEventListener("starcast-command", ({ detail }) => onCommand?.(detail));
+
+  // The window shows as soon as it knows the theme, in the colour of that theme.
+  let shownTheme;
+  function tellTheme() {
+    const isSystemLight = () => window.matchMedia("(prefers-color-scheme: light)").matches;
+    const theme = document.documentElement.dataset.theme ?? (isSystemLight() ? "light" : "dark");
+    if (theme === shownTheme) return;
+    shownTheme = theme;
+    tell("page_theme", { isLight: theme === "light" });
+  }
+  const { document } = window;
+  new window.MutationObserver(tellTheme).observe(document, { subtree: true, attributeFilter: ["data-theme"] });
+  document.addEventListener("DOMContentLoaded", tellTheme, { once: true });
+
   window.starcastDesktop = Object.freeze({
-    /** While it is true, closing the window or quitting waits: a reply or a payment is on its way. */
-    setBusy: (isBusy) => void invoke("page_busy", { isBusy }),
+    platform: "__PLATFORM__",
+    setBusy: (isBusy) => tell("page_busy", { isBusy }),
+    setMenu: (state) => tell("menu_state", { state }),
+    onCommand(run) {
+      const isFirst = !onCommand;
+      onCommand = run;
+      if (isFirst) tell("commands_ready");
+    },
+    wallet: Object.freeze({
+      publicKey: () => ask("wallet_public_key"),
+      create: () => ask("wallet_create"),
+      signTransaction: (base) => ask("wallet_sign_transaction", { signatureBase: Array.from(base) }),
+      signMessage: (message) => ask("wallet_sign_message", { message: Array.from(message) }),
+      showSecret: () => ask("wallet_show_secret"),
+      remove: () => ask("wallet_remove"),
+    }),
+    settings: Object.freeze({
+      read: () => ask("settings_read"),
+      change: (values) => ask("settings_change", { values }),
+    }),
+    notify: (title, body) => tell("notify", { title, body }),
+    saveFile: (name, text) => ask("save_file", { name, text }),
   });
 })();
