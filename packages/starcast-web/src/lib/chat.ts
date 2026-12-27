@@ -4,8 +4,10 @@
  */
 
 import { nanodollarsToNumber } from "./amounts.js";
+import { type Attachment, composeMessage, readAttachments } from "./attachments.js";
 import { utf8Length } from "./bytes.js";
 import type { TurnEvent, TurnRequest } from "./channel.js";
+import { CHAT_PREFIX as THREAD_PREFIX } from "./chat_history.js";
 import type { DirectoryOffering } from "./directory.js";
 import { E2eeError } from "./e2ee.js";
 import {
@@ -16,6 +18,7 @@ import {
   SellerResponseError,
   WalletSetupError,
 } from "./errors.js";
+import type { FreeProof, FreeQuota, RelayEvent, RelayModel, RelayRequest } from "./free_relay.js";
 import type { OfferingSpec } from "./manifest.js";
 import { type Usage, estimateInputTokens, readUsage } from "./metering.js";
 import {
@@ -45,6 +48,7 @@ import {
   readString,
   readText,
 } from "./validate.js";
+import { type SearchProgress, type WebSource, readWebSources } from "./web_search.js";
 
 /** The bill of one reply. The seller signed it, this browser checked it, and it is paid. */
 export interface TurnReceipt {
@@ -54,6 +58,15 @@ export interface TurnReceipt {
   receiptHash: string;
   sellerAddress: string;
   channelId: string;
+}
+
+/** What the free relay said about its reply. It signs nothing, and there is nothing to pay. */
+export interface RelayNote {
+  /** As the relay counts them, thoughts included. */
+  tokens: number;
+  tokensPerSec: number | null;
+  /** SHA-256 of the whole reply, which this browser checked. Null until the reply has ended. */
+  responseHash: string | null;
 }
 
 export interface ChatError {
@@ -89,6 +102,17 @@ export interface ChatMessage {
   model: string;
   /** Earlier messages that were left out because the model could not have read them all. */
   omittedMessages: number;
+  // The others are missing where they do not apply.
+  /** Files that went along with a question. */
+  attachments?: Attachment[];
+  /** Pages that the reply was written from. */
+  sources?: WebSource[];
+  /** What the relay is looking up right now. Gone once it answers, and not read back from the storage. */
+  search?: SearchProgress;
+  /** Set on every reply of the free relay, and on no other. */
+  relay?: RelayNote;
+  /** Earlier messages that the relay did not get, because they were encrypted for a seller. */
+  withheldMessages?: number;
 }
 
 export interface ChatThread {
@@ -97,7 +121,7 @@ export interface ChatThread {
   title: string;
   createdAt: number;
   updatedAt: number;
-  /** `DirectoryOffering.id` of the model in use, or null for the default. */
+  /** `DirectoryOffering.id` or `RelayModel.id` of the model in use, or null for the default. */
   offeringId: string | null;
   /** How long the model is to think, or null for its own setting. Only models that reason are told. */
   effort: ReasoningEffort | null;
@@ -125,7 +149,6 @@ export interface TurnSource {
   settleAll(signal?: AbortSignal): Promise<SettleResult[]>;
 }
 
-const THREAD_PREFIX = "starcast.v2.chat.";
 const MAX_MESSAGES = 2_000;
 const MAX_TEXT_LENGTH = 2_000_000;
 const TITLE_LENGTH = 60;
@@ -141,6 +164,30 @@ const MESSAGE_WRAPPER_BYTES = 80;
 /** A reply comes in many small pieces, and nobody sees more than this many of them a second. */
 const SHOW_EVERY_MS = 33;
 const SAVE_EVERY_MS = 2_000;
+
+/** `FreeRelay`, as far as chats need it. */
+export interface RelaySource {
+  infer(request: RelayRequest, signal: AbortSignal): AsyncGenerator<RelayEvent>;
+}
+
+export interface FreeTurnOptions {
+  attachments?: readonly Attachment[];
+  /** Ignored while the chat has files in it, whose words could end up in a search. */
+  search?: boolean;
+  /** Counts the reply by a key. Null counts it by network address. */
+  proof?: FreeProof | null;
+  onQuota?: (quota: FreeQuota) => void;
+}
+
+/** What one turn needs, whoever answers it. */
+interface Turn {
+  history: ChatMessage[];
+  /** The new message with its files. */
+  content: string;
+  effort: ReasoningEffort | null;
+  signal: AbortSignal;
+  update: (change: Partial<ChatMessage>) => void;
+}
 
 export interface ChatEngineOptions {
   storage?: KeyValueStorage;
@@ -213,8 +260,8 @@ export class ChatEngine extends Store<ChatSnapshot> {
     this.#save(id);
   }
 
-  /** Picks the model for the chat on show. What was said so far goes to the new one too. */
-  selectOffering(offeringId: string): void {
+  /** Picks the model for the chat on show, or the default. What was said so far goes to the new one too. */
+  selectOffering(offeringId: string | null): void {
     const { activeThreadId } = this.state;
     this.set({ newChatOfferingId: offeringId });
     if (activeThreadId === null) return;
@@ -237,8 +284,80 @@ export class ChatEngine extends Store<ChatSnapshot> {
    * Adds a message to the chat on show and streams the reply into it. The promise resolves when the
    * reply has ended, also if that was an error: then the reply's `error` says why.
    */
-  async sendMessage(source: TurnSource, target: DirectoryOffering, text: string, options: BuyOptions = {}): Promise<void> {
-    const content = text.trim();
+  sendMessage(
+    source: TurnSource,
+    target: DirectoryOffering,
+    text: string,
+    { attachments, ...options }: BuyOptions & { attachments?: readonly Attachment[] } = {},
+  ): Promise<void> {
+    const about = { offeringId: target.id, model: target.offering.service_id, encrypted: target.supportsE2ee };
+    return this.#send(about, text, attachments, async ({ history, content, effort, signal, update }) => {
+      const { request, omitted } = buildRequest(target.offering, history, content, effort);
+      update({ omittedMessages: omitted });
+      let [said, thought] = ["", ""];
+      for await (const event of source.infer(target, request, { ...options, signal })) {
+        if (event.type === "delta" && "text" in event) update({ text: (said += event.text) });
+        else if (event.type === "delta" && "reasoning" in event) update({ reasoning: (thought += event.reasoning) });
+        else if (event.type === "done") update({ finishReason: event.finish_reason });
+        else if (event.type === "receipt") update({ receipt: await toTurnReceipt(event.receipt, target) });
+      }
+    });
+  }
+
+  /** The same, answered by the free relay: not encrypted end to end, and without a bill. */
+  sendFreeMessage(source: RelaySource, model: RelayModel, text: string, options: FreeTurnOptions = {}): Promise<void> {
+    const { attachments, search = false, proof = null, onQuota } = options;
+    const relay: RelayNote = { tokens: 0, tokensPerSec: null, responseHash: null };
+    const about = { offeringId: model.id, model: model.name, encrypted: false, relay };
+    return this.#send(about, text, attachments, async ({ history, content, effort, signal, update }) => {
+      const allowance = proof ? model.wallet : model.guest;
+      if (!allowance) throw new ReplyError("wallet_needed", `The relay answers with ${model.name} only for a wallet`);
+      const maxTokens = Math.min(allowance.maxTokens, Math.ceil(model.contextTokens / 2));
+      // What was encrypted for a seller stays between the user and that seller.
+      const turns = answeredTurns(history);
+      const open = turns.filter((turn) => !turn.some(({ encrypted }) => encrypted));
+      const { messages, kept } = fitContext(open, content, model.contextTokens - maxTokens);
+      const hasFiles = Boolean(attachments?.length) || kept.some(([question]) => question.attachments?.length);
+      update({
+        omittedMessages: 2 * (open.length - kept.length),
+        ...(turns.length > open.length ? { withheldMessages: 2 * (turns.length - open.length) } : {}),
+      });
+      const request: RelayRequest = {
+        model,
+        messages: messages.map(([role, words]) => ({ role, content: words })),
+        maxTokens,
+        effort,
+        search: search && model.canSearch && !hasFiles,
+        proof,
+      };
+      let [said, thought] = ["", ""];
+      for await (const event of source.infer(request, signal)) {
+        if (event.type === "started" || event.type === "done") {
+          if (event.quota) onQuota?.(event.quota);
+        }
+        if (event.type === "delta") {
+          if (event.isThought) thought += event.text;
+          else said += event.text;
+          relay.tokens = event.tokens;
+          update({ ...splitThoughts(thought, said), relay: { ...relay }, search: undefined });
+        } else if (event.type === "search") update({ search: event.progress ?? undefined });
+        else if (event.type === "sources") update({ search: undefined, ...(event.sources.length ? { sources: event.sources } : {}) });
+        else if (event.type === "done") {
+          const { finishReason, responseHash, tokensPerSec } = event;
+          update({ finishReason, relay: { ...relay, responseHash, tokensPerSec } });
+        }
+      }
+    });
+  }
+
+  async #send(
+    about: Pick<ChatMessage, "model" | "encrypted" | "relay"> & { offeringId: string },
+    text: string,
+    attachments: readonly Attachment[] = [],
+    run: (turn: Turn) => Promise<void>,
+  ): Promise<void> {
+    const written = text.trim();
+    const content = composeMessage(written, attachments);
     if (content === "" || this.#running) return;
     const abort = new AbortController();
     const threadId = this.state.activeThreadId ?? this.#newId();
@@ -253,37 +372,35 @@ export class ChatEngine extends Store<ChatSnapshot> {
       finishReason: null,
       error: null,
       receipt: null,
-      encrypted: target.supportsE2ee,
-      model: target.offering.service_id,
+      encrypted: about.encrypted,
+      model: about.model,
       omittedMessages: 0,
       ...change,
     });
     const earlier = this.#thread(threadId);
     const history = [...(earlier?.messages ?? [])];
-    const question = message("user", { text: content });
-    const reply = message("assistant", { status: "streaming" });
+    const question = message("user", { text: written, ...(attachments.length ? { attachments: [...attachments] } : {}) });
+    const reply = message("assistant", { status: "streaming", ...(about.relay ? { relay: { ...about.relay } } : {}) });
     const thread: ChatThread = {
       id: threadId,
-      title: earlier?.title ?? titleOf(content),
+      title: earlier?.title ?? titleOf(written || attachments[0]!.name),
       createdAt: earlier?.createdAt ?? createdAt,
       updatedAt: createdAt,
-      offeringId: target.id,
+      offeringId: about.offeringId,
       effort: earlier ? earlier.effort : this.state.newChatEffort,
       messages: [...history, question, reply],
     };
-    const ended = this.#runTurn(source, target, thread, history, content, reply, { ...options, signal: abort.signal });
+    const ended = this.#runTurn(thread, reply, abort.signal, (update) =>
+      run({ history, content, effort: thread.effort, signal: abort.signal, update }));
     this.#running = { abort, ended };
     await ended;
   }
 
   async #runTurn(
-    source: TurnSource,
-    target: DirectoryOffering,
     thread: ChatThread,
-    history: ChatMessage[],
-    content: string,
     reply: ChatMessage,
-    options: BuyOptions & { signal: AbortSignal },
+    signal: AbortSignal,
+    run: (update: Turn["update"]) => Promise<void>,
   ): Promise<void> {
     this.set({
       threads: sortThreads([thread, ...this.state.threads.filter((other) => other.id !== thread.id)]),
@@ -315,20 +432,14 @@ export class ChatEngine extends Store<ChatSnapshot> {
     };
 
     try {
-      const { request, omitted } = buildRequest(target.offering, history, content, thread.effort);
-      update({ omittedMessages: omitted });
-      for await (const event of source.infer(target, request, options)) {
-        if (event.type === "delta" && "text" in event) update({ text: current.text + event.text });
-        else if (event.type === "delta" && "reasoning" in event) update({ reasoning: current.reasoning + event.reasoning });
-        else if (event.type === "done") update({ finishReason: event.finish_reason });
-        else if (event.type === "receipt") update({ receipt: await toTurnReceipt(event.receipt, target) });
-      }
+      await run(update);
       update({ status: "complete" });
     } catch (err) {
       // Whatever else went wrong because of it, the user wanted it to stop.
-      if (options.signal.aborted && !(err instanceof ReceiptError)) update({ status: "stopped" });
+      if (signal.aborted && !(err instanceof ReceiptError)) update({ status: "stopped" });
       else update({ status: "error", error: toChatError(err) });
     }
+    delete current.search;
     show();
     this.#running = null;
     this.set({ streamingThreadId: null });
@@ -404,39 +515,54 @@ export function buildRequest(
 ): { request: TurnRequest; omitted: number } {
   const effort = offering.supports_reasoning ? wanted : null;
   const maxOutput = Math.min(offering.max_output_tokens, MAX_OUTPUT_TOKENS[effort ?? "medium"], Math.ceil(offering.context_length / 2));
-  const room = offering.context_length - maxOutput - TEMPLATE_TOKENS;
+  const turns = answeredTurns(history);
+  const { messages, kept } = fitContext(turns, content, offering.context_length - maxOutput);
+  return {
+    request: {
+      service_id: offering.service_id,
+      messages: messages.map(([role, text]): CanonicalMessage => ({ role, content: [{ type: "text", text }] })),
+      max_output_tokens: maxOutput,
+      ...(effort ? { reasoning_effort: effort } : {}),
+    },
+    omitted: 2 * (turns.length - kept.length),
+  };
+}
+
+type AnsweredTurn = [question: ChatMessage, answer: ChatMessage];
+
+/** `inputTokens` is what the model can read besides its own reply. */
+function fitContext(turns: readonly AnsweredTurn[], content: string, inputTokens: number) {
+  const room = inputTokens - TEMPLATE_TOKENS;
   const size = (text: string) => estimateInputTokens(utf8Length(JSON.stringify(text)) + MESSAGE_WRAPPER_BYTES);
   let used = size(content);
   if (used > room) {
     throw new ReplyError("message_too_long", "This message is longer than the model can read");
   }
-  const toMessage = (role: "user" | "assistant", text: string): CanonicalMessage => ({
-    role,
-    content: [{ type: "text", text }],
-  });
-  const messages = [toMessage("user", content)];
-  const turns = answeredTurns(history);
-  let kept = 0;
-  for (const [question, answer] of [...turns].reverse()) {
-    used += size(question.text) + size(answer.text);
+  const messages: [role: "user" | "assistant", text: string][] = [["user", content]];
+  let first = turns.length;
+  for (; first > 0; first--) {
+    const [question, answer] = turns[first - 1]!;
+    const asked = composeMessage(question.text, question.attachments);
+    used += size(asked) + size(answer.text);
     if (used > room) break;
-    messages.unshift(toMessage("user", question.text), toMessage("assistant", answer.text));
-    kept += 1;
+    messages.unshift(["user", asked], ["assistant", answer.text]);
   }
-  return {
-    request: {
-      service_id: offering.service_id,
-      messages,
-      max_output_tokens: maxOutput,
-      ...(effort ? { reasoning_effort: effort } : {}),
-    },
-    omitted: 2 * (turns.length - kept),
-  };
+  return { messages, kept: turns.slice(first) };
+}
+
+/** Some models write their thoughts into the answer, between two tags. */
+function splitThoughts(thought: string, said: string): Pick<ChatMessage, "text" | "reasoning"> {
+  const start = said.trimStart();
+  const [open, close] = ["<think>", "</think>"];
+  if (thought || !start.startsWith(open)) return { reasoning: thought.replace(/<\/?think>/g, "").trimStart(), text: said.trimStart() };
+  const end = start.indexOf(close);
+  if (end < 0) return { reasoning: start.slice(open.length).trimStart(), text: "" };
+  return { reasoning: start.slice(open.length, end).trim(), text: start.slice(end + close.length).trimStart() };
 }
 
 /** A question without any answer is left out: most models expect the two sides to take turns. */
-function answeredTurns(history: readonly ChatMessage[]): [question: ChatMessage, answer: ChatMessage][] {
-  return history.flatMap((answer, i): [ChatMessage, ChatMessage][] => {
+function answeredTurns(history: readonly ChatMessage[]): AnsweredTurn[] {
+  return history.flatMap((answer, i): AnsweredTurn[] => {
     const question = history[i - 1];
     if (answer.role !== "assistant" || question?.role !== "user" || answer.text.trim() === "") return [];
     return [[question, answer]];
@@ -487,6 +613,17 @@ function readThread(value: unknown): ChatThread {
 
 function readMessage(raw: JsonRecord): ChatMessage {
   const status = readOneOf(raw.status, "message.status", ["streaming", "complete", "stopped", "error"]);
+  const sources = readWebSources(raw.sources);
+  const attachments = optional(raw.attachments, readAttachments);
+  const withheld = optional(raw.withheldMessages, (v) => readInteger(v, "message.withheldMessages"));
+  const relay = optional(raw.relay, (v): RelayNote => {
+    const note = readRecord(v, "message.relay");
+    return {
+      tokens: readInteger(note.tokens, "relay.tokens"),
+      tokensPerSec: optional(note.tokensPerSec, (n) => readFinite(n, "relay.tokensPerSec", 0, 1_000_000)) ?? null,
+      responseHash: optional(note.responseHash, (n) => readHex(n, "relay.responseHash", 32)) ?? null,
+    };
+  });
   return {
     id: readString(raw.id, "message.id", 64),
     role: readOneOf(raw.role, "message.role", ["user", "assistant"]),
@@ -514,8 +651,12 @@ function readMessage(raw: JsonRecord): ChatMessage {
         channelId: readHex(receipt.channelId, "receipt.channelId", 32),
       };
     }) ?? null,
-    encrypted: readBoolean(raw.encrypted, "message.encrypted"),
+    encrypted: readBoolean(raw.encrypted, "message.encrypted") && !relay,
     model: readString(raw.model, "message.model", 128),
     omittedMessages: readInteger(raw.omittedMessages, "message.omittedMessages"),
+    ...(attachments?.length ? { attachments } : {}),
+    ...(sources.length ? { sources } : {}),
+    ...(relay ? { relay } : {}),
+    ...(withheld ? { withheldMessages: withheld } : {}),
   };
 }

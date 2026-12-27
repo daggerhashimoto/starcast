@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import type { Page } from "playwright";
 import { MODEL, offering } from "../support.js";
 import { TOP_BUYER, TOP_SELLER } from "../testnet.js";
-import { button, context, field, forgive, net, openPage, openVault, origin, say, startDemo, walletAddress } from "./harness.js";
+import { button, context, field, forgive, misfits, net, openPage, openVault, origin, say, startDemo, walletAddress } from "./harness.js";
 
 const LARGE = "qwen/qwen4-35b-a3b";
 
@@ -38,28 +38,6 @@ async function runCommand(page: Page, query: string, name: RegExp) {
   await palette(page).getByRole("option", { name, selected: true }).waitFor();
   await page.keyboard.press("Enter");
 }
-
-/** What an empty chat cuts off or puts on top of its text. */
-const misfits = (page: Page) => page.evaluate(() => {
-  const found: string[] = [];
-  const boxes = (selector: string) => [...document.querySelectorAll(selector)]
-    .map(element => ({ name: element.textContent || element.className, box: element.getBoundingClientRect() }))
-    .filter(({ box }) => box.width > 0);
-  const page = document.querySelector(".conversation")!.getBoundingClientRect();
-  const transcript = document.querySelector(".transcript")!;
-  if (transcript.scrollHeight > transcript.clientHeight) found.push("the welcome scrolls");
-  if (document.documentElement.scrollWidth > innerWidth) found.push("the page scrolls sideways");
-  const texts = boxes(".hero > *, .composer");
-  for (const [i, { name, box }] of texts.entries()) {
-    if (box.left < page.left || box.right > page.right) found.push(`${name} sticks out`);
-    if (texts.slice(i + 1).some(({ box: next }) => box.bottom > next.top + 0.5)) found.push(`${name} covers what is below it`);
-  }
-  const bar = boxes(".composer-controls button, .send");
-  for (const [i, { name, box }] of bar.entries()) {
-    if (bar.slice(i + 1).some(({ box: next }) => box.right > next.left + 0.5)) found.push(`${name} covers its neighbour`);
-  }
-  return found;
-});
 
 describe("the command palette", () => {
   test("opens by key and button, moves with the arrows and closes again", async () => {
@@ -171,7 +149,8 @@ describe("the chat cockpit", () => {
     await search.fill("no such thing");
     await search.press("Enter");
     assert.ok(await models(page).isVisible());
-    await search.fill("l4");
+    // The whole name: one address in twenty has "l4" in it.
+    await search.fill("nvidia l4");
     await search.press("Enter");
     await models(page).waitFor({ state: "detached" });
     await model.getByText(MODEL, { exact: true }).waitFor();
@@ -524,17 +503,20 @@ describe("points and selling", () => {
     await board.getByText("Forfeited", { exact: true }).waitFor();
     await board.getByRole("button", { name: seller.slice(0, 5) }).first().click();
     const lookup = page.getByRole("region", { name: "Look up an account" });
-    await lookup.getByText("Epoch forfeited", { exact: true }).waitFor();
-    assert.doesNotMatch(await page.locator("body").innerText(), /flag\.|must be an integer|quality_below_minimum/);
+    await lookup.getByText("Epoch forfeited as a seller", { exact: true }).waitFor();
+    await lookup.getByText("Too many failed probes", { exact: true }).waitFor();
+    await lookup.getByText(/have to pass at least 80% of Secret Shopper probes/).waitFor();
+    const internals = /flag\.|must be an integer|quality_below_minimum|0 channels|couldn’t be loaded/;
+    assert.doesNotMatch(await page.locator("body").innerText(), internals);
 
     await page.getByRole("link", { name: "Connect & Sell", exact: true }).click();
     const check = page.getByRole("region", { name: "Check My Seller Node" });
     await check.getByTitle(seller, { exact: true }).click();
     await check.getByText("Epoch forfeited", { exact: true }).waitFor();
     await check.getByText("Directory Listed: passed").waitFor();
-    // The page cannot tell, so it must not call it a failure or blame the service.
-    await check.getByText("Points Indexed: not known yet").waitFor();
-    assert.doesNotMatch(await page.locator("body").innerText(), /flag\.|must be an integer|didn’t answer/);
+    // The service knows this seller. That it forfeited the epoch is a result, not a gap.
+    await check.getByText("Points Indexed: passed").waitFor();
+    assert.doesNotMatch(await page.locator("body").innerText(), internals);
     // Another account still loads.
     await check.getByLabel("Stellar address or seller public key").fill(TOP_BUYER);
     await button(check, "Check").click();

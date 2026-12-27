@@ -48,9 +48,12 @@ export function needsSetup(wallet: WalletHook) {
   return !wallet.active || wallet.isConnecting || (wallet.mode === "demo" && wallet.demoProvisionStep !== "ready");
 }
 
-function ConnectFreighter({ wallet, compact }: { wallet: WalletHook; compact?: boolean }) {
+function ConnectFreighter({ wallet, compact, onStart }: Pick<QuickstartProps, "wallet" | "compact" | "onStart">) {
   return (
-    <button type="button" className="btn secondary" onClick={() => void wallet.connectFreighter()}>
+    <button type="button" className="btn secondary" onClick={() => {
+      onStart?.();
+      void wallet.connectFreighter();
+    }}>
       {!compact && <Icon name="wallet" size={17} />}Connect Freighter
     </button>
   );
@@ -89,12 +92,23 @@ function ReplaceDemo({ wallet }: { wallet: WalletHook }) {
   );
 }
 
-export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook; compact?: boolean; openVault?: () => void }) {
+interface QuickstartProps {
+  wallet: WalletHook;
+  compact?: boolean;
+  openVault?: () => void;
+  /** Runs first when somebody asks for a wallet. */
+  onStart?: () => void;
+}
+
+export function Quickstart({ wallet, compact, openVault, onStart }: QuickstartProps) {
   const step = wallet.demoProvisionStep;
   const manual = step === "needs_manual_faucet";
   const retry = step === "error";
   const pending = wallet.isConnecting;
-  const start = () => void wallet.startDemo();
+  const start = () => {
+    onStart?.();
+    void wallet.startDemo();
+  };
   if (compact && (manual || wallet.error || wallet.isDemoUnreadable)) {
     return (
       <div className="dock-setup">
@@ -127,7 +141,7 @@ export function Quickstart({ wallet, compact, openVault }: { wallet: WalletHook;
             {!compact && <Icon name="spark" size={17} />}{manual ? "Resume setup" : retry ? "Retry setup" :
               wallet.hasDemoWallet ? "Resume demo wallet" : "Start Private Chat in 10s"}
           </button>
-          {!manual && <ConnectFreighter wallet={wallet} compact={compact} />}
+          {!manual && <ConnectFreighter wallet={wallet} compact={compact} onStart={onStart} />}
         </div>
       )}
       {!wallet.hasDemoWallet && !pending && !compact && <p className="setup-hint">Makes a demo wallet in this browser and fills it with Testnet USDC.</p>}

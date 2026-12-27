@@ -68,8 +68,16 @@ export interface AccountEpochPoints {
   status: string;
   sellerPoints: number;
   buyerPoints: number;
-  /** Why some channels do not count. */
-  flags: { role: PointsRole; reason: string; effect: string; channels: number }[];
+  flags: PointsFlag[];
+}
+
+/** Why some channels do not count, or a whole epoch. */
+export interface PointsFlag {
+  role: PointsRole;
+  reason: string;
+  effect: string;
+  /** Null for a rule that takes the whole epoch, as a forfeit does, and not a number of channels. */
+  channels: number | null;
 }
 
 export interface AccountPoints {
@@ -173,7 +181,7 @@ export class PointsClient {
               role: readOneOf(flag.role, "flag.role", ROLES),
               reason: readString(flag.reason, "flag.reason", 128),
               effect: readString(flag.effect, "flag.effect", 64),
-              channels: readInteger(flag.channels, "flag.channels"),
+              channels: flag.channels === null ? null : readInteger(flag.channels, "flag.channels"),
             };
           }),
         };

@@ -1,6 +1,6 @@
 /**
  * Stellar Testnet and the Starcast services as one `fetch`: Soroban RPC, Horizon, Friendbot, a
- * directory with a faucet, sellers and Points. The contracts are the in-memory ledger of
+ * directory with a faucet, sellers, Points and the free relay. The contracts are the in-memory ledger of
  * `starcast-protocol`. Every transaction needs the right signature and sequence number.
  */
 
@@ -17,6 +17,7 @@ import {
 import { formatStroops } from "../src/lib/amounts.js";
 import { bytesToHex, hexToBytes } from "../src/lib/bytes.js";
 import { STARCAST_CONFIG } from "../src/lib/config.js";
+import { FakeRelay } from "./relay.js";
 import { type SellerOptions, TestSeller } from "./support.js";
 
 export const config = STARCAST_CONFIG;
@@ -75,6 +76,7 @@ export class FakeTestnet {
   readonly ledger = new InMemoryLedger({ domain: nodeWireDomain(config.networkPassphrase, config.channelsContract) });
   readonly accounts = new Map<string, Account>();
   readonly sellers: TestSeller[] = [];
+  readonly relay = new FakeRelay();
   /** What changed something, in order: contract functions, `change_trust`, `friendbot` and `faucet`. */
   readonly writes: string[] = [];
   faucet: "pays" | "missing" | "limited" | "unconfirmed" | "already_funded" = "pays";
@@ -105,6 +107,8 @@ export class FakeTestnet {
         return this.#directory(target, { ...init, body });
       case config.pointsUrl:
         return points(target);
+      case config.relayUrl:
+        return this.relay.respond(target, body);
     }
     throw new TypeError(`No such host: ${target.host}`);
   };

@@ -644,6 +644,59 @@ describe("reply rendering", () => {
     assert.equal(await page.locator("html").getAttribute("data-csp-violation"), null);
   });
 
+  test("formulas are set by KaTeX, which loads with the first of them, with its fonts from this site", async () => {
+    sellerReplies(
+      "It costs $5, or $10-$20 for two. **$0.08** in · **$0.45** out.",
+      [
+        "Inline $e^{i\\pi} + 1 = 0$ and \\(a_1*b_1*c_1\\), for $5 each.",
+        "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$",
+        "\\[\n\\sum_{k=1}^n k = \\frac{n(n+1)}{2}\n\\]",
+        "- in a list: $x_1$ and $x_2$",
+        "| Term | Cost |\n| - | - |\n| $y^2$ | $5 |",
+        "Code: `$PATH$` and\n\n```sh\necho $A$B$\n```",
+        "Broken: $\\frac{1$ and $\\nosuchcommand{x}$",
+        "\\(\\href{javascript:alert(1)}{x}\\) \\(\\includegraphics{https://evil.example/x.png}\\)",
+      ].join("\n\n"),
+    );
+    const page = await openPage();
+    const requests: string[] = [];
+    page.on("request", request => requests.push(request.url()));
+    const katex = () => requests.filter(url => /katex|MathExpr/i.test(url));
+    await startDemo(page);
+    const prices = await send(page, "Prices");
+    await prices.locator(".markdown strong").first().waitFor();
+    assert.equal(await prices.locator(".markdown").textContent(), "It costs $5, or $10-$20 for two. $0.08 in · $0.45 out.");
+    assert.equal(await prices.locator(".math, .math-raw").count(), 0);
+    assert.deepEqual(katex(), []);
+
+    const reply = await send(page, "Formulas");
+    const content = reply.locator(".markdown");
+    await content.locator(".math .katex-html").nth(6).waitFor();
+    assert.equal(await content.locator("div.math .katex-display").count(), 2);
+    assert.deepEqual(await content.locator("p > span.math annotation").allTextContents().then(all => all.slice(0, 2)), ["e^{i\\pi} + 1 = 0", "a_1*b_1*c_1"]);
+    assert.equal(await content.locator("li .katex").count(), 2);
+    assert.equal(await content.locator("td .katex").count(), 1);
+    assert.equal(await content.locator("td").last().textContent(), "$5");
+    assert.match((await content.locator("p").first().textContent())!, /for \$5 each\.$/);
+    assert.equal(await content.locator("p > code").textContent(), "$PATH$");
+    assert.equal(await content.locator("pre code").textContent(), "echo $A$B$");
+    assert.ok((await content.locator(".math-raw").allTextContents()).includes("$\\frac{1$"));
+    assert.equal(await content.locator(".math a, .math img, .markdown em").count(), 0);
+    const fonts = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return [...document.fonts].filter(font => font.family.startsWith("KaTeX") && font.status === "loaded").length;
+    });
+    assert.ok(fonts > 0);
+    const files = katex().filter(url => url.endsWith(".woff2"));
+    assert.ok(files.length > 0 && files.every(url => url.startsWith(`${origin}/assets/`)));
+    assert.ok(requests.every(url => !url.includes("evil.example")));
+    const { height, right, width } = await content.locator("div.math").first().evaluate(el => {
+      const box = el.querySelector(".katex-html")!.getBoundingClientRect();
+      return { height: box.height, right: box.right, width: window.innerWidth };
+    });
+    assert.ok(height > 20 && right <= width);
+  });
+
   test("WRK-01: large C fences never reach highlight.js and smaller expensive code cannot block chat", async () => {
     const large = "function a".repeat(4_999);
     const slow = "function a".repeat(1_500);

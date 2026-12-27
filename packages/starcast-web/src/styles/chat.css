@@ -34,12 +34,17 @@
 .delete-chat { display: flex; align-items: center; gap: 2px; min-height: 74px; padding: 8px 6px 8px 11px; font-size: 13.5px; }
 .delete-chat > span { margin-right: auto; }
 .history-foot { margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--hairline); }
+.privacy-switch + .privacy-switch { margin-top: 3px; }
+.privacy-switch > svg { flex: none; }
+.vault-shortcut:disabled { opacity: .5; }
+.vault-shortcut + .vault-shortcut { margin-top: 0; }
+.thread-stats .thread-free { color: var(--warning) !important; }
 .privacy-switch, .vault-shortcut { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 10px; font-size: 13.5px; color: var(--sub); }
 .privacy-switch strong { font-weight: 520; color: var(--text); }
 .privacy-switch small { display: block; color: var(--muted); font-size: 12px; }
 .privacy-switch button { margin-left: auto; }
 .vault-shortcut { width: 100%; min-height: 40px; margin-top: 4px; padding-right: 10px; font-weight: 520; border-radius: 7px; }
-.vault-shortcut:hover { background: var(--raised); color: var(--text); }
+.vault-shortcut:enabled:hover { background: var(--raised); color: var(--text); }
 .vault-shortcut span { margin-left: auto; font-size: 12px; font-weight: 420; }
 .history-rail { display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; padding: 14px 0 12px; }
 .history-rail > :nth-child(3) { margin-top: auto; }
@@ -145,6 +150,25 @@
 .faucet-recovery { display: grid; gap: 11px; justify-items: start; font-size: 13.5px; }
 .faucet-recovery .copy-value { padding: 8px 8px 8px 12px; background: var(--well); border: 1px solid var(--stroke); border-radius: 7px; }
 
+/* The way in without a wallet, below the two with one. */
+.free-start {
+  --cut: 13px;
+  --facet: var(--amber);
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  width: 100%;
+  margin-top: 26px;
+  padding: 14px 18px;
+  text-align: left;
+}
+.free-start > .sc-icon:first-child { color: var(--amber); }
+.free-text { display: grid; flex: 1; min-width: 0; }
+.free-text strong { font-size: 15px; font-weight: 540; letter-spacing: -.02em; }
+.free-text span { color: var(--muted); font-size: 13px; }
+.free-start .next { color: var(--muted); transition: translate var(--ease); }
+.free-start:hover .next { color: var(--accent); translate: 3px 0; }
+
 .composer-area {
   position: relative;
   width: min(var(--chat-width), calc(100% - 48px));
@@ -234,6 +258,61 @@
 .composer-controls { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; margin: 0 auto 0 -10px; }
 .composer-bar > .text-link { text-align: left; gap: 7px; min-height: 29px; font-size: 13px; }
 .composer-bar > button.text-link:not(.warning) { color: var(--positive); }
+/* What a message can bring along: files, and a web search. */
+.tool-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 34px;
+  min-height: 36px;
+  padding: 5px 9px;
+  color: var(--sub);
+  font-size: 13.5px;
+  font-weight: 520;
+  letter-spacing: -.018em;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+.tool-toggle:enabled:hover:not([aria-pressed="true"]) { color: var(--text); background: var(--secondary); border-color: var(--secondary-edge); }
+.tool-toggle[aria-pressed="true"] { color: var(--positive); background: var(--tint); border-color: var(--tint-line); }
+.tool-toggle[aria-pressed="true"]:hover { border-color: var(--accent); }
+.tool-toggle[data-paused], .tool-toggle[data-paused]:hover { --facet: currentColor; color: var(--warning); background: var(--warning-bg); border-color: color-mix(in srgb, var(--warning) 34%, transparent); }
+.file-chips { display: flex; flex-wrap: wrap; gap: 7px; min-width: 0; }
+.composer .file-chips { max-height: 118px; margin: -3px 0 0 -6px; overflow: hidden auto; overscroll-behavior: contain; }
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: min(100%, 340px);
+  height: 34px;
+  padding: 0 11px 0 5px;
+  color: var(--sub);
+  font-size: 12.5px;
+  background: var(--raised);
+  border: 1px solid var(--stroke);
+  border-radius: 7px;
+}
+.file-chip:has(.file-remove) { padding-right: 3px; }
+.file-chip .spin { margin-left: 5px; }
+.file-kind { flex: none; padding: 3px 6px; color: var(--positive); font-size: 10px; font-weight: 500; letter-spacing: .02em; background: var(--tint); border-radius: 4px; }
+.file-name { min-width: 0; overflow: hidden; color: var(--text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.file-size { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.file-remove { display: grid; flex: none; place-items: center; width: 27px; height: 27px; color: var(--muted); border-radius: 5px; }
+.file-remove:hover { color: var(--text); background: var(--hover); }
+.file-problems { --facet: currentColor; display: flex; align-items: flex-start; gap: 9px; margin-left: -6px; padding: 7px 4px 7px 11px; color: var(--danger); font-size: 13px; line-height: 1.5; background: var(--danger-bg); border-radius: 7px; }
+.file-problems > svg { flex: none; margin-top: 3px; }
+.file-problems ul { flex: 1; min-width: 0; max-height: 80px; overflow: hidden auto; overflow-wrap: anywhere; }
+.file-problems .file-remove { margin-block: -3px; color: inherit; }
+.file-note { display: flex; align-items: center; gap: 7px; margin: -5px 0 -3px -1px; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.file-note.warning { color: var(--warning); }
+.file-note svg { flex: none; }
+.drop-zone { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; padding: 24px; background: var(--over); backdrop-filter: blur(5px); pointer-events: none; }
+.drop-zone > div { display: grid; justify-items: center; gap: 7px; width: min(100%, 520px); padding: 46px 30px; color: var(--sub); text-align: center; font-size: 13.5px; background: var(--menu); border: 1px dashed var(--accent); border-radius: 12px; box-shadow: var(--float); }
+.drop-zone strong { color: var(--text); font-size: 19px; font-weight: 540; letter-spacing: -.03em; }
+
 .draft-cost { margin-left: auto; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 .composer-bar .send {
   --facet: currentColor;
@@ -259,14 +338,22 @@
 
 @container composer (max-width: 700px) {
   .toggle-hardware { display: none; }
+  .tool-toggle { padding-inline: 8px; }
 }
 /* No room for both: an ordinary status shrinks to its icon, and one that asks for something gets a line of its own. */
 @container composer (max-width: 600px) {
+  .tool-label { display: none; }
+  /* A finger cannot ask why it is off, and the room is needed. */
+  .tool-toggle:disabled { display: none; }
   .composer-bar { flex-wrap: wrap; gap: 6px 10px; }
   .composer-bar .quiet > span:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .composer-bar > :not(.composer-controls, .send, .quiet) { order: -1; flex: 1 0 100%; justify-content: flex-start; }
   /* Wide enough that it never fits on the line of the status. */
   .composer-controls { flex: 1 1 60%; }
+}
+/* With a search to offer as well, only the name of the model keeps its words. */
+@container composer (max-width: 345px) {
+  .composer-controls:has(> .tool-toggle:enabled:last-child) .effort-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 @media (max-width: 955px) {
   .chat, .chat[data-sidebar="folded"] { grid-template-columns: minmax(0, 1fr); }
@@ -282,6 +369,11 @@
   .hero .quickstart { margin-top: 18px; }
 }
 @media (max-width: 790px) {
+  .tool-toggle { min-height: 40px; }
+  .file-chip { height: 38px; }
+  .file-remove { width: 32px; height: 32px; }
+  .composer .file-chips { max-height: 90px; }
+  .free-start { margin-top: 18px; padding: 12px 14px; }
   .chat-head { min-height: 52px; padding-inline: 14px; gap: 8px; }
   .live-strip { padding-inline: 16px; gap: 12px; font-size: 11px; }
   .live-strip :is(.strip-price, .strip-turns) { display: none; }
@@ -305,8 +397,12 @@
 }
 @media (max-width: 420px) {
   .cost-button { padding: 6px 9px; }
-  .cost-total span { display: none; }
+  /* The zeros in front are part of the amount. */
+  .cost-total > span:not(.zeros) { display: none; }
   .hero .setup-buttons .btn { flex: 1 1 100%; }
+  .free-start { flex-wrap: wrap; }
+  .free-text { flex-basis: 60%; }
+  .free-start .badge { order: 1; margin-left: 36px; }
   .draft-cost { font-size: 11px; }
   .dock-setup > span { width: 100%; }
   .dock-setup .setup-buttons { width: 100%; }

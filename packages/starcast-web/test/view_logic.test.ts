@@ -6,7 +6,7 @@ import { creditPairFees, diversityMultiplierPpm } from "../../starcast-points/sr
 import type { ExclusionReason, ForfeitReason } from "../../starcast-points/src/types.js";
 import { duration, seconds } from "../src/components/clock.js";
 import * as commands from "../src/components/commands.js";
-import { explainReason, groupFlags } from "../src/components/eligibility.js";
+import { describeEffect, explainReason, groupFlags } from "../src/components/eligibility.js";
 import {
   averagePrice, compareCosts, diversityMultiplier, GPU_PRESETS, projectSeller, REFERENCES, WORKLOADS, workloadUsage, workloadUsd,
 } from "../src/components/estimates.js";
@@ -154,6 +154,16 @@ describe("reasons of the points service", () => {
       { ...flag, channels: 7 },
       { ...flag, role: "buyer" },
     ]);
+  });
+
+  test("a forfeit has no number of channels, and is never put as zero of them", () => {
+    const forfeit = { role: "seller", reason: "quality_below_minimum", effect: "forfeited", channels: null };
+    const excluded = { role: "seller", reason: "micro_channel_spam", effect: "excluded", channels: 1 };
+    assert.deepEqual(groupFlags([forfeit, forfeit, excluded]), [forfeit, excluded]);
+    assert.equal(describeEffect(forfeit), "Epoch forfeited");
+    assert.equal(describeEffect(excluded), "1 channel not counted");
+    assert.equal(describeEffect({ effect: "excluded", channels: null }), "Whole epoch not counted");
+    assert.match(explainReason("some_new_rule", "forfeited").detail, /earns nothing for this epoch/);
   });
 });
 

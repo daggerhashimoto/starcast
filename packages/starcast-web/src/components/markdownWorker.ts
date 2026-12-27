@@ -4,21 +4,30 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkRehype from "remark-rehype";
-import { type ParseResult, remarkGuardAst, serializeMarkdown } from "./markdownTree.js";
+import { createRemarkCitationsPlugin } from "../lib/citations.js";
+import { createRemarkMathPlugin, extractMathTokens } from "../lib/math.js";
+import { type ParseInput, type ParseResult, remarkGuardAst, serializeMarkdown } from "./markdownTree.js";
 
 finishEntitySetup();
 
-const markdown = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkGuardAst)
-  .use(remarkRehype, { allowDangerousHtml: false });
+function toTree({ text, sources }: ParseInput) {
+  const math = extractMathTokens(text);
+  // The guard comes after the two that add nodes, so that it counts theirs.
+  const markdown = unified()
+    .use(remarkParse)
+    .use(remarkGfm)
+    .use(createRemarkMathPlugin(math))
+    .use(createRemarkCitationsPlugin(new Set(sources)))
+    .use(remarkGuardAst)
+    .use(remarkRehype, { allowDangerousHtml: false });
+  return serializeMarkdown(markdown.runSync(markdown.parse(math.text)));
+}
 
-globalThis.addEventListener("message", ({ data }: MessageEvent<{ id: number; text: string }>) => {
-  const { id, text } = data;
+globalThis.addEventListener("message", ({ data }: MessageEvent<ParseInput & { id: number }>) => {
+  const { id } = data;
   let result: ParseResult;
   try {
-    const tree = serializeMarkdown(markdown.runSync(markdown.parse(text)));
+    const tree = toTree(data);
     result = { id, ok: true, tree };
   } catch {
     result = { id, ok: false };

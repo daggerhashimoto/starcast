@@ -1,6 +1,6 @@
 /* The model and effort pickers in the message box, and the strokes of light that show a price wherever models are listed. */
 .popup-root { display: flex; min-width: 0; }
-.popup-root:last-child { flex: none; }
+.popup-root:has(.effort-toggle) { flex: none; }
 .popup {
   position: fixed;
   inset: auto;
@@ -106,6 +106,14 @@
 .pick-seller { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11.5px; }
 .pick-badges { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 5px; padding-top: 3px; }
 .sc-pick .price-ribbon { position: absolute; inset: auto 14px 8px 38px; }
+
+.sc-pick.free { padding-bottom: 12px; }
+.relay-group .pick-label > span { --facet: var(--amber); color: var(--sub); }
+.relay-group .pick-label > span > svg { color: var(--amber); }
+.wallet-count { display: flex; align-items: center; gap: 12px; padding: 8px 9px 10px 38px; color: var(--sub); font-size: 13px; border-top: 1px solid var(--hairline); }
+.wallet-count > span { flex: 1; min-width: 0; }
+.wallet-count strong { font-weight: 520; }
+.wallet-count small { display: block; color: var(--muted); font-size: 12px; }
 
 /* The stroke at the foot of a row or card grows with the price, on a logarithmic scale. */
 .price-ribbon { position: relative; display: block; height: 5px; background: linear-gradient(var(--ribbon-base), var(--ribbon-base)) 0 100% / 100% 1px no-repeat; }

@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, test } from "node:test";
 import { ChannelRecords } from "../src/lib/channel_records.js";
-import { ChatEngine, type ChatMessage, buildRequest, toChatError } from "../src/lib/chat.js";
+import { ChatEngine, type ChatMessage, type FreeTurnOptions, buildRequest, toChatError } from "../src/lib/chat.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { InsufficientFundsError, NetworkError, WalletSetupError } from "../src/lib/errors.js";
+import { FreeRelay, type RelayModel } from "../src/lib/free_relay.js";
 import { BuyerSession } from "../src/lib/session.js";
 import { StarcastLedger } from "../src/lib/soroban.js";
 import { MODEL, MemoryStorage, type TestSeller, jsonError, offering, waitFor } from "./support.js";
@@ -273,6 +274,113 @@ describe("what is stored", () => {
     storage.setItem = setItem;
     await send("again");
     assert.equal(chats.getSnapshot().isSaved, true);
+  });
+});
+
+describe("files on a message", () => {
+  const notes = { name: "notes.md", kind: "text", text: "the plan" } as const;
+
+  test("reach the seller inside the sealed message, now and with later ones", async () => {
+    await chats.sendMessage(session, target, "Sum up", { attachments: [notes] });
+    const [question] = active().messages;
+    assert.deepEqual([question!.text, question!.attachments], ["Sum up", [notes]]);
+    assert.equal(seller.model.prompts[0], "Sum up\n\n--- Attached file: notes.md ---\nthe plan\n--- End of notes.md ---");
+    assert.equal(last().encrypted, true);
+    const { request } = buildRequest(offering, active().messages, "next");
+    assert.match(request.messages[0]!.content[0]!.text, /the plan/);
+    assert.deepEqual(new ChatEngine({ storage }).getSnapshot().threads, chats.getSnapshot().threads);
+  });
+
+  test("can go without a word, and then name the chat", async () => {
+    await chats.sendMessage(session, target, " ", { attachments: [notes] });
+    assert.equal(active().title, "notes.md");
+    assert.equal(last().status, "complete");
+  });
+});
+
+describe("a free turn", () => {
+  let relay: FreeRelay;
+  let model: RelayModel;
+  beforeEach(async () => {
+    net.relay.isOn = true;
+    relay = new FreeRelay(config, net.fetch);
+    model = (await relay.getInfo()).models[0]!;
+  });
+  const sendFree = (text: string, options: FreeTurnOptions = {}) => chats.sendFreeMessage(relay, model, text, options);
+  const sent = () => net.relay.requests.at(-1)!;
+
+  test("needs no wallet, costs nothing and never counts as encrypted", async () => {
+    const quotas: number[] = [];
+    await sendFree("hello", { onQuota: ({ turnsLeft }) => quotas.push(turnsLeft) });
+    assert.deepEqual([last().status, last().text, last().encrypted, last().receipt], ["complete", "You said: hello", false, null]);
+    assert.deepEqual([last().relay!.tokens, last().relay!.tokensPerSec], [3, 62.5]);
+    assert.match(last().relay!.responseHash!, /^[0-9a-f]{64}$/);
+    assert.deepEqual([active().messages[0]!.encrypted, last().model, active().offeringId], [false, model.name, model.id]);
+    assert.deepEqual(quotas, [24, 24]);
+    assert.deepEqual([sent().free_tier, sent().max_new_tokens, sent().free_wallet_pk_hex], [true, 2_048, undefined]);
+    assert.deepEqual(net.writes, []);
+    // It comes back as it was, and somebody who edits the storage cannot make it look encrypted.
+    assert.deepEqual(new ChatEngine({ storage }).getSnapshot().threads, chats.getSnapshot().threads);
+    const [key] = storage.keys("starcast.v2.chat.");
+    storage.setItem(key!, storage.getItem(key!)!.replaceAll('"encrypted":false', '"encrypted":true'));
+    assert.equal(new ChatEngine({ storage }).getSnapshot().threads[0]!.messages[1]!.encrypted, false);
+  });
+
+  test("does not pass on what was encrypted for a seller, and says so", async () => {
+    await send("a private matter");
+    await sendFree("something else");
+    assert.deepEqual(sent().messages, [{ role: "user", content: "something else" }]);
+    assert.equal(last().withheldMessages, 2);
+    await sendFree("go on");
+    assert.deepEqual(sent().messages.map(({ content }) => content), ["something else", "You said: something else", "go on"]);
+    assert.equal(last().withheldMessages, 2);
+    // The other way round there is nothing to hide.
+    const { request } = buildRequest(offering, active().messages, "next");
+    assert.equal(request.messages.length, 7);
+  });
+
+  test("searches only if asked to, and never in a chat with files", async () => {
+    const searches = () => !sent().tools;
+    await sendFree("one");
+    assert.equal(searches(), false);
+    await sendFree("two", { search: true });
+    assert.equal(searches(), true);
+    await sendFree("three", { search: true, attachments: [{ name: "a.txt", kind: "text", text: "secret" }] });
+    assert.equal(searches(), false);
+    assert.match(sent().messages.at(-1)!.content, /--- Attached file: a\.txt ---\nsecret/);
+    // The file goes along with each later question too.
+    await sendFree("four", { search: true });
+    assert.match(sent().messages.at(-3)!.content, /secret/);
+    assert.equal(searches(), false);
+  });
+
+  test("shows each step of a search, and keeps only the sources", async () => {
+    const sources = [{ index: 1, title: "One", url: "https://one.example/" }];
+    net.relay.answer = () => ({ tokens: ["It is so [1]."], steps: [{ stage: "searching", queries: ["x"] }], sources });
+    await sendFree("look it up", { search: true });
+    assert.deepEqual(last().sources, [{ ...sources[0]!, domain: "one.example" }]);
+    assert.ok(!("search" in last()));
+  });
+
+  test("keeps thoughts apart, also those between tags", async () => {
+    net.relay.answer = () => ({ thoughts: ["Let me see."], tokens: ["Done"] });
+    await sendFree("one");
+    assert.deepEqual([last().reasoning, last().text], ["Let me see.", "Done"]);
+    net.relay.answer = () => ({ tokens: ["<think>", "Hm", "</think>", "\n\n", "Done"] });
+    await sendFree("two");
+    assert.deepEqual([last().reasoning, last().text], ["Hm", "Done"]);
+    net.relay.answer = () => ({ tokens: ["Write <think> like this"] });
+    await sendFree("three");
+    assert.deepEqual([last().reasoning, last().text], ["", "Write <think> like this"]);
+  });
+
+  test("a refusal is an error on the reply, and nothing is paid in its place", async () => {
+    net.relay.used.set(`guest ${model.model}`, 25);
+    await sendFree("hello");
+    assert.deepEqual([last().status, last().error!.code, last().encrypted], ["error", "free_guest_quota_exceeded", false]);
+    await chats.sendFreeMessage(relay, { ...model, guest: null }, "hello");
+    assert.equal(last().error!.code, "wallet_needed");
+    assert.deepEqual([net.writes, seller.model.prompts], [[], []]);
   });
 });
 

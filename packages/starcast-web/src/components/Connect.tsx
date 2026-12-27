@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { DirectoryHook, DirectoryOffering, PointsHook, SellerView } from "../hooks/index.js";
-import { AccountSummary, AccountUnavailable, useAccount } from "./Account.js";
+import { AccountSummary, useAccount } from "./Account.js";
 import { CodeBlock } from "./CodeBlock.js";
 import { Command } from "./Command.js";
 import {
@@ -248,7 +248,7 @@ function SellerCheck({ directory, points }: Pick<ConnectProps, "directory" | "po
             <div>{seller && <NodeStatus seller={seller} />}</div>
             <div>
               {account.loading && <p role="status" className="inline"><Spinner />Looking up seller points…</p>}
-              {account.failed && <AccountUnavailable points={points} address={address} />}
+              {account.failed && <Notice>This account’s points couldn’t be loaded.</Notice>}
               {account.account && <AccountSummary account={account.account} sellerOnly />}
               {!address && <p>Enter the Stellar G address to see points.</p>}
             </div>
