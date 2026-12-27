@@ -28,21 +28,6 @@
   --keyword: #0a7d5b; --string: #84480c; --symbol: #1d5594; --literal: #7b3aa0;
 }
 /* The same as above, for as long as Settings follow the system. */
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme]) {
-    color-scheme: light;
-    --win: #ffffff; --side: #f0f4f2; --raised: #f6f9f8; --field: #ffffff; --menu: #fbfdfc;
-    --row: #0d291f0a; --row-on: #0d291f17; --line: #0d291f1a; --line-strong: #0d291f33;
-    --text: #0d1715; --sub: #394944; --muted: #55655f;
-    --accent: #0a7d5b; --accent-ink: #ffffff; --on: #0a7d5b; --chosen: #0a7d5b; --me: #e2f1ea;
-    --danger: #a12a2a; --warn: #84480c;
-    --float: 0 14px 36px #0c302440, 0 0 0 1px #0c302429;
-    --shadow: 0 30px 70px #0c302447, 0 0 0 1px #0c30242e;
-    --veil: #0c30241f;
-    --keyword: #0a7d5b; --string: #84480c; --symbol: #1d5594; --literal: #7b3aa0;
-  }
-}
-
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {

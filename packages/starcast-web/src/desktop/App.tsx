@@ -18,7 +18,8 @@ import { short } from "./money.js";
 import { Question, Sheet, Tool, usePreference } from "./parts.js";
 import { EFFORTS, EffortPicker, ModelPicker } from "./Pickers.js";
 import { services } from "./services.js";
-import { Settings, THEMES, type Tab } from "./Settings.js";
+import { Settings, type Tab } from "./Settings.js";
+import { THEMES, showTheme } from "./theme.js";
 import { isUnsettled, useSettling } from "./settling.js";
 import { Sidebar } from "./Sidebar.js";
 import { Talk } from "./Talk.js";
@@ -90,11 +91,7 @@ export function App() {
     }
   }, []);
 
-  useLayoutEffect(() => {
-    const { dataset } = document.documentElement;
-    if (theme === "System") delete dataset.theme;
-    else dataset.theme = theme.toLowerCase();
-  }, [theme]);
+  useLayoutEffect(() => showTheme(theme), [theme]);
 
   const { setRequireE2ee } = chat;
   useLayoutEffect(() => setRequireE2ee(encryptedOnly === "on"), [encryptedOnly, setRequireE2ee]);

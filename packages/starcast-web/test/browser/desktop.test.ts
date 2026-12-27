@@ -384,6 +384,49 @@ describe("the menus and the keyboard", () => {
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
   });
 
+  test("the theme is there before anything else, and follows the system unless the user chose one", async () => {
+    h.net.addSeller();
+    h.giveWallet();
+    const theme = (page: Page) => page.evaluate(() => document.documentElement.dataset.theme);
+    await h.newContext({ colorScheme: "light" });
+    // The keychain may wait for the user. The window must not wait for that.
+    const { publicKey } = h.app.calls;
+    let answer = () => {};
+    const asked = new Promise<void>((resolve) => (answer = resolve));
+    h.app.calls.publicKey = async () => {
+      await asked;
+      return publicKey!();
+    };
+    const page = await openApp();
+    assert.equal(await theme(page), "light");
+    assert.equal(await page.locator("#root > *").count(), 0);
+    await page.emulateMedia({ colorScheme: "dark" });
+    assert.equal(await theme(page), "dark");
+    answer();
+    await purse(page).waitFor();
+    assert.equal(await theme(page), "dark");
+
+    await command(page, { type: "settings" });
+    await button(page, "Light").click();
+    assert.equal(await theme(page), "light");
+    await button(page, "System").click();
+    assert.equal(await theme(page), "dark");
+    await page.emulateMedia({ colorScheme: "light" });
+    assert.equal(await theme(page), "light");
+  });
+
+  test("keys that the menus have do nothing in the page itself", async () => {
+    h.net.addSeller();
+    const { page } = await openReady();
+    await say(page, "Hello");
+    const before = await page.locator("#root").ariaSnapshot();
+    for (const keys of ["Meta+n", "Meta+f", "Meta+,", "Meta+.", "Control+Meta+s", "Alt+Meta+i", "Shift+Meta+e"]) {
+      await page.keyboard.press(keys);
+    }
+    assert.equal(await page.locator("#root").ariaSnapshot(), before);
+    assert.deepEqual(h.app.files, []);
+  });
+
   test("models are found, sorted and chosen without the mouse", async () => {
     h.net.addSeller();
     const dear = h.net.addSeller();

@@ -1,3 +1,5 @@
+// First: the window waits for it.
+import "./theme.js";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ErrorBoundary } from "../components/ErrorBoundary.js";

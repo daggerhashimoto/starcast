@@ -6,11 +6,10 @@ import { isMac } from "./host.js";
 import { type Drawing, Ic } from "./icons.js";
 import { exact } from "./money.js";
 import { Sheet, Switch } from "./parts.js";
+import { THEMES, type Theme } from "./theme.js";
 import type { MoneyHook } from "./useMoney.js";
 
 export type Tab = "general" | "wallet" | "privacy";
-export const THEMES = ["System", "Light", "Dark"] as const;
-export type Theme = (typeof THEMES)[number];
 
 const TABS: readonly { id: Tab; name: string; icon: Drawing }[] = [
   { id: "general", name: "General", icon: "tune" },
