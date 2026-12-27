@@ -5,6 +5,7 @@ import { createReadStream } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, posix, resolve, sep } from "node:path";
+import { pipeline } from "node:stream";
 
 const HOST = process.env.WEB_HOST || "127.0.0.1";
 const PORT = Number(process.env.WEB_PORT || "8392");
@@ -91,12 +92,9 @@ async function serveFile(req, res, filePath, cacheControl) {
     return true;
   }
 
-  const stream = createReadStream(real);
-  stream.on("error", () => {
-    if (!res.headersSent) sendText(res, 500, "Internal Server Error");
-    else res.destroy();
-  });
-  stream.pipe(res);
+  // Closes the file when the client goes away, and the connection when the file cannot be read. The
+  // status is sent by then, so there is nothing else to tell the client.
+  pipeline(createReadStream(real), res, () => {});
   return true;
 }
 

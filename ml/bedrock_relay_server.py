@@ -2099,6 +2099,22 @@ async def _iter_bedrock_as_upstream_events(
         raise UpstreamRequestError(code, detail) from exc
 
 
+def _search_eligible(
+    spec: BedrockModelSpec,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    tool_choice: Any,
+) -> bool:
+    """Whether a free reply may search the web: never while the chat holds an attached file."""
+    return bool(
+        web_search.is_enabled()
+        and spec.supports_tools
+        and not tools
+        and tool_choice != "none"
+        and not web_search.has_attached_files(messages)
+    )
+
+
 async def _free_reply(
     req: MppStreamRequest,
     request: Request,
@@ -2163,13 +2179,9 @@ async def _free_reply(
         return JSONResponse(status_code=400, content=content)
 
     # Automatically expose the `web_search` tool on free turns when enabled, supported by the model,
-    # and no conflicting client tools were provided. Legacy `req.web_search` is ignored gracefully.
-    search_eligible = bool(
-        web_search.is_enabled()
-        and spec.supports_tools
-        and not tools
-        and tool_choice != "none"
-    )
+    # no conflicting client tools were provided, and no file is attached. Legacy `req.web_search` is
+    # ignored gracefully.
+    search_eligible = _search_eligible(spec, messages, tools, tool_choice)
     sent = json.dumps({"messages": messages, "tools": tools or []}, separators=(",", ":"), ensure_ascii=False)
     sent_bytes = len(sent.encode("utf-8"))
     plain_most_input = ceil_div(sent_bytes, 3)

@@ -303,6 +303,60 @@ test("a deposit approves the channels contract once, and the approval can be tak
   assert.equal(isApproved(), true);
 });
 
+test("--no-approve-module=true leaves the approval out, and a value that is neither is refused before the deposit", async () => {
+  const buyer = Keypair.random();
+  const { ledger } = market;
+  const deposit = (value: string) => vault(["deposit", "1"], { wallet: buyer.secret(), "no-approve-module": value });
+  const isApproved = () => ledger.isModuleApproved(buyer.publicKey(), contractId());
+
+  await assert.rejects(deposit("maybe"), /--no-approve-module must be/);
+  assert.ok(!ledger.getBuyer(buyer.publicKey()), "nothing was deposited");
+
+  const without = await deposit("true");
+  assert.equal(without.code, 0);
+  assert.match(without.out, /Added 1 USDC[^]*Approval: missing/);
+  assert.equal(isApproved(), false);
+
+  assert.match((await deposit("false")).out, /Added 1 USDC[^]*Approved channels contract/);
+  assert.equal(isApproved(), true);
+});
+
+test("--allow-local-sellers=true and --force=true do the same as without a value", async () => {
+  const buyer = { wallet: Keypair.random().secret() };
+  const offering = { service_id: "leaves", aliases: [] };
+  // Behind the directory's tunnel its own address would not matter.
+  const seller = await new MockSeller(market.ledger, { offering, mode: "direct" }).start();
+  market.directory.sellers.push(seller);
+  await vault(["deposit", "1"], buyer);
+  const ask = async (allowLocal: string) => {
+    const proxy = await openV2Proxy(
+      flags({ directory: market.directory.url, "allow-local-sellers": allowLocal, ...buyer }),
+      { host: "127.0.0.1", port: 0 },
+      () => {},
+    );
+    const reply = await fetch(`${proxy.baseUrl}/v1/responses`, {
+      method: "POST",
+      body: JSON.stringify({ model: "leaves", input: "Hi", max_output_tokens: 50 }),
+    });
+    await reply.text();
+    await proxy.shutdown();
+    return reply.status;
+  };
+  assert.equal(await ask("false"), 404, "nobody else sells it");
+  await assert.rejects(ask("maybe"), /--allow-local-sellers must be/);
+  assert.equal(await ask("true"), 200);
+  await until(() => seller.paidStroops > 0n, "the reply is paid");
+  await seller.close();
+
+  await assert.rejects(vault(["close"], { force: "maybe", ...buyer }), /--force must be/);
+  const asked = await vault(["close"], { force: "false", ...buyer });
+  assert.match(asked.out, /did not settle[^]*use --force/);
+  assert.doesNotMatch(asked.out, /Asked the ledger/);
+  const forced = await vault(["close"], { force: "true", ...buyer });
+  assert.match(forced.out, /did not settle[^]*Asked the ledger to close it/);
+  assert.doesNotMatch(forced.out, /use --force/);
+});
+
 test("a deposit whose approval fails says that the money arrived", async (t) => {
   const buyer = Keypair.random();
   t.mock.method(market.ledger, "setModuleApproval", () => {
@@ -401,7 +455,7 @@ test("the command line takes every option of proxy and vault", async () => {
   assert.match(everything.text, /ledger|RPC|fetch|connect/i);
   assert.doesNotMatch(everything.text, /no option|must be|Pass --/);
   assert.match(badPort.text, /--port must be/);
-  const [help, proxyHelp, noDirectory, noWallet, unknown, noApproval] = await Promise.all([
+  const [help, proxyHelp, noDirectory, noWallet, unknown, noApproval, badApproval] = await Promise.all([
     run("--help"),
     run("proxy", "--help"),
     run("proxy"),
@@ -409,8 +463,10 @@ test("the command line takes every option of proxy and vault", async () => {
     run("vault", "status", "--budget", "1"),
     // The flag takes no value, so the amount after it is still the amount.
     run("vault", "deposit", "--no-approve-module", "0"),
+    run("vault", "deposit", "1", "--no-approve-module=maybe"),
   ]);
   assert.match(noApproval.text, /above 0 USDC/);
+  assert.match(badApproval.text, /--no-approve-module must be/);
   for (const word of ["proxy", "vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
   assert.equal(proxyHelp.code, 0);
   assert.match(proxyHelp.text, /--require-e2ee +Use only sellers that take end-to-end encrypted requests/);

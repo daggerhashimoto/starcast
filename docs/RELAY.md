@@ -6,7 +6,7 @@
 
 - A relay model answers only where the user picked it, and the web app says next to it that it is not end-to-end encrypted.
 - What was encrypted for a seller is never sent to the relay. If a chat moves from a seller to the relay, those messages are left out.
-- **Web search and files do not mix.** While a file is attached to a message, or is part of the chat that goes along, the web app does not ask for a search. The relay cuts attached files out of the text that it makes search queries from as well.
+- **Web search and files do not mix.** While a file is attached to a message, or is part of the chat that goes along, the web app does not ask for a search. The relay checks this itself too, whatever client asks: if any message of the user holds an attached file, it offers the model no search.
 - The desktop app has no relay. Its Rust side does not even let the page reach that host.
 
 Two sections follow that the code refers to. The first is what the v2 apps use. The second is for paid replies in channels and leases of Starcast v1, which the relay still supports and no v2 app uses. Those channels, vaults and vouchers are documented at the git tag `v1-final`.

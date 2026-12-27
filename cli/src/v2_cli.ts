@@ -288,6 +288,7 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
   const mode = readOneOf(text(flags, "mode") ?? "balanced", "--mode", ROUTE_MODES);
   const secretMode = readOneOf(text(flags, "secrets") ?? "mask", "--secrets", SECRET_MODES);
   const requireE2ee = isOn(flags, "require-e2ee");
+  const allowLocalEndpoints = isOn(flags, "allow-local-sellers");
   const defaultModel = text(flags, "model");
   const maxPriceInput = text(flags, "max-price-input");
   const maxPriceOutput = text(flags, "max-price-output");
@@ -311,9 +312,7 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
   });
   try {
     const router = new V2Router({
-      discovery: new DirectoryDiscoveryAdapter(directoryUrl, {
-        allowLocalEndpoints: flags.get("allow-local-sellers") === true,
-      }),
+      discovery: new DirectoryDiscoveryAdapter(directoryUrl, { allowLocalEndpoints }),
       channels,
       chain: settlement.chain,
       mode,
@@ -389,6 +388,8 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
     case "deposit": {
       if (usdc === undefined) throw new Error("Say how much: starcast vault deposit <usdc>.");
       const stroops = amount(usdc, "The deposit");
+      // Read before any money moves, as a value that is neither true nor false is an error.
+      const skipApproval = isOn(flags, "no-approve-module");
       return withWallet(flags, log, async (settlement, autoFund) => {
         // Checks the contracts and their token before any USDC is bought or moved.
         await settlement.getConfig();
@@ -401,7 +402,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
         log(`Added ${formatUsdc(stroops)}.`);
         if (txHash) log(`  ${txExplorerUrl(txHash)}`);
         logAccount(value, log);
-        if (flags.get("no-approve-module") === true) {
+        if (skipApproval) {
           await logMissingApproval(settlement, log);
           return 0;
         }
@@ -515,6 +516,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
 async function closeChannels(flags: Flags, log: Log): Promise<number> {
   const wanted = text(flags, "channel");
   const directoryUrl = readDirectoryUrl(flags);
+  const force = isOn(flags, "force");
   return withWallet(flags, log, async (settlement) => {
     const { channels, release } = await openChannels(settlement, { log, ...(directoryUrl ? { directoryUrl } : {}) });
     try {
@@ -533,7 +535,7 @@ async function closeChannels(flags: Flags, log: Log): Promise<number> {
         }
         left += 1;
         log(`Channel ${channel.id}: the seller did not settle (${result.detail}).`);
-        if (flags.get("force") !== true) continue;
+        if (!force) continue;
         const record = await settlement.getChannel(channel.id);
         if (record?.status !== "active") continue;
         const { value, txHash } = await settlement.requestClose(channel.id);
@@ -541,7 +543,7 @@ async function closeChannels(flags: Flags, log: Log): Promise<number> {
         log(`  Asked the ledger to close it. "vault finalize" works from ledger ${refundLedger(value, closeTimeoutLedgers)}.`);
         if (txHash) log(`  ${txExplorerUrl(txHash)}`);
       }
-      if (left > 0 && flags.get("force") !== true) {
+      if (left > 0 && !force) {
         log("Try again later, or use --force to close without the seller.");
       }
       return left > 0 ? 1 : 0;

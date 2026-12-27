@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import traceback
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import patch
 
@@ -1856,6 +1857,28 @@ def test_web_search_info_and_paid_turns_do_not_inject_tool(client: TestClient) -
         assert "sources" not in rec and not rec.get("tool_calls")
 
 
+def test_search_is_not_eligible_with_attached_files(_client: TestClient) -> None:
+    spec = cat.BedrockModelCatalog(cat.DEFAULT_EU_NORTH_1_MODELS, region="eu-north-1", model_slot=3).default_spec
+    assert spec.supports_tools
+    question = {"role": "user", "content": "What is the latest version right now?"}
+    body = "Dana Reyes: diabetes, 2026"
+    assert len(body) == 26
+    short_file = {"role": "user", "content": f"What is this?\n\n--- Attached file: a.txt ---\n{body}\n--- End of a.txt ---"}
+    answer = {"role": "assistant", "content": "Put it below a line like `--- Attached file: a.txt ---`."}
+
+    with patch.dict(os.environ, {"STARCAST_SEARCH_URL": "http://127.0.0.1:8890"}):
+        assert brs._search_eligible(spec, [question], None, None) is True
+        assert brs._search_eligible(spec, [question, answer, question], None, "auto") is True
+        assert brs._search_eligible(spec, [short_file], None, None) is False
+        assert brs._search_eligible(spec, [short_file, answer, question], None, "auto") is False
+        # What ruled it out before still does.
+        assert brs._search_eligible(spec, [question], None, "none") is False
+        assert brs._search_eligible(spec, [question], [{"type": "function"}], None) is False
+        assert brs._search_eligible(replace(spec, supports_tools=False), [question], None, None) is False
+    with patch.dict(os.environ, {"STARCAST_WEB_SEARCH_ENABLED": "0"}):
+        assert brs._search_eligible(spec, [question], None, None) is False
+
+
 def main() -> int:
     tests = [
         ("Voucher and response hash bytes", test_voucher_and_hash_bytes),
@@ -1875,6 +1898,7 @@ def main() -> int:
         ("Vault rolling lease across chats, vouchers & release", test_vault_rolling_lease_across_chats),
         ("Vault lease on the live ConverseStream path", test_vault_live_mode),
         ("Web search info contract & paid turn non-injection", test_web_search_info_and_paid_turns_do_not_inject_tool),
+        ("No web search while a file is attached", test_search_is_not_eligible_with_attached_files),
     ]
 
     passed = 0

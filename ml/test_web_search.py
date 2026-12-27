@@ -258,6 +258,57 @@ def test_model_query_secret_and_exfiltration_guard() -> None:
     assert web_search.sanitize_model_search_query("card 4532\u200b-0151-1283-0366 limit") == ("", "payment_card")
 
 
+# As the web app writes it (`composeMessage` in `packages/starcast-web/src/lib/attachments.ts`).
+def with_file(text: str, body: str, name: str = "memo.txt") -> str:
+    return f"{text}\n\n--- Attached file: {name} ---\n{body}\n--- End of {name} ---"
+
+
+SHORT_FILE = "Dana Reyes: diabetes, 2026"
+MEMO = (
+    "Project Falcon: Acme Robotics will be bought for 41 million dollars.\n"
+    "The board signs on 3 March, and nobody outside of it may know before."
+)
+
+
+def test_attached_files_are_found_whatever_their_length() -> None:
+    assert len(SHORT_FILE) == 26
+    # The guard on queries lets such a short file through as a whole, so it cannot be the only one.
+    short = [{"role": "user", "content": with_file("What is this?", SHORT_FILE)}]
+    assert web_search.sanitize_model_search_query(SHORT_FILE, messages=short) == (SHORT_FILE, None)
+
+    question = {"role": "user", "content": "What is the latest Soroban SDK version?"}
+    answer = {"role": "assistant", "content": "It is 30.0.0."}
+    for found in (
+        short,
+        [{"role": "user", "content": with_file("", "x")}],
+        [{"role": "user", "content": with_file("Sum it up", MEMO, "plan.pdf (3 pages)").replace("\n", "\r\n")}],
+        # In an earlier message.
+        [*short, answer, question],
+        # Without its last line, and in the older forms.
+        [{"role": "user", "content": f"--- Attached file: a.txt ---\n{SHORT_FILE}"}],
+        [{"role": "user", "content": f"<attached_file name='a'>{SHORT_FILE}</attached_file>"}],
+        [{"role": "user", "content": f"[Attached file: a.txt] {SHORT_FILE}"}],
+        # In parts, which the relay joins without a line break. Also cut within the marker.
+        [{"role": "user", "content": [{"type": "text", "text": t} for t in ("Sum it up", with_file("", SHORT_FILE).strip())]}],
+        [{"role": "user", "content": [{"type": "text", "text": t} for t in ("--- Attached", f" file: a.txt ---\n{SHORT_FILE}")]}],
+        [{"role": " User ", "content": short[0]["content"]}],
+    ):
+        assert web_search.has_attached_files(found) is True, found
+
+    for free in (
+        None,
+        [],
+        [question, answer, question],
+        [{"role": "user", "content": "How do I attach a file: by mail or --- better --- in the app?"}],
+        [{"role": "user", "content": [{"type": "text", "text": question["content"]}]}],
+        [{"role": "user", "content": None}, {"role": "user", "content": [{"type": "image_url"}, "text"]}],
+        # Only what the user sent counts.
+        [question, {"role": "assistant", "content": with_file("Attach it like this:", MEMO)}, question],
+        [{"role": "system", "content": "Files start with `--- Attached file: <name> ---`."}, question],
+    ):
+        assert web_search.has_attached_files(free) is False, free
+
+
 def test_multi_query_exfiltration_guard() -> None:
     # 1. Multi-query parsing across OpenAI JSON and Gemma-4 inline syntax.
     req_json = web_search.parse_tool_call_request(
@@ -1163,6 +1214,53 @@ def test_paid_turns_and_client_tools_never_inject_web_search() -> None:
         assert "sources" not in frame(ev_custom, "receipt")
 
 
+def test_chats_with_an_attached_file_never_search() -> None:
+    llm_bodies: List[Dict[str, Any]] = []
+    searches: List[Dict[str, Any]] = []
+    # Short and reworded, so the guard on queries would let it through.
+    leak = "Acme Robotics 41 million 3 March"
+    memo = with_file("What is this about?", MEMO)
+    assert web_search.sanitize_model_search_query(leak, messages=[{"role": "user", "content": memo}]) == (leak, None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if asks_search(request):
+            searches.append(json.loads(request.content))
+            return search_found({"title": "News", "url": "https://example.org/news", "snippet": "Some news."})
+        body = json.loads(request.content)
+        llm_bodies.append(body)
+        if body["messages"][-1]["role"] == "tool":
+            return sse(delta("stop", content="Here is the news [1]."), usage(200, 8))
+        # A model that asks for a search whether or not it was offered one.
+        call = {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": leak})}}
+        return sse(delta(tool_calls=[{"index": 0, **call}]), delta("tool_calls"), usage(100, 9))
+
+    answer = {"role": "assistant", "content": "It is a memo."}
+    plain = {"role": "user", "content": "What is the latest news?"}
+    with search_relay(handler, STARCAST_SEARCH_URL=SEARCH_URL) as client:
+        for messages in (
+            [{"role": "user", "content": memo}],
+            [{"role": "user", "content": with_file("What is this?", SHORT_FILE)}],
+            [{"role": "user", "content": memo}, answer, plain],
+            [{"role": "user", "content": [{"type": "text", "text": t} for t in ("What is this?", with_file("", SHORT_FILE).strip())]}],
+        ):
+            llm_bodies.clear()
+            # `web_search` is what old clients send to ask for a search.
+            found = events(ask_free(client, messages=messages, web_search=True))
+            assert len(llm_bodies) == 1 and "tools" not in llm_bodies[0], llm_bodies
+            assert searches == [], messages
+            assert not {"status", "sources"} & {name for name, _ in found}
+            receipt = frame(found, "receipt")
+            assert "sources" not in receipt and receipt["free_quota"]["search_turns_used"] == 0
+
+        # The same relay and model do search if only the assistant wrote about attached files.
+        llm_bodies.clear()
+        about = {"role": "assistant", "content": "A file starts with `--- Attached file: <name> ---`."}
+        found = events(ask_free(client, messages=[plain, about, plain]))
+        assert llm_bodies[0]["tools"][0]["function"]["name"] == "web_search"
+        assert [search["queries"] for search in searches] == [[leak]]
+        assert len(frame(found, "receipt")["sources"]) == 1
+
+
 def test_bedrock_and_anthropic_pass2_translation_and_bedrock_event_normalization() -> None:
     p2_messages = [
         {"role": "system", "content": "Be concise."},
@@ -1323,7 +1421,7 @@ def test_remote_starcast_search_service_sse_progress_info_cache_and_security_rev
                 usage(340, 22),
             )
         if len(llm_calls) == 3:
-            # Attempt attached-file exfiltration: must be blocked LOCALLY before hitting 127.0.0.1:8890!
+            # Asks for a search that it was not offered, as a file is attached.
             return sse(
                 delta(
                     content="call:web_search{query:confidential payroll token alpha bravo charlie delta echo}"
@@ -1331,7 +1429,7 @@ def test_remote_starcast_search_service_sse_progress_info_cache_and_security_rev
                 delta("stop"),
                 usage(180, 20),
             )
-        return sse(delta("stop", content="Answered without sending private file."), usage(210, 12))
+        raise AssertionError("There is no second pass without a search")
 
     with search_relay(
         handler,
@@ -1376,7 +1474,7 @@ def test_remote_starcast_search_service_sse_progress_info_cache_and_security_rev
         assert "127.0.0.1" not in p2_tool and "169.254.169.254" not in p2_tool and "javascript:" not in p2_tool
         assert "<|call|>" not in p2_tool and "<start_of_turn>" not in p2_tool
 
-        # 4. Stride-1 attached-file exfiltration guard blocks locally BEFORE calling remote service!
+        # 4. With a file attached, the model is offered no search, and one that it writes anyway does not run.
         secret_msg = (
             "Summarize this doc.\n\n"
             "--- Attached file: payroll.txt ---\n"
@@ -1386,7 +1484,7 @@ def test_remote_starcast_search_service_sse_progress_info_cache_and_security_rev
         found_blocked = events(ask_free(client, secret_msg, model=GEMMA))
         assert len(stream_requests) == 1, "Attached file excerpt must NEVER reach the search service"
         assert "sources" not in frame(found_blocked, "receipt")
-        assert "[redacted]" in json.dumps(llm_calls[3])
+        assert len(llm_calls) == 3 and "tools" not in llm_calls[2]
 
 
 def test_two_hop_research_merged_sources_token_accounting_and_hard_cap() -> None:

@@ -22,10 +22,12 @@ const PHALA_BASE_URL = (process.env.PHALA_BASE_URL || "https://inference.phala.c
 const PHALA_AI_API_KEY = (process.env.PHALA_AI_API_KEY || "").trim();
 const AUTH_SCHEME = "Bearer";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
-const MAX_DAILY_REQUESTS = Number(process.env.SHIM_MAX_DAILY_REQUESTS || "250");
-const MAX_DAILY_USD = Number(process.env.SHIM_MAX_DAILY_USD || "0.25");
-const INPUT_USD_PER_TOKEN = Number(process.env.SHIM_INPUT_USD_PER_TOKEN || "0.00000006");
-const OUTPUT_USD_PER_TOKEN = Number(process.env.SHIM_OUTPUT_USD_PER_TOKEN || "0.00000036");
+/** Counted for a request that names no usable limit of its own. */
+const UNSTATED_MAX_TOKENS = 32768;
+const MAX_DAILY_REQUESTS = readLimit("SHIM_MAX_DAILY_REQUESTS", 250);
+const MAX_DAILY_USD = readLimit("SHIM_MAX_DAILY_USD", 0.25);
+const INPUT_USD_PER_TOKEN = readLimit("SHIM_INPUT_USD_PER_TOKEN", 0.00000006);
+const OUTPUT_USD_PER_TOKEN = readLimit("SHIM_OUTPUT_USD_PER_TOKEN", 0.00000036);
 
 if (!/^https:\/\/(inference\.phala\.com|api\.redpill\.ai)\/v1$/i.test(PHALA_BASE_URL)) {
   console.error("PHALA_BASE_URL must be https://inference.phala.com/v1 or https://api.redpill.ai/v1");
@@ -43,6 +45,18 @@ let dailyRequests = 0;
 let dailyEstimatedUsd = 0;
 let localHealthChecks = 0;
 let totalUpstreamRequests = 0;
+
+/** Every comparison with NaN is false, so a typo such as `0,25` would lift the cap. It ends the shim instead. */
+function readLimit(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = raw.trim() === "" ? NaN : Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    console.error(`${name} must be a number of 0 or more, with a point for decimals`);
+    process.exit(2);
+  }
+  return value;
+}
 
 function utcDay() {
   return new Date().toISOString().slice(0, 10);
@@ -75,14 +89,17 @@ function readBody(req, limit) {
   });
 }
 
+/** The request is forwarded as it is, so all that it asks for is counted, and the higher of two limits. */
 function estimateMaxTurnUsd(bodyBuf) {
-  let maxTokens = 2048;
+  let maxTokens = UNSTATED_MAX_TOKENS;
   try {
     const parsed = JSON.parse(bodyBuf.toString("utf8"));
-    const asked = Number(parsed.max_tokens ?? parsed.max_completion_tokens ?? 2048);
-    if (Number.isFinite(asked) && asked > 0) maxTokens = Math.min(asked, 32768);
+    const asked = [parsed.max_tokens, parsed.max_completion_tokens]
+      .filter((limit) => limit !== undefined && limit !== null)
+      .map((limit) => (Number(limit) > 0 ? Number(limit) : UNSTATED_MAX_TOKENS));
+    if (asked.length > 0) maxTokens = Math.max(...asked);
   } catch {
-    // fallback to default
+    // Not JSON: counted like a request without a limit.
   }
   const estInputTokens = Math.ceil(bodyBuf.length / 3);
   return estInputTokens * INPUT_USD_PER_TOKEN + maxTokens * OUTPUT_USD_PER_TOKEN;

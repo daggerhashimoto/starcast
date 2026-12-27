@@ -119,7 +119,7 @@ Limits to plan for:
 
 ### Web search for free replies
 
-With a search service set up, the relay offers the model a `web_search` tool on free replies (`tool_choice: "auto"`), as long as the caller has searches left for the day and sent no `tools` of their own. Paid turns never get the tool, so their byte-bound receipts stay untouched.
+With a search service set up, the relay offers the model a `web_search` tool on free replies (`tool_choice: "auto"`), as long as the caller has searches left for the day, sent no `tools` of their own, and no message of the user holds an attached file (`--- Attached file: ... ---`), however short and also earlier in the chat. Paid turns never get the tool, so their byte-bound receipts stay untouched.
 
 - If the model answers directly, the reply streams as usual. No search runs and none is counted.
 - If the model calls the tool (native OpenAI/Bedrock `tool_calls`, Gemma-4 `call:web_search{...}` or Hermes `<tool_call>`), the relay checks the queries, sends `event: status` while the search runs and `event: sources` when it is done, and asks the model again with the results in a nonce-fenced `<untrusted_web_results>` block. The model may search once more if searches are free.

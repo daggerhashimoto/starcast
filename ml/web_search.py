@@ -11,6 +11,7 @@ Settings:
   - `STARCAST_SEARCH_AUTH_TOKEN`: token that the service expects.
 
 Security & privacy invariants:
+  - No search is offered while a user message of the chat holds an attached file (`has_attached_files`).
   - Every model-generated query passes a secret/PII & attached-file exfiltration guard (blocking Stellar
     `S...` seeds, API keys, JWTs, emails, SSNs, cards, and verbatim attached file excerpts, capped to 300
     chars) before it leaves this process.
@@ -158,6 +159,9 @@ _INLINE_QUERY_KV_RE = re.compile(
     re.DOTALL,
 )
 
+# Starts an attached file, wherever it stands: a file can follow other text without a line break in between.
+_ATTACHED_FILE_MARKER_RE = re.compile(r"(?i)(?:---\s*(?:attached\s+)?file:|<attached_file\b|\[attached file:)")
+
 # Server-side exfiltration & secret/PII patterns blocked in model-generated queries.
 _QUERY_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("stellar_secret", re.compile(r"\bS[A-Z2-7]{55}\b")),
@@ -193,10 +197,7 @@ _QUERY_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("pem_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("email_pii", re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
     ("ssn_pii", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    (
-        "attached_file_marker",
-        re.compile(r"(?i)(?:---\s*(?:attached\s+)?file:|<attached_file\b|\[attached file:)"),
-    ),
+    ("attached_file_marker", _ATTACHED_FILE_MARKER_RE),
 )
 _CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){14,15}\d\b")
 # Search provider keys belong to the search service, but the relay may share its env file.
@@ -710,6 +711,24 @@ def _passes_luhn(digits: str) -> bool:
         total += d
         double = not double
     return total % 10 == 0
+
+
+def has_attached_files(messages: Optional[Sequence[Dict[str, Any]]]) -> bool:
+    """Whether any user message, also an earlier one, holds an attached file of any length.
+
+    The query guard below only knows excerpts of 40 characters and more. A shorter or reworded one
+    would pass it, so the relay offers no search at all for such a chat.
+    """
+    for msg in messages or ():
+        if str(msg.get("role") or "").strip().lower() != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            # Joined as the relay joins them for the model, so a marker cut in two is found as well.
+            content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        if isinstance(content, str) and _ATTACHED_FILE_MARKER_RE.search(content):
+            return True
+    return False
 
 
 def _extract_attached_file_bodies(messages: Optional[Sequence[Dict[str, Any]]]) -> Tuple[List[str], str]:

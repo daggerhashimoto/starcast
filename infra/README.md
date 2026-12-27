@@ -42,7 +42,8 @@ Also on the host, and not copied here:
 | `phala-shim.mjs` | `127.0.0.1:8399` | Sits between the Phala seller node and Phala's public inference API. Answers `/v1/models` and `/health` itself. Enforces a daily limit on requests and estimated spend. The counters are in memory, so a restart resets them. |
 | `web-server.mjs` | `127.0.0.1:8392` | Static server for `app.0ai.run`. Sends the security headers and Content-Security-Policy, and returns 404 for missing assets instead of the app page. |
 
-Both shims exit with code 2 at startup if a required variable is missing or its URL has the wrong form.
+Both shims exit with code 2 at startup if a required variable is missing or its URL has the wrong form. `phala-shim.mjs` also
+does if a limit or price is set to anything but a number of 0 or more, such as `0,25` or nothing at all.
 
 ### Differences from the live files
 
@@ -51,12 +52,15 @@ All twelve units are byte-identical to the host. The three scripts are not, and 
 - **`web-server.mjs`** lets the web app connect to `https://starcast-gateway.0ai.run`, the free relay, as the policy in
   `packages/starcast-web/index.html` does. A browser applies both policies, so without this the relay's models never
   show. It also knows `.ttf`, next to the `.woff2`, `.woff` and `.mjs` that it had: formulas use fonts from the app
-  itself, and PDFs a worker from the app itself, and `nosniff` has the browser refuse a worker of the wrong type.
+  itself, and PDFs a worker from the app itself, and `nosniff` has the browser refuse a worker of the wrong type. It closes
+  the file of a download that the browser gives up. The live one keeps each of them open.
 - **Both shims** have a header comment, an `AUTH_SCHEME` constant, and an `authorization` line that uses it. The header they
   send is the same. The live files held no secret either; the wording changed only so that a scan for bearer credentials
   finds nothing.
 - **Both shims** no longer log the whole upstream URL when they start. `modal-shim.mjs` logs `[configured]`, as the address of
   the Modal endpoint is private, and `phala-shim.mjs` logs the host.
+- **`phala-shim.mjs`** refuses to start with a limit or price that is not a number. The live one starts without that limit. It
+  also counts all the output tokens that a request asks for, not 32,768 at most, and 32,768 if a request names no limit.
 - **`modal-shim.mjs`** accepts only a plain `MODAL_BASE_URL`: no user name, password, port or path other than `/v1`. Node
   repeats a URL with credentials in its error text, which is logged.
 
