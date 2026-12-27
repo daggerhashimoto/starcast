@@ -32,6 +32,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import colab_v2_node as colab  # noqa: E402
 import deploy_testnet_v2 as deploy  # noqa: E402
+import stellar_cli  # noqa: E402
 
 ADMIN = "GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV"
 DIRECTORY = "https://directory.example.com"
@@ -44,7 +45,7 @@ OWN_ENV = (
 
 
 def new_secret() -> str:
-    return deploy.stack._encode_strkey(18 << 3, secrets.token_bytes(32))
+    return stellar_cli.encode_strkey(18 << 3, secrets.token_bytes(32))
 
 
 def mode_of(path: pathlib.Path) -> int:
@@ -157,7 +158,7 @@ class DeployTest(ScriptTest):
         self.secret = new_secret()
         self.ledger = FakeLedger(self.secret)
         self.funded: List[str] = []
-        self.trustlines: List[tuple[str, str, int]] = []
+        self.trustlines: List[tuple[str, str]] = []
         self.audited: List[List[str]] = []
         self.wasm_dir = self.tmp / "wasm"
         self.wasm_dir.mkdir()
@@ -165,13 +166,12 @@ class DeployTest(ScriptTest):
             (self.wasm_dir / f"{name}.wasm").write_bytes(name.encode())
         self.state_dir = self.tmp / "state"
 
-        def ensure_usdc(_label: str, address: str, signer: str, *, target_stroops: int, **_kw: Any) -> int:
-            self.trustlines.append((address, signer, target_stroops))
-            return 0
+        def add_trustline(_label: str, address: str, signer: str) -> None:
+            self.trustlines.append((address, signer))
 
-        self.enterContext(patch.object(deploy.stack, "_stellar_run", self.ledger.run))
-        self.enterContext(patch.object(deploy.stack, "_fund_friendbot", self.funded.append))
-        self.enterContext(patch.object(deploy.stack, "ensure_usdc", ensure_usdc))
+        self.enterContext(patch.object(stellar_cli, "run", self.ledger.run))
+        self.enterContext(patch.object(stellar_cli, "fund_friendbot", self.funded.append))
+        self.enterContext(patch.object(stellar_cli, "ensure_usdc_trustline", add_trustline))
         self.enterContext(patch.object(deploy.subprocess, "run", lambda cmd, **_kw: self.audited.append(cmd)))
         self.enterContext(patch.object(deploy.time, "sleep", lambda _s: None))
         self.out = self.quiet()
@@ -195,7 +195,7 @@ class DeployTest(ScriptTest):
             "get_config", "get_config", "is_authorized_module",
         ])
         self.assertIs(dep["channel_module_active"], True)
-        self.assertEqual(self.trustlines, [(ADMIN, "bitsoroban-deployer", 0)])  # or its fees stay in custody
+        self.assertEqual(self.trustlines, [(ADMIN, "bitsoroban-deployer")])  # or its fees stay in custody
         self.assertEqual((dep["schema"], dep["network"], dep["rpc_url"]),
                          ("starcast-testnet-v2/1", "stellar-testnet", "https://soroban-testnet.stellar.org"))
         self.assertEqual([pathlib.Path(p).name for p in self.audited[0][1:]],
@@ -211,7 +211,7 @@ class DeployTest(ScriptTest):
         self.assertEqual((mode_of(path), mode_of(self.state_dir)), (0o600, 0o700))
         self.assertEqual(dep["seller_public_key"], seller["public"])
         self.assertEqual(self.funded, [seller["public"]])
-        self.assertIn((seller["public"], self.secret, 0), self.trustlines)
+        self.assertIn((seller["public"], self.secret), self.trustlines)
 
         self.ledger.seller_secret = new_secret()  # what another `keys generate` would return
         self.ledger.authorized = False
@@ -368,6 +368,49 @@ class DeployTest(ScriptTest):
 # ---------------------------------------------------------------------------
 # colab_v2_node.py
 # ---------------------------------------------------------------------------
+
+
+class TrustlineTest(ScriptTest):
+    """What `stellar_cli.ensure_usdc_trustline` runs, with a `stellar` that only answers."""
+
+    SIGNER = "S" + "B" * 55
+
+    def add(self, *trustline: bool) -> List[tuple[List[str], Optional[str], Optional[Dict[str, str]]]]:
+        """The commands it ran. `trustline` says whether there is one, each time that it looks."""
+        calls: List[tuple[List[str], Optional[str], Optional[Dict[str, str]]]] = []
+        answers = list(trustline)
+
+        def run(args: List[str], *, retries: int = 5, stdin: Optional[str] = None,
+                env: Optional[Dict[str, str]] = None) -> str:
+            calls.append((args, stdin, env))
+            if args[:2] == ["contract", "invoke"] and not answers.pop(0):
+                raise RuntimeError("stellar contract invoke failed:\nHostError: Error(Contract, #13)")
+            return f"xdr-{len(calls)}"
+
+        self.quiet()
+        with patch.object(stellar_cli, "run", run):
+            stellar_cli.ensure_usdc_trustline("seller", ADMIN, self.SIGNER)
+        return calls
+
+    def test_one_operation_signed_without_showing_the_key(self) -> None:
+        calls = self.add(False, True)
+        self.assertEqual([args[:3] for args, _, _ in calls], [
+            ["contract", "invoke", "--id"], ["tx", "new", "change-trust"], ["tx", "sign", "--network"],
+            ["tx", "send", "--network"], ["contract", "invoke", "--id"],
+        ])
+        new = calls[1][0]
+        self.assertEqual(new[new.index("--line") + 1], stellar_cli.TESTNET_USDC_ASSET)
+        self.assertEqual(new[new.index("--source-account") + 1], ADMIN)
+        self.assertEqual([stdin for _, stdin, _ in calls], [None, None, "xdr-2", "xdr-3", None])
+        self.assertNotIn(self.SIGNER, json.dumps([args for args, _, _ in calls]))
+        self.assertEqual([(env or {}).get("STELLAR_SIGN_WITH_KEY") for _, _, env in calls], [None, None, self.SIGNER, None, None])
+
+    def test_sends_nothing_when_there_is_one(self) -> None:
+        self.assertEqual(len(self.add(True)), 1)
+
+    def test_fails_when_it_did_not_help(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "seller .* still has no USDC trustline"):
+            self.add(False, False)
 
 
 class SettingsTest(ScriptTest):
@@ -588,7 +631,7 @@ class StopTest(WithFakeColab):
             said.write(done.stderr)
             return done
 
-        with patch.object(colab.gateway.subprocess, "run", run_and_listen):
+        with patch.object(colab.colab_cli.subprocess, "run", run_and_listen):
             code = colab.main(["--stop"])
         return code, said.getvalue()
 
@@ -657,7 +700,7 @@ class NodeConfigTest(WithPackages):
     def test_the_nodes_own_reader_accepts_it(self) -> None:
         seller = colab.identify_seller(self.config, self.secret)
         raw = bytes.fromhex(seller["id"])
-        self.assertEqual(seller["address"], deploy.stack._encode_strkey(6 << 3, raw))
+        self.assertEqual(seller["address"], stellar_cli.encode_strkey(6 << 3, raw))
 
     def test_every_field_is_one_that_the_node_reads(self) -> None:
         """The reader ignores names it does not know, so a misspelt optional field would go unnoticed."""

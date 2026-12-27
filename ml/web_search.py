@@ -262,7 +262,7 @@ _ATTACHED_XML_OR_BRACKET_RE = re.compile(
     r"(?is)<attached_file\b[^>]*>.*?</attached_file>|"
     r"\[attached file:[^\]]*\].*?(?=\n\n|\Z)"
 )
-# Update 2 (`web/src/lib/attachments.ts`) appends attached files at the end of a user message:
+# The web app (`packages/starcast-web/src/lib/attachments.ts`) appends attached files at the end of a user message:
 # `--- Attached file: <name>[ (<n> page[s])] ---\n<body>\n--- End of <name> ---`.
 # Match greedily through the final `--- End ... ---` line (or end of message if unclosed) so a
 # file containing its own `--- End of ... ---` line can never leak its remainder into search.

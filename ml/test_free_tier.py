@@ -372,7 +372,7 @@ def test_wallet_proof_around_midnight() -> None:
         assert exc.status_code == 401
     else:
         raise AssertionError("accepted yesterday's proof")
-    # The browser signs the same bytes (web/src/lib/freeTier.ts).
+    # The browser signs the same bytes (packages/starcast-web/src/lib/free_relay.ts).
     assert free_tier.quota_preimage(b"\x07" * 32, "2026-12-25") == (
         b"STARCAST_FREE_QUOTA_V1\x00" + b"\x07" * 32 + b"2026-12-25"
     )

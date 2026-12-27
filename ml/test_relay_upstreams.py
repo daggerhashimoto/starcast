@@ -50,7 +50,7 @@ import bedrock_catalog as cat
 import bedrock_relay_server as brs
 import mpp_wire as wire
 import relay_upstreams as up
-import test_vault_coordinator as tvc
+import vault_test_kit as kit
 import tier_b_relay_server
 from test_bedrock_relay_server import (
     ed25519_keypair_from_seed,
@@ -1143,8 +1143,8 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
                 assert "temperature" not in last_anth_req["body"]
 
         # 5. Mixed-lab Unified Vault E2E (OpenAI -> Anthropic -> DeepSeek on ONE rolling live lease!).
-        ledger = 5 * tvc.MOCK_LEDGER
-        chain = tvc.FakeChain(tvc.make_vault(), ledger)
+        ledger = 5 * kit.MOCK_LEDGER
+        chain = kit.FakeChain(kit.make_vault(), ledger)
         brs.MPP_CHANNELS.clear()
         brs.MPP_STREAMS.clear()
         brs.VAULT_LEASES.clear()
@@ -1152,20 +1152,20 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
 
         vault_env = {
             **env,
-            **tvc.GATEWAY_ENV,
-            "VAULT_CONTRACT_ID": tvc.CONTRACT,
+            **kit.GATEWAY_ENV,
+            "VAULT_CONTRACT_ID": kit.CONTRACT,
             "MPP_ALLOW_UNSTRICT_VOUCHERS": "0",
         }
         with patch.dict(os.environ, vault_env, clear=False), patch.object(
             brs.vault_gate.verifier, "fetch_fn", chain
-        ), tvc.serve(brs.app, lifespan="on") as gw_url:
-            ticket = tvc.lease_ticket(
+        ), kit.serve(brs.app, lifespan="on") as gw_url:
+            ticket = kit.lease_ticket(
                 wire.CHANNEL_TIER_UNVERIFIED_RELAY,
                 lease_id=91,
                 cap=50_000,
                 expiry_ledger=ledger + 300,
             )
-            buyer = tvc.LeaseBuyer(gw_url, ticket)
+            buyer = kit.LeaseBuyer(gw_url, ticket)
             prev_cum_tokens = 0
             prev_cum_amount = 0
             for model_alias in ("gpt-6.2-sol", "claude-sonnet-5.5", "deepseek-flash"):
@@ -1191,7 +1191,7 @@ def test_live_local_direct_api_streaming_and_vault_e2e() -> None:
             assert rel_resp.status_code == 200, rel_resp.text
             rel_json = rel_resp.json()
             assert int(rel_json["final_amount_stroops"]) == prev_cum_amount
-            assert tvc.verify_release_signature(rel_json) is True
+            assert kit.verify_release_signature(rel_json) is True
 
         # 6. Error classification (401 secret redaction, 429 throttle, 302 redirect refusal) & mid-stream /stop!
         err_models = [
@@ -1388,7 +1388,7 @@ def test_direct_models_are_priced_in_usdc() -> None:
 
 
 def test_direct_models_advertise_the_payment_token() -> None:
-    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, tvc.SDK_VAULT_ENTRY_TOKEN
+    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, kit.SDK_VAULT_ENTRY_TOKEN
     with _usdc_relay() as client:
         info = client.get("/api/mpp/info").json()
         assert (info.get("token_contract_id"), info.get("asset_code")) == (usdc, "USDC"), "/api/mpp/info"
@@ -1402,7 +1402,7 @@ def test_direct_models_advertise_the_payment_token() -> None:
 
 def test_direct_models_refuse_other_tokens() -> None:
     """A channel or vault in another token is refused before the relay calls a provider."""
-    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, tvc.SDK_VAULT_ENTRY_TOKEN
+    usdc, xlm = wire.DEFAULT_PAYMENT_TOKEN_ID, kit.SDK_VAULT_ENTRY_TOKEN
     model, price = "claude-opus-5.5", DIRECT_PRICES["claude-opus-5.5"]
     server, base_url, recorder = _start_stub_upstream_server()
     upstream = {"ANTHROPIC_BASE_URL": f"{base_url}/v1", "STARCAST_ALLOW_LOCAL_UPSTREAMS": "1"}
@@ -1435,18 +1435,18 @@ def test_direct_models_refuse_other_tokens() -> None:
             return client.post("/api/mpp/stream", json=body)
 
     def lease(token: str, lease_id: int) -> Tuple[int, Any]:
-        ledger = 5 * tvc.MOCK_LEDGER
+        ledger = 5 * kit.MOCK_LEDGER
         brs.VAULT_LEASES.clear()
         brs.vault_gate.verifier.clear_cache()
-        chain = tvc.FakeChain(tvc.make_vault(token=token), ledger)
-        ticket = tvc.lease_ticket(
+        chain = kit.FakeChain(kit.make_vault(token=token), ledger)
+        ticket = kit.lease_ticket(
             wire.CHANNEL_TIER_UNVERIFIED_RELAY, lease_id=lease_id, cap=1_000_000, expiry_ledger=ledger + 300
         )
-        with patch.object(brs.vault_gate.verifier, "fetch_fn", chain), tvc.serve(brs.app) as url:
-            return tvc.LeaseBuyer(url, ticket).stream(price=price, max_tokens=1, model=model)
+        with patch.object(brs.vault_gate.verifier, "fetch_fn", chain), kit.serve(brs.app) as url:
+            return kit.LeaseBuyer(url, ticket).stream(price=price, max_tokens=1, model=model)
 
     try:
-        with _usdc_relay(**upstream, **tvc.GATEWAY_ENV, VAULT_CONTRACT_ID=tvc.CONTRACT) as client:
+        with _usdc_relay(**upstream, **kit.GATEWAY_ENV, VAULT_CONTRACT_ID=kit.CONTRACT) as client:
             refused = channel(client, xlm, 9001)
             assert refused.status_code == 400 and "does not accept" in refused.text, refused.text[:300]
             status, body = lease(xlm, 1)

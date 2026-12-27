@@ -1,9 +1,0 @@
-[package]
-name = "starcast-math"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Pure-integer, no_std, zero-float quantized single-row linear verifiers for Stellar Soroban OpML fraud proofs"
-
-[dependencies]
-# Zero external dependencies — strictly no_std, zero floating-point math.

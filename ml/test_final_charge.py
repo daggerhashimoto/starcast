@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 import bedrock_catalog as cat
 import bedrock_relay_server as brs
 import mpp_wire as wire
-import test_vault_coordinator as tvc
+import vault_test_kit as kit
 from relay_upstreams import UpstreamStreamEvent, stream_openai_compat_events
 from test_bedrock_relay_server import (
     _FakeBedrockClient,
@@ -35,7 +35,7 @@ from test_bedrock_relay_server import (
     signed_status,
 )
 
-RELAY = tvc.RELAY
+RELAY = kit.RELAY
 ZERO32 = "00" * 32
 SOL, FLASH = "gpt-6.2-sol", "deepseek-flash"
 SPECS = {m.alias: m for group in cat.DIRECT_PROVIDER_CATALOGS.values() for m in group}
@@ -55,16 +55,16 @@ def relay(**env: str) -> Iterator[str]:
         "STARCAST_DIRECT_PROVIDERS": "openai,deepseek",
         "OPENAI_API_KEY": "sk-test-openai",
         "DEEPSEEK_API_KEY": "sk-test-deepseek",
-        **tvc.GATEWAY_ENV,
+        **kit.GATEWAY_ENV,
         **env,
     }
     for registry in (brs.VAULT_LEASES, brs.MPP_CHANNELS, brs.MPP_STREAMS, brs.UNPAID_FINAL_CHARGES):
         registry.clear()
     with (
-        tvc.clean_env(**settings),
+        kit.clean_env(**settings),
         patch.object(brs, "FINAL_CHARGE_GRACE_SEC", 0.0),
         TestClient(brs.app),
-        tvc.serve(brs.app) as url,
+        kit.serve(brs.app) as url,
     ):
         yield url
 
@@ -77,16 +77,16 @@ def price(alias: str = SOL) -> int:
     return SPECS[alias].output_price_per_token_stroops(1.1)
 
 
-def lease(url: str, lease_id: int, cap: int = 5_000_000) -> tvc.LeaseBuyer:
-    return tvc.LeaseBuyer(url, tvc.lease_ticket(RELAY, lease_id, cap))
+def lease(url: str, lease_id: int, cap: int = 5_000_000) -> kit.LeaseBuyer:
+    return kit.LeaseBuyer(url, kit.lease_ticket(RELAY, lease_id, cap))
 
 
-def charged_reply(buyer: tvc.LeaseBuyer, **fields: Any) -> Dict[str, Any]:
+def charged_reply(buyer: kit.LeaseBuyer, **fields: Any) -> Dict[str, Any]:
     """Stream a reply that agrees to the charge and return its receipt, with the final voucher unsent."""
     return paid_events(buyer, **fields)["receipt"]
 
 
-def paid_events(buyer: tvc.LeaseBuyer, **fields: Any) -> Dict[str, Dict[str, Any]]:
+def paid_events(buyer: kit.LeaseBuyer, **fields: Any) -> Dict[str, Dict[str, Any]]:
     """The last event of each kind, paying every interim voucher."""
 
     def pay(name: str, data: Dict[str, Any]) -> None:
@@ -99,12 +99,12 @@ def paid_events(buyer: tvc.LeaseBuyer, **fields: Any) -> Dict[str, Dict[str, Any
     return dict(events)
 
 
-def pay_final(buyer: tvc.LeaseBuyer, receipt: Dict[str, Any], amount: Optional[int] = None) -> httpx.Response:
+def pay_final(buyer: kit.LeaseBuyer, receipt: Dict[str, Any], amount: Optional[int] = None) -> httpx.Response:
     total = receipt["cumulative_amount_stroops"] if amount is None else amount
     return buyer.voucher(receipt["stream_id"], total, receipt["trace_root"], receipt["response_hash"])
 
 
-def refused(buyer: tvc.LeaseBuyer, code: str, **fields: Any) -> Dict[str, Any]:
+def refused(buyer: kit.LeaseBuyer, code: str, **fields: Any) -> Dict[str, Any]:
     body = {"price": price(), "max_tokens": 8, "model": SOL, "usage_rates": rates(), **fields}
     status, reply = buyer.stream(**body)
     assert (status, reply.get("error_code") if status != 200 else "streamed") == (402, code), (status, reply)
@@ -161,7 +161,7 @@ def test_every_model_has_rates_that_clients_accept() -> None:
 
 def test_switch() -> None:
     def mode(**env: str) -> str:
-        with tvc.clean_env(MPP_DYNAMIC_PRICING="1", **env):
+        with kit.clean_env(MPP_DYNAMIC_PRICING="1", **env):
             return brs._final_charge_mode()
 
     assert [mode(), mode(MPP_FINAL_CHARGE="optional"), mode(MPP_FINAL_CHARGE="Required")] == [
@@ -236,18 +236,18 @@ def test_paid_on_a_lease() -> None:
         assert receipt["pricing"]["billed_stroops"] == receipt["turn_amount_stroops"]
 
         # Offered is not delivered: nothing but the final voucher may reach past the streamed total.
-        session = brs.VAULT_LEASES[(42, 1, tvc.PKS["client"])]
+        session = brs.VAULT_LEASES[(42, 1, kit.PKS["client"])]
         assert session.cumulative_amount_delivered == streamed * price()
         full = receipt["cumulative_amount_stroops"]
-        tvc.expect_error(buyer.voucher(receipt["stream_id"], full), 400, "vault_voucher_invalid")
+        kit.expect_error(buyer.voucher(receipt["stream_id"], full), 400, "vault_voucher_invalid")
         for wrong in (full - price(), full + price(), (streamed + 1) * price(), (streamed - 1) * price()):
-            tvc.expect_error(pay_final(buyer, receipt, wrong), 400, "vault_voucher_invalid")
+            kit.expect_error(pay_final(buyer, receipt, wrong), 400, "vault_voucher_invalid")
 
         ack = pay_final(buyer, receipt)
         assert ack.status_code == 200, ack.text
         assert ack.json()["lease_remaining_stroops"] == receipt["lease_remaining_stroops"]
         assert session.cumulative_amount_delivered == full
-        tvc.expect_error(pay_final(buyer, receipt, streamed * price()), 400, "vault_voucher_invalid")  # no refund
+        kit.expect_error(pay_final(buyer, receipt, streamed * price()), 400, "vault_voucher_invalid")  # no refund
 
         second = charged_reply(buyer, expected_prior_lease_amount_stroops=full)
         assert second["prior_lease_amount_stroops"] == full
@@ -262,7 +262,7 @@ def test_declined_then_refused_until_paid() -> None:
         streamed = receipt["final_charge"]["streamed_cumulative_amount_stroops"]
         declined = pay_final(buyer, receipt, streamed)
         assert declined.status_code == 200 and declined.json()["is_final_settlement_voucher"], declined.text
-        session = brs.VAULT_LEASES[(42, 1, tvc.PKS["client"])]
+        session = brs.VAULT_LEASES[(42, 1, kit.PKS["client"])]
         assert session.latest_settlement_voucher["cumulative_amount_stroops"] == streamed
 
         # The key is refused, not just this lease, and old apps with the same key are too.
@@ -319,7 +319,7 @@ def test_a_debt_can_be_paid_days_later() -> None:
             assert kept.status_code == 200 and kept.json() == receipt, kept.text
             assert pay_final(buyer, receipt).status_code == 200
             # Once paid, it expires like any other reply.
-            assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+            assert brs._unpaid_final_charge(kit.PKS["client"]) is None
             time.sleep(0.01)
             gone = buyer.http.post("/api/mpp/receipt", json={"stream_id": receipt["stream_id"]})
             assert gone.status_code == 404, gone.text
@@ -332,7 +332,7 @@ def test_release_keeps_room_for_the_charge() -> None:
         receipt = charged_reply(buyer)
         release = buyer.release().json()
         assert release["final_amount_stroops"] == receipt["cumulative_amount_stroops"]
-        assert tvc.verify_release_signature(release)
+        assert kit.verify_release_signature(release)
         refused(lease(url, 2), "final_charge_unpaid")
         assert pay_final(buyer, receipt).status_code == 200
         assert buyer.release().json()["final_amount_stroops"] == release["final_amount_stroops"]
@@ -343,7 +343,7 @@ def test_release_keeps_room_for_the_charge() -> None:
         streamed = receipt["final_charge"]["streamed_cumulative_amount_stroops"]
         assert pay_final(buyer, receipt, streamed).status_code == 200
         assert buyer.release().json()["final_amount_stroops"] == streamed
-        tvc.expect_error(pay_final(buyer, receipt), 400, "vault_voucher_invalid")
+        kit.expect_error(pay_final(buyer, receipt), 400, "vault_voucher_invalid")
 
 
 def test_input_and_output_fit_in_what_is_left() -> None:
@@ -536,7 +536,7 @@ def test_the_last_piece_settles_it() -> None:
                 assert released["final_amount_stroops"] == receipt["cumulative_amount_stroops"]
             assert refused(lease(url, 100 + n), "final_charge_unpaid")["unpaid_stream_id"] == stream_id, move
             assert pay_final(buyer, receipt).status_code == 200, move
-            assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+            assert brs._unpaid_final_charge(kit.PKS["client"]) is None
 
 
 def test_leaving_after_the_relay_finished() -> None:
@@ -563,7 +563,7 @@ def test_leaving_after_the_relay_finished() -> None:
         assert len(seen) == 13 and receipt["turn_tokens"] == 16 and receipt["final_charge"]["units"] > 0
         assert refused(lease(url, 101), "final_charge_unpaid")["unpaid_stream_id"] == stream_id
         assert pay_final(buyer, receipt).status_code == 200
-        assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+        assert brs._unpaid_final_charge(kit.PKS["client"]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -717,7 +717,7 @@ def test_a_provider_that_gives_up_is_a_failure() -> None:
     assert [e.kind for e in read_compat(FLASH, end("stop"))] == ["text", "stop"]
 
 
-def leave_early(url: str, buyer: tvc.LeaseBuyer, move: str, after: int = 3, **fields: Any) -> Dict[str, Any]:
+def leave_early(url: str, buyer: kit.LeaseBuyer, move: str, after: int = 3, **fields: Any) -> Dict[str, Any]:
     """Leave a reply after so many pieces and return what the buyer got, with the receipt if there is one."""
     seen: List[Dict[str, Any]] = []
     out: Dict[str, Any] = {"seen": seen}
@@ -737,7 +737,7 @@ def leave_early(url: str, buyer: tvc.LeaseBuyer, move: str, after: int = 3, **fi
         elif move == "disconnect":
             raise ConnectionAbortedError
         elif move == "release":
-            tvc.expect_error(buyer.release(), 409, "lease_busy")
+            kit.expect_error(buyer.release(), 409, "lease_busy")
 
     body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates(), **fields}
     with contextlib.suppress(ConnectionAbortedError):
@@ -746,7 +746,7 @@ def leave_early(url: str, buyer: tvc.LeaseBuyer, move: str, after: int = 3, **fi
     return out
 
 
-def fetch_receipt(buyer: tvc.LeaseBuyer, stream_id: str) -> httpx.Response:
+def fetch_receipt(buyer: kit.LeaseBuyer, stream_id: str) -> httpx.Response:
     return buyer.http.post("/api/mpp/receipt", json={"stream_id": stream_id})
 
 
@@ -772,7 +772,7 @@ def test_leaving_early_still_pays() -> None:
             assert charge["units"] > 50 and charge["streamed_cumulative_tokens"] == sent, move
             assert refused(lease(url, 100 + n), "final_charge_unpaid")["unpaid_stream_id"] == stream_id, move
             assert pay_final(buyer, receipt).status_code == 200, move
-            assert brs._unpaid_final_charge(tvc.PKS["client"]) is None
+            assert brs._unpaid_final_charge(kit.PKS["client"]) is None
             assert buyer.release().json()["final_amount_stroops"] == receipt["cumulative_amount_stroops"]
         assert not brs.CLOSING_REPLIES
         assert charged_reply(lease(url, 50))["final_charge"]["units"] > 0
@@ -793,7 +793,7 @@ def test_leaving_twice_changes_nothing() -> None:
             buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
         # The next request waits until the reply is priced, then names it.
         stream_id = refused(lease(url, 2), "final_charge_unpaid")["unpaid_stream_id"]
-        assert len(brs.UNPAID_FINAL_CHARGES[tvc.PKS["client"]]) == 1
+        assert len(brs.UNPAID_FINAL_CHARGES[kit.PKS["client"]]) == 1
         assert pay_final(buyer, fetch_receipt(buyer, stream_id).json()).status_code == 200
         assert charged_reply(buyer)["final_charge"]["units"] > 0  # the lease goes on from there
 
@@ -1081,7 +1081,7 @@ def test_the_next_request_after_a_stop() -> None:
             answers: List[Any] = []
 
             def ask_again() -> None:
-                other = tvc.LeaseBuyer(url, buyer.ticket)
+                other = kit.LeaseBuyer(url, buyer.ticket)
                 answers.append(other.stream(price=price(), max_tokens=3, model=SOL))
 
             asking = threading.Thread(target=ask_again)
@@ -1231,7 +1231,7 @@ def test_asking_again_without_a_charge() -> None:
             if name == "token":
                 # The first copy can't end meanwhile, as it needs a voucher for its eighth piece.
                 body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
-                answers.append(tvc.LeaseBuyer(url, buyer.ticket).stream(**body))
+                answers.append(kit.LeaseBuyer(url, buyer.ticket).stream(**body))
                 raise ConnectionAbortedError
 
         with contextlib.suppress(ConnectionAbortedError):
@@ -1265,7 +1265,7 @@ def test_how_long_the_relay_reads_on() -> None:
     """No longer than a client waits for its answer. Anything but a number of 0 or more means the default."""
     wanted = {"": 30, "soon": 30, "-1": 30, "nan": 30, "inf": 30, "0": 0, "12.5": 12.5, "40": 40, "41": 40}
     for raw, seconds in wanted.items():
-        with tvc.clean_env(MPP_STOP_WAIT_SEC=raw):
+        with kit.clean_env(MPP_STOP_WAIT_SEC=raw):
             assert brs._stop_wait_sec() == seconds, raw
 
 
@@ -1276,7 +1276,7 @@ def test_asking_for_the_receipt_ends_a_running_reply() -> None:
 
         def on_event(name: str, data: Dict[str, Any]) -> None:
             if name == "token" and data["seq"] == 3:
-                bills.append(fetch_receipt(tvc.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
+                bills.append(fetch_receipt(kit.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
 
         _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
         assert bills[0].status_code == 200, bills[0].text
@@ -1305,7 +1305,7 @@ def test_asking_for_the_receipt_of_a_reply_that_is_cut_off() -> None:
 
         def on_event(name: str, data: Dict[str, Any]) -> None:
             if name == "token" and data["seq"] == 3:
-                bills.append(fetch_receipt(tvc.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
+                bills.append(fetch_receipt(kit.LeaseBuyer(url, buyer.ticket), data["stream_id"]))
 
         _status, events = buyer.stream(price=price(), max_tokens=60, model=SOL, usage_rates=rates(), on_event=on_event)
         assert bills[0].status_code == 200, bills[0].text
@@ -1328,7 +1328,7 @@ def test_a_release_as_the_first_reply_starts() -> None:
 
         def reply() -> None:
             body = {"price": price(), "max_tokens": 60, "model": SOL, "usage_rates": rates()}
-            events.extend(tvc.LeaseBuyer(url, buyer.ticket).stream(on_event=on_event, **body)[1])
+            events.extend(kit.LeaseBuyer(url, buyer.ticket).stream(on_event=on_event, **body)[1])
 
         replying = threading.Thread(target=reply)
 
@@ -1339,7 +1339,7 @@ def test_a_release_as_the_first_reply_starts() -> None:
             return ledger
 
         with patch.object(brs.vault_gate, "check_unseen_release", check):
-            tvc.expect_error(buyer.release(), 409, "lease_busy")
+            kit.expect_error(buyer.release(), 409, "lease_busy")
         replying.join()
         receipt = dict(events)["receipt"]
         assert receipt["stopped"] is True and receipt["final_charge"]["units"] > 0

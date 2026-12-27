@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-import colab_qwen3_gateway as gateway
+import colab_cli
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PACKAGES_DIR = REPO_ROOT / "packages"
@@ -581,7 +581,7 @@ def model_offerings(args: argparse.Namespace) -> List[Dict[str, Any]]:
 
 
 def run_remote(colab: str, session: str, body: str, settings: Dict[str, Any], *, timeout: int = 0) -> int:
-    return gateway._colab_exec(colab, session, remote_script(body, settings), timeout=timeout).returncode
+    return colab_cli.execute(colab, session, remote_script(body, settings), timeout=timeout).returncode
 
 
 def remote_step(colab: str, session: str, what: str, body: str, settings: Dict[str, Any]) -> None:
@@ -591,7 +591,7 @@ def remote_step(colab: str, session: str, what: str, body: str, settings: Dict[s
 
 def open_session(colab: str, args: argparse.Namespace) -> None:
     for wait in (2, 4, 0):
-        state = gateway._colab_session_state(colab, args.session)
+        state = colab_cli.session_state(colab, args.session)
         if state != "transient_error":
             break
         time.sleep(wait)
@@ -603,7 +603,7 @@ def open_session(colab: str, args: argparse.Namespace) -> None:
         return
     for attempt in range(1, args.alloc_retries + 1):
         print(f"[colab] Creating session `{args.session}` ({args.gpu}, attempt {attempt}/{args.alloc_retries})...", flush=True)
-        if gateway._run([colab, "new", "-s", args.session, "--gpu", args.gpu], check=False).returncode == 0:
+        if colab_cli.run([colab, "new", "-s", args.session, "--gpu", args.gpu], check=False).returncode == 0:
             return
         if attempt < args.alloc_retries:
             time.sleep(args.alloc_retry_delay)
@@ -612,14 +612,14 @@ def open_session(colab: str, args: argparse.Namespace) -> None:
 
 def free_kernel(colab: str, session: str) -> None:
     """End whatever cell is running, such as a supervisor cycle. vLLM and the node keep running."""
-    gateway._run([colab, "restart-kernel", "-s", session], check=False)
+    colab_cli.run([colab, "restart-kernel", "-s", session], check=False)
 
 
 def upload_packages(colab: str, session: str) -> None:
     with tempfile.TemporaryDirectory(prefix="starcast_v2_pkg_") as tmp:
         tarball = pathlib.Path(tmp) / "starcast-v2-node.tgz"
         build_tarball(tarball)
-        gateway._run([colab, "upload", "-s", session, str(tarball), REMOTE_TARBALL])
+        colab_cli.run([colab, "upload", "-s", session, str(tarball), REMOTE_TARBALL])
 
 
 def stage_secret(colab: str, session: str, secret: str, settings: Dict[str, Any]) -> None:
@@ -628,7 +628,7 @@ def stage_secret(colab: str, session: str, secret: str, settings: Dict[str, Any]
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(secret)
-        gateway._run([colab, "upload", "-s", session, tmp, REMOTE_SECRET_PATH])
+        colab_cli.run([colab, "upload", "-s", session, tmp, REMOTE_SECRET_PATH])
     finally:
         os.remove(tmp)
     remote_step(colab, session, "Protecting the key", REMOTE_PROTECT_SECRET, settings)
@@ -683,7 +683,7 @@ def supervise(colab: str, args: argparse.Namespace, settings: Dict[str, Any]) ->
         elif code == EXIT_GAVE_UP:
             stop_node(colab, args.session, settings)
             raise LaunchError(f"The node cannot be kept running. The VM still is: {own_command(args, '--stop')}")
-        elif gateway._colab_session_state(colab, args.session) == "missing":
+        elif colab_cli.session_state(colab, args.session) == "missing":
             raise LaunchError(f"Session `{args.session}` is gone")
         else:
             lost += 1
@@ -722,7 +722,7 @@ def print_summary(args: argparse.Namespace, seller: Dict[str, str], row: Dict[st
 def cmd_launch(args: argparse.Namespace) -> int:
     secret = resolve_seller_secret(args)
     settings = remote_settings(args)
-    colab = gateway._require_colab_cli()
+    colab = colab_cli.require()
     if not shutil.which("node") or not shutil.which("npm"):
         raise SystemExit("Error: Node.js 22.12 or newer is needed to build and check starcast-node.")
     ensure_built()
@@ -766,9 +766,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    colab = gateway._require_colab_cli()
-    found = gateway._run([colab, "status", "-s", args.session], check=False).returncode
-    gateway._run([colab, "usage"], check=False)
+    colab = colab_cli.require()
+    found = colab_cli.run([colab, "status", "-s", args.session], check=False).returncode
+    colab_cli.run([colab, "usage"], check=False)
     if args.directory_url:
         try:
             rows = model_offerings(args)
@@ -781,8 +781,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    colab = gateway._require_colab_cli()
-    if gateway._colab_session_state(colab, args.session) == "missing":
+    colab = colab_cli.require()
+    if colab_cli.session_state(colab, args.session) == "missing":
         print(f"[stop] Session `{args.session}` is not running", flush=True)
         return 0
     if not stop_node(colab, args.session, remote_settings(args)):
@@ -792,8 +792,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
             f"{own_command(args, '--no-supervise')} ... It loads the channels that are left. Then run --stop again. "
             f"`colab stop -s {shlex.quote(args.session)}` ends the VM anyway; vouchers that were not settled are then lost"
         )
-    code = gateway._run([colab, "stop", "-s", args.session], check=False).returncode
-    gateway._run([colab, "usage"], check=False)
+    code = colab_cli.run([colab, "stop", "-s", args.session], check=False).returncode
+    colab_cli.run([colab, "usage"], check=False)
     return code
 
 

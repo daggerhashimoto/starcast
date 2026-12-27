@@ -884,11 +884,8 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     [[key, "--require-e2ee"], /has no option --require-e2ee/],
     [["v2-vault", key], /Unknown vault command/],
     [["v2-proxy", key], /Unexpected argument\. "starcast proxy" takes only options/],
-    [["vault", "topup", key], /That is now part of "starcast v1-vault"/],
-    [["proxy", "--provider", key], /That is now part of "starcast v1-proxy"/],
-    [["v1-vault", key], /Unknown v1-vault command/],
-    [["v1-proxy", "--max-price", key], /Invalid --max-price/],
-    [["info", "--provider", key], /Invalid provider URL/],
+    [["proxy", "--provider", key], /"starcast proxy" has no option --provider/],
+    [["v1-vault", "topup", key], /Unknown command\. .* tag v1-final/],
   ];
   // Without its last character it is no key that a filter could find, but still most of one. That is
   // for the messages themselves, so each kind of them once.

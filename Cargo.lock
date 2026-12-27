@@ -1197,26 +1197,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mpp-stream-channel"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "opml-judge",
- "soroban-sdk",
- "starcast-math",
-]
-
-[[package]]
-name = "mpp-vault"
-version = "0.1.0"
-dependencies = [
- "ed25519-dalek",
- "opml-judge",
- "serde_json",
- "soroban-sdk",
-]
-
-[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1266,14 +1246,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "opml-judge"
-version = "0.1.0"
-dependencies = [
- "soroban-sdk",
- "starcast-math",
-]
 
 [[package]]
 name = "p256"
@@ -1931,10 +1903,6 @@ dependencies = [
  "soroban-sdk",
  "starcast-wire",
 ]
-
-[[package]]
-name = "starcast-math"
-version = "0.1.0"
 
 [[package]]
 name = "starcast-wire"

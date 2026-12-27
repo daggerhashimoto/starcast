@@ -93,12 +93,6 @@ export function formatUsdc(units: bigint | number): string {
   return `${formatUsdcUnits(units)} USDC`;
 }
 
-/** A per-token price with its per-1M-token equivalent, e.g. `10` -> `0.000001 USDC/token ($1 per 1M tokens)`. */
-export function formatPricePerToken(units: bigint | number): string {
-  const value = typeof units === "bigint" ? units : BigInt(Math.trunc(units));
-  return `${formatUsdcUnits(value)} USDC/token ($${formatUsdcUnits(value * 1_000_000n)} per 1M tokens)`;
-}
-
 export function txExplorerUrl(txHash: string): string {
   return `https://stellar.expert/explorer/testnet/tx/${txHash}`;
 }
@@ -107,38 +101,7 @@ export function accountExplorerUrl(address: string): string {
   return `https://stellar.expert/explorer/testnet/account/${address}`;
 }
 
-export function contractExplorerUrl(contractId: string): string {
-  return `https://stellar.expert/explorer/testnet/contract/${contractId}`;
-}
-
-export function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, "");
-}
-
 export function isStrictLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   return h === "localhost" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
-}
-
-export function validateProviderBaseUrl(url: string): { baseUrl: string; insecureRemoteHttp: boolean } {
-  const baseUrl = normalizeBaseUrl(url);
-  let parsed: URL;
-  try {
-    parsed = new URL(baseUrl);
-  } catch {
-    throw new Error("Invalid provider URL: expected an http:// or https:// URL.");
-  }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(
-      "Unsupported provider URL scheme: only https:// (or loopback http://) is allowed.",
-    );
-  }
-  const insecureRemoteHttp = parsed.protocol === "http:" && !isStrictLoopbackHost(parsed.hostname);
-  return { baseUrl, insecureRemoteHttp };
-}
-
-export function shortHex(hex: string, head = 12, tail = 8): string {
-  const clean = hex.trim();
-  if (clean.length <= head + tail + 3) return clean;
-  return `${clean.slice(0, head)}...${clean.slice(-tail)}`;
 }

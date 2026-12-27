@@ -411,7 +411,7 @@ test("the command line takes every option of proxy and vault", async () => {
     run("vault", "deposit", "--no-approve-module", "0"),
   ]);
   assert.match(noApproval.text, /above 0 USDC/);
-  for (const word of ["check-voucher", "proxy", "vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
+  for (const word of ["proxy", "vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
   assert.equal(proxyHelp.code, 0);
   assert.match(proxyHelp.text, /--require-e2ee +Use only sellers that take end-to-end encrypted requests/);
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
@@ -427,8 +427,8 @@ test("--require-e2ee is never taken without effect", async () => {
         resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
       );
     });
-  const others = ["init", "sell", "v1-proxy", "info", "stream", "vault", "v2-vault", "v1-vault", "channel", "refund", "check-voucher"];
-  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["v1-proxy", "--require-e2ee=false"]];
+  const others = ["init", "sell", "vault", "v2-vault", "v1-proxy", "stream"];
+  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["vault", "--require-e2ee=false"]];
   // The dashes forgotten, or a value after a blank. Both would start in another mode than was asked for.
   const stray = [["proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];
   const refusals = await Promise.all([...misplaced, ...stray].map((args) => run(...args)));

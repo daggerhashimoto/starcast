@@ -1,11 +1,8 @@
-"""Shared Starcast MPP wire-protocol, security middleware, and cryptographic helpers.
+"""Wire protocol, security middleware, and cryptographic helpers of the relay (`bedrock_relay_server.py`).
 
-Pure Python (no numpy, torch, or vLLM dependencies) so lightweight relay gateways
-such as `bedrock_relay_server.py` stay bit-exact with `colab_qwen30b_vllm_server.py`,
-`cli/src/voucher.ts`, `contracts/mpp-stream-channel`, and `contracts/mpp-vault`.
-
-Vault lease admission and metering live here too, not in a module of their own: the Colab
-supervisor uploads a fixed file list, so the Tier A gateway can only import from this file.
+The relay can still be paid as in v1, from a payment channel or a vault lease. The contracts and
+clients for that are in the source at the git tag `v1-final`, and the bytes here must stay the same
+as theirs.
 """
 
 from __future__ import annotations
@@ -1216,8 +1213,8 @@ class SorobanChannelVerifier:
 
 
 # ---------------------------------------------------------------------------
-# Unified Vault (`mpp-vault`) Wire Formats
-# Byte-exact with `contracts/mpp-vault/testdata/vault-vectors.json`.
+# V1 Vault (`mpp-vault`) Wire Formats
+# Byte-exact with `testdata/vault-vectors.json`, which the compiled contract made.
 # ---------------------------------------------------------------------------
 
 VAULT_LEASE_DOMAIN_TAG = b"STARCAST_VLT_LS1"

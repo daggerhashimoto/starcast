@@ -1,10 +1,6 @@
 /**
- * Client-Side Secret & PII Guard for Open Tier GPU Hosts & Tier B Relays (`docs/SPEC.md`).
- *
- * On-chain prompts never touch Stellar (only 32-byte hashes do), but on Open Tier
- * commodity GPUs (Colab L4, RTX 4090, etc.) the GPU host observes plaintext prompts in VRAM.
- * This scanner inspects prompts locally BEFORE transmission and warns or blocks unless
- * `--allow-sensitive` is passed.
+ * Finds secrets in a prompt before it leaves this machine, and swaps them for placeholders. Whoever
+ * runs the model reads the prompt, also when it reaches them encrypted.
  */
 
 import { createHmac, randomBytes } from "node:crypto";
@@ -199,38 +195,8 @@ export function scanPromptForSecrets(prompt: string): PrivacyScanResult {
   };
 }
 
-/** Format a clear terminal privacy warning with redacted previews. */
-export function formatPrivacyWarning(
-  scan: PrivacyScanResult,
-  privacyTier: string = "OPEN_TIER",
-): string {
-  const isRelay = privacyTier === "UNVERIFIED_RELAY";
-  const lines: string[] = [];
-  lines.push(
-    isRelay
-      ? "PRIVACY GUARD WARNING [UNVERIFIED_RELAY HOST]"
-      : "PRIVACY GUARD WARNING [OPEN_TIER GPU HOST]",
-  );
-  lines.push(
-    isRelay
-      ? "  On-chain: hashes only (zero prompts touch Stellar). Relay: plaintext prompts are forwarded to an external API provider."
-      : "  On-chain: hashes only (zero prompts touch Stellar). Host VRAM: plaintext on commodity GPU.",
-  );
-  lines.push(`  Detected ${scan.findings.length} potentially sensitive item(s) in your prompt:`);
-  for (const finding of scan.findings) {
-    lines.push(`    - [${finding.severity}] ${finding.kind}: ${finding.preview}`);
-    lines.push(`      ${finding.reason}`);
-  }
-  lines.push(
-    isRelay
-      ? "  Remove secrets before sending to an external relay host, or pass --allow-sensitive to override."
-      : "  Remove secrets before sending to an untrusted Open Tier host, or pass --allow-sensitive to override.",
-  );
-  return lines.join("\n");
-}
-
 // ---------------------------------------------------------------------------
-// Reversible masking (v2 proxy)
+// Reversible masking
 // ---------------------------------------------------------------------------
 
 /**
@@ -308,7 +274,7 @@ function looksSecret(value: string): boolean {
 }
 
 /**
- * Formats that the v1 guard does not know. A named group `secret` is the part to mask. A rule that
+ * Formats that `RULES` does not know. A named group `secret` is the part to mask. A rule that
  * goes by what stands around a secret must refuse a placeholder, or masking would never end.
  */
 const EXTRA_RULES: PatternRule[] = [

@@ -1,11 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/starcast-math",
     "crates/starcast-wire",
-    "contracts/opml-judge",
-    "contracts/mpp-stream-channel",
-    "contracts/mpp-vault",
     "contracts/starcast-deposits",
     "contracts/starcast-channels",
 ]
@@ -19,7 +15,6 @@ license = "MIT"
 
 [workspace.dependencies]
 soroban-sdk = "30.0.0"
-starcast-math = { path = "crates/starcast-math" }
 starcast-wire = { path = "crates/starcast-wire" }
 
 [profile.release]

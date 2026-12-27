@@ -1,4 +1,4 @@
-/** What a local proxy needs, whatever it pays with. */
+/** What the local proxy needs to serve HTTP. */
 
 import crypto from "node:crypto";
 import type { IncomingMessage } from "node:http";
@@ -11,15 +11,6 @@ export interface ProxyHttpOptions {
   apiKey?: string;
   /** Web origins explicitly allowed to call the proxy. */
   allowedOrigins?: string[];
-  /** Allow clients to bypass the Secret/PII Guard per request via `X-Starcast-Allow-Sensitive`. */
-  allowClientPrivacyOverride?: boolean;
-  /** Allow top-up requests without `--api-key` on loopback (disabled by default to protect wallet funds). */
-  allowUnauthenticatedTopUp?: boolean;
-  /** Maximum USDC permitted in a single top-up request (default: 10 USDC). */
-  maxTopUpUsdc?: number;
-  /** Fund the channel or vault at startup instead of on the first message. */
-  eagerOpen?: boolean;
-  logger?: (line: string) => void;
 }
 
 /** Max JSON request body size (8 MiB gives comfortable headroom up to 256K context + tool schemas). */

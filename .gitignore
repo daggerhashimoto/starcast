@@ -4,11 +4,9 @@
 **/*.rs.bk
 *.wasm
 
-# Node / CLI / web app
+# Node / CLI (each package ignores its own build)
 node_modules/
 cli/dist/
-web/dist/
-web/.vite/
 
 # Python / ML
 ml/.venv/

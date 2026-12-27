@@ -39,7 +39,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional
 
-import deploy_testnet_stack as stack
+import stellar_cli
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_STATE_DIR = pathlib.Path.home() / ".starcast" / "live-e2e-v2"
@@ -67,9 +67,9 @@ SECONDS_PER_LEDGER = 5
 # By the name that manifests and `colab_v2_node.py --chain` use.
 NETWORKS: Dict[str, Dict[str, str]] = {
     "stellar-testnet": {
-        "passphrase": stack.DEFAULT_NETWORK_PASSPHRASE,
-        "token": stack.DEFAULT_SAC_ID,
-        "asset": stack.DEFAULT_USDC_ASSET,
+        "passphrase": stellar_cli.TESTNET_PASSPHRASE,
+        "token": stellar_cli.TESTNET_USDC_CONTRACT,
+        "asset": stellar_cli.TESTNET_USDC_ASSET,
     },
     "stellar-mainnet": {
         "passphrase": "Public Global Stellar Network ; September 2015",
@@ -122,7 +122,7 @@ def build_wasms() -> pathlib.Path:
     for name in CONTRACTS:
         print(f"[build] stellar contract build --package {name}", flush=True)
         subprocess.run(["stellar", "contract", "build", "--package", name], cwd=REPO_ROOT, env=env, check=True)
-    return stack._resolve_wasm_dir(None)
+    return stellar_cli.default_wasm_dir()
 
 
 def audited_wasms(wasm_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
@@ -139,10 +139,10 @@ def generate_seller() -> Dict[str, str]:
     """A new keypair from the `stellar` CLI, through a throwaway config folder."""
     with tempfile.TemporaryDirectory(prefix="starcast_v2_keys_") as config_dir:
         opts = ["seller", "--config-dir", config_dir]
-        stack._stellar_run(["keys", "generate", *opts])
+        stellar_cli.run(["keys", "generate", *opts])
         return {
-            "public": stack._stellar_run(["keys", "address", *opts]),
-            "secret": stack._stellar_run(["keys", "show", *opts]),
+            "public": stellar_cli.run(["keys", "address", *opts]),
+            "secret": stellar_cli.run(["keys", "show", *opts]),
         }
 
 
@@ -161,16 +161,9 @@ def prepare_seller(state_dir: pathlib.Path, *, create: bool) -> Optional[str]:
         write_private(path, json.dumps({**saved, "seller": seller}, indent=2) + "\n")
         print(f"[seller] New key saved in {path}: {seller['public']}", flush=True)
     os.chmod(path, 0o600)
-    stack._fund_friendbot(seller["public"])
-    ensure_trustline("seller", seller["public"], seller["secret"])
+    stellar_cli.fund_friendbot(seller["public"])
+    stellar_cli.ensure_usdc_trustline("seller", seller["public"], seller["secret"])
     return seller["public"]
-
-
-def ensure_trustline(label: str, address: str, signer: str) -> None:
-    stack.ensure_usdc(
-        label, address, signer,
-        token_id=stack.DEFAULT_SAC_ID, asset=stack.DEFAULT_USDC_ASSET, target_stroops=0, max_xlm_per_usdc=0,
-    )
 
 
 def require_trustline(address: str, identity: str, token: str, net: List[str]) -> None:
@@ -184,14 +177,14 @@ def require_trustline(address: str, identity: str, token: str, net: List[str]) -
 def deploy_contract(wasm: pathlib.Path, identity: str, constructor: Dict[str, Any], net: List[str]) -> str:
     print(f"[deploy] Deploying {wasm.name}...", flush=True)
     args = [arg for name, value in constructor.items() for arg in (f"--{name}", str(value))]
-    return stack._stellar_run([
+    return stellar_cli.run([
         "contract", "deploy", "--wasm", str(wasm), "--source", identity, *net, "--", *args,
     ])
 
 
 def invoke(contract_id: str, identity: str, call: List[str], net: List[str], *, view: bool = False) -> str:
     send = ["--send=no"] if view else []
-    return stack._stellar_run([
+    return stellar_cli.run([
         "contract", "invoke", "--id", contract_id, "--source", identity, *net, *send, "--", *call,
     ])
 
@@ -281,10 +274,10 @@ def deploy(args: argparse.Namespace, state_dir: pathlib.Path) -> Dict[str, Any]:
     network = f"stellar-{args.network}"
     token, net = NETWORKS[network]["token"], network_flags(network, args.rpc_url)
     wasms = audited_wasms(pathlib.Path(args.wasm_dir).expanduser().resolve() if args.wasm_dir else build_wasms())
-    admin = stack._stellar_run(["keys", "address", args.identity])
+    admin = stellar_cli.run(["keys", "address", args.identity])
     seller = None
     if network == "stellar-testnet":
-        ensure_trustline("admin and treasury", admin, args.identity)
+        stellar_cli.ensure_usdc_trustline("admin and treasury", admin, args.identity)
         seller = prepare_seller(state_dir, create=args.with_seller)
     else:
         require_trustline(admin, args.identity, token, net)
@@ -348,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--rpc-url", default=None,
-        help=f"Soroban RPC server; Mainnet only, or set STELLAR_RPC_URL (Testnet always uses {stack.DEFAULT_RPC_URL})",
+        help=f"Soroban RPC server; Mainnet only, or set STELLAR_RPC_URL (Testnet always uses {stellar_cli.TESTNET_RPC_URL})",
     )
     p.add_argument(
         "--state-dir",
@@ -393,7 +386,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if args.network == "testnet":
         if args.rpc_url:
             parser.error("--rpc-url is for --network mainnet")
-        args.rpc_url = stack.DEFAULT_RPC_URL
+        args.rpc_url = stellar_cli.TESTNET_RPC_URL
         return args
     if args.pending_module_delay < MIN_MAINNET_MODULE_DELAY:
         parser.error(f"--network mainnet needs --pending-module-delay of at least {MIN_MAINNET_MODULE_DELAY} (about 24 hours)")
@@ -412,7 +405,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for prefix in ("STELLAR", "SOROBAN"):
         for name in ("NETWORK", "NETWORK_PASSPHRASE", "RPC_URL"):
             os.environ.pop(f"{prefix}_{name}", None)
-    os.environ.setdefault("STELLAR_INCLUSION_FEE", str(stack.MAX_FEE_PER_OP))  # every `stellar` call below
+    os.environ.setdefault("STELLAR_INCLUSION_FEE", str(stellar_cli.MAX_FEE_PER_OP))  # every `stellar` call below
 
     state_dir = pathlib.Path(args.state_dir).expanduser().resolve()
     dep_path = state_dir / DEPLOYMENT_FILE

@@ -578,12 +578,6 @@ function readLeaseBestEffort(lockPath: string): PersistedChannelLease | null {
   }
 }
 
-/** Fail before any deposit is broadcast if a channel lease could not be taken afterwards. */
-export function assertChannelLeasesAvailable(): void {
-  ensureDirStrict(resolveChannelLeaseDir(), "channel lease");
-  resolveFlockBackend();
-}
-
 /**
  * Whether this session's lock helper was killed, which frees the kernel lock while we still run.
  * Another process may have used the channel since, so our view of it can no longer be trusted.

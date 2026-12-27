@@ -1,7 +1,7 @@
 {
   "name": "starcast",
   "version": "0.1.0",
-  "description": "Verifiable pay-per-token AI streaming CLI over Stellar Protocol 30 MPP payment channels and Protocol 25 Poseidon2 fraud proofs",
+  "description": "Buy and sell AI inference by the token, paid in USDC on Stellar, with end-to-end encrypted requests",
   "type": "module",
   "bin": {
     "starcast": "./dist/index.js"
@@ -16,9 +16,9 @@
   },
   "scripts": {
     "build": "tsc && chmod +x dist/index.js",
-    "prepack": "npm run build",
+    "prepack": "rm -rf dist && npm run build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "npm run build && npm run test:v2 && node dist/.test/test_cli.js",
+    "test": "npm run build && npm run test:v2",
     "test:v2": "tsc -p tsconfig.test.json && node --test \"dist/.test/v2_tests/*.test.js\"",
     "start": "node dist/index.js"
   },

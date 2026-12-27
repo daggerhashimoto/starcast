@@ -4,6 +4,8 @@
 Parses WASM sections (Type, Global, Function/Code) directly in pure Python
 to verify that no `f32` (0x7D), `f64` (0x7C), or float instructions appear
 anywhere in the module.
+
+Without arguments it audits both contracts in the workspace's `target/`, and a missing one is an error.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import pathlib
 import sys
 
+CONTRACTS = ("starcast_deposits.wasm", "starcast_channels.wasm")
 FLOAT_VALTYPES = {0x7D: "f32", 0x7C: "f64", 0x7B: "v128(SIMD)"}
 # Core WASM float opcodes: loads/stores, consts, comparisons, arithmetic, conversions, reinterpret
 FLOAT_OPCODES = (
@@ -250,12 +253,11 @@ def audit_wasm(path: pathlib.Path) -> tuple[int, int, int, list[str]]:
 
 
 def main() -> int:
-    root = pathlib.Path(__file__).resolve().parent.parent
-    targets = [pathlib.Path(p) for p in sys.argv[1:]] or sorted(
-        (root / "target" / "wasm32v1-none" / "release").glob("*.wasm")
-    )
-    if not targets:
-        print("No .wasm binaries found. Run `make build-wasm` first.", file=sys.stderr)
+    release = pathlib.Path(__file__).resolve().parent.parent / "target" / "wasm32v1-none" / "release"
+    targets = [pathlib.Path(p) for p in sys.argv[1:]] or [release / name for name in CONTRACTS]
+    missing = [str(path) for path in targets if not path.is_file()]
+    if missing:
+        print(f"Missing {', '.join(missing)}. Run `make build-wasm` first.", file=sys.stderr)
         return 1
 
     failed = False

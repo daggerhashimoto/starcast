@@ -3,7 +3,7 @@
 MPP streaming relay (`ml/bedrock_relay_server.py`, `ml/bedrock_catalog.py`, `ml/mpp_wire.py`).
 
 Verifies:
-  1. Bit-exact `mpp_wire.py` <-> `colab_qwen30b_vllm_server.py` 120-byte voucher & hash parity
+  1. The exact bytes of the 120-byte voucher and of the response hash
   2. Curated `eu-north-1` model catalog allowlist, alias/ID resolution, env/JSON overrides
   3. OpenAI -> Bedrock Converse translation (role merging, tools, Anthropic temp/topP guard,
      explicit maxTokens clamping, opt-in prompt caching thresholds)
@@ -49,9 +49,8 @@ from fastapi.testclient import TestClient
 
 import bedrock_catalog as cat
 import bedrock_relay_server as brs
-import colab_qwen30b_vllm_server as qwen_srv
 import mpp_wire as wire
-from test_vault_coordinator import run_gateway_lease_scenario, run_gateway_live_scenario
+from vault_test_kit import run_gateway_lease_scenario, run_gateway_live_scenario
 
 
 # ---------------------------------------------------------------------------
@@ -184,16 +183,18 @@ def parse_sse_events(
 
 
 # ---------------------------------------------------------------------------
-# Test 1: Wire Parity with `colab_qwen30b_vllm_server.py`
+# Test 1: Voucher and Response Hash Bytes
 # ---------------------------------------------------------------------------
 
 
-def test_wire_parity_with_tier_a() -> None:
+def test_voucher_and_hash_bytes() -> None:
     tr = bytes(range(32))
     rh = bytes(range(32, 64))
     p_wire = wire.build_voucher_preimage(99, 12, 128, 128_000, tr, rh)
-    p_qwen = qwen_srv.build_voucher_preimage(99, 12, 128, 128_000, tr, rh)
-    assert p_wire == p_qwen and len(p_wire) == 120
+    assert p_wire.hex() == (
+        "425453525f4d50505f564f5543485f31"  # BTSR_MPP_VOUCH_1
+        "0000000000000063000000000000000c00000000000000800000000000000000000000000001f400" + tr.hex() + rh.hex()
+    )
 
     tc = [
         {
@@ -202,8 +203,11 @@ def test_wire_parity_with_tier_a() -> None:
             "function": {"name": "read", "arguments": '{"path":"README.md"}'},
         }
     ]
-    assert wire.compute_canonical_response_hash("hello") == qwen_srv.compute_canonical_response_hash("hello")
-    assert wire.compute_canonical_response_hash("hello", tc) == qwen_srv.compute_canonical_response_hash("hello", tc)
+    # What the v1 gateway, CLI and web app computed too.
+    assert wire.compute_canonical_response_hash("hello") == hashlib.sha256(b"hello").hexdigest()
+    assert wire.compute_canonical_response_hash("hello", tc) == (
+        "c3a81e2cbc1fc5c3f08c07ca3acb11b80c92d19f22cb15f0b844bfcc9e5bde08"
+    )
 
     seed, pk = ed25519_keypair_from_seed(hashlib.sha256(b"bedrock-wire-parity").digest())
     sig = ed25519_sign(seed, p_wire)
@@ -1581,7 +1585,7 @@ def test_voucher_integrity_413_onchain_and_error_sanitization(client: TestClient
 
 
 def test_v2_voucher_domain_separation_and_tier_b_settlement(client: TestClient) -> None:
-    # 1. Exact 184B vector parity with contracts/mpp-stream-channel (#67)
+    # 1. Exact 184B vector parity with the v1 channel contract (#67)
     net_id = wire.network_id_from_passphrase("Test SDF Network ; September 2015")
     c32 = wire.decode_stellar_contract_id_32("CCTYBEIBXR4M6F2MZGIF7YT772YL2YP4H4M2BIGTJKLSAVILDNNXO3NH")
     pre = wire.build_voucher_preimage_v2(
@@ -1854,7 +1858,7 @@ def test_web_search_info_and_paid_turns_do_not_inject_tool(client: TestClient) -
 
 def main() -> int:
     tests = [
-        ("Wire parity with Tier A gateway", test_wire_parity_with_tier_a),
+        ("Voucher and response hash bytes", test_voucher_and_hash_bytes),
         ("Catalog allowlist, resolution & overrides", test_catalog_resolution_and_overrides),
         ("OpenAI -> Bedrock Converse translation", test_openai_to_bedrock_translation),
         ("Soroban XDR channel key & StreamChannel roundtrip", test_soroban_xdr_channel_encoding_and_decoding),
