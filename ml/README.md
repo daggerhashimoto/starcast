@@ -11,7 +11,7 @@ FastAPI streaming gateways for:
 - `relay_upstreams.py`: Hardened `httpx.AsyncClient` SSE streaming adapters (`OpenAIResponsesUpstream`, `OpenAICompatUpstream`, and `AnthropicMessagesUpstream`), SSRF/redirect URL validation, and secret-scrubbing error translation.
 - `bedrock_catalog.py`: Curated allowlist and USDC margin pricing for direct first-party lab presets (OpenAI, Anthropic, xAI, DeepSeek, Gemini), custom OpenAI-compatible models, and verified `eu-north-1` Bedrock models (`on_demand` + `eu.*`), with env-key auto-discovery and JSON override support.
 - `free_tier.py`: Free replies on the Tier B relay: daily counts for guests and wallets, spending caps, and the reply stream itself, which has no channel, lease or voucher.
-- `web_search.py`: Pluggable model-driven Option B web search tool for free replies (self-hosted SearXNG primary + Tavily / Exa / optional Brave fallback, query exfiltration/secret guard, bounded in-memory query cache, circuit breakers, URL validation, and nonce-fenced prompt-injection hardening).
+- `web_search.py`: Web search for free replies: the `web_search` tool, the guard that keeps secrets and attached files out of queries, the client of the `starcast-search` service, and the checks on what the service sends back.
 - `mpp_wire.py`: Shared pure-Python Starcast MPP wire helpers (voucher preimages, `STARCAST_RESP_V2` hashing, Ed25519, Soroban RPC reads), plus the vault wire formats and the lease rules both gateways share.
 - `vault_coordinator.py`: Lease Coordinator for the unified vault (`mpp-vault`). Splits one on-chain vault into small per-host leases and signs instant withdrawals.
 - `bs_vllm_ext.py`: vLLM worker extension (`--worker-extension-cls bs_vllm_ext.BitSorobanHookExtension`) that runs a 1-pass causal trace on live GPU weights via `/collective_rpc` to extract exact 2,048-dim layer inputs.
@@ -21,7 +21,7 @@ FastAPI streaming gateways for:
 - `test_relay_upstreams.py`: Offline unit and live local HTTP/SSE integration test suite for direct-API upstreams (OpenAI-compat, Anthropic `2026-10-21`, mixed-lab Unified Vault leases, SSRF/redirect/secret hardening).
 - `test_final_charge.py`: Offline tests for the relay's final charge (input and hidden thinking), in channel and vault mode, using the vectors in `testdata/final-charge-vectors.json`.
 - `test_free_tier.py`: Offline tests for free replies.
-- `test_web_search.py`: Offline tests for web search provider failover, circuit breakers, query cache, daily cap/search accounting, and untrusted-page prompt-injection stripping.
+- `test_web_search.py`: Offline tests for the search client, its error handling, the query guard, tool-call parsing, search limits and costs, and prompt-injection stripping.
 - `test_vault_coordinator.py`: Offline tests for the vault wire formats and Coordinator, and the vault scenario that both gateway suites run.
 - `verify_qwen_mpp_chat.py`: Live multi-turn gateway verification script for a running GPU provider URL.
 
@@ -120,36 +120,41 @@ Limits to plan for:
 - **The daily cap covers free replies only.** Paid ones cost you money at the provider too, and Testnet payments are worth nothing. Set `STARCAST_FREE_ONLY=1` if that isn't what you want.
 - **The daily cap is the real limit.** Making a new wallet key costs nothing, so the wallet allowance keeps honest people in bounds but not determined ones. Those are held back only by the rate per address and the daily cap.
 - **A proof names no relay.** A relay that receives one can use up that key’s free replies at other relays until the day ends. It can’t do anything else with it.
-- **Counts live in memory.** Updating or restarting the relay process resets every guest/wallet daily reply count, daily search count, the global daily USD spending cap (`STARCAST_FREE_DAILY_USD_CAP`), and the in-memory web-search query cache (active streams also disconnect). A mid-day restart therefore allows up to another full daily cap until midnight UTC. Run one relay process and schedule deploys during low-traffic windows.
+- **Counts live in memory.** Updating or restarting the relay process resets every guest/wallet daily reply count, daily search count, and the global daily USD spending cap (`STARCAST_FREE_DAILY_USD_CAP`) (active streams also disconnect). A mid-day restart therefore allows up to another full daily cap until midnight UTC. Run one relay process and schedule deploys during low-traffic windows.
 - **Costs come from the catalog's prices.** Before a reply starts, its highest estimated cost is set aside, so replies at the same time can't overshoot a cap. It is replaced by the usage that the provider reports. Keep the prices current, and set a limit at the provider too.
 
-### Automatic model-driven web search for free replies (Option B: SearXNG + free API fallback)
+### Web search for free replies
 
-On free replies, when web search is configured and the caller has remaining daily search quota (and no conflicting client-provided `tools`), the relay automatically exposes a `web_search` tool (`tool_choice: "auto"`, max 1 search per reply). Paid turns never inject server-side tools so paid byte-bound receipts stay untouched. When the model answers directly without calling `web_search`, Pass 1 streams straight to the user with zero extra round-trips, zero search calls, and zero search quota consumed. When the model invokes `web_search(query)` (native OpenAI/Bedrock `tool_calls` or Gemma-4 `call:web_search{...}`), the relay checks the model's query against a server-side secret/PII/attached-file exfiltration guard, emits `event: status` (`{"stage": "searching"}`) and `event: sources`, and runs Pass 2 without tools so the answer is grounded in nonce-fenced `<untrusted_web_results>`. If search fails or quota runs out mid-flight, Pass 2 still answers gracefully from model knowledge. The recommended `$0/month` setup runs a locked-down SearXNG Docker sidecar on loopback (`127.0.0.1:8888`, Google disabled, zero query logging) with free monthly API fallback (Tavily / Exa / optional Brave) and a 20-minute bounded in-memory query cache:
+With a search service set up, the relay offers the model a `web_search` tool on free replies (`tool_choice: "auto"`), as long as the caller has searches left for the day and sent no `tools` of their own. Paid turns never get the tool, so their byte-bound receipts stay untouched.
+
+- If the model answers directly, the reply streams as usual. No search runs and none is counted.
+- If the model calls the tool (native OpenAI/Bedrock `tool_calls`, Gemma-4 `call:web_search{...}` or Hermes `<tool_call>`), the relay checks the queries, sends `event: status` while the search runs and `event: sources` when it is done, and asks the model again with the results in a nonce-fenced `<untrusted_web_results>` block. The model may search once more if searches are free.
+- If the search fails or the searches run out, the model answers from what it knows.
+
+Before a query leaves the relay, a guard refuses it if it holds a Stellar seed, an API key, a token, an email address, a card number, one of the relay's own secrets, or 40 or more characters copied from an attached file.
+
+The searching itself is done by [`starcast-search`](https://github.com/kimbotai1337/starcast-search), which has its own repository, SearXNG setup and provider keys. The relay talks to it over HTTP (`POST /v1/search/stream` and `GET /v1/info`):
 
 ```bash
-# 1. Start the locked-down SearXNG sidecar (127.0.0.1:8888, Google disabled, zero query logging)
-export SEARXNG_SECRET="$(openssl rand -hex 32)"
-docker compose -f ../deploy/searxng/docker-compose.yml up -d
-
-# 2. Start the relay with SearXNG primary + free API fallback
 STARCAST_FREE_TIER_ENABLED=1 \
-STARCAST_WEB_SEARCH_PROVIDERS=searxng,tavily,exa \
-STARCAST_SEARXNG_URL=http://127.0.0.1:8888 \
-STARCAST_TAVILY_API_KEY=tvly-... \
-STARCAST_EXA_API_KEY=... \
+STARCAST_SEARCH_URL=http://127.0.0.1:8890 \
+STARCAST_SEARCH_AUTH_TOKEN=<token of the search service> \
   uv run python tier_b_relay_server.py --host 127.0.0.1 --port 8090
 ```
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `STARCAST_WEB_SEARCH_PROVIDERS` | unset (off) | Ordered failover chain (`searxng,tavily,exa` and optional `brave`). Automatic failover + circuit breaker on `429`/`402`/timeout/CAPTCHA/empty results. |
-| `STARCAST_SEARXNG_URL` | `http://127.0.0.1:8888` | Loopback URL of the SearXNG sidecar (`/search?format=json`). |
-| `STARCAST_TAVILY_API_KEY`, `STARCAST_EXA_API_KEY`, `STARCAST_BRAVE_API_KEY` | none | Server-side API keys for fallback providers (never sent to browsers and scrubbed from error text). |
-| `STARCAST_WEB_SEARCH_COST_USD` | `0` | Per-call search cost in USD counted toward `STARCAST_FREE_DAILY_USD_CAP` and guest/wallet daily caps (cached hits bill `$0`; once a billable search succeeds, its cost is never refunded even if the LLM fails). |
-| `STARCAST_FREE_GUEST_DAILY_SEARCHES`, `STARCAST_FREE_WALLET_DAILY_SEARCHES` | `5`, `20` | Daily per-guest and per-wallet web search sub-limits (plain non-search chat keeps working when these reach `0`). |
-| `STARCAST_WEB_SEARCH_MAX_RESULTS`, `STARCAST_WEB_SEARCH_MAX_CONTEXT_CHARS` | `5`, `8000` | Max sanitized sources (`1..8`) and max injected untrusted context chars (`500..16000`). |
-| `STARCAST_WEB_SEARCH_CACHE_TTL_SEC` | `1200` | In-memory query cache TTL in seconds (`sha256(normalized_query)` only; zero user IPs or chat history). |
+| `STARCAST_SEARCH_URL` | unset (off) | Address of the search service. `STARCAST_SEARCH_SERVICE_URL` works too. Private addresses other than loopback need `STARCAST_ALLOW_LOCAL_UPSTREAMS=1`, and plain `http://` to them `STARCAST_ALLOW_INSECURE_HTTP_UPSTREAMS=1`. |
+| `STARCAST_WEB_SEARCH_ENABLED` | unset | `1` turns search on without an address, at `http://127.0.0.1:8890`. `0` turns it off whatever else is set. |
+| `STARCAST_SEARCH_AUTH_TOKEN` | none | Token that the search service expects. Never sent to browsers, and scrubbed from error text. |
+| `STARCAST_SEARCH_SERVICE_MODE` | `agentic` | How thorough a search is: `fast`, `agentic` or `deep`. |
+| `STARCAST_WEB_SEARCH_MAX_HOPS` | `2` | Most searches per reply, `1` or `2`. Always `1` if searches cost money. |
+| `STARCAST_WEB_SEARCH_COST_USD` | `0` | Cost of one search in USD, counted toward `STARCAST_FREE_DAILY_USD_CAP` and the guest and wallet caps. Results that the service had cached cost nothing. The cost of a finished search is not refunded, even if the model fails afterwards. |
+| `STARCAST_FREE_GUEST_DAILY_SEARCHES`, `STARCAST_FREE_WALLET_DAILY_SEARCHES` | `5`, `20` | Searches per guest and per wallet each day. Chat without search keeps working when they run out. |
+| `STARCAST_WEB_SEARCH_MAX_RESULTS`, `STARCAST_WEB_SEARCH_MAX_CONTEXT_CHARS` | `5`, `10000` | Most sources (`1..8`), and most characters of them that the model gets (`500..16000`). |
+| `STARCAST_WEB_SEARCH_PROVIDER_NAME`, `STARCAST_WEB_SEARCH_PRIVACY_URL` | from the service | Name and privacy policy that apps show. |
+
+The relay no longer searches on its own. `STARCAST_WEB_SEARCH_PROVIDERS`, `STARCAST_SEARXNG_URL` and the Tavily, Exa and Brave keys now belong to the search service, and do not turn search on here.
 
 ## Accept unified vault payments
 

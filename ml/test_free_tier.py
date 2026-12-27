@@ -570,7 +570,7 @@ def test_turnstile_is_asked_about_guests_only() -> None:
 
 def test_quota_snapshot_exposes_search_sublimits() -> None:
     with relay(
-        STARCAST_WEB_SEARCH_PROVIDERS="searxng",
+        STARCAST_SEARCH_URL="http://127.0.0.1:8890",
         STARCAST_FREE_GUEST_DAILY_SEARCHES="4",
         STARCAST_FREE_WALLET_DAILY_SEARCHES="15",
     ) as client:
@@ -592,7 +592,7 @@ def test_quota_snapshot_exposes_search_sublimits() -> None:
 def test_two_hop_reservation_clamps_on_search_limit_and_usd_cap() -> None:
     model = spec(GEMMA)
     with relay(
-        STARCAST_WEB_SEARCH_PROVIDERS="searxng",
+        STARCAST_SEARCH_URL="http://127.0.0.1:8890",
         STARCAST_FREE_GUEST_DAILY_SEARCHES="2",
         STARCAST_FREE_DAILY_USD_CAP="1.00",
         STARCAST_FREE_GUEST_DAILY_USD_CAP="0.03",

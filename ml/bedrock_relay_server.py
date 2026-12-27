@@ -49,7 +49,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 import free_tier
-import web_fetch
 import web_search
 from bedrock_catalog import (
     BedrockModelCatalog,
@@ -848,10 +847,6 @@ class BedrockRelayRuntime:
             except Exception:
                 pass
             self.http_client = None
-        try:
-            await web_fetch.WEB_FETCHER.aclose()
-        except Exception:
-            pass
 
     def shutdown(self) -> None:
         if self.executor is not None:
@@ -2375,7 +2370,7 @@ async def _free_reply(
             req_time_range = None
             req_topic = None
         # Always run local secret/PII & stride-1 attached-file exfiltration guard BEFORE emitting
-        # any query text or calling `STARCAST_SEARCH_SERVICE_URL` / local search providers.
+        # any query text or calling the search service.
         clean_queries, block_reason = web_search.sanitize_model_search_queries(
             raw_list, messages=messages
         )
@@ -2391,7 +2386,7 @@ async def _free_reply(
                 used_search=False,
             )
 
-        # Only allow parallel 2-query fan-out when search is $0/call (SearXNG / local starcast-search).
+        # Only allow parallel 2-query fan-out when search is $0/call (as with a service of our own).
         if len(clean_queries) > 1 and web_search.max_configured_search_cost_units() > 0:
             clean_queries = clean_queries[:1]
         clean_query = clean_queries[0]

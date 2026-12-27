@@ -175,11 +175,13 @@ Settings, not credentials. The placeholders are examples; check the host for the
 | `MPP_CORS_ALLOW_ORIGINS` | Web apps that may call the relay from a browser | `https://<WEB_APP_HOST>` |
 | `STARCAST_RELAY_MODELS` | Models to serve, separated by commas | `<MODEL_ALIAS>,<MODEL_ALIAS>` |
 | `STARCAST_RELAY_DEFAULT_MODEL` | Model used when a request names none | `<MODEL_ALIAS>` |
-| `STARCAST_SEARXNG_URL` | SearXNG address. `search.env` is read later, so its value wins | `http://127.0.0.1:8888` |
-| `STARCAST_WEB_SEARCH_PROVIDERS` | Search providers, in order | `searxng` |
-| `STARCAST_SEARCH_SERVICE_URL` | Address of the search service | `http://127.0.0.1:8890` |
+| `STARCAST_SEARCH_URL` | Address of the search service. The host has it under the older name `STARCAST_SEARCH_SERVICE_URL`, which still works | `http://127.0.0.1:8890` |
 | `STARCAST_SEARCH_SERVICE_MODE` | Search mode. Unknown values fall back to `agentic` | `agentic` |
 | `STARCAST_WEB_SEARCH_MAX_HOPS` | Search rounds per reply, 1 or 2 | `2` |
+
+The host also sets `STARCAST_SEARXNG_URL` and `STARCAST_WEB_SEARCH_PROVIDERS` here. The relay used them to ask SearXNG itself
+when the search service was down. It no longer does: a reply then goes without sources. They can go once the relay is
+updated. The search service reads its own `STARCAST_SEARXNG_URL` from `search.env`.
 
 ### `/etc/starcast-relay/cloudflared.env`
 

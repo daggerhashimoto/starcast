@@ -1816,10 +1816,10 @@ def test_web_search_info_and_paid_turns_do_not_inject_tool(client: TestClient) -
     assert isinstance(info["web_search"]["enabled"], bool)
     assert info["web_search"]["mode"] in ("tool", "off")
 
-    # Even if search providers are configured and a legacy client sends `web_search: true`,
+    # Even if search is on and a legacy client sends `web_search: true`,
     # paid turns never inject a server-side `web_search` tool and stay unaffected (HTTP 402
     # without channel/lease, or clean paid stream with channel).
-    with patch.dict(os.environ, {"STARCAST_WEB_SEARCH_PROVIDERS": "searxng"}):
+    with patch.dict(os.environ, {"STARCAST_SEARCH_URL": "http://127.0.0.1:8890"}):
         info_on = client.get("/api/mpp/info").json()
         assert info_on["web_search"]["enabled"] is True
         assert info_on["web_search"]["mode"] == "tool"
