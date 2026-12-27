@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSModalResponseOK, NSSavePanel,
     NSTextField, NSView, NSWindow, NSWindowButton,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSString, NSURL};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::menu::{MenuItemKind, Submenu};
@@ -98,7 +98,7 @@ fn serve(app: &AppHandle, stream: UnixStream) {
                 app,
                 move |app, main| json!({ "done": press_key(app, &letter, code, main) }),
             ),
-            Ok(Order::Save(path)) => on_main(app, move |app, _| json!({ "done": save(app, path.as_deref()) })),
+            Ok(Order::Save(path)) => on_main(app, move |app, _| save(app, path.as_deref())),
             Err(error) => json!({ "failed": error.to_string() }).to_string(),
         };
         if writeln!(answers, "{answer}").is_err() {
@@ -336,31 +336,26 @@ pub fn film(app: &AppHandle) {
     });
 }
 
-fn save(app: &AppHandle, path: Option<&str>) -> bool {
-    let Some(sheet) = sheet(app) else { return false };
+/// Its folder is that of `STARCAST_SAVE_IN`, since an open panel takes no other.
+fn save(app: &AppHandle, path: Option<&str>) -> Value {
+    let (Some(window), Some(sheet)) = (own_window(app), sheet(app)) else {
+        return json!({ "done": false });
+    };
     let Some(panel) = sheet.downcast_ref::<NSSavePanel>() else {
-        return false;
+        return json!({ "done": false });
     };
-    let Some(path) = path.map(std::path::Path::new) else {
+    let Some(path) = path else {
         unsafe { panel.cancel(None) };
-        return true;
+        return json!({ "done": true });
     };
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
-    // The panel takes both a while later, so the first order prepares and says no.
-    panel.setDirectoryURL(NSURL::from_directory_path(folder).as_deref());
-    panel.setNameFieldStringValue(&NSString::from_str(&name.to_string_lossy()));
-    // Never write anywhere else, since this skips the question about a file that is there.
+    // The panel cannot be told to press its own "Save", and this skips its question about a file that is
+    // there. So it writes to the path of the test and nowhere else.
     let goal = panel.URL().and_then(|url| url.to_file_path());
-    if goal.as_deref() != Some(path) {
-        return false;
-    }
-    // The panel cannot be told to press its own "Save". This gives the same answer.
-    if let Some(window) = own_window(app) {
+    let is_right = goal.as_deref() == Some(std::path::Path::new(path));
+    if is_right {
         window.endSheet_returnCode(panel, NSModalResponseOK);
     }
-    true
+    json!({ "done": is_right, "goal": goal })
 }
 
 /// The open dialog, or else the window.

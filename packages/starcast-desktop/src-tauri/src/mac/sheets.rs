@@ -100,6 +100,10 @@ pub async fn choose_file(app: &AppHandle, name: String) -> Option<PathBuf> {
         let panel = NSSavePanel::savePanel(main);
         panel.setNameFieldStringValue(&NSString::from_str(&name));
         panel.setCanCreateDirectories(true);
+        #[cfg(feature = "drive")]
+        if let Some(folder) = std::env::var_os("STARCAST_SAVE_IN") {
+            panel.setDirectoryURL(objc2_foundation::NSURL::from_directory_path(folder).as_deref());
+        }
         let (tell, inner) = (Cell::new(Some(tell)), panel.clone());
         let done = RcBlock::new(move |answer: NSModalResponse| {
             let path = (answer == NSModalResponseOK)
