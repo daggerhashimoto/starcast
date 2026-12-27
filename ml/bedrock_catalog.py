@@ -122,7 +122,7 @@ def usage_cost_stroops(
     cache_write_tokens: int,
     output_tokens: int,
 ) -> int:
-    """Cost of one reply in USDC units (docs/SPEC.md, "Final charge"). The input counts must not overlap."""
+    """Cost of one reply in USDC units (docs/RELAY.md, "The charge"). The input counts must not overlap."""
     rates, _ = rates_for_prompt(usage_rates, input_tokens + cache_read_tokens + cache_write_tokens)
     return ceil_div(
         input_tokens * rates["input_stroops_per_1m"]

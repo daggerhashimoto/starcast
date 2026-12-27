@@ -211,7 +211,7 @@ def utc_day(now: Optional[datetime] = None) -> str:
 
 
 def quota_preimage(public_key: bytes, day: str) -> bytes:
-    """What a wallet signs to be counted by its key for one UTC day (docs/SPEC.md, "Free replies")."""
+    """What a wallet signs to be counted by its key for one UTC day (docs/RELAY.md, "Free replies")."""
     if len(public_key) != 32 or not _UTC_DAY_RE.fullmatch(day):
         raise ValueError("A free-reply proof needs a 32-byte key and a YYYY-MM-DD day")
     return FREE_QUOTA_DOMAIN_TAG + public_key + day.encode("ascii")

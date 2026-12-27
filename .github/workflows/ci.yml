@@ -1,0 +1,80 @@
+# The offline checks of the Makefile. No job has a secret, a wallet or a live network to talk to.
+# The browser tests (`make check-web-browser`) and the desktop app (`make check-desktop`) are run by hand.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: wasm32v1-none
+          components: clippy
+      # Its version is the version of the CLI that it installs.
+      - uses: stellar/stellar-cli@f2a7b74175c34585f3b30a1abf42a2d41cbcc390 # v30.0.1
+        with:
+          version: 30.0.1
+      - name: Clippy, WASM build, float audit and tests
+        run: make check-rust
+
+  packages-and-cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            packages/*/package-lock.json
+            cli/package-lock.json
+      - name: Protocol, directory, points and node
+        run: make check-packages
+      - name: Web app
+        run: make check-web
+      - name: CLI
+        run: make check-cli
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The tests of the scripts run the real seller node and directory.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/*/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Python packages
+        run: uv sync --frozen --python 3.12
+        working-directory: ml
+      - name: Relay
+        run: make check-ml
+      - name: Scripts
+        run: make check-scripts

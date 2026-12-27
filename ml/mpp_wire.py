@@ -1723,7 +1723,7 @@ def check_vault_active(vault: OnChainVaultRecord) -> None:
 
 
 def check_vault_spendable(vault: OnChainVaultRecord, *, client_pk_hex: str, provider: str, tier: str) -> None:
-    """Apply the off-chain rules of VAULT_SPEC section 3.6: a host must be able to settle this vault."""
+    """Apply the off-chain rules of section 3.6 of docs/VAULT_SPEC.md at the git tag v1-final: a host must be able to settle this vault."""
     check_vault_owner(vault, client_pk_hex)
     check_vault_active(vault)
     if provider == vault.client:

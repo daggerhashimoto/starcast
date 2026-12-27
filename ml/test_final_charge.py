@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the relay's final charge (docs/SPEC.md, "Final charge for relay replies").
+"""Offline tests for the relay's final charge (docs/RELAY.md, "Final charge for relay replies").
 
 Run with: `uv run python test_final_charge.py`
 """

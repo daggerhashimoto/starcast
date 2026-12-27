@@ -1,5 +1,5 @@
 {
-  "comment": "Final charge math shared by ml/, cli/ and web/. See docs/SPEC.md, 'Final charge for relay replies'.",
+  "comment": "Final charge math of the relay. See docs/RELAY.md, 'Final charge for relay replies'.",
   "cases": [
     {
       "name": "sol_first_request_writes_cache",
