@@ -37,6 +37,7 @@ export class StandIn {
   readonly notes: { title: string; body: string }[] = [];
   readonly files: { name: string; text: string }[] = [];
   secretShown = 0;
+  removalsAsked = 0;
   /** The kinds of messages that were signed, and `transaction`. */
   readonly signed: string[] = [];
   readonly #replies = new Map<number, { reader: ReadableStreamDefaultReader<Uint8Array> | undefined; abort: AbortController }>();
@@ -70,6 +71,7 @@ export class StandIn {
     },
     showSecret: () => void (this.secretShown += 1),
     remove: () => {
+      this.removalsAsked += 1;
       if (this.answer) this.key = null;
       return this.answer;
     },

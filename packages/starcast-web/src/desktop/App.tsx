@@ -132,7 +132,7 @@ export function App() {
 
   // --- Setup and wallet ----------------------------------------------------
 
-  const { startDemo, clearDemoWallet } = wallet;
+  const { startDemo, clearDemoWallet, hasDemoWallet, demoProvisionStep } = wallet;
   const setUp = useCallback(() => {
     setLater("no");
     keychain.retry();
@@ -217,7 +217,9 @@ export function App() {
     if (isReady) return setOpen({ type: "add-funds" });
     setOpen(null);
     setStartOpen(true);
-  }, [isReady]);
+    // There is a key already, so there is nothing to explain first.
+    if (hasDemoWallet && demoProvisionStep === "idle") setUp();
+  }, [isReady, hasDemoWallet, demoProvisionStep, setUp]);
 
   const { approveModule } = vault;
   const { refresh: reloadModels } = directory;

@@ -111,7 +111,8 @@ export function Popover({ anchor, label, className = "", rows = "button:enabled,
   const onKeys = arrowsThrough(rows);
   return createPortal(
     <div ref={box} className={`pop ${className}`} role="dialog" aria-label={label} tabIndex={-1}
-      style={at ? { left: at.left, top: at.top } : { visibility: "hidden" }}
+      // Not `visibility`: something hidden takes no focus.
+      style={at ? { left: at.left, top: at.top } : { opacity: 0 }}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
@@ -153,6 +154,12 @@ export function Sheet({ label, className = "", onClose, children }: SheetProps) 
         event.preventDefault();
         event.stopPropagation();
         onClose?.();
+      }}
+      onClose={() => {
+        // The browser may close it on Escape without asking first.
+        if (!dialog.current || dialog.current.open) return;
+        if (onClose) onClose();
+        else dialog.current.showModal();
       }}>
       {children}
     </dialog>

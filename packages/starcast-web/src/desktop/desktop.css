@@ -9,7 +9,7 @@
   --danger: #ffaca2; --warn: #ffc18b;
   --float: 0 14px 40px #0009, 0 0 0 1px #ffffff21;
   --shadow: 0 30px 80px #0009, 0 0 0 1px #ffffff1f;
-  --veil: #0006;
+  --veil: #0004;
   --keyword: #98f7d5; --string: #ffc18b; --symbol: #a9d3ff; --literal: #e3b8ff;
   --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -274,7 +274,7 @@ form.box:focus-within { border-color: var(--on); }
 
 /* First start */
 .start { display: flex; flex-direction: column; height: 100%; overflow: auto; }
-.in-start { display: grid; flex: 1; align-content: center; justify-items: center; gap: 12px; width: 440px; max-width: 100%; margin: 0 auto; padding: 0 44px 74px; text-align: center; }
+.in-start { display: grid; grid-template-columns: minmax(0, 1fr); flex: 1; align-content: center; justify-items: center; gap: 12px; width: 440px; max-width: 100%; margin: 0 auto; padding: 0 44px 74px; text-align: center; }
 .start .sc-star { margin-bottom: 6px; color: var(--accent); }
 .start h1 { font-size: 20px; font-weight: 650; letter-spacing: -.01em; }
 .start p { max-width: 40ch; color: var(--sub); text-wrap: pretty; }

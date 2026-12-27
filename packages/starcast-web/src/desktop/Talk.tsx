@@ -1,16 +1,15 @@
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary.js";
 import { amount, plural } from "../components/format.js";
 import { needsPlainText } from "../components/markdownGuard.js";
 import { PlainText } from "../components/PlainText.js";
+import RichText from "../components/RichText.js";
 import { ThinkingBlock } from "../components/ThinkingBlock.js";
 import { CopyButton } from "../components/ui.js";
 import type { ChatMessage } from "../lib/chat.js";
 import { Ic } from "./icons.js";
 import { modelName } from "./models.js";
 import { type Remedy, replyProblem } from "./words.js";
-
-const RichText = lazy(() => import("../components/RichText.js"));
 
 interface TalkProps {
   chatId: string;
@@ -61,7 +60,7 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
         <div className="text">
           {needsPlainText(text) ? plain : (
             <ErrorBoundary fallback={plain}>
-              <Suspense fallback={plain}><RichText text={text} streaming={isStreaming} fallback={plain} /></Suspense>
+              <RichText text={text} streaming={isStreaming} fallback={plain} />
             </ErrorBoundary>
           )}
         </div>
