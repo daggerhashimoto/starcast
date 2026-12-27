@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { Keypair } from "@stellar/stellar-sdk";
 import type { Page } from "playwright";
 import { waitFor } from "../support.js";
 import * as h from "./desktop_harness.js";
@@ -192,12 +193,13 @@ describe("the wallet", () => {
 
   test("leaves alone what another key and an earlier version stored", async () => {
     h.net.addSeller();
+    const [buyer, sellerAddress] = [Keypair.random().publicKey(), Keypair.random().publicKey()];
     const other = {
       "starcast.v2.demo_state": "ready",
       "starcast.v2.demo_wallet": "enc.v1.something",
       [`starcast.v2.channel.${"ab".repeat(32)}`]: JSON.stringify({
-        channelIdHex: "ab".repeat(32), buyer: "GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37", signingKeyHex: "cd".repeat(32),
-        sellerPk: "ef".repeat(32), sellerAddress: "GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37", deadlineLedger: 5, createdAtUnix: 1,
+        channelIdHex: "ab".repeat(32), buyer, signingKeyHex: "cd".repeat(32),
+        sellerPk: "ef".repeat(32), sellerAddress, deadlineLedger: 5, createdAtUnix: 1,
       }),
     };
     await h.context.addInitScript((items) => {
@@ -225,7 +227,11 @@ describe("a chat", () => {
     await message(page).press("Enter");
     await page.getByText("You said:").waitFor();
     await waitFor(() => h.app.isBusy && h.app.menu?.isReplying === true, "the app knows of the reply");
+    // Even while a sheet is open.
+    await command(page, { type: "settings" });
+    await sheet(page, "Settings").waitFor();
     await command(page, { type: "stop-reply" });
+    await button(page, "Done").click();
     await page.getByText(/^Stopped\./).waitFor();
     await waitFor(() => !h.app.isBusy, "the app may close");
     assert.deepEqual(h.app.notes, []);
@@ -233,6 +239,20 @@ describe("a chat", () => {
     await say(page, "Again");
     await waitFor(() => h.app.notes.length === 1, "the app tells of the reply");
     assert.doesNotMatch(JSON.stringify(h.app.notes), /Again|Hello/);
+  });
+
+  test("that is deleted while it gets a reply still pays its seller", async () => {
+    const seller = h.net.addSeller();
+    const { page } = await openReady();
+    seller.model.behaviour = "hangs";
+    await message(page).fill("Hello");
+    await message(page).press("Enter");
+    await page.getByText("You said:").waitFor();
+    await command(page, { type: "delete-chat" });
+    await button(sheet(page, "Delete “Hello”?"), "Delete").click();
+    await waitFor(() => !h.app.isBusy && h.app.menu?.canSettle === true, "the reply ends and can be settled");
+    await command(page, { type: "settle" });
+    await page.getByText(/^Settled\. 0\.0+[1-9]\d* USDC paid\.$/).waitFor();
   });
 
   test("that failed says so and can be sent again", async () => {

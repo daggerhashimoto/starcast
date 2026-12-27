@@ -242,6 +242,7 @@ export function App() {
 
   const run = (command: AppCommand) => {
     if (command.type === "settings") return setOpen({ type: "settings", tab: "general" });
+    if (command.type === "stop-reply") return stopGeneration();
     // Everything else is about the chats, which a sheet or the setup covers.
     if (isStartOpen || document.querySelector("dialog[open]")) return;
     setPopover(null);
@@ -255,8 +256,6 @@ export function App() {
         return setSidebar(sidebar === "open" ? "closed" : "open");
       case "toggle-details":
         return activeChat && setDetails(details === "open" ? "closed" : "open");
-      case "stop-reply":
-        return stopGeneration();
       case "settle":
         if (locked === 0n || settling.isBlocked) return;
         void settling.settle();
