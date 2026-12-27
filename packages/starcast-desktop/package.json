@@ -9,7 +9,8 @@
   },
   "scripts": {
     "page": "node scripts/page.mjs",
-    "build": "tauri build",
+    "build": "node scripts/build.mjs",
+    "check:release": "node scripts/check-release.mjs",
     "build:drive": "tauri build --debug --bundles app --features drive --config '{\"identifier\":\"run.0ai.starcast.test\"}'",
     "test": "node --test 'test/*.test.mjs'"
   },
