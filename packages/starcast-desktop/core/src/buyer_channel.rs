@@ -487,8 +487,8 @@ pub struct Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplyStep {
     Event(StreamEvent),
-    /// The checked bill. Send `voucher`, if there is one, to the seller's `voucher` operation. There is none
-    /// while an earlier receipt of the channel is missing.
+    /// The bill for what was read. Send `voucher`, the channel's highest, to the seller's `voucher`
+    /// operation. It does not cover this turn yet while an earlier receipt of the channel is missing.
     Receipt { receipt: Box<SignedReceipt>, voucher: Option<String> },
     /// Push the next chunk, or call `end`.
     NeedMore,
