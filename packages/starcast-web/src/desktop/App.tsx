@@ -75,7 +75,7 @@ export function App() {
 
   const { isStreaming, isSettling, streamingChatId, activeChat, activeChatId, chats, selectedOffering } = chat;
   const isBusy = isStreaming || isSettling || wallet.isConnecting || vault.pending !== null;
-  useEffect(() => host.setBusy(isBusy), [isBusy]);
+  useEffect(() => void host.setBusy(isBusy), [isBusy]);
 
   useEffect(() => {
     host.settings.read().then(setValues, () => {});
@@ -128,7 +128,7 @@ export function App() {
     modelId: selectedOffering?.id ?? null,
     balance: balance === null ? null : `${balance} USDC`,
   });
-  useEffect(() => host.setMenu(JSON.parse(menu)), [menu]);
+  useEffect(() => void host.setMenu(JSON.parse(menu)), [menu]);
 
   // --- Setup and wallet ----------------------------------------------------
 
@@ -273,7 +273,7 @@ export function App() {
   };
   const latestRun = useRef(run);
   latestRun.current = run;
-  useEffect(() => host.onCommand((command) => latestRun.current(command)), []);
+  useEffect(() => void host.onCommand((command) => latestRun.current(command)), []);
 
   // --- The window ----------------------------------------------------------
 

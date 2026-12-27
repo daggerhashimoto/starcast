@@ -32,7 +32,8 @@ export const Details = memo(function Details(props: DetailsProps) {
   const encrypted = answers.filter((message) => message.encrypted).length;
 
   const chosen = useRef<HTMLDivElement>(null);
-  useEffect(() => chosen.current?.scrollIntoView({ block: "nearest" }), [receiptId]);
+  // In newer browsers `scrollIntoView` returns a promise, and an effect must not.
+  useEffect(() => void chosen.current?.scrollIntoView({ block: "nearest" }), [receiptId]);
 
   const cost = receipts.reduce((sum, { receipt }) => sum + receipt.turnCostUsdc, 0);
   const tokens = receipts.reduce((sum, { receipt }) => sum + Object.values(receipt.usage).reduce((a, b) => a + b, 0), 0);
