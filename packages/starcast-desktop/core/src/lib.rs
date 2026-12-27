@@ -5,6 +5,7 @@
 //! time, and get back bytes to send and decisions.
 
 pub mod bytes;
+pub mod e2ee;
 pub mod error;
 pub mod json;
 pub mod keys;
