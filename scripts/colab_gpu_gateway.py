@@ -1069,6 +1069,10 @@ open(os.path.join(PID_DIR, "vllm.pid"), "w", encoding="utf-8").write(str(vllm_pr
 ready = False
 for i in range(210):
     time.sleep(2)
+    rc = vllm_proc.poll()
+    if rc is not None:
+        log_tail = open("/tmp/vllm.log", errors="ignore").read()[-6000:] if os.path.exists("/tmp/vllm.log") else ""
+        raise RuntimeError(f"vLLM exited early with code {{rc}}:\\n{{log_tail}}")
     try:
         with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=2) as r:
             if r.status == 200:
@@ -1083,7 +1087,7 @@ for i in range(210):
                 tail = lines[-1] if lines else ""
             print(f"[boot] waiting for vLLM ({{(i+1)*2}}s)... {{tail[:120]}}", flush=True)
 
-assert ready, "vLLM failed to start:\\n" + open("/tmp/vllm.log", errors="ignore").read()[-2000:]
+assert ready, "vLLM failed to start:\\n" + open("/tmp/vllm.log", errors="ignore").read()[-6000:]
 
 with open("/tmp/uvicorn.log", "wb") as uf:
     uv_proc = subprocess.Popen(
@@ -1120,6 +1124,10 @@ open(os.path.join(PID_DIR, "cloudflared.pid"), "w", encoding="utf-8").write(str(
 gw_info = None
 for _ in range(60):
     time.sleep(1)
+    uv_rc = uv_proc.poll()
+    if uv_rc is not None:
+        uv_tail = open("/tmp/uvicorn.log", errors="ignore").read()[-4000:] if os.path.exists("/tmp/uvicorn.log") else ""
+        raise RuntimeError(f"Gateway exited early with code {{uv_rc}}:\\n{{uv_tail}}")
     try:
         with urllib.request.urlopen("http://127.0.0.1:8787/api/mpp/info", timeout=5) as r:
             if r.status == 200:
