@@ -28,7 +28,7 @@ import {
   writeU32BE,
   writeU64BE,
 } from "./bytes.js";
-import { type Ed25519Signer, verifyEd25519 } from "./ed25519.js";
+import { type MessageSigner, verifyEd25519 } from "./ed25519.js";
 import { addressScValXdr, decodeContract, readAddress } from "./strkey.js";
 import { type JsonRecord, ValidationError, readDecimal, readHex, readInteger, readRecord } from "./validate.js";
 
@@ -150,7 +150,7 @@ export function buildSpendingAuthPreimage(domain: WireDomain, auth: SpendingAuth
 }
 
 export async function signReserveAuth(
-  signer: Ed25519Signer,
+  signer: MessageSigner,
   domain: WireDomain,
   auth: ReserveAuthFields,
 ): Promise<SignedReserveAuth> {
@@ -158,7 +158,7 @@ export async function signReserveAuth(
 }
 
 export async function signTopUpAuth(
-  signer: Ed25519Signer,
+  signer: MessageSigner,
   domain: WireDomain,
   auth: TopUpAuthFields,
 ): Promise<SignedTopUpAuth> {
@@ -166,7 +166,7 @@ export async function signTopUpAuth(
 }
 
 export async function signSpendingAuth(
-  signer: Ed25519Signer,
+  signer: MessageSigner,
   domain: WireDomain,
   auth: SpendingAuthFields,
 ): Promise<SignedSpendingAuth> {
