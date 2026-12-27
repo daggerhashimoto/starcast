@@ -18,6 +18,7 @@ pub mod seller_reply;
 pub mod sse;
 mod strkey;
 pub mod text;
+pub mod tunnel;
 pub mod validate;
 pub mod wire;
 
