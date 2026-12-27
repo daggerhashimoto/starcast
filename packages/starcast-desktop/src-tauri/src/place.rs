@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SIZE: (f64, f64) = (1160.0, 760.0);
-pub const MIN_SIZE: (f64, f64) = (640.0, 480.0);
+/// The screens are made for this and more.
+pub const MIN_SIZE: (f64, f64) = (760.0, 520.0);
 /// The row on top that moves the window. This much of it must be in reach to call it "on this screen".
 const TITLE_BAR: f64 = 50.0;
 const IN_REACH: f64 = 80.0;
