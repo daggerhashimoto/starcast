@@ -1,0 +1,32 @@
+[Unit]
+Description=Starcast Search HTTP/SSE service (127.0.0.1:8890)
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/etc/starcast-relay/search.env
+
+[Service]
+Type=simple
+User=starcast-relay
+Group=starcast-relay
+WorkingDirectory=/opt/starcast-search
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/starcast-relay/search.env
+ExecStart=/opt/starcast-search/.venv/bin/starcast-search-server
+Restart=always
+RestartSec=3
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

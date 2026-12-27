@@ -1,0 +1,21 @@
+[Unit]
+Description=Cloudflare tunnel of the Starcast relay (starcast-gateway.0ai.run)
+After=network-online.target starcast-relay.service
+Wants=network-online.target
+ConditionPathExists=/etc/starcast-relay/cloudflared.env
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/starcast-relay/cloudflared.env
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

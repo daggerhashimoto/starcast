@@ -1,0 +1,14 @@
+[Unit]
+Description=Starcast Directory Named Cloudflare Tunnel (directory.0ai.run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/starcast-directory/cloudflared.env
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

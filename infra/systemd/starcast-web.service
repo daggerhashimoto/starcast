@@ -1,0 +1,31 @@
+[Unit]
+Description=Starcast v2 Static Web App Server (app.0ai.run)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/starcast-directory/app/web-dist
+Environment=WEB_HOST=127.0.0.1
+Environment=WEB_PORT=8392
+Environment=WEB_ROOT=/opt/starcast-directory/app/web-dist
+ExecStart=/opt/starcast-directory/node22/bin/node /opt/starcast-directory/web-server.mjs
+Restart=always
+RestartSec=2
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

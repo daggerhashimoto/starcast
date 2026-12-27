@@ -1,0 +1,34 @@
+[Unit]
+Description=Starcast free-reply relay (starcast-gateway.0ai.run)
+After=network-online.target starcast-search.service
+Wants=network-online.target starcast-search.service
+ConditionPathExists=/etc/starcast-relay/key.env
+
+[Service]
+Type=simple
+User=starcast-relay
+Group=starcast-relay
+WorkingDirectory=/opt/starcast-relay/app/ml
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/starcast-relay/relay.env
+EnvironmentFile=/etc/starcast-relay/search.env
+EnvironmentFile=/etc/starcast-relay/key.env
+ExecStart=/opt/starcast-relay/venv/bin/python tier_b_relay_server.py --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=3
+MemoryMax=700M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

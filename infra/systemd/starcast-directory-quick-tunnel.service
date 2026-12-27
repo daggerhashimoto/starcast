@@ -1,0 +1,13 @@
+[Unit]
+Description=Starcast Directory Quick Cloudflare Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8390 --no-autoupdate --logfile /var/log/starcast-directory-tunnel.log
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

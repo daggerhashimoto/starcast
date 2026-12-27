@@ -1,0 +1,15 @@
+[Unit]
+Description=Starcast v2.1 Anti-Wash-Trade Points Indexer & API (Stellar Testnet)
+After=network-online.target starcast-directory.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/starcast-directory/app/packages/starcast-points
+Environment=PATH=/opt/starcast-directory/node22/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/starcast-directory/node22/bin/node dist/cli.js --host 127.0.0.1 --port 8395 --data-dir /var/lib/starcast-points --channels-contract CDOZEQTPNEVHP4STVYXHUEN7K2WRNS7UQFJ6I2OIVYR4P7DCKDGRLX4S --deposits-contract CBLJACTFZRF45MKTIQADFEMRZZS33RSIHTQCBHLJOPKU467DNNC55ZZO --deposits-contract CD4RXD6KH4KG6LV6XRX2NVATGLMC27C3NGWZJCJGJ5MLOZQ524OCSIB4 --treasury GDOLDCSQMBTUFDIKY5W6AXVOEWAM7NH5BYZV2LEOVY4V5Y4USK4M3SGV --directory-url http://127.0.0.1:8390 --rpc-url https://soroban-testnet.stellar.org --horizon-url https://horizon-testnet.stellar.org --poll-interval-sec 10 --audit-interval-sec 30 --cors-origins https://app.0ai.run,https://0ai.run,http://localhost:5173
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

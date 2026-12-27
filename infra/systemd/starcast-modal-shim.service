@@ -1,0 +1,14 @@
+[Unit]
+Description=Starcast v2 Zero-Idle-Wake Modal HTTP Shim
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/starcast-node-modal/env
+ExecStart=/opt/starcast-directory/node22/bin/node /opt/starcast-directory/modal-shim.mjs
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

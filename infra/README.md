@@ -1,0 +1,249 @@
+# Starcast production infrastructure
+
+What runs Starcast v2 on the VPS but was in no repository: three Node scripts and twelve systemd units, copied from
+the live host on 2026-12-27, when it ran `kimbotai1337/starcast` at `0ae01b6662a4fc5941e861c91ce595c94cbc83cf`. And
+`deploy-vps.sh`, which puts a commit live.
+
+**There are no secrets in this folder.** Credentials live only in root-owned files under `/etc/starcast-*` on the host.
+This page names each file and variable and shows placeholders, never values. Variables are listed in tables rather than
+as assignments, so that a secret scan of this folder stays at zero matches.
+
+## Layout
+
+| Path here | Path on the host |
+|---|---|
+| `deploy-vps.sh` | Not installed. Run it from a checkout, see [Deploying a commit](#deploying-a-commit) |
+| `shims/modal-shim.mjs` | `/opt/starcast-directory/modal-shim.mjs` |
+| `shims/phala-shim.mjs` | `/opt/starcast-directory/phala-shim.mjs` |
+| `shims/web-server.mjs` | `/opt/starcast-directory/web-server.mjs` |
+| `systemd/*.service` | `/etc/systemd/system/*.service` |
+
+Also on the host, and not copied here:
+
+| Path | What it is |
+|---|---|
+| `/opt/starcast-directory/node22/` | Node 22 runtime used by every v2 service (v22.14.0) |
+| `/opt/starcast-directory/app/packages/starcast-{protocol,directory,points,node}/` | Built packages: `dist/`, `package.json`, lockfile, `node_modules/` |
+| `/opt/starcast-directory/app/web-dist/` | Built `packages/starcast-web` |
+| `/opt/starcast-directory/app/COMMIT` | Full hash of the deployed commit |
+| `/opt/starcast-directory/app/.previous/` | The version before, which `deploy-vps.sh` keeps until the next deployment |
+| `/opt/starcast-relay/app/ml`, `/opt/starcast-relay/venv` | Relay code and its Python environment |
+| `/opt/starcast-search/` | Search service, from the separate `starcast-search` repository |
+| `/usr/local/bin/cloudflared` | Tunnel client |
+| `/var/lib/starcast-directory/state.json` | Directory state |
+| `/var/lib/starcast-points/` | Points index, cursor and audits |
+| `/var/lib/starcast-node-modal/`, `/var/lib/starcast-node-phala/` | State of each seller node |
+
+## Shims
+
+| Script | Listens on | What it does |
+|---|---|---|
+| `modal-shim.mjs` | `127.0.0.1:8398` | Sits between the Modal seller node and a scale-to-zero vLLM endpoint on Modal. Answers `/v1/models` and `/health` itself, so heartbeats never wake the GPU. Forwards only `POST /v1/chat/completions`, and retries while Modal wakes up. |
+| `phala-shim.mjs` | `127.0.0.1:8399` | Sits between the Phala seller node and Phala's public inference API. Answers `/v1/models` and `/health` itself. Enforces a daily limit on requests and estimated spend. The counters are in memory, so a restart resets them. |
+| `web-server.mjs` | `127.0.0.1:8392` | Static server for `app.0ai.run`. Sends the security headers and Content-Security-Policy, and returns 404 for missing assets instead of the app page. |
+
+Both shims exit with code 2 at startup if a required variable is missing or its URL has the wrong form.
+
+### Differences from the live files
+
+`web-server.mjs` and all twelve units are byte-identical to the host. The two shims are not, and the host needs the new ones:
+
+- **Both** have a header comment, an `AUTH_SCHEME` constant, and an `authorization` line that uses it. The header they
+  send is the same. The live files held no secret either; the wording changed only so that a scan for bearer credentials
+  finds nothing.
+- **Both** no longer log the whole upstream URL when they start. `modal-shim.mjs` logs `[configured]`, as the address of
+  the Modal endpoint is private, and `phala-shim.mjs` logs the host.
+- **`modal-shim.mjs`** accepts only a plain `MODAL_BASE_URL`: no user name, password, port or path other than `/v1`. Node
+  repeats a URL with credentials in its error text, which is logged.
+
+`deploy-vps.sh` does not touch the shims. To update one, copy it to its path on the host and restart its unit, such as
+`starcast-modal-shim`. That restarts its seller node too. The old start-up lines stay in the journal until it rotates.
+
+| Live file | SHA-256 on the host |
+|---|---|
+| `modal-shim.mjs` | `8a0b4d802a144ee1c08252dc2dbd609f28715fd2d8caf4c8984440450e6c1453` |
+| `phala-shim.mjs` | `680d1612da2561d934a984132d8e9abc609d2ae204e33cfb93bb433d5e23a68d` |
+| `web-server.mjs` | `b481858c08c980851d2864ab1c41c6bc15358ee8deb1c81f6610d2fc80ad2cb1` |
+
+## Services
+
+| Unit | Purpose | Port | Runs as | Reads |
+|---|---|---|---|---|
+| `starcast-web` | Static server for `app.0ai.run` | 8392 | dynamic user | none |
+| `starcast-directory` | Seller directory, prober and Testnet faucet, `directory.0ai.run` | 8390 | root | `shopper.env`, `faucet.secret` |
+| `starcast-points` | Points indexer and API, `points.0ai.run` | 8395 | root | none |
+| `starcast-modal-shim` | Runs `modal-shim.mjs` | 8398 | root | `/etc/starcast-node-modal/env` |
+| `starcast-node-modal` | Seller node for `Qwen/Qwen3-8B` | none | root | `config.json`, `seller.secret` |
+| `starcast-phala-shim` | Runs `phala-shim.mjs` | 8399 | root | `/etc/starcast-node-phala/env` |
+| `starcast-node-phala` | Seller node for `qwen/qwen4-35b-a3b` | none | root | `config.json`, `seller.secret` |
+| `starcast-directory-named-tunnel` | Cloudflare tunnel for the v2 services | none | root | `/etc/starcast-directory/cloudflared.env` |
+| `starcast-directory-quick-tunnel` | Temporary tunnel without an account. **Disabled and inactive; kept for reference** | none | root | none |
+| `starcast-relay` | Free-reply relay, `starcast-gateway.0ai.run` | 8787 | `starcast-relay` | `relay.env`, `search.env`, `key.env` |
+| `starcast-relay-tunnel` | Cloudflare tunnel for the relay | none | dynamic user | `/etc/starcast-relay/cloudflared.env` |
+| `starcast-search` | Search service for the relay | 8890 | `starcast-relay` | `search.env` |
+
+- There are no `cloudflared*.service` files on the host. Both named tunnels run through the `starcast-*-tunnel` units.
+- Tunnel routes (which hostname goes to which port) are configured in Cloudflare, not on the host.
+- Each seller node has `Requires=` on its shim, so stopping or restarting a shim does the same to its node.
+- The points service gives up on a round after `--round-timeout-sec` (180) and starts the next one. If no round ends for
+  `--stall-exit-sec` (at least 300), it exits, and systemd starts it again. Raise the first if an audit needs longer.
+- The relay, its tunnel and the search service start only if their env files exist (`ConditionPathExists`).
+- The `C...` and `G...` values in the directory and points units are public Testnet contract and account addresses.
+- SearXNG runs in Docker on `127.0.0.1:8888`, from `deploy/searxng/` in the `starcast-search` repository.
+
+## Required files and variables
+
+Env files and `.secret` files are `root:root` with mode `0600`. The two `config.json` files are `0640`.
+
+### `/etc/starcast-directory/cloudflared.env`
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `TUNNEL_TOKEN` | Cloudflare token of the v2 tunnel | `<CLOUDFLARE_TUNNEL_TOKEN>` |
+
+### `/etc/starcast-directory/shopper.env`
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `STARCAST_SHOPPER_SECRETS` | Secret seeds of the funded Testnet accounts that test sellers, separated by commas | `<STELLAR_SECRET_SEED>,<STELLAR_SECRET_SEED>` |
+
+### `/etc/starcast-directory/faucet.secret`
+
+Not an env file. It holds one line: the secret seed of the Testnet account that pays the faucet, `<STELLAR_SECRET_SEED>`.
+The directory reads it through `--testnet-faucet-secret-file`.
+
+### `/etc/starcast-node-modal/env`
+
+The file name has no `.env` ending.
+
+| Variable | Required | Description | Placeholder |
+|---|---|---|---|
+| `MODAL_BASE_URL` | yes | Private URL of the Modal endpoint, on `modal.run` or `modal.direct`, with or without `/v1` | `https://<MODAL_ENDPOINT_HOST>` |
+| `VLLM_API_KEY` | yes | Key that the vLLM server on Modal expects | `<VLLM_API_KEY>` |
+| `SHIM_HOST`, `SHIM_PORT` | no | Listen address | `127.0.0.1`, `8398` |
+| `SHIM_MODEL_ID` | no | Model name to report | `Qwen/Qwen3-8B` |
+| `SHIM_MAX_MODEL_LEN` | no | Context length to report | `16384` |
+| `SHIM_WAKE_RETRY_MS` | no | How long to retry while Modal wakes up | `95000` |
+
+### `/etc/starcast-node-phala/env`
+
+The file name has no `.env` ending. The unit itself sets the port, model and limits.
+
+| Variable | Required | Description | Placeholder |
+|---|---|---|---|
+| `PHALA_AI_API_KEY` | yes | Phala inference key | `<PHALA_AI_API_KEY>` |
+| `PHALA_BASE_URL` | no | One of the two public API addresses the shim accepts | `https://inference.phala.com/v1` |
+| `SHIM_HOST`, `SHIM_PORT` | no | Listen address | `127.0.0.1`, `8399` |
+| `SHIM_MODEL_ID`, `SHIM_MAX_MODEL_LEN` | no | Model name and context length to report | `qwen/qwen4-35b-a3b`, `262144` |
+| `SHIM_MAX_DAILY_REQUESTS` | no | Requests allowed per UTC day | `250` |
+| `SHIM_MAX_DAILY_USD` | no | Estimated spend allowed per UTC day | `0.25` |
+| `SHIM_INPUT_USD_PER_TOKEN`, `SHIM_OUTPUT_USD_PER_TOKEN` | no | Prices used for the estimate | `0.00000006`, `0.00000036` |
+
+### `/etc/starcast-node-modal/` and `/etc/starcast-node-phala/`: node files
+
+| File | Description |
+|---|---|
+| `seller.secret` | One line: the seller's secret seed, `<STELLAR_SECRET_SEED>`. The unit passes its path in `STARCAST_NODE_SECRET_FILE` |
+| `config.json` | Node settings: `directory_url`, `chain`, `rpc_url`, `channels_contract`, `deposits_contract`, `data_dir`, `endpoint.mode`, and `plugins[]` with `plugin`, `base_url` (the shim on this machine), `allow_local`, `continuous_usage` and `offerings[]`. Holds no key |
+
+### `/etc/starcast-relay/key.env`
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `FEATHERLESS_API_KEY` | Key for the hosted open models that the relay serves | `<FEATHERLESS_API_KEY>` |
+
+### `/etc/starcast-relay/search.env`
+
+Read by both the relay and the search service.
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `STARCAST_SEARCH_AUTH_TOKEN` | Shared token between the relay and the search service | `<RANDOM_TOKEN>` |
+| `STARCAST_SEARXNG_URL` | SearXNG address | `http://127.0.0.1:8888` |
+| `STARCAST_SEARCH_HOST`, `STARCAST_SEARCH_PORT` | Listen address of the search service | `127.0.0.1`, `8890` |
+
+### `/etc/starcast-relay/relay.env`
+
+Settings, not credentials. The placeholders are examples; check the host for the values in use.
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `STARCAST_FREE_ONLY` | Serve free replies only | `1` |
+| `STARCAST_FREE_DAILY_USD_CAP` | Most that all free replies of a UTC day may cost | `3.00` |
+| `STARCAST_CLIENT_IP_HEADER` | Header in which the proxy puts the visitor's IP | `cf-connecting-ip` |
+| `STARCAST_DIRECT_PROVIDERS` | Providers to enable, separated by commas | `open-models` |
+| `MPP_CORS_ALLOW_ORIGINS` | Web apps that may call the relay from a browser | `https://<WEB_APP_HOST>` |
+| `STARCAST_RELAY_MODELS` | Models to serve, separated by commas | `<MODEL_ALIAS>,<MODEL_ALIAS>` |
+| `STARCAST_RELAY_DEFAULT_MODEL` | Model used when a request names none | `<MODEL_ALIAS>` |
+| `STARCAST_SEARXNG_URL` | SearXNG address. `search.env` is read later, so its value wins | `http://127.0.0.1:8888` |
+| `STARCAST_WEB_SEARCH_PROVIDERS` | Search providers, in order | `searxng` |
+| `STARCAST_SEARCH_SERVICE_URL` | Address of the search service | `http://127.0.0.1:8890` |
+| `STARCAST_SEARCH_SERVICE_MODE` | Search mode. Unknown values fall back to `agentic` | `agentic` |
+| `STARCAST_WEB_SEARCH_MAX_HOPS` | Search rounds per reply, 1 or 2 | `2` |
+
+### `/etc/starcast-relay/cloudflared.env`
+
+| Variable | Description | Placeholder |
+|---|---|---|
+| `TUNNEL_TOKEN` | Cloudflare token of the relay tunnel | `<CLOUDFLARE_TUNNEL_TOKEN>` |
+
+### Set inside the units
+
+| Variable | Unit | Description |
+|---|---|---|
+| `WEB_HOST`, `WEB_PORT`, `WEB_ROOT` | `starcast-web` | Listen address and folder to serve |
+| `STARCAST_NODE_SECRET_FILE` | both seller nodes | Path of `seller.secret` |
+| `PATH` | directory, points, nodes | Puts Node 22 first |
+| `PYTHONDONTWRITEBYTECODE`, `PYTHONUNBUFFERED` | relay, search | Python runtime settings |
+
+## Deploying a commit
+
+`deploy-vps.sh` deploys the five v2 packages. Run it as root on the host, from a checkout of this repository:
+
+```sh
+git fetch origin && git checkout --detach origin/main
+infra/deploy-vps.sh --dry-run   # what it would do
+infra/deploy-vps.sh
+```
+
+It never reads the env files or secrets, and does not deploy the relay, the search service, the shims, or the units. In order, it:
+
+1. Exports the commit from git into `/opt/starcast-directory/.build`, so changes that are not committed are not deployed.
+2. Builds `starcast-protocol`, `starcast-directory`, `starcast-points`, `starcast-node` and `starcast-web`.
+3. Prepares them in `app/.next` with only the packages they need to run, and checks that each one starts.
+4. Swaps them in one by one, keeps the version before in `app/.previous`, and writes the full hash to `app/COMMIT`.
+5. Restarts `starcast-web`, `starcast-directory`, `starcast-points` and both seller nodes. The shims and tunnels keep
+   running. A node may take up to 90 seconds to stop.
+6. Waits until the web app serves the new version, the directory and the points service answer, and all units are active.
+   If they don't within a minute, it puts the version before back.
+7. Waits until the points service has read the chain past the moment of the restart, for up to 5 minutes. If it doesn't,
+   the new version stays, as this also depends on the chain.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | All is well |
+| 1 | Nothing was changed, or the version before is back |
+| 2 | Bad usage |
+| 3 | The new version is live, but a last check failed |
+| 4 | The version before could not be put back. It is in `app/.previous` |
+
+All settings are optional variables, and `--help` lists them. The most useful ones are `REPO_DIR` and `REF`, to deploy
+another checkout or commit, and `PUBLIC_WEB_URL`, `PUBLIC_DIRECTORY_URL` and `PUBLIC_POINTS_URL`, to check the public
+addresses as well. To go back to an earlier version, run it again with `REF` set to that commit. A build needs about 1 GB
+on disk. The host has 8 GB of memory and runs other work, so each build step gets 2 GB at most (`BUILD_MEMORY_MB`).
+
+Afterwards, check that `directory.0ai.run/v1/health` shows both sellers online.
+
+### Health of the points service
+
+| Address | Answers | For |
+|---|---|---|
+| `/v1/health` | Always 200 while the process runs. Read `ok` and `stale` in the body | People, dashboards |
+| `/v1/ready` | The same body, with 503 when the index is stale. 200 for a short time after a start, while the first round runs | Monitors, `deploy-vps.sh` |
+
+After changing a unit file, run `systemctl daemon-reload` before the restart.
+
+## Host settings
+
+- `/swapfile`: 4 GB, listed in `/etc/fstab`.
+- `/etc/sysctl.d/99-starcast-swap.conf`: sets `vm.swappiness` to 10.
