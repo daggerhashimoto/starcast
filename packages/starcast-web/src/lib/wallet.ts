@@ -14,7 +14,7 @@ import { fromBase64, randomBytes, subtle, toBase64, utf8 } from "./bytes.js";
 import type { StarcastConfig } from "./config.js";
 import { getOrAdd, settled, useDatabase } from "./database.js";
 import type { DirectoryClient } from "./directory.js";
-import { Ed25519Signer, randomSeed } from "./ed25519.js";
+import { Ed25519Signer, type MessageSigner, randomSeed } from "./ed25519.js";
 import type { FetchLike } from "./seller_connection.js";
 import { LedgerError, type StarcastLedger, type TransactionSigner } from "./soroban.js";
 import { type FreighterApi, loadFreighterApi, loadStellarSdk } from "./stellarSdk.js";
@@ -41,12 +41,26 @@ export class WalletError extends Error {
 export interface ActiveWallet extends TransactionSigner {
   readonly mode: "demo" | "freighter";
   /** Signs reserves, requests and vouchers. The deposit has to name its public key. */
-  readonly session: Ed25519Signer;
+  readonly session: MessageSigner;
 }
 
 // ---------------------------------------------------------------------------
 // Demo wallet
 // ---------------------------------------------------------------------------
+
+/** Where the wallet of this device is kept. The desktop app has one of its own. */
+export interface WalletStore {
+  /** Whether there is a wallet, as far as that is known. It does not say that it can be read. */
+  exists(): boolean;
+  /** Null if there is none. */
+  load(): Promise<ActiveWallet | null>;
+  /** The wallet that is there, or a new one. It never takes the place of one that cannot be read. */
+  loadOrCreate(): Promise<ActiveWallet>;
+  /** The secret key as `S...`, for the user to keep. */
+  exportSecret(): Promise<string>;
+  /** Forgets the wallet for good. */
+  clear(): Promise<void>;
+}
 
 /** What the demo wallet needs of IndexedDB, whose transactions also hold between tabs. */
 export interface DemoWalletDatabase {
@@ -66,7 +80,7 @@ const DEMO_WALLET_ITEM = "starcast.v2.demo_wallet";
 const SEALED_PREFIX = "enc.v1.";
 const AES_NONCE_LEN = 12;
 
-export class DemoWalletStore {
+export class DemoWalletStore implements WalletStore {
   constructor(
     private readonly storage: KeyValueStorage = browserStorage,
     private readonly database: DemoWalletDatabase = new IndexedDbDemoWallet(),
@@ -322,7 +336,7 @@ export type DemoProvisionStep =
   | "error";
 
 export interface ProvisionOptions {
-  store: DemoWalletStore;
+  store: WalletStore;
   ledger: StarcastLedger;
   directory: Pick<DirectoryClient, "requestTestnetUsdc">;
   config: Pick<StarcastConfig, "friendbotUrl" | "manualFaucetUrl">;

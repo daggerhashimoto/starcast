@@ -6,9 +6,9 @@
  * shown about it says so.
  */
 
-import { bytesToHex, concat, hexToBytes, sha256Hex } from "./bytes.js";
+import { concat, hexToBytes, sha256Hex } from "./bytes.js";
 import type { StarcastConfig } from "./config.js";
-import type { Ed25519Signer } from "./ed25519.js";
+import type { MessageSigner } from "./ed25519.js";
 import { NetworkError, ReplyError } from "./errors.js";
 import { browserFetch, requestJson } from "./http.js";
 import type { FinishReason, ReasoningEffort } from "./protocol.js";
@@ -75,12 +75,12 @@ export interface FreeProof {
 
 export const utcDay = (now = Date.now()): string => new Date(now).toISOString().slice(0, 10);
 
-export async function signFreeProof(signer: Pick<Ed25519Signer, "publicKeyHex" | "sign">, day = utcDay()): Promise<FreeProof> {
+export async function signFreeProof(signer: MessageSigner, day = utcDay()): Promise<FreeProof> {
   if (!/^\d{4}-\d\d-\d\d$/.test(day)) throw new RangeError("A free-reply proof is for one day");
   const preimage = concat("STARCAST_FREE_QUOTA_V1\0", hexToBytes(signer.publicKeyHex, 32, "public key"), day);
   return {
     free_wallet_pk_hex: signer.publicKeyHex,
-    free_wallet_sig_hex: bytesToHex(await signer.sign(preimage)),
+    free_wallet_sig_hex: await signer.signHex(preimage),
     free_wallet_day: day,
   };
 }

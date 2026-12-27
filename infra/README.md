@@ -46,18 +46,24 @@ Both shims exit with code 2 at startup if a required variable is missing or its 
 
 ### Differences from the live files
 
-`web-server.mjs` and all twelve units are byte-identical to the host. The two shims are not, and the host needs the new ones:
+All twelve units are byte-identical to the host. The three scripts are not, and the host needs the new ones:
 
-- **Both** have a header comment, an `AUTH_SCHEME` constant, and an `authorization` line that uses it. The header they
+- **`web-server.mjs`** lets the web app connect to `https://starcast-gateway.0ai.run`, the free relay, as the policy in
+  `packages/starcast-web/index.html` does. A browser applies both policies, so without this the relay's models never
+  show. It also knows `.ttf`, next to the `.woff2`, `.woff` and `.mjs` that it had: formulas use fonts from the app
+  itself, and PDFs a worker from the app itself, and `nosniff` has the browser refuse a worker of the wrong type.
+- **Both shims** have a header comment, an `AUTH_SCHEME` constant, and an `authorization` line that uses it. The header they
   send is the same. The live files held no secret either; the wording changed only so that a scan for bearer credentials
   finds nothing.
-- **Both** no longer log the whole upstream URL when they start. `modal-shim.mjs` logs `[configured]`, as the address of
+- **Both shims** no longer log the whole upstream URL when they start. `modal-shim.mjs` logs `[configured]`, as the address of
   the Modal endpoint is private, and `phala-shim.mjs` logs the host.
 - **`modal-shim.mjs`** accepts only a plain `MODAL_BASE_URL`: no user name, password, port or path other than `/v1`. Node
   repeats a URL with credentials in its error text, which is logged.
 
-`deploy-vps.sh` does not touch the shims. To update one, copy it to its path on the host and restart its unit, such as
-`starcast-modal-shim`. That restarts its seller node too. The old start-up lines stay in the journal until it rotates.
+`deploy-vps.sh` touches none of the three. To update one, copy it to its path on the host and restart its unit, such as
+`starcast-web` or `starcast-modal-shim`. Restarting a shim restarts its seller node too. Copy `web-server.mjs` before
+deploying a web app whose policy names a new host, and add the web app to `MPP_CORS_ALLOW_ORIGINS` of the relay, see
+[`relay.env`](#etcstarcast-relayrelayenv). The old start-up lines of the shims stay in the journal until it rotates.
 
 | Live file | SHA-256 on the host |
 |---|---|
@@ -172,7 +178,7 @@ Settings, not credentials. The placeholders are examples; check the host for the
 | `STARCAST_FREE_DAILY_USD_CAP` | Most that all free replies of a UTC day may cost | `3.00` |
 | `STARCAST_CLIENT_IP_HEADER` | Header in which the proxy puts the visitor's IP | `cf-connecting-ip` |
 | `STARCAST_DIRECT_PROVIDERS` | Providers to enable, separated by commas | `open-models` |
-| `MPP_CORS_ALLOW_ORIGINS` | Web apps that may call the relay from a browser | `https://<WEB_APP_HOST>` |
+| `MPP_CORS_ALLOW_ORIGINS` | Web apps that may call the relay from a browser, separated by commas. It has to name `https://app.0ai.run`, or the browser refuses the relay's answers there. Restart `starcast-relay` after a change | `https://app.0ai.run` |
 | `STARCAST_RELAY_MODELS` | Models to serve, separated by commas | `<MODEL_ALIAS>,<MODEL_ALIAS>` |
 | `STARCAST_RELAY_DEFAULT_MODEL` | Model used when a request names none | `<MODEL_ALIAS>` |
 | `STARCAST_SEARCH_URL` | Address of the search service. The host has it under the older name `STARCAST_SEARCH_SERVICE_URL`, which still works | `http://127.0.0.1:8890` |

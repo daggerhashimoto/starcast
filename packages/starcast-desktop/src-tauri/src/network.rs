@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{State, ipc};
 use tokio::sync::Notify;
 
-/// The same as in the policy of `starcast-web/index.html`. A test compares them.
+/// Those in the policy of `starcast-web/index.html`, without its free relay, which reads every message and
+/// which the app does not offer. A test compares them.
 pub const HOSTS: [&str; 5] = [
     "directory.0ai.run",
     "points.0ai.run",

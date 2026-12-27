@@ -6,7 +6,8 @@ import { Ed25519Signer } from "../src/lib/ed25519.js";
 import { DirectoryClient } from "../src/lib/directory.js";
 import { StarcastLedger } from "../src/lib/soroban.js";
 import { loadStellarSdk } from "../src/lib/stellarSdk.js";
-import { toBase64 } from "../src/lib/bytes.js";
+import { hexToBytes, toBase64 } from "../src/lib/bytes.js";
+import { encodeAccount } from "../src/lib/strkey.js";
 import { VaultController } from "../src/lib/vault_controller.js";
 import {
   type ActiveWallet,
@@ -62,7 +63,7 @@ describe("the demo wallet", () => {
     assert.equal(store.exists(), false);
     assert.equal(await store.load(), null);
     const { address, session } = await store.loadOrCreate();
-    assert.equal(session.stellarAddress, address);
+    assert.equal(encodeAccount(hexToBytes(session.publicKeyHex, 32, "public key")), address);
     const later = new DemoWalletStore(storage, database);
     assert.equal(later.exists(), true);
     assert.equal((await later.load())!.address, address);

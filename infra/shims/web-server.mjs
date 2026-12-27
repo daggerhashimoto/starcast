@@ -11,13 +11,14 @@ const PORT = Number(process.env.WEB_PORT || "8392");
 const ROOT_DIR = await realpath(process.env.WEB_ROOT || "/opt/starcast-directory/app/web-dist");
 const INDEX_FILE = resolve(ROOT_DIR, "index.html");
 
+// The same as in `packages/starcast-web/index.html`, and `frame-ancestors`, which only a header can set.
 const CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self'",
-  "connect-src 'self' https://directory.0ai.run https://points.0ai.run https://soroban-testnet.stellar.org https://horizon-testnet.stellar.org https://friendbot.stellar.org",
+  "connect-src 'self' https://directory.0ai.run https://points.0ai.run https://starcast-gateway.0ai.run https://soroban-testnet.stellar.org https://horizon-testnet.stellar.org https://friendbot.stellar.org",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -45,6 +46,7 @@ const MIME_TYPES = Object.freeze({
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".woff": "font/woff",
+  ".ttf": "font/ttf",
   ".wasm": "application/wasm",
   ".txt": "text/plain; charset=utf-8",
 });

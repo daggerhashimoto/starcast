@@ -19,7 +19,7 @@ import type { ChannelRecords, OpenedChannel } from "./channel_records.js";
 import type { StarcastConfig } from "./config.js";
 import type { DirectoryClient, DirectoryOffering } from "./directory.js";
 import { manifestSecondsLeft } from "./directory.js";
-import type { Ed25519Signer } from "./ed25519.js";
+import type { MessageSigner } from "./ed25519.js";
 import { E2eeError } from "./e2ee.js";
 import {
   InsufficientFundsError,
@@ -43,7 +43,7 @@ export interface BuyerSessionOptions {
   /** The account that holds the deposit. */
   address: string;
   /** The key that the deposit names. */
-  signer: Ed25519Signer;
+  signer: MessageSigner;
   ledger: BuyerLedger;
   directory: Pick<DirectoryClient, "fetchManifest">;
   records: ChannelRecords;

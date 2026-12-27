@@ -11,7 +11,7 @@
 
 import { bytesToHex, canonicalJson, randomBytes, sha256Hex, utf8Length } from "./bytes.js";
 import { E2EE_HEADER, E2eeError, type E2eeTurn, encryptInferRequest, startE2eeCall } from "./e2ee.js";
-import type { Ed25519Signer } from "./ed25519.js";
+import type { MessageSigner } from "./ed25519.js";
 import { InsufficientFundsError, ReceiptError, ReplyError, SellerResponseError } from "./errors.js";
 import { AUTH_HEADER, RESERVE_HEADER, VOUCHER_HEADER, encodeHeaderJson } from "./headers.js";
 import { type SignedOfferingManifest, verifyManifest } from "./manifest.js";
@@ -77,7 +77,7 @@ export interface ChannelFunding {
 
 export interface BrowserBuyerChannelOptions {
   /** The key that the buyer's deposit names. It signs everything here, and stays in memory. */
-  signer: Ed25519Signer;
+  signer: MessageSigner;
   /** The buyer's address in `starcast-deposits`. */
   buyer: string;
   /** From `verifyManifest`. */

@@ -8,7 +8,7 @@
 
 import { bytesToHex, canonicalJson, concat, sha256 } from "./bytes.js";
 import { readX25519PublicKey } from "./e2ee.js";
-import { type Ed25519Signer, verifyEd25519 } from "./ed25519.js";
+import { type MessageSigner, verifyEd25519 } from "./ed25519.js";
 import { type PricingNusd, readPricing } from "./metering.js";
 import { readBaseUrl } from "./net_guard.js";
 import { decodeAccount, isAccount } from "./strkey.js";
@@ -144,7 +144,7 @@ async function manifestSigningBytes(manifest: object): Promise<Uint8Array> {
 }
 
 export async function signManifest(
-  signer: Ed25519Signer,
+  signer: MessageSigner,
   manifest: OfferingManifest,
 ): Promise<SignedOfferingManifest> {
   return { ...manifest, sig: await signer.signHex(await manifestSigningBytes(manifest)) };

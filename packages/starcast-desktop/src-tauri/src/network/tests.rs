@@ -18,14 +18,15 @@ fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>
 }
 
 #[test]
-fn the_hosts_are_those_of_the_website() {
+fn the_hosts_are_those_of_the_website_without_its_free_relay() {
     let html = include_str!("../../../../starcast-web/index.html");
     let (_, rest) = html.split_once("connect-src 'self' ").unwrap();
     let (hosts, _) = rest.split_once(';').unwrap();
-    assert_eq!(
-        hosts.split(' ').collect::<Vec<_>>(),
-        HOSTS.map(|host| format!("https://{host}"))
-    );
+    let relay = "https://starcast-gateway.0ai.run";
+    let (relays, others): (Vec<_>, Vec<_>) = hosts.split(' ').partition(|host| *host == relay);
+    assert_eq!(relays, [relay]);
+    assert_eq!(others, HOSTS.map(|host| format!("https://{host}")));
+    assert!(check(request("GET", &format!("{relay}/api/mpp/info"), &[], None)).is_err());
 }
 
 #[test]
