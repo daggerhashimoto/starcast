@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.test.json",
     "test": "node test/build.mjs && node --test '.test-build/starcast-web/test/*.test.js'",
-    "test:browser": "npm run build && npm run build:desktop && node test/build.mjs && node --test '.test-build/starcast-web/test/browser/*.test.js'"
+    "test:browser": "npm run build && npm run build:desktop && node test/build.mjs && node --test '.test-build/starcast-web/test/browser/!(rendering).test.js' && node --test .test-build/starcast-web/test/browser/rendering.test.js"
   },
   "dependencies": {
     "@stellar/freighter-api": "^6.0.1",
