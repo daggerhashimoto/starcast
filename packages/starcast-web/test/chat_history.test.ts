@@ -159,7 +159,7 @@ test("an export has what was said and paid, and nothing that was added to a chat
   };
   const question = {
     ...message, role: "user", text: "Is it?", receipt: null, sources: undefined,
-    attachments: [{ name: "a.pdf", kind: "pdf", text: "the text of the file", pages: 2 }], sessionSecret: "SECRET",
+    attachments: [{ name: "a.pdf", kind: "pdf", text: "the text of the file", pages: 3, blankPages: [2] }], sessionSecret: "SECRET",
   };
   const thread = {
     id: "t", title: "Is it?", createdAt: 0, updatedAt: 1_000, offeringId: "x/y", effort: null, messages: [question, message], seed: "SECRET",
@@ -169,7 +169,7 @@ test("an export has what was said and paid, and nothing that was added to a chat
   const file = JSON.parse(text);
   assert.deepEqual([file.format, file.version, file.exported_at], ["starcast-chats", 1, "1970-01-01T00:00:02.000Z"]);
   const [asked, answered] = file.chats[0].messages;
-  assert.deepEqual(asked.attachments, [{ name: "a.pdf", kind: "pdf", characters: 20, pages: 2 }]);
+  assert.deepEqual(asked.attachments, [{ name: "a.pdf", kind: "pdf", characters: 20, pages: 3, blank_pages: [2] }]);
   assert.equal(answered.sent_as, "end_to_end_encrypted");
   assert.deepEqual(answered.sources, [{ index: 1, title: "One", url: "https://one.example/" }]);
   assert.equal(answered.receipt.cost_usdc, 0.001);

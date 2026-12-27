@@ -139,7 +139,7 @@ function Privacy({ requireE2ee, setRequireE2ee, hasChats, onDeleteChats }: Setti
       <Line name="Only use encrypted sellers" note="Only the GPU that answers can read your chats">
         <Switch label="Only use encrypted sellers" checked={requireE2ee} onChange={setRequireE2ee} />
       </Line>
-      <Line name={`Chats are stored on this ${isMac ? "Mac" : "computer"} only`}>
+      <Line name={`Chats are stored on this ${isMac ? "Mac" : "computer"} only`} note="They are stored as plain text, not encrypted">
         <button type="button" className="btn red" disabled={!hasChats} onClick={onDeleteChats}>Delete All Chats…</button>
       </Line>
     </div>

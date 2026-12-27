@@ -300,6 +300,12 @@
 .file-kind { flex: none; padding: 3px 6px; color: var(--positive); font-size: 10px; font-weight: 500; letter-spacing: .02em; background: var(--tint); border-radius: 4px; }
 .file-name { min-width: 0; overflow: hidden; color: var(--text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .file-size { flex: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+/* What could not be read gets a line of its own under the name. */
+.file-chip:has(.file-blank) { display: inline-grid; grid-template-columns: auto minmax(0, 1fr) auto; height: auto; padding-block: 3px 5px; }
+.file-chip:has(.file-blank):has(.file-remove) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.composer .file-chips:has(.file-blank) { max-height: 172px; }
+.file-blank { display: flex; grid-column: 1 / -1; align-items: flex-start; gap: 6px; padding-inline: 4px; color: var(--warning); line-height: 1.4; overflow-wrap: anywhere; }
+.file-blank svg { flex: none; margin-top: 2px; }
 .file-remove { display: grid; flex: none; place-items: center; width: 27px; height: 27px; color: var(--muted); border-radius: 5px; }
 .file-remove:hover { color: var(--text); background: var(--hover); }
 .file-problems { --facet: currentColor; display: flex; align-items: flex-start; gap: 9px; margin-left: -6px; padding: 7px 4px 7px 11px; color: var(--danger); font-size: 13px; line-height: 1.5; background: var(--danger-bg); border-radius: 7px; }
@@ -373,6 +379,7 @@
   .file-chip { height: 38px; }
   .file-remove { width: 32px; height: 32px; }
   .composer .file-chips { max-height: 90px; }
+  .composer .file-chips:has(.file-blank) { max-height: 136px; }
   .free-start { margin-top: 18px; padding: 12px 14px; }
   .chat-head { min-height: 52px; padding-inline: 14px; gap: 8px; }
   .live-strip { padding-inline: 16px; gap: 12px; font-size: 11px; }
@@ -415,6 +422,7 @@
 @media (max-height: 620px) {
   .composer-area { padding-block: 5px 6px; }
   .composer { gap: 4px; padding-block: 9px 7px; }
+  .composer .file-chips:has(.file-blank) { max-height: 90px; }
   .composer-foot:not(:has(.draft-cost)), .composer-notes, .live-strip { display: none; }
   .chat-head { min-height: 44px; }
 }

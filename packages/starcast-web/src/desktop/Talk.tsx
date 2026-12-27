@@ -51,7 +51,7 @@ interface ReplyProps extends Pick<TalkProps, "onRetry" | "onReceipt" | "onRemedy
 }
 
 const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRemedy }: ReplyProps) {
-  const { text, reasoning, status, receipt, error, omittedMessages } = message;
+  const { text, reasoning, status, receipt, error, omittedMessages, withheldMessages } = message;
   const isStreaming = status === "streaming";
   const isPlain = needsPlainText(text);
   const plain = isPlain ? <PlainText text={text} className="plain-text" /> : <Paragraphs text={text} />;
@@ -59,6 +59,7 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
   return (
     <li className="reply" data-role="assistant" data-status={status} aria-busy={isStreaming}>
       {omittedMessages > 0 && <p className="aside">{plural(omittedMessages, "earlier message")} left out to fit this model.</p>}
+      {!!withheldMessages && <p className="aside">{plural(withheldMessages, "encrypted message")} stayed out. This seller is not encrypted.</p>}
       {reasoning && <ThinkingBlock text={reasoning} active={isStreaming && !text} tokens={receipt?.usage.reasoning_tokens} />}
       {isStreaming && !text && !reasoning && <p className="aside" role="status">Waiting for {modelName(message.model)}…</p>}
       {text && (

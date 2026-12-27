@@ -5,6 +5,7 @@ import { describe, test } from "node:test";
 import {
   AttachmentError, AttachmentTrays, MAX_ATTACHMENTS, MAX_ATTACHMENT_CHARS, type PdfReader, composeMessage, readAttachment, readAttachments, trayOf,
 } from "../src/lib/attachments.js";
+import { blankPagesNote } from "../src/components/format.js";
 
 const noPdf: PdfReader = async () => {
   throw new Error("PDF.js must not be loaded");
@@ -52,6 +53,24 @@ describe("a file", () => {
     assert.deepEqual(readAttachments(JSON.parse(JSON.stringify(files))), files);
     assert.throws(() => readAttachments([{ name: "a", kind: "exe", text: "" }]));
   });
+
+  test("keeps the numbers of its blank pages, and the line that names it stays as the relay knows it", async () => {
+    const text = "[Page 1]\nOne\n\n[Page 2: no selectable text]\n\n[Page 3]\nThree";
+    const file = await read("a.pdf", "%PDF", "", undefined, async () => ({ text, pages: 3, blankPages: [2] }));
+    assert.deepEqual(file, { name: "a.pdf", kind: "pdf", text, pages: 3, blankPages: [2] });
+    assert.equal(composeMessage("", [file]), `--- Attached file: a.pdf (3 pages) ---\n${text}\n--- End of a.pdf ---`);
+    assert.deepEqual(readAttachments(JSON.parse(JSON.stringify([file]))), [file]);
+    for (const blankPages of [[0], [4], ["2"], "2"]) assert.throws(() => readAttachments([{ ...file, blankPages }]));
+    assert.ok(!("blankPages" in readAttachments([{ ...file, blankPages: [] }])[0]!));
+  });
+
+  test("says which pages were blank, and stays short", () => {
+    assert.equal(blankPagesNote([2]), "page 2 had no selectable text");
+    assert.equal(blankPagesNote([2, 4]), "pages 2, 4 had no selectable text");
+    assert.equal(blankPagesNote([1, 2, 5, 6, 7, 9]), "pages 1, 2, 5–7, 9 had no selectable text");
+    const odd = Array.from({ length: 100 }, (_, i) => 2 * i + 1);
+    assert.equal(blankPagesNote(odd), "pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23 and 88 more had no selectable text");
+  });
 });
 
 describe("the files that wait", () => {
@@ -72,6 +91,22 @@ describe("the files that wait", () => {
     await trays.add("a", Array.from({ length: MAX_ATTACHMENTS }, (_, i) => file(`${i}.txt`)));
     assert.equal(tray().files.length, MAX_ATTACHMENTS);
     assert.match(tray().problems[0]!, /8 files.*“7\.txt” was left out/);
+  });
+
+  test("one that takes long holds up its own chat only, and says why it was given up", async () => {
+    let giveUp = () => {};
+    const trays = new AttachmentTrays((_, name) => new Promise((_resolve, reject) => {
+      giveUp = () => reject(new AttachmentError("timeout", `“${name}” took too long`));
+    }));
+    const tray = (id: string) => trayOf(trays.getSnapshot().trays, id);
+    const [slow, behind] = [trays.add("a", [new File(["%PDF"], "slow.pdf")]), trays.add("a", [file("next.txt")])];
+    await trays.add("b", [file("other.txt")]);
+    assert.deepEqual(tray("b").files.map(({ name }) => name), ["other.txt"]);
+    assert.deepEqual(tray("a").reading, ["slow.pdf", "next.txt"]);
+    giveUp();
+    await Promise.all([slow, behind]);
+    assert.deepEqual([tray("a").reading, tray("a").problems], [[], ["“slow.pdf” took too long"]]);
+    assert.deepEqual(tray("a").files.map(({ name }) => name), ["next.txt"]);
   });
 
   test("the reader for PDFs is loaded by the first one", async () => {

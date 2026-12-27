@@ -12,7 +12,7 @@ import { FreeStart } from "./FreeStart.js";
 import { History, HistoryRail } from "./History.js";
 import { LiveStrip } from "./LiveStrip.js";
 import { Messages } from "./Messages.js";
-import { ModelPicker } from "./ModelPicker.js";
+import { hasEncrypted, ModelPicker, PLAINTEXT_HANDOFF } from "./ModelPicker.js";
 import { usePreference } from "./preference.js";
 import { needsSetup, Quickstart } from "./Quickstart.js";
 import { billedMessages } from "./Receipts.js";
@@ -205,6 +205,7 @@ function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault,
   }, [visible, text, input]);
 
   const { files, reading } = chat.tray;
+  const isPlaintext = !!chat.selectedOffering && !chat.e2eeActive && !chat.requireE2ee;
   const isReady = chat.usesRelay || (!needsSetup(wallet) && !!chat.selectedOffering?.isReachable);
   const canSend = chat.canSend && isReady && reading.length === 0 && (!!text.trim() || files.length > 0);
   function send() {
@@ -218,6 +219,7 @@ function Composer({ chat, wallet, vault, relay, directory, telemetry, openVault,
   return (
     <>
       <form className="composer sc-glass" onSubmit={event => { event.preventDefault(); send(); }}>
+        {isPlaintext && hasEncrypted(chat) && <p className="file-note warning" role="status"><Icon name="exposed" size={13} />{PLAINTEXT_HANDOFF}</p>}
         <FileTray chat={chat} />
         <textarea aria-label="Message" ref={input} rows={1} dir="auto" placeholder="Message Starcast…"
           value={text} onPaste={event => {

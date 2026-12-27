@@ -60,7 +60,7 @@ export function ModelPicker(props: ModelPickerProps) {
           <button type="button" disabled={isLoading} onClick={props.onReload}>Try Again</button>
         </div>
       )}
-      {props.hasMessages && <div className="foot">A new seller gets this chat’s earlier messages.</div>}
+      {props.hasMessages && <div className="foot">A new seller gets this chat’s earlier messages. If it is not encrypted, encrypted ones stay out.</div>}
       <div className="foot">
         <span>Prices are per 1M tokens</span>
         <button type="button" title="Sort by price, speed or checks passed"

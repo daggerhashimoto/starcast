@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Attachment, V2ChatHook } from "../hooks/index.js";
-import { number, plural } from "./format.js";
+import { blankPagesNote, number, plural } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
 import { Spinner } from "./ui.js";
 
@@ -15,7 +15,8 @@ const describe = (file: Attachment) =>
 /** Files as chips: in the message box with a way to take them out, and on a sent message without. */
 export function FileChips({ files, remove }: { files: readonly Attachment[]; remove?: (file: Attachment) => void }) {
   return files.map((file, i) => (
-    <li key={`${i} ${file.name}`} className="file-chip" title={`${file.name} · ${describe(file)}`}>
+    <li key={`${i} ${file.name}`} className="file-chip"
+      title={[file.name, describe(file), file.blankPages && blankPagesNote(file.blankPages)].filter(Boolean).join(" · ")}>
       <span className="file-kind mono">{kindOf(file)}</span>
       <span className="file-name">{file.name}</span>
       <span className="file-size">{describe(file)}</span>
@@ -24,6 +25,7 @@ export function FileChips({ files, remove }: { files: readonly Attachment[]; rem
           <Icon name="close" size={11} />
         </button>
       )}
+      {file.blankPages && <span className="file-blank"><Icon name="attention" size={13} />{blankPagesNote(file.blankPages)}</span>}
     </li>
   ));
 }

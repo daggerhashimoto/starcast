@@ -13,18 +13,27 @@ export const MAX_ATTACHMENTS = 8;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_BYTES = 15 * 1024 * 1024;
 
+export interface PdfText {
+  text: string;
+  pages: number;
+  /** Numbers of the pages without selectable text, such as scans. The text says so in their place. Missing if there are none. */
+  blankPages?: number[];
+}
+
 export interface Attachment {
   name: string;
   kind: "text" | "pdf";
   text: string;
   /** Of a PDF. */
   pages?: number;
+  /** As in `PdfText`. */
+  blankPages?: number[];
 }
 
 /** A file that was refused. The message is for the user. */
 export class AttachmentError extends Error {
   constructor(
-    readonly code: "image" | "binary" | "empty" | "too_large" | "too_many" | "password" | "scanned" | "invalid",
+    readonly code: "image" | "binary" | "empty" | "too_large" | "too_many" | "password" | "scanned" | "incomplete" | "timeout" | "invalid",
     message: string,
   ) {
     super(message);
@@ -33,7 +42,7 @@ export class AttachmentError extends Error {
 }
 
 /** `extractPdfText`, which is loaded with the first PDF. */
-export type PdfReader = (bytes: Uint8Array, name: string, maxChars: number) => Promise<{ text: string; pages: number }>;
+export type PdfReader = (bytes: Uint8Array, name: string, maxChars: number) => Promise<PdfText>;
 
 const IMAGE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|hei[cf]|tiff?)$/i;
 const count = (value: number) => value.toLocaleString("en-US");
@@ -53,13 +62,13 @@ export async function readAttachment(file: File, room: number, readPdf: PdfReade
     throw new AttachmentError("too_large", isPdf ? `“${name}” is larger than 15 MB.` : `“${name}” is too long. ${LIMIT}.`);
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const { text, pages } = isPdf ? await readPdf(bytes, name, MAX_ATTACHMENT_CHARS) : { text: decode(bytes, name) };
+  const { text, ...about } = isPdf ? await readPdf(bytes, name, MAX_ATTACHMENT_CHARS) : { text: decode(bytes, name) };
   if (!text.trim()) throw new AttachmentError("empty", `“${name}” has no text in it.`);
   if (text.length > room) {
     const others = room < MAX_ATTACHMENT_CHARS ? `, and ${count(MAX_ATTACHMENT_CHARS - room)} are taken` : "";
     throw new AttachmentError("too_large", `“${name}” has ${count(text.length)} characters. ${LIMIT}${others}.`);
   }
-  return { name, kind: isPdf ? "pdf" : "text", text, ...(pages === undefined ? {} : { pages }) };
+  return { name, kind: isPdf ? "pdf" : "text", text, ...about };
 }
 
 function decode(bytes: Uint8Array, name: string): string {
@@ -87,11 +96,14 @@ export function readAttachments(value: unknown): Attachment[] {
   return readArray(value, "attachments", MAX_ATTACHMENTS).map((entry) => {
     const raw: JsonRecord = readRecord(entry, "attachment");
     const pages = optional(raw.pages, (v) => readInteger(v, "attachment.pages", 1));
+    const blankPages = optional(raw.blankPages, (v) =>
+      readArray(v, "attachment.blankPages", MAX_ATTACHMENT_CHARS).map((page) => readInteger(page, "attachment.blankPages", 1, pages)));
     return {
       name: plainLine(raw.name, 120) || "untitled.txt",
       kind: readOneOf(raw.kind, "attachment.kind", ["text", "pdf"]),
       text: readText(raw.text, "attachment.text").slice(0, MAX_ATTACHMENT_CHARS),
       ...(pages === undefined ? {} : { pages }),
+      ...(blankPages?.length ? { blankPages } : {}),
     };
   });
 }
@@ -108,8 +120,8 @@ const EMPTY: Tray = { files: [], reading: [], problems: [] };
 /** The files that wait to be sent, for each chat its own. */
 export class AttachmentTrays extends Store<{ trays: Readonly<Record<string, Tray>> }> {
   readonly #readPdf: PdfReader;
-  /** One file after the other, so that each knows how much room there is. */
-  #last: Promise<unknown> = Promise.resolve();
+  /** In each chat one file after the other, so that each knows how much room there is. No chat waits for another. */
+  readonly #last = new Map<string, Promise<void>>();
 
   constructor(readPdf: PdfReader) {
     super({ trays: {} });
@@ -118,8 +130,9 @@ export class AttachmentTrays extends Store<{ trays: Readonly<Record<string, Tray
 
   async add(id: string, files: readonly File[]): Promise<void> {
     this.#change(id, (tray) => ({ ...tray, problems: [], reading: [...tray.reading, ...files.map(({ name }) => name)] }));
-    const work = files.map((file) => (this.#last = this.#last.then(() => this.#add(id, file))));
-    await Promise.all(work);
+    const last = files.reduce((before, file) => before.then(() => this.#add(id, file)), this.#last.get(id) ?? Promise.resolve());
+    this.#last.set(id, last);
+    await last;
   }
 
   async #add(id: string, file: File): Promise<void> {

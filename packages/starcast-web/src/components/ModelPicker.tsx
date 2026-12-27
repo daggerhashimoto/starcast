@@ -32,6 +32,10 @@ export function Capabilities({ item }: { item: DirectoryOffering }) {
   );
 }
 
+/** What a chat with encrypted messages says before it goes on with a seller that has no key. */
+export const PLAINTEXT_HANDOFF = "This seller is not encrypted. Earlier encrypted messages stay out.";
+export const hasEncrypted = ({ messages }: V2ChatHook) => messages.some(({ encrypted }) => encrypted);
+
 const groups: { label: string; note: string; icon: IconName; has: (item: DirectoryOffering) => boolean }[] = [
   { label: "TEE + E2EE", note: "Attested hardware", icon: "gem", has: item => item.supportsE2ee && isTee(item) },
   { label: "Paid · E2EE", note: "Only the GPU reads it", icon: "guard", has: item => item.supportsE2ee && !isTee(item) },
@@ -98,7 +102,8 @@ function ModelMenu({ chat, relay, directory, telemetry, close }: ModelPickerProp
         </div>
       </div>
       {chat.messages.length > 0 && <p className="menu-handoff">
-        The next seller will receive this chat’s earlier messages.{relay.models.length > 0 && " The relay gets none that were encrypted."}
+        The next seller will receive this chat’s earlier messages. Encrypted ones stay out of
+        plaintext sellers{relay.models.length > 0 && " and the relay"}.
       </p>}
       <div className="menu-list">
         {groups.map(({ label, note, icon, has }) => {

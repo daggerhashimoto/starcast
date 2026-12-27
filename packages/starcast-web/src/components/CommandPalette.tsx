@@ -4,6 +4,7 @@ import { START_PROXY } from "./commands.js";
 import { isTee } from "./fleet.js";
 import { gpuName, gpuSpecs, number, rate } from "./format.js";
 import { fuzzyScore } from "./fuzzy.js";
+import { hasEncrypted, PLAINTEXT_HANDOFF } from "./ModelPicker.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
 import { Encryption, RelayBadge, useModal } from "./ui.js";
 
@@ -16,7 +17,8 @@ interface Command {
   icon: IconName;
   detail?: ReactNode;
   isCurrent?: boolean;
-  isRelay?: boolean;
+  /** What happens to the messages of the chat if this takes it over. */
+  handoff?: string;
   /** The palette stays open if this returns something to say. */
   run: () => void | Promise<string>;
 }
@@ -55,6 +57,7 @@ export function CommandPalette({
       keywords: `${item.offering.aliases.join(" ")} ${gpuName(item)} ${gpuSpecs(item)} ${isTee(item) ? "tee" : ""}`,
       icon: "model",
       isCurrent: item.id === chat.selectedOffering?.id,
+      handoff: !item.supportsE2ee && hasEncrypted(chat) ? PLAINTEXT_HANDOFF : "The next seller will receive this chat’s earlier messages.",
       detail: (
         <>
           <span className="command-hardware">{gpuName(item)}</span>
@@ -73,7 +76,7 @@ export function CommandPalette({
         keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""}`,
         icon: "relay",
         isCurrent: model.id === chat.relayModel?.id,
-        isRelay: true,
+        handoff: "Encrypted messages of this chat stay out of the relay.",
         detail: (
           <>
             <span className="command-hardware">{allowance ? `${number(allowance.dailyTurns)} a day` : "Needs a wallet"}</span>
@@ -174,8 +177,7 @@ export function CommandPalette({
         {flat.length === 0 && <p className="palette-empty">Nothing matches “{query}”.</p>}
         <div className="palette-foot">
           <span role="status">{status}</span>
-          {!status && current?.group === "Switch Model" && !current.isCurrent && chat.messages.length > 0 &&
-            <span>{current.isRelay ? "Encrypted messages of this chat stay out of the relay." : "The next seller will receive this chat’s earlier messages."}</span>}
+          {!status && current?.handoff && !current.isCurrent && chat.messages.length > 0 && <span>{current.handoff}</span>}
           {!status && <span aria-hidden="true" className="palette-keys"><kbd>↑</kbd><kbd>↓</kbd> to move <kbd>Enter</kbd> to run</span>}
         </div>
       </div>
