@@ -4,6 +4,7 @@
 //! mirrors. Nothing in this crate opens a socket or a file or reads the clock: callers bring bytes and the
 //! time, and get back bytes to send and decisions.
 
+pub mod buyer_channel;
 pub mod bytes;
 pub mod e2ee;
 pub mod error;
