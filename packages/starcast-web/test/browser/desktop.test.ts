@@ -399,7 +399,7 @@ describe("the menus and the keyboard", () => {
     };
     const page = await openApp();
     assert.equal(await theme(page), "light");
-    assert.equal(await page.locator("#root > *").count(), 0);
+    assert.equal(await page.getByRole("button").count(), 0);
     await page.emulateMedia({ colorScheme: "dark" });
     await waitFor(async () => (await theme(page)) === "dark", "the theme follows the system");
     // Behind the system's question, the window says what it waits for.
