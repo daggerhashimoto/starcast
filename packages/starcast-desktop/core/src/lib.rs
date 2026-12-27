@@ -6,6 +6,7 @@
 
 pub mod buyer_channel;
 pub mod bytes;
+pub mod discovery;
 pub mod e2ee;
 pub mod error;
 pub mod json;
