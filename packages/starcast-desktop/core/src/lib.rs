@@ -8,6 +8,7 @@ pub mod bytes;
 pub mod error;
 pub mod json;
 pub mod keys;
+pub mod metering;
 mod strkey;
 pub mod text;
 pub mod validate;
