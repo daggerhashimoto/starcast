@@ -402,6 +402,8 @@ describe("the menus and the keyboard", () => {
     assert.equal(await page.locator("#root > *").count(), 0);
     await page.emulateMedia({ colorScheme: "dark" });
     await waitFor(async () => (await theme(page)) === "dark", "the theme follows the system");
+    // Behind the system's question, the window says what it waits for.
+    await page.getByText("Waiting for your keychain…").waitFor();
     answer();
     await purse(page).waitFor();
     assert.equal(await theme(page), "dark");

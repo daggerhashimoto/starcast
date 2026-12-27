@@ -66,7 +66,7 @@ const Reply = memo(function Reply({ message, question, onRetry, onReceipt, onRem
           )}
         </div>
       )}
-      {status === "stopped" && <p className="aside">Stopped. What it wrote so far is paid with your next message.</p>}
+      {status === "stopped" && <p className="aside">Stopped. The seller can still bill what it wrote so far.</p>}
       {message.finishReason === "length" && <p className="aside">The reply reached its longest length.</p>}
       {problem && (
         <div className="problem" role="alert">
