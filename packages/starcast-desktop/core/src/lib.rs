@@ -14,6 +14,8 @@ pub mod messages;
 pub mod metering;
 pub mod net_guard;
 pub mod receipt;
+pub mod seller_reply;
+pub mod sse;
 mod strkey;
 pub mod text;
 pub mod validate;
