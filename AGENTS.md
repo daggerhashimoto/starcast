@@ -110,7 +110,11 @@ The same formats are written out in more than one place. Change all of them in o
 - No redirects to follow, no cloud metadata addresses ever, and local addresses only with `STARCAST_ALLOW_LOCAL_UPSTREAMS=1`.
 - Always send an explicit `User-Agent`. Friendbot and Cloudflare refuse Python's own.
 - Keep the limits on body size, memory and threads, the CORS list (`MPP_CORS_ALLOW_ORIGINS`), and the daily caps on free replies.
-- It can still be paid through v1 channels and vaults. No v2 app does that, but the code is live, so its tests stay.
+- **Providers differ, and the adapters know how.** Keep their rules, in `relay_upstreams.py` and `bedrock_relay_server.py`, when you add a model:
+  - OpenAI: the Responses API with `store: false` and `strict: false` tools.
+  - Anthropic: version `2026-10-21` refuses `temperature` and `top_p`, so they are left out.
+  - Bedrock: always an explicit `maxTokens`, never `temperature` and `topP` together for newer Claude models, no assistant message at the end where the model refuses it, and adaptive retries.
+- **Paid replies** still work through v1 channels and vaults. No v2 app uses them, but the code is live, so its tests stay. A voucher has to be exactly tokens times price, a live relay checks channels and vaults on the ledger and refuses what it cannot check, and the final charge follows [docs/RELAY.md](docs/RELAY.md).
 
 ---
 
@@ -144,7 +148,7 @@ cargo install --locked stellar-cli --version 30.0.1
 
 - **Python:** `make` uses `ml/.venv` if it is there, and `python3` if not. `PYTHON=/path/to/python` picks another.
 - **Disk:** the two Rust build folders take a few GB. `make clean` deletes both. `CARGO_INCREMENTAL=0` keeps them smaller.
-- **A busy machine:** the browser suite `rendering` and the protocol suite `settlement_soroban` have time limits. If one fails while other heavy jobs run, run it again alone before you look for a bug. Do not raise the limits.
+- **A busy machine:** the browser suite `rendering` and the protocol suite `settlement_soroban` have time limits. `npm run test:browser` therefore runs `rendering` after the others. If one fails while other heavy jobs run, run it again alone before you look for a bug. Do not raise the limits.
 - **CI** (`.github/workflows/ci.yml`) runs the same `make` targets. The browser and desktop checks are not part of it.
 
 ---

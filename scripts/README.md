@@ -29,13 +29,15 @@ A module that was proposed can be activated for about a day once its timelock is
 Needs the `colab` CLI (`uv tool install google-colab-cli`), signed in to an account with compute units.
 
 ```bash
-python3 scripts/colab_v2_node.py \
-  --directory-url https://directory.0ai.run \
-  --deployment-file ~/.starcast/live-e2e-v2/deployment_v2.json
+export STARCAST_NODE_SECRET_FILE=~/seller.secret     # the seller's Stellar secret key, readable only by you
+python3 scripts/colab_v2_node.py --directory-url https://directory.0ai.run
 
 python3 scripts/colab_v2_node.py --status
 python3 scripts/colab_v2_node.py --stop
 ```
+
+- **The seller's account** needs a USDC trustline and some XLM.
+- **Contracts:** without other options, it uses the live Testnet contracts, as all buyers do. `--deployment-file ~/.starcast/live-e2e-v2/deployment_v2.json` takes the contracts and the seller of a deployment of your own instead. Then only buyers that use those contracts can pay it, so give it a directory of your own too.
 
 - **Always end with `--stop`.** It lets the node settle its channels before the VM goes away, and ends the billing for the GPU. Receipts that were not settled are lost with the VM's disk. While a channel is left, it keeps the VM and says so.
 - **No L4 free:** pass another `--gpu`, such as `A100`.

@@ -421,8 +421,10 @@ class SettingsTest(ScriptTest):
         self.assertEqual((args.cycle_minutes, args.interval_sec), (45, 60))
         config = colab.build_node_config(args)
         self.assertEqual(config["directory_url"], DIRECTORY)
-        self.assertEqual(config["deposits_contract"], "CD4RXD6KH4KG6LV6XRX2NVATGLMC27C3NGWZJCJGJ5MLOZQ524OCSIB4")
-        self.assertEqual(config["channels_contract"], "CASG7SBHJTHK6S33AC2MXVF23BY7DUVIYQ3UHQPU2ODZZAT7WORP7UVT")
+        # Those that `starcast-node sell` uses. A seller on other contracts cannot be paid by anybody.
+        node_defaults = (REPO_ROOT / "packages/starcast-node/src/sell.ts").read_text(encoding="utf-8")
+        for contract in ("deposits_contract", "channels_contract"):
+            self.assertIn(f'"{config[contract]}"', node_defaults)
         self.assertEqual(config["rpc_url"], "https://soroban-testnet.stellar.org")
         self.assertEqual(config["plugins"][0]["offerings"], [{
             "service_id": "Qwen/Qwen3-30B-A3B-Instruct-2507",
