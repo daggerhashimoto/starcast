@@ -1,4 +1,4 @@
-/** The `starcast v2-proxy` and `starcast v2-vault` commands. */
+/** The `starcast proxy` and `starcast vault` commands. `v2-proxy` and `v2-vault` are older names for them. */
 
 import { randomUUID } from "node:crypto";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
@@ -72,18 +72,17 @@ export const V2_HELP = `  starcast init                             Set up a buy
                                             commands for Claude Code, Cursor, Codex and the SDKs
   starcast sell                             Set up a seller for the model server on this machine and
                                             start it. "starcast sell --help" lists its options
-  starcast v2-vault deposit <usdc>          Add to the deposit that all sellers are paid from, and
+  starcast vault deposit <usdc>             Add to the deposit that all sellers are paid from, and
                                             allow the channels contract to reserve parts of it
-  starcast v2-vault status                  Show the deposit and the open channels
-  starcast v2-vault withdraw [<usdc>]       Take back what is not reserved (default: all of it)
-  starcast v2-vault close [--force]         Ask sellers to settle now. With --force, start a close on
+  starcast vault status                     Show the deposit and the open channels
+  starcast vault withdraw [<usdc>]          Take back what is not reserved (default: all of it)
+  starcast vault close [--force]            Ask sellers to settle now. With --force, start a close on
                                             the ledger for those that do not answer
-  starcast v2-vault finalize                Get back the reserves whose time is up
-  starcast v2-vault approve-module          Allow the channels contract to reserve from the deposit
-  starcast v2-vault revoke-module           Allow no new channels. Open ones still settle, and can grow
-  starcast v2-vault bump-nonce [--floor <n>]
-                                            Void all signed reserves that no seller has opened yet
-  starcast v2-proxy --directory <url>       Serve /v1/chat/completions, /v1/responses, /v1/messages
+  starcast vault finalize                   Get back the reserves whose time is up
+  starcast vault approve-module             Allow the channels contract to reserve from the deposit
+  starcast vault revoke-module              Allow no new channels. Open ones still settle, and can grow
+  starcast vault bump-nonce [--floor <n>]   Void all signed reserves that no seller has opened yet
+  starcast proxy --directory <url>          Serve /v1/chat/completions, /v1/responses, /v1/messages
                                             and /v1/models on http://127.0.0.1:8377
 
   --channels-contract <C...>  starcast-channels ID (or set STARCAST_V2_CHANNELS_CONTRACT_ID)
@@ -107,7 +106,11 @@ export const V2_HELP = `  starcast init                             Set up a buy
                               minutes. Only this option also covers the next message of a chat, and
                               a directory that hides the sellers that encrypt
   --allow-local-sellers       Accept sellers on local addresses (development only)
-  Also --host, --port, --api-key, --cors-origin, --wallet, --rpc-url and --token-contract as above
+  --host <addr>, --port <n>   Where the proxy listens (default: 127.0.0.1 and 8377)
+  --api-key <key>             Ask clients for this key; needed when --host is not loopback
+  --cors-origin <urls>        Comma-separated web origins that may call the proxy
+  --wallet <S...>             The wallet that pays (or set STARCAST_WALLET_SECRET)
+  Also --rpc-url and --token-contract, as below
 
   With init:
   --chain <chain>             stellar-testnet (default) or stellar-mainnet
@@ -252,7 +255,7 @@ async function openChannels(
 
 function logAccount(account: BuyerAccount | null, log: Log): void {
   if (!account) {
-    log('No deposit yet. Make one with "starcast v2-vault deposit <usdc>".');
+    log('No deposit yet. Make one with "starcast vault deposit <usdc>".');
     return;
   }
   log(`Deposit:  ${formatUsdc(account.availableStroops)} free, ${formatUsdc(account.lockedStroops)} reserved`);
@@ -262,7 +265,7 @@ function logAccount(account: BuyerAccount | null, log: Log): void {
 async function logMissingApproval(settlement: SorobanV2SettlementAdapter, log: Log): Promise<void> {
   const isApproved = await settlement.isModuleApproved().catch(() => null);
   if (isApproved === false) {
-    log('Approval: missing, so no seller can be paid yet. Run "starcast v2-vault approve-module".');
+    log('Approval: missing, so no seller can be paid yet. Run "starcast vault approve-module".');
   }
 }
 
@@ -275,11 +278,11 @@ async function approveModule(settlement: SorobanV2SettlementAdapter, log: Log): 
 }
 
 // ---------------------------------------------------------------------------
-// v2-proxy
+// proxy
 // ---------------------------------------------------------------------------
 
 export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log): Promise<RunningV2Proxy> {
-  checkFlags(flags, PROXY_FLAGS, "v2-proxy");
+  checkFlags(flags, PROXY_FLAGS, "proxy");
   const directoryUrl = readDirectoryUrl(flags);
   if (!directoryUrl) throw new Error("Pass --directory <url> or set STARCAST_DIRECTORY_URL.");
   const mode = readOneOf(text(flags, "mode") ?? "balanced", "--mode", ROUTE_MODES);
@@ -354,7 +357,7 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
         }
         const open = channels.all.length;
         if (open > 0) {
-          log(`${open} channel(s) stay open for the next start. "starcast v2-vault close" settles them now.`);
+          log(`${open} channel(s) stay open for the next start. "starcast vault close" settles them now.`);
         }
       },
     };
@@ -365,26 +368,26 @@ export async function openV2Proxy(flags: Flags, http: ProxyHttpOptions, log: Log
 }
 
 // ---------------------------------------------------------------------------
-// v2-vault
+// vault
 // ---------------------------------------------------------------------------
 
 export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log): Promise<number> {
-  checkFlags(flags, VAULT_FLAGS, "v2-vault");
+  checkFlags(flags, VAULT_FLAGS, "vault");
   const [action, given, ...rest] = positionals;
   // What was given is not repeated in any of these messages, as people paste their secret key by mistake.
-  if (rest.length > 0) throw new Error('Unexpected argument. "starcast v2-vault" takes a command and an amount.');
+  if (rest.length > 0) throw new Error('Unexpected argument. "starcast vault" takes a command and an amount.');
   const usdc = given ?? text(flags, "amount");
   if (usdc !== undefined && action !== "deposit" && action !== "withdraw") {
-    throw new Error("This v2-vault command takes no amount. Only deposit and withdraw do.");
+    throw new Error("This vault command takes no amount. Only deposit and withdraw do.");
   }
   for (const [flag, command] of Object.entries(VAULT_FLAG_OF)) {
     if (flags.has(flag) && action !== command) {
-      throw new Error(`--${flag} works only with "v2-vault ${command}".`);
+      throw new Error(`--${flag} works only with "vault ${command}".`);
     }
   }
   switch (action) {
     case "deposit": {
-      if (usdc === undefined) throw new Error("Say how much: starcast v2-vault deposit <usdc>.");
+      if (usdc === undefined) throw new Error("Say how much: starcast vault deposit <usdc>.");
       const stroops = amount(usdc, "The deposit");
       return withWallet(flags, log, async (settlement, autoFund) => {
         // Checks the contracts and their token before any USDC is bought or moved.
@@ -407,7 +410,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
         } catch (err) {
           // The money has moved, so this must not look like a deposit that failed.
           log(`The deposit is made, but the channels contract is not approved yet: ${errorText(err)}`);
-          log('Run "starcast v2-vault approve-module" to try that part again.');
+          log('Run "starcast vault approve-module" to try that part again.');
           return 1;
         }
         return 0;
@@ -504,7 +507,7 @@ export async function cmdV2Vault(flags: Flags, positionals: string[], log: Log):
 
     default:
       throw new Error(
-        `${action === undefined ? "Say what to do" : "Unknown v2-vault command"}. Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
+        `${action === undefined ? "Say what to do" : "Unknown vault command"}. Use deposit, status, withdraw, close, finalize, approve-module, revoke-module or bump-nonce.`,
       );
   }
 }
@@ -535,7 +538,7 @@ async function closeChannels(flags: Flags, log: Log): Promise<number> {
         if (record?.status !== "active") continue;
         const { value, txHash } = await settlement.requestClose(channel.id);
         const { closeTimeoutLedgers } = await settlement.getConfig();
-        log(`  Asked the ledger to close it. "v2-vault finalize" works from ledger ${refundLedger(value, closeTimeoutLedgers)}.`);
+        log(`  Asked the ledger to close it. "vault finalize" works from ledger ${refundLedger(value, closeTimeoutLedgers)}.`);
         if (txHash) log(`  ${txExplorerUrl(txHash)}`);
       }
       if (left > 0 && flags.get("force") !== true) {

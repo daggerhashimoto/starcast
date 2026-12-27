@@ -1,6 +1,6 @@
 /**
  * Shared client-side MPP stream validation, anti-inflation heuristics, tool-call delta
- * sanitization, and final receipt reconciliation used by both `starcast proxy` (`session.ts`)
+ * sanitization, and final receipt reconciliation used by both `starcast v1-proxy` (`session.ts`)
  * and `starcast stream` (`index.ts`).
  */
 

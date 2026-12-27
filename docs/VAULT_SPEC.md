@@ -329,8 +329,8 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 5. **1-Click Withdraw:** Calls `prepare-withdraw` -> submits `withdraw_instant` (1 wallet sign) -> displays exact returned amount. If a host is offline, immediately withdraws all unlocked funds and shows a clear countdown for the small locked lease (plus a *"Force Exit (35 min)"* option if the Lease Coordinator itself is unreachable).
 
 ### CLI & Local Proxy (`cli/`)
-- `starcast proxy --vault --budget 5`: Opens (or reattaches to) one Unified Vault and routes `OpenCode`, `Claude Code`, and `Cursor` across both Tier A (`Qwen3-30B`, `Qwen3-14B`) and Tier B (`Bedrock`) models seamlessly out of one balance.
-- `starcast vault status | topup | withdraw | exit`: Direct CLI vault management.
+- `starcast v1-proxy --vault --budget 5`: Opens (or reattaches to) one Unified Vault and routes `OpenCode`, `Claude Code`, and `Cursor` across both Tier A (`Qwen3-30B`, `Qwen3-14B`) and Tier B (`Bedrock`) models seamlessly out of one balance.
+- `starcast v1-vault status | topup | withdraw | exit`: Direct CLI vault management.
 
 ---
 
@@ -340,6 +340,6 @@ A lightweight, stateless-friendly HTTP service (SQLite-backed for crash recovery
 | :--- | :--- | :--- |
 | **Stage 1 — Contract** | `contracts/mpp-vault/` | Implement `mpp-vault`, exact wire preimages (`LS1`/`VC1`/`WD1`), dual-tier claims, `withdraw_instant` + `request_exit`/`finalize_exit`, `rotate_lease_signer`, `wasmi` metering tests, `clippy -D warnings`, and `audit_wasm_no_floats.py` (0 floats, `< 35 KiB`). |
 | **Stage 2 — Coordinator & Gateways** | `ml/vault_coordinator.py`, `ml/mpp_wire.py`, `ml/colab_qwen30b_vllm_server.py`, `ml/bedrock_relay_server.py` | Implement Lease Coordinator (SQLite persistence, on-chain `get_vault` check, `LS1`/`WD1` signing, `RL1` release handling) + dual-mode vault/channel acceptance on both Tier A & Tier B gateways + full cross-language parity tests. |
-| **Stage 3 — CLI & Local Proxy** | `cli/src/vault.ts`, `stellar.ts`, `proxy.ts`, `index.ts` | Add `starcast vault` subcommands and `--vault` mode in `starcast proxy` with automatic silent lease renewal, multi-host routing, and instant withdraw. |
+| **Stage 3 — CLI & Local Proxy** | `cli/src/vault.ts`, `stellar.ts`, `proxy.ts`, `index.ts` | Add `starcast v1-vault` subcommands and `--vault` mode in `starcast v1-proxy` with automatic silent lease renewal, multi-host routing, and instant withdraw. |
 | **Stage 4 — Web Chat UX** | `web/src/lib/vault.ts`, `useVault.ts`, `TopInstrumentBar.tsx`, `useChats.ts`, `FirstMessage.tsx` | Switch Web chat default to Unified Vault in header (unlimited 0-tx chats, seamless Tier A/B model switching, 1-click Top Up / Withdraw, Playwright UI test suite). |
 | **Stage 5 — Admin Control Plane** | `../starcast-admin` | Add Unified Vaults & Active Leases inspector, Lease Coordinator health/key-rotation panel, and vault CLI command generator. |

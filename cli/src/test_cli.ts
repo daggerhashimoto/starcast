@@ -847,7 +847,7 @@ async function testEndToEndMockServer(): Promise<void> {
     assert.ok(honestRes.stderr.includes("HTTP 402 Payment Required"), "Missing HTTP 402 log");
     assert.ok(honestRes.stderr.includes("Ed25519 verified | 0 gas"), "Missing mid-stream Ed25519 voucher ack");
     assert.ok(honestRes.stderr.includes("cadence=8"), "Expected the host's shorter voucher interval");
-    for (const [command, cadence] of [["stream", "31"], ["proxy", "8"], ["proxy", "129"]] as const) {
+    for (const [command, cadence] of [["stream", "31"], ["v1-proxy", "8"], ["v1-proxy", "129"]] as const) {
       const refused = await runCli([command, "--provider", baseUrl, "--no-onchain", "--cadence", cadence, "--prompt", "Hi"]);
       assert.notEqual(refused.code, 0);
       assert.ok(refused.stderr.includes("--cadence must be between 32 and 128."), refused.stderr);
@@ -915,7 +915,7 @@ async function testEndToEndMockServer(): Promise<void> {
     );
 
     // -------------------------------------------------------------------------
-    // Test 4: Drop-In OpenAI-Compatible Local MPP Proxy (`starcast proxy`)
+    // Test 4: Drop-In OpenAI-Compatible Local MPP Proxy (`starcast v1-proxy`)
     // -------------------------------------------------------------------------
     console.log(
       "[Test 4] OpenAI-compatible local MPP proxy (/v1/models, /v1/chat/completions stream & JSON, multi-turn topup, Secret Guard, dispute)...",
@@ -1184,7 +1184,7 @@ async function testEndToEndMockServer(): Promise<void> {
     // -------------------------------------------------------------------------
     // Test 5: Pre-Turn Top-Up (P2 #7) + CLI `--eager-open` Flag (P2 #9)
     // -------------------------------------------------------------------------
-    console.log("[Test 5] Pre-turn top-up (P2 #7) and CLI `proxy --no-onchain --eager-open` flag (P2 #9)...");
+    console.log("[Test 5] Pre-turn top-up (P2 #7) and CLI `v1-proxy --no-onchain --eager-open` flag (P2 #9)...");
 
     const preTopUpProxy = await startStarcastProxy({
       providerUrl: baseUrl,
@@ -1247,7 +1247,7 @@ async function testEndToEndMockServer(): Promise<void> {
       process.execPath,
       [
         CLI_ENTRY,
-        "proxy",
+        "v1-proxy",
         "--provider",
         baseUrl,
         "--no-onchain",
@@ -1270,7 +1270,7 @@ async function testEndToEndMockServer(): Promise<void> {
       let statusJson: { open?: boolean; channel_id?: number | null } | null = null;
       while (Date.now() < deadline) {
         if (eagerProc.exitCode !== null) {
-          throw new Error(`CLI proxy --eager-open exited early (${eagerProc.exitCode}):\n${eagerLogs}`);
+          throw new Error(`CLI v1-proxy --eager-open exited early (${eagerProc.exitCode}):\n${eagerLogs}`);
         }
         try {
           const r = await fetch(`http://127.0.0.1:${eagerPort}/v1/mpp/status`);
@@ -1283,7 +1283,7 @@ async function testEndToEndMockServer(): Promise<void> {
         }
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.ok(statusJson, `CLI proxy --eager-open did not become ready:\n${eagerLogs}`);
+      assert.ok(statusJson, `CLI v1-proxy --eager-open did not become ready:\n${eagerLogs}`);
       assert.equal(statusJson.open, true);
       assert.equal(typeof statusJson.channel_id, "number");
 
@@ -1297,7 +1297,7 @@ async function testEndToEndMockServer(): Promise<void> {
         eagerProc.kill("SIGKILL");
       }
     }
-    console.log("  PASS: Pre-turn top-up (2->4->6 USDC) and CLI `proxy --no-onchain --eager-open` verified!");
+    console.log("  PASS: Pre-turn top-up (2->4->6 USDC) and CLI `v1-proxy --no-onchain --eager-open` verified!");
   } catch (err) {
     console.error("Mock server logs:\n", serverLogs);
     throw err;
@@ -4761,7 +4761,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
               "--import",
               fixturePath,
               CLI_ENTRY,
-              "proxy",
+              "v1-proxy",
               "--provider",
               baseUrl,
               "--port",
@@ -4831,7 +4831,7 @@ StellarMppClient.prototype.getOpmlModel = async function () {
         // Invalid --resume-open-tx flag rejected cleanly
         const badResume = spawnSync(
           process.execPath,
-          [CLI_ENTRY, "proxy", "--resume-open-tx", "not-a-hash", "--no-color"],
+          [CLI_ENTRY, "v1-proxy", "--resume-open-tx", "not-a-hash", "--no-color"],
           { cwd: CLI_DIR, encoding: "utf8" },
         );
         assert.equal(badResume.status, 1);
@@ -5502,7 +5502,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         "--import",
         fixtureModulePath,
         CLI_ENTRY,
-        "proxy",
+        "v1-proxy",
         "--provider",
         baseUrl,
         "--port",
@@ -6518,7 +6518,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         "--import",
         fixtureModulePath,
         CLI_ENTRY,
-        "proxy",
+        "v1-proxy",
         "--provider",
         provider,
         "--port",
@@ -7394,7 +7394,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         "--import",
         fixtureModulePath,
         CLI_ENTRY,
-        "proxy",
+        "v1-proxy",
         "--provider",
         provider,
         "--port",
@@ -8054,7 +8054,7 @@ if (TestStellarMppClient !== StellarMppClient) {
         "--import",
         fixtureModulePath,
         CLI_ENTRY,
-        "proxy",
+        "v1-proxy",
         "--provider",
         provider,
         "--port",
@@ -14430,7 +14430,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
           );
           coordinator.state.down = true;
           await assert.rejects(session.withdraw(), (err: Error) => {
-            assert.match(err.message, /starcast vault exit/);
+            assert.match(err.message, /starcast v1-vault exit/);
             return isVaultError("vault_coordinator_unreachable")(err);
           });
           assert.deepEqual(chain.txs, ["open_vault"], "none of these started an exit");
@@ -14483,7 +14483,7 @@ async function testUnifiedVaultSuite(): Promise<void> {
           assert.deepEqual(chain.txs, ["open_vault"]);
           again.retire();
 
-          // `starcast vault withdraw` names no hosts, but still has the saved leases released.
+          // `starcast v1-vault withdraw` names no hosts, but still has the saved leases released.
           const hostless = await open({ providerUrls: [], vaultId: 1n });
           const { withdrawnStroops, availableStroops } = await hostless.withdraw();
           assert.deepEqual([withdrawnStroops, availableStroops], [19_800_000n, 200_000n]);
@@ -14517,8 +14517,8 @@ async function testUnifiedVaultSuite(): Promise<void> {
           assert.equal((await recovered.topUp(1)).recovered, false);
         }),
     ],
-    ["starcast proxy --vault serves both hosts and guards top-ups and withdrawals", testVaultProxy],
-    ["starcast vault open, status, topup, withdraw and exit work end to end", testVaultCli],
+    ["starcast v1-proxy --vault serves both hosts and guards top-ups and withdrawals", testVaultProxy],
+    ["starcast v1-vault open, status, topup, withdraw and exit work end to end", testVaultCli],
   ];
   for (const [label, run] of cases) {
     await run();
@@ -14647,10 +14647,10 @@ async function testVaultCli(): Promise<void> {
     const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
     Object.assign(process.env, env);
     chain.usdc.set(client.publicKey(), 100n * UNITS_PER_USDC);
-    const vault = (...args: string[]) => runCli(["vault", ...args, "--rpc-url", VAULT_RPC_URL]);
+    const vault = (...args: string[]) => runCli(["v1-vault", ...args, "--rpc-url", VAULT_RPC_URL]);
     const ok = async (...args: string[]) => {
       const result = await vault(...args);
-      assert.equal(result.code, 0, `starcast vault ${args.join(" ")}: ${result.stderr}`);
+      assert.equal(result.code, 0, `starcast v1-vault ${args.join(" ")}: ${result.stderr}`);
       return result;
     };
     try {
@@ -14674,7 +14674,7 @@ async function testVaultCli(): Promise<void> {
       coordinator.state.down = true;
       const unreachable = await vault("withdraw", "--vault-id", "1");
       assert.equal(unreachable.code, 1);
-      assert.match(unreachable.stderr, /starcast vault exit --vault-id 1/);
+      assert.match(unreachable.stderr, /starcast v1-vault exit --vault-id 1/);
       assert.match((await ok("exit", "--vault-id", "1")).stderr, /--finalize/);
       assert.equal((await vault("exit", "--vault-id", "1", "--finalize")).code, 1);
       chain.ledger += 1_000;
@@ -14691,13 +14691,13 @@ async function testVaultCli(): Promise<void> {
         [["status"], /--vault-id/],
         [["topup", "--vault-id", "1"], /--amount/],
         [["open", "--vault-id", "1"], /takes no --vault-id/],
-        [["burn"], /Unknown vault command/],
+        [["burn"], /Unknown v1-vault command/],
       ] as [string[], RegExp][]) {
         const result = await vault(...args);
         assert.equal(result.code, 1);
         assert.match(result.stderr, message);
       }
-      const mixed = await runCli(["proxy", "--vault", "--simulate-fraud", "--resume-channel", "1"]);
+      const mixed = await runCli(["v1-proxy", "--vault", "--simulate-fraud", "--resume-channel", "1"]);
       assert.match(mixed.stderr, /--simulate-fraud, --resume-channel cannot be used with --vault/);
       const mistyped = await vault("status", "--vault-id", "1", "--vault-contract", "CNOTAVAULT");
       assert.match(mistyped.stderr, /Invalid mpp-vault contract ID/);
@@ -16402,7 +16402,7 @@ async function testVaultExitPaysOwedCharge(): Promise<void> {
     const owed = await oweACharge(tap, () => session.runTurn(vaultChat(22)));
     const vaultId = session.vaultId!;
     await session.close();
-    // As `starcast vault exit` does it: no providers are named.
+    // As `starcast v1-vault exit` does it: no providers are named.
     const leaving = await open({ providerUrls: [], vaultId });
     const { unlockLedger } = await leaving.requestExit();
     const [paid] = tap.finalVouchers();

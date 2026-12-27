@@ -1,4 +1,4 @@
-/** `starcast v2-proxy` and `starcast v2-vault`, on a ledger in memory. */
+/** `starcast proxy` and `starcast vault`, on a ledger in memory. */
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -244,7 +244,7 @@ test("--require-e2ee uses only sellers that take encrypted requests, and the ban
   market.directory.sellers.push(sealed);
 });
 
-test("v2-vault close pays an encrypted turn whose bill was lost, and shows the bill to nobody", async () => {
+test("vault close pays an encrypted turn whose bill was lost, and shows the bill to nobody", async () => {
   const buyer = { wallet: Keypair.random().secret() };
   await vault(["deposit", "2"], buyer);
   for (const mode of ["tunnel", "direct"] as const) {
@@ -355,11 +355,11 @@ test("mistakes are refused before anything is signed or sent", async () => {
   await assert.rejects(vault(["deposit", "0"]), /above 0/);
   await assert.rejects(vault(["deposit", "-1"]));
   await assert.rejects(vault(["close", "5"]), /takes no amount/);
-  await assert.rejects(vault(["burn"]), /Unknown v2-vault command/);
+  await assert.rejects(vault(["burn"]), /Unknown vault command/);
   await assert.rejects(vault(["approve-module", "5"]), /takes no amount/);
-  await assert.rejects(vault(["withdraw", "1"], { "no-approve-module": true }), /only with "v2-vault deposit"/);
-  await assert.rejects(vault(["deposit", "1"], { floor: "3" }), /only with "v2-vault bump-nonce"/);
-  await assert.rejects(vault(["status"], { directory: "http://127.0.0.1:1" }), /only with "v2-vault close"/);
+  await assert.rejects(vault(["withdraw", "1"], { "no-approve-module": true }), /only with "vault deposit"/);
+  await assert.rejects(vault(["deposit", "1"], { floor: "3" }), /only with "vault bump-nonce"/);
+  await assert.rejects(vault(["status"], { directory: "http://127.0.0.1:1" }), /only with "vault close"/);
   await assert.rejects(vault(["close"], { directory: "ftp://example.com" }), /--directory/);
   await assert.rejects(vault(["status"], { budget: "5" }), /no option --budget/);
   await assert.rejects(vault(["status"], { "channels-contract": "CABC" }), /Invalid starcast-channels/);
@@ -376,7 +376,7 @@ test("mistakes are refused before anything is signed or sent", async () => {
   await assert.rejects(start({ budget: "5" }), /no option --budget/);
 });
 
-test("the command line knows the v2 commands beside the old ones", async () => {
+test("the command line takes every option of proxy and vault", async () => {
   const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "index.js");
   const { STARCAST_WALLET_SECRET: _secret, ...env } = process.env;
   const run = (...args: string[]) =>
@@ -396,22 +396,22 @@ test("the command line knows the v2 commands beside the old ones", async () => {
     ...["--host", "127.0.0.1", "--port", "0", "--api-key", "k", "--cors-origin", "https://a.example.com"],
     ...["--allow-origin", "https://b.example.com"],
   ];
-  const [everything, badPort] = await Promise.all([run("v2-proxy", ...all), run("v2-proxy", "--port", "70000")]);
+  const [everything, badPort] = await Promise.all([run("proxy", ...all), run("proxy", "--port", "70000")]);
   assert.equal(everything.code, 1);
   assert.match(everything.text, /ledger|RPC|fetch|connect/i);
   assert.doesNotMatch(everything.text, /no option|must be|Pass --/);
   assert.match(badPort.text, /--port must be/);
   const [help, proxyHelp, noDirectory, noWallet, unknown, noApproval] = await Promise.all([
     run("--help"),
-    run("v2-proxy", "--help"),
-    run("v2-proxy"),
-    run("v2-vault", "status"),
-    run("v2-vault", "status", "--budget", "1"),
+    run("proxy", "--help"),
+    run("proxy"),
+    run("vault", "status"),
+    run("vault", "status", "--budget", "1"),
     // The flag takes no value, so the amount after it is still the amount.
-    run("v2-vault", "deposit", "--no-approve-module", "0"),
+    run("vault", "deposit", "--no-approve-module", "0"),
   ]);
   assert.match(noApproval.text, /above 0 USDC/);
-  for (const word of ["check-voucher", "v2-proxy", "v2-vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
+  for (const word of ["check-voucher", "proxy", "vault deposit", "approve-module", "revoke-module", "bump-nonce", "--secrets"]) assert.ok(help.text.includes(word), word);
   assert.equal(proxyHelp.code, 0);
   assert.match(proxyHelp.text, /--require-e2ee +Use only sellers that take end-to-end encrypted requests/);
   assert.deepEqual([noDirectory.code, /--directory/.test(noDirectory.text)], [1, true], noDirectory.text);
@@ -427,14 +427,14 @@ test("--require-e2ee is never taken without effect", async () => {
         resolve({ code: err ? Number(err.code) : 0, text: stdout + stderr }),
       );
     });
-  const others = ["init", "sell", "proxy", "info", "stream", "vault", "v2-vault", "channel", "refund", "check-voucher"];
-  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["proxy", "--require-e2ee=false"]];
+  const others = ["init", "sell", "v1-proxy", "info", "stream", "vault", "v2-vault", "v1-vault", "channel", "refund", "check-voucher"];
+  const misplaced = [...others.map((command) => [command, "--require-e2ee"]), ["v1-proxy", "--require-e2ee=false"]];
   // The dashes forgotten, or a value after a blank. Both would start in another mode than was asked for.
-  const stray = [["v2-proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];
+  const stray = [["proxy", "require-e2ee"], ["v2-proxy", "--require-e2ee", "false"]];
   const refusals = await Promise.all([...misplaced, ...stray].map((args) => run(...args)));
   refusals.forEach(({ code, text }, i) => {
     const args = [...misplaced, ...stray][i];
-    const message = i < misplaced.length ? /has no option --require-e2ee\. Only v2-proxy/ : /Unexpected argument\. "starcast v2-proxy" takes only options/;
+    const message = i < misplaced.length ? /has no option --require-e2ee\. Only proxy/ : /Unexpected argument\. "starcast proxy" takes only options/;
     assert.equal(code, 1, args.join(" "));
     assert.match(text, message, args.join(" "));
   });

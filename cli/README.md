@@ -27,15 +27,31 @@ starcast init
 starcast sell
 ```
 
-- **Wallet:** `init` uses `--wallet`, `STARCAST_WALLET_SECRET`, `~/.starcast/client.key` or `~/.starcast/testnet-wallet.json`, in that order, and makes `client.key` (readable only by you) if there is none. `v2-vault` and `v2-proxy` use the same one. No secret key is ever printed.
+- **Wallet:** `init` uses `--wallet`, `STARCAST_WALLET_SECRET`, `~/.starcast/client.key` or `~/.starcast/testnet-wallet.json`, in that order, and makes `client.key` (readable only by you) if there is none. `vault` and `proxy` use the same one. No secret key is ever printed.
 - **Test USDC:** if the directory has no faucet, `init` shows your address and a link to Circle's. Get some there and run it again.
 - **Deposit:** `--deposit <usdc>` deposits exactly that much, each time it is passed. Without it, `init` deposits only if there is no deposit yet.
 - **Selling an API:** `starcast sell --backend openai-compat --base-url <url> --api-key-env <NAME> --model <id> --price-in <nusd> --price-out <nusd>`. Prices are in nanodollars per token, so 100 is $0.10 per million. The config holds the variable's name, not the key.
 - **The seller node** is a package of its own, `@starcast/node`. `starcast sell` runs the one it finds in this repository or on the `PATH`, and never downloads it. In a checkout, build it first with `npm install && npm run build` in `packages/starcast-protocol`, `packages/starcast-directory` and `packages/starcast-node`, in that order.
 - **Look first:** `starcast sell --dry-run` prints the config and does nothing else. `--write-only` writes the files and prepares the account, but does not start. `--non-interactive` asks nothing, in both commands.
-- **Mainnet:** `--chain stellar-mainnet` never sends or deposits anything. `starcast sell` keeps a key of its own for it in `~/.starcast/node/seller-mainnet.secret`, and starts a saved Mainnet config only with this option or after a yes. `v2-vault` and `v2-proxy` do not run there yet.
+- **Mainnet:** `--chain stellar-mainnet` never sends or deposits anything. `starcast sell` keeps a key of its own for it in `~/.starcast/node/seller-mainnet.secret`, and starts a saved Mainnet config only with this option or after a yes. `vault` and `proxy` do not run there yet.
 
-## Commands
+## `proxy` and `vault`
+
+`starcast proxy` takes OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) requests on `http://127.0.0.1:8377` and picks a seller from a directory for each one. All sellers are paid from one deposit, which `starcast vault` manages. `starcast init` sets up both and prints the full `proxy` command.
+
+```bash
+starcast vault deposit 5      # USDC; also lets the channels contract reserve parts of it for sellers
+starcast vault status         # the deposit and the open channels
+starcast proxy --directory https://directory.0ai.run --channels-contract C... --mode cheapest
+starcast vault close          # ask the sellers to settle now
+starcast vault withdraw       # take back what is not reserved
+```
+
+`starcast --help` lists all options. These two commands were called `v2-proxy` and `v2-vault` until they became the default, and the old names still work. The commands that were called `proxy` and `vault` before are now `v1-proxy` and `v1-vault`; if an old command line is used with the new names, the CLI says so and does nothing.
+
+## V1 commands
+
+These pay one provider per payment channel, or many from the first vault contract.
 
 ```bash
 # Check provider status and compare weights_root against opml-judge v2 on Stellar Testnet
@@ -70,17 +86,17 @@ node dist/index.js stream \
 node dist/index.js channel --id 10
 
 # Start a drop-in OpenAI-compatible local MPP proxy backed by 1 Stellar channel
-node dist/index.js proxy --budget 5 --port 8080
+node dist/index.js v1-proxy --budget 5 --port 8080
 
 # Same, but pay any number of Tier A and Tier B hosts from 1 vault balance
-node dist/index.js proxy --vault --budget 5 \
+node dist/index.js v1-proxy --vault --budget 5 \
   --provider https://tier-a.example,https://tier-b.example
 
 # Get the deposit of an expired channel back, or finish a close already under way
 node dist/index.js refund --id 10
 ```
 
-## OpenAI-compatible local proxy (`proxy`)
+## OpenAI-compatible local proxy (`v1-proxy`)
 
 Point stock OpenCode (`v2.6.4`), any OpenAI SDK, or `curl` at `http://127.0.0.1:8080/v1` (no API key required on loopback, or pass `OPENAI_API_KEY=starcast`). The proxy opens one Stellar MPP channel on the first completion (or at startup with `--eager-open`), streams text and OpenAI `tool_calls` across turns at zero gas per token, enforces the Secret and PII Guard before forwarding, and stops accepting turns on shutdown (`Ctrl+C`) or `POST /v1/mpp/close`. When `--provider-wallet` is supplied, shutdown submits `cooperative_close` on-chain; against an external provider, shutdown stops the local proxy and reports `pending_provider_close` with the channel ID and `expiry_ledger`. If the provider never settles, `starcast refund --id <n>` returns the full deposit after that ledger.
 
@@ -93,7 +109,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ### Stock OpenCode (`v2.6.4`) setup
 
-Drop this `opencode.json` into your project directory (or `~/.config/opencode/opencode.json`), start `starcast proxy --budget 5 --port 8080` in one pane, and run `opencode` in another (legacy v1 `provider` / `npm: "@ai-sdk/openai-compatible"` / `options` configs also work):
+Drop this `opencode.json` into your project directory (or `~/.config/opencode/opencode.json`), start `starcast v1-proxy --budget 5 --port 8080` in one pane, and run `opencode` in another (legacy v1 `provider` / `npm: "@ai-sdk/openai-compatible"` / `options` configs also work):
 
 ```json
 {
@@ -136,7 +152,7 @@ Every request can spend the channel deposit, and `POST /v1/mpp/topup` can spend 
 
 ### Tier B Amazon Bedrock multi-model relays (`UNVERIFIED_RELAY`)
 
-When pointed at `ml/bedrock_relay_server.py`, `starcast info`, `starcast stream --model <alias>`, and `starcast proxy --model <alias>` automatically discover the allowlisted Bedrock catalog (`GET /v1/models`), negotiate `voucher_version` (`2` 184B `BTSR_MPP_VOUCH_2` vs legacy `1` 120B `BTSR_MPP_VOUCH_1`), open `ChannelTier::UnverifiedRelay` channels via `open_relay_channel` (pass `--legacy-v1-contract` only for legacy v1 contracts), route per-request `model` fields over a single MPP channel, enforce per-model `max_output_tokens`, `price_per_token_stroops`, and `supports_tools`, support unilateral settlement via `--unilateral-relay` / `POST /v1/mpp/close {"unilateral_relay": true}` (`initiate_relay_close` -> `settle_channel`), surface `usage.prompt_tokens_details.cached_tokens`, skip `opml-judge` weight checks, and refuse `--simulate-fraud` and `POST /v1/mpp/dispute` cleanly.
+When pointed at `ml/bedrock_relay_server.py`, `starcast info`, `starcast stream --model <alias>`, and `starcast v1-proxy --model <alias>` automatically discover the allowlisted Bedrock catalog (`GET /v1/models`), negotiate `voucher_version` (`2` 184B `BTSR_MPP_VOUCH_2` vs legacy `1` 120B `BTSR_MPP_VOUCH_1`), open `ChannelTier::UnverifiedRelay` channels via `open_relay_channel` (pass `--legacy-v1-contract` only for legacy v1 contracts), route per-request `model` fields over a single MPP channel, enforce per-model `max_output_tokens`, `price_per_token_stroops`, and `supports_tools`, support unilateral settlement via `--unilateral-relay` / `POST /v1/mpp/close {"unilateral_relay": true}` (`initiate_relay_close` -> `settle_channel`), surface `usage.prompt_tokens_details.cached_tokens`, skip `opml-judge` weight checks, and refuse `--simulate-fraud` and `POST /v1/mpp/dispute` cleanly.
 
 ### Wallets and secrets
 
@@ -170,7 +186,7 @@ Management endpoints on the same local port:
 - `POST /v1/mpp/reconcile` retries settling an interrupted reply and reports both token counts. `{"accept_tokens": N}` sets the channel's total to the amount you agree to pay, which cannot be less than what was already signed for. If the gateway counts a different total, the channel takes no more chats and can only be closed; `close_only_reason` in the status says why.
 - `POST /v1/mpp/close` waits for any active turn to finish, blocks new turns, and runs `cooperative_close` when `--provider-wallet` is configured (or unilateral `initiate_relay_close` + `settle_channel` on Tier B when `{"unilateral_relay": true}` is passed), or reports `pending_provider_close` with `expiry_ledger` recovery details otherwise. With `--provider-wallet`, it refuses to pay for a turn flagged as tampered unless you send `{"accept_tampered": true}`; `Ctrl+C` never pays for one.
 
-## One vault for many hosts (`vault`, `proxy --vault`)
+## One vault for many hosts (`v1-vault`, `v1-proxy --vault`)
 
 A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds one balance that pays any number of Tier A and Tier B hosts. A Lease Coordinator sets part of it aside for each host in a signed lease (0.5 USDC by default), and the CLI pays the host with vouchers against that lease. Moving to another host, or renewing a lease, sends no transaction.
 
@@ -179,21 +195,21 @@ A payment channel is tied to one provider. A vault (`contracts/mpp-vault`) holds
 export VAULT_CONTRACT_ID=C...                                # or --vault-contract
 export VAULT_COORDINATOR_URL=https://coordinator.example     # or --coordinator
 
-starcast vault open --budget 5                  # 5 USDC; prints the vault ID
-starcast vault status --vault-id 1
-starcast vault topup --vault-id 1 --amount 2    # USDC
-starcast vault withdraw --vault-id 1 --amount 1 # without --amount: everything that is free
-starcast vault exit --vault-id 1                # needs no Coordinator; cannot be undone
-starcast vault exit --vault-id 1 --finalize     # about 35 minutes later: collect the balance
+starcast v1-vault open --budget 5                  # 5 USDC; prints the vault ID
+starcast v1-vault status --vault-id 1
+starcast v1-vault topup --vault-id 1 --amount 2    # USDC
+starcast v1-vault withdraw --vault-id 1 --amount 1 # without --amount: everything that is free
+starcast v1-vault exit --vault-id 1                # needs no Coordinator; cannot be undone
+starcast v1-vault exit --vault-id 1 --finalize     # about 35 minutes later: collect the balance
 ```
 
-`starcast proxy --vault` reuses the wallet's open vault, or opens one with `--budget` on the first message. `--vault-id <id>` picks a vault. `--provider` takes a comma-separated list, and each request goes to the first host that has the requested `model`. The checks on clients, prompts, tokens, prices, and receipts are the same as in channel mode. Options that only apply to a channel, such as `--simulate-fraud`, are refused.
+`starcast v1-proxy --vault` reuses the wallet's open vault, or opens one with `--budget` on the first message. `--vault-id <id>` picks a vault. `--provider` takes a comma-separated list, and each request goes to the first host that has the requested `model`. The checks on clients, prompts, tokens, prices, and receipts are the same as in channel mode. Options that only apply to a channel, such as `--simulate-fraud`, are refused.
 
 - **What it trusts:** The vault contract ID comes from the built-in default or from you, never from a host. The CLI reads the Coordinator's key from that contract and checks every lease and withdrawal ticket against it. A host with another vault contract, judge, network, or Tier A weights is refused at startup.
 - **Renewal:** A lease is renewed when a fifth of it is left, when the host suggests it, when it is about to expire, or when it cannot cover a full-length reply. If that fails, the old lease is used up first.
 - **Hosts that misbehave:** A host whose totals or receipt do not add up gets no signature for that message and is not paid again until you restart. A host that keeps refusing leases can tie up at most three mostly unused ones.
 - **Withdrawing:** A full withdrawal first asks each host to give up its lease. What a host has earned stays locked until its claim deadline, and so does the whole lease of a host that is offline. The CLI lists both with the ledger at which they unlock.
-- **Without the Coordinator:** A running lease keeps working. `vault withdraw` fails and tells you how to exit. Exiting is final, so it only starts by itself if you pass `--exit-if-unreachable`, and then only when the Coordinator gives no answer twice. A refusal or a missing `--coordinator` never starts it.
+- **Without the Coordinator:** A running lease keeps working. `v1-vault withdraw` fails and tells you how to exit. Exiting is final, so it only starts by itself if you pass `--exit-if-unreachable`, and then only when the Coordinator gives no answer twice. A refusal or a missing `--coordinator` never starts it.
 - **Restarts:** Leases and the latest vouchers are saved in `~/.starcast/vault-state/` (readable only by you) before each voucher is sent. One process at a time can use a wallet's vault.
 
 | Proxy route | What it does |

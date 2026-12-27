@@ -114,7 +114,7 @@ node dist/index.js stream \
   --prompt "Audit a Soroban withdraw function that omits require_auth()."
 
 # Start a drop-in OpenAI-compatible local proxy backed by 1 Stellar MPP channel
-node dist/index.js proxy --budget 5 --port 8080
+node dist/index.js v1-proxy --budget 5 --port 8080
 
 # Point OpenCode, the Python openai SDK, or curl at http://127.0.0.1:8080/v1
 # (OpenCode opencode.json setup, access rules, wallets, and refunds: cli/README.md)
@@ -126,7 +126,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ### Use with stock OpenCode (`v2.6.4`)
 
-Run `starcast proxy --budget 5 --port 8080` in one pane, add `opencode.json` in your project root, and run unmodified `opencode` in a second pane:
+Run `starcast v1-proxy --budget 5 --port 8080` in one pane, add `opencode.json` in your project root, and run unmodified `opencode` in a second pane:
 
 ```json
 {
@@ -170,7 +170,7 @@ cd ml && MPP_MOCK_MODE=1 uv run python bedrock_relay_server.py --host 127.0.0.1 
 cd cli
 node dist/index.js info --provider http://127.0.0.1:8090
 node dist/index.js stream --provider http://127.0.0.1:8090 --model glm-5 --no-onchain --prompt "Hello"
-node dist/index.js proxy --provider http://127.0.0.1:8090 --model glm-5 --budget 5 --port 8080
+node dist/index.js v1-proxy --provider http://127.0.0.1:8090 --model glm-5 --budget 5 --port 8080
 ```
 
 #### Tier A multi-model slots & Colab L4 GPU gateway supervisor (`scripts/colab_qwen3_gateway.py`)

@@ -949,13 +949,13 @@ export class BuyerChannels {
   ): InsufficientFundsError {
     const held =
       heldStroops > 0n
-        ? ` Earlier channels to this seller still hold ${formatUsdc(heldStroops)} of that; "starcast v2-vault close" settles them.`
+        ? ` Earlier channels to this seller still hold ${formatUsdc(heldStroops)} of that; "starcast vault close" settles them.`
         : "";
     return new InsufficientFundsError(
       needed,
       fundedStroops >= needed
         ? `${what}, above the ${formatUsdc(this.#maxReserveStroops)} allowed for one seller.${held} Ask for fewer output tokens or raise --max-reserve-usdc.`
-        : `${what}, but the deposit covers only ${formatUsdc(fundedStroops)}. Add to it with "starcast v2-vault deposit".`,
+        : `${what}, but the deposit covers only ${formatUsdc(fundedStroops)}. Add to it with "starcast vault deposit".`,
     );
   }
 
@@ -1231,7 +1231,7 @@ export class BuyerChannels {
     if (!account) {
       throw new SettlementError(
         "buyer_not_found",
-        `${this.#settlement.address} has no deposit yet. Make one with "starcast v2-vault deposit <usdc>".`,
+        `${this.#settlement.address} has no deposit yet. Make one with "starcast vault deposit <usdc>".`,
       );
     }
     return account;

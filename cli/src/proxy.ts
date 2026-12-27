@@ -1,5 +1,5 @@
 /**
- * Drop-in OpenAI-compatible local HTTP/SSE proxy (`starcast proxy`). It pays from a single Stellar
+ * Drop-in OpenAI-compatible local HTTP/SSE proxy (`starcast v1-proxy`). It pays from a single Stellar
  * Protocol 30 MPP payment channel, or with `--vault` from one vault across many hosts.
  *
  * Exposes:
@@ -1337,7 +1337,7 @@ function vaultBackend(
       await session.close();
       if (session.vaultId !== null) {
         log(
-          `[proxy] Shutdown complete. Vault #${session.vaultId} stays open for next time. To take the money out, run \`starcast vault withdraw --vault-id ${session.vaultId}\`.`,
+          `[proxy] Shutdown complete. Vault #${session.vaultId} stays open for next time. To take the money out, run \`starcast v1-vault withdraw --vault-id ${session.vaultId}\`.`,
         );
       }
     },

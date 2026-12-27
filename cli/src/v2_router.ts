@@ -911,7 +911,7 @@ export class V2Router {
             break;
           case "top_up_rejected":
             if (details.reason === "insufficient_available") {
-              throw new InsufficientFundsError(ceiling, "The deposit does not cover the top-up. Add to it with \"starcast v2-vault deposit\".");
+              throw new InsufficientFundsError(ceiling, "The deposit does not cover the top-up. Add to it with \"starcast vault deposit\".");
             }
             if (!["channel_expired", "channel_not_active", "channel_not_found"].includes(String(details.reason))) throw err;
             replace(channel, err);
@@ -923,12 +923,12 @@ export class V2Router {
           case "reserve_rejected":
             channel.retire("retired");
             if (details.reason === "insufficient_available") {
-              throw new InsufficientFundsError(ceiling, "The deposit does not cover the reserve. Add to it with \"starcast v2-vault deposit\".");
+              throw new InsufficientFundsError(ceiling, "The deposit does not cover the reserve. Add to it with \"starcast vault deposit\".");
             }
             if (details.reason === "module_not_approved" && !(await this.#isApproved())) {
               throw new SettlementError(
                 "module_not_approved",
-                'This wallet has not allowed the channels contract to reserve its deposit. Run "starcast v2-vault approve-module".',
+                'This wallet has not allowed the channels contract to reserve its deposit. Run "starcast vault approve-module".',
               );
             }
             if (details.reason === "below_minimum") {

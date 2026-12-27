@@ -11,16 +11,16 @@ and a freshly deployed Stellar Testnet 3-contract stack (`scripts/deploy_testnet
                Tier B `open_relay_channel` + `cooperative_close`;
                Tier B settlement for a host without a USDC trustline: the buyer is refunded at once and
                the host's share waits for `claim_unpaid_payout`
-    vault    : CLI `vault open/status/topup`; CLI `proxy --vault` 0-tx multi-chat + real `hermes` tool calling +
+    vault    : CLI `v1-vault open/status/topup`; CLI `v1-proxy --vault` 0-tx multi-chat + real `hermes` tool calling +
                0-tx Tier A <-> Tier B cross-tier switch; exact 80% `lease_renew_suggested` boundary +
                `verify_lease_voucher_readonly` + `cooperative_lease_settle`;
                Tier A Vault 5-round Poseidon2 fraud proof -> immediate `VoidedFraudRefund`;
-               CLI `vault withdraw` (live `/api/mpp/lease/release` + Testnet `withdraw_instant`)
+               CLI `v1-vault withdraw` (live `/api/mpp/lease/release` + Testnet `withdraw_instant`)
     web      : Real Chromium Playwright browser -> untrusted link-override guard -> "Fund 5 USDC & send"
                (Friendbot + Testnet `open_vault` + live GPU reply) -> Vault Pill + Drawer -> 1-click Withdraw
     admin    : Isolated `starcast-admin` live Soroban RPC vault decoding (`source: "live_rpc"`),
                live HTTPS GPU gateway probe, and WASM 0-float audit (skipped if `--admin-repo` absent)
-    rotation : Testnet `rotate_lease_signer` + CLI trustless `vault exit` (`request_exit`)
+    rotation : Testnet `rotate_lease_signer` + CLI trustless `v1-vault exit` (`request_exit`)
 
 All deposits, stakes, bonds and payouts are in USDC (`deployment.json` `token_contract_id`, kept as
 `sac_id` too); `deploy_testnet_stack.py` gives every account a trustline and its USDC. XLM pays fees.
@@ -1132,13 +1132,13 @@ class LiveE2ERunner:
         cli_home = workdir / "cli-home"
         cli_home.mkdir(parents=True, exist_ok=True)
 
-        # 1. CLI vault open, status, topup
-        self.run_cli(["vault", "open", "--budget", "5", "--challenge-window", "60"], cli_home=cli_home)
+        # 1. CLI v1-vault open, status, topup
+        self.run_cli(["v1-vault", "open", "--budget", "5", "--challenge-window", "60"], cli_home=cli_home)
         vault_id = int(self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault_count"], readonly=True))
         self.vault1_id = vault_id
-        status_out = self.run_cli(["vault", "status", "--vault-id", str(vault_id)], cli_home=cli_home)
+        status_out = self.run_cli(["v1-vault", "status", "--vault-id", str(vault_id)], cli_home=cli_home)
         assert f"Vault #{vault_id}" in status_out
-        self.run_cli(["vault", "topup", "--vault-id", str(vault_id), "--amount", "2"], cli_home=cli_home)
+        self.run_cli(["v1-vault", "topup", "--vault-id", str(vault_id), "--amount", "2"], cli_home=cli_home)
         v_acct = self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault", "--vault_id", str(vault_id)], readonly=True)
         assert int(v_acct["available_balance"]) == 70_000_000
         self.record("vault_cli_open_status_topup", {
@@ -1146,7 +1146,7 @@ class LiveE2ERunner:
             "available_balance_stroops": int(v_acct["available_balance"]),
         })
 
-        # 2. CLI proxy --vault (0-tx multi-chat + real tool calling + 0-tx Tier A <-> Tier B switch)
+        # 2. CLI v1-proxy --vault (0-tx multi-chat + real tool calling + 0-tx Tier A <-> Tier B switch)
         proxy_port = pick_free_port()
         proxy_env = os.environ.copy()
         proxy_env.update({
@@ -1162,7 +1162,7 @@ class LiveE2ERunner:
         proxy_proc = daemons.spawn(
             "cli_vault_proxy",
             [
-                "node", str(self.cli_bin), "proxy",
+                "node", str(self.cli_bin), "v1-proxy",
                 "--vault", "--vault-id", str(vault_id),
                 "--coordinator", self.coord_url,
                 "--provider", f"{self.tier_a_url},{self.tier_b_url}",
@@ -1340,9 +1340,9 @@ class LiveE2ERunner:
             "restored_available_balance": avail_after,
         })
 
-        # 5. Live /api/mpp/lease/release + CLI `vault withdraw` -> Testnet withdraw_instant
+        # 5. Live /api/mpp/lease/release + CLI `v1-vault withdraw` -> Testnet withdraw_instant
         bal_before = self.usdc_balance(self.buyer_addr)
-        self.run_cli(["vault", "withdraw", "--vault-id", str(vault_id)], cli_home=cli_home)
+        self.run_cli(["v1-vault", "withdraw", "--vault-id", str(vault_id)], cli_home=cli_home)
         v_wd = self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault", "--vault_id", str(vault_id)], readonly=True)
         assert int(v_wd["withdraw_nonce"]) >= 1 and int(v_wd["total_withdrawn"]) > 0
         self.record("vault_cli_withdraw_live_release_and_instant_withdraw", {
@@ -1508,7 +1508,7 @@ process.stdout.write(JSON.stringify({ pillText, wdResult, pageErrors: pageErrors
         print("\n================ PHASE: KEY ROTATION & EXIT HATCH ================", flush=True)
         cli_home = workdir / "cli-home-rot"
         cli_home.mkdir(parents=True, exist_ok=True)
-        self.run_cli(["vault", "open", "--budget", "1", "--challenge-window", "60"], cli_home=cli_home)
+        self.run_cli(["v1-vault", "open", "--budget", "1", "--challenge-window", "60"], cli_home=cli_home)
         exit_vault_id = int(self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault_count"], readonly=True))
 
         rot = self.stellar_invoke(
@@ -1523,7 +1523,7 @@ process.stdout.write(JSON.stringify({ pillText, wdResult, pageErrors: pageErrors
         assert rot["lease_signer_pk"] == self.dep["router_next_pk_hex"]
         assert rot["prev_lease_signer_pk"] == self.dep["router_pk_hex"]
 
-        self.run_cli(["vault", "exit", "--vault-id", str(exit_vault_id)], cli_home=cli_home)
+        self.run_cli(["v1-vault", "exit", "--vault-id", str(exit_vault_id)], cli_home=cli_home)
         v_exit = self.stellar_invoke(self.dep["mpp_vault_id"], ["get_vault", "--vault_id", str(exit_vault_id)], readonly=True)
         assert v_exit["status"] in (1, "Exiting") and int(v_exit["exit_unlock_ledger"]) > 0
         self.record("vault_rotate_lease_signer_and_trustless_exit", {

@@ -56,7 +56,7 @@ interface Wallet {
   source: string;
   /** It came with `--wallet`, so the next command does not know it. */
   isPassed: boolean;
-  /** `v2-vault deposit` swaps test XLM for the USDC that this wallet is short of. */
+  /** `vault deposit` swaps test XLM for the USDC that this wallet is short of. */
   canSwap: boolean;
 }
 
@@ -183,7 +183,7 @@ async function setUpPayment({ flags, wallet, directoryUrl, isDirectoryReady, opt
 
   const vault = async (...args: string[]) => {
     const vaultFlags: Flags = new Map([...flags].filter(([name]) => NETWORK_FLAGS.includes(name)));
-    if ((await cmdV2Vault(vaultFlags, args, log)) !== 0) throw new Error(`"v2-vault ${args[0]}" did not finish`);
+    if ((await cmdV2Vault(vaultFlags, args, log)) !== 0) throw new Error(`"vault ${args[0]}" did not finish`);
   };
   const wanted = text(flags, "deposit");
   const account = wanted === undefined ? await settlement.getBuyerAccount() : null;
@@ -236,7 +236,7 @@ function logCommands(program: string, flags: Flags, wallet: Wallet, directoryUrl
   }
   log("Start the encrypted proxy and leave it running:");
   log(
-    `  ${program} v2-proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
+    `  ${program} proxy --directory ${shellQuote(directoryUrl)} --require-e2ee --port ${PROXY_PORT} ${options.join(" ")}`,
   );
   log("Then, in another terminal:");
   log("  Claude Code");
@@ -278,7 +278,7 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
   const isDirectoryReady = await checkDirectory(directoryUrl, chain, log);
   if (!isTestnet) {
     log("Account:  on Mainnet, you send it XLM for fees and add the USDC trustline yourself. Nothing was sent.");
-    log("Next:     v2-vault and v2-proxy work only on Testnet for now, so there is nothing to start yet.");
+    log("Next:     vault and proxy work only on Testnet for now, so there is nothing to start yet.");
     return 0;
   }
 
@@ -293,7 +293,7 @@ export async function cmdInit(given: Flags, positionals: string[], log: Log, opt
       // The commands below are still what was asked for.
       log("          Run this command again later. What is done already is not done twice.");
     } else {
-      log(`          "${program} v2-vault status" shows whether the deposit was made. Look before you repeat it.`);
+      log(`          "${program} vault status" shows whether the deposit was made. Look before you repeat it.`);
       exitCode = 1;
     }
   }

@@ -387,7 +387,7 @@ test("a missing approval is the buyer's to fix, but a seller's word for it is ch
   const router = market.router({ mode: "cheapest" });
   await market.buyer.revokeModuleApproval();
   await assert.rejects(router.infer(REQUEST), (err) => {
-    assert.match(String(err), /starcast v2-vault approve-module/);
+    assert.match(String(err), /starcast vault approve-module/);
     return failsWith("module_not_approved", 402)(err);
   });
   assert.equal(market.sellers[1].calls.length, 0, "every seller would say the same");

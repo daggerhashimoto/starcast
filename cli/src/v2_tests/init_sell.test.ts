@@ -145,7 +145,7 @@ async function init(more: Record<string, string | boolean> = {}, ask?: Ask) {
 
 /** The options in the proxy command that `init` prints. */
 function printedProxyArgs(out: string): string[] {
-  const line = /^ {2}(?:starcast|node \S+) (v2-proxy .+)$/m.exec(out)?.[1];
+  const line = /^ {2}(?:starcast|node \S+) (proxy .+)$/m.exec(out)?.[1];
   assert.ok(line, out);
   return line.split(" ");
 }
@@ -216,7 +216,7 @@ test("init makes a wallet, funds it, deposits, and prints a proxy command that s
 
   // The printed options, as they are, start a proxy that pays from this deposit.
   const args = printedProxyArgs(first.out);
-  assert.deepEqual(args.slice(0, 6), ["v2-proxy", "--directory", market.directory.url, "--require-e2ee", "--port", "8787"]);
+  assert.deepEqual(args.slice(0, 6), ["proxy", "--directory", market.directory.url, "--require-e2ee", "--port", "8787"]);
   const flags: Flags = new Map<string, string | boolean>([
     ["directory", args[2]],
     ["require-e2ee", true],
@@ -233,7 +233,7 @@ test("init makes a wallet, funds it, deposits, and prints a proxy command that s
   await proxy.shutdown();
 });
 
-test("init goes on with the wallet of earlier commands, which v2-vault uses as well", async (t) => {
+test("init goes on with the wallet of earlier commands, which vault uses as well", async (t) => {
   const dir = newStateDir(t);
   const ledger = await startLedger(t);
   const saved = Keypair.random();
@@ -249,7 +249,7 @@ test("init goes on with the wallet of earlier commands, which v2-vault uses as w
   ledger.usdc.set(address, "0.0000000");
   assert.match((await init({ deposit: "1" })).out, /Added 1 USDC/);
 
-  // The other way round: the wallet that init makes is the one that v2-vault finds.
+  // The other way round: the wallet that init makes is the one that vault finds.
   newStateDir(t);
   const { secret } = loadOrCreateKeyFile(clientKeyPath());
   const lines: string[] = [];
@@ -268,7 +268,7 @@ test("init without USDC, without a faucet, or without a directory still ends wit
   assert.ok(printedProxyArgs(none.out));
   const asked = await init({ deposit: "5" });
   assert.equal(asked.code, 1, "there is nothing to deposit yet");
-  assert.match(asked.out, /https:\/\/faucet\.circle\.com[^]*starcast v2-proxy/);
+  assert.match(asked.out, /https:\/\/faucet\.circle\.com[^]*starcast proxy/);
   assert.doesNotMatch(asked.out, /Look before you repeat it/);
   assert.equal(market.ledger.getBuyer(none.address), null);
 
@@ -292,10 +292,10 @@ test("init without USDC, without a faucet, or without a directory still ends wit
   process.env.STARCAST_HORIZON_URL = "http://127.0.0.1:1";
   const offline = await init();
   assert.equal(offline.code, 0);
-  assert.match(offline.out, /Payment: +not set up yet[^]*starcast v2-proxy/);
+  assert.match(offline.out, /Payment: +not set up yet[^]*starcast proxy/);
   const failed = await init({ deposit: "1" });
   assert.equal(failed.code, 1, "a deposit that was asked for and not made is an error");
-  assert.match(failed.out, /Look before you repeat it[^]*starcast v2-proxy/);
+  assert.match(failed.out, /Look before you repeat it[^]*starcast proxy/);
 });
 
 test("init asks a person how much to deposit, and takes none for an answer", async (t) => {
@@ -338,7 +338,7 @@ test("init on Mainnet sends nothing and prints no command that would run on Test
   const { code, out, address } = await init({ chain: "stellar-mainnet" });
   assert.equal(code, 0, out);
   assert.deepEqual([ledger.funded, ledger.transactions, market.ledger.getBuyer(address)], [[], [], null]);
-  assert.doesNotMatch(out, /starcast v2-proxy --/);
+  assert.doesNotMatch(out, /starcast proxy --/);
   // A key of its own, so that the Testnet commands never pick it up.
   assert.deepEqual(fs.readdirSync(dir), ["client-mainnet.key"]);
   await assert.rejects(init({ chain: "stellar-mainnet", deposit: "1" }), /--deposit works only on stellar-testnet/);
@@ -787,9 +787,9 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.ok(made.text.includes(address) && !made.text.includes(secret));
   const args = printedProxyArgs(made.text);
   assert.ok(args.includes(CHANNELS) && args.includes(DEPOSITS));
-  const start = /^ {2}(.+ v2-proxy .+)$/m.exec(made.text)![1];
-  assert.deepEqual(shellWords(start).slice(0, 3), ["node", ENTRY, "v2-proxy"], "there is no starcast on the PATH");
-  assert.doesNotMatch(made.text, /npx|starcast v2-proxy/);
+  const start = /^ {2}(.+ proxy .+)$/m.exec(made.text)![1];
+  assert.deepEqual(shellWords(start).slice(0, 3), ["node", ENTRY, "proxy"], "there is no starcast on the PATH");
+  assert.doesNotMatch(made.text, /npx|starcast proxy/);
 
   // As npm installs it.
   const bin = path.join(dir, "bin");
@@ -797,12 +797,12 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   fs.symlinkSync(ENTRY, path.join(bin, "starcast"));
   const installed = { ...env, PATH: `${bin}${path.delimiter}${env.PATH}` };
   const linked = await runProgram(installed, process.execPath, [path.join(bin, "starcast"), "init", "--non-interactive", "--directory", market.directory.url, ...rpc]);
-  assert.match(linked.text, /^ {2}starcast v2-proxy /m);
+  assert.match(linked.text, /^ {2}starcast proxy /m);
 
   const [proxy, status, sold, sellHelp, help, stray] = await Promise.all([
     // As a shell takes it, and nothing added.
     runProgram(env, "sh", ["-c", start]),
-    run(env, "v2-vault", "status", "--channels-contract", CHANNELS, ...rpc),
+    run(env, "vault", "status", "--channels-contract", CHANNELS, ...rpc),
     run(env, "sell", "--write-only", "--non-interactive", "--backend", "vllm", "--base-url", base),
     run(env, "sell", "--help"),
     run(env, "--help"),
@@ -812,13 +812,13 @@ test("the command line: init, the proxy command it prints, and sell", async (t) 
   assert.equal(proxy.code, 1);
   assert.match(proxy.text, /ledger|RPC|fetch|connect/i, "it got as far as the network");
   assert.doesNotMatch(proxy.text, /no option|must be|Pass --|no wallet/);
-  assert.ok(status.text.includes(address), "v2-vault uses the wallet that init made");
+  assert.ok(status.text.includes(address), "vault uses the wallet that init made");
   assert.equal(sold.code, 0, sold.text);
   assert.ok(sold.text.includes(`Start it with: node ${ENTRY} sell\n`), sold.text);
   const sellerSecret = readKeyFile(path.join(dir, "node", "seller.secret"))!;
   assert.ok(!sold.text.includes(sellerSecret));
   assert.match(sellHelp.text, /Usage: starcast sell/);
-  for (const word of ["starcast init", "starcast sell", "--non-interactive", "v2-proxy"]) assert.ok(help.text.includes(word), word);
+  for (const word of ["starcast init", "starcast sell", "--non-interactive", "proxy"]) assert.ok(help.text.includes(word), word);
   assert.match(stray.text, /Unexpected argument\. "starcast init" takes only options/);
 });
 
@@ -870,20 +870,24 @@ test("no command repeats a secret key that was pasted in the wrong place", async
     [["sell", ...api, "--price-in", key], /--price-in must be a whole number/],
     [["sell", "--backend", key], /--backend must be one of/],
     [["sell", "--config-out", keyFile], /is not a JSON file/],
-    [["v2-vault", "deposit", key], /Invalid USDC amount/],
-    [["v2-vault", "deposit", "5", key], /Unexpected argument/],
-    [["v2-vault", key], /Unknown v2-vault command/],
-    [["v2-vault", key, "5"], /takes no amount/],
-    [["v2-vault", "status", key], /takes no amount/],
-    [["v2-vault", "status", ...wallet, "--rpc-url", key], /Error: --rpc-url is not a valid URL/],
-    [["v2-vault", "status", ...wallet, "--token-contract", key], /Error: --token-contract must be a contract ID/],
-    [["v2-proxy", key], /Unexpected argument\. "starcast v2-proxy" takes only options/],
-    [["v2-proxy", "--port", key], /--port/],
-    [["v2-proxy", "--directory", "http://127.0.0.1:1", "--reserve-usdc", key], /Invalid USDC amount/],
+    [["vault", "deposit", key], /Invalid USDC amount/],
+    [["vault", "deposit", "5", key], /Unexpected argument/],
+    [["vault", key], /Unknown vault command/],
+    [["vault", key, "5"], /takes no amount/],
+    [["vault", "status", key], /takes no amount/],
+    [["vault", "status", ...wallet, "--rpc-url", key], /Error: --rpc-url is not a valid URL/],
+    [["vault", "status", ...wallet, "--token-contract", key], /Error: --token-contract must be a contract ID/],
+    [["proxy", key], /Unexpected argument\. "starcast proxy" takes only options/],
+    [["proxy", "--port", key], /--port/],
+    [["proxy", "--directory", "http://127.0.0.1:1", "--reserve-usdc", key], /Invalid USDC amount/],
     [[key], /Unknown command\. Run "starcast --help"/],
     [[key, "--require-e2ee"], /has no option --require-e2ee/],
-    [["vault", key], /Unknown vault command/],
-    [["proxy", "--max-price", key], /Invalid --max-price/],
+    [["v2-vault", key], /Unknown vault command/],
+    [["v2-proxy", key], /Unexpected argument\. "starcast proxy" takes only options/],
+    [["vault", "topup", key], /That is now part of "starcast v1-vault"/],
+    [["proxy", "--provider", key], /That is now part of "starcast v1-proxy"/],
+    [["v1-vault", key], /Unknown v1-vault command/],
+    [["v1-proxy", "--max-price", key], /Invalid --max-price/],
     [["info", "--provider", key], /Invalid provider URL/],
   ];
   // Without its last character it is no key that a filter could find, but still most of one. That is

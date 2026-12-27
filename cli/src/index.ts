@@ -246,18 +246,24 @@ ${c.bold("USAGE")}
 ${c.bold("COMMANDS")}
   init            Set up a buyer in one go: wallet, test money, deposit, and what to point your tools at
   sell            Sell the model that runs on this machine (Ollama, LM Studio, vLLM, SGLang) or an API
+  proxy           Run a local OpenAI- and Anthropic-compatible proxy that picks among many sellers
+  vault           Deposit, inspect, withdraw and settle the USDC that the proxy pays sellers from
+                  (v2-proxy and v2-vault are older names for these two)
+
+${c.bold("V1 COMMANDS")} (one provider per payment channel, or the first vault contract)
   info            Query provider /api/mpp/info & verify canonical weights_root against opml-judge v2
   stream          Pay-per-token SSE stream over a Stellar MPP channel (+ optional --simulate-fraud)
-  proxy           Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
+  v1-proxy        Run a local OpenAI-compatible HTTP/SSE proxy backed by 1 Stellar MPP channel
                   (or, with --vault, by 1 vault that pays many providers)
-  vault           Open, inspect, top up, withdraw from or exit a payment vault
-  v2-proxy        Run a local OpenAI- and Anthropic-compatible proxy that picks among many sellers
-  v2-vault        Deposit, inspect, withdraw and settle the USDC that v2-proxy pays sellers from
+  v1-vault        Open, inspect, top up, withdraw from or exit a v1 payment vault
   channel         Inspect a live MPP payment channel on Stellar Testnet
   refund          Get an expired channel's deposit back, or finish a close already under way
   check-voucher   Run self-test verifying v1 (120B), v2 (184B) & vault preimages & Ed25519 parity
 
-${c.bold("PROXY OPTIONS")}
+${c.bold("BUYING AND SELLING")} (one deposit for all sellers in a directory, one payment channel for each)
+${V2_HELP}
+
+${c.bold("V1-PROXY OPTIONS")}
   --host <addr>             Bind address for local proxy (default: 127.0.0.1)
   --port <n>                Listen port for local proxy (default: 8080)
   --model <id>              Default model alias for multi-model relays (sets opening channel price)
@@ -275,13 +281,13 @@ ${c.bold("PROXY OPTIONS")}
   --max-topup-usdc <usdc>         Max USDC per POST /v1/mpp/topup call (default: ${TESTNET_DEFAULTS.defaultMaxTopUpUsdc})
   --max-price <units>             Refuse providers charging more per token, in units of 0.0000001 USDC
 
-${c.bold("VAULT")} (one balance for many providers; switching between them needs no transaction)
-  starcast vault open --budget <usdc> [--challenge-window <ledgers>]
-  starcast vault status --vault-id <id> [--coordinator <url>]
-  starcast vault topup --vault-id <id> --amount <usdc>
-  starcast vault withdraw --vault-id <id> [--amount <usdc>] [--coordinator <url>] [--exit-if-unreachable]
-  starcast vault exit --vault-id <id> [--finalize]
-  starcast proxy --vault --coordinator <url> --provider <url>,<url>...
+${c.bold("V1-VAULT")} (one balance for many providers; switching between them needs no transaction)
+  starcast v1-vault open --budget <usdc> [--challenge-window <ledgers>]
+  starcast v1-vault status --vault-id <id> [--coordinator <url>]
+  starcast v1-vault topup --vault-id <id> --amount <usdc>
+  starcast v1-vault withdraw --vault-id <id> [--amount <usdc>] [--coordinator <url>] [--exit-if-unreachable]
+  starcast v1-vault exit --vault-id <id> [--finalize]
+  starcast v1-proxy --vault --coordinator <url> --provider <url>,<url>...
 
   --vault                   Pay from a vault; reuses the wallet's open vault, or opens one with --budget
   --vault-id <id>           Use this vault (implies --vault)
@@ -295,10 +301,7 @@ ${c.bold("VAULT")} (one balance for many providers; switching between them needs
   --allow-unauthenticated-withdraw
                             Allow POST /v1/mpp/vault/withdraw without --api-key on loopback
 
-${c.bold("V2")} (one deposit for all sellers in a directory, one payment channel for each)
-${V2_HELP}
-
-${c.bold("STREAM OPTIONS")}
+${c.bold("STREAM AND V1-PROXY OPTIONS")}
   --provider <url>          Provider base URL (default: ${TESTNET_DEFAULTS.defaultProviderUrl})
   --model <id>              Target model alias or Bedrock model ID (for multi-model relays)
   --prompt <text>           Prompt text to stream (required; use "-" to read from stdin)
@@ -333,6 +336,10 @@ ${c.bold("NETWORK OVERRIDES (DEFAULTS = STELLAR TESTNET PROTOCOL 30 'BELL')")}
                             set STARCAST_ASSET_CODE and STARCAST_ASSET_ISSUER to match a different token
 
 ${c.bold("EXAMPLES")}
+  starcast init
+
+  starcast vault status
+
   starcast info --provider ${TESTNET_DEFAULTS.defaultProviderUrl}
 
   starcast stream \\
@@ -345,9 +352,9 @@ ${c.bold("EXAMPLES")}
     --budget 2 --max-tokens 96 --simulate-fraud \\
     --prompt "Audit a Soroban withdraw function missing require_auth()."
 
-  starcast proxy --budget 5 --port 8080
+  starcast v1-proxy --budget 5 --port 8080
 
-  starcast proxy --vault --budget 5 --coordinator https://coordinator.example \\
+  starcast v1-proxy --vault --budget 5 --coordinator https://coordinator.example \\
     --vault-contract C... --provider https://tier-a.example,https://tier-b.example
 
   starcast refund --id 42
@@ -874,7 +881,7 @@ async function cmdStream(flags: Map<string, string | boolean>): Promise<number> 
   // This one-shot command pays for streamed tokens only.
   if (ch.final_charge === "required") {
     throw new Error(
-      "Provider requires a final charge for input and thinking, which `starcast stream` does not pay. Nothing was deposited. Use `starcast proxy`.",
+      "Provider requires a final charge for input and thinking, which `starcast stream` does not pay. Nothing was deposited. Use `starcast v1-proxy`.",
     );
   }
 
@@ -1772,7 +1779,7 @@ async function cmdProxy(flags: Map<string, string | boolean>): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
-// Command: `vault`, and `proxy --vault`
+// Command: `v1-vault`, and `v1-proxy --vault`
 // ---------------------------------------------------------------------------
 
 function parseVaultId(flags: Map<string, string | boolean>): bigint | undefined {
@@ -1836,7 +1843,7 @@ function logLockedLeases(leases: VaultLockedLease[]): void {
 
 function logExitSteps(vaultId: bigint, unlockLedger: number): void {
   log(`The vault pays nobody from now on. Its balance unlocks at ledger ${unlockLedger}. After that, run:`);
-  log(`  starcast vault exit --vault-id ${vaultId} --finalize`);
+  log(`  starcast v1-vault exit --vault-id ${vaultId} --finalize`);
 }
 
 async function cmdVaultStatus(flags: Map<string, string | boolean>): Promise<number> {
@@ -1884,7 +1891,7 @@ async function cmdVault(
       return cmdVaultStatus(flags);
 
     case "open":
-      if (flags.has("vault-id")) throw new Error("vault open creates a new vault, so it takes no --vault-id.");
+      if (flags.has("vault-id")) throw new Error("v1-vault open creates a new vault, so it takes no --vault-id.");
       return withVaultSession({ ...vaultSessionOptions(flags), newVault: true }, async (session) => {
         const vaultId = await session.ensureOpen();
         log(c.green(`Vault #${vaultId} is open.`));
@@ -1946,7 +1953,7 @@ async function cmdVault(
 
     default:
       throw new Error(
-        `${action === undefined ? "Say what to do" : "Unknown vault command"}. Use open, status, topup, withdraw or exit.`,
+        `${action === undefined ? "Say what to do" : "Unknown v1-vault command"}. Use open, status, topup, withdraw or exit.`,
       );
   }
 }
@@ -2020,6 +2027,43 @@ async function cmdVaultProxy(flags: Map<string, string | boolean>): Promise<numb
   return 0;
 }
 
+/** What only the v1 commands know. They were called `proxy` and `vault` until v2 became the default. */
+const V1_ONLY_FLAGS = [
+  ...CHANNEL_ONLY_FLAGS,
+  "allow-client-privacy-override",
+  "allow-sensitive",
+  "allow-unauthenticated-topup",
+  "allow-unauthenticated-withdraw",
+  "budget",
+  "cadence",
+  "challenge-window",
+  "coordinator",
+  "eager-open",
+  "exit-if-unreachable",
+  "finalize",
+  "judge-contract",
+  "max-price",
+  "max-tokens",
+  "max-topup-usdc",
+  "provider",
+  "stream-timeout",
+  "strict-vouchers",
+  "vault",
+  "vault-contract",
+  "vault-id",
+];
+const V1_ONLY_VAULT_ACTIONS = ["open", "topup", "exit"];
+
+/** Says where a v1 command line has to go now, before v2 calls its options unknown. */
+function refuseV1Usage(command: "proxy" | "vault", { flags, positionals }: ParsedArgs): void {
+  const flag = V1_ONLY_FLAGS.find((name) => flags.has(name));
+  const action = command === "vault" && V1_ONLY_VAULT_ACTIONS.find((name) => name === positionals[0]);
+  if (!flag && !action) return;
+  throw new Error(
+    `"starcast ${command}" has no ${action ? `command "${action}"` : `option --${flag}`}. That is now part of "starcast v1-${command}".`,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Main Entrypoint
 // ---------------------------------------------------------------------------
@@ -2047,10 +2091,10 @@ async function main(): Promise<void> {
     throw new Error("--max-topup-xlm was renamed to --max-topup-usdc: amounts are now in USDC.");
   }
 
-  if (parsed.flags.has("require-e2ee") && parsed.command !== "v2-proxy") {
+  if (parsed.flags.has("require-e2ee") && !["proxy", "v2-proxy"].includes(parsed.command)) {
     // Ignored, it would look as if the request was encrypted.
     throw new Error(
-      "This command has no option --require-e2ee. Only v2-proxy can encrypt requests end to end.",
+      "This command has no option --require-e2ee. Only proxy can encrypt requests end to end.",
     );
   }
 
@@ -2068,17 +2112,19 @@ async function main(): Promise<void> {
     case "stream":
       exitCode = await cmdStream(parsed.flags);
       break;
-    case "proxy":
+    case "v1-proxy":
       exitCode = await cmdProxy(parsed.flags);
       break;
-    case "vault":
+    case "v1-vault":
       exitCode = await cmdVault(parsed.flags, parsed.positionals);
       break;
+    case "proxy":
     case "v2-proxy": {
+      refuseV1Usage("proxy", parsed);
       if (parsed.positionals.length > 0) {
         // Most likely an option without its dashes, which must not be taken for left out.
         throw new Error(
-          'Unexpected argument. "starcast v2-proxy" takes only options, which start with "--".',
+          'Unexpected argument. "starcast proxy" takes only options, which start with "--".',
         );
       }
       const proxy = await openV2Proxy(
@@ -2089,7 +2135,9 @@ async function main(): Promise<void> {
       await runUntilSignal(proxy.shutdown);
       break;
     }
+    case "vault":
     case "v2-vault":
+      refuseV1Usage("vault", parsed);
       exitCode = await cmdV2Vault(parsed.flags, parsed.positionals, log);
       break;
     case "channel":

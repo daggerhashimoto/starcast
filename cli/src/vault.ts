@@ -785,7 +785,7 @@ export class MppVaultSession {
         deleteVaultCheckpoint(this.ownerKey, checkpoint.vaultId);
       } else {
         this.log(
-          `[vault] Vault #${account.vaultId} is exiting. Collect its balance with \`starcast vault exit --vault-id ${account.vaultId} --finalize\` after ledger ${account.exitUnlockLedger}.`,
+          `[vault] Vault #${account.vaultId} is exiting. Collect its balance with \`starcast v1-vault exit --vault-id ${account.vaultId} --finalize\` after ledger ${account.exitUnlockLedger}.`,
         );
       }
     }
@@ -2122,7 +2122,7 @@ export class MppVaultSession {
         if (!opts.exitIfUnreachable) {
           throw new VaultError(
             COORDINATOR_UNREACHABLE,
-            `${errorMessage(err)} The vault can still be emptied without the Coordinator: run \`starcast vault exit --vault-id ${vaultId}\`, then the same with --finalize once the exit unlocks.`,
+            `${errorMessage(err)} The vault can still be emptied without the Coordinator: run \`starcast v1-vault exit --vault-id ${vaultId}\`, then the same with --finalize once the exit unlocks.`,
           );
         }
         if (await this.coordinatorIsBack()) throw err;
@@ -2254,7 +2254,7 @@ export class MppVaultSession {
           "vault_not_exiting",
           account.status === "Closed"
             ? `Vault #${account.vaultId} is already closed.`
-            : `Vault #${account.vaultId} has no exit in progress. Run \`starcast vault exit --vault-id ${account.vaultId}\` first.`,
+            : `Vault #${account.vaultId} has no exit in progress. Run \`starcast v1-vault exit --vault-id ${account.vaultId}\` first.`,
         );
       }
       const ledger = await this.stellar.getLatestLedgerSequence();
