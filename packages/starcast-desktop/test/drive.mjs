@@ -23,9 +23,10 @@ export class Driver {
    * Starts `Starcast.app` the way the Finder does. Started from a shell, the system would hold the shell
    * responsible for the app's WebKit helpers, and `measure.py` would not find them.
    */
-  static async launch(bundle) {
+  static async launch(bundle, environment = {}) {
     const path = `${mkdtempSync(`${tmpdir()}/starcast-`)}/drive`;
-    spawnSync("open", ["-n", "--env", `STARCAST_DRIVE=${path}`, bundle], { stdio: "inherit" });
+    const settings = Object.entries({ ...environment, STARCAST_DRIVE: path }).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
+    spawnSync("open", ["-n", ...settings, bundle], { stdio: "inherit" });
     for (let i = 0; i < 200; i++) {
       await sleep(50);
       const socket = createConnection(path);
@@ -40,7 +41,7 @@ export class Driver {
   }
 
   /** One order at a time, since the answers bear no name. */
-  #order(order) {
+  order(order) {
     const answer = this.#last.then(async () => {
       this.#socket.write(`${JSON.stringify(order)}\n`);
       const { value, done } = await this.#lines.next();
@@ -52,23 +53,23 @@ export class Driver {
   }
 
   do(action) {
-    return this.#order({ do: action });
+    return this.order({ do: action });
   }
 
   /** Writes a picture of the whole window, as a PNG. */
   shoot(path) {
-    return this.#order({ shoot: path });
+    return this.order({ shoot: path });
   }
 
   /** Runs a function in the page, also an async one. It can use nothing but its JSON arguments. */
   async run(fn, ...args) {
     const key = `r${Math.random().toString(36).slice(2)}`;
-    await this.#order({
+    await this.order({
       eval: `(async () => (${fn})(...${JSON.stringify(args)}))().then(
         (value) => { window.${key} = { value }; }, (error) => { window.${key} = { error: String(error?.stack ?? error) }; }); 1`,
     });
     for (;;) {
-      const result = await this.#order({ eval: `window.${key} ?? null` });
+      const result = await this.order({ eval: `window.${key} ?? null` });
       if (result?.failed) throw new Error(result.failed);
       if (result?.error) throw new Error(result.error);
       if (result) return result.value;
