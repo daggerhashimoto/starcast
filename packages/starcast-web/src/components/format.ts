@@ -26,6 +26,23 @@ export const estimate = (n: number) => n === 0 || n >= 1 ? dollars.format(n) : s
 export const pretty = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 export const plural = (n: number, word: string) => `${number(n)} ${word}${n === 1 ? "" : "s"}`;
 
+/** So many page numbers or ranges are named, and the rest is counted. */
+const PAGES_NAMED = 12;
+
+/** "pages 2, 4–9 had no selectable text", from numbers in order. */
+export function blankPagesNote(pages: readonly number[]): string {
+  const runs: [first: number, last: number][] = [];
+  for (const page of pages) {
+    const run = runs.at(-1);
+    if (run && page === run[1] + 1) run[1] = page;
+    else runs.push([page, page]);
+  }
+  const named = runs.slice(0, PAGES_NAMED);
+  const rest = runs.slice(PAGES_NAMED).reduce((sum, [first, last]) => sum + last - first + 1, 0);
+  const list = named.map(([first, last]) => (first === last ? `${first}` : last === first + 1 ? `${first}, ${last}` : `${first}–${last}`)).join(", ");
+  return `${pages.length === 1 ? "page" : "pages"} ${list}${rest ? ` and ${number(rest)} more` : ""} had no selectable text`;
+}
+
 export function hardware({ offering }: DirectoryOffering) {
   const hint = offering.hardware_hint;
   if (!hint) return "Hardware unspecified";

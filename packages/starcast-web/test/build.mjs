@@ -21,4 +21,13 @@ const protocol = `${out}/node_modules/@starcast/protocol`;
 mkdirSync(protocol, { recursive: true });
 writeFileSync(`${protocol}/package.json`, JSON.stringify({ name: "@starcast/protocol", type: "module", exports: "./index.js" }));
 writeFileSync(`${protocol}/index.js`, 'export * from "../../../starcast-protocol/src/index.js";\n');
+
+// Node needs the older build of PDF.js, and knows nothing of Vite's `?url`: here the worker's address is a name.
+const pdfjs = `${out}/node_modules/pdfjs-dist`;
+const legacy = "node_modules/pdfjs-dist/legacy/build";
+mkdirSync(`${pdfjs}/build`, { recursive: true });
+writeFileSync(`${pdfjs}/package.json`, JSON.stringify({ name: "pdfjs-dist", type: "module", main: "index.js" }));
+writeFileSync(`${pdfjs}/index.js`, `export * from "../../../${legacy}/pdf.mjs";\n`);
+writeFileSync(`${pdfjs}/build/pdf.worker.min.mjs`,
+  `export * from "../../../../${legacy}/pdf.worker.mjs";\nexport default "pdf.worker.min.mjs";\n`);
 writeFileSync(`${out}/package.json`, JSON.stringify({ type: "module" }));

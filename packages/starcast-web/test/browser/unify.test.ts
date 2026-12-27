@@ -6,7 +6,7 @@ import { describe, test } from "node:test";
 import type { Locator, Page } from "playwright";
 import { makePdf } from "../pdf.js";
 import { RELAY_MODEL } from "../relay.js";
-import { MODEL } from "../support.js";
+import { MODEL, offering } from "../support.js";
 import { config } from "../testnet.js";
 import { button, everythingStored, forgive, misfits, net, openPage, origin, receipts, say, send, startDemo } from "./harness.js";
 
@@ -230,6 +230,39 @@ describe("the free relay", () => {
   });
 });
 
+test("a seller without encryption gets nothing that was encrypted, and each place says so", async () => {
+  const seller = net.addSeller();
+  const plain = net.addSeller({ encrypts: false });
+  plain.offered = { ...offering, service_id: "Open/Plain-1", aliases: [] };
+  const page = await openPage();
+  await startDemo(page);
+  await say(page, "My private plan");
+  const HANDOFF = "This seller is not encrypted. Earlier encrypted messages stay out.";
+  await page.getByRole("switch", { name: "Require E2EE", checked: true }).click();
+  await page.getByTitle("Choose model").click();
+  await picker(page).getByText("Encrypted ones stay out of plaintext sellers.", { exact: false }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("dialog", { name: "Command palette" }).getByRole("combobox").fill("Plain-1");
+  await page.getByRole("dialog", { name: "Command palette" }).getByText(HANDOFF, { exact: true }).waitFor();
+  await page.keyboard.press("Enter");
+  await composer(page).getByText(HANDOFF, { exact: true }).waitFor();
+  for (const [width, height] of [[390, 844], [320, 568], [1440, 900]] as const) {
+    await page.setViewportSize({ width, height });
+    assert.deepEqual((await misfits(page)).filter(found => /neighbour|sideways|sticks/.test(found)), [], `${width} x ${height}`);
+  }
+  await say(page, "An open question");
+  await page.getByText("2 end-to-end encrypted messages of this chat stayed out. This seller is not encrypted.", { exact: true }).waitFor();
+  assert.match(JSON.stringify(plain.requests), /An open question/);
+  assert.doesNotMatch(JSON.stringify(plain.requests), /private plan/i);
+
+  // The first seller is encrypted to, so it gets all of it, and nobody else can read it.
+  await pick(page, new RegExp(`^${MODEL}`));
+  await composer(page).getByText(HANDOFF, { exact: true }).waitFor({ state: "detached" });
+  await say(page, "Back in private");
+  assert.doesNotMatch(JSON.stringify(seller.requests), /private plan|open question|Back in private/i);
+});
+
 describe("web search", () => {
   const steps = [
     { stage: "planning" },
@@ -364,6 +397,92 @@ describe("files", () => {
     assert.deepEqual(await sent.locator(".file-name").allInnerTexts(), ["margins.csv", "report.pdf"]);
     // Kept, but not in the clear.
     assert.doesNotMatch(await everythingStored(page), /Gross margin|report\.pdf|Do they agree/);
+  });
+
+  test("of a PDF with a scanned page say so before and after they are sent, and in what the model reads", async () => {
+    const seller = net.addSeller();
+    const page = await openPage();
+    await startDemo(page);
+    const tray = composer(page).getByRole("list", { name: "Attached files" });
+    const name = "a-contract-with-a-rather-long-name-that-goes-on-for-a-while.pdf";
+    await filePicker(page).setInputFiles([
+      pdfFile(name, { pages: ["Contract page one", null, "Signature page"] }),
+      pdfFile("whole.pdf", { pages: ["All of it"] }), pdfFile("b.pdf", { pages: ["One", null, "Three", null] }),
+    ]);
+    const notes = ["page 2 had no selectable text", "pages 2, 4 had no selectable text"];
+    for (const note of notes) await tray.getByText(note, { exact: true }).waitFor();
+    // On two rows, and still nothing of a notice is hidden below the edge of the list.
+    const { rows, hidden } = await tray.evaluate(list => ({
+      rows: new Set([...list.querySelectorAll(".file-blank")].map(note => note.getBoundingClientRect().top)).size,
+      hidden: list.scrollHeight - list.clientHeight,
+    }));
+    assert.deepEqual([rows, hidden], [2, 0]);
+    assert.deepEqual(await tray.locator(".file-blank").allInnerTexts(), notes);
+    assert.match((await tray.getByRole("listitem").first().getAttribute("title"))!, /· 3 pages · \d+ chars · page 2 had no selectable text$/);
+    for (const [width, height] of [[1440, 900], [390, 844], [320, 568]] as const) {
+      await page.setViewportSize({ width, height });
+      assert.deepEqual((await misfits(page)).filter(found => /neighbour|sideways|sticks/.test(found)), [], `${width} x ${height}`);
+      const box = (await composer(page).boundingBox())!;
+      assert.ok(box.y >= 0 && box.y + box.height <= height, `the message box leaves the window at ${width} x ${height}`);
+      for (const chip of await tray.locator(".file-chip").all()) {
+        const { cut, right } = await chip.evaluate(element => ({
+          cut: [element, ...element.querySelectorAll(".file-blank")].some(part => part.scrollWidth > part.clientWidth || part.scrollHeight > part.clientHeight),
+          right: element.getBoundingClientRect().right,
+        }));
+        assert.ok(!cut && right <= box.x + box.width, `a chip does not fit at ${width}`);
+      }
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    await send(page, "Is there a penalty clause?");
+    const sent = page.locator(".user-turn");
+    assert.deepEqual(await sent.locator(".file-blank").allInnerTexts(), notes);
+    assert.ok(seller.model.prompts.at(-1)!.includes(
+      `--- Attached file: ${name} (3 pages) ---\n[Page 1]\nContract page one\n\n[Page 2: no selectable text]\n\n[Page 3]\nSignature page\n---`));
+    await page.reload();
+    await page.locator(".threads button").first().click();
+    assert.deepEqual(await sent.locator(".file-blank").allInnerTexts(), notes);
+    const [download] = await Promise.all([page.waitForEvent("download"), button(page, "Export chats").click()]);
+    const { chats } = JSON.parse(await readFile(await download.path(), "utf8")) as { chats: { messages: { attachments?: { blank_pages?: number[] }[] }[] }[] };
+    assert.deepEqual(chats[0]!.messages[0]!.attachments!.map(file => file.blank_pages), [[2], undefined, [2, 4]]);
+  });
+
+  test("in Japanese are read with character maps of this site", async () => {
+    const seller = net.addSeller();
+    const page = await openPage();
+    await startDemo(page);
+    const loaded: string[] = [];
+    page.on("request", request => loaded.push(request.url()));
+    await filePicker(page).setInputFiles(pdfFile("invoice.pdf", { pages: ["Invoice total"], hasJapanese: true }));
+    await button(composer(page), "Remove invoice.pdf").waitFor();
+    await send(page, "How much?");
+    assert.match(seller.model.prompts.at(-1)!, /invoice\.pdf \(1 page\) ---\nInvoice total[^]*日本語/);
+    assert.ok(loaded.includes(`${origin}/pdfjs/cmaps/90ms-RKSJ-H.bcmap`), loaded.join("\n"));
+    assert.deepEqual(loaded.filter(url => /pdf|cmap/i.test(url) && !url.startsWith(`${origin}/`)), []);
+  });
+
+  test("that hang their reader are given up, and block no chat", async () => {
+    net.addSeller();
+    const page = await openPage();
+    await startDemo(page);
+    await page.clock.install();
+    const script = /\/pdf\.worker[^/]*\.mjs$/;
+    await page.route(script, route => route.fulfill({ contentType: "text/javascript", body: "for (;;);" }));
+    const [worker] = await Promise.all([
+      page.waitForEvent("worker"),
+      filePicker(page).setInputFiles(pdfFile("trap.pdf", { pages: ["words"] })),
+    ]);
+    await composer(page).getByText("Reading…", { exact: true }).waitFor();
+    const ended = new Promise(resolve => worker.once("close", resolve));
+    await page.clock.fastForward(44_000);
+    assert.equal(await composer(page).getByRole("alert").count(), 0);
+    await page.clock.fastForward(1_500);
+    await composer(page).getByRole("alert").getByText(/“trap\.pdf” took too long to read/).waitFor();
+    await ended;
+    await page.unroute(script);
+    await filePicker(page).setInputFiles(pdfFile("good.pdf", { pages: ["words"] }));
+    await button(composer(page), "Remove good.pdf").waitFor();
+    await send(page, "Still here?");
   });
 
   test("pause the web search of a relay chat, however they come in", async () => {

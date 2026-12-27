@@ -391,6 +391,12 @@ describe("the menus and the keyboard", () => {
     await page.getByText("Your system didn’t allow it").waitFor();
     await page.getByRole("switch", { name: "Tell me when a reply is ready" }).click();
     await waitFor(() => !h.app.settings.notifyWhenReady, "the setting is changed");
+    // The app keeps its chats in the clear, and has to say so.
+    await page.getByRole("tab", { name: "Privacy" }).click();
+    const privacy = page.getByRole("tabpanel", { name: "Privacy" });
+    await privacy.getByText(/^Chats are stored on this (Mac|computer) only/).waitFor();
+    await privacy.getByText("They are stored as plain text, not encrypted", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "General" }).click();
     await button(page, "Dark").click();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
     await page.reload();

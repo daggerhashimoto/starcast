@@ -132,7 +132,7 @@ const Answer = memo(function Answer({ message }: { message: ChatMessage }) {
         {plural(omittedMessages, "earlier message")} left out to fit this model’s context window.
       </p>}
       {!!withheldMessages && <p className="message-note">
-        {plural(withheldMessages, "end-to-end encrypted message")} of this chat stayed out of the relay.
+        {plural(withheldMessages, "end-to-end encrypted message")} of this chat stayed out{message.relay ? " of the relay." : ". This seller is not encrypted."}
       </p>}
       {reasoning && <ThinkingBlock text={reasoning} active={streaming && !text} tokens={message.receipt?.usage.reasoning_tokens} />}
       {text && (needsPlainText(text) ? plain : (

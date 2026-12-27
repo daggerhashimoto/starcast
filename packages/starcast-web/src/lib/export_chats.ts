@@ -23,7 +23,9 @@ export function exportChats(threads: readonly ChatThread[], now = Date.now()): s
       ...(m.reasoning ? { reasoning: m.reasoning } : {}),
       ...(m.error ? { error: m.error.message } : {}),
       ...(m.attachments ? {
-        attachments: m.attachments.map(({ name, kind, text, pages }) => ({ name, kind, characters: text.length, ...(pages ? { pages } : {}) })),
+        attachments: m.attachments.map(({ name, kind, text, pages, blankPages }) => ({
+          name, kind, characters: text.length, ...(pages ? { pages } : {}), ...(blankPages ? { blank_pages: [...blankPages] } : {}),
+        })),
       } : {}),
       ...(m.sources ? { sources: m.sources.map(({ index, title: name, url }) => ({ index, title: name, url })) } : {}),
       ...(m.relay ? { free_relay: { tokens: m.relay.tokens, response_sha256: m.relay.responseHash } } : {}),

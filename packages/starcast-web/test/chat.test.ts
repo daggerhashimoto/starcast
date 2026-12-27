@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, test } from "node:test";
 import { ChannelRecords } from "../src/lib/channel_records.js";
+import { ChatHistory } from "../src/lib/chat_history.js";
 import { ChatEngine, type ChatMessage, type FreeTurnOptions, buildRequest, toChatError } from "../src/lib/chat.js";
 import { DirectoryClient, type DirectoryOffering } from "../src/lib/directory.js";
 import { Ed25519Signer } from "../src/lib/ed25519.js";
@@ -37,6 +38,14 @@ beforeEach(async () => {
   session = new BuyerSession({ config, address, signer, ledger, directory, records, fetch: net.fetch });
   chats = new ChatEngine({ storage });
 });
+
+let chatKey: Promise<CryptoKey> | undefined;
+/** The same key each time, as in the database of one browser. */
+async function memoryKeys() {
+  chatKey ??= crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const key = await chatKey;
+  return { get: async () => key, getOrCreate: async () => key };
+}
 
 const active = () => chats.getSnapshot().threads.find((t) => t.id === chats.getSnapshot().activeThreadId)!;
 const last = () => active().messages.at(-1)!;
@@ -291,10 +300,62 @@ describe("files on a message", () => {
     assert.deepEqual(new ChatEngine({ storage }).getSnapshot().threads, chats.getSnapshot().threads);
   });
 
+  test("of a PDF still say which pages were blank once they were stored", async () => {
+    const scan = { name: "a.pdf", kind: "pdf", text: "[Page 1]\nOne\n\n[Page 2: no selectable text]", pages: 2, blankPages: [2] } as const;
+    const history = new ChatHistory(storage, await memoryKeys());
+    await history.open();
+    chats = new ChatEngine({ storage: history });
+    await chats.sendMessage(session, target, "Sum up", { attachments: [{ ...scan, blankPages: [2] }] });
+    const written = JSON.stringify(chats.getSnapshot().threads);
+    const again = new ChatHistory(storage, await memoryKeys());
+    await waitFor(async () => {
+      await again.open();
+      return JSON.stringify(new ChatEngine({ storage: again }).getSnapshot().threads) === written;
+    }, "the sealed chat comes back");
+    assert.deepEqual(new ChatEngine({ storage: again }).getSnapshot().threads[0]!.messages[0]!.attachments, [scan]);
+    assert.match(storage.dump(), /enc\.chat\.v1\./);
+    assert.doesNotMatch(storage.dump(), /blankPages|no selectable text/);
+  });
+
   test("can go without a word, and then name the chat", async () => {
     await chats.sendMessage(session, target, " ", { attachments: [notes] });
     assert.equal(active().title, "notes.md");
     assert.equal(last().status, "complete");
+  });
+});
+
+describe("a seller without encryption", () => {
+  let open: TestSeller;
+  let openTarget: DirectoryOffering;
+  beforeEach(async () => {
+    open = net.addSeller({ encrypts: false });
+    const { offerings } = await new DirectoryClient(config, net.fetch).getOfferings();
+    openTarget = offerings.find(({ supportsE2ee }) => !supportsE2ee)!;
+  });
+  const sendOpen = (text: string) => chats.sendMessage(session, openTarget, text, { requireE2ee: false });
+  const onTheWire = () => JSON.stringify(open.requests);
+
+  test("never gets what was encrypted for another, nor its files, and the reply says so", async () => {
+    await chats.sendMessage(session, target, "a private matter", { attachments: [{ name: "a.txt", kind: "text", text: "the secret plan" }] });
+    await sendOpen("something else");
+    assert.deepEqual([last().status, last().encrypted, last().withheldMessages, last().omittedMessages], ["complete", false, 2, 0]);
+    assert.match(onTheWire(), /something else/);
+    assert.doesNotMatch(onTheWire(), /private matter|secret plan/);
+    // Its own turns are known to it already.
+    await sendOpen("go on");
+    const request = JSON.parse(open.requests.filter(({ body }) => body.includes("go on")).at(-1)!.body) as { messages?: unknown };
+    assert.match(JSON.stringify(request), /something else[^]*You said: something else[^]*go on/);
+    assert.doesNotMatch(onTheWire(), /private matter|secret plan/);
+    assert.equal(last().withheldMessages, 2);
+    assert.deepEqual(new ChatEngine({ storage }).getSnapshot().threads, chats.getSnapshot().threads);
+  });
+
+  test("leaves nothing out for the next one that is encrypted", async () => {
+    await send("one");
+    await sendOpen("two");
+    await send("three");
+    assert.deepEqual([last().encrypted, last().withheldMessages], [true, undefined]);
+    assert.equal(buildRequest(offering, active().messages, "next").request.messages.length, 7);
   });
 });
 
@@ -352,6 +413,20 @@ describe("a free turn", () => {
     await sendFree("four", { search: true });
     assert.match(sent().messages.at(-3)!.content, /secret/);
     assert.equal(searches(), false);
+  });
+
+  test("does not search either once a file no longer fits into what is sent", async () => {
+    await sendFree("one", { attachments: [{ name: "a.txt", kind: "text", text: `the secret ${"word ".repeat(2_000)}` }] });
+    model = { ...model, contextTokens: 4_096 };
+    await sendFree("two", { search: true });
+    assert.equal(last().omittedMessages, 2);
+    assert.doesNotMatch(JSON.stringify(sent().messages), /the secret/);
+    assert.notEqual(sent().tools, undefined);
+    // A file that went encrypted to a seller never reached the relay, and stops nothing.
+    chats.newChat();
+    await chats.sendMessage(session, target, "private", { attachments: [{ name: "b.txt", kind: "text", text: "sealed" }] });
+    await sendFree("three", { search: true });
+    assert.equal(sent().tools, undefined);
   });
 
   test("shows each step of a search, and keeps only the sources", async () => {

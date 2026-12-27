@@ -111,7 +111,7 @@ export interface ChatMessage {
   search?: SearchProgress;
   /** Set on every reply of the free relay, and on no other. */
   relay?: RelayNote;
-  /** Earlier messages that the relay did not get, because they were encrypted for a seller. */
+  /** Earlier messages that were encrypted for a seller, and so stayed out of a request that was not. */
   withheldMessages?: number;
 }
 
@@ -260,7 +260,10 @@ export class ChatEngine extends Store<ChatSnapshot> {
     this.#save(id);
   }
 
-  /** Picks the model for the chat on show, or the default. What was said so far goes to the new one too. */
+  /**
+   * Picks the model for the chat on show, or the default. What was said so far goes to the new one too,
+   * but what was encrypted only if that is encrypted to as well.
+   */
   selectOffering(offeringId: string | null): void {
     const { activeThreadId } = this.state;
     this.set({ newChatOfferingId: offeringId });
@@ -292,8 +295,9 @@ export class ChatEngine extends Store<ChatSnapshot> {
   ): Promise<void> {
     const about = { offeringId: target.id, model: target.offering.service_id, encrypted: target.supportsE2ee };
     return this.#send(about, text, attachments, async ({ history, content, effort, signal, update }) => {
-      const { request, omitted } = buildRequest(target.offering, history, content, effort);
-      update({ omittedMessages: omitted });
+      const { turns, withheld } = turnsFor(history, target.supportsE2ee);
+      const { request, omitted } = buildRequest(target.offering, turns.flat(), content, effort);
+      update({ omittedMessages: omitted, ...withheld });
       let [said, thought] = ["", ""];
       for await (const event of source.infer(target, request, { ...options, signal })) {
         if (event.type === "delta" && "text" in event) update({ text: (said += event.text) });
@@ -313,15 +317,11 @@ export class ChatEngine extends Store<ChatSnapshot> {
       const allowance = proof ? model.wallet : model.guest;
       if (!allowance) throw new ReplyError("wallet_needed", `The relay answers with ${model.name} only for a wallet`);
       const maxTokens = Math.min(allowance.maxTokens, Math.ceil(model.contextTokens / 2));
-      // What was encrypted for a seller stays between the user and that seller.
-      const turns = answeredTurns(history);
-      const open = turns.filter((turn) => !turn.some(({ encrypted }) => encrypted));
+      const { turns: open, withheld } = turnsFor(history, false);
       const { messages, kept } = fitContext(open, content, model.contextTokens - maxTokens);
-      const hasFiles = Boolean(attachments?.length) || kept.some(([question]) => question.attachments?.length);
-      update({
-        omittedMessages: 2 * (open.length - kept.length),
-        ...(turns.length > open.length ? { withheldMessages: 2 * (turns.length - open.length) } : {}),
-      });
+      // Also files that no longer fit into what is sent: later replies may still quote them.
+      const hasFiles = Boolean(attachments?.length) || history.some((m) => m.attachments?.length && !m.encrypted);
+      update({ omittedMessages: 2 * (open.length - kept.length), ...withheld });
       const request: RelayRequest = {
         model,
         messages: messages.map(([role, words]) => ({ role, content: words })),
@@ -567,6 +567,16 @@ function answeredTurns(history: readonly ChatMessage[]): AnsweredTurn[] {
     if (answer.role !== "assistant" || question?.role !== "user" || answer.text.trim() === "") return [];
     return [[question, answer]];
   });
+}
+
+/**
+ * The turns that the next model may read. One that was encrypted for a seller never goes out in plain text:
+ * not to the relay, and not to a seller without a key.
+ */
+function turnsFor(history: readonly ChatMessage[], isEncrypted: boolean): { turns: AnsweredTurn[]; withheld: Pick<ChatMessage, "withheldMessages"> } {
+  const all = answeredTurns(history);
+  const turns = isEncrypted ? all : all.filter((turn) => !turn.some(({ encrypted }) => encrypted));
+  return { turns, withheld: turns.length < all.length ? { withheldMessages: 2 * (all.length - turns.length) } : {} };
 }
 
 async function toTurnReceipt(receipt: SignedReceipt, target: DirectoryOffering): Promise<TurnReceipt> {
