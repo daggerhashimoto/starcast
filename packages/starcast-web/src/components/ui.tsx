@@ -1,6 +1,7 @@
 import { type CSSProperties, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { percent, shorten } from "./format.js";
+import { RELAY_LABEL } from "./relayWords.js";
 import { Icon, Star } from "./StarcastIcon.js";
 
 /** Ends a headline. */
@@ -81,6 +82,15 @@ export function Encryption({ active }: { active: boolean }) {
     <span className="badge secure" title="End-to-end encrypted"><Icon name="guard" size={12} />E2EE</span>
   ) : (
     <span className="badge warning"><Icon name="exposed" size={12} />Plaintext</span>
+  );
+}
+
+/** Never a lock: the relay reads what it is sent. */
+export function RelayBadge() {
+  return (
+    <span className="badge relay" title="Not end-to-end encrypted: Starcast’s relay can read these messages">
+      <Icon name="relay" size={12} />{RELAY_LABEL}
+    </span>
   );
 }
 

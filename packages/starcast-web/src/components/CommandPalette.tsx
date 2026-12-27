@@ -1,11 +1,11 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
-import type { DirectoryHook, V2ChatHook } from "../hooks/index.js";
+import type { DirectoryHook, FreeRelayHook, V2ChatHook } from "../hooks/index.js";
 import { START_PROXY } from "./commands.js";
 import { isTee } from "./fleet.js";
-import { gpuName, gpuSpecs, rate } from "./format.js";
+import { gpuName, gpuSpecs, number, rate } from "./format.js";
 import { fuzzyScore } from "./fuzzy.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
-import { Encryption, useModal } from "./ui.js";
+import { Encryption, RelayBadge, useModal } from "./ui.js";
 
 interface Command {
   id: string;
@@ -16,6 +16,7 @@ interface Command {
   icon: IconName;
   detail?: ReactNode;
   isCurrent?: boolean;
+  isRelay?: boolean;
   /** The palette stays open if this returns something to say. */
   run: () => void | Promise<string>;
 }
@@ -26,6 +27,7 @@ export const shortcutKeys = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘K"
 
 interface CommandPaletteProps {
   chat: V2ChatHook;
+  relay: FreeRelayHook;
   directory: DirectoryHook;
   light: boolean;
   onClose: () => void;
@@ -36,7 +38,7 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({
-  chat, directory, light, onClose, navigate, openVault, openReceipts, toggleTheme,
+  chat, relay, directory, light, onClose, navigate, openVault, openReceipts, toggleTheme,
 }: CommandPaletteProps) {
   const ref = useModal();
   const listId = useId();
@@ -62,6 +64,25 @@ export function CommandPalette({
       ),
       run: () => { chat.selectModel(item.id); navigate("chat"); },
     })),
+    ...relay.models.map((model): Command => {
+      const allowance = relay.allowance(model);
+      return {
+        id: `model:${model.id}`,
+        group: "Switch Model",
+        label: model.name,
+        keywords: `${model.model} free relay no wallet ${model.canSearch ? "web search" : ""}`,
+        icon: "relay",
+        isCurrent: model.id === chat.relayModel?.id,
+        isRelay: true,
+        detail: (
+          <>
+            <span className="command-hardware">{allowance ? `${number(allowance.dailyTurns)} a day` : "Needs a wallet"}</span>
+            <RelayBadge />
+          </>
+        ),
+        run: () => { chat.selectModel(model.id); navigate("chat"); },
+      };
+    }),
     { id: "chat", group: "Navigate", label: "Chat", icon: "stream", run: () => navigate("chat") },
     { id: "models", group: "Navigate", label: "Models Observatory", keywords: "gpu sellers prices", icon: "model", run: () => navigate("models") },
     { id: "points", group: "Navigate", label: "Points Explorer", keywords: "leaderboard epoch", icon: "benchmarks", run: () => navigate("points") },
@@ -75,7 +96,7 @@ export function CommandPalette({
     },
     {
       id: "e2ee", group: "Actions", label: "Toggle Require E2EE", keywords: "encryption private plaintext",
-      icon: chat.requireE2ee ? "guard" : "exposed", detail: chat.requireE2ee ? "On" : "Off",
+      icon: chat.requireE2ee ? "guard" : "exposed", detail: `${chat.requireE2ee ? "On" : "Off"}${chat.usesRelay ? ", paid GPUs only" : ""}`,
       run: () => chat.setRequireE2ee(!chat.requireE2ee),
     },
     {
@@ -154,7 +175,7 @@ export function CommandPalette({
         <div className="palette-foot">
           <span role="status">{status}</span>
           {!status && current?.group === "Switch Model" && !current.isCurrent && chat.messages.length > 0 &&
-            <span>The next seller will receive this chat’s earlier messages.</span>}
+            <span>{current.isRelay ? "Encrypted messages of this chat stay out of the relay." : "The next seller will receive this chat’s earlier messages."}</span>}
           {!status && <span aria-hidden="true" className="palette-keys"><kbd>↑</kbd><kbd>↓</kbd> to move <kbd>Enter</kbd> to run</span>}
         </div>
       </div>

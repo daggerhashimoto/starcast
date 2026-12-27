@@ -183,6 +183,25 @@ describe("points", () => {
     ]);
   });
 
+  test("a forfeited seller, whose flag counts no channels", async () => {
+    const flag = { role: "seller", reason: "fingerprint_failed", effect: "forfeited", counterparty: null, channels: null as unknown };
+    const { fetch } = net;
+    const forfeited = new PointsClient(config, async (url, init) => {
+      const body = (await (await fetch(url, init)).json()) as { epochs: { flags: object[] }[] };
+      body.epochs[0]!.flags.unshift(flag);
+      return Response.json(body);
+    });
+    const { epochs } = await forfeited.getAccount(TOP_SELLER);
+    assert.deepEqual(epochs[0]!.flags, [
+      { role: "seller", reason: "fingerprint_failed", effect: "forfeited", channels: null },
+      { role: "seller", reason: "micro_channel_spam", effect: "excluded", channels: 4 },
+    ]);
+    for (const channels of [undefined, "4", -1, 1.5]) {
+      flag.channels = channels;
+      await assert.rejects(forfeited.getAccount(TOP_SELLER), /flag\.channels/);
+    }
+  });
+
   test("what a user types never becomes part of the path", async () => {
     await assert.rejects(points.getAccount("../epochs"), /Stellar account address/);
     await assert.rejects(points.getLeaderboard("2026-W52/../../health", "seller"), /named like/);

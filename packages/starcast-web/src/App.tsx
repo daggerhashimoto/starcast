@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useDirectory, usePoints, useV2Chat, useVault, useWallet } from "./hooks/index.js";
+import { useDirectory, useFreeRelay, usePoints, useV2Chat, useVault, useWallet } from "./hooks/index.js";
 import { Chat } from "./components/Chat.js";
 import { CommandPalette, shortcutKeys } from "./components/CommandPalette.js";
 import { Connect } from "./components/Connect.js";
@@ -26,7 +26,8 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
   const directory = useDirectory();
   const wallet = useWallet();
   const vault = useVault(wallet);
-  const chat = useV2Chat({ wallet, vault, offerings: directory.offerings });
+  const relay = useFreeRelay(wallet);
+  const chat = useV2Chat({ wallet, vault, relay, offerings: directory.offerings });
   const points = usePoints();
   const telemetry = useMemo(() => new Map(directory.telemetry.map(t => [t.id, t])), [directory.telemetry]);
   const [view, setView] = useState(currentView);
@@ -121,14 +122,14 @@ export function App({ onToggleTheme }: { onToggleTheme: () => boolean }) {
       </header>
       <main className="view">
         <Chat visible={view.id === "chat"} covered={drawer !== null} chat={chat} wallet={wallet} vault={vault}
-          directory={directory} telemetry={telemetry} openVault={openVault} openReceipts={openReceipts} />
-        {view.id === "models" && <Models directory={directory} telemetry={telemetry}
-          balance={wallet.active ? vault.availableUsdc : null} selected={chat.selectedOffering?.id} startChat={startChat} />}
+          relay={relay} directory={directory} telemetry={telemetry} openVault={openVault} openReceipts={openReceipts} />
+        {view.id === "models" && <Models relay={relay} directory={directory} telemetry={telemetry}
+          balance={wallet.active ? vault.availableUsdc : null} selected={chat.relayModel?.id ?? chat.selectedOffering?.id} startChat={startChat} />}
         <Points visible={view.id === "points"} points={points} address={wallet.address} />
         {view.id === "connect" && <Connect directory={directory} points={points} selected={chat.selectedOffering} />}
       </main>
       {drawer === "palette" && (
-        <CommandPalette chat={chat} directory={directory} light={light}
+        <CommandPalette chat={chat} relay={relay} directory={directory} light={light}
           onClose={() => setDrawer(open => open === "palette" ? null : open)}
           navigate={id => { location.hash = id; }} openVault={openVault} openReceipts={() => openReceipts()}
           toggleTheme={toggleTheme} />

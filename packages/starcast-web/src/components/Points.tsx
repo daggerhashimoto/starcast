@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointsEpoch, PointsHook } from "../hooks/index.js";
-import { AccountSummary, AccountUnavailable, useAccount } from "./Account.js";
+import { AccountSummary, useAccount } from "./Account.js";
 import { duration, useNow } from "./clock.js";
 import { dateTime, number, percent, pretty, shorten } from "./format.js";
 import { Icon } from "./StarcastIcon.js";
@@ -233,7 +233,7 @@ export function Points({ visible, points, address }: { visible: boolean; points:
             <button className="btn secondary" disabled={!input.trim() || result.loading}>Look up</button>
           </form>
           {result.loading && <p className="inline" role="status"><Spinner />Looking up account…</p>}
-          {result.failed && <AccountUnavailable points={points} address={lookup} />}
+          {result.failed && <Notice>This account’s points couldn’t be loaded.</Notice>}
           {result.account && <AccountSummary account={result.account} />}
           {!lookup && <p>Paste a Stellar address or choose one from the leaderboard. You will see its points in each epoch
             and why any of its channels didn’t count. Points of the running epoch can still change.</p>}

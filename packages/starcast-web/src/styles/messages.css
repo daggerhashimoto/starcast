@@ -15,6 +15,9 @@
   padding: 11px 17px 12px;
   white-space: pre-wrap;
 }
+.user-turn { display: grid; justify-items: end; gap: 8px; min-width: 0; max-width: 84%; }
+.user-turn .user-text { max-width: 100%; }
+.user-turn .file-chips { justify-content: flex-end; }
 .answer-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 14px; letter-spacing: -.02em; }
 .answer-head > strong { min-width: 0; }
 .answer-head .copy-btn { margin-left: auto; }
@@ -82,6 +85,19 @@
 .receipt-pill .next { color: var(--muted); rotate: -90deg; }
 .receipt-pill:hover .next { color: var(--accent); }
 
+.relay-pill { padding-left: 9px; }
+
+/* A search at work: what it does now, and how far along it is. */
+.search-activity { display: flex; align-items: center; gap: 12px; min-height: 50px; margin-top: 8px; font-size: 14px; }
+.search-icon { color: var(--accent); animation: sc-breathe 1.6s ease-in-out infinite alternate; }
+.search-text { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.search-text strong { flex: none; font-weight: 520; }
+.search-detail { min-width: 0; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.search-steps { display: flex; flex: none; gap: 4px; margin-left: auto; }
+.search-steps i { width: 20px; height: 4px; background: var(--ribbon-base); transform: skewX(-40deg); transition: background var(--ease); }
+.search-steps .done { background: var(--light); }
+.search-steps .current { background: var(--light-hot); box-shadow: 0 0 12px var(--light-glow); }
+
 /* Light rises from the foot of the chat while a reply comes in. */
 .transcript + .composer-area::before {
   position: absolute;
@@ -124,6 +140,69 @@
 .markdown-table th { background: var(--raised); }
 .markdown :not(pre) > code, .flags code:not(.command code) { padding: .15em .32em; border-radius: 4px; background: var(--raised); color: var(--text); font-size: .88em; }
 
+/* KaTeX brings its own letters. Long formulas scroll by themselves. */
+.math .katex { font-size: 1.1em; }
+div.math { margin-block: 1em; padding-block: 3px; overflow-x: auto; overflow-y: hidden; }
+.math .katex-display { margin: 0; }
+.math:not(div) .katex-display { display: inline-block; }
+div.math-raw { margin-block: 1em; white-space: pre-wrap; }
+
+/* The number of a source, raised a little above the line. */
+.markdown .cite {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  margin-inline: 2px;
+  padding-inline: 4px;
+  border: 1px solid var(--tint-line);
+  border-radius: 999px;
+  background: var(--tint);
+  font: 500 10px/1 var(--mono);
+  text-decoration: none;
+  vertical-align: 2px;
+}
+.markdown .cite + .cite { margin-left: 0; }
+.markdown .cite:hover { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+
+.sources { display: flex; align-items: center; gap: 12px; min-width: 0; margin-top: 16px; }
+.sources-label { flex: none; color: var(--muted); font-size: 12.5px; }
+.sources-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  /* Room for the outline of a link that has the focus. */
+  margin: -3px 0;
+  padding: 3px 2px;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+.sources-row::-webkit-scrollbar { display: none; }
+.sources-row[data-fade~="left"] { --from-left: 22px; }
+.sources-row[data-fade~="right"] { --from-right: 22px; }
+.sources-row[data-fade] { mask-image: linear-gradient(90deg, transparent, #000 var(--from-left, 0px) calc(100% - var(--from-right, 0px)), transparent); }
+.sources-row a {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 11px 0 5px;
+  border: 1px solid var(--stroke);
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--sub);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: color var(--ease), border-color var(--ease);
+}
+.sources-row a:hover { color: var(--text); border-color: var(--field); }
+.source-index { display: grid; place-items: center; min-width: 18px; height: 18px; border-radius: 999px; background: var(--tint); color: var(--positive); font: 500 10.5px var(--mono); }
+.source-domain { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 610px), (pointer: coarse) {
+  .sources-row a { height: 40px; padding: 0 14px 0 9px; }
+}
+
 .code-block {
   overflow: hidden;
   max-width: 100%;
@@ -164,7 +243,8 @@
 .hljs-deletion { color: var(--danger); }
 @media (max-width: 610px) {
   .messages { padding-block: 22px 12px; }
-  .user-text { max-width: 92%; }
+  .user-turn { max-width: 92%; }
+  .search-steps i { width: 11px; }
   .receipt-pill {
     display: grid;
     width: min(100%, 340px);
@@ -178,6 +258,10 @@
   .receipt-summary { grid-area: 2 / 1 / 3 / 4; font-size: 11.5px; }
   .receipt-pill .badge { grid-area: 1 / 3; }
   .receipt-pill .next { grid-area: 1 / 4 / 3 / 5; }
+  .receipt-pill.relay-pill { grid-template-columns: minmax(0, 1fr) auto; width: fit-content; }
+  .relay-pill .badge { grid-area: 1 / 1; }
+  .relay-pill .receipt-summary { grid-area: 2 / 1; padding-left: 7px; }
+  .relay-pill .next { grid-area: 1 / 2 / 3 / 3; }
   .meter { gap: 14px; }
   .meter strong { font-size: 19px; }
   .code-block pre, .markdown .code-block pre { font-size: 12px; padding: 12px; }

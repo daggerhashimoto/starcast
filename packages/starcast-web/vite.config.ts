@@ -32,6 +32,8 @@ export default defineConfig({
   optimizeDeps: { include: ["@stellar/stellar-sdk", "@stellar/freighter-api"] },
   build: {
     target: "es2022",
+    // The policy has no `data:` for fonts, and KaTeX has one that is small enough to end up in the CSS.
+    assetsInlineLimit: (file) => (/\.(?:woff2?|ttf)$/.test(file) ? false : undefined),
     // The Stellar SDK is this large, and is loaded only once a wallet is used.
     chunkSizeWarningLimit: 1200,
     rollupOptions: {

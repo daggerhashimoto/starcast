@@ -1,17 +1,37 @@
-import { createElement, type ReactNode, useEffect, useMemo, useState } from "react";
+import { createElement, lazy, type ReactNode, Suspense, useEffect, useMemo, useState } from "react";
+import type { WebSource } from "../lib/web_search.js";
 import { CodeBlock, MAX_HIGHLIGHT_CHARS } from "./CodeBlock.js";
-import type { ParseResult, SafeNode } from "./markdownTree.js";
+import { ErrorBoundary } from "./ErrorBoundary.js";
+import type { ParseInput, ParseResult, SafeNode } from "./markdownTree.js";
+import { describeSource } from "./Sources.js";
 import { createWorkerClient } from "./workerClient.js";
 
-const parse = createWorkerClient<{ text: string }, ParseResult>(
+/** KaTeX, its styles and its fonts come with the first formula. */
+const MathExpr = lazy(() => import("./MathExpr.js"));
+
+const parse = createWorkerClient<ParseInput, ParseResult>(
   () => new Worker(new URL("./markdownWorker.ts", import.meta.url), { type: "module" }),
 );
 
-function renderTree(tree: SafeNode[], streaming: boolean) {
+function Formula({ tag: Tag, tex, display, raw }: Extract<SafeNode, { t: "math" }>) {
+  const written = <Tag className="math-raw">{raw}</Tag>;
+  return (
+    <ErrorBoundary key={tex} fallback={written}>
+      <Suspense fallback={written}><MathExpr tag={Tag} tex={tex} display={display} fallback={written} /></Suspense>
+    </ErrorBoundary>
+  );
+}
+
+function renderTree(tree: SafeNode[], streaming: boolean, sources: readonly WebSource[]) {
   // Nested lists and quotes share the same per-reply allowance, in document order.
   let remaining = 40_000;
   function render(node: SafeNode, key: number): ReactNode {
     if (node.t === "text") return node.v;
+    if (node.t === "math") return <Formula key={key} {...node} />;
+    if (node.t === "cite") {
+      const source = sources.find(({ index }) => index === node.index);
+      return source ? <a key={key} className="cite" {...describeSource(source)}>{source.index}</a> : `[${node.index}]`;
+    }
     const { tag, props, c } = node;
     const code = c[0];
     if (tag === "pre" && code?.t === "el" && code.tag === "code") {
@@ -42,17 +62,19 @@ function renderTree(tree: SafeNode[], streaming: boolean) {
 interface RichTextProps {
   text: string;
   streaming: boolean;
+  sources: readonly WebSource[];
   fallback: ReactNode;
 }
 
-export default function RichText({ text, streaming, fallback }: RichTextProps) {
+export default function RichText({ text, streaming, sources, fallback }: RichTextProps) {
   const [parsed, setParsed] = useState<{ text: string; tree: SafeNode[] } | null>(null);
-  useEffect(() => parse(text, { text }, result => {
+  const indices = sources.map(({ index }) => index).join();
+  useEffect(() => parse(`${indices}\n${text}`, { text, sources: indices ? indices.split(",").map(Number) : [] }, result => {
     setParsed(result?.ok ? { text, tree: result.tree } : null);
-  }), [text]);
+  }), [text, indices]);
 
   // Keep showing the last parsed frame, but never highlight it while the final parse is pending.
   const preview = streaming || parsed?.text !== text;
-  const rendered = useMemo(() => parsed && renderTree(parsed.tree, preview), [parsed, preview]);
+  const rendered = useMemo(() => parsed && renderTree(parsed.tree, preview, sources), [parsed, preview, sources]);
   return rendered ?? fallback;
 }

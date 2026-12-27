@@ -9,11 +9,12 @@ export class ValidationError extends Error {
 
 export type JsonRecord = Record<string, unknown>;
 
+export const isRecord = (value: unknown): value is JsonRecord =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export function readRecord(value: unknown, label: string): JsonRecord {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new ValidationError(`${label} must be a JSON object`);
-  }
-  return value as JsonRecord;
+  if (!isRecord(value)) throw new ValidationError(`${label} must be a JSON object`);
+  return value;
 }
 
 export function readArray(value: unknown, label: string, maxLength: number): unknown[] {

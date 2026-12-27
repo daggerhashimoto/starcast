@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { Keypair, TransactionBuilder } from "@stellar/stellar-sdk";
+import type { Page } from "playwright";
 import { config } from "../testnet.js";
 import { button, context, field, net, openPage, openVault, receipts, say, walletAddress, walletButton } from "./harness.js";
 
@@ -43,6 +44,41 @@ describe("Freighter", () => {
     return () => windows;
   };
 
+  /**
+   * The one thing in IndexedDB is the key that seals saved chats. It encrypts and cannot sign, no
+   * script can take it out, and Freighter's session key is nowhere: not here, and not in the storage.
+   */
+  async function assertOnlyHistoryKey(page: Page) {
+    const stored = await page.evaluate(async () => {
+      const databases: Record<string, Record<string, unknown[]>> = {};
+      for (const { name } of await indexedDB.databases()) {
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const request = indexedDB.open(name!);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error!);
+        });
+        const stores: Record<string, unknown[]> = (databases[name!] = {});
+        for (const store of db.objectStoreNames) {
+          const entries = await new Promise<unknown[]>((resolve) => {
+            const request = db.transaction(store).objectStore(store).getAll();
+            request.onsuccess = () => resolve(request.result);
+          });
+          stores[store] = entries.map((entry) => entry instanceof CryptoKey
+            ? { type: entry.type, algorithm: entry.algorithm.name, extractable: entry.extractable, usages: entry.usages } : entry);
+        }
+        db.close();
+      }
+      return { databases, items: Object.entries(localStorage), session: sessionStorage.length };
+    });
+    const historyKey = { type: "secret", algorithm: "AES-GCM", extractable: false, usages: ["encrypt", "decrypt"] };
+    assert.deepEqual(stored.databases, { "starcast-v2": { "chat-history": [historyKey], "demo-wallet": [] } });
+    assert.equal(stored.session, 0);
+    for (const [name, value] of stored.items) {
+      if (name.startsWith("starcast.v2.chat.")) assert.match(value, /^enc\.chat\.v1\./);
+      else assert.doesNotMatch(value, /\bS[A-Z2-7]{55}\b|enc\.v1\.|secret|seed|private/i, name);
+    }
+  }
+
   test("signs once, then chats go without it, and nothing of the session key is stored", async () => {
     net.addSeller();
     const key = Keypair.random();
@@ -67,14 +103,15 @@ describe("Freighter", () => {
     assert.deepEqual(net.writes, ["deposit", "approve_module"]);
     assert.equal(windows(), 2);
     assert.ok(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))));
+    // Neither connecting nor paying makes a database. The first message does, for the key of the saved chats.
+    assert.deepEqual(await page.evaluate(() => indexedDB.databases()), []);
     await say(page, "one");
     await say(page, "two");
     await walletButton(page).getByText("0.25 USDC").waitFor();
     assert.equal(windows(), 2);
     const sessionKey = net.ledger.getBuyer(key.publicKey())!.buyerPkHex;
     assert.notEqual(sessionKey, Buffer.from(key.rawPublicKey()).toString("hex"));
-    const databases = await page.evaluate(async () => (await indexedDB.databases()).map(({ name }) => name));
-    assert.deepEqual(databases, []);
+    await assertOnlyHistoryKey(page);
 
     // The next page load has another key, and Freighter signs for it once.
     await page.reload();
@@ -98,7 +135,7 @@ describe("Freighter", () => {
     await button(receipts(page), "Close drawer").click();
     await say(page, "three");
     assert.equal(windows(), 3);
-    assert.deepEqual(await page.evaluate(() => indexedDB.databases()), []);
+    await assertOnlyHistoryKey(page);
 
     await openVault(page);
     await button(vault, "Disconnect").click();

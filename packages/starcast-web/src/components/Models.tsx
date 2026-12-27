@@ -1,19 +1,21 @@
 import { type ReactNode, useMemo, useState } from "react";
-import type { DirectoryHook, DirectoryOffering, OfferingTelemetry } from "../hooks/index.js";
+import type { DirectoryHook, DirectoryOffering, FreeRelayHook, OfferingTelemetry, RelayModel } from "../hooks/index.js";
 import { CostEstimator } from "./CostEstimator.js";
 import { fleetStats, isTee, scoreOf, type Telemetry } from "./fleet.js";
 import { amount, compact, dateTime, gpuName, gpuSpecs, number, percent, plural, pretty, rate, shorten } from "./format.js";
 import { ModelOptic } from "./ModelOptic.js";
-import { Capabilities, matches } from "./ModelPicker.js";
+import { Capabilities, matches, relayMatches } from "./ModelPicker.js";
 import { NodeDrawer } from "./NodeDrawer.js";
 import { usePreference } from "./preference.js";
 import { PriceAxis, PriceRibbon } from "./PriceRibbon.js";
 import { outputTokens, type PriceScale, priceScale } from "./prices.js";
 import { PriceSpeed } from "./PriceSpeed.js";
+import { RelayModels } from "./RelayModels.js";
 import { Icon } from "./StarcastIcon.js";
 import { Bar, CopyValue, Encryption, Kite, Notice, Refresh, Wake } from "./ui.js";
 
 interface ModelsProps {
+  relay: FreeRelayHook;
   directory: DirectoryHook;
   telemetry: Telemetry;
   /** What the vault holds, or null without a wallet. */
@@ -26,20 +28,28 @@ interface ModelsProps {
 /** What a demo wallet starts out with, in USDC. */
 const DEMO_DEPOSIT = 0.2;
 
-const filters: Record<string, (item: DirectoryOffering) => boolean> = {
-  E2EE: item => item.supportsE2ee,
-  TEE: isTee,
-  Reasoning: item => item.offering.supports_reasoning === true,
-  Tools: item => item.offering.supports_tools !== false,
+interface Filter {
+  paid: (item: DirectoryOffering) => boolean;
+  free: (model: RelayModel) => boolean;
+}
+const FREE = "Free";
+const filters: Record<string, Filter> = {
+  E2EE: { paid: item => item.supportsE2ee, free: () => false },
+  TEE: { paid: isTee, free: () => false },
+  Reasoning: { paid: item => item.offering.supports_reasoning === true, free: model => model.takesEffort },
+  Tools: { paid: item => item.offering.supports_tools !== false, free: model => model.takesTools },
+  [FREE]: { paid: () => false, free: () => true },
 };
 
-export function Models({ directory, telemetry, balance, selected, startChat }: ModelsProps) {
+export function Models({ relay, directory, telemetry, balance, selected, startChat }: ModelsProps) {
   const [search, setSearch] = useState("");
   const [wanted, setWanted] = useState<string[]>([]);
   const [layout, setLayout] = usePreference("models", ["cards", "matrix"]);
   const [inspected, setInspected] = useState<string>();
   const { offerings, health, loading, error, rejected } = directory;
-  const rows = offerings.filter(item => wanted.every(name => filters[name]!(item)) && matches(item, search));
+  const rows = offerings.filter(item => wanted.every(name => filters[name]!.paid(item)) && matches(item, search));
+  const free = relay.models.filter(model => wanted.every(name => filters[name]!.free(model)) && relayMatches(model, search));
+  const onlyFree = rows.length === 0 && free.length > 0 && (wanted.length > 0 || search !== "");
   const fleet = fleetStats(offerings);
   const unknown = offerings.length === 0 && (loading || !!error);
   const node = offerings.find(item => item.id === inspected);
@@ -74,7 +84,7 @@ export function Models({ directory, telemetry, balance, selected, startChat }: M
               value={search} onChange={e => setSearch(e.target.value)} />
           </label>
           <div className="filter-pills" role="group" aria-label="Required capabilities">
-            {Object.keys(filters).map(name => (
+            {Object.keys(filters).filter(name => name !== FREE || relay.models.length > 0 || wanted.includes(FREE)).map(name => (
               <button type="button" className="pill" key={name} aria-pressed={wanted.includes(name)}
                 onClick={() => setWanted(wanted.includes(name) ? wanted.filter(other => other !== name) : [...wanted, name])}>
                 {name}
@@ -85,19 +95,20 @@ export function Models({ directory, telemetry, balance, selected, startChat }: M
             <button type="button" aria-pressed={layout === "cards"} onClick={() => setLayout("cards")}><Icon name="ledger" size={15} />Cards</button>
             <button type="button" aria-pressed={layout === "matrix"} onClick={() => setLayout("matrix")}><Icon name="benchmarks" size={15} />Matrix</button>
           </div>
-          <Refresh loading={loading} refresh={directory.refresh} />
+          <Refresh loading={loading || relay.loading} refresh={async () => { await Promise.all([directory.refresh(), relay.refresh()]); }} />
         </div>
         <div className="observatory" data-layout={layout}>
           <div className="listings">
-            {rows.length === 0 ? (
+            {!onlyFree && (rows.length === 0 ? (
               <div className="empty-list plate" role="status">
                 {loading ? <><Wake />Checking signed listings…</> : offerings.length === 0 ? "No verified offerings available." : (
                   <>No models match these filters.
                     <button className="text-link" onClick={() => { setSearch(""); setWanted([]); }}>Clear filters</button></>
                 )}
               </div>
-            ) : layout === "cards" ? <Cards {...listProps} fastest={fleet.fastest} budget={balance || DEMO_DEPOSIT} /> : <Matrix {...listProps} />}
-            {layout === "cards" && <PriceSpeed offerings={rows} inspect={setInspected} />}
+            ) : layout === "cards" ? <Cards {...listProps} fastest={fleet.fastest} budget={balance || DEMO_DEPOSIT} /> : <Matrix {...listProps} />)}
+            {free.length > 0 && <RelayModels relay={relay} models={free} selected={selected} startChat={startChat} />}
+            {!onlyFree && layout === "cards" && <PriceSpeed offerings={rows} inspect={setInspected} />}
             <div className="market-footnote">
               <Icon name="proof" size={17} />
               <p>Scores, uptime and speed come from the directory’s own probes. Hardware is what the seller states.

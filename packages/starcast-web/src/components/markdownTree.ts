@@ -84,7 +84,17 @@ interface SafeProps {
 
 export type SafeNode =
   | { t: "text"; v: string }
+  /** A formula, in a `div` if it has a line of its own. */
+  | { t: "math"; tag: "div" | "span"; tex: string; display: boolean; raw: string }
+  /** The number of a source. The page has its address. */
+  | { t: "cite"; index: number }
   | { t: "el"; tag: AllowedTag; props?: SafeProps; c: SafeNode[] };
+
+export interface ParseInput {
+  text: string;
+  /** The numbers that may become links to a source. */
+  sources: number[];
+}
 
 export type ParseResult = { id: number; ok: true; tree: SafeNode[] } | { id: number; ok: false };
 
@@ -123,6 +133,16 @@ function safeProps({ tagName, properties: p }: Element): SafeProps | undefined {
   return undefined;
 }
 
+/** The two kinds of element that our own plugins add. Raw HTML never gets this far. */
+function customNode({ tagName, properties }: Element): SafeNode | null {
+  const { tex, display, block, raw, index } = properties as Record<string, unknown>;
+  if (tagName === "math" && typeof tex === "string" && typeof raw === "string") {
+    return { t: "math", tag: block === true ? "div" : "span", tex, display: display === true, raw };
+  }
+  if (tagName === "cite" && typeof index === "number") return { t: "cite", index };
+  return null;
+}
+
 /** Construct a fresh, bounded message. Never clone HAST metadata, raw HTML or arbitrary attributes. */
 export function serializeMarkdown(root: Root): SafeNode[] {
   const tree: SafeNode[] = [];
@@ -144,6 +164,10 @@ export function serializeMarkdown(root: Root): SafeNode[] {
         const alt = node.properties.alt ?? "";
         chars += alt.length + (node.properties.src?.length ?? 0);
         out.push({ t: "text", v: alt });
+      } else if (node.type === "element" && (node.tagName === "math" || node.tagName === "cite")) {
+        const custom = customNode(node);
+        if (custom?.t === "math") chars += custom.tex.length + custom.raw.length;
+        if (custom) out.push(custom);
       } else if (node.type === "element" && isAllowed(node.tagName)) {
         const props = safeProps(node);
         const tag = node.tagName === "a" && !props?.href ? "span" : node.tagName;

@@ -126,3 +126,25 @@ export async function say(page: Page, text: string) {
 
 export const everythingStored = (page: Page) =>
   page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie]));
+
+/** What an empty chat cuts off or puts on top of its text. */
+export const misfits = (page: Page) => page.evaluate(() => {
+  const found: string[] = [];
+  const boxes = (selector: string) => [...document.querySelectorAll(selector)]
+    .map(element => ({ name: element.textContent || element.className, box: element.getBoundingClientRect() }))
+    .filter(({ box }) => box.width > 0);
+  const page = document.querySelector(".conversation")!.getBoundingClientRect();
+  const transcript = document.querySelector(".transcript")!;
+  if (transcript.scrollHeight > transcript.clientHeight) found.push("the welcome scrolls");
+  if (document.documentElement.scrollWidth > innerWidth) found.push("the page scrolls sideways");
+  const texts = boxes(".hero > *, .composer");
+  for (const [i, { name, box }] of texts.entries()) {
+    if (box.left < page.left || box.right > page.right) found.push(`${name} sticks out`);
+    if (texts.slice(i + 1).some(({ box: next }) => box.bottom > next.top + 0.5)) found.push(`${name} covers what is below it`);
+  }
+  const bar = boxes(".composer-controls button, .send");
+  for (const [i, { name, box }] of bar.entries()) {
+    if (bar.slice(i + 1).some(({ box: next }) => box.right > next.left + 0.5)) found.push(`${name} covers its neighbour`);
+  }
+  return found;
+});

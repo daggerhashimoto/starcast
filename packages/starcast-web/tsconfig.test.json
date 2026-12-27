@@ -20,5 +20,5 @@
     "noFallthroughCasesInSwitch": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["test/**/*.ts"]
+  "include": ["test/**/*.ts", "src/vite-env.d.ts"]
 }

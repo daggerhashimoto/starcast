@@ -12,6 +12,7 @@
 
 import { fromBase64, randomBytes, subtle, toBase64, utf8 } from "./bytes.js";
 import type { StarcastConfig } from "./config.js";
+import { getOrAdd, settled, useDatabase } from "./database.js";
 import type { DirectoryClient } from "./directory.js";
 import { Ed25519Signer, randomSeed } from "./ed25519.js";
 import type { FetchLike } from "./seller_connection.js";
@@ -167,66 +168,38 @@ export class DemoWalletStore {
 
 const aesGcm = (iv: Uint8Array) => ({ name: "AES-GCM", iv, additionalData: utf8(DEMO_WALLET_ITEM) });
 
-const DB_NAME = "starcast-v2";
-const DB_STORE = "demo-wallet";
+const STORE = "demo-wallet";
 const KEY_ENTRY = "key";
 const WALLET_ENTRY = "wallet";
 
 export class IndexedDbDemoWallet implements DemoWalletDatabase {
   getKey(): Promise<CryptoKey | null> {
-    return this.#use("readonly", async (store) => (await settled<CryptoKey | undefined>(store.get(KEY_ENTRY))) ?? null);
+    return allowed(
+      useDatabase(STORE, "readonly", async (store) => (await settled<CryptoKey | undefined>(store.get(KEY_ENTRY))) ?? null),
+    );
   }
 
   async getOrCreateKey(): Promise<CryptoKey> {
     // Made first, since a transaction ends as soon as it waits for anything but its own requests.
     const candidate = await subtle().generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-    return this.#getOrAdd(KEY_ENTRY, candidate);
+    return allowed(getOrAdd(STORE, KEY_ENTRY, candidate));
   }
 
   claim(sealed: string): Promise<string> {
-    return this.#getOrAdd(WALLET_ENTRY, sealed);
+    return allowed(getOrAdd(STORE, WALLET_ENTRY, sealed));
   }
 
   release(): Promise<void> {
-    return this.#use("readwrite", async (store) => void (await settled(store.delete(WALLET_ENTRY))));
-  }
-
-  #getOrAdd<T>(entry: string, candidate: T): Promise<T> {
-    return this.#use("readwrite", async (store) => {
-      const existing = await settled<T | undefined>(store.get(entry));
-      if (existing !== undefined) return existing;
-      await settled(store.add(candidate, entry));
-      return candidate;
-    });
-  }
-
-  async #use<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => Promise<T>): Promise<T> {
-    let db: IDBDatabase | undefined;
-    try {
-      const request = indexedDB.open(DB_NAME, 1);
-      request.onupgradeneeded = () => request.result.createObjectStore(DB_STORE);
-      db = await settled(request);
-      const transaction = db.transaction(DB_STORE, mode);
-      const isStored = new Promise<void>((resolve, reject) => {
-        transaction.oncomplete = () => resolve();
-        transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB failed"));
-      });
-      // Only then is it on the disk: no seed may depend on a key that is not.
-      const [result] = await Promise.all([run(transaction.objectStore(DB_STORE)), isStored]);
-      return result;
-    } catch (cause) {
-      throw new WalletError("storage_blocked", "This browser does not let the page keep a demo wallet", { cause });
-    } finally {
-      db?.close();
-    }
+    return allowed(useDatabase(STORE, "readwrite", async (store) => void (await settled(store.delete(WALLET_ENTRY)))));
   }
 }
 
-function settled<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB failed"));
-  });
+async function allowed<T>(work: Promise<T>): Promise<T> {
+  try {
+    return await work;
+  } catch (cause) {
+    throw new WalletError("storage_blocked", "This browser does not let the page keep a demo wallet", { cause });
+  }
 }
 
 // ---------------------------------------------------------------------------

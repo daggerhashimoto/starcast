@@ -63,6 +63,19 @@
 .rate-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--hairline); }
 .rate-foot .copy-value { margin-right: auto; font-size: 12.5px; color: var(--sub); }
 
+/* The relay's free models, on plates of their own below the market. */
+.relay-models { margin-top: 26px; }
+.relay-models:first-child { margin-top: 0; }
+.relay-intro { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 0 20px 12px; }
+.relay-intro h2 { font-size: 19px; letter-spacing: -.035em; }
+.relay-intro p { width: 100%; max-width: 74ch; font-size: 13.5px; }
+.relay-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.relay-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 14px; padding: 15px 18px 14px; }
+.relay-card h3 { grid-column: 1 / -1; font-size: 16.5px; letter-spacing: -.03em; overflow-wrap: anywhere; }
+.relay-card p { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+.relay-card .badges { margin-top: 9px; }
+.relay-card .btn { grid-column: 2; margin-top: 9px; }
+
 .price-speed { margin-top: 14px; padding: 20px 22px 16px; }
 .price-speed > p { margin-top: 3px; font-size: 13.5px; }
 .plot { display: grid; grid-template-columns: 34px minmax(0, 1fr); margin-top: 14px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -184,6 +197,8 @@
   .filters .segmented button { flex: 1; justify-content: center; min-height: 34px; }
   .filter-pills { width: 100%; }
   .filter-pills .pill { flex: 1; justify-content: center; padding-inline: 8px; }
+  .relay-intro { margin-inline: 16px; }
+  .relay-cards { grid-template-columns: minmax(0, 1fr); }
   .rate-card { padding: 15px 16px 14px; }
   .rate-card h2 { font-size: 18.5px; }
   .rate-price strong { font-size: 23px; }

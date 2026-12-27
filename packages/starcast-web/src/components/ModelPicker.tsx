@@ -1,5 +1,5 @@
 import { type ReactNode, useMemo, useState } from "react";
-import type { DirectoryHook, DirectoryOffering, V2ChatHook } from "../hooks/index.js";
+import type { DirectoryHook, DirectoryOffering, FreeRelayHook, RelayModel, V2ChatHook } from "../hooks/index.js";
 import { isTee, scoreOf, type Telemetry } from "./fleet.js";
 import { compact, gpuName, gpuSpecs, hardware, number, percent, rate, shorten } from "./format.js";
 import { ModelOptic } from "./ModelOptic.js";
@@ -7,13 +7,18 @@ import { Popup } from "./Popup.js";
 import { PriceRibbon } from "./PriceRibbon.js";
 import { priceScale } from "./prices.js";
 import { Icon, type IconName } from "./StarcastIcon.js";
-import { Encryption, Refresh, Spinner } from "./ui.js";
+import { RelayAbilities } from "./RelayModels.js";
+import { daily, RELAY_LABEL, replyLimit } from "./relayWords.js";
+import { Encryption, Refresh, RelayBadge, Spinner, Toggle } from "./ui.js";
 
 export function matches(item: DirectoryOffering, search: string) {
   const { offering, sellerAddress, sellerPk } = item;
   const text = [offering.service_id, ...offering.aliases, sellerAddress, sellerPk, hardware(item)].join(" ");
   return text.toLowerCase().includes(search.trim().toLowerCase());
 }
+
+export const relayMatches = (model: RelayModel, search: string) =>
+  `${model.name} ${model.model} free relay`.toLowerCase().includes(search.trim().toLowerCase());
 
 /** What the signed listing says it can do. Encryption has a badge of its own. */
 export function Capabilities({ item }: { item: DirectoryOffering }) {
@@ -29,8 +34,8 @@ export function Capabilities({ item }: { item: DirectoryOffering }) {
 
 const groups: { label: string; note: string; icon: IconName; has: (item: DirectoryOffering) => boolean }[] = [
   { label: "TEE + E2EE", note: "Attested hardware", icon: "gem", has: item => item.supportsE2ee && isTee(item) },
-  { label: "Verified E2EE", note: "Only the GPU reads it", icon: "guard", has: item => item.supportsE2ee && !isTee(item) },
-  { label: "Plaintext", note: "Readable on the way", icon: "exposed", has: item => !item.supportsE2ee },
+  { label: "Paid · E2EE", note: "Only the GPU reads it", icon: "guard", has: item => item.supportsE2ee && !isTee(item) },
+  { label: "Paid · Plaintext", note: "Readable on the way", icon: "exposed", has: item => !item.supportsE2ee },
 ];
 
 type Order = "Price" | "Speed" | "Score";
@@ -43,31 +48,34 @@ const ranks: Record<Order, (item: DirectoryOffering, telemetry: Telemetry) => nu
 
 interface ModelPickerProps {
   chat: V2ChatHook;
+  relay: FreeRelayHook;
   directory: DirectoryHook;
   telemetry: Telemetry;
 }
 
-export function ModelPicker({ chat, directory, telemetry }: ModelPickerProps) {
-  const model = chat.selectedOffering;
+export function ModelPicker({ chat, relay, directory, telemetry }: ModelPickerProps) {
+  const { selectedOffering: model, relayModel } = chat;
+  const isLoading = chat.usesRelay ? relay.loading : directory.loading;
   return (
     <Popup label="Choose model" className="sc-model-menu" buttonClass="model-toggle" title="Choose model" rows=".sc-pick:enabled" button={<>
       <Icon name="model" size={17} />
-      <span className="truncate">{model?.offering.service_id ?? (directory.loading ? "Checking models…" : "Choose model")}</span>
-      {model && <span className="toggle-hardware">{gpuName(model)}</span>}
+      <span className="truncate">{relayModel?.name ?? model?.offering.service_id ?? (isLoading ? "Checking models…" : "Choose model")}</span>
+      {relayModel ? <span className="toggle-hardware">Free</span> : model && <span className="toggle-hardware">{gpuName(model)}</span>}
       {model && (model.isReachable ? <span className="dot live" /> : <span className="badge warning">Unreachable</span>)}
       <Icon name="down" size={12} className="caret" />
     </>}>
-      {close => <ModelMenu chat={chat} directory={directory} telemetry={telemetry} close={close} />}
+      {close => <ModelMenu chat={chat} relay={relay} directory={directory} telemetry={telemetry} close={close} />}
     </Popup>
   );
 }
 
-function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { close: () => void }) {
+function ModelMenu({ chat, relay, directory, telemetry, close }: ModelPickerProps & { close: () => void }) {
   const [query, setQuery] = useState("");
   const [order, setOrder] = useState<Order>("Price");
   const { offerings } = directory;
   const scale = useMemo(() => priceScale(offerings.map(({ offering }) => offering.pricing_nusd.output)), [offerings]);
   const rank = ranks[order];
+  const free = relay.models.filter(item => relayMatches(item, query));
   const found = offerings.filter(item => matches(item, query)).sort((a, b) => rank(a, telemetry) - rank(b, telemetry));
 
   return (
@@ -75,7 +83,7 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
       <ModelOptic />
       <div className="menu-head">
         <h2>Choose a model</h2>
-        <Refresh loading={directory.loading} refresh={directory.refresh} />
+        <Refresh loading={directory.loading || relay.loading} refresh={async () => { await Promise.all([directory.refresh(), relay.refresh()]); }} />
       </div>
       <div className="menu-tools">
         <label className="input-shell">
@@ -89,7 +97,9 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
           ))}
         </div>
       </div>
-      {chat.messages.length > 0 && <p className="menu-handoff">The next seller will receive this chat’s earlier messages.</p>}
+      {chat.messages.length > 0 && <p className="menu-handoff">
+        The next seller will receive this chat’s earlier messages.{relay.models.length > 0 && " The relay gets none that were encrypted."}
+      </p>}
       <div className="menu-list">
         {groups.map(({ label, note, icon, has }) => {
           const items = found.filter(has);
@@ -106,7 +116,24 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
             </div>
           );
         })}
-        {found.length === 0 && (
+        {free.length > 0 && (
+          <div className="pick-group relay-group" role="group" aria-label={RELAY_LABEL}>
+            <div className="pick-label">
+              <span><Icon name="relay" size={15} />{RELAY_LABEL}</span><small>The relay can read it</small>
+            </div>
+            {free.map(item => (
+              <FreePick key={item.id} item={item} relay={relay} chosen={chat.relayModel?.id === item.id}
+                choose={() => { chat.selectModel(item.id); close(); }} />
+            ))}
+            {relay.canCountByWallet && (
+              <div className="wallet-count">
+                <span><strong>Use my wallet’s free replies</strong><small>More a day. The relay then learns this wallet’s public key.</small></span>
+                <Toggle checked={relay.countsByWallet} label="Use my wallet’s free replies" onChange={relay.setCountsByWallet} />
+              </div>
+            )}
+          </div>
+        )}
+        {found.length + free.length === 0 && (
           <p className="menu-note">{directory.loading ? <><Spinner />Checking signed listings…</> :
             query ? "No matches. Try another model or seller." : directory.error ?? "No verified models listed right now."}</p>
         )}
@@ -115,6 +142,23 @@ function ModelMenu({ chat, directory, telemetry, close }: ModelPickerProps & { c
         <Icon name="tune" size={16} />Compare all models<Icon name="launch" size={14} />
       </a>
     </>
+  );
+}
+
+function FreePick({ item, relay, chosen, choose }: { item: RelayModel; relay: FreeRelayHook; chosen: boolean; choose: () => void }) {
+  const allowance = relay.allowance(item);
+  return (
+    <button type="button" className="sc-pick free" onClick={choose} aria-pressed={chosen}>
+      <span className="pick-mark">{chosen && <Icon name="check" size={15} />}</span>
+      <strong className="pick-name">{item.name}</strong>
+      <span className="pick-price">Free</span>
+      <span className="pick-facts">
+        <span className="pick-gpu">{daily(allowance)}</span>
+        {allowance && <span>{replyLimit(allowance)}</span>}
+        <span><b>{compact(item.contextTokens)}</b> context</span>
+      </span>
+      <span className="pick-badges"><RelayBadge /><RelayAbilities model={item} /></span>
+    </button>
   );
 }
 

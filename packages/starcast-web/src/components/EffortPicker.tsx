@@ -17,7 +17,7 @@ export function EffortPicker({ chat }: { chat: V2ChatHook }) {
   return (
     <Popup label="Reasoning effort" className="effort-menu" buttonClass={`effort-toggle ${active ? "positive" : ""}`}
       title={chat.takesEffort ? `Reasoning effort: ${label}` : "This model has no effort setting"} disabled={!chat.takesEffort} rows=".effort-level"
-      button={<><Icon name="spark" size={15} />{active ? label : "Effort"}<Icon name="down" size={12} className="caret" /></>}>
+      button={<><Icon name="spark" size={15} /><span className="effort-label">{active ? label : "Effort"}</span><Icon name="down" size={12} className="caret" /></>}>
       {close => (
         <>
           <p className="effort-head">How long it thinks before it answers</p>

@@ -1,5 +1,7 @@
 /** Why the points service left something out, in words. The codes are its `ExclusionReason` and `ForfeitReason`. */
 
+import { plural } from "./format.js";
+
 interface Reason {
   label: string;
   detail: string;
@@ -58,12 +60,14 @@ const REASONS: Readonly<Record<string, Reason>> = {
   },
 };
 
-export function explainReason(code: string): Reason {
+export function explainReason(code: string, effect = "excluded"): Reason {
   if (Object.hasOwn(REASONS, code)) return REASONS[code]!;
   const words = code.replaceAll("_", " ").trim();
   return {
     label: words ? words[0]!.toUpperCase() + words.slice(1) : "Other rule",
-    detail: "The protocol’s audit left these channels out of this epoch.",
+    detail: effect === "forfeited"
+      ? REASONS.forfeited!.detail
+      : "The protocol’s audit left these channels out of this epoch.",
   };
 }
 
@@ -71,7 +75,14 @@ export interface EligibilityFlag {
   role: string;
   reason: string;
   effect: string;
-  channels: number;
+  /** Null where the rule takes the whole epoch. */
+  channels: number | null;
+}
+
+/** What a flag cost: so many channels, or everything. */
+export function describeEffect({ effect, channels }: Pick<EligibilityFlag, "effect" | "channels">): string {
+  if (effect === "forfeited") return "Epoch forfeited";
+  return channels === null ? "Whole epoch not counted" : `${plural(channels, "channel")} not counted`;
 }
 
 /** The service lists each counterparty apart. People want to know how many channels each rule hit. */
@@ -80,7 +91,8 @@ export function groupFlags<T extends EligibilityFlag>(flags: readonly T[]): T[] 
   for (const flag of flags) {
     const key = [flag.role, flag.reason, flag.effect].join("\n");
     const group = groups.get(key);
-    groups.set(key, group ? { ...group, channels: group.channels + flag.channels } : flag);
+    const isCounted = group && group.channels !== null && flag.channels !== null;
+    groups.set(key, isCounted ? { ...group, channels: group.channels! + flag.channels! } : (group ?? flag));
   }
   return [...groups.values()];
 }

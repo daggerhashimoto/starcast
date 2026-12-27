@@ -19,6 +19,8 @@
     "@stellar/freighter-api": "^6.0.1",
     "@stellar/stellar-sdk": "17.4.0",
     "highlight.js": "^11.11.1",
+    "katex": "^0.19.4",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
@@ -26,6 +28,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",

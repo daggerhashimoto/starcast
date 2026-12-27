@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { AccountPoints, PointsHook } from "../hooks/index.js";
-import { explainReason, groupFlags } from "./eligibility.js";
-import { number, plural, pretty } from "./format.js";
-import { CopyValue, Notice } from "./ui.js";
+import { describeEffect, explainReason, groupFlags } from "./eligibility.js";
+import { number, pretty } from "./format.js";
+import { CopyValue } from "./ui.js";
 
 // A result belongs to the address that requested it, even when a second lookup finishes first.
 export function useAccount(points: PointsHook, address: string) {
@@ -30,24 +30,6 @@ export function useAccount(points: PointsHook, address: string) {
   };
 }
 
-/** Says what the leaderboard knows, as the details of a forfeited seller may not load. */
-export function AccountUnavailable({ points, address }: { points: PointsHook; address: string }) {
-  const board = points.leaderboard;
-  const isForfeited = board?.entries.some(entry => entry.address === address && entry.forfeited);
-  const { label, detail } = explainReason("forfeited");
-  return (
-    <>
-      {board && isForfeited && (
-        <div className="eligibility">
-          <span className="badge failed">{label}</span><span>{board.epochId}</span>
-          <p>{detail}</p>
-        </div>
-      )}
-      <Notice>This account’s points couldn’t be loaded.</Notice>
-    </>
-  );
-}
-
 export function AccountSummary({ account, sellerOnly = false }: { account: AccountPoints; sellerOnly?: boolean }) {
   return (
     <div className="account-summary">
@@ -73,12 +55,11 @@ export function AccountSummary({ account, sellerOnly = false }: { account: Accou
                   <span>{pretty(epoch.status)}, {number(epoch.sellerPoints)}{sellerOnly ? " points" : ` as seller, ${number(epoch.buyerPoints)} as buyer`}</span>
                 </div>
                 {flags.length === 0 ? <p>No channels were filtered out.</p> : flags.map(flag => {
-                  const { label, detail } = explainReason(flag.reason);
+                  const { label, detail } = explainReason(flag.reason, flag.effect);
                   return (
                     <div className="eligibility" key={`${flag.role} ${flag.reason} ${flag.effect}`}>
                       <span className={flag.effect === "forfeited" ? "badge failed" : "badge warning"}>{label}</span>
-                      <span>{flag.effect === "forfeited" ? "Epoch forfeited" : `${plural(flag.channels, "channel")} not counted`}
-                        {!sellerOnly && ` as a ${flag.role}`}</span>
+                      <span>{describeEffect(flag)}{!sellerOnly && ` as a ${flag.role}`}</span>
                       <p>{detail}</p>
                     </div>
                   );
