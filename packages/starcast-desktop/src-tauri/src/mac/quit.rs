@@ -1,12 +1,11 @@
-//! What Tauri does not offer on a Mac.
+//! Lets a reply or a payment end before the app does.
 
 use std::sync::OnceLock;
 
 use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
-use objc2_app_kit::{NSApplication, NSApplicationTerminateReply, NSWorkspace};
-use objc2_foundation::{NSString, NSURL};
-use tauri::{AppHandle, Url};
+use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
+use tauri::AppHandle;
 
 use crate::window;
 
@@ -14,7 +13,7 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 
 /// ⌘Q, the Dock's "Quit" and logging out all end the app without asking Tauri, which would cut off a
 /// payment. This adds the method that the system asks first to Tauri's app delegate, which lacks it.
-pub fn ask_before_terminating(app: &AppHandle) {
+pub fn ask_before_quitting(app: &AppHandle) {
     let _ = APP.set(app.clone());
     let main_thread = MainThreadMarker::new().expect("Tauri sets the app up on the main thread");
     let application = NSApplication::sharedApplication(main_thread);
@@ -50,11 +49,5 @@ extern "C-unwind" fn should_terminate(
     match APP.get() {
         Some(app) if !window::quit(app) => NSApplicationTerminateReply::TerminateCancel,
         _ => NSApplicationTerminateReply::TerminateNow,
-    }
-}
-
-pub fn open_in_browser(url: &Url) {
-    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url.as_str())) {
-        NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
