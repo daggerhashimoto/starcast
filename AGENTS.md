@@ -144,7 +144,7 @@ cargo install --locked stellar-cli --version 30.0.1
 
 - **Python:** `make` uses `ml/.venv` if it is there, and `python3` if not. `PYTHON=/path/to/python` picks another.
 - **Disk:** the two Rust build folders take a few GB. `make clean` deletes both. `CARGO_INCREMENTAL=0` keeps them smaller.
-- **A busy machine:** the browser suite `rendering`, the protocol suite `settlement_soroban` and the CLI suite `privacy` have time limits. If one fails while other heavy jobs run, run it again alone before you look for a bug. Do not raise the limits.
+- **A busy machine:** the browser suite `rendering` and the protocol suite `settlement_soroban` have time limits. If one fails while other heavy jobs run, run it again alone before you look for a bug. Do not raise the limits.
 - **CI** (`.github/workflows/ci.yml`) runs the same `make` targets. The browser and desktop checks are not part of it.
 
 ---

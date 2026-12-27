@@ -449,8 +449,11 @@ test("a long text is searched quickly, whatever it repeats", () => {
     (piece) => piece.repeat(Math.ceil(200_000 / piece.length)),
   );
   for (const text of texts) {
-    const startedAt = Date.now();
+    // Processor time, as the other test files run at the same time and make every clock run on.
+    const before = process.cpuUsage();
     new SecretMasker().maskJsonText(JSON.stringify({ text }));
-    assert.ok(Date.now() - startedAt < 4_000, `${text.slice(0, 12)} took ${Date.now() - startedAt} ms`);
+    const { user, system } = process.cpuUsage(before);
+    const ms = Math.round((user + system) / 1_000);
+    assert.ok(ms < 4_000, `${text.slice(0, 12)} took ${ms} ms`);
   }
 });
