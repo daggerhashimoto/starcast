@@ -212,7 +212,8 @@ export class BuyerChannel {
       const prepared = this.prepareInfer(request, pricing, encryptionPkHex);
       const events = await connection.infer(signal ? { ...prepared, signal } : prepared);
       this.#opened = true;
-      return this.#follow(connection, request.request_id, events, prepared.e2ee?.keys.hashKey, signal);
+      const sent = { requestId: request.request_id, requestHash: sha256Hex(prepared.body) };
+      return this.#follow(connection, sent, events, prepared.e2ee?.keys.hashKey, signal);
     };
     try {
       return await send();
@@ -234,7 +235,7 @@ export class BuyerChannel {
 
   async *#follow(
     connection: SellerConnection,
-    requestId: string,
+    { requestId, requestHash }: { requestId: string; requestHash: string },
     events: AsyncGenerator<StreamEvent>,
     hashKey?: Uint8Array,
     signal?: AbortSignal,
@@ -253,7 +254,10 @@ export class BuyerChannel {
         if (event.receipt.request_id !== requestId) {
           throw new ReceiptError("The receipt is for another request");
         }
-        this.acceptReceipt(event.receipt, hasher.digestHex());
+        const responseHash = hasher.digestHex();
+        // Here, because `acceptReceipt` passes over a receipt whose number was signed for before.
+        this.#checkReply(event.receipt, [requestHash], responseHash);
+        this.acceptReceipt(event.receipt, responseHash);
         await this.pay(connection, signal);
       }
       yield event;
@@ -263,7 +267,8 @@ export class BuyerChannel {
 
   /**
    * Checks a receipt and signs for it once every earlier one is in. `responseHash` is left out for
-   * a turn the buyer did not read to its end.
+   * a turn the buyer did not read to its end. One whose number was signed for before, or that waits
+   * already, is passed over without a check: that this returns says nothing about the reply.
    */
   acceptReceipt(receipt: SignedReceipt, responseHash?: string): void {
     const seq = BigInt(receipt.seq);
@@ -280,22 +285,27 @@ export class BuyerChannel {
     }
   }
 
+  /** Checks that the seller signed for one of these request bodies, and for this reply. */
+  #checkReply(receipt: SignedReceipt, requestHashes: string[], responseHash: string | undefined): void {
+    if (receipt.seller_ed25519_pk !== this.#options.seller.ed25519PkHex || !verifyReceipt(receipt)) {
+      throw new ReceiptError("The receipt is not signed by this seller");
+    }
+    if (receipt.channel_id !== this.channelIdHex) throw new ReceiptError("The receipt is for another channel");
+    if (!requestHashes.includes(receipt.request_hash)) {
+      throw new ReceiptError("The receipt is for another request body");
+    }
+    if (responseHash !== undefined && receipt.response_hash !== responseHash) {
+      throw new ReceiptError("The reply was changed on its way here");
+    }
+  }
+
   #checkReceipt(receipt: SignedReceipt, turn: PendingTurn, responseHash: string | undefined): void {
+    this.#checkReply(receipt, turn.requestHashes, responseHash);
     const { usage } = receipt;
     const refuse = (message: string): never => {
       throw new ReceiptError(message);
     };
-    if (receipt.seller_ed25519_pk !== this.#options.seller.ed25519PkHex || !verifyReceipt(receipt)) {
-      refuse("The receipt is not signed by this seller");
-    }
-    if (receipt.channel_id !== this.channelIdHex) refuse("The receipt is for another channel");
     if (receipt.service_id !== turn.serviceId) refuse("The receipt is for another model");
-    if (!turn.requestHashes.includes(receipt.request_hash)) {
-      refuse("The receipt is for another request body");
-    }
-    if (responseHash !== undefined && receipt.response_hash !== responseHash) {
-      refuse("The reply was changed on its way here");
-    }
     if (canonicalJson(receipt.pricing_nusd) !== canonicalJson(turn.pricing)) {
       refuse("The receipt uses other prices than the seller's manifest");
     }

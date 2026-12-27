@@ -39,6 +39,7 @@ import {
   readPricing,
   reserveAuthFromJson,
   reserveAuthToJson,
+  sha256Hex,
   signManifest,
   signReceipt,
   signReserveAuth,
@@ -473,6 +474,42 @@ test("the buyer refuses every kind of wrong receipt", () => {
   assert.throws(() => forged.acceptReceipt(signReceipt(buyer, unsigned)), /not signed by this seller/);
   const small = openBuyerChannel(10n);
   assert.throws(() => small.acceptReceipt(bill(small, "request-1", 1, 0n)), /above the channel's reserve/);
+});
+
+test("a reply is refused if its receipt only looks like one that was paid before", async () => {
+  const delta = { type: "delta", text: "A cheaper model wrote this." } as const;
+  const hasher = new ResponseHasher();
+  hasher.add(delta);
+  const responseHash = hasher.digestHex();
+  /** Pays for one turn, and asks for another whose receipt has the first one's `seq` and `change`. */
+  const ask = async (change: Partial<ResponseReceipt>, signer = seller) => {
+    const channel = openBuyerChannel();
+    const paid = bill(channel, "request-1", 1, 0n);
+    channel.acceptReceipt(paid, RESPONSE_HASH);
+    const connection = new SellerConnection({
+      async request(op: SellerOp, { body }: SellerRequest) {
+        const { sig: _sig, ...unsigned } = paid;
+        const honest = { request_id: "request-2", request_hash: sha256Hex(body), response_hash: responseHash };
+        const receipt = signReceipt(signer, { ...unsigned, ...honest, ...change });
+        const events = [delta, { type: "receipt", receipt }].map((event) => `data: ${JSON.stringify(event)}\n\n`);
+        return { status: 200, headers: {}, body: (async function* () { yield op === "infer" ? events.join("") : "{}"; })() };
+      },
+    });
+    const seen: string[] = [];
+    try {
+      for await (const { type } of await channel.infer(connection, request("request-2"), pricing)) seen.push(type);
+    } finally {
+      assert.equal(channel.voucher?.seq, 1n, "nothing more is signed for");
+    }
+    return seen;
+  };
+  const refused = (message: string) => (err: unknown) => err instanceof ReceiptError && err.message.includes(message);
+  await assert.rejects(ask({}, buyer), refused("not signed by this seller"));
+  await assert.rejects(ask({ response_hash: RESPONSE_HASH }), refused("changed"));
+  await assert.rejects(ask({ request_hash: "00".repeat(32) }), refused("another request body"));
+  await assert.rejects(ask({ channel_id: "00".repeat(32) }), refused("another channel"));
+  // Another request in this channel may have brought the receipt first, and paid it.
+  assert.deepEqual(await ask({}), ["delta", "receipt"]);
 });
 
 // --- In-memory contracts ---------------------------------------------------
