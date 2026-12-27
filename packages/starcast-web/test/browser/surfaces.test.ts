@@ -296,9 +296,13 @@ describe("the chat cockpit", () => {
     await page.setViewportSize({ width: 1280, height: 720 });
     await runCommand(page, "require", /Toggle Require E2EE/);
     await status("Plaintext · Messages are unencrypted").waitFor();
+    await page.getByLabel("Message", { exact: true }).fill("Pulse");
     assert.ok(await moving() > 0);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+    assert.equal(await moving(), 0);
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".sc-rim canvas")!).opacity === "0");
+    await page.getByLabel("Message", { exact: true }).fill("");
     assert.equal(await moving(), 0);
     net.addSeller();
     await page.reload();

@@ -73,9 +73,6 @@
   --bar-amber: linear-gradient(90deg, #a86a38, #ffc18b 62%, #fff0e0);
   --stage: radial-gradient(closest-side, #15362d, #10271f8c 42%, transparent);
 
-  --rim-blend: screen;
-  --rim-filter: none;
-  --rim-opacity: 1;
   --optic-filter: none;
 
   --rail-size: 268px;
@@ -169,9 +166,6 @@
   --stage: radial-gradient(closest-side, #bfe6d6, #d9efe68c 42%, transparent);
 
   /* On paper the light turns to ink. */
-  --rim-blend: multiply;
-  --rim-filter: invert(1) hue-rotate(180deg) saturate(1.5);
-  --rim-opacity: .62;
   --optic-filter: invert(1) hue-rotate(180deg) saturate(1.25);
 
   --code-bg: #f3f7f5;

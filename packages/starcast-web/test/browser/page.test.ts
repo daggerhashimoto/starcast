@@ -50,6 +50,31 @@ describe("the page", () => {
     }
   });
 
+  test("each refresh draws from all five backgrounds without repeating across cycles", async () => {
+    const page = await context.newPage();
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(origin);
+    const expected = ["mercury", "petal-arc", "refraction", "spectral-sea", "static-sunset"];
+    const rim = page.locator(".sc-rim");
+    let previous = "";
+    for (let cycle = 0; cycle < 2; cycle++) {
+      const seen = [];
+      for (const _ of expected) {
+        if (previous) await page.reload();
+        const name = await rim.getAttribute("data-preset");
+        assert.ok(name && expected.includes(name));
+        assert.notEqual(name, previous);
+        const still = rim.locator("img");
+        assert.equal(await still.getAttribute("src"), `/starcast/gradients/${name}.webp`);
+        await still.evaluate(img => (img as HTMLImageElement).decode());
+        assert.equal(await rim.locator("canvas").evaluate(c => getComputedStyle(c).opacity), "0");
+        seen.push(name);
+        previous = name;
+      }
+      assert.deepEqual(seen.sort(), expected);
+    }
+  });
+
   test("runs under the policy that ships", async () => {
     const page = await openPage();
     const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");

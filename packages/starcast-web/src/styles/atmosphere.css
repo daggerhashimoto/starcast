@@ -1,45 +1,56 @@
-/* The glass rim of an empty chat. */
+/* Keep the brightest part of the preset clear of the welcome copy and composer. */
 .sc-rim {
   position: absolute;
+  inset: 0;
   z-index: -1;
-  bottom: 0;
-  right: -10px;
-  height: 100%;
-  aspect-ratio: 1672 / 941;
   pointer-events: none;
-  mix-blend-mode: var(--rim-blend);
-  filter: var(--rim-filter);
-  opacity: var(--rim-opacity);
-  /* It ends above the message box. */
-  mask-image: linear-gradient(transparent, #000 14%, #000 calc(100% - 290px), transparent calc(100% - 140px)), linear-gradient(90deg, transparent, #000 16%);
-  mask-composite: intersect;
+  overflow: hidden;
+  opacity: .9;
+  mask-image: linear-gradient(transparent, #000 14%, #000 80%, transparent 99%);
 }
-.sc-rim > * { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; }
-.sc-grain { opacity: .55; mask-image: linear-gradient(90deg, transparent 16%, #000 65%); }
-.sc-stardust { opacity: .96; }
-.sc-rim .sc-glint {
-  inset: 54.5% auto auto 82.3%;
-  width: 28%;
-  height: 1px;
-  translate: -50% -50%;
-  background: linear-gradient(90deg, transparent, #afffe299 42%, white 50%, #68ffc66b 56%, transparent 88%);
-  animation: sc-glint 6s ease-in-out infinite;
-}
-.sc-glint::before {
+:root[data-theme="light"] .sc-rim { opacity: .396; }
+.sc-rim > * {
   position: absolute;
-  inset: -16px 10%;
-  content: "";
-  background: radial-gradient(ellipse, #e7fffaa1 1%, #c0ffed28 9%, transparent 63%);
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  object-fit: cover;
 }
-.sc-rim[data-paused="true"] .sc-glint { animation-play-state: paused; }
-@keyframes sc-glint {
-  0%, 100% { opacity: .24; scale: .72 1; }
-  38% { opacity: .46; scale: .9 1; }
-  50% { opacity: 1; scale: 1.08 1; }
-  70% { opacity: .68; scale: 1 1; }
+.sc-rim canvas { opacity: 0; }
+.sc-rim::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, var(--bg), transparent 84%),
+    radial-gradient(ellipse 43% 51% at 30% 46%, var(--bg) 2%, color-mix(in srgb, var(--bg) 77%, transparent) 45%, transparent);
+}
+.sc-rim[data-preset="mercury"] > * { filter: brightness(.73); }
+.sc-rim[data-preset="petal-arc"] > * { transform: scaleX(-1) rotate(12deg) scale(1.26); }
+.sc-rim[data-preset="refraction"] > * { transform: scaleX(-1) translateX(-12%); }
+.sc-rim[data-preset="spectral-sea"] > * { transform: scaleX(-1); left: 10%; }
+.sc-rim[data-preset="static-sunset"] > * {
+  transform: translateX(14%);
+  mask-image: linear-gradient(90deg, transparent, #000 40%);
 }
 
 @media (max-width: 790px) {
-  /* The arc passes below the text, whether or not there are buttons under it. */
-  .sc-rim { bottom: 80px; right: -196px; height: 470px; opacity: calc(var(--rim-opacity) * .7); mask-image: linear-gradient(transparent, #000 20%, #000 60%, transparent), linear-gradient(90deg, transparent 30%, #000 62%); }
+  .sc-rim { mask-image: linear-gradient(transparent, #000 17%, #000 73%, transparent 91%); }
+  .sc-rim::after {
+    background:
+      linear-gradient(90deg, var(--bg) -20%, color-mix(in srgb, var(--bg) 72%, transparent) 38%, transparent),
+      linear-gradient(transparent 14%, color-mix(in srgb, var(--bg) 84%, transparent) 40%, transparent 75%);
+  }
+  .sc-rim[data-preset] > * {
+    width: 155%;
+    height: 61%;
+    top: 30%;
+    left: -34%;
+    mask-image: linear-gradient(transparent, #000 15%, #000 88%, transparent);
+  }
+  .sc-rim[data-preset="refraction"] > * { left: -71%; top: 37%; }
+  .sc-rim[data-preset="petal-arc"] > * { left: -52%; top: 34%; }
+  .sc-rim[data-preset="static-sunset"] > * { left: -57%; top: 37%; }
+  .sc-rim[data-preset="spectral-sea"] > * { left: -36%; top: 32%; }
 }
