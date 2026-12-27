@@ -33,14 +33,14 @@ import {
   type MppProviderInfo,
   type MppReceiptEvent,
 } from "./mpp.js";
-import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
+import { formatPrivacyWarning, scanPromptForSecrets } from "./shared/privacy.js";
 import { readSavedWalletSecret } from "./pending_open_store.js";
 import {
   startStarcastProxy,
   startStarcastVaultProxy,
-  type ProxyHttpOptions,
   type VaultProxyServerOptions,
 } from "./proxy.js";
+import type { ProxyHttpOptions } from "./shared/http.js";
 import {
   PROXY_TTL_LEDGERS,
   errorMessage,
@@ -55,7 +55,7 @@ import {
   fundWithFriendbot,
   resolveOrCreateWallet,
 } from "./stellar.js";
-import { optionText, programCommand, redactSecrets } from "./safe_text.js";
+import { optionText, programCommand, redactSecrets } from "./shared/safe_text.js";
 import { StreamTurnValidator } from "./stream_validator.js";
 import {
   MppVaultSession,

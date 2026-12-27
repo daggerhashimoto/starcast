@@ -71,7 +71,6 @@ import {
   isUnverifiedRelayProvider,
   modelMaxOutputTokens,
   modelPricePerTokenStroops,
-  openClientWallet,
   preTokenRejection,
   providerMaxNewTokens,
   refusedOutright,
@@ -81,6 +80,7 @@ import {
   type SessionTurnRequest,
   type SessionTurnResult,
 } from "./session.js";
+import { openClientWallet } from "./shared/wallet.js";
 import {
   StreamTurnValidator,
   VoucherIntegrityError,

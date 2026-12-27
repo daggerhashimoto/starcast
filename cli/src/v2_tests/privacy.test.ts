@@ -9,7 +9,7 @@ import {
   SecretMaskingError,
   scanForMaskableSecrets,
   scanPromptForSecrets,
-} from "../privacy.js";
+} from "../shared/privacy.js";
 
 const OPENAI_KEY = ["sk", "proj", "abcDEF1234567890abcDEF12"].join("-");
 const GITHUB_TOKEN = `ghp_${"a1B2c3D4e5".repeat(4)}`;

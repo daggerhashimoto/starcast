@@ -10,9 +10,9 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { formatUsdc } from "./config.js";
-import { resolveStateRootDir, writeJsonAtomicStrict } from "./pending_open_store.js";
-import { redactSecrets } from "./safe_text.js";
+import { formatUsdc } from "./shared/config.js";
+import { resolveStateRootDir, writeJsonAtomicStrict } from "./shared/state.js";
+import { redactSecrets } from "./shared/safe_text.js";
 import { E2EE_HEADER, type E2eeCall, encryptAnswers, encryptTurn } from "./v2_e2ee.js";
 import {
   AUTH_HEADER,

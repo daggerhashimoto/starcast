@@ -4,10 +4,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Account, Keypair, StrKey } from "@stellar/stellar-sdk";
-import { type StellarNetworkConfig, usdcToUnits } from "./config.js";
-import { resolveStateRootDir } from "./pending_open_store.js";
-import { shellQuote } from "./safe_text.js";
-import { buildPaymentSetupTx, fundWithFriendbot, paymentAsset } from "./stellar.js";
+import { type NetworkConfig, usdcToUnits } from "./shared/config.js";
+import { resolveStateRootDir } from "./shared/state.js";
+import { shellQuote } from "./shared/safe_text.js";
+import { buildPaymentSetupTx, fundWithFriendbot, paymentAsset } from "./shared/stellar.js";
 import type { SettlementChain } from "./v2_settlement.js";
 import { readArray, readRecord } from "./v2_wire.js";
 
@@ -88,7 +88,7 @@ const DEFAULT_WAIT_MS = 1_500;
 const MAX_READS = 10;
 
 export interface TestnetAccountOptions {
-  network: StellarNetworkConfig;
+  network: NetworkConfig;
   /** Told what was done, such as "added the USDC trustline". */
   log: (step: string) => void;
   /** Wait before the ledger is read again. */
@@ -104,7 +104,7 @@ interface LedgerAccount {
 const horizonUrl = () =>
   (process.env.STARCAST_HORIZON_URL?.trim() || "https://horizon-testnet.stellar.org").replace(/\/+$/, "");
 
-async function readAccount(address: string, network: StellarNetworkConfig): Promise<LedgerAccount | null> {
+async function readAccount(address: string, network: NetworkConfig): Promise<LedgerAccount | null> {
   const response = await fetch(`${horizonUrl()}/accounts/${address}`, {
     redirect: "error",
     signal: AbortSignal.timeout(HORIZON_TIMEOUT_MS),

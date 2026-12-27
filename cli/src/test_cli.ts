@@ -56,7 +56,7 @@ import {
   sentInputBytes,
   type MppUsageRates,
 } from "./mpp.js";
-import { formatPrivacyWarning, scanPromptForSecrets } from "./privacy.js";
+import { formatPrivacyWarning, scanPromptForSecrets } from "./shared/privacy.js";
 import { startStarcastProxy, startStarcastVaultProxy, type VaultProxyServerOptions } from "./proxy.js";
 import {
   claimLiveChannel,

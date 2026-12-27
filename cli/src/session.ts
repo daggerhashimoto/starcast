@@ -94,12 +94,12 @@ import {
   scanPromptForSecrets,
   type PrivacyFinding,
   type PrivacyScanResult,
-} from "./privacy.js";
+} from "./shared/privacy.js";
+import { openClientWallet } from "./shared/wallet.js";
 import {
   SorobanCallError,
   StellarMppClient,
   fundWithFriendbot,
-  resolveOrCreateWallet,
   type ChannelTierName,
   type OpmlFraudVerdictRecord,
   type OpmlJobRecord,
@@ -704,35 +704,6 @@ export interface SessionCloseResult {
   settledChannel?: StreamChannelRecord | null;
   finalVoucher?: SignedFinalVoucher | null;
   note: string;
-}
-
-/** Use the given wallet, or lock the saved Testnet wallet, creating and funding it on first use. */
-export async function openClientWallet(
-  walletSecret: string | undefined,
-  stellar: StellarMppClient,
-  log: (line: string) => void,
-  onWalletLocked: (release: () => void) => void,
-): Promise<{ keypair: Keypair; saved: SavedWallet | null }> {
-  if (walletSecret) {
-    const { keypair } = await resolveOrCreateWallet(walletSecret);
-    log(`Client wallet ready: ${keypair.publicKey()} (provided)`);
-    return { keypair, saved: null };
-  }
-  if (stellar.config.networkPassphrase !== TESTNET_DEFAULTS.networkPassphrase) {
-    throw new Error(
-      "Auto-created Testnet wallet and Friendbot funding are only available on Stellar Testnet. Pass --wallet (or STARCAST_WALLET_SECRET) for custom/Mainnet networks.",
-    );
-  }
-  const saved = await claimSavedWallet(crypto.randomUUID(), () => Keypair.random().secret());
-  onWalletLocked(saved.release);
-  const keypair = Keypair.fromSecret(saved.secret);
-  if (saved.created) {
-    await fundWithFriendbot(keypair.publicKey(), stellar.config.friendbotUrl);
-  }
-  log(
-    `Client wallet ready: ${keypair.publicKey()} (${saved.created ? "new Testnet wallet, funded by Friendbot and saved to" : "reused saved wallet in"} ${saved.filePath})`,
-  );
-  return { keypair, saved };
 }
 
 export class MppChannelSession {

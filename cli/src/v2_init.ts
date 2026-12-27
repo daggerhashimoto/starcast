@@ -1,8 +1,8 @@
 /** `starcast init`: from nothing to a funded buyer and the commands that point a coding tool at it. */
 
 import { Keypair } from "@stellar/stellar-sdk";
-import { formatUsdc, formatUsdcUnits } from "./config.js";
-import { readSavedWalletSecret, savedWalletPath } from "./pending_open_store.js";
+import { formatUsdc, formatUsdcUnits } from "./shared/config.js";
+import { readSavedWalletSecret, savedWalletPath } from "./shared/state.js";
 import {
   type Ask,
   V2_TESTNET,
@@ -25,7 +25,7 @@ import {
   readDirectoryUrl,
   text,
 } from "./v2_cli.js";
-import { shellQuote } from "./safe_text.js";
+import { shellQuote } from "./shared/safe_text.js";
 import { type SellerCandidate, classifyHost } from "./v2_protocol.js";
 import { DirectoryDiscoveryAdapter } from "./v2_router.js";
 import type { SettlementChain } from "./v2_settlement.js";

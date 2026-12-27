@@ -8,9 +8,9 @@
 
 import * as http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { formatUsdc, isStrictLoopbackHost } from "./config.js";
-import { SecretMasker, SecretMaskingError, type SecretMode, scanForMaskableSecrets } from "./privacy.js";
-import { PayloadTooLargeError, bearerMatches, isLoopbackUrl, readJsonBody } from "./proxy.js";
+import { formatUsdc, isStrictLoopbackHost } from "./shared/config.js";
+import { SecretMasker, SecretMaskingError, type SecretMode, scanForMaskableSecrets } from "./shared/privacy.js";
+import { PayloadTooLargeError, bearerMatches, isLoopbackUrl, readJsonBody } from "./shared/http.js";
 import { errorText } from "./v2_channel.js";
 import {
   type ClientError,

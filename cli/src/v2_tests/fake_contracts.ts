@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { type Keypair, scValToNative, type xdr } from "@stellar/stellar-sdk";
-import { SorobanCallError } from "../stellar.js";
+import { SorobanCallError } from "../shared/stellar.js";
 import {
   type BuyerAccount,
   type ChannelRecord,

@@ -16,9 +16,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
-import { createNetworkConfig } from "./config.js";
-import { resolveStateRootDir } from "./pending_open_store.js";
-import { redactSecrets, shellQuote } from "./safe_text.js";
+import { createNetworkConfig } from "./shared/config.js";
+import { resolveStateRootDir } from "./shared/state.js";
+import { redactSecrets, shellQuote } from "./shared/safe_text.js";
 import {
   type Ask,
   V2_TESTNET,

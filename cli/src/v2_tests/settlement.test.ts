@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import * as net from "node:net";
 import { test } from "node:test";
 import { Account, Keypair, nativeToScVal, scValToNative, xdr } from "@stellar/stellar-sdk";
-import { SorobanCallError } from "../stellar.js";
+import { SorobanCallError } from "../shared/stellar.js";
 import {
   InMemoryV2Ledger,
   InMemoryV2SettlementAdapter,

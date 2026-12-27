@@ -4,7 +4,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import type { MaskedSecret, SecretMasker, StreamRestorer } from "./privacy.js";
+import type { MaskedSecret, SecretMasker, StreamRestorer } from "./shared/privacy.js";
 import type {
   CanonicalMessage,
   ContentBlock,

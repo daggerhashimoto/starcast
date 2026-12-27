@@ -2,12 +2,12 @@
 
 import { randomUUID } from "node:crypto";
 import { Keypair, StrKey } from "@stellar/stellar-sdk";
-import { accountExplorerUrl, formatUsdc, txExplorerUrl, usdcToUnits } from "./config.js";
-import { claimLiveChannel, readSavedWalletSecret, releaseLiveChannel } from "./pending_open_store.js";
-import { SECRET_MODES } from "./privacy.js";
-import type { ProxyHttpOptions } from "./proxy.js";
-import { optionText } from "./safe_text.js";
-import { openClientWallet } from "./session.js";
+import { accountExplorerUrl, formatUsdc, txExplorerUrl, usdcToUnits } from "./shared/config.js";
+import { claimLiveChannel, readSavedWalletSecret, releaseLiveChannel } from "./shared/state.js";
+import { SECRET_MODES } from "./shared/privacy.js";
+import type { ProxyHttpOptions } from "./shared/http.js";
+import { optionText } from "./shared/safe_text.js";
+import { openClientWallet } from "./shared/wallet.js";
 import { V2_TESTNET, clientKeyPath, readKeyFile } from "./v2_account.js";
 import {
   BuyerChannels,
