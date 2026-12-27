@@ -401,7 +401,7 @@ describe("the menus and the keyboard", () => {
     assert.equal(await theme(page), "light");
     assert.equal(await page.locator("#root > *").count(), 0);
     await page.emulateMedia({ colorScheme: "dark" });
-    assert.equal(await theme(page), "dark");
+    await waitFor(async () => (await theme(page)) === "dark", "the theme follows the system");
     answer();
     await purse(page).waitFor();
     assert.equal(await theme(page), "dark");
@@ -412,7 +412,7 @@ describe("the menus and the keyboard", () => {
     await button(page, "System").click();
     assert.equal(await theme(page), "dark");
     await page.emulateMedia({ colorScheme: "light" });
-    assert.equal(await theme(page), "light");
+    await waitFor(async () => (await theme(page)) === "light", "the theme follows the system");
   });
 
   test("keys that the menus have do nothing in the page itself", async () => {
